@@ -5,6 +5,8 @@
 #include "playback/editor/graphics/ImGuiRenderer.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
+#include "playback/game/field/FieldAccess.h"
+#include "playback/profiles/TargetProfile.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -147,18 +149,15 @@ constexpr size_t RenderItemStride = 8388608u / 65536u;
 constexpr uint32_t SharedVertexDeclIndex  = 4;
 constexpr uint32_t InvalidVertexDeclIndex = 0xFFFFu;
 
-// The SDK headers mis-align m_blitKeys/m_blitItem/m_frameCache, so walk from m_renderItem by declared sizes.
-constexpr size_t FrameCounterOffsetFromRenderItem = 8388608u  // m_renderItem
-                                                  + 88080384u // m_renderItemBind
-                                                  + 524288u   // m_rangedRenderItemBind
-                                                  + 4160u     // m_blitKeys
-                                                  + 65600u    // m_blitItem
-                                                  + 4718624u  // m_frameCache
-                                                  + 8u;       // m_uniformBuffer
-
 uint32_t readRenderItemCount(bgfx::Frame const* render) {
-    auto const* base = reinterpret_cast<std::byte const*>(&render->m_renderItem[0].get());
-    return *reinterpret_cast<uint32_t const*>(base + FrameCounterOffsetFromRenderItem);
+    if (!render) return 0;
+    auto const& profile = profiles::activeTargetProfile();
+    if (!profile.quirks.bgfxFrameLayoutTrusted) {
+        if (auto const off = game::field::offsetOf("bgfx.frame.num_render_items_from_render_item")) {
+            return game::field::atOffset<uint32_t>(&render->m_renderItem[0].get(), *off);
+        }
+    }
+    return static_cast<uint32_t>(render->m_numRenderItems);
 }
 
 // Only world geometry brings its own vertex formats; measured overlay submissions never do.

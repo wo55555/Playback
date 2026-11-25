@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -28,10 +29,41 @@ enum class PacketHookStrategy : uint8_t {
     DirectHandlerHook,
 };
 
+enum class StreamPauseLookup : uint8_t {
+    None,
+    VtableSlot,     // SoundSystemFMOD vtable slot (26.40+)
+    JumpThunk,      // 5-byte `add rcx,18h; jmp rel32` thunk (26.20)
+    DirectCallSite, // 8-byte `add rcx,18h; mov rdx,[rbx]; call rel32` call site (26.10)
+};
+
+struct AudioHooksProfile {
+    uintptr_t         soundSystemFmodVtableRva{0};
+    size_t            updateFloatSlot{0};
+    uintptr_t         updateFloatRva{0};
+    size_t            setOutputDeviceSlot{0};
+    uintptr_t         setOutputDeviceRva{0};
+    size_t            enableSlot{0};
+    uintptr_t         enableRva{0};
+    StreamPauseLookup streamPauseLookup{StreamPauseLookup::None};
+    size_t            streamPauseSlot{0};
+    uintptr_t         streamPauseSiteRva{0};
+    uintptr_t         streamPauseRva{0};
+};
+
+struct RenderTimeHooksProfile {
+    std::array<uintptr_t, 4> siteReturnRvas{};
+    // Optional shared-clock filter when Vibrant Visuals reads QPC through a shared helper (26.10).
+    uintptr_t                sharedClockRva{0};
+    size_t                   sharedClockCallerOffset{0};
+    uintptr_t                vibrantCallerReturnRva{0};
+    std::span<uint8_t const> sharedClockPrologue{};
+};
+
 struct BinaryFingerprint {
     uint32_t         peTimeDateStamp{0};
     uint32_t         peSizeOfImage{0};
     std::string_view elfBuildIdHex{};
+    std::string_view expectedBuildLabel{};
 };
 
 struct SymbolBinding {
@@ -66,6 +98,8 @@ struct TargetProfile {
     std::string_view               fmodLibraryName{};
     BinaryFingerprint              fingerprint{};
     ProfileQuirks                  quirks{};
+    AudioHooksProfile              audioHooks{};
+    RenderTimeHooksProfile         renderTimeHooks{};
     std::span<SymbolBinding const> symbols{};
     std::span<FieldBinding const>  fields{};
 

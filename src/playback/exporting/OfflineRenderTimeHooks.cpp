@@ -1,6 +1,7 @@
 #include "OfflineRenderTimeHooks.h"
 
 #include "playback/Playback.h"
+#include "playback/profiles/TargetProfile.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -31,15 +32,7 @@ constexpr size_t SiteCount    = 4;
 constexpr size_t ClockCount   = 2;
 constexpr size_t VibrantClock = 0;
 constexpr size_t RayClock     = 1;
-// The renderers read the performance counter through MSVCP140's _Query_perf_counter import, and none of the functions
-// that do has a symbol, so the reads are told apart by where they return to. Client RVAs (1.26.20.04): Vibrant
-// Visuals exposure dt, ray tracing frame time, ray tracing start time and ray tracing shader seconds.
-constexpr std::array<uintptr_t, SiteCount> SiteReturnRvas{
-    0x9300A86,
-    0xA303CE3,
-    0xA30850D,
-    0xA30AE79,
-};
+constexpr size_t VibrantSite  = 0;
 constexpr std::array<size_t, SiteCount> SiteClocks{
     VibrantClock,
     RayClock,
@@ -106,17 +99,24 @@ std::chrono::steady_clock::time_point gLastFrameAt{};
 TimeStats                             gStats;
 
 long long __cdecl queryCounterDetour() {
-    auto const original = gOriginal.load(std::memory_order_acquire);
-    auto const rva      = reinterpret_cast<uintptr_t>(_ReturnAddress()) - gBase;
-    size_t     site     = SiteReturnRvas.size();
-    for (size_t index = 0; index < SiteReturnRvas.size(); ++index) {
-        if (rva == SiteReturnRvas[index]) {
+    auto const  original = gOriginal.load(std::memory_order_acquire);
+    auto const& timeCfg  = profiles::activeTargetProfile().renderTimeHooks;
+    auto const  rva      = reinterpret_cast<uintptr_t>(_ReturnAddress()) - gBase;
+    size_t      site     = timeCfg.siteReturnRvas.size();
+    for (size_t index = 0; index < timeCfg.siteReturnRvas.size(); ++index) {
+        if (rva == timeCfg.siteReturnRvas[index]) {
             site = index;
             break;
         }
     }
+    if (site == VibrantSite && timeCfg.sharedClockRva != 0) {
+        auto const caller = *reinterpret_cast<uintptr_t const*>(
+            reinterpret_cast<uintptr_t>(_AddressOfReturnAddress()) + timeCfg.sharedClockCallerOffset
+        );
+        if (caller - gBase != timeCfg.vibrantCallerReturnRva) site = timeCfg.siteReturnRvas.size();
+    }
     bool const active = gActive.load(std::memory_order_acquire);
-    if (site == SiteReturnRvas.size()) {
+    if (site == timeCfg.siteReturnRvas.size()) {
         if (active) gOtherHits.fetch_add(1, std::memory_order_relaxed);
         return original();
     }
@@ -188,8 +188,9 @@ std::string installDetour() {
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return "image";
     auto const nt = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + static_cast<uintptr_t>(dos->e_lfanew));
     if (nt->Signature != IMAGE_NT_SIGNATURE) return "image";
+    auto const&     timeCfg   = profiles::activeTargetProfile().renderTimeHooks;
     uintptr_t const imageSize = nt->OptionalHeader.SizeOfImage;
-    for (auto const rva : SiteReturnRvas) {
+    for (auto const rva : timeCfg.siteReturnRvas) {
         if (rva < 6 || rva > imageSize) return "image-size";
     }
 
@@ -201,9 +202,28 @@ std::string installDetour() {
     if (!slot) return "import";
     if (*slot != expected) return "slot";
 
-    for (size_t index = 0; index < SiteReturnRvas.size(); ++index) {
-        if (!callsImportSlot(base, imageSize, base + SiteReturnRvas[index], reinterpret_cast<uintptr_t>(slot))) {
+    for (size_t index = 0; index < timeCfg.siteReturnRvas.size(); ++index) {
+        if (!callsImportSlot(base, imageSize, base + timeCfg.siteReturnRvas[index], reinterpret_cast<uintptr_t>(slot))) {
             return "site" + std::to_string(index);
+        }
+    }
+    if (timeCfg.sharedClockRva != 0) {
+        if (timeCfg.vibrantCallerReturnRva > imageSize
+            || timeCfg.sharedClockRva + timeCfg.sharedClockPrologue.size() > imageSize) {
+            return "image-size";
+        }
+        if (std::memcmp(
+                reinterpret_cast<void const*>(base + timeCfg.sharedClockRva),
+                timeCfg.sharedClockPrologue.data(),
+                timeCfg.sharedClockPrologue.size()
+            )
+            != 0) {
+            return "shared-clock";
+        }
+        auto const frameCall = reinterpret_cast<uint8_t const*>(base + timeCfg.vibrantCallerReturnRva - 5);
+        if (frameCall[0] != 0xE8
+            || relativeTarget(base + timeCfg.vibrantCallerReturnRva, frameCall + 1) != base + timeCfg.sharedClockRva) {
+            return "shared-clock-caller";
         }
     }
 
