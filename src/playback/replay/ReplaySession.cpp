@@ -37,6 +37,7 @@
 #include "mc/deps/core/file/PathView.h"
 #include "mc/deps/core/resource/ResourceLocation.h"
 #include "mc/deps/core/string/HashedString.h"
+#include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
 #include "mc/deps/ecs/strict/StrictEntityContext.h"
@@ -5036,7 +5037,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
         if (playableEntries.size() != entries.size()) {
             auto filteredPacket           = subChunk;
             *filteredPacket.mSubChunkData = std::move(playableEntries);
-            PlaybackBuffer filteredPayload;
+            BinaryStream filteredPayload;
             filteredPacket.write(filteredPayload);
             pending.payload = std::move(filteredPayload.mBuffer);
         }
@@ -6073,7 +6074,7 @@ void ReplaySession::flushSeekChunks() {
             kept.push_back(entries[i]);
         }
         entries = std::move(kept);
-        PlaybackBuffer filtered;
+        BinaryStream filtered;
         subChunk.write(filtered);
         subIndices.push_back(cacheInlineChunkPacket(MinecraftPacketIds::SubChunkPacket, std::move(filtered.mBuffer)));
     }

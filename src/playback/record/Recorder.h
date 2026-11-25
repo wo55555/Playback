@@ -246,7 +246,7 @@ private:
     std::optional<ActorRuntimeID>                          mRecordedLocalPlayerRuntimeId;
     std::optional<mce::UUID>                               mRecordedLocalPlayerUuid;
     std::optional<std::string>                             mLastLocalPlayerDataPacket;
-    PlaybackBuffer                                         mLocalPlayerDataBuffer;
+    std::string                                            mLocalPlayerDataScratch;
     std::optional<PlaybackSetEquipmentPacket>              mLastLocalPlayerEquipmentPacket;
     std::optional<int>                                     mLastLocalPlayerSwingTime;
     bool                                                   mLocalFormOpen{};

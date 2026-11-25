@@ -16,6 +16,7 @@
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/common/Common.h"
+#include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/deps/shared_types/legacy/LevelEvent.h"
 #include "mc/entity/components/ActorHeadRotationComponent.h"
@@ -1902,7 +1903,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
 
     std::vector<PlaybackSerializedGamePacket> entityPackets;
     auto                                      appendEntityPacket = [&entityPackets](Packet const& packet) {
-        PlaybackBuffer stream;
+        BinaryStream stream;
         packet.write(stream);
         entityPackets.push_back({static_cast<int32_t>(packet.getId()), std::move(stream.mBuffer)});
     };
@@ -2128,7 +2129,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             *mRecordedLocalPlayerUuid
         );
         recordedPlayer->mPlayerGameType = finalPlayer->getPlayerGameType();
-        PlaybackBuffer recordedPlayerStream;
+        BinaryStream recordedPlayerStream;
         recordedPlayer->write(recordedPlayerStream);
         mSnapshotLocalPlayerPayload = std::move(recordedPlayerStream.mBuffer);
         if (!appendActorState(*finalPlayer, *mRecordedLocalPlayerRuntimeId)) {
@@ -2945,11 +2946,11 @@ bool Recorder::writeLocalPlayerState() {
 
     auto recordChanged = [this](Packet const& packet, std::optional<std::string>& previous) {
         // Reused every tick so the unchanged case does not allocate.
-        auto& serialized = mLocalPlayerDataBuffer;
-        serialized.clear();
+        mLocalPlayerDataScratch.clear();
+        BinaryStream serialized(mLocalPlayerDataScratch);
         packet.write(serialized);
-        if (previous && *previous == serialized.mBuffer) return false;
-        previous = serialized.mBuffer;
+        if (previous && *previous == mLocalPlayerDataScratch) return false;
+        previous = mLocalPlayerDataScratch;
         recordGamePacket(packet);
         return true;
     };
@@ -3204,7 +3205,7 @@ void Recorder::recordConfigurationPacket(
                 mRecordingSyntheticItemRegistry ? ItemRegistrySource::Synthetic : ItemRegistrySource::Original;
         }
 
-        PlaybackBuffer stream;
+        BinaryStream stream;
         if (payload.empty()) packet.write(stream);
         else stream.mBuffer.assign(payload);
 
@@ -3379,13 +3380,13 @@ bool Recorder::serializeDeferredCompletedChunk(
         chunk.populateHeightMapDataForSubChunkPacket(static_cast<short>(actualAbsoluteY), data);
     }
 
-    PlaybackBuffer levelStream;
+    BinaryStream levelStream;
     level.write(levelStream);
     levelChunkPayload = std::move(levelStream.mBuffer);
 
     subChunkPayload.clear();
     if (!subChunkPacket.mSubChunkData->empty()) {
-        PlaybackBuffer subChunkStream;
+        BinaryStream subChunkStream;
         subChunkPacket.write(subChunkStream);
         subChunkPayload = std::move(subChunkStream.mBuffer);
     }
@@ -3590,7 +3591,7 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
             && static_cast<bool>(static_cast<LevelChunkPacket const&>(packet).mCacheEnabled)) {
             return;
         }
-        PlaybackBuffer stream;
+        BinaryStream stream;
         if (packetId == MinecraftPacketIds::SubChunkPacket) {
             auto const& subChunkPacket = static_cast<SubChunkPacket const&>(packet);
             if (static_cast<bool>(subChunkPacket.mCacheEnabled)) return;
@@ -3644,7 +3645,7 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
                 if (!portablePacket || !portablePacket->read(input) || !input.ensureReadCompleted()) {
                     getLogger().warn("Unable to decode {} for block network ID normalization", packet.getName());
                 } else if (makeBlockNetworkIdsPortable(*portablePacket, level->getBlockPalette())) {
-                    PlaybackBuffer portableStream;
+                    BinaryStream portableStream;
                     portablePacket->write(portableStream);
                     stream.mBuffer = std::move(portableStream.mBuffer);
                 }
@@ -3673,7 +3674,7 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
                         *mRecordedLocalPlayerRuntimeId,
                         *mRecordedLocalPlayerUuid
                     )) {
-                    PlaybackBuffer remappedStream;
+                    BinaryStream remappedStream;
                     remappedPacket->write(remappedStream);
                     stream.mBuffer = std::move(remappedStream.mBuffer);
                 }

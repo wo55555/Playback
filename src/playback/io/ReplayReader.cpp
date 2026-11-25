@@ -13,7 +13,7 @@
 namespace playback::io {
 using namespace playback::action;
 
-static constexpr uint64 MAX_STRING_LENGTH = 65536;
+static constexpr uint64_t MAX_STRING_LENGTH = 65536;
 
 void writeSnapshotContext(PlaybackBuffer& buffer, PlaybackSnapshotContext const& context) {
     buffer.writeVarInt(PlaybackSnapshotContext::FormatVersion, nullptr, nullptr);
@@ -90,7 +90,7 @@ ReplayReader::ReplayReader(std::string_view data) : mBuffer(data) {
         throw std::runtime_error("ReplayReader: snapshot extends beyond the replay chunk");
     }
     mSnapshotOffset = mStream.mReadPointer;
-    mActionsOffset  = mSnapshotOffset + static_cast<uint64>(mSnapshotSize);
+    mActionsOffset  = mSnapshotOffset + static_cast<uint64_t>(mSnapshotSize);
 
     mStream.mReadPointer = mActionsOffset;
 }

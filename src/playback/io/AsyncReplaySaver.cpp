@@ -4,6 +4,7 @@
 #include "playback/io/cache/CachedChunkPacket.h"
 #include "playback/utils/PathUtils.h"
 
+#include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/network/MinecraftPacketIds.h"
 #include "mc/network/Packet.h"
 
@@ -249,7 +250,7 @@ bool AsyncReplaySaver::writeGamePackets(std::vector<GamePacket> packets) {
             };
 
             for (auto const& packet : *packets) {
-                PlaybackBuffer   serialized;
+                BinaryStream     serialized;
                 int32_t          packetId;
                 std::string_view payload;
 

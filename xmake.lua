@@ -203,6 +203,7 @@ target("editor-unit-tests")
         end
     end)
     add_files(
+        "tests/core/CoreByteBufferTests.cpp",
         "tests/core/CoreI18nAndPathTests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/TimeOfDayTests.cpp",

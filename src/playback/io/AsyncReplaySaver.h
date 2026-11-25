@@ -1,6 +1,6 @@
 ﻿#pragma once
 
-#include "mc/deps/core/utility/BinaryStream.h"
+#include "playback/core/format/ByteBuffer.h"
 
 #include <atomic>
 #include <concepts>
@@ -22,7 +22,7 @@
 class Packet;
 
 namespace playback::action {
-class Action;
+struct Action;
 }
 namespace playback::replay {
 class ReplaySession;
@@ -70,28 +70,9 @@ struct PlaybackSnapshotContext {
     bool operator==(PlaybackSnapshotContext const&) const = default;
 };
 
-class PlaybackBuffer : public BinaryStream {
+class PlaybackBuffer : public core::format::ByteBuffer {
 public:
-    using BinaryStream::BinaryStream;
-
-    [[nodiscard]] uint64_t getWritePointer() const { return mBuffer.size(); }
-
-    void writeAt(uint64_t pos, void const* data, size_t size) {
-        if (pos + size > mBuffer.size()) {
-            mBuffer.resize(pos + size);
-        }
-        std::memcpy(mBuffer.data() + pos, data, size);
-    }
-
-    template <std::integral T>
-    void writeAt(uint64_t pos, T value) {
-        writeAt(pos, &value, sizeof(T));
-    }
-
-    void clear() {
-        mBuffer.clear();
-        mReadPointer = 0;
-    }
+    using ByteBuffer::ByteBuffer;
 };
 
 void writeSnapshotContext(PlaybackBuffer& buffer, PlaybackSnapshotContext const& context);
