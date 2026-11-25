@@ -6,21 +6,109 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      target_id:
+        description: "Specific target id from targets/matrix.json, or 'all' for every active target"
+        required: false
+        default: "all"
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Architecture checks
+        run: python3 scripts/check_arch.py
+
+      - id: plan
+        shell: python
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target_id }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          import json, os, pathlib, subprocess
+
+          matrix = json.loads(pathlib.Path("targets/matrix.json").read_text(encoding="utf-8"))
+          active = [t for t in matrix["targets"] if t.get("tier") == "active"]
+          by_id = {t["id"]: t for t in matrix["targets"]}
+          event = os.environ.get("EVENT_NAME", "")
+
+          selected = []
+          if event == "workflow_dispatch":
+              req = (os.environ.get("INPUT_TARGET") or "all").strip()
+              if req == "all":
+                  selected = active
+              elif req in by_id:
+                  selected = [by_id[req]]
+              else:
+                  raise SystemExit(f"Unknown target_id: {req}")
+          elif event == "pull_request":
+              labels = json.loads(os.environ.get("PR_LABELS") or "[]")
+              if "target:all" in labels:
+                  selected = active
+              else:
+                  for label in labels:
+                      if label.startswith("target:"):
+                          tid = label[len("target:"):]
+                          if tid in by_id:
+                              selected.append(by_id[tid])
+                  if not selected:
+                      base = os.environ.get("BASE_SHA", "")
+                      head = os.environ.get("HEAD_SHA", "")
+                      if base and head:
+                          diff = subprocess.check_output(
+                              ["git", "diff", "--name-only", f"{base}..{head}"], text=True
+                          ).splitlines()
+                          for t in active:
+                              if t.get("profile") in diff:
+                                  selected.append(t)
+                  if not selected:
+                      selected = [by_id[matrix["default_pr_target"]]]
+          else:
+              selected = active
+
+          # Deduplicate while preserving order
+          seen = set()
+          unique = []
+          for t in selected:
+              if t["id"] not in seen:
+                  seen.add(t["id"])
+                  unique.append({
+                      "id": t["id"],
+                      "mc_version": t["mc_version"],
+                      "os": t["os"],
+                      "arch": t["arch"],
+                      "toolchain": t["toolchain"],
+                      "runner": t["ci_runner"],
+                  })
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("targets=" + json.dumps(unique, separators=(",", ":")) + "\n")
+
   build:
-    runs-on: windows-2025
+    needs:
+      - plan
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - uses: xmake-io/github-action-setup-xmake@v1
-        # with:
-        #   xmake-version: branch@master
 
       - run: |
           xmake global --policies=package.precompiled:n
@@ -50,17 +138,23 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ~/AppData/Local/.xmake/packages
-          key: xmake-packages-source-windows-2025-${{ steps.package-repositories.outputs.revisions }}-${{ hashFiles('xmake.lua') }}
+          key: xmake-packages-${{ matrix.target.id }}-${{ matrix.target.runner }}-${{ steps.package-repositories.outputs.revisions }}-${{ hashFiles('xmake.lua', 'targets/matrix.json') }}
 
       - name: Setup LLVM
+        if: matrix.target.toolchain == 'clang-cl'
         uses: ZhongRuoyu/setup-llvm@v0
         with:
           llvm-version: 22
 
       - run: |
-          xmake f -a x64 -m release -p windows -v --target_type=client -y
+          xmake f -a ${{ matrix.target.arch }} -m release -p ${{ matrix.target.os }} -v --target_type=client --target_id=${{ matrix.target.id }} -y
         env:
           XMAKE_PKG_CACHEDIR: ${{ runner.temp }}/xmake-package-cache-${{ github.run_id }}
+
+      - name: Run core & editor unit tests
+        run: |
+          xmake build editor-unit-tests
+          xmake run editor-unit-tests
 
       - run: |
           xmake -v -y
@@ -69,7 +163,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
+          name: ${{ github.event.repository.name }}-${{ github.sha }}-${{ matrix.target.id }}
           path: |
             bin/
 

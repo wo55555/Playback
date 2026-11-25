@@ -2,6 +2,115 @@ add_rules("mode.debug", "mode.release")
 
 add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
 
+-- Keep in sync with targets/matrix.json (verified in on_load and scripts/check_arch.py).
+local playback_version = "0.4.1"
+local default_target_id = "win-x64-26.20"
+
+local target_list = {
+    {
+        id           = "win-x64-26.10",
+        os           = "windows",
+        arch         = "x64",
+        platform     = "win-x64",
+        mc_version   = "26.10",
+        mc_code      = 2610,
+        levilamina   = "26.10.*",
+        tooth_label  = "client_mc26_10",
+        tooth_ll_dep = "26.10.*",
+        asset_name   = "Playback-mc26.10-windows-x64.zip",
+        toolchain    = "msvc",
+        profile      = "src/playback/profiles/win_x64_2610.cpp",
+        tier         = "active",
+    },
+    {
+        id           = "win-x64-26.20",
+        os           = "windows",
+        arch         = "x64",
+        platform     = "win-x64",
+        mc_version   = "26.20",
+        mc_code      = 2620,
+        levilamina   = "26.20.*",
+        tooth_label  = "client_mc26_20",
+        tooth_ll_dep = "26.20.*",
+        asset_name   = "Playback-mc26.20-windows-x64.zip",
+        toolchain    = "clang-cl",
+        profile      = "src/playback/profiles/win_x64_2620.cpp",
+        tier         = "active",
+    },
+    {
+        id           = "win-x64-26.40",
+        os           = "windows",
+        arch         = "x64",
+        platform     = "win-x64",
+        mc_version   = "26.40",
+        mc_code      = 2640,
+        levilamina   = "26.40.*",
+        tooth_label  = "client_mc26_40",
+        tooth_ll_dep = ">=26.40.5 <26.50.0",
+        asset_name   = "Playback-mc26.40-windows-x64.zip",
+        toolchain    = "clang-cl",
+        profile      = "src/playback/profiles/win_x64_2640.cpp",
+        tier         = "active",
+    },
+    {
+        id            = "win-x64-26.50",
+        os            = "windows",
+        arch          = "x64",
+        platform      = "win-x64",
+        mc_version    = "26.50",
+        mc_code       = 2650,
+        levilamina    = "26.51.*",
+        tooth_label   = "client_mc26_50",
+        tooth_ll_dep  = "26.51.*",
+        asset_name    = "Playback-mc26.50-windows-x64.zip",
+        toolchain     = "clang-cl",
+        extra_defines = {"_HAS_CXX23=1"},
+        profile       = "src/playback/profiles/win_x64_2650.cpp",
+        tier          = "active",
+    },
+    {
+        id           = "win-x64-26.60",
+        os           = "windows",
+        arch         = "x64",
+        platform     = "win-x64",
+        mc_version   = "26.60",
+        mc_code      = 2660,
+        levilamina   = "26.60.*",
+        tooth_label  = "client_mc26_60",
+        tooth_ll_dep = "26.60.*",
+        asset_name   = "Playback-mc26.60-windows-x64.zip",
+        toolchain    = "clang-cl",
+        profile      = "src/playback/profiles/win_x64_2660.cpp",
+        tier         = "active",
+    },
+    {
+        id           = "android-arm64-26.70",
+        os           = "android",
+        arch         = "arm64",
+        platform     = "android-arm64",
+        mc_version   = "26.70",
+        mc_code      = 2670,
+        levilamina   = "26.70.*",
+        tooth_label  = "client_android_mc26_70",
+        tooth_ll_dep = "26.70.*",
+        asset_name   = "Playback-mc26.70-android-arm64.zip",
+        toolchain    = "ndk",
+        profile      = "src/playback/profiles/android_arm64_2670.cpp",
+        tier         = "experimental",
+    },
+}
+
+local targets_by_id = {}
+local target_ids = {}
+local active_targets = {}
+for _, entry in ipairs(target_list) do
+    targets_by_id[entry.id] = entry
+    table.insert(target_ids, entry.id)
+    if entry.tier == "active" then
+        table.insert(active_targets, entry)
+    end
+end
+
 package("playback-ffmpeg")
     set_kind("binary")
     set_base("ffmpeg")
@@ -39,8 +148,34 @@ option("target_type")
     set_values("client")
 option_end()
 
-add_requires("levilamina 26.20.*", {configs = {target_type = get_config("target_type")}})
+option("target_id")
+    set_default(default_target_id)
+    set_showmenu(true)
+    set_description("Target platform and Minecraft version id from targets/matrix.json")
+    set_values(table.unpack(target_ids))
+option_end()
 
+option("mc")
+    set_default("")
+    set_showmenu(true)
+    set_description("Optional shorthand Minecraft release line (e.g. 26.20, 26.60)")
+option_end()
+
+local selected_target_id = get_config("target_id") or default_target_id
+local mc_shorthand = get_config("mc")
+if mc_shorthand and mc_shorthand ~= "" and selected_target_id == default_target_id then
+    local candidate = "win-x64-" .. mc_shorthand
+    if targets_by_id[candidate] then
+        selected_target_id = candidate
+    end
+end
+
+local active_target = targets_by_id[selected_target_id]
+if not active_target then
+    raise("Unknown Playback target_id: " .. tostring(selected_target_id))
+end
+
+add_requires("levilamina " .. active_target.levilamina, {configs = {target_type = get_config("target_type")}})
 add_requires("levibuildscript")
 
 add_requires("stduuid")
@@ -63,24 +198,175 @@ if not has_config("vs_runtime") then
     set_runtimes("MD")
 end
 
-local get_version = function(os)
-    local version_override      = os.getenv("PLAYBACK_VERSION")
-    local has_version_override = version_override and version_override:match("%S") ~= nil
-    local tag                   = has_version_override and version_override or os.iorun("git describe --tags --abbrev=0 --always")
-    tag                         = (tag or ""):gsub("^%s+", ""):gsub("%s+$", "")
+-- Exact SDK header symbol probes written to generated/playback/generated/SdkExports.h.
+-- Each entry maps a C++ macro to (relative_header, exact_pattern_indicating_exported_api).
+local sdk_export_probes = {
+    {
+        macro   = "PLAYBACK_SDK_HAS_BINARY_STREAM_WRITE_BOOL",
+        header  = "mc/deps/core/utility/BinaryStream.h",
+        pattern = "MCAPI[^;]*writeBool",
+    },
+    {
+        macro   = "PLAYBACK_SDK_HAS_LL_BEDROCK_CLIENT_INSTANCE",
+        header  = "ll/api/service/TargetedBedrock.h",
+        pattern = "LLNDAPI[^;]*getClientInstance",
+    },
+}
 
-    local major, minor, patch, suffix = tag:match("^v?(%d+)%.(%d+)%.(%d+)(.*)$")
-    if not major then
-        local ci = os.getenv("CI")
-        if has_version_override or ci == "true" or ci == "1" then
-            os.raise("Unable to parse Playback version tag: " .. (tag ~= "" and tag or "<empty>"))
+local function generate_sdk_exports_header(target, os, io, path, project)
+    local ll_pkg = project.required_package("levilamina")
+    local include_dirs = {}
+    if ll_pkg then
+        for _, dir in ipairs(ll_pkg:get("sysincludedirs") or {}) do
+            table.insert(include_dirs, dir)
         end
-        print("Failed to parse version tag, using 0.0.0")
-        return "0.0.0"
+        for _, dir in ipairs(ll_pkg:get("includedirs") or {}) do
+            table.insert(include_dirs, dir)
+        end
     end
 
-    if suffix ~= "" then return major .. "." .. minor .. "." .. patch .. suffix end
-    return major .. "." .. minor .. "." .. patch
+    local lines = {
+        "#pragma once",
+        "// Auto-generated by xmake from installed LeviLamina / MC SDK headers.",
+        "",
+        '#define PLAYBACK_GENERATED_TARGET_ID "' .. active_target.id .. '"',
+        "#define PLAYBACK_GENERATED_MC_CODE " .. tostring(active_target.mc_code),
+        "",
+    }
+
+    for _, probe in ipairs(sdk_export_probes) do
+        local exported = 0
+        for _, inc in ipairs(include_dirs) do
+            local full = path.join(inc, probe.header)
+            if os.isfile(full) then
+                local content = io.readfile(full) or ""
+                if content:match(probe.pattern) then
+                    exported = 1
+                end
+                break
+            end
+        end
+        table.insert(lines, "#define " .. probe.macro .. " " .. tostring(exported))
+    end
+    table.insert(lines, "")
+
+    local out_dir = path.join(target:autogendir(), "include")
+    local out_file = path.join(out_dir, "playback", "generated", "SdkExports.h")
+    local rendered = table.concat(lines, "\n")
+    if not os.isfile(out_file) or io.readfile(out_file) ~= rendered then
+        os.mkdir(path.directory(out_file))
+        io.writefile(out_file, rendered)
+    end
+    target:add("includedirs", out_dir)
+end
+
+-- Verify targets/matrix.json and keep root multi-variant tooth.json in sync.
+local function sync_and_verify_manifests(io, os, path, json)
+    local matrix_file = path.join(os.projectdir(), "targets", "matrix.json")
+    local matrix_data = json.loadfile(matrix_file)
+    if not matrix_data then
+        os.raise("Unable to load targets/matrix.json")
+    end
+    if matrix_data.version ~= playback_version then
+        os.raise("xmake.lua playback_version (" .. playback_version .. ") != targets/matrix.json (" .. tostring(matrix_data.version) .. ")")
+    end
+    if matrix_data.default_pr_target ~= default_target_id then
+        os.raise("xmake.lua default_target_id (" .. default_target_id .. ") != targets/matrix.json (" .. tostring(matrix_data.default_pr_target) .. ")")
+    end
+    local json_by_id = {}
+    for _, entry in ipairs(matrix_data.targets or {}) do
+        json_by_id[entry.id] = entry
+    end
+    for _, entry in ipairs(target_list) do
+        local other = json_by_id[entry.id]
+        if not other then
+            os.raise("targets/matrix.json is missing target: " .. entry.id)
+        end
+        for _, field in ipairs({"mc_version", "mc_code", "levilamina", "tooth_label", "tooth_ll_dep", "asset_name", "toolchain", "profile", "tier"}) do
+            if other[field] ~= entry[field] then
+                os.raise("targets/matrix.json mismatch for " .. entry.id .. "." .. field)
+            end
+        end
+    end
+
+    local file = path.join(os.projectdir(), "tooth.json")
+    local text = io.readfile(file)
+    if not text then
+        return
+    end
+    local synced = text:gsub('("version"%s*:%s*)"[^"]*"', '%1"' .. playback_version .. '"', 1)
+    if synced ~= text then
+        io.writefile(file, synced)
+        print("tooth.json updated to " .. playback_version)
+    end
+    local decoded = json.decode(synced)
+    local variants = {}
+    for _, variant in ipairs(decoded.variants or {}) do
+        variants[variant.label] = variant
+    end
+    for _, entry in ipairs(active_targets) do
+        local variant = variants[entry.tooth_label]
+        local dep = variant and variant.dependencies and variant.dependencies["github.com/LiteLDev/LeviLamina#client"]
+        local url = variant and variant.assets and variant.assets[1] and variant.assets[1].urls and variant.assets[1].urls[1] or ""
+        if dep ~= entry.tooth_ll_dep or not url:find("/" .. entry.asset_name, 1, true) then
+            os.raise(
+                "tooth.json variant " .. entry.tooth_label ..
+                " must depend on LeviLamina " .. entry.tooth_ll_dep ..
+                " and download " .. entry.asset_name
+            )
+        end
+    end
+end
+
+local function resolve_mod_version(os)
+    local version_override = os.getenv("PLAYBACK_VERSION")
+    local raw = (version_override and version_override:match("%S")) and version_override or playback_version
+    raw = raw:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^v", "")
+    local major, minor, patch, suffix = raw:match("^(%d+)%.(%d+)%.(%d+)(.*)$")
+    if not major then
+        return playback_version .. "-mc" .. active_target.mc_version
+    end
+    local base = major .. "." .. minor .. "." .. patch .. (suffix or "")
+    if not base:find("-mc", 1, true) then
+        return base .. "-mc" .. active_target.mc_version
+    end
+    return base
+end
+
+local function apply_common_target_flags()
+    set_languages("c++20")
+    add_defines(
+        'PLAYBACK_TARGET_ID="' .. active_target.id .. '"',
+        'PLAYBACK_MC_VERSION="' .. active_target.mc_version .. '"',
+        "PLAYBACK_MC_CODE=" .. tostring(active_target.mc_code)
+    )
+    if is_plat("windows") then
+        add_defines("NOMINMAX", "UNICODE")
+        set_exceptions("none") -- To avoid conflicts with /EHa.
+        add_cxflags("/EHa", "/utf-8", "/W4", "/w44265", "/w44289", "/w44296", "/w45263", "/w44738", "/w45204")
+        if active_target.toolchain == "clang-cl" then
+            add_cxflags(
+                "/EHs",
+                "-Wno-microsoft-cast",
+                "-Wno-invalid-offsetof",
+                "-Wno-c++2b-extensions",
+                "-Wno-microsoft-include",
+                "-Wno-overloaded-virtual",
+                "-Wno-ignored-qualifiers",
+                "-Wno-missing-field-initializers",
+                "-Wno-potentially-evaluated-expression",
+                "-Wno-pragma-system-header-outside-header",
+                {tools = {"clang_cl"}}
+            )
+            add_defines("_USE_STD_VECTOR_ALGORITHMS=0")
+            set_toolchains("clang-cl")
+        else
+            set_toolchains("msvc")
+        end
+    end
+    for _, def in ipairs(active_target.extra_defines or {}) do
+        add_defines(def)
+    end
 end
 
 local playback_core_files = {
@@ -128,75 +414,45 @@ local function add_nlohmann_json_headers(target)
     end
 end
 
--- Pure C++20 domain core: zero mc/, ll/, Win32, DX, or ImGui dependencies.
+-- Pure C++20 domain core + active target profile: zero mc/, ll/, Win32, DX, or ImGui dependencies.
 target("playback_core")
     set_kind("static")
-    set_languages("c++20")
-    if is_plat("windows") then
-        add_defines("NOMINMAX", "UNICODE")
-        set_exceptions("none") -- To avoid conflicts with /EHa.
-        add_cxflags("/EHa", "/utf-8", "/W4", "/w44265", "/w44289", "/w44296", "/w45263", "/w44738", "/w45204")
-        add_cxflags(
-            "/EHs",
-            "-Wno-microsoft-cast",
-            "-Wno-invalid-offsetof",
-            "-Wno-c++2b-extensions",
-            "-Wno-microsoft-include",
-            "-Wno-overloaded-virtual",
-            "-Wno-ignored-qualifiers",
-            "-Wno-missing-field-initializers",
-            "-Wno-potentially-evaluated-expression",
-            "-Wno-pragma-system-header-outside-header",
-            {tools = {"clang_cl"}}
-        )
-        set_toolchains("clang-cl")
-    end
+    apply_common_target_flags()
     add_includedirs("src", {public = true})
     on_load(add_nlohmann_json_headers)
     add_files(table.unpack(playback_core_files))
+    add_files(active_target.profile)
 
 target("playback")
     add_rules("@levibuildscript/linkrule")
     add_deps("playback_core")
-    if is_plat("windows") then
-        add_defines("NOMINMAX", "UNICODE")
-        set_exceptions("none") -- To avoid conflicts with /EHa.
-        add_cxflags( "/EHa", "/utf-8", "/W4", "/w44265", "/w44289", "/w44296", "/w45263", "/w44738", "/w45204")
-        add_cxflags(
-            "/EHs",
-            "-Wno-microsoft-cast",
-            "-Wno-invalid-offsetof",
-            "-Wno-c++2b-extensions",
-            "-Wno-microsoft-include",
-            "-Wno-overloaded-virtual",
-            "-Wno-ignored-qualifiers",
-            "-Wno-missing-field-initializers",
-            "-Wno-potentially-evaluated-expression",
-            "-Wno-pragma-system-header-outside-header",
-            {tools = {"clang_cl"}}
-        )
-        set_toolchains("clang-cl")
-    end
+    apply_common_target_flags()
     add_packages("levilamina")
     add_packages("stduuid")
     add_packages("xxhash")
     add_packages("openssl")
     add_packages("libzip")
     add_packages("imgui")
-    add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "windowscodecs", "ole32", "comdlg32", "shell32", "gdi32", "winmm")
+    if is_plat("windows") then
+        add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "windowscodecs", "ole32", "comdlg32", "shell32", "gdi32", "winmm")
+    end
     set_kind("shared")
-    set_languages("c++20")
     if is_mode("debug") then
         add_defines("DEBUG")
     end
     add_headerfiles("src/**.h")
     add_files("src/**.cpp")
     remove_files(table.unpack(playback_core_files))
+    remove_files("src/playback/profiles/*.cpp")
     add_includedirs("src")
     set_symbols("debug")
     on_load(function (target)
+        import("core.base.json")
+        import("core.project.project")
+        sync_and_verify_manifests(io, os, path, json)
+        generate_sdk_exports_header(target, os, io, path, project)
         target:add("rules", "@levibuildscript/modpacker", {
-            modVersion = get_version(os),
+            modVersion = resolve_mod_version(os),
         })
     end)
     after_build(function (target)
@@ -262,19 +518,13 @@ target("playback")
 target("editor-unit-tests")
     set_default(false)
     set_kind("binary")
-    set_languages("c++20")
-    if is_plat("windows") then
-        add_defines("NOMINMAX", "UNICODE")
-        set_exceptions("none")
-        add_cxflags("/EHa", "/utf-8")
-        add_cxflags("/EHs", {tools = {"clang_cl"}})
-        set_toolchains("clang-cl")
-    end
+    apply_common_target_flags()
     add_deps("playback_core")
     add_files(
         "tests/core/CoreByteBufferTests.cpp",
         "tests/core/CoreI18nAndPathTests.cpp",
         "tests/core/CorePlatformHostTests.cpp",
+        "tests/core/CoreProfileTests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/TimeOfDayTests.cpp"
     )

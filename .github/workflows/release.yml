@@ -2,24 +2,88 @@ on:
   release:
     types:
       - published
+  # Called by publish.yml; releases created with GITHUB_TOKEN do not trigger `published`.
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
 
 permissions:
   contents: read
 
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
 jobs:
-  build:
-    runs-on: windows-2025
-    env:
-      PLAYBACK_VERSION: ${{ github.event.release.tag_name }}
+  # Every active target in targets/matrix.json is built and published under one v<version> tag.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ env.TAG }}
+
+      - name: Architecture & manifest checks
+        run: python3 scripts/check_arch.py
+
+      - id: plan
+        shell: python
+        env:
+          TAG: ${{ env.TAG }}
+        run: |
+          import json, os, pathlib, re
+
+          tag = os.environ["TAG"]
+          m = re.match(r"^v(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", tag)
+          if not m:
+              raise SystemExit(f"Unexpected release tag: {tag}")
+          version = m.group(1)
+
+          matrix = json.loads(pathlib.Path("targets/matrix.json").read_text(encoding="utf-8"))
+          tooth = json.loads(pathlib.Path("tooth.json").read_text(encoding="utf-8"))
+          if matrix.get("version") != version:
+              raise SystemExit(f"targets/matrix.json version {matrix.get('version')} != tag {version}")
+          if tooth.get("version") != version:
+              raise SystemExit(f"tooth.json version {tooth.get('version')} != tag {version}")
+
+          active = [
+              {
+                  "id": t["id"],
+                  "mc_version": t["mc_version"],
+                  "os": t["os"],
+                  "arch": t["arch"],
+                  "toolchain": t["toolchain"],
+                  "runner": t["ci_runner"],
+                  "asset_name": t["asset_name"],
+              }
+              for t in matrix["targets"]
+              if t.get("tier") == "active"
+          ]
+          if not active:
+              raise SystemExit("targets/matrix.json has no active targets")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("targets=" + json.dumps(active, separators=(",", ":")) + "\n")
+
+  build:
+    needs:
+      - plan
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    env:
+      PLAYBACK_VERSION: ${{ env.TAG }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
           fetch-depth: 0
 
       - uses: xmake-io/github-action-setup-xmake@v1
-        # with:
-        #   xmake-version: branch@master
 
       - run: |
           xmake global --policies=package.precompiled:n
@@ -49,17 +113,28 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ~/AppData/Local/.xmake/packages
-          key: xmake-packages-source-windows-2025-${{ steps.package-repositories.outputs.revisions }}-${{ hashFiles('xmake.lua') }}
+          key: xmake-packages-${{ matrix.target.id }}-${{ matrix.target.runner }}-${{ steps.package-repositories.outputs.revisions }}-${{ hashFiles('xmake.lua', 'targets/matrix.json') }}
 
       - name: Setup LLVM
+        if: matrix.target.toolchain == 'clang-cl'
         uses: ZhongRuoyu/setup-llvm@v0
         with:
           llvm-version: 22
 
       - run: |
-          xmake f -a x64 -m release -p windows --target_type=client -y
+          xmake f -a ${{ matrix.target.arch }} -m release -p ${{ matrix.target.os }} --target_type=client --target_id=${{ matrix.target.id }} -y
         env:
           XMAKE_PKG_CACHEDIR: ${{ runner.temp }}/xmake-package-cache-${{ github.run_id }}
+
+      - shell: pwsh
+        run: |
+          git diff --exit-code -- tooth.json
+          if ($LASTEXITCODE) { throw "tooth.json at the tag is out of sync with targets/matrix.json; run xmake f and commit it" }
+
+      - name: Run core & editor unit tests
+        run: |
+          xmake build editor-unit-tests
+          xmake run editor-unit-tests
 
       - run: |
           xmake -w -y
@@ -68,62 +143,66 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
+          name: ${{ github.event.repository.name }}-${{ env.TAG }}-${{ matrix.target.id }}
           path: |
             bin/
 
-  update-release-notes:
+  upload-to-release:
+    needs:
+      - plan
+      - build
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ env.TAG }}
 
       - id: extract-release-notes
         uses: ffurrer2/extract-release-notes@v3
 
-      - uses: softprops/action-gh-release@v3
-        with:
-          body: |
-            ${{ steps.extract-release-notes.outputs.release_notes }}
-
-  upload-to-release:
-    needs:
-      - build
-      - update-release-notes
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.release.tag_name }}
-
       - uses: actions/download-artifact@v8
         with:
-          name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
-          path: artifact
+          pattern: ${{ github.event.repository.name }}-${{ env.TAG }}-*
+          path: artifacts
 
-      - run: |
-          mv artifact/playback-ui.mcpack playback-ui.mcpack
-          cp CHANGELOG.md LICENSE README.md README_ZH.md artifact/
-
-      - run: |
-          zip -r ../${{ github.event.repository.name }}-client-windows-x64.zip *
-        working-directory: artifact
+      - env:
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          PREFIX: ${{ github.event.repository.name }}-${{ env.TAG }}-
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          mcpack_copied=0
+          echo "$TARGETS" | jq -c '.[]' | while read -r item; do
+            tid=$(echo "$item" | jq -r '.id')
+            asset=$(echo "$item" | jq -r '.asset_name')
+            dir="artifacts/${PREFIX}${tid}"
+            if [ -f "$dir/playback-ui.mcpack" ]; then
+              if [ "$mcpack_copied" -eq 0 ]; then
+                cp "$dir/playback-ui.mcpack" release-assets/playback-ui.mcpack
+                mcpack_copied=1
+              fi
+              rm -f "$dir/playback-ui.mcpack"
+            fi
+            cp CHANGELOG.md LICENSE README.md README_ZH.md "$dir/"
+            (cd "$dir" && zip -r "../../release-assets/${asset}" *)
+          done
+          ls -la release-assets/
 
       - uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ env.TAG }}
+          prerelease: ${{ inputs.tag && 'true' || github.event.release.prerelease }}
+          body: |
+            ${{ steps.extract-release-notes.outputs.release_notes }}
           files: |
-            ${{ github.event.repository.name }}-client-windows-x64.zip
-            playback-ui.mcpack
+            release-assets/*
 
   notify-discord:
     needs:
+      - plan
       - build
-      - update-release-notes
       - upload-to-release
     if: ${{ always() }}
     runs-on: ubuntu-latest
@@ -134,11 +213,10 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           BUILD_RESULT: ${{ needs.build.result }}
-          NOTES_RESULT: ${{ needs.update-release-notes.result }}
           UPLOAD_RESULT: ${{ needs.upload-to-release.result }}
           REPOSITORY: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          RELEASE_URL: ${{ github.event.release.html_url }}
+          RELEASE_TAG: ${{ env.TAG }}
+          RELEASE_URL: https://github.com/${{ github.repository }}/releases/tag/${{ env.TAG }}
           ACTOR: ${{ github.actor }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -148,7 +226,7 @@ jobs:
             exit 0
           }
 
-          $results = @($env:BUILD_RESULT, $env:NOTES_RESULT, $env:UPLOAD_RESULT)
+          $results = @($env:BUILD_RESULT, $env:UPLOAD_RESULT)
           $succeeded = ($results | Where-Object { $_ -ne "success" }).Count -eq 0
           $payload = @{
             username = "Playback GitHub"

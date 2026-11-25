@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Lightweight architecture boundary & single-source-of-truth validator."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+FORBIDDEN_CORE_INCLUDES = re.compile(
+    r'^\s*#\s*include\s*[<"](mc/|ll/|Windows\.h|windows\.h|d3d|dxgi|wrl/|jni\.h|imgui\.h)',
+    re.IGNORECASE,
+)
+
+FORBIDDEN_PROFILE_MACRO = re.compile(r'\bPLAYBACK_MC_CODE\b')
+
+
+def check_core_purity() -> list[str]:
+    errors: list[str] = []
+    for rel_dir in ("src/playback/core", "src/playback/ports", "src/playback/profiles"):
+        base = ROOT / rel_dir
+        if not base.exists():
+            continue
+        for file_path in sorted(base.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
+                if FORBIDDEN_CORE_INCLUDES.search(line):
+                    rel = file_path.relative_to(ROOT).as_posix()
+                    errors.append(f"[core-purity] {rel}:{lineno}: forbidden include: {line.strip()}")
+    return errors
+
+
+def check_version_macro_spread() -> list[str]:
+    errors: list[str] = []
+    src_root = ROOT / "src" / "playback"
+    allowed_prefixes = (
+        "src/playback/profiles/",
+        "src/playback/game/compat/",
+        "src/playback/game/sym/",
+        "src/playback/game/field/",
+    )
+    for file_path in sorted(src_root.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        if rel.startswith(allowed_prefixes):
+            continue
+        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
+            if FORBIDDEN_PROFILE_MACRO.search(line):
+                errors.append(
+                    f"[version-macro] {rel}:{lineno}: PLAYBACK_MC_CODE is restricted to profiles/ and game/compat/"
+                )
+    return errors
+
+
+def check_matrix_and_tooth() -> list[str]:
+    errors: list[str] = []
+    matrix_path = ROOT / "targets" / "matrix.json"
+    tooth_path = ROOT / "tooth.json"
+
+    if not matrix_path.is_file():
+        return ["[matrix] targets/matrix.json is missing"]
+    if not tooth_path.is_file():
+        return ["[tooth] tooth.json is missing"]
+
+    matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+    tooth = json.loads(tooth_path.read_text(encoding="utf-8"))
+
+    version = matrix.get("version")
+    if tooth.get("version") != version:
+        errors.append(f"[tooth] version '{tooth.get('version')}' does not match targets/matrix.json '{version}'")
+
+    targets = matrix.get("targets", [])
+    seen_ids: set[str] = set()
+    active_by_label: dict[str, dict] = {}
+    default_pr = matrix.get("default_pr_target")
+    default_found = False
+
+    for target in targets:
+        tid = target.get("id", "")
+        if not tid or tid in seen_ids:
+            errors.append(f"[matrix] invalid or duplicate target id: '{tid}'")
+            continue
+        seen_ids.add(tid)
+        if tid == default_pr:
+            default_found = True
+
+        profile_rel = target.get("profile", "")
+        if not profile_rel or not (ROOT / profile_rel).is_file():
+            errors.append(f"[matrix] target '{tid}' profile does not exist: '{profile_rel}'")
+
+        if target.get("tier") == "active":
+            label = target.get("tooth_label", "")
+            if "." in label:
+                errors.append(f"[matrix] tooth_label '{label}' for '{tid}' must not contain dots")
+            active_by_label[label] = target
+
+    if not default_found:
+        errors.append(f"[matrix] default_pr_target '{default_pr}' is not listed in targets[]")
+
+    tooth_variants = {v.get("label"): v for v in tooth.get("variants", [])}
+    for label, target in active_by_label.items():
+        variant = tooth_variants.get(label)
+        if not variant:
+            errors.append(f"[tooth] missing variant '{label}' required by active target '{target['id']}'")
+            continue
+        if variant.get("platform") != target.get("platform"):
+            errors.append(
+                f"[tooth] variant '{label}' platform '{variant.get('platform')}' != '{target.get('platform')}'"
+            )
+        deps = variant.get("dependencies", {})
+        dep_val = deps.get("github.com/LiteLDev/LeviLamina#client")
+        if dep_val != target.get("tooth_ll_dep"):
+            errors.append(
+                f"[tooth] variant '{label}' LeviLamina dep '{dep_val}' != '{target.get('tooth_ll_dep')}'"
+            )
+        assets = variant.get("assets", [])
+        url = assets[0]["urls"][0] if assets and assets[0].get("urls") else ""
+        expected_suffix = "/" + target.get("asset_name", "")
+        if not url.endswith(expected_suffix):
+            errors.append(f"[tooth] variant '{label}' asset URL '{url}' does not end with '{expected_suffix}'")
+
+    extra_labels = sorted(set(tooth_variants.keys()) - set(active_by_label.keys()))
+    if extra_labels:
+        errors.append(f"[tooth] unexpected variant(s) not marked active in targets/matrix.json: {extra_labels}")
+
+    return errors
+
+
+def main() -> int:
+    errors: list[str] = []
+    errors.extend(check_core_purity())
+    errors.extend(check_version_macro_spread())
+    errors.extend(check_matrix_and_tooth())
+
+    if errors:
+        for err in errors:
+            print(err, file=sys.stderr)
+        return 1
+
+    print("Architecture checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
