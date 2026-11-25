@@ -3,7 +3,6 @@
 #include "playback/editor/ui/PanelContext.h"
 #include "playback/editor/ui/components/CameraPathOverlay.h"
 #include "playback/editor/ui/components/Splitter.h"
-#include "playback/replay/ReplaySession.h"
 
 #include "imgui.h"
 
@@ -11,6 +10,12 @@
 #include <string>
 
 namespace playback::editor::ui {
+
+struct PickedEntitySummary {
+    std::string choice;
+    std::string label;
+    bool        recorder{};
+};
 
 class ViewportPanel {
 public:
@@ -33,7 +38,7 @@ private:
     void drawInfoOverlay(PanelContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const;
     void drawFloatingTransport(PanelContext const& ctx, ImVec2 const& sceneMin, ImVec2 const& sceneMax);
     // Nearest entity whose projected box covers the mouse in the last rendered view.
-    [[nodiscard]] std::optional<replay::ReplaySession::ReplayEntityInfo>
+    [[nodiscard]] std::optional<PickedEntitySummary>
          pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const;
     void drawEntityPickMenu(PanelContext const& ctx);
 
@@ -45,7 +50,7 @@ private:
     bool              mInfoOverlayVisible{true};
     bool              mAutoPreview{true};
     // Entity under the cursor when the viewport was right-clicked; the menu acts on it.
-    std::optional<replay::ReplaySession::ReplayEntityInfo> mPickedEntity;
+    std::optional<PickedEntitySummary> mPickedEntity;
 };
 
 } // namespace playback::editor::ui

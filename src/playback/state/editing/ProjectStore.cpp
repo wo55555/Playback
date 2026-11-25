@@ -1,6 +1,7 @@
 #include "playback/state/editing/ProjectStore.h"
 
-#include "playback/Playback.h"
+#include "playback/core/util/PathUtf8.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ProjectSerializer.h"
 #include "playback/utils/PathUtils.h"
 
@@ -15,7 +16,7 @@ namespace {
 constexpr char kProjectExtension[] = ".pbproj";
 
 std::string sanitizeStem(std::string_view replayPath) {
-    auto stem = std::filesystem::path(replayPath).stem().string();
+    auto stem = core::util::pathToUtf8(core::util::utf8ToPath(replayPath).stem());
     if (stem.empty()) stem = "project";
     for (auto& ch : stem) {
         if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>'
@@ -30,7 +31,8 @@ std::string sanitizeStem(std::string_view replayPath) {
 
 std::filesystem::path ProjectStore::defaultProjectPath(std::string_view replayPath) {
     if (replayPath.empty()) return {};
-    auto const path = utils::PathUtils::getProjectsDir() / (sanitizeStem(replayPath) + kProjectExtension);
+    auto const path =
+        utils::PathUtils::getProjectsDir() / core::util::utf8ToPath(sanitizeStem(replayPath) + kProjectExtension);
     return path.lexically_normal();
 }
 
@@ -59,12 +61,12 @@ bool ProjectStore::save(model::EditorStateExt const& project, std::filesystem::p
     {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output) {
-            error = "unable to open " + temporary.string();
+            error = "unable to open " + core::util::pathToUtf8(temporary);
             return false;
         }
         output << serializeProject(project);
         if (!output) {
-            error = "write failed for " + temporary.string();
+            error = "write failed for " + core::util::pathToUtf8(temporary);
             return false;
         }
     }
@@ -74,9 +76,9 @@ bool ProjectStore::save(model::EditorStateExt const& project, std::filesystem::p
         std::error_code backupEc;
         std::filesystem::copy_file(path, backup, std::filesystem::copy_options::overwrite_existing, backupEc);
         if (backupEc) {
-            Playback::getInstance().getSelf().getLogger().warn(
+            ports::logWarn(
                 "Unable to update backup project {}: {}",
-                backup.string(),
+                core::util::pathToUtf8(backup),
                 backupEc.message()
             );
         }
@@ -97,7 +99,7 @@ bool ProjectStore::load(std::filesystem::path const& path, model::EditorStateExt
     auto const loadFile = [](std::filesystem::path const& filePath, model::EditorStateExt& out, std::string& outError) {
         std::ifstream input(filePath, std::ios::binary);
         if (!input) {
-            outError = "unable to open " + filePath.string();
+            outError = "unable to open " + core::util::pathToUtf8(filePath);
             return false;
         }
         std::string const payload{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
@@ -120,11 +122,11 @@ bool ProjectStore::load(std::filesystem::path const& path, model::EditorStateExt
             if (loadFile(backup, recovered, backupError)) {
                 project = std::move(recovered);
                 error.clear();
-                Playback::getInstance().getSelf().getLogger().warn(
+                ports::logWarn(
                     "Primary project {} failed to load ({}); recovered from backup {}",
-                    path.string(),
+                    core::util::pathToUtf8(path),
                     primaryError,
-                    backup.string()
+                    core::util::pathToUtf8(backup)
                 );
                 return true;
             }

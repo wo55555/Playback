@@ -1,0 +1,47 @@
+#include "playback/ports/PlatformHost.h"
+
+#include <atomic>
+
+namespace playback::ports {
+
+namespace {
+
+class DefaultFallbackPlatformHost final : public IPlatformHost {
+public:
+    [[nodiscard]] std::filesystem::path modDir() const override { return std::filesystem::current_path(); }
+
+    [[nodiscard]] std::filesystem::path dataDir() const override { return std::filesystem::current_path() / "data"; }
+
+    [[nodiscard]] std::filesystem::path configDir() const override {
+        return std::filesystem::current_path() / "config";
+    }
+
+    [[nodiscard]] configuration::Config& config() override { return mConfig; }
+
+    void log(LogLevel, std::string_view) const override {}
+
+    [[nodiscard]] PlatformTraits traits() const noexcept override { return {}; }
+
+    bool patchVtableSlot(void**, void*, void**) override { return false; }
+
+private:
+    configuration::Config mConfig;
+};
+
+std::atomic<IPlatformHost*> gPlatformHost{nullptr};
+
+} // namespace
+
+void setPlatformHost(IPlatformHost* host) noexcept { gPlatformHost.store(host, std::memory_order_release); }
+
+IPlatformHost* tryPlatformHost() noexcept { return gPlatformHost.load(std::memory_order_acquire); }
+
+IPlatformHost& platformHost() {
+    if (auto* host = gPlatformHost.load(std::memory_order_acquire)) {
+        return *host;
+    }
+    static DefaultFallbackPlatformHost fallback;
+    return fallback;
+}
+
+} // namespace playback::ports

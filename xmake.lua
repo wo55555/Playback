@@ -83,8 +83,81 @@ local get_version = function(os)
     return major .. "." .. minor .. "." .. patch
 end
 
+local playback_core_files = {
+    "src/playback/core/i18n/I18n.cpp",
+    "src/playback/ports/PlatformHost.cpp",
+    "src/playback/utils/PathUtils.cpp",
+    "src/playback/keyframe/CameraKeyframeChange.cpp",
+    "src/playback/keyframe/CameraKeyframeHandler.cpp",
+    "src/playback/keyframe/CameraTimelineEvaluator.cpp",
+    "src/playback/keyframe/CameraTimelineRegistry.cpp",
+    "src/playback/keyframe/FreezeTimelineEvaluator.cpp",
+    "src/playback/keyframe/KeyframeTrack.cpp",
+    "src/playback/keyframe/SpeedTimelineEvaluator.cpp",
+    "src/playback/keyframe/TimelapseTimelineEvaluator.cpp",
+    "src/playback/keyframe/TimeOfDayTimelineEvaluator.cpp",
+    "src/playback/keyframe/WeatherTimelineEvaluator.cpp",
+    "src/playback/state/EditorContext.cpp",
+    "src/playback/state/editing/CameraBindingOps.cpp",
+    "src/playback/state/editing/ClipOps.cpp",
+    "src/playback/state/editing/ProjectSerializer.cpp",
+    "src/playback/state/editing/ProjectStore.cpp",
+    "src/playback/state/editing/models/SelectionModel.cpp",
+    "src/playback/state/editing/commands/AudioCommands.cpp",
+    "src/playback/state/editing/commands/CameraCommands.cpp",
+    "src/playback/state/editing/commands/ClipCommands.cpp",
+    "src/playback/state/editing/commands/CommandFactory.cpp",
+    "src/playback/state/editing/commands/CommandStack.cpp",
+    "src/playback/state/editing/commands/FreezeCommands.cpp",
+    "src/playback/state/editing/commands/MarkerCommands.cpp",
+    "src/playback/state/editing/commands/SpeedCommands.cpp",
+    "src/playback/state/editing/commands/TimeOfDayCommands.cpp",
+    "src/playback/state/editing/commands/TimelapseCommands.cpp",
+    "src/playback/state/editing/commands/WeatherCommands.cpp",
+}
+
+local function add_nlohmann_json_headers(target)
+    import("core.project.project")
+    local ll_pkg = project.required_package("levilamina")
+    if ll_pkg then
+        for _, dir in ipairs(ll_pkg:get("sysincludedirs") or {}) do
+            if dir:find("nlohmann_json", 1, true) then
+                target:add("sysincludedirs", dir, {public = true})
+            end
+        end
+    end
+end
+
+-- Pure C++20 domain core: zero mc/, ll/, Win32, DX, or ImGui dependencies.
+target("playback_core")
+    set_kind("static")
+    set_languages("c++20")
+    if is_plat("windows") then
+        add_defines("NOMINMAX", "UNICODE")
+        set_exceptions("none") -- To avoid conflicts with /EHa.
+        add_cxflags("/EHa", "/utf-8", "/W4", "/w44265", "/w44289", "/w44296", "/w45263", "/w44738", "/w45204")
+        add_cxflags(
+            "/EHs",
+            "-Wno-microsoft-cast",
+            "-Wno-invalid-offsetof",
+            "-Wno-c++2b-extensions",
+            "-Wno-microsoft-include",
+            "-Wno-overloaded-virtual",
+            "-Wno-ignored-qualifiers",
+            "-Wno-missing-field-initializers",
+            "-Wno-potentially-evaluated-expression",
+            "-Wno-pragma-system-header-outside-header",
+            {tools = {"clang_cl"}}
+        )
+        set_toolchains("clang-cl")
+    end
+    add_includedirs("src", {public = true})
+    on_load(add_nlohmann_json_headers)
+    add_files(table.unpack(playback_core_files))
+
 target("playback")
     add_rules("@levibuildscript/linkrule")
+    add_deps("playback_core")
     if is_plat("windows") then
         add_defines("NOMINMAX", "UNICODE")
         set_exceptions("none") -- To avoid conflicts with /EHa.
@@ -118,6 +191,7 @@ target("playback")
     end
     add_headerfiles("src/**.h")
     add_files("src/**.cpp")
+    remove_files(table.unpack(playback_core_files))
     add_includedirs("src")
     set_symbols("debug")
     on_load(function (target)
@@ -189,39 +263,18 @@ target("editor-unit-tests")
     set_default(false)
     set_kind("binary")
     set_languages("c++20")
-    add_cxflags("/utf-8")
-    add_includedirs("src")
-    on_load(function (target)
-        import("core.project.project")
-        local ll_pkg = project.required_package("levilamina")
-        if ll_pkg then
-            for _, dir in ipairs(ll_pkg:get("sysincludedirs") or {}) do
-                if dir:find("nlohmann_json", 1, true) then
-                    target:add("sysincludedirs", dir)
-                end
-            end
-        end
-    end)
+    if is_plat("windows") then
+        add_defines("NOMINMAX", "UNICODE")
+        set_exceptions("none")
+        add_cxflags("/EHa", "/utf-8")
+        add_cxflags("/EHs", {tools = {"clang_cl"}})
+        set_toolchains("clang-cl")
+    end
+    add_deps("playback_core")
     add_files(
         "tests/core/CoreByteBufferTests.cpp",
         "tests/core/CoreI18nAndPathTests.cpp",
+        "tests/core/CorePlatformHostTests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
-        "tests/editor/TimeOfDayTests.cpp",
-        "src/playback/core/i18n/I18n.cpp",
-        "src/playback/keyframe/CameraKeyframeChange.cpp",
-        "src/playback/keyframe/CameraKeyframeHandler.cpp",
-        "src/playback/keyframe/CameraTimelineEvaluator.cpp",
-        "src/playback/keyframe/KeyframeTrack.cpp",
-        "src/playback/keyframe/SpeedTimelineEvaluator.cpp",
-        "src/playback/keyframe/TimelapseTimelineEvaluator.cpp",
-        "src/playback/keyframe/TimeOfDayTimelineEvaluator.cpp",
-        "src/playback/keyframe/WeatherTimelineEvaluator.cpp",
-        "src/playback/state/editing/commands/CameraCommands.cpp",
-        "src/playback/state/editing/commands/ClipCommands.cpp",
-        "src/playback/state/editing/commands/TimeOfDayCommands.cpp",
-        "src/playback/state/editing/commands/WeatherCommands.cpp",
-        "src/playback/state/editing/CameraBindingOps.cpp",
-        "src/playback/state/editing/ClipOps.cpp",
-        "src/playback/state/editing/ProjectSerializer.cpp",
-        "src/playback/state/editing/models/SelectionModel.cpp"
+        "tests/editor/TimeOfDayTests.cpp"
     )

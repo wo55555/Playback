@@ -386,7 +386,7 @@ void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 
     actor.mBuiltInComponents->mActorRotationComponent->mRot     = rotation;
     actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rotation;
     syncReplayRenderTransform(actor, position, rotation);
-    visuals::syncReplayEntityBoundingBox(actor, position);
+    visuals::syncReplayEntityBoundingBox(actor, {position.x, position.y, position.z});
 
     auto& context = actor.getEntityContext();
     context.removeComponent<MovementWasCorrectedComponent>();
@@ -622,7 +622,7 @@ void applyReplayEntityMovement(
     actor.mBuiltInComponents->mActorRotationComponent->mRot     = rotation;
     actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rotation;
     syncReplayRenderTransform(actor, position, rotation);
-    visuals::syncReplayEntityBoundingBox(actor, position);
+    visuals::syncReplayEntityBoundingBox(actor, {position.x, position.y, position.z});
 
     auto const interpolator = actor.getEntityContext().tryGetComponent<MovementInterpolatorComponent>();
     if (!interpolator) return;
@@ -691,7 +691,7 @@ void applyReplayRidingMovement(
             if (auto renderPosition = entityContext.tryGetComponent<RenderPositionComponent>()) {
                 renderPosition->mValue = position;
             }
-            visuals::syncReplayEntityBoundingBox(actor, position);
+            visuals::syncReplayEntityBoundingBox(actor, {position.x, position.y, position.z});
         }
     }
 }

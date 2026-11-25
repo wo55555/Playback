@@ -1,6 +1,5 @@
 #include "playback/editor/ui/ReplayEditor.h"
 
-#include "playback/Playback.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/input/KeyMap.h"
@@ -8,6 +7,7 @@
 #include "playback/editor/ui/ErrorDialog.h"
 #include "playback/editor/ui/components/HistoryLabel.h"
 #include "playback/editor/ui/components/Widgets.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
@@ -28,7 +28,9 @@ using namespace playback::i18n::literals;
 
 namespace {
 
-constexpr char  kLayoutPreferencesPath[] = "mods/playback/editor-layout.json";
+std::filesystem::path layoutPreferencesPath() {
+    return ports::platformHost().modDir() / "editor-layout.json";
+}
 constexpr float kExitHoldDuration        = 0.8f;
 constexpr float kExitHoldFeedbackDelay   = 0.12f;
 
@@ -210,7 +212,7 @@ void ReplayEditor::loadLayoutPreferences() {
     mTimelineViewPreferences.clear();
     mActiveReplayPath.clear();
 
-    std::ifstream input(kLayoutPreferencesPath);
+    std::ifstream input(layoutPreferencesPath());
     if (input) {
         auto const config = nlohmann::ordered_json::parse(input, nullptr, false);
         if (config.is_object()) {
@@ -248,7 +250,7 @@ void ReplayEditor::loadLayoutPreferences() {
             float const trackListWidthRatio =
                 readFiniteFloat(config, "trackListWidthRatio", mTimelinePanel.trackListWidthRatio());
             mTimelinePanel.setViewPreferences(trackListWidthRatio, 1.0f, 0.0f);
-            auto& replayConfig = Playback::getInstance().getConfig().replay;
+            auto& replayConfig = ports::platformHost().config().replay;
             replayConfig.disableServerResourcePacks =
                 readBool(config, "disableServerResourcePacks", replayConfig.disableServerResourcePacks);
 
@@ -329,12 +331,17 @@ void ReplayEditor::saveLayoutPreferences() const {
          mShortcutKeyframeLensMode == ShortcutKeyframeLensMode::MatchPreview ? "matchPreview" : "free"       },
         {"shortcutKeyframeLensVersion", 2                                                                    },
         {"trackListWidthRatio",         mTimelinePanel.trackListWidthRatio()                                 },
-        {"disableServerResourcePacks",  Playback::getInstance().getConfig().replay.disableServerResourcePacks},
+        {"disableServerResourcePacks",  ports::platformHost().config().replay.disableServerResourcePacks},
         {"hud",                         std::move(hud)                                                       },
         {"previewAudio",                std::move(previewAudio)                                              },
         {"timelineViews",               std::move(timelineViews)                                             }
     };
-    std::ofstream output(kLayoutPreferencesPath, std::ios::trunc);
+    auto const path = layoutPreferencesPath();
+    std::error_code ec;
+    if (auto const parent = path.parent_path(); !parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+    std::ofstream output(path, std::ios::trunc);
     if (output) {
         output << config.dump(2);
     }

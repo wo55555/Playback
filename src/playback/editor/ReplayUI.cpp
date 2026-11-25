@@ -1,7 +1,7 @@
 ﻿#include "ReplayUI.h"
 
-#include "playback/editor/graphics/D3D12Hooks.h"
 #include "playback/editor/graphics/ImGuiRenderer.h"
+#include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayMouseHook.h"
 
 #include "playback/Playback.h"

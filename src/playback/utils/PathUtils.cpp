@@ -1,19 +1,20 @@
 #include "PathUtils.h"
 
-#include "playback/Playback.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <filesystem>
+#include <stdexcept>
 #include <system_error>
 
 namespace playback::utils {
 
-PathUtils::PathUtils() : mDataDir(Playback::getInstance().getSelf().getDataDir()) {}
+PathUtils::PathUtils() = default;
 
-std::filesystem::path PathUtils::getReplaysDir() { return getInstance().mDataDir / "replays"; }
+std::filesystem::path PathUtils::getReplaysDir() { return ports::platformHost().dataDir() / "replays"; }
 
-std::filesystem::path PathUtils::getProjectsDir() { return getInstance().mDataDir / "projects"; }
+std::filesystem::path PathUtils::getProjectsDir() { return ports::platformHost().dataDir() / "projects"; }
 
-std::filesystem::path PathUtils::getSharedTempDir() { return getInstance().mDataDir / "temp"; }
+std::filesystem::path PathUtils::getSharedTempDir() { return ports::platformHost().dataDir() / "temp"; }
 
 std::filesystem::path PathUtils::createTemp(std::string_view uuid) {
     std::error_code       ec;

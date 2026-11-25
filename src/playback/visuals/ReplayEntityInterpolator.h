@@ -2,8 +2,6 @@
 
 #include "playback/visuals/ReplaySampleTime.h"
 
-#include "mc/deps/core/math/Vec3.h"
-
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -47,16 +45,16 @@ class ScopedReplayEntityPose;
 createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, ReplaySampleTime const& sample);
 
 // Rebuilds an entity's bounding box around position from its current dimensions and height offset.
-void syncReplayEntityBoundingBox(Actor& actor, Vec3 const& position);
+void syncReplayEntityBoundingBox(Actor& actor, EntityRenderPosition const& position);
 
 void queueReplayEntityPose(EntityRenderKey key, EntityRenderPose previous, EntityRenderPose current);
 
 // Vehicle seat relation published at tick/render time so a riding passenger stays locked to its vehicle's
 // interpolated position and yaw during both rendering and camera sampling.
 struct ReplayRidingAttachment {
-    EntityRenderKey vehicleKey{};
-    Vec3            seatOffset{}; // passenger tick pos minus vehicle tick pos in world frame at vehicleTickYaw
-    float           vehicleTickYaw{0.0f};
+    EntityRenderKey      vehicleKey{};
+    EntityRenderPosition seatOffset{}; // passenger tick pos minus vehicle tick pos in world frame at vehicleTickYaw
+    float                vehicleTickYaw{0.0f};
 };
 
 void noteReplayEntityRidingAttachment(EntityRenderKey passengerKey, std::optional<ReplayRidingAttachment> attachment);

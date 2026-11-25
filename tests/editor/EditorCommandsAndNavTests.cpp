@@ -812,11 +812,13 @@ void testFollowModeSuppressesActiveCameraId() {
 
 void runCoreByteBufferTests();
 void runCoreI18nAndPathTests();
+void runCorePlatformHostTests();
 void runTimeOfDayTests();
 
 int main() {
     runCoreByteBufferTests();
     runCoreI18nAndPathTests();
+    runCorePlatformHostTests();
     testTimelineNavigationSmartEdges();
     testTimelineNavigationExportPointJump();
     testAddKeyframeOverwriteAndUndo();

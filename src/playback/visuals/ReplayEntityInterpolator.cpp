@@ -1,5 +1,6 @@
 ﻿#include "ReplayEntityInterpolator.h"
 
+#include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
 #include "mc/deps/vanilla_components/AABBShapeComponent.h"
 #include "mc/deps/vanilla_components/OffsetsComponent.h"
@@ -157,13 +158,13 @@ bool sameAttachment(ReplayRidingAttachment const& left, ReplayRidingAttachment c
 
 // Minecraft yaw increases clockwise around +Y (forward is (-sin(yaw), cos(yaw))), so rotating (x, z) by deltaYaw
 // gives (x*cos - z*sin, x*sin + z*cos).
-Vec3 rotateHorizontalOffset(Vec3 const& offset, float deltaYawDegrees) noexcept {
+EntityRenderPosition rotateHorizontalOffset(EntityRenderPosition const& offset, float deltaYawDegrees) noexcept {
     if (!std::isfinite(deltaYawDegrees) || std::abs(deltaYawDegrees) < 1e-5f) return offset;
     constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
     float const     rad       = deltaYawDegrees * kDegToRad;
     float const     c         = std::cos(rad);
     float const     s         = std::sin(rad);
-    return Vec3{offset.x * c - offset.z * s, offset.y, offset.x * s + offset.z * c};
+    return EntityRenderPosition{offset.x * c - offset.z * s, offset.y, offset.x * s + offset.z * c};
 }
 
 struct RidingAttachmentUpdate {
@@ -218,7 +219,11 @@ resolveActorRidingAttachment(Actor const& actor, std::unordered_map<Actor const*
 
     Vec3 const seatOffset = SynchedActorDataAccess::getSeatOffset(actor.getEntityContext());
     if (finite(seatOffset) && (seatOffset.x != 0.0f || seatOffset.y != 0.0f || seatOffset.z != 0.0f)) {
-        return ReplayRidingAttachment{keyIt->second, seatOffset, 0.0f};
+        return ReplayRidingAttachment{
+            keyIt->second,
+            EntityRenderPosition{seatOffset.x, seatOffset.y, seatOffset.z},
+            0.0f
+        };
     }
 
     auto const* stateVector        = actor.mBuiltInComponents->mStateVectorComponent.get();
@@ -228,7 +233,7 @@ resolveActorRidingAttachment(Actor const& actor, std::unordered_map<Actor const*
 
     Vec3 const origPos        = stateVector->mPos.get();
     Vec3 const vehicleOrigPos = vehicleStateVector->mPos.get();
-    Vec3 const rel{
+    EntityRenderPosition const rel{
         origPos.x - vehicleOrigPos.x,
         origPos.y - vehicleOrigPos.y,
         origPos.z - vehicleOrigPos.z,
@@ -329,9 +334,9 @@ std::optional<EntityRenderPosition> resolveRidingPosition(
     float                yaw      = rootPose.yaw;
 
     for (size_t i = depth; i > 0; --i) {
-        auto const* att      = chain[i - 1];
-        float const deltaYaw = std::remainder(yaw - att->vehicleTickYaw, 360.0f);
-        Vec3 const  rotated  = rotateHorizontalOffset(att->seatOffset, deltaYaw);
+        auto const*                att      = chain[i - 1];
+        float const                deltaYaw = std::remainder(yaw - att->vehicleTickYaw, 360.0f);
+        EntityRenderPosition const rotated  = rotateHorizontalOffset(att->seatOffset, deltaYaw);
         pos                  = EntityRenderPosition{pos.x + rotated.x, pos.y + rotated.y, pos.z + rotated.z};
         if (i > 1) {
             auto const nextHistory = poses.find(chain[i - 2]->vehicleKey);
@@ -711,7 +716,7 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                 // viewport's entity picking read it, so it follows the drawn pose and restores when the scope ends.
                 if (applied.aabbShape) {
                     Vec3 const position = positioned ? applied.exportPosition : Vec3{stateVector->mPos};
-                    syncReplayEntityBoundingBox(*target.actor, position);
+                    syncReplayEntityBoundingBox(*target.actor, {position.x, position.y, position.z});
                 }
                 if (applied.renderRotation) {
                     applied.renderRotation->mRot = Vec2{sampled.pitch, sampled.yaw};
@@ -763,8 +768,8 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                         (void)applyTarget(*target, std::nullopt);
                         continue;
                     }
-                    float const deltaYaw = std::remainder(it->second.newYaw - attachment->vehicleTickYaw, 360.0f);
-                    Vec3 const  rotated  = rotateHorizontalOffset(attachment->seatOffset, deltaYaw);
+                    float const                deltaYaw = std::remainder(it->second.newYaw - attachment->vehicleTickYaw, 360.0f);
+                    EntityRenderPosition const rotated  = rotateHorizontalOffset(attachment->seatOffset, deltaYaw);
                     Vec3 const  lockedPos{
                         it->second.newExportPos.x + rotated.x,
                         it->second.newExportPos.y + rotated.y,
@@ -799,7 +804,7 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
     }
 }
 
-void syncReplayEntityBoundingBox(Actor& actor, Vec3 const& position) {
+void syncReplayEntityBoundingBox(Actor& actor, EntityRenderPosition const& position) {
     if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) {
         return;
     }

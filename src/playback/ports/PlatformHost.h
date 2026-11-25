@@ -1,0 +1,71 @@
+#pragma once
+
+#include "playback/configuration/Config.h"
+
+#include <filesystem>
+#include <format>
+#include <string>
+#include <string_view>
+
+namespace playback::ports {
+
+enum class LogLevel { Trace, Debug, Info, Warn, Error, Fatal };
+
+enum class InputMode { MouseKeyboard, Touch, Gamepad };
+
+struct PlatformTraits {
+    InputMode defaultInputMode{InputMode::MouseKeyboard};
+    bool      hasDesktopWindow{true};
+    bool      supportsExternalProcess{true};
+    bool      caseSensitiveFs{false};
+};
+
+// Narrow platform host port keeping core/state/ui free of LeviLamina/MC/Win32 headers.
+class IPlatformHost {
+public:
+    virtual ~IPlatformHost() = default;
+
+    [[nodiscard]] virtual std::filesystem::path modDir() const    = 0;
+    [[nodiscard]] virtual std::filesystem::path dataDir() const   = 0;
+    [[nodiscard]] virtual std::filesystem::path configDir() const = 0;
+
+    [[nodiscard]] virtual configuration::Config& config() = 0;
+
+    virtual void log(LogLevel level, std::string_view message) const = 0;
+
+    [[nodiscard]] virtual PlatformTraits traits() const noexcept = 0;
+
+    // Lock-free single-slot vtable replacement (no thread suspension).
+    virtual bool patchVtableSlot(void** slot, void* newFn, void** oldFnOut) = 0;
+};
+
+void setPlatformHost(IPlatformHost* host) noexcept;
+
+[[nodiscard]] IPlatformHost* tryPlatformHost() noexcept;
+
+// Returns the active platform host, or a process-local fallback stub in standalone tests.
+[[nodiscard]] IPlatformHost& platformHost();
+
+inline void logMessage(LogLevel level, std::string_view message) { platformHost().log(level, message); }
+
+template <typename... Args>
+inline void logDebug(std::format_string<Args...> fmt, Args&&... args) {
+    platformHost().log(LogLevel::Debug, std::format(fmt, std::forward<Args>(args)...));
+}
+
+template <typename... Args>
+inline void logInfo(std::format_string<Args...> fmt, Args&&... args) {
+    platformHost().log(LogLevel::Info, std::format(fmt, std::forward<Args>(args)...));
+}
+
+template <typename... Args>
+inline void logWarn(std::format_string<Args...> fmt, Args&&... args) {
+    platformHost().log(LogLevel::Warn, std::format(fmt, std::forward<Args>(args)...));
+}
+
+template <typename... Args>
+inline void logError(std::format_string<Args...> fmt, Args&&... args) {
+    platformHost().log(LogLevel::Error, std::format(fmt, std::forward<Args>(args)...));
+}
+
+} // namespace playback::ports

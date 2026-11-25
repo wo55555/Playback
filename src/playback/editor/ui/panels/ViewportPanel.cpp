@@ -6,6 +6,7 @@
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportTypes.h"
+#include "playback/replay/ReplaySession.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
 #include "imgui.h"
@@ -41,7 +42,7 @@ void submitFollow(PanelContext const& ctx, std::string choice) {
     ctx.submitAction(std::move(action));
 }
 
-std::string entityMenuLabel(replay::ReplaySession::ReplayEntityInfo const& entity) {
+std::string entityMenuLabel(PickedEntitySummary const& entity) {
     if (entity.recorder) return "playback.refactorEditor.playerPicker.recorder"_tr() + " (" + entity.label + ")";
     return entity.label;
 }
@@ -98,7 +99,7 @@ LookAtSelectionInfo collectSelectedFreeKeyframes(PanelContext const& ctx, std::s
 
 } // namespace
 
-std::optional<replay::ReplaySession::ReplayEntityInfo>
+std::optional<PickedEntitySummary>
 ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const {
     if (!ctx.cameraProjection) return std::nullopt;
     auto const&  matrix = ctx.cameraProjection->viewProjection;
@@ -118,8 +119,8 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
         };
     };
 
-    std::optional<replay::ReplaySession::ReplayEntityInfo> best;
-    double                                                 bestDepth = std::numeric_limits<double>::max();
+    std::optional<PickedEntitySummary> best;
+    double                             bestDepth = std::numeric_limits<double>::max();
     for (auto const& entity : replay::ReplaySession::getInstance().replayEntities()) {
         // A screen rectangle from the feet and head points, widened to the box half width at that depth.
         auto const feet = project(entity.x, entity.y, entity.z);
@@ -134,7 +135,7 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
         double const depth = std::min(feet->second, head->second);
         if (depth >= bestDepth) continue;
         bestDepth = depth;
-        best      = entity;
+        best      = PickedEntitySummary{entity.choice, entity.label, entity.recorder};
     }
     return best;
 }

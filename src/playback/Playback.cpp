@@ -1,7 +1,8 @@
 ﻿#include "Playback.h"
 
-#include "playback/Playback.h"
 #include "playback/core/i18n/I18n.h"
+#include "playback/platform/windows/WindowsPlatformHost.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/action/Action.h"
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/ExportAudioCapture.h"
@@ -54,16 +55,24 @@
 namespace playback {
 
 struct Playback::Impl {
-    configuration::Config            mConfig;
-    std::set<ll::event::ListenerPtr> mEventListeners;
-    std::atomic<PlaybackMode>        mMode{PlaybackMode::Unknown};
-    std::string                      mLevelId;
-    bool                             mCameraRenderInstalled{};
-    bool                             mRuntimeInstalled{};
+    configuration::Config                                  mConfig;
+    std::unique_ptr<platform::windows::WindowsPlatformHost> mPlatformHost;
+    std::set<ll::event::ListenerPtr>                       mEventListeners;
+    std::atomic<PlaybackMode>                              mMode{PlaybackMode::Unknown};
+    std::string                                            mLevelId;
+    bool                                                   mCameraRenderInstalled{};
+    bool                                                   mRuntimeInstalled{};
 };
 
-Playback::Playback() : impl(std::make_unique<Impl>()), mSelf(*ll::mod::NativeMod::current()) {}
-Playback::~Playback() = default;
+Playback::Playback() : impl(std::make_unique<Impl>()), mSelf(*ll::mod::NativeMod::current()) {
+    impl->mPlatformHost = std::make_unique<platform::windows::WindowsPlatformHost>(*this);
+    ports::setPlatformHost(impl->mPlatformHost.get());
+}
+Playback::~Playback() {
+    if (impl && ports::tryPlatformHost() == impl->mPlatformHost.get()) {
+        ports::setPlatformHost(nullptr);
+    }
+}
 
 Playback& Playback::getInstance() {
     static Playback instance;
