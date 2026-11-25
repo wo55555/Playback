@@ -1,6 +1,6 @@
 ﻿#include "ClipCommands.h"
 
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 #include "playback/state/editing/CameraBindingOps.h"
 #include "playback/state/editing/ClipOps.h"
 
@@ -11,7 +11,7 @@
 #include <vector>
 
 namespace playback::state::editing::command {
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 namespace {
 
 struct TickGap {

@@ -7,7 +7,7 @@
 
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 
 #include "mc/server/commands/CommandOrigin.h"
 #include "mc/server/commands/CommandOutput.h"
@@ -20,7 +20,7 @@ struct RecordRateParam {
 };
 
 void registerRecordCommand(configuration::CommandConfigStruct& config) {
-    using namespace ll::i18n_literals;
+    using namespace playback::i18n::literals;
 
     if (!config.enabled) {
         return;

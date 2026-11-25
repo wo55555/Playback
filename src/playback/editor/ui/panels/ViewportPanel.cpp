@@ -9,7 +9,7 @@
 #include "playback/state/editing/TimelineNavigation.h"
 
 #include "imgui.h"
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 
 #include <glm/mat4x4.hpp>
 #include <glm/vec4.hpp>
@@ -25,7 +25,7 @@
 namespace playback::editor::ui {
 using namespace playback::state;
 
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 namespace {
 

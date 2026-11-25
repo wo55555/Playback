@@ -8,7 +8,7 @@
 #include "playback/editor/ui/iconfont.h"
 #include "playback/record/Recorder.h"
 
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 
 #include "imgui.h"
 
@@ -23,7 +23,7 @@ namespace playback::screen {
 
 namespace {
 
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 // The dialog itself must not swallow Escape while a modal popup is open: input::routeKeyEvent
 // keeps Escape with the UI, so the "record" game action never sees it and the pause menu cannot reopen.

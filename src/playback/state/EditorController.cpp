@@ -24,7 +24,7 @@
 #include "playback/visuals/FrameTap.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1427,7 +1427,7 @@ void EditorController::advanceExportBatchIfNeeded() {
 }
 
 void EditorController::tick(bool hudVisible) {
-    using namespace ll::i18n_literals;
+    using namespace playback::i18n::literals;
 
     auto& session = replay::ReplaySession::getInstance();
 

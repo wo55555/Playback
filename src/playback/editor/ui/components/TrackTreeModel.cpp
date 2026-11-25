@@ -3,7 +3,7 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 
 #include <algorithm>
 #include <cctype>
@@ -12,7 +12,7 @@
 namespace playback::editor::ui {
 
 using namespace playback::state::editing::model;
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 namespace {
 

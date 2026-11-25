@@ -6,7 +6,7 @@
 #include "playback/replay/ReplaySession.h"
 
 #include "imgui.h"
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 
 #include <algorithm>
 #include <cctype>
@@ -18,7 +18,7 @@
 #include <vector>
 
 namespace playback::editor::ui {
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 namespace {
 

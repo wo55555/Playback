@@ -810,9 +810,11 @@ void testFollowModeSuppressesActiveCameraId() {
 
 } // namespace
 
+void runCoreI18nAndPathTests();
 void runTimeOfDayTests();
 
 int main() {
+    runCoreI18nAndPathTests();
     testTimelineNavigationSmartEdges();
     testTimelineNavigationExportPointJump();
     testAddKeyframeOverwriteAndUndo();

@@ -15,7 +15,7 @@
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/ShellUtils.h"
 
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 
 #include "imgui.h"
 
@@ -32,7 +32,7 @@
 namespace playback::editor::ui {
 using namespace playback::state;
 
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 namespace {
 

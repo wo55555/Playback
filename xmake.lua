@@ -190,7 +190,7 @@ target("editor-unit-tests")
     set_kind("binary")
     set_languages("c++20")
     add_cxflags("/utf-8")
-    add_includedirs("tests/stubs", "src")
+    add_includedirs("src")
     on_load(function (target)
         import("core.project.project")
         local ll_pkg = project.required_package("levilamina")
@@ -203,8 +203,10 @@ target("editor-unit-tests")
         end
     end)
     add_files(
+        "tests/core/CoreI18nAndPathTests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/TimeOfDayTests.cpp",
+        "src/playback/core/i18n/I18n.cpp",
         "src/playback/keyframe/CameraKeyframeChange.cpp",
         "src/playback/keyframe/CameraKeyframeHandler.cpp",
         "src/playback/keyframe/CameraTimelineEvaluator.cpp",

@@ -7,7 +7,7 @@
 #include "playback/editor/ui/iconfont.h"
 #include "playback/utils/PathUtils.h"
 
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 #include "ll/api/utils/StringUtils.h"
 
 #include "imgui.h"
@@ -29,7 +29,7 @@
 
 namespace playback::screen::select_replay {
 
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 namespace {
 

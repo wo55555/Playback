@@ -7,7 +7,7 @@
 #include "playback/replay/ReplaySession.h"
 #include "playback/screen/RecordDialogs.h"
 
-#include "ll/api/i18n/I18n.h"
+#include "playback/core/i18n/I18n.h"
 #include "ll/api/memory/Hook.h"
 
 #include "mc/client/gui/DirtyFlag.h"
@@ -29,7 +29,7 @@ namespace playback::screen {
 
 namespace {
 
-using namespace ll::i18n_literals;
+using namespace playback::i18n::literals;
 
 constexpr std::string_view kButtonToggle = "button.playback_record_toggle";
 constexpr std::string_view kButtonFinish = "button.playback_record_finish";

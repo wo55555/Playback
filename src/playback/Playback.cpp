@@ -1,6 +1,7 @@
 ﻿#include "Playback.h"
 
 #include "playback/Playback.h"
+#include "playback/core/i18n/I18n.h"
 #include "playback/action/Action.h"
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/ExportAudioCapture.h"
@@ -296,9 +297,13 @@ bool Playback::load() {
 
     const auto& logger = getSelf().getLogger();
 
-    if (auto result = ll::i18n::getInstance().load(getSelf().getLangDir()); !result) {
-        logger.error("Failed to load I18n");
-        result.error().log(getSelf().getLogger());
+    std::string_view const defaultLocale = ll::i18n::getDefaultLocaleCode();
+    if (auto result = playback::i18n::loadDirectory(
+            getSelf().getLangDir(),
+            defaultLocale.empty() ? std::string_view(getConfig().locateName) : defaultLocale
+        );
+        !result.ok) {
+        logger.error("Failed to load I18n: {}", result.error);
     }
 
     registerActions();
