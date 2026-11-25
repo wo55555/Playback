@@ -10,6 +10,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.quirks.bgfxFrameLayoutTrusted     = true;
     profile.quirks.requiresGuiScaleSync       = true;
     profile.quirks.usesGameAddressTable       = false;
+    profile.quirks.inBlockOverlayInlined      = true;
     profile.quirks.packetHook                 = PacketHookStrategy::DirectHandlerHook;
 
     // SoundSystemFMOD on 1.26.51.01.

@@ -1,8 +1,8 @@
 ﻿#pragma once
 
-#include <chrono>
+#include "playback/game/compat/ClientLevelFwd.h"
 
-class MultiPlayerLevel;
+#include <chrono>
 
 namespace playback::record {
 
@@ -20,9 +20,9 @@ public:
     private:
         friend class ChunkMutationBarrier;
 
-        explicit TickBoundaryGuard(MultiPlayerLevel& level) noexcept;
+        explicit TickBoundaryGuard(game::compat::ClientLevelT& level) noexcept;
 
-        MultiPlayerLevel* mPreviousLevel{};
+        game::compat::ClientLevelT* mPreviousLevel{};
     };
 
     class CaptureGuard {
@@ -49,11 +49,11 @@ public:
         std::chrono::steady_clock::duration mWaited{};
     };
 
-    [[nodiscard]] static TickBoundaryGuard enterTickBoundary(MultiPlayerLevel& level) noexcept;
+    [[nodiscard]] static TickBoundaryGuard enterTickBoundary(game::compat::ClientLevelT& level) noexcept;
 
     [[nodiscard]] static CaptureGuard capture(std::chrono::milliseconds timeout = std::chrono::milliseconds{2000});
 
-    static void setActiveLevel(MultiPlayerLevel* level);
+    static void setActiveLevel(game::compat::ClientLevelT* level);
 };
 
 [[nodiscard]] bool hookChunkMutationBarrier(bool enable);

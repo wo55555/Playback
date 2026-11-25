@@ -1,8 +1,11 @@
 ﻿#include "ReplayEntityInterpolator.h"
 
+#include "playback/game/compat/EntityCompat.h"
+
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
 #include "mc/deps/vanilla_components/AABBShapeComponent.h"
+#include "mc/deps/vanilla_components/ActorDataSeatOffsetComponent.h"
 #include "mc/deps/vanilla_components/OffsetsComponent.h"
 #include "mc/deps/vanilla_components/StateVectorComponent.h"
 #include "mc/entity/components/ActorHeadRotationComponent.h"
@@ -122,14 +125,14 @@ int64_t steadyNs() noexcept {
 }
 
 void publishSubjectNausea(Actor const& subject, long double tick) {
-    auto*       confusion = MobEffect::CONFUSION();
+    auto*       confusion = game::compat::confusionMobEffect();
     auto const* effect    = confusion ? subject.getEffect(*confusion) : nullptr;
-    int const   duration  = effect ? effect->getDuration().mValue : 0;
+    int const   duration  = effect ? game::compat::mobEffectDuration(*effect) : 0;
     gNauseaPresent.store(effect != nullptr, std::memory_order_relaxed);
     gNauseaDuration.store(duration, std::memory_order_relaxed);
     gNauseaActive.store(effect && (duration == -1 || duration > 60), std::memory_order_relaxed);
     gNauseaTick.store(static_cast<double>(tick), std::memory_order_relaxed);
-    gNauseaInsidePortal.store(subject.isInsidePortal(), std::memory_order_relaxed);
+    gNauseaInsidePortal.store(game::compat::isActorInsidePortal(subject), std::memory_order_relaxed);
     gNauseaStamp.store(steadyNs(), std::memory_order_release);
 }
 
@@ -211,13 +214,16 @@ void syncRidingAttachments(std::vector<RidingAttachmentUpdate> const& updates) {
 
 std::optional<ReplayRidingAttachment>
 resolveActorRidingAttachment(Actor const& actor, std::unordered_map<Actor const*, EntityRenderKey> const& actorKeys) {
-    if (!actor.isRiding()) return std::nullopt;
+    if (!game::compat::isActorRiding(actor)) return std::nullopt;
     Actor const* vehicle = actor.getVehicle();
     if (!vehicle) return std::nullopt;
     auto const keyIt = actorKeys.find(vehicle);
     if (keyIt == actorKeys.end()) return std::nullopt;
 
-    Vec3 const seatOffset = SynchedActorDataAccess::getSeatOffset(actor.getEntityContext());
+    Vec3 seatOffset{};
+    if (auto const* seat = actor.getEntityContext().tryGetComponent<ActorDataSeatOffsetComponent>().as_ptr()) {
+        seatOffset = seat->mValue;
+    }
     if (finite(seatOffset) && (seatOffset.x != 0.0f || seatOffset.y != 0.0f || seatOffset.z != 0.0f)) {
         return ReplayRidingAttachment{
             keyIt->second,
@@ -468,8 +474,8 @@ struct ScopedReplayEntityPose::State {
     ~State() {
         if (gActiveState == this) gActiveState = previous;
         if (hidden) {
-            hidden->actor->setStatusFlag(ActorFlags::HiddenWhenInvisible, hidden->hiddenWhenInvisible);
-            hidden->actor->setStatusFlag(ActorFlags::Invisible, hidden->invisible);
+            game::compat::setActorStatusFlag(*hidden->actor, ActorFlags::HiddenWhenInvisible, hidden->hiddenWhenInvisible);
+            game::compat::setActorStatusFlag(*hidden->actor, ActorFlags::Invisible, hidden->invisible);
         }
         for (auto state = actors.rbegin(); state != actors.rend(); ++state) {
             state->stateVector->mPos      = state->statePosition;
@@ -590,12 +596,12 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                     target.actor->getStatusFlag(ActorFlags::Invisible),
                     target.actor->getStatusFlag(ActorFlags::HiddenWhenInvisible),
                 };
-                target.actor->setStatusFlag(ActorFlags::Invisible, true);
-                target.actor->setStatusFlag(ActorFlags::HiddenWhenInvisible, true);
+                game::compat::setActorStatusFlag(*target.actor, ActorFlags::Invisible, true);
+                game::compat::setActorStatusFlag(*target.actor, ActorFlags::HiddenWhenInvisible, true);
                 publishSubjectNausea(*target.actor, sample.value());
             }
 
-            if (target.actor->isRiding()) ridingTargets.push_back(&target);
+            if (game::compat::isActorRiding(*target.actor)) ridingTargets.push_back(&target);
             else nonRidingTargets.push_back(&target);
         }
 
@@ -632,7 +638,7 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
 
                 Vec3 const  origStatePos = stateVector->mPos.get();
                 float const origYaw      = static_cast<float>(actorRotation->mRot.get().y);
-                bool const  positioned   = !target.actor->isRiding() || lockedPos.has_value();
+                bool const  positioned   = !game::compat::isActorRiding(*target.actor) || lockedPos.has_value();
                 Vec3 const  exportPos =
                     lockedPos ? *lockedPos : Vec3{sampled.position.x, sampled.position.y, sampled.position.z};
 

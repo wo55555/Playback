@@ -1,6 +1,8 @@
 #include "ReplayAttachableHooks.h"
 
 #include "playback/Playback.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/generated/SdkExports.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/model/models/DataDrivenModel.h"
@@ -27,16 +29,22 @@ bool isActiveHierarchy(gsl::span<SkeletalHierarchyIndex const> activeHierarchies
     return std::ranges::find(activeHierarchies, hierarchy) != activeHierarchies.end();
 }
 
+std::vector<BoneOrientation>* findBoneOrientations(AnimationComponent& ac, SkeletalHierarchyIndex hierarchy) {
+    auto& orientations = *ac.mBoneOrientations;
+    auto  it           = orientations.find(hierarchy);
+    return it == orientations.end() ? nullptr : &it->second;
+}
+
 bool hasMatchingParentBone(
     AnimationComponent&                     parentAc,
     gsl::span<SkeletalHierarchyIndex const> activeHierarchies,
     HashedString const&                     boneName
 ) {
     for (auto const hierarchy : activeHierarchies) {
-        auto* const parentBones = parentAc.getBoneOrientations(hierarchy, true);
+        auto* const parentBones = findBoneOrientations(parentAc, hierarchy);
         if (!parentBones) continue;
         for (auto const& parentBone : *parentBones) {
-            if (parentBone.getName() == boneName) return true;
+            if (*parentBone.mName == boneName) return true;
         }
     }
     return false;
@@ -48,7 +56,7 @@ void repairMissingParentHierarchies(
 ) {
     bool missing = false;
     for (auto const hierarchy : activeHierarchies) {
-        if (parentAc.getBoneOrientations(hierarchy, true) == nullptr) {
+        if (findBoneOrientations(parentAc, hierarchy) == nullptr) {
             missing = true;
             break;
         }
@@ -58,8 +66,21 @@ void repairMissingParentHierarchies(
     auto initFn = parentAc.mAnimationComponentInitFunction.get();
     if (!initFn) return;
     parentAc.initializeClientAnimationComponent(std::move(initFn));
-    parentAc.forceNextUpdateToApplyAnimations();
-    parentAc.applyAnimations(true);
+    [](auto& ac) {
+        if constexpr (requires {
+                          ac.forceNextUpdateToApplyAnimations();
+                          ac.applyAnimations(true);
+                      }) {
+            ac.forceNextUpdateToApplyAnimations();
+            ac.applyAnimations(true);
+        } else {
+            ac.mApplyAnimations = true;
+            ac.mLastUpdateFrame = -1;
+            if constexpr (requires { ac.setDirty(); }) {
+                ac.setDirty();
+            }
+        }
+    }(parentAc);
 }
 
 void repairAttachableBoneBindings(AnimationComponent& parentAc, AttachableSlotIndex attachableSlotIndex) {
@@ -69,46 +90,51 @@ void repairAttachableBoneBindings(AnimationComponent& parentAc, AttachableSlotIn
     repairMissingParentHierarchies(parentAc, activeHierarchies);
 
     auto const slotIndex = static_cast<size_t>(attachableSlotIndex);
-    auto&      children  = parentAc.getChildAnimationComponents();
+    auto&      children  = *parentAc.mChildAnimationComponents;
     if (slotIndex >= children.size()) return;
     auto* const childAc = children[slotIndex].mChildAnimationComponent.get();
     if (!childAc) return;
 
-    for (auto& [childHierarchy, childBones] : childAc->getAllBoneOrientations()) {
+    for (auto& [childHierarchy, childBones] : *childAc->mBoneOrientations) {
         (void)childHierarchy;
         for (auto& bone : childBones) {
-            auto const method = bone.getBoneBindingMethod();
+            auto const method = static_cast<BoneBindingMethod>(bone.mBoneBindingMethod);
             if (method == BoneBindingMethod::LocalHierarchy) {
                 if (bone.mParentBoneIndex >= 0) continue;
-                if (!hasMatchingParentBone(parentAc, activeHierarchies, bone.getName())) continue;
+                if (!hasMatchingParentBone(parentAc, activeHierarchies, *bone.mName)) continue;
                 bone.mParentBoneIndex              = -1;
                 bone.mParentSkeletalHierarchyIndex = SkeletalHierarchyIndex::Unknown;
-                bone.setBoneBindingMethod(BoneBindingMethod::Unset);
+                bone.mBoneBindingMethod            = BoneBindingMethod::Unset;
             } else if (method == BoneBindingMethod::MatchingParentBoneName) {
-                auto const        cachedHierarchy = bone.mParentSkeletalHierarchyIndex;
-                auto const        cachedBoneIndex = bone.mParentBoneIndex;
+                auto const        cachedHierarchy = static_cast<SkeletalHierarchyIndex>(bone.mParentSkeletalHierarchyIndex);
+                auto const        cachedBoneIndex = static_cast<int>(bone.mParentBoneIndex);
                 auto const* const parentBones     = isActiveHierarchy(activeHierarchies, cachedHierarchy)
-                                                      ? parentAc.getBoneOrientations(cachedHierarchy, true)
+                                                      ? findBoneOrientations(parentAc, cachedHierarchy)
                                                       : nullptr;
                 bool const        valid           = parentBones != nullptr && cachedBoneIndex >= 0
                                 && static_cast<size_t>(cachedBoneIndex) < parentBones->size()
-                                && (*parentBones)[static_cast<size_t>(cachedBoneIndex)].getName() == bone.getName();
+                                && *(*parentBones)[static_cast<size_t>(cachedBoneIndex)].mName == *bone.mName;
                 if (valid) continue;
-                if (!hasMatchingParentBone(parentAc, activeHierarchies, bone.getName())) continue;
+                if (!hasMatchingParentBone(parentAc, activeHierarchies, *bone.mName)) continue;
                 bone.mParentBoneIndex              = -1;
                 bone.mParentSkeletalHierarchyIndex = SkeletalHierarchyIndex::Unknown;
-                bone.setOverrideStackMatrix(false);
-                bone.setBoneBindingMethod(BoneBindingMethod::Unset);
+                bone.mOverrideStackMatrix          = false;
+                bone.mBoneBindingMethod            = BoneBindingMethod::Unset;
             }
         }
     }
 }
 
+#if PLAYBACK_SDK_HAS_MC_DATA_DRIVEN_SETUP_ATTACHABLE
+#define PLAYBACK_SETUP_ATTACHABLE_TARGET &DataDrivenModel::setupAttachableNoChecks
+#else
+#define PLAYBACK_SETUP_ATTACHABLE_TARGET game::sym::resolveAddress(game::sym::keys::DataDrivenModelSetupAttachableNoChecks)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     AttachableBoneBindingHook,
     ll::memory::HookPriority::Normal,
     DataDrivenModel,
-    &DataDrivenModel::setupAttachableNoChecks,
+    PLAYBACK_SETUP_ATTACHABLE_TARGET,
     void,
     ItemStack const&           itemInstance,
     AttachableSlotIndex const& attachableSlotIndex,

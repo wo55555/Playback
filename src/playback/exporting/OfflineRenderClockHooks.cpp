@@ -4,6 +4,8 @@
 #include "OfflineRenderTimeHooks.h"
 #include "playback/Playback.h"
 #include "playback/editor/ReplayUI.h"
+#include "playback/generated/SdkExports.h"
+#include "playback/profiles/TargetProfile.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/replay/ReplaySession.h"
@@ -18,7 +20,9 @@
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/game/MinecraftGame.h"
 #include "mc/client/renderer/game/GameRenderer.h"
+#if __has_include("mc/platform/threading/Mutex.h")
 #include "mc/platform/threading/Mutex.h"
+#endif
 #include "mc/util/Timer.h"
 
 #include <algorithm>
@@ -94,8 +98,11 @@ uint64_t                                       gNextTokenId{1};
 uint64_t                                       gNextRenderSerial{1};
 thread_local std::optional<ActiveRenderSample> gRenderSample;
 
-// The timer handed to updateGraphics is the one whose ticks the client loop runs.
+// The timer handed to updateGraphics is the one whose ticks the client loop runs on 26.10..26.50.
 std::atomic<Timer const*> gSimTimer{nullptr};
+// On 26.60+ the client advances its own simulation timer inside ClientInstance::$update, so the grant lands in
+// Timer::advanceTime instead.
+thread_local bool tTickGrantPending{false};
 
 // Guarded by gClockMutex; reset per export.
 struct SceneLatencyStats {
@@ -178,7 +185,6 @@ public:
       mTimeScale(mTimer.mTimeScale),
       mPassedTime(mTimer.mPassedTime),
       mFrameStepAlignmentRemainder(mTimer.mFrameStepAlignmentRemainder),
-      mLastTimeSeconds(mTimer.mLastTimeSeconds),
       mLastTimestep(mTimer.mLastTimestep),
       mOverflowTime(mTimer.mOverflowTime),
       mLastMs(mTimer.mLastMs),
@@ -191,13 +197,23 @@ public:
         auto const      absoluteMilliseconds =
             static_cast<int64>(std::llround(absoluteTick * 1000.0L / static_cast<long double>(ticksPerSecond)));
 
+        auto saveAndApplyLastTime = [&](auto& timer) {
+            if constexpr (requires { timer.mLastTimeMs; }) {
+                mLastTimeMs       = timer.mLastTimeMs;
+                timer.mLastTimeMs = absoluteMilliseconds;
+            } else {
+                mLastTimeSeconds       = timer.mLastTimeSeconds;
+                timer.mLastTimeSeconds = static_cast<float>(absoluteTick / ticksPerSecond);
+            }
+        };
+        saveAndApplyLastTime(mTimer);
+
         mTimer.mTicksPerSecond              = ticksPerSecond;
         mTimer.mTicks                       = sample.wholeTicks;
         mTimer.mAlpha                       = partialTick;
         mTimer.mTimeScale                   = 1.0f;
         mTimer.mPassedTime                  = sample.deltaTicks;
         mTimer.mFrameStepAlignmentRemainder = 0.0f;
-        mTimer.mLastTimeSeconds             = static_cast<float>(absoluteTick / ticksPerSecond);
         mTimer.mLastTimestep                = sample.deltaTicks / ticksPerSecond;
         mTimer.mOverflowTime                = 0.0f;
         mTimer.mLastMs                      = absoluteMilliseconds;
@@ -213,13 +229,20 @@ public:
         mTimer.mTimeScale                   = mTimeScale;
         mTimer.mPassedTime                  = mPassedTime;
         mTimer.mFrameStepAlignmentRemainder = mFrameStepAlignmentRemainder;
-        mTimer.mLastTimeSeconds             = mLastTimeSeconds;
-        mTimer.mLastTimestep                = mLastTimestep;
-        mTimer.mOverflowTime                = mOverflowTime;
-        mTimer.mLastMs                      = mLastMs;
-        mTimer.mLastMsSysTime               = mLastMsSysTime;
-        mTimer.mAdjustTime                  = mAdjustTime;
-        mTimer.mSteppingTick                = mSteppingTick;
+        auto restoreLastTime = [&](auto& timer) {
+            if constexpr (requires { timer.mLastTimeMs; }) {
+                timer.mLastTimeMs = mLastTimeMs;
+            } else {
+                timer.mLastTimeSeconds = mLastTimeSeconds;
+            }
+        };
+        restoreLastTime(mTimer);
+        mTimer.mLastTimestep  = mLastTimestep;
+        mTimer.mOverflowTime  = mOverflowTime;
+        mTimer.mLastMs        = mLastMs;
+        mTimer.mLastMsSysTime = mLastMsSysTime;
+        mTimer.mAdjustTime    = mAdjustTime;
+        mTimer.mSteppingTick  = mSteppingTick;
     }
 
     ScopedTimerOverride(ScopedTimerOverride const&)            = delete;
@@ -233,7 +256,8 @@ private:
     float  mTimeScale;
     float  mPassedTime;
     float  mFrameStepAlignmentRemainder;
-    float  mLastTimeSeconds;
+    float  mLastTimeSeconds{};
+    int64  mLastTimeMs{};
     float  mLastTimestep;
     float  mOverflowTime;
     int64  mLastMs;
@@ -383,6 +407,22 @@ LL_TYPE_INSTANCE_HOOK(
     origin(client, timer);
 }
 
+#if PLAYBACK_SDK_HAS_MC_TIMER_ADVANCE_TIME_2ARG
+LL_TYPE_INSTANCE_HOOK(
+    OfflineReplayTickGrantHook,
+    ll::memory::HookPriority::Normal,
+    Timer,
+    &Timer::advanceTime,
+    void,
+    float preferredFrameStep,
+    bool  forceOnlySingleTick
+) {
+    origin(preferredFrameStep, forceOnlySingleTick);
+    if (!std::exchange(tTickGrantPending, false)) return;
+    if (mTicks < 1) mTicks = 1;
+}
+#endif
+
 LL_TYPE_INSTANCE_HOOK(
     OfflineRenderGameFrameHook,
     ll::memory::HookPriority::Highest,
@@ -408,8 +448,12 @@ bool hookOfflineRenderClock(bool enable) {
     struct HookState {
         bool clock{};
         bool gameFrame{};
+        bool tickGrant{};
     };
     static HookState state;
+
+    bool const usesTickGrantHook =
+        profiles::activeTargetProfile().quirks.offlineClock == profiles::OfflineClockStrategy::RenderClockOverride;
 
     auto removeAll = [&] {
         gHookInstalled.store(false, std::memory_order_release);
@@ -420,15 +464,27 @@ bool hookOfflineRenderClock(bool enable) {
         resetOfflineRenderClock();
         reportSceneRetries();
         if (state.gameFrame && OfflineRenderGameFrameHook::unhook()) state.gameFrame = false;
+#if PLAYBACK_SDK_HAS_MC_TIMER_ADVANCE_TIME_2ARG
+        if (state.tickGrant && OfflineReplayTickGrantHook::unhook()) state.tickGrant = false;
+#else
+        state.tickGrant = false;
+#endif
         if (state.clock && OfflineRenderClockUpdateGraphicsHook::unhook()) state.clock = false;
         gSimTimer.store(nullptr, std::memory_order_release);
-        return !state.clock && !state.gameFrame;
+        return !state.clock && !state.gameFrame && !state.tickGrant;
     };
 
     if (enable) {
         if (!state.clock) state.clock = OfflineRenderClockUpdateGraphicsHook::hook() == 0;
         if (!state.gameFrame) state.gameFrame = OfflineRenderGameFrameHook::hook() == 0;
-        bool const ready = state.clock && state.gameFrame;
+#if PLAYBACK_SDK_HAS_MC_TIMER_ADVANCE_TIME_2ARG
+        if (usesTickGrantHook && !state.tickGrant) state.tickGrant = OfflineReplayTickGrantHook::hook() == 0;
+        bool const tickGrantReady = !usesTickGrantHook || state.tickGrant;
+#else
+        (void)usesTickGrantHook;
+        bool const tickGrantReady = true;
+#endif
+        bool const ready = state.clock && state.gameFrame && tickGrantReady;
         gHookInstalled.store(ready, std::memory_order_release);
         if (ready) {
             visuals::hookReplaySubjectHide(true, visuals::SubjectHideReason::Export);
@@ -442,11 +498,13 @@ bool hookOfflineRenderClock(bool enable) {
 
         bool const clockInstalled     = state.clock;
         bool const gameFrameInstalled = state.gameFrame;
+        bool const tickGrantInstalled = state.tickGrant;
         bool const rolledBack         = removeAll();
         Playback::getInstance().getSelf().getLogger().error(
-            "Unable to install export-scoped render hooks (updateGraphics={}, gameFrame={}, rollback={})",
+            "Unable to install export-scoped render hooks (updateGraphics={}, gameFrame={}, advanceTime={}, rollback={})",
             clockInstalled,
             gameFrameInstalled,
+            tickGrantInstalled,
             rolledBack
         );
         return false;
@@ -458,11 +516,17 @@ bool hookOfflineRenderClock(bool enable) {
 bool isOfflineRenderClockInstalled() { return gHookInstalled.load(std::memory_order_acquire); }
 
 void grantPendingOfflineReplayTick() {
+    if (profiles::activeTargetProfile().quirks.offlineClock == profiles::OfflineClockStrategy::RenderClockOverride) {
+        tTickGrantPending = gHookInstalled.load(std::memory_order_acquire) && runtime::hasPendingOfflineReplayTick();
+        return;
+    }
     auto* const timer = const_cast<Timer*>(gSimTimer.load(std::memory_order_acquire));
     if (!timer || !runtime::hasPendingOfflineReplayTick()) return;
     // The level tick hook swallows every tick except the requested one, so one is all the gate needs.
     if (timer->mTicks < 1) timer->mTicks = 1;
 }
+
+void endOfflineReplayTickGrant() { tTickGrantPending = false; }
 
 OfflineRenderClockPublishResult
 publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderClockToken& token) {

@@ -44,6 +44,12 @@ class ResourcePackStackPacket;
 class StartGamePacket;
 struct DimensionArguments;
 struct FollowedHudMirror;
+#if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")
+struct ServerBlockProperty;
+using RecordedBlockProperty = ServerBlockProperty;
+#else
+using RecordedBlockProperty = std::pair<std::string, CompoundTag>;
+#endif
 enum class MinecraftPacketIds : int;
 
 namespace playback::replay {
@@ -511,9 +517,9 @@ private:
 
     void prepareRecordedItemRegistry(std::vector<PlaybackSerializedGamePacket> const& packets);
 
-    size_t preloadRecordedBlockGeometry(std::vector<std::pair<std::string, CompoundTag>> const& properties);
+    size_t preloadRecordedBlockGeometry(std::vector<RecordedBlockProperty> const& properties);
 
-    size_t injectRecordedBlockMaterialComponents(std::vector<std::pair<std::string, CompoundTag>> const& properties);
+    size_t injectRecordedBlockMaterialComponents(std::vector<RecordedBlockProperty> const& properties);
 
     [[nodiscard]] bool applyPendingSnapshotLocalPlayer();
 

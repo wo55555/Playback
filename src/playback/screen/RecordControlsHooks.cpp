@@ -3,6 +3,8 @@
 #include "playback/Playback.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/generated/SdkExports.h"
 #include "playback/record/Recorder.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/screen/RecordDialogs.h"
@@ -181,6 +183,7 @@ void registerHudIndicator(HudScreenController& ctrl) {
 
 } // namespace
 
+#if PLAYBACK_SDK_HAS_MC_PAUSE_REGISTER_EVENTS
 LL_TYPE_INSTANCE_HOOK(
     PauseRecordControlsHook,
     ll::memory::HookPriority::Normal,
@@ -191,7 +194,23 @@ LL_TYPE_INSTANCE_HOOK(
     origin();
     registerPauseControls(*this);
 }
+#else
+LL_TYPE_INSTANCE_HOOK(
+    PauseRecordControlsHook,
+    ll::memory::HookPriority::Normal,
+    PauseScreenController,
+    &PauseScreenController::$ctor,
+    void*,
+    std::shared_ptr<PauseScreenModel> model,
+    bool                              overlaySocialDrawerOnce
+) {
+    auto* result = origin(std::move(model), overlaySocialDrawerOnce);
+    registerPauseControls(*this);
+    return result;
+}
+#endif
 
+#if PLAYBACK_SDK_HAS_MC_HUD_REGISTER_EVENTS
 LL_TYPE_INSTANCE_HOOK(
     HudRecordIndicatorBindHook,
     ll::memory::HookPriority::Normal,
@@ -203,12 +222,32 @@ LL_TYPE_INSTANCE_HOOK(
     registerHudIndicator(*this);
     gLastHudSignature = -1;
 }
+#else
+LL_TYPE_INSTANCE_HOOK(
+    HudRecordIndicatorBindHook,
+    ll::memory::HookPriority::Normal,
+    HudScreenController,
+    &HudScreenController::$ctor,
+    void*,
+    std::shared_ptr<ClientInstanceScreenModel> model
+) {
+    auto* result = origin(std::move(model));
+    registerHudIndicator(*this);
+    gLastHudSignature = -1;
+    return result;
+}
+#endif
 
+#if PLAYBACK_SDK_HAS_MC_HUD_SCREEN_TICK
+#define PLAYBACK_HUD_TICK_TARGET &HudScreenController::$tick
+#else
+#define PLAYBACK_HUD_TICK_TARGET game::sym::resolveAddress(game::sym::keys::HudScreenTick)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     HudRecordIndicatorTickHook,
     ll::memory::HookPriority::Normal,
     HudScreenController,
-    &HudScreenController::$tick,
+    PLAYBACK_HUD_TICK_TARGET,
     ::ui::DirtyFlag
 ) {
     auto result = origin();

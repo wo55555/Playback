@@ -2,6 +2,8 @@
 
 #include "playback/Playback.h"
 #include "playback/editor/graphics/ImGuiRenderer.h"
+#include "playback/game/compat/EntityCompat.h"
+#include "playback/game/compat/RenderCompat.h"
 #include "playback/replay/ReplaySession.h"
 
 #include "ll/api/service/TargetedBedrock.h"
@@ -15,8 +17,7 @@
 #include "mc/deps/ecs/gamerefs_entity/GameRefsEntity.h"
 #include "mc/deps/renderer/ViewportInfo.h"
 #include "mc/entity/components/DimensionStateComponent.h"
-#include "mc/entity/systems/ClientLoadingProgressTickingSystem.h"
-#include "mc/entity/systems/DimensionStateSystem.h"
+#include "mc/entity/components/LoadingStateComponent.h"
 
 #include <cmath>
 #include <limits>
@@ -194,7 +195,7 @@ bool OfflineRenderFrameExecutor::configureRenderSize(ExportSettings const& setti
     mRenderHeight            = static_cast<uint32_t>(renderHeight);
     auto& game               = client->getMinecraftGame_DEPRECATED();
     game.setRenderingSize(static_cast<int>(mRenderWidth), static_cast<int>(mRenderHeight));
-    game.setUISizeAndScale(static_cast<int>(mRenderWidth), static_cast<int>(mRenderHeight), 0.0f);
+    game::compat::setUiSizeForExport(game, static_cast<int>(mRenderWidth), static_cast<int>(mRenderHeight));
 
     auto exportViewport      = viewport;
     exportViewport.size->x   = static_cast<float>(mRenderWidth);
@@ -221,7 +222,12 @@ void OfflineRenderFrameExecutor::restoreRenderSize() {
         && mRestoreUiHeight != 0) {
         auto& game = client->getMinecraftGame_DEPRECATED();
         game.setRenderingSize(static_cast<int>(mRestoreRenderWidth), static_cast<int>(mRestoreRenderHeight));
-        game.setUISizeAndScale(static_cast<int>(mRestoreUiWidth), static_cast<int>(mRestoreUiHeight), mRestoreGuiScale);
+        game::compat::restoreUiSizeFromExport(
+            game,
+            static_cast<int>(mRestoreUiWidth),
+            static_cast<int>(mRestoreUiHeight),
+            mRestoreGuiScale
+        );
 
         auto viewport      = client->getViewportInfo();
         viewport.size->x   = mRestoreViewportWidth;
@@ -333,17 +339,18 @@ bool OfflineRenderFrameExecutor::forceFinishDimensionLoading() const {
     auto client = ll::service::getClientInstance();
     auto player = client ? client->getLocalPlayer() : nullptr;
     if (!player) return false;
-    auto& context     = player->getEntityContext();
-    bool  dimensionOk = DimensionStateSystem::isDimensionReady(context);
-    auto  loading     = ClientLoadingProgressTickingSystem::getLoadingState(context);
-    if (dimensionOk && ClientLoadingProgressTickingSystem::hasFinishedLoading(context)) return false;
+    auto& context      = player->getEntityContext();
+    auto* dimension    = context.tryGetComponent<DimensionStateComponent>().as_ptr();
+    auto* loadingState = context.tryGetComponent<LoadingStateComponent>().as_ptr();
+    bool  dimensionOk  = !dimension || dimension->mDimensionState == DimensionStateComponent::DimensionState::Ready;
+    auto  loading      = loadingState ? static_cast<LoadingState>(loadingState->mLoadingState) : LoadingState::Done;
+    if (dimensionOk && game::compat::hasFinishedDimensionLoading(context)) return false;
     getLogger().warn(
         "Forcing the native dimension loading to finish: dimensionReady={}, loadingState={}",
         dimensionOk,
         static_cast<int>(loading)
     );
-    DimensionStateSystem::setDimensionState(context, DimensionStateComponent::DimensionState::Ready);
-    ClientLoadingProgressTickingSystem::setLoadingState(context, LoadingState::Done);
+    game::compat::forceFinishDimensionLoadingComponents(context);
     return true;
 }
 

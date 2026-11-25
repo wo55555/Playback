@@ -1,15 +1,25 @@
 ﻿#include "PlaybackSetEquipmentPacket.h"
 
+#include "playback/generated/SdkExports.h"
+
+#include "mc/network/MinecraftPacketIds.h"
+#include "mc/network/MinecraftPackets.h"
 #include "mc/network/Packet.h"
 #include "mc/network/packet/MobArmorEquipmentPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
+#if __has_include("mc/network/packet/cerealize/core/SerializationMode.h")
+#include "mc/network/packet/cerealize/core/SerializationMode.h"
+#endif
 #include "mc/world/ContainerID.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/item/NetworkItemStackDescriptor.h"
 
+#include <stdexcept>
 #include <utility>
 
+#if !PLAYBACK_SDK_HAS_MC_NET_ITEM_DESC_ASSIGN
 NetworkItemStackDescriptor& NetworkItemStackDescriptor::operator=(class NetworkItemStackDescriptor const&) = default;
+#endif
 
 namespace playback::packet {
 
@@ -73,7 +83,16 @@ PlaybackSetEquipmentPacket::createPackets(PlaybackSetEquipmentPacket const* prev
         || changed(SharedTypes::Legacy::EquipmentSlot::Legs) || changed(SharedTypes::Legacy::EquipmentSlot::Feet)
         || changed(SharedTypes::Legacy::EquipmentSlot::Body);
     if (armorChanged) {
-        auto armor        = std::make_shared<MobArmorEquipmentPacket>();
+        auto armor = std::static_pointer_cast<MobArmorEquipmentPacket>(
+            MinecraftPackets::createPacket(MinecraftPacketIds::MobArmorEquipment)
+        );
+        if (!armor) throw std::runtime_error("Unable to create a MobArmorEquipment packet");
+        auto setSerMode = [](auto& pkt) {
+            if constexpr (requires { pkt.setSerializationMode(SerializationMode::SemanticSideBySideLogOnMismatch); }) {
+                pkt.setSerializationMode(SerializationMode::SemanticSideBySideLogOnMismatch);
+            }
+        };
+        setSerMode(*armor);
         armor->mRuntimeId = mRuntimeId;
         armor->mHead      = NetworkItemStackDescriptor(item(SharedTypes::Legacy::EquipmentSlot::Head));
         armor->mTorso     = NetworkItemStackDescriptor(item(SharedTypes::Legacy::EquipmentSlot::Torso));

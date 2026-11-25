@@ -13,9 +13,11 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/exporting/ExportEcoMode.h"
+#include "playback/exporting/GuiScaleHooks.h"
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
+#include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/record/Recorder.h"
 #include "playback/replay/ReplaySession.h"
@@ -45,7 +47,6 @@
 #include "ll/api/mod/RegisterHelper.h"
 #include "ll/api/service/Bedrock.h"
 
-#include "mc/client/multiplayer/MultiPlayerLevel.h"
 #include "mc/world/level/Level.h"
 
 #include <atomic>
@@ -61,6 +62,7 @@ struct Playback::Impl {
     std::atomic<PlaybackMode>                              mMode{PlaybackMode::Unknown};
     std::string                                            mLevelId;
     bool                                                   mCameraRenderInstalled{};
+    bool                                                   mGuiScaleInstalled{};
     bool                                                   mRuntimeInstalled{};
 };
 
@@ -130,6 +132,12 @@ bool Playback::hook() {
     if (!impl->mCameraRenderInstalled) {
         getSelf().getLogger().warn("Unable to install camera render hooks; camera timelines are disabled");
     }
+    impl->mGuiScaleInstalled = exporting::hookGuiScale(true);
+    if (!impl->mGuiScaleInstalled) {
+        getSelf().getLogger().warn(
+            "Unable to install the GUI scale override; exports will leave the UI scale to the game"
+        );
+    }
     if (!editor::graphics::hookSeekFreeze(true)) {
         getSelf().getLogger().warn("Unable to install the seek freeze hook; seeks will show catch-up frames");
     }
@@ -164,7 +172,7 @@ bool Playback::hook() {
     getEventListeners().emplace(
         ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientJoinLevelEvent>(
             [this](ll::event::ClientJoinLevelEvent& event) {
-                record::ChunkMutationBarrier::setActiveLevel(event.player().getLevel().asMultiPlayerLevel());
+                record::ChunkMutationBarrier::setActiveLevel(game::compat::asClientLevel(event.player().getLevel()));
                 replay::ReplaySession::getInstance().onLevelJoined(event.player());
                 refreshMode(event.player().getLevel());
             }
@@ -187,6 +195,7 @@ bool Playback::hook() {
 
 bool Playback::unhook() {
     if (!impl->mRuntimeInstalled) return true;
+    if (impl->mGuiScaleInstalled && !exporting::hookGuiScale(false)) return false;
     if (impl->mCameraRenderInstalled && !editor::graphics::hookCameraRender(false)) return false;
     if (!runtime::hookClientTick(false)) {
         if (impl->mCameraRenderInstalled) (void)editor::graphics::hookCameraRender(true);
@@ -259,6 +268,7 @@ bool Playback::unhook() {
     impl->mLevelId.clear();
     impl->mMode.store(PlaybackMode::Unknown);
     impl->mCameraRenderInstalled = false;
+    impl->mGuiScaleInstalled     = false;
     impl->mRuntimeInstalled      = false;
     return true;
 }

@@ -84,6 +84,7 @@ struct ProfileQuirks {
     bool                 bgfxFrameLayoutTrusted{true};
     bool                 requiresGuiScaleSync{false};
     bool                 usesGameAddressTable{false};
+    bool                 inBlockOverlayInlined{false};
     AudioDriverStrategy  audioDriver{AudioDriverStrategy::AutoOrWavWriter};
     OfflineClockStrategy offlineClock{OfflineClockStrategy::VanillaClock};
     PacketHookStrategy   packetHook{PacketHookStrategy::VtableSlotPatch};

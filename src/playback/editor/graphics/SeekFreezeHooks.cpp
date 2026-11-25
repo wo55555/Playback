@@ -7,6 +7,11 @@
 
 #include "ll/api/memory/Hook.h"
 
+// Earlier SDK I18nObserver templates need this complete before MinecraftGame's headers.
+#if __has_include("mc/platform/threading/Mutex.h")
+#include "mc/platform/threading/Mutex.h"
+#endif
+
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/game/MinecraftGame.h"
 #include "mc/util/Timer.h"

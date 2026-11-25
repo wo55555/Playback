@@ -6,6 +6,8 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/game/field/FieldAccess.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/generated/SdkExports.h"
 #include "playback/profiles/TargetProfile.h"
 
 #include "ll/api/memory/Hook.h"
@@ -221,11 +223,16 @@ LL_TYPE_INSTANCE_HOOK(
     (void)exporting::finishOfflineRenderSceneSubmission(entry, carriesScene);
 }
 
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D12_FLIP
+#define PLAYBACK_BGFX_D3D12_FLIP_TARGET &bgfx::d3d12::RendererContextD3D12::$flip
+#else
+#define PLAYBACK_BGFX_D3D12_FLIP_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D12Flip)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererFlipHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d12::RendererContextD3D12,
-    &bgfx::d3d12::RendererContextD3D12::$flip,
+    PLAYBACK_BGFX_D3D12_FLIP_TARGET,
     void
 ) {
     ActiveDetour    activeDetour;
@@ -258,12 +265,18 @@ LL_TYPE_INSTANCE_HOOK(
         }
     });
 }
+#undef PLAYBACK_BGFX_D3D12_FLIP_TARGET
 
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_FLIP
+#define PLAYBACK_BGFX_D3D11_FLIP_TARGET &bgfx::d3d11::RendererContextD3D11::$flip
+#else
+#define PLAYBACK_BGFX_D3D11_FLIP_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D11Flip)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererFlipD3D11Hook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    &bgfx::d3d11::RendererContextD3D11::$flip,
+    PLAYBACK_BGFX_D3D11_FLIP_TARGET,
     void
 ) {
     ActiveDetour    activeDetour;
@@ -374,11 +387,18 @@ LL_TYPE_INSTANCE_HOOK(
     return initialized;
 }
 
+#undef PLAYBACK_BGFX_D3D11_FLIP_TARGET
+
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_PRE_RESET
+#define PLAYBACK_BGFX_D3D11_PRE_RESET_TARGET &bgfx::d3d11::RendererContextD3D11::preReset
+#else
+#define PLAYBACK_BGFX_D3D11_PRE_RESET_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D11PreReset)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererD3D11PreResetHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    &bgfx::d3d11::RendererContextD3D11::preReset,
+    PLAYBACK_BGFX_D3D11_PRE_RESET_TARGET,
     void
 ) {
     ActiveRendererInitDetour activeDetour;
@@ -387,24 +407,36 @@ LL_TYPE_INSTANCE_HOOK(
     }
     origin();
 }
+#undef PLAYBACK_BGFX_D3D11_PRE_RESET_TARGET
 
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_POST_RESET
+#define PLAYBACK_BGFX_D3D11_POST_RESET_TARGET &bgfx::d3d11::RendererContextD3D11::postReset
+#else
+#define PLAYBACK_BGFX_D3D11_POST_RESET_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D11PostReset)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererD3D11PostResetHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    &bgfx::d3d11::RendererContextD3D11::postReset,
+    PLAYBACK_BGFX_D3D11_POST_RESET_TARGET,
     void
 ) {
     ActiveRendererInitDetour activeDetour;
     origin();
     if (!gRendererInitHookStopping.load(std::memory_order_acquire)) gImGuiRenderer.afterRendererReset();
 }
+#undef PLAYBACK_BGFX_D3D11_POST_RESET_TARGET
 
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
+#define PLAYBACK_BGFX_D3D11_SHUTDOWN_TARGET &bgfx::d3d11::RendererContextD3D11::shutdown
+#else
+#define PLAYBACK_BGFX_D3D11_SHUTDOWN_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D11Shutdown)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererD3D11ShutdownHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    &bgfx::d3d11::RendererContextD3D11::shutdown,
+    PLAYBACK_BGFX_D3D11_SHUTDOWN_TARGET,
     void
 ) {
     ActiveRendererInitDetour activeDetour;
@@ -413,12 +445,18 @@ LL_TYPE_INSTANCE_HOOK(
     }
     origin();
 }
+#undef PLAYBACK_BGFX_D3D11_SHUTDOWN_TARGET
 
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT
+#define PLAYBACK_BGFX_D3D11_INIT_TARGET &bgfx::d3d11::RendererContextD3D11::init
+#else
+#define PLAYBACK_BGFX_D3D11_INIT_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D11Init)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererD3D11InitHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    &bgfx::d3d11::RendererContextD3D11::init,
+    PLAYBACK_BGFX_D3D11_INIT_TARGET,
     bool,
     bgfx::Init const& init
 ) {

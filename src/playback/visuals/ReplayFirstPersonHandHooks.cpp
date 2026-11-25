@@ -3,11 +3,21 @@
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHandArm.h"
 #include "playback/Playback.h"
+#include "playback/game/compat/EntityCompat.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/generated/SdkExports.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/profiles/TargetProfile.h"
 
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
+#if PLAYBACK_SDK_HAS_MC_OPTION_REGISTRY_FULL
+#include "mc/client/options/IOptionRegistry.h"
+#elif __has_include("mc/client/options/IOptions.h")
+#include "mc/client/options/IOptions.h"
+#else
 #include "mc-external/IOptionRegistry.h"
+#endif
 #include "mc/client/game/ClientInputCallbacks.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/gui/controls/UIControl.h"
@@ -31,6 +41,7 @@
 #include "mc/entity/components/ActorRotationComponent.h"
 #include "mc/entity/components/ItemInUseComponent.h"
 #include "mc/entity/components/WalkDistComponent.h"
+#include "mc/entity/systems/VanillaOffsetSystem.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/ActorFlags.h"
 #include "mc/world/actor/BuiltInActorComponents.h"
@@ -40,7 +51,9 @@
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/actor/player/SerializedSkinImpl.h"
 #include "mc/world/actor/player/SerializedSkinRef.h"
-#include "mc/world/actor/provider/SynchedActorDataAccess.h"
+#if __has_include("mc/world/item/HandSlot.h")
+#include "mc/world/item/HandSlot.h"
+#endif
 #include "mc/world/item/ItemStack.h"
 
 
@@ -131,13 +144,39 @@ void syncRenderer(ItemInHandRenderer& renderer, Player& subject) {
     }
 
     // Old and current heights match so the native alpha cannot change the interpolated value.
-    renderer.mItem             = state.main.item;
-    renderer.mOffHandItem      = state.off.item;
-    renderer.mSlot             = state.main.slot;
-    renderer.mHeight           = mainHeight;
-    renderer.mOldHeight        = mainHeight;
-    renderer.mHeightOffHand    = offHeight;
-    renderer.mOldHeightOffHand = offHeight;
+    auto applyToRenderer = [&](auto& r) {
+        if constexpr (requires { r.mHandAnimationState; }) {
+            using RendererT = std::remove_cvref_t<decltype(r)>;
+            struct HandAnimation {
+                ItemStack item;
+                int       slot;
+                float     height;
+                float     oldHeight;
+            };
+            static_assert(sizeof(HandAnimation) == sizeof(typename RendererT::HandAnimationState));
+            auto handAnimation = [&](HandSlot hand) -> HandAnimation& {
+                return reinterpret_cast<HandAnimation&>((*r.mHandAnimationState)[hand]);
+            };
+            auto& main     = handAnimation(HandSlot::Mainhand);
+            auto& off      = handAnimation(HandSlot::Offhand);
+            main.item      = state.main.item;
+            main.slot      = state.main.slot;
+            main.height    = mainHeight;
+            main.oldHeight = mainHeight;
+            off.item       = state.off.item;
+            off.height     = offHeight;
+            off.oldHeight  = offHeight;
+        } else {
+            r.mItem             = state.main.item;
+            r.mOffHandItem      = state.off.item;
+            r.mSlot             = state.main.slot;
+            r.mHeight           = mainHeight;
+            r.mOldHeight        = mainHeight;
+            r.mHeightOffHand    = offHeight;
+            r.mOldHeightOffHand = offHeight;
+        }
+    };
+    applyToRenderer(renderer);
 }
 
 // The game's view-bobbing setting; the hand bob follows it like the native first-person view does.
@@ -268,8 +307,8 @@ public:
       mInvisible(subject.getStatusFlag(ActorFlags::Invisible)),
       mHiddenWhenInvisible(subject.getStatusFlag(ActorFlags::HiddenWhenInvisible)) {
         if (mOuter) {
-            SynchedActorDataAccess::setActorFlag(mSubject.getEntityContext(), ActorFlags::Invisible, false);
-            SynchedActorDataAccess::setActorFlag(mSubject.getEntityContext(), ActorFlags::HiddenWhenInvisible, false);
+            game::compat::setActorStatusFlag(mSubject, ActorFlags::Invisible, false);
+            game::compat::setActorStatusFlag(mSubject, ActorFlags::HiddenWhenInvisible, false);
 
             // The scope leaves the subject's movement in place; with bobbing off it must read as standing still.
             mStateVector = mSubject.mBuiltInComponents->mStateVectorComponent.get();
@@ -285,12 +324,8 @@ public:
         --gPassDepth;
         if (mOuter) {
             if (mStateVector) mStateVector->mPosDelta = mPosDelta;
-            SynchedActorDataAccess::setActorFlag(
-                mSubject.getEntityContext(),
-                ActorFlags::HiddenWhenInvisible,
-                mHiddenWhenInvisible
-            );
-            SynchedActorDataAccess::setActorFlag(mSubject.getEntityContext(), ActorFlags::Invisible, mInvisible);
+            game::compat::setActorStatusFlag(mSubject, ActorFlags::HiddenWhenInvisible, mHiddenWhenInvisible);
+            game::compat::setActorStatusFlag(mSubject, ActorFlags::Invisible, mInvisible);
         }
     }
 
@@ -323,7 +358,7 @@ LL_TYPE_INSTANCE_HOOK(HandGameTypeHook, ll::memory::HookPriority::High, Player, 
 class ScopedObserverGameType {
 public:
     ScopedObserverGameType(Player& observer, Player& subject)
-    : mComponent(observer.getEntityContext().tryGetComponent<ActorGameTypeComponent>()) {
+    : mComponent(observer.getEntityContext().tryGetComponent<ActorGameTypeComponent>().as_ptr()) {
         if (!mComponent) return;
         mSaved                = mComponent->mGameType;
         auto const type       = subject.getPlayerGameType();
@@ -351,14 +386,23 @@ public:
         mAttackAnim  = observer.mAttackAnim;
         mOAttackAnim = observer.mOAttackAnim;
         mSwingTime   = observer.mSwingTime;
-        mSwinging    = observer.mSwinging;
         mItemInUse   = observer.mItemInUse.get();
 
         observer.mAttackAnim  = static_cast<float>(subject.mAttackAnim);
         observer.mOAttackAnim = static_cast<float>(subject.mOAttackAnim);
         observer.mSwingTime   = static_cast<int>(subject.mSwingTime);
-        observer.mSwinging    = static_cast<bool>(subject.mSwinging);
         observer.mItemInUse   = subject.mItemInUse.get();
+
+        auto swapSwinging = [&](auto& obs, auto& sub) {
+            if constexpr (requires { obs.mSwingingHand; }) {
+                mSwingingHand     = obs.mSwingingHand;
+                obs.mSwingingHand = static_cast<decltype(mSwingingHand)>(sub.mSwingingHand);
+            } else {
+                mSwinging     = obs.mSwinging;
+                obs.mSwinging = static_cast<bool>(sub.mSwinging);
+            }
+        };
+        swapSwinging(observer, subject);
 
         auto& context = observer.getEntityContext();
         if (auto current = context.tryGetComponent<ItemInUseComponent>()) mSavedUse = *current;
@@ -373,8 +417,15 @@ public:
         mObserver.mAttackAnim  = mAttackAnim;
         mObserver.mOAttackAnim = mOAttackAnim;
         mObserver.mSwingTime   = mSwingTime;
-        mObserver.mSwinging    = mSwinging;
-        mObserver.mItemInUse   = mItemInUse;
+        auto restoreSwinging = [&](auto& obs) {
+            if constexpr (requires { obs.mSwingingHand; }) {
+                obs.mSwingingHand = mSwingingHand;
+            } else {
+                obs.mSwinging = mSwinging;
+            }
+        };
+        restoreSwinging(mObserver);
+        mObserver.mItemInUse = mItemInUse;
 
         auto& context = mObserver.getEntityContext();
         if (mSavedUse) context.getOrAddComponent<ItemInUseComponent>() = *mSavedUse;
@@ -390,9 +441,14 @@ private:
     float                             mOAttackAnim{};
     int                               mSwingTime{};
     bool                              mSwinging{};
+#if __has_include("mc/world/item/HandSlot.h")
+    std::optional<HandSlot>           mSwingingHand;
+#endif
     PlayerItemInUse                   mItemInUse;
     std::optional<ItemInUseComponent> mSavedUse;
 };
+
+#if PLAYBACK_SDK_HAS_MC_IN_GAME_SHOW_HAND
 LL_TYPE_INSTANCE_HOOK(
     HandShowHook,
     ll::memory::HookPriority::High,
@@ -403,12 +459,18 @@ LL_TYPE_INSTANCE_HOOK(
     auto const shown = origin();
     return shown || subjectPlayer() != nullptr;
 }
+#endif
 
+#if PLAYBACK_SDK_HAS_MC_IN_GAME_RENDER_ITEM_IN_HAND
+#define PLAYBACK_HAND_RENDER_TARGET &InGamePlayScreen::$_renderItemInHand
+#else
+#define PLAYBACK_HAND_RENDER_TARGET game::sym::resolveAddress(game::sym::keys::RenderItemInHand)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     HandItemInHandHook,
     ll::memory::HookPriority::High,
     InGamePlayScreen,
-    &InGamePlayScreen::$_renderItemInHand,
+    PLAYBACK_HAND_RENDER_TARGET,
     void,
     ScreenContext& screenContext,
     Player&        player
@@ -432,6 +494,28 @@ LL_TYPE_INSTANCE_HOOK(
     player.setOffhandSlot(savedOffhand);
 }
 
+#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_FP_3ARG
+LL_TYPE_INSTANCE_HOOK(
+    HandRenderFirstPersonHook,
+    ll::memory::HookPriority::High,
+    ItemInHandRenderer,
+    &ItemInHandRenderer::renderFirstPerson,
+    void,
+    BaseActorRenderContext& context,
+    Matrix const&           prevProj,
+    ItemContextFlags        itemFlags
+) {
+    auto* subject = subjectPlayer();
+    if (!subject) {
+        origin(context, prevProj, itemFlags);
+        return;
+    }
+    if (subjectSleepSuppressesHand()) return;
+    syncRenderer(*this, *subject);
+    ScopedHandPass pass(*subject);
+    origin(context, prevProj, itemFlags);
+}
+#else
 LL_TYPE_INSTANCE_HOOK(
     HandRenderFirstPersonHook,
     ll::memory::HookPriority::High,
@@ -451,7 +535,9 @@ LL_TYPE_INSTANCE_HOOK(
     ScopedHandPass pass(*subject);
     origin(context, itemFlags);
 }
+#endif
 
+#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_ATTACHABLES
 // Keeps the observer's renderer id resolvable in ActorRenderDispatcher for the first-person arm/attachable pass.
 // ClientSkinSystem registers persona skins under a session-local id asynchronously on the subject actor; if the
 // observer still holds the recorded id (or the skin is still loading), _renderFirstPersonHandsAndAttachables bails
@@ -465,8 +551,8 @@ public:
 
         bool const subjectHasRenderer = dispatcher->getRenderer(*subject) != nullptr;
         if (subjectHasRenderer && player.mActorRendererId.get() != subject->mActorRendererId.get()
-            && subject->getSkin().mSkinImpl) {
-            player.updateSkin(subject->getSkin(), static_cast<int>(subject->getClientSubId()));
+            && subject->mSkin.get() && subject->mSkin.get()->mSkinImpl) {
+            player.updateSkin(*subject->mSkin.get(), static_cast<int>(subject->getClientSubId()));
             player.mFirstPersonAnimationComponent.reset();
         }
 
@@ -504,7 +590,9 @@ LL_TYPE_INSTANCE_HOOK(
     ScopedObserverHandRenderer rendererGuard(context, target, subjectPlayer());
     origin(context, target);
 }
+#endif
 
+#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_MAINHAND_ITEM
 LL_TYPE_INSTANCE_HOOK(
     HandMainHandHook,
     ll::memory::HookPriority::High,
@@ -558,7 +646,9 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     origin(context, handPlayer(player), itemFlags);
 }
+#endif
 
+#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_OFFHAND_ITEM
 LL_TYPE_INSTANCE_HOOK(
     HandOffhandItemHook,
     ll::memory::HookPriority::High,
@@ -571,6 +661,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     origin(context, handPlayer(player), itemFlags);
 }
+#endif
 
 LL_TYPE_INSTANCE_HOOK(
     HandMiniMapHook,
@@ -698,22 +789,42 @@ std::vector<uintptr_t> directCallees(uintptr_t function) {
 bool isOverlayCaller(void* returnAddress) {
     static uintptr_t const levelPrep =
         reinterpret_cast<uintptr_t>(ll::memory::resolveIdentifier(&InGamePlayScreen::$_renderLevelPrep));
+#if PLAYBACK_SDK_HAS_MC_IN_GAME_SHOULD_RENDER_FP
     static uintptr_t const firstPersonObjects =
         reinterpret_cast<uintptr_t>(ll::memory::resolveIdentifier(&InGamePlayScreen::$_shouldRenderFirstPersonObjects));
-    static std::vector<uintptr_t> const levelPrepCallees = directCallees(levelPrep);
-    auto const                          start            = functionStart(reinterpret_cast<uintptr_t>(returnAddress));
+#else
+    static uintptr_t const firstPersonObjects =
+        game::sym::resolveAddress(game::sym::keys::ShouldRenderFirstPersonObjects);
+#endif
+    auto const start = functionStart(reinterpret_cast<uintptr_t>(returnAddress));
     if (start == 0) return false;
     if (start == levelPrep || start == firstPersonObjects) return true;
+    if (profiles::activeTargetProfile().quirks.inBlockOverlayInlined) return false;
+    static std::vector<uintptr_t> const levelPrepCallees = directCallees(levelPrep);
     return std::binary_search(levelPrepCallees.begin(), levelPrepCallees.end(), start);
+}
+
+bool isPlayerScoping(Player const& player) {
+#if PLAYBACK_SDK_HAS_MC_PLAYER_IS_SCOPING
+    return player.isScoping();
+#else
+    static auto const fn = game::sym::resolveMember<bool (Player::*)() const>(game::sym::keys::PlayerIsScoping);
+    return fn && (player.*fn)();
+#endif
 }
 
 // Follow mode parks the observer on the subject, so only the overlays are redirected; the render list and name tags
 // keep the observer.
+#if PLAYBACK_SDK_HAS_MC_CLIENT_GET_CAMERA_TARGET
+#define PLAYBACK_CAMERA_TARGET_HOOK_TARGET &ClientInstance::$getCameraTargetActor
+#else
+#define PLAYBACK_CAMERA_TARGET_HOOK_TARGET game::sym::resolveAddress(game::sym::keys::GetCameraTargetActor)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     CameraTargetHook,
     ll::memory::HookPriority::High,
     ClientInstance,
-    &ClientInstance::$getCameraTargetActor,
+    PLAYBACK_CAMERA_TARGET_HOOK_TARGET,
     Actor*
 ) {
     auto* actor = origin();
@@ -723,14 +834,14 @@ LL_TYPE_INSTANCE_HOOK(
     // The scope overlay reads LocalPlayer-only members, which a remote subject lacks; it follows the observer via
     // isScoping.
     bool const usingItem = !subject->mItemInUse->mItem->isNull();
-    return !subject->isScoping() && !usingItem ? subject : actor;
+    return !isPlayerScoping(*subject) && !usingItem ? subject : actor;
 }
 
 // Vanilla darkens a sleeping player's screen with PlayerSleepFadeEffectSystem::Fade, which runs the registry-context
 // CameraFadeEffectComponent animation: a full-screen quad of colour (16, 16, 32) / 255 whose alpha rises linearly from
 // 0 to 0.863 over 5 s and holds while the player sleeps; PlayerSleepFadeEffectSystem::Wakeup clears it instantly.
 // The observer never sleeps, so that component stays idle during a replay. The recorded sleep ticks drive the same
-// curve here, drawn as a full-screen fill from the HUD vignette pass (1.26.20.04).
+// curve here, drawn as a full-screen fill from the HUD vignette pass.
 constexpr float SleepFadeSeconds  = 5.0f;
 constexpr float SleepFadeTargetA  = 0.863f;
 constexpr float SleepFadeTickRate = 20.0f;
@@ -738,11 +849,16 @@ constexpr float SleepFadeRed      = 16.0f / 255.0f;
 constexpr float SleepFadeGreen    = 16.0f / 255.0f;
 constexpr float SleepFadeBlue     = 32.0f / 255.0f;
 
+#if PLAYBACK_SDK_HAS_MC_HUD_VIGNETTE_RENDER
+#define PLAYBACK_SLEEP_VIGNETTE_TARGET &HudVignetteRenderer::$render
+#else
+#define PLAYBACK_SLEEP_VIGNETTE_TARGET game::sym::resolveAddress(game::sym::keys::HudVignetteRender)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     SleepVignetteHook,
     ll::memory::HookPriority::High,
     HudVignetteRenderer,
-    &HudVignetteRenderer::$render,
+    PLAYBACK_SLEEP_VIGNETTE_TARGET,
     void,
     MinecraftUIRenderContext& renderContext,
     IClientInstance&          client,
@@ -759,11 +875,18 @@ LL_TYPE_INSTANCE_HOOK(
             std::clamp(replaySubjectSleepTicks() / (SleepFadeSeconds * SleepFadeTickRate), 0.0f, 1.0f);
         float const alpha = SleepFadeTargetA * progress;
         if (alpha > 0.0f) {
-            RectangleArea area{};
-            area._x0 = 0.0f;
-            area._x1 = w;
-            area._y0 = 0.0f;
-            area._y1 = h;
+            auto const area = [&]<typename Rect>(std::type_identity<Rect>) {
+                if constexpr (requires { Rect{0.0f, 0.0f, w, h, false}; }) {
+                    return Rect{0.0f, 0.0f, w, h, false};
+                } else {
+                    Rect r{};
+                    r._x0 = 0.0f;
+                    r._x1 = w;
+                    r._y0 = 0.0f;
+                    r._y1 = h;
+                    return r;
+                }
+            }(std::type_identity<RectangleArea>{});
             renderContext.fillRectangle(area, mce::Color(SleepFadeRed, SleepFadeGreen, SleepFadeBlue, 1.0f), alpha);
         }
     }
@@ -783,11 +906,22 @@ LL_TYPE_STATIC_HOOK(
     origin(client);
 }
 
-LL_TYPE_INSTANCE_HOOK(PlayerIsScopingHook, ll::memory::HookPriority::High, Player, &Player::isScoping, bool) {
+#if PLAYBACK_SDK_HAS_MC_PLAYER_IS_SCOPING
+#define PLAYBACK_PLAYER_IS_SCOPING_TARGET &Player::isScoping
+#else
+#define PLAYBACK_PLAYER_IS_SCOPING_TARGET game::sym::resolveAddress(game::sym::keys::PlayerIsScoping)
+#endif
+LL_TYPE_INSTANCE_HOOK(
+    PlayerIsScopingHook,
+    ll::memory::HookPriority::High,
+    Player,
+    PLAYBACK_PLAYER_IS_SCOPING_TARGET,
+    bool
+) {
     bool const scoping = origin();
     if (!isLocalPlayer()) return scoping;
     auto* subject = subjectPlayer();
-    return scoping || !subject || subject == this ? scoping : subject->isScoping();
+    return scoping || !subject || subject == this ? scoping : isPlayerScoping(*subject);
 }
 
 // Vanilla grows the distortion 0.0066667 per tick while nausea lasts over 60 ticks and fades it 0.05 per tick.
@@ -842,11 +976,16 @@ void resetWarp() {
 
 // The distortion reads the observer's own effects, which have none; follow mode feeds it the subject's nausea.
 // A portal uses the same data at 20 per tick; nausea, when it is warping, stays at 7 and hides the purple screen.
+#if PLAYBACK_SDK_HAS_MC_VANILLA_CAMERA_PORTAL_DATA
+#define PLAYBACK_PORTAL_DATA_TARGET &VanillaCameraAPI::$tryGetPortalData
+#else
+#define PLAYBACK_PORTAL_DATA_TARGET game::sym::resolveAddress(game::sym::keys::TryGetPortalData)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     PortalDataHook,
     ll::memory::HookPriority::High,
     VanillaCameraAPI,
-    &VanillaCameraAPI::$tryGetPortalData,
+    PLAYBACK_PORTAL_DATA_TARGET,
     std::optional<IVanillaCameraAPI::PortalData>
 ) {
     auto       data   = origin();
@@ -910,6 +1049,28 @@ struct ScopedObserverOverlay {
 thread_local bool   gOverlaySample = false;
 thread_local Actor* gOverlayLocal  = nullptr;
 
+// On 26.50+, the observer's own render offset sits on a block face and the overlay strobes, so the pass samples the
+// subject.
+#if PLAYBACK_SDK_HAS_MC_VANILLA_OFFSET_GET_CAM_POS
+#define PLAYBACK_OVERLAY_EYE_SAMPLE_TARGET &VanillaOffsetSystem::getCameraPosition
+#else
+#define PLAYBACK_OVERLAY_EYE_SAMPLE_TARGET game::sym::resolveAddress(game::sym::keys::GetCameraPosition)
+#endif
+LL_TYPE_STATIC_HOOK(
+    OverlayEyeSampleHook,
+    ll::memory::HookPriority::High,
+    VanillaOffsetSystem,
+    PLAYBACK_OVERLAY_EYE_SAMPLE_TARGET,
+    Vec3,
+    Actor const& actor,
+    float        alpha
+) {
+    if (gOverlaySample && &actor == gOverlayLocal) {
+        if (auto* subject = subjectPlayer()) return origin(*subject, alpha);
+    }
+    return origin(actor, alpha);
+}
+
 struct ScopedOverlaySample {
     explicit ScopedOverlaySample(Actor* local) {
         gOverlayLocal  = local;
@@ -923,20 +1084,36 @@ struct ScopedOverlaySample {
 };
 
 // The flame quads call Actor::isOnFire on the camera actor. The observer is never burning; the subject is.
-LL_TYPE_INSTANCE_HOOK(OverlayOnFireHook, ll::memory::HookPriority::High, Actor, &Actor::$isOnFire, bool) {
+#if PLAYBACK_SDK_HAS_MC_ACTOR_DOLLAR_IS_ON_FIRE
+#define PLAYBACK_OVERLAY_ON_FIRE_TARGET &Actor::$isOnFire
+#else
+#define PLAYBACK_OVERLAY_ON_FIRE_TARGET game::sym::resolveAddress(game::sym::keys::ActorIsOnFire)
+#endif
+LL_TYPE_INSTANCE_HOOK(
+    OverlayOnFireHook,
+    ll::memory::HookPriority::High,
+    Actor,
+    PLAYBACK_OVERLAY_ON_FIRE_TARGET,
+    bool
+) {
     if (gOverlaySample && this == gOverlayLocal) {
         if (auto* subject = subjectPlayer(); subject && static_cast<Actor*>(subject) != this)
-            return subject->isOnFire();
+            return game::compat::isActorOnFire(*subject);
     }
     return origin();
 }
 
 // The purple warp and the flames draw here. Redirecting its actor would read past a remote player.
+#if PLAYBACK_SDK_HAS_MC_IN_GAME_RENDER_TRANS_FP3D
+#define PLAYBACK_TRANSPARENT_OVERLAY_TARGET &InGamePlayScreen::$_renderTransparentFirstPerson3DObjects
+#else
+#define PLAYBACK_TRANSPARENT_OVERLAY_TARGET game::sym::resolveAddress(game::sym::keys::RenderTransparentFirstPerson3DObjects)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     TransparentOverlayHook,
     ll::memory::HookPriority::High,
     InGamePlayScreen,
-    &InGamePlayScreen::$_renderTransparentFirstPerson3DObjects,
+    PLAYBACK_TRANSPARENT_OVERLAY_TARGET,
     void,
     ScreenContext& screenContext,
     LevelRenderer& levelRenderer
@@ -997,16 +1174,24 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
         if (installed) return;
         gHeights.reset();
         slots = {
+#if PLAYBACK_SDK_HAS_MC_IN_GAME_SHOW_HAND
             makeSlot<HandShowHook>("showHand"),
+#endif
             makeSlot<HandGameTypeHook>("gameType"),
             makeSlot<HandItemInHandHook>("itemInHand"),
             makeSlot<HandRenderFirstPersonHook>("renderFirstPerson"),
+#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_ATTACHABLES
             makeSlot<HandHandsHook>("hands"),
+#endif
+#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_MAINHAND_ITEM
             makeSlot<HandMainHandHook>("mainHand"),
             makeSlot<HandOffhandHook>("offhand"),
             makeSlot<HandShouldRenderOffhandHook>("shouldRenderOffhand"),
             makeSlot<HandMainhandItemHook>("mainhandItem"),
+#endif
+#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_OFFHAND_ITEM
             makeSlot<HandOffhandItemHook>("offhandItem"),
+#endif
             makeSlot<HandMiniMapHook>("miniMap"),
             makeSlot<CameraTargetHook>("cameraTarget"),
             makeSlot<BobViewHook>("bobView"),
@@ -1017,6 +1202,9 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
             makeSlot<SleepVignetteHook>("sleepVignette"),
             makeSlot<TogglePerspectiveHook>("togglePerspective"),
         };
+        if (profiles::activeTargetProfile().quirks.inBlockOverlayInlined) {
+            slots.push_back(makeSlot<OverlayEyeSampleHook>("eyeSample"));
+        }
         bool       complete = true;
         auto const begin    = std::chrono::steady_clock::now();
         for (auto& slot : slots) {

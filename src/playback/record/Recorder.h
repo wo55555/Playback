@@ -6,12 +6,13 @@
 #include "playback/utils/container/LinkedHashMap.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
+#include "playback/game/compat/DimensionCompat.h"
+
 #include "mc/legacy/ActorRuntimeID.h"
 #include "mc/legacy/ActorUniqueID.h"
 #include "mc/platform/UUID.h"
 #include "mc/world/item/ItemStack.h"
 #include "mc/world/level/ChunkPos.h"
-#include "mc/world/level/dimension/DimensionType.h"
 
 #include "ll/api/thread/ThreadPoolExecutor.h"
 
@@ -103,6 +104,10 @@ struct PlaybackMeta {
     [[nodiscard]] static std::string currentGameVersion();
     [[nodiscard]] bool               isCompatibleWithRuntime() const;
 };
+
+// Identity assigned to the synthetic recorded-local-player entity, shared with ReplaySession so
+// packet fields referencing the real local player's ActorUniqueID can be remapped consistently.
+inline constexpr ActorUniqueID RecordedPlayerUniqueId{std::numeric_limits<int64_t>::max() - 1024};
 
 class Recorder {
 private:

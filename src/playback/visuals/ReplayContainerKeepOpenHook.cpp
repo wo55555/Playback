@@ -1,6 +1,8 @@
 #include "ReplayContainerKeepOpenHook.h"
 
 #include "playback/Playback.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/generated/SdkExports.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/gui/screens/controllers/ContainerScreenController.h"
@@ -20,11 +22,16 @@ bool                  gHooked    = false;
 // The replay observer is a spectator, so the validity check of every container screen controller (chest, barrel,
 // furnace, dispenser, ...) fails on its first tick and the controller requests to leave. While enabled, a failed
 // check is turned into a pass so the previewed screen stays up for the recorded interval.
+#if PLAYBACK_SDK_HAS_MC_CONTAINER_IS_STILL_VALID
+#define PLAYBACK_CONTAINER_STILL_VALID_TARGET &ContainerScreenController::$_isStillValid
+#else
+#define PLAYBACK_CONTAINER_STILL_VALID_TARGET game::sym::resolveAddress(game::sym::keys::ContainerScreenIsStillValid)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     ContainerStillValidHook,
     ll::memory::HookPriority::High,
     ContainerScreenController,
-    &ContainerScreenController::$_isStillValid,
+    PLAYBACK_CONTAINER_STILL_VALID_TARGET,
     bool
 ) {
     bool const valid = origin();
@@ -44,7 +51,11 @@ void install() {
         return;
     }
     gHooked = true;
+#if PLAYBACK_SDK_HAS_MC_CONTAINER_IS_STILL_VALID
     auto const target = reinterpret_cast<uintptr_t>(ll::memory::toFuncPtr(&ContainerScreenController::$_isStillValid));
+#else
+    auto const target = game::sym::resolveAddress(game::sym::keys::ContainerScreenIsStillValid);
+#endif
     logger.info(
         "containerKeepOpen hook installed rva=0x{:X}",
         target - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))

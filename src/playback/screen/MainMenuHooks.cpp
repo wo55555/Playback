@@ -1,6 +1,7 @@
 ﻿#include "MainMenuHooks.h"
 
 #include "playback/editor/ReplayUI.h"
+#include "playback/generated/SdkExports.h"
 #include "playback/replay/ReplaySession.h"
 
 #include "ll/api/memory/Hook.h"
@@ -48,6 +49,7 @@ LL_TYPE_INSTANCE_HOOK(
     ensureEvents(*this);
 }
 
+#if PLAYBACK_SDK_HAS_MC_START_MENU_REGISTER_EVENTS
 LL_TYPE_INSTANCE_HOOK(
     StartMenuEventsHook,
     ll::memory::HookPriority::Normal,
@@ -58,6 +60,19 @@ LL_TYPE_INSTANCE_HOOK(
     origin();
     ensureEvents(*this);
 }
+#else
+// 26.40+ inlined _registerEventHandlers into StartMenuScreenController's constructor; hook $onCreation instead.
+LL_TYPE_INSTANCE_HOOK(
+    StartMenuEventsHook,
+    ll::memory::HookPriority::Normal,
+    StartMenuScreenController,
+    &StartMenuScreenController::$onCreation,
+    void
+) {
+    origin();
+    ensureEvents(*this);
+}
+#endif
 
 LL_TYPE_INSTANCE_HOOK(
     StartMenuTickHook,

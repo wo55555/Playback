@@ -1,6 +1,8 @@
 ﻿#include "Recorder.h"
 
 #include "playback/Playback.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/generated/SdkExports.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/replay/ReplaySession.h"
 
@@ -14,20 +16,23 @@
 #include "mc/client/renderer/game/LevelRendererPlayer.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/network/IPacketHandlerDispatcher.h"
+#include "mc/network/MinecraftPacketIds.h"
+#include "mc/network/MinecraftPackets.h"
 #include "mc/network/NetEventCallback.h"
 #include "mc/network/NetworkIdentifier.h"
 #include "mc/network/Packet.h"
 #include "mc/network/ServerNetworkHandler.h"
+#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
 #include "mc/network/packet/CorrectPlayerMovePredictionPacket.h"
+#include "mc/network/packet/MovePlayerPacket.h"
+#endif
 #include "mc/network/packet/InventoryContentPacket.h"
 #include "mc/network/packet/InventorySlotPacket.h"
 #include "mc/network/packet/ItemData.h"
 #include "mc/network/packet/ItemRegistryPacket.h"
 #include "mc/network/packet/LevelChunkPacket.h"
 #include "mc/network/packet/LevelSoundEventPacket.h"
-#include "mc/network/packet/LevelSoundEventPacketPayload.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
-#include "mc/network/packet/MovePlayerPacket.h"
 #include "mc/network/packet/PlayerHotbarPacket.h"
 #include "mc/network/packet/ResourcePackStackPacket.h"
 #include "mc/network/packet/ResourcePacksInfoPacket.h"
@@ -35,12 +40,20 @@
 #include "mc/network/packet/StartGamePacket.h"
 #include "mc/network/packet/SubChunkPacket.h"
 #include "mc/platform/brstd/function_ref.h"
+#if PLAYBACK_SDK_HAS_MC_SOUND_EVENT_ID_PARAM
+#include "mc/sound/SoundEventIdentifier.h"
+#endif
+#include "mc/world/actor/ActorDefinitionIdentifier.h"
 #include "mc/world/actor/ActorSoundIdentifier.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/LevelSoundManager.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/block/BlockType.h"
 #include "mc/world/level/block/registry/BlockTypeRegistry.h"
+#if !PLAYBACK_SDK_HAS_MC_CLIENT_ON_CHUNK_HANDLED
+#include "mc/world/level/chunk/ChunkSource.h"
+#include "mc/world/level/chunk/LevelChunk.h"
+#endif
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionArguments.h"
 #include "mc/world/level/dimension/end/TheEndDimension.h"
@@ -67,8 +80,10 @@ struct NetworkHookState {
     bool levelChunk{};
     bool subChunk{};
     bool setTime{};
+#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
     bool correctPlayerMovePrediction{};
     bool movePlayer{};
+#endif
     bool resourcePacksInfo{};
     bool resourcePackStack{};
     bool startGame{};
@@ -263,6 +278,7 @@ LL_TYPE_INSTANCE_HOOK(
     origin(source, packet);
 }
 
+#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
 // The integrated server runs an empty void world without recorded terrain or movement inputs, so its movement
 // reconciliation packets inject DynamicRenderOffsetComponent onto the observer and push the first-person camera into
 // nearby blocks.
@@ -298,6 +314,7 @@ LL_TYPE_INSTANCE_HOOK(
     }
     origin(source, packet);
 }
+#endif
 
 // The replay world's own server keeps resyncing the observer's inventory, which overwrites the HUD the replay shows.
 // Only recorded (injected) inventory packets may reach the observer while the replay world is isolated.
@@ -412,6 +429,7 @@ LL_TYPE_INSTANCE_HOOK(
     origin(finalizer);
 }
 
+#if PLAYBACK_SDK_HAS_MC_CLIENT_ON_CHUNK_HANDLED
 LL_TYPE_INSTANCE_HOOK(
     PlaybackChunkHandleCompletedHook,
     ll::memory::HookPriority::Normal,
@@ -432,6 +450,31 @@ LL_TYPE_INSTANCE_HOOK(
     }
     replay::ReplaySession::getInstance().onLevelChunkHandled(pos, dimension);
 }
+#else
+// 26.40+ inlines network completion; observe the dimension's loaded-column lifecycle instead.
+LL_TYPE_INSTANCE_HOOK(
+    PlaybackChunkHandleCompletedHook,
+    ll::memory::HookPriority::Normal,
+    Dimension,
+    &Dimension::$onChunkLoaded,
+    void,
+    ChunkSource& source,
+    LevelChunk&  levelChunk
+) {
+    origin(source, levelChunk);
+    auto const& pos = *levelChunk.mPosition;
+    // `this` points at the LevelListener base here, so the chunk's own back-reference is the usable Dimension.
+    Dimension const& dimension = levelChunk.mDimension;
+    try {
+        Recorder::getInstance().recordCompletedChunk(pos, dimension);
+    } catch (std::exception const& exception) {
+        getLogger().warn("Unable to capture completed chunk ({}, {}): {}", pos.x, pos.z, exception.what());
+    } catch (...) {
+        getLogger().warn("Unable to capture completed chunk ({}, {})", pos.x, pos.z);
+    }
+    replay::ReplaySession::getInstance().onLevelChunkHandled(pos, dimension);
+}
+#endif
 
 // The renderer smooths the FOV per frame (option FOV times the sprint/potion modifier); the final value is what replays
 // need.
@@ -462,8 +505,73 @@ LL_TYPE_INSTANCE_HOOK(
     Recorder::getInstance().recordLocalViewFrame(partialTick);
 }
 
+namespace {
+
+template <typename SoundType>
+void recordSynthesizedSoundEvent(
+    SoundType const&            type,
+    Vec3 const&                 pos,
+    int                         data,
+    ActorSoundIdentifier const& actor,
+    bool                        isGlobal,
+    std::optional<Vec3> const&  fireAtPosition
+) {
+    auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::LevelSoundEvent);
+    if (!packet) return;
+    auto&                            sound      = static_cast<LevelSoundEventPacket&>(*packet);
+    ActorDefinitionIdentifier const& definition = actor.mIdentifier;
+    sound.mActorIdentifier                      = definition.mCanonicalName->getString();
+    sound.mActor                                = actor.mActorId;
+    auto applySoundFields = [&](auto& pkt) {
+        if constexpr (requires { pkt.mSoundEvent->mSound; }) {
+            pkt.mSoundEvent->mSound = type;
+        } else {
+            pkt.mEventId = type;
+        }
+        pkt.mPos      = pos;
+        pkt.mData     = data;
+        pkt.mIsGlobal = isGlobal;
+        pkt.mIsBaby   = actor.mIsBaby;
+        if constexpr (requires { pkt.mFireAtPosition; }) {
+            pkt.mFireAtPosition = fireAtPosition;
+        }
+    };
+    applySoundFields(sound);
+    Recorder::getInstance().recordGamePacket(sound);
+}
+
+} // namespace
+
 // The client plays the local player's predicted sounds (hits, landing, strong attacks) itself, and the server sends
 // them to every other player only, so they never arrive as packets.
+#if PLAYBACK_SDK_HAS_MC_SOUND_EVENT_ID_PARAM
+#if PLAYBACK_SDK_HAS_MC_PLAY_PREDICTIVE_SYNC_SOUND
+#define PLAYBACK_PREDICTED_SOUND_TARGET &LevelSoundManager::playPredictiveSynchronizedSound
+#else
+#define PLAYBACK_PREDICTED_SOUND_TARGET game::sym::resolveAddress(game::sym::keys::PlayPredictiveSynchronizedSound)
+#endif
+LL_TYPE_INSTANCE_HOOK(
+    PlaybackPredictedSoundHook,
+    ll::memory::HookPriority::Normal,
+    LevelSoundManager,
+    PLAYBACK_PREDICTED_SOUND_TARGET,
+    void,
+    IDimension&                 dimension,
+    SoundEventIdentifier const& soundEvent,
+    Vec3 const&                 pos,
+    Player*                     targetPlayer,
+    int                         data,
+    ActorSoundIdentifier const& actor,
+    bool                        isGlobal,
+    std::optional<Vec3> const&  fireAtPosition
+) {
+    origin(dimension, soundEvent, pos, targetPlayer, data, actor, isGlobal, fireAtPosition);
+    auto& recorder = Recorder::getInstance();
+    if (!mIsClientSide || !recorder.isActive() || recorder.isPaused()) return;
+    recordSynthesizedSoundEvent(soundEvent.mSound, pos, data, actor, isGlobal, fireAtPosition);
+}
+#undef PLAYBACK_PREDICTED_SOUND_TARGET
+#elif PLAYBACK_SDK_HAS_MC_SOUND_FIRE_AT_POS
 LL_TYPE_INSTANCE_HOOK(
     PlaybackPredictedSoundHook,
     ll::memory::HookPriority::Normal,
@@ -482,10 +590,29 @@ LL_TYPE_INSTANCE_HOOK(
     origin(dimension, type, pos, targetPlayer, data, actor, isGlobal, fireAtPosition);
     auto& recorder = Recorder::getInstance();
     if (!mIsClientSide || !recorder.isActive() || recorder.isPaused()) return;
-    recorder.recordGamePacket(
-        LevelSoundEventPacket(LevelSoundEventPacketPayload(type, pos, data, actor, isGlobal, fireAtPosition))
-    );
+    recordSynthesizedSoundEvent(type, pos, data, actor, isGlobal, fireAtPosition);
 }
+#else
+LL_TYPE_INSTANCE_HOOK(
+    PlaybackPredictedSoundHook,
+    ll::memory::HookPriority::Normal,
+    LevelSoundManager,
+    &LevelSoundManager::playPredictiveSynchronizedSound,
+    void,
+    IDimension&                          dimension,
+    SharedTypes::Legacy::LevelSoundEvent type,
+    Vec3 const&                          pos,
+    Player*                              targetPlayer,
+    int                                  data,
+    ActorSoundIdentifier const&          actor,
+    bool                                 isGlobal
+) {
+    origin(dimension, type, pos, targetPlayer, data, actor, isGlobal);
+    auto& recorder = Recorder::getInstance();
+    if (!mIsClientSide || !recorder.isActive() || recorder.isPaused()) return;
+    recordSynthesizedSoundEvent(type, pos, data, actor, isGlobal, std::nullopt);
+}
+#endif
 
 using DimensionSoundFn = void (Level::*)(
     DimensionType,
@@ -519,9 +646,7 @@ LL_TYPE_INSTANCE_HOOK(
     origin(dimension, type, pos, data, actor, isGlobal);
     auto& recorder = Recorder::getInstance();
     if (!recorder.isActive() || recorder.isPaused()) return;
-    recorder.recordGamePacket(
-        LevelSoundEventPacket(LevelSoundEventPacketPayload(type, pos, data, actor, isGlobal, std::nullopt))
-    );
+    recordSynthesizedSoundEvent(type, pos, data, actor, isGlobal, std::nullopt);
 }
 
 namespace {
@@ -549,8 +674,8 @@ void** dispatcherVtable(IPacketHandlerDispatcher const* dispatcher) {
 }
 
 // Pausing every thread can catch one holding the heap lock, so the slot is swapped in place.
-void setDispatchSlot(void** vtable, void* function) {
-    auto* const slot = &vtable[PacketDispatchSlot];
+void setVtableSlot(void** vtable, size_t index, void* function) {
+    auto* const slot = &vtable[index];
     DWORD       protection{};
     if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &protection)) return;
     std::atomic_ref(*slot).store(function, std::memory_order_release);
@@ -591,6 +716,16 @@ void dispatchPacket(
         return;
     }
     if (auto& replaySession = ReplaySession::getInstance(); replaySession.isIsolatingReplayWorld()) {
+#if !PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
+        if (packet->getId() == MinecraftPacketIds::CorrectPlayerMovePredictionPacket
+            && !replaySession.isInjectingPacket(packet.get())) {
+            return;
+        }
+        if (packet->getId() == MinecraftPacketIds::MovePlayer && replaySession.hasJoinedReplayWorld()
+            && !replaySession.isDimensionTransitionPending() && !replaySession.isInjectingPacket(packet.get())) {
+            return;
+        }
+#endif
         // The server's own table carries the data-driven item versions and components (icons) that a table rebuilt
         // from the client registry loses. The client builds its registry from the first table only, so during replay
         // the local world's table is swapped for the recorded one.
@@ -613,8 +748,8 @@ void dispatchPacket(
     recorder.recordHandledPacket(*received);
 }
 
-// Mods load before the game can create packets, so each dispatcher is wrapped when its first packet is read, which
-// precedes that packet's dispatch on the same thread.
+// Mods load before the game can create packets, so each dispatcher is wrapped when its first packet is read/created,
+// which precedes that packet's dispatch on the same thread.
 void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
     if (!dispatcher) return;
     auto** const vtable = dispatcherVtable(dispatcher);
@@ -624,7 +759,7 @@ void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
     std::unique_lock lock(dispatchers.mutex);
     if (vtable[PacketDispatchSlot] == detour) return;
     dispatchers.originals[vtable] = reinterpret_cast<PacketDispatchFn>(vtable[PacketDispatchSlot]);
-    setDispatchSlot(vtable, detour);
+    setVtableSlot(vtable, PacketDispatchSlot, detour);
 }
 
 void unwrapDispatchers() {
@@ -633,11 +768,12 @@ void unwrapDispatchers() {
     // A slot another mod has since taken keeps its chain.
     for (auto const& [vtable, original] : dispatchers.originals) {
         if (vtable[PacketDispatchSlot] == reinterpret_cast<void*>(&dispatchPacket)) {
-            setDispatchSlot(vtable, reinterpret_cast<void*>(original));
+            setVtableSlot(vtable, PacketDispatchSlot, reinterpret_cast<void*>(original));
         }
     }
 }
 
+#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
 LL_TYPE_INSTANCE_HOOK(
     PlaybackPacketReadHook,
     ll::memory::HookPriority::Normal,
@@ -657,6 +793,84 @@ LL_TYPE_INSTANCE_HOOK(
     }
     return result;
 }
+#else
+// The client reads each received packet through Packet::read(ReadOnlyBinaryStream&, cereal::ReflectionCtx const&),
+// then dispatches it on the same thread. Member functions return their result through a pointer passed after this.
+using PacketReadFn = Bedrock::Result<void>* (*)(Packet*,
+                                                Bedrock::Result<void>*,
+                                                ReadOnlyBinaryStream&,
+                                                cereal::ReflectionCtx const&);
+
+constexpr size_t PacketReadSlot = 9;
+
+// Entries are never erased, so a read already past its lookup can still call its original.
+struct PacketReaders {
+    std::shared_mutex                        mutex;
+    std::unordered_map<void**, PacketReadFn> originals;
+};
+
+PacketReaders& packetReaders() {
+    static PacketReaders readers;
+    return readers;
+}
+
+Bedrock::Result<void>* readPacket(
+    Packet*                      packet,
+    Bedrock::Result<void>*       result,
+    ReadOnlyBinaryStream&        stream,
+    cereal::ReflectionCtx const& reflectionCtx
+) {
+    PacketReadFn original;
+    {
+        auto&            readers = packetReaders();
+        std::shared_lock lock(readers.mutex);
+        original = readers.originals.at(*reinterpret_cast<void** const*>(packet));
+    }
+    auto const begin = stream.mReadPointer;
+    original(packet, result, stream, reflectionCtx);
+    if (*result) {
+        gReadPacket.packet = packet;
+        gReadPacket.bytes.assign(stream.mView.data() + begin, stream.mReadPointer - begin);
+    }
+    return result;
+}
+
+void wrapReader(Packet const& packet) {
+    auto** const vtable = *reinterpret_cast<void** const*>(&packet);
+    auto* const  detour = reinterpret_cast<void*>(&readPacket);
+    if (std::atomic_ref(vtable[PacketReadSlot]).load(std::memory_order_acquire) == detour) return;
+    auto&            readers = packetReaders();
+    std::unique_lock lock(readers.mutex);
+    if (vtable[PacketReadSlot] == detour) return;
+    readers.originals[vtable] = reinterpret_cast<PacketReadFn>(vtable[PacketReadSlot]);
+    setVtableSlot(vtable, PacketReadSlot, detour);
+}
+
+void unwrapReaders() {
+    auto&            readers = packetReaders();
+    std::unique_lock lock(readers.mutex);
+    for (auto const& [vtable, original] : readers.originals) {
+        if (vtable[PacketReadSlot] == reinterpret_cast<void*>(&readPacket)) {
+            setVtableSlot(vtable, PacketReadSlot, reinterpret_cast<void*>(original));
+        }
+    }
+}
+
+LL_STATIC_HOOK(
+    PlaybackCreatePacketHook,
+    ll::memory::HookPriority::Normal,
+    &MinecraftPackets::createPacket,
+    std::shared_ptr<Packet>,
+    MinecraftPacketIds id
+) {
+    auto packet = origin(id);
+    if (packet) {
+        wrapDispatcher(packet->mHandler);
+        wrapReader(*packet);
+    }
+    return packet;
+}
+#endif
 
 } // namespace
 
@@ -676,28 +890,40 @@ bool hookNetwork(bool enable) {
 
     auto allInstalled = [&] {
         return state.dimensionConstructor && state.levelChunk && state.subChunk && state.setTime
-            && state.correctPlayerMovePrediction && state.movePlayer && state.resourceHandlersInstalled()
-            && state.completion && state.packetRead && state.renderFinalizer && state.renderedFov
-            && state.localViewFrame && state.hudHandlersInstalled() && state.soundHandlersInstalled() && state.endTick;
+#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
+            && state.correctPlayerMovePrediction && state.movePlayer
+#endif
+            && state.resourceHandlersInstalled() && state.completion && state.packetRead && state.renderFinalizer
+            && state.renderedFov && state.localViewFrame && state.hudHandlersInstalled()
+            && state.soundHandlersInstalled() && state.endTick;
     };
     auto noneInstalled = [&] {
         return !state.dimensionConstructor && !state.levelChunk && !state.subChunk && !state.setTime
-            && !state.correctPlayerMovePrediction && !state.movePlayer && state.resourceHandlersRemoved()
-            && !state.completion && !state.packetRead && !state.renderFinalizer && !state.renderedFov
-            && !state.localViewFrame && state.hudHandlersRemoved() && state.soundHandlersRemoved() && !state.endTick;
+#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
+            && !state.correctPlayerMovePrediction && !state.movePlayer
+#endif
+            && state.resourceHandlersRemoved() && !state.completion && !state.packetRead && !state.renderFinalizer
+            && !state.renderedFov && !state.localViewFrame && state.hudHandlersRemoved() && state.soundHandlersRemoved()
+            && !state.endTick;
     };
     auto installAll = [&] {
         return installNetworkHook<PlaybackDimensionConstructorHook>(state.dimensionConstructor)
             && installNetworkHook<PlaybackLevelChunkHook>(state.levelChunk)
             && installNetworkHook<PlaybackSubChunkHook>(state.subChunk)
             && installNetworkHook<PlaybackSetTimeHook>(state.setTime)
+#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
             && installNetworkHook<PlaybackCorrectPlayerMovePredictionHook>(state.correctPlayerMovePrediction)
             && installNetworkHook<PlaybackMovePlayerHook>(state.movePlayer)
+#endif
             && installNetworkHook<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo)
             && installNetworkHook<PlaybackResourcePackStackHook>(state.resourcePackStack)
             && installNetworkHook<PlaybackStartGameHook>(state.startGame)
             && installNetworkHook<PlaybackChunkHandleCompletedHook>(state.completion)
+#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
             && installNetworkHook<PlaybackPacketReadHook>(state.packetRead)
+#else
+            && installNetworkHook<PlaybackCreatePacketHook>(state.packetRead)
+#endif
             && installNetworkHook<PlaybackRenderFinalizerHook>(state.renderFinalizer)
             && installNetworkHook<PlaybackRenderedFovHook>(state.renderedFov)
             && installNetworkHook<PlaybackLocalViewFrameHook>(state.localViewFrame)
@@ -720,14 +946,24 @@ bool hookNetwork(bool enable) {
         removeNetworkHook<PlaybackLocalViewFrameHook>(state.localViewFrame);
         removeNetworkHook<PlaybackRenderedFovHook>(state.renderedFov);
         removeNetworkHook<PlaybackRenderFinalizerHook>(state.renderFinalizer);
+#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
         removeNetworkHook<PlaybackPacketReadHook>(state.packetRead);
         if (!state.packetRead) unwrapDispatchers();
+#else
+        removeNetworkHook<PlaybackCreatePacketHook>(state.packetRead);
+        if (!state.packetRead) {
+            unwrapReaders();
+            unwrapDispatchers();
+        }
+#endif
         removeNetworkHook<PlaybackChunkHandleCompletedHook>(state.completion);
         removeNetworkHook<PlaybackStartGameHook>(state.startGame);
         removeNetworkHook<PlaybackResourcePackStackHook>(state.resourcePackStack);
         removeNetworkHook<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo);
+#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
         removeNetworkHook<PlaybackMovePlayerHook>(state.movePlayer);
         removeNetworkHook<PlaybackCorrectPlayerMovePredictionHook>(state.correctPlayerMovePrediction);
+#endif
         removeNetworkHook<PlaybackSetTimeHook>(state.setTime);
         removeNetworkHook<PlaybackSubChunkHook>(state.subChunk);
         removeNetworkHook<PlaybackLevelChunkHook>(state.levelChunk);

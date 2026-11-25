@@ -2,6 +2,10 @@
 
 #include "playback/Playback.h"
 #include "playback/action/Action.h"
+#include "playback/game/compat/DimensionCompat.h"
+#include "playback/game/compat/EntityCompat.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/generated/SdkExports.h"
 #include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/keyframe/ClientCameraCapture.h"
@@ -16,6 +20,9 @@
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/common/Common.h"
+#if !PLAYBACK_SDK_HAS_MC_COMMON_GET_GAME_VERSION
+#include "mc/common/StringConstants.h"
+#endif
 #include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/deps/shared_types/legacy/LevelEvent.h"
@@ -38,6 +45,24 @@
 #include "mc/network/packet/BlockActorDataPacket.h"
 #include "mc/network/packet/BlockEventPacket.h"
 #include "mc/network/packet/ChangeDimensionPacket.h"
+#if __has_include("mc/network/packet/SetScorePacketPayload.h")
+#include "mc/network/packet/ChangeEntityScore.h"
+#include "mc/network/packet/ChangeFakePlayerScore.h"
+#include "mc/network/packet/ChangePlayerScore.h"
+#include "mc/network/packet/RemoveScore.h"
+#include "mc/network/packet/SetScorePacketPayload.h"
+#else
+#include "mc/network/packet/ScorePacketInfo.h"
+#endif
+#if __has_include("mc/network/packet/InventorySlotPacketPayload.h")
+#include "mc/network/packet/InventorySlotPacketPayload.h"
+#endif
+#if __has_include("mc/network/packet/PlayerListPacketPayload.h")
+#include "mc/network/packet/PlayerListPacketPayload.h"
+#endif
+#if __has_include("mc/network/packet/UpdateAttributesPacketPayload.h")
+#include "mc/network/packet/UpdateAttributesPacketPayload.h"
+#endif
 #include "mc/network/packet/ClientboundMapItemDataPacket.h"
 #include "mc/network/packet/DimensionDataPacket.h"
 #include "mc/network/packet/GameRulesChangedPacket.h"
@@ -56,7 +81,6 @@
 #include "mc/network/packet/PlayerListPacketType.h"
 #include "mc/network/packet/PlayerSkinPacket.h"
 #include "mc/network/packet/RemoveActorPacket.h"
-#include "mc/network/packet/ScorePacketInfo.h"
 #include "mc/network/packet/SetActorDataPacket.h"
 #include "mc/network/packet/SetActorLinkPacket.h"
 #include "mc/network/packet/SetActorMotionPacket.h"
@@ -77,6 +101,7 @@
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/ActorLink.h"
 #include "mc/world/actor/ActorLinkType.h"
+#include "mc/world/actor/player/Inventory.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/actor/player/PlayerInventory.h"
 #include "mc/world/actor/player/PlayerListEntry.h"
@@ -134,11 +159,15 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#if PLAYBACK_SDK_HAS_MC_PLAYER_INPUT_TICK_DECL_CTOR
 PlayerInputTick::PlayerInputTick() { mValue = 0; }
+#endif
 
 namespace playback::record {
 using namespace playback::action;
@@ -147,7 +176,6 @@ using namespace playback::io;
 
 namespace {
 
-constexpr ActorUniqueID  RecordedPlayerUniqueId{std::numeric_limits<int64_t>::max() - 1024};
 constexpr ActorRuntimeID RecordedPlayerRuntimeId{RecordedPlayerRuntimeIdValue};
 
 // A dimension change floods the engine task groups, and a missed snapshot there cancels the whole recording.
@@ -215,13 +243,19 @@ static_assert(HudCacheSize <= 48);
 static_assert(HudOffhandKey < 41);
 
 std::shared_ptr<Packet> makeHudSlotPacket(ContainerID container, int slot, ItemStack const& item) {
+#if __has_include("mc/network/packet/InventorySlotPacketPayload.h")
     return std::make_shared<InventorySlotPacket>(InventorySlotPacketPayload(container, slot, item));
+#else
+    return std::make_shared<InventorySlotPacket>(container, static_cast<uint>(slot), item);
+#endif
 }
 
 std::shared_ptr<Packet> makeHudSelectedSlotPacket(Player& player) {
-    return std::make_shared<PlayerHotbarPacket>(
-        PlayerHotbarPacketPayload(static_cast<uint>(player.getSelectedItemSlot()), ContainerID::Inventory, true)
-    );
+    auto packet               = std::make_shared<PlayerHotbarPacket>();
+    packet->mSelectedSlot     = static_cast<uint>(player.getSelectedItemSlot());
+    packet->mShouldSelectSlot = true;
+    packet->mContainerId      = ContainerID::Inventory;
+    return packet;
 }
 
 // Only what the HUD draws; exhaustion and the like change every tick and would bloat the recording.
@@ -239,11 +273,39 @@ std::shared_ptr<Packet> makeHudAttributePacket(Player& player, ActorRuntimeID ru
     handles.reserve(attributes.size());
     for (auto const* attribute : attributes) {
         auto const instance = player.getAttribute(*attribute);
-        if (instance.mPtr) handles.push_back(instance.mPtr->getHandle());
+        if (!instance.mPtr) continue;
+        AttributeInstanceHandle handle;
+        handle.mAttributeID = attribute->mIDValue;
+        handles.push_back(handle);
     }
-    auto packet        = std::make_shared<UpdateAttributesPacket>(player, handles);
-    packet->mRuntimeId = runtimeId;
-    return packet;
+#if __has_include("mc/network/packet/UpdateAttributesPacketPayload.h")
+#if PLAYBACK_SDK_HAS_MC_UPDATE_ATTRIBUTES_PAYLOAD_CTOR && PLAYBACK_SDK_HAS_MC_UPDATE_ATTR_PAYLOAD_CTOR
+    // The payload is a prvalue so it initializes the by-value parameter in place; AttributeModifier has no exported
+    // copy constructor, so make_shared's forwarding copy would not link.
+    return std::shared_ptr<UpdateAttributesPacket>(new UpdateAttributesPacket(
+        UpdateAttributesPacketPayload(runtimeId, *player.getAttributes(), handles, PlayerInputTick{})
+    ));
+#else
+    using PayloadConstructor = void* (*)(void*,
+                                         ActorRuntimeID const&,
+                                         BaseAttributeMap const&,
+                                         std::vector<AttributeInstanceHandle> const&,
+                                         PlayerInputTick);
+    // The packet takes the payload by value, so it destroys it.
+    using PacketConstructor = void* (*)(void*, void*);
+    static auto const constructPayload =
+        game::sym::resolveFunction<PayloadConstructor>(game::sym::keys::UpdateAttributesPacketPayloadConstructor);
+    static auto const constructPacket =
+        game::sym::resolveFunction<PacketConstructor>(game::sym::keys::UpdateAttributesPacketConstructor);
+    alignas(UpdateAttributesPacketPayload) std::byte payload[sizeof(UpdateAttributesPacketPayload)];
+    constructPayload(payload, runtimeId, *player.getAttributes(), handles, PlayerInputTick{});
+    return std::shared_ptr<UpdateAttributesPacket>(
+        static_cast<UpdateAttributesPacket*>(constructPacket(::operator new(sizeof(UpdateAttributesPacket)), payload))
+    );
+#endif
+#else
+    return std::make_shared<UpdateAttributesPacket>(runtimeId, *player.getAttributes(), handles, PlayerInputTick{});
+#endif
 }
 
 std::shared_ptr<Packet> makeHudGameTypePacket(Player& player, ActorUniqueID target) {
@@ -265,7 +327,16 @@ bool sameHudItem(ItemStack const& item, ItemStack const& previous) {
 // The replay level only has the map data its recorded map packets carried, so a held map is written out in full.
 std::unique_ptr<Packet> makeHeldMapPacket(Player& player, int64_t mapId) {
     auto* data = player.getLevel().getMapSavedData(ActorUniqueID{mapId});
-    return data ? data->getFullDataPacket() : nullptr;
+    if (!data) return nullptr;
+#if PLAYBACK_SDK_HAS_MC_MAP_GET_FULL_DATA_PACKET
+    return data->getFullDataPacket();
+#else
+    static auto const getFullDataPacket =
+        game::sym::resolveMember<std::unique_ptr<Packet> (MapItemSavedData::*)() const>(
+            game::sym::keys::MapGetFullDataPacket
+        );
+    return (data->*getFullDataPacket)();
+#endif
 }
 
 bool isSuccessfulSubChunkResult(SubChunkPacket::SubChunkRequestResult result) {
@@ -373,8 +444,15 @@ bool referencesRecordedPlayer(
         });
     }
     case MinecraftPacketIds::AddPlayer: {
-        auto const& addPlayer = static_cast<AddPlayerPacket const&>(packet);
-        if (unique(addPlayer.mEntityId) || runtime(addPlayer.mRuntimeId) || *addPlayer.mUuid == sourceUuid) {
+        auto const& addPlayer   = static_cast<AddPlayerPacket const&>(packet);
+        bool const  matchesUniq = [&](auto const& pkt) {
+            if constexpr (requires { pkt.mEntityId; }) {
+                return unique(pkt.mEntityId);
+            } else {
+                return unique(*pkt.mAbilitiesData->mTargetPlayer);
+            }
+        }(addPlayer);
+        if (matchesUniq || runtime(addPlayer.mRuntimeId) || *addPlayer.mUuid == sourceUuid) {
             return true;
         }
         return std::any_of(addPlayer.mLinks->begin(), addPlayer.mLinks->end(), [&unique](ActorLink const& link) {
@@ -383,8 +461,13 @@ bool referencesRecordedPlayer(
     }
     case MinecraftPacketIds::PlayerList: {
         auto const& entries = *static_cast<PlayerListPacket const&>(packet).mEntries;
-        return std::any_of(entries.begin(), entries.end(), [&](PlayerListEntry const& entry) {
+        return std::any_of(entries.begin(), entries.end(), [&](auto const& entry) {
+#if __has_include("mc/network/packet/PlayerListPacketPayload.h")
+            auto const* added = std::get_if<PlayerListPacketPayload::AddEntry>(&entry);
+            return added && (unique(added->mId) || *added->mUUID == sourceUuid);
+#else
             return unique(entry.mId) || *entry.mUUID == sourceUuid;
+#endif
         });
     }
     case MinecraftPacketIds::RemoveActor:
@@ -444,17 +527,29 @@ bool remapRecordedPlayerReferences(
         return changed;
     }
     case MinecraftPacketIds::AddPlayer: {
-        auto& addPlayer = static_cast<AddPlayerPacket&>(packet);
-        bool  changed   = addPlayer.mEntityId->rawID == sourceUniqueId.rawID
-                    || addPlayer.mRuntimeId->rawID == sourceRuntimeId.rawID || *addPlayer.mUuid == sourceUuid;
+        auto&      addPlayer   = static_cast<AddPlayerPacket&>(packet);
+        bool const matchesUniq = [&](auto const& pkt) {
+            if constexpr (requires { pkt.mEntityId; }) {
+                return pkt.mEntityId->rawID == sourceUniqueId.rawID;
+            } else {
+                return pkt.mAbilitiesData->mTargetPlayer->rawID == sourceUniqueId.rawID;
+            }
+        }(addPlayer);
+        bool changed = matchesUniq || addPlayer.mRuntimeId->rawID == sourceRuntimeId.rawID || *addPlayer.mUuid == sourceUuid;
         for (auto& link : *addPlayer.mLinks) {
             changed |= remapUniqueId(link.A, sourceUniqueId, targetUniqueId);
             changed |= remapUniqueId(link.B, sourceUniqueId, targetUniqueId);
         }
         if (!changed) return false;
         addPlayer.mUuid      = targetUuid;
-        addPlayer.mEntityId  = targetUniqueId;
         addPlayer.mRuntimeId = targetRuntimeId;
+        [&](auto& pkt) {
+            if constexpr (requires { pkt.mEntityId; }) {
+                pkt.mEntityId = targetUniqueId;
+            } else {
+                pkt.mAbilitiesData->mTargetPlayer = targetUniqueId;
+            }
+        }(addPlayer);
         addPlayer.mPlatformOnlineId->clear();
         addPlayer.mDeviceId->clear();
         return true;
@@ -463,12 +558,23 @@ bool remapRecordedPlayerReferences(
         bool  changed    = false;
         auto& playerList = static_cast<PlayerListPacket&>(packet);
         for (auto& entry : *playerList.mEntries) {
+#if __has_include("mc/network/packet/PlayerListPacketPayload.h")
+            if (auto entryP = std::get_if<PlayerListPacketPayload::AddEntry>(&entry)) {
+                if (entryP->mId->rawID != sourceUniqueId.rawID && *entryP->mUUID != sourceUuid) continue;
+                entryP->mId   = targetUniqueId;
+                entryP->mUUID = targetUuid;
+                entryP->mXUID->clear();
+                entryP->mPlatformOnlineId->clear();
+                changed = true;
+            }
+#else
             if (entry.mId->rawID != sourceUniqueId.rawID && *entry.mUUID != sourceUuid) continue;
             entry.mId   = targetUniqueId;
             entry.mUUID = targetUuid;
             entry.mXUID->clear();
             entry.mPlatformOnlineId->clear();
             changed = true;
+#endif
         }
         return changed;
     }
@@ -719,8 +825,14 @@ PlaybackCameraSample captureLocalCameraSample(LocalPlayer& player) {
     auto const position = player.getPosition();
     Vec3       offset{0.0f, 0.0f, 0.0f};
     if (player.getEntityContext().hasComponent<VanillaOffsetComponent>()) {
+#if PLAYBACK_SDK_HAS_MC_VANILLA_OFFSET_GET_CAM_POS
         auto const camera = VanillaOffsetSystem::getCameraPosition(player, 1.0f);
-        offset            = {camera.x - position.x, camera.y - position.y, camera.z - position.z};
+#else
+        static auto const getCameraPosition =
+            game::sym::resolveFunction<Vec3 (*)(Actor const&, float)>(game::sym::keys::GetCameraPosition);
+        auto const camera = getCameraPosition(player, 1.0f);
+#endif
+        offset = {camera.x - position.x, camera.y - position.y, camera.z - position.z};
     }
 
     auto const client        = ll::service::getClientInstance();
@@ -751,7 +863,13 @@ PlaybackMeta PlaybackMeta::fromJson(std::string_view json) {
     return metaFromJson(j);
 }
 
-std::string PlaybackMeta::currentGameVersion() { return Common::getGameVersionString(); }
+std::string PlaybackMeta::currentGameVersion() {
+#if PLAYBACK_SDK_HAS_MC_COMMON_GET_GAME_VERSION
+    return Common::getGameVersionString();
+#else
+    return Common::_buildStringConstants().mGameVersionString;
+#endif
+}
 
 bool PlaybackMeta::isCompatibleWithRuntime() const {
     // Files recorded before the field existed cannot be verified; let them through.
@@ -1260,7 +1378,7 @@ void Recorder::endTick(bool close) {
         }
         {
             std::scoped_lock lock(mPendingPortableChunksMutex);
-            mPendingPortableChunks.erase(previousDimension);
+            mPendingPortableChunks.erase(game::compat::dimensionIdValue(previousDimension));
         }
         if (close) return;
 
@@ -1443,7 +1561,7 @@ Recorder::SnapshotCaptureResult Recorder::prepareSnapshotColumns(
             job.dirtyTaken.swap(mSnapshotDirtyColumns);
         }
 
-        auto const& storage = capturedDimension->getChunkSource().getStorage();
+        auto const& storage = capturedDimension->mChunkSource->getStorage();
         columns.reserve(storage.size());
         for (auto const& [pos, weakChunk] : storage) {
             auto chunk = weakChunk.lock();
@@ -1598,12 +1716,16 @@ void Recorder::serializeSnapshotColumns(SnapshotColumnsJob& job) {
                 }
                 auto level = std::static_pointer_cast<LevelChunkPacket>(std::move(levelBase));
 
-                level->mPos                           = pos;
-                level->mDimensionId                   = dimension;
-                level->mCacheEnabled                  = false;
-                level->mSubChunksCount                = 0;
-                level->mClientNeedsToRequestSubchunks = true;
-                level->mClientRequestSubChunkLimit    = -1;
+                level->mPos                        = pos;
+                level->mDimensionId                = dimension;
+                level->mCacheEnabled               = false;
+                level->mSubChunksCount = 0;
+                [](auto& pkt) {
+                    if constexpr (requires { pkt.mClientNeedsToRequestSubchunks; }) {
+                        pkt.mClientNeedsToRequestSubchunks = true;
+                    }
+                }(*level);
+                level->mClientRequestSubChunkLimit = -1;
                 level->mCacheMetadata->clear();
 
                 stage = "serializing biome and border data";
@@ -1650,8 +1772,10 @@ void Recorder::serializeSnapshotColumns(SnapshotColumnsJob& job) {
                         break;
                     }
 
-                    BinaryStream serializedSubChunk;
-                    bool const   allAir = subChunk.isUniform(*air);
+                    BinaryStream   serializedSubChunk;
+                    constexpr bool optionalBlobId =
+                        !std::is_integral_v<std::remove_cvref_t<decltype(SubChunkPacket::SubChunkPacketData::mBlobId)>>;
+                    bool const allAir = !optionalBlobId && subChunk.isUniform(*air);
 
                     if (!allAir) {
                         stage = "serializing subchunk";
@@ -1678,7 +1802,13 @@ void Recorder::serializeSnapshotColumns(SnapshotColumnsJob& job) {
                     subChunkPacket->mSubChunkData->emplace_back(offset, resultFlag);
                     auto& data               = subChunkPacket->mSubChunkData->back();
                     data.mSerializedSubChunk = std::move(serializedSubChunk.mBuffer);
-                    data.mBlobId             = 0;
+                    [](auto& d) {
+                        if constexpr (!std::is_integral_v<std::remove_cvref_t<decltype(d.mBlobId)>>) {
+                            d.mBlobId = std::nullopt;
+                        } else {
+                            d.mBlobId = 0;
+                        }
+                    }(data);
 
                     stage = "populating heightmaps";
                     chunk.populateHeightMapDataForSubChunkPacket(static_cast<short>(actualAbsoluteY), data);
@@ -1928,10 +2058,12 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             auto&       rulesOut  = static_cast<GameRulesChangedPacket&>(*rulesPacket);
             auto const& gameRules = level.getGameRules();
             bool        anyRule   = false;
+            auto const& rules = *gameRules.mGameRules;
             for (auto const index :
                  {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
-                if (auto const* rule = gameRules.getRule(GameRuleId{static_cast<int>(index)})) {
-                    rulesOut.mRuleData->addRule(*rule);
+                auto const ruleIndex = static_cast<size_t>(index);
+                if (ruleIndex < rules.size()) {
+                    rulesOut.mRuleData->mRules->push_back(rules[ruleIndex]);
                     anyRule = true;
                 }
             }
@@ -2050,7 +2182,11 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
                 return;
             }
             auto& existing = identity[found->second];
-            if (!hasSkin(existing) && hasSkin(entry)) existing = std::move(entry);
+            // PlayerListEntry's move assignment is not exported in newer SDKs.
+            if (!hasSkin(existing) && hasSkin(entry)) {
+                std::destroy_at(&existing);
+                std::construct_at(&existing, std::move(entry));
+            }
         };
         for (auto const& listed : level.getPlayerList()) upsertIdentity(PlayerListEntry(listed.second));
         upsertIdentity(PlayerListEntry(*finalPlayer));
@@ -2063,10 +2199,20 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
                 return SnapshotCaptureResult::Failed;
             }
 
-            auto& playerListPacket   = static_cast<PlayerListPacket&>(*packet);
-            playerListPacket.mAction = PlayerListPacketType::Add;
+            auto& playerListPacket = static_cast<PlayerListPacket&>(*packet);
+            [](auto& pkt) {
+                if constexpr (requires { pkt.mAction; }) {
+                    pkt.mAction = PlayerListPacketType::Add;
+                }
+            }(playerListPacket);
             playerListPacket.mEntries->reserve(identity.size());
+#if __has_include("mc/network/packet/PlayerListPacketPayload.h")
+            for (auto const& entry : identity) {
+                playerListPacket.mEntries->emplace_back(PlayerListPacketPayload::AddEntry(entry));
+            }
+#else
             for (auto& entry : identity) playerListPacket.mEntries->emplace_back(std::move(entry));
+#endif
             appendEntityPacket(playerListPacket);
         }
 
@@ -2109,7 +2255,8 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
                 packet = std::make_unique<AddPlayerPacket>(player);
             }
             if (*packet->mUuid == mce::UUID{}) {
-                if (auto const* userId = UserEntityIdentifierComponent::tryGetFromEntity(player.getEntityContext())) {
+                if (auto const* userId =
+                        player.getEntityContext().tryGetComponent<UserEntityIdentifierComponent>().as_ptr()) {
                     packet->mUuid        = *userId->mClientUUID;
                     packet->mSenderSubId = userId->mClientSubId;
                 }
@@ -2141,7 +2288,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             appendEntityPacket(*makeHudSlotPacket(
                 ContainerID::Inventory,
                 slot,
-                finalPlayer->getSupplies().getItem(slot, ContainerID::Inventory)
+                finalPlayer->getInventory().getItem(slot)
             ));
         }
         for (int slot = 0; slot < HudArmorSlots; ++slot) {
@@ -2165,7 +2312,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         std::unordered_set<int64_t> serializedActorIds;
         std::vector<Actor const*>   ridingActors;
         serializedActorIds.insert(finalPlayer->getOrCreateUniqueID().rawID);
-        if (finalPlayer->isRiding()) ridingActors.push_back(finalPlayer);
+        if (game::compat::isActorRiding(*finalPlayer)) ridingActors.push_back(finalPlayer);
         for (auto* actor : actors) {
             if (!actor || actor == finalPlayer || !actor->isAlive() || actor->getDimensionId() != dimension) continue;
             if (actor->isPlayer()) continue;
@@ -2183,7 +2330,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
                 *mRecordedLocalPlayerUuid
             );
             serializedActorIds.insert(actor->getOrCreateUniqueID().rawID);
-            if (actor->isRiding()) ridingActors.push_back(actor);
+            if (game::compat::isActorRiding(*actor)) ridingActors.push_back(actor);
             appendEntityPacket(*packet);
             if (!appendActorState(*actor, actor->getRuntimeID())) return SnapshotCaptureResult::Failed;
         }
@@ -2192,7 +2339,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             auto const playerId = player->getOrCreateUniqueID().rawID;
             serializedPlayers.insert(playerId);
             serializedActorIds.insert(playerId);
-            if (player->isRiding()) ridingActors.push_back(player);
+            if (game::compat::isActorRiding(*player)) ridingActors.push_back(player);
             appendEntityPacket(*packet);
             if (!appendActorState(*player, player->getRuntimeID())) return SnapshotCaptureResult::Failed;
         }
@@ -2252,6 +2399,30 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         auto const localPlayerId = finalPlayer->getOrCreateUniqueID();
         for (auto const* objective : displayedObjectives) {
             for (auto const& [scoreboardId, score] : *objective->mScores) {
+#if __has_include("mc/network/packet/SetScorePacketPayload.h")
+                SetScorePacket packet(SetScorePacketPayload::change(scoreboardId, *objective));
+                for (auto& info : *packet.mScoreInfo) {
+                    // Every "change" variant carries a score; only the owner reference differs.
+                    std::visit(
+                        [&](auto& entry) {
+                            using Entry = std::decay_t<decltype(entry)>;
+                            if constexpr (std::is_same_v<Entry, RemoveScore>) {
+                                return;
+                            } else {
+                                entry.mScoreValue = score;
+                                if constexpr (std::is_same_v<Entry, ChangePlayerScore>) {
+                                    if (entry.mPlayerId->mActorUniqueId == localPlayerId.rawID) {
+                                        entry.mPlayerId->mActorUniqueId = mRecordedLocalPlayerId->rawID;
+                                    }
+                                } else if constexpr (std::is_same_v<Entry, ChangeEntityScore>) {
+                                    if (entry.mEntityId == localPlayerId) entry.mEntityId = *mRecordedLocalPlayerId;
+                                }
+                            }
+                        },
+                        info
+                    );
+                }
+#else
                 SetScorePacket packet(ScorePacketType::Change, scoreboardId, *objective);
                 for (auto& info : *packet.mScoreInfo) {
                     info.mScoreValue = score;
@@ -2260,6 +2431,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
                     }
                     if (info.mEntityId == localPlayerId) info.mEntityId = *mRecordedLocalPlayerId;
                 }
+#endif
                 appendEntityPacket(packet);
             }
         }
@@ -2417,10 +2589,11 @@ bool Recorder::isDimensionLoading() const {
     // the first dimension snapshot does not capture hollow placeholder terrain.
     constexpr auto DimensionSubChunkReadyTimeout = std::chrono::seconds{5};
     if (std::chrono::steady_clock::now() - mDimensionEnteredAt <= DimensionSubChunkReadyTimeout) {
-        auto&      dim   = player->getDimension();
+        auto& dim = player->getDimension();
+        if (!dim.mChunkSource) return true;
         auto const pos   = player->getPosition();
         auto const cPos  = ChunkPos{static_cast<int>(std::floor(pos.x)) >> 4, static_cast<int>(std::floor(pos.z)) >> 4};
-        auto       chunk = dim.getChunkSource().getExistingChunk(cPos);
+        auto       chunk = dim.mChunkSource->getExistingChunk(cPos);
         if (!chunk || chunk->mIsEmptyClientChunk
             || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
             return true;
@@ -2447,7 +2620,7 @@ bool Recorder::isDimensionLoading() const {
 
         size_t loadedNear  = 0;
         size_t pendingNear = 0;
-        for (auto const& [nearPos, weakNear] : dim.getChunkSource().getStorage()) {
+        for (auto const& [nearPos, weakNear] : dim.mChunkSource->getStorage()) {
             if (std::abs(nearPos.x - cPos.x) > 3 || std::abs(nearPos.z - cPos.z) > 3) continue;
             auto nearChunk = weakNear.lock();
             if (!nearChunk || nearChunk->mIsEmptyClientChunk
@@ -2502,7 +2675,7 @@ void Recorder::dropPendingSnapshotColumnPackets(SnapshotColumnsJob const& job) {
     mDeferredCompletedChunks = std::move(keptDeferred);
 
     std::scoped_lock portableLock(mPendingPortableChunksMutex);
-    if (auto const byDimension = mPendingPortableChunks.find(job.dimension);
+    if (auto const byDimension = mPendingPortableChunks.find(game::compat::dimensionIdValue(job.dimension));
         byDimension != mPendingPortableChunks.end()) {
         for (auto const& pos : columns) byDimension->second.erase(pos);
         if (byDimension->second.empty()) mPendingPortableChunks.erase(byDimension);
@@ -2558,7 +2731,7 @@ bool Recorder::writeSnapshot() {
     auto const finiteOrZero = [](float value) { return std::isfinite(value) ? value : 0.0f; };
 
     PlaybackSnapshotContext context;
-    context.dimensionId        = mSnapshotDimension->id.mValue;
+    context.dimensionId        = game::compat::dimensionIdValue(mSnapshotDimension->id);
     context.dimensionMinHeight = mSnapshotDimension->minHeight;
     context.dimensionMaxHeight = mSnapshotDimension->maxHeight;
     context.x                  = mSnapshotView->x;
@@ -2980,7 +3153,7 @@ bool Recorder::writeLocalPlayerState() {
             static_cast<size_t>(slot),
             ContainerID::Inventory,
             slot,
-            localPlayer->getSupplies().getItem(slot, ContainerID::Inventory)
+            localPlayer->getInventory().getItem(slot)
         );
     }
     for (int slot = 0; slot < HudArmorSlots; ++slot) {
@@ -3045,7 +3218,13 @@ bool Recorder::writeLocalPlayerState() {
         if (auto mapPacket = makeHeldMapPacket(*localPlayer, *mapId)) recordGamePacket(*mapPacket);
     }
 
-    bool const swinging  = localPlayer->mSwinging;
+    bool const swinging = [](auto const& player) {
+        if constexpr (requires { player.mSwingingHand; }) {
+            return player.mSwingingHand->has_value();
+        } else {
+            return static_cast<bool>(player.mSwinging);
+        }
+    }(*localPlayer);
     int const  swingTime = localPlayer->mSwingTime;
     if (!swinging) {
         mLastLocalPlayerSwingTime.reset();
@@ -3263,14 +3442,15 @@ void Recorder::recordConfigurationPacket(
 void Recorder::recordCompletedChunk(ChunkPos const& pos, Dimension const& dimension) {
     if (mState.load(std::memory_order_acquire) != State::Recording) return;
 
-    auto const dimensionId = dimension.getDimensionId();
+    auto const dimensionId = game::compat::dimensionIdValue(dimension.getDimensionId());
     {
         std::scoped_lock lock(mPendingPortableChunksMutex);
         auto const       byDimension = mPendingPortableChunks.find(dimensionId);
         if (byDimension == mPendingPortableChunks.end() || !byDimension->second.contains(pos)) return;
     }
 
-    auto chunk = dimension.getChunkSource().getExistingChunk(pos);
+    if (!dimension.mChunkSource) return;
+    auto chunk = dimension.mChunkSource->getExistingChunk(pos);
     if (!chunk || chunk->mIsEmptyClientChunk
         || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
         return;
@@ -3321,13 +3501,17 @@ bool Recorder::serializeDeferredCompletedChunk(
         return false;
     }
 
-    auto& level                          = static_cast<LevelChunkPacket&>(*levelBase);
-    level.mPos                           = pos;
-    level.mDimensionId                   = job.dimensionId;
-    level.mCacheEnabled                  = false;
-    level.mSubChunksCount                = 0;
-    level.mClientNeedsToRequestSubchunks = true;
-    level.mClientRequestSubChunkLimit    = -1;
+    auto& level           = static_cast<LevelChunkPacket&>(*levelBase);
+    level.mPos            = pos;
+    level.mDimensionId    = job.dimensionId;
+    level.mCacheEnabled   = false;
+    level.mSubChunksCount = 0;
+    [](auto& pkt) {
+        if constexpr (requires { pkt.mClientNeedsToRequestSubchunks; }) {
+            pkt.mClientNeedsToRequestSubchunks = true;
+        }
+    }(level);
+    level.mClientRequestSubChunkLimit = -1;
     level.mCacheMetadata->clear();
 
     BinaryStream     levelPayload;
@@ -3356,8 +3540,10 @@ bool Recorder::serializeDeferredCompletedChunk(
         int const relativeY       = actualAbsoluteY - job.minimumSubChunkY;
         if (relativeY < std::numeric_limits<schar>::min() || relativeY > std::numeric_limits<schar>::max()) continue;
 
-        BinaryStream serializedSubChunk;
-        bool const   allAir = subChunk.isUniform(air);
+        BinaryStream   serializedSubChunk;
+        constexpr bool optionalBlobId =
+            !std::is_integral_v<std::remove_cvref_t<decltype(SubChunkPacket::SubChunkPacketData::mBlobId)>>;
+        bool const allAir = !optionalBlobId && subChunk.isUniform(air);
         if (!allAir) {
             VarIntDataOutput subChunkOutput(serializedSubChunk);
             subChunk.serialize(subChunkOutput, false);
@@ -3376,7 +3562,13 @@ bool Recorder::serializeDeferredCompletedChunk(
         subChunkPacket.mSubChunkData->emplace_back(offset, result);
         auto& data               = subChunkPacket.mSubChunkData->back();
         data.mSerializedSubChunk = std::move(serializedSubChunk.mBuffer);
-        data.mBlobId             = 0;
+        [](auto& d) {
+            if constexpr (!std::is_integral_v<std::remove_cvref_t<decltype(d.mBlobId)>>) {
+                d.mBlobId = std::nullopt;
+            } else {
+                d.mBlobId = 0;
+            }
+        }(data);
         chunk.populateHeightMapDataForSubChunkPacket(static_cast<short>(actualAbsoluteY), data);
     }
 
@@ -3481,9 +3673,15 @@ void Recorder::recordLevelChunkPacket(LevelChunkPacket const& packet, std::strin
     if (state != State::Recording && state != State::Closing) return;
 
     auto const& pos         = *packet.mPos;
-    auto const  dimensionId = *packet.mDimensionId;
+    auto const  dimensionId = game::compat::dimensionIdValue(*packet.mDimensionId);
     markSnapshotColumnDirty(pos);
-    bool const requestMode  = static_cast<bool>(packet.mClientNeedsToRequestSubchunks);
+    bool const requestMode = [](auto const& pkt) {
+        if constexpr (requires { pkt.mClientNeedsToRequestSubchunks; }) {
+            return static_cast<bool>(pkt.mClientNeedsToRequestSubchunks);
+        } else {
+            return pkt.mClientRequestSubChunkLimit->has_value();
+        }
+    }(packet);
     bool const cacheEnabled = static_cast<bool>(packet.mCacheEnabled);
     if (requestMode && !cacheEnabled) {
         {
@@ -3579,12 +3777,19 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
     if (!recordingTimeline) return;
 
     try {
+        auto hasNullEntityData = [](auto const& pkt) {
+            if constexpr (requires { pkt.mEntityData; }) {
+                return pkt.mEntityData == nullptr;
+            } else {
+                return false;
+            }
+        };
         if (packetId == MinecraftPacketIds::AddActor
-            && static_cast<AddActorPacket const&>(packet).mEntityData == nullptr) {
+            && hasNullEntityData(static_cast<AddActorPacket const&>(packet))) {
             return;
         }
         if (packetId == MinecraftPacketIds::AddItemActor
-            && static_cast<AddItemActorPacket const&>(packet).mEntityData == nullptr) {
+            && hasNullEntityData(static_cast<AddItemActorPacket const&>(packet))) {
             return;
         }
         if (packetId == MinecraftPacketIds::FullChunkData
@@ -3630,7 +3835,10 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
 
         if (packetId == MinecraftPacketIds::ChangeDimension) {
             auto const& change = static_cast<ChangeDimensionPacket const&>(packet);
-            mDimensionTransitionTargetId.store(change.mDimensionId->mValue, std::memory_order_release);
+            mDimensionTransitionTargetId.store(
+                game::compat::dimensionIdValue(*change.mDimensionId),
+                std::memory_order_release
+            );
             mDimensionTransitionPending.store(true, std::memory_order_release);
         }
 
@@ -3662,7 +3870,10 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
             )) {
             auto                 remappedPacket = MinecraftPackets::createPacket(packetId);
             ReadOnlyBinaryStream input(stream.mBuffer, false);
-            if (!remappedPacket || !remappedPacket->read(input) || !input.ensureReadCompleted()) {
+            bool                 readOk = false;
+            if (remappedPacket) readOk = static_cast<bool>(remappedPacket->read(input));
+            bool const completed = static_cast<bool>(input.ensureReadCompleted());
+            if (!remappedPacket || !readOk || !completed) {
                 getLogger().warn("Unable to decode {} for recorded-player ID remapping", packet.getName());
             } else {
                 if (remapRecordedPlayerReferences(

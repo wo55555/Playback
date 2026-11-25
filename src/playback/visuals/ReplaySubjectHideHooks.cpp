@@ -3,6 +3,8 @@
 #include "ReplayEntityInterpolator.h"
 #include "ReplayFirstPersonHandHooks.h"
 #include "playback/Playback.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/generated/SdkExports.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/renderer/BaseActorRenderContext.h"
@@ -18,15 +20,22 @@ namespace playback::visuals {
 namespace {
 
 using RenderBasic  = void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Actor&, bool);
+#if PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_POS_ROT
 using RenderPosRot = void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Actor&, Vec3 const&, Vec2 const&, bool);
+#endif
 using RenderCamera =
     void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Actor&, Vec3 const&, Vec3 const&, Vec2 const&, bool);
 
+#if PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_BASIC
+#define PLAYBACK_ACTOR_RENDER_BASIC_TARGET static_cast<RenderBasic>(&ActorRenderDispatcher::render)
+#else
+#define PLAYBACK_ACTOR_RENDER_BASIC_TARGET game::sym::resolveAddress(game::sym::keys::ActorRenderDispatcherRender)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     SubjectHideRenderBasicHook,
     ll::memory::HookPriority::Lowest,
     ActorRenderDispatcher,
-    static_cast<RenderBasic>(&ActorRenderDispatcher::render),
+    PLAYBACK_ACTOR_RENDER_BASIC_TARGET,
     void,
     BaseActorRenderContext& context,
     Actor&                  entity,
@@ -36,6 +45,7 @@ LL_TYPE_INSTANCE_HOOK(
     origin(context, entity, ignoreLighting);
 }
 
+#if PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_POS_ROT
 LL_TYPE_INSTANCE_HOOK(
     SubjectHideRenderPosRotHook,
     ll::memory::HookPriority::Lowest,
@@ -51,6 +61,7 @@ LL_TYPE_INSTANCE_HOOK(
     if (isReplayEntityHiddenInScope(entity) && !isReplayFirstPersonHandPass()) return;
     origin(context, entity, pos, rot, ignoreLighting);
 }
+#endif
 
 LL_TYPE_INSTANCE_HOOK(
     SubjectHideRenderCameraHook,
@@ -84,7 +95,11 @@ void hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
         if (installed) return;
         auto const begin = std::chrono::steady_clock::now();
         basic            = SubjectHideRenderBasicHook::hook() == 0;
+#if PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_POS_ROT
         posRot           = SubjectHideRenderPosRotHook::hook() == 0;
+#else
+        posRot           = true;
+#endif
         camera           = SubjectHideRenderCameraHook::hook() == 0;
         installed        = true;
         Playback::getInstance().getSelf().getLogger().debug(
@@ -104,7 +119,9 @@ void hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
 
     if (!installed || owners != 0) return;
     if (basic) SubjectHideRenderBasicHook::unhook();
+#if PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_POS_ROT
     if (posRot) SubjectHideRenderPosRotHook::unhook();
+#endif
     if (camera) SubjectHideRenderCameraHook::unhook();
     installed = false;
 }

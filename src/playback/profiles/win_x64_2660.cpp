@@ -46,6 +46,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.quirks.bgfxFrameLayoutTrusted     = true;
     profile.quirks.requiresGuiScaleSync       = true;
     profile.quirks.usesGameAddressTable       = true;
+    profile.quirks.inBlockOverlayInlined      = true;
     profile.quirks.offlineClock               = OfflineClockStrategy::RenderClockOverride;
     profile.quirks.packetHook                 = PacketHookStrategy::VtableSlotPatch;
 

@@ -35,6 +35,23 @@ inline constexpr std::string_view HudVignetteRender                        = "mc
 inline constexpr std::string_view TryGetPortalData                         = "mc.portal.try_get_data";
 inline constexpr std::string_view ActorIsOnFire                            = "mc.actor.is_on_fire";
 inline constexpr std::string_view ClientOnTick                             = "mc.client.on_tick";
+inline constexpr std::string_view DataDrivenModelSetupAttachableNoChecks   = "mc.model.setup_attachable_no_checks";
+inline constexpr std::string_view WeatherGetRainLevel                      = "mc.weather.get_rain_level";
+inline constexpr std::string_view WeatherGetLightningLevel                 = "mc.weather.get_lightning_level";
+inline constexpr std::string_view WeatherIsRaining                         = "mc.weather.is_raining";
+inline constexpr std::string_view WeatherIsLightning                       = "mc.weather.is_lightning";
+inline constexpr std::string_view WeatherShouldSnow                        = "mc.weather.should_snow";
+inline constexpr std::string_view WeatherGetTopSnowBlockPos                = "mc.weather.get_top_snow_block_pos";
+inline constexpr std::string_view WeatherGetTopRainBlockPos                = "mc.weather.get_top_rain_block_pos";
+inline constexpr std::string_view BiomeCanHaveSnowfall                     = "mc.biome.can_have_snowfall";
+inline constexpr std::string_view LevelRendererPlayerTickRain              = "mc.render.level_player_tick_rain";
+inline constexpr std::string_view BgfxD3D12Flip                            = "mc.bgfx.d3d12_flip";
+inline constexpr std::string_view BgfxD3D11Flip                            = "mc.bgfx.d3d11_flip";
+inline constexpr std::string_view BgfxD3D11PreReset                        = "mc.bgfx.d3d11_pre_reset";
+inline constexpr std::string_view BgfxD3D11PostReset                       = "mc.bgfx.d3d11_post_reset";
+inline constexpr std::string_view BgfxD3D11Shutdown                        = "mc.bgfx.d3d11_shutdown";
+inline constexpr std::string_view BgfxD3D11Init                            = "mc.bgfx.d3d11_init";
+inline constexpr std::string_view LevelDataSetDaylightCycle                = "mc.level_data.set_daylight_cycle";
 
 } // namespace keys
 

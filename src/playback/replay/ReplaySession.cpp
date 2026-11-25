@@ -3,12 +3,17 @@
 #include "playback/Playback.h"
 #include "playback/action/Action.h"
 #include "playback/editor/input/EditorInput.h"
+#include "playback/game/compat/DimensionCompat.h"
+#include "playback/game/compat/PackCompat.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/generated/SdkExports.h"
 #include "playback/integration/OptiPistonBridge.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/record/Recorder.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
@@ -21,7 +26,13 @@
 #include "ll/api/service/TargetedBedrock.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
 
+#if PLAYBACK_SDK_HAS_MC_OPTION_REGISTRY_FULL
+#include "mc/client/options/IOptionRegistry.h"
+#elif __has_include("mc/client/options/IOptionRegistry.h")
 #include "mc-external/IOptionRegistry.h"
+#else
+#include "mc/client/options/IOptions.h"
+#endif
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
 #include "mc/client/gui/screens/interfaces/ISceneStack.h"
@@ -49,18 +60,21 @@
 #include "mc/deps/vanilla_components/PlayerBobComponent.h"
 #include "mc/entity/components/ActorHeadRotationComponent.h"
 #include "mc/entity/components/ActorRotationComponent.h"
+#include "mc/entity/components/AttributesComponent.h"
 #include "mc/entity/components/DynamicRenderOffsetComponent.h"
 #include "mc/entity/components/FallFlyTicksComponent.h"
 #include "mc/entity/components/ItemInUseComponent.h"
 #include "mc/entity/components/ItemInUseTicksDuringMovementComponent.h"
 #include "mc/entity/components/LocalPlayerDimensionWaitComponent.h"
 #include "mc/entity/components/MobBodyRotationComponent.h"
+#if __has_include("mc/entity/components/MobWalkAnimationComponent.h")
+#include "mc/entity/components/MobWalkAnimationComponent.h"
+#endif
 #include "mc/entity/components/MovementInterpolatorComponent.h"
 #include "mc/entity/components/MovementWasCorrectedComponent.h"
 #include "mc/entity/components/RenderPositionComponent.h"
 #include "mc/entity/components/RenderRotationComponent.h"
 #include "mc/entity/components/WalkDistComponent.h"
-#include "mc/entity/systems/HardcodedAnimationSystem.h"
 #include "mc/network/IPacketHandlerDispatcher.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/PacketSender.h"
@@ -87,10 +101,14 @@
 #include "mc/network/packet/MoveActorAbsolutePacket.h"
 #include "mc/network/packet/MovePlayerPacket.h"
 #include "mc/network/packet/PackInfoData.h"
+#include "mc/network/packet/PacksInfoData.h"
 #include "mc/network/packet/PlayerActionPacket.h"
 #include "mc/network/packet/PlayerActionType.h"
 #include "mc/network/packet/PlayerHotbarPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
+#if __has_include("mc/network/packet/PlayerListPacketPayload.h")
+#include "mc/network/packet/PlayerListPacketPayload.h"
+#endif
 #include "mc/network/packet/PlayerListPacketType.h"
 #include "mc/network/packet/PlayerSkinPacket.h"
 #include "mc/network/packet/RemoveActorPacket.h"
@@ -109,9 +127,13 @@
 #include "mc/network/packet/UpdateSubChunkBlocksPacket.h"
 #include "mc/network/packet/UpdateSubChunkNetworkBlockInfo.h"
 #include "mc/network/packet/UpdateTradePacket.h"
+#include "mc/network/packet/cerealize/core/SerializationMode.h"
 #include "mc/resources/IResourcePackRepository.h"
 #include "mc/resources/MinEngineVersion.h"
+#if PLAYBACK_SDK_HAS_MC_PACK_MANAGER_ITERATE_PACKS
 #include "mc/resources/PackInstance.h"
+#endif
+#include "mc/resources/ResourcePack.h"
 #include "mc/resources/ResourcePackManager.h"
 #include "mc/server/NetworkChunkPublisher.h"
 #include "mc/util/VarIntDataInput.h"
@@ -119,8 +141,11 @@
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/ActorCategory.h"
 #include "mc/world/actor/ActorFlags.h"
+#include "mc/world/actor/ActorType.h"
 #include "mc/world/actor/BuiltInActorComponents.h"
+#include "mc/world/actor/Mob.h"
 #include "mc/world/actor/player/Inventory.h"
+#include "mc/world/actor/player/LayeredAbilities.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/actor/player/PlayerInventory.h"
 #include "mc/world/actor/player/PlayerListEntry.h"
@@ -156,11 +181,19 @@
 #include "mc/world/level/block/components/BlockGeometryDescription.h"
 #include "mc/world/level/block/components/BlockMaterialInstance.h"
 #include "mc/world/level/block/components/BlockMaterialInstancesDescription.h"
+#if !PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS
+#include "mc/world/level/block/components/BlockRendererDescription.h"
+#include "mc/world/level/block/components/BlockRendererName.h"
+#include "mc/world/level/block/components/BlockTransformationComponent.h"
+#endif
 #include "mc/world/level/block/components/BlockTypeComponentStorageFinalizer.h"
 #include "mc/world/level/block/definition/BlockComponentGroupDescription.h"
 #include "mc/world/level/block/definition/BlockDefinition.h"
 #include "mc/world/level/block/definition/BlockDefinitionGroup.h"
-#include "mc/world/level/block/definition/BlockDescription.h"
+#include "mc/world/level/block/definition/BlockStateDefinition.h"
+#if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")
+#include "mc/world/level/block/definition/ServerBlockProperty.h"
+#endif
 #include "mc/world/level/block/registry/BlockTypeRegistry.h"
 #include "mc/world/level/chunk/ChunkSource.h"
 #include "mc/world/level/chunk/ChunkViewSource.h"
@@ -174,6 +207,9 @@
 #include "mc/world/level/storage/GameRules.h"
 #include "mc/world/level/storage/ILevelListCache.h"
 #include "mc/world/level/storage/LevelData.h"
+#if !PLAYBACK_SDK_HAS_MC_LEVEL_DATA_SET_DAYLIGHT_CYCLE
+#include "mc/world/level/storage/LevelDataValue.h"
+#endif
 #include "mc/world/phys/HitResult.h"
 #include "mc/world/phys/HitResultType.h"
 
@@ -198,11 +234,14 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 // Complete before ReplaySession's destructor so the saved hotbar can be freed.
@@ -304,9 +343,78 @@ std::string entityTypeLabel(Actor const& actor) {
     return type;
 }
 
+template <class ActorT = Actor>
+Vec3 actorEyePos(ActorT const& actor) {
+    if constexpr (requires { actor.getEyePos(); }) {
+        return actor.getEyePos();
+    } else {
+        return actor.getAttachPos(SharedTypes::Legacy::ActorLocation::Eyes);
+    }
+}
+
+template <class ActorT = Actor>
+bool isActorRiding(ActorT const& actor) {
+    if constexpr (requires { actor.isRiding(); }) {
+        return actor.isRiding();
+    } else {
+        return actor.isRiding(nullptr);
+    }
+}
+
+template <class MovePktT = MovePlayerPacket>
+void setMovePlayerTeleportData(MovePktT& move) {
+    if constexpr (requires { move.mTeleportData; }) {
+        using OptT  = std::remove_cvref_t<decltype(*move.mTeleportData)>;
+        using DataT = typename OptT::value_type;
+        move.mTeleportData = DataT{0, -1};
+    }
+}
+
+template <class ChunkPktT = LevelChunkPacket>
+bool levelChunkNeedsSubchunks(ChunkPktT const& packet) {
+    if constexpr (requires { packet.mClientNeedsToRequestSubchunks; }) {
+        return static_cast<bool>(packet.mClientNeedsToRequestSubchunks);
+    } else {
+        return packet.mClientRequestSubChunkLimit->has_value();
+    }
+}
+
+SerializedSkinRef createTrustedDefaultSkin() {
+#if PLAYBACK_SDK_HAS_MC_SKIN_CREATE_TRUSTED_DEFAULT
+    return SerializedSkinRef::createTrustedDefaultSerializedSkin();
+#else
+    SerializedSkinRef skin{};
+    if (skin.mSkinImpl) skin.mSkinImpl->mObject.mIsTrustedSkin = TrustedSkinFlag::True;
+    return skin;
+#endif
+}
+
+ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette) {
+#if PLAYBACK_SDK_HAS_MC_ITEM_STACK_FROM_DESCRIPTOR
+    return ItemStack::fromDescriptor(descriptor, palette, true);
+#else
+    static auto const getItemStack =
+        game::sym::resolveMember<ItemStack (NetworkItemStackDescriptor::*)(BlockPalette const&) const>(
+            game::sym::keys::NetworkItemStackDescriptorGetItemStack
+        );
+    return getItemStack ? (descriptor.*getItemStack)(palette) : ItemStack{};
+#endif
+}
+
+template <class MapPktT = ClientboundMapItemDataPacket>
+std::vector<ActorUniqueID> collectMapPacketIds(MapPktT const& packet) {
+    if constexpr (requires { packet.mMapIds; }) {
+        return *packet.mMapIds;
+    } else {
+        std::vector<ActorUniqueID> ids{*packet.mMapId};
+        ids.insert(ids.end(), packet.mCreationMapIds->begin(), packet.mCreationMapIds->end());
+        return ids;
+    }
+}
+
 // Feet to eyes. A mob's position is its feet, unlike a player's.
 float entityEyeHeight(Actor const& actor) {
-    float const eye = actor.getEyePos().y - actor.getPosition().y;
+    float const eye = actorEyePos(actor).y - actor.getPosition().y;
     if (std::isfinite(eye) && eye > 0.05f && eye < 64.0f) return eye;
     auto const& box    = actor.getAABB();
     float const height = box.max.y - box.min.y;
@@ -360,22 +468,23 @@ bool equalsIgnoreCase(std::string_view left, std::string_view right) noexcept {
 }
 
 void lockReplayWorldRules(GameRules& gameRules) {
-    gameRules.setRule(
-        GameRuleId{static_cast<int>(GameRules::GameRulesIndex::DoDaylightCycle)},
-        false,
-        false,
-        nullptr,
-        nullptr,
-        nullptr
-    );
-    gameRules.setRule(
-        GameRuleId{static_cast<int>(GameRules::GameRulesIndex::DoWeatherCycle)},
-        false,
-        false,
-        nullptr,
-        nullptr,
-        nullptr
-    );
+    auto setBoolRule = [&](GameRules::GameRulesIndex index, bool value) {
+        [&](auto& gr) {
+            if constexpr (requires {
+                              gr.setRule(GameRuleId{static_cast<int>(index)}, value, false, nullptr, nullptr, nullptr);
+                          }) {
+                gr.setRule(GameRuleId{static_cast<int>(index)}, value, false, nullptr, nullptr, nullptr);
+            } else {
+                auto&      rules     = *gr.mGameRules;
+                auto const ruleIndex = static_cast<size_t>(index);
+                if (ruleIndex < rules.size()) {
+                    rules[ruleIndex].mValue = value;
+                }
+            }
+        }(gameRules);
+    };
+    setBoolRule(GameRules::GameRulesIndex::DoDaylightCycle, false);
+    setBoolRule(GameRules::GameRulesIndex::DoWeatherCycle, false);
 }
 
 void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 const& rotation, float headYaw) {
@@ -437,22 +546,86 @@ bool isHudAttribute(HashedString const& name) {
     });
 }
 
+template <class PlayerT = Player>
+BaseAttributeMap* mutableAttributesOf(PlayerT& observer) {
+    if constexpr (requires { static_cast<BaseAttributeMap*>(observer.getAttributes().get()); }) {
+        return observer.getAttributes().get();
+    } else {
+        auto* component = observer.getEntityContext().template tryGetComponent<AttributesComponent>().as_ptr();
+        return component ? &*component->mAttributes : nullptr;
+    }
+}
+
+template <class MapT = BaseAttributeMap>
+AttributeInstanceRef mutableAttributeInstance(MapT& attributes, Attribute const& attribute) {
+    if constexpr (requires { attributes.getMutableInstance(attribute); }) {
+        return attributes.getMutableInstance(attribute);
+    } else if constexpr (requires { attributes.getMutableInstance(*attribute.mName); }) {
+        return attributes.getMutableInstance(*attribute.mName);
+    } else {
+        return attributes.getMutableInstance(attribute.mIDValue);
+    }
+}
+
+bool isValidAttributeInstance(AttributeInstance const* ptr) {
+    if (!ptr) return false;
+#if PLAYBACK_SDK_HAS_MC_BASE_ATTR_INVALID_INSTANCE
+    return ptr != &BaseAttributeMap::mInvalidInstance();
+#else
+    return true;
+#endif
+}
+
+void updateAttributeValue(
+    AttributeData const&          data,
+    AttributeInstanceRef          instance,
+    AttributeModificationContext& context
+) {
+#if PLAYBACK_SDK_HAS_MC_BASE_ATTR_UPDATE_ATTRIBUTE
+    BaseAttributeMap::updateAttribute(data, instance, context);
+#else
+    static auto const update =
+        game::sym::resolveFunction<void (*)(AttributeData const&, AttributeInstanceRef, AttributeModificationContext&)>(
+            game::sym::keys::UpdateAttribute
+        );
+    if (update) update(data, instance, context);
+#endif
+}
+
 // The HUD draws health, hunger, armor and experience from the observer's own attributes, so the recorded player's
 // are copied onto it. Only those: movement speed would carry the recorder's sprint into the free camera's FOV.
 // Health never drops below 1: a dead local player would open the death screen.
 void mirrorRecordedAttributes(Player& observer, UpdateAttributesPacket& packet) {
-    auto& attributes = *observer.getAttributes();
+    auto* attributes = mutableAttributesOf(observer);
+    if (!attributes) return;
+    AttributeModificationContext context{};
+    context.mAttributeMap = attributes;
+    auto applyAttribute   = [&](auto& map, AttributeData const& data) {
+        if constexpr (requires { map.updateOrCreateAttribute(data); }) {
+            map.updateOrCreateAttribute(data);
+        } else {
+            auto instance = mutableAttributeInstance(map, Attribute::getByName(*data.mName));
+            if (!isValidAttributeInstance(instance.mPtr)) return;
+            updateAttributeValue(data, instance, context);
+        }
+    };
     for (auto& data : *packet.mAttributeData) {
         if (!isHudAttribute(*data.mName)) continue;
-        if (*data.mName == SharedAttributes::HEALTH().getName() && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
-        attributes.updateOrCreateAttribute(data);
+        if (*data.mName == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
+        applyAttribute(*attributes, data);
     }
 }
 
 std::optional<FollowedHudMirror::SavedAttribute> readHudAttribute(Actor& actor, Attribute const& attribute) {
-    auto const  instance = actor.getAttributes()->getInstance(attribute);
+#if PLAYBACK_SDK_HAS_MC_BASE_ATTR_INVALID_INSTANCE
+    auto const  instance = actor.getAttribute(attribute);
     auto const* value    = instance.mPtr;
-    if (!value || value == &BaseAttributeMap::mInvalidInstance()) return std::nullopt;
+    if (!isValidAttributeInstance(value)) return std::nullopt;
+#else
+    auto const  instance = actor.getAttributes()->getMutableInstance(attribute);
+    auto const* value    = instance.mPtr;
+    if (!value) return std::nullopt;
+#endif
     return FollowedHudMirror::SavedAttribute{
         *attribute.mName,
         value->mCurrentValue,
@@ -467,10 +640,14 @@ std::optional<FollowedHudMirror::SavedAttribute> readHudAttribute(Actor& actor, 
 void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const& value) {
     auto const& attribute = Attribute::getByName(value.name);
     if (*attribute.mName != value.name) return;
-    auto& attributes = *observer.getAttributes();
-    auto  instance   = attributes.getMutableInstance(attribute);
-    if (!instance.mPtr || instance.mPtr == &BaseAttributeMap::mInvalidInstance()) return;
+    auto* attributes = mutableAttributesOf(observer);
+    if (!attributes) return;
+    auto instance = mutableAttributeInstance(*attributes, attribute);
+    if (!isValidAttributeInstance(instance.mPtr)) return;
+    AttributeModificationContext context{};
+    context.mAttributeMap = attributes;
     // Built from the live instance so the modifiers stay; only the values are replaced.
+#if PLAYBACK_SDK_HAS_MC_ATTR_DATA_INSTANCE_CTOR
     AttributeData data{*instance.mPtr};
     data.mCurrentValue    = value.current;
     data.mMinValue        = value.min;
@@ -479,9 +656,25 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     data.mDefaultMinValue = value.defaultMin;
     data.mDefaultMaxValue = value.defaultMax;
     if (value.name == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
-    AttributeModificationContext context{};
-    context.mAttributeMap = &attributes;
-    BaseAttributeMap::updateAttribute(data, instance, context);
+    updateAttributeValue(data, instance, context);
+#else
+    static auto const construct = game::sym::resolveFunction<void* (*)(void*, AttributeInstance const&)>(
+        game::sym::keys::AttributeDataConstructor
+    );
+    static auto const destroy = game::sym::resolveFunction<void (*)(void*)>(game::sym::keys::AttributeDataDestructor);
+    if (!construct || !destroy) return;
+    alignas(AttributeData) std::byte storage[sizeof(AttributeData)];
+    auto& data            = *static_cast<AttributeData*>(construct(storage, *instance.mPtr));
+    data.mCurrentValue    = value.current;
+    data.mMinValue        = value.min;
+    data.mMaxValue        = value.max;
+    data.mDefaultValue    = value.defaultValue;
+    data.mDefaultMinValue = value.defaultMin;
+    data.mDefaultMaxValue = value.defaultMax;
+    if (value.name == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
+    updateAttributeValue(data, instance, context);
+    destroy(&data);
+#endif
 }
 
 // While another player's HUD is shown, the recorder's attribute updates are kept for the restore instead of applied.
@@ -595,7 +788,7 @@ void applyReplayEntityMovement(
         position.y - previousPosition.y,
         position.z - previousPosition.z,
     };
-    if (actor.isRiding()) {
+    if (isActorRiding(actor)) {
         if (actor.isPlayer()) {
             if (auto distance = actor.getEntityContext().tryGetComponent<WalkDistComponent>()) {
                 distance->mPrevious = distance->mCurrent;
@@ -604,9 +797,25 @@ void applyReplayEntityMovement(
             gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
         }
     } else {
-        if (auto walk = actor.mBuiltInComponents->mWalkAnimationComponent.get()) {
-            HardcodedAnimationSystem::computeMovementThisTick(state, *walk);
-        }
+        auto updateWalkMovement = [&](auto* walk) {
+            if (!walk) return;
+            float const dx          = state.mPos->x - state.mPosPrev->x;
+            float const dz          = state.mPos->z - state.mPosPrev->z;
+            walk->mMovementThisTick = std::sqrt(dx * dx + dz * dz);
+        };
+        [&](auto& entity) {
+            if constexpr (requires { entity.mBuiltInComponents->mWalkAnimationComponent; }) {
+                updateWalkMovement(entity.mBuiltInComponents->mWalkAnimationComponent.get());
+            } else {
+                if (entity.isType(ActorType::Mob)) {
+                    [&](auto& mob) {
+                        if constexpr (requires { mob.mBuiltInMobComponents->mWalkAnimationComponent; }) {
+                            updateWalkMovement(mob.mBuiltInMobComponents->mWalkAnimationComponent.get());
+                        }
+                    }(static_cast<Mob&>(entity));
+                }
+            }
+        }(actor);
         // The native system needs a move request the replayed player never has; query.walk_distance drives the hand
         // bob.
         if (actor.isPlayer()) {
@@ -900,9 +1109,9 @@ constexpr std::array<SharedTypes::Legacy::ArmorSlot, 4> HudArmorSlots{
 // While another player's HUD is shown, the recorded local player's inventory packets describe the observer. Keeping
 // them in the mirror's saved slots lets the restore put the recorder's items back, instead of writing them now.
 bool divertRecordedHudPacket(Packet& packet, FollowedHudMirror& mirror) {
-    auto const level = ll::service::getMultiPlayerLevel();
+    auto const level  = ll::service::getMultiPlayerLevel();
     auto const toItem = [&](NetworkItemStackDescriptor const& descriptor) {
-        return ItemStack::fromDescriptor(descriptor, level->getBlockPalette(), true);
+        return itemFromDescriptor(descriptor, level->getBlockPalette());
     };
 
     switch (packet.getId()) {
@@ -1915,7 +2124,7 @@ void ReplaySession::refreshReplayEntityList() {
 
         auto processEntity = [&](ActorUniqueID const& id, bool addToList) {
             Actor* actor = level.fetchEntity(id, false);
-            if (!actor || actor == mReplayPlayer || actor->isRemoved()) return;
+            if (!actor || actor == mReplayPlayer || actor->mRemoved) return;
             bool const player = actor->isPlayer();
             bool const isMob  = !player && actor->hasCategory(ActorCategory::Mob);
             if ((player || isMob) && !actor->isAlive()) return;
@@ -1932,7 +2141,7 @@ void ReplaySession::refreshReplayEntityList() {
                 if (isMob) {
                     eyeHeight = entityEyeHeight(*actor);
                 } else {
-                    float const eye = actor->getEyePos().y - position.y;
+                    float const eye = actorEyePos(*actor).y - position.y;
                     if (std::isfinite(eye) && eye > 0.05f && eye < 64.0f) {
                         eyeHeight = eye;
                     } else if (boxHeight > 0.05f) {
@@ -2044,8 +2253,11 @@ std::string ReplaySession::replaySubjectLabel(std::string const& choice) const {
 void ReplaySession::applyObserverSkin(SerializedSkinRef const& skin) {
     if (!mReplayPlayer || !skin.mSkinImpl) return;
     if (!mObserverOriginalSkin) {
-        auto const& current = mReplayPlayer->getSkin();
-        if (current.mSkinImpl) mObserverOriginalSkin = std::make_unique<SerializedSkinRef>(current);
+        auto const& current = mReplayPlayer->mSkin;
+        if (current && current->mSkinImpl) {
+            mObserverOriginalSkin  = std::make_unique<SerializedSkinRef>();
+            *mObserverOriginalSkin = *current;
+        }
     }
     mReplayPlayer->updateSkin(skin, static_cast<int>(mReplayPlayer->getClientSubId()));
     mReplayPlayer->mFirstPersonAnimationComponent.reset();
@@ -2291,7 +2503,7 @@ void ReplaySession::rebindReplaySubject() {
     };
     Actor* actor = mReplayPlayer->getLevel().fetchEntity(id, false);
     if (!actor || actor == mReplayPlayer
-        || (entityRaw && (actor->isRemoved() || (actor->hasCategory(ActorCategory::Mob) && !actor->isAlive())))) {
+        || (entityRaw && (actor->mRemoved || (actor->hasCategory(ActorCategory::Mob) && !actor->isAlive())))) {
         if (entityRaw) loseEntity();
         else loseSubject(choice);
         return;
@@ -2333,10 +2545,10 @@ void ReplaySession::rebindReplaySubject() {
     bool applied = false;
     if (actor->isPlayer()) {
         auto& subject = static_cast<Player&>(*actor);
-        if (subject.getSkin().mSkinImpl) {
+        if (auto const& subjectSkin = subject.mSkin; subjectSkin && subjectSkin->mSkinImpl) {
             // Prefer the live actor skin over the player list entry: ClientSkinSystem rebuilds persona skins with a
             // session-local id and registers the renderer under the actor's rebuilt skin, not the recorded list entry.
-            applyObserverSkin(subject.getSkin());
+            applyObserverSkin(*subjectSkin);
             getLogger().debug("replay observer skin applied from actor name={} uuid={}", name, uuid);
             applied = true;
         } else {
@@ -2585,7 +2797,7 @@ void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverr
             }
             bool const modeChanged        = (mWeatherOverride != mLastAppliedWeatherMode);
             mLastAppliedWeatherMode       = mWeatherOverride;
-            auto& weather                 = dimension.getWeather();
+            auto& weather                 = *dimension.mWeather.get();
             weather.mRainLevel            = targetRain;
             weather.mOldRainLevel         = targetRain;
             weather.mTargetRainLevel      = targetRain;
@@ -2640,6 +2852,7 @@ void ReplaySession::teleportReplayPlayer(Vec3 const& feetPosition, Vec2 const& r
     move.mRot           = rotation;
     move.mYHeadRot      = rotation.y;
     move.mResetPosition = PlayerPositionModeComponent::PositionMode::Teleport;
+    setMovePlayerTeleportData(move);
     // The spectator observer flies with noclip, so setting on-ground leaves ground friction stuck on it.
     move.mOnGround = false;
     mInjectingPacket.store(packet.get(), std::memory_order_release);
@@ -3817,7 +4030,7 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
     std::shared_ptr<ResourcePacksInfoPacket> info;
     if (serializedInfo) {
         info = std::static_pointer_cast<ResourcePacksInfoPacket>(decodePacket(*serializedInfo));
-        if (!info->mData->mResourcePacks->empty()) mReplayHasServerResourcePacks = true;
+        if (!game::compat::packsInfoPayloadOf(*info).mResourcePacks->empty()) mReplayHasServerResourcePacks = true;
     }
 
     std::shared_ptr<ResourcePackStackPacket> stack;
@@ -3838,12 +4051,13 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
 
     auto& repository = client->getResourcePackRepository();
     if (info) {
-        auto keys                        = info->mData->collectKeys();
+        auto keys                        = game::compat::collectPacksInfoKeys(*info);
         mReplayCachedResourcePacksLoaded = true;
         repository.addCachedResourcePacks(&keys);
         // Packs embedded in the replay take over from the local download cache; old replays keep using the cache.
         try {
-            mMountedReplayPacks = io::packs::mountReplayPacks(repository, *info->mData, mReplayFilePath);
+            mMountedReplayPacks =
+                io::packs::mountReplayPacks(repository, game::compat::packsInfoPayloadOf(*info), mReplayFilePath);
         } catch (std::exception const& exception) {
             getLogger().warn("Unable to mount embedded resource packs, using the local cache: {}", exception.what());
         }
@@ -3980,9 +4194,14 @@ void ReplaySession::logRecordedItemRegistryApplied(ItemRegistryPacket const& pac
 void ReplaySession::applyRecordedBlockRegistry() {
     // The check and the registration share a lock so the two hooks cannot both register.
     std::lock_guard lock(mRecordedBlockRegistryMutex);
-    if (mRecordedBlockRegistryApplied) return;
+    auto const      threadId = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    if (mRecordedBlockRegistryApplied) {
+        getLogger().debug("Recorded block registry already applied (t{})", threadId);
+        return;
+    }
     auto startGame = mReplayStartGame;
     if (!startGame) return;
+    getLogger().debug("Applying recorded block registry (t{})", threadId);
     mRecordedBlockRegistryApplied = true;
 
     auto& properties = *startGame->mBlockProperties;
@@ -3990,6 +4209,14 @@ void ReplaySession::applyRecordedBlockRegistry() {
         getLogger().debug("Recorded StartGame carries no block properties");
         return;
     }
+
+    auto const propertyName = [](auto const& property) -> std::string const& {
+        if constexpr (requires { property.mName; }) {
+            return *property.mName;
+        } else {
+            return property.first;
+        }
+    };
 
     try {
         auto level = ll::service::getLevel();
@@ -4003,29 +4230,35 @@ void ReplaySession::applyRecordedBlockRegistry() {
 
         // The registry exposes no updater version accessor, so read it back from a vanilla permutation.
         std::optional<uint> updaterVersion;
-        registry.forEachBlockType([&updaterVersion](BlockType const& blockType) {
-            if (updaterVersion) return false;
-            for (auto const& permutation : *blockType.mBlockPermutations) {
+        for (auto const& [blockName, blockType] : *registry.mBlockLookupMap) {
+            if (updaterVersion) break;
+            if (!blockType) continue;
+            for (auto const& permutation : *blockType->mBlockPermutations) {
                 if (!permutation) continue;
                 auto const& serializationId = permutation->mSerializationId;
                 if (!serializationId->contains("version", Tag::Type::Int)) continue;
                 updaterVersion = static_cast<uint>(serializationId->at("version").get<IntTag>().data);
-                return false;
+                break;
             }
-            return true;
-        });
+        }
         if (!updaterVersion) throw std::runtime_error("Unable to resolve the block updater version");
 
         auto const preloadedGeometry = preloadRecordedBlockGeometry(properties);
         definitions->digestServerBlockProperties(properties);
 
+        auto findDefinition = [definitions](std::string const& name) -> BlockDefinition const* {
+            auto const entry = definitions->mBlockDefinitions->find(name);
+            return entry == definitions->mBlockDefinitions->end() ? nullptr : entry->second.get();
+        };
+
         size_t                              registered = 0;
         std::vector<BlockDefinition const*> newlyRegisteredDefinitions;
-        for (auto const& [name, tag] : properties) {
+        for (auto const& property : properties) {
+            auto const& name = propertyName(property);
             // Blocks the client already has are kept; only the recording's custom blocks are registered here.
             if (registry.lookupByName(HashedString{name}, false)) continue;
 
-            auto const* definition = definitions->tryGetBlockDefinition(name);
+            auto const* definition = findDefinition(name);
             if (!definition) continue;
 
             auto blockType = definitions->registerDataDrivenBlock(definition->mDescription);
@@ -4045,19 +4278,23 @@ void ReplaySession::applyRecordedBlockRegistry() {
             definitions->initializeBlockFromDefinition(*definition, *level);
         }
 
+#if PLAYBACK_SDK_HAS_MC_BLOCK_SETUP_DIRECT_ACCESS
         registry.setupDirectAccessBlocks();
+#endif
         registry.finalizeBlockComponentStorage();
 
+#if PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS
         auto& palette = level->getBlockPalette();
         palette.initFromBlockDefinitions();
         palette.cacheBlockComponentData();
-        for (auto const& [name, tag] : properties) {
-            auto blockType = registry.lookupByName(HashedString{name}, false);
+        for (auto const& property : properties) {
+            auto blockType = registry.lookupByName(HashedString{propertyName(property)}, false);
             if (!blockType) continue;
             for (auto const& permutation : *blockType->mBlockPermutations) {
                 if (permutation) permutation->cacheComponentData();
             }
         }
+#endif
 
         getLogger().debug(
             "Registered {} recorded custom block types (geometry={}, visuals={})",
@@ -4072,13 +4309,13 @@ void ReplaySession::applyRecordedBlockRegistry() {
     }
 }
 
-size_t ReplaySession::preloadRecordedBlockGeometry(std::vector<std::pair<std::string, CompoundTag>> const& properties) {
+size_t ReplaySession::preloadRecordedBlockGeometry(std::vector<RecordedBlockProperty> const& properties) {
     auto client = ll::service::getClientInstance();
     if (!client) return 0;
 
-    auto                            geometry        = client->getGeometryGroup();
-    auto&                           resourceManager = client->getResourcePackManager();
-    MinEngineVersion                minEngineVersion;
+    auto                            geometry         = client->getGeometryGroup();
+    auto&                           resourceManager  = client->getResourcePackManager();
+    auto const                      minEngineVersion = MinEngineVersion::fromString("0.0.0");
     std::unordered_set<std::string> geometryPaths;
 
     std::function<void(CompoundTagVariant const&)> collectGeometryNames;
@@ -4104,7 +4341,14 @@ size_t ReplaySession::preloadRecordedBlockGeometry(std::vector<std::pair<std::st
         }
     };
 
-    for (auto const& [name, tag] : properties) {
+    for (auto const& property : properties) {
+        auto const& tag = [](auto const& prop) -> CompoundTag const& {
+            if constexpr (requires { prop.mTag; }) {
+                return *prop.mTag;
+            } else {
+                return prop.second;
+            }
+        }(property);
         for (auto const& [key, value] : tag) collectGeometryNames(value);
     }
 
@@ -4118,9 +4362,7 @@ size_t ReplaySession::preloadRecordedBlockGeometry(std::vector<std::pair<std::st
     return loaded;
 }
 
-size_t ReplaySession::injectRecordedBlockMaterialComponents(
-    std::vector<std::pair<std::string, CompoundTag>> const& properties
-) {
+size_t ReplaySession::injectRecordedBlockMaterialComponents(std::vector<RecordedBlockProperty> const& properties) {
     auto level = ll::service::getLevel();
     if (!level) return 0;
 
@@ -4156,16 +4398,54 @@ size_t ReplaySession::injectRecordedBlockMaterialComponents(
                 }
             }
         };
+#if PLAYBACK_SDK_HAS_MC_PACK_MANAGER_ITERATE_PACKS
         client->getResourcePackManager().iteratePacks([&](PackInstance const& pack) {
             std::string content;
             if (pack.getResource(Core::Path{"blocks.json"}, content)) collectLegacyTextures(content);
         });
+#else
+        client->getResourcePackRepository().forEachPack([&](ResourcePack const& pack) {
+            std::string content;
+            if (pack.getResource(Core::Path{"blocks.json"}, content, 0)) collectLegacyTextures(content);
+        });
+#endif
     }
+
+#if !PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS
+    // Geometry-less blocks would fall back to BlockGraphics here, so legacy cubes get full_block geometry.
+    alignas(16) std::array<std::byte, 512> fullBlockGeometryStorage{};
+    auto& fullBlockGeometry = *reinterpret_cast<BlockGeometryDescription*>(fullBlockGeometryStorage.data());
+    HashedString const                               noCullingName;
+    std::variant<bool, std::set<HashedString>> const uvLock{false};
+    BlockRendererDescription const                   renderer{
+        BlockRendererName::Default,
+        Vec3{},
+        BlockTransformationComponent::RotationType{0, 0, 0, Vec3{0.5f}},
+        Vec3::ONE()
+    };
+    fullBlockGeometry.$ctor(
+        BlockGeometryDescription::FULL_BLOCK_GEO_NAME(),
+        noCullingName,
+        BlockGeometryDescription::CULLING_SHAPE_DEFAULT(),
+        BlockGeometryDescription::CULLING_LAYER_UNDEFINED(),
+        uvLock,
+        renderer,
+        false
+    );
+#endif
 
     size_t modernInjected = 0;
     size_t legacyInjected = 0;
-    for (auto const& [name, tag] : properties) {
-        auto const* definition = definitions->tryGetBlockDefinition(name);
+    for (auto const& property : properties) {
+        auto const& name = [](auto const& prop) -> std::string const& {
+            if constexpr (requires { prop.mName; }) {
+                return *prop.mName;
+            } else {
+                return prop.first;
+            }
+        }(property);
+        auto const  entry      = definitions->mBlockDefinitions->find(name);
+        auto const* definition = entry == definitions->mBlockDefinitions->end() ? nullptr : entry->second.get();
         if (!definition) continue;
 
         auto const* materialDescription =
@@ -4174,30 +4454,61 @@ size_t ReplaySession::injectRecordedBlockMaterialComponents(
 
         auto blockType = registry.lookupByName(HashedString{name}, false);
         if (!blockType) continue;
-        auto& type = *blockType;
+        auto& type = const_cast<BlockType&>(*blockType);
 
         // Init layer only: the engine's rendering pass skips blocks whose Rendering layer is already marked.
+#if PLAYBACK_SDK_HAS_MC_BLOCK_COMPONENT_INIT_CONTEXT
+        auto inject = [&type](BlockComponentDescription const& description) {
+            auto initialize = [&](BlockComponentStorage& storage) {
+                struct {
+                    BlockComponentStorage* storage;
+                    BlockType*             blockType;
+                } layout{&storage, &type};
+                static_assert(sizeof(layout) == sizeof(BlockComponentDescription::InitializationContext));
+                description.initializeComponent(
+                    *reinterpret_cast<BlockComponentDescription::InitializationContext*>(&layout)
+                );
+            };
+
+            type.mComponents->mAllowComponentReplacement = true;
+            initialize(*type.mComponents);
+            BlockTypeComponentStorageFinalizer{}.finalizeComponentData(type);
+
+            for (auto const& permutation : *type.mBlockPermutations) {
+                if (!permutation) continue;
+                permutation->mComponents->mAllowComponentReplacement = true;
+                initialize(*permutation->mComponents);
+                BlockComponentStorageFinalizer{}.finalizeComponentData(*permutation);
+            }
+        };
+
+        if (materialDescription) {
+            if (geometryDescription) inject(*geometryDescription);
+            inject(*materialDescription);
+            ++modernInjected;
+            continue;
+        }
+#else
         auto inject = [&type](auto const& description) {
-            type.mComponents->allowComponentReplacement();
+            type.mComponents->mAllowComponentReplacement = true;
             description.$initializeComponent(*type.mComponents);
             BlockTypeComponentStorageFinalizer{}.finalizeComponentData(type);
 
             for (auto const& permutation : *type.mBlockPermutations) {
                 if (!permutation) continue;
-                permutation->mComponents->allowComponentReplacement();
+                permutation->mComponents->mAllowComponentReplacement = true;
                 description.$initializeComponent(*permutation->mComponents);
                 BlockComponentStorageFinalizer{}.finalizeComponentData(*permutation);
             }
         };
 
         if (materialDescription) {
-            if (geometryDescription) {
-                inject(*reinterpret_cast<BlockGeometryDescription const*>(geometryDescription));
-            }
+            if (geometryDescription) inject(*reinterpret_cast<BlockGeometryDescription const*>(geometryDescription));
             inject(*reinterpret_cast<BlockMaterialInstancesDescription const*>(materialDescription));
             ++modernInjected;
             continue;
         }
+#endif
 
         auto const legacy = legacyTextures.find(name);
         if (legacy == legacyTextures.end()) continue;
@@ -4213,9 +4524,15 @@ size_t ReplaySession::injectRecordedBlockMaterialComponents(
             false,
             false
         };
+#if !PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS
+        inject(fullBlockGeometry);
+#endif
         inject(material);
         ++legacyInjected;
     }
+#if !PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS
+    fullBlockGeometry.$dtor();
+#endif
     getLogger().debug("Injected recorded block visuals: material={} legacy={}", modernInjected, legacyInjected);
     return modernInjected + legacyInjected;
 }
@@ -4439,8 +4756,8 @@ bool ReplaySession::ensureReplayDimension(
         if (*mPendingReplayDimension == target) return false;
         getLogger().info(
             "Superseding pending replay dimension transition to {} with new target {}",
-            mPendingReplayDimension->mValue,
-            target.mValue
+            game::compat::dimensionIdValue(*mPendingReplayDimension),
+            game::compat::dimensionIdValue(target)
         );
         mDimensionTransitionGeneration.fetch_add(1, std::memory_order_acq_rel);
         if (mDimensionTransitionRequest) {
@@ -4477,7 +4794,7 @@ bool ReplaySession::ensureReplayDimension(
     if (!clearRecordedEntities()) {
         getLogger().error(
             "Unable to clear recorded entities before leaving replay dimension {}",
-            sourceDimension.mValue
+            game::compat::dimensionIdValue(sourceDimension)
         );
         mReplayFailed = true;
         return false;
@@ -4497,12 +4814,14 @@ bool ReplaySession::ensureReplayDimension(
         "Replay dimension transition generation {} started at tick {} from dimension {} to {}",
         generation,
         mCurrentTick,
-        sourceDimension.mValue,
-        target.mValue
+        game::compat::dimensionIdValue(sourceDimension),
+        game::compat::dimensionIdValue(target)
     );
     std::string targetName;
     if (auto const profile = mReplayDimensionProfile.load(std::memory_order_acquire)) {
-        if (auto const it = profile->names.find(target.mValue); it != profile->names.end()) targetName = it->second;
+        if (auto const it = profile->names.find(game::compat::dimensionIdValue(target)); it != profile->names.end()) {
+            targetName = it->second;
+        }
     }
 
     ll::thread::ServerThreadExecutor::getDefault().execute([request,
@@ -4553,7 +4872,7 @@ bool ReplaySession::ensureReplayDimension(
             if (!targetDimension || !player) {
                 getLogger().error(
                     "Unable to change replay dimension to {}: target dimension or server player is unavailable",
-                    target.mValue
+                    game::compat::dimensionIdValue(target)
                 );
                 fail();
                 return;
@@ -4582,10 +4901,10 @@ bool ReplaySession::ensureReplayDimension(
                 return;
             }
         } catch (std::exception const& e) {
-            getLogger().error("Unable to change replay dimension to {}: {}", target.mValue, e.what());
+            getLogger().error("Unable to change replay dimension to {}: {}", game::compat::dimensionIdValue(target), e.what());
             fail();
         } catch (...) {
-            getLogger().error("Unable to change replay dimension to {}", target.mValue);
+            getLogger().error("Unable to change replay dimension to {}", game::compat::dimensionIdValue(target));
             fail();
         }
     });
@@ -4625,11 +4944,11 @@ void ReplaySession::processPendingDimensionTransition() {
             "playerAvailable={}, currentDimension={}, dimensionMatches={}, waitingForAck={}, loadingScreen={}, "
             "readyToRender={}",
             mDimensionTransitionRequest->generation,
-            mPendingReplayDimension->mValue,
+            game::compat::dimensionIdValue(*mPendingReplayDimension),
             std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),
             static_cast<int>(status),
             playerAvailable,
-            playerAvailable ? mReplayPlayer->getDimensionId().mValue : 0,
+            playerAvailable ? game::compat::dimensionIdValue(mReplayPlayer->getDimensionId()) : 0,
             dimensionMatches,
             waitingForAcknowledgment,
             loadingScreenVisible,
@@ -4675,7 +4994,7 @@ void ReplaySession::processPendingDimensionTransition() {
             "Replay dimension transition generation {} reached dimension {} but its client acknowledgment remains "
             "pending; continuing after the fallback grace period",
             mDimensionTransitionRequest->generation,
-            mPendingReplayDimension->mValue
+            game::compat::dimensionIdValue(*mPendingReplayDimension)
         );
     }
 
@@ -4689,7 +5008,7 @@ void ReplaySession::processPendingDimensionTransition() {
             "Replay dimension transition generation {} reached dimension {} behind the loading screen "
             "(readyToRender={})",
             mDimensionTransitionRequest->generation,
-            mPendingReplayDimension->mValue,
+            game::compat::dimensionIdValue(*mPendingReplayDimension),
             readyToRender
         );
     }
@@ -4709,7 +5028,7 @@ void ReplaySession::completeReplayDimensionTransition() {
         "Replay dimension transition generation {} completed at tick {} in dimension {} after {} ms",
         completedGeneration,
         mCurrentTick,
-        mReplayPlayer->getDimensionId().mValue,
+        game::compat::dimensionIdValue(mReplayPlayer->getDimensionId()),
         elapsed.count()
     );
     mReplayDimension.store(&mReplayPlayer->getDimension(), std::memory_order_release);
@@ -4903,8 +5222,8 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             ++skippedDimensionPackets;
             noteSkippedReplayChunk(
                 true,
-                packetDimension.mValue,
-                replayDimension->getDimensionId().mValue,
+                game::compat::dimensionIdValue(packetDimension),
+                game::compat::dimensionIdValue(replayDimension->getDimensionId()),
                 mCurrentTick
             );
             continue;
@@ -4916,7 +5235,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
                 return existing.pos == pos;
             });
             if (duplicate != levelChunks.end()) duplicate->index = index;
-            if (static_cast<bool>(levelChunk.mClientNeedsToRequestSubchunks)) {
+            if (levelChunkNeedsSubchunks(levelChunk)) {
                 requestModeLevelChunks.emplace(pos);
             } else {
                 requestModeLevelChunks.erase(pos);
@@ -4924,7 +5243,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             targetColumns[pos].levelChunkIndex = index;
             continue;
         }
-        if (static_cast<bool>(levelChunk.mClientNeedsToRequestSubchunks)) {
+        if (levelChunkNeedsSubchunks(levelChunk)) {
             requestModeLevelChunks.emplace(pos);
         }
         targetColumns[pos].levelChunkIndex = index;
@@ -4950,7 +5269,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
     auto& protectedChunks = mApplyingChunkSnapshot ? mApplyingSnapshotChunks : mSnapshotChunks;
     protectedChunks.insert(levelChunkPositions.begin(), levelChunkPositions.end());
 
-    auto& chunkSource = replayDimension->getChunkSource();
+    auto& chunkSource = *replayDimension->mChunkSource;
 
     std::vector<PrioritizedSubChunk> subChunks;
     subChunks.reserve(mPendingSubChunkIndices.size());
@@ -4978,8 +5297,8 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             ++skippedDimensionPackets;
             noteSkippedReplayChunk(
                 false,
-                packetDimension.mValue,
-                replayDimension->getDimensionId().mValue,
+                game::compat::dimensionIdValue(packetDimension),
+                game::compat::dimensionIdValue(replayDimension->getDimensionId()),
                 mCurrentTick
             );
             continue;
@@ -5198,7 +5517,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
         "{}|{}|{}|{}|{}|{}|{}",
         followCenter ? "follow" : "snapshot",
         followSubject,
-        replayDimension->getDimensionId().mValue,
+        game::compat::dimensionIdValue(replayDimension->getDimensionId()),
         centerX,
         centerZ,
         snapshotChunkX,
@@ -5211,7 +5530,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             "injected={} skipped={}",
             followCenter ? "follow" : "snapshot",
             followSubject.empty() ? "-" : followSubject,
-            replayDimension->getDimensionId().mValue,
+            game::compat::dimensionIdValue(replayDimension->getDimensionId()),
             centerX,
             centerZ,
             snapshotChunkX,
@@ -5495,8 +5814,7 @@ bool ReplaySession::finishChunkInjection() {
             return false;
         }
         auto const& levelChunk = static_cast<LevelChunkPacket const&>(*packet);
-        if (static_cast<bool>(levelChunk.mClientNeedsToRequestSubchunks)
-            && !applyRequestModeLevelChunkData(levelChunk)) {
+        if (levelChunkNeedsSubchunks(levelChunk) && !applyRequestModeLevelChunkData(levelChunk)) {
             auto const& pos = *levelChunk.mPos;
             getLogger().error("Unable to restore replay chunk metadata at ({}, {})", pos.x, pos.z);
             mReplayFailed = true;
@@ -5922,7 +6240,7 @@ bool ReplaySession::deferSeekChunk(int index, bool levelChunk) {
         mSeekDeferredLevelChunkPackets.push_back(SeekDeferredLevelChunk{index, sequence, pos, skipped});
         if (!skipped) {
             mSeekLatestLevelChunks.insert_or_assign(pos, sequence);
-            if (!static_cast<bool>(chunk.mClientNeedsToRequestSubchunks)) {
+            if (!levelChunkNeedsSubchunks(chunk)) {
                 mSeekLatestBlockLevelChunks.insert_or_assign(pos, sequence);
             }
         }
@@ -6326,7 +6644,7 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                 visuals::queueReplayEntityPose(*renderKey, previousPose, currentPose);
             }
 
-            if (actor->isRiding()) {
+            if (isActorRiding(*actor)) {
                 applyReplayRidingMovement(
                     *actor,
                     position,
@@ -6350,7 +6668,8 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                     move.mRot           = rotation;
                     move.mYHeadRot      = headYaw;
                     move.mResetPosition = PlayerPositionModeComponent::PositionMode::Teleport;
-                    move.mOnGround      = onGround;
+                    setMovePlayerTeleportData(move);
+                    move.mOnGround = onGround;
                 }
             } else {
                 auto quantizeRotation = [](float degrees) {
@@ -6422,7 +6741,7 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                 yaw,
             };
 
-            if (!actor->isRiding()) {
+            if (!isActorRiding(*actor)) {
                 packet = MinecraftPackets::createPacket(MinecraftPacketIds::MovePlayer);
                 if (!packet) {
                     mReplayFailed = true;
@@ -6434,7 +6753,8 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                 move.mRot           = rotation;
                 move.mYHeadRot      = headYaw;
                 move.mResetPosition = PlayerPositionModeComponent::PositionMode::Teleport;
-                move.mOnGround      = onGround;
+                setMovePlayerTeleportData(move);
+                move.mOnGround = onGround;
             }
         } else {
             auto const header   = data.getByte().value();
@@ -6459,7 +6779,7 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                 decodeRotationByte(bodyRotY),
             };
 
-            if (!actor->isRiding()) {
+            if (!isActorRiding(*actor)) {
                 packet = MinecraftPackets::createPacket(MinecraftPacketIds::MoveAbsoluteActor);
                 if (!packet) {
                     mReplayFailed = true;
@@ -6476,7 +6796,7 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
             }
         }
 
-        if (actor && actor->isRiding()) {
+        if (actor && isActorRiding(*actor)) {
             if (renderKey) {
                 mEntityRenderKeys.insert_or_assign(id, *renderKey);
                 visuals::queueReplayEntityPose(*renderKey, previousPose, currentPose);
@@ -6839,6 +7159,16 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         return false;
     }
 
+    // MobArmorEquipmentPacket has no custom ctor initializing mSerializationMode, so the factory's
+    // default (network-context dependent) can disagree with the mode the recorder used to write it.
+    if (packetId == MinecraftPacketIds::MobArmorEquipment) {
+        [](auto& pkt) {
+            if constexpr (requires { pkt.setSerializationMode(SerializationMode::SemanticSideBySideLogOnMismatch); }) {
+                pkt.setSerializationMode(SerializationMode::SemanticSideBySideLogOnMismatch);
+            }
+        }(*packet);
+    }
+
     ReadOnlyBinaryStream stream(payload, false);
     if (!packet->read(stream) || !stream.ensureReadCompleted()) {
         getLogger().error("Unable to read or deserialize replay game packet {}", static_cast<int>(packetId));
@@ -6851,14 +7181,20 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
 
     if (packetId == MinecraftPacketIds::GameRulesChanged) {
         auto&       rulesPacket          = static_cast<GameRulesChangedPacket&>(*packet);
-        auto const& rules                = rulesPacket.mRuleData->getRules();
+        auto const& rules                = *rulesPacket.mRuleData->mRules;
         bool        hasTimeOrWeatherRule = false;
         for (auto const& rule : rules) {
-            if (equalsIgnoreCase(rule.getName(), "dodaylightcycle")) {
-                if (rule.getType() == GameRule::Type::Bool) mRecordedDoDaylightCycle = rule.getBool();
+            auto const& ruleName = *rule.mName;
+            auto const  ruleType = static_cast<GameRule::Type>(rule.mType);
+            if (equalsIgnoreCase(ruleName, "dodaylightcycle")) {
+                if (ruleType == GameRule::Type::Bool) {
+                    if (auto const* value = std::get_if<bool>(&(*rule.mValue))) mRecordedDoDaylightCycle = *value;
+                }
                 hasTimeOrWeatherRule = true;
-            } else if (equalsIgnoreCase(rule.getName(), "doweathercycle")) {
-                if (rule.getType() == GameRule::Type::Bool) mRecordedDoWeatherCycle = rule.getBool();
+            } else if (equalsIgnoreCase(ruleName, "doweathercycle")) {
+                if (ruleType == GameRule::Type::Bool) {
+                    if (auto const* value = std::get_if<bool>(&(*rule.mValue))) mRecordedDoWeatherCycle = *value;
+                }
                 hasTimeOrWeatherRule = true;
             }
         }
@@ -6866,15 +7202,16 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             std::vector<GameRule> filtered;
             filtered.reserve(rules.size());
             for (auto const& rule : rules) {
-                if (equalsIgnoreCase(rule.getName(), "dodaylightcycle")
-                    || equalsIgnoreCase(rule.getName(), "doweathercycle")) {
+                auto const& ruleName = *rule.mName;
+                if (equalsIgnoreCase(ruleName, "dodaylightcycle")
+                    || equalsIgnoreCase(ruleName, "doweathercycle")) {
                     continue;
                 }
                 filtered.push_back(rule);
             }
             enforceReplayWorldTime();
             if (filtered.empty()) return true;
-            rulesPacket.mRuleData->setRules(std::move(filtered));
+            *rulesPacket.mRuleData->mRules = std::move(filtered);
         }
     }
 
@@ -6907,47 +7244,93 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
 
     if (packetId == MinecraftPacketIds::PlayerList) {
         auto& playerList = static_cast<PlayerListPacket&>(*packet);
-        auto& entries    = *playerList.mEntries;
-        if (playerList.mAction == PlayerListPacketType::Add) {
-            for (auto const& entry : entries) {
-                std::string uuid = entry.mUUID->asString();
-                if (uuid.empty()) continue;
-                bool const recorder = mRecordedLocalPlayerId && entry.mId->rawID == mRecordedLocalPlayerId->rawID;
-                noteReplayIdentity(std::move(uuid), *entry.mName, ActorUniqueID{entry.mId->rawID}, recorder);
-            }
-            // Servers may withhold a player's skin or leave a default-constructed empty skin; substitute the default
-            // skin instead of dropping the player, and mark valid recorded skins trusted inside the offline replay.
-            for (auto& entry : entries) {
-                if (!hasUsableReplaySkin(*entry.mSkin)) {
-                    getLogger().debug(
-                        "Replay player-list entry '{}' has no usable skin data; using the default skin",
-                        *entry.mName
-                    );
-                    *entry.mSkin = SerializedSkinRef::createTrustedDefaultSerializedSkin();
-                    if (!entry.mSkin->mSkinImpl) continue;
+        [&](auto& listPkt) {
+            auto& entries = *listPkt.mEntries;
+            if constexpr (requires { listPkt.mAction; }) {
+                if (listPkt.mAction == PlayerListPacketType::Add) {
+                    for (auto const& entry : entries) {
+                        std::string uuid = entry.mUUID->asString();
+                        if (uuid.empty()) continue;
+                        bool const recorder =
+                            mRecordedLocalPlayerId && entry.mId->rawID == mRecordedLocalPlayerId->rawID;
+                        noteReplayIdentity(std::move(uuid), *entry.mName, ActorUniqueID{entry.mId->rawID}, recorder);
+                    }
+                    for (auto& entry : entries) {
+                        if (!hasUsableReplaySkin(*entry.mSkin)) {
+                            getLogger().debug(
+                                "Replay player-list entry '{}' has no usable skin data; using the default skin",
+                                *entry.mName
+                            );
+                            *entry.mSkin = createTrustedDefaultSkin();
+                            if (!entry.mSkin->mSkinImpl) continue;
+                        }
+                        entry.mSkin->mSkinImpl->mObject.mIsPrimaryUser = false;
+                        entry.mSkin->mSkinImpl->mObject.mIsTrustedSkin = TrustedSkinFlag::True;
+                    }
+                } else if (listPkt.mAction == PlayerListPacketType::Remove) {
+                    std::string const choice      = userReplaySubjectChoice();
+                    bool              subjectLeft = false;
+                    for (auto const& entry : entries) {
+                        auto const uuid = entry.mUUID->asString();
+                        if (uuid.empty()) continue;
+                        if (!choice.empty() && uuid == choice) subjectLeft = true;
+                        forgetReplayIdentity(uuid);
+                    }
+                    if (subjectLeft) {
+                        getLogger().debug("replay subject left uuid={} tick={} fallback=recorder", choice, mCurrentTick);
+                        setReplaySubjectChoice({});
+                    } else {
+                        rebindReplaySubject();
+                    }
                 }
-                entry.mSkin->mSkinImpl->mObject.mIsPrimaryUser = false;
-                entry.mSkin->mSkinImpl->mObject.mIsTrustedSkin = TrustedSkinFlag::True;
-            }
-        } else if (playerList.mAction == PlayerListPacketType::Remove) {
-            // Leaving the tab list means the player left the server; the view goes back to the recorder. A player
-            // who is only out of range or in another dimension keeps the choice and binds again on the next AddPlayer.
-            // A camera track's subject leaving only unbinds it; the track itself still names that player.
-            std::string const choice      = userReplaySubjectChoice();
-            bool              subjectLeft = false;
-            for (auto const& entry : entries) {
-                auto const uuid = entry.mUUID->asString();
-                if (uuid.empty()) continue;
-                if (!choice.empty() && uuid == choice) subjectLeft = true;
-                forgetReplayIdentity(uuid);
-            }
-            if (subjectLeft) {
-                getLogger().debug("replay subject left uuid={} tick={} fallback=recorder", choice, mCurrentTick);
-                setReplaySubjectChoice({});
             } else {
-                rebindReplaySubject();
+                // 26.40+ carries the action per entry (variant of RemoveEntry / AddEntry) instead of on the packet.
+                std::string const choice      = userReplaySubjectChoice();
+                bool              removedAny  = false;
+                bool              subjectLeft = false;
+                for (auto& entry : entries) {
+                    std::visit(
+                        [&](auto& item) {
+                            if constexpr (requires { item.mSkin; }) {
+                                if (std::string uuid = item.mUUID->asString(); !uuid.empty()) {
+                                    bool const recorder =
+                                        mRecordedLocalPlayerId && item.mId->rawID == mRecordedLocalPlayerId->rawID;
+                                    noteReplayIdentity(
+                                        std::move(uuid),
+                                        *item.mName,
+                                        ActorUniqueID{item.mId->rawID},
+                                        recorder
+                                    );
+                                }
+                                if (!hasUsableReplaySkin(*item.mSkin)) {
+                                    getLogger().debug(
+                                        "Replay player-list entry '{}' has no usable skin data; using the default skin",
+                                        *item.mName
+                                    );
+                                    *item.mSkin = createTrustedDefaultSkin();
+                                    if (!item.mSkin->mSkinImpl) return;
+                                }
+                                item.mSkin->mSkinImpl->mObject.mIsPrimaryUser = false;
+                                item.mSkin->mSkinImpl->mObject.mIsTrustedSkin = TrustedSkinFlag::True;
+                            } else {
+                                auto const uuid = item.mUUID->asString();
+                                if (uuid.empty()) return;
+                                removedAny = true;
+                                if (!choice.empty() && uuid == choice) subjectLeft = true;
+                                forgetReplayIdentity(uuid);
+                            }
+                        },
+                        entry
+                    );
+                }
+                if (subjectLeft) {
+                    getLogger().debug("replay subject left uuid={} tick={} fallback=recorder", choice, mCurrentTick);
+                    setReplaySubjectChoice({});
+                } else if (removedAny) {
+                    rebindReplaySubject();
+                }
             }
-        }
+        }(playerList);
     }
 
     if (packetId == MinecraftPacketIds::PlayerSkin) {
@@ -7000,8 +7383,29 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     case MinecraftPacketIds::AddPlayer: {
         auto& addPlayer = static_cast<AddPlayerPacket&>(*packet);
         entityPosition  = *addPlayer.mPos;
-        entityId        = *addPlayer.mEntityId;
-        runtimeId       = *addPlayer.mRuntimeId;
+        entityId        = [&](auto& pkt) -> ActorUniqueID {
+            if constexpr (requires { pkt.mAbilitiesData; }) {
+                std::optional<ActorUniqueID> sourceId;
+                if (recordedLocalPlayer) {
+                    sourceId = *pkt.mAbilitiesData->mTargetPlayer;
+                } else if (auto client = ll::service::getClientInstance(); client && client->getLocalPlayer()) {
+                    sourceId = client->getLocalPlayer()->getOrCreateUniqueID();
+                }
+                if (sourceId) {
+                    if (pkt.mAbilitiesData->mTargetPlayer->rawID == sourceId->rawID) {
+                        pkt.mAbilitiesData->mTargetPlayer = record::RecordedPlayerUniqueId;
+                    }
+                    for (auto& link : *pkt.mLinks) {
+                        if (link.A->rawID == sourceId->rawID) link.A = record::RecordedPlayerUniqueId;
+                        if (link.B->rawID == sourceId->rawID) link.B = record::RecordedPlayerUniqueId;
+                    }
+                }
+                return *pkt.mAbilitiesData->mTargetPlayer;
+            } else {
+                return *pkt.mEntityId;
+            }
+        }(addPlayer);
+        runtimeId = *addPlayer.mRuntimeId;
         if (mReplayPlayer && *addPlayer.mUuid == mce::UUID{}) {
             // Older snapshots built from AddPlayerPacketPayload left other players' UUIDs all-zero; recover them from
             // the player list so the spawned RemotePlayer resolves its recorded skin.
@@ -7031,16 +7435,26 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             }
         }
         if (addPlayer.mPlayerGameType == GameType::Default || addPlayer.mPlayerGameType == GameType::Undefined) {
-            auto const& abilities = *addPlayer.mAbilities;
-            if (abilities.getBool(AbilitiesIndex::NoClip)) {
-                addPlayer.mPlayerGameType = GameType::Spectator;
-            } else if (abilities.getBool(AbilitiesIndex::Instabuild)) {
-                addPlayer.mPlayerGameType = GameType::Creative;
-            } else if (abilities.getBool(AbilitiesIndex::Build) || abilities.getBool(AbilitiesIndex::Mine)) {
-                addPlayer.mPlayerGameType = GameType::Survival;
-            } else {
-                addPlayer.mPlayerGameType = GameType::Adventure;
-            }
+            auto applyInferredGameType = [&](LayeredAbilities const& abilities) {
+                if (abilities.getBool(AbilitiesIndex::NoClip)) {
+                    addPlayer.mPlayerGameType = GameType::Spectator;
+                } else if (abilities.getBool(AbilitiesIndex::Instabuild)) {
+                    addPlayer.mPlayerGameType = GameType::Creative;
+                } else if (abilities.getBool(AbilitiesIndex::Build) || abilities.getBool(AbilitiesIndex::Mine)) {
+                    addPlayer.mPlayerGameType = GameType::Survival;
+                } else {
+                    addPlayer.mPlayerGameType = GameType::Adventure;
+                }
+            };
+            [&](auto const& pkt) {
+                if constexpr (requires { pkt.mAbilitiesData; }) {
+                    LayeredAbilities abilities;
+                    pkt.mAbilitiesData->fillIn(abilities);
+                    applyInferredGameType(abilities);
+                } else {
+                    applyInferredGameType(*pkt.mAbilities);
+                }
+            }(addPlayer);
         }
         break;
     }
@@ -7076,7 +7490,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             };
             auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
             if (replayDimension && mSeekLatestLevelChunks.contains(column)) {
-                auto chunk = replayDimension->getChunkSource().getExistingChunk(column);
+                auto chunk = replayDimension->mChunkSource->getExistingChunk(column);
                 if (!chunk || chunk->mIsEmptyClientChunk
                     || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
                     flushSeekChunks();
@@ -7101,7 +7515,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         auto& mapPacket = static_cast<ClientboundMapItemDataPacket&>(*packet);
         if (!mapPacket.mMapPixels->empty()) {
             auto& level = mReplayPlayer->getLevel();
-            for (auto const& id : *mapPacket.mMapIds) {
+            for (auto const& id : collectMapPacketIds(mapPacket)) {
                 if (level.getMapSavedData(id)) continue;
                 (void)level.createMapSavedData(
                     id,
@@ -7155,14 +7569,34 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             }
         } else if (!subject.empty() && packetId == MinecraftPacketIds::PlayerList) {
             auto const& playerList = static_cast<PlayerListPacket const&>(*packet);
-            if (playerList.mAction == PlayerListPacketType::Add) {
-                for (auto const& entry : *playerList.mEntries) {
-                    if (entry.mUUID->asString() != subject || !hasUsableReplaySkin(*entry.mSkin)) continue;
-                    applyObserverSkin(*entry.mSkin);
-                    getLogger().debug("replay observer skin refreshed uuid={}", subject);
-                    break;
+            [&](auto const& listPkt) {
+                if constexpr (requires { listPkt.mAction; }) {
+                    if (listPkt.mAction == PlayerListPacketType::Add) {
+                        for (auto const& entry : *listPkt.mEntries) {
+                            if (entry.mUUID->asString() != subject || !hasUsableReplaySkin(*entry.mSkin)) continue;
+                            applyObserverSkin(*entry.mSkin);
+                            getLogger().debug("replay observer skin refreshed uuid={}", subject);
+                            break;
+                        }
+                    }
+                } else {
+                    bool refreshed = false;
+                    for (auto const& entry : *listPkt.mEntries) {
+                        std::visit(
+                            [&](auto const& item) {
+                                if constexpr (requires { item.mSkin; }) {
+                                    if (item.mUUID->asString() != subject || !hasUsableReplaySkin(*item.mSkin)) return;
+                                    applyObserverSkin(*item.mSkin);
+                                    getLogger().debug("replay observer skin refreshed uuid={}", subject);
+                                    refreshed = true;
+                                }
+                            },
+                            entry
+                        );
+                        if (refreshed) break;
+                    }
                 }
-            }
+            }(playerList);
         }
     }
 
@@ -7170,7 +7604,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         auto& map   = static_cast<ClientboundMapItemDataPacket&>(*packet);
         auto& level = mReplayPlayer->getLevel();
         if (!map.mMapPixels->empty()) {
-            for (auto const& id : *map.mMapIds) {
+            for (auto const& id : collectMapPacketIds(map)) {
                 auto* saved = level.getMapSavedData(id);
                 if (!saved) {
                     saved = &level.createMapSavedData(
@@ -7180,7 +7614,17 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                         static_cast<int>(map.mScale)
                     );
                 }
-                if (saved->getPixels().size() == 0) map.applyToMap(*saved, false);
+                if (saved->mPixels->empty()) {
+#if PLAYBACK_SDK_HAS_MC_MAP_DATA_APPLY_TO_MAP
+                    map.applyToMap(*saved, false);
+#else
+                    static auto const applyToMap =
+                        game::sym::resolveMember<void (ClientboundMapItemDataPacketPayload::*)(MapItemSavedData&, bool) const>(
+                            game::sym::keys::MapDataApplyToMap
+                        );
+                    if (applyToMap) (map.*applyToMap)(*saved, false);
+#endif
+                }
             }
         }
     }
@@ -7272,9 +7716,8 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         int const slot = equipment.mSlot;
         if (slot < 0 || slot >= 9) break;
         auto& hotbar                            = gReplayHotbars[equipment.mRuntimeId->rawID];
-        hotbar.items[static_cast<size_t>(slot)] =
-            ItemStack::fromDescriptor(*equipment.mItem, level->getBlockPalette(), true);
-        hotbar.selected = std::clamp(static_cast<int>(equipment.mSelectedSlot), 0, 8);
+        hotbar.items[static_cast<size_t>(slot)] = itemFromDescriptor(*equipment.mItem, level->getBlockPalette());
+        hotbar.selected                         = std::clamp(static_cast<int>(equipment.mSelectedSlot), 0, 8);
         break;
     }
     case MinecraftPacketIds::UpdateAttributes: {
@@ -7428,13 +7871,13 @@ bool ReplaySession::applyRequestModeLevelChunkData(LevelChunkPacket const& level
     auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
     if (!replayDimension) return false;
 
-    if (static_cast<bool>(levelChunk.mCacheEnabled) || !static_cast<bool>(levelChunk.mClientNeedsToRequestSubchunks)
+    if (static_cast<bool>(levelChunk.mCacheEnabled) || !levelChunkNeedsSubchunks(levelChunk)
         || static_cast<DimensionType const&>(levelChunk.mDimensionId) != replayDimension->getDimensionId()) {
         return false;
     }
 
     auto const& pos   = *levelChunk.mPos;
-    auto        chunk = replayDimension->getChunkSource().getExistingChunk(pos);
+    auto        chunk = replayDimension->mChunkSource->getExistingChunk(pos);
     if (!chunk || chunk->mIsEmptyClientChunk
         || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
         return false;
@@ -7522,8 +7965,8 @@ bool ReplaySession::injectChunkPacket(std::string_view payload, MinecraftPacketI
         if (packetDimension != replayDimension->getDimensionId()) {
             noteSkippedReplayChunk(
                 true,
-                packetDimension.mValue,
-                replayDimension->getDimensionId().mValue,
+                game::compat::dimensionIdValue(packetDimension),
+                game::compat::dimensionIdValue(replayDimension->getDimensionId()),
                 mCurrentTick
             );
             return true;
@@ -7532,7 +7975,7 @@ bool ReplaySession::injectChunkPacket(std::string_view payload, MinecraftPacketI
         auto const& pos = *levelChunk.mPos;
         if (mApplyingChunkSnapshot) mApplyingSnapshotChunks.emplace(pos);
         else mSnapshotChunks.emplace(pos);
-        auto& chunkSource = replayDimension->getChunkSource();
+        auto& chunkSource = *replayDimension->mChunkSource;
         auto  replayChunk = chunkSource.getExistingChunk(pos);
         if (!replayChunk) {
             replayChunk = chunkSource.getOrLoadChunk(pos, ChunkSource::LoadMode::None, false);
@@ -7547,6 +7990,12 @@ bool ReplaySession::injectChunkPacket(std::string_view payload, MinecraftPacketI
             mRetainedReplayChunks.insert_or_assign(pos, replayChunk);
             mPendingLevelChunks.emplace(pos);
         }
+        if (levelChunkNeedsSubchunks(levelChunk) && !replayChunk->mIsEmptyClientChunk
+            && replayChunk->mLoadState->load(std::memory_order_acquire) == ChunkState::Loaded
+            && replayChunk->mClientNeedsToRequestSubChunks) {
+            // Recorded columns must replace old data rather than enter the native re-request-only branch.
+            replayChunk->mClientNeedsToRequestSubChunks = false;
+        }
         mChunkInjectionPending = true;
     } else if (packetId == MinecraftPacketIds::SubChunkPacket) {
         auto& subChunk = static_cast<SubChunkPacket&>(*packet);
@@ -7557,21 +8006,23 @@ bool ReplaySession::injectChunkPacket(std::string_view payload, MinecraftPacketI
         if (packetDimension != replayDimension->getDimensionId()) {
             noteSkippedReplayChunk(
                 false,
-                packetDimension.mValue,
-                replayDimension->getDimensionId().mValue,
+                game::compat::dimensionIdValue(packetDimension),
+                game::compat::dimensionIdValue(replayDimension->getDimensionId()),
                 mCurrentTick
             );
             return true;
         }
-        std::vector<SubChunkPacket::SubChunkPacketData> successfulEntries;
-        successfulEntries.reserve(subChunk.mSubChunkData->size());
-        for (auto const& entry : *subChunk.mSubChunkData) {
-            if (isSuccessfulSubChunkResult(static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult))) {
-                successfulEntries.emplace_back(entry);
-            }
+        auto& entries      = *subChunk.mSubChunkData;
+        auto  isSuccessful = [](auto const& entry) {
+            return isSuccessfulSubChunkResult(static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult));
+        };
+        std::remove_cvref_t<decltype(entries)> filtered;
+        filtered.reserve(entries.size());
+        for (auto const& entry : entries) {
+            if (isSuccessful(entry)) filtered.push_back(entry);
         }
-        *subChunk.mSubChunkData = std::move(successfulEntries);
-        subChunkEntries         = subChunk.mSubChunkData->size();
+        entries.swap(filtered);
+        subChunkEntries = entries.size();
         if (subChunkEntries == 0) return true;
     } else {
         return false;
@@ -7622,7 +8073,7 @@ void ReplaySession::configureReplayDimension(DimensionArguments& arguments) cons
     auto profile = mReplayDimensionProfile.load(std::memory_order_acquire);
     if (!profile || arguments.mDerived->mLevel.getLevelId() != profile->levelId) return;
 
-    auto const dimensionId = arguments.mDimId->mValue;
+    auto const dimensionId = game::compat::dimensionIdValue(*arguments.mDimId);
     if (auto const name = profile->names.find(dimensionId); name != profile->names.end()) {
         arguments.mName = name->second;
     }
@@ -7680,7 +8131,29 @@ void ReplaySession::onLevelJoined(Player& player) {
 
     auto& level = player.getLevel();
     lockReplayWorldRules(level.getGameRules());
+#if PLAYBACK_SDK_HAS_MC_LEVEL_DATA_SET_DAYLIGHT_CYCLE
     level.getLevelData().setDaylightCycle(DaylightCycle::LockTime);
+#else
+    auto& levelData = level.getLevelData();
+    if (auto fn = game::sym::resolveMember<void (LevelData::*)(DaylightCycle)>(
+            game::sym::keys::LevelDataSetDaylightCycle
+        )) {
+        (levelData.*fn)(DaylightCycle::LockTime);
+    } else {
+        for (auto& [key, entry] : *levelData.mValues) {
+            (void)key;
+            if (std::holds_alternative<DaylightCycle>(*entry.mValue)) {
+                *entry.mValue = DaylightCycle::LockTime;
+            }
+        }
+        for (auto& [key, entry] : *levelData.mOverrides) {
+            (void)key;
+            if (std::holds_alternative<DaylightCycle>(*entry.mValue)) {
+                *entry.mValue = DaylightCycle::LockTime;
+            }
+        }
+    }
+#endif
     visuals::setReplayWorldEnvActive(true);
     enforceReplayWorldTime();
 
@@ -7858,7 +8331,7 @@ void ReplaySession::clearNetworkContext() { mNetworkHandler = nullptr; }
 void ReplaySession::onLevelChunkHandled(ChunkPos const& pos, Dimension const& dimension) {
     if (mReplayDimension.load(std::memory_order_acquire) != &dimension) return;
 
-    auto       chunk      = dimension.getChunkSource().getExistingChunk(pos);
+    auto       chunk      = dimension.mChunkSource->getExistingChunk(pos);
     auto const loadState  = chunk ? chunk->mLoadState->load(std::memory_order_acquire) : ChunkState::Unloaded;
     bool const retainable = chunk && !chunk->mIsEmptyClientChunk && loadState == ChunkState::Loaded;
     {
