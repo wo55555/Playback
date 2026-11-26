@@ -207,12 +207,11 @@ bool AsyncReplaySaver::writeConfigurationPackets(std::vector<PlaybackSerializedG
         auto sharedPackets = std::make_shared<std::vector<PlaybackSerializedGamePacket>>(std::move(packets));
 
         return submit([packets = std::move(sharedPackets)](ReplayWriter& writer) {
-            auto& action = ActionConfigurationPacket::getInstance();
             for (auto const& packet : *packets) {
-                writer.startAction(action);
+                writer.startAction(ActionId::ConfigurationPacket);
                 writer.mStream.writeVarInt(packet.mPacketId, nullptr, nullptr);
                 writer.mStream.write(packet.mPayload.data(), packet.mPayload.size());
-                writer.finishAction(action);
+                writer.finishAction(ActionId::ConfigurationPacket);
             }
         });
     } catch (std::exception const& exception) {
@@ -265,19 +264,18 @@ bool AsyncReplaySaver::writeGamePackets(std::vector<GamePacket> packets) {
                     payload                      = serializedPacket.mPayload;
                 }
 
-                Action*    action            = nullptr;
-                auto const minecraftPacketId = static_cast<MinecraftPacketIds>(packetId);
+                std::optional<ActionId> action;
+                auto const              minecraftPacketId = static_cast<MinecraftPacketIds>(packetId);
                 if (minecraftPacketId == MinecraftPacketIds::FullChunkData) {
-                    action = &ActionLevelChunkCached::getInstance();
+                    action = ActionId::LevelChunkCached;
                 } else if (minecraftPacketId == MinecraftPacketIds::SubChunkPacket) {
-                    action = &ActionSubChunkCached::getInstance();
+                    action = ActionId::SubChunkCached;
                 }
-                if (!action) {
-                    auto& gamePacketAction = ActionGamePacket::getInstance();
-                    writer.startAction(gamePacketAction);
+                if (!action.has_value()) {
+                    writer.startAction(ActionId::GamePacket);
                     writer.mStream.writeVarInt(packetId, nullptr, nullptr);
                     writer.mStream.write(payload.data(), payload.size());
-                    writer.finishAction(gamePacketAction);
+                    writer.finishAction(ActionId::GamePacket);
                     continue;
                 }
 

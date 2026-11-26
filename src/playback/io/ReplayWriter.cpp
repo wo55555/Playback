@@ -5,29 +5,17 @@
 #include <cstdint>
 #include <format>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
-#include <vector>
 
 namespace playback::io {
 
 void ReplayWriter::writeHeader() {
     mStream.writeVarInt(MAGIC_NUMBER, nullptr, nullptr);
+    mStream.writeVarInt(CHUNK_FORMAT_VERSION, nullptr, nullptr);
 
-    auto&                         actions = action::ActionRegistry::getInstance().getActions();
-    std::vector<std::string_view> names;
-
-    mActionNameToId.clear();
-    names.reserve(actions.size());
-    for (int32_t i = 0; i < static_cast<int32_t>(actions.size()); ++i) {
-        mActionNameToId[actions[i]->name] = i;
-        names.push_back(actions[i]->name);
-    }
-    mStream.writeVarInt(static_cast<int32_t>(names.size()), nullptr, nullptr);
-    for (auto name : names) {
-        mStream.writeString(name, nullptr, nullptr);
-    }
-
+    mSnapshotSizePos = -1;
+    mActionSizePos   = -1;
+    mWritingAction.reset();
     mState = STATE_EMPTY;
 }
 
@@ -55,54 +43,46 @@ void ReplayWriter::endSnapshot() {
     mStream.writeAt(mSnapshotSizePos, snapshotSize);
 }
 
-void ReplayWriter::startAndFinishAction(Action& action) {
-    if (mWritingAction != nullptr) {
-        throw std::runtime_error(std::format("startAndFinishAction() called while still writing {}", action.name));
+void ReplayWriter::startAndFinishAction(action::ActionId action) {
+    if (mWritingAction.has_value()) {
+        throw std::runtime_error(
+            std::format("startAndFinishAction() called while still writing {}", action::actionIdName(*mWritingAction))
+        );
     }
 
-    auto it = mActionNameToId.find(action.name);
-    if (it == mActionNameToId.end()) {
-        throw std::runtime_error(std::format("Unknown action: {}", action.name));
-    }
-    int32_t actionId = it->second;
-
-    mStream.writeVarInt(actionId, nullptr, nullptr);
+    mStream.writeByte(static_cast<uint8_t>(action));
     mStream.writeUnsignedInt(0, nullptr, nullptr);
 
     mActionSizePos = -1;
 }
 
-void ReplayWriter::startAction(Action& action) {
-    if (mWritingAction != nullptr) {
-        throw std::runtime_error(std::format("startAction() called while still writing {}", action.name));
+void ReplayWriter::startAction(action::ActionId action) {
+    if (mWritingAction.has_value()) {
+        throw std::runtime_error(
+            std::format("startAction() called while still writing {}", action::actionIdName(*mWritingAction))
+        );
     }
-    mWritingAction = &action;
+    mWritingAction = action;
 
-    auto it = mActionNameToId.find(action.name);
-    if (it == mActionNameToId.end()) {
-        throw std::runtime_error(std::format("Unknown action: {}", action.name));
-    }
-    int32_t actionId = it->second;
-
-    mStream.writeVarInt(actionId, nullptr, nullptr);
+    mStream.writeByte(static_cast<uint8_t>(action));
     mActionSizePos = static_cast<int32_t>(mStream.getWritePointer());
     mStream.writeUnsignedInt(0, nullptr, nullptr);
 }
 
-void ReplayWriter::finishAction(Action& action) {
-    if (mWritingAction == nullptr) {
+void ReplayWriter::finishAction(action::ActionId action) {
+    if (!mWritingAction.has_value()) {
         throw std::runtime_error("finishAction() called before startAction()");
     }
-    if (mWritingAction != &action) {
+    if (*mWritingAction != action) {
         throw std::runtime_error(
             std::format(
                 "finishAction() called with wrong action, expected {} got {}",
-                mWritingAction->name,
-                action.name
+                action::actionIdName(*mWritingAction),
+                action::actionIdName(action)
             )
         );
     }
-    mWritingAction = nullptr;
+    mWritingAction.reset();
 
     if (mActionSizePos < 0) {
         throw std::runtime_error(std::format("Action size pos wasn't set ({})", mActionSizePos));
@@ -115,8 +95,10 @@ void ReplayWriter::finishAction(Action& action) {
 }
 
 std::string ReplayWriter::popBuffer() {
-    if (mWritingAction != nullptr) {
-        throw std::runtime_error(std::format("popBuffer() called while still writing action {}", mWritingAction->name));
+    if (mWritingAction.has_value()) {
+        throw std::runtime_error(
+            std::format("popBuffer() called while still writing action {}", action::actionIdName(*mWritingAction))
+        );
     }
     if (mState != STATE_WRITING_DATA) {
         throw std::runtime_error("Cannot save a replay chunk without a completed snapshot");

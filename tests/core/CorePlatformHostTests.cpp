@@ -44,6 +44,16 @@ public:
 
     bool patchVtableSlot(void**, void*, void**) override { return false; }
 
+    void requestFilePick(playback::ports::FilePickRequest, playback::ports::FilePickCallback callback) override {
+        if (callback) callback(std::nullopt);
+    }
+
+    bool revealPath(std::filesystem::path const&) override { return false; }
+
+    [[nodiscard]] playback::ports::UiFontPaths uiFontPaths() const override { return {}; }
+
+    bool requestDeferredWindowClose(void*) override { return false; }
+
     mutable std::vector<std::pair<playback::ports::LogLevel, std::string>> mLogs;
 
 private:

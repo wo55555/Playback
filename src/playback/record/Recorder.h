@@ -90,11 +90,15 @@ struct PlaybackChunkMeta {
 };
 
 struct PlaybackMeta {
+    static constexpr int SchemaVersion = 2;
+
+    int         schemaVersion{SchemaVersion};
+    std::string replayUuid;
     std::string name = "Unnamed";
     std::string worldName;
     int         totalTicks = 0;
-    // Packet layouts differ per game version; empty means the file predates this field.
     std::string gameVersion;
+    int         protocolVersion{0};
 
     utils::container::LinkedHashMap<std::string, PlaybackChunkMeta> chunks;
 
@@ -102,6 +106,7 @@ struct PlaybackMeta {
     [[nodiscard]] std::string toJson() const;
 
     [[nodiscard]] static std::string currentGameVersion();
+    [[nodiscard]] static int         currentProtocolVersion();
     [[nodiscard]] bool               isCompatibleWithRuntime() const;
 };
 
@@ -235,7 +240,7 @@ private:
     std::unordered_map<int32_t, std::unordered_set<ChunkPos>> mPendingPortableChunks;
     std::mutex                                                mPendingPortableChunksMutex;
     std::unordered_map<int32_t, uint64_t>                     mRecordedGamePacketCounts;
-    // Position, pitch, yaw, head yaw, body yaw, in the order ActionMoveEntities writes them.
+    // Position, pitch, yaw, head yaw, body yaw, in the order ActionId::MoveEntities writes them.
     struct EntityMovementState {
         std::array<float, 7> values{};
         bool                 onGround{};

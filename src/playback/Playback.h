@@ -29,8 +29,6 @@ public:
 
     void setupCommands();
 
-    void registerActions();
-
     [[nodiscard]] bool hook();
 
     [[nodiscard]] bool unhook();

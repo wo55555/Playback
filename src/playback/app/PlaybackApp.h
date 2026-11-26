@@ -38,7 +38,6 @@ public:
     [[nodiscard]] std::set<ll::event::ListenerPtr>& eventListeners();
 
     void setupCommands();
-    void registerActions();
 
     [[nodiscard]] bool hook();
     [[nodiscard]] bool unhook();

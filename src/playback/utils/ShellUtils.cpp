@@ -35,7 +35,7 @@ void requestPickReplayFile(ports::FilePickCallback callback, std::filesystem::pa
     request.mode       = ports::FilePickMode::OpenFile;
     request.initialDir = initial;
     request.filters    = {
-        {"playback.replayBrowser.openDialog.replayFiles"_tr() + " (*.playback;*.zip)", {"playback", "zip"}},
+        {"playback.replayBrowser.openDialog.replayFiles"_tr() + " (*.playback)", {"playback"}},
     };
     ports::platformHost().requestFilePick(std::move(request), std::move(callback));
 }

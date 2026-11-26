@@ -291,10 +291,9 @@ bool Recorder::writeCreateLocalPlayer() {
 
     auto payload = *mSnapshotLocalPlayerPayload;
     if (!mAsyncReplaySaver->submit([payload = std::move(payload)](ReplayWriter& writer) {
-            auto& action = ActionCreateLocalPlayer::getInstance();
-            writer.startAction(action);
+            writer.startAction(ActionId::CreateLocalPlayer);
             writer.mStream.write(payload.data(), payload.size());
-            writer.finishAction(action);
+            writer.finishAction(ActionId::CreateLocalPlayer);
         })) {
         auto error = mAsyncReplaySaver->getError();
         failRecording(error.value_or("Unable to queue the recorded local player snapshot"));
@@ -338,10 +337,9 @@ bool Recorder::writeSnapshot() {
     context.dimensionName      = mSnapshotDimension->name;
     if (!mAsyncReplaySaver->submit([context](ReplayWriter& writer) {
             writer.startSnapshot();
-            auto& action = ActionSnapshotContext::getInstance();
-            writer.startAction(action);
+            writer.startAction(ActionId::SnapshotContext);
             writeSnapshotContext(writer.mStream, context);
-            writer.finishAction(action);
+            writer.finishAction(ActionId::SnapshotContext);
         })) {
         auto error = mAsyncReplaySaver->getError();
         failRecording(error.value_or("Unable to queue the replay snapshot context"));
@@ -394,7 +392,7 @@ bool Recorder::writeTickBoundary() {
     }
 
     if (!mAsyncReplaySaver->submit([](ReplayWriter& writer) {
-            writer.startAndFinishAction(ActionNextTick::getInstance());
+            writer.startAndFinishAction(ActionId::NextTick);
         })) {
         auto error = mAsyncReplaySaver->getError();
         failRecording(error.value_or("Unable to queue a replay tick boundary"));
@@ -520,8 +518,7 @@ bool Recorder::writeEntityMovements() {
 
     if (changed.empty()) return true;
     if (!mAsyncReplaySaver->submit([changed = std::move(changed)](ReplayWriter& writer) {
-            auto& action = ActionMoveEntities::getInstance();
-            writer.startAction(action);
+            writer.startAction(ActionId::MoveEntities);
             writer.mStream.writeVarInt(0, nullptr, nullptr);
             writer.mStream.writeVarInt(static_cast<int>(changed.size()), nullptr, nullptr);
             for (auto const& movement : changed) {
@@ -529,7 +526,7 @@ bool Recorder::writeEntityMovements() {
                 for (float const value : movement.state.values) writer.mStream.writeFloat(value, nullptr, nullptr);
                 writer.mStream.writeBool(movement.state.onGround, nullptr, nullptr);
             }
-            writer.finishAction(action);
+            writer.finishAction(ActionId::MoveEntities);
         })) {
         auto error = mAsyncReplaySaver->getError();
         failRecording(error.value_or("Unable to queue entity movements"));
@@ -554,8 +551,7 @@ bool Recorder::writeLocalCameraOffset() {
     auto const sample = detail::captureLocalCameraSample(*localPlayer);
 
     if (!mAsyncReplaySaver->submit([sample](ReplayWriter& writer) {
-            auto& action = ActionLocalCameraOffset::getInstance();
-            writer.startAction(action);
+            writer.startAction(ActionId::LocalCameraOffset);
             writer.mStream.writeFloat(sample.x, nullptr, nullptr);
             writer.mStream.writeFloat(sample.y, nullptr, nullptr);
             writer.mStream.writeFloat(sample.z, nullptr, nullptr);
@@ -566,7 +562,7 @@ bool Recorder::writeLocalCameraOffset() {
             writer.mStream.writeFloat(sample.viewZ, nullptr, nullptr);
             writer.mStream.writeFloat(sample.viewYaw, nullptr, nullptr);
             writer.mStream.writeFloat(sample.viewPitch, nullptr, nullptr);
-            writer.finishAction(action);
+            writer.finishAction(ActionId::LocalCameraOffset);
         })) {
         auto error = mAsyncReplaySaver->getError();
         failRecording(error.value_or("Unable to queue the local camera offset"));
@@ -669,15 +665,14 @@ bool Recorder::writeLocalViewSamples() {
     mLocalViewSamples += frames.size();
 
     if (!mAsyncReplaySaver->submit([frames = std::move(frames)](ReplayWriter& writer) {
-            auto& action = ActionLocalViewSamples::getInstance();
-            writer.startAction(action);
+            writer.startAction(ActionId::LocalViewSamples);
             writer.mStream.writeVarInt(static_cast<int>(frames.size()), nullptr, nullptr);
             for (auto const& frame : frames) {
                 writer.mStream.writeFloat(frame.fraction, nullptr, nullptr);
                 writer.mStream.writeFloat(frame.pitch, nullptr, nullptr);
                 writer.mStream.writeFloat(frame.yaw, nullptr, nullptr);
             }
-            writer.finishAction(action);
+            writer.finishAction(ActionId::LocalViewSamples);
         })) {
         auto error = mAsyncReplaySaver->getError();
         failRecording(error.value_or("Unable to queue the local view samples"));

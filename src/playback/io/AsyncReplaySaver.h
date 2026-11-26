@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "playback/action/Action.h"
 #include "playback/core/format/ByteBuffer.h"
 
 #include <atomic>
@@ -21,20 +22,17 @@
 
 class Packet;
 
-namespace playback::action {
-struct Action;
-}
 namespace playback::replay {
 class ReplaySession;
 }
 
 namespace playback::io {
-using playback::action::Action;
 using playback::replay::ReplaySession;
 class CachedChunkPacket;
 
-static constexpr int32_t MAGIC_NUMBER     = 0x4C4C5042; // "LLPB" refer levilamina playback
-static constexpr int32_t CHUNK_CACHE_SIZE = 10000;
+static constexpr int32_t MAGIC_NUMBER         = 0x4C4C5042; // "LLPB" refer levilamina playback
+static constexpr int32_t CHUNK_FORMAT_VERSION = 2;
+static constexpr int32_t CHUNK_CACHE_SIZE     = 10000;
 
 struct PlaybackSerializedGamePacket {
     int32_t     mPacketId;
@@ -88,9 +86,7 @@ private:
     int32_t mSnapshotSizePos = -1;
     int32_t mActionSizePos   = -1;
 
-    Action* mWritingAction = nullptr;
-
-    std::unordered_map<std::string, int32_t> mActionNameToId;
+    std::optional<action::ActionId> mWritingAction;
 
 public:
     ReplayWriter()  = default;
@@ -105,11 +101,11 @@ public:
 
     void endSnapshot();
 
-    void startAndFinishAction(Action& action);
+    void startAndFinishAction(action::ActionId action);
 
-    void startAction(Action& action);
+    void startAction(action::ActionId action);
 
-    void finishAction(Action& action);
+    void finishAction(action::ActionId action);
 
     std::string popBuffer();
 };
@@ -123,8 +119,6 @@ private:
     uint64_t       mActionsOffset  = 0;
 
     std::string mLastActionName;
-
-    std::unordered_map<int32_t, Action*> mActionMap;
 
 public:
     explicit ReplayReader(std::string_view data);

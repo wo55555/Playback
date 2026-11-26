@@ -1,11 +1,10 @@
 ﻿#include "ReplayLibrary.h"
 
-#include "playback/Playback.h"
+#include "playback/core/i18n/I18n.h"
+#include "playback/core/util/PathUtf8.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/record/Recorder.h"
 #include "playback/utils/PathUtils.h"
-
-#include "playback/core/i18n/I18n.h"
 
 #include "zip.h"
 
@@ -28,8 +27,6 @@ using namespace playback::i18n::literals;
 
 namespace {
 
-auto& getLogger() { return playback::Playback::getInstance().getSelf().getLogger(); }
-
 constexpr zip_uint64_t MaxReplayMetadataBytes  = 1024 * 1024;
 constexpr zip_uint64_t MaxReplayThumbnailBytes = 16 * 1024 * 1024;
 
@@ -42,8 +39,7 @@ std::string lowerCopy(std::string_view value) {
 }
 
 bool hasReplayExtension(std::filesystem::path const& path) {
-    auto extension = lowerCopy(path.extension().string());
-    return extension == ".playback" || extension == ".zip";
+    return lowerCopy(path.extension().string()) == ".playback";
 }
 
 std::optional<std::string>
@@ -57,7 +53,11 @@ readZipEntry(std::filesystem::path const& archivePath, std::string const& entryN
     if (archive == nullptr) {
         zip_error_t error;
         zip_error_init_with_code(&error, zipError);
-        getLogger().warn("Unable to open replay archive {}: {}", archivePath, zip_error_strerror(&error));
+        ports::logWarn(
+            "Unable to open replay archive {}: {}",
+            core::util::pathToUtf8(archivePath),
+            zip_error_strerror(&error)
+        );
         zip_error_fini(&error);
         return std::nullopt;
     }
@@ -65,11 +65,15 @@ readZipEntry(std::filesystem::path const& archivePath, std::string const& entryN
     zip_stat_t stat;
     zip_stat_init(&stat);
     if (zip_stat(archive.get(), entryName.c_str(), 0, &stat) != 0) {
-        getLogger().warn("Replay archive {} does not contain {}", archivePath, entryName);
+        ports::logWarn("Replay archive {} does not contain {}", core::util::pathToUtf8(archivePath), entryName);
         return std::nullopt;
     }
     if ((stat.valid & ZIP_STAT_SIZE) == 0 || stat.size > maxBytes) {
-        getLogger().warn("Replay archive entry {} in {} exceeds the allowed size", entryName, archivePath);
+        ports::logWarn(
+            "Replay archive entry {} in {} exceeds the allowed size",
+            entryName,
+            core::util::pathToUtf8(archivePath)
+        );
         return std::nullopt;
     }
 
@@ -78,8 +82,12 @@ readZipEntry(std::filesystem::path const& archivePath, std::string const& entryN
         &zip_fclose
     );
     if (file == nullptr) {
-        getLogger()
-            .warn("Unable to read {} from replay archive {}: {}", entryName, archivePath, zip_strerror(archive.get()));
+        ports::logWarn(
+            "Unable to read {} from replay archive {}: {}",
+            entryName,
+            core::util::pathToUtf8(archivePath),
+            zip_strerror(archive.get())
+        );
         return std::nullopt;
     }
 
@@ -87,7 +95,7 @@ readZipEntry(std::filesystem::path const& archivePath, std::string const& entryN
     auto        readBytes = zip_fread(file.get(), data.data(), data.size());
 
     if (readBytes < 0 || static_cast<zip_uint64_t>(readBytes) != stat.size) {
-        getLogger().warn("Unable to fully read {} from replay archive {}", entryName, archivePath);
+        ports::logWarn("Unable to fully read {} from replay archive {}", entryName, core::util::pathToUtf8(archivePath));
         return std::nullopt;
     }
 
@@ -284,7 +292,7 @@ std::vector<ReplaySummary> ReplayLibrary::loadReplays(std::filesystem::path cons
     }
 
     if (ec) {
-        getLogger().warn("Unable to enumerate replay folder {}: {}", replayDir, ec.message());
+        ports::logWarn("Unable to enumerate replay folder {}: {}", core::util::pathToUtf8(replayDir), ec.message());
     }
 
     sortReplays(replays);
@@ -378,11 +386,9 @@ std::optional<ReplaySummary> ReplayLibrary::findReplay(std::string_view replayId
     }
 
     auto replayDir = utils::PathUtils::getReplaysDir();
-    for (auto const& extension : {".playback", ".zip"}) {
-        auto candidate = replayDir / (std::string(replayIdOrPath) + extension);
-        if (std::filesystem::exists(candidate, ec) && std::filesystem::is_regular_file(candidate, ec)) {
-            return readReplaySummary(std::filesystem::directory_entry(candidate));
-        }
+    auto candidate = replayDir / (std::string(replayIdOrPath) + ".playback");
+    if (std::filesystem::exists(candidate, ec) && std::filesystem::is_regular_file(candidate, ec)) {
+        return readReplaySummary(std::filesystem::directory_entry(candidate));
     }
 
     return std::nullopt;

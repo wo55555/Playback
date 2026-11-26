@@ -33,8 +33,6 @@ std::set<ll::event::ListenerPtr>& Playback::getEventListeners() { return impl->m
 
 void Playback::setupCommands() { impl->mApp->setupCommands(); }
 
-void Playback::registerActions() { impl->mApp->registerActions(); }
-
 bool Playback::hook() { return impl->mApp->hook(); }
 
 bool Playback::unhook() { return impl->mApp->unhook(); }

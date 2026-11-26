@@ -28,6 +28,16 @@ public:
 
     bool patchVtableSlot(void**, void*, void**) override { return false; }
 
+    void requestFilePick(FilePickRequest, FilePickCallback callback) override {
+        if (callback) callback(std::nullopt);
+    }
+
+    bool revealPath(std::filesystem::path const&) override { return false; }
+
+    [[nodiscard]] UiFontPaths uiFontPaths() const override { return {}; }
+
+    bool requestDeferredWindowClose(void*) override { return false; }
+
 private:
     configuration::Config mConfig;
 };

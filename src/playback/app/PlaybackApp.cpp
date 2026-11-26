@@ -1,6 +1,5 @@
 #include "playback/app/PlaybackApp.h"
 
-#include "playback/action/Action.h"
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExternalAudioCache.h"
@@ -42,10 +41,12 @@
 #include "ll/api/event/client/ClientJoinLevelEvent.h"
 #include "ll/api/event/client/ClientStartJoinLevelEvent.h"
 #include "ll/api/event/command/ClientCommandRegisterEvent.h"
-#include "ll/api/i18n/I18n.h"
+#include "ll/api/service/Bedrock.h"
+
+#ifdef DEBUG
 #include "ll/api/io/LogLevel.h"
 #include "ll/api/io/Logger.h"
-#include "ll/api/service/Bedrock.h"
+#endif
 
 #include "mc/world/level/Level.h"
 
@@ -122,31 +123,14 @@ void PlaybackApp::setupCommands() {
     runtime::command::registerRecordCommand(commandConfig.record);
 }
 
-void PlaybackApp::registerActions() {
-    auto& registry = action::ActionRegistry::getInstance();
-
-    registry.registerAction(std::make_unique<action::ActionNextTick>());
-    registry.registerAction(std::make_unique<action::ActionSnapshotContext>());
-    registry.registerAction(std::make_unique<action::ActionCreateLocalPlayer>());
-    registry.registerAction(std::make_unique<action::ActionLevelChunkCached>());
-    registry.registerAction(std::make_unique<action::ActionSubChunkCached>());
-    registry.registerAction(std::make_unique<action::ActionConfigurationPacket>());
-    registry.registerAction(std::make_unique<action::ActionGamePacket>());
-    registry.registerAction(std::make_unique<action::ActionMoveEntities>());
-    registry.registerAction(std::make_unique<action::ActionLocalCameraOffset>());
-    registry.registerAction(std::make_unique<action::ActionLocalViewSamples>());
-}
-
 bool PlaybackApp::hook() {
     if (mRuntimeInstalled) return true;
 
-    auto& logger = mOwner.getSelf().getLogger();
-
     screen::hookMainMenu(true);
     if (!exporting::hookIdleDetection(true)) {
-        logger.warn("Unable to install the idle detection guard; video export is disabled");
+        ports::logWarn("Unable to install the idle detection guard; video export is disabled");
     }
-    logger.debug("Offline render hooks deferred until video export starts");
+    ports::logDebug("Offline render hooks deferred until video export starts");
     if (!record::hookNetwork(true)) {
         (void)exporting::hookIdleDetection(false);
         screen::hookMainMenu(false);
@@ -154,7 +138,7 @@ bool PlaybackApp::hook() {
     }
     if (!runtime::hookClientTick(true)) {
         if (!record::hookNetwork(false)) {
-            logger.error("Unable to roll back replay network hooks after client tick hook failure");
+            ports::logError("Unable to roll back replay network hooks after client tick hook failure");
         }
         (void)exporting::hookIdleDetection(false);
         screen::hookMainMenu(false);
@@ -162,23 +146,23 @@ bool PlaybackApp::hook() {
     }
     mCameraRenderInstalled = editor::graphics::hookCameraRender(true);
     if (!mCameraRenderInstalled) {
-        logger.warn("Unable to install camera render hooks; camera timelines are disabled");
+        ports::logWarn("Unable to install camera render hooks; camera timelines are disabled");
     }
     mGuiScaleInstalled = exporting::hookGuiScale(true);
     if (!mGuiScaleInstalled) {
-        logger.warn("Unable to install the GUI scale override; exports will leave the UI scale to the game");
+        ports::logWarn("Unable to install the GUI scale override; exports will leave the UI scale to the game");
     }
     if (!editor::graphics::hookSeekFreeze(true)) {
-        logger.warn("Unable to install the seek freeze hook; seeks will show catch-up frames");
+        ports::logWarn("Unable to install the seek freeze hook; seeks will show catch-up frames");
     }
-    audio::external::setFfmpegSearchDirectory(mOwner.getSelf().getModDir());
+    audio::external::setFfmpegSearchDirectory(ports::platformHost().modDir());
     if (audio::hooks::install()) {
         (void)audio::exportcap::install();
     }
     screen::hookRecordControls(true);
     visuals::hookReplayHudVisibility(true);
     if (!visuals::hookReplayWorldEnv(true)) {
-        logger.warn("Unable to install replay world environment hooks");
+        ports::logWarn("Unable to install replay world environment hooks");
     }
 
     mEventListeners.emplace(
@@ -227,8 +211,6 @@ bool PlaybackApp::hook() {
 bool PlaybackApp::unhook() {
     if (!mRuntimeInstalled) return true;
 
-    auto& logger = mOwner.getSelf().getLogger();
-
     if (mGuiScaleInstalled && !exporting::hookGuiScale(false)) return false;
     if (mCameraRenderInstalled && !editor::graphics::hookCameraRender(false)) return false;
     if (!runtime::hookClientTick(false)) {
@@ -238,7 +220,7 @@ bool PlaybackApp::unhook() {
     if (!record::hookNetwork(false)) {
         bool tickRestored   = runtime::hookClientTick(true);
         bool cameraRestored = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        logger.error(
+        ports::logError(
             "Unable to remove replay network hooks; client tick hook restoration={}, camera hook restoration={}",
             tickRestored,
             cameraRestored
@@ -250,7 +232,7 @@ bool PlaybackApp::unhook() {
         bool networkRestored = record::hookNetwork(true);
         bool tickRestored    = runtime::hookClientTick(true);
         bool cameraRestored  = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        logger.error(
+        ports::logError(
             "Unable to remove replay UI hooks (ui restoration={}, network restoration={}, "
             "client tick restoration={}, camera hook restoration={})",
             uiRestored,
@@ -261,7 +243,7 @@ bool PlaybackApp::unhook() {
         return false;
     }
     if (!exporting::hookOfflineRenderClock(false)) {
-        logger.error("Unable to remove export-scoped offline render hooks during shutdown");
+        ports::logError("Unable to remove export-scoped offline render hooks during shutdown");
         return false;
     }
     exporting::releaseOfflineRenderTimeHooks();
@@ -276,7 +258,7 @@ bool PlaybackApp::unhook() {
         bool networkRestored = record::hookNetwork(true);
         bool tickRestored    = runtime::hookClientTick(true);
         bool cameraRestored  = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        logger.error(
+        ports::logError(
             "Unable to remove the idle detection guard (UI restoration={}, network restoration={}, client tick "
             "restoration={}, camera hook restoration={})",
             uiRestored,
@@ -292,7 +274,7 @@ bool PlaybackApp::unhook() {
     audio::exportcap::uninstall();
     audio::hooks::uninstall();
     if (!editor::graphics::hookSeekFreeze(false)) {
-        logger.warn("Unable to remove the seek freeze hook during shutdown");
+        ports::logWarn("Unable to remove the seek freeze hook during shutdown");
     }
     visuals::hookReplayWorldEnv(false);
     visuals::hookReplayHudVisibility(false);
@@ -378,60 +360,48 @@ void PlaybackApp::logStartupDiagnostics() {
 bool PlaybackApp::load() {
     configureLogLevel(mOwner);
 
-    const auto& logger = mOwner.getSelf().getLogger();
-
-    std::string_view const defaultLocale = ll::i18n::getDefaultLocaleCode();
-    if (auto result = playback::i18n::loadDirectory(
-            mOwner.getSelf().getLangDir(),
-            defaultLocale.empty() ? std::string_view(mConfig.locateName) : defaultLocale
-        );
-        !result.ok) {
-        logger.error("Failed to load I18n: {}", result.error);
+    if (auto result = playback::i18n::loadDirectory(mOwner.getSelf().getLangDir(), mConfig.locale); !result.ok) {
+        ports::logError("Failed to load I18n: {}", result.error);
     }
 
-    registerActions();
     if (!editor::hookReplayUIRendererInit(true)) {
-        logger.error("Unable to install the early D3D12 renderer hook; the replay timeline may be unavailable");
+        ports::logError("Unable to install the early D3D12 renderer hook; the replay timeline may be unavailable");
     }
     if (!hook()) {
         if (!editor::hookReplayUIRendererInit(false)) {
-            logger.error("Unable to roll back the early D3D12 renderer hook after runtime hook failure");
+            ports::logError("Unable to roll back the early D3D12 renderer hook after runtime hook failure");
         }
-        logger.error("Playback cannot load because its required network hooks are unavailable");
+        ports::logError("Playback cannot load because its required network hooks are unavailable");
         return false;
     }
     return true;
 }
 
 bool PlaybackApp::enable() {
-    const auto& logger = mOwner.getSelf().getLogger();
-
     mShutDown = false;
     if (mPlatformHost && ports::tryPlatformHost() != mPlatformHost.get()) {
         ports::setPlatformHost(mPlatformHost.get());
     }
-    logger.debug("Recording replays for Minecraft {}", record::PlaybackMeta::currentGameVersion());
+    ports::logDebug("Recording replays for Minecraft {}", record::PlaybackMeta::currentGameVersion());
     logStartupDiagnostics();
     if (!hook()) {
-        logger.error("Playback cannot enable because its required runtime hooks are unavailable");
+        ports::logError("Playback cannot enable because its required runtime hooks are unavailable");
         return false;
     }
     attachEditorRuntime();
     // Creating a probe DXGI factory is invalid while load() holds the loader lock.
     if (!editor::hookReplayUI(true)) {
         detachEditorRuntime();
-        logger.error("Replay UI hooks are unavailable; replay support will continue without them");
+        ports::logError("Replay UI hooks are unavailable; replay support will continue without them");
     }
     return true;
 }
 
 bool PlaybackApp::disable() {
-    const auto& logger = mOwner.getSelf().getLogger();
-
     auto& replaySession = replay::ReplaySession::getInstance();
     if (replaySession.isIsolatingReplayWorld() || replaySession.isReplayWorldCleanupPending()) {
         replaySession.stop();
-        logger.error("Playback cannot disable until the replay world has finished closing and been removed");
+        ports::logError("Playback cannot disable until the replay world has finished closing and been removed");
         return false;
     }
 
@@ -440,7 +410,7 @@ bool PlaybackApp::disable() {
     record::Recorder::getInstance().waitForExport();
     record::Recorder::getInstance().releaseWorkerPool();
     if (!unhook()) {
-        logger.error("Playback cannot disable because its runtime hooks could not be removed safely");
+        ports::logError("Playback cannot disable because its runtime hooks could not be removed safely");
         return false;
     }
 

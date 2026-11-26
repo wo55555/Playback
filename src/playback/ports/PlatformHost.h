@@ -63,15 +63,13 @@ public:
     // Lock-free single-slot vtable replacement (no thread suspension).
     virtual bool patchVtableSlot(void** slot, void* newFn, void** oldFnOut) = 0;
 
-    virtual void requestFilePick(FilePickRequest /*request*/, FilePickCallback callback) {
-        if (callback) callback(std::nullopt);
-    }
+    virtual void requestFilePick(FilePickRequest request, FilePickCallback callback) = 0;
 
-    virtual bool revealPath(std::filesystem::path const& /*path*/) { return false; }
+    virtual bool revealPath(std::filesystem::path const& path) = 0;
 
-    [[nodiscard]] virtual UiFontPaths uiFontPaths() const { return {}; }
+    [[nodiscard]] virtual UiFontPaths uiFontPaths() const = 0;
 
-    virtual bool requestDeferredWindowClose(void* /*nativeWindow*/) { return false; }
+    virtual bool requestDeferredWindowClose(void* nativeWindow) = 0;
 };
 
 void setPlatformHost(IPlatformHost* host) noexcept;

@@ -1,11 +1,14 @@
 ﻿#include "RecorderInternal.h"
 
+#include "playback/Playback.h"
+#include "playback/core/util/PathUtf8.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/utils/PathUtils.h"
 
+#include "ll/api/Versions.h"
 #include "ll/api/service/Bedrock.h"
 #include "ll/api/service/TargetedBedrock.h"
 
@@ -35,6 +38,7 @@
 #include <chrono>
 #include <ctime>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <iomanip>
 #include <iterator>
@@ -100,7 +104,7 @@ std::string uuidReplayName() {
 }
 
 std::string findAvailableReplayName(std::filesystem::path const& replayDir, std::string baseName) {
-    constexpr std::string_view extension = ".zip";
+    constexpr std::string_view extension = ".playback";
 
     baseName = sanitizeFileName(std::move(baseName));
 
@@ -139,11 +143,14 @@ nlohmann::ordered_json metaToJson(PlaybackMeta const& meta) {
     }
 
     nlohmann::ordered_json json{
-        {"name",        meta.name        },
-        {"worldName",   meta.worldName   },
-        {"totalTicks",  meta.totalTicks  },
-        {"gameVersion", meta.gameVersion },
-        {"chunks",      std::move(chunks)}
+        {"schemaVersion",   meta.schemaVersion  },
+        {"replayUuid",      meta.replayUuid     },
+        {"name",            meta.name           },
+        {"worldName",       meta.worldName      },
+        {"totalTicks",      meta.totalTicks     },
+        {"gameVersion",     meta.gameVersion    },
+        {"protocolVersion", meta.protocolVersion},
+        {"chunks",          std::move(chunks)   }
     };
 
     return json;
@@ -155,11 +162,26 @@ PlaybackChunkMeta chunkMetaFromJson(nlohmann::ordered_json const& json) {
 
 PlaybackMeta metaFromJson(nlohmann::ordered_json const& json) {
     PlaybackMeta meta;
+    auto const   schemaIt = json.find("schemaVersion");
+    if (schemaIt == json.end() || !schemaIt->is_number_integer()) {
+        throw std::invalid_argument("Playback metadata schemaVersion must be an integer");
+    }
+    int const schemaVersion = schemaIt->get<int>();
+    if (schemaVersion != PlaybackMeta::SchemaVersion) {
+        throw std::invalid_argument(std::format("Unsupported playback metadata schemaVersion: {}", schemaVersion));
+    }
+    meta.schemaVersion = schemaVersion;
+    if (auto const it = json.find("replayUuid"); it != json.end() && it->is_string()) {
+        meta.replayUuid = it->get<std::string>();
+    }
     meta.name       = json.at("name").get<std::string>();
     meta.worldName  = json.at("worldName").get<std::string>();
     meta.totalTicks = json.at("totalTicks").get<int>();
     if (auto const it = json.find("gameVersion"); it != json.end() && it->is_string()) {
         meta.gameVersion = it->get<std::string>();
+    }
+    if (auto const it = json.find("protocolVersion"); it != json.end() && it->is_number_integer()) {
+        meta.protocolVersion = it->get<int>();
     }
 
     auto const& chunks = json.at("chunks");
@@ -191,9 +213,10 @@ std::string PlaybackMeta::currentGameVersion() {
 #endif
 }
 
+int PlaybackMeta::currentProtocolVersion() { return static_cast<int>(ll::getNetworkProtocolVersion()); }
+
 bool PlaybackMeta::isCompatibleWithRuntime() const {
-    // Files recorded before the field existed cannot be verified; let them through.
-    return gameVersion.empty() || gameVersion == currentGameVersion();
+    return schemaVersion == SchemaVersion && protocolVersion > 0 && protocolVersion == currentProtocolVersion();
 }
 
 std::string PlaybackMeta::toJson() const { return metaToJson(*this).dump(); }
@@ -263,7 +286,10 @@ void Recorder::pause() {
 
 void Recorder::stop() {
     if (hasPendingRecording() && !savePendingRecording({})) {
-        detail::getRecorderLogger().error("Unsaved replay data was left at {}", mPendingRecordPath);
+        detail::getRecorderLogger().error(
+            "Unsaved replay data was left at {}",
+            core::util::pathToUtf8(mPendingRecordPath)
+        );
         clearPendingRecording();
     }
     if (!closeRecording()) return;
@@ -315,7 +341,11 @@ void Recorder::discardPendingRecording() {
     std::error_code ec;
     std::filesystem::remove_all(mPendingRecordPath, ec);
     if (ec) {
-        detail::getRecorderLogger().error("Failed to delete discarded replay data {}: {}", mPendingRecordPath, ec.message());
+        detail::getRecorderLogger().error(
+            "Failed to delete discarded replay data {}: {}",
+            core::util::pathToUtf8(mPendingRecordPath),
+            ec.message()
+        );
     } else {
         detail::getRecorderLogger().info("Finished recording deleted");
     }
@@ -388,7 +418,7 @@ std::filesystem::path Recorder::finishSaver() {
     auto* thumbnailProvider = mThumbnailCaptureProvider.load(std::memory_order_acquire);
     if (!mThumbnailCaptureRequested || !thumbnailProvider
         || !thumbnailProvider->saveReplayThumbnail(replayPath / "icon.png")) {
-        detail::getRecorderLogger().warn("Unable to save replay thumbnail for {}", replayPath);
+        detail::getRecorderLogger().warn("Unable to save replay thumbnail for {}", core::util::pathToUtf8(replayPath));
     }
     return replayPath;
 }
@@ -429,7 +459,7 @@ bool Recorder::exportRecording(
             }
             detail::getRecorderLogger().info(
                 "Exported replay {} in {:.1f} ms",
-                outputPath.filename(),
+                core::util::pathToUtf8(outputPath.filename()),
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startedAt).count()
             );
         } catch (std::exception const& exception) {
@@ -517,8 +547,11 @@ void Recorder::resetStateForNewRecording() {
     }
 
     mMetadata.chunks.clear();
-    mMetadata.totalTicks  = 0;
-    mMetadata.gameVersion = PlaybackMeta::currentGameVersion();
+    mMetadata.totalTicks      = 0;
+    mMetadata.schemaVersion   = PlaybackMeta::SchemaVersion;
+    mMetadata.replayUuid      = uuidReplayName();
+    mMetadata.gameVersion     = PlaybackMeta::currentGameVersion();
+    mMetadata.protocolVersion = PlaybackMeta::currentProtocolVersion();
     mRecordingDimension.reset();
     discardRotationSnapshot();
     resetChunkSnapshot();
