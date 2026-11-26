@@ -2,7 +2,14 @@
 
 #include "playback/state/EditorAction.h"
 
+namespace playback::state {
+class EditorContext;
+class EditorController;
+} // namespace playback::state
+
 namespace playback::editor {
+
+void bindEditorApp(state::EditorContext* context, state::EditorController* controller);
 
 [[nodiscard]] bool hookReplayUIRendererInit(bool enable);
 

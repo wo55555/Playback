@@ -4,25 +4,29 @@
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayMouseHook.h"
 
-#include "playback/Playback.h"
 #include "playback/editor/ui/ReplayEditor.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/record/Recorder.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
 
-
+#include <atomic>
 #include <utility>
 
 namespace playback::editor {
 using namespace playback::state;
 
 namespace {
-// Never destroyed: at process exit, an export's teardown would reach statics of other files that are already gone.
-EditorContext&    gContext    = *new EditorContext;
-EditorController& gController = *new EditorController{gContext};
+EditorContext*    gContext    = nullptr;
+EditorController* gController = nullptr;
 std::atomic_bool  gUiHooked{false};
 } // namespace
+
+void bindEditorApp(EditorContext* context, EditorController* controller) {
+    gContext    = context;
+    gController = controller;
+}
 
 bool hookReplayUIRendererInit(bool enable) { return editor::graphics::hookRendererInit(enable); }
 
@@ -30,10 +34,14 @@ bool isReplayUiHooked() { return gUiHooked.load(std::memory_order_acquire); }
 
 bool hookReplayUI(bool enable) {
     if (enable) {
-        gController.reset();
-        gContext.reset();
-        editor::graphics::gImGuiRenderer.setContext(&gContext);
-        gController.setRendererAvailable(true);
+        if (!gContext || !gController) {
+            ports::logError("Cannot hook replay UI before editor runtime is attached");
+            return false;
+        }
+        gController->reset();
+        gContext->reset();
+        editor::graphics::gImGuiRenderer.setContext(gContext);
+        gController->setRendererAvailable(true);
         record::Recorder::getInstance().setThumbnailCaptureProvider(&editor::graphics::gImGuiRenderer);
         editor::graphics::setReplayUIActive(true);
 
@@ -43,24 +51,18 @@ bool hookReplayUI(bool enable) {
         if (!hookReplayUIRendererInit(true)) {
             editor::graphics::setReplayUIActive(false);
             record::Recorder::getInstance().setThumbnailCaptureProvider(nullptr);
-            gController.setRendererAvailable(false);
+            gController->setRendererAvailable(false);
             editor::graphics::gImGuiRenderer.setContext(nullptr);
             ui::ReplayEditor::getInstance().shutdown();
-            gContext.reset();
-            Playback::getInstance().getSelf().getLogger().error(
-                "Unable to install the early D3D12 renderer hook; the replay timeline may be unavailable"
-            );
+            gContext->reset();
+            ports::logError("Unable to install the early D3D12 renderer hook; the replay timeline may be unavailable");
             return false;
         }
         if (!editor::graphics::hookD3D12(true)) {
-            Playback::getInstance().getSelf().getLogger().warn(
-                "Replay ImGui timeline is unavailable; replay support will continue without it"
-            );
+            ports::logWarn("Replay ImGui timeline is unavailable; replay support will continue without it");
         }
         if (!editor::graphics::hookReplayMouse(true)) {
-            Playback::getInstance().getSelf().getLogger().warn(
-                "Replay mouse hook unavailable; timeline may not be interactive"
-            );
+            ports::logWarn("Replay mouse hook unavailable; timeline may not be interactive");
         }
         gUiHooked.store(true, std::memory_order_release);
         return true;
@@ -70,19 +72,19 @@ bool hookReplayUI(bool enable) {
     editor::graphics::setReplayUIActive(false);
     editor::graphics::setReplayMouseInputActive(false);
     record::Recorder::getInstance().setThumbnailCaptureProvider(nullptr);
-    gController.setRendererAvailable(false);
+    if (gController) gController->setRendererAvailable(false);
 
     bool ok = true;
     if (!hookReplayUIRendererInit(false)) {
-        Playback::getInstance().getSelf().getLogger().error("Unable to remove the early D3D12 renderer hook");
+        ports::logError("Unable to remove the early D3D12 renderer hook");
         ok = false;
     }
     if (!editor::graphics::hookD3D12(false)) {
-        Playback::getInstance().getSelf().getLogger().error("Unable to remove replay ImGui timeline hooks");
+        ports::logError("Unable to remove replay ImGui timeline hooks");
         ok = false;
     }
     if (!editor::graphics::hookReplayMouse(false)) {
-        Playback::getInstance().getSelf().getLogger().error("Unable to remove replay mouse hook");
+        ports::logError("Unable to remove replay mouse hook");
         ok = false;
     }
 
@@ -90,22 +92,28 @@ bool hookReplayUI(bool enable) {
 
     ui::ReplayEditor::getInstance().shutdown();
     editor::graphics::gImGuiRenderer.setContext(nullptr);
-    gController.reset();
-    gContext.reset();
+    if (gController) gController->reset();
+    if (gContext) gContext->reset();
     return ok;
 }
 
-bool isReplayBrowserVisible() { return gContext.snapshot().browser.visible; }
+bool isReplayBrowserVisible() { return gContext ? gContext->snapshot().browser.visible : false; }
 
-void tickReplayExportBeforeClientUpdate() { gController.tickExportBeforeClientUpdate(); }
+void tickReplayExportBeforeClientUpdate() {
+    if (gController) gController->tickExportBeforeClientUpdate();
+}
 
-void tickReplayExportDuringGraphics() { gController.tickExportDuringGraphics(); }
+void tickReplayExportDuringGraphics() {
+    if (gController) gController->tickExportDuringGraphics();
+}
 
 void tickReplayUI(bool hudVisible) {
-    gController.tick(hudVisible);
+    if (gController) gController->tick(hudVisible);
     replay::ReplaySession::getInstance().updateObserverPreview();
 }
 
-void submitEditorAction(EditorAction action) { gContext.submit(std::move(action)); }
+void submitEditorAction(EditorAction action) {
+    if (gContext) gContext->submit(std::move(action));
+}
 
 } // namespace playback::editor
