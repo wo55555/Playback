@@ -3,10 +3,9 @@
 #include "FmodMinimal.h"
 #include "PreviewAudio.h"
 
-#include "playback/Playback.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
 
-#include "ll/api/io/Logger.h"
 #include "ll/api/memory/Hook.h"
 
 #include <Windows.h>
@@ -47,8 +46,6 @@ std::atomic<void*> gSystem{nullptr};
 std::atomic<void*> gSoundSystem{nullptr};
 std::atomic<bool>  gGateUpdateFloat{false};
 thread_local bool  gDrivingUpdateFloat = false;
-
-ll::io::Logger& logger() { return Playback::getInstance().getSelf().getLogger(); }
 
 template <class Fn>
 void resolve(HMODULE module, char const* name, Fn& out) {
@@ -106,12 +103,12 @@ template <class Detour>
 bool installHook(Hook& hook, Detour detour, char const* name) {
     if (hook.installed) return true;
     if (!hook.target) {
-        logger().warn("Export audio hooks: {} not found", name);
+        ports::logWarn("Export audio hooks: {} not found", name);
         return false;
     }
     if (ll::memory::hook(hook.target, ll::memory::toFuncPtr(detour), &hook.original, ll::memory::HookPriority::Normal)
         != 0) {
-        logger().warn("Export audio hooks: unable to hook {}", name);
+        ports::logWarn("Export audio hooks: unable to hook {}", name);
         return false;
     }
     hook.installed = true;
@@ -136,12 +133,12 @@ void* resolveSoundSystemSlot(uintptr_t vtableRva, size_t slotIndex, uintptr_t fn
     auto const      size    = gameImageSize(base);
     uintptr_t const slotRva = vtableRva + slotIndex * sizeof(void*);
     if (slotRva + sizeof(void*) > size || fnRva >= size) {
-        logger().warn("Export audio hooks: {} RVA is outside this game image", name);
+        ports::logWarn("Export audio hooks: {} RVA is outside this game image", name);
         return nullptr;
     }
     uintptr_t const slot = *reinterpret_cast<uintptr_t const*>(base + slotRva);
     if (slot != base + fnRva) {
-        logger().warn(
+        ports::logWarn(
             "Export audio hooks: {} vtable slot mismatch (slot rva=0x{:X}); unsupported game build",
             name,
             slot - base
@@ -170,14 +167,14 @@ void* resolveStreamPause(profiles::AudioHooksProfile const& cfg) {
         auto const*                      thunk = reinterpret_cast<uint8_t const*>(base + cfg.streamPauseSiteRva);
         constexpr std::array<uint8_t, 5> Expected{0x48, 0x83, 0xC1, 0x18, 0xE9};
         if (std::memcmp(thunk, Expected.data(), Expected.size()) != 0) {
-            logger().warn("Export audio hooks: stream pause thunk bytes differ; unsupported game build");
+            ports::logWarn("Export audio hooks: stream pause thunk bytes differ; unsupported game build");
             return nullptr;
         }
         int32_t rel = 0;
         std::memcpy(&rel, thunk + 5, sizeof(rel));
         uintptr_t const target = base + cfg.streamPauseSiteRva + 9 + intptr_t(rel);
         if (target != base + cfg.streamPauseRva) {
-            logger().warn("Export audio hooks: stream pause thunk target mismatch (rva=0x{:X})", target - base);
+            ports::logWarn("Export audio hooks: stream pause thunk target mismatch (rva=0x{:X})", target - base);
             return nullptr;
         }
         return reinterpret_cast<void*>(target);
@@ -189,14 +186,14 @@ void* resolveStreamPause(profiles::AudioHooksProfile const& cfg) {
         auto const*                      site = reinterpret_cast<uint8_t const*>(base + cfg.streamPauseSiteRva);
         constexpr std::array<uint8_t, 8> Expected{0x48, 0x83, 0xC1, 0x18, 0x48, 0x8B, 0x13, 0xE8};
         if (std::memcmp(site, Expected.data(), Expected.size()) != 0) {
-            logger().warn("Export audio hooks: stream pause call site bytes differ; unsupported game build");
+            ports::logWarn("Export audio hooks: stream pause call site bytes differ; unsupported game build");
             return nullptr;
         }
         int32_t rel = 0;
         std::memcpy(&rel, site + 8, sizeof(rel));
         uintptr_t const target = base + cfg.streamPauseSiteRva + 12 + intptr_t(rel);
         if (target != base + cfg.streamPauseRva) {
-            logger().warn("Export audio hooks: stream pause call target mismatch (rva=0x{:X})", target - base);
+            ports::logWarn("Export audio hooks: stream pause call target mismatch (rva=0x{:X})", target - base);
             return nullptr;
         }
         return reinterpret_cast<void*>(target);
@@ -210,7 +207,7 @@ void* resolveStreamPause(profiles::AudioHooksProfile const& cfg) {
 bool install() {
     HMODULE const fmod = GetModuleHandleW(L"fmod.dll");
     if (!fmod) {
-        logger().warn("Export audio hooks: fmod.dll is not loaded; audio export disabled");
+        ports::logWarn("Export audio hooks: fmod.dll is not loaded; audio export disabled");
         return false;
     }
     resolve(fmod, "FMOD_System_GetOutput", gApi.getOutput);
@@ -257,7 +254,7 @@ bool install() {
         "?playSound@System@FMOD@@QEAA?AW4FMOD_RESULT@@PEAVSound@2@PEAVChannelGroup@2@_NPEAPEAVChannel@2@@Z"
     ));
     if (!installHook(gPlaySoundHook, &playSoundDetour, "System::playSound") || !gApi.channelStop || !gApi.groupGetName)
-        logger().warn("Preview audio: silent while paused is unavailable");
+        ports::logWarn("Preview audio: silent while paused is unavailable");
 
     std::array const installed{
         installHook(gUpdateHook, &updateDetour, "System::update"),
@@ -268,7 +265,7 @@ bool install() {
         installHook(gStreamPauseHook, &streamPauseDetour, "stream pause"),
     };
     bool const complete = std::ranges::all_of(installed, std::identity{});
-    if (!complete) logger().warn("Export audio hooks: incomplete; audio export disabled");
+    if (!complete) ports::logWarn("Export audio hooks: incomplete; audio export disabled");
     return complete;
 }
 

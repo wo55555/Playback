@@ -1,11 +1,11 @@
 ﻿#include "CameraRenderHooks.h"
 
-#include "playback/Playback.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/compat/RenderCompat.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/integration/OptiPistonBridge.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
@@ -290,7 +290,7 @@ bool vanillaViewReachedSample(
 void logMissingSample(keyframe::CameraTimelineRenderContext const& context) noexcept {
     auto& logged = gMissingSampleLogged[sourceIndex(context.source)];
     if (logged.exchange(true, std::memory_order_acq_rel)) return;
-    Playback::getInstance().getSelf().getLogger().debug(
+    ports::logDebug(
         "Camera render context has no sample (source={}, token={}, frame={}, tick={}/{})",
         sourceName(context.source),
         context.renderToken,
@@ -370,7 +370,7 @@ bool applyCameraEcs(keyframe::CameraTimelineRenderContext const& context) noexce
     auto&      failureFlag = gCameraEcsFailureLogged[sourceIndex(context.source)];
     bool const logFailure  = !verified && !failureFlag.exchange(true, std::memory_order_acq_rel);
     if (logFailure) {
-        Playback::getInstance().getSelf().getLogger().error(
+        ports::logError(
             "Camera sample did not reach the camera ECS (source={}, token={}, frame={}, tick={}/{}, cameraId={}, "
             "targets={})",
             sourceName(context.source),
@@ -448,7 +448,7 @@ bool applyTimelineCamera(
     auto&      failureFlag = gApplicationFailureLogged[sourceIndex(context.source)];
     bool const logFailure  = !verified && !failureFlag.exchange(true, std::memory_order_acq_rel);
     if (logFailure) {
-        Playback::getInstance().getSelf().getLogger().error(
+        ports::logError(
             "Camera sample did not reach the renderer-owned world camera (source={}, token={}, frame={}, "
             "worldErrors=({}, {}, {}, {}), levelErrors=({}, {}))",
             sourceName(context.source),
@@ -941,7 +941,7 @@ LL_TYPE_INSTANCE_HOOK(
     auto&      failureFlag = gFinalViewFailureLogged[sourceIndex(context->source)];
     bool const logFailure  = !verified && !failureFlag.exchange(true, std::memory_order_acq_rel);
     if (logFailure) {
-        Playback::getInstance().getSelf().getLogger().error(
+        ports::logError(
             "Camera sample did not reach the final ViewRenderObject (source={}, token={}, frame={})",
             sourceName(context->source),
             context->renderToken,
@@ -1022,7 +1022,7 @@ bool hookCameraRender(bool enable) {
         bool const setupCamera        = state.setupCamera;
         bool const finalView          = state.finalView;
         bool const rolledBack         = removeAll();
-        Playback::getInstance().getSelf().getLogger().error(
+        ports::logError(
             "Unable to install camera render hooks (frameScope={}, fov={}, fovWithoutGameplay={}, setupCamera={}, "
             "finalView={}, submitFrame={}, rollback={})",
             frameScope,
@@ -1035,7 +1035,7 @@ bool hookCameraRender(bool enable) {
         );
         return false;
     }
-    Playback::getInstance().getSelf().getLogger().debug("Camera render hooks installed");
+    ports::logDebug("Camera render hooks installed");
     return true;
 }
 

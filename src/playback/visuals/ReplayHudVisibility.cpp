@@ -4,6 +4,7 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 
 #include "ll/api/memory/Hook.h"
@@ -125,7 +126,7 @@ void hookReplayHudVisibility(bool enable) {
         if (!bindHooked) bindHooked = HudVisibilityBindHook::hook() == 0;
         if (!tickHooked) tickHooked = HudVisibilityTickHook::hook() == 0;
         if (!bindHooked || !tickHooked) {
-            Playback::getInstance().getSelf().getLogger().warn("Replay HUD element toggles are unavailable");
+            ports::logWarn("Replay HUD element toggles are unavailable");
         }
         return;
     }

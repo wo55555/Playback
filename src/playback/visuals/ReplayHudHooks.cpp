@@ -2,9 +2,9 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHudVisibility.h"
-#include "playback/Playback.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/gui/DirtyFlag.h"
@@ -98,11 +98,10 @@ void installReplayHudHooks() {
     gInstalled    = true;
     gTickOk       = HudTickHook::hook() == 0;
     gSurvivalUiOk = HudShowSurvivalUiHook::hook() == 0;
-    auto& logger  = Playback::getInstance().getSelf().getLogger();
     if (gTickOk && gSurvivalUiOk) {
-        logger.debug("Replay HUD hooks installed");
+        ports::logDebug("Replay HUD hooks installed");
     } else {
-        logger.warn("Replay HUD hooks incomplete: tick={} showSurvivalUi={}", gTickOk, gSurvivalUiOk);
+        ports::logWarn("Replay HUD hooks incomplete: tick={} showSurvivalUi={}", gTickOk, gSurvivalUiOk);
     }
 }
 

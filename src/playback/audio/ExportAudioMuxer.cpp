@@ -1,6 +1,6 @@
 #include "ExportAudioMuxer.h"
 
-#include "playback/Playback.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <windows.h>
 
@@ -13,12 +13,10 @@ namespace playback::audio::exportmux {
 
 namespace {
 
-auto& logger() { return Playback::getInstance().getSelf().getLogger(); }
-
 // Same resolution order as the video writer: bundled tool first, then PATH.
 std::filesystem::path locateFfmpeg() {
     std::error_code ec;
-    auto const      bundled = Playback::getInstance().getSelf().getModDir() / "tools" / "ffmpeg.exe";
+    auto const      bundled = ports::platformHost().modDir() / "tools" / "ffmpeg.exe";
     if (std::filesystem::is_regular_file(bundled, ec)) return bundled;
 
     DWORD const required = SearchPathW(nullptr, L"ffmpeg.exe", nullptr, 0, nullptr, nullptr);
@@ -118,7 +116,7 @@ bool muxIntoMp4(
 ) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(videoPath, ec) || !std::filesystem::is_regular_file(sidecarWav, ec)) {
-        logger().warn(
+        ports::logWarn(
             "Export audio mux: video or sidecar missing (video={}, wav={})",
             videoPath.string(),
             sidecarWav.string()
@@ -127,7 +125,7 @@ bool muxIntoMp4(
     }
     auto const ffmpeg = locateFfmpeg();
     if (ffmpeg.empty()) {
-        logger().warn(
+        ports::logWarn(
             "Export audio mux: ffmpeg.exe not found; keeping silent video and sidecar {}",
             sidecarWav.string()
         );
@@ -159,7 +157,7 @@ bool muxIntoMp4(
     DWORD const exitCode = runFfmpeg(command, ffmpeg, logPath);
     std::filesystem::remove(logPath, ec);
     if (exitCode != 0 || !std::filesystem::is_regular_file(muxed, ec)) {
-        logger().warn(
+        ports::logWarn(
             "Export audio mux: ffmpeg exited {}; keeping silent video and sidecar {}",
             exitCode,
             sidecarWav.string()
@@ -170,7 +168,7 @@ bool muxIntoMp4(
 
     // Atomically replace the silent video with the muxed one, then drop the sidecar.
     if (!MoveFileExW(muxed.c_str(), videoPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        logger().warn(
+        ports::logWarn(
             "Export audio mux: unable to replace {} (error {}); keeping both files",
             videoPath.string(),
             GetLastError()
@@ -178,7 +176,7 @@ bool muxIntoMp4(
         return false;
     }
     std::filesystem::remove(sidecarWav, ec);
-    logger().info("Export audio muxed into {}", videoPath.string());
+    ports::logInfo("Export audio muxed into {}", videoPath.string());
     return true;
 }
 

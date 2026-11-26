@@ -3,11 +3,12 @@
 #include "ExportActivity.h"
 #include "ExportEcoMode.h"
 
-#include "playback/Playback.h"
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioMixer.h"
+#include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/IdleDetectionHooks.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/state/editing/models/EditorStateExt.h"
@@ -25,15 +26,13 @@ namespace {
 // Deeper than the in-flight capture count so a full writer queue does not stall the next arm.
 constexpr uint32_t ExportCaptureCapacity = 6;
 
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
-
 // Draining the counters means a second close of the same export prints nothing.
 void reportTickPacing() {
     auto const pacing = runtime::takeOfflineReplayTickPacing();
     if (pacing.requests == 0) return;
 
     double const claims = static_cast<double>(std::max<uint64_t>(pacing.claims, 1));
-    getLogger().debug(
+    ports::logDebug(
         "Export native tick pacing: requests={}, claims={}, claimWait avg={:.2f}ms max={:.2f}ms",
         pacing.requests,
         pacing.claims,
@@ -144,10 +143,10 @@ bool ReplayExportDriver::start(
     (void)runtime::takeOfflineReplayTickPacing();
     setExportActivityActive(true);
     mPhase = Phase::Rendering;
-    getLogger().info(
+    ports::logInfo(
         "Video export started: output={}, frames={}, ticks={}-{}, fps={}/{}, resolution={}x{}, ssaa={}, "
         "warmup={}, extraRenders={}, x264={}/crf{}, hideHud={}, audio={} ({} ch, {} {}k)",
-        mPlan->outputPath,
+        core::util::pathToUtf8(mPlan->outputPath),
         mPlan->frameCount,
         mPlan->settings.startTick,
         mPlan->settings.endTick,
@@ -230,7 +229,7 @@ void ReplayExportDriver::tick() try {
                             std::filesystem::remove(finalAudioWav, removeEc);
                         }
                     } else {
-                        getLogger().info("Export audio written to {}", finalAudioWav);
+                        ports::logInfo("Export audio written to {}", core::util::pathToUtf8(finalAudioWav));
                     }
                 }
             }
@@ -238,7 +237,11 @@ void ReplayExportDriver::tick() try {
             restoreReplayState();
             setExportActivityActive(false);
             mPhase = Phase::Completed;
-            getLogger().info("Video export completed: {} frames written to {}", mNextFrameIndex, mPlan->outputPath);
+            ports::logInfo(
+                "Video export completed: {} frames written to {}",
+                mNextFrameIndex,
+                core::util::pathToUtf8(mPlan->outputPath)
+            );
         } else if (coordinatorStatus.state == ExportState::Cancelled) {
             mExportAudioTracks.clear();
             restoreReplayState();
@@ -339,7 +342,7 @@ void ReplayExportDriver::cancel() try {
     if (!isActive() && mPhase != Phase::Faulted) return;
     if (mPhase == Phase::Cancelling) return;
     bool const preserveFailure = mPhase == Phase::Faulted || mCoordinator.status().state == ExportState::Faulted;
-    getLogger().info("Video export cancelled after {} frames", mNextFrameIndex);
+    ports::logInfo("Video export cancelled after {} frames", mNextFrameIndex);
     closeCapture(true);
     mCoordinator.cancel();
     restoreReplayState();
@@ -444,7 +447,7 @@ void ReplayExportDriver::reportWaitProfile() const {
             mWaitHits[index]
         );
     }
-    getLogger().debug(
+    ports::logDebug(
         "Export wait profile: frames={}, driverTicks={} ({:.2f}/frame), totalMs={:.0f} ({:.2f}/frame); {}",
         mNextFrameIndex,
         mDriverTicks,
@@ -501,7 +504,7 @@ void ReplayExportDriver::finish() {
 }
 
 void ReplayExportDriver::fail(ExportError error, std::string message) {
-    getLogger().error("Video export failed at frame {}: {}", mNextFrameIndex, message);
+    ports::logError("Video export failed at frame {}: {}", mNextFrameIndex, message);
     closeCapture(true);
     mCoordinator.fail(error, std::move(message));
     restoreReplayState();
@@ -527,7 +530,7 @@ void ReplayExportDriver::closeCapture(bool cancelled) {
         else mRenderBoundary->close();
     }
     if (!hookOfflineRenderClock(false)) {
-        getLogger().error("Unable to remove export-scoped offline render hooks after capture close");
+        ports::logError("Unable to remove export-scoped offline render hooks after capture close");
     }
     mReadyFrames.clear();
 }

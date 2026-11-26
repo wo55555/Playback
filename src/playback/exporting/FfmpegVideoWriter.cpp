@@ -1,7 +1,8 @@
 ﻿#include "FfmpegVideoWriter.h"
 
 #include "FrameWriterUtils.h"
-#include "playback/Playback.h"
+#include "playback/core/util/PathUtf8.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <windows.h>
 
@@ -55,7 +56,7 @@ private:
 
 [[nodiscard]] std::filesystem::path locateFfmpeg() {
     std::error_code ec;
-    auto const      bundled = Playback::getInstance().getSelf().getModDir() / "tools" / "ffmpeg.exe";
+    auto const      bundled = ports::platformHost().modDir() / "tools" / "ffmpeg.exe";
     if (std::filesystem::is_regular_file(bundled, ec)) return bundled;
 
     DWORD const required = SearchPathW(nullptr, L"ffmpeg.exe", nullptr, 0, nullptr, nullptr);
@@ -128,8 +129,6 @@ private:
     while (!message.empty() && message.back() == ' ') message.pop_back();
     return message;
 }
-
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 } // namespace
 
@@ -218,7 +217,7 @@ struct FfmpegVideoWriter::Impl {
             }
         }
         if (requested) {
-            getLogger().debug(
+            ports::logDebug(
                 "FFmpeg video writer cancellation requested ({} submitted, {} written)",
                 submittedCopy,
                 writtenCopy
@@ -312,7 +311,7 @@ struct FfmpegVideoWriter::Impl {
             stdinWrite = writeHandle.release();
             if (state == FrameWriterState::Cancelling) TerminateProcess(process, 0xC000013A);
         }
-        getLogger().debug("FFmpeg process started: pid={}, output={}", processInfo.dwProcessId, temporary);
+        ports::logDebug("FFmpeg process started: pid={}, output={}", processInfo.dwProcessId, core::util::pathToUtf8(temporary));
         return true;
     }
 
@@ -538,7 +537,7 @@ struct FfmpegVideoWriter::Impl {
 
         closeInput();
         DWORD const exitCode = processStarted ? waitForProcess() : 1;
-        getLogger().debug("FFmpeg process ended (exitCode={}, cancelled={})", exitCode, cancelled);
+        ports::logDebug("FFmpeg process ended (exitCode={}, cancelled={})", exitCode, cancelled);
         {
             std::scoped_lock lock(mutex);
             cancelled = state == FrameWriterState::Cancelling;
@@ -581,7 +580,7 @@ struct FfmpegVideoWriter::Impl {
                 state = FrameWriterState::Cancelled;
             }
             auto const samples = std::max<uint64_t>(1, depthSamples);
-            getLogger().debug(
+            ports::logDebug(
                 "Export writer stage profile: frames={}, submitQueue(cap={}, avg={:.2f}, peak={}), "
                 "encodeQueue(cap={}, avg={:.2f}, peak={}), normalizeStarvedMs={}, normalizeBlockedMs={}, "
                 "encodeStarvedMs={}",
@@ -670,7 +669,7 @@ bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
         std::scoped_lock lock(mImpl->mutex);
         mImpl->state = FrameWriterState::Running;
     }
-    getLogger().debug("FFmpeg video writer opened: executable={}", mImpl->executable);
+    ports::logDebug("FFmpeg video writer opened: executable={}", core::util::pathToUtf8(mImpl->executable));
     mImpl->worker     = std::thread([impl = mImpl.get()] { impl->workerLoop(); });
     mImpl->normalizer = std::thread([impl = mImpl.get()] { impl->normalizeLoop(); });
     return true;
@@ -695,7 +694,7 @@ FrameWriterSubmitResult FfmpegVideoWriter::trySubmit(visuals::CapturedFrame& fra
         mImpl->sourceWidth  = frame.width;
         mImpl->sourceHeight = frame.height;
     } else if (frame.width != mImpl->sourceWidth || frame.height != mImpl->sourceHeight) {
-        getLogger().error(
+        ports::logError(
             "FFmpeg export frame dimensions changed (frame={}, expected={}x{}, actual={}x{}, rowPitch={}, format={}, "
             "source={}x{}, samples={}, resource=0x{:X})",
             frame.ticket.frameIndex,

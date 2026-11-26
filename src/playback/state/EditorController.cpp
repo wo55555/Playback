@@ -1,6 +1,5 @@
 ﻿#include "EditorController.h"
 
-#include "playback/Playback.h"
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/ui/ReplayEditor.h"
@@ -15,6 +14,7 @@
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/state/editing/CameraBindingOps.h"
 #include "playback/state/editing/ClipOps.h"
@@ -61,8 +61,6 @@ std::string pathToUtf8(std::filesystem::path const& path) {
 }
 
 constexpr auto kAutosaveInterval = std::chrono::seconds(30);
-
-auto& logger() { return Playback::getInstance().getSelf().getLogger(); }
 
 std::optional<state::editing::model::EditorStateExt>
 resolveExportJobProject(state::editing::model::EditorStateExt const& project, QueuedExportJob const& job) {
@@ -248,7 +246,7 @@ void EditorController::loadProjectForReplay(std::string_view replayPath) {
     std::string                           error;
     if (!state::editing::ProjectStore::load(mProjectFile, loaded, error)) {
         mProjectError = error;
-        logger().warn("Unable to load editor project {}: {}", mProjectFile, error);
+        ports::logWarn("Unable to load editor project {}: {}", pathToUtf8(mProjectFile), error);
         return;
     }
 
@@ -259,7 +257,7 @@ void EditorController::loadProjectForReplay(std::string_view replayPath) {
     state::editing::ClipOps::ensureDefaultScene(loaded);
     state::editing::ClipOps::syncTotalTicks(loaded, loadedTotalTicks);
     mProject = std::move(loaded);
-    logger().debug("Loaded editor project {}", mProjectFile);
+    ports::logDebug("Loaded editor project {}", pathToUtf8(mProjectFile));
 }
 
 bool EditorController::saveProject(std::filesystem::path const& path) {
@@ -269,14 +267,14 @@ bool EditorController::saveProject(std::filesystem::path const& path) {
     std::string error;
     if (!state::editing::ProjectStore::save(mProject, path, error)) {
         mProjectError = error;
-        logger().error("Unable to save editor project {}: {}", path, error);
+        ports::logError("Unable to save editor project {}: {}", pathToUtf8(path), error);
         return false;
     }
     mProjectFile = path;
     mProjectError.clear();
     mCommandStack.markSaved();
     mLastAutosave  = std::chrono::steady_clock::now();
-    logger().debug("Saved editor project {}", path);
+    ports::logDebug("Saved editor project {}", pathToUtf8(path));
     return true;
 }
 
@@ -486,7 +484,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 if (std::abs(params.roll) > 1e-3f) key.thirdPersonRoll = params.roll;
                 key.thirdPersonFov      = params.fov;
             }
-            logger().debug("Captured custom third-person keyframe (camera={}, tick={})", action.id, action.tick);
+            ports::logDebug("Captured custom third-person keyframe (camera={}, tick={})", action.id, action.tick);
             mCommandStack.push(
                 CommandFactory::createAddCameraKeyframe(action.id, action.tick, std::move(key)),
                 mProject
@@ -495,7 +493,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         }
 
         if (auto captured = captureCameraKeyframe()) {
-            logger().debug("Captured camera keyframe (camera={}, tick={})", action.id, action.tick);
+            ports::logDebug("Captured camera keyframe (camera={}, tick={})", action.id, action.tick);
             // A person track's first key views whoever the user follows; later keys keep the previous subject.
             captured->subject =
                 existingKey && !existingKey->subject.empty() ? existingKey->subject : session.userReplaySubjectChoice();
@@ -516,7 +514,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 mProject
             );
         } else {
-            logger().debug(
+            ports::logDebug(
                 "Camera keyframe capture unavailable (camera={}, tick={}); using defaults",
                 action.id,
                 action.tick
@@ -1262,7 +1260,7 @@ void EditorController::publishState(bool hudVisible) {
     state.totalTicks              = std::max(0, session.getTotalTicks());
     if (state.editorVisible != mEditorVisibleLogged) {
         mEditorVisibleLogged = state.editorVisible;
-        logger().debug(
+        ports::logDebug(
             "Replay editor {} (joined={}, worldReady={}, hud={}, totalTicks={})",
             state.editorVisible ? "shown" : "hidden",
             session.hasJoinedReplayWorld(),
@@ -1283,7 +1281,7 @@ void EditorController::publishState(bool hudVisible) {
     mProject.playbackSpeed                      = state.playbackSpeed;
     state.replayHasServerResourcePacks          = session.replayHasServerResourcePacks();
     state.loadedWithServerResourcePacksDisabled = session.loadedWithServerResourcePacksDisabled();
-    state.disableServerResourcePacks            = Playback::getInstance().getConfig().replay.disableServerResourcePacks;
+    state.disableServerResourcePacks            = ports::platformHost().config().replay.disableServerResourcePacks;
     if (sessionActive && session.hasJoinedReplayWorld()
         && !exporting::isExportActive(mExportCoordinator.status().state)) {
         double const sampleTick = session.getEntityRenderSampleTime()
@@ -1437,7 +1435,7 @@ void EditorController::tick(bool hudVisible) {
             continue;
         }
         if (action.type == EditorActionType::SetDisableServerResourcePacks) {
-            Playback::getInstance().getConfig().replay.disableServerResourcePacks = action.value;
+            ports::platformHost().config().replay.disableServerResourcePacks = action.value;
             editor::ui::ReplayEditor::getInstance().saveLayoutPreferences();
             continue;
         }
@@ -1620,7 +1618,7 @@ void EditorController::tick(bool hudVisible) {
                 }
             }
             if (!legal) {
-                logger().debug("replay subject ignored uuid={}", action.id);
+                ports::logDebug("replay subject ignored uuid={}", action.id);
                 break;
             }
             session.setReplaySubjectChoice(action.id);

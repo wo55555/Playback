@@ -2,9 +2,9 @@
 
 #include "playback/editor/graphics/D3D12Compat.h"
 
-#include "playback/Playback.h"
 #include "playback/editor/graphics/D3D12Downsampler.h"
 #include "playback/exporting/FrameWorkerPool.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/visuals/FramePixelBufferPool.h"
 
 #include <Windows.h>
@@ -45,8 +45,6 @@ bool isSupported(DXGI_FORMAT format) {
 FramePixelFormat pixelFormat(DXGI_FORMAT format) {
     return format == DXGI_FORMAT_B8G8R8A8_UNORM ? FramePixelFormat::Bgra8 : FramePixelFormat::Rgba8;
 }
-
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 } // namespace
 
@@ -118,7 +116,7 @@ struct D3D12FrameTapBackend::Impl {
         uint64_t                           totalBytes{};
         device->GetCopyableFootprints(&sourceDesc, 0, 1, 0, &footprint, nullptr, nullptr, &totalBytes);
         if (totalBytes == 0) {
-            getLogger().error(
+            ports::logError(
                 "D3D12 frame readback footprint is empty (size={}x{}, format={}, samples={})",
                 sourceDesc.Width,
                 sourceDesc.Height,
@@ -162,7 +160,7 @@ struct D3D12FrameTapBackend::Impl {
                 IID_PPV_ARGS(&readback)
             );
             if (FAILED(createResult)) {
-                getLogger().error(
+                ports::logError(
                     "D3D12 frame readback allocation failed (hr=0x{:08X}, bytes={}, size={}x{}, format={})",
                     static_cast<uint32_t>(createResult),
                     totalBytes,
@@ -194,7 +192,7 @@ struct D3D12FrameTapBackend::Impl {
             HRESULT const createResult =
                 device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.commandAllocator));
             if (FAILED(createResult)) {
-                getLogger().error(
+                ports::logError(
                     "D3D12 submitted frame command allocator creation failed (hr=0x{:08X})",
                     static_cast<uint32_t>(createResult)
                 );
@@ -210,7 +208,7 @@ struct D3D12FrameTapBackend::Impl {
                 IID_PPV_ARGS(&slot.commandList)
             );
             if (FAILED(createResult)) {
-                getLogger().error(
+                ports::logError(
                     "D3D12 submitted frame command list creation failed (hr=0x{:08X})",
                     static_cast<uint32_t>(createResult)
                 );
@@ -220,7 +218,7 @@ struct D3D12FrameTapBackend::Impl {
         if (slot.commandList && !slot.commandListClosed) {
             HRESULT const closeResult = slot.commandList->Close();
             if (FAILED(closeResult)) {
-                getLogger().error(
+                ports::logError(
                     "D3D12 submitted frame command list initial close failed (hr=0x{:08X}, device=0x{:08X})",
                     static_cast<uint32_t>(closeResult),
                     static_cast<uint32_t>(device->GetDeviceRemovedReason())
@@ -256,7 +254,7 @@ struct D3D12FrameTapBackend::Impl {
                 IID_PPV_ARGS(&slot.exportTexture)
             );
             if (FAILED(createResult)) {
-                getLogger().error(
+                ports::logError(
                     "D3D12 export texture allocation failed (hr=0x{:08X}, size={}x{}, format={}, sourceSamples={})",
                     static_cast<uint32_t>(createResult),
                     sourceDesc.Width,
@@ -293,7 +291,7 @@ struct D3D12FrameTapBackend::Impl {
             IID_PPV_ARGS(&slot.downsampleTexture)
         );
         if (FAILED(createResult)) {
-            getLogger().error(
+            ports::logError(
                 "Downsample texture allocation failed (hr=0x{:08X}, size={}x{})",
                 static_cast<uint32_t>(createResult),
                 targetDesc.Width,
@@ -319,14 +317,14 @@ struct D3D12FrameTapBackend::Impl {
         try {
             workerLoopBody();
         } catch (std::exception const& error) {
-            getLogger().error("D3D12 frame tap worker failed: {}", error.what());
+            ports::logError("D3D12 frame tap worker failed: {}", error.what());
             frameTap.failActive(FrameTapError::BackendUnavailable, "The D3D12 frame tap worker failed");
             std::scoped_lock lock(mutex);
             stopping = true;
             if (stopEvent) SetEvent(stopEvent);
             changed.notify_all();
         } catch (...) {
-            getLogger().error("D3D12 frame tap worker failed with an unknown exception");
+            ports::logError("D3D12 frame tap worker failed with an unknown exception");
             frameTap.failActive(FrameTapError::BackendUnavailable, "The D3D12 frame tap worker failed");
             std::scoped_lock lock(mutex);
             stopping = true;
@@ -427,7 +425,7 @@ struct D3D12FrameTapBackend::Impl {
                 if (FAILED(mapResult)) {
                     HRESULT const deviceReason = device ? device->GetDeviceRemovedReason() : E_POINTER;
                     auto const    error = FAILED(deviceReason) ? FrameTapError::DeviceLost : FrameTapError::MapFailed;
-                    getLogger().error(
+                    ports::logError(
                         "D3D12 readback Map failed (capture={}, frame={}, map=0x{:08X}, device=0x{:08X}, "
                         "resource=0x{:X}, fence={}, size={}x{}, rowPitch={}, bytes={})",
                         capture.captureId,
@@ -515,7 +513,7 @@ struct D3D12FrameTapBackend::Impl {
         auto const bytes  = copiedBytes.exchange(0);
         if (frames == 0) return;
         double const copyMs = static_cast<double>(copyUs) / 1000.0;
-        getLogger().debug(
+        ports::logDebug(
             "Capture readback profile: frames={}, bytesPerFrame={}, gpuDownsample={}x, fallbacks={}, "
             "copyMs={:.1f} ({:.2f}/frame, {:.2f} GB/s), fenceWaitMs={:.1f}",
             frames,
@@ -829,7 +827,7 @@ bool D3D12FrameTapBackend::captureSubmitted(
                                              ? slot->commandList->Reset(slot->commandAllocator.Get(), nullptr)
                                              : allocatorResetResult;
     if (FAILED(allocatorResetResult) || FAILED(commandListResetResult)) {
-        getLogger().error(
+        ports::logError(
             "D3D12 submitted frame command list reset failed (allocator=0x{:08X}, list=0x{:08X}, device=0x{:08X})",
             static_cast<uint32_t>(allocatorResetResult),
             static_cast<uint32_t>(commandListResetResult),
@@ -897,7 +895,7 @@ bool D3D12FrameTapBackend::captureSubmitted(
     slot->commandList->ResourceBarrier(barrierCount, barriers.data());
     HRESULT const closeResult = slot->commandList->Close();
     if (FAILED(closeResult)) {
-        getLogger().error(
+        ports::logError(
             "D3D12 submitted frame command list close failed (hr=0x{:08X}, device=0x{:08X}, sourceState=0x{:X}, "
             "samples={}, barriers={})",
             static_cast<uint32_t>(closeResult),
@@ -969,7 +967,7 @@ void D3D12FrameTapBackend::submissionFailed(FrameTapError error, std::string mes
         mImpl->pendingSubmission.reset();
     }
     if (capture) {
-        getLogger().error(
+        ports::logError(
             "D3D12 frame capture submission failed (capture {}, frame {}, error {}): {}",
             capture->captureId,
             capture->ticket.frameIndex,

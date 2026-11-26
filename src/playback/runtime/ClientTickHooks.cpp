@@ -11,6 +11,7 @@
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/record/Recorder.h"
 #include "playback/replay/ReplaySession.h"
@@ -318,7 +319,7 @@ bool hookClientTick(bool enable) {
 
         bool removed = removeAll();
         gClientTickHooksInstalled.store(false, std::memory_order_release);
-        Playback::getInstance().getSelf().getLogger().error(
+        ports::logError(
             "Unable to install client tick hooks (update={}, levelTick={}, rollback={})",
             state.update,
             state.levelTick,
@@ -339,7 +340,7 @@ bool hookClientTick(bool enable) {
 
     bool restored = installAll();
     gClientTickHooksInstalled.store(restored, std::memory_order_release);
-    Playback::getInstance().getSelf().getLogger().error(
+    ports::logError(
         "Unable to remove client tick hooks (update={}, levelTick={}, restoration={})",
         state.update,
         state.levelTick,
@@ -354,7 +355,7 @@ bool beginOfflineReplayTickGate() {
     if (!gOfflineRealTickHooked) {
         gOfflineRealTickHooked = PlaybackClientRealTickHook::hook() == 0;
         if (!gOfflineRealTickHooked) {
-            Playback::getInstance().getSelf().getLogger().warn(
+            ports::logWarn(
                 "Unable to drive the client's real-time tick from the export; particles, held item and HUD timers "
                 "follow the wall clock"
             );

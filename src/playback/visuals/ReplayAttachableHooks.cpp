@@ -3,6 +3,7 @@
 #include "playback/Playback.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/model/models/DataDrivenModel.h"
@@ -168,12 +169,12 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
         auto const begin = std::chrono::steady_clock::now();
         hooked           = AttachableBoneBindingHook::hook() == 0;
         installed        = true;
-        Playback::getInstance().getSelf().getLogger().debug(
+        ports::logDebug(
             "Replay attachable hooks installed in {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );
         if (!hooked) {
-            Playback::getInstance().getSelf().getLogger().warn("Replay attachable hook failed to install");
+            ports::logWarn("Replay attachable hook failed to install");
         }
         return;
     }

@@ -1,6 +1,6 @@
 #include "OfflineRenderTimeHooks.h"
 
-#include "playback/Playback.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
 
 #include "ll/api/memory/Hook.h"
@@ -317,7 +317,7 @@ void reportSession() {
     auto const  warmup  = static_cast<size_t>(OfflineRenderClockKind::Warmup);
     auto const  extra   = static_cast<size_t>(OfflineRenderClockKind::ExtraRender);
     auto const  keep    = static_cast<size_t>(OfflineRenderClockKind::KeepAlive);
-    Playback::getInstance().getSelf().getLogger().debug(
+    ports::logDebug(
         "Offline renderer clock: installed={}, verify={}, screens={}, hits(vv={}, rtFrame={}, rtInit={}, rtConst={}, "
         "uiFrame={}), other={}, adv(n={}, vvMs={:.1f}, rtMs={:.1f}, uiMs={:.1f}, expectMs={:.1f}, "
         "nativeFrames={}), tok(cap={}, warm={}, extra={}), "
@@ -373,7 +373,7 @@ void beginOfflineRenderTime() {
     if (!gParticleHookInstalled) {
         gParticleHookInstalled = OfflineRenderParticleSystemHook::hook() == 0;
         if (!gParticleHookInstalled) {
-            Playback::getInstance().getSelf().getLogger().warn(
+            ports::logWarn(
                 "Export timing of particle systems is unavailable; they follow the wall clock"
             );
         }
@@ -381,7 +381,7 @@ void beginOfflineRenderTime() {
     if (!gScreenHookInstalled) {
         gScreenHookInstalled = OfflineRenderScreenAnimationHook::hook() == 0;
         if (!gScreenHookInstalled) {
-            Playback::getInstance().getSelf().getLogger().warn(
+            ports::logWarn(
                 "Export timing of interface animations is unavailable; they follow the wall clock"
             );
         }
@@ -391,7 +391,7 @@ void beginOfflineRenderTime() {
         gVerify  = installDetour();
         gInstall = gVerify == "ok" ? InstallState::Installed : InstallState::Rejected;
         if (gInstall == InstallState::Rejected) {
-            Playback::getInstance().getSelf().getLogger().warn(
+            ports::logWarn(
                 "Export timing of ray tracing and Vibrant Visuals is unavailable on this game build (check={}); they "
                 "follow the wall clock",
                 gVerify
@@ -490,9 +490,7 @@ void releaseOfflineRenderTimeHooks() {
         // A later enable may patch again.
         gInstall = InstallState::NotTried;
     } else {
-        Playback::getInstance().getSelf().getLogger().warn(
-            "The renderer clock import changed after Playback patched it; left it in place"
-        );
+        ports::logWarn("The renderer clock import changed after Playback patched it; left it in place");
     }
 }
 

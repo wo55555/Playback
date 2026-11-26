@@ -1,8 +1,8 @@
 ﻿#include "ExportKeyframeApplier.h"
 
-#include "playback/Playback.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/FirstPersonView.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 
@@ -18,7 +18,7 @@ void ExportKeyframeApplier::configure(
 ) {
     reset();
     if (project.cameras.empty()) {
-        Playback::getInstance().getSelf().getLogger().warn("Export camera timeline skipped: project has no cameras");
+        ports::logWarn("Export camera timeline skipped: project has no cameras");
         return;
     }
     size_t keyframeCount       = 0;
@@ -52,7 +52,7 @@ void ExportKeyframeApplier::configure(
         }
     );
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Export, mTimeline);
-    Playback::getInstance().getSelf().getLogger().debug(
+    ports::logDebug(
         "Export camera pose timeline ready (cameras={}, keyframes={}, personKeyframes={})",
         project.cameras.size(),
         keyframeCount,

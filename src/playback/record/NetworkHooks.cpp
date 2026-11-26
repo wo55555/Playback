@@ -1,6 +1,5 @@
 ﻿#include "Recorder.h"
 
-#include "playback/Playback.h"
 #include "playback/game/compat/AbiCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
@@ -73,8 +72,6 @@ namespace playback::record {
 using namespace playback::replay;
 
 namespace {
-
-auto& getLogger() { return playback::Playback::getInstance().getSelf().getLogger(); }
 
 struct NetworkHookState {
     bool dimensionConstructor{};
@@ -445,9 +442,9 @@ LL_TYPE_INSTANCE_HOOK(
     try {
         Recorder::getInstance().recordCompletedChunk(pos, dimension);
     } catch (std::exception const& exception) {
-        getLogger().warn("Unable to capture completed chunk ({}, {}): {}", pos.x, pos.z, exception.what());
+        ports::logWarn("Unable to capture completed chunk ({}, {}): {}", pos.x, pos.z, exception.what());
     } catch (...) {
-        getLogger().warn("Unable to capture completed chunk ({}, {})", pos.x, pos.z);
+        ports::logWarn("Unable to capture completed chunk ({}, {})", pos.x, pos.z);
     }
     replay::ReplaySession::getInstance().onLevelChunkHandled(pos, dimension);
 }
@@ -469,9 +466,9 @@ LL_TYPE_INSTANCE_HOOK(
     try {
         Recorder::getInstance().recordCompletedChunk(pos, dimension);
     } catch (std::exception const& exception) {
-        getLogger().warn("Unable to capture completed chunk ({}, {}): {}", pos.x, pos.z, exception.what());
+        ports::logWarn("Unable to capture completed chunk ({}, {}): {}", pos.x, pos.z, exception.what());
     } catch (...) {
-        getLogger().warn("Unable to capture completed chunk ({}, {})", pos.x, pos.z);
+        ports::logWarn("Unable to capture completed chunk ({}, {})", pos.x, pos.z);
     }
     replay::ReplaySession::getInstance().onLevelChunkHandled(pos, dimension);
 }
@@ -974,7 +971,7 @@ bool hookNetwork(bool enable) {
 
     if (enable) {
         if (!hookChunkMutationBarrier(true)) {
-            getLogger().error("Unable to install the chunk mutation barrier hooks");
+            ports::logError("Unable to install the chunk mutation barrier hooks");
             return false;
         }
         if (allInstalled()) return true;
@@ -982,7 +979,7 @@ bool hookNetwork(bool enable) {
         if (!installAll()) {
             bool removed = removeAll();
             if (removed) (void)hookChunkMutationBarrier(false);
-            getLogger().error(
+            ports::logError(
                 "Unable to install replay network hooks (dimensionConstructor={}, LevelChunk={}, SubChunk={}, "
                 "SetTime={}, resourceHandlers={}, completion={}, packetRead={}, soundHandlers={}, "
                 "rollback={})",
@@ -1003,7 +1000,7 @@ bool hookNetwork(bool enable) {
 
     if (!removeAll()) {
         bool restored = installAll();
-        getLogger().error(
+        ports::logError(
             "Unable to remove all replay network hooks; runtime restoration={} (dimensionConstructor={}, "
             "LevelChunk={}, SubChunk={}, SetTime={}, resourceHandlers={}, completion={}, packetRead={}, "
             "soundHandlers={})",
@@ -1023,7 +1020,7 @@ bool hookNetwork(bool enable) {
     if (!hookChunkMutationBarrier(false)) {
         bool barrierRestored = hookChunkMutationBarrier(true);
         bool networkRestored = barrierRestored && installAll();
-        getLogger().error(
+        ports::logError(
             "Unable to remove all chunk mutation barrier hooks; runtime restoration={} (barrier={}, network={})",
             barrierRestored && networkRestored,
             barrierRestored,

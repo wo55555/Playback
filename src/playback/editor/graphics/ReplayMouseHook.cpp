@@ -1,9 +1,9 @@
 ﻿#include "ReplayMouseHook.h"
 
-#include "playback/Playback.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/runtime/WindowCloseGuard.h"
 
 #include "ll/api/event/EventBus.h"
@@ -91,8 +91,6 @@ std::atomic<HWND>    gCursorWindow{};
 std::atomic<WNDPROC> gCursorOriginalProc{};
 std::atomic<int>     gUiCursor{ImGuiMouseCursor_Arrow};
 bool                 gCursorOverridden{}; // Window thread only.
-
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 char const* mouseOwnerName(MouseOwner owner) {
     switch (owner) {
@@ -406,7 +404,7 @@ void setMouseOwner(MouseOwner owner) {
     input::setGameInputCaptured(owner == MouseOwner::GameCaptured);
     gMouseOwner.store(owner, std::memory_order_release);
     if (previous != owner) {
-        Playback::getInstance().getSelf().getLogger().debug(
+        ports::logDebug(
             "Replay mouse owner changed ({} -> {})",
             mouseOwnerName(previous),
             mouseOwnerName(owner)
@@ -699,7 +697,7 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
                 float const oldX   = gInputScaleX.exchange(scaleX, std::memory_order_relaxed);
                 float const oldY   = gInputScaleY.exchange(scaleY, std::memory_order_relaxed);
                 if (std::abs(oldX - scaleX) > 0.001f || std::abs(oldY - scaleY) > 0.001f) {
-                    Playback::getInstance().getSelf().getLogger().debug(
+                    ports::logDebug(
                         "Replay mouse input scale changed (scale={}x{})",
                         scaleX,
                         scaleY
@@ -815,7 +813,7 @@ void updateReplayMouseOwnership(ClientInstance& client) {
             gCaptureRequestY.load(std::memory_order_relaxed)
         );
     if (shouldCapture) {
-        getLogger().debug(
+        ports::logDebug(
             "Replay mouse capture requested (owner={}, grabbedBefore={})",
             mouseOwnerName(owner),
             client.getMouseGrabbed()
@@ -835,7 +833,7 @@ void updateReplayMouseOwnership(ClientInstance& client) {
                                 || gPopupOpen.load(std::memory_order_acquire) || !client.getMouseGrabbed());
     if (!shouldRelease) return;
 
-    getLogger().debug(
+    ports::logDebug(
         "Replay mouse release requested (owner={}, focused={}, grabbedBefore={})",
         mouseOwnerName(owner),
         focused,

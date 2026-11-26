@@ -125,7 +125,7 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
         if (!stack->mTexturePackIdsAndVersions->empty()) mReplayHasServerResourcePacks = true;
     }
 
-    bool const disabled                    = Playback::getInstance().getConfig().replay.disableServerResourcePacks;
+    bool const disabled = ports::platformHost().config().replay.disableServerResourcePacks;
     mLoadedWithServerResourcePacksDisabled = disabled;
     if (disabled) {
         getLogger().debug(

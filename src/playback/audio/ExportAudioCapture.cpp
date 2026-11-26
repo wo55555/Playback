@@ -4,8 +4,8 @@
 #include "ExportAudioWav.h"
 #include "FmodMinimal.h"
 
-#include "playback/Playback.h"
 #include "playback/exporting/ExportTypes.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
 #include <array>
@@ -36,8 +36,6 @@ constexpr int64_t R = 48000;
 constexpr int     FirstFrameFlushUpdates = 2;   // blocks mixed and dropped after Stop(master) so the ramp is not captured
 constexpr int     ExtraUpdatesPerFrame   = 8;   // slack over need/512 before a frame is declared stalled
 constexpr int64_t SummaryEvery           = 120; // accepted frames per summary line
-
-auto& logger() { return Playback::getInstance().getSelf().getLogger(); }
 
 enum class Phase : int {
     Discarding, // first-frame cleanup: PCM dropped
@@ -207,7 +205,7 @@ int64_t queuedFrames() {
 void logWindowLocked(char const* tag) {
     if (gWin.updates == 0) return;
     double const rms = gWin.sqCount > 0 ? std::sqrt(gWin.sumSq / double(gWin.sqCount)) : 0.0;
-    logger().info(
+    ports::logInfo(
         "Export audio {} frames=[{},{}] updates={} mixUpdates={} updMsAvg={:.2f} updMsMax={:.2f} stalledFrames={} "
         "padded={} chPeak={} peakDb={:.1f} rmsDb={:.1f} blocks={} inch[1={},2={},6={},8={},other={}] len=[{},{}] "
         "queued={}",
@@ -269,7 +267,7 @@ void restoreOutputLocked() {
     int finalOutput = -1, finalDriver = -1;
     gApi->getOutput(gSystem, &finalOutput);
     gApi->getDriver(gSystem, &finalDriver);
-    logger().info(
+    ports::logInfo(
         "Export audio capture: output restored to {} driver {} (saved {}/{}, setOutput={}, setDriver={})",
         finalOutput,
         finalDriver,
@@ -288,16 +286,16 @@ void restoreOutputLocked() {
     }
     if (device && gSoundSystem) {
         if (auto const fn = hooks::origSetOutputDeviceFn()) fn(gSoundSystem, device->data());
-        logger().info("Export audio capture: replayed deferred setOutputDevice");
+        ports::logInfo("Export audio capture: replayed deferred setOutputDevice");
     }
     if (enable && gSoundSystem) {
         if (auto const fn = hooks::origEnableFn()) fn(gSoundSystem, *enable);
-        logger().info("Export audio capture: replayed deferred enable({})", *enable);
+        ports::logInfo("Export audio capture: replayed deferred enable({})", *enable);
     }
 }
 
 void disarmLocked(char const* why) {
-    logger().warn("Export audio capture: {}; audio export disabled", why);
+    ports::logWarn("Export audio capture: {}; audio export disabled", why);
     releaseDspLocked();
     restoreOutputLocked();
     gArmed = false;
@@ -329,7 +327,7 @@ bool attachDspLocked() {
     int index = -100, count = -1;
     if (gApi->groupGetDSPIndex) gApi->groupGetDSPIndex(master, dsp, &index);
     if (gApi->groupGetNumDSPs) gApi->groupGetNumDSPs(master, &count);
-    logger().info("Export audio capture: DSP attached to master TAIL dspIndex={} numDSPs={}", index, count);
+    ports::logInfo("Export audio capture: DSP attached to master TAIL dspIndex={} numDSPs={}", index, count);
     return true;
 }
 
@@ -378,7 +376,7 @@ void writeSamplesLocked(int64_t need) {
 bool openWavLocked() {
     if (gSidecar.empty()) return false;
     gWavOk = gWav.open(gSidecar, gStereo ? uint16_t{2} : uint16_t{1});
-    if (!gWavOk) logger().warn("Export audio capture: unable to open sidecar WAV {}", gSidecar.string());
+    if (!gWavOk) ports::logWarn("Export audio capture: unable to open sidecar WAV {}", gSidecar.string());
     return gWavOk;
 }
 
@@ -397,7 +395,7 @@ bool install() {
     gOrigUpdate      = hooks::origUpdateFn();
     if (!gApi->getOutput || !gApi->setOutput || !gApi->getDriver || !gApi->setDriver || !gApi->getMasterChannelGroup
         || !gApi->createDSP || !gApi->groupAddDSP || !gApi->groupStop || !gApi->groupRemoveDSP || !gApi->dspRelease) {
-        logger().warn("Export audio capture: required FMOD symbols are unavailable; audio export disabled");
+        ports::logWarn("Export audio capture: required FMOD symbols are unavailable; audio export disabled");
         gApi = nullptr;
         return false;
     }
@@ -414,7 +412,7 @@ bool install() {
         gCapturing  = false;
         gArmed      = false;
         hooks::setGateUpdateFloat(false);
-        logger().warn("Export audio capture: FMOD system re-initialised during export; audio export disabled");
+        ports::logWarn("Export audio capture: FMOD system re-initialised during export; audio export disabled");
     };
     policy.deferEnable = [](bool enable) {
         if (!gOwnsOutput.load()) return false;
@@ -481,7 +479,7 @@ void exportBegin(exporting::ExportSettings const& settings) {
     int       output = -1;
     gApi->getOutput(gSystem, &output);
     if (result != 0 || output != FMOD_OUTPUTTYPE_NOSOUND_NRT) {
-        logger().warn("Export audio capture: setOutput(NOSOUND_NRT) result={} output={}", result, output);
+        ports::logWarn("Export audio capture: setOutput(NOSOUND_NRT) result={} output={}", result, output);
         disarmLocked("unable to switch FMOD to non-real-time output");
         gWav.finalize();
         return;
@@ -491,7 +489,7 @@ void exportBegin(exporting::ExportSettings const& settings) {
         gWav.finalize();
         return;
     }
-    logger().info(
+    ports::logInfo(
         "Export audio capture: armed (NRT), savedOutput={} savedDriver={} sidecar={} channels={} fps={}/{}",
         gSavedOutput,
         gSavedDriver,
@@ -507,7 +505,7 @@ void exportEnd() {
     std::lock_guard lock(gMutex);
     if (wasArmed) {
         logWindowLocked("frames");
-        logger().info(
+        ports::logInfo(
             "Export audio summary: accepted={} written={} expected={} blocks={} mixUpdates={} stalledFrames={} "
             "padded={} chPeak={} peakDb={:.1f}",
             gAcceptedFrames,
@@ -554,7 +552,7 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
         gPadDebt        = 0;
         gAcceptedFrames = 0;
         gPhase          = int(Phase::Capturing);
-        logger().info("Export audio capture: first frame accepted, seek sounds stopped");
+        ports::logInfo("Export audio capture: first frame accepted, seek sounds stopped");
     } else if (frameIndex <= gLastFrameIndex) {
         return; // retry dedup
     } else if (hardCut) {
@@ -623,7 +621,7 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
     if (queuedFrames() - gPadDebt < need) {
         ++gWin.stalledFrames;
         if (gTotalStalledFrames++ == 0)
-            logger().warn("Export audio capture: mixer produced no samples at frame {}; padding silence", gAcceptedFrames);
+            ports::logWarn("Export audio capture: mixer produced no samples at frame {}; padding silence", gAcceptedFrames);
     }
     writeSamplesLocked(need);
     gTotalPeak = std::max(gTotalPeak, gWin.peak);

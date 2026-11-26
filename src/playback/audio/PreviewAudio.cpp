@@ -3,8 +3,8 @@
 #include "AudioHooks.h"
 #include "FmodMinimal.h"
 
-#include "playback/Playback.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
 #include <atomic>
@@ -32,8 +32,6 @@ void* gDspSystem = nullptr;
 void* gMaster    = nullptr;
 void* gDsp       = nullptr;
 bool  gAttachFailed{false};
-
-auto& logger() { return Playback::getInstance().getSelf().getLogger(); }
 
 // The gain moves across one block instead of jumping, so muting does not click.
 FMOD_RESULT PB_F_CALLBACK
@@ -132,7 +130,7 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
         attach(api, system);
         if (!gDsp) {
             gAttachFailed = true;
-            logger().warn("Preview audio: unable to add the gain stage; preview volume and mute are unavailable");
+            ports::logWarn("Preview audio: unable to add the gain stage; preview volume and mute are unavailable");
         }
     } else if (gain == 1.0f && gDsp) {
         detach(api);

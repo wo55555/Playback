@@ -2,11 +2,11 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHandArm.h"
-#include "playback/Playback.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
 
 #include "ll/api/memory/Hook.h"
@@ -1204,7 +1204,7 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
             complete &= slot.ok;
         }
         installed = true;
-        Playback::getInstance().getSelf().getLogger().debug(
+        ports::logDebug(
             "Replay first-person hand hooks installed in {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );
@@ -1213,7 +1213,7 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
             for (auto const& slot : slots) {
                 if (!slot.ok) missing += std::string(" ") + slot.name;
             }
-            Playback::getInstance().getSelf().getLogger().warn("Replay first-person hand hooks incomplete:{}", missing);
+            ports::logWarn("Replay first-person hand hooks incomplete:{}", missing);
         }
         return;
     }

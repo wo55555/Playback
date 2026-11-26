@@ -1,6 +1,5 @@
 #include "D3D12Hooks.h"
 
-#include "playback/Playback.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ImGuiRenderer.h"
 #include "playback/exporting/ExportActivity.h"
@@ -8,6 +7,7 @@
 #include "playback/game/field/FieldAccess.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
 
 #include "ll/api/memory/Hook.h"
@@ -65,8 +65,6 @@ public:
         }
     }
 };
-
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 template <class Callback>
 void runDetourInstrumentation(Callback&& callback) noexcept {
@@ -319,7 +317,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     ActiveRendererInitDetour activeDetour;
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset()) {
-        getLogger().error("D3D12 reset: overlay GPU work did not drain; preview/capture remain suspended");
+        ports::logError("D3D12 reset: overlay GPU work did not drain; preview/capture remain suspended");
     }
     origin(swapChainReset);
 }
@@ -352,7 +350,7 @@ LL_TYPE_INSTANCE_HOOK(
     ActiveRendererInitDetour activeDetour;
     gD3D12RendererActive.store(false, std::memory_order_release);
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset(true)) {
-        getLogger().error("D3D12 shutdown: overlay GPU work did not drain");
+        ports::logError("D3D12 shutdown: overlay GPU work did not drain");
     }
     if (auto* const swapChain = static_cast<IDXGISwapChain*>(this->m_swapChain)) {
         unbindSwapChainQueue(swapChain);
@@ -370,7 +368,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     ActiveRendererInitDetour activeDetour;
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !hookD3D12(true)) {
-        Playback::getInstance().getSelf().getLogger().error(
+        ports::logError(
             "Unable to install replay ImGui timeline hooks before D3D12 renderer initialization"
         );
     }
@@ -403,7 +401,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     ActiveRendererInitDetour activeDetour;
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset()) {
-        getLogger().error("D3D11 reset: overlay GPU work did not drain; preview/capture remain suspended");
+        ports::logError("D3D11 reset: overlay GPU work did not drain; preview/capture remain suspended");
     }
     origin();
 }
@@ -441,7 +439,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     ActiveRendererInitDetour activeDetour;
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset(true)) {
-        getLogger().error("D3D11 shutdown: overlay GPU work did not drain");
+        ports::logError("D3D11 shutdown: overlay GPU work did not drain");
     }
     origin();
 }
@@ -462,7 +460,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     ActiveRendererInitDetour activeDetour;
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !hookD3D12(true)) {
-        Playback::getInstance().getSelf().getLogger().error(
+        ports::logError(
             "Unable to install replay ImGui timeline hooks before D3D11 renderer initialization"
         );
     }
@@ -584,28 +582,28 @@ bool hookRendererInit(bool enable) {
         // Both backend hooks are installed up front; only the backend BGFX actually selected will run.
         if (!submitInstalled) {
             if (OfflineRenderSubmitHook::hook() != 0) {
-                getLogger().error("Unable to install the BGFX D3D12 scene submission capture hook");
+                ports::logError("Unable to install the BGFX D3D12 scene submission capture hook");
                 return false;
             }
             submitInstalled = true;
         }
         if (!submitD3D11Installed) {
             if (OfflineRenderSubmitD3D11Hook::hook() != 0) {
-                getLogger().error("Unable to install the BGFX D3D11 scene submission capture hook");
+                ports::logError("Unable to install the BGFX D3D11 scene submission capture hook");
                 return false;
             }
             submitD3D11Installed = true;
         }
         if (!flipInstalled) {
             if (RendererFlipHook::hook() != 0) {
-                getLogger().error("Unable to install the BGFX D3D12 flip overlay hook");
+                ports::logError("Unable to install the BGFX D3D12 flip overlay hook");
                 return false;
             }
             flipInstalled = true;
         }
         if (!flipD3D11Installed) {
             if (RendererFlipD3D11Hook::hook() != 0) {
-                getLogger().error("Unable to install the BGFX D3D11 flip overlay hook");
+                ports::logError("Unable to install the BGFX D3D11 flip overlay hook");
                 return false;
             }
             flipD3D11Installed = true;
@@ -678,11 +676,11 @@ bool hookD3D12(bool enable) {
 
     gTimelineHooksStopping.store(true, std::memory_order_release);
     if (!waitForActiveDetours()) {
-        getLogger().error("Timed out while waiting for replay ImGui timeline detours to finish");
+        ports::logError("Timed out while waiting for replay ImGui timeline detours to finish");
         return false;
     }
     if (!gImGuiRenderer.shutdown()) {
-        getLogger().error("Unable to release replay ImGui timeline resources during shutdown");
+        ports::logError("Unable to release replay ImGui timeline resources during shutdown");
         return false;
     }
     return true;

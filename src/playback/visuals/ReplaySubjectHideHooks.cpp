@@ -2,9 +2,9 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayFirstPersonHandHooks.h"
-#include "playback/Playback.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/renderer/BaseActorRenderContext.h"
@@ -102,12 +102,12 @@ void hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
 #endif
         camera           = SubjectHideRenderCameraHook::hook() == 0;
         installed        = true;
-        Playback::getInstance().getSelf().getLogger().debug(
+        ports::logDebug(
             "Replay subject hide hooks installed in {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );
         if (!basic || !posRot || !camera) {
-            Playback::getInstance().getSelf().getLogger().warn(
+            ports::logWarn(
                 "Replay subject hide hooks incomplete (basic={}, posRot={}, camera={})",
                 basic,
                 posRot,

@@ -1,8 +1,8 @@
 ﻿#include "SeekFreezeHooks.h"
 
-#include "playback/Playback.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 
 #include "ll/api/memory/Hook.h"
@@ -79,9 +79,8 @@ void endEpisode(FreezeEnd end, replay::ReplaySession const& replay) {
     auto const ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - gEpisode->startedAt)
             .count();
-    auto& logger = Playback::getInstance().getSelf().getLogger();
     if (end == FreezeEnd::Timeout) {
-        logger.warn(
+        ports::logWarn(
             "Seek freeze ended (reason=timeout, skippedFrames={}, durationMs={}, replayTick={}, target={})",
             gEpisode->skippedFrames,
             ms,
@@ -89,7 +88,7 @@ void endEpisode(FreezeEnd end, replay::ReplaySession const& replay) {
             replay.getCurrentTick()
         );
     } else {
-        logger.info(
+        ports::logInfo(
             "Seek freeze ended (reason={}, skippedFrames={}, durationMs={}, replayTick={})",
             freezeEndName(end),
             gEpisode->skippedFrames,
@@ -122,7 +121,7 @@ LL_TYPE_INSTANCE_HOOK(
             gFrozen.store(true, std::memory_order_release);
             // Without the editor the swap chain shows whatever bgfx presents, so the freeze is only held in the
             // viewport.
-            Playback::getInstance().getSelf().getLogger().info(
+            ports::logInfo(
                 "Seek freeze began (replayTick={}, target={}, editorUi={})",
                 replay.getAppliedReplayTick(),
                 replay.getCurrentTick(),
@@ -150,7 +149,7 @@ bool hookSeekFreeze(bool enable) {
     static bool installed{};
     if (enable) {
         if (!installed) installed = SeekFreezeUpdateGraphicsHook::hook() == 0;
-        Playback::getInstance().getSelf().getLogger().info("Seek freeze hooks: updateGraphics={}", installed);
+        ports::logInfo("Seek freeze hooks: updateGraphics={}", installed);
         return installed;
     }
     if (installed && SeekFreezeUpdateGraphicsHook::unhook()) installed = false;

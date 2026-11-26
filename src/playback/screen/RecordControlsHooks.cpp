@@ -5,6 +5,7 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/record/Recorder.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/screen/RecordDialogs.h"
@@ -266,12 +267,11 @@ void hookRecordControls(bool enable) {
     static bool hudHooked   = false;
     static bool tickHooked  = false;
     if (enable) {
-        auto& logger = Playback::getInstance().getSelf().getLogger();
         if (!pauseHooked) pauseHooked = PauseRecordControlsHook::hook() == 0;
         if (!hudHooked) hudHooked = HudRecordIndicatorBindHook::hook() == 0;
         if (!tickHooked) tickHooked = HudRecordIndicatorTickHook::hook() == 0;
-        if (!pauseHooked) logger.warn("Pause-menu recording controls are unavailable");
-        if (!hudHooked || !tickHooked) logger.warn("Recording indicator is unavailable");
+        if (!pauseHooked) ports::logWarn("Pause-menu recording controls are unavailable");
+        if (!hudHooked || !tickHooked) ports::logWarn("Recording indicator is unavailable");
         return;
     }
     if (tickHooked) tickHooked = !HudRecordIndicatorTickHook::unhook();

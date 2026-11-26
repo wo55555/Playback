@@ -2,9 +2,9 @@
 
 #include "ExportActivity.h"
 #include "OfflineRenderTimeHooks.h"
-#include "playback/Playback.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -148,7 +148,7 @@ void reportSceneRetries() {
         stats = std::exchange(gSceneLatency, SceneLatencyStats{});
     }
     if (stats.framesRetried == 0) return;
-    Playback::getInstance().getSelf().getLogger().debug(
+    ports::logDebug(
         "Offline scene retries: frames={}, early={}, lost={}, worstFrame(frame={}, retries={}, ms={})",
         stats.framesRetried,
         stats.earlyRetries,
@@ -395,7 +395,7 @@ LL_TYPE_INSTANCE_HOOK(
         if (isExportActivityActive()) return;
         setOfflineRenderActivityActive(false);
         if (!gOfflineFlagMismatchLogged.exchange(true, std::memory_order_acq_rel)) {
-            Playback::getInstance().getSelf().getLogger().warn(
+            ports::logWarn(
                 "Offline render flag was active without an export; cleared stale state and resumed native graphics"
             );
         }
@@ -500,7 +500,7 @@ bool hookOfflineRenderClock(bool enable) {
         bool const gameFrameInstalled = state.gameFrame;
         bool const tickGrantInstalled = state.tickGrant;
         bool const rolledBack         = removeAll();
-        Playback::getInstance().getSelf().getLogger().error(
+        ports::logError(
             "Unable to install export-scoped render hooks (updateGraphics={}, gameFrame={}, advanceTime={}, rollback={})",
             clockInstalled,
             gameFrameInstalled,
@@ -588,10 +588,9 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
     bool const logSample  = cameraSample && !gInitialCameraSampleLogged.exchange(true, std::memory_order_acq_rel);
     bool const logMissing = !cameraSample && !gMissingCameraSampleLogged.exchange(true, std::memory_order_acq_rel);
     if (logSample || logMissing) {
-        auto& logger = Playback::getInstance().getSelf().getLogger();
         if (cameraSample) {
             auto const& state = cameraSample->state;
-            logger.debug(
+            ports::logDebug(
                 "Initial export camera sample (frame={}, token={}, tick={}/{}, cameraId={}, position=({}, {}, {}), "
                 "yaw={}, pitch={}, roll={}, fov={})",
                 sample.frameIndex,
@@ -608,7 +607,7 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
                 state.fov
             );
         } else {
-            logger.warn(
+            ports::logWarn(
                 "Export camera sample missing (frame={}, token={}, tick={}/{})",
                 sample.frameIndex,
                 token.id,
@@ -670,7 +669,7 @@ bool retryMissedOfflineRenderScene(OfflineRenderClockToken token) {
     }
     // Fast retries can run hundreds of times during a long stall.
     if (attempt <= 3 || attempt % 100 == 0) {
-        Playback::getInstance().getSelf().getLogger().debug(
+        ports::logDebug(
             "Offline scene sample missed; re-rendering (frame={}, attempt={}, reason={}, waitedMs={}, overlays={}, "
             "retryingMs={})",
             frameIndex,
@@ -697,7 +696,7 @@ bool wasOfflineRenderClockSampleApplied(OfflineRenderClockToken token) {
         cameraContext && cameraContext->appliedFlag && cameraContext->appliedFlag->load(std::memory_order_acquire);
     if (!applied && !gActiveSample->cameraApplicationFailureLogged) {
         gActiveSample->cameraApplicationFailureLogged = true;
-        Playback::getInstance().getSelf().getLogger().error(
+        ports::logError(
             "Export camera sample missed the final ViewRenderObject boundary (frame={})",
             gActiveSample->sample.frameIndex
         );

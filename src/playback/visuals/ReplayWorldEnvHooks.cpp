@@ -1,8 +1,8 @@
 ﻿#include "ReplayWorldEnvHooks.h"
 
-#include "playback/Playback.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/gui/screens/ScreenContext.h"
@@ -507,7 +507,7 @@ bool hookReplayWorldEnv(bool enable) {
             for (auto const& slot : slots) {
                 if (!slot.ok) missing += std::string(" ") + slot.name;
             }
-            Playback::getInstance().getSelf().getLogger().warn("Replay world env hooks incomplete:{}", missing);
+            ports::logWarn("Replay world env hooks incomplete:{}", missing);
         }
         return complete;
     }

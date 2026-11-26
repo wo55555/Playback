@@ -1,7 +1,7 @@
 #include "playback/exporting/ExportEcoMode.h"
 
-#include "playback/Playback.h"
 #include "playback/exporting/EcoModeJournal.h"
+#include "playback/ports/PlatformHost.h"
 
 #include "ll/api/service/Bedrock.h"
 
@@ -92,35 +92,34 @@ void applyExportEcoMode(bool active) noexcept {
     if (!client) return;
 
     EcoModeOption<Options> option{client->getOptions()};
-    auto&                  logger = Playback::getInstance().getSelf().getLogger();
     if (!option.available()) {
-        if (active) logger.warn("Eco Mode is not available; a long export may slow down after 15 minutes idle");
+        if (active) ports::logWarn("Eco Mode is not available; a long export may slow down after 15 minutes idle");
         return;
     }
 
     if (active) {
         if (!option.get()) return;
         if (!writeEcoModeJournal()) {
-            logger.warn("Eco Mode was left on because its restore marker could not be written");
+            ports::logWarn("Eco Mode was left on because its restore marker could not be written");
             return;
         }
         if (!option.set(false)) {
             clearEcoModeJournal();
-            logger.warn("Eco Mode could not be switched off for the export");
+            ports::logWarn("Eco Mode could not be switched off for the export");
             return;
         }
         gEcoModeSuspended.store(true, std::memory_order_release);
-        logger.debug("Eco Mode suspended for the export");
+        ports::logDebug("Eco Mode suspended for the export");
         return;
     }
 
     if (!gEcoModeSuspended.exchange(false, std::memory_order_acq_rel)) return;
     if (!option.set(true)) {
-        logger.warn("Eco Mode could not be restored after the export; it will be retried on the next launch");
+        ports::logWarn("Eco Mode could not be restored after the export; it will be retried on the next launch");
         return;
     }
     clearEcoModeJournal();
-    logger.debug("Eco Mode restored after the export");
+    ports::logDebug("Eco Mode restored after the export");
 }
 
 void recoverEcoModeAfterInterruptedExport() noexcept {
@@ -135,19 +134,18 @@ void recoverEcoModeAfterInterruptedExport() noexcept {
     if (interrupted.empty()) return;
 
     EcoModeOption<Options> option{client->getOptions()};
-    auto&                  logger = Playback::getInstance().getSelf().getLogger();
     if (!option.available()) {
-        logger.warn("An interrupted export may have left Eco Mode off, and it cannot be restored on this version");
+        ports::logWarn("An interrupted export may have left Eco Mode off, and it cannot be restored on this version");
         return;
     }
 
     bool const wasOff = !option.get();
     if (wasOff && !option.set(true)) {
-        logger.warn("Eco Mode could not be restored after an interrupted export; retrying on the next launch");
+        ports::logWarn("Eco Mode could not be restored after an interrupted export; retrying on the next launch");
         return;
     }
     discardEcoModeJournals(interrupted);
-    if (wasOff) logger.info("Eco Mode restored after an interrupted export");
+    if (wasOff) ports::logInfo("Eco Mode restored after an interrupted export");
 }
 
 } // namespace playback::exporting

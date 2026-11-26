@@ -1,7 +1,6 @@
 #include "OfflineRenderBoundary.h"
 
 #include "ExportActivity.h"
-#include "playback/Playback.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ImGuiRenderer.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -9,6 +8,7 @@
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/visuals/ReplaySampleTime.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
@@ -102,7 +102,7 @@ bool OfflineRenderBoundary::open(
     }
     mReplay.setExportCameraViewpoint(cameraViewpoint);
     if (!cameraSample && cameraViewpoint) {
-        Playback::getInstance().getSelf().getLogger().debug(
+        ports::logDebug(
             "Export camera timeline has no sample at the start tick; using the observer viewpoint"
         );
     }
@@ -160,7 +160,7 @@ void OfflineRenderBoundary::close() {
         double const prepareMs  = static_cast<double>(mPrepareMicros) / 1000.0;
         double const extraRenderMs = static_cast<double>(mExtraRenderMicros) / 1000.0;
         double const captureMs  = static_cast<double>(mCaptureMicros) / 1000.0;
-        Playback::getInstance().getSelf().getLogger().debug(
+        ports::logDebug(
             "Offline render frame profile: frames={}, extraRenders={} ({:.2f}/frame), "
             "prepareMs={:.0f} ({:.2f}/frame), extraRenderMs={:.0f} ({:.2f}/frame), captureMs={:.0f} ({:.2f}/frame), "
             "captureWaits={} (missed={})",
@@ -375,7 +375,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         mWarmupStartedAt               = {};
         mWarmupLastLoggedAt            = {};
         setOfflineRenderActivityActive(false);
-        Playback::getInstance().getSelf().getLogger().debug(
+        ports::logDebug(
             "Offline replay tick gate suspended for a native dimension transition at replay tick {}",
             mReplay.getAppliedReplayTick()
         );
@@ -445,7 +445,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         }
         mTickGateOpen = true;
         if (mTickGateSuspendedForDimension) {
-            Playback::getInstance().getSelf().getLogger().debug(
+            ports::logDebug(
                 "Offline replay tick gate resumed after the native dimension transition at replay tick {}",
                 mReplay.getAppliedReplayTick()
             );
@@ -629,7 +629,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
     if (mRenderWaitLastLoggedAt == std::chrono::steady_clock::time_point{}
         || now - mRenderWaitLastLoggedAt >= RenderWaitLogInterval) {
         auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - mRenderWaitStartedAt);
-        Playback::getInstance().getSelf().getLogger().debug(
+        ports::logDebug(
             "Offline render waiting for the frame capture (frame={}, elapsedMs={}, armed={}, inFlight={}, "
             "buffered={}, state={})",
             mPendingFrame->ticket.frameIndex,
@@ -870,7 +870,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advanceWarmup(ExportFramePlan con
         if (mRenderWaitLastLoggedAt == std::chrono::steady_clock::time_point{}
             || now - mRenderWaitLastLoggedAt >= RenderWaitLogInterval) {
             auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - mRenderWaitStartedAt);
-            Playback::getInstance().getSelf().getLogger().debug(
+            ports::logDebug(
                 "Offline warm-up waiting for render completion (remaining={}, elapsedMs={})",
                 mWarmupFramesRemaining,
                 elapsed.count()
@@ -917,7 +917,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advanceWarmup(ExportFramePlan con
         && (mWarmupLastLoggedAt == std::chrono::steady_clock::time_point{}
             || now - mWarmupLastLoggedAt >= RenderWaitLogInterval)) {
         auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - mWarmupStartedAt);
-        Playback::getInstance().getSelf().getLogger().warn(
+        ports::logWarn(
             "Offline scene is not stable during warm-up (elapsedMs={}, frame={}, uiStable={}, remaining={}, "
             "stableFrames={}/{})",
             elapsed.count(),

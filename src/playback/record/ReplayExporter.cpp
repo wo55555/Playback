@@ -1,7 +1,8 @@
 ﻿#include "Recorder.h"
 
-#include "playback/Playback.h"
+#include "playback/core/util/PathUtf8.h"
 #include "playback/io/ReplayResourcePacks.h"
+#include "playback/ports/PlatformHost.h"
 
 #include "zip.h"
 
@@ -18,8 +19,6 @@ namespace playback::record {
 
 namespace {
 
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
-
 std::string toZipPath(std::filesystem::path const& path) { return path.generic_string(); }
 
 bool setBestSpeed(zip_t* zip, zip_int64_t index) {
@@ -27,53 +26,50 @@ bool setBestSpeed(zip_t* zip, zip_int64_t index) {
 }
 
 bool writeBufferEntry(zip_t* zip, std::string const& entryName, std::string const& data) {
-    auto& logger = getLogger();
-
     auto* source = zip_source_buffer(zip, data.data(), data.size(), 0);
     if (source == nullptr) {
-        logger.error("Unable to create zip source for {}: {}", entryName, zip_strerror(zip));
+        ports::logError("Unable to create zip source for {}: {}", entryName, zip_strerror(zip));
         return false;
     }
 
     auto index = zip_file_add(zip, entryName.c_str(), source, ZIP_FL_OVERWRITE);
     if (index < 0) {
         zip_source_free(source);
-        logger.error("Unable to add {} to zip: {}", entryName, zip_strerror(zip));
+        ports::logError("Unable to add {} to zip: {}", entryName, zip_strerror(zip));
         return false;
     }
 
     if (!setBestSpeed(zip, index)) {
-        logger.warn("Unable to set compression level for {}: {}", entryName, zip_strerror(zip));
+        ports::logWarn("Unable to set compression level for {}: {}", entryName, zip_strerror(zip));
     }
     return true;
 }
 
 bool writeFileEntry(zip_t* zip, std::filesystem::path const& file, std::string const& entryName) {
-    auto& logger   = getLogger();
-    auto  filePath = file.string();
+    auto filePath = file.string();
 
     std::error_code ec;
     auto            fileSize = std::filesystem::file_size(file, ec);
     if (ec) {
-        logger.error("Unable to stat {} for zip export: {}", file, ec.message());
+        ports::logError("Unable to stat {} for zip export: {}", core::util::pathToUtf8(file), ec.message());
         return false;
     }
 
     auto* source = zip_source_file(zip, filePath.c_str(), 0, static_cast<zip_int64_t>(fileSize));
     if (source == nullptr) {
-        logger.error("Unable to create zip source for {}: {}", file, zip_strerror(zip));
+        ports::logError("Unable to create zip source for {}: {}", core::util::pathToUtf8(file), zip_strerror(zip));
         return false;
     }
 
     auto index = zip_file_add(zip, entryName.c_str(), source, ZIP_FL_OVERWRITE);
     if (index < 0) {
         zip_source_free(source);
-        logger.error("Unable to add {} to zip: {}", file, zip_strerror(zip));
+        ports::logError("Unable to add {} to zip: {}", core::util::pathToUtf8(file), zip_strerror(zip));
         return false;
     }
 
     if (!setBestSpeed(zip, index)) {
-        logger.warn("Unable to set compression level for {}: {}", entryName, zip_strerror(zip));
+        ports::logWarn("Unable to set compression level for {}: {}", entryName, zip_strerror(zip));
     }
     return true;
 }
@@ -85,14 +81,13 @@ bool ReplayExporter::exportReplay(
     std::filesystem::path const& outputFile,
     std::string_view             name
 ) {
-    auto& logger = getLogger();
-    logger.debug("Exporting {} to {}", recordDir, outputFile);
+    ports::logDebug("Exporting {} to {}", core::util::pathToUtf8(recordDir), core::util::pathToUtf8(outputFile));
 
     auto meta = tryReadMeta(recordDir / "metadata.json");
 
     if (!meta.has_value()) meta = tryReadMeta(recordDir / "metadata.json.old");
     if (!meta.has_value()) {
-        logger.error("Cannot export, both metadata files are invalid");
+        ports::logError("Cannot export, both metadata files are invalid");
         return false;
     }
 
@@ -103,14 +98,14 @@ bool ReplayExporter::exportReplay(
         auto        chunkPath = recordDir / chunkName;
 
         if (!std::filesystem::exists(chunkPath)) {
-            logger.warn("Cannot find chunk path: {}, skipping", chunkPath);
+            ports::logWarn("Cannot find chunk path: {}, skipping", core::util::pathToUtf8(chunkPath));
             it = meta->chunks.erase(it);
         } else {
             ++it;
         }
 
         if (meta->chunks.empty()) {
-            logger.error("Cannot export, no chunk files exist");
+            ports::logError("Cannot export, no chunk files exist");
             return false;
         }
     }
@@ -118,7 +113,7 @@ bool ReplayExporter::exportReplay(
     std::error_code ec;
     std::filesystem::create_directories(outputFile.parent_path(), ec);
     if (ec) {
-        logger.error("Unable to create parent directories", ec);
+        ports::logError("Unable to create parent directories: {}", ec.message());
     }
 
     auto outputPath = outputFile.string();
@@ -127,7 +122,7 @@ bool ReplayExporter::exportReplay(
     if (zip == nullptr) {
         zip_error_t error;
         zip_error_init_with_code(&error, zipError);
-        logger.error("Exception exporting replay: {}", zip_error_strerror(&error));
+        ports::logError("Exception exporting replay: {}", zip_error_strerror(&error));
         zip_error_fini(&error);
         return false;
     }
@@ -165,7 +160,7 @@ bool ReplayExporter::exportReplay(
     if (closeZip) {
         auto stats = playback::io::packs::writeReplayResourcePacks(zip, recordDir);
         if (stats.packs > 0) {
-            getLogger().debug("Added {} resource packs ({} files, {} bytes) to the replay", stats.packs, stats.entries, stats.bytes);
+            ports::logDebug("Added {} resource packs ({} files, {} bytes) to the replay", stats.packs, stats.entries, stats.bytes);
         }
     }
 
@@ -181,7 +176,7 @@ bool ReplayExporter::exportReplay(
 
     if (closeZip) {
         if (zip_close(zip) < 0) {
-            logger.error("Exception exporting replay: {}", zip_strerror(zip));
+            ports::logError("Exception exporting replay: {}", zip_strerror(zip));
             zip_discard(zip);
             return false;
         }
@@ -193,7 +188,7 @@ bool ReplayExporter::exportReplay(
     ec.clear();
     std::filesystem::remove_all(recordDir, ec);
     if (ec) {
-        logger.error("Exception deleting record folder: {}", ec.message());
+        ports::logError("Exception deleting record folder: {}", ec.message());
     }
     return true;
 }
@@ -201,7 +196,7 @@ bool ReplayExporter::exportReplay(
 std::optional<PlaybackMeta> ReplayExporter::tryReadMeta(std::filesystem::path const& file) {
     std::ifstream metadata(file, std::ios::binary);
     if (!metadata.is_open()) {
-        getLogger().error("Metadata JSON doesn't exist!");
+        ports::logError("Metadata JSON doesn't exist!");
         return std::nullopt;
     }
 
@@ -211,12 +206,12 @@ std::optional<PlaybackMeta> ReplayExporter::tryReadMeta(std::filesystem::path co
     try {
         std::string json = buffer.str();
         if (json.empty()) {
-            getLogger().error("Metadata JSON is empty");
+            ports::logError("Metadata JSON is empty");
             return std::nullopt;
         }
         return PlaybackMeta::fromJson(json);
     } catch (std::exception const& e) {
-        getLogger().error("Failed to read playback metadata: {}", e.what());
+        ports::logError("Failed to read playback metadata: {}", e.what());
         return std::nullopt;
     }
 }

@@ -1,9 +1,9 @@
 ﻿#include "OfflineRenderFrameExecutor.h"
 
-#include "playback/Playback.h"
 #include "playback/editor/graphics/ImGuiRenderer.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/game/compat/RenderCompat.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 
 #include "ll/api/service/TargetedBedrock.h"
@@ -31,8 +31,6 @@ bool ticketsEqual(visuals::FrameTicket const& left, visuals::FrameTicket const& 
     return left.frameIndex == right.frameIndex && left.ptsNumerator == right.ptsNumerator
         && left.ptsDenominator == right.ptsDenominator;
 }
-
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 std::optional<std::pair<uint32_t, uint32_t>> currentRenderSize(ClientInstance& client) {
     auto const& viewport = *client.getViewportInfo().size;
@@ -120,7 +118,7 @@ bool OfflineRenderFrameExecutor::configureClientThrottling() {
     renderer.mUseLowFrequencyUIRender = false;
     client->setClientUpdateAndRenderThrottling(false, mRestoreThrottleThreshold, mRestoreThrottleScalar);
     mClientThrottlingConfigured = true;
-    getLogger().debug("Offline client render scheduling configured");
+    ports::logDebug("Offline client render scheduling configured");
     return true;
 }
 
@@ -205,7 +203,7 @@ bool OfflineRenderFrameExecutor::configureRenderSize(ExportSettings const& setti
     client->setViewportInfo(exportViewport);
 
     mRenderSizeChanged = true;
-    getLogger().debug(
+    ports::logDebug(
         "Offline render surface configured: render={}x{} (restore={}x{})",
         mRenderWidth,
         mRenderHeight,
@@ -345,7 +343,7 @@ bool OfflineRenderFrameExecutor::forceFinishDimensionLoading() const {
     bool  dimensionOk  = !dimension || dimension->mDimensionState == DimensionStateComponent::DimensionState::Ready;
     auto  loading      = loadingState ? static_cast<LoadingState>(loadingState->mLoadingState) : LoadingState::Done;
     if (dimensionOk && game::compat::hasFinishedDimensionLoading(context)) return false;
-    getLogger().warn(
+    ports::logWarn(
         "Forcing the native dimension loading to finish: dimensionReady={}, loadingState={}",
         dimensionOk,
         static_cast<int>(loading)

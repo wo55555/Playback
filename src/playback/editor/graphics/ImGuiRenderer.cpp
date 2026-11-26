@@ -6,7 +6,6 @@
 #include "playback/editor/graphics/D3D12Hooks.h"
 #include "playback/editor/graphics/ReplayMouseHook.h"
 
-#include "playback/Playback.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
@@ -159,8 +158,6 @@ std::optional<SwapChainGeometry> querySwapChainGeometry(IDXGISwapChain* swapChai
     return std::nullopt;
 }
 
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
-
 // Text + merged icon font. Rasterised once at kBaseFontSize; imgui 1.92 re-rasterises on demand when
 // style.FontScaleMain changes, so scaling the editor does not blur glyphs.
 void loadReplayUIFonts() {
@@ -197,7 +194,10 @@ void loadReplayUIFonts() {
         auto const iconPathUtf8 = playback::core::util::pathToUtf8(fonts.iconFont);
         if (iconPathUtf8.empty()
             || !io.Fonts->AddFontFromFileTTF(iconPathUtf8.c_str(), ui::kBaseFontSize, &cfg, iconRange)) {
-            getLogger().warn("Unable to load replay icon font from {}", fonts.iconFont);
+            ports::logWarn(
+                "Unable to load replay icon font from {}",
+                iconPathUtf8.empty() ? fonts.iconFont.string() : iconPathUtf8
+            );
         }
     }
 }
@@ -704,8 +704,7 @@ struct ImGuiRenderer::Impl {
 
     void failExportSurface(char const* step, HRESULT hr) {
         if (!exportSurfaceErrorLogged) {
-            getLogger()
-                .error("Export UI layer failed ({}: HRESULT=0x{:08X}); retrying", step, static_cast<uint32_t>(hr));
+            ports::logError("Export UI layer failed ({}: HRESULT=0x{:08X}); retrying", step, static_cast<uint32_t>(hr));
             exportSurfaceErrorLogged = true;
         }
         destroyExportSurface();
@@ -1071,7 +1070,7 @@ struct ImGuiRenderer::Impl {
                 allocateSrv(impl.srvUsed, impl.srvHeap.Get(), impl.srvDescSize, *cpu, *gpu);
                 // A null descriptor crashes the driver inside UpdateTexture, so report exhaustion here.
                 if (cpu->ptr == 0) {
-                    getLogger().error(
+                    ports::logError(
                         "ImGui SRV descriptor heap is exhausted ({} descriptors); UI textures cannot be created",
                         SrvDescriptorCount
                     );
@@ -1099,7 +1098,7 @@ struct ImGuiRenderer::Impl {
         initialized   = true;
         initFailed    = false;
         missingQueue  = false;
-        getLogger().debug(
+        ports::logDebug(
             "Replay ImGui timeline initialized ({}x{}, {} buffers)",
             bufDesc.Width,
             bufDesc.Height,
@@ -1120,7 +1119,7 @@ struct ImGuiRenderer::Impl {
         captureSession              = session;
         exportCaptureCapacity       = exportCaptureReopenCapacity;
         exportCaptureReopenCapacity = 0;
-        getLogger().debug("Export frame capture reopened after the renderer rebuild");
+        ports::logDebug("Export frame capture reopened after the renderer rebuild");
     }
 
     bool shutdown(
@@ -1155,7 +1154,7 @@ struct ImGuiRenderer::Impl {
         }
         shutdownD3D11(frameTapError, frameTapMessage);
         if (hadRenderer && exporting::isOfflineRenderActivityActive()) {
-            getLogger().debug("Rebuilding overlay renderer during offline export ({})", frameTapMessage);
+            ports::logDebug("Rebuilding overlay renderer during offline export ({})", frameTapMessage);
         }
         if (initialized) d3d12FrameTap.reset(frameTapError, std::move(frameTapMessage));
         if (imguiCtx) {
@@ -1321,7 +1320,7 @@ struct ImGuiRenderer::Impl {
         UINT64 fv = lastFenceValue + 1;
         if (FAILED(commandQueue->Signal(fence.Get(), fv))) {
             renderingDisabled = true;
-            getLogger().error("Replay thumbnail upload disabled: fence signal failed");
+            ports::logError("Replay thumbnail upload disabled: fence signal failed");
             return nullptr;
         }
         lastFenceValue          = fv;
@@ -1641,7 +1640,7 @@ bool ImGuiRenderer::renderInternal(
         if (!q) q = getSwapChainQueue(swapChain);
         if (!q) {
             if (!p.missingQueue) {
-                getLogger().warn("Replay ImGui timeline cannot render: no command queue available");
+                ports::logWarn("Replay ImGui timeline cannot render: no command queue available");
                 p.missingQueue = true;
             }
             return false;
@@ -1650,7 +1649,7 @@ bool ImGuiRenderer::renderInternal(
         p.lastInitAttempt = now;
         if (!p.init(swapChain, q.Get())) {
             if (!p.initFailed) {
-                getLogger().warn("Unable to initialize replay ImGui timeline");
+                ports::logWarn("Unable to initialize replay ImGui timeline");
                 p.initFailed = true;
             }
             return false;
@@ -1869,7 +1868,7 @@ bool ImGuiRenderer::renderInternal(
             );
         }
         p.renderingDisabled = true;
-        getLogger().error("Replay ImGui timeline disabled: fence signal failed");
+        ports::logError("Replay ImGui timeline disabled: fence signal failed");
         return false;
     }
     p.lastFenceValue    = fv;
@@ -1893,7 +1892,7 @@ bool ImGuiRenderer::beforeRendererReset(bool shuttingDown) {
         if (auto* const trackedSwapChain = swapChain ? swapChain : d3d11SwapChain) {
             DXGI_SWAP_CHAIN_DESC description{};
             if (SUCCEEDED(trackedSwapChain->GetDesc(&description))) {
-                getLogger().warn(
+                ports::logWarn(
                     "Swap-chain reset during offline export (bufferCount={}, size={}x{}, format={}, flags=0x{:X}, "
                     "captureArmed={})",
                     description.BufferCount,
@@ -1904,7 +1903,7 @@ bool ImGuiRenderer::beforeRendererReset(bool shuttingDown) {
                     mImpl->frameTap.hasArmedCapture()
                 );
             } else {
-                getLogger().warn(
+                ports::logWarn(
                     "Swap-chain reset during offline export (descriptor unavailable, captureArmed={})",
                     mImpl->frameTap.hasArmedCapture()
                 );
@@ -1944,7 +1943,7 @@ void ImGuiRenderer::onDeviceLost(IDXGISwapChain* sc, long result) {
         } else if (ComPtr<ID3D11Device> device11; SUCCEEDED(deviceResult = sc->GetDevice(IID_PPV_ARGS(&device11)))) {
             deviceReason = device11->GetDeviceRemovedReason();
         }
-        getLogger().error(
+        ports::logError(
             "Graphics device lost during frame capture (flip=0x{:08X}, device=0x{:08X}, query=0x{:08X})",
             static_cast<uint32_t>(result),
             static_cast<uint32_t>(deviceReason),

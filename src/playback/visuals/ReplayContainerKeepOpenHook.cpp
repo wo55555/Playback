@@ -1,8 +1,8 @@
 #include "ReplayContainerKeepOpenHook.h"
 
-#include "playback/Playback.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/gui/screens/controllers/ContainerScreenController.h"
@@ -43,11 +43,10 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 void install() {
-    auto& logger = Playback::getInstance().getSelf().getLogger();
     gInstalled   = true;
     int const result = ContainerStillValidHook::hook();
     if (result != 0) {
-        logger.error("Unable to install the container keep-open hook (code {})", result);
+        ports::logError("Unable to install the container keep-open hook (code {})", result);
         return;
     }
     gHooked = true;
@@ -56,7 +55,7 @@ void install() {
 #else
     auto const target = game::sym::resolveAddress(game::sym::keys::ContainerScreenIsStillValid);
 #endif
-    logger.info(
+    ports::logInfo(
         "containerKeepOpen hook installed rva=0x{:X}",
         target - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))
     );
@@ -73,7 +72,7 @@ void releaseReplayContainerKeepOpen() {
     gKeepOpen.store(false, std::memory_order_release);
     if (!gHooked) return;
     if (!ContainerStillValidHook::unhook())
-        Playback::getInstance().getSelf().getLogger().error("Unable to remove the container keep-open hook");
+        ports::logError("Unable to remove the container keep-open hook");
     gHooked    = false;
     gInstalled = false;
 }

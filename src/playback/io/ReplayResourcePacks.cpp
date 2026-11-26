@@ -1,8 +1,8 @@
 ﻿#include "ReplayResourcePacks.h"
 
-#include "playback/Playback.h"
 #include "playback/game/compat/PackCompat.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/utils/PathUtils.h"
 
 #include "ll/api/service/TargetedBedrock.h"
@@ -62,8 +62,6 @@
 namespace playback::io::packs {
 
 namespace {
-
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 constexpr std::string_view ArchiveRoot     = "resource_packs/";
 constexpr std::string_view IndexEntry      = "resource_packs/index.json";
@@ -158,12 +156,12 @@ struct CopyResult {
 std::optional<CopyResult> copyPackDirectory(std::filesystem::path const& source, std::filesystem::path const& destination) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(source / "manifest.json", ec)) {
-        getLogger().warn("Resource pack {} has no manifest.json; skipping", source);
+        ports::logWarn("Resource pack {} has no manifest.json; skipping", toUtf8(source));
         return std::nullopt;
     }
 
     auto fail = [&destination](std::string_view reason) -> std::optional<CopyResult> {
-        getLogger().warn("Unable to copy resource pack to {}: {}", destination, reason);
+        ports::logWarn("Unable to copy resource pack to {}: {}", toUtf8(destination), reason);
         std::error_code removeError;
         std::filesystem::remove_all(destination, removeError);
         return std::nullopt;
@@ -204,7 +202,7 @@ ZipPackResult zipPackDirectory(
     ZipPackResult result;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(source / "manifest.json", ec)) {
-        getLogger().warn("Resource pack {} has no manifest.json; skipping", source);
+        ports::logWarn("Resource pack {} has no manifest.json; skipping", toUtf8(source));
         return result;
     }
 
@@ -223,7 +221,7 @@ ZipPackResult zipPackDirectory(
     if (!archive) {
         zip_error_t error;
         zip_error_init_with_code(&error, zipError);
-        getLogger().warn("Unable to create {}: {}", part, zip_error_strerror(&error));
+        ports::logWarn("Unable to create {}: {}", toUtf8(part), zip_error_strerror(&error));
         zip_error_fini(&error);
         return result;
     }
@@ -250,7 +248,7 @@ ZipPackResult zipPackDirectory(
         if (!buffer) {
             zip_discard(archive);
             discardPart();
-            getLogger().warn("Unable to read {} into memory", it->path());
+            ports::logWarn("Unable to read {} into memory", toUtf8(it->path()));
             return result;
         }
         {
@@ -260,7 +258,7 @@ ZipPackResult zipPackDirectory(
                 std::free(buffer);
                 zip_discard(archive);
                 discardPart();
-                getLogger().warn("Unable to read {}", it->path());
+                ports::logWarn("Unable to read {}", toUtf8(it->path()));
                 return result;
             }
         }
@@ -270,7 +268,7 @@ ZipPackResult zipPackDirectory(
             std::free(buffer);
             zip_discard(archive);
             discardPart();
-            getLogger().warn("Unable to create zip source for {}: {}", entryName, zip_strerror(archive));
+            ports::logWarn("Unable to create zip source for {}: {}", entryName, zip_strerror(archive));
             return result;
         }
         auto index = zip_file_add(archive, entryName.c_str(), sourceBuffer, ZIP_FL_ENC_UTF_8);
@@ -278,11 +276,11 @@ ZipPackResult zipPackDirectory(
             zip_source_free(sourceBuffer);
             zip_discard(archive);
             discardPart();
-            getLogger().warn("Unable to add {} to {}: {}", entryName, part, zip_strerror(archive));
+            ports::logWarn("Unable to add {} to {}: {}", entryName, toUtf8(part), zip_strerror(archive));
             return result;
         }
         if (zip_set_file_compression(archive, static_cast<zip_uint64_t>(index), ZIP_CM_STORE, 0) != 0) {
-            getLogger().warn("Unable to store {} uncompressed: {}", entryName, zip_strerror(archive));
+            ports::logWarn("Unable to store {} uncompressed: {}", entryName, zip_strerror(archive));
         }
         result.bytes += size;
         ++result.files;
@@ -290,12 +288,12 @@ ZipPackResult zipPackDirectory(
     if (ec) {
         zip_discard(archive);
         discardPart();
-        getLogger().warn("Unable to read resource pack {}: {}", source, ec.message());
+        ports::logWarn("Unable to read resource pack {}: {}", toUtf8(source), ec.message());
         return result;
     }
 
     if (zip_close(archive) < 0) {
-        getLogger().warn("Unable to close {}: {}", part, zip_strerror(archive));
+        ports::logWarn("Unable to close {}: {}", toUtf8(part), zip_strerror(archive));
         zip_discard(archive);
         discardPart();
         return result;
@@ -304,7 +302,7 @@ ZipPackResult zipPackDirectory(
     std::filesystem::rename(part, destination, ec);
     if (ec) {
         discardPart();
-        getLogger().warn("Unable to finalize {}: {}", destination, ec.message());
+        ports::logWarn("Unable to finalize {}: {}", toUtf8(destination), ec.message());
         return result;
     }
     result.status = ZipPackStatus::Ok;
@@ -599,7 +597,7 @@ bool embedPack(
 
 bool writeIndexFile(std::filesystem::path const& root, nlohmann::json const& index) {
     if (!writeJsonFile(root / "index.json", index)) {
-        getLogger().warn("Unable to write the embedded resource pack index");
+        ports::logWarn("Unable to write the embedded resource pack index");
         return false;
     }
     return true;
@@ -669,7 +667,7 @@ EmbedJobResult embedServerPacks(
         std::error_code ec;
         std::filesystem::create_directories(root, ec);
         if (ec) {
-            getLogger().warn("Unable to create {}: {}", root, ec.message());
+            ports::logWarn("Unable to create {}: {}", toUtf8(root), ec.message());
             return result;
         }
 
@@ -707,11 +705,11 @@ EmbedJobResult embedServerPacks(
             changed = true;
         }
         if (changed && !writeJsonFile(recordDir / ServerPacksFile, server)) {
-            getLogger().warn("Unable to write the announced server resource pack list");
+            ports::logWarn("Unable to write the announced server resource pack list");
         }
-        if (result.zipped > 0) getLogger().info("Embedded {} server resource packs", result.zipped);
+        if (result.zipped > 0) ports::logInfo("Embedded {} server resource packs", result.zipped);
     } catch (std::exception const& exception) {
-        getLogger().warn("Unable to embed server resource packs: {}", exception.what());
+        ports::logWarn("Unable to embed server resource packs: {}", exception.what());
     }
     return result;
 }
@@ -764,13 +762,13 @@ size_t completeServerPacks(std::filesystem::path const& recordDir) {
             }
             ec.clear();
         }
-        if (copied > 0) getLogger().info("Embedded {} server resource packs from the local cache", copied);
+        if (copied > 0) ports::logInfo("Embedded {} server resource packs from the local cache", copied);
         for (auto const& [key, _] : missing) {
-            getLogger().warn("Server resource pack {} is not in the local cache; it is not embedded", key);
+            ports::logWarn("Server resource pack {} is not in the local cache; it is not embedded", key);
         }
         return missing.size();
     } catch (std::exception const& exception) {
-        getLogger().warn("Unable to embed server resource packs from the local cache: {}", exception.what());
+        ports::logWarn("Unable to embed server resource packs from the local cache: {}", exception.what());
         return 0;
     }
 }
@@ -784,7 +782,7 @@ std::optional<std::filesystem::path> mountReplayPacks(
     auto path      = replayFile.string();
     int  zipError  = 0;
     auto skip = [](std::string_view reason) -> std::optional<std::filesystem::path> {
-        getLogger().debug("Replay embeds no resource packs: {}", reason);
+        ports::logDebug("Replay embeds no resource packs: {}", reason);
         return std::nullopt;
     };
     std::unique_ptr<zip_t, decltype(&zip_close)> archive(zip_open(path.c_str(), ZIP_RDONLY, &zipError), &zip_close);
@@ -837,7 +835,7 @@ std::optional<std::filesystem::path> mountReplayPacks(
         std::filesystem::rename(cached, root, renameError);
         fromCache = !renameError;
         if (renameError) {
-            getLogger().warn("Unable to reuse the cached resource pack extraction: {}", renameError.message());
+            ports::logWarn("Unable to reuse the cached resource pack extraction: {}", renameError.message());
             std::filesystem::remove_all(cached, ec);
         }
     }
@@ -935,7 +933,7 @@ std::optional<std::filesystem::path> mountReplayPacks(
     sources = std::move(kept);
     repo.refreshPacks();
 
-    getLogger().info(
+    ports::logInfo(
         "Mounted {} embedded resource packs ({} files{}, {} cached packs replaced, {} packs from the local cache) in "
         "{:.1f} ms",
         mountedFolders,
@@ -972,7 +970,7 @@ void removeMountedPacks(std::filesystem::path const& mountDir) {
     if (!cached) {
         ec.clear();
         std::filesystem::remove_all(mountDir, ec);
-        if (ec) getLogger().warn("Unable to remove mounted resource packs {}: {}", mountDir, ec.message());
+        if (ec) ports::logWarn("Unable to remove mounted resource packs {}: {}", toUtf8(mountDir), ec.message());
     }
 }
 
@@ -982,17 +980,17 @@ bool addStoredBuffer(zip_t* archive, std::string const& entryName, void* data, z
     auto* source = zip_source_buffer(archive, data, size, 1);
     if (!source) {
         std::free(data);
-        getLogger().warn("Unable to create zip source for {}: {}", entryName, zip_strerror(archive));
+        ports::logWarn("Unable to create zip source for {}: {}", entryName, zip_strerror(archive));
         return false;
     }
     auto index = zip_file_add(archive, entryName.c_str(), source, ZIP_FL_OVERWRITE | ZIP_FL_ENC_UTF_8);
     if (index < 0) {
         zip_source_free(source);
-        getLogger().warn("Unable to add {} to zip: {}", entryName, zip_strerror(archive));
+        ports::logWarn("Unable to add {} to zip: {}", entryName, zip_strerror(archive));
         return false;
     }
     if (zip_set_file_compression(archive, static_cast<zip_uint64_t>(index), ZIP_CM_STORE, 0) != 0) {
-        getLogger().warn("Unable to store {} uncompressed: {}", entryName, zip_strerror(archive));
+        ports::logWarn("Unable to store {} uncompressed: {}", entryName, zip_strerror(archive));
     }
     return true;
 }
@@ -1002,7 +1000,7 @@ bool clonePackZip(zip_t* dest, std::filesystem::path const& packZip, std::string
     int  zipError = 0;
     std::unique_ptr<zip_t, decltype(&zip_close)> source(zip_open(path.c_str(), ZIP_RDONLY, &zipError), &zip_close);
     if (!source) {
-        getLogger().warn("Unable to open pack zip {}: {}", packZip, zipError);
+        ports::logWarn("Unable to open pack zip {}: {}", toUtf8(packZip), zipError);
         return false;
     }
 
@@ -1016,12 +1014,12 @@ bool clonePackZip(zip_t* dest, std::filesystem::path const& packZip, std::string
         zip_stat_t stat;
         zip_stat_init(&stat);
         if (zip_stat_index(source.get(), static_cast<zip_uint64_t>(i), 0, &stat) != 0 || !(stat.valid & ZIP_STAT_SIZE)) {
-            getLogger().warn("Unable to stat {} in {}", name, packZip);
+            ports::logWarn("Unable to stat {} in {}", name, toUtf8(packZip));
             continue;
         }
         auto data = readEntry(source.get(), static_cast<zip_uint64_t>(i), stat.size);
         if (!data) {
-            getLogger().warn("Unable to read {} from {}", name, packZip);
+            ports::logWarn("Unable to read {} from {}", name, toUtf8(packZip));
             continue;
         }
         auto  entryName = std::string(ArchiveRoot) + folder + "/" + std::string(name);
@@ -1070,7 +1068,7 @@ bool clonePackDirectory(
             ++stats.entries;
         }
     }
-    if (ec) getLogger().warn("Unable to read leftover pack directory {}: {}", directory, ec.message());
+    if (ec) ports::logWarn("Unable to read leftover pack directory {}: {}", toUtf8(directory), ec.message());
     ++stats.packs;
     return true;
 }

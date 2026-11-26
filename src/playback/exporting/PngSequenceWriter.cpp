@@ -1,7 +1,7 @@
 ﻿#include "PngSequenceWriter.h"
 
 #include "FrameWriterUtils.h"
-#include "playback/Playback.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
 #include <algorithm>
@@ -19,8 +19,6 @@
 namespace playback::exporting {
 
 namespace {
-
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 [[nodiscard]] std::filesystem::path framePath(std::filesystem::path const& directory, uint64_t frameIndex) {
     std::ostringstream name;
@@ -272,7 +270,7 @@ FrameWriterSubmitResult PngSequenceWriter::trySubmit(visuals::CapturedFrame& fra
         mImpl->frameWidth  = frame.width;
         mImpl->frameHeight = frame.height;
     } else if (frame.width != mImpl->frameWidth || frame.height != mImpl->frameHeight) {
-        getLogger().error(
+        ports::logError(
             "PNG export frame dimensions changed (frame={}, expected={}x{}, actual={}x{}, rowPitch={}, format={}, "
             "source={}x{}, samples={}, resource=0x{:X})",
             frame.ticket.frameIndex,

@@ -2,7 +2,7 @@
 
 #include "playback/editor/graphics/D3D12Compat.h"
 
-#include "playback/Playback.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -14,8 +14,6 @@ namespace playback::editor::graphics {
 namespace {
 
 using Microsoft::WRL::ComPtr;
-
-auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 constexpr uint32_t ThreadGroupSize = 8;
 
@@ -86,7 +84,7 @@ struct D3D12Downsampler::Impl {
             &errors
         );
         if (FAILED(compileResult)) {
-            getLogger().error(
+            ports::logError(
                 "Downsample shader compilation failed (hr=0x{:08X}): {}",
                 static_cast<uint32_t>(compileResult),
                 errors ? static_cast<char const*>(errors->GetBufferPointer()) : "no diagnostics"
@@ -124,7 +122,7 @@ struct D3D12Downsampler::Impl {
         HRESULT const    serializeResult =
             D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &rootErrors);
         if (FAILED(serializeResult)) {
-            getLogger().error(
+            ports::logError(
                 "Downsample root signature serialization failed (hr=0x{:08X})",
                 static_cast<uint32_t>(serializeResult)
             );
@@ -138,7 +136,7 @@ struct D3D12Downsampler::Impl {
             IID_PPV_ARGS(&rootSignature)
         );
         if (FAILED(rootResult)) {
-            getLogger().error(
+            ports::logError(
                 "Downsample root signature creation failed (hr=0x{:08X})",
                 static_cast<uint32_t>(rootResult)
             );
@@ -152,7 +150,7 @@ struct D3D12Downsampler::Impl {
         pipelineDesc.CS.BytecodeLength  = shader->GetBufferSize();
         HRESULT const pipelineResult    = device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline));
         if (FAILED(pipelineResult)) {
-            getLogger().error(
+            ports::logError(
                 "Downsample pipeline creation failed (hr=0x{:08X})",
                 static_cast<uint32_t>(pipelineResult)
             );
@@ -166,7 +164,7 @@ struct D3D12Downsampler::Impl {
         heapDesc.Flags           = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         HRESULT const heapResult = device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&descriptorHeap));
         if (FAILED(heapResult)) {
-            getLogger().error(
+            ports::logError(
                 "Downsample descriptor heap creation failed (hr=0x{:08X})",
                 static_cast<uint32_t>(heapResult)
             );
