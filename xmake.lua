@@ -801,6 +801,9 @@ end
 
 local playback_core_files = {
     "src/playback/core/i18n/I18n.cpp",
+    "src/playback/core/ui/GestureRecognizer.cpp",
+    "src/playback/core/ui/InputModeTracker.cpp",
+    "src/playback/core/ui/SettingsSchema.cpp",
     "src/playback/ports/PlatformHost.cpp",
     "src/playback/utils/PathUtils.cpp",
     "src/playback/keyframe/CameraKeyframeChange.cpp",
