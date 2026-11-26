@@ -135,6 +135,18 @@
                 "renameMissingMetadata": "Replay archive is missing metadata.json and cannot be renamed",
                 "parseMetadata": "Unable to parse replay metadata: {}",
                 "renameFile": "Unable to rename replay file: {}"
+            },
+            "compat": {
+                "upgradeBadge": "Upgrade",
+                "downgradeBadge": "Downgrade",
+                "upgradeTooltip": "Recorded on Minecraft {} — will open via native upgrade path",
+                "downgradeTooltip": "Recorded on Minecraft {} — newer incompatible content will be skipped",
+                "versionLabel": "Game Version",
+                "compatLabel": "Compatibility",
+                "sameProtocol": "Exact Match",
+                "upgradeMode": "Upgrade (Native)",
+                "downgradeMode": "Downgrade (Skip Incompatible)",
+                "incompatibleMode": "Incompatible"
             }
         },
         "refactorEditor": {
@@ -984,6 +996,16 @@
                 "weatherSnow": "Snow",
                 "weatherThunder": "Thunder",
                 "weatherHint": "Overrides precipitation and sky darkness for this scene (preview and export)."
+            },
+            "compat": {
+                "upgradeTag": "Upgrade ({})",
+                "downgradeTag": "Downgrade ({})",
+                "ignoredCount": "Skipped {}",
+                "tooltipHeader": "Cross-version replay: recorded on Minecraft {}",
+                "tooltipUpgrade": "Mode: Upgrade (native engine upgrade path)",
+                "tooltipDowngrade": "Mode: Downgrade (incompatible items are dropped safely)",
+                "tooltipBreakdown": "Skipped: {} frames, {} packets, {} blocks, {} entities, {} items",
+                "tooltipNoDrops": "No incompatible content skipped so far"
             }
         },
         "settings": {

@@ -37,16 +37,19 @@ namespace {
 
 ReplayBrowserEntry makeBrowserEntry(io::ReplaySummary summary) {
     ReplayBrowserEntry entry;
-    entry.path          = std::move(summary.path);
-    entry.replayId      = std::move(summary.replayId);
-    entry.replayName    = std::move(summary.replayName);
-    entry.worldName     = std::move(summary.worldName);
-    entry.durationTicks = summary.durationTicks;
-    entry.totalTicks    = summary.totalTicks;
-    entry.fileSize      = summary.fileSize;
-    entry.lastModified  = summary.lastModified;
-    entry.canOpen       = summary.canOpen;
-    entry.problem       = std::move(summary.problem);
+    entry.path              = std::move(summary.path);
+    entry.replayId          = std::move(summary.replayId);
+    entry.replayName        = std::move(summary.replayName);
+    entry.worldName         = std::move(summary.worldName);
+    entry.gameVersion       = std::move(summary.gameVersion);
+    entry.protocolVersion   = summary.protocolVersion;
+    entry.compatibilityMode = summary.compatibilityMode;
+    entry.durationTicks     = summary.durationTicks;
+    entry.totalTicks        = summary.totalTicks;
+    entry.fileSize          = summary.fileSize;
+    entry.lastModified      = summary.lastModified;
+    entry.canOpen           = summary.canOpen;
+    entry.problem           = std::move(summary.problem);
     return entry;
 }
 
@@ -1282,6 +1285,10 @@ void EditorController::publishState(bool hudVisible) {
     state.replayHasServerResourcePacks          = session.replayHasServerResourcePacks();
     state.loadedWithServerResourcePacksDisabled = session.loadedWithServerResourcePacksDisabled();
     state.disableServerResourcePacks            = ports::platformHost().config().replay.disableServerResourcePacks;
+    if (sessionActive) {
+        state.recordedGameVersion = session.recordedGameVersion();
+        state.compatibilityReport = session.compatibilityReport();
+    }
     if (sessionActive && session.hasJoinedReplayWorld()
         && !exporting::isExportActive(mExportCoordinator.status().state)) {
         double const sampleTick = session.getEntityRenderSampleTime()

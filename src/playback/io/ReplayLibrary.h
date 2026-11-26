@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include "playback/core/format/ReplayCompatibility.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -18,16 +20,19 @@ enum class ReplaySort {
 };
 
 struct ReplaySummary {
-    std::filesystem::path           path;
-    std::string                     replayId;
-    std::string                     replayName;
-    std::string                     worldName;
-    int                             durationTicks = 0;
-    int                             totalTicks    = 0;
-    std::uintmax_t                  fileSize      = 0;
-    std::filesystem::file_time_type lastModified{};
-    bool                            canOpen = false;
-    std::string                     problem;
+    std::filesystem::path                 path;
+    std::string                           replayId;
+    std::string                           replayName;
+    std::string                           worldName;
+    std::string                           gameVersion;
+    int                                   protocolVersion   = 0;
+    core::format::ReplayCompatibilityMode compatibilityMode = core::format::ReplayCompatibilityMode::Incompatible;
+    int                                   durationTicks     = 0;
+    int                                   totalTicks        = 0;
+    std::uintmax_t                        fileSize          = 0;
+    std::filesystem::file_time_type       lastModified{};
+    bool                                  canOpen = false;
+    std::string                           problem;
 
     [[nodiscard]] std::string displayName() const;
     [[nodiscard]] bool        matches(std::string_view filter) const;

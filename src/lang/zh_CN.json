@@ -135,6 +135,18 @@
                 "renameMissingMetadata": "回放归档中缺少 metadata.json，无法重命名",
                 "parseMetadata": "无法解析回放元数据：{}",
                 "renameFile": "重命名文件失败：{}"
+            },
+            "compat": {
+                "upgradeBadge": "升版",
+                "downgradeBadge": "降版",
+                "upgradeTooltip": "录制于 Minecraft {} — 将通过游戏原生升级路径打开",
+                "downgradeTooltip": "录制于 Minecraft {} — 不兼容的新版本内容将被自动跳过",
+                "versionLabel": "游戏版本",
+                "compatLabel": "版本兼容",
+                "sameProtocol": "同协议直通",
+                "upgradeMode": "升版本（原生升级）",
+                "downgradeMode": "降版本（跳过不兼容项）",
+                "incompatibleMode": "不兼容"
             }
         },
         "refactorEditor": {
@@ -984,6 +996,16 @@
                 "weatherSnow": "下雪",
                 "weatherThunder": "雷暴",
                 "weatherHint": "覆盖当前场景的降水与天空明暗（预览与导出均生效）。"
+            },
+            "compat": {
+                "upgradeTag": "升版 ({})",
+                "downgradeTag": "降版 ({})",
+                "ignoredCount": "已跳过 {}",
+                "tooltipHeader": "跨版本回放：录制于 Minecraft {}",
+                "tooltipUpgrade": "模式：升版本（复用游戏原生升级路径）",
+                "tooltipDowngrade": "模式：降版本（不兼容内容已安全跳过）",
+                "tooltipBreakdown": "已跳过：{} 未知帧、{} 网络包、{} 方块、{} 实体、{} 物品",
+                "tooltipNoDrops": "目前尚未跳过任何不兼容内容"
             }
         },
         "settings": {

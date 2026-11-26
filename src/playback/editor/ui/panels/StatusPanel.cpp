@@ -1,8 +1,8 @@
 #include "StatusPanel.h"
 
-#include "playback/editor/ui/EditorTheme.h"
-
+#include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/i18n/I18n.h"
+#include "playback/editor/ui/EditorTheme.h"
 
 #include "imgui.h"
 
@@ -57,6 +57,42 @@ std::string pathText(std::filesystem::path const& path) {
     return {reinterpret_cast<char const*>(utf8.data()), utf8.size()};
 }
 
+void drawCompatTooltip(
+    std::string const&                             ver,
+    bool                                           isUpgrade,
+    ImVec4 const&                                  compatColor,
+    core::format::ReplayCompatibilityReport const& report
+) {
+    ImGui::BeginTooltip();
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 480.0f);
+    ImGui::TextUnformatted("playback.refactorEditor.compat.tooltipHeader"_tr(ver).c_str());
+    ImGui::TextColored(
+        compatColor,
+        "%s",
+        (isUpgrade ? "playback.refactorEditor.compat.tooltipUpgrade"_tr()
+                   : "playback.refactorEditor.compat.tooltipDowngrade"_tr())
+            .c_str()
+    );
+    if (report.hasDrops()) {
+        ImGui::Separator();
+        ImGui::TextWrapped(
+            "%s",
+            "playback.refactorEditor.compat.tooltipBreakdown"_tr(
+                report.droppedFrames,
+                report.droppedPackets,
+                report.droppedBlocks,
+                report.droppedEntities,
+                report.droppedItems
+            )
+                .c_str()
+        );
+    } else {
+        ImGui::TextDisabled("%s", "playback.refactorEditor.compat.tooltipNoDrops"_tr().c_str());
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
 } // namespace
 
 void StatusPanel::draw(PanelContext const& ctx) {
@@ -89,6 +125,23 @@ void StatusPanel::draw(PanelContext const& ctx) {
         leftText = "playback.refactorEditor.status.tick"_tr(state.currentTick, state.totalTicks);
     }
 
+    auto const& compatReport = state.compatibilityReport;
+    bool const  showCompat   = compatReport.mode == core::format::ReplayCompatibilityMode::Upgrade
+                          || compatReport.mode == core::format::ReplayCompatibilityMode::Downgrade;
+    bool const        isUpgrade = compatReport.mode == core::format::ReplayCompatibilityMode::Upgrade;
+    std::string const compatVer = state.recordedGameVersion.empty() ? "?" : state.recordedGameVersion;
+    std::string       compatText;
+    ImVec4            compatColor;
+    if (showCompat) {
+        compatText = isUpgrade ? "playback.refactorEditor.compat.upgradeTag"_tr(compatVer)
+                               : "playback.refactorEditor.compat.downgradeTag"_tr(compatVer);
+        if (compatReport.hasDrops()) {
+            compatText += " · ";
+            compatText += "playback.refactorEditor.compat.ignoredCount"_tr(compatReport.totalDropped());
+        }
+        compatColor = ImGui::ColorConvertU32ToFloat4(isUpgrade ? theme::kAccent : theme::kWarning);
+    }
+
     ImVec2 const origin   = ImGui::GetCursorScreenPos();
     float const  width    = ImGui::GetContentRegionAvail().x;
     float const  height   = std::max(ImGui::GetFontSize(), ImGui::GetContentRegionAvail().y);
@@ -99,14 +152,38 @@ void StatusPanel::draw(PanelContext const& ctx) {
     float const pad         = 10.0f * metrics::scale();
     float const textY       = origin.y + (height - ImGui::GetFontSize()) * 0.5f;
     float const statusWidth = ImGui::CalcTextSize(statusText.c_str()).x;
+    float const statusX     = origin.x + std::max(pad, width - statusWidth - pad);
     // A narrow window clips the file text at the status text instead of dropping it.
-    float const leftRight = origin.x + std::max(pad, width - statusWidth - pad * 3.0f);
-    if (leftRight > origin.x + pad) {
+    float const leftRight = std::max(origin.x + pad, statusX - pad * 2.0f);
+
+    bool drewCompat = false;
+    if (showCompat) {
+        static constexpr char const* kSep    = " | ";
+        float const                  sepW    = ImGui::CalcTextSize(kSep).x;
+        float const                  compatW = ImGui::CalcTextSize(compatText.c_str()).x;
+        float const                  leftW   = ImGui::CalcTextSize(leftText.c_str()).x;
+        if (origin.x + pad + sepW + compatW < leftRight) {
+            float const leftClipRight = std::min(origin.x + pad + leftW, leftRight - sepW - compatW);
+            if (leftClipRight > origin.x + pad) {
+                drawList->PushClipRect({origin.x + pad, origin.y}, {leftClipRight, origin.y + height}, true);
+                drawList->AddText({origin.x + pad, textY}, theme::kTextDim, leftText.c_str());
+                drawList->PopClipRect();
+            }
+            drawList->AddText({leftClipRight, textY}, theme::kTextDim, kSep);
+            ImGui::SetCursorScreenPos({leftClipRight + sepW, textY});
+            ImGui::TextColored(compatColor, "%s", compatText.c_str());
+            if (ImGui::IsItemHovered()) {
+                drawCompatTooltip(compatVer, isUpgrade, compatColor, compatReport);
+            }
+            drewCompat = true;
+        }
+    }
+    if (!drewCompat && leftRight > origin.x + pad) {
         drawList->PushClipRect({origin.x + pad, origin.y}, {leftRight, origin.y + height}, true);
         drawList->AddText({origin.x + pad, textY}, theme::kTextDim, leftText.c_str());
         drawList->PopClipRect();
     }
-    ImGui::SetCursorScreenPos({origin.x + std::max(pad, width - statusWidth - pad), textY});
+    ImGui::SetCursorScreenPos({statusX, textY});
     ImGui::TextColored(color, "%s", statusText.c_str());
     if (ImGui::IsItemHovered() && (!exportStatus.message.empty() || !exportStatus.outputPath.empty())) {
         ImGui::BeginTooltip();

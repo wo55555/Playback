@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "playback/core/format/ReplayCompatibility.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/ReplayBrowserState.h"
@@ -63,6 +64,8 @@ struct EditorState {
     bool                                                         replayHasServerResourcePacks{};
     bool                                                         loadedWithServerResourcePacksDisabled{};
     bool                                                         disableServerResourcePacks{};
+    std::string                                                  recordedGameVersion;
+    core::format::ReplayCompatibilityReport                      compatibilityReport{};
     std::string                                                  replaySubjectChoice;
     // The camera track under the playhead, if any.
     std::string                                                  activeCameraId;

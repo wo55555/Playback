@@ -131,12 +131,15 @@ ReplaySummary readReplaySummary(std::filesystem::directory_entry const& entry) {
     }
 
     try {
-        auto meta             = record::PlaybackMeta::fromJson(*metadata);
-        summary.replayName    = (meta.name.empty() || meta.name == "Unnamed") ? fileStem : std::move(meta.name);
-        summary.worldName     = std::move(meta.worldName);
-        summary.durationTicks = meta.totalTicks;
-        summary.totalTicks    = meta.totalTicks;
-        summary.canOpen       = meta.isCompatibleWithRuntime();
+        auto meta                 = record::PlaybackMeta::fromJson(*metadata);
+        summary.replayName        = (meta.name.empty() || meta.name == "Unnamed") ? fileStem : std::move(meta.name);
+        summary.worldName         = std::move(meta.worldName);
+        summary.gameVersion       = meta.gameVersion;
+        summary.protocolVersion   = meta.protocolVersion;
+        summary.compatibilityMode = meta.compatibilityWithRuntime();
+        summary.durationTicks     = meta.totalTicks;
+        summary.totalTicks        = meta.totalTicks;
+        summary.canOpen           = (summary.compatibilityMode != core::format::ReplayCompatibilityMode::Incompatible);
         if (!summary.canOpen) {
             summary.problem = "playback.replayBrowser.problem.versionMismatch"_tr(
                 meta.gameVersion,

@@ -1,5 +1,6 @@
 #include "playback/editor/ui/shells/CompactTouchShell.h"
 
+#include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/ReplayEditor.h"
@@ -422,11 +423,123 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             widgets::formatTick(ctx.state.currentTick) + " / " + widgets::formatTick(ctx.state.totalTicks);
         float const timecodeW = ImGui::CalcTextSize(timecode.c_str()).x;
         float const availGap  = rightStartX - leftEndX;
+
+        auto const& compatReport = ctx.state.compatibilityReport;
+        bool const  showCompat   = compatReport.mode == core::format::ReplayCompatibilityMode::Upgrade
+                              || compatReport.mode == core::format::ReplayCompatibilityMode::Downgrade;
+        bool const        isUpgrade = compatReport.mode == core::format::ReplayCompatibilityMode::Upgrade;
+        std::string const compatVer = ctx.state.recordedGameVersion.empty() ? "?" : ctx.state.recordedGameVersion;
+
+        std::string shortCompatTag;
+        std::string fullCompatTag;
+        float       shortPillW = 0.0f;
+        float       fullPillW  = 0.0f;
+        float const pillPadX   = 7.0f * scale;
+        float const pillH      = std::min(btnH, ImGui::GetFontSize() + 8.0f * scale);
+        if (showCompat) {
+            shortCompatTag = isUpgrade ? "playback.refactorEditor.compat.upgradeTag"_tr(compatVer)
+                                       : "playback.refactorEditor.compat.downgradeTag"_tr(compatVer);
+            fullCompatTag  = shortCompatTag;
+            if (compatReport.hasDrops()) {
+                fullCompatTag += " · ";
+                fullCompatTag += "playback.refactorEditor.compat.ignoredCount"_tr(compatReport.totalDropped());
+            }
+            shortPillW = ImGui::CalcTextSize(shortCompatTag.c_str()).x + pillPadX * 2.0f;
+            fullPillW  = ImGui::CalcTextSize(fullCompatTag.c_str()).x + pillPadX * 2.0f;
+        }
+
+        std::string const* activePillText = nullptr;
+        float              activePillW    = 0.0f;
+        if (showCompat) {
+            if (availGap >= timecodeW + fullPillW + gap * 3.0f) {
+                activePillText = &fullCompatTag;
+                activePillW    = fullPillW;
+            } else if (availGap >= timecodeW + shortPillW + gap * 3.0f) {
+                activePillText = &shortCompatTag;
+                activePillW    = shortPillW;
+            }
+        }
+
         if (availGap >= timecodeW + gap * 2.0f) {
-            float const idealX    = (safe.width - timecodeW) * 0.5f;
-            float const clampedX  = std::clamp(idealX, leftEndX + gap, rightStartX - gap - timecodeW);
-            float const textDrawY = widgets::textYForCentre(origin.y + topBarHeight * 0.5f, timecode.c_str());
+            float const maxTimecodeX = activePillText
+                                         ? (rightStartX - gap * 2.0f - activePillW - timecodeW)
+                                         : (rightStartX - gap - timecodeW);
+            float const idealX       = (safe.width - timecodeW) * 0.5f;
+            float const clampedX     = std::clamp(idealX, leftEndX + gap, std::max(leftEndX + gap, maxTimecodeX));
+            float const textDrawY    = widgets::textYForCentre(origin.y + topBarHeight * 0.5f, timecode.c_str());
             drawList->AddText({origin.x + clampedX, textDrawY}, theme::kText, timecode.c_str());
+
+            if (activePillText) {
+                float const  pillX     = clampedX + timecodeW + gap;
+                float const  pillY     = std::max(0.0f, (topBarHeight - pillH) * 0.5f);
+                ImU32 const  baseColor = isUpgrade ? theme::kAccent : theme::kWarning;
+                ImU32 const  textCol   = isUpgrade ? IM_COL32(0x8c, 0xc4, 0xff, 0xff) : theme::kButtonWarningText;
+                ImVec2 const pillMin{origin.x + pillX, origin.y + pillY};
+                ImVec2 const pillMax{pillMin.x + activePillW, pillMin.y + pillH};
+
+                ImGui::SetCursorPos({pillX, pillY});
+                ImGui::InvisibleButton("##compact-compat", {activePillW, pillH});
+                bool const hovered = ImGui::IsItemHovered() || ImGui::IsItemActive();
+                if (ImGui::IsItemClicked()) {
+                    widgets::openAnchoredPopup("##compact-compat-popup");
+                }
+
+                drawList->AddRectFilled(
+                    pillMin,
+                    pillMax,
+                    theme::withAlpha(baseColor, hovered ? 76 : 48),
+                    pillH * 0.5f
+                );
+                drawList->AddRect(
+                    pillMin,
+                    pillMax,
+                    theme::withAlpha(baseColor, hovered ? 220 : 165),
+                    pillH * 0.5f,
+                    0,
+                    1.0f
+                );
+                float const pillTextY = widgets::textYForCentre(pillMin.y + pillH * 0.5f, activePillText->c_str());
+                drawList->AddText({pillMin.x + pillPadX, pillTextY}, textCol, activePillText->c_str());
+
+                auto renderCompatDetails = [&] {
+                    ImVec4 const colorVec = ImGui::ColorConvertU32ToFloat4(baseColor);
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 420.0f * scale);
+                    ImGui::TextUnformatted("playback.refactorEditor.compat.tooltipHeader"_tr(compatVer).c_str());
+                    ImGui::TextColored(
+                        colorVec,
+                        "%s",
+                        (isUpgrade ? "playback.refactorEditor.compat.tooltipUpgrade"_tr()
+                                   : "playback.refactorEditor.compat.tooltipDowngrade"_tr())
+                            .c_str()
+                    );
+                    if (compatReport.hasDrops()) {
+                        ImGui::Separator();
+                        ImGui::TextWrapped(
+                            "%s",
+                            "playback.refactorEditor.compat.tooltipBreakdown"_tr(
+                                compatReport.droppedFrames,
+                                compatReport.droppedPackets,
+                                compatReport.droppedBlocks,
+                                compatReport.droppedEntities,
+                                compatReport.droppedItems
+                            )
+                                .c_str()
+                        );
+                    } else {
+                        ImGui::TextDisabled("%s", "playback.refactorEditor.compat.tooltipNoDrops"_tr().c_str());
+                    }
+                    ImGui::PopTextWrapPos();
+                };
+
+                if (widgets::beginAnchoredPopup("##compact-compat-popup")) {
+                    renderCompatDetails();
+                    widgets::endAnchoredPopup();
+                } else if (hovered) {
+                    ImGui::BeginTooltip();
+                    renderCompatDetails();
+                    ImGui::EndTooltip();
+                }
+            }
         }
 
         editor.mMenuBar.draw(ctx);

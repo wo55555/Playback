@@ -92,7 +92,7 @@ struct CardLayoutConfig {
 constexpr CardLayoutConfig kCardLayout{};
 
 struct DetailsLayoutConfig {
-    static constexpr int metadataRowCount = 7;
+    static constexpr int metadataRowCount = 9;
 
     float panelGap                    = 16.0f;
     float stackedBreakpoint           = 1080.0f;
@@ -135,6 +135,7 @@ struct DetailsLayoutConfig {
 constexpr DetailsLayoutConfig kDetailsLayout{};
 
 constexpr float kFontScaleCardMeta    = kCardLayout.metadataFontSize / kBaseFontSize;
+constexpr float kFontScaleCompatBadge = 13.0f / kBaseFontSize;
 constexpr float kFontScaleSmall       = 18.0f / kBaseFontSize;
 constexpr float kFontScaleCardTitle   = kCardLayout.titleFontSize / kBaseFontSize;
 constexpr float kFontScaleListTitle   = kDetailsLayout.listTitleFontSize / kBaseFontSize;
@@ -363,6 +364,109 @@ std::string filterLabel(ReplayFilter filter) {
 
 void tooltip(char const* text) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", text);
+}
+
+[[nodiscard]] bool hasCompatBadge(playback::state::ReplayBrowserEntry const& replay) {
+    using playback::core::format::ReplayCompatibilityMode;
+    return replay.canOpen
+        && (replay.compatibilityMode == ReplayCompatibilityMode::Upgrade
+            || replay.compatibilityMode == ReplayCompatibilityMode::Downgrade);
+}
+
+[[nodiscard]] std::string compatModeLabel(playback::core::format::ReplayCompatibilityMode mode) {
+    using playback::core::format::ReplayCompatibilityMode;
+    switch (mode) {
+    case ReplayCompatibilityMode::SameProtocol:
+        return "playback.replayBrowser.compat.sameProtocol"_tr();
+    case ReplayCompatibilityMode::Upgrade:
+        return "playback.replayBrowser.compat.upgradeMode"_tr();
+    case ReplayCompatibilityMode::Downgrade:
+        return "playback.replayBrowser.compat.downgradeMode"_tr();
+    case ReplayCompatibilityMode::Incompatible:
+    default:
+        return "playback.replayBrowser.compat.incompatibleMode"_tr();
+    }
+}
+
+[[nodiscard]] std::string compatBadgeText(playback::core::format::ReplayCompatibilityMode mode) {
+    if (mode == playback::core::format::ReplayCompatibilityMode::Upgrade) {
+        return "playback.replayBrowser.compat.upgradeBadge"_tr();
+    }
+    return "playback.replayBrowser.compat.downgradeBadge"_tr();
+}
+
+[[nodiscard]] std::string compatBadgeTooltip(playback::state::ReplayBrowserEntry const& replay) {
+    std::string const ver = replay.gameVersion.empty() ? "playback.replayBrowser.unknown"_tr() : replay.gameVersion;
+    if (replay.compatibilityMode == playback::core::format::ReplayCompatibilityMode::Upgrade) {
+        return "playback.replayBrowser.compat.upgradeTooltip"_tr(ver);
+    }
+    return "playback.replayBrowser.compat.downgradeTooltip"_tr(ver);
+}
+
+[[nodiscard]] ImU32 compatModeColor(playback::core::format::ReplayCompatibilityMode mode) {
+    using playback::core::format::ReplayCompatibilityMode;
+    switch (mode) {
+    case ReplayCompatibilityMode::Upgrade:
+        return IM_COL32(0x8c, 0xc4, 0xff, 0xff);
+    case ReplayCompatibilityMode::Downgrade:
+        return playback::editor::ui::theme::kButtonWarningText;
+    case ReplayCompatibilityMode::Incompatible:
+        return kColorDanger;
+    case ReplayCompatibilityMode::SameProtocol:
+    default:
+        return kColorText;
+    }
+}
+
+constexpr float kCompatPillHeight   = 22.0f;
+constexpr float kCompatPillPaddingX = 8.0f;
+
+[[nodiscard]] float measureCompatPillWidth(std::string_view text) {
+    return std::ceil(textWidth(text) + kCompatPillPaddingX * 2.0f);
+}
+
+void drawCompatPill(
+    char const*                                id,
+    playback::state::ReplayBrowserEntry const& replay,
+    ImVec2                                     localPos,
+    float                                      pillWidth
+) {
+    bool const  isUpgrade = replay.compatibilityMode == playback::core::format::ReplayCompatibilityMode::Upgrade;
+    ImU32 const base      = isUpgrade ? kColorAccent : playback::editor::ui::theme::kWarning;
+    ImU32 const textColor = isUpgrade ? IM_COL32(0x8c, 0xc4, 0xff, 0xff)
+                                      : playback::editor::ui::theme::kButtonWarningText;
+    std::string const label = compatBadgeText(replay.compatibilityMode);
+
+    ImGui::SetCursorPos(localPos);
+    ImGui::InvisibleButton(id, {pillWidth, kCompatPillHeight});
+    bool const hovered = ImGui::IsItemHovered();
+
+    ImVec2 const      pillMin = ImGui::GetItemRectMin();
+    ImVec2 const      pillMax = ImGui::GetItemRectMax();
+    ImDrawList* const draw    = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(
+        pillMin,
+        pillMax,
+        playback::editor::ui::theme::withAlpha(base, hovered ? 76 : 48),
+        kCompatPillHeight * 0.5f
+    );
+    draw->AddRect(
+        pillMin,
+        pillMax,
+        playback::editor::ui::theme::withAlpha(base, hovered ? 220 : 170),
+        kCompatPillHeight * 0.5f,
+        0,
+        1.0f
+    );
+    ImVec2 const textSize = ImGui::CalcTextSize(label.c_str());
+    draw->AddText(
+        ImGui::GetFont(),
+        ImGui::GetFontSize(),
+        {pillMin.x + (pillWidth - textSize.x) * 0.5f, pillMin.y + (kCompatPillHeight - textSize.y) * 0.5f},
+        textColor,
+        label.c_str()
+    );
+    tooltip(compatBadgeTooltip(replay).c_str());
 }
 
 void styleButton(bool active = false) {
@@ -1135,6 +1239,14 @@ void SelectReplayScreen::drawCard(
         detailRow("playback.replayBrowser.field.size"_tr().c_str(), formatSize(replay.fileSize));
         detailRow("playback.replayBrowser.field.modified"_tr().c_str(), formatModifiedTime(replay.lastModified));
         detailRow("playback.replayBrowser.field.fileName"_tr().c_str(), replay.replayId);
+        detailRow(
+            "playback.replayBrowser.compat.versionLabel"_tr().c_str(),
+            replay.gameVersion.empty() ? "playback.replayBrowser.unknown"_tr() : replay.gameVersion
+        );
+        detailRow(
+            "playback.replayBrowser.compat.compatLabel"_tr().c_str(),
+            compatModeLabel(replay.compatibilityMode)
+        );
         ImGui::Spacing();
         ImGui::TextWrapped("%s", "playback.replayBrowser.pathValue"_tr(replay.path.string()).c_str());
         if (!replay.canOpen) {
@@ -1158,7 +1270,16 @@ void SelectReplayScreen::drawCard(
     float const       contentX     = cardMinimum.x + kCardLayout.horizontalPadding;
     float const       contentRight = cardMaximum.x - kCardLayout.horizontalPadding;
     float const       warningSize  = replay.canOpen ? 0.0f : 26.0f;
-    float const       titleRight   = contentRight - infoSize - warningSize - 8.0f;
+    bool const        showCompat   = hasCompatBadge(replay);
+    float             pillWidth    = 0.0f;
+    float             pillLocalX   = 0.0f;
+    if (showCompat) {
+        ImGui::SetWindowFontScale(kFontScaleCompatBadge);
+        pillWidth  = measureCompatPillWidth(compatBadgeText(replay.compatibilityMode));
+        pillLocalX = infoX - pillWidth - 6.0f;
+    }
+    float const titleRight = showCompat ? (cardMinimum.x + pillLocalX - 8.0f)
+                                        : (contentRight - infoSize - warningSize - 8.0f);
 
     ImGui::SetWindowFontScale(kFontScaleCardTitle);
     drawClippedText(displayName, {contentX, cardMinimum.y + titleY}, titleRight, kColorText);
@@ -1177,6 +1298,12 @@ void SelectReplayScreen::drawCard(
         kColorTextDim
     );
     drawIconTextLine(ICON_FILE, size, {sizeX, cardMinimum.y + footerY}, contentRight, kColorTextDim);
+
+    if (showCompat) {
+        ImGui::SetWindowFontScale(kFontScaleCompatBadge);
+        float const pillLocalY = titleY + (kCardLayout.titleFontSize - kCompatPillHeight) * 0.5f - 1.0f;
+        drawCompatPill("##card-compat", replay, {pillLocalX, pillLocalY}, pillWidth);
+    }
 
     if (!replay.canOpen) {
         float const warningX = infoX - warningSize - 2.0f;
@@ -1405,13 +1532,27 @@ void SelectReplayScreen::drawDetailsListItem(
         replay.worldName.empty() ? "playback.replayBrowser.unknownWorld"_tr() : replay.worldName;
     std::string const modified = formatModifiedTime(replay.lastModified);
     std::string const duration = formatDuration(replay);
-    float const       textX    = thumbnailMaximum.x + kDetailsLayout.thumbnailToTextGap;
-    float const textRight = itemMaximum.x - kDetailsLayout.listItemHorizontalPadding - (replay.canOpen ? 0.0f : 28.0f);
+    float const       textX      = thumbnailMaximum.x + kDetailsLayout.thumbnailToTextGap;
+    bool const        showCompat = hasCompatBadge(replay);
+    float             pillWidth  = 0.0f;
+    if (showCompat) {
+        ImGui::SetWindowFontScale(kFontScaleCompatBadge);
+        pillWidth = measureCompatPillWidth(compatBadgeText(replay.compatibilityMode));
+    }
+    float const textRight = itemMaximum.x - kDetailsLayout.listItemHorizontalPadding
+                          - (replay.canOpen ? (showCompat ? pillWidth + 8.0f : 0.0f) : 28.0f);
 
     ImGui::SetWindowFontScale(kFontScaleListTitle);
     float const titleY      = itemMinimum.y + kDetailsLayout.listTextVerticalPadding;
     float const titleHeight = ImGui::CalcTextSize(displayName.c_str()).y;
     drawClippedText(displayName, {textX, titleY}, textRight, kColorText);
+
+    if (showCompat) {
+        ImGui::SetWindowFontScale(kFontScaleCompatBadge);
+        float const pillLocalX = width - kDetailsLayout.listItemHorizontalPadding - pillWidth;
+        float const pillLocalY = kDetailsLayout.listTextVerticalPadding + (titleHeight - kCompatPillHeight) * 0.5f;
+        drawCompatPill("##list-compat", replay, {pillLocalX, pillLocalY}, pillWidth);
+    }
 
     ImGui::SetWindowFontScale(kFontScaleListMeta);
     float const metadataHeight = ImGui::CalcTextSize(worldName.c_str()).y;
@@ -1671,6 +1812,20 @@ void SelectReplayScreen::drawDetails() {
                 formatModifiedTime(selectedReplayEntry.lastModified));
             row("playback.replayBrowser.field.fileSize"_tr().c_str(), formatSize(selectedReplayEntry.fileSize));
             row("playback.replayBrowser.field.fileFormat"_tr().c_str(), fileFormat);
+            row(
+                "playback.replayBrowser.compat.versionLabel"_tr().c_str(),
+                selectedReplayEntry.gameVersion.empty() ? "playback.replayBrowser.unknown"_tr()
+                                                        : selectedReplayEntry.gameVersion
+            );
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextDisabled("%s", "playback.replayBrowser.compat.compatLabel"_tr().c_str());
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextColored(
+                ImGui::ColorConvertU32ToFloat4(compatModeColor(selectedReplayEntry.compatibilityMode)),
+                "%s",
+                compatModeLabel(selectedReplayEntry.compatibilityMode).c_str()
+            );
             row("playback.replayBrowser.field.filePath"_tr().c_str(), selectedReplayEntry.path.string(), true);
             ImGui::EndTable();
         }
