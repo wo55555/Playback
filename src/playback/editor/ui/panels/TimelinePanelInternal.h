@@ -1,0 +1,73 @@
+#pragma once
+
+#include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/components/TimelineScale.h"
+#include "playback/editor/ui/components/Widgets.h"
+
+#include "imgui.h"
+
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace playback::editor::ui::timeline_detail {
+
+inline constexpr float kMinZoomScale   = 1.0f;
+inline constexpr float kMaxZoomScale   = 20.0f;
+inline constexpr float kZoomStep       = 1.15f;
+inline constexpr int   kTicksPerSecond = widgets::kTicksPerSecond;
+
+inline constexpr ImU32 kFreezeAccent    = IM_COL32(96, 200, 255, 255);
+inline constexpr ImU32 kTimelapseAccent = IM_COL32(180, 122, 255, 255);
+inline constexpr ImU32 kTimeOfDayAccent = IM_COL32(246, 184, 76, 255);
+inline constexpr ImU32 kWeatherAccent   = IM_COL32(0x52, 0xa8, 0xe8, 0xff);
+inline constexpr ImU32 kAudioAccent     = IM_COL32(52, 211, 153, 255);
+
+struct PlayheadBadgeMetrics {
+    float       playheadX{};
+    float       badgeX{};
+    float       badgeY{};
+    float       badgeW{};
+    float       badgeH{};
+    float       fontSize{};
+    ImVec2      textSize{};
+    std::string text;
+};
+
+[[nodiscard]] PlayheadBadgeMetrics computePlayheadBadge(
+    float                canvasLeft,
+    float                canvasRight,
+    float                rulerTop,
+    float                headerHeight,
+    TimelineScale const& scale,
+    int                  displayTick
+);
+
+[[nodiscard]] bool contains(ImVec2 const& minimum, ImVec2 const& maximum, ImVec2 const& point);
+
+[[nodiscard]] std::pair<int, int> clipBoundsOnCamera(
+    state::editing::model::CameraEntity const& camera,
+    state::editing::model::Clip const&         clip,
+    int                                        totalTicks
+);
+
+[[nodiscard]] std::string elideTextToWidth(ImFont* font, float fontSize, std::string_view text, float maxWidth);
+
+void drawCompactIconAtCentre(
+    ImDrawList*   drawList,
+    char const*   icon,
+    ImVec2 const& centre,
+    float         glyphSize,
+    ImU32         color
+);
+
+[[nodiscard]] bool defaultFreezeStateAt(state::editing::model::FreezeTrack const& track, int tick);
+
+[[nodiscard]] char const* weatherModeIcon(state::editing::model::WeatherOverride mode);
+
+[[nodiscard]] std::string weatherModeLabel(state::editing::model::WeatherOverride mode);
+
+[[nodiscard]] std::vector<state::editing::model::KeyframeRef> selectedKeyframeRefs(PanelContext const& ctx);
+
+} // namespace playback::editor::ui::timeline_detail
