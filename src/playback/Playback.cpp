@@ -1,7 +1,7 @@
 ﻿#include "Playback.h"
 
 #include "playback/app/PlaybackApp.h"
-#include "playback/platform/windows/WindowsPlatformHost.h"
+#include "playback/platform/PlatformFactory.h"
 
 #include "ll/api/mod/RegisterHelper.h"
 
@@ -14,10 +14,7 @@ struct Playback::Impl {
 };
 
 Playback::Playback() : impl(std::make_unique<Impl>()), mSelf(*ll::mod::NativeMod::current()) {
-    impl->mApp = std::make_unique<app::PlaybackApp>(
-        *this,
-        std::make_unique<platform::windows::WindowsPlatformHost>(*this)
-    );
+    impl->mApp = std::make_unique<app::PlaybackApp>(*this, platform::createPlatformBundle(*this));
 }
 
 Playback::~Playback() = default;

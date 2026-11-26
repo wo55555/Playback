@@ -1,0 +1,194 @@
+#include "playback/platform/android/AndroidPlatformHost.h"
+
+#include "playback/Playback.h"
+
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <cstdint>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+#if defined(__ANDROID__) || defined(__unix__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace playback::platform::android {
+
+namespace {
+
+#if defined(__ANDROID__) || defined(__unix__)
+[[nodiscard]] int queryPageProtection(uintptr_t targetAddress) noexcept {
+    std::ifstream maps("/proc/self/maps");
+    if (!maps.is_open()) {
+        return PROT_READ;
+    }
+
+    std::string line;
+    while (std::getline(maps, line)) {
+        auto const dashPos = line.find('-');
+        if (dashPos == std::string::npos) continue;
+        auto const spacePos = line.find(' ', dashPos + 1);
+        if (spacePos == std::string::npos || spacePos + 4 > line.size()) continue;
+
+        uintptr_t startAddr = 0;
+        uintptr_t endAddr   = 0;
+        auto const [p1, ec1] = std::from_chars(line.data(), line.data() + dashPos, startAddr, 16);
+        auto const [p2, ec2] =
+            std::from_chars(line.data() + dashPos + 1, line.data() + spacePos, endAddr, 16);
+        if (ec1 != std::errc{} || p1 != line.data() + dashPos || ec2 != std::errc{} || p2 != line.data() + spacePos) {
+            continue;
+        }
+        if (targetAddress < startAddr || targetAddress >= endAddr) {
+            continue;
+        }
+
+        std::string_view const perms(line.data() + spacePos + 1, 4);
+        int                    prot = 0;
+        if (perms[0] == 'r') prot |= PROT_READ;
+        if (perms[1] == 'w') prot |= PROT_WRITE;
+        if (perms[2] == 'x') prot |= PROT_EXEC;
+        return prot;
+    }
+
+    return PROT_READ;
+}
+#endif
+
+} // namespace
+
+AndroidPlatformHost::AndroidPlatformHost(Playback& owner) noexcept : mOwner(owner) {}
+
+std::filesystem::path AndroidPlatformHost::modDir() const { return mOwner.getSelf().getModDir(); }
+
+std::filesystem::path AndroidPlatformHost::dataDir() const { return mOwner.getSelf().getDataDir(); }
+
+std::filesystem::path AndroidPlatformHost::configDir() const { return mOwner.getSelf().getConfigDir(); }
+
+configuration::Config& AndroidPlatformHost::config() { return mOwner.getConfig(); }
+
+void AndroidPlatformHost::log(ports::LogLevel level, std::string_view message) const {
+    auto& logger = mOwner.getSelf().getLogger();
+    switch (level) {
+    case ports::LogLevel::Trace:
+        logger.trace("{}", message);
+        break;
+    case ports::LogLevel::Debug:
+        logger.debug("{}", message);
+        break;
+    case ports::LogLevel::Info:
+        logger.info("{}", message);
+        break;
+    case ports::LogLevel::Warn:
+        logger.warn("{}", message);
+        break;
+    case ports::LogLevel::Error:
+        logger.error("{}", message);
+        break;
+    case ports::LogLevel::Fatal:
+        logger.fatal("{}", message);
+        break;
+    }
+}
+
+ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
+    return ports::PlatformTraits{
+        .defaultInputMode        = ports::InputMode::Touch,
+        .hasDesktopWindow        = false,
+        .supportsExternalProcess = false,
+        .caseSensitiveFs         = true,
+    };
+}
+
+bool AndroidPlatformHost::patchVtableSlot(void** slot, void* newFn, void** oldFnOut) {
+#if defined(__ANDROID__) || defined(__unix__)
+    if (!slot || !newFn) return false;
+    auto const addr = reinterpret_cast<uintptr_t>(slot);
+    if (addr % std::atomic_ref<void*>::required_alignment != 0) return false;
+
+    long const rawPageSize = ::sysconf(_SC_PAGESIZE);
+    if (rawPageSize <= 0) return false;
+
+    auto const pageSize  = static_cast<uintptr_t>(rawPageSize);
+    auto const pageStart = addr & ~(pageSize - 1);
+    auto const pageEnd   = (addr + sizeof(void*) + pageSize - 1) & ~(pageSize - 1);
+    auto const length    = static_cast<size_t>(pageEnd - pageStart);
+
+    int const previousProt = queryPageProtection(addr);
+    if (::mprotect(reinterpret_cast<void*>(pageStart), length, PROT_READ | PROT_WRITE) != 0) {
+        return false;
+    }
+
+    void* previous = std::atomic_ref<void*>(*slot).exchange(newFn, std::memory_order_acq_rel);
+    if (oldFnOut) {
+        *oldFnOut = previous;
+    }
+
+    if (previousProt != (PROT_READ | PROT_WRITE)) {
+        (void)::mprotect(reinterpret_cast<void*>(pageStart), length, previousProt);
+    }
+    return true;
+#else
+    (void)slot;
+    (void)newFn;
+    (void)oldFnOut;
+    return false;
+#endif
+}
+
+void AndroidPlatformHost::requestFilePick(ports::FilePickRequest request, ports::FilePickCallback callback) {
+    (void)request;
+    // TODO(android-phase4): wire Android SAF ACTION_OPEN_DOCUMENT / ACTION_OPEN_DOCUMENT_TREE via JNI Activity bridge.
+    log(ports::LogLevel::Warn, "TODO(android-phase4): Android SAF file picker is not wired yet");
+    if (callback) {
+        callback(std::nullopt);
+    }
+}
+
+bool AndroidPlatformHost::revealPath(std::filesystem::path const& path) {
+    (void)path;
+    // TODO(android-phase4): wire Android FileProvider / share Intent bridge.
+    log(ports::LogLevel::Debug, "TODO(android-phase4): Android revealPath share intent is not wired yet");
+    return false;
+}
+
+ports::UiFontPaths AndroidPlatformHost::uiFontPaths() const {
+    ports::UiFontPaths paths;
+
+    constexpr std::array<char const*, 3> kSystemCjkFonts{
+        "/system/fonts/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSerifCJK-Regular.ttc",
+        "/system/fonts/DroidSansFallback.ttf",
+    };
+
+    for (char const* rawPath : kSystemCjkFonts) {
+        std::error_code       ec;
+        std::filesystem::path candidate(rawPath);
+        if (std::filesystem::exists(candidate, ec) && !ec) {
+            paths.cjkFonts.push_back(std::move(candidate));
+        }
+    }
+
+    paths.iconFont = modDir() / "fonts" / "lucide.ttf";
+    return paths;
+}
+
+bool AndroidPlatformHost::requestDeferredWindowClose(void* nativeWindow) {
+    (void)nativeWindow;
+    return false;
+}
+
+void AndroidPlatformHost::onActivityPause() {
+    // TODO(android-phase4): flush active project / recorder state on Android Activity onPause.
+    log(ports::LogLevel::Debug, "TODO(android-phase4): AndroidPlatformHost::onActivityPause");
+}
+
+void AndroidPlatformHost::onActivityResume() {
+    // TODO(android-phase4): restore overlay / audio state on Android Activity onResume.
+    log(ports::LogLevel::Debug, "TODO(android-phase4): AndroidPlatformHost::onActivityResume");
+}
+
+} // namespace playback::platform::android

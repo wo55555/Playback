@@ -15,6 +15,9 @@
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/ports/GameChrome.h"
+#include "playback/ports/MediaBackend.h"
+#include "playback/ports/OverlayBackend.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/record/ChunkMutationBarrier.h"
@@ -79,11 +82,20 @@ void configureLogLevel(Playback& owner) {
 
 } // namespace
 
-PlaybackApp::PlaybackApp(Playback& owner, std::unique_ptr<ports::IPlatformHost> platformHost)
+PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundle)
 : mOwner(owner),
-  mPlatformHost(std::move(platformHost)) {
-    if (mPlatformHost) {
-        ports::setPlatformHost(mPlatformHost.get());
+  mPlatformBundle(std::move(platformBundle)) {
+    if (mPlatformBundle.host) {
+        ports::setPlatformHost(mPlatformBundle.host.get());
+    }
+    if (mPlatformBundle.overlay) {
+        ports::setOverlayBackend(mPlatformBundle.overlay.get());
+    }
+    if (mPlatformBundle.media) {
+        ports::setMediaBackend(mPlatformBundle.media.get());
+    }
+    if (mPlatformBundle.chrome) {
+        ports::setGameChrome(mPlatformBundle.chrome.get());
     }
 }
 
@@ -94,7 +106,7 @@ PlaybackApp::~PlaybackApp() {
 
     // CRITICAL Windows exit-safety:
     // During normal disable()/unhook(), mEditorController and mEditorContext are explicitly destroyed in
-    // reverse order before mPlatformHost is unregistered. If ~PlaybackApp() runs during abrupt process
+    // reverse order before mPlatformBundle ports are unregistered. If ~PlaybackApp() runs during abrupt process
     // exit without disable() (for example on window close / ExitProcess), the OS may have already killed
     // worker threads and destroyed statics in other translation units. Calling ~EditorController() on a
     // potentially live export or session in that state can deadlock or touch dead statics, so release()
@@ -107,7 +119,16 @@ PlaybackApp::~PlaybackApp() {
         mEditorContext.reset();
     }
 
-    if (mPlatformHost && ports::tryPlatformHost() == mPlatformHost.get()) {
+    if (mPlatformBundle.chrome && ports::tryGameChrome() == mPlatformBundle.chrome.get()) {
+        ports::setGameChrome(nullptr);
+    }
+    if (mPlatformBundle.media && ports::tryMediaBackend() == mPlatformBundle.media.get()) {
+        ports::setMediaBackend(nullptr);
+    }
+    if (mPlatformBundle.overlay && ports::tryOverlayBackend() == mPlatformBundle.overlay.get()) {
+        ports::setOverlayBackend(nullptr);
+    }
+    if (mPlatformBundle.host && ports::tryPlatformHost() == mPlatformBundle.host.get()) {
         ports::setPlatformHost(nullptr);
     }
 }
@@ -379,8 +400,17 @@ bool PlaybackApp::load() {
 
 bool PlaybackApp::enable() {
     mShutDown = false;
-    if (mPlatformHost && ports::tryPlatformHost() != mPlatformHost.get()) {
-        ports::setPlatformHost(mPlatformHost.get());
+    if (mPlatformBundle.host && ports::tryPlatformHost() != mPlatformBundle.host.get()) {
+        ports::setPlatformHost(mPlatformBundle.host.get());
+    }
+    if (mPlatformBundle.overlay && ports::tryOverlayBackend() != mPlatformBundle.overlay.get()) {
+        ports::setOverlayBackend(mPlatformBundle.overlay.get());
+    }
+    if (mPlatformBundle.media && ports::tryMediaBackend() != mPlatformBundle.media.get()) {
+        ports::setMediaBackend(mPlatformBundle.media.get());
+    }
+    if (mPlatformBundle.chrome && ports::tryGameChrome() != mPlatformBundle.chrome.get()) {
+        ports::setGameChrome(mPlatformBundle.chrome.get());
     }
     ports::logDebug("Recording replays for Minecraft {}", record::PlaybackMeta::currentGameVersion());
     logStartupDiagnostics();
@@ -415,10 +445,19 @@ bool PlaybackApp::disable() {
     }
 
     // Reverse-order teardown: UI hooks and editor runtime were detached in unhook().
-    // Keep mPlatformHost owned until ~PlaybackApp() so a subsequent disable() -> enable() cycle
-    // can cleanly re-register the host without recreating it.
+    // Keep mPlatformBundle owned until ~PlaybackApp() so a subsequent disable() -> enable() cycle
+    // can cleanly re-register the ports without recreating them.
     detachEditorRuntime();
-    if (mPlatformHost && ports::tryPlatformHost() == mPlatformHost.get()) {
+    if (mPlatformBundle.chrome && ports::tryGameChrome() == mPlatformBundle.chrome.get()) {
+        ports::setGameChrome(nullptr);
+    }
+    if (mPlatformBundle.media && ports::tryMediaBackend() == mPlatformBundle.media.get()) {
+        ports::setMediaBackend(nullptr);
+    }
+    if (mPlatformBundle.overlay && ports::tryOverlayBackend() == mPlatformBundle.overlay.get()) {
+        ports::setOverlayBackend(nullptr);
+    }
+    if (mPlatformBundle.host && ports::tryPlatformHost() == mPlatformBundle.host.get()) {
         ports::setPlatformHost(nullptr);
     }
     mActiveRuntime = false;

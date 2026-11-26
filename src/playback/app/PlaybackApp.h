@@ -2,6 +2,7 @@
 
 #include "playback/Playback.h"
 #include "playback/configuration/Config.h"
+#include "playback/platform/PlatformFactory.h"
 
 #include "ll/api/event/ListenerBase.h"
 
@@ -11,10 +12,6 @@
 #include <string>
 
 class Level;
-
-namespace playback::ports {
-class IPlatformHost;
-} // namespace playback::ports
 
 namespace playback::state {
 class EditorContext;
@@ -26,7 +23,7 @@ namespace playback::app {
 // Explicit lifecycle root owned by Playback, centralizing runtime ownership and teardown order.
 class PlaybackApp {
 public:
-    PlaybackApp(Playback& owner, std::unique_ptr<ports::IPlatformHost> platformHost);
+    PlaybackApp(Playback& owner, platform::PlatformBundle platformBundle);
     ~PlaybackApp();
 
     PlaybackApp(PlaybackApp const&)            = delete;
@@ -59,7 +56,7 @@ public:
 private:
     Playback&                                mOwner;
     configuration::Config                    mConfig;
-    std::unique_ptr<ports::IPlatformHost>    mPlatformHost;
+    platform::PlatformBundle                 mPlatformBundle;
     std::unique_ptr<state::EditorContext>    mEditorContext;
     std::unique_ptr<state::EditorController> mEditorController;
     std::set<ll::event::ListenerPtr>         mEventListeners;

@@ -183,19 +183,26 @@ add_requires("xxhash")
 add_requires("openssl")
 add_requires("libzip")
 add_requires("stb 2025.03.14")
-add_requires("imgui v1.92.7", {configs = {dx11 = true, dx12 = true}})
-add_requires("playback-ffmpeg 7.1", {
-    configs = {
-        shared = false,
-        gpl = true,
-        ffmpeg = true,
-        ffprobe = false,
-        ffplay = false,
-        libx264 = true,
-    }
-})
+if active_target.os == "android" then
+    add_requires("imgui v1.92.7", {configs = {opengl3 = true}})
+else
+    add_requires("imgui v1.92.7", {configs = {dx11 = true, dx12 = true}})
+end
+-- Android uses AMediaCodec/AMediaMuxer via IMediaBackend rather than desktop ffmpeg.exe.
+if active_target.os == "windows" then
+    add_requires("playback-ffmpeg 7.1", {
+        configs = {
+            shared = false,
+            gpl = true,
+            ffmpeg = true,
+            ffprobe = false,
+            ffplay = false,
+            libx264 = true,
+        }
+    })
+end
 
-if not has_config("vs_runtime") then
+if is_plat("windows") and not has_config("vs_runtime") then
     set_runtimes("MD")
 end
 
@@ -712,7 +719,7 @@ local function sync_and_verify_manifests(io, os, path, json)
         if not other then
             os.raise("targets/matrix.json is missing target: " .. entry.id)
         end
-        for _, field in ipairs({"mc_version", "mc_code", "levilamina", "tooth_label", "tooth_ll_dep", "asset_name", "toolchain", "profile", "tier"}) do
+        for _, field in ipairs({"os", "arch", "platform", "mc_version", "mc_code", "levilamina", "tooth_label", "tooth_ll_dep", "asset_name", "toolchain", "profile", "tier"}) do
             if other[field] ~= entry[field] then
                 os.raise("targets/matrix.json mismatch for " .. entry.id .. "." .. field)
             end
@@ -771,7 +778,7 @@ local function apply_common_target_flags()
         "PLAYBACK_MC_CODE=" .. tostring(active_target.mc_code)
     )
     if is_plat("windows") then
-        add_defines("NOMINMAX", "UNICODE")
+        add_defines("NOMINMAX", "UNICODE", "PLAYBACK_PLATFORM_WINDOWS=1")
         set_exceptions("none") -- To avoid conflicts with /EHa.
         add_cxflags("/EHa", "/utf-8", "/W4", "/w44265", "/w44289", "/w44296", "/w45263", "/w44738", "/w45204")
         if active_target.toolchain == "clang-cl" then
@@ -793,6 +800,9 @@ local function apply_common_target_flags()
         else
             set_toolchains("msvc")
         end
+    elseif is_plat("android") then
+        add_defines("PLAYBACK_PLATFORM_ANDROID=1")
+        add_cxflags("-Wall", "-Wextra", "-Wno-unused-parameter", "-fPIC")
     end
     for _, def in ipairs(active_target.extra_defines or {}) do
         add_defines(def)
@@ -869,6 +879,8 @@ target("playback")
     add_packages("imgui")
     if is_plat("windows") then
         add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "ole32", "shell32", "gdi32", "winmm")
+    elseif is_plat("android") then
+        add_syslinks("log", "android", "EGL", "GLESv3", "mediandk", "aaudio")
     end
     set_kind("shared")
     if is_mode("debug") then
@@ -878,6 +890,32 @@ target("playback")
     add_files("src/**.cpp")
     remove_files(table.unpack(playback_core_files))
     remove_files("src/playback/profiles/*.cpp")
+    if active_target.os == "windows" then
+        remove_files("src/playback/platform/android/**.cpp")
+    elseif active_target.os == "android" then
+        remove_files("src/playback/platform/windows/**.cpp")
+        -- Windows-only D3D/Win32 hook and desktop FFmpeg/media TUs; replaced by
+        -- src/playback/platform/android/ + cross-platform abstractions in Phase 4 implementation.
+        local windows_only_files = {
+            "src/playback/editor/graphics/D3D11FrameTapBackend.cpp",
+            "src/playback/editor/graphics/D3D12FrameTapBackend.cpp",
+            "src/playback/editor/graphics/D3D12Downsampler.cpp",
+            "src/playback/editor/graphics/D3D12Hooks.cpp",
+            "src/playback/editor/graphics/ImGuiRenderer.cpp",
+            "src/playback/editor/graphics/ReplayMouseHook.cpp",
+            "src/playback/exporting/OfflineRenderTimeHooks.cpp",
+            "src/playback/exporting/FfmpegVideoWriter.cpp",
+            "src/playback/audio/ExportAudioMuxer.cpp",
+            "src/playback/audio/ExternalAudioCache.cpp",
+            "src/playback/audio/ExternalAudioPreview.cpp",
+            "src/playback/exporting/EcoModeJournal.cpp",
+            "src/playback/integration/OptiPistonBridge.cpp",
+            "src/playback/visuals/ReplayContainerKeepOpenHook.cpp",
+            "src/playback/editor/input/EditorInput.cpp",
+            "src/playback/editor/input/KeyMap.cpp",
+        }
+        remove_files(table.unpack(windows_only_files))
+    end
     add_includedirs("src")
     set_symbols("debug")
     on_load(function (target)
@@ -915,15 +953,17 @@ target("playback")
         os.mkdir(font_dir)
         os.cp(font_source, font_dir)
 
-        local ffmpeg_package = assert(
-            project.required_package("playback-ffmpeg"),
-            "FFmpeg package was not resolved"
-        )
-        local ffmpeg_source  = path.join(ffmpeg_package:installdir(), "bin", "ffmpeg.exe")
-        local tools_dir      = path.join(output_dir, "tools")
-        assert(os.isfile(ffmpeg_source), "bundled ffmpeg executable was not found")
-        os.mkdir(tools_dir)
-        os.cp(ffmpeg_source, path.join(tools_dir, "ffmpeg.exe"))
+        if active_target.os == "windows" then
+            local ffmpeg_package = assert(
+                project.required_package("playback-ffmpeg"),
+                "FFmpeg package was not resolved"
+            )
+            local ffmpeg_source  = path.join(ffmpeg_package:installdir(), "bin", "ffmpeg.exe")
+            local tools_dir      = path.join(output_dir, "tools")
+            assert(os.isfile(ffmpeg_source), "bundled ffmpeg executable was not found")
+            os.mkdir(tools_dir)
+            os.cp(ffmpeg_source, path.join(tools_dir, "ffmpeg.exe"))
+        end
 
         local resource_dir = path.join(os.projectdir(), "resources")
         if os.isdir(resource_dir) then

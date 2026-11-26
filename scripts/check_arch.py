@@ -18,6 +18,12 @@ FORBIDDEN_CORE_INCLUDES = re.compile(
 FORBIDDEN_PROFILE_MACRO = re.compile(r'\bPLAYBACK_MC_CODE\b')
 FORBIDDEN_LL_I18N_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/i18n/I18n\.h[>"]')
 DIRECT_MOD_LOGGER_CALL = re.compile(r'getSelf\(\)\.getLogger\(\)')
+FORBIDDEN_ANDROID_IN_WINDOWS = re.compile(r'^\s*#\s*include\s*[<"](jni\.h|android/)', re.IGNORECASE)
+FORBIDDEN_WINDOWS_IN_ANDROID = re.compile(
+    r'^\s*#\s*include\s*[<"](Windows\.h|windows\.h|d3d|dxgi|wrl/|shellapi\.h|shobjidl\.h|mmsystem\.h)',
+    re.IGNORECASE,
+)
+FORBIDDEN_DIRECT_PLATFORM_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]playback/platform/(windows|android)/')
 
 
 def check_core_purity() -> list[str]:
@@ -138,6 +144,7 @@ def check_host_port_discipline() -> list[str]:
     src_root = ROOT / "src" / "playback"
     allowed_logger_files = {
         "src/playback/platform/windows/WindowsPlatformHost.cpp",
+        "src/playback/platform/android/AndroidPlatformHost.cpp",
         "src/playback/app/PlaybackApp.cpp",
     }
     for file_path in sorted(src_root.rglob("*")):
@@ -175,12 +182,62 @@ def check_ui_shell_purity() -> list[str]:
     return errors
 
 
+def check_platform_isolation() -> list[str]:
+    errors: list[str] = []
+
+    windows_dir = ROOT / "src" / "playback" / "platform" / "windows"
+    if windows_dir.exists():
+        for file_path in sorted(windows_dir.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
+                if FORBIDDEN_ANDROID_IN_WINDOWS.search(line):
+                    errors.append(
+                        f"[platform-isolation] {rel}:{lineno}: Windows backend must not include Android/JNI headers: {line.strip()}"
+                    )
+
+    android_dir = ROOT / "src" / "playback" / "platform" / "android"
+    if android_dir.exists():
+        for file_path in sorted(android_dir.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
+                if FORBIDDEN_WINDOWS_IN_ANDROID.search(line):
+                    errors.append(
+                        f"[platform-isolation] {rel}:{lineno}: Android backend must not include Windows/D3D headers: {line.strip()}"
+                    )
+
+    entry_files: list[pathlib.Path] = []
+    playback_cpp = ROOT / "src" / "playback" / "Playback.cpp"
+    if playback_cpp.is_file():
+        entry_files.append(playback_cpp)
+    app_dir = ROOT / "src" / "playback" / "app"
+    if app_dir.exists():
+        entry_files.extend(
+            p for p in sorted(app_dir.rglob("*")) if p.suffix in (".h", ".hpp", ".cpp")
+        )
+
+    for file_path in entry_files:
+        rel = file_path.relative_to(ROOT).as_posix()
+        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
+            if FORBIDDEN_DIRECT_PLATFORM_INCLUDE.search(line):
+                errors.append(
+                    f"[platform-isolation] {rel}:{lineno}: direct platform backend include is forbidden; "
+                    f"use playback/platform/PlatformFactory.h and playback/ports/: {line.strip()}"
+                )
+
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
     errors.extend(check_version_macro_spread())
     errors.extend(check_host_port_discipline())
     errors.extend(check_ui_shell_purity())
+    errors.extend(check_platform_isolation())
     errors.extend(check_matrix_and_tooth())
 
     if errors:
