@@ -27,7 +27,10 @@ enum class ActionId : uint8_t {
     // Recorded local player view between the previous and this tick, one sample per rendered frame: a count, then the
     // partial tick (0 to 1, exclusive), pitch and yaw. Written only for ticks whose view did not turn in a straight
     // line.
-    LocalViewSamples = 10,
+    LocalViewSamples      = 10,
+    PersistentChunkCached = 11,
+    PersistentBlockUpdate = 12,
+    PersistentItemUpdate  = 13,
 };
 
 [[nodiscard]] std::string_view actionIdName(ActionId id) noexcept;

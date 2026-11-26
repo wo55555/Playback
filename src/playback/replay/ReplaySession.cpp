@@ -466,7 +466,14 @@ void ReplaySession::clearReplayData() {
     mReplayPlayer            = nullptr;
     mNetworkHandler          = nullptr;
     mReplayFilePath.clear();
-    mMeta = PlaybackMeta{};
+    mMeta                  = PlaybackMeta{};
+    mCompatibilityMode     = core::format::ReplayCompatibilityMode::SameProtocol;
+    mUsingPersistentChunks = false;
+    {
+        std::scoped_lock lock(mCompatibilityMutex);
+        mCompatibilityReport = {};
+        mRecordedGameVersion.clear();
+    }
     mReaders.clear();
     mSnapshotContexts.clear();
     mDimensionTransitionTicks.clear();
@@ -603,6 +610,55 @@ bool ReplaySession::setPaused(bool paused) {
 }
 
 int ReplaySession::getTotalTicks() const { return std::max(0, mMeta.totalTicks); }
+
+core::format::ReplayCompatibilityReport ReplaySession::compatibilityReport() const {
+    std::scoped_lock lock(mCompatibilityMutex);
+    return mCompatibilityReport;
+}
+
+std::string ReplaySession::recordedGameVersion() const {
+    std::scoped_lock lock(mCompatibilityMutex);
+    return mRecordedGameVersion;
+}
+
+void ReplaySession::recordDroppedFrames(uint32_t count) {
+    if (count == 0) return;
+    std::scoped_lock lock(mCompatibilityMutex);
+    mCompatibilityReport.droppedFrames += count;
+}
+
+void ReplaySession::recordDroppedPacket(uint32_t count) {
+    if (count == 0) return;
+    std::scoped_lock lock(mCompatibilityMutex);
+    mCompatibilityReport.droppedPackets += count;
+}
+
+void ReplaySession::recordDroppedBlocks(uint32_t count) {
+    if (count == 0) return;
+    std::scoped_lock lock(mCompatibilityMutex);
+    mCompatibilityReport.droppedBlocks += count;
+}
+
+void ReplaySession::recordDroppedEntities(uint32_t count) {
+    if (count == 0) return;
+    std::scoped_lock lock(mCompatibilityMutex);
+    mCompatibilityReport.droppedEntities += count;
+}
+
+void ReplaySession::recordDroppedItems(uint32_t count) {
+    if (count == 0) return;
+    std::scoped_lock lock(mCompatibilityMutex);
+    mCompatibilityReport.droppedItems += count;
+}
+
+void ReplaySession::drainReaderDroppedFrames() {
+    if (!isCrossVersionMode()) return;
+    uint32_t total = 0;
+    for (auto const& reader : mReaders) {
+        if (reader) total += reader->takeDroppedUnknownFrames();
+    }
+    if (total != 0) recordDroppedFrames(total);
+}
 
 float ReplaySession::effectivePlaybackSpeed() const noexcept {
     float const base = mPlaybackSpeed > 0.0f ? mPlaybackSpeed : 1.0f;
@@ -1456,9 +1512,44 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     }
 
     mMeta = PlaybackMeta::fromJson(*metadata);
+    auto const compatibilityMode = mMeta.compatibilityWithRuntime();
+    if (compatibilityMode == core::format::ReplayCompatibilityMode::Incompatible) {
+        getLogger().error(
+            "Replay archive is incompatible with runtime (schema={} runtimeSchema={}, protocol={} runtimeProtocol={}, "
+            "gameVersion={})",
+            mMeta.schemaVersion,
+            PlaybackMeta::SchemaVersion,
+            mMeta.protocolVersion,
+            PlaybackMeta::currentProtocolVersion(),
+            mMeta.gameVersion.empty() ? "unknown" : mMeta.gameVersion
+        );
+        return false;
+    }
     if (mMeta.chunks.empty()) {
         getLogger().error("Replay archive does not contain replay chunks");
         return false;
+    }
+    mCompatibilityMode     = compatibilityMode;
+    mUsingPersistentChunks = isCrossVersionMode() && mMeta.storageVersion > 0;
+    {
+        std::scoped_lock lock(mCompatibilityMutex);
+        mCompatibilityReport      = {};
+        mCompatibilityReport.mode = compatibilityMode;
+        mRecordedGameVersion      = mMeta.gameVersion;
+    }
+    auto const unknownPolicy = core::format::unknownFramePolicyFor(compatibilityMode);
+    if (isCrossVersionMode()) {
+        getLogger().info(
+            "Opening replay in cross-version mode={} (recorded={}, protocol={}, storageVersion={}, "
+            "runtime={}, runtimeProtocol={}, persistentChunks={})",
+            core::format::compatibilityModeName(compatibilityMode),
+            mMeta.gameVersion.empty() ? "unknown" : mMeta.gameVersion,
+            mMeta.protocolVersion,
+            mMeta.storageVersion,
+            PlaybackMeta::currentGameVersion(),
+            PlaybackMeta::currentProtocolVersion(),
+            mUsingPersistentChunks
+        );
     }
     mReaders.clear();
     mSnapshotContexts.clear();
@@ -1474,7 +1565,8 @@ bool ReplaySession::init(std::filesystem::path filePath) {
             getLogger().error("Replay archive does not contain {}", chunkName);
             return false;
         }
-        auto reader           = std::make_unique<ReplayReader>(*chunk);
+        auto reader = std::make_unique<ReplayReader>(*chunk);
+        reader->setUnknownFramePolicy(unknownPolicy);
         auto context          = reader->readSnapshotContext();
         auto recordTransition = [&](int64_t transitionTick) {
             if (transitionTick >= 0 && transitionTick <= std::max(0, mMeta.totalTicks)
@@ -1488,6 +1580,9 @@ bool ReplaySession::init(std::filesystem::path filePath) {
         }
         for (int offset : reader->readDimensionTransitionTickOffsets()) {
             recordTransition(chunkStartTick + static_cast<int64_t>(offset));
+        }
+        if (uint32_t const dropped = reader->takeDroppedUnknownFrames(); dropped != 0) {
+            recordDroppedFrames(dropped);
         }
         mReaders.emplace_back(std::move(reader));
         mSnapshotContexts.emplace_back(context);
@@ -1611,6 +1706,7 @@ bool ReplaySession::nextReaderForcesSnapshot() const {
 }
 
 bool ReplaySession::advanceReplayReader(bool stopAtEnd) {
+    drainReaderDroppedFrames();
     ++mReaderIndex;
     if (mReaderIndex >= mReaders.size()) {
         if (stopAtEnd) {
@@ -1628,6 +1724,7 @@ bool ReplaySession::advanceReplayReader(bool stopAtEnd) {
     } else {
         mReaders[mReaderIndex]->resetToStart();
     }
+    drainReaderDroppedFrames();
     if (mReplayFailed) throw std::runtime_error("Unable to apply a replay action");
     return true;
 }
@@ -1638,6 +1735,7 @@ bool ReplaySession::advanceReplayTick(bool stopAtEnd) {
     int const startingTick = mCurrentTick;
     while (mActive && mCurrentTick == startingTick) {
         if (mReaderIndex >= mReaders.size()) {
+            drainReaderDroppedFrames();
             if (stopAtEnd) {
                 mIsPaused                = true;
                 mPlaybackTickAccumulator = 0.0f;
@@ -1651,17 +1749,28 @@ bool ReplaySession::advanceReplayTick(bool stopAtEnd) {
             if (nextReaderForcesSnapshot()
                 && (mScreenPreview || hasPoppableReplayScreenOpen() || mScreenCloseWaitTicks > 0)
                 && !ensureReplayScreenClosedForMutation("snapshot")) {
+                drainReaderDroppedFrames();
                 return true;
             }
             return advanceReplayReader(stopAtEnd);
         }
 
-        if (mPendingReplayDimension) return true;
+        if (mPendingReplayDimension) {
+            drainReaderDroppedFrames();
+            return true;
+        }
         // The rest of the tick resumes from the same action once the batch an entity needs has landed.
-        if (mSeekTickInterrupted) return true;
+        if (mSeekTickInterrupted) {
+            drainReaderDroppedFrames();
+            return true;
+        }
 
-        if (mReplayFailed) throw std::runtime_error("Unable to apply a replay action");
+        if (mReplayFailed) {
+            drainReaderDroppedFrames();
+            throw std::runtime_error("Unable to apply a replay action");
+        }
     }
+    drainReaderDroppedFrames();
     if (mActive && mReplayPlayer) {
         auto& level = mReplayPlayer->getLevel();
         mHeldItemUse.clear();

@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "playback/core/format/ReplayCompatibility.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/record/Recorder.h"
 #include "playback/state/editing/models/MathTypes.h"
@@ -306,6 +307,12 @@ private:
 
     PlaybackMeta mMeta;
 
+    mutable std::mutex                      mCompatibilityMutex;
+    core::format::ReplayCompatibilityMode   mCompatibilityMode{core::format::ReplayCompatibilityMode::SameProtocol};
+    core::format::ReplayCompatibilityReport mCompatibilityReport{};
+    std::string                             mRecordedGameVersion;
+    bool                                    mUsingPersistentChunks{false};
+
     std::vector<std::unique_ptr<ReplayReader>>                  mReaders;
     std::vector<PlaybackSnapshotContext>                        mSnapshotContexts;
     std::vector<int>                                            mDimensionTransitionTicks;
@@ -589,6 +596,19 @@ private:
 
     [[nodiscard]] bool advanceReplayTick(bool stopAtEnd);
 
+    [[nodiscard]] bool isCrossVersionMode() const noexcept {
+        return mCompatibilityMode == core::format::ReplayCompatibilityMode::Upgrade
+            || mCompatibilityMode == core::format::ReplayCompatibilityMode::Downgrade;
+    }
+
+    void recordDroppedFrames(uint32_t count = 1);
+    void recordDroppedPacket(uint32_t count = 1);
+    void recordDroppedBlocks(uint32_t count = 1);
+    void recordDroppedEntities(uint32_t count = 1);
+    void recordDroppedItems(uint32_t count = 1);
+    void drainReaderDroppedFrames();
+    void enqueueCachedChunkPacket(int index, bool levelChunk);
+
     void syncLevelSimPause(bool freeze);
     void primePausedWeatherRenderer();
 
@@ -668,6 +688,8 @@ public:
     [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept {
         return mLoadedWithServerResourcePacksDisabled;
     }
+    [[nodiscard]] core::format::ReplayCompatibilityReport compatibilityReport() const;
+    [[nodiscard]] std::string                             recordedGameVersion() const;
     [[nodiscard]] std::filesystem::path const& getReplayFilePath() const noexcept { return mReplayFilePath; }
     [[nodiscard]] bool hasPendingReload() const noexcept { return !mPendingReloadReplayPath.empty(); }
     bool               requestReloadCurrentReplay(int restoreTick);
@@ -925,6 +947,9 @@ public:
     void handleMoveEntities(PlaybackBuffer& data);
     void handleLocalCameraOffset(PlaybackBuffer& data);
     void handleLocalViewSamples(PlaybackBuffer& data);
+    void handlePersistentChunkCached(PlaybackBuffer& data);
+    void handlePersistentBlockUpdate(PlaybackBuffer& data);
+    void handlePersistentItemUpdate(PlaybackBuffer& data);
 
 private:
     ReplaySession();

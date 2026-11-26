@@ -150,8 +150,11 @@ nlohmann::ordered_json metaToJson(PlaybackMeta const& meta) {
         {"totalTicks",      meta.totalTicks     },
         {"gameVersion",     meta.gameVersion    },
         {"protocolVersion", meta.protocolVersion},
-        {"chunks",          std::move(chunks)   }
     };
+    if (meta.storageVersion > 0) {
+        json["storageVersion"] = meta.storageVersion;
+    }
+    json["chunks"] = std::move(chunks);
 
     return json;
 }
@@ -182,6 +185,9 @@ PlaybackMeta metaFromJson(nlohmann::ordered_json const& json) {
     }
     if (auto const it = json.find("protocolVersion"); it != json.end() && it->is_number_integer()) {
         meta.protocolVersion = it->get<int>();
+    }
+    if (auto const it = json.find("storageVersion"); it != json.end() && it->is_number_integer()) {
+        meta.storageVersion = it->get<int>();
     }
 
     auto const& chunks = json.at("chunks");
@@ -215,8 +221,26 @@ std::string PlaybackMeta::currentGameVersion() {
 
 int PlaybackMeta::currentProtocolVersion() { return static_cast<int>(ll::getNetworkProtocolVersion()); }
 
+core::format::ReplayVersionInfo PlaybackMeta::versionInfo() const {
+    return core::format::ReplayVersionInfo{
+        .schemaVersion   = schemaVersion,
+        .protocolVersion = protocolVersion,
+        .storageVersion  = storageVersion,
+        .gameVersion     = gameVersion,
+    };
+}
+
+core::format::ReplayCompatibilityMode PlaybackMeta::compatibilityWithRuntime() const {
+    return core::format::classifyReplayCompatibility(
+        schemaVersion,
+        SchemaVersion,
+        protocolVersion,
+        currentProtocolVersion()
+    );
+}
+
 bool PlaybackMeta::isCompatibleWithRuntime() const {
-    return schemaVersion == SchemaVersion && protocolVersion > 0 && protocolVersion == currentProtocolVersion();
+    return compatibilityWithRuntime() != core::format::ReplayCompatibilityMode::Incompatible;
 }
 
 std::string PlaybackMeta::toJson() const { return metaToJson(*this).dump(); }
@@ -552,6 +576,7 @@ void Recorder::resetStateForNewRecording() {
     mMetadata.replayUuid      = uuidReplayName();
     mMetadata.gameVersion     = PlaybackMeta::currentGameVersion();
     mMetadata.protocolVersion = PlaybackMeta::currentProtocolVersion();
+    mMetadata.storageVersion  = 1;
     mRecordingDimension.reset();
     discardRotationSnapshot();
     resetChunkSnapshot();

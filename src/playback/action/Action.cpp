@@ -30,12 +30,19 @@ std::string_view actionIdName(ActionId id) noexcept {
         return "local_camera_offset";
     case ActionId::LocalViewSamples:
         return "local_view_samples";
+    case ActionId::PersistentChunkCached:
+        return "persistent_chunk_cached";
+    case ActionId::PersistentBlockUpdate:
+        return "persistent_block_update";
+    case ActionId::PersistentItemUpdate:
+        return "persistent_item_update";
     }
     return "unknown";
 }
 
 bool isValidActionId(uint8_t raw) noexcept {
-    return raw >= static_cast<uint8_t>(ActionId::NextTick) && raw <= static_cast<uint8_t>(ActionId::LocalViewSamples);
+    return raw >= static_cast<uint8_t>(ActionId::NextTick)
+        && raw <= static_cast<uint8_t>(ActionId::PersistentItemUpdate);
 }
 
 void dispatchAction(ActionId id, replay::ReplaySession& session, io::PlaybackBuffer& data) {
@@ -69,6 +76,15 @@ void dispatchAction(ActionId id, replay::ReplaySession& session, io::PlaybackBuf
         return;
     case ActionId::LocalViewSamples:
         session.handleLocalViewSamples(data);
+        return;
+    case ActionId::PersistentChunkCached:
+        session.handlePersistentChunkCached(data);
+        return;
+    case ActionId::PersistentBlockUpdate:
+        session.handlePersistentBlockUpdate(data);
+        return;
+    case ActionId::PersistentItemUpdate:
+        session.handlePersistentItemUpdate(data);
         return;
     }
     throw std::runtime_error(std::format("Unknown action id: {}", static_cast<uint8_t>(id)));

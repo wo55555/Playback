@@ -115,14 +115,32 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
 
     std::shared_ptr<ResourcePacksInfoPacket> info;
     if (serializedInfo) {
-        info = std::static_pointer_cast<ResourcePacksInfoPacket>(decodePacket(*serializedInfo));
-        if (!game::compat::packsInfoPayloadOf(*info).mResourcePacks->empty()) mReplayHasServerResourcePacks = true;
+        try {
+            info = std::static_pointer_cast<ResourcePacksInfoPacket>(decodePacket(*serializedInfo));
+            if (!game::compat::packsInfoPayloadOf(*info).mResourcePacks->empty()) mReplayHasServerResourcePacks = true;
+        } catch (std::exception const& exception) {
+            if (!isCrossVersionMode()) throw;
+            getLogger().warn(
+                "Dropping incompatible recorded ResourcePacksInfo packet in cross-version mode: {}",
+                exception.what()
+            );
+            recordDroppedPacket();
+        }
     }
 
     std::shared_ptr<ResourcePackStackPacket> stack;
     if (serializedStack) {
-        stack = std::static_pointer_cast<ResourcePackStackPacket>(decodePacket(*serializedStack));
-        if (!stack->mTexturePackIdsAndVersions->empty()) mReplayHasServerResourcePacks = true;
+        try {
+            stack = std::static_pointer_cast<ResourcePackStackPacket>(decodePacket(*serializedStack));
+            if (!stack->mTexturePackIdsAndVersions->empty()) mReplayHasServerResourcePacks = true;
+        } catch (std::exception const& exception) {
+            if (!isCrossVersionMode()) throw;
+            getLogger().warn(
+                "Dropping incompatible recorded ResourcePackStack packet in cross-version mode: {}",
+                exception.what()
+            );
+            recordDroppedPacket();
+        }
     }
 
     bool const disabled = ports::platformHost().config().replay.disableServerResourcePacks;
@@ -158,6 +176,11 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
 void ReplaySession::prepareRecordedBlockRegistry(std::vector<PlaybackSerializedGamePacket> const& packets) {
     mReplayStartGame.reset();
     mRecordedBlockRegistryApplied = false;
+
+    if (isCrossVersionMode()) {
+        getLogger().debug("Skipping foreign recorded block registry in cross-version mode");
+        return;
+    }
 
     PlaybackSerializedGamePacket const* serialized = nullptr;
     for (auto it = packets.rbegin(); it != packets.rend(); ++it) {
@@ -195,6 +218,11 @@ void ReplaySession::prepareRecordedItemRegistry(std::vector<PlaybackSerializedGa
     mReplayItemRegistryPayload.clear();
     mRecordedItemRegistryApplied.store(false, std::memory_order_release);
 
+    if (isCrossVersionMode()) {
+        getLogger().debug("Skipping foreign recorded item registry in cross-version mode");
+        return;
+    }
+
     for (auto it = packets.rbegin(); it != packets.rend(); ++it) {
         if (it->mPacketId != static_cast<int32_t>(MinecraftPacketIds::ItemRegistryPacket)) continue;
         mReplayItemRegistryPayload = it->mPayload;
@@ -204,6 +232,12 @@ void ReplaySession::prepareRecordedItemRegistry(std::vector<PlaybackSerializedGa
 }
 
 std::shared_ptr<ItemRegistryPacket const> ReplaySession::takeRecordedItemRegistry() {
+    if (isCrossVersionMode()) {
+        std::lock_guard lock(mReplayItemRegistryMutex);
+        mReplayItemRegistryPayload.clear();
+        getLogger().debug("Skipping foreign recorded item registry in cross-version mode");
+        return nullptr;
+    }
     std::string payload;
     {
         std::lock_guard lock(mReplayItemRegistryMutex);

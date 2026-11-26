@@ -2,6 +2,7 @@
 
 #include "playback/action/Action.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/ReplayCompatibility.h"
 
 #include <atomic>
@@ -16,8 +17,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -136,6 +139,8 @@ public:
 
     [[nodiscard]] uint32_t droppedUnknownFrames() const noexcept { return mDroppedUnknownFrames; }
 
+    [[nodiscard]] uint32_t takeDroppedUnknownFrames() noexcept { return std::exchange(mDroppedUnknownFrames, 0); }
+
     void resetToStart() { mStream.mReadPointer = mActionsOffset; };
 
     [[nodiscard]] bool hasRemainingActions() const noexcept { return mStream.mReadPointer < mStream.getWritePointer(); }
@@ -182,6 +187,8 @@ private:
 
     void recordError(std::string error);
 
+    int cacheChunkPayload(int32_t cacheKeyId, std::string_view payload);
+
     void flushCurrentChunkCacheFile();
 
 public:
@@ -209,6 +216,12 @@ public:
     bool writeConfigurationPackets(std::vector<PlaybackSerializedGamePacket> packets);
 
     bool writeGamePackets(std::vector<GamePacket> packets);
+
+    void writePersistentChunks(std::vector<std::string> persistentChunks);
+
+    void writePersistentBlockUpdates(core::format::PersistentBlockUpdates updates);
+
+    void writePersistentItemUpdates(core::format::PersistentItemUpdates updates);
 
     void writeChunkCacheFile(PlaybackBuffer const& chunkCacheOutput, int index);
 

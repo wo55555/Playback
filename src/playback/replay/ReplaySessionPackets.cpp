@@ -1,6 +1,7 @@
 #include "ReplaySessionInternal.h"
 
 #include "playback/action/Action.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/integration/OptiPistonBridge.h"
@@ -20,6 +21,7 @@
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/deps/nbt/CompoundTag.h"
 #include "mc/deps/shared_types/legacy/LevelEvent.h"
+#include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
 #include "mc/deps/vanilla_components/OnGroundFlagComponent.h"
 #include "mc/deps/vanilla_components/PlayerBobComponent.h"
 #include "mc/entity/components/ActorHeadRotationComponent.h"
@@ -89,6 +91,10 @@
 #include "mc/world/level/BlockPalette.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/block/BlockChangeContext.h"
+#include "mc/world/level/block/StatelessBlockChangeContext.h"
+#include "mc/world/level/block/block_serialization_utils/BlockSerializationUtils.h"
+#include "mc/world/level/block/block_serialization_utils/NBTState.h"
 #include "mc/world/level/chunk/ChunkSource.h"
 #include "mc/world/level/chunk/LevelChunk.h"
 #include "mc/world/level/dimension/Dimension.h"
@@ -607,6 +613,11 @@ void ReplaySession::handleCreateLocalPlayer(PlaybackBuffer& data) {
 
     if (mIsProcessingSnapshot) {
         if (mPendingSnapshotLocalPlayer) {
+            if (isCrossVersionMode()) {
+                getLogger().warn("Replay snapshot {} contains duplicate CreateLocalPlayer action", mReaderIndex);
+                recordDroppedFrames();
+                return;
+            }
             getLogger().error("Replay snapshot {} contains more than one CreateLocalPlayer action", mReaderIndex);
             mReplayFailed = true;
             return;
@@ -615,7 +626,10 @@ void ReplaySession::handleCreateLocalPlayer(PlaybackBuffer& data) {
         return;
     }
 
-    if (!applyGamePacket(MinecraftPacketIds::AddPlayer, payload, true)) mReplayFailed = true;
+    if (!applyGamePacket(MinecraftPacketIds::AddPlayer, payload, true)) {
+        if (isCrossVersionMode()) recordDroppedPacket();
+        else mReplayFailed = true;
+    }
 }
 
 void ReplaySession::handleConfigurationPacket(PlaybackBuffer& data) {
@@ -654,6 +668,11 @@ void ReplaySession::handleConfigurationPacket(PlaybackBuffer& data) {
     }
 
     if (!applyGamePacket(packetId, payload)) {
+        if (isCrossVersionMode()) {
+            getLogger().warn("Dropping incompatible replay configuration packet {}", packetIdValue);
+            recordDroppedPacket();
+            return;
+        }
         getLogger().error("Unable to apply replay configuration packet {}", packetIdValue);
         mReplayFailed = true;
         return;
@@ -669,6 +688,7 @@ void ReplaySession::handleGamePacket(PlaybackBuffer& data) {
     data.mReadPointer += remaining;
 
     if (packetId == MinecraftPacketIds::FullChunkData || packetId == MinecraftPacketIds::SubChunkPacket) {
+        if (isCrossVersionMode() && mUsingPersistentChunks) return;
         int const index = cacheInlineChunkPacket(packetId, std::move(payload));
         if (packetId == MinecraftPacketIds::FullChunkData) handleLevelChunkCached(index);
         else handleSubChunkCached(index);
@@ -677,13 +697,19 @@ void ReplaySession::handleGamePacket(PlaybackBuffer& data) {
 
     if (mIsProcessingSnapshot) {
         if (packetId == MinecraftPacketIds::DimensionDataPacket || packetId == MinecraftPacketIds::SetTime) {
-            if (!applyGamePacket(packetId, payload)) mReplayFailed = true;
+            if (!applyGamePacket(packetId, payload)) {
+                if (isCrossVersionMode()) recordDroppedPacket();
+                else mReplayFailed = true;
+            }
             return;
         }
         mPendingSnapshotGamePackets.emplace_back(packetId, std::move(payload));
         return;
     }
-    if (!applyGamePacket(packetId, payload)) mReplayFailed = true;
+    if (!applyGamePacket(packetId, payload)) {
+        if (isCrossVersionMode()) recordDroppedPacket();
+        else mReplayFailed = true;
+    }
 }
 
 void ReplaySession::handleLocalCameraOffset(PlaybackBuffer& data) {
@@ -732,16 +758,222 @@ void ReplaySession::handleLocalViewSamples(PlaybackBuffer& data) {
     visuals::queueReplayLocalViewSamples(*renderKey, std::move(samples));
 }
 
+void ReplaySession::handlePersistentBlockUpdate(PlaybackBuffer& data) {
+    if (!isCrossVersionMode()) {
+        data.mReadPointer = data.getWritePointer();
+        return;
+    }
+
+    auto const updates   = core::format::readPersistentBlockUpdates(data);
+    bool const fullyRead = (data.mReadPointer == data.getWritePointer());
+    data.mReadPointer    = data.getWritePointer();
+    if (!updates || !fullyRead) {
+        recordDroppedFrames();
+        return;
+    }
+
+    if (updates->entries.empty()) return;
+
+    auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
+    if (!replayDimension) {
+        recordDroppedBlocks(static_cast<uint32_t>(updates->entries.size()));
+        return;
+    }
+    if (game::compat::dimensionIdValue(replayDimension->getDimensionId()) != updates->dimensionId) {
+        return;
+    }
+
+    auto& blockSource = replayDimension->getBlockSourceFromMainChunkSource();
+    auto const changeContext = []<typename Ctx = BlockChangeContext>() -> Ctx {
+        if constexpr (requires { Ctx::structureChange(); }) {
+            return Ctx::structureChange();
+        } else {
+            Ctx ctx{};
+            ctx.mContextSource = StatelessBlockChangeContext::Structure;
+            return ctx;
+        }
+    }();
+
+    for (auto const& entry : updates->entries) {
+        try {
+            auto tag = CompoundTag::fromBinaryNbt(entry.blockNbt, true);
+            if (!tag) {
+                recordDroppedBlocks();
+                continue;
+            }
+            auto const [state, block] = BlockSerializationUtils::tryGetBlockFromNBT(*tag, nullptr);
+            if (state != BlockSerializationUtils::NBTState::Success || !block) {
+                recordDroppedBlocks();
+                continue;
+            }
+            BlockPos const pos{entry.x, entry.y, entry.z};
+            bool const     applied = entry.layer == 0
+                                       ? blockSource.setBlock(pos, *block, 3, nullptr, changeContext)
+                                       : blockSource.setExtraBlock(pos, *block, 3);
+            if (!applied) {
+                recordDroppedBlocks();
+                continue;
+            }
+            mDirtySnapshotColumns.emplace(ChunkPos{pos});
+        } catch (std::exception const& exception) {
+            getLogger().warn("Dropping persistent block update after error: {}", exception.what());
+            recordDroppedBlocks();
+        } catch (...) {
+            getLogger().warn("Dropping persistent block update after unknown error");
+            recordDroppedBlocks();
+        }
+    }
+}
+
+void ReplaySession::handlePersistentItemUpdate(PlaybackBuffer& data) {
+    if (!isCrossVersionMode()) {
+        data.mReadPointer = data.getWritePointer();
+        return;
+    }
+
+    auto const updates   = core::format::readPersistentItemUpdates(data);
+    bool const fullyRead = (data.mReadPointer == data.getWritePointer());
+    data.mReadPointer    = data.getWritePointer();
+    if (!updates || !fullyRead) {
+        recordDroppedFrames();
+        return;
+    }
+
+    if (updates->entries.empty()) return;
+
+    if (!mReplayPlayer) {
+        recordDroppedItems(static_cast<uint32_t>(updates->entries.size()));
+        return;
+    }
+
+    auto& level        = mReplayPlayer->getLevel();
+    auto  resolveActor = [&](core::format::PersistentItemUpdateEntry const& entry) -> Actor* {
+        bool const isRecordedLocal =
+            entry.actorUniqueId == record::RecordedPlayerUniqueIdValue
+            || entry.actorRuntimeId == record::RecordedPlayerRuntimeIdValue
+            || (mRecordedLocalPlayerId && entry.actorUniqueId == mRecordedLocalPlayerId->rawID);
+        if (isRecordedLocal) {
+            if (mRecordedLocalPlayerId) {
+                if (auto* actor = level.fetchEntity(*mRecordedLocalPlayerId, false)) return actor;
+            }
+            return mReplayPlayer;
+        }
+        if (entry.actorUniqueId != 0) {
+            if (auto* actor = level.fetchEntity(ActorUniqueID{entry.actorUniqueId}, false)) return actor;
+        }
+        if (entry.actorRuntimeId != 0) {
+            if (auto* actor = level.getRuntimeEntity(ActorRuntimeID{entry.actorRuntimeId}, false)) return actor;
+        }
+        return nullptr;
+    };
+
+    auto applySlot = [&](Actor& actor, core::format::PersistentItemSlotKind slot, ItemStack const& item) {
+        if (mFollowedHudMirror && mFollowedHudMirror->active && &actor == mReplayPlayer) {
+            switch (slot) {
+            case core::format::PersistentItemSlotKind::Offhand:
+                mFollowedHudMirror->savedOffhand = item;
+                break;
+            case core::format::PersistentItemSlotKind::ArmorHead:
+                mFollowedHudMirror->savedArmor[0] = item;
+                break;
+            case core::format::PersistentItemSlotKind::ArmorChest:
+                mFollowedHudMirror->savedArmor[1] = item;
+                break;
+            case core::format::PersistentItemSlotKind::ArmorLegs:
+                mFollowedHudMirror->savedArmor[2] = item;
+                break;
+            case core::format::PersistentItemSlotKind::ArmorFeet:
+                mFollowedHudMirror->savedArmor[3] = item;
+                break;
+            case core::format::PersistentItemSlotKind::MainHand:
+            case core::format::PersistentItemSlotKind::ArmorBody:
+                break;
+            }
+            return;
+        }
+        switch (slot) {
+        case core::format::PersistentItemSlotKind::MainHand:
+            actor.setCarriedItem(item);
+            break;
+        case core::format::PersistentItemSlotKind::Offhand:
+            actor.setOffhandSlot(item);
+            break;
+        case core::format::PersistentItemSlotKind::ArmorHead:
+            actor.setArmor(SharedTypes::Legacy::ArmorSlot::Head, item);
+            break;
+        case core::format::PersistentItemSlotKind::ArmorChest:
+            actor.setArmor(SharedTypes::Legacy::ArmorSlot::Torso, item);
+            break;
+        case core::format::PersistentItemSlotKind::ArmorLegs:
+            actor.setArmor(SharedTypes::Legacy::ArmorSlot::Legs, item);
+            break;
+        case core::format::PersistentItemSlotKind::ArmorFeet:
+            actor.setArmor(SharedTypes::Legacy::ArmorSlot::Feet, item);
+            break;
+        case core::format::PersistentItemSlotKind::ArmorBody:
+            actor.setArmor(SharedTypes::Legacy::ArmorSlot::Body, item);
+            break;
+        }
+    };
+
+    for (auto const& entry : updates->entries) {
+        try {
+            Actor* actor = resolveActor(entry);
+            if (!actor) {
+                recordDroppedItems();
+                continue;
+            }
+            if (!entry.wasNonEmpty) {
+                applySlot(*actor, entry.slot, ItemStack::EMPTY_ITEM());
+                continue;
+            }
+            auto tag = CompoundTag::fromBinaryNbt(entry.itemNbt, true);
+            if (!tag) {
+                recordDroppedItems();
+                continue;
+            }
+            ItemStack item = ItemStack::fromTag(*tag, level);
+            if (item.isNull()) {
+                recordDroppedItems();
+                continue;
+            }
+            applySlot(*actor, entry.slot, item);
+        } catch (std::exception const& exception) {
+            getLogger().warn("Dropping persistent item update after error: {}", exception.what());
+            recordDroppedItems();
+        } catch (...) {
+            getLogger().warn("Dropping persistent item update after unknown error");
+            recordDroppedItems();
+        }
+    }
+}
+
 void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
 
     auto dispatchMovementPacket = [this](std::shared_ptr<Packet>& packet) {
-        if (!packet || !mNetworkHandler || !packet->mHandler) {
+        if (!mNetworkHandler) {
+            mReplayFailed = true;
+            return false;
+        }
+        if (!packet || !packet->mHandler) {
+            if (isCrossVersionMode()) {
+                recordDroppedEntities();
+                return true;
+            }
             mReplayFailed = true;
             return false;
         }
         mInjectingPacket.store(packet.get(), std::memory_order_release);
         InjectionReset reset{mInjectingPacket};
-        packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
+        if (isCrossVersionMode()) {
+            try {
+                packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
+            } catch (...) {
+                recordDroppedEntities();
+            }
+        } else {
+            packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
+        }
         return true;
     };
 
@@ -1292,9 +1524,26 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         && mRecordedItemRegistryApplied.load(std::memory_order_acquire)) {
         return true;
     }
+    if (isCrossVersionMode() && mMeta.storageVersion > 0
+        && (packetId == MinecraftPacketIds::UpdateBlock || packetId == MinecraftPacketIds::UpdateBlockSynced
+            || packetId == MinecraftPacketIds::UpdateSubChunkBlocks)) {
+        return true;
+    }
 
+    if (!mNetworkHandler) {
+        getLogger().error("Unable to bind replay game packet {}: network handler unavailable", static_cast<int>(packetId));
+        return false;
+    }
     auto packet = MinecraftPackets::createPacket(packetId);
-    if (!packet || !mNetworkHandler || !packet->mHandler) {
+    if (!packet || !packet->mHandler) {
+        if (isCrossVersionMode()) {
+            getLogger().warn(
+                "Dropping unsupported replay game packet {} in cross-version mode",
+                static_cast<int>(packetId)
+            );
+            recordDroppedPacket();
+            return true;
+        }
         getLogger().error("Unable to create or bind replay game packet {}", static_cast<int>(packetId));
         return false;
     }
@@ -1310,7 +1559,35 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     }
 
     ReadOnlyBinaryStream stream(payload, false);
-    if (!packet->read(stream) || !stream.ensureReadCompleted()) {
+    if (isCrossVersionMode()) {
+        bool readOk = false;
+        try {
+            readOk = static_cast<bool>(packet->read(stream)) && static_cast<bool>(stream.ensureReadCompleted());
+        } catch (std::exception const& exception) {
+            getLogger().warn(
+                "Dropping replay game packet {} after read error: {}",
+                static_cast<int>(packetId),
+                exception.what()
+            );
+            recordDroppedPacket();
+            return true;
+        } catch (...) {
+            getLogger().warn(
+                "Dropping replay game packet {} after unknown read error",
+                static_cast<int>(packetId)
+            );
+            recordDroppedPacket();
+            return true;
+        }
+        if (!readOk) {
+            getLogger().warn(
+                "Dropping unreadable replay game packet {} in cross-version mode",
+                static_cast<int>(packetId)
+            );
+            recordDroppedPacket();
+            return true;
+        }
+    } else if (!packet->read(stream) || !stream.ensureReadCompleted()) {
         getLogger().error("Unable to read or deserialize replay game packet {}", static_cast<int>(packetId));
         return false;
     }
@@ -1684,7 +1961,28 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         return true;
     }
 
-    packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
+    if (isCrossVersionMode()) {
+        try {
+            packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
+        } catch (std::exception const& exception) {
+            getLogger().warn(
+                "Dropping replay game packet {} after handler error: {}",
+                static_cast<int>(packetId),
+                exception.what()
+            );
+            recordDroppedPacket();
+            return true;
+        } catch (...) {
+            getLogger().warn(
+                "Dropping replay game packet {} after unknown handler error",
+                static_cast<int>(packetId)
+            );
+            recordDroppedPacket();
+            return true;
+        }
+    } else {
+        packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
+    }
 
     if (packetId == MinecraftPacketIds::SetTime || weatherEventChanged) {
         enforceReplayWorldTime();

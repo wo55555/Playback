@@ -361,6 +361,11 @@ bool Recorder::writeSnapshot() {
 
     if (!writeCreateLocalPlayer()) return false;
 
+    if (!mSnapshotPersistentChunks.empty()) {
+        mAsyncReplaySaver->writePersistentChunks(std::move(mSnapshotPersistentChunks));
+        mSnapshotPersistentChunks.clear();
+    }
+
     std::vector<AsyncReplaySaver::GamePacket> gamePackets;
     gamePackets.reserve(mSnapshotLevelChunks.size() + mSnapshotSubChunks.size() + mSnapshotEntityPackets.size());
 
@@ -431,15 +436,57 @@ bool Recorder::flushGamePackets() {
     }
 
     if (!deferred.empty()) resolveDeferredCompletedChunks(pending, deferred);
-    if (pending.empty()) return true;
-    std::vector<AsyncReplaySaver::GamePacket> gamePackets;
-    gamePackets.reserve(pending.size());
-    for (auto& packet : pending) gamePackets.emplace_back(std::move(packet));
-    if (mAsyncReplaySaver->writeGamePackets(std::move(gamePackets))) return true;
 
-    auto error = mAsyncReplaySaver->getError();
-    failRecording(error.value_or("Unable to queue game packets"));
-    return false;
+    std::vector<std::string>                              persistentChunks;
+    std::vector<core::format::PersistentBlockUpdateEntry> persistentBlockUpdates;
+    std::optional<int32_t>                                persistentBlockDimension;
+    std::vector<core::format::PersistentItemUpdateEntry>  persistentItemUpdates;
+    {
+        std::scoped_lock lock(mPendingGamePacketsMutex);
+        persistentChunks.swap(mPendingPersistentChunks);
+        persistentBlockUpdates.swap(mPendingPersistentBlockUpdates);
+        persistentBlockDimension = std::exchange(mPendingPersistentBlockDimension, std::nullopt);
+        persistentItemUpdates.swap(mPendingPersistentItemUpdates);
+    }
+
+    if (pending.empty() && persistentChunks.empty() && persistentBlockUpdates.empty()
+        && persistentItemUpdates.empty()) {
+        return true;
+    }
+
+    if (!persistentChunks.empty()) {
+        mAsyncReplaySaver->writePersistentChunks(std::move(persistentChunks));
+    }
+
+    if (!pending.empty()) {
+        std::vector<AsyncReplaySaver::GamePacket> gamePackets;
+        gamePackets.reserve(pending.size());
+        for (auto& packet : pending) gamePackets.emplace_back(std::move(packet));
+        if (!mAsyncReplaySaver->writeGamePackets(std::move(gamePackets))) {
+            auto error = mAsyncReplaySaver->getError();
+            failRecording(error.value_or("Unable to queue game packets"));
+            return false;
+        }
+    }
+
+    if (!persistentBlockUpdates.empty() && persistentBlockDimension) {
+        core::format::PersistentBlockUpdates blockUpdates;
+        blockUpdates.dimensionId = *persistentBlockDimension;
+        blockUpdates.entries     = std::move(persistentBlockUpdates);
+        mAsyncReplaySaver->writePersistentBlockUpdates(std::move(blockUpdates));
+    }
+
+    if (!persistentItemUpdates.empty()) {
+        core::format::PersistentItemUpdates itemUpdates;
+        itemUpdates.entries = std::move(persistentItemUpdates);
+        mAsyncReplaySaver->writePersistentItemUpdates(std::move(itemUpdates));
+    }
+
+    if (auto error = mAsyncReplaySaver->getError()) {
+        failRecording(*error);
+        return false;
+    }
+    return true;
 }
 
 bool Recorder::writeEntityMovements() {

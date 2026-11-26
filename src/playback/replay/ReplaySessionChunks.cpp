@@ -1,6 +1,7 @@
 #include "ReplaySessionInternal.h"
 
 #include "playback/action/Action.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/packet/PacketLifecycle.h"
 
@@ -33,9 +34,11 @@
 #include "mc/world/level/dimension/Dimension.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <memory>
 #include <mutex>
@@ -149,6 +152,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
         getLogger().error("Replay dimension disappeared while preparing chunk streaming");
         return false;
     }
+    drainReaderDroppedFrames();
 
     int const snapshotChunkX = static_cast<int>(std::floor(view.x / 16.0f));
     int const snapshotChunkZ = static_cast<int>(std::floor(view.z / 16.0f));
@@ -182,12 +186,24 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
     for (int index : mPendingLevelChunkIndices) {
         auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::FullChunkData);
         if (!packet) {
+            if (isCrossVersionMode()) {
+                recordDroppedPacket();
+                continue;
+            }
             getLogger().error("Unable to create a LevelChunk packet while preparing replay streaming");
             return false;
         }
 
         ReadOnlyBinaryStream stream(mChunkPackets[static_cast<size_t>(index)], false);
         if (!packet->read(stream) || !stream.ensureReadCompleted() || !packet->mHandler) {
+            if (isCrossVersionMode()) {
+                getLogger().warn(
+                    "Dropping unreadable replay LevelChunk packet {} while preparing streaming",
+                    index
+                );
+                recordDroppedPacket();
+                continue;
+            }
             getLogger().error("Unable to decode replay LevelChunk packet {} while preparing streaming", index);
             return false;
         }
@@ -257,12 +273,24 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
     for (int index : mPendingSubChunkIndices) {
         auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
         if (!packet) {
+            if (isCrossVersionMode()) {
+                recordDroppedPacket();
+                continue;
+            }
             getLogger().error("Unable to create a SubChunk packet while preparing replay streaming");
             return false;
         }
 
         ReadOnlyBinaryStream stream(mChunkPackets[static_cast<size_t>(index)], false);
         if (!packet->read(stream) || !stream.ensureReadCompleted() || !packet->mHandler) {
+            if (isCrossVersionMode()) {
+                getLogger().warn(
+                    "Dropping unreadable replay SubChunk packet {} while preparing streaming",
+                    index
+                );
+                recordDroppedPacket();
+                continue;
+            }
             getLogger().error("Unable to decode replay SubChunk packet {} while preparing streaming", index);
             return false;
         }
@@ -286,10 +314,18 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
 
         auto const& entries = *subChunk.mSubChunkData;
         if (entries.empty()) {
+            if (isCrossVersionMode()) {
+                recordDroppedPacket();
+                continue;
+            }
             getLogger().error("Replay SubChunk packet {} contains no successful entries", index);
             return false;
         }
         if (entries.size() > MAX_SUB_CHUNK_ENTRIES_PER_PACKET) {
+            if (isCrossVersionMode()) {
+                recordDroppedPacket();
+                continue;
+            }
             getLogger().error(
                 "Replay SubChunk packet {} has {} entries, exceeding the per-packet limit {}",
                 index,
@@ -311,6 +347,10 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             ChunkPos const target{center.x + static_cast<int>(offset.mX), center.z + static_cast<int>(offset.mZ)};
             if (!levelChunkPositions.contains(target) && !mSnapshotChunks.contains(target)) {
                 if (mApplyingChunkSnapshot) {
+                    if (isCrossVersionMode()) {
+                        recordDroppedPacket();
+                        continue;
+                    }
                     getLogger().error(
                         "Replay snapshot SubChunk packet {} targets column ({}, {}) without a LevelChunk",
                         index,
@@ -675,6 +715,18 @@ bool ReplaySession::injectPendingLevelChunks(std::chrono::steady_clock::time_poi
             applied = injectChunkPacket(mChunkPackets[static_cast<size_t>(index)], MinecraftPacketIds::FullChunkData);
         }
         if (!applied) {
+            if (isCrossVersionMode()) {
+                getLogger().warn(
+                    "Dropping replay LevelChunk packet {} of {} after {} failure",
+                    mPendingLevelChunkCursor,
+                    mPendingLevelChunkIndices.size(),
+                    direct ? "direct apply" : "injection"
+                );
+                recordDroppedPacket();
+                ++mPendingLevelChunkCursor;
+                ++processed;
+                continue;
+            }
             getLogger().error(
                 "Unable to {} replay LevelChunk packet {} of {}",
                 direct ? "apply directly" : "inject",
@@ -727,6 +779,23 @@ bool ReplaySession::injectReadySubChunkPackets(
             applied = injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
         }
         if (!applied) {
+            if (isCrossVersionMode()) {
+                getLogger().warn(
+                    "Dropping replay SubChunk packet {} after {} failure",
+                    pending.index,
+                    direct ? "direct apply" : "injection"
+                );
+                recordDroppedPacket();
+                pending.injected = true;
+                ++mPendingSubChunkCursor;
+                for (auto const& target : pending.targets) {
+                    auto remaining = mRemainingSubChunkPacketsByColumn.find(target);
+                    if (remaining != mRemainingSubChunkPacketsByColumn.end() && remaining->second != 0) {
+                        --remaining->second;
+                    }
+                }
+                continue;
+            }
             getLogger()
                 .error("Unable to {} replay SubChunk packet {}", direct ? "apply directly" : "inject", pending.index);
             mReplayFailed = true;
@@ -785,17 +854,30 @@ bool ReplaySession::finishChunkInjection() {
         if (mDirectLevelChunkIndices.contains(index)) continue;
         auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::FullChunkData);
         if (!packet) {
+            if (isCrossVersionMode()) {
+                recordDroppedPacket();
+                continue;
+            }
             mReplayFailed = true;
             return false;
         }
         ReadOnlyBinaryStream stream(mChunkPackets[static_cast<size_t>(index)], false);
         if (!packet->read(stream) || !stream.ensureReadCompleted()) {
+            if (isCrossVersionMode()) {
+                recordDroppedPacket();
+                continue;
+            }
             mReplayFailed = true;
             return false;
         }
         auto const& levelChunk = static_cast<LevelChunkPacket const&>(*packet);
         if (levelChunkNeedsSubchunks(levelChunk) && !applyRequestModeLevelChunkData(levelChunk)) {
             auto const& pos = *levelChunk.mPos;
+            if (isCrossVersionMode()) {
+                getLogger().warn("Dropping replay chunk metadata restore at ({}, {})", pos.x, pos.z);
+                recordDroppedPacket();
+                continue;
+            }
             getLogger().error("Unable to restore replay chunk metadata at ({}, {})", pos.x, pos.z);
             mReplayFailed = true;
             return false;
@@ -925,11 +1007,14 @@ bool ReplaySession::finishChunkInjection() {
         // Block updates held behind a merged seek batch go on top of the data that just landed.
         if (!mSeekReleasedPackets.empty() && !releaseSeekPackets()) {
             mReplayFailed = true;
+            drainReaderDroppedFrames();
             return false;
         }
+        drainReaderDroppedFrames();
         return true;
     }
 
+    drainReaderDroppedFrames();
     return false;
 }
 
@@ -962,12 +1047,16 @@ void ReplaySession::compactPendingChunkInjectionQueue() {
     mChunkInjectionPlanPrepared = false;
 }
 
-void ReplaySession::handleLevelChunkCached(int index) {
+void ReplaySession::enqueueCachedChunkPacket(int index, bool levelChunk) {
     if (index < 0 || static_cast<size_t>(index) >= mChunkPackets.size()) {
-        mReplayFailed = true;
+        if (isCrossVersionMode()) {
+            recordDroppedPacket();
+        } else {
+            mReplayFailed = true;
+        }
         return;
     }
-    if (deferSeekChunk(index, true)) return;
+    if (deferSeekChunk(index, levelChunk)) return;
     if (!mChunkInjectionPending) {
         mChunkInjectionTicks     = 0;
         mChunkInjectionIdleTicks = 0;
@@ -976,28 +1065,125 @@ void ReplaySession::handleLevelChunkCached(int index) {
     } else {
         compactPendingChunkInjectionQueue();
     }
-    mPendingLevelChunkIndices.emplace_back(index);
+    if (levelChunk) mPendingLevelChunkIndices.emplace_back(index);
+    else mPendingSubChunkIndices.emplace_back(index);
     mChunkInjectionPending      = true;
     mChunkInjectionPlanPrepared = false;
 }
 
+void ReplaySession::handleLevelChunkCached(int index) {
+    if (isCrossVersionMode() && mUsingPersistentChunks) return;
+    enqueueCachedChunkPacket(index, true);
+}
+
 void ReplaySession::handleSubChunkCached(int index) {
+    if (isCrossVersionMode() && mUsingPersistentChunks) return;
+    enqueueCachedChunkPacket(index, false);
+}
+
+void ReplaySession::handlePersistentChunkCached(PlaybackBuffer& data) {
+    int const index = data.getVarInt().value();
+    if (!isCrossVersionMode()) return;
+
     if (index < 0 || static_cast<size_t>(index) >= mChunkPackets.size()) {
-        mReplayFailed = true;
+        recordDroppedFrames();
         return;
     }
-    if (deferSeekChunk(index, false)) return;
-    if (!mChunkInjectionPending) {
-        mChunkInjectionTicks     = 0;
-        mChunkInjectionIdleTicks = 0;
-        mCenterChunksReady       = false;
-        mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
-    } else {
-        compactPendingChunkInjectionQueue();
+
+    try {
+        auto col = core::format::decodePersistentChunkColumn(mChunkPackets[static_cast<size_t>(index)]);
+        if (!col) {
+            recordDroppedFrames();
+            return;
+        }
+
+        auto levelBase = MinecraftPackets::createPacket(MinecraftPacketIds::FullChunkData);
+        if (!levelBase || levelBase->getId() != MinecraftPacketIds::FullChunkData) {
+            recordDroppedFrames();
+            return;
+        }
+        auto& level           = static_cast<LevelChunkPacket&>(*levelBase);
+        level.mPos            = ChunkPos{col->chunkX, col->chunkZ};
+        level.mDimensionId    = DimensionType{col->dimensionId};
+        level.mCacheEnabled   = false;
+        level.mSubChunksCount = 0;
+        [](auto& pkt) {
+            if constexpr (requires { pkt.mClientNeedsToRequestSubchunks; }) {
+                pkt.mClientNeedsToRequestSubchunks = true;
+            }
+        }(level);
+        level.mClientRequestSubChunkLimit = -1;
+        level.mCacheMetadata->clear();
+        level.mSerializedChunk = col->biomesAndBorders;
+
+        BinaryStream levelStream;
+        level.write(levelStream);
+        int const levelIndex =
+            cacheInlineChunkPacket(MinecraftPacketIds::FullChunkData, std::move(levelStream.mBuffer));
+        enqueueCachedChunkPacket(levelIndex, true);
+
+        if (!col->subChunks.empty()) {
+            auto subBase = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
+            if (!subBase || subBase->getId() != MinecraftPacketIds::SubChunkPacket) {
+                recordDroppedFrames();
+                return;
+            }
+            auto& subChunkPacket          = static_cast<SubChunkPacket&>(*subBase);
+            subChunkPacket.mCacheEnabled  = false;
+            subChunkPacket.mDimensionType = DimensionType{col->dimensionId};
+            subChunkPacket.mCenterPos     = SubChunkPos{col->chunkX, col->minimumSubChunkY, col->chunkZ};
+            subChunkPacket.mSubChunkData->clear();
+            subChunkPacket.mSubChunkData->reserve(col->subChunks.size());
+
+            for (auto const& persistentSub : col->subChunks) {
+                SubChunkPacket::SubChunkPosOffset offset{};
+                offset.mX = static_cast<schar>(persistentSub.offsetX);
+                offset.mY = static_cast<schar>(persistentSub.offsetY);
+                offset.mZ = static_cast<schar>(persistentSub.offsetZ);
+                auto const result = persistentSub.allAir
+                                      ? SubChunkPacket::SubChunkRequestResult::SuccessAllAir
+                                      : SubChunkPacket::SubChunkRequestResult::Success;
+                subChunkPacket.mSubChunkData->emplace_back(offset, result);
+                auto& entry               = subChunkPacket.mSubChunkData->back();
+                entry.mSerializedSubChunk = persistentSub.serializedSubChunk;
+                [](auto& d) {
+                    if constexpr (requires { d.mBlobId->reset(); }) {
+                        d.mBlobId = std::nullopt;
+                    } else {
+                        d.mBlobId = 0;
+                    }
+                }(entry);
+
+                auto& hm                = *entry.mHeightMapData;
+                hm.mRenderHeightMapType = SubChunkPacket::HeightMapDataType::NoData;
+                if (persistentSub.heightMapType == 1 && persistentSub.heightMapBytes.size() == 256) {
+                    hm.mHeightMapType = SubChunkPacket::HeightMapDataType::HasData;
+                    std::array<std::array<schar, 16>, 16> hmArray{};
+                    std::memcpy(hmArray.data(), persistentSub.heightMapBytes.data(), 256);
+                    hm.mSubchunkHeightMap = hmArray;
+                } else {
+                    hm.mHeightMapType = static_cast<SubChunkPacket::HeightMapDataType>(persistentSub.heightMapType);
+                    [](auto& mapField) {
+                        if constexpr (requires { mapField->reset(); }) {
+                            mapField->reset();
+                        }
+                    }(hm.mSubchunkHeightMap);
+                }
+            }
+
+            BinaryStream subChunkStream;
+            subChunkPacket.write(subChunkStream);
+            int const subIndex =
+                cacheInlineChunkPacket(MinecraftPacketIds::SubChunkPacket, std::move(subChunkStream.mBuffer));
+            enqueueCachedChunkPacket(subIndex, false);
+        }
+    } catch (std::exception const& exception) {
+        getLogger().warn("Dropping persistent chunk {} in cross-version mode: {}", index, exception.what());
+        recordDroppedFrames();
+    } catch (...) {
+        getLogger().warn("Dropping persistent chunk {} in cross-version mode", index);
+        recordDroppedFrames();
     }
-    mPendingSubChunkIndices.emplace_back(index);
-    mChunkInjectionPending      = true;
-    mChunkInjectionPlanPrepared = false;
 }
 
 // Each timeline batch stops catch-up until the client finishes loading it, and a seek crosses many batches that
@@ -1025,10 +1211,22 @@ bool ReplaySession::deferSeekChunk(int index, bool levelChunk) {
     auto packet = MinecraftPackets::createPacket(
         levelChunk ? MinecraftPacketIds::FullChunkData : MinecraftPacketIds::SubChunkPacket
     );
-    if (!packet) return false;
+    if (!packet) {
+        if (isCrossVersionMode()) {
+            recordDroppedPacket();
+            return true;
+        }
+        return false;
+    }
     ReadOnlyBinaryStream stream(mChunkPackets[static_cast<size_t>(index)], false);
     // The normal path reports packets that do not decode.
-    if (!packet->read(stream) || !stream.ensureReadCompleted() || !packet->mHandler) return false;
+    if (!packet->read(stream) || !stream.ensureReadCompleted() || !packet->mHandler) {
+        if (isCrossVersionMode()) {
+            recordDroppedPacket();
+            return true;
+        }
+        return false;
+    }
 
     auto const sequence = ++mSeekDeferredSequence;
     if (levelChunk) {
@@ -1165,17 +1363,29 @@ void ReplaySession::flushSeekChunks() {
         if (superseded == successful) continue;
         auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
         if (!packet) {
+            if (isCrossVersionMode()) {
+                recordDroppedPacket();
+                continue;
+            }
             mReplayFailed = true;
             return;
         }
         ReadOnlyBinaryStream stream(mChunkPackets[static_cast<size_t>(deferred.index)], false);
         if (!packet->read(stream) || !stream.ensureReadCompleted()) {
+            if (isCrossVersionMode()) {
+                recordDroppedPacket();
+                continue;
+            }
             mReplayFailed = true;
             return;
         }
         auto& subChunk = static_cast<SubChunkPacket&>(*packet);
         auto& entries  = *subChunk.mSubChunkData;
         if (entries.size() != deferred.entries.size()) {
+            if (isCrossVersionMode()) {
+                recordDroppedPacket();
+                continue;
+            }
             mReplayFailed = true;
             return;
         }
@@ -1499,7 +1709,40 @@ bool ReplaySession::injectChunkPacket(std::string_view payload, MinecraftPacketI
 
     mInjectingPacket.store(packet.get(), std::memory_order_release);
     InjectionReset reset{mInjectingPacket};
-    packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
+    if (isCrossVersionMode()) {
+        try {
+            packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
+        } catch (std::exception const& exception) {
+            getLogger().warn(
+                "Replay chunk packet {} handler failed in cross-version mode: {}",
+                static_cast<int>(packetId),
+                exception.what()
+            );
+            if (packetId == MinecraftPacketIds::FullChunkData) {
+                auto const&      pos = *static_cast<LevelChunkPacket const&>(*packet).mPos;
+                std::scoped_lock lock(mPendingLevelChunksMutex);
+                if (auto const it = mPendingLevelChunks.find(pos); it != mPendingLevelChunks.end()) {
+                    mPendingLevelChunks.erase(it);
+                }
+            }
+            return false;
+        } catch (...) {
+            getLogger().warn(
+                "Replay chunk packet {} handler failed in cross-version mode",
+                static_cast<int>(packetId)
+            );
+            if (packetId == MinecraftPacketIds::FullChunkData) {
+                auto const&      pos = *static_cast<LevelChunkPacket const&>(*packet).mPos;
+                std::scoped_lock lock(mPendingLevelChunksMutex);
+                if (auto const it = mPendingLevelChunks.find(pos); it != mPendingLevelChunks.end()) {
+                    mPendingLevelChunks.erase(it);
+                }
+            }
+            return false;
+        }
+    } else {
+        packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
+    }
     if (packetId == MinecraftPacketIds::FullChunkData) {
         ++mInjectedLevelChunks;
     } else {

@@ -222,32 +222,51 @@ bool AsyncReplaySaver::writeConfigurationPackets(std::vector<PlaybackSerializedG
     return false;
 }
 
+int AsyncReplaySaver::cacheChunkPayload(int32_t cacheKeyId, std::string_view payload) {
+    int  index             = -1;
+    auto cachedChunkPacket = CachedChunkPacket(cacheKeyId, payload, -1);
+    bool add               = true;
+
+    std::vector<CachedChunkPacket>& cached = mCachedChunkPackets[cachedChunkPacket.mLongHashCode];
+    for (const auto& existingChunkPacket : cached) {
+        if (cachedChunkPacket == existingChunkPacket) {
+            add   = false;
+            index = existingChunkPacket.mIndex;
+            break;
+        }
+    }
+
+    if (add) {
+        index = mTotalWrittenChunkPackets;
+        ++mTotalWrittenChunkPackets;
+
+        int cacheIndex = index / CHUNK_CACHE_SIZE;
+        if (mCurrentChunkCacheIndex >= 0 && cacheIndex != mCurrentChunkCacheIndex) {
+            flushCurrentChunkCacheFile();
+        }
+        mCurrentChunkCacheIndex = cacheIndex;
+
+        uint64_t startWriterIndex = mChunkCacheOutput.getWritePointer();
+        mChunkCacheOutput.writeUnsignedInt(0, nullptr, nullptr);
+
+        mChunkCacheOutput.write(payload.data(), payload.size());
+        uint64_t endWriterIndex = mChunkCacheOutput.getWritePointer();
+
+        uint32_t size = static_cast<uint32_t>(endWriterIndex - startWriterIndex) - 4;
+        mChunkCacheOutput.writeAt(startWriterIndex, size);
+
+        cachedChunkPacket.mIndex = index;
+        cached.push_back(cachedChunkPacket);
+    }
+
+    return index;
+}
+
 bool AsyncReplaySaver::writeGamePackets(std::vector<GamePacket> packets) {
     try {
         auto sharedPackets = std::make_shared<std::vector<GamePacket>>(std::move(packets));
 
         return submit([packets = std::move(sharedPackets), this](ReplayWriter& writer) {
-            auto writePacketToCache = [this](std::string_view payload) {
-                int index = mTotalWrittenChunkPackets;
-                ++mTotalWrittenChunkPackets;
-
-                int cacheIndex = index / CHUNK_CACHE_SIZE;
-                if (mCurrentChunkCacheIndex >= 0 && cacheIndex != mCurrentChunkCacheIndex) {
-                    flushCurrentChunkCacheFile();
-                }
-                mCurrentChunkCacheIndex = cacheIndex;
-
-                uint64_t startWriterIndex = mChunkCacheOutput.getWritePointer();
-                mChunkCacheOutput.writeUnsignedInt(0, nullptr, nullptr);
-
-                mChunkCacheOutput.write(payload.data(), payload.size());
-                uint64_t endWriterIndex = mChunkCacheOutput.getWritePointer();
-
-                uint32_t size = static_cast<uint32_t>(endWriterIndex - startWriterIndex) - 4;
-                mChunkCacheOutput.writeAt(startWriterIndex, size);
-                return index;
-            };
-
             for (auto const& packet : *packets) {
                 BinaryStream     serialized;
                 int32_t          packetId;
@@ -279,26 +298,7 @@ bool AsyncReplaySaver::writeGamePackets(std::vector<GamePacket> packets) {
                     continue;
                 }
 
-                int  index             = -1;
-                auto cachedChunkPacket = CachedChunkPacket(packetId, payload, -1);
-                bool add               = true;
-
-                std::vector<CachedChunkPacket>& cached = mCachedChunkPackets[cachedChunkPacket.mLongHashCode];
-                for (const auto& existingChunkPacket : cached) {
-                    if (cachedChunkPacket == existingChunkPacket) {
-                        add   = false;
-                        index = existingChunkPacket.mIndex;
-                        break;
-                    }
-                }
-
-                if (add) {
-                    index = writePacketToCache(payload);
-
-                    cachedChunkPacket.mIndex = index;
-                    cached.push_back(cachedChunkPacket);
-                }
-
+                int const index = cacheChunkPayload(packetId, payload);
                 writer.startAction(*action);
                 writer.mStream.writeVarInt(index, nullptr, nullptr);
                 writer.finishAction(*action);
@@ -310,6 +310,60 @@ bool AsyncReplaySaver::writeGamePackets(std::vector<GamePacket> packets) {
         recordError("Failed to prepare replay packets for writing: unknown error");
     }
     return false;
+}
+
+void AsyncReplaySaver::writePersistentChunks(std::vector<std::string> persistentChunks) {
+    if (persistentChunks.empty()) return;
+
+    try {
+        auto sharedChunks = std::make_shared<std::vector<std::string>>(std::move(persistentChunks));
+
+        submit([chunks = std::move(sharedChunks), this](ReplayWriter& writer) {
+            constexpr int32_t PersistentChunkCacheKeyId = -static_cast<int32_t>(ActionId::PersistentChunkCached);
+            for (auto const& payload : *chunks) {
+                int const index = cacheChunkPayload(PersistentChunkCacheKeyId, payload);
+                writer.startAction(ActionId::PersistentChunkCached);
+                writer.mStream.writeVarInt(index, nullptr, nullptr);
+                writer.finishAction(ActionId::PersistentChunkCached);
+            }
+        });
+    } catch (std::exception const& exception) {
+        recordError("Failed to prepare persistent chunks for writing: " + std::string(exception.what()));
+    } catch (...) {
+        recordError("Failed to prepare persistent chunks for writing: unknown error");
+    }
+}
+
+void AsyncReplaySaver::writePersistentBlockUpdates(core::format::PersistentBlockUpdates updates) {
+    try {
+        auto sharedUpdates = std::make_shared<core::format::PersistentBlockUpdates>(std::move(updates));
+
+        submit([updates = std::move(sharedUpdates)](ReplayWriter& writer) {
+            writer.startAction(ActionId::PersistentBlockUpdate);
+            core::format::writePersistentBlockUpdates(writer.mStream, *updates);
+            writer.finishAction(ActionId::PersistentBlockUpdate);
+        });
+    } catch (std::exception const& exception) {
+        recordError("Failed to prepare persistent block updates for writing: " + std::string(exception.what()));
+    } catch (...) {
+        recordError("Failed to prepare persistent block updates for writing: unknown error");
+    }
+}
+
+void AsyncReplaySaver::writePersistentItemUpdates(core::format::PersistentItemUpdates updates) {
+    try {
+        auto sharedUpdates = std::make_shared<core::format::PersistentItemUpdates>(std::move(updates));
+
+        submit([updates = std::move(sharedUpdates)](ReplayWriter& writer) {
+            writer.startAction(ActionId::PersistentItemUpdate);
+            core::format::writePersistentItemUpdates(writer.mStream, *updates);
+            writer.finishAction(ActionId::PersistentItemUpdate);
+        });
+    } catch (std::exception const& exception) {
+        recordError("Failed to prepare persistent item updates for writing: " + std::string(exception.what()));
+    } catch (...) {
+        recordError("Failed to prepare persistent item updates for writing: unknown error");
+    }
 }
 
 void AsyncReplaySaver::flushCurrentChunkCacheFile() {

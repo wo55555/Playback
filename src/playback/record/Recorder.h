@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/format/ReplayCompatibility.h"
 #include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/packet/PlaybackSetEquipmentPacket.h"
@@ -99,15 +101,18 @@ struct PlaybackMeta {
     int         totalTicks = 0;
     std::string gameVersion;
     int         protocolVersion{0};
+    int         storageVersion{0};
 
     utils::container::LinkedHashMap<std::string, PlaybackChunkMeta> chunks;
 
     static PlaybackMeta       fromJson(std::string_view json);
     [[nodiscard]] std::string toJson() const;
 
-    [[nodiscard]] static std::string currentGameVersion();
-    [[nodiscard]] static int         currentProtocolVersion();
-    [[nodiscard]] bool               isCompatibleWithRuntime() const;
+    [[nodiscard]] static std::string                    currentGameVersion();
+    [[nodiscard]] static int                            currentProtocolVersion();
+    [[nodiscard]] core::format::ReplayVersionInfo       versionInfo() const;
+    [[nodiscard]] core::format::ReplayCompatibilityMode compatibilityWithRuntime() const;
+    [[nodiscard]] bool                                  isCompatibleWithRuntime() const;
 };
 
 // Identity assigned to the synthetic recorded-local-player entity, shared with ReplaySession so
@@ -147,6 +152,7 @@ private:
         uint64_t                          chunkFingerprint{};
         std::shared_ptr<LevelChunkPacket> levelChunk;
         std::shared_ptr<SubChunkPacket>   subChunk;
+        std::string                       persistentChunk;
     };
     struct SnapshotColumn {
         ChunkPos                    pos;
@@ -158,6 +164,7 @@ private:
     struct SnapshotColumnResult {
         std::shared_ptr<LevelChunkPacket> levelChunk;
         std::shared_ptr<SubChunkPacket>   subChunk;
+        std::string                       persistentChunk;
         // Read before serializing, so a change that lands during serialization shows up as a mismatch.
         uint64_t    subChunkFingerprint{};
         uint64_t    chunkFingerprint{};
@@ -211,6 +218,7 @@ private:
 
     std::vector<std::shared_ptr<LevelChunkPacket>> mSnapshotLevelChunks;
     std::vector<std::shared_ptr<SubChunkPacket>>   mSnapshotSubChunks;
+    std::vector<std::string>                       mSnapshotPersistentChunks;
     std::vector<PlaybackSerializedGamePacket>      mSnapshotConfigurationPackets;
     std::vector<PlaybackSerializedGamePacket>      mSnapshotEntityPackets;
     std::optional<std::string>                     mSnapshotLocalPlayerPayload;
@@ -236,6 +244,10 @@ private:
     std::vector<PlaybackSerializedGamePacket> mPendingGamePackets;
     // One entry per DeferredChunkPacketId slot in mPendingGamePackets, in the same order.
     std::vector<DeferredCompletedChunk>                       mDeferredCompletedChunks;
+    std::vector<std::string>                                  mPendingPersistentChunks;
+    std::vector<core::format::PersistentBlockUpdateEntry>     mPendingPersistentBlockUpdates;
+    std::optional<int32_t>                                    mPendingPersistentBlockDimension;
+    std::vector<core::format::PersistentItemUpdateEntry>      mPendingPersistentItemUpdates;
     mutable std::mutex                                        mPendingGamePacketsMutex;
     std::unordered_map<int32_t, std::unordered_set<ChunkPos>> mPendingPortableChunks;
     std::mutex                                                mPendingPortableChunksMutex;
@@ -449,7 +461,16 @@ private:
         Block const&                  air,
         SaveContext const&            saveContext,
         std::string&                  levelChunkPayload,
-        std::string&                  subChunkPayload
+        std::string&                  subChunkPayload,
+        std::string&                  persistentChunkPayload
+    );
+
+    [[nodiscard]] static std::string encodePersistentColumnFromPackets(
+        ChunkPos const&         pos,
+        int32_t                 dimensionId,
+        int                     minimumSubChunkY,
+        LevelChunkPacket const& levelPacket,
+        SubChunkPacket const&   subChunkPacket
     );
 
 public:

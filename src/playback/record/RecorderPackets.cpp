@@ -1,6 +1,8 @@
 #include "RecorderInternal.h"
 
 #include "playback/game/compat/DimensionCompat.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/generated/SdkExports.h"
 #include "playback/packet/PacketLifecycle.h"
 
 #include "ll/api/service/Bedrock.h"
@@ -10,6 +12,7 @@
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
+#include "mc/deps/nbt/CompoundTag.h"
 #include "mc/network/MinecraftPacketIds.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/Packet.h"
@@ -47,9 +50,12 @@
 #include "mc/network/packet/UpdateSubChunkBlocksPacket.h"
 #include "mc/network/packet/UpdateSubChunkNetworkBlockInfo.h"
 #include "mc/util/VarIntDataOutput.h"
+#include "mc/world/ContainerID.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/ActorLink.h"
 #include "mc/world/actor/player/PlayerListEntry.h"
+#include "mc/world/item/ItemStack.h"
+#include "mc/world/item/NetworkItemStackDescriptor.h"
 #include "mc/world/item/SaveContextFactory.h"
 #include "mc/world/level/BlockPalette.h"
 #include "mc/world/level/Level.h"
@@ -61,6 +67,7 @@
 #include "mc/world/level/dimension/Dimension.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <limits>
 #include <memory>
@@ -238,6 +245,174 @@ bool referencesRecordedPlayer(
         return unique(static_cast<UpdatePlayerGameTypePacket const&>(packet).mTargetPlayer);
     default:
         return true;
+    }
+}
+
+ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette) {
+#if PLAYBACK_SDK_HAS_MC_ITEM_STACK_FROM_DESCRIPTOR
+    return ItemStack::fromDescriptor(descriptor, palette, true);
+#else
+    static auto const getItemStack =
+        game::sym::resolveMember<ItemStack (NetworkItemStackDescriptor::*)(BlockPalette const&) const>(
+            game::sym::keys::NetworkItemStackDescriptorGetItemStack
+        );
+    return getItemStack ? (descriptor.*getItemStack)(palette) : ItemStack{};
+#endif
+}
+
+void saveItemNbt(ItemStack const& item, SaveContext const& saveContext, bool& outWasNonEmpty, std::string& outNbt) {
+    outNbt.clear();
+    if (item.isNull() || !static_cast<bool>(item)) {
+        outWasNonEmpty = false;
+        return;
+    }
+    auto tag = item.save(saveContext);
+    if (!tag) {
+        outWasNonEmpty = false;
+        return;
+    }
+    outNbt         = tag->toBinaryNbt(true);
+    outWasNonEmpty = !outNbt.empty();
+}
+
+void appendPersistentBlockUpdates(
+    Packet const&                                        packet,
+    BlockPalette const&                                  palette,
+    std::vector<core::format::PersistentBlockUpdateEntry>& entries
+) {
+    auto appendBlock = [&](BlockPos const& pos, uint32_t layer, uint runtimeId) {
+        auto const& block    = palette.getBlock(runtimeId);
+        auto        blockNbt = block.mSerializationId->toBinaryNbt(true);
+        if (blockNbt.empty()) return;
+        core::format::PersistentBlockUpdateEntry entry;
+        entry.x        = pos.x;
+        entry.y        = pos.y;
+        entry.z        = pos.z;
+        entry.layer    = layer;
+        entry.blockNbt = std::move(blockNbt);
+        entries.push_back(std::move(entry));
+    };
+
+    switch (packet.getId()) {
+    case MinecraftPacketIds::UpdateBlock: {
+        auto const& update = static_cast<UpdateBlockPacket const&>(packet);
+        appendBlock(*update.mPos, static_cast<uint32_t>(update.mLayer), static_cast<uint>(update.mRuntimeId));
+        break;
+    }
+    case MinecraftPacketIds::UpdateBlockSynced: {
+        auto const& update = static_cast<UpdateBlockSyncedPacket const&>(packet);
+        appendBlock(*update.mPos, static_cast<uint32_t>(update.mLayer), static_cast<uint>(update.mRuntimeId));
+        break;
+    }
+    case MinecraftPacketIds::UpdateSubChunkBlocks: {
+        auto const& changed = *static_cast<UpdateSubChunkBlocksPacket const&>(packet).mBlocksChanged;
+        for (auto const& info : *changed.mStandards) {
+            appendBlock(*info.mPos, 0u, static_cast<uint>(info.mRuntimeId));
+        }
+        for (auto const& info : *changed.mExtras) {
+            appendBlock(*info.mPos, 1u, static_cast<uint>(info.mRuntimeId));
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void appendPersistentItemUpdates(
+    Packet const&                                       packet,
+    Level&                                              level,
+    Player const*                                       localPlayer,
+    std::optional<ActorUniqueID> const&                 recordedLocalId,
+    std::optional<ActorRuntimeID> const&                recordedLocalRuntimeId,
+    std::vector<core::format::PersistentItemUpdateEntry>& entries
+) {
+    auto const packetId = packet.getId();
+    if (packetId != MinecraftPacketIds::PlayerEquipment && packetId != MinecraftPacketIds::MobArmorEquipment) {
+        return;
+    }
+
+    auto saveContext = SaveContextFactory::createCloneSaveContext();
+    if (!saveContext) return;
+
+    auto resolveIdentity = [&](ActorRuntimeID runtimeId, int64_t& outUniqueId, uint64_t& outRuntimeId) {
+        auto const* actor = level.getRuntimeEntity(runtimeId, false);
+        bool const  isLocalPlayer =
+            (localPlayer && (actor == localPlayer || runtimeId.rawID == localPlayer->getRuntimeID().rawID))
+            || (recordedLocalRuntimeId && runtimeId.rawID == recordedLocalRuntimeId->rawID);
+        if (isLocalPlayer) {
+            outUniqueId  = recordedLocalId ? recordedLocalId->rawID : RecordedPlayerUniqueIdValue;
+            outRuntimeId = recordedLocalRuntimeId ? recordedLocalRuntimeId->rawID : RecordedPlayerRuntimeIdValue;
+        } else {
+            outUniqueId  = actor ? actor->getOrCreateUniqueID().rawID : 0;
+            outRuntimeId = runtimeId.rawID;
+        }
+        return isLocalPlayer;
+    };
+
+    auto emitEntry = [&](int64_t                                uniqueId,
+                         uint64_t                               runtimeId,
+                         core::format::PersistentItemSlotKind   slot,
+                         ItemStack const&                       item) {
+        core::format::PersistentItemUpdateEntry entry;
+        entry.actorUniqueId  = uniqueId;
+        entry.actorRuntimeId = runtimeId;
+        entry.slot           = slot;
+        saveItemNbt(item, *saveContext, entry.wasNonEmpty, entry.itemNbt);
+        entries.push_back(std::move(entry));
+    };
+
+    if (packetId == MinecraftPacketIds::PlayerEquipment) {
+        auto const&                          equipment = static_cast<MobEquipmentPacket const&>(packet);
+        core::format::PersistentItemSlotKind slotKind;
+        if (equipment.mContainerId == ContainerID::Inventory) {
+            slotKind = core::format::PersistentItemSlotKind::MainHand;
+        } else if (equipment.mContainerId == ContainerID::Offhand) {
+            slotKind = core::format::PersistentItemSlotKind::Offhand;
+        } else {
+            return;
+        }
+
+        int64_t    uniqueId  = 0;
+        uint64_t   runtimeId = 0;
+        bool const isLocal   = resolveIdentity(*equipment.mRuntimeId, uniqueId, runtimeId);
+        if (isLocal && localPlayer) {
+            ItemStack const& item = slotKind == core::format::PersistentItemSlotKind::MainHand
+                                      ? localPlayer->getCarriedItem()
+                                      : localPlayer->getOffhandSlot();
+            emitEntry(uniqueId, runtimeId, slotKind, item);
+        } else {
+            ItemStack const item = itemFromDescriptor(*equipment.mItem, level.getBlockPalette());
+            emitEntry(uniqueId, runtimeId, slotKind, item);
+        }
+        return;
+    }
+
+    auto const& armor     = static_cast<MobArmorEquipmentPacket const&>(packet);
+    int64_t     uniqueId  = 0;
+    uint64_t    runtimeId = 0;
+    bool const  isLocal   = resolveIdentity(*armor.mRuntimeId, uniqueId, runtimeId);
+
+    struct ArmorSlotMapping {
+        core::format::PersistentItemSlotKind persistentSlot;
+        SharedTypes::Legacy::EquipmentSlot   actorSlot;
+        NetworkItemStackDescriptor const*    descriptor;
+    };
+    std::array<ArmorSlotMapping, 5> const slots{{
+        {core::format::PersistentItemSlotKind::ArmorHead,  SharedTypes::Legacy::EquipmentSlot::Head,  &*armor.mHead },
+        {core::format::PersistentItemSlotKind::ArmorChest, SharedTypes::Legacy::EquipmentSlot::Torso, &*armor.mTorso},
+        {core::format::PersistentItemSlotKind::ArmorLegs,  SharedTypes::Legacy::EquipmentSlot::Legs,  &*armor.mLegs },
+        {core::format::PersistentItemSlotKind::ArmorFeet,  SharedTypes::Legacy::EquipmentSlot::Feet,  &*armor.mFeet },
+        {core::format::PersistentItemSlotKind::ArmorBody,  SharedTypes::Legacy::EquipmentSlot::Body,  &*armor.mBody },
+    }};
+
+    for (auto const& mapping : slots) {
+        if (isLocal && localPlayer) {
+            emitEntry(uniqueId, runtimeId, mapping.persistentSlot, localPlayer->getEquippedSlot(mapping.actorSlot));
+        } else {
+            ItemStack const item = itemFromDescriptor(*mapping.descriptor, level.getBlockPalette());
+            emitEntry(uniqueId, runtimeId, mapping.persistentSlot, item);
+        }
     }
 }
 
@@ -610,12 +785,69 @@ void Recorder::recordCompletedChunk(ChunkPos const& pos, Dimension const& dimens
     if (byDimension->second.empty()) mPendingPortableChunks.erase(byDimension);
 }
 
+std::string Recorder::encodePersistentColumnFromPackets(
+    ChunkPos const&         pos,
+    int32_t                 dimensionId,
+    int                     minimumSubChunkY,
+    LevelChunkPacket const& levelPacket,
+    SubChunkPacket const&   subChunkPacket
+) {
+    core::format::PersistentChunkColumn persistentCol;
+    persistentCol.chunkX           = pos.x;
+    persistentCol.chunkZ           = pos.z;
+    persistentCol.dimensionId      = dimensionId;
+    persistentCol.minimumSubChunkY = minimumSubChunkY;
+    persistentCol.biomesAndBorders = *levelPacket.mSerializedChunk;
+
+    auto const& subChunkData = *subChunkPacket.mSubChunkData;
+    persistentCol.subChunks.reserve(subChunkData.size());
+    for (auto const& data : subChunkData) {
+        core::format::PersistentSubChunkData persistentSub;
+        auto const&                          offset = *data.mSubChunkPosOffset;
+        persistentSub.offsetX = static_cast<int8_t>(offset.mX);
+        persistentSub.offsetY = static_cast<int8_t>(offset.mY);
+        persistentSub.offsetZ = static_cast<int8_t>(offset.mZ);
+        persistentSub.allAir  = static_cast<SubChunkPacket::SubChunkRequestResult const&>(data.mResult)
+                            == SubChunkPacket::SubChunkRequestResult::SuccessAllAir;
+
+        [&](auto const& serializedSub) {
+            if constexpr (requires { serializedSub.has_value(); }) {
+                if (serializedSub.has_value()) persistentSub.serializedSubChunk = *serializedSub;
+            } else {
+                persistentSub.serializedSubChunk = serializedSub;
+            }
+        }(*data.mSerializedSubChunk);
+
+        auto const& hm      = *data.mHeightMapData;
+        auto const  rawType = static_cast<int>(hm.mHeightMapType);
+        persistentSub.heightMapType =
+            (rawType >= 0 && rawType <= 3) ? static_cast<int8_t>(rawType) : static_cast<int8_t>(0);
+        if (persistentSub.heightMapType == 1) {
+            [&](auto const& hmValue) {
+                if constexpr (requires { hmValue.has_value(); }) {
+                    if (hmValue.has_value()) {
+                        persistentSub.heightMapBytes.assign(reinterpret_cast<char const*>(hmValue->data()), 256);
+                    } else {
+                        persistentSub.heightMapType = 0;
+                    }
+                } else {
+                    persistentSub.heightMapBytes.assign(reinterpret_cast<char const*>(hmValue.data()), 256);
+                }
+            }(*hm.mSubchunkHeightMap);
+        }
+        persistentCol.subChunks.push_back(std::move(persistentSub));
+    }
+
+    return core::format::encodePersistentChunkColumn(persistentCol);
+}
+
 bool Recorder::serializeDeferredCompletedChunk(
     DeferredCompletedChunk const& job,
     Block const&                  air,
     SaveContext const&            saveContext,
     std::string&                  levelChunkPayload,
-    std::string&                  subChunkPayload
+    std::string&                  subChunkPayload,
+    std::string&                  persistentChunkPayload
 ) {
     auto const& pos   = job.pos;
     auto const& chunk = *job.chunk;
@@ -702,6 +934,9 @@ bool Recorder::serializeDeferredCompletedChunk(
         chunk.populateHeightMapDataForSubChunkPacket(static_cast<short>(actualAbsoluteY), data);
     }
 
+    persistentChunkPayload =
+        encodePersistentColumnFromPackets(pos, job.dimensionId, job.minimumSubChunkY, level, subChunkPacket);
+
     BinaryStream levelStream;
     level.write(levelStream);
     levelChunkPayload = std::move(levelStream.mBuffer);
@@ -722,6 +957,7 @@ void Recorder::resolveDeferredCompletedChunks(
     struct Result {
         std::string levelChunk;
         std::string subChunk;
+        std::string persistentChunk;
         bool        ok{};
     };
     std::vector<Result> results(deferred.size());
@@ -739,8 +975,14 @@ void Recorder::resolveDeferredCompletedChunks(
                 auto const& job    = deferred[index];
                 auto&       result = results[index];
                 try {
-                    result.ok =
-                        serializeDeferredCompletedChunk(job, *air, *saveContext, result.levelChunk, result.subChunk);
+                    result.ok = serializeDeferredCompletedChunk(
+                        job,
+                        *air,
+                        *saveContext,
+                        result.levelChunk,
+                        result.subChunk,
+                        result.persistentChunk
+                    );
                 } catch (std::exception const& exception) {
                     detail::getRecorderLogger()
                         .warn("Unable to capture completed chunk ({}, {}): {}", job.pos.x, job.pos.z, exception.what());
@@ -755,7 +997,9 @@ void Recorder::resolveDeferredCompletedChunks(
 
     // Expand each reserved slot in place, deduplicating the way recordGamePacket would have when the column completed.
     std::vector<PlaybackSerializedGamePacket> expanded;
+    std::vector<std::string>                  persistentChunks;
     expanded.reserve(pending.size() + deferred.size());
+    persistentChunks.reserve(deferred.size());
     uint64_t levelChunkCount = 0;
     uint64_t subChunkCount   = 0;
     auto     append          = [&expanded](int32_t packetId, std::string&& payload) {
@@ -789,12 +1033,18 @@ void Recorder::resolveDeferredCompletedChunks(
             && append(static_cast<int32_t>(MinecraftPacketIds::SubChunkPacket), std::move(result.subChunk))) {
             ++subChunkCount;
         }
+        if (!result.persistentChunk.empty()) {
+            persistentChunks.push_back(std::move(result.persistentChunk));
+        }
     }
     pending = std::move(expanded);
 
     std::scoped_lock lock(mPendingGamePacketsMutex);
     mRecordedGamePacketCounts[static_cast<int32_t>(MinecraftPacketIds::FullChunkData)]  += levelChunkCount;
     mRecordedGamePacketCounts[static_cast<int32_t>(MinecraftPacketIds::SubChunkPacket)] += subChunkCount;
+    for (auto& chunk : persistentChunks) {
+        mPendingPersistentChunks.push_back(std::move(chunk));
+    }
 }
 
 void Recorder::recordLevelChunkPacket(LevelChunkPacket const& packet, std::string_view payload) {
@@ -881,8 +1131,15 @@ void Recorder::resetSnapshotColumnCache() {
     mSnapshotColumnCache.clear();
     mSnapshotColumnCacheDimension.reset();
     mSnapshotCarriedDirtyColumns.clear();
-    std::scoped_lock lock(mSnapshotDirtyColumnsMutex);
-    mSnapshotDirtyColumns.clear();
+    {
+        std::scoped_lock lock(mSnapshotDirtyColumnsMutex);
+        mSnapshotDirtyColumns.clear();
+    }
+    std::scoped_lock pendingLock(mPendingGamePacketsMutex);
+    mPendingPersistentChunks.clear();
+    mPendingPersistentBlockUpdates.clear();
+    mPendingPersistentBlockDimension.reset();
+    mPendingPersistentItemUpdates.clear();
 }
 
 void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) {
@@ -974,6 +1231,50 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
         auto  clientInstance = ll::service::getClientInstance();
         auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
 
+        std::vector<core::format::PersistentBlockUpdateEntry> persistentBlockEntries;
+        std::optional<int32_t>                                persistentBlockDimension;
+        std::vector<core::format::PersistentItemUpdateEntry>  persistentItemEntries;
+        try {
+            auto  level    = ll::service::getMultiPlayerLevel();
+            auto* levelPtr = level ? &*level : (localPlayer ? &localPlayer->getLevel() : nullptr);
+            if (levelPtr) {
+                if (packetCarriesBlockNetworkIds(packetId)) {
+                    appendPersistentBlockUpdates(packet, levelPtr->getBlockPalette(), persistentBlockEntries);
+                    if (!persistentBlockEntries.empty()) {
+                        if (localPlayer) {
+                            persistentBlockDimension = game::compat::dimensionIdValue(localPlayer->getDimensionId());
+                        } else if (mRecordingDimension) {
+                            persistentBlockDimension = game::compat::dimensionIdValue(*mRecordingDimension);
+                        } else {
+                            persistentBlockDimension = 0;
+                        }
+                    }
+                } else if (packetId == MinecraftPacketIds::PlayerEquipment
+                           || packetId == MinecraftPacketIds::MobArmorEquipment) {
+                    appendPersistentItemUpdates(
+                        packet,
+                        *levelPtr,
+                        localPlayer,
+                        mRecordedLocalPlayerId,
+                        mRecordedLocalPlayerRuntimeId,
+                        persistentItemEntries
+                    );
+                }
+            }
+        } catch (std::exception const& exception) {
+            detail::getRecorderLogger().warn(
+                "Unable to capture persistent update for {}: {}",
+                packet.getName(),
+                exception.what()
+            );
+            persistentBlockEntries.clear();
+            persistentItemEntries.clear();
+        } catch (...) {
+            detail::getRecorderLogger().warn("Unable to capture persistent update for {}", packet.getName());
+            persistentBlockEntries.clear();
+            persistentItemEntries.clear();
+        }
+
         if (packetCarriesBlockNetworkIds(packetId)) {
             auto level = ll::service::getMultiPlayerLevel();
             if (level && !level->blockNetworkIdsAreHashes()) {
@@ -1031,6 +1332,18 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
         mPendingGamePackets.push_back({static_cast<int32_t>(packetId), std::move(stream.mBuffer)});
         auto& recordedCount = mRecordedGamePacketCounts[static_cast<int32_t>(packetId)];
         ++recordedCount;
+        if (!persistentBlockEntries.empty() && persistentBlockDimension) {
+            if (mPendingPersistentBlockDimension && *mPendingPersistentBlockDimension != *persistentBlockDimension) {
+                mPendingPersistentBlockUpdates.clear();
+            }
+            mPendingPersistentBlockDimension = *persistentBlockDimension;
+            for (auto& entry : persistentBlockEntries) {
+                mPendingPersistentBlockUpdates.push_back(std::move(entry));
+            }
+        }
+        for (auto& entry : persistentItemEntries) {
+            mPendingPersistentItemUpdates.push_back(std::move(entry));
+        }
     } catch (std::exception const& exception) {
         detail::getRecorderLogger().error(
             "Unable to serialize incoming game packet {}: {}",

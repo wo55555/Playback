@@ -172,6 +172,7 @@ std::unique_ptr<AddPlayerPacket> createSnapshotAddPlayerPacket(Player& player) {
 void Recorder::resetChunkSnapshot() {
     mSnapshotLevelChunks.clear();
     mSnapshotSubChunks.clear();
+    mSnapshotPersistentChunks.clear();
     mSnapshotConfigurationPackets.clear();
     mSnapshotEntityPackets.clear();
     mSnapshotLocalPlayerPayload.reset();
@@ -389,9 +390,10 @@ void Recorder::serializeSnapshotColumns(SnapshotColumnsJob& job) {
                 reason = Reason::Chunk;
             }
             if (reason == Reason::Reuse) {
-                result.levelChunk = cached->levelChunk;
-                result.subChunk   = cached->subChunk;
-                result.done       = true;
+                result.levelChunk      = cached->levelChunk;
+                result.subChunk        = cached->subChunk;
+                result.persistentChunk = cached->persistentChunk;
+                result.done            = true;
                 continue;
             }
 
@@ -508,6 +510,14 @@ void Recorder::serializeSnapshotColumns(SnapshotColumnsJob& job) {
                     if (job.stopOnError) return;
                     continue;
                 }
+                stage                  = "encoding persistent chunk column";
+                result.persistentChunk = encodePersistentColumnFromPackets(
+                    pos,
+                    game::compat::dimensionIdValue(dimension),
+                    minimumSubChunkY,
+                    *level,
+                    *subChunkPacket
+                );
                 result.levelChunk = std::move(level);
                 if (!subChunkPacket->mSubChunkData->empty()) {
                     result.subChunk = std::move(subChunkPacket);
@@ -593,7 +603,8 @@ Recorder::SnapshotCaptureResult Recorder::beginSnapshotFinalPass() {
                 result.subChunkFingerprint,
                 result.chunkFingerprint,
                 result.levelChunk,
-                result.subChunk
+                result.subChunk,
+                result.persistentChunk
             }
         );
     }
@@ -693,9 +704,11 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
     // Distance order, so the snapshot layout does not depend on worker scheduling.
     std::vector<std::shared_ptr<LevelChunkPacket>>         levelChunks;
     std::vector<std::shared_ptr<SubChunkPacket>>           subChunkPackets;
+    std::vector<std::string>                               persistentChunks;
     std::unordered_map<ChunkPos, SnapshotColumnCacheEntry> nextColumnCache;
     levelChunks.reserve(numColumns);
     subChunkPackets.reserve(numColumns);
+    persistentChunks.reserve(numColumns);
     nextColumnCache.reserve(numColumns);
     for (size_t index = 0; index < numColumns; ++index) {
         auto& result = job.results[index];
@@ -706,11 +719,13 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
                 result.subChunkFingerprint,
                 result.chunkFingerprint,
                 result.levelChunk,
-                result.subChunk
+                result.subChunk,
+                result.persistentChunk
             }
         );
         levelChunks.emplace_back(std::move(result.levelChunk));
         if (result.subChunk) subChunkPackets.emplace_back(std::move(result.subChunk));
+        if (!result.persistentChunk.empty()) persistentChunks.emplace_back(std::move(result.persistentChunk));
     }
 
     auto        clientInstance = ll::service::getClientInstance();
@@ -1116,9 +1131,10 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         return SnapshotCaptureResult::Failed;
     }
 
-    mSnapshotLevelChunks   = std::move(levelChunks);
-    mSnapshotSubChunks     = std::move(subChunkPackets);
-    mSnapshotEntityPackets = std::move(entityPackets);
+    mSnapshotLevelChunks      = std::move(levelChunks);
+    mSnapshotSubChunks        = std::move(subChunkPackets);
+    mSnapshotPersistentChunks = std::move(persistentChunks);
+    mSnapshotEntityPackets    = std::move(entityPackets);
     {
         std::scoped_lock lock(mPendingGamePacketsMutex);
         mSnapshotConfigurationPackets = mConfigurationPackets;
