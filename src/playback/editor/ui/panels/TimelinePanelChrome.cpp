@@ -1070,18 +1070,10 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
     drawList->PushClipRect({listLeft, layout.camerasTop}, {listLeft + listW, layout.bodyBottom}, true);
     if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) mTrackDragCancelled = false;
 
-    auto const* selectedCamera       = ctx.selection.getAs<state::editing::model::SelectedCamera>();
-    auto const* selectedKeyframe     = ctx.selection.getAs<state::editing::model::SelectedKeyframe>();
-    auto const  selectedAudioTrackId = ctx.selection.selectedAudioTrackId();
-    auto const  selectedAudioClip    = ctx.selection.selectedAudioClip();
-    std::string selectedClipCameraId;
-    if (project) {
-        if (auto const* selectedClip = ctx.selection.getAs<state::editing::model::SelectedClip>()) {
-            if (auto const hit = state::editing::ClipOps::findClipWithCamera(*project, selectedClip->clipId)) {
-                selectedClipCameraId = hit.camera->id;
-            }
-        }
-    }
+    auto const* selectedCameraRow =
+        project ? state::editing::ClipOps::selectedCamera(*project, ctx.selection) : nullptr;
+    auto const selectedAudioTrackId = ctx.selection.selectedAudioTrackId();
+    auto const selectedAudioClip    = ctx.selection.selectedAudioClip();
     bool   openTrackMenu = false;
     ImVec2 trackMenuMin{};
     ImVec2 trackMenuMax{};
@@ -1129,10 +1121,7 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
                 ? (ctx.selection.isWeatherTrackSelected() || !ctx.selection.selectedWeatherKeyframes().empty())
             : isAudioRow ? ((selectedAudioTrackId && *selectedAudioTrackId == row.id)
                             || (selectedAudioClip && selectedAudioClip->trackId == row.id))
-                         : (!row.cameraId.empty()
-                            && ((selectedCamera && selectedCamera->cameraId == row.cameraId)
-                                || (selectedKeyframe && selectedKeyframe->trackId == row.cameraId)
-                                || (!selectedClipCameraId.empty() && selectedClipCameraId == row.cameraId)));
+                         : (!row.cameraId.empty() && selectedCameraRow && selectedCameraRow->id == row.cameraId);
 
         ImGui::SetCursorScreenPos({listLeft, rowY});
         ImGui::InvisibleButton(("##track-row-" + row.id).c_str(), {listW, row.height});
