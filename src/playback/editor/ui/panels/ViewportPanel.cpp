@@ -121,17 +121,18 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
 
     std::optional<PickedEntitySummary> best;
     double                             bestDepth = std::numeric_limits<double>::max();
+    float const                        pickSlack = std::max(kPickSlackPixels, ctx.tokens.entityPickSlackPx);
     for (auto const& entity : replay::ReplaySession::getInstance().replayEntities()) {
         // A screen rectangle from the feet and head points, widened to the box half width at that depth.
         auto const feet = project(entity.x, entity.y, entity.z);
         auto const head = project(entity.x, entity.y + entity.height, entity.z);
         if (!feet || !head) continue;
-        float const top    = std::min(feet->first.y, head->first.y);
-        float const bottom = std::max(feet->first.y, head->first.y);
-        float const halfW  = std::max(4.0f, (bottom - top) * 0.3f) + kPickSlackPixels;
+        float const top     = std::min(feet->first.y, head->first.y);
+        float const bottom  = std::max(feet->first.y, head->first.y);
+        float const halfW   = std::max(4.0f, (bottom - top) * 0.3f) + pickSlack;
         float const centerX = (feet->first.x + head->first.x) * 0.5f;
         if (mouse.x < centerX - halfW || mouse.x > centerX + halfW) continue;
-        if (mouse.y < top - kPickSlackPixels || mouse.y > bottom + kPickSlackPixels) continue;
+        if (mouse.y < top - pickSlack || mouse.y > bottom + pickSlack) continue;
         double const depth = std::min(feet->second, head->second);
         if (depth >= bestDepth) continue;
         bestDepth = depth;
@@ -278,11 +279,24 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
                 ctx.commands.resetThirdPersonOrbit();
             }
         }
+        if (ctx.gesture.pinchActive && ctx.gesture.pinchCenterX >= mVideoRect.min.x
+            && ctx.gesture.pinchCenterX <= mVideoRect.max.x && ctx.gesture.pinchCenterY >= mVideoRect.min.y
+            && ctx.gesture.pinchCenterY <= mVideoRect.max.y) {
+            ctx.commands.adjustThirdPersonOrbit(0.0f, 0.0f, (1.0f - ctx.gesture.pinchScaleDelta) * 5.0f);
+        }
     }
-    // Left click hands the mouse to the game (or orbits in 3P follow mode); right click picks whatever entity is under
-    // the cursor.
-    if (ctx.state.replayVisible && mGameTexture && ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-        mPickedEntity = pickEntityAt(ctx, ImGui::GetMousePos());
+    // Left click hands the mouse to the game (or orbits in 3P follow mode); right click or touch long-press picks
+    // whatever entity is under the pointer.
+    bool const longPressedVideo = ctx.gesture.longPressTriggered
+                               && ctx.gesture.longPressX >= mVideoRect.min.x
+                               && ctx.gesture.longPressX <= mVideoRect.max.x
+                               && ctx.gesture.longPressY >= mVideoRect.min.y
+                               && ctx.gesture.longPressY <= mVideoRect.max.y;
+    if (ctx.state.replayVisible && mGameTexture
+        && (ImGui::IsItemClicked(ImGuiMouseButton_Right) || longPressedVideo)) {
+        ImVec2 const pickPos =
+            longPressedVideo ? ImVec2{ctx.gesture.longPressX, ctx.gesture.longPressY} : ImGui::GetMousePos();
+        mPickedEntity = pickEntityAt(ctx, pickPos);
         ImGui::OpenPopup("##viewport-entity-menu");
     }
     drawEntityPickMenu(ctx);

@@ -138,6 +138,20 @@
             }
         },
         "refactorEditor": {
+            "compactShell": {
+                "exit": "Exit",
+                "properties": "Properties",
+                "export": "Export",
+                "settings": "Settings",
+                "showTimeline": "Show Timeline",
+                "hideTimeline": "Hide Timeline",
+                "addKeyframe": "Add Keyframe",
+                "splitClip": "Split Clip",
+                "undo": "Undo",
+                "redo": "Redo",
+                "orbitPad": "Orbit Camera",
+                "resetOrbit": "Reset Orbit"
+            },
             "menu": {
                 "file": "File",
                 "edit": "Edit",
@@ -970,6 +984,44 @@
                 "weatherSnow": "Snow",
                 "weatherThunder": "Thunder",
                 "weatherHint": "Overrides precipitation and sky darkness for this scene (preview and export)."
+            }
+        },
+        "settings": {
+            "ui": {
+                "scaleTier": {
+                    "description": "Adjust overall editor UI and text scaling."
+                },
+                "layoutPreference": "Layout Profile",
+                "layoutPreference.description": "Choose between the desktop workspace and the compact touch layout.",
+                "layoutPreference.auto": "Auto",
+                "layoutPreference.desktop": "Desktop",
+                "layoutPreference.compactTouch": "Compact Touch",
+                "simulatedInputMode": "Input Mode Simulation",
+                "simulatedInputMode.description": "Override the detected input device for testing touch or gamepad interactions.",
+                "simulatedInputMode.auto": "Auto",
+                "simulatedInputMode.mouseKeyboard": "Mouse & Keyboard",
+                "simulatedInputMode.touch": "Touch",
+                "simulatedInputMode.gamepad": "Gamepad",
+                "activeStateHint": "Active layout: {} · Input mode: {}"
+            },
+            "viewport": {
+                "infoOverlay": {
+                    "description": "Show camera coordinates, rotation, and FOV over the viewport."
+                }
+            },
+            "record": {
+                "embedServerPacks": "Embed Server Resource Packs",
+                "embedServerPacks.description": "Include server resource packs inside saved replay files.",
+                "localPlayerUpdatesPerSecond": "First-Person Update Rate",
+                "localPlayerUpdatesPerSecond.description": "How many times per second the local player's first-person view is sampled."
+            },
+            "audio": {
+                "previewMuted": {
+                    "description": "Mute all replay audio during editor preview."
+                },
+                "previewVolume": {
+                    "description": "Adjust editor preview audio volume."
+                }
             }
         }
     }

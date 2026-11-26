@@ -747,6 +747,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
 
     auto const*  selectedClip  = ctx.selection.getAs<state::editing::model::SelectedClip>();
     float const  keyRadius     = metrics::keyframeRadius();
+    float const  keyHitRadius  = std::max(keyRadius, ctx.tokens.keyframeHitRadiusPx);
+    float const  keyHitExtra   = ctx.tokens.isTouch() ? std::max(0.0f, ctx.tokens.keyframeHitRadiusPx - keyRadius) : 0.0f;
     bool         clickConsumed = false;
     bool const   shiftSnap     = ImGui::GetIO().KeyShift;
     ImVec2 const mouse         = ImGui::GetMousePos();
@@ -948,13 +950,14 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                     bool const  dragging  = mDraggingSpeedKeyframeOriginTick == keyTick;
                     int const   drawnTick = dragging ? mDraggingSpeedKeyframeTick : keyTick;
                     float const kx        = scale.xAt(static_cast<float>(drawnTick));
-                    if (kx < layout.canvasLeft - keyRadius || kx > layout.fullMax.x + keyRadius) continue;
-                    float const ky     = speedToCurveY(key.speed, plotTop, plotBottom);
-                    bool const  sel    = selectedSpeedTick && *selectedSpeedTick == keyTick;
-                    float const radius = sel ? keyRadius + 1.0f : keyRadius;
-                    float const dx     = std::abs(mouse.x - kx);
-                    float const dy     = std::abs(mouse.y - ky);
-                    if (dx <= radius + 4.0f && dy <= radius + 5.0f) {
+                    if (kx < layout.canvasLeft - keyHitRadius || kx > layout.fullMax.x + keyHitRadius) continue;
+                    float const ky        = speedToCurveY(key.speed, plotTop, plotBottom);
+                    bool const  sel       = selectedSpeedTick && *selectedSpeedTick == keyTick;
+                    float const radius    = sel ? keyRadius + 1.0f : keyRadius;
+                    float const hitRadius = radius + keyHitExtra;
+                    float const dx        = std::abs(mouse.x - kx);
+                    float const dy        = std::abs(mouse.y - ky);
+                    if (dx <= hitRadius + 4.0f && dy <= hitRadius + 5.0f) {
                         float const dist = std::hypot(dx, dy);
                         if (dist < bestDist) {
                             bestDist              = dist;
@@ -1207,12 +1210,13 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                     bool const  dragging  = mDraggingFreezeKeyframeOriginTick == keyTick;
                     int const   drawnTick = dragging ? mDraggingFreezeKeyframeTick : keyTick;
                     float const kx        = scale.xAt(static_cast<float>(drawnTick));
-                    if (kx < layout.canvasLeft - keyRadius || kx > layout.fullMax.x + keyRadius) continue;
-                    bool const  sel    = selectedFreezeTick && *selectedFreezeTick == keyTick;
-                    float const radius = sel ? keyRadius + 1.0f : keyRadius;
-                    float const dx     = std::abs(mouse.x - kx);
-                    float const dy     = std::abs(mouse.y - bandCenterY);
-                    if (dx <= radius + 4.0f && dy <= radius + 5.0f) {
+                    if (kx < layout.canvasLeft - keyHitRadius || kx > layout.fullMax.x + keyHitRadius) continue;
+                    bool const  sel       = selectedFreezeTick && *selectedFreezeTick == keyTick;
+                    float const radius    = sel ? keyRadius + 1.0f : keyRadius;
+                    float const hitRadius = radius + keyHitExtra;
+                    float const dx        = std::abs(mouse.x - kx);
+                    float const dy        = std::abs(mouse.y - bandCenterY);
+                    if (dx <= hitRadius + 4.0f && dy <= hitRadius + 5.0f) {
                         float const dist = std::hypot(dx, dy);
                         if (dist < bestDist) {
                             bestDist               = dist;
@@ -1478,12 +1482,13 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                     bool const  dragging  = mDraggingTimelapseKeyframeOriginTick == keyTick;
                     int const   drawnTick = dragging ? mDraggingTimelapseKeyframeTick : keyTick;
                     float const kx        = scale.xAt(static_cast<float>(drawnTick));
-                    if (kx < layout.canvasLeft - keyRadius || kx > layout.fullMax.x + keyRadius) continue;
-                    bool const  sel    = selectedTimelapseTick && *selectedTimelapseTick == keyTick;
-                    float const radius = sel ? keyRadius + 1.0f : keyRadius;
-                    float const dx     = std::abs(mouse.x - kx);
-                    float const dy     = std::abs(mouse.y - bandCenterY);
-                    if (dx <= radius + 4.0f && dy <= radius + 5.0f) {
+                    if (kx < layout.canvasLeft - keyHitRadius || kx > layout.fullMax.x + keyHitRadius) continue;
+                    bool const  sel       = selectedTimelapseTick && *selectedTimelapseTick == keyTick;
+                    float const radius    = sel ? keyRadius + 1.0f : keyRadius;
+                    float const hitRadius = radius + keyHitExtra;
+                    float const dx        = std::abs(mouse.x - kx);
+                    float const dy        = std::abs(mouse.y - bandCenterY);
+                    if (dx <= hitRadius + 4.0f && dy <= hitRadius + 5.0f) {
                         float const dist = std::hypot(dx, dy);
                         if (dist < bestDist) {
                             bestDist                  = dist;
@@ -1771,13 +1776,14 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                     bool const  selected  = ctx.selection.isTimeOfDayKeyframeSelected(keyTick);
                     int const   drawnTick = drawnTickForTodKey(keyTick, selected);
                     float const kx        = scale.xAt(static_cast<float>(drawnTick));
-                    if (kx < layout.canvasLeft - keyRadius || kx > layout.fullMax.x + keyRadius) continue;
+                    if (kx < layout.canvasLeft - keyHitRadius || kx > layout.fullMax.x + keyHitRadius) continue;
                     float const ky =
                         timeOfDayToCurveY(static_cast<double>(key.timeOfDay), minTod, maxTod, plotTop, plotBottom);
-                    float const radius = selected ? keyRadius + 1.0f : keyRadius;
-                    float const dx     = std::abs(mouse.x - kx);
-                    float const dy     = std::abs(mouse.y - ky);
-                    if (dx <= radius + 4.0f && dy <= radius + 5.0f) {
+                    float const radius    = selected ? keyRadius + 1.0f : keyRadius;
+                    float const hitRadius = radius + keyHitExtra;
+                    float const dx        = std::abs(mouse.x - kx);
+                    float const dy        = std::abs(mouse.y - ky);
+                    if (dx <= hitRadius + 4.0f && dy <= hitRadius + 5.0f) {
                         float const dist = std::hypot(dx, dy);
                         if (dist < bestDist) {
                             bestDist              = dist;
@@ -2100,11 +2106,12 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                     bool const  selected  = ctx.selection.isWeatherKeyframeSelected(keyTick);
                     int const   drawnTick = drawnTickForWeatherKey(keyTick, selected);
                     float const kx        = scale.xAt(static_cast<float>(drawnTick));
-                    if (kx < layout.canvasLeft - keyRadius || kx > layout.fullMax.x + keyRadius) continue;
-                    float const radius = selected ? keyRadius + 1.0f : keyRadius;
-                    float const dx     = std::abs(mouse.x - kx);
-                    float const dy     = std::abs(mouse.y - bandCenterY);
-                    if (dx <= radius + 4.0f && dy <= radius + 5.0f) {
+                    if (kx < layout.canvasLeft - keyHitRadius || kx > layout.fullMax.x + keyHitRadius) continue;
+                    float const radius    = selected ? keyRadius + 1.0f : keyRadius;
+                    float const hitRadius = radius + keyHitExtra;
+                    float const dx        = std::abs(mouse.x - kx);
+                    float const dy        = std::abs(mouse.y - bandCenterY);
+                    if (dx <= hitRadius + 4.0f && dy <= hitRadius + 5.0f) {
                         float const dist = std::hypot(dx, dy);
                         if (dist < bestDist) {
                             bestDist                  = dist;
@@ -2627,10 +2634,12 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                     bool const  selected  = ctx.selection.isKeyframeSelected(camera.id, keyTick);
                     int const   drawnTick = drawnTickForKey(keyTick, selected);
                     float const x         = scale.xAt(static_cast<float>(drawnTick));
-                    if (x < layout.canvasLeft - keyRadius || x > layout.fullMax.x + keyRadius) continue;
-                    float const radius = selected ? keyRadius + 1.0f : keyRadius;
-                    float const distX  = std::abs(mouse.x - x);
-                    if (distX <= radius + 4.0f && std::abs(mouse.y - keyCenterY) <= radius + 5.0f && distX < bestDist) {
+                    if (x < layout.canvasLeft - keyHitRadius || x > layout.fullMax.x + keyHitRadius) continue;
+                    float const radius    = selected ? keyRadius + 1.0f : keyRadius;
+                    float const hitRadius = radius + keyHitExtra;
+                    float const distX     = std::abs(mouse.x - x);
+                    if (distX <= hitRadius + 4.0f && std::abs(mouse.y - keyCenterY) <= hitRadius + 5.0f
+                        && distX < bestDist) {
                         bestDist           = distX;
                         hoveredKeyTick     = keyTick;
                         hoveredKeyX        = x;
@@ -2702,7 +2711,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
 
             bool const penMode       = mTool == TimelineTool::Pen;
             bool const ctrlSelectPen = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt
-                                    && std::abs(mouse.y - keyCenterY) <= keyRadius + 6.0f;
+                                    && std::abs(mouse.y - keyCenterY) <= keyHitRadius + 6.0f;
             bool const altBoxSelect = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
 
             std::optional<int> penPreviewTick;
@@ -2799,7 +2808,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                         showEye && overClip && mTool == TimelineTool::Select && !penPreviewTick.has_value()
                         && !altBoxSelect
                         && contains({eyeX - 2.0f, blockTop}, {x1, blockTop + eyeBox + 3.0f * uiScale}, mouse);
-                    float const handleReach  = std::min(6.0f * uiScale, std::max(2.0f, (rawX1 - rawX0) * 0.25f));
+                    float const edgeHitWidth = std::max(6.0f * uiScale, ctx.tokens.clipEdgeHandlePx);
+                    float const handleReach  = std::min(edgeHitWidth, std::max(2.0f, (rawX1 - rawX0) * 0.25f));
                     bool const  overLeftEdge = mTool == TimelineTool::Select && overClip && !overEye
                                            && !penPreviewTick.has_value() && !altBoxSelect
                                            && std::abs(mouse.x - rawX0) <= handleReach;
@@ -2851,20 +2861,23 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                         clipSelected ? 1.75f : 1.0f
                     );
 
+                    bool const touchSelected = ctx.tokens.isTouch() && clipSelected;
                     bool const showTrimGrips = (overClip || clipSelected || draggingThis)
                                             && mTool == TimelineTool::Select && rawX1 - rawX0 >= 12.0f * uiScale
                                             && !camera.locked && !clip.locked;
+                    float const gripW =
+                        touchSelected ? std::max(4.5f * uiScale, 4.0f * ctx.tokens.dpiScale) : 2.75f * uiScale;
+                    float const gripInset = 2.5f * uiScale;
                     if (showTrimGrips) {
-                        float const gripW     = 2.75f * uiScale;
-                        float const gripTop   = blockTop + 5.0f * uiScale;
-                        float const gripBot   = blockBot - 5.0f * uiScale;
-                        float const gripInset = 2.5f * uiScale;
-                        float const gripR     = 1.5f * uiScale;
+                        float const gripTop = blockTop + (touchSelected ? 3.5f * uiScale : 5.0f * uiScale);
+                        float const gripBot = blockBot - (touchSelected ? 3.5f * uiScale : 5.0f * uiScale);
+                        float const gripR   = 1.5f * uiScale;
                         if (gripBot > gripTop) {
+                            int const idleAlpha = touchSelected ? 0xa8 : 0x70;
                             if (rawX0 >= layout.canvasLeft - 1.0f) {
                                 ImU32 const leftCol = (overLeftEdge || (draggingThis && mClipDragMode == 1))
                                                         ? theme::kSelected
-                                                        : theme::withAlpha(theme::kText, 0x70);
+                                                        : theme::withAlpha(theme::kText, idleAlpha);
                                 drawList->AddRectFilled(
                                     {rawX0 + gripInset, gripTop},
                                     {rawX0 + gripInset + gripW, gripBot},
@@ -2875,7 +2888,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                             if (rawX1 <= layout.fullMax.x + 1.0f) {
                                 ImU32 const rightCol = (overRightEdge || (draggingThis && mClipDragMode == 2))
                                                          ? theme::kSelected
-                                                         : theme::withAlpha(theme::kText, 0x70);
+                                                         : theme::withAlpha(theme::kText, idleAlpha);
                                 drawList->AddRectFilled(
                                     {rawX1 - gripInset - gripW, gripTop},
                                     {rawX1 - gripInset, gripBot},
@@ -2915,7 +2928,9 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
 
                     float const borderInset      = clipSelected ? 1.5f : 0.75f;
                     bool const  shiftForLeftGrip = showTrimGrips && rawX0 >= layout.canvasLeft - 1.0f;
-                    float const contentLeft      = shiftForLeftGrip ? (x0 + 6.5f * uiScale) : (x0 + borderInset);
+                    float const leftGripOffset =
+                        touchSelected ? (gripInset + gripW + 2.0f * uiScale) : (6.5f * uiScale);
+                    float const contentLeft = shiftForLeftGrip ? (x0 + leftGripOffset) : (x0 + borderInset);
 
                     if (exportOff && (x1 - x0) >= 84.0f * uiScale) {
                         std::string const skippedLabel = "playback.refactorEditor.timeline.clipExportSkipped"_tr();
@@ -3526,6 +3541,188 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
 
     drawTrackGrid(ctx, layout, scale);
     drawExportRange(ctx, layout, scale, allowInput);
+    if (allowInput && ctx.gesture.longPressTriggered && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+        ImVec2 const lpPos{ctx.gesture.longPressX, ctx.gesture.longPressY};
+        if (contains({layout.canvasLeft, layout.rulerTop}, {layout.fullMax.x, layout.bodyBottom}, lpPos)) {
+            mBoxPending                           = false;
+            mBoxSelecting                         = false;
+            mRulerDragTick                        = -1;
+            mMarkerDragId.clear();
+            mGroupDrag                            = false;
+            mDraggingKeyframeCameraId.clear();
+            mClipDragMode                         = 0;
+            mClipDragCameraId.clear();
+            mClipDragId.clear();
+            mDraggingSpeedKeyframeOriginTick      = -1;
+            mDraggingFreezeKeyframeOriginTick     = -1;
+            mDraggingTimelapseKeyframeOriginTick  = -1;
+            mDraggingTimeOfDayKeyframeOriginTick  = -1;
+            mTimeOfDayGroupDrag                   = false;
+            mDraggingWeatherKeyframeOriginTick    = -1;
+            mWeatherGroupDrag                     = false;
+            mDraggingAudioClipId.clear();
+            mDraggingAudioTrackId.clear();
+
+            if (lpPos.y < layout.bodyTop) {
+                std::string const hitMarker = markerAt(ctx, layout, scale, lpPos);
+                if (!hitMarker.empty()) {
+                    auto const marker =
+                        std::ranges::find(project->markers, hitMarker, &state::editing::model::Marker::id);
+                    if (marker != project->markers.end()) {
+                        ctx.selection.select(state::editing::model::SelectedMarker{hitMarker});
+                        ctx.commands.showSelectionInspector();
+                        mMarkerMenuId = hitMarker;
+                        mMarkerRenameId.clear();
+                        float const x = scale.xAt(static_cast<float>(marker->tick));
+                        widgets::openAnchoredPopup("##timeline-marker-menu", {x, layout.rulerTop}, {x, layout.bodyTop});
+                    }
+                } else {
+                    mRulerMenuTick = std::clamp(scale.tickAt(lpPos.x), 0, state.totalTicks);
+                    ImVec2 const anchor{scale.xAt(static_cast<float>(mRulerMenuTick)), layout.rulerTop};
+                    widgets::openAnchoredPopup("##timeline-ruler-menu", anchor, {anchor.x, layout.bodyTop});
+                }
+            } else {
+                float       rowY    = layout.camerasTop - mScrollY;
+                bool        handled = false;
+                float const rowPad  = std::max(2.5f, std::round(3.0f * uiScale));
+                for (auto const& row : mTrackTree.rows()) {
+                    float const rowBottom = rowY + row.height;
+                    if (lpPos.y >= rowY && lpPos.y < rowBottom) {
+                        float const lpBlockTop = rowY + rowPad;
+                        float const lpBlockBot = rowBottom - rowPad;
+                        int         tick       = std::clamp(scale.tickAt(lpPos.x), 0, state.totalTicks);
+                        if (mSnapEnabled) tick = snapTick(tick);
+                        float const anchorX = scale.xAt(static_cast<float>(tick));
+                        switch (row.kind) {
+                        case TrackRowKind::Camera: {
+                            if (row.cameraIndex >= 0 && row.cameraIndex < static_cast<int>(project->cameras.size())) {
+                                auto const&        camera     = project->cameras[row.cameraIndex];
+                                float const        keyCenterY = std::round(lpBlockTop + (lpBlockBot - lpBlockTop) * 0.515f);
+                                std::optional<int> hitKeyTick;
+                                float              hitKeyX      = 0.0f;
+                                float              hitKeyRadius = keyRadius;
+                                bool               hitKeySel    = false;
+                                float              bestDist     = std::numeric_limits<float>::max();
+                                for (auto const& [keyTick, _] : camera.keysByTick) {
+                                    bool const  sel       = ctx.selection.isKeyframeSelected(camera.id, keyTick);
+                                    float const kx        = scale.xAt(static_cast<float>(keyTick));
+                                    float const radius    = sel ? keyRadius + 1.0f : keyRadius;
+                                    float const hitRadius = radius + keyHitExtra;
+                                    float const distX     = std::abs(lpPos.x - kx);
+                                    if (distX <= hitRadius + 4.0f && std::abs(lpPos.y - keyCenterY) <= hitRadius + 5.0f
+                                        && distX < bestDist) {
+                                        bestDist     = distX;
+                                        hitKeyTick   = keyTick;
+                                        hitKeyX      = kx;
+                                        hitKeyRadius = radius;
+                                        hitKeySel    = sel;
+                                    }
+                                }
+                                if (hitKeyTick.has_value()) {
+                                    mKeyframeMenuCameraId = camera.id;
+                                    mKeyframeMenuTick     = *hitKeyTick;
+                                    mKeyframeMenuTickEdit = *hitKeyTick;
+                                    mKeyframeMenuGroup    = hitKeySel && ctx.selection.keyframeCount() > 1;
+                                    if (!mKeyframeMenuGroup) {
+                                        ctx.selection.select(state::editing::model::SelectedKeyframe{camera.id, *hitKeyTick});
+                                        ctx.commands.showSelectionInspector();
+                                    }
+                                    widgets::openAnchoredPopup(
+                                        "##timeline-keyframe-menu",
+                                        {hitKeyX - hitKeyRadius, keyCenterY - hitKeyRadius},
+                                        {hitKeyX + hitKeyRadius, keyCenterY + hitKeyRadius}
+                                    );
+                                } else {
+                                    state::editing::model::Clip const* hitClip   = nullptr;
+                                    float                              hitClipX0 = 0.0f;
+                                    float                              hitClipX1 = 0.0f;
+                                    for (auto const& clip : camera.clips) {
+                                        float const cx0 = std::max(layout.canvasLeft, scale.xAt(static_cast<float>(clip.inTick)));
+                                        float const cx1 = std::min(layout.fullMax.x, scale.xAt(static_cast<float>(clip.outTick)));
+                                        if (cx1 > cx0 && lpPos.x >= cx0 && lpPos.x <= cx1) {
+                                            hitClip   = &clip;
+                                            hitClipX0 = cx0;
+                                            hitClipX1 = cx1;
+                                            break;
+                                        }
+                                    }
+                                    if (hitClip) {
+                                        ctx.selection.select(state::editing::model::SelectedClip{hitClip->id});
+                                        ctx.commands.showSelectionInspector();
+                                        mClipMenuClipId = hitClip->id;
+                                        mClipMenuTick =
+                                            std::clamp(scale.tickAt(lpPos.x), hitClip->inTick, hitClip->outTick);
+                                        mClipRenameId.clear();
+                                        mFocusClipRename = false;
+                                        widgets::openAnchoredPopup(
+                                            "##timeline-clip-menu",
+                                            {hitClipX0, lpBlockTop},
+                                            {hitClipX1, lpBlockBot}
+                                        );
+                                    } else {
+                                        mLaneMenuCameraId = camera.id;
+                                        mLaneMenuTick     = tick;
+                                        widgets::openAnchoredPopup(
+                                            "##timeline-lane-menu",
+                                            {anchorX, lpBlockTop},
+                                            {anchorX, lpBlockBot}
+                                        );
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        case TrackRowKind::Speed:
+                            mSpeedLaneMenuTick = tick;
+                            ctx.selection.selectSpeedTrack();
+                            ctx.commands.showSelectionInspector();
+                            widgets::openAnchoredPopup("##timeline-speed-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            break;
+                        case TrackRowKind::Freeze:
+                            mFreezeLaneMenuTick = tick;
+                            ctx.selection.selectFreezeTrack();
+                            ctx.commands.showSelectionInspector();
+                            widgets::openAnchoredPopup("##timeline-freeze-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            break;
+                        case TrackRowKind::Timelapse:
+                            mTimelapseLaneMenuTick = tick;
+                            ctx.selection.selectTimelapseTrack();
+                            ctx.commands.showSelectionInspector();
+                            widgets::openAnchoredPopup("##timeline-timelapse-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            break;
+                        case TrackRowKind::TimeOfDay:
+                            mTimeOfDayLaneMenuTick = tick;
+                            ctx.selection.selectTimeOfDayTrack();
+                            ctx.commands.showSelectionInspector();
+                            widgets::openAnchoredPopup("##timeline-time-of-day-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            break;
+                        case TrackRowKind::Weather:
+                            mWeatherLaneMenuTick = tick;
+                            ctx.selection.selectWeatherTrack();
+                            ctx.commands.showSelectionInspector();
+                            widgets::openAnchoredPopup("##weather-lane-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            break;
+                        case TrackRowKind::Audio:
+                            mAudioTrackMenuId  = row.id;
+                            mAudioLaneMenuTick = tick;
+                            ctx.selection.selectAudioTrack(row.id);
+                            ctx.commands.showSelectionInspector();
+                            widgets::openAnchoredPopup("##timeline-audio-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            break;
+                        }
+                        handled = true;
+                        break;
+                    }
+                    rowY = rowBottom;
+                }
+                if (!handled) {
+                    mRulerMenuTick           = std::clamp(scale.tickAt(lpPos.x), 0, state.totalTicks);
+                    float const rulerAnchorX = scale.xAt(static_cast<float>(mRulerMenuTick));
+                    widgets::openAnchoredPopup("##timeline-ruler-menu", {rulerAnchorX, lpPos.y}, {rulerAnchorX, lpPos.y});
+                }
+            }
+        }
+    }
     drawContextMenus(ctx);
 
     // Shift snaps a drag onto nearby edit points; otherwise the whole-second grid applies when enabled.
@@ -4514,6 +4711,26 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
         );
     }
 
+    float currentMaxScroll = maxScroll;
+    if (allowInput && (ctx.gesture.pinchActive || ctx.gesture.twoFingerPanActive)) {
+        ImVec2 const gestureCenter{ctx.gesture.pinchCenterX, ctx.gesture.pinchCenterY};
+        if (contains({layout.canvasLeft, layout.rulerTop}, {layout.fullMax.x, layout.bodyBottom}, gestureCenter)) {
+            if (ctx.gesture.pinchActive && ctx.gesture.pinchScaleDelta > 0.0f) {
+                float const anchorX    = std::clamp(gestureCenter.x - layout.canvasLeft, 0.0f, layout.canvasWidth);
+                float const anchorTick = scale.tickAtExact(layout.canvasLeft + anchorX);
+                mZoomScale =
+                    std::clamp(mZoomScale * ctx.gesture.pinchScaleDelta, kMinZoomScale, kMaxZoomScale);
+                float const nextPixelsPerTick = fitPixelsPerTick * mZoomScale;
+                currentMaxScroll = std::max(0.0f, state.totalTicks * nextPixelsPerTick - layout.canvasWidth);
+                mScrollX         = std::clamp(anchorTick * nextPixelsPerTick - anchorX, 0.0f, currentMaxScroll);
+            }
+            if (ctx.gesture.twoFingerPanActive) {
+                mScrollX = std::clamp(mScrollX - ctx.gesture.panDeltaX, 0.0f, currentMaxScroll);
+                mScrollY = std::clamp(mScrollY - ctx.gesture.panDeltaY, 0.0f, maxScrollY);
+            }
+        }
+    }
+
     ImVec2 const wheelMouse = ImGui::GetMousePos();
     bool const   canvasHovered =
         contains({layout.canvasLeft, layout.rulerTop}, {layout.fullMax.x, layout.bodyBottom}, wheelMouse);
@@ -4529,8 +4746,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
             float const nextPixelsPerTick = fitPixelsPerTick * mZoomScale;
             float const nextMaxScroll     = std::max(0.0f, state.totalTicks * nextPixelsPerTick - layout.canvasWidth);
             mScrollX                      = std::clamp(anchorTick * nextPixelsPerTick - anchorX, 0.0f, nextMaxScroll);
-        } else if (canvasHovered && maxScroll > 0.0f) {
-            mScrollX = std::clamp(mScrollX - wheel * 60.0f, 0.0f, maxScroll);
+        } else if (canvasHovered && currentMaxScroll > 0.0f) {
+            mScrollX = std::clamp(mScrollX - wheel * 60.0f, 0.0f, currentMaxScroll);
         } else {
             mScrollY = std::clamp(mScrollY - wheel * 45.0f, 0.0f, maxScrollY);
         }

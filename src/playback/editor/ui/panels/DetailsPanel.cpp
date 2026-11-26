@@ -2,6 +2,7 @@
 #include "DetailsPanelInternal.h"
 
 #include "playback/core/i18n/I18n.h"
+#include "playback/core/ui/SettingsSchema.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
 #include "playback/editor/ui/components/Widgets.h"
@@ -854,6 +855,109 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
             );
         }
         property::endCard();
+    }
+
+    {
+        auto const& schema      = core::ui::playbackSettingsSchema();
+        auto const  findSetting = [&](std::string_view id) -> core::ui::SettingDescriptor const* {
+            auto const it = std::find_if(schema.begin(), schema.end(), [&](auto const& entry) {
+                return entry.id == id;
+            });
+            return it != schema.end() ? &*it : nullptr;
+        };
+        auto const* layoutDesc = findSetting("ui.layoutPreference");
+        auto const* inputDesc  = findSetting("ui.simulatedInputMode");
+        if (layoutDesc || inputDesc) {
+            std::string const cardTitle =
+                layoutDesc ? playback::i18n::tr(layoutDesc->labelKey) : playback::i18n::tr(inputDesc->labelKey);
+            if (property::beginCard("##card-settings-ui-layout", cardTitle.c_str())) {
+                float const scale  = metrics::scale();
+                float const gap    = 4.0f * scale;
+                float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+                float const halfW  = (availW - gap) * 0.5f;
+                auto const  renderChoices =
+                    [&](core::ui::SettingDescriptor const& desc, auto const& isSelected, auto const& onSelect) {
+                        bool fits2 = desc.choices.size() > 1;
+                        for (auto const& choice : desc.choices) {
+                            if (ImGui::CalcTextSize(playback::i18n::tr(choice.labelKey).c_str()).x + 14.0f * scale
+                                > halfW) {
+                                fits2 = false;
+                                break;
+                            }
+                        }
+                        for (size_t i = 0; i < desc.choices.size(); ++i) {
+                            auto const&       choice = desc.choices[i];
+                            std::string const label  = playback::i18n::tr(choice.labelKey);
+                            bool const        right  = fits2 && (i % 2 == 1);
+                            if (right) ImGui::SameLine(0.0f, gap);
+                            float const w =
+                                !fits2 ? -1.0f
+                                       : (right ? -1.0f : ((i + 1 == desc.choices.size()) ? -1.0f : std::floor(halfW)));
+                            ImGui::PushID(static_cast<int>(i));
+                            if (property::choiceChip(label.c_str(), isSelected(choice.value), w, theme::kTextDim)) {
+                                onSelect(choice.value);
+                            }
+                            ImGui::PopID();
+                        }
+                    };
+                if (layoutDesc) {
+                    auto const currentPref = ctx.commands.layoutPreference();
+                    ImGui::PushID("layout-pref");
+                    renderChoices(
+                        *layoutDesc,
+                        [&](std::string_view val) { return currentPref == core::ui::layoutPreferenceFromName(val); },
+                        [&](std::string_view val) {
+                            ctx.commands.setLayoutPreference(core::ui::layoutPreferenceFromName(val));
+                        }
+                    );
+                    ImGui::PopID();
+                    if (!layoutDesc->descriptionKey.empty()) {
+                        drawWrappedHint(playback::i18n::tr(layoutDesc->descriptionKey));
+                    }
+                }
+                if (layoutDesc && inputDesc) {
+                    property::separator();
+                }
+                if (inputDesc) {
+                    ImGui::TextDisabled("%s", playback::i18n::tr(inputDesc->labelKey).c_str());
+                    auto const currentSim = ctx.commands.simulatedInputMode();
+                    ImGui::PushID("sim-input");
+                    renderChoices(
+                        *inputDesc,
+                        [&](std::string_view val) {
+                            if (val == "auto") return !currentSim.has_value();
+                            return currentSim == core::ui::inputModeFromName(val);
+                        },
+                        [&](std::string_view val) {
+                            ctx.commands.setSimulatedInputMode(
+                                val == "auto" ? std::nullopt : core::ui::inputModeFromName(val)
+                            );
+                        }
+                    );
+                    ImGui::PopID();
+                    if (!inputDesc->descriptionKey.empty()) {
+                        drawWrappedHint(playback::i18n::tr(inputDesc->descriptionKey));
+                    }
+                }
+                std::string const activeProfileLabel =
+                    (ctx.displayMetrics.resolveProfile() == core::ui::LayoutProfile::CompactTouch)
+                        ? "playback.settings.ui.layoutPreference.compactTouch"_tr()
+                        : "playback.settings.ui.layoutPreference.desktop"_tr();
+                std::string const activeInputLabel = [&] {
+                    switch (ctx.displayMetrics.activeInput) {
+                    case ports::InputMode::Touch:
+                        return "playback.settings.ui.simulatedInputMode.touch"_tr();
+                    case ports::InputMode::Gamepad:
+                        return "playback.settings.ui.simulatedInputMode.gamepad"_tr();
+                    case ports::InputMode::MouseKeyboard:
+                    default:
+                        return "playback.settings.ui.simulatedInputMode.mouseKeyboard"_tr();
+                    }
+                }();
+                drawWrappedHint("playback.settings.ui.activeStateHint"_tr(activeProfileLabel, activeInputLabel));
+                property::endCard();
+            }
+        }
     }
 
     if (property::beginCard("##card-settings-view", "playback.refactorEditor.inspector.viewSettings"_tr().c_str())) {

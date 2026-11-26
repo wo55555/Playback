@@ -138,6 +138,20 @@
             }
         },
         "refactorEditor": {
+            "compactShell": {
+                "exit": "退出",
+                "properties": "属性",
+                "export": "导出",
+                "settings": "设置",
+                "showTimeline": "显示时间轴",
+                "hideTimeline": "隐藏时间轴",
+                "addKeyframe": "添加关键帧",
+                "splitClip": "分割片段",
+                "undo": "撤销",
+                "redo": "重做",
+                "orbitPad": "旋转视角",
+                "resetOrbit": "重置视角"
+            },
             "menu": {
                 "file": "文件",
                 "edit": "编辑",
@@ -970,6 +984,44 @@
                 "weatherSnow": "下雪",
                 "weatherThunder": "雷暴",
                 "weatherHint": "覆盖当前场景的降水与天空明暗（预览与导出均生效）。"
+            }
+        },
+        "settings": {
+            "ui": {
+                "scaleTier": {
+                    "description": "调整编辑器整体界面与文字缩放比例。"
+                },
+                "layoutPreference": "界面布局",
+                "layoutPreference.description": "在桌面工作区布局与紧凑触控布局之间切换。",
+                "layoutPreference.auto": "自动",
+                "layoutPreference.desktop": "桌面",
+                "layoutPreference.compactTouch": "紧凑触控",
+                "simulatedInputMode": "输入模式模拟",
+                "simulatedInputMode.description": "覆盖检测到的输入设备类型，用于测试触控或手柄交互。",
+                "simulatedInputMode.auto": "自动",
+                "simulatedInputMode.mouseKeyboard": "键鼠",
+                "simulatedInputMode.touch": "触控",
+                "simulatedInputMode.gamepad": "手柄",
+                "activeStateHint": "当前布局：{} · 输入模式：{}"
+            },
+            "viewport": {
+                "infoOverlay": {
+                    "description": "在视口叠加显示相机坐标、旋转角与视野信息。"
+                }
+            },
+            "record": {
+                "embedServerPacks": "内嵌服务器资源包",
+                "embedServerPacks.description": "在保存的录像文件中打包服务器资源包。",
+                "localPlayerUpdatesPerSecond": "第一人称采样率",
+                "localPlayerUpdatesPerSecond.description": "每秒采样本地玩家第一人称视角的次数。"
+            },
+            "audio": {
+                "previewMuted": {
+                    "description": "在编辑器预览期间静音所有回放音频。"
+                },
+                "previewVolume": {
+                    "description": "调整编辑器预览音频的播放音量。"
+                }
             }
         }
     }
