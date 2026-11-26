@@ -2,6 +2,7 @@
 
 #include "playback/action/Action.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/ReplayCompatibility.h"
 
 #include <atomic>
 #include <concepts>
@@ -117,6 +118,9 @@ private:
     uint64_t       mSnapshotOffset = 0;
     uint64_t       mActionsOffset  = 0;
 
+    core::format::UnknownFramePolicy mUnknownFramePolicy{core::format::UnknownFramePolicy::StrictError};
+    uint32_t                         mDroppedUnknownFrames{0};
+
     std::string mLastActionName;
 
 public:
@@ -125,6 +129,12 @@ public:
 
     ReplayReader(ReplayReader const&)            = delete;
     ReplayReader& operator=(ReplayReader const&) = delete;
+
+    void setUnknownFramePolicy(core::format::UnknownFramePolicy policy) noexcept { mUnknownFramePolicy = policy; }
+
+    [[nodiscard]] core::format::UnknownFramePolicy unknownFramePolicy() const noexcept { return mUnknownFramePolicy; }
+
+    [[nodiscard]] uint32_t droppedUnknownFrames() const noexcept { return mDroppedUnknownFrames; }
 
     void resetToStart() { mStream.mReadPointer = mActionsOffset; };
 

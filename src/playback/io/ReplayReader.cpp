@@ -18,27 +18,50 @@ namespace {
 
 constexpr uint64_t MAX_STRING_LENGTH = 65536;
 
+[[noreturn]] void throwUnknownActionId(uint8_t raw, std::string_view lastActionName) {
+    if (lastActionName.empty()) {
+        throw std::runtime_error(std::format("Unknown replay action id: {}", raw));
+    }
+    throw std::runtime_error(std::format("Unknown replay action id: {}. Last action was {}", raw, lastActionName));
+}
+
 ActionId readValidatedActionId(PlaybackBuffer& stream, std::string_view lastActionName) {
     uint8_t const raw = stream.getByte().value();
     if (!isValidActionId(raw)) {
-        if (lastActionName.empty()) {
-            throw std::runtime_error(std::format("Unknown replay action id: {}", raw));
-        }
-        throw std::runtime_error(
-            std::format("Unknown replay action id: {}. Last action was {}", raw, lastActionName)
-        );
+        throwUnknownActionId(raw, lastActionName);
     }
     return static_cast<ActionId>(raw);
 }
 
+void skipUnknownActionPayload(PlaybackBuffer& stream, uint64_t limitOffset, char const* regionName, uint8_t rawId) {
+    uint32_t const dataSize = stream.getUnsignedInt().value();
+    if (stream.mReadPointer > limitOffset || dataSize > limitOffset - stream.mReadPointer) {
+        throw std::runtime_error(std::format("Unknown action {} extends beyond the replay {}", rawId, regionName));
+    }
+    stream.mReadPointer += dataSize;
+}
+
 void dispatchActionFrame(
-    PlaybackBuffer& stream,
-    uint64_t        limitOffset,
-    char const*     regionName,
-    ReplaySession&  session,
-    std::string&    lastActionName
+    PlaybackBuffer&                  stream,
+    uint64_t                         limitOffset,
+    char const*                      regionName,
+    ReplaySession&                   session,
+    std::string&                     lastActionName,
+    core::format::UnknownFramePolicy unknownPolicy,
+    uint32_t&                        droppedUnknownFrames
 ) {
-    ActionId const id         = readValidatedActionId(stream, lastActionName);
+    uint8_t const rawId = stream.getByte().value();
+    if (!isValidActionId(rawId)) {
+        if (unknownPolicy == core::format::UnknownFramePolicy::DropAndCount) {
+            skipUnknownActionPayload(stream, limitOffset, regionName, rawId);
+            ++droppedUnknownFrames;
+            lastActionName = std::format("Unknown({})", rawId);
+            return;
+        }
+        throwUnknownActionId(rawId, lastActionName);
+    }
+
+    ActionId const id         = static_cast<ActionId>(rawId);
     auto const     actionName = actionIdName(id);
     lastActionName            = std::string(actionName);
 
@@ -174,7 +197,15 @@ std::vector<PlaybackSerializedGamePacket> ReplayReader::readConfigurationPackets
     std::vector<PlaybackSerializedGamePacket> packets;
     try {
         while (mStream.mReadPointer < mActionsOffset) {
-            ActionId const actionId = readValidatedActionId(mStream, {});
+            uint8_t const rawId = mStream.getByte().value();
+            if (!isValidActionId(rawId)) {
+                if (mUnknownFramePolicy == core::format::UnknownFramePolicy::DropAndCount) {
+                    skipUnknownActionPayload(mStream, mActionsOffset, "snapshot", rawId);
+                    continue;
+                }
+                throwUnknownActionId(rawId, {});
+            }
+            ActionId const actionId = static_cast<ActionId>(rawId);
 
             auto const dataSize = mStream.getUnsignedInt().value();
             if (mStream.mReadPointer > mActionsOffset || dataSize > mActionsOffset - mStream.mReadPointer) {
@@ -210,7 +241,15 @@ std::vector<int> ReplayReader::readDimensionTransitionTickOffsets() {
     int              currentTick = 0;
     try {
         while (mStream.mReadPointer < mStream.getWritePointer()) {
-            ActionId const actionId = readValidatedActionId(mStream, {});
+            uint8_t const rawId = mStream.getByte().value();
+            if (!isValidActionId(rawId)) {
+                if (mUnknownFramePolicy == core::format::UnknownFramePolicy::DropAndCount) {
+                    skipUnknownActionPayload(mStream, mStream.getWritePointer(), "chunk", rawId);
+                    continue;
+                }
+                throwUnknownActionId(rawId, {});
+            }
+            ActionId const actionId = static_cast<ActionId>(rawId);
 
             auto const dataSize = mStream.getUnsignedInt().value();
             if (dataSize > mStream.getWritePointer() - mStream.mReadPointer) {
@@ -243,7 +282,15 @@ void ReplayReader::handleSnapshot(ReplaySession& session) {
     session.mIsProcessingSnapshot = true;
 
     while (mStream.mReadPointer < mActionsOffset) {
-        dispatchActionFrame(mStream, mActionsOffset, "snapshot", session, mLastActionName);
+        dispatchActionFrame(
+            mStream,
+            mActionsOffset,
+            "snapshot",
+            session,
+            mLastActionName,
+            mUnknownFramePolicy,
+            mDroppedUnknownFrames
+        );
     }
 
     session.mIsProcessingSnapshot = false;
@@ -255,7 +302,15 @@ bool ReplayReader::handleNextAction(ReplaySession& session) {
         mStream.mReadPointer = mActionsOffset;
     }
 
-    dispatchActionFrame(mStream, mStream.getWritePointer(), "chunk", session, mLastActionName);
+    dispatchActionFrame(
+        mStream,
+        mStream.getWritePointer(),
+        "chunk",
+        session,
+        mLastActionName,
+        mUnknownFramePolicy,
+        mDroppedUnknownFrames
+    );
 
     return true;
 }
