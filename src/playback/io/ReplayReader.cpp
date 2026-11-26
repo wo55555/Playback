@@ -125,11 +125,6 @@ ReplayReader::ReplayReader(std::string_view data) : mBuffer(data) {
         throw std::runtime_error("ReplayReader: invalid magic number");
     }
 
-    int32_t const formatVersion = mStream.getVarInt().value();
-    if (formatVersion != CHUNK_FORMAT_VERSION) {
-        throw std::runtime_error(std::format("ReplayReader: unsupported chunk format version {}", formatVersion));
-    }
-
     mSnapshotSize = mStream.getUnsignedInt().value();
     if (mSnapshotSize > mStream.getWritePointer() - mStream.mReadPointer) {
         throw std::runtime_error("ReplayReader: snapshot extends beyond the replay chunk");

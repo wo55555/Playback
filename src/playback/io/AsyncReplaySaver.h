@@ -30,9 +30,8 @@ namespace playback::io {
 using playback::replay::ReplaySession;
 class CachedChunkPacket;
 
-static constexpr int32_t MAGIC_NUMBER         = 0x4C4C5042; // "LLPB" refer levilamina playback
-static constexpr int32_t CHUNK_FORMAT_VERSION = 2;
-static constexpr int32_t CHUNK_CACHE_SIZE     = 10000;
+static constexpr int32_t MAGIC_NUMBER     = 0x4C4C5042; // "LLPB" refer levilamina playback
+static constexpr int32_t CHUNK_CACHE_SIZE = 10000;
 
 struct PlaybackSerializedGamePacket {
     int32_t     mPacketId;

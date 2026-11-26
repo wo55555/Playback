@@ -90,7 +90,7 @@ struct PlaybackChunkMeta {
 };
 
 struct PlaybackMeta {
-    static constexpr int SchemaVersion = 2;
+    static constexpr int SchemaVersion = 1;
 
     int         schemaVersion{SchemaVersion};
     std::string replayUuid;

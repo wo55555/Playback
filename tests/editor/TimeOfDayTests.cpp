@@ -316,9 +316,9 @@ void testProjectSerializerRoundTrip() {
     CHECK(loaded.scenes[1].daytimeOverrideTicks == 18000);
     CHECK(loaded.scenes[1].weatherOverride == WeatherOverride::Snow);
 
-    // Legacy v1 single-scene payloads are strictly rejected
+    // Unsupported formatVersion payloads are strictly rejected
     std::string const legacyPayload = R"({
-        "formatVersion": 1,
+        "formatVersion": 99,
         "totalTicks": 100,
         "daytimeOverrideEnabled": true,
         "daytimeOverrideTicks": 13000,
@@ -675,9 +675,9 @@ void testWeatherProjectSerializerRoundTrip() {
     CHECK(!loaded.scenes[1].weatherTrack.locked);
     CHECK(loaded.scenes[1].weatherTrack.keysByTick.empty());
 
-    // Legacy v1 single-scene payloads are strictly rejected
+    // Unsupported formatVersion payloads are strictly rejected
     std::string const legacyPayload = R"({
-        "formatVersion": 1,
+        "formatVersion": 99,
         "totalTicks": 100,
         "weatherTrack": {
             "present": true,

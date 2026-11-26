@@ -11,7 +11,6 @@ namespace playback::io {
 
 void ReplayWriter::writeHeader() {
     mStream.writeVarInt(MAGIC_NUMBER, nullptr, nullptr);
-    mStream.writeVarInt(CHUNK_FORMAT_VERSION, nullptr, nullptr);
 
     mSnapshotSizePos = -1;
     mActionSizePos   = -1;
