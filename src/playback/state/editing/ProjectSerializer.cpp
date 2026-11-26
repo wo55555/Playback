@@ -214,21 +214,15 @@ json toJson(CameraEntity const& camera) {
 
 CameraEntity cameraFrom(json const& node) {
     CameraEntity camera;
-    camera.id            = stringOr(node, "id");
-    camera.name          = stringOr(node, "name");
-    int const legacyKind = intOr(node, "kind", 0);
-    camera.enabled       = boolOr(node, "enabled", true);
-    camera.locked        = boolOr(node, "locked", false);
+    camera.id      = stringOr(node, "id");
+    camera.name    = stringOr(node, "name");
+    camera.enabled = boolOr(node, "enabled", true);
+    camera.locked  = boolOr(node, "locked", false);
 
     if (auto const* keys = arrayAt(node, "keys")) {
         for (auto const& entry : *keys) {
             if (!entry.is_object()) continue;
-            auto key = keyframeFrom(entry);
-            // Migrate legacy track-level person kinds onto keyframes that lack an explicit mode.
-            if (!entry.contains("mode") && (legacyKind == 1 || legacyKind == 2)) {
-                key.mode = legacyKind == 2 ? CameraKeyframeMode::ThirdPerson : CameraKeyframeMode::FirstPerson;
-            }
-            camera.keysByTick.insert_or_assign(intOr(entry, "tick", 0), std::move(key));
+            camera.keysByTick.insert_or_assign(intOr(entry, "tick", 0), keyframeFrom(entry));
         }
     }
     if (auto const* clips = arrayAt(node, "clips")) {
@@ -357,31 +351,6 @@ std::vector<AudioTrack> audioTracksFrom(json const& node) {
         }
     }
     return tracks;
-}
-
-struct LegacyClip {
-    Clip clip;
-    int  activeCameraTrackIdx{0};
-};
-
-struct LegacyTrack {
-    std::vector<LegacyClip> clips;
-    bool                    visible{true};
-    bool                    locked{false};
-};
-
-LegacyTrack legacyTrackFrom(json const& node) {
-    LegacyTrack track;
-    track.visible = boolOr(node, "visible", true);
-    track.locked  = boolOr(node, "locked", false);
-    if (auto const* clips = arrayAt(node, "clips")) {
-        for (auto const& entry : *clips) {
-            if (entry.is_object()) {
-                track.clips.push_back(LegacyClip{clipFrom(entry), intOr(entry, "activeCameraTrackIdx", 0)});
-            }
-        }
-    }
-    return track;
 }
 
 json toJson(SpeedKeyframe const& key) {
@@ -715,28 +684,10 @@ Scene sceneFrom(json const& node) {
         scene.exportOutTick = -1;
     }
 
-    bool anyCameraHadClips = false;
     if (auto const* cameras = arrayAt(node, "cameras")) {
         for (auto const& entry : *cameras) {
-            if (!entry.is_object()) continue;
-            if (arrayAt(entry, "clips") != nullptr) anyCameraHadClips = true;
-            scene.cameras.push_back(cameraFrom(entry));
+            if (entry.is_object()) scene.cameras.push_back(cameraFrom(entry));
         }
-    }
-    // Migrate earlier v2 scene-level clips onto the primary camera track.
-    if (auto const* legacyClips = arrayAt(node, "clips"); legacyClips && !anyCameraHadClips) {
-        if (scene.cameras.empty()) {
-            CameraEntity camera;
-            camera.id   = "camera_1";
-            camera.name = "Camera 1";
-            scene.cameras.push_back(std::move(camera));
-        }
-        auto& primary = scene.cameras.front();
-        for (auto const& entry : *legacyClips) {
-            if (entry.is_object()) primary.clips.push_back(clipFrom(entry));
-        }
-        std::ranges::stable_sort(primary.clips, {}, &Clip::inTick);
-        if (boolOr(node, "clipTrackLocked", false)) primary.locked = true;
     }
     if (auto const* markers = arrayAt(node, "markers")) {
         for (auto const& entry : *markers) {
@@ -875,8 +826,14 @@ bool deserializeProject(std::string const& payload, model::EditorStateExt& proje
     }
 
     int const formatVersion = intOr(document, "formatVersion", 0);
-    if (formatVersion <= 0 || formatVersion > kProjectFormatVersion) {
+    if (formatVersion != kProjectFormatVersion) {
         error = "unsupported project format version " + std::to_string(formatVersion);
+        return false;
+    }
+
+    auto const* scenesArray = arrayAt(document, "scenes");
+    if (!scenesArray) {
+        error = "project file is missing scenes array";
         return false;
     }
 
@@ -887,89 +844,10 @@ bool deserializeProject(std::string const& payload, model::EditorStateExt& proje
     loaded.currentTick = intOr(document, "currentTick", 0);
     loaded.fps         = finiteOr(document, "fps", 60.0f);
 
-    if (auto const* scenesArray = arrayAt(document, "scenes"); formatVersion >= 2 && scenesArray) {
-        for (auto const& entry : *scenesArray) {
-            if (entry.is_object()) loaded.scenes.push_back(sceneFrom(entry));
-        }
-        loaded.activeSceneId = stringOr(document, "activeSceneId");
-    } else {
-        // Legacy v1 migration: merge videoTracks into a single default scene.
-        Scene migrated;
-        migrated.id   = "scene_1";
-        migrated.name = "Scene 1";
-
-        if (auto const* cameras = arrayAt(document, "cameras")) {
-            for (auto const& entry : *cameras) {
-                if (entry.is_object()) migrated.cameras.push_back(cameraFrom(entry));
-            }
-        }
-        if (migrated.cameras.empty()) {
-            CameraEntity camera;
-            camera.id   = "camera_1";
-            camera.name = "Camera 1";
-            migrated.cameras.push_back(std::move(camera));
-        }
-        if (auto const* markers = arrayAt(document, "markers")) {
-            for (auto const& entry : *markers) {
-                if (!entry.is_object()) continue;
-                migrated.markers.push_back({stringOr(entry, "id"), stringOr(entry, "label"), intOr(entry, "tick", 0)});
-            }
-        }
-
-        std::vector<LegacyTrack> legacyTracks;
-        if (auto const* tracks = arrayAt(document, "videoTracks")) {
-            for (auto const& entry : *tracks) {
-                if (entry.is_object()) legacyTracks.push_back(legacyTrackFrom(entry));
-            }
-        }
-        int const activeTrackIdx = intOr(document, "activeVideoTrackIdx", 0);
-
-        std::vector<size_t> orderedIndices;
-        orderedIndices.reserve(legacyTracks.size());
-        if (activeTrackIdx >= 0 && static_cast<size_t>(activeTrackIdx) < legacyTracks.size()) {
-            orderedIndices.push_back(static_cast<size_t>(activeTrackIdx));
-        }
-        for (size_t i = 0; i < legacyTracks.size(); ++i) {
-            if (static_cast<int>(i) != activeTrackIdx && legacyTracks[i].visible) orderedIndices.push_back(i);
-        }
-        for (size_t i = 0; i < legacyTracks.size(); ++i) {
-            if (static_cast<int>(i) != activeTrackIdx && !legacyTracks[i].visible) orderedIndices.push_back(i);
-        }
-
-        for (size_t idx : orderedIndices) {
-            auto const& track = legacyTracks[idx];
-            for (auto const& legacyEntry : track.clips) {
-                Clip clip = legacyEntry.clip;
-                if (!track.visible) clip.exportEnabled = false;
-                size_t const targetIdx =
-                    (legacyEntry.activeCameraTrackIdx >= 0
-                     && static_cast<size_t>(legacyEntry.activeCameraTrackIdx) < migrated.cameras.size())
-                        ? static_cast<size_t>(legacyEntry.activeCameraTrackIdx)
-                        : 0;
-                auto&      targetClips = migrated.cameras[targetIdx].clips;
-                bool const overlaps    = std::ranges::any_of(targetClips, [&](Clip const& existing) {
-                    return existing.inTick < clip.outTick && clip.inTick < existing.outTick;
-                });
-                if (!overlaps) targetClips.push_back(std::move(clip));
-            }
-        }
-        for (auto& camera : migrated.cameras) {
-            std::ranges::stable_sort(camera.clips, {}, &Clip::inTick);
-        }
-
-        if (auto const* timeOfDayTrack = objectAt(document, "timeOfDayTrack")) {
-            migrated.timeOfDayTrack = timeOfDayTrackFrom(*timeOfDayTrack);
-        }
-        if (auto const* weatherTrack = objectAt(document, "weatherTrack")) {
-            migrated.weatherTrack = weatherTrackFrom(*weatherTrack);
-        }
-        migrated.daytimeOverrideEnabled = boolOr(document, "daytimeOverrideEnabled", false);
-        migrated.daytimeOverrideTicks   = clampTimeOfDayTicks(intOr(document, "daytimeOverrideTicks", 6000));
-        migrated.weatherOverride        = weatherOverrideFrom(document, "weatherOverride");
-
-        loaded.scenes.push_back(std::move(migrated));
-        loaded.activeSceneId = "scene_1";
+    for (auto const& entry : *scenesArray) {
+        if (entry.is_object()) loaded.scenes.push_back(sceneFrom(entry));
     }
+    loaded.activeSceneId = stringOr(document, "activeSceneId");
 
     // Ensure unique non-empty clip IDs across all loaded scenes and cameras.
     {

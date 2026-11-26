@@ -316,29 +316,18 @@ void testProjectSerializerRoundTrip() {
     CHECK(loaded.scenes[1].daytimeOverrideTicks == 18000);
     CHECK(loaded.scenes[1].weatherOverride == WeatherOverride::Snow);
 
-    // Top-level legacy single-scene fallback
+    // Legacy v1 single-scene payloads are strictly rejected
     std::string const legacyPayload = R"({
         "formatVersion": 1,
         "totalTicks": 100,
         "daytimeOverrideEnabled": true,
         "daytimeOverrideTicks": 13000,
-        "weatherOverride": "thunder",
-        "timeOfDayTrack": {
-            "present": true,
-            "enabled": true,
-            "locked": false,
-            "keys": [
-                { "tick": 10, "timeOfDay": 6000, "interpolationType": 1 }
-            ]
-        }
+        "weatherOverride": "thunder"
     })";
     EditorStateExt    legacyLoaded;
-    CHECK(deserializeProject(legacyPayload, legacyLoaded, error));
-    CHECK(legacyLoaded.daytimeOverrideEnabled);
-    CHECK(legacyLoaded.daytimeOverrideTicks == 13000);
-    CHECK(legacyLoaded.weatherOverride == WeatherOverride::Thunder);
-    CHECK(legacyLoaded.timeOfDayTrack.keysByTick.size() == 1);
-    CHECK(legacyLoaded.timeOfDayTrack.keysByTick.at(10).timeOfDay == 6000);
+    error.clear();
+    CHECK(!deserializeProject(legacyPayload, legacyLoaded, error));
+    CHECK(!error.empty());
 }
 
 void testEvaluateAndResolveWeatherAt() {
@@ -686,7 +675,7 @@ void testWeatherProjectSerializerRoundTrip() {
     CHECK(!loaded.scenes[1].weatherTrack.locked);
     CHECK(loaded.scenes[1].weatherTrack.keysByTick.empty());
 
-    // Top-level legacy single-scene fallback
+    // Legacy v1 single-scene payloads are strictly rejected
     std::string const legacyPayload = R"({
         "formatVersion": 1,
         "totalTicks": 100,
@@ -700,10 +689,9 @@ void testWeatherProjectSerializerRoundTrip() {
         }
     })";
     EditorStateExt    legacyLoaded;
-    CHECK(deserializeProject(legacyPayload, legacyLoaded, error));
-    CHECK(legacyLoaded.weatherTrack.present);
-    CHECK(legacyLoaded.weatherTrack.keysByTick.size() == 1);
-    CHECK(legacyLoaded.weatherTrack.keysByTick.at(15).weather == WeatherOverride::Rain);
+    error.clear();
+    CHECK(!deserializeProject(legacyPayload, legacyLoaded, error));
+    CHECK(!error.empty());
 }
 
 } // namespace
