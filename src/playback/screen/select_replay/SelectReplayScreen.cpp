@@ -6,9 +6,9 @@
 #include "playback/editor/ui/components/MessageDialog.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/utils/PathUtils.h"
+#include "playback/utils/ShellUtils.h"
 
 #include "playback/core/i18n/I18n.h"
-#include "ll/api/utils/StringUtils.h"
 
 #include "imgui.h"
 
@@ -23,9 +23,6 @@
 #include <sstream>
 #include <string>
 #include <utility>
-#include <windows.h>
-
-#include <commdlg.h>
 
 namespace playback::screen::select_replay {
 
@@ -695,30 +692,28 @@ void SelectReplayScreen::openSelected() {
 }
 
 void SelectReplayScreen::importReplay() {
-    std::array<wchar_t, 32768> file{};
-    std::wstring               filter =
-        ll::string_utils::str2wstr("playback.replayBrowser.openDialog.replayFiles"_tr()) + L" (*.playback;*.zip)";
-    filter.push_back(L'\0');
-    filter += L"*.playback;*.zip";
-    filter.push_back(L'\0');
-    filter.push_back(L'\0');
-
-    OPENFILENAMEW dialog{};
-    dialog.lStructSize = sizeof(dialog);
-    dialog.lpstrFilter = filter.c_str();
-    dialog.lpstrFile   = file.data();
-    dialog.nMaxFile    = static_cast<DWORD>(file.size());
-    dialog.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&dialog)) return;
-    playback::state::EditorAction action{playback::state::EditorActionType::ImportReplay};
-    action.path = file.data();
-    submit(std::move(action));
+    playback::utils::requestPickReplayFile([pending = mPendingImport](std::optional<std::filesystem::path> picked) {
+        if (!picked) return;
+        std::lock_guard lock(pending->mutex);
+        pending->path = std::move(*picked);
+    });
 }
 
 void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, SubmitAction const& submitAction) {
+    std::optional<std::filesystem::path> pendingImport;
+    {
+        std::lock_guard lock(mPendingImport->mutex);
+        pendingImport = std::move(mPendingImport->path);
+        mPendingImport->path.reset();
+    }
     if (!state.visible) return;
     mState  = &state;
     mSubmit = &submitAction;
+    if (pendingImport) {
+        playback::state::EditorAction action{playback::state::EditorActionType::ImportReplay};
+        action.path = std::move(*pendingImport);
+        submit(std::move(action));
+    }
     syncSnapshot();
     mAnimator.beginFrame();
     playback::editor::ui::theme::apply();

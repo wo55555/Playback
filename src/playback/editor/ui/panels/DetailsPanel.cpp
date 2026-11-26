@@ -1200,6 +1200,44 @@ void DetailsPanel::resetSelectionDrafts() {
 }
 
 void DetailsPanel::draw(PanelContext const& ctx) {
+    std::optional<PendingAudioPick::Result> pendingAudioPick;
+    {
+        std::lock_guard lock(mPendingAudioPick->mutex);
+        pendingAudioPick = std::move(mPendingAudioPick->result);
+        mPendingAudioPick->result.reset();
+    }
+    if (pendingAudioPick && ctx.state.project) {
+        auto const* track = state::editing::ClipOps::findAudioTrack(*ctx.state.project, pendingAudioPick->trackId);
+        if (track && !track->locked) {
+            if (pendingAudioPick->kind == PendingAudioPick::Kind::AddClip) {
+                EditorAction action{EditorActionType::AddAudioClip};
+                action.id   = pendingAudioPick->trackId;
+                action.path = std::move(pendingAudioPick->path);
+                action.tick = std::clamp(pendingAudioPick->tick, 0, std::max(0, ctx.state.totalTicks));
+                ctx.submitAction(std::move(action));
+            } else {
+                auto const* clip = state::editing::ClipOps::findAudioClip(*track, pendingAudioPick->clipId);
+                if (clip) {
+                    std::string const pickedUtf8 = pathToUtf8(pendingAudioPick->path);
+                    if (mAudioClipPathId == clip->id) {
+                        mAudioClipPathBuffer = {};
+                        pickedUtf8.copy(mAudioClipPathBuffer.data(), mAudioClipPathBuffer.size() - 1);
+                        mAudioClipPathEditing = false;
+                    }
+                    EditorAction action{EditorActionType::SetAudioClipProps};
+                    action.id               = track->id;
+                    action.secondaryId      = clip->id;
+                    action.path             = std::move(pendingAudioPick->path);
+                    action.trimStartSeconds = state::editing::model::clampAudioSeconds(clip->trimStartSeconds);
+                    action.durationSeconds  = state::editing::model::clampAudioSeconds(clip->durationSeconds);
+                    action.volume           = state::editing::model::clampAudioVolume(clip->volume);
+                    action.muted            = clip->muted;
+                    ctx.submitAction(std::move(action));
+                }
+            }
+        }
+    }
+
     ImVec2 const origin = ImGui::GetCursorScreenPos();
     ImVec2 const avail  = ImGui::GetContentRegionAvail();
     float const  railW  = metrics::rail();
@@ -4936,13 +4974,21 @@ bool DetailsPanel::drawAudioTrack(PanelContext const& ctx) {
                 property::ButtonVariant::Primary,
                 ICON_AUDIO
             )) {
-            if (auto const picked = utils::pickAudioFile()) {
-                EditorAction action{EditorActionType::AddAudioClip};
-                action.id   = track->id;
-                action.path = *picked;
-                action.tick = playheadTick;
-                ctx.submitAction(std::move(action));
-            }
+            utils::requestPickAudioFile(
+                [pending = mPendingAudioPick, trackId = track->id, playheadTick](
+                    std::optional<std::filesystem::path> picked
+                ) {
+                    if (!picked) return;
+                    std::lock_guard lock(pending->mutex);
+                    pending->result = PendingAudioPick::Result{
+                        PendingAudioPick::Kind::AddClip,
+                        trackId,
+                        {},
+                        playheadTick,
+                        std::move(*picked),
+                    };
+                }
+            );
         }
         property::endCard();
     }
@@ -5080,19 +5126,22 @@ bool DetailsPanel::drawAudioClip(PanelContext const& ctx) {
                 }
                 ImGui::SameLine(0.0f, gap);
                 if (ImGui::Button((browseLabel + "##audio-clip-browse").c_str(), {browseW, 0.0f})) {
-                    if (auto const picked = utils::pickAudioFile(utf8ToPath(clip->filePath))) {
-                        std::string const pickedUtf8 = pathToUtf8(*picked);
-                        mAudioClipPathBuffer         = {};
-                        pickedUtf8.copy(mAudioClipPathBuffer.data(), mAudioClipPathBuffer.size() - 1);
-                        mAudioClipPathEditing = false;
-                        submitProps(
-                            pickedUtf8,
-                            clip->trimStartSeconds,
-                            clip->durationSeconds,
-                            clip->volume,
-                            clip->muted
-                        );
-                    }
+                    utils::requestPickAudioFile(
+                        [pending = mPendingAudioPick, trackId = track->id, clipId = clip->id](
+                            std::optional<std::filesystem::path> picked
+                        ) {
+                            if (!picked) return;
+                            std::lock_guard lock(pending->mutex);
+                            pending->result = PendingAudioPick::Result{
+                                PendingAudioPick::Kind::ReplaceClipPath,
+                                trackId,
+                                clipId,
+                                0,
+                                std::move(*picked),
+                            };
+                        },
+                        utf8ToPath(clip->filePath)
+                    );
                 }
             }
 

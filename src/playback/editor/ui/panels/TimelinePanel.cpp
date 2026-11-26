@@ -1293,15 +1293,14 @@ bool TimelinePanel::promptAndAddAudioClip(PanelContext const& ctx, std::string c
     if (!project) return false;
     auto const* track = state::editing::ClipOps::findAudioTrack(*project, trackId);
     if (!track || track->locked) return false;
-    auto const picked = playback::utils::pickAudioFile();
-    if (!picked) return false;
-    std::string const clipId = state::editing::ClipOps::nextAudioClipId(*project);
-    EditorAction      action{EditorActionType::AddAudioClip};
-    action.id   = trackId;
-    action.path = *picked;
-    action.tick = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
-    ctx.submitAction(std::move(action));
-    queueAudioClipSelection(trackId, clipId);
+    int const clampedTick = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
+    playback::utils::requestPickAudioFile(
+        [pending = mPendingAudioPick, trackId, clampedTick](std::optional<std::filesystem::path> picked) {
+            if (!picked) return;
+            std::lock_guard lock(pending->mutex);
+            pending->result = PendingAudioPick::Result{trackId, clampedTick, std::move(*picked)};
+        }
+    );
     return true;
 }
 
@@ -5200,11 +5199,29 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
 }
 
 void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
+    std::optional<PendingAudioPick::Result> pendingAudioPick;
+    {
+        std::lock_guard lock(mPendingAudioPick->mutex);
+        pendingAudioPick = std::move(mPendingAudioPick->result);
+        mPendingAudioPick->result.reset();
+    }
     auto const& state   = ctx.state;
     auto const  project = state.project;
     if (!project) {
         widgets::noActiveProjectPlaceholder();
         return;
+    }
+    if (pendingAudioPick) {
+        auto const* track = state::editing::ClipOps::findAudioTrack(*project, pendingAudioPick->trackId);
+        if (track && !track->locked) {
+            std::string const clipId = state::editing::ClipOps::nextAudioClipId(*project);
+            EditorAction      action{EditorActionType::AddAudioClip};
+            action.id   = pendingAudioPick->trackId;
+            action.path = std::move(pendingAudioPick->path);
+            action.tick = std::clamp(pendingAudioPick->tick, 0, std::max(0, state.totalTicks));
+            ctx.submitAction(std::move(action));
+            queueAudioClipSelection(pendingAudioPick->trackId, clipId);
+        }
     }
 
     if (!allowInput) {

@@ -1,6 +1,7 @@
 ﻿#include "ReplayLibrary.h"
 
 #include "playback/Playback.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/record/Recorder.h"
 #include "playback/utils/PathUtils.h"
 
@@ -20,9 +21,6 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-#include <windows.h>
-
-#include <shellapi.h>
 
 namespace playback::io {
 
@@ -438,29 +436,7 @@ bool ReplayLibrary::deleteReplay(ReplaySummary const& replay, std::string& error
 }
 
 bool ReplayLibrary::showInFolder(ReplaySummary const& replay) {
-    std::error_code ec;
-    auto const      path = std::filesystem::absolute(replay.path, ec);
-    if (ec) return false;
-
-    auto const wpath   = path.wstring();
-    auto const wparent = path.parent_path().wstring();
-
-    auto const result = reinterpret_cast<intptr_t>(ShellExecuteW(
-        nullptr,
-        L"open",
-        L"explorer.exe",
-        (L"/select,\"" + wpath + L"\"").c_str(),
-        wparent.c_str(),
-        SW_SHOWNORMAL
-    ));
-
-    if (result <= 32) {
-        return reinterpret_cast<intptr_t>(
-                   ShellExecuteW(nullptr, L"open", wparent.c_str(), nullptr, nullptr, SW_SHOWNORMAL)
-               )
-             > 32;
-    }
-    return true;
+    return ports::platformHost().revealPath(replay.path);
 }
 
 bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view newName, std::string& error) {

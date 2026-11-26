@@ -1,11 +1,7 @@
 ﻿#include "ReplayThumbnail.h"
 
 #include "playback/io/ReplayLibrary.h"
-
-#include <windows.h>
-
-#include <wincodec.h>
-#include <wrl/client.h>
+#include "playback/platform/common/StbImageCodec.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -14,6 +10,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -22,34 +19,12 @@ namespace playback::visuals {
 
 namespace {
 
-using Microsoft::WRL::ComPtr;
-
 constexpr uint32_t MaxThumbnailDimension = 4096;
 constexpr size_t   MaxThumbnailPngBytes  = 16 * 1024 * 1024;
 constexpr uint32_t MaxDecodedWidth       = 640;
 constexpr uint32_t MaxDecodedHeight      = 360;
 constexpr size_t   MaxQueuedThumbnails   = 64;
 constexpr size_t   MaxDecodedThumbnails  = 16;
-
-class ComInitialize {
-public:
-    ComInitialize() {
-        HRESULT const hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        mNeedsUninit     = SUCCEEDED(hr);
-    }
-    ~ComInitialize() {
-        if (mNeedsUninit) CoUninitialize();
-    }
-    ComInitialize(ComInitialize const&)            = delete;
-    ComInitialize& operator=(ComInitialize const&) = delete;
-
-private:
-    bool mNeedsUninit{};
-};
-
-[[nodiscard]] bool createFactory(ComPtr<IWICImagingFactory>& factory) {
-    return SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
-}
 
 } // namespace
 
@@ -207,39 +182,8 @@ bool writeRgbaPng(
     uint8_t const*               rgba,
     uint32_t                     rowPitch
 ) {
-    if (width == 0 || height == 0 || !rgba || rowPitch < width * 4) return false;
-    ComInitialize                 com;
-    ComPtr<IWICImagingFactory>    factory;
-    ComPtr<IWICStream>            stream;
-    ComPtr<IWICBitmapEncoder>     encoder;
-    ComPtr<IWICBitmapFrameEncode> frame;
-    ComPtr<IPropertyBag2>         properties;
-    if (!createFactory(factory) || FAILED(factory->CreateStream(&stream))
-        || FAILED(stream->InitializeFromFilename(output.c_str(), GENERIC_WRITE))
-        || FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))
-        || FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))
-        || FAILED(encoder->CreateNewFrame(&frame, &properties)) || FAILED(frame->Initialize(properties.Get()))
-        || FAILED(frame->SetSize(width, height))) {
-        return false;
-    }
-    WICPixelFormatGUID format = GUID_WICPixelFormat32bppRGBA;
-    if (FAILED(frame->SetPixelFormat(&format))) return false;
-    uint64_t const size = static_cast<uint64_t>(rowPitch) * height;
-    if (size > std::numeric_limits<UINT>::max()) return false;
-    ComPtr<IWICBitmap> bitmap;
-    if (FAILED(factory->CreateBitmapFromMemory(
-            width,
-            height,
-            GUID_WICPixelFormat32bppRGBA,
-            rowPitch,
-            static_cast<UINT>(size),
-            const_cast<BYTE*>(rgba),
-            &bitmap
-        ))) {
-        return false;
-    }
-    return SUCCEEDED(frame->WriteSource(bitmap.Get(), nullptr)) && SUCCEEDED(frame->Commit())
-        && SUCCEEDED(encoder->Commit());
+    if (width == 0 || height == 0 || !rgba || rowPitch < static_cast<uint64_t>(width) * 4) return false;
+    return platform::common::encodeRgbaPngToFile(output, width, height, rgba, rowPitch);
 }
 
 bool writeReplayThumbnailPng(
@@ -292,60 +236,16 @@ bool writeReplayThumbnailPng(
 bool decodeReplayThumbnailPng(std::string_view png, ReplayThumbnailPixels& output) {
     output = {};
     if (png.empty() || png.size() > MaxThumbnailPngBytes) return false;
-    ComInitialize                 com;
-    ComPtr<IWICImagingFactory>    factory;
-    ComPtr<IWICStream>            stream;
-    ComPtr<IWICBitmapDecoder>     decoder;
-    ComPtr<IWICBitmapFrameDecode> frame;
-    ComPtr<IWICBitmapScaler>      scaler;
-    ComPtr<IWICFormatConverter>   converter;
-    if (!createFactory(factory) || FAILED(factory->CreateStream(&stream))
-        || FAILED(stream->InitializeFromMemory(
-            reinterpret_cast<WICInProcPointer>(const_cast<char*>(png.data())),
-            static_cast<DWORD>(png.size())
-        ))
-        || FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder))
-        || FAILED(decoder->GetFrame(0, &frame))) {
+
+    platform::common::DecodedRgbaImage decoded;
+    std::span<uint8_t const> const     bytes(reinterpret_cast<uint8_t const*>(png.data()), png.size());
+    if (!platform::common::decodePngToRgba(bytes, decoded, MaxThumbnailDimension, MaxDecodedWidth, MaxDecodedHeight)) {
         return false;
     }
-    UINT width{}, height{};
-    if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0 || width > MaxThumbnailDimension
-        || height > MaxThumbnailDimension) {
-        return false;
-    }
-    IWICBitmapSource* source = frame.Get();
-    if (width > MaxDecodedWidth || height > MaxDecodedHeight) {
-        if (width * MaxDecodedHeight > height * MaxDecodedWidth) {
-            height = std::max(1u, height * MaxDecodedWidth / width);
-            width  = MaxDecodedWidth;
-        } else {
-            width  = std::max(1u, width * MaxDecodedHeight / height);
-            height = MaxDecodedHeight;
-        }
-        if (FAILED(factory->CreateBitmapScaler(&scaler))
-            || FAILED(scaler->Initialize(frame.Get(), width, height, WICBitmapInterpolationModeFant))) {
-            return false;
-        }
-        source = scaler.Get();
-    }
-    if (FAILED(factory->CreateFormatConverter(&converter))
-        || FAILED(converter->Initialize(
-            source,
-            GUID_WICPixelFormat32bppRGBA,
-            WICBitmapDitherTypeNone,
-            nullptr,
-            0.0,
-            WICBitmapPaletteTypeCustom
-        ))) {
-        return false;
-    }
-    ReplayThumbnailPixels decoded{width, height, std::vector<uint8_t>(static_cast<size_t>(width) * height * 4)};
-    if (FAILED(
-            converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(decoded.rgba.size()), decoded.rgba.data())
-        )) {
-        return false;
-    }
-    output = std::move(decoded);
+
+    output.width  = decoded.width;
+    output.height = decoded.height;
+    output.rgba   = std::move(decoded.rgba);
     return true;
 }
 

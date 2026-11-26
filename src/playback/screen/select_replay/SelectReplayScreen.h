@@ -6,7 +6,10 @@
 
 #include "imgui.h"
 
+#include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -72,6 +75,11 @@ private:
     };
     // Thumbnails still loading or fading in, keyed by replay id.
     std::unordered_map<std::string, PreviewLoad> mPreviewLoads;
+    struct PendingImport {
+        std::mutex                           mutex;
+        std::optional<std::filesystem::path> path;
+    };
+    std::shared_ptr<PendingImport> mPendingImport{std::make_shared<PendingImport>()};
 };
 
 } // namespace playback::screen::select_replay

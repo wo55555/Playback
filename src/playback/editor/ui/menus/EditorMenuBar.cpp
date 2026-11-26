@@ -460,6 +460,21 @@ void EditorMenuBar::openExportScene(
 }
 
 void EditorMenuBar::draw(PanelContext const& ctx) {
+    std::optional<std::filesystem::path> pendingDir;
+    {
+        std::lock_guard lock(mPendingExportDir->mutex);
+        pendingDir = std::move(mPendingExportDir->path);
+        mPendingExportDir->path.reset();
+    }
+    if (pendingDir) {
+        auto const text = pendingDir->u8string();
+        std::snprintf(
+            mExportDirectory.data(),
+            mExportDirectory.size(),
+            "%s",
+            reinterpret_cast<char const*>(text.c_str())
+        );
+    }
     drawMenus(ctx);
     drawShortcutDialog();
     drawExportDialog(ctx);
@@ -1111,15 +1126,14 @@ void EditorMenuBar::drawExportDialog(PanelContext const& ctx) {
                         ICON_FOLDER_OPEN,
                         "playback.refactorEditor.export.browseLocation"_tr().c_str()
                     )) {
-                    if (auto const picked = playback::utils::pickFolder(utf8Path(mExportDirectory.data()))) {
-                        auto const text = picked->u8string();
-                        std::snprintf(
-                            mExportDirectory.data(),
-                            mExportDirectory.size(),
-                            "%s",
-                            reinterpret_cast<char const*>(text.c_str())
-                        );
-                    }
+                    playback::utils::requestPickFolder(
+                        utf8Path(mExportDirectory.data()),
+                        [pending = mPendingExportDir](std::optional<std::filesystem::path> picked) {
+                            if (!picked) return;
+                            std::lock_guard lock(pending->mutex);
+                            pending->path = std::move(*picked);
+                        }
+                    );
                 }
 
                 propertyLabel("playback.refactorEditor.export.format"_tr().c_str());

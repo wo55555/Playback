@@ -4,6 +4,10 @@
 
 #include <array>
 #include <cstddef>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -77,6 +81,12 @@ private:
     int                      mExportTimelapseIntervalMs{1000};
     std::array<char, 128>    mExportName{"replay-export"};
     std::array<char, 260>    mExportDirectory{"mods/playback/exports"};
+
+    struct PendingFolderPick {
+        std::mutex                           mutex;
+        std::optional<std::filesystem::path> path;
+    };
+    std::shared_ptr<PendingFolderPick> mPendingExportDir{std::make_shared<PendingFolderPick>()};
 };
 
 } // namespace playback::editor::ui

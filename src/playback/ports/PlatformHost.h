@@ -2,10 +2,14 @@
 
 #include "playback/configuration/Config.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <format>
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace playback::ports {
 
@@ -18,6 +22,27 @@ struct PlatformTraits {
     bool      hasDesktopWindow{true};
     bool      supportsExternalProcess{true};
     bool      caseSensitiveFs{false};
+};
+
+struct FileFilter {
+    std::string              label;
+    std::vector<std::string> extensions;
+};
+
+enum class FilePickMode : uint8_t { OpenFile, OpenFolder };
+
+struct FilePickRequest {
+    FilePickMode            mode{FilePickMode::OpenFile};
+    std::string             title;
+    std::filesystem::path   initialDir;
+    std::vector<FileFilter> filters;
+};
+
+using FilePickCallback = std::function<void(std::optional<std::filesystem::path>)>;
+
+struct UiFontPaths {
+    std::vector<std::filesystem::path> cjkFonts;
+    std::filesystem::path              iconFont;
 };
 
 // Narrow platform host port keeping core/state/ui free of LeviLamina/MC/Win32 headers.
@@ -37,6 +62,16 @@ public:
 
     // Lock-free single-slot vtable replacement (no thread suspension).
     virtual bool patchVtableSlot(void** slot, void* newFn, void** oldFnOut) = 0;
+
+    virtual void requestFilePick(FilePickRequest /*request*/, FilePickCallback callback) {
+        if (callback) callback(std::nullopt);
+    }
+
+    virtual bool revealPath(std::filesystem::path const& /*path*/) { return false; }
+
+    [[nodiscard]] virtual UiFontPaths uiFontPaths() const { return {}; }
+
+    virtual bool requestDeferredWindowClose(void* /*nativeWindow*/) { return false; }
 };
 
 void setPlatformHost(IPlatformHost* host) noexcept;

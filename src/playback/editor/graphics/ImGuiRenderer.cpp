@@ -7,12 +7,14 @@
 #include "playback/editor/graphics/ReplayMouseHook.h"
 
 #include "playback/Playback.h"
+#include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/ReplayEditor.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/screen/select_replay/SelectReplayScreen.h"
 #include "playback/screen/RecordDialogs.h"
 #include "playback/state/EditorContext.h"
@@ -35,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -163,22 +166,22 @@ auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 void loadReplayUIFonts() {
     auto& io = ImGui::GetIO();
 
-    std::array<wchar_t, MAX_PATH> windowsDirectory{};
-    auto const                    windowsDirectoryLength =
-        GetWindowsDirectoryW(windowsDirectory.data(), static_cast<UINT>(windowsDirectory.size()));
-    std::filesystem::path textPath;
-    if (windowsDirectoryLength > 0 && windowsDirectoryLength < static_cast<UINT>(windowsDirectory.size())) {
-        textPath = std::filesystem::path(windowsDirectory.data()) / "Fonts" / "msyh.ttc";
-    }
-    auto const textPathString = textPath.string();
+    auto const fonts = playback::ports::platformHost().uiFontPaths();
 
-    ImFont* font = textPathString.empty() ? nullptr
-                                          : io.Fonts->AddFontFromFileTTF(
-                                                textPathString.c_str(),
-                                                ui::kBaseFontSize,
-                                                nullptr,
-                                                io.Fonts->GetGlyphRangesChineseSimplifiedCommon()
-                                            );
+    ImFont* font = nullptr;
+    for (auto const& candidate : fonts.cjkFonts) {
+        std::error_code ec;
+        if (candidate.empty() || !std::filesystem::exists(candidate, ec)) continue;
+        auto const pathUtf8 = playback::core::util::pathToUtf8(candidate);
+        if (pathUtf8.empty()) continue;
+        font = io.Fonts->AddFontFromFileTTF(
+            pathUtf8.c_str(),
+            ui::kBaseFontSize,
+            nullptr,
+            io.Fonts->GetGlyphRangesChineseSimplifiedCommon()
+        );
+        if (font) break;
+    }
     if (font) io.FontDefault = font;
     else io.Fonts->AddFontDefault();
 
@@ -190,9 +193,12 @@ void loadReplayUIFonts() {
     cfg.GlyphMinAdvanceX = ui::kBaseFontSize;
     cfg.GlyphMaxAdvanceX = ui::kBaseFontSize;
     static const ImWchar iconRange[]{0xe000, 0xe6ff, 0};
-    auto const           iconPath = Playback::getInstance().getSelf().getModDir() / "fonts" / "lucide.ttf";
-    if (!io.Fonts->AddFontFromFileTTF(iconPath.string().c_str(), ui::kBaseFontSize, &cfg, iconRange)) {
-        getLogger().warn("Unable to load replay icon font from {}", iconPath);
+    if (!fonts.iconFont.empty()) {
+        auto const iconPathUtf8 = playback::core::util::pathToUtf8(fonts.iconFont);
+        if (iconPathUtf8.empty()
+            || !io.Fonts->AddFontFromFileTTF(iconPathUtf8.c_str(), ui::kBaseFontSize, &cfg, iconRange)) {
+            getLogger().warn("Unable to load replay icon font from {}", fonts.iconFont);
+        }
     }
 }
 

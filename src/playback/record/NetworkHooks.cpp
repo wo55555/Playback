@@ -1,8 +1,10 @@
 ﻿#include "Recorder.h"
 
 #include "playback/Playback.h"
+#include "playback/game/compat/AbiCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/replay/ReplaySession.h"
 
@@ -59,7 +61,6 @@
 #include "mc/world/level/dimension/end/TheEndDimension.h"
 
 
-#include <Windows.h>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -675,11 +676,7 @@ void** dispatcherVtable(IPacketHandlerDispatcher const* dispatcher) {
 
 // Pausing every thread can catch one holding the heap lock, so the slot is swapped in place.
 void setVtableSlot(void** vtable, size_t index, void* function) {
-    auto* const slot = &vtable[index];
-    DWORD       protection{};
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &protection)) return;
-    std::atomic_ref(*slot).store(function, std::memory_order_release);
-    VirtualProtect(slot, sizeof(void*), protection, &protection);
+    (void)playback::ports::platformHost().patchVtableSlot(&vtable[index], function, nullptr);
 }
 
 struct ReadPacket {
@@ -795,11 +792,14 @@ LL_TYPE_INSTANCE_HOOK(
 }
 #else
 // The client reads each received packet through Packet::read(ReadOnlyBinaryStream&, cereal::ReflectionCtx const&),
-// then dispatches it on the same thread. Member functions return their result through a pointer passed after this.
-using PacketReadFn = Bedrock::Result<void>* (*)(Packet*,
-                                                Bedrock::Result<void>*,
-                                                ReadOnlyBinaryStream&,
-                                                cereal::ReflectionCtx const&);
+// then dispatches it on the same thread. `MemberSret` abstracts the `sret` ABI difference between MSVC x64 and
+// Itanium/AAPCS64.
+using PacketReadSret = playback::game::compat::MemberSret<
+    Bedrock::Result<void>,
+    Packet,
+    ReadOnlyBinaryStream&,
+    cereal::ReflectionCtx const&>;
+using PacketReadFn = PacketReadSret::FnPtr;
 
 constexpr size_t PacketReadSlot = 9;
 
@@ -814,11 +814,11 @@ PacketReaders& packetReaders() {
     return readers;
 }
 
-Bedrock::Result<void>* readPacket(
-    Packet*                      packet,
-    Bedrock::Result<void>*       result,
-    ReadOnlyBinaryStream&        stream,
-    cereal::ReflectionCtx const& reflectionCtx
+PacketReadSret::ReturnStorage readPacket(
+    Packet*                       packet,
+    PacketReadSret::Origin const& callOriginal,
+    ReadOnlyBinaryStream&         stream,
+    cereal::ReflectionCtx const&  reflectionCtx
 ) {
     PacketReadFn original;
     {
@@ -826,9 +826,9 @@ Bedrock::Result<void>* readPacket(
         std::shared_lock lock(readers.mutex);
         original = readers.originals.at(*reinterpret_cast<void** const*>(packet));
     }
-    auto const begin = stream.mReadPointer;
-    original(packet, result, stream, reflectionCtx);
-    if (*result) {
+    auto const                    begin  = stream.mReadPointer;
+    PacketReadSret::ReturnStorage result = callOriginal(original, stream, reflectionCtx);
+    if (result) {
         gReadPacket.packet = packet;
         gReadPacket.bytes.assign(stream.mView.data() + begin, stream.mReadPointer - begin);
     }
@@ -837,7 +837,7 @@ Bedrock::Result<void>* readPacket(
 
 void wrapReader(Packet const& packet) {
     auto** const vtable = *reinterpret_cast<void** const*>(&packet);
-    auto* const  detour = reinterpret_cast<void*>(&readPacket);
+    auto* const  detour = reinterpret_cast<void*>(&PacketReadSret::detour<&readPacket>);
     if (std::atomic_ref(vtable[PacketReadSlot]).load(std::memory_order_acquire) == detour) return;
     auto&            readers = packetReaders();
     std::unique_lock lock(readers.mutex);
@@ -849,8 +849,9 @@ void wrapReader(Packet const& packet) {
 void unwrapReaders() {
     auto&            readers = packetReaders();
     std::unique_lock lock(readers.mutex);
+    auto* const      detour = reinterpret_cast<void*>(&PacketReadSret::detour<&readPacket>);
     for (auto const& [vtable, original] : readers.originals) {
-        if (vtable[PacketReadSlot] == reinterpret_cast<void*>(&readPacket)) {
+        if (vtable[PacketReadSlot] == detour) {
             setVtableSlot(vtable, PacketReadSlot, reinterpret_cast<void*>(original));
         }
     }

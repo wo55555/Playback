@@ -57,7 +57,6 @@
 #include "mc/world/item/ItemStack.h"
 
 
-#include <Windows.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -66,7 +65,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <intrin.h>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -748,61 +746,53 @@ LL_TYPE_INSTANCE_HOOK(
     origin(view, alpha);
 }
 
-RUNTIME_FUNCTION const* functionEntry(uintptr_t address, uintptr_t& imageBase) {
-    DWORD64 base  = 0;
-    auto*   entry = RtlLookupFunctionEntry(static_cast<DWORD64>(address), &base, nullptr);
-    imageBase     = static_cast<uintptr_t>(base);
-    return entry;
+thread_local int gOverlayCameraTargetDepth = 0;
+
+// Marks overlay passes (`_renderLevelPrep`, `_shouldRenderFirstPersonObjects`) so `CameraTargetHook` only redirects
+// the camera target inside overlay rendering without x64 unwind/instruction scanning.
+// `_renderTransparentFirstPerson3DObjects` stays on the observer: its portal overlay reads LocalPlayer-only fields
+// that a remote subject lacks, and it hands its actor to `_renderItemInHand`, which copies the subject's items onto
+// the observer itself.
+struct ScopedOverlayCameraTarget {
+    ScopedOverlayCameraTarget() noexcept { ++gOverlayCameraTargetDepth; }
+    ~ScopedOverlayCameraTarget() { --gOverlayCameraTargetDepth; }
+
+    ScopedOverlayCameraTarget(ScopedOverlayCameraTarget const&)            = delete;
+    ScopedOverlayCameraTarget& operator=(ScopedOverlayCameraTarget const&) = delete;
+};
+
+LL_TYPE_INSTANCE_HOOK(
+    OverlayRenderLevelPrepHook,
+    ll::memory::HookPriority::High,
+    InGamePlayScreen,
+    &InGamePlayScreen::$_renderLevelPrep,
+    void,
+    ScreenContext& screenContext,
+    LevelRenderer& levelRenderer,
+    Actor&         cameraEntity
+) {
+    ScopedOverlayCameraTarget guard;
+    origin(screenContext, levelRenderer, cameraEntity);
 }
 
-uintptr_t functionStart(uintptr_t address) {
-    uintptr_t base  = 0;
-    auto*     entry = functionEntry(address, base);
-    return entry ? base + entry->BeginAddress : 0;
-}
-
-// Targets of the direct `call rel32` instructions in a function body.
-std::vector<uintptr_t> directCallees(uintptr_t function) {
-    std::vector<uintptr_t> callees;
-    uintptr_t              base  = 0;
-    auto*                  entry = function ? functionEntry(function, base) : nullptr;
-    if (!entry || base + entry->BeginAddress != function) return callees;
-    auto const*  code = reinterpret_cast<uint8_t const*>(function);
-    size_t const size = entry->EndAddress - entry->BeginAddress;
-    for (size_t i = 0; i + 5 <= size; ++i) {
-        if (code[i] != 0xE8) continue;
-        int32_t displacement;
-        std::memcpy(&displacement, code + i + 1, sizeof(displacement));
-        auto const target = function + i + 5 + static_cast<intptr_t>(displacement);
-        if (functionStart(target) == target) callees.push_back(target);
-    }
-    std::sort(callees.begin(), callees.end());
-    callees.erase(std::unique(callees.begin(), callees.end()), callees.end());
-    return callees;
-}
-
-// The screen-overlay renderers (in-block, scope); every other caller keeps the observer. 1.26.20.04 draws in-block
-// from an unexported helper called only by _renderLevelPrep, so its direct callees count too.
-// _renderTransparentFirstPerson3DObjects stays on the observer: its portal overlay reads LocalPlayer-only fields that
-// a remote subject lacks, and it hands its actor to _renderItemInHand, which copies the subject's items onto the
-// observer itself.
-bool isOverlayCaller(void* returnAddress) {
-    static uintptr_t const levelPrep =
-        reinterpret_cast<uintptr_t>(ll::memory::resolveIdentifier(&InGamePlayScreen::$_renderLevelPrep));
 #if PLAYBACK_SDK_HAS_MC_IN_GAME_SHOULD_RENDER_FP
-    static uintptr_t const firstPersonObjects =
-        reinterpret_cast<uintptr_t>(ll::memory::resolveIdentifier(&InGamePlayScreen::$_shouldRenderFirstPersonObjects));
+#define PLAYBACK_SHOULD_RENDER_FP_OBJECTS_TARGET &InGamePlayScreen::$_shouldRenderFirstPersonObjects
 #else
-    static uintptr_t const firstPersonObjects =
-        game::sym::resolveAddress(game::sym::keys::ShouldRenderFirstPersonObjects);
+#define PLAYBACK_SHOULD_RENDER_FP_OBJECTS_TARGET                                                                       \
+    game::sym::resolveAddress(game::sym::keys::ShouldRenderFirstPersonObjects)
 #endif
-    auto const start = functionStart(reinterpret_cast<uintptr_t>(returnAddress));
-    if (start == 0) return false;
-    if (start == levelPrep || start == firstPersonObjects) return true;
-    if (profiles::activeTargetProfile().quirks.inBlockOverlayInlined) return false;
-    static std::vector<uintptr_t> const levelPrepCallees = directCallees(levelPrep);
-    return std::binary_search(levelPrepCallees.begin(), levelPrepCallees.end(), start);
+LL_TYPE_INSTANCE_HOOK(
+    OverlayShouldRenderFirstPersonObjectsHook,
+    ll::memory::HookPriority::High,
+    InGamePlayScreen,
+    PLAYBACK_SHOULD_RENDER_FP_OBJECTS_TARGET,
+    bool,
+    LevelRenderer& levelRenderer
+) {
+    ScopedOverlayCameraTarget guard;
+    return origin(levelRenderer);
 }
+#undef PLAYBACK_SHOULD_RENDER_FP_OBJECTS_TARGET
 
 bool isPlayerScoping(Player const& player) {
 #if PLAYBACK_SDK_HAS_MC_PLAYER_IS_SCOPING
@@ -830,7 +820,7 @@ LL_TYPE_INSTANCE_HOOK(
     auto* actor = origin();
     if (!actor || !actor->isPlayer() || !static_cast<Player*>(actor)->isLocalPlayer()) return actor;
     auto* subject = subjectPlayer();
-    if (!subject || !isOverlayCaller(_ReturnAddress())) return actor;
+    if (!subject || gOverlayCameraTargetDepth <= 0) return actor;
     // The scope overlay reads LocalPlayer-only members, which a remote subject lacks; it follows the observer via
     // isScoping.
     bool const usingItem = !subject->mItemInUse->mItem->isNull();
@@ -1193,6 +1183,8 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
             makeSlot<HandOffhandItemHook>("offhandItem"),
 #endif
             makeSlot<HandMiniMapHook>("miniMap"),
+            makeSlot<OverlayRenderLevelPrepHook>("overlayRenderLevelPrep"),
+            makeSlot<OverlayShouldRenderFirstPersonObjectsHook>("overlayShouldRenderFpObjects"),
             makeSlot<CameraTargetHook>("cameraTarget"),
             makeSlot<BobViewHook>("bobView"),
             makeSlot<PortalDataHook>("portalData"),

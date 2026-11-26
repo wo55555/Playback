@@ -182,6 +182,7 @@ add_requires("stduuid")
 add_requires("xxhash")
 add_requires("openssl")
 add_requires("libzip")
+add_requires("stb 2025.03.14")
 add_requires("imgui v1.92.7", {configs = {dx11 = true, dx12 = true}})
 add_requires("playback-ffmpeg 7.1", {
     configs = {
@@ -861,9 +862,10 @@ target("playback")
     add_packages("xxhash")
     add_packages("openssl")
     add_packages("libzip")
+    add_packages("stb")
     add_packages("imgui")
     if is_plat("windows") then
-        add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "windowscodecs", "ole32", "comdlg32", "shell32", "gdi32", "winmm")
+        add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "ole32", "shell32", "gdi32", "winmm")
     end
     set_kind("shared")
     if is_mode("debug") then

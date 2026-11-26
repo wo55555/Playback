@@ -1,6 +1,7 @@
 #pragma once
 
-#include <bit>
+#include "playback/game/compat/AbiCompat.h"
+
 #include <cstdint>
 #include <string_view>
 #include <type_traits>
@@ -69,9 +70,9 @@ template <class Fn>
 
 // Members must be invoked as members: a class return goes through a hidden pointer after `this`.
 template <class Fn>
-    requires(std::is_member_function_pointer_v<Fn> && sizeof(Fn) == sizeof(uintptr_t))
+    requires std::is_member_function_pointer_v<Fn>
 [[nodiscard]] Fn resolveMember(std::string_view key) noexcept {
-    return std::bit_cast<Fn>(resolveAddress(key));
+    return playback::game::compat::makeMemberFnPtr<Fn>(resolveAddress(key));
 }
 
 } // namespace playback::game::sym

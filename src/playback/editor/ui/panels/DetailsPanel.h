@@ -3,6 +3,10 @@
 #include "playback/editor/ui/PanelContext.h"
 
 #include <array>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -109,6 +113,22 @@ private:
     bool                                                                mAudioClipVolumeDragging{false};
     float                                                               mAudioClipVolumeDragValue{1.0f};
     std::unordered_map<std::string, state::editing::model::CameraShake> mCameraShakeDrafts;
+
+    struct PendingAudioPick {
+        enum class Kind : uint8_t { AddClip, ReplaceClipPath };
+
+        struct Result {
+            Kind                  kind{Kind::AddClip};
+            std::string           trackId;
+            std::string           clipId;
+            int                   tick{0};
+            std::filesystem::path path;
+        };
+
+        std::mutex            mutex;
+        std::optional<Result> result;
+    };
+    std::shared_ptr<PendingAudioPick> mPendingAudioPick{std::make_shared<PendingAudioPick>()};
 };
 
 } // namespace playback::editor::ui

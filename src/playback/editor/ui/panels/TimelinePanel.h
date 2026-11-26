@@ -9,7 +9,10 @@
 #include "imgui.h"
 
 #include <array>
+#include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -334,6 +337,18 @@ private:
         std::vector<std::pair<int, int>>      slices;
         double                                outputSeconds{};
     } mOutputDurationCache;
+
+    struct PendingAudioPick {
+        struct Result {
+            std::string           trackId;
+            int                   tick{0};
+            std::filesystem::path path;
+        };
+
+        std::mutex            mutex;
+        std::optional<Result> result;
+    };
+    std::shared_ptr<PendingAudioPick> mPendingAudioPick{std::make_shared<PendingAudioPick>()};
 };
 
 } // namespace playback::editor::ui
