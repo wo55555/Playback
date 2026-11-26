@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include "playback/core/ui/UiTokens.h"
+
 #include "imgui.h"
 
 #include <algorithm>
@@ -161,25 +163,43 @@ void apply();
 // Every editor dimension derives from the font size, so raising theme::kEditorFontScale rescales the whole editor.
 namespace playback::editor::ui::metrics {
 
+void                                      setActiveTokens(core::ui::UiTokens const& tokens) noexcept;
+[[nodiscard]] core::ui::UiTokens const& activeTokens() noexcept;
+
 [[nodiscard]] inline float font() { return ImGui::GetFontSize(); }
 
 // Ratio of the live font size to the rasterised base, i.e. the active UI scale.
 [[nodiscard]] inline float scale() { return std::max(1.0f, font() / 14.0f); }
 
-[[nodiscard]] inline float iconButton() { return std::round(font() + 9.0f * scale()); }
+[[nodiscard]] inline float iconButton() {
+    float const base = std::round(font() + 9.0f * scale());
+    return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().minHitSizePx)) : base;
+}
 // Above body-text size so icons read as controls; Lucide fills its em box, so the margin stays small.
 [[nodiscard]] inline float iconGlyph() { return font() * 1.12f; }
 [[nodiscard]] inline float toolbarRow() { return iconButton() + 4.0f * scale(); }
 [[nodiscard]] inline float sceneTabRow() { return std::max(22.0f, std::round(font() * 1.45f)); }
 [[nodiscard]] inline float ruler() { return std::max(22.0f, std::round(font() * 1.45f)); }
 [[nodiscard]] inline float statusBar() { return font() + 4.0f * scale(); }
-[[nodiscard]] inline float cameraRow() { return std::round(font() * 2.38f); }
-[[nodiscard]] inline float subRow() { return font() * 1.55f; }
-[[nodiscard]] inline float propertyRow() { return font() + 8.0f * scale(); }
+[[nodiscard]] inline float cameraRow() {
+    float const base = std::round(font() * 2.38f);
+    return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().rowHeightPx)) : base;
+}
+[[nodiscard]] inline float subRow() {
+    float const base = font() * 1.55f;
+    return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().rowHeightPx * 0.85f)) : base;
+}
+[[nodiscard]] inline float propertyRow() {
+    float const base = font() + 8.0f * scale();
+    return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().minHitSizePx * 0.9f)) : base;
+}
 [[nodiscard]] inline float rail() { return iconButton() + 6.0f * scale(); }
 [[nodiscard]] inline float rangeBar() { return std::max(20.0f, std::round(font() * 1.30f)); }
 [[nodiscard]] inline float labelColumn() { return font() * 4.6f; }
-[[nodiscard]] inline float splitter() { return 4.0f * scale(); }
+[[nodiscard]] inline float splitter() {
+    float const base = 4.0f * scale();
+    return activeTokens().isTouch() ? std::max(base, 10.0f * activeTokens().dpiScale) : base;
+}
 [[nodiscard]] inline float trackSwatch() { return std::max(3.0f, 3.0f * scale()); }
 [[nodiscard]] inline float keyframeRadius() { return std::max(3.5f, font() * 0.31f); }
 [[nodiscard]] inline float gutter() { return 6.0f * scale(); }

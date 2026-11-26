@@ -2,13 +2,29 @@
 
 #include "imgui.h"
 
+#include <algorithm>
+
+namespace playback::editor::ui::metrics {
+
+namespace {
+core::ui::UiTokens gActiveTokens{};
+} // namespace
+
+void setActiveTokens(core::ui::UiTokens const& tokens) noexcept { gActiveTokens = tokens; }
+
+core::ui::UiTokens const& activeTokens() noexcept { return gActiveTokens; }
+
+} // namespace playback::editor::ui::metrics
+
 namespace playback::editor::ui::theme {
 
 void apply() {
     auto& style = ImGui::GetStyle();
 
     // Spacing follows the font so raising the UI scale grows padding along with glyphs; borders stay 1px.
-    float const scale = metrics::scale();
+    float const scale  = metrics::scale();
+    auto const& tokens = metrics::activeTokens();
+    bool const  touch  = tokens.isTouch();
 
     style.WindowPadding     = {kPanelPadding * scale, kPanelPadding * scale};
     style.FramePadding      = {(kItemSpacing + 1.5f) * scale, kItemSpacing * scale};
@@ -19,8 +35,9 @@ void apply() {
     style.ChildRounding     = 0.0f;
     style.GrabRounding      = kFrameRounding * scale;
     style.PopupRounding     = kButtonRounding * scale;
-    style.ScrollbarSize     = 10.0f * scale;
+    style.ScrollbarSize     = touch ? std::max(10.0f * scale, 14.0f * tokens.dpiScale) : 10.0f * scale;
     style.ScrollbarRounding = 4.0f * scale;
+    style.TouchExtraPadding = touch ? ImVec2{4.0f * tokens.dpiScale, 4.0f * tokens.dpiScale} : ImVec2{0.0f, 0.0f};
     style.WindowBorderSize  = 1.0f;
     style.PopupBorderSize   = 1.0f;
     style.FrameBorderSize   = 0.0f;

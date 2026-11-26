@@ -1,8 +1,14 @@
 ﻿#include "ReplayMouseHook.h"
 
+#include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/ui/GestureRecognizer.h"
+#include "playback/core/ui/InputModeTracker.h"
+#include "playback/core/ui/UiTokens.h"
+#include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/ports/OverlayBackend.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/runtime/WindowCloseGuard.h"
 
@@ -86,11 +92,51 @@ thread_local uint32_t   gCallbackDepth{};
 
 std::mutex gOwnershipMutex;
 
+std::mutex                  gGestureMutex;
+core::ui::GestureRecognizer gGestureRecognizer;
+std::atomic<float>          gWindowDpiScale{1.0f};
+std::atomic_bool            gSoftKeyboardVisible{false};
+std::atomic_bool            gLastCursorVisible{true};
+
 // ImGui picks the cursor on the render thread, but SetCursor only takes effect on the window's own thread.
 std::atomic<HWND>    gCursorWindow{};
 std::atomic<WNDPROC> gCursorOriginalProc{};
 std::atomic<int>     gUiCursor{ImGuiMouseCursor_Arrow};
 bool                 gCursorOverridden{}; // Window thread only.
+int                  gLastMouseX{};       // Window thread only.
+int                  gLastMouseY{};       // Window thread only.
+bool                 gHasLastMousePos{};  // Window thread only.
+
+uint64_t monotonicNowMs() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count()
+    );
+}
+
+bool isTouchSynthesizedMouseMessage() noexcept {
+    auto const extra = static_cast<uint64_t>(static_cast<ULONG_PTR>(GetMessageExtraInfo()));
+    return (extra & 0xFFFFFF00ULL) == 0xFF515700ULL;
+}
+
+float queryWindowDpiScale(HWND window) noexcept {
+    if (!window) return 1.0f;
+    UINT const dpi = GetDpiForWindow(window);
+    if (dpi == 0) return 1.0f;
+    return std::clamp(static_cast<float>(dpi) / 96.0f, 0.5f, 4.0f);
+}
+
+void resetTouchAndKeyboardState() {
+    {
+        std::scoped_lock lock(gGestureMutex);
+        gGestureRecognizer.reset();
+    }
+    if (gSoftKeyboardVisible.exchange(false, std::memory_order_acq_rel)) {
+        if (auto* overlay = ports::tryOverlayBackend()) {
+            overlay->setSoftKeyboardVisible(false);
+        }
+    }
+}
 
 char const* mouseOwnerName(MouseOwner owner) {
     switch (owner) {
@@ -329,8 +375,15 @@ HCURSOR uiCursorHandle(HWND window, int cursor) {
 
 // Window thread. Only non-arrow shapes are forced, so the game keeps its own arrow and hidden-cursor handling.
 bool applyUiCursor(HWND window) {
-    bool const uiCursor = replayUiOwnsMouse() && gMouseOwner.load(std::memory_order_acquire) == MouseOwner::UiReleased;
-    HCURSOR const shape = uiCursor ? uiCursorHandle(window, gUiCursor.load(std::memory_order_acquire)) : nullptr;
+    bool const uiReleased =
+        replayUiOwnsMouse() && gMouseOwner.load(std::memory_order_acquire) == MouseOwner::UiReleased;
+    bool const allowCursor = core::ui::globalInputModeTracker().activeMode() == ports::InputMode::MouseKeyboard;
+    if (uiReleased && !allowCursor) {
+        SetCursor(nullptr);
+        gCursorOverridden = true;
+        return true;
+    }
+    HCURSOR const shape = uiReleased ? uiCursorHandle(window, gUiCursor.load(std::memory_order_acquire)) : nullptr;
     if (!shape) {
         if (gCursorOverridden) SetCursor(LoadCursor(nullptr, IDC_ARROW));
         gCursorOverridden = false;
@@ -357,6 +410,72 @@ LRESULT CALLBACK cursorWndProc(HWND window, UINT message, WPARAM wParam, LPARAM 
         if (isCursorInClient(window)) (void)applyUiCursor(window);
         return 0;
     }
+
+    switch (message) {
+    case WM_POINTERDOWN:
+    case WM_POINTERUPDATE:
+    case WM_POINTERUP:
+    case WM_POINTERCAPTURECHANGED: {
+        UINT32 const       pointerId = GET_POINTERID_WPARAM(wParam);
+        POINTER_INPUT_TYPE pointerType{};
+        if (GetPointerType(pointerId, &pointerType) && pointerType == PT_TOUCH) {
+            uint64_t const nowMs = monotonicNowMs();
+            core::ui::globalInputModeTracker().onTouchEvent(nowMs);
+            if (message == WM_POINTERCAPTURECHANGED) {
+                std::scoped_lock lock(gGestureMutex);
+                gGestureRecognizer.onTouchCancel();
+            } else if (message == WM_POINTERUP) {
+                std::scoped_lock lock(gGestureMutex);
+                gGestureRecognizer.onTouchUp(static_cast<int32_t>(pointerId), nowMs);
+            } else {
+                POINTER_INFO info{};
+                if (GetPointerInfo(pointerId, &info)) {
+                    POINT pt = info.ptPixelLocation;
+                    if (ScreenToClient(window, &pt)) {
+                        float const x  = static_cast<float>(pt.x) * gInputScaleX.load(std::memory_order_relaxed);
+                        float const y  = static_cast<float>(pt.y) * gInputScaleY.load(std::memory_order_relaxed);
+                        auto const  id = static_cast<int32_t>(pointerId);
+                        std::scoped_lock lock(gGestureMutex);
+                        if (message == WM_POINTERDOWN) {
+                            gGestureRecognizer.onTouchDown(id, x, y, nowMs);
+                        } else {
+                            gGestureRecognizer.onTouchMove(id, x, y, nowMs);
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case WM_MOUSEMOVE: {
+        int const x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        int const y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        if (!isTouchSynthesizedMouseMessage() && gHasLastMousePos) {
+            float const dpiScale = queryWindowDpiScale(window);
+            float const dxDp     = static_cast<float>(x - gLastMouseX) / dpiScale;
+            float const dyDp     = static_cast<float>(y - gLastMouseY) / dpiScale;
+            core::ui::globalInputModeTracker().onPointerMove(dxDp, dyDp, monotonicNowMs());
+        }
+        gLastMouseX      = x;
+        gLastMouseY      = y;
+        gHasLastMousePos = true;
+        break;
+    }
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: {
+        if (!isTouchSynthesizedMouseMessage()) {
+            core::ui::globalInputModeTracker().onMouseButtonOrWheel(monotonicNowMs());
+        }
+        break;
+    }
+    default:
+        break;
+    }
+
     return CallWindowProcW(gCursorOriginalProc.load(std::memory_order_acquire), window, message, wParam, lParam);
 }
 
@@ -477,6 +596,7 @@ void handleMouseInput(ll::event::MouseInputEvent& event) {
     bool const blockGameInput = exportActive || gBlockGameMouseInput.load(std::memory_order_acquire);
     bool const popup          = gPopupOpen.load(std::memory_order_acquire);
     auto const owner          = gMouseOwner.load(std::memory_order_acquire);
+    bool const touchMode      = core::ui::globalInputModeTracker().activeMode() == ports::InputMode::Touch;
 
     if (owner == MouseOwner::GameCaptured) {
         int const button = getImGuiMouseButton(action);
@@ -484,6 +604,9 @@ void handleMouseInput(ll::event::MouseInputEvent& event) {
             bool const down = event.buttonData() != MouseAction::DataUp;
             gLeftMouseDown.store(down, std::memory_order_release);
             if (!down) gReleaseRequested.store(true, std::memory_order_release);
+        }
+        if (touchMode) {
+            gReleaseRequested.store(true, std::memory_order_release);
         }
         if (blockGameInput) {
             gReleaseRequested.store(true, std::memory_order_release);
@@ -507,10 +630,10 @@ void handleMouseInput(ll::event::MouseInputEvent& event) {
         bool const down = event.buttonData() != MouseAction::DataUp;
         if (button == ImGuiMouseButton_Left) {
             gLeftMouseDown.store(down, std::memory_order_release);
-            if (!down) gCaptureRequested.store(false, std::memory_order_release);
+            if (!down || touchMode) gCaptureRequested.store(false, std::memory_order_release);
         }
 
-        if (button == ImGuiMouseButton_Left && down && inGame && !popup
+        if (button == ImGuiMouseButton_Left && down && inGame && !popup && !touchMode
             && !gThirdPersonOrbitMode.load(std::memory_order_acquire)) {
             gCaptureRequestX.store(x, std::memory_order_relaxed);
             gCaptureRequestY.store(y, std::memory_order_relaxed);
@@ -534,6 +657,10 @@ void handleKeyInput(ll::event::KeyInputEvent& event) {
     ActiveCallback callback;
     bool const     exportActive = exporting::isExportActivityActive();
     if (!replayUiOwnsMouse() && !exportActive) return;
+
+    if (event.isDown()) {
+        core::ui::globalInputModeTracker().onKeyboardKey(monotonicNowMs());
+    }
 
     bool const topLayerBlocksGame = exportActive || gBlockGameMouseInput.load(std::memory_order_acquire)
                                  || gPopupOpen.load(std::memory_order_acquire)
@@ -619,6 +746,7 @@ bool hookReplayMouse(bool enable) {
     setMouseOwner(MouseOwner::Inactive);
     resetOwnershipRequests();
     clearQueuedEvents();
+    resetTouchAndKeyboardState();
     if (gCallbackDepth != 0) return false;
     removeListeners();
     bool const drained = waitForCallbacks();
@@ -640,6 +768,7 @@ void setReplayMouseInputActive(bool active) {
     gFocusKnown.store(false, std::memory_order_release);
     setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
     clearQueuedEvents();
+    resetTouchAndKeyboardState();
 }
 
 void setReplayUIActive(bool active) {
@@ -686,6 +815,44 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
         gFocusKnown.store(true, std::memory_order_release);
     }
 
+    HWND const  dpiWindow = focused ? foreground : gCursorWindow.load(std::memory_order_acquire);
+    float const dpiScale  = queryWindowDpiScale(dpiWindow);
+    gWindowDpiScale.store(dpiScale, std::memory_order_release);
+
+    core::ui::GestureOutput gesture{};
+    {
+        std::scoped_lock lock(gGestureMutex);
+        gesture = gGestureRecognizer.endFrame(monotonicNowMs(), dpiScale);
+    }
+    ui::setCurrentGestureOutput(gesture);
+
+    auto const  activeMode = core::ui::globalInputModeTracker().activeMode();
+    float const uiScale    = ui::calculateReplayUIScale(ui::currentUiScaleTier(), displayHeight);
+    core::ui::DisplayMetrics dm{};
+    if (auto* overlay = ports::tryOverlayBackend()) {
+        dm = core::ui::DisplayMetrics::fromPort(
+            overlay->displayMetrics(),
+            activeMode,
+            ui::currentLayoutPreference(),
+            uiScale
+        );
+        if (displayWidth > 0.0f) dm.framebufferWidth = displayWidth;
+        if (displayHeight > 0.0f) dm.framebufferHeight = displayHeight;
+    } else {
+        dm.framebufferWidth  = displayWidth;
+        dm.framebufferHeight = displayHeight;
+        dm.dpiScale          = dpiScale;
+        dm.userScale         = uiScale;
+        dm.activeInput       = activeMode;
+        dm.preference        = ui::currentLayoutPreference();
+    }
+    auto const tokens = core::ui::buildUiTokens(dm, uiScale);
+    ui::setCurrentDisplayMetrics(dm);
+    ui::setCurrentUiTokens(tokens);
+    ui::metrics::setActiveTokens(tokens);
+
+    io.AddMouseSourceEvent(tokens.isTouch() ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
+
     if (focused) {
         RECT clientRect{};
         if (GetClientRect(foreground, &clientRect)) {
@@ -722,7 +889,9 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
     for (auto const& event : events) {
         switch (event.type) {
         case QueuedEventType::Button:
-            io.AddMouseButtonEvent(event.button, event.down);
+            if (!gesture.suppressSinglePointer) {
+                io.AddMouseButtonEvent(event.button, event.down);
+            }
             break;
         case QueuedEventType::Wheel:
             io.AddMouseWheelEvent(event.x, event.y);
@@ -756,6 +925,21 @@ void setReplayGameViewportExclusion(float left, float top, float right, float bo
 void endReplayMouseFrame(void* window) {
     installCursorProc(static_cast<HWND>(window));
     publishUiCursor(ImGui::GetMouseCursor());
+
+    bool const cursorVisible = core::ui::globalInputModeTracker().activeMode() == ports::InputMode::MouseKeyboard;
+    if (gLastCursorVisible.exchange(cursorVisible, std::memory_order_acq_rel) != cursorVisible) {
+        if (HWND const cursorWindow = gCursorWindow.load(std::memory_order_acquire)) {
+            PostMessageW(cursorWindow, applyCursorMessage(), 0, 0);
+        }
+    }
+
+    bool const wantSoftKeyboard = ui::currentUiTokens().autoSoftKeyboard && ImGui::GetIO().WantTextInput;
+    if (gSoftKeyboardVisible.exchange(wantSoftKeyboard, std::memory_order_acq_rel) != wantSoftKeyboard) {
+        if (auto* overlay = ports::tryOverlayBackend()) {
+            overlay->setSoftKeyboardVisible(wantSoftKeyboard);
+        }
+    }
+
     bool const popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     gPopupOpen.store(popupOpen, std::memory_order_release);
     input::setUiKeyboardCaptured(
@@ -803,8 +987,13 @@ void updateReplayMouseOwnership(ClientInstance& client) {
         gLeftMouseDown.store(false, std::memory_order_release);
     }
 
+    bool const touchMode = core::ui::globalInputModeTracker().activeMode() == ports::InputMode::Touch;
+    if (touchMode) {
+        gCaptureRequested.store(false, std::memory_order_release);
+    }
+
     bool const shouldCapture =
-        owner == MouseOwner::UiReleased && focused && gLeftMouseDown.load(std::memory_order_acquire)
+        !touchMode && owner == MouseOwner::UiReleased && focused && gLeftMouseDown.load(std::memory_order_acquire)
         && gCaptureRequested.exchange(false, std::memory_order_acq_rel)
         && !gThirdPersonOrbitMode.load(std::memory_order_acquire)
         && !gBlockGameMouseInput.load(std::memory_order_acquire) && !gPopupOpen.load(std::memory_order_acquire)
@@ -826,7 +1015,7 @@ void updateReplayMouseOwnership(ClientInstance& client) {
     }
 
     bool const shouldRelease = owner == MouseOwner::GameCaptured
-                            && (gReleaseRequested.exchange(false, std::memory_order_acq_rel)
+                            && (touchMode || gReleaseRequested.exchange(false, std::memory_order_acq_rel)
                                 || !gLeftMouseDown.load(std::memory_order_acquire) || !focused
                                 || gThirdPersonOrbitMode.load(std::memory_order_acquire)
                                 || gBlockGameMouseInput.load(std::memory_order_acquire)

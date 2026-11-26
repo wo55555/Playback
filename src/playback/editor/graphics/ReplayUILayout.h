@@ -1,5 +1,9 @@
 #pragma once
 
+#include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/ui/GestureRecognizer.h"
+#include "playback/core/ui/UiTokens.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <string_view>
@@ -74,5 +78,17 @@ enum class UiScaleTier : uint8_t { Auto = 0, Small, Medium, Large, Huge };
 // Set by the editor from persisted preferences; read by whichever backend drives the frame.
 [[nodiscard]] UiScaleTier currentUiScaleTier() noexcept;
 void                      setCurrentUiScaleTier(UiScaleTier tier) noexcept;
+
+[[nodiscard]] core::ui::LayoutPreference currentLayoutPreference() noexcept;
+void                                     setCurrentLayoutPreference(core::ui::LayoutPreference pref) noexcept;
+
+[[nodiscard]] core::ui::DisplayMetrics currentDisplayMetrics() noexcept;
+void                                   setCurrentDisplayMetrics(core::ui::DisplayMetrics const& metrics) noexcept;
+
+[[nodiscard]] core::ui::UiTokens currentUiTokens() noexcept;
+void                             setCurrentUiTokens(core::ui::UiTokens const& tokens) noexcept;
+
+[[nodiscard]] core::ui::GestureOutput currentGestureOutput() noexcept;
+void                                  setCurrentGestureOutput(core::ui::GestureOutput const& gesture) noexcept;
 
 } // namespace playback::editor::ui

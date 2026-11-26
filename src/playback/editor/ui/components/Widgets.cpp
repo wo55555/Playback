@@ -102,12 +102,13 @@ float iconButtonSize() { return metrics::iconButton(); }
 float iconGlyphSize() { return metrics::iconGlyph(); }
 
 void itemTooltip(char const* text) {
+    if (!metrics::activeTokens().enableHoverTooltips) return;
     if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) return;
     hoverTooltip(text);
 }
 
 void hoverTooltip(char const* text) {
-    if (!text) return;
+    if (!text || !metrics::activeTokens().enableHoverTooltips) return;
 
     // Panels are separate windows, so a real tooltip window can land behind one; this list draws last.
     ImVec2 const pad     = {6.0f * metrics::scale(), 4.0f * metrics::scale()};
