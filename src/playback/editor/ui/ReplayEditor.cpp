@@ -1,6 +1,7 @@
 #include "playback/editor/ui/ReplayEditor.h"
 
 #include "playback/audio/PreviewAudio.h"
+#include "playback/core/ui/InputModeTracker.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/input/KeyMap.h"
 #include "playback/editor/ui/EditorTheme.h"
@@ -29,6 +30,10 @@ using namespace playback::i18n::literals;
 namespace {
 
 std::filesystem::path layoutPreferencesPath() {
+    return ports::platformHost().configDir() / "editor-layout.json";
+}
+
+std::filesystem::path legacyLayoutPreferencesPath() {
     return ports::platformHost().modDir() / "editor-layout.json";
 }
 constexpr float kExitHoldDuration        = 0.8f;
@@ -78,7 +83,8 @@ void ReplayEditor::shutdown() {
     saveLayoutPreferences();
     mTimelineViewPreferences.clear();
     mActiveReplayPath.clear();
-    mViewportMaximized = false;
+    mViewportMaximized   = false;
+    mInspectorDrawerOpen = false;
     mViewportPanel.clearCameraPath();
     mFrameState = nullptr;
     mSubmit     = nullptr;
@@ -120,6 +126,25 @@ void ReplayEditor::setSnapEnabled(bool enabled) {
 void ReplayEditor::setUiScaleTier(UiScaleTier tier) {
     mUiScaleTier = tier;
     setCurrentUiScaleTier(tier);
+    saveLayoutPreferences();
+}
+
+void ReplayEditor::setLayoutPreference(core::ui::LayoutPreference pref) {
+    mLayoutPreference = pref;
+    setCurrentLayoutPreference(pref);
+    saveLayoutPreferences();
+}
+
+std::optional<ports::InputMode> ReplayEditor::simulatedInputMode() const { return mSimulatedInputMode; }
+
+void ReplayEditor::setSimulatedInputMode(std::optional<ports::InputMode> mode) {
+    mSimulatedInputMode = mode;
+    core::ui::globalInputModeTracker().setSimulatedInputMode(mode);
+    saveLayoutPreferences();
+}
+
+void ReplayEditor::setCompactTimelineExpanded(bool expanded) {
+    mCompactTimelineExpanded = expanded;
     saveLayoutPreferences();
 }
 
@@ -166,36 +191,39 @@ void ReplayEditor::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, floa
 
 void ReplayEditor::resetThirdPersonOrbit() { submitAction({playback::state::EditorActionType::ResetThirdPersonOrbit}); }
 
-void ReplayEditor::showSelectionInspector() { mDetailsPanel.setPage(InspectorPage::Selection); }
+void ReplayEditor::showSelectionInspector() {
+    mDetailsPanel.setPage(InspectorPage::Selection);
+    if (currentUiTokens().isCompact()) mInspectorDrawerOpen = true;
+}
 
 void ReplayEditor::focusCameraKeyframe(std::string const& cameraId, int tick) {
     mTimelinePanel.queueCameraKeyframeSelection(cameraId, tick);
-    mDetailsPanel.setPage(InspectorPage::Selection);
+    showSelectionInspector();
 }
 
 void ReplayEditor::focusSpeedKeyframe(int tick) {
     mTimelinePanel.queueSpeedKeyframeSelection(tick);
-    mDetailsPanel.setPage(InspectorPage::Selection);
+    showSelectionInspector();
 }
 
 void ReplayEditor::focusFreezeKeyframe(int tick) {
     mTimelinePanel.queueFreezeKeyframeSelection(tick);
-    mDetailsPanel.setPage(InspectorPage::Selection);
+    showSelectionInspector();
 }
 
 void ReplayEditor::focusTimelapseKeyframe(int tick) {
     mTimelinePanel.queueTimelapseKeyframeSelection(tick);
-    mDetailsPanel.setPage(InspectorPage::Selection);
+    showSelectionInspector();
 }
 
 void ReplayEditor::focusTimeOfDayKeyframe(int tick) {
     mTimelinePanel.queueTimeOfDayKeyframeSelection(tick);
-    mDetailsPanel.setPage(InspectorPage::Selection);
+    showSelectionInspector();
 }
 
 void ReplayEditor::focusWeatherKeyframe(int tick) {
     mTimelinePanel.queueWeatherKeyframeSelection(tick);
-    mDetailsPanel.setPage(InspectorPage::Selection);
+    showSelectionInspector();
 }
 
 void ReplayEditor::loadLayoutPreferences() {
@@ -205,6 +233,9 @@ void ReplayEditor::loadLayoutPreferences() {
     mCameraPathVisible        = true;
     mUiScaleTier              = UiScaleTier::Auto;
     mShortcutKeyframeLensMode = ShortcutKeyframeLensMode::MatchPreview;
+    mLayoutPreference         = core::ui::LayoutPreference::Auto;
+    mSimulatedInputMode.reset();
+    mCompactTimelineExpanded = false;
     mViewportPanel.setInfoOverlayVisible(true);
     mViewportPanel.setAutoPreviewEnabled(true);
     mTimelinePanel.setSnapEnabled(true);
@@ -212,7 +243,12 @@ void ReplayEditor::loadLayoutPreferences() {
     mTimelineViewPreferences.clear();
     mActiveReplayPath.clear();
 
-    std::ifstream input(layoutPreferencesPath());
+    auto const    primaryPath = layoutPreferencesPath();
+    std::ifstream input(primaryPath);
+    if (!input) {
+        auto const legacyPath = legacyLayoutPreferencesPath();
+        if (legacyPath != primaryPath) input.open(legacyPath);
+    }
     if (input) {
         auto const config = nlohmann::ordered_json::parse(input, nullptr, false);
         if (config.is_object()) {
@@ -228,6 +264,18 @@ void ReplayEditor::loadLayoutPreferences() {
             auto const uiScale = config.find("uiScale");
             if (uiScale != config.end() && uiScale->is_string()) {
                 mUiScaleTier = uiScaleTierFromName(uiScale->get<std::string>());
+            }
+            auto const layoutPref = config.find("layoutPreference");
+            if (layoutPref != config.end() && layoutPref->is_string()) {
+                mLayoutPreference = core::ui::layoutPreferenceFromName(layoutPref->get<std::string>());
+            }
+            auto const simInput = config.find("simulatedInputMode");
+            if (simInput != config.end() && simInput->is_string()) {
+                mSimulatedInputMode = core::ui::inputModeFromName(simInput->get<std::string>());
+            }
+            auto const compactTouch = config.find("compactTouch");
+            if (compactTouch != config.end() && compactTouch->is_object()) {
+                mCompactTimelineExpanded = readBool(*compactTouch, "timelineExpanded", mCompactTimelineExpanded);
             }
             auto const shortcutKeyframeLens        = config.find("shortcutKeyframeLens");
             auto const shortcutKeyframeLensVersion = config.find("shortcutKeyframeLensVersion");
@@ -292,6 +340,8 @@ void ReplayEditor::loadLayoutPreferences() {
     }
     mViewportPanel.setVideoAspectRatio(mVideoAspectRatio);
     setCurrentUiScaleTier(mUiScaleTier);
+    setCurrentLayoutPreference(mLayoutPreference);
+    core::ui::globalInputModeTracker().setSimulatedInputMode(mSimulatedInputMode);
 }
 
 void ReplayEditor::saveLayoutPreferences() const {
@@ -327,6 +377,10 @@ void ReplayEditor::saveLayoutPreferences() const {
         {"autoPreview",                 mViewportPanel.isAutoPreviewEnabled()                                },
         {"snap",                        mTimelinePanel.isSnapEnabled()                                       },
         {"uiScale",                     std::string(uiScaleTierName(mUiScaleTier))                           },
+        {"layoutPreference",            std::string(core::ui::layoutPreferenceName(mLayoutPreference))       },
+        {"simulatedInputMode",
+         mSimulatedInputMode ? std::string(core::ui::inputModeName(*mSimulatedInputMode)) : std::string("auto")},
+        {"compactTouch",                nlohmann::ordered_json{{"timelineExpanded", mCompactTimelineExpanded}}},
         {"shortcutKeyframeLens",
          mShortcutKeyframeLensMode == ShortcutKeyframeLensMode::MatchPreview ? "matchPreview" : "free"       },
         {"shortcutKeyframeLensVersion", 2                                                                    },
@@ -464,7 +518,16 @@ void ReplayEditor::clearExportRange() { setExportRange(-1, -1); }
 
 PanelContext ReplayEditor::frameContext() {
     static SubmitAction const noSubmit{};
-    return {state(), mSelection, mSubmit ? *mSubmit : noSubmit, *this, graphics::currentRenderCameraProjection()};
+    return {
+        state(),
+        mSelection,
+        mSubmit ? *mSubmit : noSubmit,
+        *this,
+        graphics::currentRenderCameraProjection(),
+        currentDisplayMetrics(),
+        currentUiTokens(),
+        currentGestureOutput()
+    };
 }
 
 void ReplayEditor::seekTo(int tick) { mTimelinePanel.seekTo(frameContext(), tick); }
@@ -594,8 +657,9 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     std::string_view replayPath;
     if (state.project) replayPath = state.project->projectPath;
     syncTimelineViewPreferences(replayPath);
-    mFrameState = &state;
-    mSubmit     = &submit;
+    mFrameState                 = &state;
+    mSubmit                     = &submit;
+    mShellOverlayRect           = {};
     mThirdPersonOrbitModeActive =
         state.editorVisible && state.followingRecordedPlayer && state.followThirdPerson && !exportActive;
     // A reloaded or edited project can drop the selected object; without this the inspector shows "missing".

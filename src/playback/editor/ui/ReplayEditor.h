@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -88,6 +89,15 @@ public:
     [[nodiscard]] UiScaleTier uiScaleTier() const override { return mUiScaleTier; }
     void                      setUiScaleTier(UiScaleTier tier) override;
 
+    [[nodiscard]] core::ui::LayoutPreference layoutPreference() const override { return mLayoutPreference; }
+    void                                     setLayoutPreference(core::ui::LayoutPreference pref) override;
+    [[nodiscard]] std::optional<ports::InputMode> simulatedInputMode() const override;
+    void                                          setSimulatedInputMode(std::optional<ports::InputMode> mode) override;
+    [[nodiscard]] bool isInspectorDrawerOpen() const override { return mInspectorDrawerOpen; }
+    void               setInspectorDrawerOpen(bool open) override { mInspectorDrawerOpen = open; }
+    [[nodiscard]] bool isCompactTimelineExpanded() const override { return mCompactTimelineExpanded; }
+    void               setCompactTimelineExpanded(bool expanded) override;
+
     [[nodiscard]] bool  isHudElementShown(visuals::HudElement element) const override;
     void                setHudElementShown(visuals::HudElement element, bool shown) override;
     [[nodiscard]] bool  isPreviewAudioMuted() const override;
@@ -113,9 +123,15 @@ public:
 
     void                      setGameTexture(ImTextureID texture) { mViewportPanel.setGameTexture(texture); }
     [[nodiscard]] ImTextureID gameTexture() const { return mViewportPanel.gameTexture(); }
-    [[nodiscard]] Rect        viewportVideoRect() const { return mViewportPanel.videoRect(); }
-    [[nodiscard]] Rect        viewportOverlayRect() const { return mViewportPanel.overlayRect(); }
-    [[nodiscard]] bool        thirdPersonOrbitModeActive() const { return mThirdPersonOrbitModeActive; }
+    [[nodiscard]] Rect        viewportVideoRect() const {
+        if (mInspectorDrawerOpen && currentUiTokens().isCompact()) return {};
+        return mViewportPanel.videoRect();
+    }
+    [[nodiscard]] Rect viewportOverlayRect() const {
+        if (mShellOverlayRect.GetWidth() > 0.0f && mShellOverlayRect.GetHeight() > 0.0f) return mShellOverlayRect;
+        return mViewportPanel.overlayRect();
+    }
+    [[nodiscard]] bool thirdPersonOrbitModeActive() const { return mThirdPersonOrbitModeActive; }
 
 private:
     ReplayEditor() = default;
@@ -154,6 +170,11 @@ private:
     UiScaleTier              mUiScaleTier{UiScaleTier::Auto};
     ShortcutKeyframeLensMode mShortcutKeyframeLensMode{ShortcutKeyframeLensMode::MatchPreview};
     bool                     mThirdPersonOrbitModeActive{false};
+    Rect                     mShellOverlayRect{};
+    core::ui::LayoutPreference      mLayoutPreference{core::ui::LayoutPreference::Auto};
+    std::optional<ports::InputMode> mSimulatedInputMode{};
+    bool                            mInspectorDrawerOpen{false};
+    bool                            mCompactTimelineExpanded{false};
 
     struct TimelineViewPreferences {
         float zoomScale{1.0f};
@@ -169,6 +190,8 @@ private:
 
     friend class EditMode;
     friend class RenderMode;
+    friend class DesktopWorkspaceShell;
+    friend class CompactTouchShell;
 };
 
 } // namespace playback::editor::ui

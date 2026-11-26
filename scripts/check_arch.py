@@ -156,11 +156,31 @@ def check_host_port_discipline() -> list[str]:
     return errors
 
 
+def check_ui_shell_purity() -> list[str]:
+    errors: list[str] = []
+    shells_dir = ROOT / "src" / "playback" / "editor" / "ui" / "shells"
+    if not shells_dir.exists():
+        return errors
+    forbidden = re.compile(
+        r'^\s*#\s*include\s*[<"](mc/|ll/|Windows\.h|windows\.h|d3d|dxgi|wrl/|jni\.h)',
+        re.IGNORECASE,
+    )
+    for file_path in sorted(shells_dir.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
+            if forbidden.search(line):
+                errors.append(f"[ui-shell-purity] {rel}:{lineno}: forbidden platform/engine include: {line.strip()}")
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
     errors.extend(check_version_macro_spread())
     errors.extend(check_host_port_discipline())
+    errors.extend(check_ui_shell_purity())
     errors.extend(check_matrix_and_tooth())
 
     if errors:

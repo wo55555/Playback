@@ -72,6 +72,15 @@ public:
     [[nodiscard]] virtual UiScaleTier uiScaleTier() const              = 0;
     virtual void                      setUiScaleTier(UiScaleTier tier) = 0;
 
+    [[nodiscard]] virtual core::ui::LayoutPreference layoutPreference() const                         = 0;
+    virtual void                                     setLayoutPreference(core::ui::LayoutPreference)  = 0;
+    [[nodiscard]] virtual std::optional<ports::InputMode> simulatedInputMode() const                  = 0;
+    virtual void                                          setSimulatedInputMode(std::optional<ports::InputMode>) = 0;
+    [[nodiscard]] virtual bool isInspectorDrawerOpen() const                                          = 0;
+    virtual void               setInspectorDrawerOpen(bool open)                                      = 0;
+    [[nodiscard]] virtual bool isCompactTimelineExpanded() const                                      = 0;
+    virtual void               setCompactTimelineExpanded(bool expanded)                              = 0;
+
     // What the replay shows and plays; the HUD choices carry over to an export, the audio ones are preview-only.
     [[nodiscard]] virtual bool  isHudElementShown(visuals::HudElement element) const        = 0;
     virtual void                setHudElementShown(visuals::HudElement element, bool shown) = 0;
@@ -103,6 +112,9 @@ struct PanelContext {
     SubmitAction const&                             submit;
     EditorCommands&                                 commands;
     std::optional<graphics::RenderCameraProjection> cameraProjection;
+    core::ui::DisplayMetrics                        displayMetrics{};
+    core::ui::UiTokens                              tokens{};
+    core::ui::GestureOutput                         gesture{};
 
     void submitAction(playback::state::EditorAction action) const {
         if (submit) submit(std::move(action));
