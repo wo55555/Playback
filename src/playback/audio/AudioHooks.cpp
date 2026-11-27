@@ -121,8 +121,11 @@ void removeHook(Hook& hook, Detour detour) {
 }
 
 uintptr_t gameImageSize(uintptr_t base) {
+    if (!base) return 0;
     auto const dos = reinterpret_cast<IMAGE_DOS_HEADER const*>(base);
-    auto const nt  = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + dos->e_lfanew);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    auto const nt = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
     return nt->OptionalHeader.SizeOfImage;
 }
 

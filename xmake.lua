@@ -548,6 +548,11 @@ local sdk_export_probes = {
         pattern = "MCAPI[^;]*setupAttachableNoChecks",
     },
     {
+        macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_TICK",
+        header  = "mc/world/level/Weather.h",
+        pattern = "MCAPI%s+void%s+tick%(%)",
+    },
+    {
         macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_GET_RAIN_LEVEL",
         header  = "mc/world/level/Weather.h",
         pattern = "MCAPI[^;]*getRainLevel",
@@ -580,6 +585,11 @@ local sdk_export_probes = {
     {
         macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_TOP_RAIN_BLOCK",
         header  = "mc/world/level/WeatherHelpers.h",
+        pattern = "MCAPI[^;]*getTopRainBlockPos",
+    },
+    {
+        macro   = "PLAYBACK_SDK_HAS_MC_LEVEL_CHUNK_GET_TOP_RAIN_BLOCK_POS",
+        header  = "mc/world/level/chunk/LevelChunk.h",
         pattern = "MCAPI[^;]*getTopRainBlockPos",
     },
     {
@@ -631,6 +641,21 @@ local sdk_export_probes = {
         macro   = "PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT",
         header  = "mc/external/bgfx/RendererContextD3D11.h",
         pattern = "MCAPI[^;]*init%(",
+    },
+    {
+        macro   = "PLAYBACK_SDK_HAS_MC_BGFX_CONTEXT_INIT_FINALIZE",
+        header  = "mc/external/bgfx/Context.h",
+        pattern = "MCAPI[^;]*_initFinalize%(",
+    },
+    {
+        macro   = "PLAYBACK_SDK_HAS_MC_BGFX_CONTEXT_SHUTDOWN_BEGIN",
+        header  = "mc/external/bgfx/Context.h",
+        pattern = "MCAPI[^;]*_shutdownBegin%(",
+    },
+    {
+        macro   = "PLAYBACK_SDK_HAS_MC_GAME_RULES_SET_GAME_RULE",
+        header  = "mc/world/level/storage/GameRules.h",
+        pattern = "MCAPI[^;]*_setGameRule%(",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_LEVEL_DATA_SET_DAYLIGHT_CYCLE",

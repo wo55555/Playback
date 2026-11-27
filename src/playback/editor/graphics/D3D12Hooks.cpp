@@ -16,6 +16,9 @@
 #include "mc/external/bgfx/RenderDraw.h"
 #include "mc/external/bgfx/RendererContextD3D11.h"
 #include "mc/external/bgfx/RendererContextD3D12.h"
+#if !(PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN)
+#include "mc/external/bgfx/Context.h"
+#endif
 
 
 #include <atomic>
@@ -425,16 +428,12 @@ LL_TYPE_INSTANCE_HOOK(
 }
 #undef PLAYBACK_BGFX_D3D11_POST_RESET_TARGET
 
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
-#define PLAYBACK_BGFX_D3D11_SHUTDOWN_TARGET &bgfx::d3d11::RendererContextD3D11::shutdown
-#else
-#define PLAYBACK_BGFX_D3D11_SHUTDOWN_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D11Shutdown)
-#endif
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
 LL_TYPE_INSTANCE_HOOK(
     RendererD3D11ShutdownHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    PLAYBACK_BGFX_D3D11_SHUTDOWN_TARGET,
+    &bgfx::d3d11::RendererContextD3D11::shutdown,
     void
 ) {
     ActiveRendererInitDetour activeDetour;
@@ -443,18 +442,12 @@ LL_TYPE_INSTANCE_HOOK(
     }
     origin();
 }
-#undef PLAYBACK_BGFX_D3D11_SHUTDOWN_TARGET
 
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT
-#define PLAYBACK_BGFX_D3D11_INIT_TARGET &bgfx::d3d11::RendererContextD3D11::init
-#else
-#define PLAYBACK_BGFX_D3D11_INIT_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D11Init)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererD3D11InitHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    PLAYBACK_BGFX_D3D11_INIT_TARGET,
+    &bgfx::d3d11::RendererContextD3D11::init,
     bool,
     bgfx::Init const& init
 ) {
@@ -473,6 +466,51 @@ LL_TYPE_INSTANCE_HOOK(
     }
     return initialized;
 }
+#else
+#if PLAYBACK_SDK_HAS_MC_BGFX_CONTEXT_SHUTDOWN_BEGIN
+#define PLAYBACK_BGFX_SHUTDOWN_BEGIN_TARGET &bgfx::Context::_shutdownBegin
+#else
+#define PLAYBACK_BGFX_SHUTDOWN_BEGIN_TARGET playback::game::sym::resolveAddress(playback::game::sym::keys::BgfxContextShutdownBegin)
+#endif
+LL_TYPE_INSTANCE_HOOK(
+    BgfxShutdownBeginHook,
+    ll::memory::HookPriority::Highest,
+    bgfx::Context,
+    PLAYBACK_BGFX_SHUTDOWN_BEGIN_TARGET,
+    void
+) {
+    ActiveRendererInitDetour activeDetour;
+    if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset(true)) {
+        ports::logError("BGFX shutdown: overlay GPU work did not drain");
+    }
+    origin();
+}
+#undef PLAYBACK_BGFX_SHUTDOWN_BEGIN_TARGET
+
+#if PLAYBACK_SDK_HAS_MC_BGFX_CONTEXT_INIT_FINALIZE
+#define PLAYBACK_BGFX_INIT_FINALIZE_TARGET &bgfx::Context::_initFinalize
+#else
+#define PLAYBACK_BGFX_INIT_FINALIZE_TARGET playback::game::sym::resolveAddress(playback::game::sym::keys::BgfxContextInitFinalize)
+#endif
+LL_TYPE_INSTANCE_HOOK(
+    BgfxInitFinalizeHook,
+    ll::memory::HookPriority::Highest,
+    bgfx::Context,
+    PLAYBACK_BGFX_INIT_FINALIZE_TARGET,
+    bool
+) {
+    ActiveRendererInitDetour activeDetour;
+    if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !hookD3D12(true)) {
+        ports::logError("Unable to install replay ImGui timeline hooks before BGFX renderer initialization");
+    }
+    bool const initialized = origin();
+    if (initialized && !gRendererInitHookStopping.load(std::memory_order_acquire)) {
+        gImGuiRenderer.afterRendererReset();
+    }
+    return initialized;
+}
+#undef PLAYBACK_BGFX_INIT_FINALIZE_TARGET
+#endif
 
 } // namespace
 
@@ -533,17 +571,22 @@ void unbindSwapChainQueue(IDXGISwapChain* swapChain) {
 bool hookRendererInit(bool enable) {
     std::scoped_lock lock(gRendererInitHookMutex);
     static bool      initInstalled{};
-    static bool      initD3D11Installed{};
     static bool      preResetInstalled{};
     static bool      preResetD3D11Installed{};
     static bool      postResetInstalled{};
     static bool      postResetD3D11Installed{};
     static bool      shutdownInstalled{};
-    static bool      shutdownD3D11Installed{};
     static bool      submitInstalled{};
     static bool      submitD3D11Installed{};
     static bool      flipInstalled{};
     static bool      flipD3D11Installed{};
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
+    static bool initD3D11Installed{};
+    static bool shutdownD3D11Installed{};
+#else
+    static bool bgfxInitFinalizeInstalled{};
+    static bool bgfxShutdownBeginInstalled{};
+#endif
 
     if (enable) {
         if (!initInstalled) {
@@ -551,10 +594,17 @@ bool hookRendererInit(bool enable) {
             if (RendererInitHook::hook() != 0) return false;
             initInstalled = true;
         }
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
         if (!initD3D11Installed) {
             if (RendererD3D11InitHook::hook() != 0) return false;
             initD3D11Installed = true;
         }
+#else
+        if (!bgfxInitFinalizeInstalled) {
+            if (BgfxInitFinalizeHook::hook() != 0) return false;
+            bgfxInitFinalizeInstalled = true;
+        }
+#endif
         if (!preResetInstalled) {
             if (RendererPreResetHook::hook() != 0) return false;
             preResetInstalled = true;
@@ -575,10 +625,17 @@ bool hookRendererInit(bool enable) {
             if (RendererShutdownHook::hook() != 0) return false;
             shutdownInstalled = true;
         }
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
         if (!shutdownD3D11Installed) {
             if (RendererD3D11ShutdownHook::hook() != 0) return false;
             shutdownD3D11Installed = true;
         }
+#else
+        if (!bgfxShutdownBeginInstalled) {
+            if (BgfxShutdownBeginHook::hook() != 0) return false;
+            bgfxShutdownBeginInstalled = true;
+        }
+#endif
         // Both backend hooks are installed up front; only the backend BGFX actually selected will run.
         if (!submitInstalled) {
             if (OfflineRenderSubmitHook::hook() != 0) {
@@ -623,10 +680,17 @@ bool hookRendererInit(bool enable) {
         if (RendererFlipHook::unhook()) flipInstalled = false;
         else return false;
     }
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
     if (shutdownD3D11Installed) {
         if (RendererD3D11ShutdownHook::unhook()) shutdownD3D11Installed = false;
         else return false;
     }
+#else
+    if (bgfxShutdownBeginInstalled) {
+        if (BgfxShutdownBeginHook::unhook()) bgfxShutdownBeginInstalled = false;
+        else return false;
+    }
+#endif
     if (shutdownInstalled) {
         if (RendererShutdownHook::unhook()) shutdownInstalled = false;
         else return false;
@@ -655,10 +719,17 @@ bool hookRendererInit(bool enable) {
         if (OfflineRenderSubmitHook::unhook()) submitInstalled = false;
         else return false;
     }
+#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
     if (initD3D11Installed) {
         if (RendererD3D11InitHook::unhook()) initD3D11Installed = false;
         else return false;
     }
+#else
+    if (bgfxInitFinalizeInstalled) {
+        if (BgfxInitFinalizeHook::unhook()) bgfxInitFinalizeInstalled = false;
+        else return false;
+    }
+#endif
     if (initInstalled) {
         if (RendererInitHook::unhook()) initInstalled = false;
         else return false;

@@ -10,7 +10,7 @@ namespace {
 namespace sym = playback::game::sym::keys;
 
 // Unexported game functions on Minecraft.Windows.exe 1.26.60.5.
-constexpr std::array<SymbolBinding, 25> kSymbols{{
+constexpr std::array<SymbolBinding, 39> kSymbols{{
     {sym::HasFinishedLoading,                       ModuleId::Game, 0x6950D20},
     {sym::ResourceLocationGetFullPath,              ModuleId::Game, 0x398C10 },
     {sym::UpdateAttributesPacketConstructor,        ModuleId::Game, 0x3D8F290},
@@ -36,12 +36,27 @@ constexpr std::array<SymbolBinding, 25> kSymbols{{
     {sym::TryGetPortalData,                         ModuleId::Game, 0x6F2D140},
     {sym::ActorIsOnFire,                            ModuleId::Game, 0xBC4EC0 },
     {sym::ClientOnTick,                             ModuleId::Game, 0x65A0090},
+    {sym::BgfxD3D12Flip,                            ModuleId::Game, 0xE8113B0},
+    {sym::BgfxD3D11Flip,                            ModuleId::Game, 0xE800200},
+    {sym::BgfxD3D11PreReset,                        ModuleId::Game, 0xE804600},
+    {sym::BgfxD3D11PostReset,                       ModuleId::Game, 0xE803E30},
+    {sym::BgfxContextInitFinalize,                  ModuleId::Game, 0xBC63080},
+    {sym::BgfxContextShutdownBegin,                 ModuleId::Game, 0xBC654A0},
+    {sym::DataDrivenModelSetupAttachableNoChecks,   ModuleId::Game, 0x58B7AC0},
+    {sym::WeatherTick,                              ModuleId::Game, 0x5E27530},
+    {sym::WeatherGetTopSnowBlockPos,                ModuleId::Game, 0x5E29180},
+    {sym::LevelChunkGetTopRainBlockPos,             ModuleId::Game, 0x3868920},
+    {sym::LevelRendererPlayerTickRain,              ModuleId::Game, 0x538EC80},
+    {sym::BiomeRegistryGetBiomesInDimension,        ModuleId::Game, 0x5D68790},
+    {sym::GameRulesSetGameRule,                     ModuleId::Game, 0x70F1A0 },
+    {sym::LevelDataSetDaylightCycle,                ModuleId::Game, 0x1067B50},
 }};
 
 constexpr TargetProfile makeProfile() noexcept {
     auto profile                              = makeWindowsX64ProfileBase("win-x64-26.60", "26.60", 2660);
     profile.fingerprint.peTimeDateStamp       = 0x6AD79EE4;
-    profile.fingerprint.peSizeOfImage         = 0x13847000;
+    profile.fingerprint.peSizeOfCode          = 0x0EEC5A00;
+    profile.fingerprint.peMinSizeOfImage      = 0x1383B000;
     profile.fingerprint.expectedBuildLabel    = "Minecraft 1.26.60.5";
     profile.quirks.bgfxFrameLayoutTrusted     = true;
     profile.quirks.requiresGuiScaleSync       = true;

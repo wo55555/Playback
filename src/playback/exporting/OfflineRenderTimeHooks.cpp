@@ -184,6 +184,7 @@ bool writeSlot(QueryCounterFn* slot, QueryCounterFn expected, QueryCounterFn rep
 // Every byte the detour relies on is checked first; any other game build keeps the wall clock.
 std::string installDetour() {
     auto const base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (!base) return "image";
     auto const dos  = reinterpret_cast<IMAGE_DOS_HEADER const*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return "image";
     auto const nt = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + static_cast<uintptr_t>(dos->e_lfanew));

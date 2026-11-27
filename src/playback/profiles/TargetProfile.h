@@ -61,7 +61,8 @@ struct RenderTimeHooksProfile {
 
 struct BinaryFingerprint {
     uint32_t         peTimeDateStamp{0};
-    uint32_t         peSizeOfImage{0};
+    uint32_t         peSizeOfCode{0};
+    uint32_t         peMinSizeOfImage{0};
     std::string_view elfBuildIdHex{};
     std::string_view expectedBuildLabel{};
 };
@@ -85,6 +86,7 @@ struct ProfileQuirks {
     bool                 requiresGuiScaleSync{false};
     bool                 usesGameAddressTable{false};
     bool                 inBlockOverlayInlined{false};
+    bool                 attachableSetupUsesSixArgs{false};
     AudioDriverStrategy  audioDriver{AudioDriverStrategy::AutoOrWavWriter};
     OfflineClockStrategy offlineClock{OfflineClockStrategy::VanillaClock};
     PacketHookStrategy   packetHook{PacketHookStrategy::VtableSlotPatch};

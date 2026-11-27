@@ -1,3 +1,4 @@
+#include "playback/game/sym/GameSymbols.h"
 #include "playback/profiles/ProfileBase.h"
 
 #include <array>
@@ -5,6 +6,13 @@
 namespace playback::profiles {
 
 namespace {
+
+namespace sym = playback::game::sym::keys;
+
+// Unexported game functions on Minecraft.Windows.exe 1.26.10.4.
+constexpr std::array<SymbolBinding, 1> kSymbols{{
+    {sym::DataDrivenModelSetupAttachableNoChecks, ModuleId::Game, 0x209F1E0},
+}};
 
 constexpr std::array<uint8_t, 10> kSharedClockPrologue{
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20
@@ -16,6 +24,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.quirks.bgfxFrameLayoutTrusted     = true;
     profile.quirks.requiresGuiScaleSync       = false;
     profile.quirks.usesGameAddressTable       = false;
+    profile.quirks.attachableSetupUsesSixArgs = true;
     profile.quirks.packetHook                 = PacketHookStrategy::DirectHandlerHook;
 
     // SoundSystemFMOD on 1.26.10.04.
@@ -36,6 +45,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.renderTimeHooks.sharedClockCallerOffset = 0x30;
     profile.renderTimeHooks.vibrantCallerReturnRva  = 0x70DE5D6;
     profile.renderTimeHooks.sharedClockPrologue     = kSharedClockPrologue;
+    profile.symbols                                 = kSymbols;
     return profile;
 }
 

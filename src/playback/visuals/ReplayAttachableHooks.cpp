@@ -4,6 +4,7 @@
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/profiles/TargetProfile.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/model/models/DataDrivenModel.h"
@@ -11,6 +12,18 @@
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/RenderParams.h"
 #include "mc/world/actor/SkeletalHierarchyIndex.h"
+#if __has_include("mc/world/actor/animation/ActorAnimationControllerStatePlayer.h") \
+    && __has_include("mc/world/actor/animation/ActorAnimationPlayer.h") \
+    && __has_include("mc/world/actor/animation/ApplyAnimationContext.h") \
+    && __has_include("mc/world/actor/animation/BoneOrientationTransform.h")
+#define PLAYBACK_HAS_ANIMATION_APPLY_CONTEXT_HEADERS 1
+#include "mc/world/actor/animation/ActorAnimationControllerStatePlayer.h"
+#include "mc/world/actor/animation/ActorAnimationPlayer.h"
+#include "mc/world/actor/animation/ApplyAnimationContext.h"
+#include "mc/world/actor/animation/BoneOrientationTransform.h"
+#else
+#define PLAYBACK_HAS_ANIMATION_APPLY_CONTEXT_HEADERS 0
+#endif
 #include "mc/world/actor/animation/AnimationComponent.h"
 #include "mc/world/actor/animation/AttachableSlotIndex.h"
 #include "mc/world/actor/animation/BoneBindingMethod.h"
@@ -51,6 +64,34 @@ bool hasMatchingParentBone(
     return false;
 }
 
+#if PLAYBACK_HAS_ANIMATION_APPLY_CONTEXT_HEADERS
+template <class Ac>
+void applyParentAnimations(Ac& parentAc) {
+    // 26.40+ does not export forceNextUpdateToApplyAnimations/applyAnimations; mirror them via AnimationComponent
+    // fields and visitApplyContext + applyToPose.
+    parentAc.mLastUpdateFrame = -1;
+    parentAc.mApplyAnimations = true;
+    auto& boneMap             = parentAc.mBoneOrientations.get();
+    for (auto& [hierarchy, bones] : boneMap) {
+        (void)hierarchy;
+        for (auto& bone : bones) bone.mTransform = bone.mDefaultTransform;
+    }
+    auto& renderParams = parentAc.mRenderParams.get();
+    parentAc.visitApplyContext([&](ApplyAnimationContext const& applyContext) {
+        if (auto const& single = parentAc.mPlaySingleAnimation.get()) {
+            single->applyToPose(applyContext, renderParams, boneMap, 1.0f);
+            return;
+        }
+        if (auto const& statePlayer = parentAc.mCurrentAnimationControllerStatePlayer.get()) {
+            statePlayer->applyToPose(applyContext, renderParams, boneMap, 1.0f);
+        }
+        for (auto const& player : parentAc.mComponentAnimationPlayers.get()) {
+            if (player) player->applyToPose(applyContext, renderParams, boneMap, 1.0f);
+        }
+    });
+}
+#endif
+
 void repairMissingParentHierarchies(
     AnimationComponent&                     parentAc,
     gsl::span<SkeletalHierarchyIndex const> activeHierarchies
@@ -74,7 +115,19 @@ void repairMissingParentHierarchies(
                       }) {
             ac.forceNextUpdateToApplyAnimations();
             ac.applyAnimations(true);
-        } else {
+        }
+#if PLAYBACK_HAS_ANIMATION_APPLY_CONTEXT_HEADERS
+        else if constexpr (requires {
+                               ac.visitApplyContext([](ApplyAnimationContext const&) {});
+                               ac.mRenderParams;
+                               ac.mPlaySingleAnimation;
+                               ac.mCurrentAnimationControllerStatePlayer;
+                               ac.mComponentAnimationPlayers;
+                           }) {
+            applyParentAnimations(ac);
+        }
+#endif
+        else {
             ac.mApplyAnimations = true;
             ac.mLastUpdateFrame = -1;
             if constexpr (requires { ac.setDirty(); }) {
@@ -126,16 +179,23 @@ void repairAttachableBoneBindings(AnimationComponent& parentAc, AttachableSlotIn
     }
 }
 
+void maybeRepairAttachables(
+    RenderParams&              renderParams,
+    Actor&                     actor,
+    AttachableSlotIndex const& attachableSlotIndex
+) {
+    AnimationComponent* parentAc = renderParams.mAnimationComponent;
+    if (!parentAc) parentAc = renderParams.mRootAnimationComponent;
+    if (!parentAc) parentAc = &actor.getAnimationComponent();
+    if (parentAc) repairAttachableBoneBindings(*parentAc, attachableSlotIndex);
+}
+
 #if PLAYBACK_SDK_HAS_MC_DATA_DRIVEN_SETUP_ATTACHABLE
-#define PLAYBACK_SETUP_ATTACHABLE_TARGET &DataDrivenModel::setupAttachableNoChecks
-#else
-#define PLAYBACK_SETUP_ATTACHABLE_TARGET game::sym::resolveAddress(game::sym::keys::DataDrivenModelSetupAttachableNoChecks)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     AttachableBoneBindingHook,
     ll::memory::HookPriority::Normal,
     DataDrivenModel,
-    PLAYBACK_SETUP_ATTACHABLE_TARGET,
+    &DataDrivenModel::setupAttachableNoChecks,
     void,
     ItemStack const&           itemInstance,
     AttachableSlotIndex const& attachableSlotIndex,
@@ -145,13 +205,48 @@ LL_TYPE_INSTANCE_HOOK(
     bool                       runParentSetup
 ) {
     if (Playback::getInstance().getMode() == PlaybackMode::Replay && runParentSetup) {
-        AnimationComponent* parentAc = renderParams.mAnimationComponent;
-        if (!parentAc) parentAc = renderParams.mRootAnimationComponent;
-        if (!parentAc) parentAc = &actor.getAnimationComponent();
-        if (parentAc) repairAttachableBoneBindings(*parentAc, attachableSlotIndex);
+        maybeRepairAttachables(renderParams, actor, attachableSlotIndex);
     }
     origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson, runParentSetup);
 }
+#else
+LL_TYPE_INSTANCE_HOOK(
+    AttachableBoneBindingHook7Arg,
+    ll::memory::HookPriority::Normal,
+    DataDrivenModel,
+    game::sym::resolveAddress(game::sym::keys::DataDrivenModelSetupAttachableNoChecks),
+    void,
+    ItemStack const&           itemInstance,
+    AttachableSlotIndex const& attachableSlotIndex,
+    RenderParams&              renderParams,
+    Actor&                     actor,
+    bool                       isFirstPerson,
+    bool                       runParentSetup
+) {
+    if (Playback::getInstance().getMode() == PlaybackMode::Replay && runParentSetup) {
+        maybeRepairAttachables(renderParams, actor, attachableSlotIndex);
+    }
+    origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson, runParentSetup);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    AttachableBoneBindingHook6Arg,
+    ll::memory::HookPriority::Normal,
+    DataDrivenModel,
+    game::sym::resolveAddress(game::sym::keys::DataDrivenModelSetupAttachableNoChecks),
+    void,
+    ItemStack const&           itemInstance,
+    AttachableSlotIndex const& attachableSlotIndex,
+    RenderParams&              renderParams,
+    Actor&                     actor,
+    bool                       isFirstPerson
+) {
+    if (Playback::getInstance().getMode() == PlaybackMode::Replay) {
+        maybeRepairAttachables(renderParams, actor, attachableSlotIndex);
+    }
+    origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson);
+}
+#endif
 
 } // namespace
 
@@ -167,8 +262,14 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
     if (enable) {
         if (installed) return;
         auto const begin = std::chrono::steady_clock::now();
-        hooked           = AttachableBoneBindingHook::hook() == 0;
-        installed        = true;
+#if PLAYBACK_SDK_HAS_MC_DATA_DRIVEN_SETUP_ATTACHABLE
+        hooked = AttachableBoneBindingHook::hook() == 0;
+#else
+        hooked = profiles::activeTargetProfile().quirks.attachableSetupUsesSixArgs
+                   ? (AttachableBoneBindingHook6Arg::hook() == 0)
+                   : (AttachableBoneBindingHook7Arg::hook() == 0);
+#endif
+        installed = true;
         ports::logDebug(
             "Replay attachable hooks installed in {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
@@ -180,7 +281,17 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
     }
 
     if (!installed || owners != 0) return;
-    if (hooked) AttachableBoneBindingHook::unhook();
+    if (hooked) {
+#if PLAYBACK_SDK_HAS_MC_DATA_DRIVEN_SETUP_ATTACHABLE
+        AttachableBoneBindingHook::unhook();
+#else
+        if (profiles::activeTargetProfile().quirks.attachableSetupUsesSixArgs) {
+            AttachableBoneBindingHook6Arg::unhook();
+        } else {
+            AttachableBoneBindingHook7Arg::unhook();
+        }
+#endif
+    }
     hooked    = false;
     installed = false;
 }

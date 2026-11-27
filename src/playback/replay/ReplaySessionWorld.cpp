@@ -69,6 +69,7 @@
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace playback::replay {
@@ -80,23 +81,49 @@ using namespace detail;
 namespace detail {
 
 void lockReplayWorldRules(GameRules& gameRules) {
-    auto setBoolRule = [&](GameRules::GameRulesIndex index, bool value) {
-        [&](auto& gr) {
-            if constexpr (requires {
-                              gr.setRule(GameRuleId{static_cast<int>(index)}, value, false, nullptr, nullptr, nullptr);
-                          }) {
-                gr.setRule(GameRuleId{static_cast<int>(index)}, value, false, nullptr, nullptr, nullptr);
+    auto& rulesVec = *gameRules.mGameRules;
+#if PLAYBACK_SDK_HAS_MC_GAME_RULES_SET_GAME_RULE
+    for (auto const index : {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
+        if (auto const idx = static_cast<size_t>(index); idx < rulesVec.size()) {
+            gameRules._setGameRule(
+                &rulesVec[idx],
+                false,
+                GameRule::Type::Bool,
+                false,
+                nullptr,
+                nullptr,
+                nullptr
+            );
+        }
+    }
+#else
+    static auto const setGameRuleFn = game::sym::resolveMember<std::unique_ptr<GameRulesChangedPacket> (GameRules::*)(
+        GameRule*,
+        std::variant<cereal::NullType, bool, int, float>,
+        GameRule::Type,
+        bool,
+        bool*,
+        bool*,
+        GameRule::ValidationError*
+    )>(game::sym::keys::GameRulesSetGameRule);
+    for (auto const index : {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
+        if (auto const idx = static_cast<size_t>(index); idx < rulesVec.size()) {
+            if (setGameRuleFn) {
+                (gameRules.*setGameRuleFn)(
+                    &rulesVec[idx],
+                    false,
+                    GameRule::Type::Bool,
+                    false,
+                    nullptr,
+                    nullptr,
+                    nullptr
+                );
             } else {
-                auto&      rules     = *gr.mGameRules;
-                auto const ruleIndex = static_cast<size_t>(index);
-                if (ruleIndex < rules.size()) {
-                    rules[ruleIndex].mValue = value;
-                }
+                rulesVec[idx].mValue = false;
             }
-        }(gameRules);
-    };
-    setBoolRule(GameRules::GameRulesIndex::DoDaylightCycle, false);
-    setBoolRule(GameRules::GameRulesIndex::DoWeatherCycle, false);
+        }
+    }
+#endif
 }
 
 } // namespace detail
