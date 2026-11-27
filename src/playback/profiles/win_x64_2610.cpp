@@ -24,7 +24,6 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.quirks.bgfxFrameLayoutTrusted     = true;
     profile.quirks.requiresGuiScaleSync       = false;
     profile.quirks.usesGameAddressTable       = false;
-    profile.quirks.attachableSetupUsesSixArgs = true;
     profile.quirks.packetHook                 = PacketHookStrategy::DirectHandlerHook;
 
     // SoundSystemFMOD on 1.26.10.04.

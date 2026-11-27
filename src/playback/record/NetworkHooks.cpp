@@ -41,7 +41,7 @@
 #include "mc/network/packet/StartGamePacket.h"
 #include "mc/network/packet/SubChunkPacket.h"
 #include "mc/platform/brstd/function_ref.h"
-#if PLAYBACK_SDK_HAS_MC_SOUND_EVENT_ID_PARAM
+#if PLAYBACK_STRATEGY_SOUND_HOOK == PLAYBACK_SOUND_HOOK_EVENT_ID_8ARG
 #include "mc/sound/SoundEventIdentifier.h"
 #endif
 #include "mc/world/actor/ActorDefinitionIdentifier.h"
@@ -51,7 +51,7 @@
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/block/BlockType.h"
 #include "mc/world/level/block/registry/BlockTypeRegistry.h"
-#if !PLAYBACK_SDK_HAS_MC_CLIENT_ON_CHUNK_HANDLED
+#if PLAYBACK_STRATEGY_CHUNK_HOOK == PLAYBACK_CHUNK_HOOK_DIMENSION_ON_CHUNK_LOADED
 #include "mc/world/level/chunk/ChunkSource.h"
 #include "mc/world/level/chunk/LevelChunk.h"
 #endif
@@ -427,7 +427,7 @@ LL_TYPE_INSTANCE_HOOK(
     origin(finalizer);
 }
 
-#if PLAYBACK_SDK_HAS_MC_CLIENT_ON_CHUNK_HANDLED
+#if PLAYBACK_STRATEGY_CHUNK_HOOK == PLAYBACK_CHUNK_HOOK_CLIENT_ON_CHUNK_HANDLED
 LL_TYPE_INSTANCE_HOOK(
     PlaybackChunkHandleCompletedHook,
     ll::memory::HookPriority::Normal,
@@ -448,7 +448,7 @@ LL_TYPE_INSTANCE_HOOK(
     }
     replay::ReplaySession::getInstance().onLevelChunkHandled(pos, dimension);
 }
-#else
+#elif PLAYBACK_STRATEGY_CHUNK_HOOK == PLAYBACK_CHUNK_HOOK_DIMENSION_ON_CHUNK_LOADED
 // 26.40+ inlines network completion; observe the dimension's loaded-column lifecycle instead.
 LL_TYPE_INSTANCE_HOOK(
     PlaybackChunkHandleCompletedHook,
@@ -472,6 +472,8 @@ LL_TYPE_INSTANCE_HOOK(
     }
     replay::ReplaySession::getInstance().onLevelChunkHandled(pos, dimension);
 }
+#else
+#error "Unsupported PLAYBACK_STRATEGY_CHUNK_HOOK"
 #endif
 
 // The renderer smooths the FOV per frame (option FOV times the sprint/potion modifier); the final value is what replays
@@ -542,7 +544,7 @@ void recordSynthesizedSoundEvent(
 
 // The client plays the local player's predicted sounds (hits, landing, strong attacks) itself, and the server sends
 // them to every other player only, so they never arrive as packets.
-#if PLAYBACK_SDK_HAS_MC_SOUND_EVENT_ID_PARAM
+#if PLAYBACK_STRATEGY_SOUND_HOOK == PLAYBACK_SOUND_HOOK_EVENT_ID_8ARG
 #if PLAYBACK_SDK_HAS_MC_PLAY_PREDICTIVE_SYNC_SOUND
 #define PLAYBACK_PREDICTED_SOUND_TARGET &LevelSoundManager::playPredictiveSynchronizedSound
 #else
@@ -569,7 +571,7 @@ LL_TYPE_INSTANCE_HOOK(
     recordSynthesizedSoundEvent(soundEvent.mSound, pos, data, actor, isGlobal, fireAtPosition);
 }
 #undef PLAYBACK_PREDICTED_SOUND_TARGET
-#elif PLAYBACK_SDK_HAS_MC_SOUND_FIRE_AT_POS
+#elif PLAYBACK_STRATEGY_SOUND_HOOK == PLAYBACK_SOUND_HOOK_LEGACY_8ARG
 LL_TYPE_INSTANCE_HOOK(
     PlaybackPredictedSoundHook,
     ll::memory::HookPriority::Normal,
@@ -590,7 +592,7 @@ LL_TYPE_INSTANCE_HOOK(
     if (!mIsClientSide || !recorder.isActive() || recorder.isPaused()) return;
     recordSynthesizedSoundEvent(type, pos, data, actor, isGlobal, fireAtPosition);
 }
-#else
+#elif PLAYBACK_STRATEGY_SOUND_HOOK == PLAYBACK_SOUND_HOOK_LEGACY_7ARG
 LL_TYPE_INSTANCE_HOOK(
     PlaybackPredictedSoundHook,
     ll::memory::HookPriority::Normal,
@@ -610,6 +612,8 @@ LL_TYPE_INSTANCE_HOOK(
     if (!mIsClientSide || !recorder.isActive() || recorder.isPaused()) return;
     recordSynthesizedSoundEvent(type, pos, data, actor, isGlobal, std::nullopt);
 }
+#else
+#error "Unsupported PLAYBACK_STRATEGY_SOUND_HOOK"
 #endif
 
 using DimensionSoundFn = void (Level::*)(

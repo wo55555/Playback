@@ -2,6 +2,7 @@
 
 #include "playback/game/compat/AbiCompat.h"
 
+#include <array>
 #include <cstdint>
 #include <string_view>
 #include <type_traits>
@@ -38,29 +39,25 @@ inline constexpr std::string_view ActorIsOnFire                            = "mc
 inline constexpr std::string_view ClientOnTick                             = "mc.client.on_tick";
 inline constexpr std::string_view DataDrivenModelSetupAttachableNoChecks   = "mc.model.setup_attachable_no_checks";
 inline constexpr std::string_view WeatherTick                              = "mc.weather.tick";
-inline constexpr std::string_view WeatherGetRainLevel                      = "mc.weather.get_rain_level";
-inline constexpr std::string_view WeatherGetLightningLevel                 = "mc.weather.get_lightning_level";
-inline constexpr std::string_view WeatherIsRaining                         = "mc.weather.is_raining";
-inline constexpr std::string_view WeatherIsLightning                       = "mc.weather.is_lightning";
-inline constexpr std::string_view WeatherShouldSnow                        = "mc.weather.should_snow";
 inline constexpr std::string_view WeatherGetTopSnowBlockPos                = "mc.weather.get_top_snow_block_pos";
-inline constexpr std::string_view WeatherGetTopRainBlockPos                = "mc.weather.get_top_rain_block_pos";
 inline constexpr std::string_view LevelChunkGetTopRainBlockPos             = "mc.level_chunk.get_top_rain_block_pos";
-inline constexpr std::string_view BiomeCanHaveSnowfall                     = "mc.biome.can_have_snowfall";
 inline constexpr std::string_view BiomeRegistryGetBiomesInDimension        = "mc.biome.registry_get_biomes_in_dim";
 inline constexpr std::string_view LevelRendererPlayerTickRain              = "mc.render.level_player_tick_rain";
 inline constexpr std::string_view BgfxD3D12Flip                            = "mc.bgfx.d3d12_flip";
 inline constexpr std::string_view BgfxD3D11Flip                            = "mc.bgfx.d3d11_flip";
 inline constexpr std::string_view BgfxD3D11PreReset                        = "mc.bgfx.d3d11_pre_reset";
 inline constexpr std::string_view BgfxD3D11PostReset                       = "mc.bgfx.d3d11_post_reset";
-inline constexpr std::string_view BgfxD3D11Shutdown                        = "mc.bgfx.d3d11_shutdown";
-inline constexpr std::string_view BgfxD3D11Init                            = "mc.bgfx.d3d11_init";
 inline constexpr std::string_view BgfxContextInitFinalize                  = "mc.bgfx.context_init_finalize";
 inline constexpr std::string_view BgfxContextShutdownBegin                 = "mc.bgfx.context_shutdown_begin";
 inline constexpr std::string_view GameRulesSetGameRule                     = "mc.game_rules.set_game_rule";
 inline constexpr std::string_view LevelDataSetDaylightCycle                = "mc.level_data.set_daylight_cycle";
 
 } // namespace keys
+
+// Symbols whose callsites have a sanctioned non-symbol fallback and need not be bound in every TargetProfile.
+inline constexpr std::array<std::string_view, 1> kOptionalKeys{
+    keys::HasFinishedLoading,
+};
 
 // Verifies the active target's binary fingerprint (when specified) and returns the game image base, or 0 on mismatch.
 [[nodiscard]] uintptr_t verifiedGameImageBase() noexcept;
@@ -79,6 +76,23 @@ template <class Fn>
     requires std::is_member_function_pointer_v<Fn>
 [[nodiscard]] Fn resolveMember(std::string_view key) noexcept {
     return playback::game::compat::makeMemberFnPtr<Fn>(resolveAddress(key));
+}
+
+// Explicit optional-resolution helpers for callsites that provide a sanctioned non-symbol fallback.
+[[nodiscard]] inline uintptr_t resolveOptionalAddress(std::string_view key) noexcept {
+    return resolveAddress(key);
+}
+
+template <class Fn>
+    requires std::is_function_v<std::remove_pointer_t<Fn>>
+[[nodiscard]] Fn resolveOptionalFunction(std::string_view key) noexcept {
+    return resolveFunction<Fn>(key);
+}
+
+template <class Fn>
+    requires std::is_member_function_pointer_v<Fn>
+[[nodiscard]] Fn resolveOptionalMember(std::string_view key) noexcept {
+    return resolveMember<Fn>(key);
 }
 
 } // namespace playback::game::sym

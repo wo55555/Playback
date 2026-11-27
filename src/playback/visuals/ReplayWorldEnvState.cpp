@@ -1,0 +1,127 @@
+#include "ReplayWorldEnvState.h"
+
+#include "mc/world/level/Weather.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+
+namespace playback::visuals {
+
+namespace {
+
+std::atomic<bool>    gActive{false};
+std::atomic<bool>    gRecordedTimeValid{false};
+std::atomic<int>     gRecordedTimeTicks{0};
+std::atomic<bool>    gDaylightCycleRunning{false};
+std::atomic<float>   gPartialTick{0.0f};
+std::atomic<bool>    gTimeOverrideEnabled{false};
+std::atomic<double>  gTimeOverrideTicks{0.0};
+std::atomic<uint8_t> gWeatherMode{static_cast<uint8_t>(ReplayWeatherMode::Recorded)};
+
+thread_local bool         tInTickRain        = false;
+thread_local Biome const* tRainFallbackBiome = nullptr;
+
+} // namespace
+
+bool isReplayWorldEnvActive() noexcept { return gActive.load(std::memory_order_acquire); }
+
+bool resolveReplayTimeOfDay(int& outWhole, float& outFrac) noexcept {
+    if (!gActive.load(std::memory_order_acquire)) return false;
+
+    if (gTimeOverrideEnabled.load(std::memory_order_acquire)) {
+        double const val    = gTimeOverrideTicks.load(std::memory_order_relaxed);
+        double const wholeD = std::floor(val);
+        outFrac             = std::clamp(static_cast<float>(val - wholeD), 0.0f, 1.0f);
+        outWhole            = static_cast<int>(((static_cast<int64_t>(wholeD) % 24000) + 24000) % 24000);
+        return true;
+    }
+
+    if (gRecordedTimeValid.load(std::memory_order_acquire)) {
+        outWhole = gRecordedTimeTicks.load(std::memory_order_relaxed);
+        outFrac  = gDaylightCycleRunning.load(std::memory_order_acquire)
+                     ? std::clamp(gPartialTick.load(std::memory_order_relaxed), 0.0f, 1.0f)
+                     : 0.0f;
+        return true;
+    }
+
+    return false;
+}
+
+ReplayWeatherMode activeWeatherMode() noexcept {
+    return static_cast<ReplayWeatherMode>(gWeatherMode.load(std::memory_order_acquire));
+}
+
+bool isRainSuppressedMode(ReplayWeatherMode mode) noexcept {
+    return mode == ReplayWeatherMode::Clear || mode == ReplayWeatherMode::Overcast || mode == ReplayWeatherMode::Snow;
+}
+
+float targetFogLevelForMode(ReplayWeatherMode mode) noexcept {
+    return mode == ReplayWeatherMode::Clear ? 0.0f : 1.0f;
+}
+
+void pinWeatherLevels(Weather& weather, ReplayWeatherMode mode) noexcept {
+    float const targetRain        = (mode == ReplayWeatherMode::Clear) ? 0.0f : 1.0f;
+    float const targetLightning   = (mode == ReplayWeatherMode::Thunder) ? 1.0f : 0.0f;
+    weather.mRainLevel            = targetRain;
+    weather.mOldRainLevel         = targetRain;
+    weather.mTargetRainLevel      = targetRain;
+    weather.mLightningLevel       = targetLightning;
+    weather.mOldLightningLevel    = targetLightning;
+    weather.mTargetLightningLevel = targetLightning;
+    weather.mFogLevel             = targetFogLevelForMode(mode);
+}
+
+bool isInTickRain() noexcept { return tInTickRain; }
+
+Biome const* rainFallbackBiome() noexcept { return tRainFallbackBiome; }
+
+RainBiomeScope::RainBiomeScope(Biome const* fallback) noexcept
+: prevInTickRain(tInTickRain),
+  prevFallback(tRainFallbackBiome) {
+    tInTickRain        = true;
+    tRainFallbackBiome = fallback;
+}
+
+RainBiomeScope::~RainBiomeScope() noexcept {
+    tInTickRain        = prevInTickRain;
+    tRainFallbackBiome = prevFallback;
+}
+
+void setReplayWorldEnvActive(bool active) noexcept {
+    if (!active) {
+        gActive.store(false, std::memory_order_release);
+        gRecordedTimeValid.store(false, std::memory_order_release);
+        gTimeOverrideEnabled.store(false, std::memory_order_release);
+        gWeatherMode.store(static_cast<uint8_t>(ReplayWeatherMode::Recorded), std::memory_order_release);
+        return;
+    }
+    gActive.store(true, std::memory_order_release);
+}
+
+void setReplayWorldTimeState(int recordedTimeTicks, bool daylightCycleRunning, float partialTick) noexcept {
+    gRecordedTimeTicks.store(recordedTimeTicks, std::memory_order_relaxed);
+    gDaylightCycleRunning.store(daylightCycleRunning, std::memory_order_relaxed);
+    gPartialTick.store(partialTick, std::memory_order_relaxed);
+    gRecordedTimeValid.store(true, std::memory_order_release);
+}
+
+void setReplayWorldTimeOverride(std::optional<double> overrideTimeTicks) noexcept {
+    if (overrideTimeTicks.has_value()) {
+        gTimeOverrideTicks.store(*overrideTimeTicks, std::memory_order_relaxed);
+        gTimeOverrideEnabled.store(true, std::memory_order_release);
+    } else {
+        gTimeOverrideEnabled.store(false, std::memory_order_release);
+    }
+}
+
+void setReplayWeatherOverride(ReplayWeatherMode mode) noexcept {
+    gWeatherMode.store(static_cast<uint8_t>(mode), std::memory_order_release);
+}
+
+ReplayWeatherMode getReplayWeatherOverride() noexcept {
+    return static_cast<ReplayWeatherMode>(gWeatherMode.load(std::memory_order_acquire));
+}
+
+} // namespace playback::visuals

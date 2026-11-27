@@ -16,6 +16,14 @@
       "toolchain": "msvc",
       "ci_runner": "windows-2022",
       "profile": "src/playback/profiles/win_x64_2610.cpp",
+      "strategies": {
+        "weather_hook": "dimension_tick",
+        "rain_update_hook": "calc_rain_state",
+        "bgfx_lifecycle": "d3d11_init_shutdown",
+        "attachable_abi": "six_arg",
+        "sound_hook": "legacy_7arg",
+        "chunk_hook": "client_on_chunk_handled"
+      },
       "tier": "active"
     },
     {
@@ -32,6 +40,14 @@
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",
       "profile": "src/playback/profiles/win_x64_2620.cpp",
+      "strategies": {
+        "weather_hook": "weather_getters",
+        "rain_update_hook": "calc_rain_state",
+        "bgfx_lifecycle": "d3d11_init_shutdown",
+        "attachable_abi": "seven_arg",
+        "sound_hook": "legacy_8arg",
+        "chunk_hook": "client_on_chunk_handled"
+      },
       "tier": "active"
     },
     {
@@ -48,6 +64,14 @@
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",
       "profile": "src/playback/profiles/win_x64_2640.cpp",
+      "strategies": {
+        "weather_hook": "weather_tick",
+        "rain_update_hook": "do_rain_update",
+        "bgfx_lifecycle": "bgfx_context",
+        "attachable_abi": "seven_arg",
+        "sound_hook": "event_id_8arg",
+        "chunk_hook": "dimension_on_chunk_loaded"
+      },
       "tier": "active"
     },
     {
@@ -67,6 +91,14 @@
         "_HAS_CXX23=1"
       ],
       "profile": "src/playback/profiles/win_x64_2650.cpp",
+      "strategies": {
+        "weather_hook": "weather_tick",
+        "rain_update_hook": "do_rain_update",
+        "bgfx_lifecycle": "bgfx_context",
+        "attachable_abi": "seven_arg",
+        "sound_hook": "event_id_8arg",
+        "chunk_hook": "dimension_on_chunk_loaded"
+      },
       "tier": "active"
     },
     {
@@ -83,6 +115,14 @@
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",
       "profile": "src/playback/profiles/win_x64_2660.cpp",
+      "strategies": {
+        "weather_hook": "weather_tick",
+        "rain_update_hook": "do_rain_update",
+        "bgfx_lifecycle": "bgfx_context",
+        "attachable_abi": "seven_arg",
+        "sound_hook": "event_id_8arg",
+        "chunk_hook": "dimension_on_chunk_loaded"
+      },
       "tier": "active"
     },
     {
@@ -99,6 +139,14 @@
       "toolchain": "ndk",
       "ci_runner": "ubuntu-latest",
       "profile": "src/playback/profiles/android_arm64_2670.cpp",
+      "strategies": {
+        "weather_hook": "weather_tick",
+        "rain_update_hook": "do_rain_update",
+        "bgfx_lifecycle": "bgfx_context",
+        "attachable_abi": "seven_arg",
+        "sound_hook": "event_id_8arg",
+        "chunk_hook": "dimension_on_chunk_loaded"
+      },
       "tier": "experimental"
     }
   ]

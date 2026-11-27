@@ -72,7 +72,6 @@ struct SymbolBinding {
     ModuleId         module{ModuleId::Game};
     uintptr_t        rva{0};
     std::string_view exportName{};
-    std::string_view signature{};
     int              vtableSlot{-1};
 };
 
@@ -86,7 +85,6 @@ struct ProfileQuirks {
     bool                 requiresGuiScaleSync{false};
     bool                 usesGameAddressTable{false};
     bool                 inBlockOverlayInlined{false};
-    bool                 attachableSetupUsesSixArgs{false};
     AudioDriverStrategy  audioDriver{AudioDriverStrategy::AutoOrWavWriter};
     OfflineClockStrategy offlineClock{OfflineClockStrategy::VanillaClock};
     PacketHookStrategy   packetHook{PacketHookStrategy::VtableSlotPatch};

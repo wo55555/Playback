@@ -8,7 +8,15 @@ import pathlib
 import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from check_symbols import check_static_symbols
+
+ROOT = SCRIPT_DIR.parent
 
 FORBIDDEN_CORE_INCLUDES = re.compile(
     r'^\s*#\s*include\s*[<"](mc/|ll/|Windows\.h|windows\.h|d3d|dxgi|wrl/|jni\.h|imgui\.h)',
@@ -24,6 +32,18 @@ FORBIDDEN_WINDOWS_IN_ANDROID = re.compile(
     re.IGNORECASE,
 )
 FORBIDDEN_DIRECT_PLATFORM_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]playback/platform/(windows|android)/')
+FORBIDDEN_EDITOR_D3D_INCLUDES = re.compile(
+    r'^\s*#\s*include\s*[<"](d3d11\.h|d3d12\.h|d3dcompiler\.h|dxgi[^>"]*\.h|wrl/[^>"]*\.h)[>"]',
+    re.IGNORECASE,
+)
+REQUIRED_STRATEGY_KEYS = (
+    "weather_hook",
+    "rain_update_hook",
+    "bgfx_lifecycle",
+    "attachable_abi",
+    "sound_hook",
+    "chunk_hook",
+)
 
 
 def check_core_purity() -> list[str]:
@@ -62,6 +82,24 @@ def check_version_macro_spread() -> list[str]:
                 errors.append(
                     f"[version-macro] {rel}:{lineno}: PLAYBACK_MC_CODE is restricted to profiles/ and game/compat/"
                 )
+    return errors
+
+
+def check_matrix_strategies(targets: list[dict]) -> list[str]:
+    errors: list[str] = []
+    for target in targets:
+        tid = target.get("id", "<unknown>")
+        strategies = target.get("strategies")
+        if not isinstance(strategies, dict):
+            errors.append(f"[matrix] target '{tid}' is missing 'strategies' object")
+            continue
+        for key in REQUIRED_STRATEGY_KEYS:
+            val = strategies.get(key)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"[matrix] target '{tid}' strategies.{key} must be a non-empty string")
+        extra_keys = sorted(set(strategies.keys()) - set(REQUIRED_STRATEGY_KEYS))
+        if extra_keys:
+            errors.append(f"[matrix] target '{tid}' has unknown strategies keys: {extra_keys}")
     return errors
 
 
@@ -136,6 +174,7 @@ def check_matrix_and_tooth() -> list[str]:
     if extra_labels:
         errors.append(f"[tooth] unexpected variant(s) not marked active in targets/matrix.json: {extra_labels}")
 
+    errors.extend(check_matrix_strategies(targets))
     return errors
 
 
@@ -231,14 +270,34 @@ def check_platform_isolation() -> list[str]:
     return errors
 
 
+def check_editor_d3d_isolation() -> list[str]:
+    errors: list[str] = []
+    editor_dir = ROOT / "src" / "playback" / "editor"
+    if not editor_dir.exists():
+        return errors
+    for file_path in sorted(editor_dir.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
+            if FORBIDDEN_EDITOR_D3D_INCLUDES.search(line):
+                errors.append(
+                    f"[editor-d3d-isolation] {rel}:{lineno}: DirectX/WRL headers belong in "
+                    f"src/playback/platform/windows/render/: {line.strip()}"
+                )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
     errors.extend(check_version_macro_spread())
     errors.extend(check_host_port_discipline())
     errors.extend(check_ui_shell_purity())
+    errors.extend(check_editor_d3d_isolation())
     errors.extend(check_platform_isolation())
     errors.extend(check_matrix_and_tooth())
+    errors.extend(check_static_symbols())
 
     if errors:
         for err in errors:

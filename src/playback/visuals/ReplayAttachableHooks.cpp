@@ -4,7 +4,6 @@
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/profiles/TargetProfile.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/model/models/DataDrivenModel.h"
@@ -190,12 +189,17 @@ void maybeRepairAttachables(
     if (parentAc) repairAttachableBoneBindings(*parentAc, attachableSlotIndex);
 }
 
+#if PLAYBACK_STRATEGY_ATTACHABLE_ABI == PLAYBACK_ATTACHABLE_ABI_SEVEN_ARG
 #if PLAYBACK_SDK_HAS_MC_DATA_DRIVEN_SETUP_ATTACHABLE
+#define PLAYBACK_SETUP_ATTACHABLE_TARGET &DataDrivenModel::setupAttachableNoChecks
+#else
+#define PLAYBACK_SETUP_ATTACHABLE_TARGET game::sym::resolveAddress(game::sym::keys::DataDrivenModelSetupAttachableNoChecks)
+#endif
 LL_TYPE_INSTANCE_HOOK(
     AttachableBoneBindingHook,
     ll::memory::HookPriority::Normal,
     DataDrivenModel,
-    &DataDrivenModel::setupAttachableNoChecks,
+    PLAYBACK_SETUP_ATTACHABLE_TARGET,
     void,
     ItemStack const&           itemInstance,
     AttachableSlotIndex const& attachableSlotIndex,
@@ -209,28 +213,10 @@ LL_TYPE_INSTANCE_HOOK(
     }
     origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson, runParentSetup);
 }
-#else
+#undef PLAYBACK_SETUP_ATTACHABLE_TARGET
+#elif PLAYBACK_STRATEGY_ATTACHABLE_ABI == PLAYBACK_ATTACHABLE_ABI_SIX_ARG
 LL_TYPE_INSTANCE_HOOK(
-    AttachableBoneBindingHook7Arg,
-    ll::memory::HookPriority::Normal,
-    DataDrivenModel,
-    game::sym::resolveAddress(game::sym::keys::DataDrivenModelSetupAttachableNoChecks),
-    void,
-    ItemStack const&           itemInstance,
-    AttachableSlotIndex const& attachableSlotIndex,
-    RenderParams&              renderParams,
-    Actor&                     actor,
-    bool                       isFirstPerson,
-    bool                       runParentSetup
-) {
-    if (Playback::getInstance().getMode() == PlaybackMode::Replay && runParentSetup) {
-        maybeRepairAttachables(renderParams, actor, attachableSlotIndex);
-    }
-    origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson, runParentSetup);
-}
-
-LL_TYPE_INSTANCE_HOOK(
-    AttachableBoneBindingHook6Arg,
+    AttachableBoneBindingHook,
     ll::memory::HookPriority::Normal,
     DataDrivenModel,
     game::sym::resolveAddress(game::sym::keys::DataDrivenModelSetupAttachableNoChecks),
@@ -246,6 +232,8 @@ LL_TYPE_INSTANCE_HOOK(
     }
     origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson);
 }
+#else
+#error "Unsupported PLAYBACK_STRATEGY_ATTACHABLE_ABI"
 #endif
 
 } // namespace
@@ -262,14 +250,8 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
     if (enable) {
         if (installed) return;
         auto const begin = std::chrono::steady_clock::now();
-#if PLAYBACK_SDK_HAS_MC_DATA_DRIVEN_SETUP_ATTACHABLE
-        hooked = AttachableBoneBindingHook::hook() == 0;
-#else
-        hooked = profiles::activeTargetProfile().quirks.attachableSetupUsesSixArgs
-                   ? (AttachableBoneBindingHook6Arg::hook() == 0)
-                   : (AttachableBoneBindingHook7Arg::hook() == 0);
-#endif
-        installed = true;
+        hooked           = AttachableBoneBindingHook::hook() == 0;
+        installed        = true;
         ports::logDebug(
             "Replay attachable hooks installed in {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
@@ -281,17 +263,7 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
     }
 
     if (!installed || owners != 0) return;
-    if (hooked) {
-#if PLAYBACK_SDK_HAS_MC_DATA_DRIVEN_SETUP_ATTACHABLE
-        AttachableBoneBindingHook::unhook();
-#else
-        if (profiles::activeTargetProfile().quirks.attachableSetupUsesSixArgs) {
-            AttachableBoneBindingHook6Arg::unhook();
-        } else {
-            AttachableBoneBindingHook7Arg::unhook();
-        }
-#endif
-    }
+    if (hooked) AttachableBoneBindingHook::unhook();
     hooked    = false;
     installed = false;
 }

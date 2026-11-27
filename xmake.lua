@@ -20,6 +20,14 @@ local target_list = {
         asset_name   = "Playback-mc26.10-windows-x64.zip",
         toolchain    = "msvc",
         profile      = "src/playback/profiles/win_x64_2610.cpp",
+        strategies   = {
+            weather_hook     = "dimension_tick",
+            rain_update_hook = "calc_rain_state",
+            bgfx_lifecycle   = "d3d11_init_shutdown",
+            attachable_abi   = "six_arg",
+            sound_hook       = "legacy_7arg",
+            chunk_hook       = "client_on_chunk_handled",
+        },
         tier         = "active",
     },
     {
@@ -35,6 +43,14 @@ local target_list = {
         asset_name   = "Playback-mc26.20-windows-x64.zip",
         toolchain    = "clang-cl",
         profile      = "src/playback/profiles/win_x64_2620.cpp",
+        strategies   = {
+            weather_hook     = "weather_getters",
+            rain_update_hook = "calc_rain_state",
+            bgfx_lifecycle   = "d3d11_init_shutdown",
+            attachable_abi   = "seven_arg",
+            sound_hook       = "legacy_8arg",
+            chunk_hook       = "client_on_chunk_handled",
+        },
         tier         = "active",
     },
     {
@@ -50,6 +66,14 @@ local target_list = {
         asset_name   = "Playback-mc26.40-windows-x64.zip",
         toolchain    = "clang-cl",
         profile      = "src/playback/profiles/win_x64_2640.cpp",
+        strategies   = {
+            weather_hook     = "weather_tick",
+            rain_update_hook = "do_rain_update",
+            bgfx_lifecycle   = "bgfx_context",
+            attachable_abi   = "seven_arg",
+            sound_hook       = "event_id_8arg",
+            chunk_hook       = "dimension_on_chunk_loaded",
+        },
         tier         = "active",
     },
     {
@@ -66,6 +90,14 @@ local target_list = {
         toolchain     = "clang-cl",
         extra_defines = {"_HAS_CXX23=1"},
         profile       = "src/playback/profiles/win_x64_2650.cpp",
+        strategies    = {
+            weather_hook     = "weather_tick",
+            rain_update_hook = "do_rain_update",
+            bgfx_lifecycle   = "bgfx_context",
+            attachable_abi   = "seven_arg",
+            sound_hook       = "event_id_8arg",
+            chunk_hook       = "dimension_on_chunk_loaded",
+        },
         tier          = "active",
     },
     {
@@ -81,6 +113,14 @@ local target_list = {
         asset_name   = "Playback-mc26.60-windows-x64.zip",
         toolchain    = "clang-cl",
         profile      = "src/playback/profiles/win_x64_2660.cpp",
+        strategies   = {
+            weather_hook     = "weather_tick",
+            rain_update_hook = "do_rain_update",
+            bgfx_lifecycle   = "bgfx_context",
+            attachable_abi   = "seven_arg",
+            sound_hook       = "event_id_8arg",
+            chunk_hook       = "dimension_on_chunk_loaded",
+        },
         tier         = "active",
     },
     {
@@ -96,6 +136,14 @@ local target_list = {
         asset_name   = "Playback-mc26.70-android-arm64.zip",
         toolchain    = "ndk",
         profile      = "src/playback/profiles/android_arm64_2670.cpp",
+        strategies   = {
+            weather_hook     = "weather_tick",
+            rain_update_hook = "do_rain_update",
+            bgfx_lifecycle   = "bgfx_context",
+            attachable_abi   = "seven_arg",
+            sound_hook       = "event_id_8arg",
+            chunk_hook       = "dimension_on_chunk_loaded",
+        },
         tier         = "experimental",
     },
 }
@@ -210,11 +258,6 @@ end
 -- Uses Lua patterns against the installed LeviLamina / MC SDK headers.
 local sdk_export_probes = {
     {
-        macro   = "PLAYBACK_SDK_HAS_LL_BEDROCK_CLIENT_INSTANCE",
-        header  = "ll/api/service/TargetedBedrock.h",
-        pattern = "LLNDAPI[^;]*getClientInstance",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_CLIENT_LEVEL",
         header  = "mc/client/multiplayer/ClientLevel.h",
         pattern = "class ClientLevel",
@@ -270,24 +313,9 @@ local sdk_export_probes = {
         pattern = "MCAPI[^;]*%$getCameraTargetActor",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_CLIENT_ON_CHUNK_HANDLED",
-        header  = "mc/client/network/ClientNetworkHandler.h",
-        pattern = "MCAPI[^;]*onChunkHandleCompleted",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER",
         header  = "mc/network/Packet.h",
         pattern = "MCAPI[^;]*readNoHeader",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_SOUND_FIRE_AT_POS",
-        header  = "mc/world/level/LevelSoundManager.h",
-        pattern = "playPredictiveSynchronizedSound[^;]*fireAtPosition",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_SOUND_EVENT_ID_PARAM",
-        header  = "mc/world/level/LevelSoundManager.h",
-        pattern = "playPredictiveSynchronizedSound[^;]*SoundEventIdentifier",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_PLAY_PREDICTIVE_SYNC_SOUND",
@@ -385,34 +413,9 @@ local sdk_export_probes = {
         pattern = "MCAPI[^;]*getFullDataPacket",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_MAP_PAYLOAD_APPLY_TO_MAP",
-        header  = "mc/network/packet/ClientboundMapItemDataPacketPayload.h",
-        pattern = "MCAPI[^;]*applyToMap",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_MAP_PACKET_APPLY_TO_MAP",
-        header  = "mc/network/packet/ClientboundMapItemDataPacket.h",
-        pattern = "MCAPI[^;]*applyToMap",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_UPDATE_ATTR_ACTOR_CTOR",
-        header  = "mc/network/packet/UpdateAttributesPacket.h",
-        pattern = "MCAPI%s+UpdateAttributesPacket%([^;]*Actor const&",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_UPDATE_ATTR_PAYLOAD_CTOR",
         header  = "mc/network/packet/UpdateAttributesPacket.h",
         pattern = "MCAPI%s+explicit%s+UpdateAttributesPacket%([^;]*UpdateAttributesPacketPayload",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BASE_ATTR_UPDATE",
-        header  = "mc/world/attribute/BaseAttributeMap.h",
-        pattern = "MCAPI[^;]*updateAttribute%(",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BASE_ATTR_UPDATE_OR_CREATE",
-        header  = "mc/world/attribute/BaseAttributeMap.h",
-        pattern = "MCAPI[^;]*updateOrCreateAttribute",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_ITEM_STACK_FROM_DESCRIPTOR",
@@ -553,26 +556,6 @@ local sdk_export_probes = {
         pattern = "MCAPI%s+void%s+tick%(%)",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_GET_RAIN_LEVEL",
-        header  = "mc/world/level/Weather.h",
-        pattern = "MCAPI[^;]*getRainLevel",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_GET_LIGHTNING_LEVEL",
-        header  = "mc/world/level/Weather.h",
-        pattern = "MCAPI[^;]*getLightningLevel",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_IS_RAINING",
-        header  = "mc/world/level/Weather.h",
-        pattern = "MCAPI[^;]*isRaining%(%)",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_IS_LIGHTNING",
-        header  = "mc/world/level/Weather.h",
-        pattern = "MCAPI[^;]*isLightning",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_SHOULD_SNOW",
         header  = "mc/world/level/WeatherHelpers.h",
         pattern = "MCAPI[^;]*shouldSnow",
@@ -583,19 +566,9 @@ local sdk_export_probes = {
         pattern = "MCAPI[^;]*getTopSnowBlockPos",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_TOP_RAIN_BLOCK",
-        header  = "mc/world/level/WeatherHelpers.h",
-        pattern = "MCAPI[^;]*getTopRainBlockPos",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_LEVEL_CHUNK_GET_TOP_RAIN_BLOCK_POS",
         header  = "mc/world/level/chunk/LevelChunk.h",
         pattern = "MCAPI[^;]*getTopRainBlockPos",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BIOME_CAN_HAVE_SNOWFALL",
-        header  = "mc/world/level/biome/Biome.h",
-        pattern = "MCAPI[^;]*canHaveSnowfall",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_BIOME_GET_BIOMES_IN_DIM",
@@ -606,11 +579,6 @@ local sdk_export_probes = {
         macro   = "PLAYBACK_SDK_HAS_MC_LEVEL_RENDERER_TICK_RAIN",
         header  = "mc/client/renderer/game/LevelRendererPlayer.h",
         pattern = "MCAPI[^;]*%$tickRain",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_LEVEL_RENDERER_CALC_RAIN_STATE",
-        header  = "mc/client/renderer/game/LevelRendererCamera.h",
-        pattern = "MCAPI[^;]*calcRainState",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_BGFX_D3D12_FLIP",
@@ -631,16 +599,6 @@ local sdk_export_probes = {
         macro   = "PLAYBACK_SDK_HAS_MC_BGFX_D3D11_POST_RESET",
         header  = "mc/external/bgfx/RendererContextD3D11.h",
         pattern = "MCAPI[^;]*postReset",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN",
-        header  = "mc/external/bgfx/RendererContextD3D11.h",
-        pattern = "MCAPI[^;]*shutdown",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT",
-        header  = "mc/external/bgfx/RendererContextD3D11.h",
-        pattern = "MCAPI[^;]*init%(",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_BGFX_CONTEXT_INIT_FINALIZE",
@@ -688,7 +646,83 @@ local function generate_sdk_exports_header(target, os, io, path, project)
         '#define PLAYBACK_GENERATED_TARGET_ID "' .. active_target.id .. '"',
         "#define PLAYBACK_GENERATED_MC_CODE " .. tostring(active_target.mc_code),
         "",
+        "// Explicit target behavior strategies (from targets/matrix.json).",
     }
+
+    local strats = active_target.strategies
+    if not strats then
+        os.raise("missing strategies for target: " .. active_target.id)
+    end
+    local strategy_specs = {
+        {
+            key = "weather_hook",
+            macro = "PLAYBACK_STRATEGY_WEATHER_HOOK",
+            options = {
+                { name = "dimension_tick",  define = "PLAYBACK_WEATHER_HOOK_DIMENSION_TICK", value = 1 },
+                { name = "weather_getters", define = "PLAYBACK_WEATHER_HOOK_GETTERS       ", value = 2 },
+                { name = "weather_tick",    define = "PLAYBACK_WEATHER_HOOK_WEATHER_TICK  ", value = 3 },
+            },
+        },
+        {
+            key = "rain_update_hook",
+            macro = "PLAYBACK_STRATEGY_RAIN_UPDATE_HOOK",
+            options = {
+                { name = "calc_rain_state", define = "PLAYBACK_RAIN_UPDATE_CALC_RAIN_STATE", value = 1 },
+                { name = "do_rain_update",  define = "PLAYBACK_RAIN_UPDATE_DO_RAIN_UPDATE ", value = 2 },
+            },
+        },
+        {
+            key = "bgfx_lifecycle",
+            macro = "PLAYBACK_STRATEGY_BGFX_LIFECYCLE",
+            options = {
+                { name = "d3d11_init_shutdown", define = "PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN", value = 1 },
+                { name = "bgfx_context",        define = "PLAYBACK_BGFX_LIFECYCLE_BGFX_CONTEXT       ", value = 2 },
+            },
+        },
+        {
+            key = "attachable_abi",
+            macro = "PLAYBACK_STRATEGY_ATTACHABLE_ABI",
+            options = {
+                { name = "six_arg",   define = "PLAYBACK_ATTACHABLE_ABI_SIX_ARG  ", value = 1 },
+                { name = "seven_arg", define = "PLAYBACK_ATTACHABLE_ABI_SEVEN_ARG", value = 2 },
+            },
+        },
+        {
+            key = "sound_hook",
+            macro = "PLAYBACK_STRATEGY_SOUND_HOOK",
+            options = {
+                { name = "legacy_7arg",   define = "PLAYBACK_SOUND_HOOK_LEGACY_7ARG  ", value = 1 },
+                { name = "legacy_8arg",   define = "PLAYBACK_SOUND_HOOK_LEGACY_8ARG  ", value = 2 },
+                { name = "event_id_8arg", define = "PLAYBACK_SOUND_HOOK_EVENT_ID_8ARG", value = 3 },
+            },
+        },
+        {
+            key = "chunk_hook",
+            macro = "PLAYBACK_STRATEGY_CHUNK_HOOK",
+            options = {
+                { name = "client_on_chunk_handled",   define = "PLAYBACK_CHUNK_HOOK_CLIENT_ON_CHUNK_HANDLED  ", value = 1 },
+                { name = "dimension_on_chunk_loaded", define = "PLAYBACK_CHUNK_HOOK_DIMENSION_ON_CHUNK_LOADED", value = 2 },
+            },
+        },
+    }
+
+    for _, spec in ipairs(strategy_specs) do
+        local selected = strats[spec.key]
+        local selected_val = nil
+        for _, opt in ipairs(spec.options) do
+            table.insert(lines, "#define " .. opt.define .. " " .. tostring(opt.value))
+            if opt.name == selected then
+                selected_val = opt.value
+            end
+        end
+        if selected_val == nil then
+            os.raise(
+                "Invalid strategy '" .. tostring(selected) .. "' for " .. active_target.id .. ".strategies." .. spec.key
+            )
+        end
+        table.insert(lines, "#define " .. spec.macro .. " " .. tostring(selected_val))
+        table.insert(lines, "")
+    end
 
     for _, probe in ipairs(sdk_export_probes) do
         local exported = 0
@@ -747,6 +781,17 @@ local function sync_and_verify_manifests(io, os, path, json)
         for _, field in ipairs({"os", "arch", "platform", "mc_version", "mc_code", "levilamina", "tooth_label", "tooth_ll_dep", "asset_name", "toolchain", "profile", "tier"}) do
             if other[field] ~= entry[field] then
                 os.raise("targets/matrix.json mismatch for " .. entry.id .. "." .. field)
+            end
+        end
+        local other_strategies = other.strategies or {}
+        for k, v in pairs(entry.strategies or {}) do
+            if other_strategies[k] ~= v then
+                os.raise("targets/matrix.json mismatch for " .. entry.id .. ".strategies." .. k)
+            end
+        end
+        for k, v in pairs(other_strategies) do
+            if not entry.strategies or entry.strategies[k] ~= v then
+                os.raise("targets/matrix.json unexpected strategy for " .. entry.id .. ".strategies." .. k)
             end
         end
     end
@@ -922,12 +967,6 @@ target("playback")
         -- Windows-only D3D/Win32 hook and desktop FFmpeg/media TUs; replaced by
         -- src/playback/platform/android/ + cross-platform abstractions in Phase 4 implementation.
         local windows_only_files = {
-            "src/playback/editor/graphics/D3D11FrameTapBackend.cpp",
-            "src/playback/editor/graphics/D3D12FrameTapBackend.cpp",
-            "src/playback/editor/graphics/D3D12Downsampler.cpp",
-            "src/playback/editor/graphics/D3D12Hooks.cpp",
-            "src/playback/editor/graphics/ImGuiRenderer.cpp",
-            "src/playback/editor/graphics/ReplayMouseHook.cpp",
             "src/playback/exporting/OfflineRenderTimeHooks.cpp",
             "src/playback/exporting/FfmpegVideoWriter.cpp",
             "src/playback/audio/ExportAudioMuxer.cpp",
@@ -1011,6 +1050,24 @@ target("playback")
             os.mv(mcpack_zip, mcpack)
             cprint("${bright green}[Playback]: ${reset}Main-menu button resource pack installed to " .. installed_pack)
             cprint("${bright green}[Playback]: ${reset}Standalone UI resource pack generated to " .. mcpack)
+        end
+
+        if active_target.os == "windows" then
+            import("core.project.config")
+            import("lib.detect.find_tool")
+            local script_path  = path.join(os.projectdir(), "scripts", "check_symbols.py")
+            local buildir      = path.absolute(config.builddir())
+            local profile_path = path.join(os.projectdir(), active_target.profile)
+            local py_tool      = find_tool("py")
+            if py_tool then
+                os.execv(py_tool.program, {"-3", script_path, "--build-dir", buildir, "--profile", profile_path})
+            else
+                local python_tool = assert(
+                    find_tool("python3") or find_tool("python"),
+                    "Python interpreter was not found for scripts/check_symbols.py"
+                )
+                os.execv(python_tool.program, {script_path, "--build-dir", buildir, "--profile", profile_path})
+            end
         end
     end)
 

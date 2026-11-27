@@ -1,5 +1,6 @@
 ﻿#include "ReplayWorldEnvHooks.h"
 
+#include "ReplayWorldEnvState.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
@@ -25,38 +26,12 @@
 #include "mc/world/level/dimension/Dimension.h"
 
 #include <algorithm>
-#include <atomic>
-#include <cmath>
 #include <string>
 #include <vector>
 
 namespace playback::visuals {
 
 namespace {
-
-std::atomic<bool>    gActive{false};
-std::atomic<bool>    gRecordedTimeValid{false};
-std::atomic<int>     gRecordedTimeTicks{0};
-std::atomic<bool>    gDaylightCycleRunning{false};
-std::atomic<float>   gPartialTick{0.0f};
-std::atomic<bool>    gTimeOverrideEnabled{false};
-std::atomic<double>  gTimeOverrideTicks{0.0};
-std::atomic<uint8_t> gWeatherMode{static_cast<uint8_t>(ReplayWeatherMode::Recorded)};
-
-thread_local bool         tInTickRain        = false;
-thread_local Biome const* tRainFallbackBiome = nullptr;
-
-[[nodiscard]] ReplayWeatherMode activeWeatherMode() noexcept {
-    return static_cast<ReplayWeatherMode>(gWeatherMode.load(std::memory_order_acquire));
-}
-
-[[nodiscard]] bool isRainSuppressedMode(ReplayWeatherMode mode) noexcept {
-    return mode == ReplayWeatherMode::Clear || mode == ReplayWeatherMode::Overcast || mode == ReplayWeatherMode::Snow;
-}
-
-[[nodiscard]] float targetFogLevelForMode(ReplayWeatherMode mode) noexcept {
-    return mode == ReplayWeatherMode::Clear ? 0.0f : 1.0f;
-}
 
 [[nodiscard]] Biome const* findRainCapableBiome(Level const& level) noexcept {
     auto const& registry = level.getBiomeRegistry();
@@ -94,57 +69,15 @@ LL_TYPE_INSTANCE_HOOK(
     int   time,
     float a
 ) {
-    if (gActive.load(std::memory_order_acquire)) {
-        if (gTimeOverrideEnabled.load(std::memory_order_acquire)) {
-            double const val    = gTimeOverrideTicks.load(std::memory_order_relaxed);
-            double const wholeD = std::floor(val);
-            float const  frac   = std::clamp(static_cast<float>(val - wholeD), 0.0f, 1.0f);
-            int const    whole  = static_cast<int>(((static_cast<int64_t>(wholeD) % 24000) + 24000) % 24000);
-            return origin(whole, frac);
-        }
-        if (gRecordedTimeValid.load(std::memory_order_acquire)) {
-            int const   whole = gRecordedTimeTicks.load(std::memory_order_relaxed);
-            float const frac  = gDaylightCycleRunning.load(std::memory_order_acquire)
-                                  ? std::clamp(gPartialTick.load(std::memory_order_relaxed), 0.0f, 1.0f)
-                                  : 0.0f;
-            return origin(whole, frac);
-        }
+    int   whole = time;
+    float frac  = a;
+    if (resolveReplayTimeOfDay(whole, frac)) {
+        return origin(whole, frac);
     }
     return origin(time, a);
 }
 
-struct RainBiomeScope {
-    bool         prevInTickRain;
-    Biome const* prevFallback;
-    explicit RainBiomeScope(Biome const* fallback) noexcept
-    : prevInTickRain(tInTickRain),
-      prevFallback(tRainFallbackBiome) {
-        tInTickRain        = true;
-        tRainFallbackBiome = fallback;
-    }
-    ~RainBiomeScope() noexcept {
-        tInTickRain        = prevInTickRain;
-        tRainFallbackBiome = prevFallback;
-    }
-};
-
-#if PLAYBACK_SDK_HAS_MC_WEATHER_GET_RAIN_LEVEL && PLAYBACK_SDK_HAS_MC_WEATHER_GET_LIGHTNING_LEVEL \
-    && PLAYBACK_SDK_HAS_MC_WEATHER_IS_RAINING && PLAYBACK_SDK_HAS_MC_WEATHER_IS_LIGHTNING        \
-    && PLAYBACK_SDK_HAS_MC_WEATHER_SHOULD_SNOW && PLAYBACK_SDK_HAS_MC_BIOME_CAN_HAVE_SNOWFALL
-#define PLAYBACK_WEATHER_STRATEGY_GETTERS 1
-#define PLAYBACK_WEATHER_STRATEGY_TICK    0
-#define PLAYBACK_WEATHER_STRATEGY_DIM     0
-#elif PLAYBACK_SDK_HAS_MC_WEATHER_TICK || !PLAYBACK_SDK_HAS_MC_LEVEL_RENDERER_CALC_RAIN_STATE
-#define PLAYBACK_WEATHER_STRATEGY_GETTERS 0
-#define PLAYBACK_WEATHER_STRATEGY_TICK    1
-#define PLAYBACK_WEATHER_STRATEGY_DIM     0
-#else
-#define PLAYBACK_WEATHER_STRATEGY_GETTERS 0
-#define PLAYBACK_WEATHER_STRATEGY_TICK    0
-#define PLAYBACK_WEATHER_STRATEGY_DIM     1
-#endif
-
-#if PLAYBACK_WEATHER_STRATEGY_GETTERS
+#if PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_GETTERS
 LL_TYPE_INSTANCE_HOOK(
     WeatherRainLevelHook,
     ll::memory::HookPriority::Normal,
@@ -153,7 +86,7 @@ LL_TYPE_INSTANCE_HOOK(
     float,
     float a
 ) {
-    if (gActive.load(std::memory_order_acquire)) {
+    if (isReplayWorldEnvActive()) {
         auto const mode = activeWeatherMode();
         if (mode != ReplayWeatherMode::Recorded) return mode == ReplayWeatherMode::Clear ? 0.0f : 1.0f;
     }
@@ -168,7 +101,7 @@ LL_TYPE_INSTANCE_HOOK(
     float,
     float a
 ) {
-    if (gActive.load(std::memory_order_acquire)) {
+    if (isReplayWorldEnvActive()) {
         auto const mode = activeWeatherMode();
         if (mode != ReplayWeatherMode::Recorded) return mode == ReplayWeatherMode::Thunder ? 1.0f : 0.0f;
     }
@@ -182,7 +115,7 @@ LL_TYPE_INSTANCE_HOOK(
     &Weather::isRaining,
     bool
 ) {
-    if (gActive.load(std::memory_order_acquire)) {
+    if (isReplayWorldEnvActive()) {
         auto const mode = activeWeatherMode();
         if (mode != ReplayWeatherMode::Recorded) return mode != ReplayWeatherMode::Clear;
     }
@@ -196,7 +129,7 @@ LL_TYPE_INSTANCE_HOOK(
     &Weather::isLightning,
     bool
 ) {
-    if (gActive.load(std::memory_order_acquire)) {
+    if (isReplayWorldEnvActive()) {
         auto const mode = activeWeatherMode();
         if (mode != ReplayWeatherMode::Recorded) return mode == ReplayWeatherMode::Thunder;
     }
@@ -212,26 +145,14 @@ LL_TYPE_INSTANCE_HOOK(
     ::BlockSource const& region,
     ::BlockPos const&    pos
 ) {
-    if (gActive.load(std::memory_order_acquire)) {
+    if (isReplayWorldEnvActive()) {
         auto const mode = activeWeatherMode();
         if (mode == ReplayWeatherMode::Snow) return true;
         if (mode == ReplayWeatherMode::Rain || mode == ReplayWeatherMode::Thunder) return false;
     }
     return origin(region, pos);
 }
-#elif PLAYBACK_WEATHER_STRATEGY_TICK
-void pinWeatherLevels(Weather& weather, ReplayWeatherMode mode) noexcept {
-    float const targetRain        = (mode == ReplayWeatherMode::Clear) ? 0.0f : 1.0f;
-    float const targetLightning   = (mode == ReplayWeatherMode::Thunder) ? 1.0f : 0.0f;
-    weather.mRainLevel            = targetRain;
-    weather.mOldRainLevel         = targetRain;
-    weather.mTargetRainLevel      = targetRain;
-    weather.mLightningLevel       = targetLightning;
-    weather.mOldLightningLevel    = targetLightning;
-    weather.mTargetLightningLevel = targetLightning;
-    weather.mFogLevel             = targetFogLevelForMode(mode);
-}
-
+#elif PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_WEATHER_TICK
 #if PLAYBACK_SDK_HAS_MC_WEATHER_TICK
 #define PLAYBACK_WEATHER_TICK_TARGET &Weather::tick
 #else
@@ -240,37 +161,28 @@ void pinWeatherLevels(Weather& weather, ReplayWeatherMode mode) noexcept {
 // Keeps overridden Weather rain, lightning, and fog levels pinned across vanilla Weather::tick updates.
 LL_TYPE_INSTANCE_HOOK(WeatherTickHook, ll::memory::HookPriority::Normal, Weather, PLAYBACK_WEATHER_TICK_TARGET, void) {
     origin();
-    if (!gActive.load(std::memory_order_acquire)) return;
+    if (!isReplayWorldEnvActive()) return;
     auto const mode = activeWeatherMode();
     if (mode == ReplayWeatherMode::Recorded) return;
     pinWeatherLevels(*this, mode);
 }
 #undef PLAYBACK_WEATHER_TICK_TARGET
-#elif PLAYBACK_WEATHER_STRATEGY_DIM
-void pinWeatherLevels(Weather& weather, ReplayWeatherMode mode) noexcept {
-    float const targetRain        = (mode == ReplayWeatherMode::Clear) ? 0.0f : 1.0f;
-    float const targetLightning   = (mode == ReplayWeatherMode::Thunder) ? 1.0f : 0.0f;
-    weather.mRainLevel            = targetRain;
-    weather.mOldRainLevel         = targetRain;
-    weather.mTargetRainLevel      = targetRain;
-    weather.mLightningLevel       = targetLightning;
-    weather.mOldLightningLevel    = targetLightning;
-    weather.mTargetLightningLevel = targetLightning;
-    weather.mFogLevel             = targetFogLevelForMode(mode);
-}
-
+#elif PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_DIMENSION_TICK
 // Keeps overridden Weather rain, lightning, and fog levels pinned across vanilla Dimension::$tick updates.
 LL_TYPE_INSTANCE_HOOK(DimensionTickHook, ll::memory::HookPriority::Normal, Dimension, &Dimension::$tick, void) {
     origin();
-    if (!gActive.load(std::memory_order_acquire)) return;
+    if (!isReplayWorldEnvActive()) return;
     auto const mode = activeWeatherMode();
     if (mode == ReplayWeatherMode::Recorded) return;
     if (!this->mHasWeather || this->mWeather.get() == nullptr) return;
     pinWeatherLevels(*this->mWeather.get(), mode);
 }
+#else
+#error "Unsupported PLAYBACK_STRATEGY_WEATHER_HOOK"
 #endif
 
-#if PLAYBACK_WEATHER_STRATEGY_GETTERS || (PLAYBACK_WEATHER_STRATEGY_TICK && PLAYBACK_SDK_HAS_MC_WEATHER_SHOULD_SNOW)
+#if (PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_GETTERS) \
+    || (PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_WEATHER_TICK && PLAYBACK_SDK_HAS_MC_WEATHER_SHOULD_SNOW)
 LL_STATIC_HOOK(
     WeatherShouldSnowHook,
     ll::memory::HookPriority::Normal,
@@ -279,7 +191,7 @@ LL_STATIC_HOOK(
     ::BlockSource&    region,
     ::BlockPos const& pos
 ) {
-    if (gActive.load(std::memory_order_acquire)) {
+    if (isReplayWorldEnvActive()) {
         auto const mode = activeWeatherMode();
         if (mode == ReplayWeatherMode::Snow) return true;
         if (mode == ReplayWeatherMode::Rain || mode == ReplayWeatherMode::Thunder) return false;
@@ -301,9 +213,9 @@ LL_STATIC_HOOK(
     ::BlockSource&    region,
     ::BlockPos const& pos
 ) {
-    if (gActive.load(std::memory_order_acquire) && activeWeatherMode() == ReplayWeatherMode::Snow) {
+    if (isReplayWorldEnvActive() && activeWeatherMode() == ReplayWeatherMode::Snow) {
         if (auto* chunk = region.getChunkAt(pos)) {
-#if PLAYBACK_SDK_HAS_MC_WEATHER_TOP_RAIN_BLOCK
+#if PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_GETTERS
             return WeatherHelpers::getTopRainBlockPos(chunk, pos);
 #elif PLAYBACK_SDK_HAS_MC_LEVEL_CHUNK_GET_TOP_RAIN_BLOCK_POS
             return chunk->getTopRainBlockPos(ChunkBlockPos{pos, region.getMinHeight()});
@@ -330,11 +242,13 @@ LL_TYPE_INSTANCE_HOOK(
     ::Biome const&,
     ::BlockPos const& pos
 ) {
-    if (!tInTickRain) [[likely]]
+    if (!isInTickRain()) [[likely]]
         return origin(pos);
     auto const& biome = origin(pos);
-    if (!biome.mRain && tRainFallbackBiome != nullptr) {
-        return *tRainFallbackBiome;
+    if (!biome.mRain) {
+        if (auto const* fallback = rainFallbackBiome()) {
+            return *fallback;
+        }
     }
     return biome;
 }
@@ -348,7 +262,7 @@ LL_TYPE_INSTANCE_HOOK(
     ::BlockSource const& region,
     ::BlockPos const&    pos
 ) {
-    if (!tInTickRain) [[likely]]
+    if (!isInTickRain()) [[likely]]
         return origin(region, pos);
     auto const mode = activeWeatherMode();
     if (mode == ReplayWeatherMode::Snow) return 0.0f;
@@ -369,7 +283,7 @@ LL_TYPE_INSTANCE_HOOK(
     PLAYBACK_TICK_RAIN_TARGET,
     void
 ) {
-    if (!gActive.load(std::memory_order_acquire)) {
+    if (!isReplayWorldEnvActive()) {
         origin();
         return;
     }
@@ -402,8 +316,35 @@ LL_TYPE_INSTANCE_HOOK(
 }
 #undef PLAYBACK_TICK_RAIN_TARGET
 
+template <typename OriginFn>
+::LevelRendererCamera::RainState runRainUpdateWithOverride(
+    LevelRendererCamera& camera,
+    OriginFn&&           callOrigin
+) {
+    bool const        active = isReplayWorldEnvActive();
+    ReplayWeatherMode mode   = active ? activeWeatherMode() : ReplayWeatherMode::Recorded;
+    auto              state  = [&]() -> ::LevelRendererCamera::RainState {
+        if (active && mode != ReplayWeatherMode::Recorded && !isInTickRain()) {
+            Biome const* fallback = nullptr;
+            if (auto* dim = camera.mDimension; dim && dim->mHasWeather) {
+                fallback = findRainCapableBiome(camera.mLevel);
+            }
+            RainBiomeScope scope{fallback};
+            return callOrigin();
+        }
+        return callOrigin();
+    }();
+    if (active && isRainSuppressedMode(mode)) {
+        state.mRainCount      = 0;
+        state.mRainPosSamples = 0;
+        state.mRainSplashParticles->clear();
+        state.mSmokeParticles->clear();
+    }
+    return state;
+}
+
 // Clears rain sample counts and splash particles for Clear, Overcast, and Snow overrides.
-#if PLAYBACK_SDK_HAS_MC_LEVEL_RENDERER_CALC_RAIN_STATE
+#if PLAYBACK_STRATEGY_RAIN_UPDATE_HOOK == PLAYBACK_RAIN_UPDATE_CALC_RAIN_STATE
 LL_TYPE_INSTANCE_HOOK(
     LevelRendererCameraCalcRainStateHook,
     ll::memory::HookPriority::Normal,
@@ -412,28 +353,9 @@ LL_TYPE_INSTANCE_HOOK(
     ::LevelRendererCamera::RainState,
     ::Vec3 const& rainPos
 ) {
-    bool const        active = gActive.load(std::memory_order_acquire);
-    ReplayWeatherMode mode   = active ? activeWeatherMode() : ReplayWeatherMode::Recorded;
-    auto              state  = [&]() -> ::LevelRendererCamera::RainState {
-        if (active && mode != ReplayWeatherMode::Recorded && !tInTickRain) {
-            Biome const* fallback = nullptr;
-            if (auto* dim = this->mDimension; dim && dim->mHasWeather) {
-                fallback = findRainCapableBiome(this->mLevel);
-            }
-            RainBiomeScope scope{fallback};
-            return origin(rainPos);
-        }
-        return origin(rainPos);
-    }();
-    if (active && isRainSuppressedMode(mode)) {
-        state.mRainCount      = 0;
-        state.mRainPosSamples = 0;
-        state.mRainSplashParticles->clear();
-        state.mSmokeParticles->clear();
-    }
-    return state;
+    return runRainUpdateWithOverride(*this, [&] { return origin(rainPos); });
 }
-#else
+#elif PLAYBACK_STRATEGY_RAIN_UPDATE_HOOK == PLAYBACK_RAIN_UPDATE_DO_RAIN_UPDATE
 LL_TYPE_INSTANCE_HOOK(
     LevelRendererCameraDoRainUpdateHook,
     ll::memory::HookPriority::Normal,
@@ -441,27 +363,10 @@ LL_TYPE_INSTANCE_HOOK(
     &LevelRendererCamera::doRainUpdate,
     ::LevelRendererCamera::RainState
 ) {
-    bool const        active = gActive.load(std::memory_order_acquire);
-    ReplayWeatherMode mode   = active ? activeWeatherMode() : ReplayWeatherMode::Recorded;
-    auto              state  = [&]() -> ::LevelRendererCamera::RainState {
-        if (active && mode != ReplayWeatherMode::Recorded && !tInTickRain) {
-            Biome const* fallback = nullptr;
-            if (auto* dim = this->mDimension; dim && dim->mHasWeather) {
-                fallback = findRainCapableBiome(this->mLevel);
-            }
-            RainBiomeScope scope{fallback};
-            return origin();
-        }
-        return origin();
-    }();
-    if (active && isRainSuppressedMode(mode)) {
-        state.mRainCount      = 0;
-        state.mRainPosSamples = 0;
-        state.mRainSplashParticles->clear();
-        state.mSmokeParticles->clear();
-    }
-    return state;
+    return runRainUpdateWithOverride(*this, [&] { return origin(); });
 }
+#else
+#error "Unsupported PLAYBACK_STRATEGY_RAIN_UPDATE_HOOK"
 #endif
 
 // Adjusts extracted view weather densities, occlusion texture, and sky fog level for the active override mode.
@@ -474,7 +379,7 @@ LL_TYPE_INSTANCE_HOOK(
     ::ScreenContext& screenContext,
     ::SubClientId    clientSubId
 ) {
-    bool const        active = gActive.load(std::memory_order_acquire);
+    bool const        active = isReplayWorldEnvActive();
     ReplayWeatherMode mode   = ReplayWeatherMode::Recorded;
     if (active) {
         mode = activeWeatherMode();
@@ -556,27 +461,28 @@ bool hookReplayWorldEnv(bool enable) {
         if (installed) return complete;
         slots = {
             makeSlot<DimensionGetTimeOfDayHook>("Dimension::$getTimeOfDay"),
-#if PLAYBACK_WEATHER_STRATEGY_GETTERS
+#if PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_GETTERS
             makeSlot<WeatherRainLevelHook>("Weather::getRainLevel"),
             makeSlot<WeatherLightningLevelHook>("Weather::getLightningLevel"),
             makeSlot<WeatherIsRainingHook>("Weather::isRaining"),
             makeSlot<WeatherIsLightningHook>("Weather::isLightning"),
             makeSlot<BiomeCanHaveSnowfallHook>("Biome::canHaveSnowfall"),
-#elif PLAYBACK_WEATHER_STRATEGY_TICK
+#elif PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_WEATHER_TICK
             makeSlot<WeatherTickHook>("Weather::tick"),
-#elif PLAYBACK_WEATHER_STRATEGY_DIM
+#elif PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_DIMENSION_TICK
             makeSlot<DimensionTickHook>("Dimension::$tick"),
 #endif
-#if PLAYBACK_WEATHER_STRATEGY_GETTERS || (PLAYBACK_WEATHER_STRATEGY_TICK && PLAYBACK_SDK_HAS_MC_WEATHER_SHOULD_SNOW)
+#if (PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_GETTERS) \
+    || (PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_WEATHER_TICK && PLAYBACK_SDK_HAS_MC_WEATHER_SHOULD_SNOW)
             makeSlot<WeatherShouldSnowHook>("WeatherHelpers::shouldSnow"),
 #endif
             makeSlot<WeatherGetTopSnowBlockPosHook>("WeatherHelpers::getTopSnowBlockPos"),
             makeSlot<BlockSourceGetBiomeHook>("BlockSource::getBiome"),
             makeSlot<BiomeGetTemperatureHook>("Biome::getTemperature"),
             makeSlot<LevelRendererPlayerTickRainHook>("LevelRendererPlayer::$tickRain"),
-#if PLAYBACK_SDK_HAS_MC_LEVEL_RENDERER_CALC_RAIN_STATE
+#if PLAYBACK_STRATEGY_RAIN_UPDATE_HOOK == PLAYBACK_RAIN_UPDATE_CALC_RAIN_STATE
             makeSlot<LevelRendererCameraCalcRainStateHook>("LevelRendererCamera::calcRainState"),
-#else
+#elif PLAYBACK_STRATEGY_RAIN_UPDATE_HOOK == PLAYBACK_RAIN_UPDATE_DO_RAIN_UPDATE
             makeSlot<LevelRendererCameraDoRainUpdateHook>("LevelRendererCamera::doRainUpdate"),
 #endif
             makeSlot<LevelRendererPlayerCreateViewHook>("LevelRendererPlayer::createViewRenderObject"),
@@ -610,41 +516,6 @@ bool hookReplayWorldEnv(bool enable) {
     complete  = false;
     setReplayWorldEnvActive(false);
     return allUnhooked;
-}
-
-void setReplayWorldEnvActive(bool active) noexcept {
-    if (!active) {
-        gActive.store(false, std::memory_order_release);
-        gRecordedTimeValid.store(false, std::memory_order_release);
-        gTimeOverrideEnabled.store(false, std::memory_order_release);
-        gWeatherMode.store(static_cast<uint8_t>(ReplayWeatherMode::Recorded), std::memory_order_release);
-        return;
-    }
-    gActive.store(true, std::memory_order_release);
-}
-
-void setReplayWorldTimeState(int recordedTimeTicks, bool daylightCycleRunning, float partialTick) noexcept {
-    gRecordedTimeTicks.store(recordedTimeTicks, std::memory_order_relaxed);
-    gDaylightCycleRunning.store(daylightCycleRunning, std::memory_order_relaxed);
-    gPartialTick.store(partialTick, std::memory_order_relaxed);
-    gRecordedTimeValid.store(true, std::memory_order_release);
-}
-
-void setReplayWorldTimeOverride(std::optional<double> overrideTimeTicks) noexcept {
-    if (overrideTimeTicks.has_value()) {
-        gTimeOverrideTicks.store(*overrideTimeTicks, std::memory_order_relaxed);
-        gTimeOverrideEnabled.store(true, std::memory_order_release);
-    } else {
-        gTimeOverrideEnabled.store(false, std::memory_order_release);
-    }
-}
-
-void setReplayWeatherOverride(ReplayWeatherMode mode) noexcept {
-    gWeatherMode.store(static_cast<uint8_t>(mode), std::memory_order_release);
-}
-
-ReplayWeatherMode getReplayWeatherOverride() noexcept {
-    return static_cast<ReplayWeatherMode>(gWeatherMode.load(std::memory_order_acquire));
 }
 
 } // namespace playback::visuals

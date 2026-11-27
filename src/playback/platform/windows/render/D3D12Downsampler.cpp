@@ -1,6 +1,6 @@
-#include "D3D12Downsampler.h"
+#include "playback/platform/windows/render/D3D12Downsampler.h"
 
-#include "playback/editor/graphics/D3D12Compat.h"
+#include "playback/platform/windows/render/D3D12Compat.h"
 
 #include "playback/ports/PlatformHost.h"
 

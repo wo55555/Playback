@@ -91,7 +91,8 @@ inline void setActorStatusFlag(Actor& actor, ActorFlags flag, bool value) {
 #if PLAYBACK_SDK_HAS_MC_HAS_FINISHED_LOADING
     return ClientLoadingProgressTickingSystem::hasFinishedLoading(context);
 #else
-    if (auto const fn = game::sym::resolveFunction<bool (*)(EntityContext const&)>(game::sym::keys::HasFinishedLoading)) {
+    if (auto const fn =
+            game::sym::resolveOptionalFunction<bool (*)(EntityContext const&)>(game::sym::keys::HasFinishedLoading)) {
         return fn(context);
     }
     auto const* loadingState = context.tryGetComponent<LoadingStateComponent>().as_ptr();

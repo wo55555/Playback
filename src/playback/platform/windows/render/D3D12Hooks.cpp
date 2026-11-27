@@ -1,4 +1,4 @@
-#include "D3D12Hooks.h"
+#include "playback/platform/windows/render/D3D12Hooks.h"
 
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ImGuiRenderer.h"
@@ -16,7 +16,7 @@
 #include "mc/external/bgfx/RenderDraw.h"
 #include "mc/external/bgfx/RendererContextD3D11.h"
 #include "mc/external/bgfx/RendererContextD3D12.h"
-#if !(PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN)
+#if PLAYBACK_STRATEGY_BGFX_LIFECYCLE == PLAYBACK_BGFX_LIFECYCLE_BGFX_CONTEXT
 #include "mc/external/bgfx/Context.h"
 #endif
 
@@ -428,7 +428,7 @@ LL_TYPE_INSTANCE_HOOK(
 }
 #undef PLAYBACK_BGFX_D3D11_POST_RESET_TARGET
 
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
+#if PLAYBACK_STRATEGY_BGFX_LIFECYCLE == PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN
 LL_TYPE_INSTANCE_HOOK(
     RendererD3D11ShutdownHook,
     ll::memory::HookPriority::Highest,
@@ -580,7 +580,7 @@ bool hookRendererInit(bool enable) {
     static bool      submitD3D11Installed{};
     static bool      flipInstalled{};
     static bool      flipD3D11Installed{};
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
+#if PLAYBACK_STRATEGY_BGFX_LIFECYCLE == PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN
     static bool initD3D11Installed{};
     static bool shutdownD3D11Installed{};
 #else
@@ -594,7 +594,7 @@ bool hookRendererInit(bool enable) {
             if (RendererInitHook::hook() != 0) return false;
             initInstalled = true;
         }
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
+#if PLAYBACK_STRATEGY_BGFX_LIFECYCLE == PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN
         if (!initD3D11Installed) {
             if (RendererD3D11InitHook::hook() != 0) return false;
             initD3D11Installed = true;
@@ -625,7 +625,7 @@ bool hookRendererInit(bool enable) {
             if (RendererShutdownHook::hook() != 0) return false;
             shutdownInstalled = true;
         }
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
+#if PLAYBACK_STRATEGY_BGFX_LIFECYCLE == PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN
         if (!shutdownD3D11Installed) {
             if (RendererD3D11ShutdownHook::hook() != 0) return false;
             shutdownD3D11Installed = true;
@@ -680,7 +680,7 @@ bool hookRendererInit(bool enable) {
         if (RendererFlipHook::unhook()) flipInstalled = false;
         else return false;
     }
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
+#if PLAYBACK_STRATEGY_BGFX_LIFECYCLE == PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN
     if (shutdownD3D11Installed) {
         if (RendererD3D11ShutdownHook::unhook()) shutdownD3D11Installed = false;
         else return false;
@@ -719,7 +719,7 @@ bool hookRendererInit(bool enable) {
         if (OfflineRenderSubmitHook::unhook()) submitInstalled = false;
         else return false;
     }
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_INIT && PLAYBACK_SDK_HAS_MC_BGFX_D3D11_SHUTDOWN
+#if PLAYBACK_STRATEGY_BGFX_LIFECYCLE == PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN
     if (initD3D11Installed) {
         if (RendererD3D11InitHook::unhook()) initD3D11Installed = false;
         else return false;
