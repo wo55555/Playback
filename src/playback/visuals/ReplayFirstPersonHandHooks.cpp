@@ -416,7 +416,7 @@ LL_TYPE_INSTANCE_HOOK(
     HandItemInHandHook,
     ll::memory::HookPriority::High,
     InGamePlayScreen,
-    runtime::gameAddress(runtime::GameFunction::RenderItemInHand),
+    &InGamePlayScreen::$_renderItemInHand,
     void,
     ScreenContext& screenContext,
     Player&        player
@@ -879,7 +879,7 @@ LL_TYPE_INSTANCE_HOOK(
     TransparentOverlayHook,
     ll::memory::HookPriority::High,
     InGamePlayScreen,
-    runtime::gameAddress(runtime::GameFunction::RenderTransparentFirstPerson3DObjects),
+    &InGamePlayScreen::$_renderTransparentFirstPerson3DObjects,
     void,
     ScreenContext& screenContext,
     LevelRenderer& levelRenderer
