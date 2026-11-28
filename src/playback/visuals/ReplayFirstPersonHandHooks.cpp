@@ -479,6 +479,32 @@ private:
     bool         mSwapped{};
 };
 
+// The spectator observer is not marked on-screen by the world pass, so query.is_on_screen evaluates false
+// during first-person hand and attachable rendering unless forced true for the pass.
+class ScopedObserverOnScreen {
+public:
+    explicit ScopedObserverOnScreen(Player& observer)
+    : mObserver(observer),
+      mSavedIsOnScreen(observer.mIsOnScreen),
+      mSavedUpdateBonesAndEffects(observer.mUpdateBonesAndEffects) {
+        observer.mIsOnScreen            = true;
+        observer.mUpdateBonesAndEffects = true;
+    }
+
+    ~ScopedObserverOnScreen() {
+        mObserver.mIsOnScreen            = mSavedIsOnScreen;
+        mObserver.mUpdateBonesAndEffects = mSavedUpdateBonesAndEffects;
+    }
+
+    ScopedObserverOnScreen(ScopedObserverOnScreen const&)            = delete;
+    ScopedObserverOnScreen& operator=(ScopedObserverOnScreen const&) = delete;
+
+private:
+    Player& mObserver;
+    bool    mSavedIsOnScreen{};
+    bool    mSavedUpdateBonesAndEffects{};
+};
+
 LL_TYPE_INSTANCE_HOOK(
     HandRenderFirstPersonHook,
     ll::memory::HookPriority::High,
@@ -499,6 +525,7 @@ LL_TYPE_INSTANCE_HOOK(
     ScopedHandPass pass(*subject);
     if (auto* observer = context.mClientInstance.getLocalPlayer()) {
         ScopedObserverHandRenderer rendererGuard(context, *observer, subject);
+        ScopedObserverOnScreen     onScreenGuard(*observer);
         origin(context, prevProj, itemFlags);
         return;
     }
