@@ -1,5 +1,6 @@
 #include "ReplayHudVisibility.h"
 
+#include "ReplayHudHooks.h"
 #include "playback/Playback.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/replay/ReplaySession.h"
@@ -29,7 +30,7 @@ constexpr uint32_t UnknownMask      = ~0u;
 
 std::atomic<uint32_t> gShownMask{DefaultShownMask};
 std::atomic_bool      gHiddenForExport{false};
-uint32_t              gLastHiddenMask = UnknownMask;
+std::atomic<uint32_t> gLastHiddenMask{UnknownMask};
 
 [[nodiscard]] uint32_t hiddenMaskNow() {
     uint32_t mask = 0;
@@ -78,22 +79,24 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto* result = origin(std::move(model));
     registerBindings(*this);
-    gLastHiddenMask = UnknownMask;
+    gLastHiddenMask.store(UnknownMask, std::memory_order_relaxed);
     return result;
 }
 
+// Single HudScreenTick hook shared with ReplayHudHooks: copies driven game-mode flags and dirties HUD visibility.
 LL_TYPE_INSTANCE_HOOK(
     HudVisibilityTickHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::High,
     HudScreenController,
     runtime::gameAddress(runtime::GameFunction::HudScreenTick),
     ::ui::DirtyFlag
 ) {
-    auto result = origin();
+    auto       result = origin();
+    bool       dirty  = syncReplayHudGameType(*this);
     // HUD bindings only re-evaluate on a dirty tick.
     auto const mask = hiddenMaskNow();
-    if (mask != gLastHiddenMask) {
-        gLastHiddenMask = mask;
+    if (gLastHiddenMask.exchange(mask, std::memory_order_relaxed) != mask) dirty = true;
+    if (dirty) {
         result =
             static_cast<::ui::DirtyFlag>(static_cast<uint>(result) | static_cast<uint>(::ui::DirtyFlag::UpdateBinds));
     }
@@ -116,7 +119,7 @@ void hookReplayHudVisibility(bool enable) {
     if (tickHooked) tickHooked = !HudVisibilityTickHook::unhook();
     if (bindHooked) bindHooked = !HudVisibilityBindHook::unhook();
     gHiddenForExport.store(false, std::memory_order_relaxed);
-    gLastHiddenMask = UnknownMask;
+    gLastHiddenMask.store(UnknownMask, std::memory_order_relaxed);
 }
 
 void setHudElementShown(HudElement element, bool shown) {
