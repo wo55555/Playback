@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Removed the built-in OptiPiston bridge and its inspector settings card; external mods now consume replay clock, partial tick, and seek generation directly through the compatibility state query.
 
+### Fixed
+
+- Add-on entity animations targeting the recorded player and custom actor properties across multiple entity types now play back accurately during replay.
+
 ## [0.4.2-mc26.50] - 2026-11-27
 
 ### Added

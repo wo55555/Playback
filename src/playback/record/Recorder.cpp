@@ -34,6 +34,7 @@
 #include "mc/network/packet/AddActorPacket.h"
 #include "mc/network/packet/AddItemActorPacket.h"
 #include "mc/network/packet/AddPlayerPacket.h"
+#include "mc/network/packet/AnimateEntityPacket.h"
 #include "mc/network/packet/AnimatePacket.h"
 #include "mc/network/packet/BlockActorDataPacket.h"
 #include "mc/network/packet/BlockEventPacket.h"
@@ -361,6 +362,7 @@ bool packetMayReferenceRecordedPlayer(MinecraftPacketIds packetId) {
     case MinecraftPacketIds::SetActorMotion:
     case MinecraftPacketIds::SetActorLink:
     case MinecraftPacketIds::Animate:
+    case MinecraftPacketIds::TriggerAnimation:
     case MinecraftPacketIds::PlayerAction:
     case MinecraftPacketIds::LevelSoundEvent:
     case MinecraftPacketIds::UpdatePlayerGameType:
@@ -429,6 +431,10 @@ bool referencesRecordedPlayer(
     }
     case MinecraftPacketIds::Animate:
         return runtime(static_cast<AnimatePacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::TriggerAnimation: {
+        auto const& runtimeIds = *static_cast<AnimateEntityPacket const&>(packet).mRuntimeIds;
+        return std::any_of(runtimeIds.begin(), runtimeIds.end(), runtime);
+    }
     case MinecraftPacketIds::PlayerAction:
         return runtime(static_cast<PlayerActionPacket const&>(packet).mRuntimeId);
     case MinecraftPacketIds::LevelSoundEvent:
@@ -535,6 +541,14 @@ bool remapRecordedPlayerReferences(
     }
     case MinecraftPacketIds::Animate:
         return remapRuntimeId(static_cast<AnimatePacket&>(packet).mRuntimeId, sourceRuntimeId, targetRuntimeId);
+    case MinecraftPacketIds::TriggerAnimation: {
+        auto& animateEntity = static_cast<AnimateEntityPacket&>(packet);
+        bool  changed       = false;
+        for (auto& runtimeId : *animateEntity.mRuntimeIds) {
+            changed |= remapRuntimeId(runtimeId, sourceRuntimeId, targetRuntimeId);
+        }
+        return changed;
+    }
     case MinecraftPacketIds::PlayerAction:
         return remapRuntimeId(static_cast<PlayerActionPacket&>(packet).mRuntimeId, sourceRuntimeId, targetRuntimeId);
     case MinecraftPacketIds::LevelSoundEvent:
