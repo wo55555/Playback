@@ -2,8 +2,10 @@
 
 #include "playback/Playback.h"
 #include "playback/action/Action.h"
+#include "playback/audio/MemorySoundAttenuation.h"
 #include "playback/audio/MemorySoundHooks.h"
 #include "playback/audio/PreviewAudio.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/integration/OptiPistonBridge.h"
 #include "playback/io/ReplayResourcePacks.h"
@@ -3076,6 +3078,38 @@ void ReplaySession::endExportTimeline() {
 }
 
 int ReplaySession::getTotalTicks() const { return std::max(0, mMeta.totalTicks); }
+
+double ReplaySession::getCompatReplayTimeSeconds() const noexcept {
+    if (!mActive.load(std::memory_order_acquire)) return 0.0;
+    if (auto const sample = getCameraRenderSampleTime()) {
+        return static_cast<double>(sample->value()) / 20.0;
+    }
+    return static_cast<double>(std::max(0, getCurrentTick())) / 20.0;
+}
+
+int64_t ReplaySession::getRecordedPlayerRuntimeId() const noexcept {
+    if (!mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
+        || !mReplayPlayer || !mRecordedLocalPlayerId) {
+        return 0;
+    }
+    if (auto* actor = mReplayPlayer->getLevel().fetchEntity(*mRecordedLocalPlayerId, false)) {
+        return static_cast<int64_t>(actor->getRuntimeID().rawID);
+    }
+    return 0;
+}
+
+int64_t ReplaySession::getFollowedActorRuntimeId() const noexcept {
+    if (!mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
+        || !isFollowViewActive() || !mReplayPlayer) {
+        return 0;
+    }
+    auto const id = resolveReplaySubjectId(replaySubjectChoice());
+    if (!id) return 0;
+    if (auto* actor = mReplayPlayer->getLevel().fetchEntity(*id, false)) {
+        return static_cast<int64_t>(actor->getRuntimeID().rawID);
+    }
+    return 0;
+}
 
 float ReplaySession::effectivePlaybackSpeed() const noexcept {
     float const base = mPlaybackSpeed > 0.0f ? mPlaybackSpeed : 1.0f;
@@ -6336,6 +6370,44 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
         return;
     }
 
+    float      effectiveVolume             = volume;
+    bool const isFirstPersonRecorderFollow = isFirstPersonFollowView() && visuals::isReplaySubjectRecorder();
+    if (!isFirstPersonRecorderFollow && !is3D) {
+        std::optional<Vec3> recorderPos;
+        if (auto const sampleTime = getCameraRenderSampleTime()) {
+            if (auto const anchor = sampleEntityAnchor(*sampleTime, "")) {
+                recorderPos = Vec3{anchor->x, anchor->y, anchor->z};
+            }
+        }
+        if (!recorderPos && mReplayPlayer && mRecordedLocalPlayerId) {
+            if (auto* recordedActor = mReplayPlayer->getLevel().fetchEntity(*mRecordedLocalPlayerId, false)) {
+                recorderPos = recordedActor->getPosition();
+            }
+        }
+        std::optional<Vec3> cameraPos;
+        if (auto const cam = editor::graphics::currentRendererCameraState()) {
+            cameraPos = Vec3{cam->x, cam->y, cam->z};
+        } else if (mReplayPlayer) {
+            cameraPos = mReplayPlayer->getPosition();
+        }
+        float distanceToRecorder = -1.0f;
+        if (recorderPos && cameraPos) {
+            float const dx     = cameraPos->x - recorderPos->x;
+            float const dy     = cameraPos->y - recorderPos->y;
+            float const dz     = cameraPos->z - recorderPos->z;
+            distanceToRecorder = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        effectiveVolume = audio::computeMemorySoundVolume(
+            volume,
+            isFirstPersonRecorderFollow,
+            is3D,
+            minDistance,
+            maxDistance,
+            distanceToRecorder
+        );
+        if (effectiveVolume < 0.005f) return;
+    }
+
     auto it = mMemorySoundCache.find(contentHash);
     if (it == mMemorySoundCache.end()) {
         std::shared_ptr<std::string> loaded;
@@ -6373,7 +6445,7 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
         is3D,
         minDistance,
         maxDistance,
-        volume,
+        effectiveVolume,
         pitch,
         useLegacyMaxDistance,
         isTTS
@@ -6951,7 +7023,8 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     if (describePacketLifecycle(packetId).lifecycle == PacketLifecycle::Ignore) return true;
     // Registration handshakes belong only to the live peer connection and must not mutate PacketPeers during replay.
     if (packetId == MinecraftPacketIds::LeviLaminaRuntimePacket
-        && playback::packet::isLeviLaminaRegisterPacket(payload)) {
+        && (playback::packet::isLeviLaminaRegisterPacket(payload)
+            || playback::packet::isIgnoredCustomPacket(payload))) {
         return true;
     }
     // The client registry is built once; the recorded table already went in at login in place of the local one.
