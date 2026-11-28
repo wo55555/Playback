@@ -171,4 +171,6 @@ private:
     friend class RenderMode;
 };
 
+void loadIgnoredCustomPacketsPreference();
+
 } // namespace playback::editor::ui

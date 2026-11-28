@@ -1016,6 +1016,7 @@ void testClipOpsResolveExportToggleClip() {
 } // namespace
 
 void runTimeOfDayTests();
+void runCompatP2Tests();
 
 int main() {
     testTimelineNavigationSmartEdges();
@@ -1033,6 +1034,7 @@ int main() {
     testClipOpsResolveKeyframeTargetCamera();
     testClipOpsResolveExportToggleClip();
     runTimeOfDayTests();
+    runCompatP2Tests();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " test(s) failed\n";
         return EXIT_FAILURE;

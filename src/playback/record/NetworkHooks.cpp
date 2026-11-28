@@ -623,7 +623,8 @@ void dispatchPacket(
     auto const received = packet;
     auto&      recorder = Recorder::getInstance();
     if (received->getId() != MinecraftPacketIds::LeviLaminaRuntimePacket
-        || !playback::packet::isLeviLaminaRegisterPacket(payload)) {
+        || (!playback::packet::isLeviLaminaRegisterPacket(payload)
+            && !playback::packet::isIgnoredCustomPacket(payload))) {
         recorder.recordReceivedPacket(*received, payload);
     }
     original(dispatcher, source, callback, packet);
