@@ -82,6 +82,7 @@ std::array<RendererClock, ClockCount>          gClocks;
 std::atomic<uint64_t>                          gVibrantHits{};
 std::array<std::atomic<uint64_t>, MaxRaySites> gRaySiteHits{};
 std::atomic<uint64_t>                          gOtherHits{};
+std::atomic<uint32_t>                          gInFlightDetours{0};
 
 // Main thread state.
 std::mutex   gStateMutex;
@@ -100,7 +101,16 @@ std::optional<std::chrono::nanoseconds> gRenderSceneStep;
 std::chrono::steady_clock::time_point gLastFrameAt{};
 TimeStats                             gStats;
 
+struct ScopedDetourInFlight {
+    ScopedDetourInFlight() { gInFlightDetours.fetch_add(1, std::memory_order_acq_rel); }
+    ~ScopedDetourInFlight() { gInFlightDetours.fetch_sub(1, std::memory_order_release); }
+
+    ScopedDetourInFlight(ScopedDetourInFlight const&)            = delete;
+    ScopedDetourInFlight& operator=(ScopedDetourInFlight const&) = delete;
+};
+
 long long __cdecl queryCounterDetour() {
+    ScopedDetourInFlight const inFlightGuard;
     auto const original = gOriginal.load(std::memory_order_acquire);
     auto const retAddr  = reinterpret_cast<uintptr_t>(_ReturnAddress());
     bool const active   = gActive.load(std::memory_order_acquire);
@@ -1009,6 +1019,11 @@ void releaseOfflineRenderTimeHooks() {
     gActive.store(false, std::memory_order_release);
     gInstall = InstallState::Released;
     if (writeSlot(gSlot, &queryCounterDetour, gOriginal.load(std::memory_order_acquire))) {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        while (gInFlightDetours.load(std::memory_order_acquire) != 0
+               && std::chrono::steady_clock::now() < deadline) {
+            if (!SwitchToThread()) Sleep(0);
+        }
         // A later enable may patch again.
         gInstall = InstallState::NotTried;
     } else {
