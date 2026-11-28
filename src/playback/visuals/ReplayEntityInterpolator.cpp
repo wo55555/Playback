@@ -429,8 +429,7 @@ Vec3 computeSampledDelta(EntityPoseHistory const& history, Vec3 const& fallbackD
             (history.current.position.y - history.previous.position.y) * invTicks,
             (history.current.position.z - history.previous.position.z) * invTicks,
         };
-        if (std::isfinite(sampledDelta.x) && std::isfinite(sampledDelta.y) && std::isfinite(sampledDelta.z)
-            && (sampledDelta.x != 0.0f || sampledDelta.y != 0.0f || sampledDelta.z != 0.0f)) {
+        if (std::isfinite(sampledDelta.x) && std::isfinite(sampledDelta.y) && std::isfinite(sampledDelta.z)) {
             return sampledDelta;
         }
     }
@@ -468,10 +467,6 @@ struct ScopedReplayEntityPose::State {
         MobBodyRotationComponent*      bodyRotation{};
         float                          bodyYaw{};
         float                          previousBodyYaw{};
-        Actor*                         actor{};
-        bool                           restoreOnScreenFlags{};
-        bool                           isOnScreen{};
-        bool                           updateBonesAndEffects{};
     };
 
     struct HiddenActor {
@@ -492,10 +487,6 @@ struct ScopedReplayEntityPose::State {
             SynchedActorDataAccess::setActorFlag(context, ActorFlags::Invisible, hidden->invisible);
         }
         for (auto state = actors.rbegin(); state != actors.rend(); ++state) {
-            if (state->restoreOnScreenFlags) {
-                state->actor->mIsOnScreen            = state->isOnScreen;
-                state->actor->mUpdateBonesAndEffects = state->updateBonesAndEffects;
-            }
             state->stateVector->mPos      = state->statePosition;
             state->stateVector->mPosPrev  = state->statePositionPrevious;
             state->stateVector->mPosDelta = state->statePositionDelta;
@@ -596,8 +587,6 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
             );
         }
         auto const subject = hiddenMask != 0 ? subjectKey() : std::nullopt;
-        auto const followedSubject =
-            (isReplaySubjectThirdPerson() && isReplaySubjectPlayer()) ? subjectKey() : std::nullopt;
         std::unordered_map<Actor const*, EntityRenderKey> actorKeys;
         actorKeys.reserve(targets.size());
         std::vector<EntityRenderTarget const*> nonRidingTargets;
@@ -661,7 +650,6 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                 float const origYaw      = static_cast<float>(actorRotation->mRot.get().y);
                 bool const  positioned      = (target.actor->getVehicle() == nullptr) || lockedPos.has_value();
                 bool const  isHiddenSubject = state->hidden && state->hidden->actor == target.actor;
-                bool const  markOnScreen    = !isHiddenSubject && followedSubject && target.key == *followedSubject;
                 Vec3 const  exportPos =
                     lockedPos ? *lockedPos : Vec3{sampled.position.x, sampled.position.y, sampled.position.z};
 
@@ -694,18 +682,14 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                         bodyRotation,
                         bodyRotation ? static_cast<float>(bodyRotation->mYBodyRot) : 0.0f,
                         bodyRotation ? static_cast<float>(bodyRotation->mYBodyRotO) : 0.0f,
-                        markOnScreen ? target.actor : nullptr,
-                        markOnScreen,
-                        markOnScreen ? static_cast<bool>(target.actor->mIsOnScreen) : false,
-                        markOnScreen ? static_cast<bool>(target.actor->mUpdateBonesAndEffects) : false,
                     }
                 );
 
                 auto& applied = state->actors.back();
-                if (applied.restoreOnScreenFlags) {
-                    // Keep the visible third-person followed player marked on-screen even when paused or after seeking.
-                    applied.actor->mIsOnScreen            = true;
-                    applied.actor->mUpdateBonesAndEffects = true;
+                if (!isHiddenSubject) {
+                    target.actor->mIsOnScreen            = true;
+                    target.actor->mUpdateBonesAndEffects = true;
+                    target.actor->mUpdateEffects         = true;
                 }
                 if (positioned) {
                     applied.stateVector->mPos     = applied.exportPosition;
