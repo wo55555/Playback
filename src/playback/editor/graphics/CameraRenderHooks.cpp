@@ -2,7 +2,7 @@
 
 #include "playback/Playback.h"
 #include "playback/editor/input/EditorInput.h"
-#include "playback/integration/OptiPistonBridge.h"
+#include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
@@ -653,7 +653,7 @@ LL_TYPE_INSTANCE_HOOK(
         // The export hides the subject per frame itself; a preview hide left over would leak into its camera cuts.
         setPreviewSubjectHidden(false);
         // The offline clock already writes the sample fraction into the native alpha.
-        integration::pushReplayPartial(std::nullopt);
+        integration::setCompatReplayPartial(std::nullopt);
         (void)applyCameraEcs(*existing);
         origin(partialTick);
         return;
@@ -662,7 +662,7 @@ LL_TYPE_INSTANCE_HOOK(
     // Vanilla interpolates on the client tick, which only matches the replay tick at 1x; drive the pose ourselves.
     auto& replay = replay::ReplaySession::getInstance();
     // Native alpha keeps cycling while paused; pistons must hold the same fraction as the entity poses.
-    integration::pushReplayPartial(replay.previewPartialTick());
+    integration::setCompatReplayPartial(replay.previewPartialTick());
     // The native hand animation reads the frame alpha, so a paused frame must not feed it the cycling value.
     if (replay.isPaused()) partialTick = replay.previewPartialTick();
     // Person camera tracks render through the follow view, which hides the subject itself.
