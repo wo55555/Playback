@@ -155,6 +155,8 @@ private:
     bool                          mReplayWorldJoined = false;
     bool                          mWorldReady        = false;
     bool                          mReplayFailed      = false;
+    static constexpr size_t       MaxSkippedCustomPacketWarnings = 8;
+    size_t                        mSkippedCustomPacketWarnings   = 0;
     std::atomic<Packet const*>    mInjectingPacket{nullptr};
     std::atomic<bool>             mChunkCompletionObserved{false};
     std::atomic<Dimension const*> mReplayDimension{nullptr};
@@ -476,6 +478,8 @@ private:
 
     [[nodiscard]] bool
     applyGamePacket(MinecraftPacketIds packetId, std::string_view payload, bool recordedLocalPlayer = false);
+
+    void warnSkippedCustomPacket(std::string_view reason);
 
     // Tracks the recorded screen state; true when the packet was consumed (open/close), false to apply it normally.
     [[nodiscard]] bool trackScreenPacket(MinecraftPacketIds packetId, std::string_view payload);

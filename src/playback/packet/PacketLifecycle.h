@@ -46,5 +46,6 @@ struct PacketLifecycleSemantics {
 };
 
 [[nodiscard]] PacketLifecycleSemantics describePacketLifecycle(MinecraftPacketIds packetId);
+[[nodiscard]] bool                     isLeviLaminaRegisterPacket(std::string_view payload) noexcept;
 
 } // namespace playback::packet
