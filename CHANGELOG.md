@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Synced third-party mod HUD overlays with first-person replay follow and export visibility, showing them when following a non-spectator player in first person with the hotbar enabled and hiding them in free camera, camera paths, third-person follow, and HUD-hidden exports.
+
 ## [0.4.2-mc26.20] - 2026-11-27
 
 ### Added
