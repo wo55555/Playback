@@ -91,7 +91,7 @@ private:
     static constexpr auto   DIMENSION_ACK_FALLBACK_DELAY        = std::chrono::seconds{1};
     static constexpr auto   DIMENSION_TRANSITION_TIMEOUT        = std::chrono::seconds{30};
 
-    enum class CleanupState { None, WaitingForExit, ReadyToDelete, DeleteIssued };
+    enum class CleanupState : uint8_t { None, WaitingForExit, ReadyToDelete, DeleteIssued };
     enum class SnapshotGamePacketPhase { StreamingChunks, WaitingAfterPlayerList, WaitingAfterEntities };
     enum class DimensionTransitionStatus { Pending, Dispatching, Succeeded, Failed, Cancelled };
 
@@ -150,11 +150,12 @@ private:
     size_t mDirectSubChunkPackets   = 0;
     size_t mDirectSubChunkEntries   = 0;
 
-    bool                          mActive            = false;
-    bool                          mIsPaused          = false;
-    bool                          mReplayWorldJoined = false;
-    bool                          mWorldReady        = false;
-    bool                          mReplayFailed      = false;
+    std::atomic<bool>             mActive{false};
+    bool                          mIsPaused = false;
+    std::atomic<bool>             mReplayWorldJoined{false};
+    bool                          mWorldReady   = false;
+    bool                          mReplayFailed = false;
+    std::atomic<int>              mAllowedServerSubTicks{0};
     static constexpr size_t       MaxSkippedCustomPacketWarnings = 8;
     size_t                        mSkippedCustomPacketWarnings   = 0;
     std::atomic<Packet const*>    mInjectingPacket{nullptr};
@@ -282,6 +283,7 @@ private:
     bool                                        mWeatherRendererNeedsPrime{false};
     std::optional<::Vec3>                       mLastPrimedWeatherPos;
     std::optional<DimensionType>                mPendingReplayDimension;
+    std::atomic<bool>                           mDimensionTransitionPending{false};
     std::optional<PendingSnapshotApply>         mPendingSnapshotApply;
     std::shared_ptr<DimensionTransitionRequest> mDimensionTransitionRequest;
     int                                         mDimensionTransitionSettledUpdates = 0;
@@ -293,7 +295,7 @@ private:
     std::vector<double>                   mChunkInjectionDurationsMs;
     double                                mChunkPlanPreparationMs{};
 
-    CleanupState mCleanupState              = CleanupState::None;
+    std::atomic<CleanupState> mCleanupState{CleanupState::None};
     int          mCleanupWaitTicks          = 0;
     bool         mOrphanReplayWorldsScanned = false;
 
@@ -618,6 +620,7 @@ private:
     void refreshReplayEntityList();
     // Reads the followed actor's flags once per replay tick. snap drops the smoothed eye offset immediately.
     void updateReplaySubjectPosture(bool snap);
+    void allowServerSubTicks(int count = 2) noexcept;
 
 public:
     bool start(std::filesystem::path filePath);
@@ -631,7 +634,7 @@ public:
 
     void updateControlPlane();
 
-    [[nodiscard]] bool isActive() const { return mActive; }
+    [[nodiscard]] bool isActive() const noexcept { return mActive.load(std::memory_order_acquire); }
     [[nodiscard]] bool isReadyForExport() const {
         return mActive && mReplayWorldJoined && mWorldReady && !mReplayFailed && mReplayPlayer && mNetworkHandler
             && !mPendingReplayDimension && !mApplyingChunkSnapshot && !mChunkInjectionPending;
@@ -646,7 +649,9 @@ public:
     // Lets a paused preview reapply its camera when a seek lands on the tick it already shows.
     [[nodiscard]] uint64_t seekFinishCount() const noexcept { return mSeekFinishCount.load(std::memory_order_acquire); }
 
-    [[nodiscard]] bool hasJoinedReplayWorld() const { return mReplayWorldJoined; }
+    [[nodiscard]] bool hasJoinedReplayWorld() const noexcept {
+        return mReplayWorldJoined.load(std::memory_order_acquire);
+    }
 
     // True once the snapshot and chunks are in and no transition is pending; gates the editor UI.
     [[nodiscard]] bool isReplayWorldReady() const {
@@ -804,7 +809,9 @@ public:
 
     void setPreviewFreezeTrack(state::editing::model::FreezeTrack const& track);
 
-    [[nodiscard]] bool isDimensionTransitionPending() const { return mPendingReplayDimension.has_value(); }
+    [[nodiscard]] bool isDimensionTransitionPending() const noexcept {
+        return mDimensionTransitionPending.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool isWaitingForScreenClose() const noexcept {
         return mWaitingForScreenClose.load(std::memory_order_acquire);
     }
@@ -853,7 +860,7 @@ public:
         return packet && mInjectingPacket.load(std::memory_order_acquire) == packet;
     }
 
-    [[nodiscard]] bool isIsolatingReplayWorld() const { return mActive; }
+    [[nodiscard]] bool isIsolatingReplayWorld() const noexcept { return mActive.load(std::memory_order_acquire); }
 
     [[nodiscard]] bool hasRecordedBlockRegistryApplied() const { return mRecordedBlockRegistryApplied; }
 
@@ -877,7 +884,9 @@ public:
 
     [[nodiscard]] bool shouldSuppressNativeChunk(ChunkPos const& pos, DimensionType packetDimension) const;
 
-    [[nodiscard]] bool isReplayWorldCleanupPending() const { return mCleanupState != CleanupState::None; }
+    [[nodiscard]] bool isReplayWorldCleanupPending() const noexcept {
+        return mCleanupState.load(std::memory_order_acquire) != CleanupState::None;
+    }
 
     [[nodiscard]] static bool isReplayLevel(Level const& level);
 
@@ -885,6 +894,8 @@ public:
 
     // Whether a level id is the replay world's. Unlike isReplayLevel it may be asked from the server thread.
     [[nodiscard]] bool isReplayWorldLevelId(std::string_view levelId) const;
+
+    [[nodiscard]] bool shouldSuppressServerSubTick(Level& level) noexcept;
 
     void setMinecraftScreenModel(std::shared_ptr<MinecraftScreenModel> const& screenModel);
 
