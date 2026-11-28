@@ -43,4 +43,8 @@ void ActionLocalViewSamples::handle(replay::ReplaySession& session, PlaybackBuff
     session.handleLocalViewSamples(data);
 }
 
+void ActionMemorySound::handle(replay::ReplaySession& session, PlaybackBuffer& data) {
+    session.handleMemorySound(data);
+}
+
 } // namespace playback::action
