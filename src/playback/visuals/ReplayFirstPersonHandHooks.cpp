@@ -387,6 +387,30 @@ private:
     PlayerItemInUse                   mItemInUse;
     std::optional<ItemInUseComponent> mSavedUse;
 };
+class ScopedObserverItems {
+public:
+    ScopedObserverItems(Player& observer, Player& subject)
+    : mObserver(observer),
+      mSavedCarried(observer.getCarriedItem()),
+      mSavedOffhand(observer.getOffhandSlot()) {
+        observer.setCarriedItem(subject.getCarriedItem());
+        observer.setOffhandSlot(subject.getOffhandSlot());
+    }
+
+    ~ScopedObserverItems() {
+        mObserver.setCarriedItem(mSavedCarried);
+        mObserver.setOffhandSlot(mSavedOffhand);
+    }
+
+    ScopedObserverItems(ScopedObserverItems const&)            = delete;
+    ScopedObserverItems& operator=(ScopedObserverItems const&) = delete;
+
+private:
+    Player&   mObserver;
+    ItemStack mSavedCarried;
+    ItemStack mSavedOffhand;
+};
+
 LL_TYPE_INSTANCE_HOOK(
     HandShowHook,
     ll::memory::HookPriority::High,
@@ -413,17 +437,12 @@ LL_TYPE_INSTANCE_HOOK(
         return;
     }
     if (subjectSleepSuppressesHand()) return;
-    ItemStack const savedCarried = player.getCarriedItem();
-    ItemStack const savedOffhand = player.getOffhandSlot();
-    player.setCarriedItem(subject->getCarriedItem());
-    player.setOffhandSlot(subject->getOffhandSlot());
-    ScopedHandPass pass(*subject);
+    ScopedObserverItems    items(player, *subject);
+    ScopedHandPass         pass(*subject);
     ScopedObserverGameType gameType(player, *subject);
-    ScopedHandAction action(player, *subject);
-    ScopedHandSway sway(*this, player, *subject);
+    ScopedHandAction       action(player, *subject);
+    ScopedHandSway         sway(*this, player, *subject);
     origin(screenContext, player);
-    player.setCarriedItem(savedCarried);
-    player.setOffhandSlot(savedOffhand);
 }
 
 // The spectator observer is not marked on-screen by the world pass, so query.is_on_screen evaluates false
@@ -479,8 +498,8 @@ LL_TYPE_INSTANCE_HOOK(
 
 // Keeps the observer's renderer id resolvable in ActorRenderDispatcher for the first-person arm/attachable pass.
 // ClientSkinSystem registers persona skins under a session-local id asynchronously on the subject actor; if the
-// observer still holds the recorded id (or the skin is still loading), _renderFirstPersonHandsAndAttachables bails
-// early and hides both the arm and every attachable (bow, crossbow, trident, shield, spyglass).
+// observer still holds the recorded id (or the skin is still loading), first-person hand and attachable rendering
+// bails early and hides both the arm and every attachable (bow, crossbow, trident, shield, spyglass).
 class ScopedObserverHandRenderer {
 public:
     ScopedObserverHandRenderer(BaseActorRenderContext& context, Player& player, Player* subject) : mPlayer(player) {
@@ -488,19 +507,17 @@ public:
         auto* const dispatcher = context.mEntityRenderDispatcher.get();
         if (!dispatcher) return;
 
-        bool const subjectHasRenderer = dispatcher->getRenderer(*subject) != nullptr;
-        if (subjectHasRenderer && player.mActorRendererId.get() != subject->mActorRendererId.get() && subject->mSkin
-            && subject->mSkin->mSkinImpl) {
-            player.updateSkin(*subject->mSkin, static_cast<int>(subject->getClientSubId()));
-            player.mFirstPersonAnimationComponent.reset();
-        }
-
-        if (dispatcher->getRenderer(player) != nullptr) return;
-
         static HashedString const defaultPlayerRendererId{"minecraft:player"};
-        mSavedRendererId = player.mActorRendererId.get();
-        mSwapped         = true;
-        player.setActorRendererId(subjectHasRenderer ? subject->getActorRendererId() : defaultPlayerRendererId);
+        bool const                subjectHasRenderer = dispatcher->getRenderer(subject->getActorRendererId()) != nullptr;
+        if (!subjectHasRenderer && dispatcher->getRenderer(player.getActorRendererId()) != nullptr) return;
+
+        HashedString const targetRendererId =
+            subjectHasRenderer ? subject->getActorRendererId() : defaultPlayerRendererId;
+        if (player.mActorRendererId.get() != targetRendererId) {
+            mSavedRendererId = player.mActorRendererId.get();
+            mSwapped         = true;
+            player.setActorRendererId(targetRendererId);
+        }
     }
 
     ~ScopedObserverHandRenderer() {
@@ -893,11 +910,11 @@ LL_TYPE_INSTANCE_HOOK(
 
 // Lends the observer the subject's portal time and clears its NoClip for one overlay call; the overlay reads both.
 struct ScopedObserverOverlay {
-    LocalPlayer*        player{};
-    float               portal{};
-    float               oldPortal{};
-    bool                abilities{};
-    std::array<bool, 6> noclip{};
+    LocalPlayer*         player{};
+    float                portal{};
+    float                oldPortal{};
+    bool                 abilities{};
+    std::vector<uint8_t> noclip;
 
     ScopedObserverOverlay(LocalPlayer& local, float level) : player(&local) {
         portal                   = local.mPortalEffectTime;
@@ -907,9 +924,10 @@ struct ScopedObserverOverlay {
         if (auto* component = local.getEntityContext().tryGetComponent<AbilitiesComponent>().as_ptr()) {
             abilities    = true;
             auto& layers = component->mAbilities->mLayers.get();
+            noclip.resize(layers.size());
             for (size_t i = 0; i < layers.size() && i < noclip.size(); ++i) {
                 auto& ability            = layers[i].mAbilities.get()[static_cast<size_t>(AbilitiesIndex::NoClip)];
-                noclip[i]                = ability.mValue->mBoolVal;
+                noclip[i]                = static_cast<uint8_t>(ability.mValue->mBoolVal);
                 ability.mValue->mBoolVal = false;
             }
         }
@@ -923,7 +941,8 @@ struct ScopedObserverOverlay {
         if (auto* component = player->getEntityContext().tryGetComponent<AbilitiesComponent>().as_ptr()) {
             auto& layers = component->mAbilities->mLayers.get();
             for (size_t i = 0; i < layers.size() && i < noclip.size(); ++i) {
-                layers[i].mAbilities.get()[static_cast<size_t>(AbilitiesIndex::NoClip)].mValue->mBoolVal = noclip[i];
+                layers[i].mAbilities.get()[static_cast<size_t>(AbilitiesIndex::NoClip)].mValue->mBoolVal =
+                    noclip[i] != 0;
             }
         }
     }
