@@ -11,6 +11,7 @@
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
+#include "playback/editor/ui/ReplayEditor.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
@@ -299,6 +300,7 @@ void configurationLog() {
 
 bool Playback::load() {
     configurationLog();
+    editor::ui::loadIgnoredCustomPacketsPreference();
 
     const auto& logger = getSelf().getLogger();
 
