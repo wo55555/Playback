@@ -11,13 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Synced third-party mod HUD overlays with first-person replay follow and export visibility, showing them when following a non-spectator player in first person with the hotbar enabled and hiding them in free camera, camera paths, third-person follow, and HUD-hidden exports.
 - Recorded and replayed in-memory mod sound effects (such as custom weapon and voice clips) during both live playback and offline video export, embedding deduplicated audio data inside the replay file so replays play with full audio even without the originating mod installed.
-- Added a zero-dependency C ABI compatibility header and exported state query so third-party mods can inspect Playback's recording, replay, export, camera mode, HUD visibility, and followed-actor state at runtime without linking against Playback.
+- Added a zero-dependency C ABI compatibility header and exported state query so third-party mods can inspect Playback's recording, replay, export, camera mode, HUD visibility, followed-actor state, replay clock tick, partial tick, and seek generation at runtime without linking against Playback.
 - Attenuated non-spatial in-memory mod sound effects by distance to the recorded player when viewing from a free camera, camera path, or third-person view.
 - Added a configurable `ignoredCustomPackets` list in `mods/playback/editor-layout.json` to skip recording and replaying selected third-party custom runtime packets by packet name, `name@version`, or hex runtime ID.
 
 ### Changed
 
 - Suspended background world simulation on the local replay world's integrated server after joining while preserving login, dimension changes, observer chunk tracking, and clean world exit.
+
+### Removed
+
+- Removed the built-in OptiPiston bridge and its inspector settings card; external mods now consume replay clock, partial tick, and seek generation directly through the compatibility state query.
 
 ## [0.4.2-mc26.60] - 2026-11-27
 
