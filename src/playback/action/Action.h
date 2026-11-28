@@ -158,4 +158,16 @@ public:
     }
 };
 
+// In-memory audio clip played through SoundEngine::playFromMemory (content hash, sound name, and playback flags).
+struct ActionMemorySound : Action {
+    ActionMemorySound() : Action("memory_sound") {}
+    void handle(replay::ReplaySession& replaySession, PlaybackBuffer& data) override;
+
+public:
+    [[nodiscard]] static ActionMemorySound& getInstance() {
+        static ActionMemorySound instance;
+        return instance;
+    }
+};
+
 } // namespace playback::action

@@ -6,6 +6,7 @@
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioPreview.h"
+#include "playback/audio/MemorySoundHooks.h"
 #include "playback/configuration/Config.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -93,6 +94,7 @@ void Playback::registerActions() {
     registry.registerAction(std::make_unique<action::ActionMoveEntities>());
     registry.registerAction(std::make_unique<action::ActionLocalCameraOffset>());
     registry.registerAction(std::make_unique<action::ActionLocalViewSamples>());
+    registry.registerAction(std::make_unique<action::ActionMemorySound>());
 }
 
 bool Playback::hook() {
@@ -126,6 +128,9 @@ bool Playback::hook() {
     audio::external::setFfmpegSearchDirectory(getSelf().getModDir());
     if (audio::hooks::install()) {
         (void)audio::exportcap::install();
+    }
+    if (!audio::hookMemorySounds(true)) {
+        getSelf().getLogger().warn("Unable to install memory sound hook; in-memory audio clips will not be recorded");
     }
     screen::hookRecordControls(true);
     visuals::hookReplayHudVisibility(true);
@@ -236,6 +241,7 @@ bool Playback::unhook() {
 
     audio::external::shutdownPreview();
     audio::external::shutdownAudioCache();
+    (void)audio::hookMemorySounds(false);
     audio::exportcap::uninstall();
     audio::hooks::uninstall();
     if (!editor::graphics::hookSeekFreeze(false)) {

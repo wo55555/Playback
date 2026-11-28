@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <ios>
 #include <memory>
@@ -309,6 +310,63 @@ bool AsyncReplaySaver::writeGamePackets(std::vector<GamePacket> packets) {
         recordError("Failed to prepare replay packets for writing: " + std::string(exception.what()));
     } catch (...) {
         recordError("Failed to prepare replay packets for writing: unknown error");
+    }
+    return false;
+}
+
+bool AsyncReplaySaver::writeMemorySounds(std::vector<MemorySoundEvent> sounds) {
+    try {
+        auto sharedSounds = std::make_shared<std::vector<MemorySoundEvent>>(std::move(sounds));
+
+        return submit([sounds = std::move(sharedSounds), this](ReplayWriter& writer) {
+            auto& action = ActionMemorySound::getInstance();
+            for (auto const& sound : *sounds) {
+                if (!sound.blob.empty() && mSavedMemorySounds.insert(sound.contentHash).second) {
+                    std::error_code ec;
+                    auto const      soundsPath = mRecordPath / "sounds";
+                    std::filesystem::create_directories(soundsPath, ec);
+                    if (ec) {
+                        throw std::runtime_error(
+                            "Failed to create memory sounds directory " + soundsPath.string() + ": " + ec.message()
+                        );
+                    }
+
+                    auto const    soundFile = soundsPath / std::format("{:016x}.bin", sound.contentHash);
+                    std::ofstream file(soundFile, std::ios::binary | std::ios::trunc);
+                    if (!file.is_open()) {
+                        throw std::runtime_error("Failed to open memory sound file " + soundFile.string());
+                    }
+                    file.write(sound.blob.data(), static_cast<std::streamsize>(sound.blob.size()));
+                    file.flush();
+                    if (!file) {
+                        file.close();
+                        std::filesystem::remove(soundFile, ec);
+                        throw std::runtime_error("Failed to write memory sound file " + soundFile.string());
+                    }
+                    file.close();
+                    if (file.fail()) {
+                        std::filesystem::remove(soundFile, ec);
+                        throw std::runtime_error("Failed to close memory sound file " + soundFile.string());
+                    }
+                }
+
+                writer.startAction(action);
+                writer.mStream.writeUnsignedInt64(sound.contentHash, nullptr, nullptr);
+                writer.mStream.writeString(sound.soundName, nullptr, nullptr);
+                writer.mStream.writeBool(sound.is3D, nullptr, nullptr);
+                writer.mStream.writeFloat(sound.minDistance, nullptr, nullptr);
+                writer.mStream.writeFloat(sound.maxDistance, nullptr, nullptr);
+                writer.mStream.writeFloat(sound.volume, nullptr, nullptr);
+                writer.mStream.writeFloat(sound.pitch, nullptr, nullptr);
+                writer.mStream.writeBool(sound.useLegacyMaxDistance, nullptr, nullptr);
+                writer.mStream.writeBool(sound.isTTS, nullptr, nullptr);
+                writer.finishAction(action);
+            }
+        });
+    } catch (std::exception const& exception) {
+        recordError("Failed to prepare memory sounds for writing: " + std::string(exception.what()));
+    } catch (...) {
+        recordError("Failed to prepare memory sounds for writing: unknown error");
     }
     return false;
 }

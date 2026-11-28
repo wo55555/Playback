@@ -329,6 +329,8 @@ private:
     std::vector<std::pair<MinecraftPacketIds, std::string>>     mPendingSnapshotGamePackets;
     std::unordered_map<int32_t, std::string>                    mAppliedConfigurationPackets;
     std::unordered_set<int32_t>                                 mUnknownConfigurationPackets;
+    std::unordered_map<uint64_t, std::shared_ptr<std::string>>  mMemorySoundCache;
+    uint8_t                                                     mMemorySoundSlot{0};
     std::unordered_set<ActorUniqueID>                           mRecordedEntityIds;
     std::optional<ActorUniqueID>                                mRecordedLocalPlayerId;
     struct ReplayPlayerRecord {
@@ -924,6 +926,7 @@ public:
     void handleMoveEntities(PlaybackBuffer& data);
     void handleLocalCameraOffset(PlaybackBuffer& data);
     void handleLocalViewSamples(PlaybackBuffer& data);
+    void handleMemorySound(PlaybackBuffer& data);
 
 private:
     ReplaySession();
