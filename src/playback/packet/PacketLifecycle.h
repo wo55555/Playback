@@ -1,7 +1,9 @@
 ﻿#pragma once
 
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 enum class MinecraftPacketIds : int;
 
@@ -47,5 +49,7 @@ struct PacketLifecycleSemantics {
 
 [[nodiscard]] PacketLifecycleSemantics describePacketLifecycle(MinecraftPacketIds packetId);
 [[nodiscard]] bool                     isLeviLaminaRegisterPacket(std::string_view payload) noexcept;
+void                                   setIgnoredCustomPackets(std::vector<std::string> const& specs);
+[[nodiscard]] bool                     isIgnoredCustomPacket(std::string_view payload) noexcept;
 
 } // namespace playback::packet

@@ -8,6 +8,7 @@
 #include "playback/editor/ui/ErrorDialog.h"
 #include "playback/editor/ui/components/HistoryLabel.h"
 #include "playback/editor/ui/components/Widgets.h"
+#include "playback/packet/PacketLifecycle.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
@@ -44,6 +45,18 @@ bool readBool(nlohmann::ordered_json const& object, char const* key, bool fallba
     return value != object.end() && value->is_boolean() ? value->get<bool>() : fallback;
 }
 
+void applyIgnoredCustomPacketsPreference(nlohmann::ordered_json const& config) {
+    auto& packets = Playback::getInstance().getConfig().replay.ignoredCustomPackets;
+    packets.clear();
+    auto const ignored = config.find("ignoredCustomPackets");
+    if (ignored != config.end() && ignored->is_array()) {
+        for (auto const& item : *ignored) {
+            if (item.is_string()) packets.push_back(item.get<std::string>());
+        }
+    }
+    packet::setIgnoredCustomPackets(packets);
+}
+
 struct HudPreferenceKey {
     visuals::HudElement element;
     char const*         key;
@@ -60,6 +73,22 @@ constexpr std::array<HudPreferenceKey, visuals::HudElementCount> kHudPreferenceK
 };
 
 } // namespace
+
+void loadIgnoredCustomPacketsPreference() {
+    std::ifstream input(kLayoutPreferencesPath);
+    if (!input) {
+        Playback::getInstance().getConfig().replay.ignoredCustomPackets.clear();
+        packet::setIgnoredCustomPackets({});
+        return;
+    }
+    auto const config = nlohmann::ordered_json::parse(input, nullptr, false);
+    if (!config.is_object()) {
+        Playback::getInstance().getConfig().replay.ignoredCustomPackets.clear();
+        packet::setIgnoredCustomPackets({});
+        return;
+    }
+    applyIgnoredCustomPacketsPreference(config);
+}
 
 ReplayEditor& ReplayEditor::getInstance() {
     static ReplayEditor instance;
@@ -209,6 +238,8 @@ void ReplayEditor::loadLayoutPreferences() {
     mTimelinePanel.setViewPreferences(0.18f, 1.0f, 0.0f);
     mTimelineViewPreferences.clear();
     mActiveReplayPath.clear();
+    Playback::getInstance().getConfig().replay.ignoredCustomPackets.clear();
+    packet::setIgnoredCustomPackets({});
 
     std::ifstream input(kLayoutPreferencesPath);
     if (input) {
@@ -251,6 +282,7 @@ void ReplayEditor::loadLayoutPreferences() {
             auto& replayConfig = Playback::getInstance().getConfig().replay;
             replayConfig.disableServerResourcePacks =
                 readBool(config, "disableServerResourcePacks", replayConfig.disableServerResourcePacks);
+            applyIgnoredCustomPacketsPreference(config);
 
             auto const hud = config.find("hud");
             if (hud != config.end() && hud->is_object()) {
@@ -330,6 +362,7 @@ void ReplayEditor::saveLayoutPreferences() const {
         {"shortcutKeyframeLensVersion", 2                                                                    },
         {"trackListWidthRatio",         mTimelinePanel.trackListWidthRatio()                                 },
         {"disableServerResourcePacks",  Playback::getInstance().getConfig().replay.disableServerResourcePacks},
+        {"ignoredCustomPackets",        Playback::getInstance().getConfig().replay.ignoredCustomPackets      },
         {"hud",                         std::move(hud)                                                       },
         {"previewAudio",                std::move(previewAudio)                                              },
         {"timelineViews",               std::move(timelineViews)                                             }

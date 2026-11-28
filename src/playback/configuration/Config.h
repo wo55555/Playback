@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include <string>
+#include <vector>
 
 namespace playback::configuration {
 
@@ -27,7 +28,8 @@ constexpr int clampLocalPlayerUpdatesPerSecond(int rate) {
 }
 
 struct ReplayConfigStruct {
-    bool disableServerResourcePacks = false;
+    bool                     disableServerResourcePacks = false;
+    std::vector<std::string> ignoredCustomPackets;
 };
 
 struct Config {

@@ -719,6 +719,18 @@ public:
             && mShotThirdPerson.load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] bool isPreviewing() const noexcept {
+        return mPreviewShotMode.load(std::memory_order_acquire) != PreviewShotMode::None;
+    }
+
+    [[nodiscard]] bool isFirstPersonFollowView() const noexcept {
+        return isFollowViewActive() && !isFollowViewThirdPerson();
+    }
+
+    [[nodiscard]] bool isThirdPersonFollowView() const noexcept {
+        return isFollowViewActive() && isFollowViewThirdPerson();
+    }
+
     struct ThirdPersonOrbitSnapshot {
         float                       yaw{0.0f};
         float                       pitch{15.0f};
@@ -822,6 +834,10 @@ public:
     void                                                   resumePreviewClockFromFrozenPartial() noexcept;
 
     [[nodiscard]] int getTotalTicks() const;
+
+    [[nodiscard]] double  getCompatReplayTimeSeconds() const noexcept;
+    [[nodiscard]] int64_t getRecordedPlayerRuntimeId() const noexcept;
+    [[nodiscard]] int64_t getFollowedActorRuntimeId() const noexcept;
 
     [[nodiscard]] std::vector<int> const& getDimensionTransitionTicks() const noexcept {
         return mDimensionTransitionTicks;
