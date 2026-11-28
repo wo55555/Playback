@@ -19,6 +19,7 @@
 #include "mc/client/gui/SceneType.h"
 #include "mc/client/multiplayer/MultiPlayerLevel.h"
 #include "mc/client/renderer/game/ItemInHandRenderer.h"
+#include "mc/server/ServerLevel.h"
 #include "mc/world/level/storage/LevelData.h"
 
 #include <algorithm>
@@ -238,6 +239,19 @@ LL_TYPE_INSTANCE_HOOK(
     tickPlayback();
 }
 
+LL_TYPE_INSTANCE_HOOK(
+    PlaybackServerLevelSubTickHook,
+    ll::memory::HookPriority::Highest,
+    ServerLevel,
+    &ServerLevel::$_subTick,
+    void
+) {
+    if (ReplaySession::getInstance().shouldSuppressServerSubTick(*this)) {
+        return;
+    }
+    origin();
+}
+
 bool runNativeLevelTick() {
     if (!gNativeLevelTick) return false;
     gNativeLevelTick();
@@ -248,18 +262,22 @@ bool hookClientTick(bool enable) {
     struct HookState {
         bool update{};
         bool levelTick{};
+        bool serverSubTick{};
     };
     static HookState state;
 
-    auto allInstalled  = [&] { return state.update && state.levelTick; };
-    auto noneInstalled = [&] { return !state.update && !state.levelTick; };
+    auto allInstalled  = [&] { return state.update && state.levelTick && state.serverSubTick; };
+    auto noneInstalled = [&] { return !state.update && !state.levelTick && !state.serverSubTick; };
     auto installAll    = [&] {
         if (!state.update) state.update = PlaybackClientUpdateHook::hook() == 0;
         if (!state.update) return false;
         if (!state.levelTick) state.levelTick = PlaybackClientLevelTickHook::hook() == 0;
-        return state.levelTick;
+        if (!state.levelTick) return false;
+        if (!state.serverSubTick) state.serverSubTick = PlaybackServerLevelSubTickHook::hook() == 0;
+        return state.serverSubTick;
     };
     auto removeAll = [&] {
+        if (state.serverSubTick && PlaybackServerLevelSubTickHook::unhook()) state.serverSubTick = false;
         if (state.levelTick && PlaybackClientLevelTickHook::unhook()) state.levelTick = false;
         if (state.update && PlaybackClientUpdateHook::unhook()) state.update = false;
         return noneInstalled();
@@ -278,9 +296,10 @@ bool hookClientTick(bool enable) {
         bool removed = removeAll();
         gClientTickHooksInstalled.store(false, std::memory_order_release);
         Playback::getInstance().getSelf().getLogger().error(
-            "Unable to install client tick hooks (update={}, levelTick={}, rollback={})",
+            "Unable to install client tick hooks (update={}, levelTick={}, serverSubTick={}, rollback={})",
             state.update,
             state.levelTick,
+            state.serverSubTick,
             removed
         );
         return false;
@@ -299,9 +318,10 @@ bool hookClientTick(bool enable) {
     bool restored = installAll();
     gClientTickHooksInstalled.store(restored, std::memory_order_release);
     Playback::getInstance().getSelf().getLogger().error(
-        "Unable to remove client tick hooks (update={}, levelTick={}, restoration={})",
+        "Unable to remove client tick hooks (update={}, levelTick={}, serverSubTick={}, restoration={})",
         state.update,
         state.levelTick,
+        state.serverSubTick,
         restored
     );
     return false;
