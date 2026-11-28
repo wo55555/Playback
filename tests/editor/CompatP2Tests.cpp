@@ -30,23 +30,31 @@ void testCompatApiLayoutAndVersion() {
     static_assert(PLAYBACK_COMPAT_API_VERSION == 1u);
     static_assert(std::is_standard_layout_v<PlaybackCompatState>);
     static_assert(std::is_trivially_copyable_v<PlaybackCompatState>);
-    static_assert(sizeof(PlaybackCompatState) == 64);
+    static_assert(sizeof(PlaybackCompatState) == 80);
     static_assert(offsetof(PlaybackCompatState, structSize) == 0);
     static_assert(offsetof(PlaybackCompatState, apiVersion) == 4);
     static_assert(offsetof(PlaybackCompatState, isRecording) == 8);
     static_assert(offsetof(PlaybackCompatState, isHideHudActive) == 18);
+    static_assert(offsetof(PlaybackCompatState, hasReplayPartial) == 19);
     static_assert(offsetof(PlaybackCompatState, currentTick) == 24);
     static_assert(offsetof(PlaybackCompatState, totalTicks) == 28);
     static_assert(offsetof(PlaybackCompatState, replaySpeed) == 32);
+    static_assert(offsetof(PlaybackCompatState, replayPartial) == 36);
     static_assert(offsetof(PlaybackCompatState, replayTimeSeconds) == 40);
     static_assert(offsetof(PlaybackCompatState, followedActorRuntimeId) == 48);
     static_assert(offsetof(PlaybackCompatState, recordedPlayerRuntimeId) == 56);
+    static_assert(offsetof(PlaybackCompatState, seekGeneration) == 64);
+    static_assert(offsetof(PlaybackCompatState, replayClockTick) == 72);
 
     CHECK(PLAYBACK_COMPAT_API_VERSION == 1u);
     PlaybackCompatState state{};
     CHECK(!playback::compat::queryState(state));
     CHECK(state.structSize == sizeof(PlaybackCompatState));
     CHECK(state.apiVersion == 0u);
+    CHECK(state.hasReplayPartial == 0u);
+    CHECK(state.replayPartial == 0.0f);
+    CHECK(state.seekGeneration == 0u);
+    CHECK(state.replayClockTick == 0);
 }
 
 void testMemorySoundAttenuation() {
