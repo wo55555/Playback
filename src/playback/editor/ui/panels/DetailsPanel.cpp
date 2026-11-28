@@ -7,7 +7,6 @@
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportPlanCompiler.h"
-#include "playback/integration/OptiPistonBridge.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
@@ -5736,8 +5735,6 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
         property::endCard();
     }
 
-    drawOptiPistonSection();
-
     if (property::beginCard("##card-settings-aspect", "playback.refactorEditor.viewport.aspectTooltip"_tr().c_str())) {
         float const scale   = metrics::scale();
         float const current = ctx.commands.videoAspectRatio();
@@ -5797,46 +5794,6 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
         }
         property::endCard();
     }
-}
-
-void DetailsPanel::drawOptiPistonSection() {
-    // Absent OptiPiston means no section at all, not a disabled one.
-    auto const piston = integration::optiPistonSettings();
-    if (!piston) {
-        mPistonDurationDraft.reset();
-        return;
-    }
-    if (!property::beginCard(
-            "##card-settings-optipiston",
-            "playback.refactorEditor.inspector.optiPiston"_tr().c_str()
-        )) {
-        mPistonDurationDraft.reset();
-        return;
-    }
-
-    bool enabled = piston->enabled;
-    if (ImGui::Checkbox(("playback.refactorEditor.inspector.pistonEnabled"_tr() + "##set-piston").c_str(), &enabled))
-        integration::setOptiPistonEnabled(enabled);
-
-    ImGui::BeginDisabled(!piston->enabled);
-    ImGui::TextUnformatted("playback.refactorEditor.inspector.pistonDuration"_tr().c_str());
-    // Held locally while dragging so the config is written once, on release.
-    float duration = mPistonDurationDraft.value_or(piston->durationTicks);
-    ImGui::SetNextItemWidth(-1.0f);
-    ImGui::SliderFloat(
-        "##set-piston-duration",
-        &duration,
-        piston->minDurationTicks,
-        piston->maxDurationTicks,
-        "%.2f gt",
-        ImGuiSliderFlags_AlwaysClamp
-    );
-    if (ImGui::IsItemActive()) mPistonDurationDraft = duration;
-    if (ImGui::IsItemDeactivatedAfterEdit()) integration::setOptiPistonDuration(duration);
-    if (!ImGui::IsItemActive()) mPistonDurationDraft.reset();
-    ImGui::EndDisabled();
-    drawWrappedHint("playback.refactorEditor.inspector.optiPistonHint"_tr());
-    property::endCard();
 }
 
 } // namespace playback::editor::ui
