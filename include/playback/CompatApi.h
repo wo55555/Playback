@@ -38,14 +38,17 @@ typedef struct PlaybackCompatState {
     uint8_t  isFreecam;
     uint8_t  shouldShowModHud;
     uint8_t  isHideHudActive;
-    uint8_t  reserved0[5];
+    uint8_t  hasReplayPartial;
+    uint8_t  reserved0[4];
     int32_t  currentTick;
     int32_t  totalTicks;
     float    replaySpeed;
-    float    reserved1;
+    float    replayPartial;
     double   replayTimeSeconds;
     int64_t  followedActorRuntimeId;
     int64_t  recordedPlayerRuntimeId;
+    uint64_t seekGeneration;
+    int64_t  replayClockTick;
 } PlaybackCompatState;
 
 PLAYBACK_COMPAT_API uint32_t playback_get_compat_api_version(void);

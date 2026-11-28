@@ -24,7 +24,6 @@ private:
     void drawExportPage(PanelContext const& ctx);
     void drawPreviewPage(PanelContext const& ctx);
     void drawSettingsPage(PanelContext const& ctx);
-    void drawOptiPistonSection();
     void resetAudioDrafts();
     void resetSelectionDrafts();
 
@@ -60,7 +59,6 @@ private:
     InspectorPage        mPage{InspectorPage::Selection};
     InspectorPage        mLastDrawnPage{InspectorPage::Selection};
     std::string          mLastSelectionKey;
-    std::optional<float> mPistonDurationDraft;
     // Local label buffer so typing is not overwritten by project state each frame.
     std::string                 mMarkerLabelId;
     std::array<char, 128>       mMarkerLabelBuffer{};
