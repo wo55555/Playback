@@ -67,7 +67,6 @@ constexpr auto PacketLifecycleTable = std::to_array<PacketLifecycleEntry>({
     {MinecraftPacketIds::AvailableCommands,
      {PacketLifecycle::SnapshotLatest, true, false, MinecraftPacketIds::UpdateSoftEnum}                            },
     {MinecraftPacketIds::ItemRegistryPacket,                      {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::SyncActorProperty,                       {PacketLifecycle::SnapshotLatest}                },
     {MinecraftPacketIds::DimensionDataPacket,                     {PacketLifecycle::SnapshotLatest}                },
     {MinecraftPacketIds::FeatureRegistryPacket,                   {PacketLifecycle::SnapshotLatest}                },
     {MinecraftPacketIds::CameraPresets,                           {PacketLifecycle::SnapshotLatest}                },
@@ -77,6 +76,7 @@ constexpr auto PacketLifecycleTable = std::to_array<PacketLifecycleEntry>({
     {MinecraftPacketIds::CameraSpline,                            {PacketLifecycle::SnapshotLatest}                },
     {MinecraftPacketIds::CameraAimAssistActorPriority,            {PacketLifecycle::SnapshotLatest}                },
 
+    {MinecraftPacketIds::SyncActorProperty,                       {PacketLifecycle::SnapshotSequence}              },
     {MinecraftPacketIds::CraftingData,                            {PacketLifecycle::SnapshotSequence}              },
     {MinecraftPacketIds::UpdateSoftEnum,                          {PacketLifecycle::SnapshotSequence}              },
     {MinecraftPacketIds::CameraAimAssistPresets,                  {PacketLifecycle::SnapshotSequence}              },
