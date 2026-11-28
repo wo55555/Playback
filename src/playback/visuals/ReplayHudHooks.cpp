@@ -26,6 +26,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace playback::visuals {
 
@@ -34,8 +35,7 @@ namespace {
 constexpr int UnknownGameType = -1;
 
 std::atomic<int>       gGameType{UnknownGameType};
-bool                   gInstalled = false;
-bool                   gTickOk{};
+std::atomic_bool       gInstalled{false};
 bool                   gSurvivalUiOk{};
 bool                   gSpectatorOk{};
 ll::event::ListenerPtr gAfterUiHighest;
@@ -47,6 +47,7 @@ using GetHideHudFn = bool (*)(IOptionRegistry const*);
 struct HideHudHookState {
     std::shared_mutex                        mutex;
     std::unordered_map<void**, GetHideHudFn> originals;
+    std::unordered_set<void**>               activeWrapped;
 };
 
 HideHudHookState& hideHudHookState() {
@@ -89,8 +90,9 @@ void wrapHideHud(IOptionRegistry const& options) {
     if (std::atomic_ref(vtable[*slotIndex]).load(std::memory_order_acquire) == detour) return;
     auto&            state = hideHudHookState();
     std::unique_lock lock(state.mutex);
-    if (vtable[*slotIndex] == detour) return;
-    state.originals[vtable] = reinterpret_cast<GetHideHudFn>(vtable[*slotIndex]);
+    if (vtable[*slotIndex] == detour || state.activeWrapped.contains(vtable)) return;
+    state.originals.try_emplace(vtable, reinterpret_cast<GetHideHudFn>(vtable[*slotIndex]));
+    state.activeWrapped.insert(vtable);
     runtime::setVtableSlot(vtable, *slotIndex, detour);
 }
 
@@ -103,6 +105,7 @@ void unwrapHideHud() {
     for (auto const& [vtable, original] : state.originals) {
         if (vtable[*slotIndex] == reinterpret_cast<void*>(&getHideHudDetour)) {
             runtime::setVtableSlot(vtable, *slotIndex, reinterpret_cast<void*>(original));
+            state.activeWrapped.erase(vtable);
         }
     }
 }
@@ -126,30 +129,7 @@ std::optional<GameType> drivenGameType() {
     return static_cast<GameType>(value);
 }
 
-// The tick copies the screen model's creative / spectator answers into mIsCreative / mIsSpectator; those flags drive
-// the HUD bindings. Overwrite them after the copy. When the replay stops, the next tick sees the observer's answer
-// differ from the value left here and rewrites and dirties it itself.
-LL_TYPE_INSTANCE_HOOK(
-    HudTickHook,
-    ll::memory::HookPriority::High,
-    HudScreenController,
-    &HudScreenController::$tick,
-    ui::DirtyFlag
-) {
-    auto       flags = origin();
-    auto const mode  = drivenGameType();
-    if (!mode) return flags;
-    bool const creative  = *mode == GameType::Creative;
-    bool const spectator = *mode == GameType::Spectator;
-    if (mIsCreative != creative || mIsSpectator != spectator) {
-        mIsCreative  = creative;
-        mIsSpectator = spectator;
-        flags = static_cast<ui::DirtyFlag>(static_cast<uint>(flags) | static_cast<uint>(ui::DirtyFlag::UpdateBinds));
-    }
-    return flags;
-}
-
-// Vanilla asks the local player directly, so the tick hook above cannot reach this answer.
+// Vanilla asks the local player directly, so the screen model hooks above cannot reach this answer.
 LL_TYPE_INSTANCE_HOOK(
     HudShowSurvivalUiHook,
     ll::memory::HookPriority::High,
@@ -175,9 +155,7 @@ LL_TYPE_INSTANCE_HOOK(ActorIsSpectatorHook, ll::memory::HookPriority::Normal, Ac
 } // namespace
 
 void installReplayHudHooks() {
-    if (gInstalled) return;
-    gInstalled    = true;
-    gTickOk       = HudTickHook::hook() == 0;
+    if (gInstalled.load(std::memory_order_acquire)) return;
     gSurvivalUiOk = HudShowSurvivalUiHook::hook() == 0;
     gSpectatorOk  = ActorIsSpectatorHook::hook() == 0;
 
@@ -199,14 +177,14 @@ void installReplayHudHooks() {
         [](ll::event::AfterUIRenderEvent&) { gInModHudRender = false; },
         ll::event::EventPriority::Lowest
     );
+    gInstalled.store(true, std::memory_order_release);
 
     auto& logger = Playback::getInstance().getSelf().getLogger();
-    if (gTickOk && gSurvivalUiOk && gSpectatorOk && gAfterUiHighest && gAfterUiLowest) {
+    if (gSurvivalUiOk && gSpectatorOk && gAfterUiHighest && gAfterUiLowest) {
         logger.debug("Replay HUD hooks installed");
     } else {
         logger.warn(
-            "Replay HUD hooks incomplete: tick={} showSurvivalUi={} isSpectator={} afterUi=({}, {})",
-            gTickOk,
+            "Replay HUD hooks incomplete: showSurvivalUi={} isSpectator={} afterUi=({}, {})",
             gSurvivalUiOk,
             gSpectatorOk,
             static_cast<bool>(gAfterUiHighest),
@@ -217,7 +195,7 @@ void installReplayHudHooks() {
 
 void releaseReplayHudHooks() {
     gGameType.store(UnknownGameType, std::memory_order_release);
-    if (!gInstalled) return;
+    if (!gInstalled.exchange(false, std::memory_order_acq_rel)) return;
     auto& bus = ll::event::EventBus::getInstance();
     if (gAfterUiHighest) {
         bus.removeListener(gAfterUiHighest);
@@ -230,10 +208,22 @@ void releaseReplayHudHooks() {
     gInModHudRender = false;
     unwrapHideHud();
     if (gSpectatorOk) ActorIsSpectatorHook::unhook();
-    if (gTickOk) HudTickHook::unhook();
     if (gSurvivalUiOk) HudShowSurvivalUiHook::unhook();
-    gTickOk = gSurvivalUiOk = gSpectatorOk = false;
-    gInstalled                             = false;
+    gSurvivalUiOk = gSpectatorOk = false;
+}
+
+bool syncReplayHudGameType(HudScreenController& controller) {
+    if (!gInstalled.load(std::memory_order_acquire)) return false;
+    auto const mode = drivenGameType();
+    if (!mode) return false;
+    bool const creative  = *mode == GameType::Creative;
+    bool const spectator = *mode == GameType::Spectator;
+    if (controller.mIsCreative != creative || controller.mIsSpectator != spectator) {
+        controller.mIsCreative  = creative;
+        controller.mIsSpectator = spectator;
+        return true;
+    }
+    return false;
 }
 
 void setReplayHudGameType(int gameType) { gGameType.store(gameType, std::memory_order_release); }
