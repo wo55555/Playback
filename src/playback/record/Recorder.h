@@ -307,6 +307,10 @@ private:
     // Snapshot and chunk flush workers; created on first use, client thread only.
     std::unique_ptr<ll::thread::ThreadPoolExecutor> mWorkerPool;
 
+    std::mutex                                      mPendingMemorySoundsMutex;
+    std::vector<AsyncReplaySaver::MemorySoundEvent> mPendingMemorySounds;
+    std::unordered_set<uint64_t>                    mSavedMemorySounds;
+
     // Zips the finished recording off the client thread; embedded resource packs make this take tens of seconds.
     // Declared last so it is joined before the rest of the recorder is destroyed.
     std::jthread mExportThread;
@@ -376,6 +380,10 @@ private:
     [[nodiscard]] bool writeTickBoundary();
 
     [[nodiscard]] bool flushGamePackets();
+
+    [[nodiscard]] bool flushMemorySounds();
+
+    void clearMemorySounds();
 
     [[nodiscard]] bool writeEntityMovements();
     [[nodiscard]] bool writeLocalCameraOffset();
@@ -496,6 +504,19 @@ public:
 
     // A payload is the packet as received; it is kept instead of writing the decoded packet back out.
     void recordGamePacket(Packet const& packet, std::string_view payload = {});
+
+    void recordMemorySound(
+        std::string_view soundName,
+        char const*      data,
+        size_t           dataSize,
+        bool             is3D,
+        float            minDistance,
+        float            maxDistance,
+        float            volume,
+        float            pitch,
+        bool             useLegacyMaxDistance,
+        bool             isTTS
+    );
 
     void recordCompletedChunk(ChunkPos const& pos, Dimension const& dimension);
 
