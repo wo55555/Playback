@@ -1,9 +1,13 @@
 ﻿#include "PacketLifecycle.h"
 
+#include "ll/api/network/packet/Packet.h"
+
 #include "mc/network/MinecraftPacketIds.h"
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 
 namespace playback::packet {
 
@@ -92,6 +96,14 @@ PacketLifecycleSemantics describePacketLifecycle(MinecraftPacketIds packetId) {
         if (entry.packetId == packetId) return entry.semantics;
     }
     return {};
+}
+
+bool isLeviLaminaRegisterPacket(std::string_view payload) noexcept {
+    constexpr auto registerRuntimeId = ll::network::makePacketRuntimeId("levilamina:register", 0);
+    if (payload.size() < sizeof(uint64_t)) return false;
+    uint64_t runtimeId{};
+    std::memcpy(&runtimeId, payload.data(), sizeof(runtimeId));
+    return runtimeId == registerRuntimeId;
 }
 
 } // namespace playback::packet
