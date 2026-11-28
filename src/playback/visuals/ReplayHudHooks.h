@@ -14,4 +14,7 @@ void releaseReplayHudHooks();
 // The recorded player's game mode (GameType value), or -1 while unknown. Safe to call from any thread.
 void setReplayHudGameType(int gameType);
 
+// True while first-person mod HUD overlays should render during replay or export.
+[[nodiscard]] bool shouldShowFirstPersonModHud();
+
 } // namespace playback::visuals

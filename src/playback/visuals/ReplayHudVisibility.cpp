@@ -31,26 +31,16 @@ std::atomic<uint32_t> gShownMask{DefaultShownMask};
 std::atomic_bool      gHiddenForExport{false};
 uint32_t              gLastHiddenMask = UnknownMask;
 
-// The editor, its preview and the export all run inside the replay session.
-[[nodiscard]] bool replayContextActive() {
-    return Playback::getInstance().isReplayMode() || replay::ReplaySession::getInstance().isActive()
-        || exporting::isExportActivityActive();
-}
-
-[[nodiscard]] bool wholeHudHiddenNow() {
-    return gHiddenForExport.load(std::memory_order_relaxed) && exporting::isExportActivityActive();
-}
-
 [[nodiscard]] uint32_t hiddenMaskNow() {
     uint32_t mask = 0;
-    if (replayContextActive()) mask = ~gShownMask.load(std::memory_order_relaxed) & AllElementsMask;
-    if (wholeHudHiddenNow()) mask |= WholeHudBit;
+    if (isReplayHudContextActive()) mask = ~gShownMask.load(std::memory_order_relaxed) & AllElementsMask;
+    if (isWholeHudHiddenNow()) mask |= WholeHudBit;
     return mask;
 }
 
 // The pack negates these, so a binding that never got registered leaves the vanilla HUD untouched.
 void registerBindings(HudScreenController& ctrl) {
-    ctrl.bindBool(StringHash("#playback_hud_hidden"), [] { return wholeHudHiddenNow(); }, [] { return true; });
+    ctrl.bindBool(StringHash("#playback_hud_hidden"), [] { return isWholeHudHiddenNow(); }, [] { return true; });
     ctrl.bindBool(
         StringHash("#playback_hud_chat_hidden"),
         [] { return isHudElementHiddenNow(HudElement::Chat); },
@@ -139,5 +129,14 @@ bool isHudElementShown(HudElement element) { return (gShownMask.load(std::memory
 void setHudHiddenForExport(bool hidden) { gHiddenForExport.store(hidden, std::memory_order_relaxed); }
 
 bool isHudElementHiddenNow(HudElement element) { return (hiddenMaskNow() & bit(element)) != 0; }
+
+bool isReplayHudContextActive() {
+    return Playback::getInstance().isReplayMode() || replay::ReplaySession::getInstance().isActive()
+        || exporting::isExportActivityActive();
+}
+
+bool isWholeHudHiddenNow() {
+    return gHiddenForExport.load(std::memory_order_relaxed) && exporting::isExportActivityActive();
+}
 
 } // namespace playback::visuals

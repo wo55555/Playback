@@ -5,6 +5,7 @@
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/runtime/GameAddress.h"
+#include "playback/runtime/VtablePatch.h"
 
 #include "ll/api/memory/Hook.h"
 #include "ll/api/memory/Memory.h"
@@ -56,16 +57,13 @@
 #include "mc/world/level/dimension/end/TheEndDimension.h"
 
 
-#include <Windows.h>
 #include <atomic>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -529,69 +527,9 @@ namespace {
 using PacketDispatchFn =
     void (*)(IPacketHandlerDispatcher const*, NetworkIdentifier const&, NetEventCallback&, std::shared_ptr<Packet>&);
 
-template <class T>
-    requires std::is_member_function_pointer_v<T>
-std::optional<size_t> resolveVtableIndex(T memberFn) noexcept {
-#if defined(_WIN32) && defined(_MSC_VER) && defined(_M_X64)
-    if constexpr (sizeof(T) == sizeof(ll::memory::FuncPtr)) {
-        auto const* code = reinterpret_cast<uint8_t const*>(ll::memory::toFuncPtr(memberFn));
-        if (!code) return std::nullopt;
-        // Follow optional E9 <rel32> jump thunks before decoding the x64 vcall stub.
-        for (int depth = 0; depth < 8 && code[0] == 0xE9; ++depth) {
-            int32_t rel{};
-            std::memcpy(&rel, code + 1, sizeof(rel));
-            code += 5 + static_cast<ptrdiff_t>(rel);
-        }
-        // Both MSVC (cl.exe) and clang-cl start with: mov rax, [rcx] (48 8B 01).
-        if (code[0] != 0x48 || code[1] != 0x8B || code[2] != 0x01) {
-            return std::nullopt;
-        }
-        auto const slotFromDisp = [](ptrdiff_t disp) noexcept -> std::optional<size_t> {
-            if (disp >= 0 && static_cast<size_t>(disp) % sizeof(void*) == 0) {
-                return static_cast<size_t>(disp) / sizeof(void*);
-            }
-            return std::nullopt;
-        };
-        // MSVC vcall thunk: jmp qword ptr [rax (+ disp)].
-        if (code[3] == 0xFF) {
-            if (code[4] == 0x20) return size_t{0};
-            if (code[4] == 0x60) return slotFromDisp(static_cast<int8_t>(code[5]));
-            if (code[4] == 0xA0) {
-                int32_t disp{};
-                std::memcpy(&disp, code + 5, sizeof(disp));
-                return slotFromDisp(disp);
-            }
-            return std::nullopt;
-        }
-        // clang-cl vcall thunk: mov rax, [rax (+ disp)] (48 8B 00/40/80) followed by [48] FF E0 (jmp rax).
-        if (code[3] == 0x48 && code[4] == 0x8B) {
-            ptrdiff_t disp = 0;
-            size_t    next = 0;
-            if (code[5] == 0x00) {
-                next = 6;
-            } else if (code[5] == 0x40) {
-                disp = static_cast<int8_t>(code[6]);
-                next = 7;
-            } else if (code[5] == 0x80) {
-                int32_t disp32{};
-                std::memcpy(&disp32, code + 6, sizeof(disp32));
-                disp = disp32;
-                next = 10;
-            } else {
-                return std::nullopt;
-            }
-            bool const isJmpRax = (code[next] == 0x48 && code[next + 1] == 0xFF && code[next + 2] == 0xE0)
-                               || (code[next] == 0xFF && code[next + 1] == 0xE0);
-            if (isJmpRax) return slotFromDisp(disp);
-        }
-    }
-#endif
-    return std::nullopt;
-}
-
 std::optional<size_t> packetDispatchSlot() {
     static std::optional<size_t> const slot = []() -> std::optional<size_t> {
-        auto const index = resolveVtableIndex(&IPacketHandlerDispatcher::handle);
+        auto const index = runtime::resolveVtableIndex(&IPacketHandlerDispatcher::handle);
         if (!index) {
             getLogger().error(
                 "Unable to resolve IPacketHandlerDispatcher::handle vtable slot; packet dispatch hook disabled"
@@ -616,15 +554,6 @@ PacketDispatchers& packetDispatchers() {
 
 void** dispatcherVtable(IPacketHandlerDispatcher const* dispatcher) {
     return *reinterpret_cast<void** const*>(dispatcher);
-}
-
-// Pausing every thread can catch one holding the heap lock, so the slot is swapped in place.
-void setVtableSlot(void** vtable, size_t index, void* function) {
-    auto* const slot = &vtable[index];
-    DWORD       protection{};
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &protection)) return;
-    std::atomic_ref(*slot).store(function, std::memory_order_release);
-    VirtualProtect(slot, sizeof(void*), protection, &protection);
 }
 
 struct ReadPacket {
@@ -719,7 +648,7 @@ void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
     std::unique_lock lock(dispatchers.mutex);
     if (vtable[*slotIndex] == detour) return;
     dispatchers.originals[vtable] = reinterpret_cast<PacketDispatchFn>(vtable[*slotIndex]);
-    setVtableSlot(vtable, *slotIndex, detour);
+    runtime::setVtableSlot(vtable, *slotIndex, detour);
 }
 
 void unwrapDispatchers() {
@@ -730,7 +659,7 @@ void unwrapDispatchers() {
     // A slot another mod has since taken keeps its chain.
     for (auto const& [vtable, original] : dispatchers.originals) {
         if (vtable[*slotIndex] == reinterpret_cast<void*>(&dispatchPacket)) {
-            setVtableSlot(vtable, *slotIndex, reinterpret_cast<void*>(original));
+            runtime::setVtableSlot(vtable, *slotIndex, reinterpret_cast<void*>(original));
         }
     }
 }
@@ -744,7 +673,7 @@ using PacketReadFn = Bedrock::Result<void>* (*)(Packet*,
 
 std::optional<size_t> packetReadSlot() {
     static std::optional<size_t> const slot = []() -> std::optional<size_t> {
-        auto const index = resolveVtableIndex(
+        auto const index = runtime::resolveVtableIndex(
             static_cast<Bedrock::Result<void> (Packet::*)(ReadOnlyBinaryStream&, cereal::ReflectionCtx const&)>(
                 &Packet::read
             )
@@ -800,7 +729,7 @@ void wrapReader(Packet const& packet) {
     std::unique_lock lock(readers.mutex);
     if (vtable[*slotIndex] == detour) return;
     readers.originals[vtable] = reinterpret_cast<PacketReadFn>(vtable[*slotIndex]);
-    setVtableSlot(vtable, *slotIndex, detour);
+    runtime::setVtableSlot(vtable, *slotIndex, detour);
 }
 
 void unwrapReaders() {
@@ -810,7 +739,7 @@ void unwrapReaders() {
     std::unique_lock lock(readers.mutex);
     for (auto const& [vtable, original] : readers.originals) {
         if (vtable[*slotIndex] == reinterpret_cast<void*>(&readPacket)) {
-            setVtableSlot(vtable, *slotIndex, reinterpret_cast<void*>(original));
+            runtime::setVtableSlot(vtable, *slotIndex, reinterpret_cast<void*>(original));
         }
     }
 }
