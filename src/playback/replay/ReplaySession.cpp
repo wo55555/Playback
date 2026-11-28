@@ -1105,10 +1105,11 @@ void ReplaySession::clearReplayData() {
     mStopRequested.store(false, std::memory_order_release);
     mRequestedSeekTick.store(-1, std::memory_order_release);
     integration::clearReplayClock();
-    mActive       = false;
-    mIsPaused     = false;
-    mWorldReady   = false;
-    mReplayFailed = false;
+    mActive                      = false;
+    mIsPaused                    = false;
+    mWorldReady                  = false;
+    mReplayFailed                = false;
+    mSkippedCustomPacketWarnings = 0;
     mInjectingPacket.store(nullptr, std::memory_order_release);
     mScreenPreview.reset();
     mRecordedScreens.clear();
@@ -3724,10 +3725,11 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mCompletedDimensionGeneration      = 0;
     mDimensionTransitionStartedAt      = {};
     mRequestedSeekTick.store(-1, std::memory_order_relaxed);
-    mReplayWorldJoined = false;
-    mWorldReady        = false;
-    mReplayFailed      = false;
-    mIsPaused          = true;
+    mReplayWorldJoined           = false;
+    mWorldReady                  = false;
+    mReplayFailed                = false;
+    mSkippedCustomPacketWarnings = 0;
+    mIsPaused                    = true;
     mStopRequested.store(false, std::memory_order_relaxed);
     mInjectingPacket.store(nullptr, std::memory_order_release);
     mChunkCompletionObserved.store(false, std::memory_order_release);
@@ -6820,6 +6822,19 @@ void ReplaySession::syncScreenPreviewAfterSeek() {
     else popReplayScreen();
 }
 
+void ReplaySession::warnSkippedCustomPacket(std::string_view reason) {
+    if (mSkippedCustomPacketWarnings >= MaxSkippedCustomPacketWarnings) return;
+    ++mSkippedCustomPacketWarnings;
+    if (mSkippedCustomPacketWarnings == MaxSkippedCustomPacketWarnings) {
+        getLogger().warn(
+            "Skipping replay custom runtime packet ({}); further occurrences in this session will be suppressed",
+            reason
+        );
+    } else {
+        getLogger().warn("Skipping replay custom runtime packet ({})", reason);
+    }
+}
+
 bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_view payload, bool recordedLocalPlayer) {
     if (isContainerScreenOpener(packetId) || packetId == MinecraftPacketIds::ContainerClose
         || packetId == MinecraftPacketIds::ShowModalForm || packetId == MinecraftPacketIds::ClientboundCloseScreen) {
@@ -6827,6 +6842,11 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     }
     // An older recording may still carry packets the recorder now ignores.
     if (describePacketLifecycle(packetId).lifecycle == PacketLifecycle::Ignore) return true;
+    // Registration handshakes belong only to the live peer connection and must not mutate PacketPeers during replay.
+    if (packetId == MinecraftPacketIds::LeviLaminaRuntimePacket
+        && playback::packet::isLeviLaminaRegisterPacket(payload)) {
+        return true;
+    }
     // The client registry is built once; the recorded table already went in at login in place of the local one.
     if (packetId == MinecraftPacketIds::ItemRegistryPacket
         && mRecordedItemRegistryApplied.load(std::memory_order_acquire)) {
@@ -6835,6 +6855,10 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
 
     auto packet = MinecraftPackets::createPacket(packetId);
     if (!packet || !mNetworkHandler || !packet->mHandler) {
+        if (packetId == MinecraftPacketIds::LeviLaminaRuntimePacket) {
+            warnSkippedCustomPacket("unable to create or bind handler");
+            return true;
+        }
         getLogger().error("Unable to create or bind replay game packet {}", static_cast<int>(packetId));
         return false;
     }
@@ -6849,6 +6873,10 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     bool const           readOk    = static_cast<bool>(packet->read(stream));
     bool const           completed = readOk && static_cast<bool>(stream.ensureReadCompleted());
     if (!readOk || !completed) {
+        if (packetId == MinecraftPacketIds::LeviLaminaRuntimePacket) {
+            warnSkippedCustomPacket("unable to read or deserialize payload");
+            return true;
+        }
         getLogger().error("Unable to read or deserialize replay game packet {}", static_cast<int>(packetId));
         return false;
     }

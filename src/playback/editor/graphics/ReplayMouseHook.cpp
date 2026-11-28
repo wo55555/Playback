@@ -601,8 +601,10 @@ bool hookReplayMouse(bool enable) {
         gInstalled.store(false, std::memory_order_release);
         if (!grabHookInstalled) grabHookInstalled = ReplayMouseGrabHook::hook() == 0;
         auto& eventBus      = ll::event::EventBus::getInstance();
-        gMouseInputListener = eventBus.emplaceListener<ll::event::MouseInputEvent>(&handleMouseInput);
-        gKeyInputListener   = eventBus.emplaceListener<ll::event::KeyInputEvent>(&handleKeyInput);
+        gMouseInputListener =
+            eventBus.emplaceListener<ll::event::MouseInputEvent>(&handleMouseInput, ll::event::EventPriority::Highest);
+        gKeyInputListener =
+            eventBus.emplaceListener<ll::event::KeyInputEvent>(&handleKeyInput, ll::event::EventPriority::Highest);
         if (grabHookInstalled && gMouseInputListener && gKeyInputListener) {
             gInstalled.store(true, std::memory_order_release);
             return true;
