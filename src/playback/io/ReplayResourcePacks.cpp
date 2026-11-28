@@ -1,7 +1,6 @@
 ﻿#include "ReplayResourcePacks.h"
 
 #include "playback/Playback.h"
-#include "playback/runtime/GameAddress.h"
 #include "playback/utils/PathUtils.h"
 
 #include "ll/api/service/TargetedBedrock.h"
@@ -76,10 +75,7 @@ std::filesystem::path fromUtf8(std::string_view text) {
 }
 
 std::filesystem::path fullPathOf(ResourceLocation const& location) {
-    static auto const getFullPath = runtime::gameMember<Core::PathBuffer<std::string> (ResourceLocation::*)() const>(
-        runtime::GameFunction::ResourceLocationGetFullPath
-    );
-    return fromUtf8((location.*getFullPath)().value);
+    return fromUtf8(location.getFullPath().value);
 }
 
 std::string toUtf8(std::filesystem::path const& path) {

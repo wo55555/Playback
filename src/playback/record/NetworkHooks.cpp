@@ -4,7 +4,6 @@
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/replay/ReplaySession.h"
-#include "playback/runtime/GameAddress.h"
 #include "playback/runtime/VtablePatch.h"
 
 #include "ll/api/memory/Hook.h"
@@ -440,13 +439,24 @@ LL_TYPE_INSTANCE_HOOK(
     Recorder::getInstance().recordLocalViewFrame(partialTick);
 }
 
+using PredictiveSoundFn = void (LevelSoundManager::*)(
+    IDimension&,
+    SoundEventIdentifier const&,
+    Vec3 const&,
+    Player*,
+    int,
+    ActorSoundIdentifier const&,
+    bool,
+    std::optional<Vec3> const&
+);
+
 // The client plays the local player's predicted sounds (hits, landing, strong attacks) itself, and the server sends
 // them to every other player only, so they never arrive as packets.
 LL_TYPE_INSTANCE_HOOK(
     PlaybackPredictedSoundHook,
     ll::memory::HookPriority::Normal,
     LevelSoundManager,
-    runtime::gameAddress(runtime::GameFunction::PlayPredictiveSynchronizedSound),
+    static_cast<PredictiveSoundFn>(&LevelSoundManager::playPredictiveSynchronizedSound),
     void,
     IDimension&                 dimension,
     SoundEventIdentifier const& soundEvent,

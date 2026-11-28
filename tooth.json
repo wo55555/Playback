@@ -22,7 +22,7 @@
       "label": "client",
       "platform": "win-x64",
       "dependencies": {
-        "github.com/LiteLDev/LeviLamina#client": "26.60.*"
+        "github.com/LiteLDev/LeviLamina#client": ">=26.60.10 <26.61.0"
       },
       "assets": [
         {

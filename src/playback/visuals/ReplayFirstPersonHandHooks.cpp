@@ -4,7 +4,6 @@
 #include "ReplayHandArm.h"
 #include "playback/Playback.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
-#include "playback/runtime/GameAddress.h"
 
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
@@ -95,20 +94,6 @@ struct HeightTracker {
 
 std::unique_ptr<HeightTracker> gHeights;
 
-// The SDK leaves HandAnimationState opaque: the hand's item, its hotbar slot (only tracked for the main hand), then
-// the current and previous arm heights.
-struct HandAnimation {
-    ItemStack item;
-    int       slot;
-    float     height;
-    float     oldHeight;
-};
-static_assert(sizeof(HandAnimation) == sizeof(ItemInHandRenderer::HandAnimationState));
-
-HandAnimation& handAnimation(ItemInHandRenderer& renderer, HandSlot hand) {
-    return reinterpret_cast<HandAnimation&>((*renderer.mHandAnimationState)[hand]);
-}
-
 // The native renderer follows the local player's items and arm height; the subject's are applied before each pass.
 void syncRenderer(ItemInHandRenderer& renderer, Player& subject) {
     auto const& carried = subject.getCarriedItem();
@@ -147,15 +132,15 @@ void syncRenderer(ItemInHandRenderer& renderer, Player& subject) {
     }
 
     // Old and current heights match so the native alpha cannot change the interpolated value.
-    auto& main     = handAnimation(renderer, HandSlot::Mainhand);
-    auto& off      = handAnimation(renderer, HandSlot::Offhand);
-    main.item      = state.main.item;
-    main.slot      = state.main.slot;
-    main.height    = mainHeight;
-    main.oldHeight = mainHeight;
-    off.item       = state.off.item;
-    off.height     = offHeight;
-    off.oldHeight  = offHeight;
+    auto& main           = (*renderer.mHandAnimationState)[HandSlot::Mainhand];
+    auto& off            = (*renderer.mHandAnimationState)[HandSlot::Offhand];
+    main.mItem           = state.main.item;
+    main.mSlot           = state.main.slot;
+    main.mHeight         = mainHeight;
+    main.mPreviousHeight = mainHeight;
+    off.mItem            = state.off.item;
+    off.mHeight          = offHeight;
+    off.mPreviousHeight  = offHeight;
 }
 
 // The game's view-bobbing setting; the hand bob follows it like the native first-person view does.
@@ -652,14 +637,9 @@ bool isOverlayCaller(void* returnAddress) {
     static uintptr_t const levelPrep =
         reinterpret_cast<uintptr_t>(ll::memory::resolveIdentifier(&InGamePlayScreen::$_renderLevelPrep));
     static uintptr_t const firstPersonObjects =
-        runtime::gameAddress(runtime::GameFunction::ShouldRenderFirstPersonObjects);
+        reinterpret_cast<uintptr_t>(ll::memory::resolveIdentifier(&InGamePlayScreen::$_shouldRenderFirstPersonObjects));
     auto const start = functionStart(returnAddress);
     return start != 0 && (start == levelPrep || start == firstPersonObjects);
-}
-
-bool isPlayerScoping(Player const& player) {
-    static auto const fn = runtime::gameMember<bool (Player::*)() const>(runtime::GameFunction::PlayerIsScoping);
-    return (player.*fn)();
 }
 
 // Follow mode parks the observer on the subject, so only the overlays are redirected; the render list and name tags
@@ -668,7 +648,7 @@ LL_TYPE_INSTANCE_HOOK(
     CameraTargetHook,
     ll::memory::HookPriority::High,
     ClientInstance,
-    runtime::gameAddress(runtime::GameFunction::GetCameraTargetActor),
+    &ClientInstance::$getCameraTargetActor,
     Actor*
 ) {
     auto* actor = origin();
@@ -679,7 +659,7 @@ LL_TYPE_INSTANCE_HOOK(
     // isScoping.
     // 26.51 no longer exports Player::isUsingItem; it reported a non-empty mItemInUse item.
     bool const usingItem = !subject->mItemInUse->mItem->isNull();
-    return !isPlayerScoping(*subject) && !usingItem ? subject : actor;
+    return !subject->isScoping() && !usingItem ? subject : actor;
 }
 
 // Vanilla darkens a sleeping player's screen with PlayerSleepFadeEffectSystem::Fade, which runs the registry-context
@@ -698,7 +678,7 @@ LL_TYPE_INSTANCE_HOOK(
     SleepVignetteHook,
     ll::memory::HookPriority::High,
     HudVignetteRenderer,
-    runtime::gameAddress(runtime::GameFunction::HudVignetteRender),
+    &HudVignetteRenderer::$render,
     void,
     MinecraftUIRenderContext& renderContext,
     IClientInstance&          client,
@@ -743,13 +723,13 @@ LL_TYPE_INSTANCE_HOOK(
     PlayerIsScopingHook,
     ll::memory::HookPriority::High,
     Player,
-    runtime::gameAddress(runtime::GameFunction::PlayerIsScoping),
+    &Player::isScoping,
     bool
 ) {
     bool const scoping = origin();
     if (!isLocalPlayer()) return scoping;
     auto* subject = subjectPlayer();
-    return scoping || !subject || subject == this ? scoping : isPlayerScoping(*subject);
+    return scoping || !subject || subject == this ? scoping : subject->isScoping();
 }
 
 // 26.51 inlines the portal and in-block overlays into $_renderTransparentFirstPerson3DObjects and reads the observer.
@@ -812,7 +792,7 @@ LL_TYPE_INSTANCE_HOOK(
     PortalDataHook,
     ll::memory::HookPriority::High,
     VanillaCameraAPI,
-    runtime::gameAddress(runtime::GameFunction::TryGetPortalData),
+    &VanillaCameraAPI::$tryGetPortalData,
     std::optional<IVanillaCameraAPI::PortalData>
 ) {
     auto       data   = origin();
@@ -883,7 +863,7 @@ LL_TYPE_STATIC_HOOK(
     OverlayEyeSampleHook,
     ll::memory::HookPriority::High,
     VanillaOffsetSystem,
-    runtime::gameAddress(runtime::GameFunction::GetCameraPosition),
+    &VanillaOffsetSystem::getCameraPosition,
     Vec3,
     Actor const& actor,
     float        alpha
@@ -910,7 +890,7 @@ LL_TYPE_INSTANCE_HOOK(
     OverlayOnFireHook,
     ll::memory::HookPriority::High,
     Actor,
-    runtime::gameAddress(runtime::GameFunction::ActorIsOnFire),
+    &Actor::$isOnFire,
     bool
 ) {
     if (gOverlaySample && this == gOverlayLocal) {

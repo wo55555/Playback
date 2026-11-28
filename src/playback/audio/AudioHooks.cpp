@@ -8,6 +8,8 @@
 #include "ll/api/io/Logger.h"
 #include "ll/api/memory/Hook.h"
 
+#include "mc/deps/audio/fmod/SoundSystemFMOD.h"
+
 #include <Windows.h>
 
 #include <algorithm>
@@ -25,19 +27,8 @@ namespace {
 using InitFn = int (*)(void* system, int maxChannels, unsigned flags, void* extra);
 using PlaySoundFn = int (*)(void* system, void* sound, void* group, bool paused, void** channel);
 
-// SoundSystemFMOD on 1.26.60.05.
-constexpr uintptr_t SoundSystemFmodVtableRva = 0xF333930;
-constexpr size_t    UpdateFloatVtableSlot    = 63;
-constexpr uintptr_t UpdateFloatRva           = 0x7A743B0;
-// Calls that would fight the export for the FMOD output while it runs NOSOUND_NRT.
-constexpr size_t    SetOutputDeviceVtableSlot = 4; // setDriver(guid match) + setOutput(AUTODETECT)
-constexpr uintptr_t SetOutputDeviceRva        = 0x7A6AF10;
-constexpr size_t    EnableVtableSlot          = 6; // mixerSuspend / mixerResume
-constexpr uintptr_t EnableRva                 = 0x7A6C060;
 // Ore UI stream pause: System::update once, then spins on Channel::getPosition.
-constexpr size_t    StreamPauseVtableSlot = 74;
-constexpr uintptr_t StreamPauseRva        = 0x7A77960;
-using StreamPauseFn                       = uint64_t (*)(void* soundSystem, uint64_t key);
+using StreamPauseFn = void (*)(void* soundSystem, uint64_t key);
 
 struct Hook {
     void*               target{};
@@ -109,9 +100,9 @@ void setOutputDeviceDetour(void* soundSystem, void const* deviceId) {
     reinterpret_cast<OrigSetOutputDeviceFn>(gSetOutputDeviceHook.original)(soundSystem, deviceId);
 }
 
-uint64_t streamPauseDetour(void* soundSystem, uint64_t key) {
-    if (gPolicy.skipStreamPauseWait && gPolicy.skipStreamPauseWait()) return 0;
-    return reinterpret_cast<StreamPauseFn>(gStreamPauseHook.original)(soundSystem, key);
+void streamPauseDetour(void* soundSystem, uint64_t key) {
+    if (gPolicy.skipStreamPauseWait && gPolicy.skipStreamPauseWait()) return;
+    reinterpret_cast<StreamPauseFn>(gStreamPauseHook.original)(soundSystem, key);
 }
 
 template <class Detour>
@@ -133,33 +124,6 @@ bool installHook(Hook& hook, Detour detour, char const* name) {
 template <class Detour>
 void removeHook(Hook& hook, Detour detour) {
     if (hook.installed && ll::memory::unhook(hook.target, ll::memory::toFuncPtr(detour))) hook.installed = false;
-}
-
-uintptr_t gameImageSize(uintptr_t base) {
-    auto const dos = reinterpret_cast<IMAGE_DOS_HEADER const*>(base);
-    auto const nt  = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + dos->e_lfanew);
-    return nt->OptionalHeader.SizeOfImage;
-}
-
-// The RVAs belong to one game build; the vtable slot must point at the function, otherwise this is another build.
-void* resolveSoundSystemSlot(size_t slotIndex, uintptr_t fnRva, char const* name) {
-    auto const      base    = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    auto const      size    = gameImageSize(base);
-    uintptr_t const slotRva = SoundSystemFmodVtableRva + slotIndex * sizeof(void*);
-    if (slotRva + sizeof(void*) > size || fnRva >= size) {
-        logger().warn("Export audio hooks: {} RVA is outside this game image", name);
-        return nullptr;
-    }
-    uintptr_t const slot = *reinterpret_cast<uintptr_t const*>(base + slotRva);
-    if (slot != base + fnRva) {
-        logger().warn(
-            "Export audio hooks: {} vtable slot mismatch (slot rva=0x{:X}); unsupported game build",
-            name,
-            slot - base
-        );
-        return nullptr;
-    }
-    return reinterpret_cast<void*>(slot);
 }
 
 } // namespace
@@ -189,11 +153,10 @@ bool install() {
     gUpdateHook.target = reinterpret_cast<void*>(GetProcAddress(fmod, "?update@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ"));
     gInitHook.target =
         reinterpret_cast<void*>(GetProcAddress(fmod, "?init@System@FMOD@@QEAA?AW4FMOD_RESULT@@HIPEAX@Z"));
-    gUpdateFloatHook.target = resolveSoundSystemSlot(UpdateFloatVtableSlot, UpdateFloatRva, "update(float)");
-    gEnableHook.target      = resolveSoundSystemSlot(EnableVtableSlot, EnableRva, "enable");
-    gSetOutputDeviceHook.target =
-        resolveSoundSystemSlot(SetOutputDeviceVtableSlot, SetOutputDeviceRva, "setOutputDevice");
-    gStreamPauseHook.target = resolveSoundSystemSlot(StreamPauseVtableSlot, StreamPauseRva, "stream pause");
+    gUpdateFloatHook.target     = ll::memory::resolveIdentifier(&SoundSystemFMOD::$update);
+    gEnableHook.target          = ll::memory::resolveIdentifier(&SoundSystemFMOD::$enable);
+    gSetOutputDeviceHook.target = ll::memory::resolveIdentifier(&SoundSystemFMOD::$setOutputDevice);
+    gStreamPauseHook.target     = ll::memory::resolveIdentifier(&SoundSystemFMOD::$pauseRawUISoundStream);
 
     gPlaySoundHook.target = reinterpret_cast<void*>(GetProcAddress(
         fmod,

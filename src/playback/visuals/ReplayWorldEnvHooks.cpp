@@ -1,7 +1,6 @@
 ﻿#include "ReplayWorldEnvHooks.h"
 
 #include "playback/Playback.h"
-#include "playback/runtime/GameAddress.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/gui/screens/ScreenContext.h"
@@ -65,11 +64,7 @@ thread_local Biome const* tRainFallbackBiome = nullptr;
     if (auto const* forest = registry.lookupByName("forest"); forest && forest->mRain) {
         return forest;
     }
-    static auto const getBiomesInDimensionFn =
-        runtime::gameMember<std::vector<Biome const*> (BiomeRegistry::*)(DimensionType) const>(
-            runtime::GameFunction::BiomeRegistryGetBiomesInDimension
-        );
-    for (auto const* biome : (registry.*getBiomesInDimensionFn)(DimensionType{0})) {
+    for (auto const* biome : registry.getBiomesInDimension(DimensionType{0})) {
         if (biome && biome->mRain) return biome;
     }
     return nullptr;
@@ -109,7 +104,7 @@ LL_TYPE_INSTANCE_HOOK(
     WeatherTickHook,
     ll::memory::HookPriority::Normal,
     Weather,
-    runtime::gameAddress(runtime::GameFunction::WeatherTick),
+    &Weather::tick,
     void
 ) {
     origin();
@@ -130,18 +125,14 @@ LL_TYPE_INSTANCE_HOOK(
 LL_STATIC_HOOK(
     WeatherGetTopSnowBlockPosHook,
     ll::memory::HookPriority::Normal,
-    runtime::gameAddress(runtime::GameFunction::WeatherGetTopSnowBlockPos),
+    &WeatherHelpers::getTopSnowBlockPos,
     ::BlockPos const,
     ::BlockSource&    region,
     ::BlockPos const& pos
 ) {
     if (gActive.load(std::memory_order_acquire) && activeWeatherMode() == ReplayWeatherMode::Snow) {
         if (auto* chunk = region.getChunkAt(pos)) {
-            static auto const getTopRainBlockPosFn =
-                runtime::gameMember<BlockPos const (LevelChunk::*)(ChunkBlockPos const&)>(
-                    runtime::GameFunction::LevelChunkGetTopRainBlockPos
-                );
-            return (chunk->*getTopRainBlockPosFn)(ChunkBlockPos{pos, region.getMinHeight()});
+            return chunk->getTopRainBlockPos(ChunkBlockPos{pos, region.getMinHeight()});
         }
     }
     return origin(region, pos);
@@ -186,7 +177,7 @@ LL_TYPE_INSTANCE_HOOK(
     LevelRendererPlayerTickRainHook,
     ll::memory::HookPriority::Normal,
     LevelRendererPlayer,
-    runtime::gameAddress(runtime::GameFunction::LevelRendererPlayerTickRain),
+    &LevelRendererPlayer::$tickRain,
     void
 ) {
     if (!gActive.load(std::memory_order_acquire)) {

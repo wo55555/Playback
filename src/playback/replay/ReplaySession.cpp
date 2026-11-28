@@ -381,6 +381,7 @@ void lockReplayWorldRules(GameRules& gameRules) {
         bool*,
         GameRule::ValidationError*
     )>(runtime::GameFunction::GameRulesSetGameRule);
+    if (!setGameRuleFn) return;
     auto&             rulesVec      = *gameRules.mGameRules;
     for (auto const index : {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
         if (auto const idx = static_cast<size_t>(index); idx < rulesVec.size()) {
@@ -429,14 +430,6 @@ void pinReplayEntityHeadRotation(Actor& actor, float headYaw, float bodyYaw) {
     }
 }
 
-void updateAttribute(AttributeData const& data, AttributeInstanceRef instance, AttributeModificationContext& context) {
-    static auto const update =
-        runtime::gameFunction<void (*)(AttributeData const&, AttributeInstanceRef, AttributeModificationContext&)>(
-            runtime::GameFunction::UpdateAttribute
-        );
-    update(data, instance, context);
-}
-
 // The attributes the HUD draws: hearts, absorption, hunger, saturation and the experience bar.
 std::array<Attribute const*, 6> hudAttributes() {
     return {
@@ -468,7 +461,7 @@ void mirrorRecordedAttributes(Player& observer, UpdateAttributesPacket& packet) 
         if (*data.mName == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
         auto instance = attributes.getMutableInstance(Attribute::getByName(*data.mName));
         if (!instance.mPtr) continue;
-        updateAttribute(data, instance, context);
+        BaseAttributeMap::updateAttribute(data, instance, context);
     }
 }
 
@@ -493,13 +486,8 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     auto& attributes = *observer.getAttributes();
     auto  instance   = attributes.getMutableInstance(attribute);
     if (!instance.mPtr) return;
-    static auto const construct = runtime::gameFunction<void* (*)(void*, AttributeInstance const&)>(
-        runtime::GameFunction::AttributeDataConstructor
-    );
-    static auto const destroy = runtime::gameFunction<void (*)(void*)>(runtime::GameFunction::AttributeDataDestructor);
-    alignas(AttributeData) std::byte storage[sizeof(AttributeData)];
     // Built from the live instance so the modifiers stay; only the values are replaced.
-    auto& data            = *static_cast<AttributeData*>(construct(storage, *instance.mPtr));
+    AttributeData data(*instance.mPtr);
     data.mCurrentValue    = value.current;
     data.mMinValue        = value.min;
     data.mMaxValue        = value.max;
@@ -509,8 +497,7 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     if (value.name == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
     AttributeModificationContext context{};
     context.mAttributeMap = &attributes;
-    updateAttribute(data, instance, context);
-    destroy(&data);
+    BaseAttributeMap::updateAttribute(data, instance, context);
 }
 
 // While another player's HUD is shown, the recorder's attribute updates are kept for the restore instead of applied.
@@ -931,6 +918,7 @@ ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, Block
         runtime::gameMember<ItemStack (NetworkItemStackDescriptor::*)(BlockPalette const&) const>(
             runtime::GameFunction::NetworkItemStackDescriptorGetItemStack
         );
+    if (!getItemStack) return {};
     return (descriptor.*getItemStack)(palette);
 }
 
@@ -7444,10 +7432,6 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     }
 
     if (packetId == MinecraftPacketIds::MapData && mReplayPlayer) {
-        static auto const applyToMap =
-            runtime::gameMember<void (ClientboundMapItemDataPacketPayload::*)(MapItemSavedData&, bool) const>(
-                runtime::GameFunction::MapDataApplyToMap
-            );
         auto& map   = static_cast<ClientboundMapItemDataPacket&>(*packet);
         auto& level = mReplayPlayer->getLevel();
         if (!map.mMapPixels->empty()) {
@@ -7463,7 +7447,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                         static_cast<int>(map.mScale)
                     );
                 }
-                if (saved->mPixels->empty()) (map.*applyToMap)(*saved, false);
+                if (saved->mPixels->empty()) map.applyToMap(*saved, false);
             }
         }
     }
@@ -7993,9 +7977,7 @@ void ReplaySession::onLevelJoined(Player& player) {
 
     auto& level = player.getLevel();
     lockReplayWorldRules(level.getGameRules());
-    static auto const setDaylightCycleFn =
-        runtime::gameMember<void (LevelData::*)(DaylightCycle)>(runtime::GameFunction::LevelDataSetDaylightCycle);
-    (level.getLevelData().*setDaylightCycleFn)(DaylightCycle::LockTime);
+    level.getLevelData().setDaylightCycle(DaylightCycle::LockTime);
     visuals::setReplayWorldEnvActive(true);
     enforceReplayWorldTime();
 

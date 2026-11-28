@@ -39,7 +39,7 @@ option("target_type")
     set_values("client")
 option_end()
 
-add_requires("levilamina 26.60.*", {configs = {target_type = get_config("target_type")}})
+add_requires("levilamina >=26.60.10 <26.61.0", {configs = {target_type = get_config("target_type")}})
 
 add_requires("levibuildscript")
 

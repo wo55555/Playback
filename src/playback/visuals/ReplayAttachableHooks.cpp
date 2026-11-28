@@ -1,7 +1,6 @@
 #include "ReplayAttachableHooks.h"
 
 #include "playback/Playback.h"
-#include "playback/runtime/GameAddress.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/model/models/DataDrivenModel.h"
@@ -234,7 +233,7 @@ LL_TYPE_INSTANCE_HOOK(
     AttachableBoneBindingHook,
     ll::memory::HookPriority::Normal,
     DataDrivenModel,
-    runtime::gameAddress(runtime::GameFunction::DataDrivenModelSetupAttachableNoChecks),
+    &DataDrivenModel::setupAttachableNoChecks,
     void,
     ItemStack const&           itemInstance,
     AttachableSlotIndex const& attachableSlotIndex,

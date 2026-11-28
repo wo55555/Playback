@@ -11,7 +11,6 @@
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/record/Recorder.h"
 #include "playback/replay/ReplaySession.h"
-#include "playback/runtime/GameAddress.h"
 #include "playback/screen/RecordDialogs.h"
 
 #include "ll/api/memory/Hook.h"
@@ -147,7 +146,7 @@ LL_TYPE_INSTANCE_HOOK(
     PlaybackClientRealTickHook,
     ll::memory::HookPriority::Normal,
     ClientInstance,
-    gameAddress(GameFunction::ClientOnTick),
+    &ClientInstance::$onTick,
     void,
     int nTick,
     int maxTick
@@ -176,15 +175,14 @@ LL_TYPE_INSTANCE_HOOK(
     // The ticks stay owed until the game has made the call once.
     if (auto* const target = gOfflineRealTickTarget.load(std::memory_order_acquire)) {
         if (int const owed = gOfflineRealTicksOwed.exchange(0, std::memory_order_acq_rel); owed > 0) {
-            // The SDK does not export the function, so the call goes through its address like the hook.
-            auto const onTick = gameFunction<void (*)(ClientInstance*, int, int)>(GameFunction::ClientOnTick);
-            tOfflineRealTick  = true;
+            // The hook lets calls pass through when tOfflineRealTick is set.
+            tOfflineRealTick = true;
             for (int index = 0; index < owed; ++index) {
                 // The held item's sway runs on a timer each of those ticks moves by the real time since the last.
                 if (auto* const hand = getItemInHandRenderer()) {
                     hand->mLastTime = std::chrono::steady_clock::now() - std::chrono::milliseconds{50};
                 }
-                onTick(target, index, owed);
+                target->$onTick(index, owed);
             }
             tOfflineRealTick = false;
         }

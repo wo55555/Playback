@@ -4,7 +4,6 @@
 #include "ReplayHudVisibility.h"
 #include "playback/Playback.h"
 #include "playback/replay/ReplaySession.h"
-#include "playback/runtime/GameAddress.h"
 #include "playback/runtime/VtablePatch.h"
 
 #include "ll/api/event/EventBus.h"
@@ -135,7 +134,7 @@ LL_TYPE_INSTANCE_HOOK(
     HudShowSurvivalUiHook,
     ll::memory::HookPriority::High,
     HudScreenController,
-    runtime::gameAddress(runtime::GameFunction::HudShowSurvivalUi),
+    &HudScreenController::_showSurvivalUI,
     bool
 ) {
     bool const value = origin();

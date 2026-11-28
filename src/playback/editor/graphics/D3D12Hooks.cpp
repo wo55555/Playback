@@ -222,7 +222,7 @@ LL_TYPE_INSTANCE_HOOK(
     RendererFlipHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d12::RendererContextD3D12,
-    runtime::gameAddress(runtime::GameFunction::BgfxD3D12Flip),
+    &bgfx::d3d12::RendererContextD3D12::$flip,
     void
 ) {
     ActiveDetour    activeDetour;
@@ -260,7 +260,7 @@ LL_TYPE_INSTANCE_HOOK(
     RendererFlipD3D11Hook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    runtime::gameAddress(runtime::GameFunction::BgfxD3D11Flip),
+    &bgfx::d3d11::RendererContextD3D11::$flip,
     void
 ) {
     ActiveDetour    activeDetour;
@@ -375,7 +375,7 @@ LL_TYPE_INSTANCE_HOOK(
     RendererD3D11PreResetHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    runtime::gameAddress(runtime::GameFunction::BgfxD3D11PreReset),
+    &bgfx::d3d11::RendererContextD3D11::preReset,
     void
 ) {
     ActiveRendererInitDetour activeDetour;
@@ -389,7 +389,7 @@ LL_TYPE_INSTANCE_HOOK(
     RendererD3D11PostResetHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    runtime::gameAddress(runtime::GameFunction::BgfxD3D11PostReset),
+    &bgfx::d3d11::RendererContextD3D11::postReset,
     void
 ) {
     ActiveRendererInitDetour activeDetour;
@@ -415,7 +415,7 @@ LL_TYPE_INSTANCE_HOOK(
     BgfxInitFinalizeHook,
     ll::memory::HookPriority::Highest,
     bgfx::Context,
-    runtime::gameAddress(runtime::GameFunction::BgfxContextInitFinalize),
+    &bgfx::Context::_initFinalize,
     bool
 ) {
     ActiveRendererInitDetour activeDetour;
