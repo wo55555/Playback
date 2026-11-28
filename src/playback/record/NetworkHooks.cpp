@@ -59,6 +59,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace playback::record {
@@ -572,6 +573,7 @@ std::optional<size_t> packetDispatchSlot() {
 struct PacketDispatchers {
     std::shared_mutex                            mutex;
     std::unordered_map<void**, PacketDispatchFn> originals;
+    std::unordered_set<void**>                   activeWrapped;
 };
 
 PacketDispatchers& packetDispatchers() {
@@ -616,13 +618,22 @@ void dispatchPacket(
         original(dispatcher, source, callback, packet);
         return;
     }
+    auto ensureCustomPayload = [&] {
+        if (packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket && payload.empty()) {
+            PlaybackBuffer buffer;
+            packet->write(buffer);
+            payload = std::move(buffer.mBuffer);
+        }
+    };
     if (auto& replaySession = ReplaySession::getInstance(); replaySession.isIsolatingReplayWorld()) {
         // Post-join integrated-server custom runtime packets are dropped so loaded mods cannot alter the replay world,
         // while keeping LeviLamina's own registration handshake intact.
         if (packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket
-            && !replaySession.isInjectingPacket(packet.get()) && replaySession.hasJoinedReplayWorld()
-            && !playback::packet::isLeviLaminaRegisterPacket(payload)) {
-            return;
+            && !replaySession.isInjectingPacket(packet.get()) && replaySession.hasJoinedReplayWorld()) {
+            ensureCustomPayload();
+            if (!playback::packet::isLeviLaminaRegisterPacket(payload)) {
+                return;
+            }
         }
         // The server's own table carries the data-driven item versions and components (icons) that a table rebuilt
         // from the client registry loses. The client builds its registry from the first table only, so during replay
@@ -641,6 +652,7 @@ void dispatchPacket(
     }
     auto const received = packet;
     auto&      recorder = Recorder::getInstance();
+    ensureCustomPayload();
     if (received->getId() != MinecraftPacketIds::LeviLaminaRuntimePacket
         || (!playback::packet::isLeviLaminaRegisterPacket(payload)
             && !playback::packet::isIgnoredCustomPacket(payload))) {
@@ -661,8 +673,9 @@ void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
     if (std::atomic_ref(vtable[*slotIndex]).load(std::memory_order_acquire) == detour) return;
     auto&            dispatchers = packetDispatchers();
     std::unique_lock lock(dispatchers.mutex);
-    if (vtable[*slotIndex] == detour) return;
-    dispatchers.originals[vtable] = reinterpret_cast<PacketDispatchFn>(vtable[*slotIndex]);
+    if (vtable[*slotIndex] == detour || dispatchers.activeWrapped.contains(vtable)) return;
+    dispatchers.originals.try_emplace(vtable, reinterpret_cast<PacketDispatchFn>(vtable[*slotIndex]));
+    dispatchers.activeWrapped.insert(vtable);
     runtime::setVtableSlot(vtable, *slotIndex, detour);
 }
 
@@ -675,6 +688,7 @@ void unwrapDispatchers() {
     for (auto const& [vtable, original] : dispatchers.originals) {
         if (vtable[*slotIndex] == reinterpret_cast<void*>(&dispatchPacket)) {
             runtime::setVtableSlot(vtable, *slotIndex, reinterpret_cast<void*>(original));
+            dispatchers.activeWrapped.erase(vtable);
         }
     }
 }
@@ -696,6 +710,9 @@ LL_TYPE_INSTANCE_HOOK(
     if (result) {
         gReadPacket.packet = this;
         gReadPacket.bytes.assign(stream.mView.data() + begin, stream.mReadPointer - begin);
+    } else {
+        gReadPacket.packet = nullptr;
+        gReadPacket.bytes.clear();
     }
     return result;
 }

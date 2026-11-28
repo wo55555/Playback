@@ -37,9 +37,12 @@
 #include "mc/network/packet/AnimatePacket.h"
 #include "mc/network/packet/BlockActorDataPacket.h"
 #include "mc/network/packet/BlockEventPacket.h"
+#include "mc/network/packet/BossEventPacket.h"
 #include "mc/network/packet/ChangeDimensionPacket.h"
 #include "mc/network/packet/ClientboundMapItemDataPacket.h"
 #include "mc/network/packet/DimensionDataPacket.h"
+#include "mc/network/packet/EmoteListPacket.h"
+#include "mc/network/packet/EmotePacket.h"
 #include "mc/network/packet/GameRulesChangedPacket.h"
 #include "mc/network/packet/InventorySlotPacket.h"
 #include "mc/network/packet/ItemData.h"
@@ -50,22 +53,31 @@
 #include "mc/network/packet/MobArmorEquipmentPacket.h"
 #include "mc/network/packet/MobEffectPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
+#include "mc/network/packet/MotionPredictionHintsPacket.h"
+#include "mc/network/packet/MovementEffectPacket.h"
 #include "mc/network/packet/PlayerActionPacket.h"
 #include "mc/network/packet/PlayerHotbarPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
 #include "mc/network/packet/PlayerListPacketType.h"
+#include "mc/network/packet/PlayerLocationPacket.h"
 #include "mc/network/packet/PlayerSkinPacket.h"
+#include "mc/network/packet/PlayerUpdateEntityOverridesPacket.h"
 #include "mc/network/packet/RemoveActorPacket.h"
+#include "mc/network/packet/RespawnPacket.h"
 #include "mc/network/packet/ScorePacketInfo.h"
+#include "mc/network/packet/ScoreboardIdentityPacketInfo.h"
 #include "mc/network/packet/SetActorDataPacket.h"
 #include "mc/network/packet/SetActorLinkPacket.h"
 #include "mc/network/packet/SetActorMotionPacket.h"
 #include "mc/network/packet/SetDisplayObjectivePacket.h"
 #include "mc/network/packet/SetScorePacket.h"
+#include "mc/network/packet/SetScoreboardIdentityPacket.h"
 #include "mc/network/packet/SetSpawnPositionPacket.h"
 #include "mc/network/packet/SetTimePacket.h"
+#include "mc/network/packet/SpawnParticleEffectPacket.h"
 #include "mc/network/packet/SubChunkPacket.h"
 #include "mc/network/packet/TakeItemActorPacket.h"
+#include "mc/network/packet/UpdateAbilitiesPacket.h"
 #include "mc/network/packet/UpdateAttributesPacket.h"
 #include "mc/network/packet/UpdateBlockPacket.h"
 #include "mc/network/packet/UpdateBlockSyncedPacket.h"
@@ -353,6 +365,18 @@ bool packetMayReferenceRecordedPlayer(MinecraftPacketIds packetId) {
     case MinecraftPacketIds::PlayerAction:
     case MinecraftPacketIds::LevelSoundEvent:
     case MinecraftPacketIds::UpdatePlayerGameType:
+    case MinecraftPacketIds::UpdateAbilitiesPacket:
+    case MinecraftPacketIds::Emote:
+    case MinecraftPacketIds::EmoteList:
+    case MinecraftPacketIds::Respawn:
+    case MinecraftPacketIds::PlayerUpdateEntityOverridesPacket:
+    case MinecraftPacketIds::PlayerLocation:
+    case MinecraftPacketIds::MovementEffect:
+    case MinecraftPacketIds::MotionPredictionHints:
+    case MinecraftPacketIds::SpawnParticleEffect:
+    case MinecraftPacketIds::BossEvent:
+    case MinecraftPacketIds::SetScore:
+    case MinecraftPacketIds::SetScoreboardIdentity:
         return true;
     default:
         return false;
@@ -390,6 +414,8 @@ bool referencesRecordedPlayer(
             return unique(entry.mId) || *entry.mUUID == sourceUuid;
         });
     }
+    case MinecraftPacketIds::PlayerSkin:
+        return *static_cast<PlayerSkinPacket const&>(packet).mUUID == sourceUuid;
     case MinecraftPacketIds::RemoveActor:
         return unique(static_cast<RemoveActorPacket const&>(packet).mEntityId);
     case MinecraftPacketIds::TakeItemActor: {
@@ -426,6 +452,45 @@ bool referencesRecordedPlayer(
         return unique(static_cast<LevelSoundEventPacket const&>(packet).mActor);
     case MinecraftPacketIds::UpdatePlayerGameType:
         return unique(static_cast<UpdatePlayerGameTypePacket const&>(packet).mTargetPlayer);
+    case MinecraftPacketIds::UpdateAbilitiesPacket:
+        return unique(*static_cast<UpdateAbilitiesPacket const&>(packet).mData->mTargetPlayer);
+    case MinecraftPacketIds::Emote:
+        return runtime(static_cast<EmotePacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::EmoteList:
+        return runtime(static_cast<EmoteListPacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::Respawn:
+        return runtime(static_cast<RespawnPacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::PlayerUpdateEntityOverridesPacket:
+        return unique(static_cast<PlayerUpdateEntityOverridesPacket const&>(packet).mId);
+    case MinecraftPacketIds::PlayerLocation:
+        return unique(static_cast<PlayerLocationPacket const&>(packet).mId);
+    case MinecraftPacketIds::MovementEffect:
+        return runtime(static_cast<MovementEffectPacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::MotionPredictionHints:
+        return runtime(static_cast<MotionPredictionHintsPacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::SpawnParticleEffect:
+        return unique(static_cast<SpawnParticleEffectPacket const&>(packet).mActorId);
+    case MinecraftPacketIds::BossEvent:
+        return unique(static_cast<BossEventPacket const&>(packet).mBossID);
+    case MinecraftPacketIds::SetScore: {
+        auto const& scoreInfo = *static_cast<SetScorePacket const&>(packet).mScoreInfo;
+        return std::any_of(scoreInfo.begin(), scoreInfo.end(), [&](auto const& info) {
+            if (info.mIdentityType == IdentityDefinition::Type::Player) {
+                return info.mPlayerId->mActorUniqueId == sourceUniqueId.rawID;
+            }
+            if (info.mIdentityType == IdentityDefinition::Type::Entity) {
+                return unique(info.mEntityId);
+            }
+            return false;
+        });
+    }
+    case MinecraftPacketIds::SetScoreboardIdentity: {
+        auto const& identity = static_cast<SetScoreboardIdentityPacket const&>(packet);
+        if (identity.mType != ScoreboardIdentityPacketType::Update) return false;
+        return std::any_of(identity.mIdentityInfo->begin(), identity.mIdentityInfo->end(), [&](auto const& info) {
+            return info.mPlayerId->mActorUniqueId == sourceUniqueId.rawID;
+        });
+    }
     default:
         return true;
     }
@@ -451,20 +516,23 @@ bool remapRecordedPlayerReferences(
         return changed;
     }
     case MinecraftPacketIds::AddPlayer: {
-        auto& addPlayer = static_cast<AddPlayerPacket&>(packet);
-        bool  changed   = addPlayer.mEntityId->rawID == sourceUniqueId.rawID
-                    || addPlayer.mRuntimeId->rawID == sourceRuntimeId.rawID || *addPlayer.mUuid == sourceUuid;
+        auto&      addPlayer        = static_cast<AddPlayerPacket&>(packet);
+        bool const isRecordedPlayer = addPlayer.mEntityId->rawID == sourceUniqueId.rawID
+                                   || addPlayer.mRuntimeId->rawID == sourceRuntimeId.rawID
+                                   || *addPlayer.mUuid == sourceUuid;
+        bool linksChanged = false;
         for (auto& link : *addPlayer.mLinks) {
-            changed |= remapUniqueId(link.A, sourceUniqueId, targetUniqueId);
-            changed |= remapUniqueId(link.B, sourceUniqueId, targetUniqueId);
+            linksChanged |= remapUniqueId(link.A, sourceUniqueId, targetUniqueId);
+            linksChanged |= remapUniqueId(link.B, sourceUniqueId, targetUniqueId);
         }
-        if (!changed) return false;
-        addPlayer.mUuid      = targetUuid;
-        addPlayer.mEntityId  = targetUniqueId;
-        addPlayer.mRuntimeId = targetRuntimeId;
-        addPlayer.mPlatformOnlineId->clear();
-        addPlayer.mDeviceId->clear();
-        return true;
+        if (isRecordedPlayer) {
+            addPlayer.mUuid      = targetUuid;
+            addPlayer.mEntityId  = targetUniqueId;
+            addPlayer.mRuntimeId = targetRuntimeId;
+            addPlayer.mPlatformOnlineId->clear();
+            addPlayer.mDeviceId->clear();
+        }
+        return isRecordedPlayer || linksChanged;
     }
     case MinecraftPacketIds::PlayerList: {
         bool  changed    = false;
@@ -541,6 +609,70 @@ bool remapRecordedPlayerReferences(
             sourceUniqueId,
             targetUniqueId
         );
+    case MinecraftPacketIds::UpdateAbilitiesPacket:
+        return remapUniqueId(
+            *static_cast<UpdateAbilitiesPacket&>(packet).mData->mTargetPlayer,
+            sourceUniqueId,
+            targetUniqueId
+        );
+    case MinecraftPacketIds::Emote: {
+        auto& emote = static_cast<EmotePacket&>(packet);
+        if (!remapRuntimeId(emote.mRuntimeId, sourceRuntimeId, targetRuntimeId)) return false;
+        emote.mXuid->clear();
+        emote.mPlatformId->clear();
+        return true;
+    }
+    case MinecraftPacketIds::EmoteList:
+        return remapRuntimeId(static_cast<EmoteListPacket&>(packet).mRuntimeId, sourceRuntimeId, targetRuntimeId);
+    case MinecraftPacketIds::Respawn:
+        return remapRuntimeId(static_cast<RespawnPacket&>(packet).mRuntimeId, sourceRuntimeId, targetRuntimeId);
+    case MinecraftPacketIds::PlayerUpdateEntityOverridesPacket:
+        return remapUniqueId(
+            static_cast<PlayerUpdateEntityOverridesPacket&>(packet).mId,
+            sourceUniqueId,
+            targetUniqueId
+        );
+    case MinecraftPacketIds::PlayerLocation:
+        return remapUniqueId(static_cast<PlayerLocationPacket&>(packet).mId, sourceUniqueId, targetUniqueId);
+    case MinecraftPacketIds::MovementEffect:
+        return remapRuntimeId(static_cast<MovementEffectPacket&>(packet).mRuntimeId, sourceRuntimeId, targetRuntimeId);
+    case MinecraftPacketIds::MotionPredictionHints:
+        return remapRuntimeId(
+            static_cast<MotionPredictionHintsPacket&>(packet).mRuntimeId,
+            sourceRuntimeId,
+            targetRuntimeId
+        );
+    case MinecraftPacketIds::SpawnParticleEffect:
+        return remapUniqueId(static_cast<SpawnParticleEffectPacket&>(packet).mActorId, sourceUniqueId, targetUniqueId);
+    case MinecraftPacketIds::BossEvent:
+        return remapUniqueId(static_cast<BossEventPacket&>(packet).mBossID, sourceUniqueId, targetUniqueId);
+    case MinecraftPacketIds::SetScore: {
+        auto& setScore = static_cast<SetScorePacket&>(packet);
+        bool  changed  = false;
+        for (auto& info : *setScore.mScoreInfo) {
+            if (info.mIdentityType == IdentityDefinition::Type::Player) {
+                if (info.mPlayerId->mActorUniqueId == sourceUniqueId.rawID) {
+                    info.mPlayerId->mActorUniqueId = targetUniqueId.rawID;
+                    changed                        = true;
+                }
+            } else if (info.mIdentityType == IdentityDefinition::Type::Entity) {
+                changed |= remapUniqueId(info.mEntityId, sourceUniqueId, targetUniqueId);
+            }
+        }
+        return changed;
+    }
+    case MinecraftPacketIds::SetScoreboardIdentity: {
+        auto& identity = static_cast<SetScoreboardIdentityPacket&>(packet);
+        if (identity.mType != ScoreboardIdentityPacketType::Update) return false;
+        bool changed = false;
+        for (auto& info : *identity.mIdentityInfo) {
+            if (info.mPlayerId->mActorUniqueId == sourceUniqueId.rawID) {
+                info.mPlayerId->mActorUniqueId = targetUniqueId.rawID;
+                changed                        = true;
+            }
+        }
+        return changed;
+    }
     default:
         return false;
     }
@@ -3771,7 +3903,13 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
             )) {
             auto                 remappedPacket = MinecraftPackets::createPacket(packetId);
             ReadOnlyBinaryStream input(stream.mBuffer, false);
-            if (!remappedPacket || !remappedPacket->read(input) || !input.ensureReadCompleted()) {
+            bool                 readOk = false;
+            if (remappedPacket) {
+                remappedPacket->setSerializationMode(packet.getSerializationMode());
+                readOk = static_cast<bool>(remappedPacket->read(input));
+            }
+            bool const completed = static_cast<bool>(input.ensureReadCompleted());
+            if (!remappedPacket || !readOk || !completed) {
                 getLogger().warn("Unable to decode {} for recorded-player ID remapping", packet.getName());
             } else {
                 if (remapRecordedPlayerReferences(

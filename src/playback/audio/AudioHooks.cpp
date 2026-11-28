@@ -233,7 +233,10 @@ bool install() {
         installHook(gStreamPauseHook, &streamPauseDetour, "stream pause"),
     };
     bool const complete = std::ranges::all_of(installed, std::identity{});
-    if (!complete) logger().warn("Export audio hooks: incomplete; audio export disabled");
+    if (!complete) {
+        logger().warn("Export audio hooks: incomplete; audio export disabled");
+        uninstall();
+    }
     return complete;
 }
 
