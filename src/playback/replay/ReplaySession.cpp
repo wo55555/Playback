@@ -1108,7 +1108,8 @@ void ReplaySession::clearReplayData() {
     mStopRequested.store(false, std::memory_order_release);
     mRequestedSeekTick.store(-1, std::memory_order_release);
     integration::clearReplayClock();
-    mActive                      = false;
+    mActive.store(false, std::memory_order_release);
+    mAllowedServerSubTicks.store(0, std::memory_order_release);
     mIsPaused                    = false;
     mWorldReady                  = false;
     mReplayFailed                = false;
@@ -1177,6 +1178,7 @@ void ReplaySession::clearReplayData() {
     mLoadedWithServerResourcePacksDisabled = false;
     visuals::setReplayWorldEnvActive(false);
     mPendingReplayDimension.reset();
+    mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();
     if (mDimensionTransitionRequest) {
         mDimensionTransitionRequest->status.store(DimensionTransitionStatus::Cancelled, std::memory_order_release);
@@ -2668,6 +2670,7 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
     auto*      syncSequenceCounter = &mObserverServerSyncSequence;
     Vec3 const serverPosition{feetPosition.x, feetPosition.y - kServerEyeHeight, feetPosition.z};
     mObserverServerPositionDirty = false;
+    allowServerSubTicks(2);
     ll::thread::ServerThreadExecutor::getDefault().execute([playerUuid,
                                                             replayLevelId,
                                                             serverPosition,
@@ -3613,6 +3616,7 @@ void ReplaySession::updateControlPlane() {
                 )) {
                 mPendingSnapshotApply.reset();
                 mPendingReplayDimension.reset();
+                mDimensionTransitionPending.store(false, std::memory_order_release);
                 mDimensionTransitionRequest.reset();
                 mDimensionTransitionStartedAt      = {};
                 mDimensionTransitionSettledUpdates = 0;
@@ -3725,6 +3729,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mPlaybackTickAccumulator   = 0.0f;
     mReplayTime.reset();
     mPendingReplayDimension.reset();
+    mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();
     mDimensionTransitionRequest.reset();
     mDimensionTransitionSettledUpdates = 0;
@@ -3732,7 +3737,8 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mCompletedDimensionGeneration      = 0;
     mDimensionTransitionStartedAt      = {};
     mRequestedSeekTick.store(-1, std::memory_order_relaxed);
-    mReplayWorldJoined           = false;
+    mReplayWorldJoined.store(false, std::memory_order_release);
+    mAllowedServerSubTicks.store(0, std::memory_order_release);
     mWorldReady                  = false;
     mReplayFailed                = false;
     mSkippedCustomPacketWarnings = 0;
@@ -4460,6 +4466,7 @@ bool ReplaySession::ensureReplayDimension(
             mDimensionTransitionRequest.reset();
         }
         mPendingReplayDimension.reset();
+        mDimensionTransitionPending.store(false, std::memory_order_release);
         mDimensionTransitionSettledUpdates = 0;
         mDimensionTransitionStartedAt      = {};
     }
@@ -4502,6 +4509,7 @@ bool ReplaySession::ensureReplayDimension(
     mReplayDimension.store(nullptr, std::memory_order_release);
 
     mPendingReplayDimension            = target;
+    mDimensionTransitionPending.store(true, std::memory_order_release);
     mDimensionTransitionRequest        = request;
     mDimensionTransitionSettledUpdates = 0;
     mDimensionTransitionStartedAt      = std::chrono::steady_clock::now();
@@ -4726,6 +4734,7 @@ void ReplaySession::completeReplayDimensionTransition() {
     );
     mReplayDimension.store(&mReplayPlayer->getDimension(), std::memory_order_release);
     mPendingReplayDimension.reset();
+    mDimensionTransitionPending.store(false, std::memory_order_release);
     mDimensionTransitionRequest.reset();
     mDimensionTransitionSettledUpdates = 0;
     mDimensionTransitionStartedAt      = {};
@@ -7758,6 +7767,30 @@ bool ReplaySession::isReplayWorldLevelId(std::string_view levelId) const {
     return profile && levelId == profile->levelId;
 }
 
+void ReplaySession::allowServerSubTicks(int count) noexcept {
+    if (count <= 0) return;
+    int current = mAllowedServerSubTicks.load(std::memory_order_acquire);
+    while (current < count
+           && !mAllowedServerSubTicks
+                   .compare_exchange_weak(current, count, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+}
+
+bool ReplaySession::shouldSuppressServerSubTick(Level& level) noexcept {
+    if (!isIsolatingReplayWorld() || !hasJoinedReplayWorld() || isDimensionTransitionPending()
+        || isReplayWorldCleanupPending() || !isReplayWorldLevelId(level.getLevelId())) {
+        return false;
+    }
+
+    int allowed = mAllowedServerSubTicks.load(std::memory_order_acquire);
+    while (allowed > 0) {
+        if (mAllowedServerSubTicks
+                .compare_exchange_weak(allowed, allowed - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void ReplaySession::configureReplayDimension(DimensionArguments& arguments) const {
     auto profile = mReplayDimensionProfile.load(std::memory_order_acquire);
     if (!profile || arguments.mDerived->mLevel.getLevelId() != profile->levelId) return;
@@ -7813,7 +7846,8 @@ void ReplaySession::onLevelJoined(Player& player) {
         return;
     }
 
-    mReplayWorldJoined = true;
+    allowServerSubTicks(4);
+    mReplayWorldJoined.store(true, std::memory_order_release);
     mReplayPlayer      = &player;
     if (!refreshReplayPlayer()) {
         getLogger().error("Replay player is unavailable immediately after joining the replay world");
