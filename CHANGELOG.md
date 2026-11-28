@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Add-on entity animations targeting the recorded player and custom actor properties across multiple entity types now play back accurately during replay.
+- First-person add-on item and hand animations and third-person movement-driven entity animations now play accurately during replay playback and follow views.
 
 ## [0.4.2-mc26.10] - 2026-11-27
 
