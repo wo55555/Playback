@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <type_traits>
 
@@ -75,8 +76,10 @@ template <class T>
 
 // Pausing every thread can catch one holding the heap lock, so the slot is swapped in place.
 inline void setVtableSlot(void** vtable, size_t index, void* function) noexcept {
-    auto* const slot = &vtable[index];
-    DWORD       protection{};
+    static std::mutex mutex;
+    std::lock_guard   lock(mutex);
+    auto* const       slot = &vtable[index];
+    DWORD             protection{};
     if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &protection)) return;
     std::atomic_ref(*slot).store(function, std::memory_order_release);
     VirtualProtect(slot, sizeof(void*), protection, &protection);
