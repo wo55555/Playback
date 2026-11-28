@@ -964,6 +964,7 @@ std::filesystem::path Recorder::finishSaver() {
     auto replayPath = mAsyncReplaySaver->finish();
     auto saverError = mAsyncReplaySaver->getError();
     mAsyncReplaySaver.reset();
+    clearMemorySounds();
     mState = State::Idle;
 
     if (saverError || replayPath.empty()) {
@@ -1180,6 +1181,7 @@ void Recorder::resetStateForNewRecording() {
         std::scoped_lock lock(mPendingPortableChunksMutex);
         mPendingPortableChunks.clear();
     }
+    clearMemorySounds();
 }
 
 void Recorder::endTick(bool close) {
@@ -1203,11 +1205,12 @@ void Recorder::endTick(bool close) {
         if (!localPlayer) {
             discardLocalViewFrames();
             if (!close && mDimensionTransitionPending.load(std::memory_order_acquire)) {
-                if (mHasOpenChunk && (!flushGamePackets() || !writeTickBoundary())) return;
+                if (mHasOpenChunk && (!flushGamePackets() || !flushMemorySounds() || !writeTickBoundary())) return;
                 return;
             }
             if (close && mHasOpenChunk) {
-                if (!flushGamePackets() || !writeTickBoundary() || !finishCurrentChunk(true)) return;
+                if (!flushGamePackets() || !flushMemorySounds() || !writeTickBoundary() || !finishCurrentChunk(true))
+                    return;
                 return;
             }
             if (!close && mPendingDimensionSnapshot) return;
@@ -1284,15 +1287,24 @@ void Recorder::endTick(bool close) {
             // The local player is already in the new dimension, so flush only the old-dimension packets and close the
             // old chunk without writing new-dimension player/entity/camera samples into its tail.
             discardLocalViewFrames();
-            if (!flushGamePackets() || !writeTickBoundary() || !finishCurrentChunk(close)) {
+            if (!flushGamePackets() || !flushMemorySounds() || !writeTickBoundary() || !finishCurrentChunk(close)) {
                 return;
             }
         } else {
             // The superseded dimension has no snapshot. Its queued actions must not leak into the next one.
             discardLocalViewFrames();
-            std::scoped_lock lock(mPendingGamePacketsMutex);
-            mPendingGamePackets.clear();
-            mDeferredCompletedChunks.clear();
+            {
+                std::scoped_lock lock(mPendingGamePacketsMutex);
+                mPendingGamePackets.clear();
+                mDeferredCompletedChunks.clear();
+            }
+            {
+                std::scoped_lock lock(mPendingMemorySoundsMutex);
+                for (auto const& sound : mPendingMemorySounds) {
+                    if (!sound.blob.empty()) mSavedMemorySounds.erase(sound.contentHash);
+                }
+                mPendingMemorySounds.clear();
+            }
         }
         {
             std::scoped_lock lock(mPendingPortableChunksMutex);
@@ -1379,17 +1391,17 @@ void Recorder::endTick(bool close) {
         }
 
         if (captureResult == SnapshotCaptureResult::Success) {
-            if (!writeLocalPlayerState() || !flushGamePackets() || !writeEntityMovements() || !writeLocalCameraOffset()
-                || !writeLocalViewSamples() || !writeTickBoundary() || !finishCurrentChunk(false) || !writeSnapshot()
-                || !commitChunkSnapshot(elapsed, barrierWait)) {
+            if (!writeLocalPlayerState() || !flushGamePackets() || !flushMemorySounds() || !writeEntityMovements()
+                || !writeLocalCameraOffset() || !writeLocalViewSamples() || !writeTickBoundary()
+                || !finishCurrentChunk(false) || !writeSnapshot() || !commitChunkSnapshot(elapsed, barrierWait)) {
                 return;
             }
             return;
         }
     }
 
-    if (!writeInitialSnapshotIfNeeded() || !writeLocalPlayerState() || !flushGamePackets() || !writeEntityMovements()
-        || !writeLocalCameraOffset() || !writeLocalViewSamples() || !writeTickBoundary()) {
+    if (!writeInitialSnapshotIfNeeded() || !writeLocalPlayerState() || !flushGamePackets() || !flushMemorySounds()
+        || !writeEntityMovements() || !writeLocalCameraOffset() || !writeLocalViewSamples() || !writeTickBoundary()) {
         return;
     }
     if (close && !finishCurrentChunk(true)) return;
@@ -2737,6 +2749,87 @@ bool Recorder::flushGamePackets() {
     return false;
 }
 
+bool Recorder::flushMemorySounds() {
+    if (!mAsyncReplaySaver) {
+        failRecording("Replay saver is not initialized while writing memory sounds");
+        return false;
+    }
+
+    std::vector<AsyncReplaySaver::MemorySoundEvent> pending;
+    {
+        std::scoped_lock lock(mPendingMemorySoundsMutex);
+        if (mPendingMemorySounds.empty()) return true;
+        pending.swap(mPendingMemorySounds);
+    }
+
+    if (mAsyncReplaySaver->writeMemorySounds(std::move(pending))) return true;
+
+    auto error = mAsyncReplaySaver->getError();
+    failRecording(error.value_or("Unable to queue memory sounds"));
+    return false;
+}
+
+void Recorder::clearMemorySounds() {
+    std::scoped_lock lock(mPendingMemorySoundsMutex);
+    mPendingMemorySounds.clear();
+    mSavedMemorySounds.clear();
+}
+
+void Recorder::recordMemorySound(
+    std::string_view soundName,
+    char const*      data,
+    size_t           dataSize,
+    bool             is3D,
+    float            minDistance,
+    float            maxDistance,
+    float            volume,
+    float            pitch,
+    bool             useLegacyMaxDistance,
+    bool             isTTS
+) {
+    if (!data || dataSize == 0) return;
+    if (mState.load(std::memory_order_acquire) != State::Recording) return;
+
+    constexpr uint64_t FnvOffsetBasis     = 14695981039346656037ULL;
+    constexpr uint64_t FnvPrime           = 1099511628211ULL;
+    constexpr size_t   MaxSoundNameLength = 65536;
+    constexpr size_t   MaxPendingSounds   = 4096;
+
+    uint64_t hash = FnvOffsetBasis;
+    for (size_t i = 0; i < dataSize; ++i) {
+        hash ^= static_cast<uint8_t>(data[i]);
+        hash *= FnvPrime;
+    }
+    uint64_t const sizeVal = static_cast<uint64_t>(dataSize);
+    for (size_t byte = 0; byte < sizeof(sizeVal); ++byte) {
+        hash ^= (sizeVal >> (byte * 8)) & 0xFFu;
+        hash *= FnvPrime;
+    }
+
+    if (soundName.size() > MaxSoundNameLength) {
+        soundName = soundName.substr(0, MaxSoundNameLength);
+    }
+
+    std::scoped_lock lock(mPendingMemorySoundsMutex);
+    if (mState.load(std::memory_order_acquire) != State::Recording) return;
+    if (mPendingMemorySounds.size() >= MaxPendingSounds) return;
+
+    AsyncReplaySaver::MemorySoundEvent event;
+    event.contentHash          = hash;
+    event.soundName.assign(soundName);
+    event.is3D                 = is3D;
+    event.minDistance          = minDistance;
+    event.maxDistance          = maxDistance;
+    event.volume               = volume;
+    event.pitch                = pitch;
+    event.useLegacyMaxDistance = useLegacyMaxDistance;
+    event.isTTS                = isTTS;
+    if (mSavedMemorySounds.insert(hash).second) {
+        event.blob.assign(data, dataSize);
+    }
+    mPendingMemorySounds.push_back(std::move(event));
+}
+
 bool Recorder::writeEntityMovements() {
     if (!mAsyncReplaySaver) {
         failRecording("Replay saver is not initialized while writing entity movements");
@@ -3822,6 +3915,7 @@ void Recorder::abortRecording() {
         std::scoped_lock lock(mPendingPortableChunksMutex);
         mPendingPortableChunks.clear();
     }
+    clearMemorySounds();
 }
 
 } // namespace playback::record

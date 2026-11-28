@@ -152,6 +152,19 @@ bool ReplayExporter::exportReplay(
         }
     }
 
+    auto soundsDir = recordDir / "sounds";
+    if (closeZip && std::filesystem::exists(soundsDir) && std::filesystem::is_directory(soundsDir)) {
+        for (auto const& entry : std::filesystem::directory_iterator(soundsDir)) {
+            if (!entry.is_regular_file()) continue;
+
+            auto entryName = toZipPath(std::filesystem::path("sounds") / entry.path().filename());
+            if (!writeFileEntry(zip, entry.path(), entryName)) {
+                closeZip = false;
+                break;
+            }
+        }
+    }
+
     auto levelChunkCachePath = recordDir / "level_chunk_cache";
     if (closeZip && std::filesystem::exists(levelChunkCachePath)) {
         closeZip = writeFileEntry(zip, levelChunkCachePath, "level_chunk_cache");

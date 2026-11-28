@@ -2,6 +2,8 @@
 
 #include "playback/Playback.h"
 #include "playback/action/Action.h"
+#include "playback/audio/MemorySoundHooks.h"
+#include "playback/audio/PreviewAudio.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/integration/OptiPistonBridge.h"
 #include "playback/io/ReplayResourcePacks.h"
@@ -35,6 +37,7 @@
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/client/renderer/game/LevelRendererPlayer.h"
+#include "mc/client/sound/SoundEngine.h"
 #include "mc/deps/core/file/Path.h"
 #include "mc/deps/core/file/PathView.h"
 #include "mc/deps/core/resource/ResourceLocation.h"
@@ -1246,6 +1249,8 @@ void ReplaySession::clearReplayData() {
     mSnapshotContexts.clear();
     mDimensionTransitionTicks.clear();
     mChunkPackets.clear();
+    mMemorySoundCache.clear();
+    mMemorySoundSlot = 0;
     mInlineLevelChunkPacketIndices.clear();
     mInlineSubChunkPacketIndices.clear();
     {
@@ -3697,6 +3702,8 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mSnapshotContexts.clear();
     mDimensionTransitionTicks.clear();
     mChunkPackets.clear();
+    mMemorySoundCache.clear();
+    mMemorySoundSlot = 0;
     mInlineLevelChunkPacketIndices.clear();
     mInlineSubChunkPacketIndices.clear();
 
@@ -6335,6 +6342,69 @@ void ReplaySession::handleLocalViewSamples(PlaybackBuffer& data) {
     auto const renderKey = replayEntityRenderKey(actor->getLevel(), *mRecordedLocalPlayerId);
     if (!renderKey) return;
     visuals::queueReplayLocalViewSamples(*renderKey, std::move(samples));
+}
+
+void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
+    constexpr uint64 MaxMemorySoundNameLength = 65536;
+
+    uint64_t const    contentHash          = data.getUnsignedInt64().value();
+    std::string const soundName            = data.getString(MaxMemorySoundNameLength).value();
+    bool const        is3D                 = data.getBool().value();
+    float const       minDistance          = data.getFloat().value();
+    float const       maxDistance          = data.getFloat().value();
+    float const       volume               = data.getFloat().value();
+    float const       pitch                = data.getFloat().value();
+    bool const        useLegacyMaxDistance = data.getBool().value();
+    bool const        isTTS                = data.getBool().value();
+    (void)soundName;
+
+    bool const pausedNonExport = isPaused() && mExportTimelinePhase != ReplayExportTimelinePhase::Continuous;
+    if (isSeekPending() || mIsProcessingSnapshot || pausedNonExport || audio::preview::shouldDropNewSounds()) {
+        return;
+    }
+
+    auto it = mMemorySoundCache.find(contentHash);
+    if (it == mMemorySoundCache.end()) {
+        std::shared_ptr<std::string> loaded;
+        if (!mReplayFilePath.empty()) {
+            auto const archivePath = mReplayFilePath.string();
+            int        errorCode   = 0;
+            if (auto* rawArchive = zip_open(archivePath.c_str(), ZIP_RDONLY, &errorCode)) {
+                std::unique_ptr<zip_t, decltype(&zip_close)> archive(rawArchive, &zip_close);
+                auto const entryName = std::format("sounds/{:016x}.bin", contentHash);
+                if (auto dataBytes = readArchiveEntry(archive.get(), entryName); dataBytes && !dataBytes->empty()) {
+                    loaded = std::make_shared<std::string>(std::move(*dataBytes));
+                }
+            }
+        }
+        it = mMemorySoundCache.emplace(contentHash, std::move(loaded)).first;
+    }
+
+    auto const& clip = it->second;
+    if (!clip || clip->empty()) return;
+
+    auto client = ll::service::getClientInstance();
+    if (!client) return;
+    auto const soundEngine = client->getSoundEngine().get();
+    if (!soundEngine) return;
+
+    uint8_t const slot  = mMemorySoundSlot;
+    mMemorySoundSlot    = static_cast<uint8_t>((mMemorySoundSlot + 1) & 7);
+    auto const    alias = std::format("playback_mem/{:016x}#{}", contentHash, slot);
+
+    audio::MemorySoundReplayScope const replayScope;
+    (void)soundEngine->playFromMemory(
+        Core::Path(alias),
+        clip->data(),
+        static_cast<uint64>(clip->size()),
+        is3D,
+        minDistance,
+        maxDistance,
+        volume,
+        pitch,
+        useLegacyMaxDistance,
+        isTTS
+    );
 }
 
 
