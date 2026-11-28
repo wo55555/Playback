@@ -1,5 +1,7 @@
 ﻿#include "PacketLifecycle.h"
 
+#include "playback/packet/CustomPacketFilter.h"
+
 #include "ll/api/utils/HashUtils.h"
 
 #include "mc/network/MinecraftPacketIds.h"
@@ -7,7 +9,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_set>
 
 namespace playback::packet {
 
@@ -88,6 +92,21 @@ consteval bool hasUniquePacketIds() {
 }
 
 static_assert(hasUniquePacketIds(), "Packet lifecycle table contains duplicate packet IDs");
+static_assert(hashCustomPacketId("levilamina:register", 0) == ll::hash_utils::doHash("levilamina:register"));
+static_assert(
+    hashCustomPacketId("compat:test", 3)
+    == ll::hash_utils::HashCombiner{ll::hash_utils::doHash("compat:test")}.add(uint32_t{3}).hash()
+);
+
+struct IgnoredCustomPacketState {
+    std::shared_mutex            mutex;
+    std::unordered_set<uint64_t> runtimeIds;
+};
+
+IgnoredCustomPacketState& ignoredCustomPacketState() {
+    static IgnoredCustomPacketState state;
+    return state;
+}
 
 } // namespace
 
@@ -99,11 +118,30 @@ PacketLifecycleSemantics describePacketLifecycle(MinecraftPacketIds packetId) {
 }
 
 bool isLeviLaminaRegisterPacket(std::string_view payload) noexcept {
-    constexpr auto registerRuntimeId = ll::hash_utils::doHash("levilamina:register");
-    if (payload.size() < sizeof(uint64_t)) return false;
-    uint64_t runtimeId{};
-    std::memcpy(&runtimeId, payload.data(), sizeof(runtimeId));
-    return runtimeId == registerRuntimeId;
+    constexpr auto registerRuntimeId = hashCustomPacketId("levilamina:register", 0);
+    auto const     runtimeId         = extractRuntimePacketId(payload);
+    return runtimeId && *runtimeId == registerRuntimeId;
+}
+
+void setIgnoredCustomPackets(std::vector<std::string> const& specs) {
+    std::unordered_set<uint64_t> parsed;
+    parsed.reserve(specs.size());
+    for (auto const& spec : specs) {
+        if (auto const runtimeId = parseCustomPacketRuntimeId(spec)) {
+            parsed.insert(*runtimeId);
+        }
+    }
+    auto&            state = ignoredCustomPacketState();
+    std::unique_lock lock(state.mutex);
+    state.runtimeIds = std::move(parsed);
+}
+
+bool isIgnoredCustomPacket(std::string_view payload) noexcept {
+    auto const runtimeId = extractRuntimePacketId(payload);
+    if (!runtimeId) return false;
+    auto&            state = ignoredCustomPacketState();
+    std::shared_lock lock(state.mutex);
+    return state.runtimeIds.contains(*runtimeId);
 }
 
 } // namespace playback::packet
