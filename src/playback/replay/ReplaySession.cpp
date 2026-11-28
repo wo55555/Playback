@@ -7,7 +7,7 @@
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
-#include "playback/integration/OptiPistonBridge.h"
+#include "playback/integration/CompatClock.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -1089,7 +1089,7 @@ bool ReplaySession::start(std::filesystem::path filePath) {
 
         mCleanupState = CleanupState::None;
         mActive       = true;
-        integration::pushReplayClock(mCurrentTick, true);
+        integration::setCompatReplayClock(mCurrentTick, true);
         screenModel->startLocalServerAsync(mReplayLevelId, "Playback Replay", settings);
         getLogger().debug("Starting replay from {} in {}", mReplayFilePath, mReplayLevelId);
         return true;
@@ -1110,7 +1110,7 @@ void ReplaySession::clearReplayData() {
     mReplayDimensionProfile.store({}, std::memory_order_release);
     mStopRequested.store(false, std::memory_order_release);
     mRequestedSeekTick.store(-1, std::memory_order_release);
-    integration::clearReplayClock();
+    integration::clearCompatReplayClock();
     mActive.store(false, std::memory_order_release);
     mAllowedServerSubTicks.store(0, std::memory_order_release);
     mIsPaused                    = false;
@@ -3293,7 +3293,7 @@ void ReplaySession::beginSeek(int targetTick) {
     mSeekParticlesStale = true;
     mReaderIndex        = selectedReader;
     mCurrentTick        = selectedStart;
-    integration::pushReplayClock(mCurrentTick, true);
+    integration::setCompatReplayClock(mCurrentTick, true);
     applySnapshot(*mReaders[mReaderIndex], followRecordedPlayer);
     getLogger()
         .debug("Seeking replay to tick {} from snapshot {} at tick {}", targetTick, selectedReader, selectedStart);
@@ -5716,7 +5716,7 @@ void ReplaySession::handleNextTick() {
         );
     }
     mCurrentTick += 1;
-    integration::pushReplayClock(mCurrentTick, false);
+    integration::setCompatReplayClock(mCurrentTick, false);
     if (mReplayTime && mRecordedDoDaylightCycle) {
         ++*mReplayTime;
     }
