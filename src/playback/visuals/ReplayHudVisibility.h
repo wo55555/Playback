@@ -24,4 +24,10 @@ void setHudHiddenForExport(bool hidden);
 // What the HUD should leave out right now.
 [[nodiscard]] bool isHudElementHiddenNow(HudElement element);
 
+// True while replay mode, an active replay session, or export is running.
+[[nodiscard]] bool isReplayHudContextActive();
+
+// True while export hides the entire HUD.
+[[nodiscard]] bool isWholeHudHiddenNow();
+
 } // namespace playback::visuals
