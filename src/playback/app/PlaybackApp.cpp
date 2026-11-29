@@ -4,6 +4,7 @@
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioPreview.h"
+#include "playback/audio/MemorySoundHooks.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -180,6 +181,9 @@ bool PlaybackApp::hook() {
     if (audio::hooks::install()) {
         (void)audio::exportcap::install();
     }
+    if (!audio::hookMemorySounds(true)) {
+        ports::logWarn("Unable to install memory sound hooks; custom in-memory sounds will not be recorded or replayed");
+    }
     screen::hookRecordControls(true);
     visuals::hookReplayHudVisibility(true);
     if (!visuals::hookReplayWorldEnv(true)) {
@@ -292,6 +296,7 @@ bool PlaybackApp::unhook() {
 
     audio::external::shutdownPreview();
     audio::external::shutdownAudioCache();
+    (void)audio::hookMemorySounds(false);
     audio::exportcap::uninstall();
     audio::hooks::uninstall();
     if (!editor::graphics::hookSeekFreeze(false)) {

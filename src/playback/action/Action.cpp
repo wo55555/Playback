@@ -36,13 +36,15 @@ std::string_view actionIdName(ActionId id) noexcept {
         return "persistent_block_update";
     case ActionId::PersistentItemUpdate:
         return "persistent_item_update";
+    case ActionId::MemorySound:
+        return "memory_sound";
     }
     return "unknown";
 }
 
 bool isValidActionId(uint8_t raw) noexcept {
     return raw >= static_cast<uint8_t>(ActionId::NextTick)
-        && raw <= static_cast<uint8_t>(ActionId::PersistentItemUpdate);
+        && raw <= static_cast<uint8_t>(ActionId::MemorySound);
 }
 
 void dispatchAction(ActionId id, replay::ReplaySession& session, io::PlaybackBuffer& data) {
@@ -85,6 +87,9 @@ void dispatchAction(ActionId id, replay::ReplaySession& session, io::PlaybackBuf
         return;
     case ActionId::PersistentItemUpdate:
         session.handlePersistentItemUpdate(data);
+        return;
+    case ActionId::MemorySound:
+        session.handleMemorySound(data);
         return;
     }
     throw std::runtime_error(std::format("Unknown action id: {}", static_cast<uint8_t>(id)));

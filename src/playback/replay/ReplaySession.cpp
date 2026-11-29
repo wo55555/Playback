@@ -481,6 +481,8 @@ void ReplaySession::clearReplayData() {
     mSnapshotContexts.clear();
     mDimensionTransitionTicks.clear();
     mChunkPackets.clear();
+    mMemorySoundCache.clear();
+    mMemorySoundSlot = 0;
     mInlineLevelChunkPacketIndices.clear();
     mInlineSubChunkPacketIndices.clear();
     {
@@ -1559,6 +1561,8 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mSnapshotContexts.clear();
     mDimensionTransitionTicks.clear();
     mChunkPackets.clear();
+    mMemorySoundCache.clear();
+    mMemorySoundSlot = 0;
     mInlineLevelChunkPacketIndices.clear();
     mInlineSubChunkPacketIndices.clear();
 

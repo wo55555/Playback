@@ -31,6 +31,8 @@ enum class ActionId : uint8_t {
     PersistentChunkCached = 11,
     PersistentBlockUpdate = 12,
     PersistentItemUpdate  = 13,
+    // In-memory audio clip played through SoundEngine::playFromMemory (content hash, sound name, and playback flags).
+    MemorySound = 14,
 };
 
 [[nodiscard]] std::string_view actionIdName(ActionId id) noexcept;

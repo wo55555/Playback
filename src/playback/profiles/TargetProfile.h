@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -35,18 +36,36 @@ enum class StreamPauseLookup : uint8_t {
     DirectCallSite, // 8-byte `add rcx,18h; mov rdx,[rbx]; call rel32` call site (26.10)
 };
 
+enum class MemorySoundLookup : uint8_t {
+    None,
+    PlayFromMemory4Arg,  // 4-arg SoundEngine::playFromMemory + SoundSystemFMOD vtable replay (26.10)
+    PlayFromMemory11Arg, // 11-arg SoundEngine::playFromMemory verified by FMOD vtable slot / prologue (26.20)
+};
+
 struct AudioHooksProfile {
-    uintptr_t         soundSystemFmodVtableRva{0};
-    size_t            updateFloatSlot{0};
-    uintptr_t         updateFloatRva{0};
-    size_t            setOutputDeviceSlot{0};
-    uintptr_t         setOutputDeviceRva{0};
-    size_t            enableSlot{0};
-    uintptr_t         enableRva{0};
-    StreamPauseLookup streamPauseLookup{StreamPauseLookup::None};
-    size_t            streamPauseSlot{0};
-    uintptr_t         streamPauseSiteRva{0};
-    uintptr_t         streamPauseRva{0};
+    uintptr_t               soundSystemFmodVtableRva{0};
+    size_t                  updateFloatSlot{0};
+    uintptr_t               updateFloatRva{0};
+    size_t                  setOutputDeviceSlot{0};
+    uintptr_t               setOutputDeviceRva{0};
+    size_t                  enableSlot{0};
+    uintptr_t               enableRva{0};
+    StreamPauseLookup       streamPauseLookup{StreamPauseLookup::None};
+    size_t                  streamPauseSlot{0};
+    uintptr_t               streamPauseSiteRva{0};
+    uintptr_t               streamPauseRva{0};
+    MemorySoundLookup       memorySoundLookup{MemorySoundLookup::None};
+    uintptr_t               playFromMemoryRva{0};
+    std::array<uint8_t, 16> playFromMemoryPrologue{};
+    size_t                  playFromMemoryPrologueSize{0};
+    size_t                  loadFromMemorySlot{0};
+    uintptr_t               loadFromMemoryRva{0};
+    size_t                  playAtSlot{0};
+    uintptr_t               playAtRva{0};
+    size_t                  nextSoundHandleSlot{0};
+    uintptr_t               nextSoundHandleRva{0};
+    uintptr_t               soundEngineMutedOffset{0};
+    uintptr_t               soundEngineSystemOffset{0};
 };
 
 struct BinaryFingerprint {

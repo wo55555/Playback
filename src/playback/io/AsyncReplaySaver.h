@@ -20,6 +20,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -161,6 +162,19 @@ public:
     using WriteTask  = std::function<void(ReplayWriter&)>;
     using GamePacket = std::variant<std::shared_ptr<Packet>, PlaybackSerializedGamePacket>;
 
+    struct MemorySoundEvent {
+        uint64_t    contentHash{};
+        std::string soundName;
+        bool        is3D{};
+        float       minDistance{};
+        float       maxDistance{};
+        float       volume{};
+        float       pitch{};
+        bool        useLegacyMaxDistance{};
+        bool        isTTS{};
+        std::string blob;
+    };
+
 private:
     ReplayWriter mReplayWriter;
 
@@ -181,6 +195,8 @@ private:
     int mTotalWrittenChunkPackets = 0;
     int mCurrentChunkCacheIndex   = -1;
     int mWrittenChunkCacheFiles   = 0;
+
+    std::unordered_set<uint64_t> mSavedMemorySounds;
 
 private:
     void workerLoop();
@@ -216,6 +232,8 @@ public:
     bool writeConfigurationPackets(std::vector<PlaybackSerializedGamePacket> packets);
 
     bool writeGamePackets(std::vector<GamePacket> packets);
+
+    bool writeMemorySounds(std::vector<MemorySoundEvent> sounds);
 
     void writePersistentChunks(std::vector<std::string> persistentChunks);
 

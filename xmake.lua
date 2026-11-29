@@ -463,6 +463,11 @@ local sdk_export_probes = {
         pattern = "MCAPI[^;]*%$update",
     },
     {
+        macro   = "PLAYBACK_SDK_HAS_MC_SOUND_ENGINE_PLAY_FROM_MEMORY",
+        header  = "mc/client/sound/SoundEngine.h",
+        pattern = "MCAPI[^;]*playFromMemory%(",
+    },
+    {
         macro   = "PLAYBACK_SDK_HAS_LL_MAKE_PACKET_RUNTIME_ID",
         header  = "ll/api/network/packet/Packet.h",
         pattern = "makePacketRuntimeId%(",

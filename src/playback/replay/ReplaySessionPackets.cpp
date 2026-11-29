@@ -1,6 +1,8 @@
 #include "ReplaySessionInternal.h"
 
 #include "playback/action/Action.h"
+#include "playback/audio/MemorySoundHooks.h"
+#include "playback/audio/PreviewAudio.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/sym/GameSymbols.h"
@@ -17,6 +19,8 @@
 #include "mc/client/gui/screens/interfaces/ISceneStack.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
 #include "mc/client/player/LocalPlayer.h"
+#include "mc/client/sound/SoundEngine.h"
+#include "mc/deps/core/file/Path.h"
 #include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/deps/nbt/CompoundTag.h"
@@ -101,12 +105,15 @@
 #include "mc/world/level/saveddata/maps/MapItemSavedData.h"
 #include "mc/world/level/storage/GameRule.h"
 
+#include "zip.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -124,6 +131,29 @@ using namespace playback::record;
 using namespace detail;
 
 namespace {
+
+std::optional<std::string> readArchiveEntry(zip_t* archive, std::string const& name) {
+    zip_stat_t stat;
+    zip_stat_init(&stat);
+    if (zip_stat(archive, name.c_str(), 0, &stat) != 0) return std::nullopt;
+
+    auto* file = zip_fopen(archive, name.c_str(), 0);
+    if (!file) return std::nullopt;
+
+    std::string data(static_cast<size_t>(stat.size), '\0');
+    size_t      offset = 0;
+    while (offset < data.size()) {
+        auto const read = zip_fread(file, data.data() + offset, data.size() - offset);
+        if (read <= 0) {
+            zip_fclose(file);
+            return std::nullopt;
+        }
+        offset += static_cast<size_t>(read);
+    }
+
+    zip_fclose(file);
+    return data;
+}
 
 SerializedSkinRef createTrustedDefaultSkin() {
 #if PLAYBACK_SDK_HAS_MC_SKIN_CREATE_TRUSTED_DEFAULT
@@ -757,6 +787,77 @@ void ReplaySession::handleLocalViewSamples(PlaybackBuffer& data) {
     auto const renderKey = replayEntityRenderKey(actor->getLevel(), *mRecordedLocalPlayerId);
     if (!renderKey) return;
     visuals::queueReplayLocalViewSamples(*renderKey, std::move(samples));
+}
+
+void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
+    constexpr uint64_t MaxMemorySoundNameLength = 65536;
+
+    uint64_t contentHash{};
+    if constexpr (requires { data.getUnsignedInt64(); }) {
+        contentHash = data.getUnsignedInt64().value();
+    } else {
+        auto const lo = data.getUnsignedInt().value();
+        auto const hi = data.getUnsignedInt().value();
+        contentHash   = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+    }
+    std::string const soundName            = data.getString(MaxMemorySoundNameLength).value();
+    bool const        is3D                 = data.getBool().value();
+    float const       minDistance          = data.getFloat().value();
+    float const       maxDistance          = data.getFloat().value();
+    float const       volume               = data.getFloat().value();
+    float const       pitch                = data.getFloat().value();
+    bool const        useLegacyMaxDistance = data.getBool().value();
+    bool const        isTTS                = data.getBool().value();
+    (void)soundName;
+
+    bool const pausedNonExport = isPaused() && mExportTimelinePhase != ReplayExportTimelinePhase::Continuous;
+    if (isSeekPending() || mIsProcessingSnapshot || pausedNonExport || audio::preview::shouldDropNewSounds()) {
+        return;
+    }
+
+    auto it = mMemorySoundCache.find(contentHash);
+    if (it == mMemorySoundCache.end()) {
+        std::shared_ptr<std::string> loaded;
+        if (!mReplayFilePath.empty()) {
+            auto const archivePath = core::util::pathToUtf8(mReplayFilePath);
+            int        errorCode   = 0;
+            if (auto* rawArchive = zip_open(archivePath.c_str(), ZIP_RDONLY, &errorCode)) {
+                std::unique_ptr<zip_t, decltype(&zip_close)> archive(rawArchive, &zip_close);
+                auto const entryName = std::format("sounds/{:016x}.bin", contentHash);
+                if (auto dataBytes = readArchiveEntry(archive.get(), entryName); dataBytes && !dataBytes->empty()) {
+                    loaded = std::make_shared<std::string>(std::move(*dataBytes));
+                }
+            }
+        }
+        it = mMemorySoundCache.emplace(contentHash, std::move(loaded)).first;
+    }
+
+    auto const& clip = it->second;
+    if (!clip || clip->empty()) return;
+
+    auto client = ll::service::getClientInstance();
+    if (!client) return;
+    auto const soundEngine = client->getSoundEngine().get();
+    if (!soundEngine) return;
+
+    uint8_t const slot  = mMemorySoundSlot;
+    mMemorySoundSlot    = static_cast<uint8_t>((mMemorySoundSlot + 1) & 7);
+    auto const    alias = std::format("playback_mem/{:016x}#{}", contentHash, slot);
+
+    audio::MemorySoundReplayScope const replayScope;
+    (void)audio::playMemorySound(
+        *soundEngine,
+        Core::Path(alias),
+        clip->data(),
+        static_cast<uint64_t>(clip->size()),
+        is3D,
+        minDistance,
+        maxDistance,
+        volume,
+        pitch,
+        useLegacyMaxDistance,
+        isTTS
+    );
 }
 
 void ReplaySession::handlePersistentBlockUpdate(PlaybackBuffer& data) {

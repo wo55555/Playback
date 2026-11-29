@@ -33,6 +33,35 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.audioHooks.streamPauseLookup        = StreamPauseLookup::DirectCallSite;
     profile.audioHooks.streamPauseSiteRva       = 0x1057682;
     profile.audioHooks.streamPauseRva           = 0x6E8B410;
+    profile.audioHooks.memorySoundLookup        = MemorySoundLookup::PlayFromMemory4Arg;
+    profile.audioHooks.playFromMemoryRva        = 0x26BFCD0;
+    profile.audioHooks.playFromMemoryPrologue   = {
+        0x40,
+        0x53,
+        0x55,
+        0x56,
+        0x57,
+        0x48,
+        0x81,
+        0xEC,
+        0xA8,
+        0x00,
+        0x00,
+        0x00,
+        0x48,
+        0x8B,
+        0xDA,
+        0x80,
+    };
+    profile.audioHooks.playFromMemoryPrologueSize = 16;
+    profile.audioHooks.loadFromMemorySlot         = 20;
+    profile.audioHooks.loadFromMemoryRva          = 0x6E874C0;
+    profile.audioHooks.playAtSlot                 = 34;
+    profile.audioHooks.playAtRva                  = 0x6E893A0;
+    profile.audioHooks.nextSoundHandleSlot        = 60;
+    profile.audioHooks.nextSoundHandleRva         = 0x6E82400;
+    profile.audioHooks.soundEngineMutedOffset     = 0xF80;
+    profile.audioHooks.soundEngineSystemOffset    = 0x18;
 
     profile.symbols = kSymbols;
     return profile;
