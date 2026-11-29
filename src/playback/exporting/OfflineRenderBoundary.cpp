@@ -808,7 +808,7 @@ void OfflineRenderBoundary::prepareExportObserver(ExportFramePlan const& frame) 
     if (!sample) return;
     applyExportWorldEnv(static_cast<double>(sample->replayTime.value()), sample->clientTime.partialTick());
     // Move the observer to the upcoming tick's camera before prepareExportTick runs that tick's packets
-    // (e.g. OptiPiston checks the local player position when BlockActorDataPacket arrives).
+    // (e.g. block-entity mods that check the observer position when BlockActorDataPacket arrives).
     auto const probeTime =
         mReplay.getAppliedReplayTick() < nextTick ? visuals::ReplaySampleTime{nextTick, 1} : sample->replayTime;
     updateExportCameraAt(probeTime, !mTickGateSuspendedForDimension && mTimelineInitialized);

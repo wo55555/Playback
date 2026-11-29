@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -195,7 +196,9 @@ ports::PlatformTraits WindowsPlatformHost::traits() const noexcept {
 
 bool WindowsPlatformHost::patchVtableSlot(void** slot, void* newFn, void** oldFnOut) {
     if (!slot || !newFn) return false;
-    DWORD oldProtect = 0;
+    static std::mutex mutex;
+    std::lock_guard   lock(mutex);
+    DWORD             oldProtect = 0;
     if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
         return false;
     }

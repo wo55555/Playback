@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstdint>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -117,7 +118,9 @@ bool AndroidPlatformHost::patchVtableSlot(void** slot, void* newFn, void** oldFn
     auto const pageEnd   = (addr + sizeof(void*) + pageSize - 1) & ~(pageSize - 1);
     auto const length    = static_cast<size_t>(pageEnd - pageStart);
 
-    int const previousProt = queryPageProtection(addr);
+    static std::mutex mutex;
+    std::lock_guard   lock(mutex);
+    int const         previousProt = queryPageProtection(addr);
     if (::mprotect(reinterpret_cast<void*>(pageStart), length, PROT_READ | PROT_WRITE) != 0) {
         return false;
     }
