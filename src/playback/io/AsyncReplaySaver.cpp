@@ -349,9 +349,7 @@ bool AsyncReplaySaver::writeMemorySounds(std::vector<MemorySoundEvent> sounds) {
                 }
 
                 writer.startAction(ActionId::MemorySound);
-                // ByteBuffer lacks writeUnsignedInt64; write 8 little-endian bytes matching getUnsignedInt64().
-                writer.mStream.writeUnsignedInt(static_cast<uint32_t>(sound.contentHash & 0xFFFFFFFFu), nullptr, nullptr);
-                writer.mStream.writeUnsignedInt(static_cast<uint32_t>(sound.contentHash >> 32), nullptr, nullptr);
+                writer.mStream.writeUnsignedInt64(sound.contentHash, nullptr, nullptr);
                 writer.mStream.writeString(sound.soundName, nullptr, nullptr);
                 writer.mStream.writeBool(sound.is3D, nullptr, nullptr);
                 writer.mStream.writeFloat(sound.minDistance, nullptr, nullptr);

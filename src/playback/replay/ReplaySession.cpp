@@ -2,7 +2,7 @@
 
 #include "playback/action/Action.h"
 #include "playback/editor/input/EditorInput.h"
-#include "playback/integration/OptiPistonBridge.h"
+#include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -350,7 +350,7 @@ bool ReplaySession::start(std::filesystem::path filePath) {
 
         mCleanupState = CleanupState::None;
         mActive       = true;
-        integration::pushReplayClock(mCurrentTick, true);
+        integration::setCompatReplayClock(mCurrentTick, true);
         screenModel->startLocalServerAsync(mReplayLevelId, "Playback Replay", settings);
         getLogger().debug("Starting replay from {} in {}", mReplayFilePath, mReplayLevelId);
         return true;
@@ -371,7 +371,7 @@ void ReplaySession::clearReplayData() {
     mReplayDimensionProfile.store({}, std::memory_order_release);
     mStopRequested.store(false, std::memory_order_release);
     mRequestedSeekTick.store(-1, std::memory_order_release);
-    integration::clearReplayClock();
+    integration::clearCompatReplayClock();
     mActive.store(false, std::memory_order_release);
     mAllowedServerSubTicks.store(0, std::memory_order_release);
     mIsPaused                    = false;
@@ -615,6 +615,38 @@ bool ReplaySession::setPaused(bool paused) {
 }
 
 int ReplaySession::getTotalTicks() const { return std::max(0, mMeta.totalTicks); }
+
+double ReplaySession::getCompatReplayTimeSeconds() const noexcept {
+    if (!mActive.load(std::memory_order_acquire)) return 0.0;
+    if (auto const sample = getCameraRenderSampleTime()) {
+        return static_cast<double>(sample->value()) / 20.0;
+    }
+    return static_cast<double>(std::max(0, getCurrentTick())) / 20.0;
+}
+
+int64_t ReplaySession::getRecordedPlayerRuntimeId() const noexcept {
+    if (!mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
+        || !mReplayPlayer || !mRecordedLocalPlayerId) {
+        return 0;
+    }
+    if (auto* actor = mReplayPlayer->getLevel().fetchEntity(*mRecordedLocalPlayerId, false)) {
+        return static_cast<int64_t>(actor->getRuntimeID().rawID);
+    }
+    return 0;
+}
+
+int64_t ReplaySession::getFollowedActorRuntimeId() const noexcept {
+    if (!mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
+        || !isFollowViewActive() || !mReplayPlayer) {
+        return 0;
+    }
+    auto const id = resolveReplaySubjectId(replaySubjectChoice());
+    if (!id) return 0;
+    if (auto* actor = mReplayPlayer->getLevel().fetchEntity(*id, false)) {
+        return static_cast<int64_t>(actor->getRuntimeID().rawID);
+    }
+    return 0;
+}
 
 core::format::ReplayCompatibilityReport ReplaySession::compatibilityReport() const {
     std::scoped_lock lock(mCompatibilityMutex);
@@ -1123,7 +1155,7 @@ void ReplaySession::beginSeek(int targetTick) {
     mSeekParticlesStale = true;
     mReaderIndex        = selectedReader;
     mCurrentTick        = selectedStart;
-    integration::pushReplayClock(mCurrentTick, true);
+    integration::setCompatReplayClock(mCurrentTick, true);
     applySnapshot(*mReaders[mReaderIndex], followRecordedPlayer);
     getLogger()
         .debug("Seeking replay to tick {} from snapshot {} at tick {}", targetTick, selectedReader, selectedStart);

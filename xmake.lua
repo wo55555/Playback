@@ -803,7 +803,7 @@ target("playback")
     if is_mode("debug") then
         add_defines("DEBUG")
     end
-    add_headerfiles("src/**.h")
+    add_headerfiles("include/**.h", "src/**.h")
     add_files("src/**.cpp")
     remove_files(table.unpack(playback_core_files))
     remove_files("src/playback/profiles/*.cpp")
@@ -820,14 +820,13 @@ target("playback")
             "src/playback/audio/ExternalAudioCache.cpp",
             "src/playback/audio/ExternalAudioPreview.cpp",
             "src/playback/exporting/EcoModeJournal.cpp",
-            "src/playback/integration/OptiPistonBridge.cpp",
             "src/playback/visuals/ReplayContainerKeepOpenHook.cpp",
             "src/playback/editor/input/EditorInput.cpp",
             "src/playback/editor/input/KeyMap.cpp",
         }
         remove_files(table.unpack(windows_only_files))
     end
-    add_includedirs("src")
+    add_includedirs("include", "src")
     set_symbols("debug")
     on_load(function (target)
         import("core.base.json")
@@ -923,11 +922,13 @@ target("editor-unit-tests")
     set_kind("binary")
     apply_common_target_flags()
     add_deps("playback_core")
+    add_includedirs("include")
     add_files(
         "tests/core/CoreByteBufferTests.cpp",
         "tests/core/CoreI18nAndPathTests.cpp",
         "tests/core/CorePlatformHostTests.cpp",
         "tests/core/CoreProfileTests.cpp",
+        "tests/editor/CompatP2Tests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/TimeOfDayTests.cpp"
     )

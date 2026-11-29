@@ -8,6 +8,7 @@
 #include "playback/editor/ui/ErrorDialog.h"
 #include "playback/editor/ui/components/HistoryLabel.h"
 #include "playback/editor/ui/components/Widgets.h"
+#include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
@@ -36,6 +37,17 @@ std::filesystem::path layoutPreferencesPath() {
 std::filesystem::path legacyLayoutPreferencesPath() {
     return ports::platformHost().modDir() / "editor-layout.json";
 }
+
+std::ifstream openLayoutPreferencesInput() {
+    auto const    primaryPath = layoutPreferencesPath();
+    std::ifstream input(primaryPath);
+    if (!input) {
+        auto const legacyPath = legacyLayoutPreferencesPath();
+        if (legacyPath != primaryPath) input.open(legacyPath);
+    }
+    return input;
+}
+
 constexpr float kExitHoldDuration        = 0.8f;
 constexpr float kExitHoldFeedbackDelay   = 0.12f;
 
@@ -49,6 +61,18 @@ float readFiniteFloat(nlohmann::ordered_json const& object, char const* key, flo
 bool readBool(nlohmann::ordered_json const& object, char const* key, bool fallback) {
     auto const value = object.find(key);
     return value != object.end() && value->is_boolean() ? value->get<bool>() : fallback;
+}
+
+void applyIgnoredCustomPacketsPreference(nlohmann::ordered_json const& config) {
+    auto& packets = ports::platformHost().config().replay.ignoredCustomPackets;
+    packets.clear();
+    auto const ignored = config.find("ignoredCustomPackets");
+    if (ignored != config.end() && ignored->is_array()) {
+        for (auto const& item : *ignored) {
+            if (item.is_string()) packets.push_back(item.get<std::string>());
+        }
+    }
+    packet::setIgnoredCustomPackets(packets);
 }
 
 struct HudPreferenceKey {
@@ -67,6 +91,23 @@ constexpr std::array<HudPreferenceKey, visuals::HudElementCount> kHudPreferenceK
 };
 
 } // namespace
+
+void loadIgnoredCustomPacketsPreference() {
+    auto&         packets = ports::platformHost().config().replay.ignoredCustomPackets;
+    std::ifstream input   = openLayoutPreferencesInput();
+    if (!input) {
+        packets.clear();
+        packet::setIgnoredCustomPackets({});
+        return;
+    }
+    auto const config = nlohmann::ordered_json::parse(input, nullptr, false);
+    if (!config.is_object()) {
+        packets.clear();
+        packet::setIgnoredCustomPackets({});
+        return;
+    }
+    applyIgnoredCustomPacketsPreference(config);
+}
 
 ReplayEditor& ReplayEditor::getInstance() {
     static ReplayEditor instance;
@@ -242,13 +283,10 @@ void ReplayEditor::loadLayoutPreferences() {
     mTimelinePanel.setViewPreferences(0.18f, 1.0f, 0.0f);
     mTimelineViewPreferences.clear();
     mActiveReplayPath.clear();
+    ports::platformHost().config().replay.ignoredCustomPackets.clear();
+    packet::setIgnoredCustomPackets({});
 
-    auto const    primaryPath = layoutPreferencesPath();
-    std::ifstream input(primaryPath);
-    if (!input) {
-        auto const legacyPath = legacyLayoutPreferencesPath();
-        if (legacyPath != primaryPath) input.open(legacyPath);
-    }
+    std::ifstream input = openLayoutPreferencesInput();
     if (input) {
         auto const config = nlohmann::ordered_json::parse(input, nullptr, false);
         if (config.is_object()) {
@@ -301,6 +339,7 @@ void ReplayEditor::loadLayoutPreferences() {
             auto& replayConfig = ports::platformHost().config().replay;
             replayConfig.disableServerResourcePacks =
                 readBool(config, "disableServerResourcePacks", replayConfig.disableServerResourcePacks);
+            applyIgnoredCustomPacketsPreference(config);
 
             auto const hud = config.find("hud");
             if (hud != config.end() && hud->is_object()) {
@@ -386,6 +425,7 @@ void ReplayEditor::saveLayoutPreferences() const {
         {"shortcutKeyframeLensVersion", 2                                                                    },
         {"trackListWidthRatio",         mTimelinePanel.trackListWidthRatio()                                 },
         {"disableServerResourcePacks",  ports::platformHost().config().replay.disableServerResourcePacks},
+        {"ignoredCustomPackets",        ports::platformHost().config().replay.ignoredCustomPackets      },
         {"hud",                         std::move(hud)                                                       },
         {"previewAudio",                std::move(previewAudio)                                              },
         {"timelineViews",               std::move(timelineViews)                                             }

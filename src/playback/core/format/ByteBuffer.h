@@ -121,6 +121,20 @@ public:
         write(bytes, sizeof(bytes));
     }
 
+    void writeUnsignedInt64(uint64_t value, char const* = nullptr, char const* = nullptr) {
+        uint8_t const bytes[8] = {
+            static_cast<uint8_t>(value & 0xFFu),
+            static_cast<uint8_t>((value >> 8) & 0xFFu),
+            static_cast<uint8_t>((value >> 16) & 0xFFu),
+            static_cast<uint8_t>((value >> 24) & 0xFFu),
+            static_cast<uint8_t>((value >> 32) & 0xFFu),
+            static_cast<uint8_t>((value >> 40) & 0xFFu),
+            static_cast<uint8_t>((value >> 48) & 0xFFu),
+            static_cast<uint8_t>((value >> 56) & 0xFFu),
+        };
+        write(bytes, sizeof(bytes));
+    }
+
     void writeFloat(float value, char const* = nullptr, char const* = nullptr) {
         writeUnsignedInt(std::bit_cast<uint32_t>(value));
     }
@@ -186,6 +200,18 @@ public:
         uint32_t const value = static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8)
                              | (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
         return ReadResult<uint32_t>::ok(value);
+    }
+
+    [[nodiscard]] ReadResult<uint64_t> getUnsignedInt64() {
+        uint8_t bytes[8]{};
+        if (!readRaw(bytes, sizeof(bytes))) {
+            return ReadResult<uint64_t>::err("ByteBuffer: unexpected end of stream reading uint64");
+        }
+        uint64_t const value = static_cast<uint64_t>(bytes[0]) | (static_cast<uint64_t>(bytes[1]) << 8)
+                             | (static_cast<uint64_t>(bytes[2]) << 16) | (static_cast<uint64_t>(bytes[3]) << 24)
+                             | (static_cast<uint64_t>(bytes[4]) << 32) | (static_cast<uint64_t>(bytes[5]) << 40)
+                             | (static_cast<uint64_t>(bytes[6]) << 48) | (static_cast<uint64_t>(bytes[7]) << 56);
+        return ReadResult<uint64_t>::ok(value);
     }
 
     [[nodiscard]] ReadResult<float> getFloat() {

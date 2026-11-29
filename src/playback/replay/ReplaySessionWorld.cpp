@@ -3,7 +3,6 @@
 #include "playback/action/Action.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/sym/GameSymbols.h"
-#include "playback/integration/OptiPistonBridge.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 

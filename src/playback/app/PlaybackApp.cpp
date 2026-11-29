@@ -9,6 +9,7 @@
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
+#include "playback/editor/ui/ReplayEditor.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/GuiScaleHooks.h"
 #include "playback/exporting/IdleDetectionHooks.h"
@@ -385,6 +386,7 @@ void PlaybackApp::logStartupDiagnostics() {
 
 bool PlaybackApp::load() {
     configureLogLevel(mOwner);
+    editor::ui::loadIgnoredCustomPacketsPreference();
 
     if (auto result = playback::i18n::loadDirectory(mOwner.getSelf().getLangDir(), mConfig.locale); !result.ok) {
         ports::logError("Failed to load I18n: {}", result.error);

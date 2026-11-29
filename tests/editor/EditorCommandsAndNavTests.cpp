@@ -1020,6 +1020,7 @@ void runCoreI18nAndPathTests();
 void runCorePlatformHostTests();
 void runCoreProfileTests();
 void runTimeOfDayTests();
+void runCompatP2Tests();
 
 int main() {
     runCoreByteBufferTests();
@@ -1041,6 +1042,7 @@ int main() {
     testClipOpsResolveKeyframeTargetCamera();
     testClipOpsResolveExportToggleClip();
     runTimeOfDayTests();
+    runCompatP2Tests();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " test(s) failed\n";
         return EXIT_FAILURE;

@@ -194,4 +194,6 @@ private:
     friend class CompactTouchShell;
 };
 
+void loadIgnoredCustomPacketsPreference();
+
 } // namespace playback::editor::ui
