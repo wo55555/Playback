@@ -160,32 +160,33 @@ bool verifyStaticSoundSystemSlot(
 }
 
 void* resolvePlayFromMemoryTarget(profiles::AudioHooksProfile const& cfg) {
-    if (cfg.playFromMemoryRva == 0) return nullptr;
+    auto const& mem = cfg.memorySound;
+    if (mem.playFromMemoryRva == 0) return nullptr;
     auto const image = game::sym::verifiedGameImage();
     if (!image.base || !image.size) return nullptr;
 
-    size_t const minCheckBytes = std::max<size_t>(cfg.playFromMemoryPrologueSize, 1);
-    if (cfg.playFromMemoryRva + minCheckBytes > image.size) return nullptr;
+    size_t const minCheckBytes = std::max<size_t>(mem.playFromMemoryPrologueSize, 1);
+    if (mem.playFromMemoryRva + minCheckBytes > image.size) return nullptr;
 
     if (!verifyStaticSoundSystemSlot(
             image.base,
             image.size,
             cfg.soundSystemFmodVtableRva,
-            cfg.loadFromMemorySlot,
-            cfg.loadFromMemoryRva
+            mem.loadFromMemorySlot,
+            mem.loadFromMemoryRva
         )) {
         return nullptr;
     }
 
-    if (cfg.playFromMemoryPrologueSize > 0) {
-        if (cfg.playFromMemoryPrologueSize > cfg.playFromMemoryPrologue.size()) return nullptr;
-        auto const* prologue = reinterpret_cast<uint8_t const*>(image.base + cfg.playFromMemoryRva);
-        if (std::memcmp(prologue, cfg.playFromMemoryPrologue.data(), cfg.playFromMemoryPrologueSize) != 0) {
+    if (mem.playFromMemoryPrologueSize > 0) {
+        if (mem.playFromMemoryPrologueSize > mem.playFromMemoryPrologue.size()) return nullptr;
+        auto const* prologue = reinterpret_cast<uint8_t const*>(image.base + mem.playFromMemoryRva);
+        if (std::memcmp(prologue, mem.playFromMemoryPrologue.data(), mem.playFromMemoryPrologueSize) != 0) {
             return nullptr;
         }
     }
 
-    return reinterpret_cast<void*>(image.base + cfg.playFromMemoryRva);
+    return reinterpret_cast<void*>(image.base + mem.playFromMemoryRva);
 }
 
 void* resolveLiveSoundSystemSlot(
@@ -283,7 +284,7 @@ bool hookMemorySounds(bool enable) {
         if (installed) return true;
         auto const& cfg    = profiles::activeTargetProfile().audioHooks;
         ll::memory::FuncPtr detour = nullptr;
-        switch (cfg.memorySoundLookup) {
+        switch (cfg.memorySound.memorySoundLookup) {
         case profiles::MemorySoundLookup::None:
             ports::logWarn("Memory sound hooks: SoundEngine::playFromMemory unavailable on this build");
             return false;
@@ -313,7 +314,7 @@ bool hookMemorySounds(bool enable) {
             return false;
         }
         gOriginalPlayFromMemory.store(original, std::memory_order_release);
-        gInstalledLookup = cfg.memorySoundLookup;
+        gInstalledLookup = cfg.memorySound.memorySoundLookup;
         return true;
     }
     if (!installed) return true;
@@ -375,32 +376,33 @@ uint64_t playMemorySound(
     ));
 #elif defined(_WIN32)
     auto const& cfg = profiles::activeTargetProfile().audioHooks;
-    switch (cfg.memorySoundLookup) {
+    auto const& mem = cfg.memorySound;
+    switch (mem.memorySoundLookup) {
     case profiles::MemorySoundLookup::None:
         return static_cast<uint64_t>(-1);
     case profiles::MemorySoundLookup::PlayFromMemory4Arg: {
         if (!data || dataSize == 0) return static_cast<uint64_t>(-1);
-        if (cfg.soundEngineMutedOffset == 0 || cfg.soundEngineSystemOffset == 0) {
+        if (mem.soundEngineMutedOffset == 0 || mem.soundEngineSystemOffset == 0) {
             return static_cast<uint64_t>(-1);
         }
         auto const* bytes = reinterpret_cast<uint8_t const*>(&soundEngine);
-        if (bytes[cfg.soundEngineMutedOffset] != 0) return static_cast<uint64_t>(-1);
+        if (bytes[mem.soundEngineMutedOffset] != 0) return static_cast<uint64_t>(-1);
 
-        void* const soundSystem    = const_cast<uint8_t*>(bytes + cfg.soundEngineSystemOffset);
+        void* const soundSystem    = const_cast<uint8_t*>(bytes + mem.soundEngineSystemOffset);
         auto const  loadFromMemory = reinterpret_cast<LoadFromMemoryFn>(resolveLiveSoundSystemSlot(
             cfg.soundSystemFmodVtableRva,
             soundSystem,
-            cfg.loadFromMemorySlot,
-            cfg.loadFromMemoryRva
+            mem.loadFromMemorySlot,
+            mem.loadFromMemoryRva
         ));
         auto const  nextSoundHandle = reinterpret_cast<NextSoundHandleFn>(resolveLiveSoundSystemSlot(
             cfg.soundSystemFmodVtableRva,
             soundSystem,
-            cfg.nextSoundHandleSlot,
-            cfg.nextSoundHandleRva
+            mem.nextSoundHandleSlot,
+            mem.nextSoundHandleRva
         ));
         auto const  playAt         = reinterpret_cast<PlayAtFn>(
-            resolveLiveSoundSystemSlot(cfg.soundSystemFmodVtableRva, soundSystem, cfg.playAtSlot, cfg.playAtRva)
+            resolveLiveSoundSystemSlot(cfg.soundSystemFmodVtableRva, soundSystem, mem.playAtSlot, mem.playAtRva)
         );
         if (!loadFromMemory || !nextSoundHandle || !playAt) return static_cast<uint64_t>(-1);
 

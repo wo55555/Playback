@@ -43,29 +43,33 @@ enum class MemorySoundLookup : uint8_t {
 };
 
 struct AudioHooksProfile {
-    uintptr_t               soundSystemFmodVtableRva{0};
-    size_t                  updateFloatSlot{0};
-    uintptr_t               updateFloatRva{0};
-    size_t                  setOutputDeviceSlot{0};
-    uintptr_t               setOutputDeviceRva{0};
-    size_t                  enableSlot{0};
-    uintptr_t               enableRva{0};
-    StreamPauseLookup       streamPauseLookup{StreamPauseLookup::None};
-    size_t                  streamPauseSlot{0};
-    uintptr_t               streamPauseSiteRva{0};
-    uintptr_t               streamPauseRva{0};
-    MemorySoundLookup       memorySoundLookup{MemorySoundLookup::None};
-    uintptr_t               playFromMemoryRva{0};
-    std::array<uint8_t, 16> playFromMemoryPrologue{};
-    size_t                  playFromMemoryPrologueSize{0};
-    size_t                  loadFromMemorySlot{0};
-    uintptr_t               loadFromMemoryRva{0};
-    size_t                  playAtSlot{0};
-    uintptr_t               playAtRva{0};
-    size_t                  nextSoundHandleSlot{0};
-    uintptr_t               nextSoundHandleRva{0};
-    uintptr_t               soundEngineMutedOffset{0};
-    uintptr_t               soundEngineSystemOffset{0};
+    struct LegacyMemorySoundProfile {
+        MemorySoundLookup       memorySoundLookup{MemorySoundLookup::None};
+        uintptr_t               playFromMemoryRva{0};
+        std::array<uint8_t, 16> playFromMemoryPrologue{};
+        size_t                  playFromMemoryPrologueSize{0};
+        size_t                  loadFromMemorySlot{0};
+        uintptr_t               loadFromMemoryRva{0};
+        size_t                  playAtSlot{0};
+        uintptr_t               playAtRva{0};
+        size_t                  nextSoundHandleSlot{0};
+        uintptr_t               nextSoundHandleRva{0};
+        uintptr_t               soundEngineMutedOffset{0};
+        uintptr_t               soundEngineSystemOffset{0};
+    };
+
+    uintptr_t                soundSystemFmodVtableRva{0};
+    size_t                   updateFloatSlot{0};
+    uintptr_t                updateFloatRva{0};
+    size_t                   setOutputDeviceSlot{0};
+    uintptr_t                setOutputDeviceRva{0};
+    size_t                   enableSlot{0};
+    uintptr_t                enableRva{0};
+    StreamPauseLookup        streamPauseLookup{StreamPauseLookup::None};
+    size_t                   streamPauseSlot{0};
+    uintptr_t                streamPauseSiteRva{0};
+    uintptr_t                streamPauseRva{0};
+    LegacyMemorySoundProfile memorySound{};
 };
 
 struct BinaryFingerprint {

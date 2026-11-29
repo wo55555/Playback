@@ -30,12 +30,12 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.audioHooks.setOutputDeviceRva       = 0x6E852E0;
     profile.audioHooks.enableSlot               = 6;
     profile.audioHooks.enableRva                = 0x6E86040;
-    profile.audioHooks.streamPauseLookup        = StreamPauseLookup::DirectCallSite;
-    profile.audioHooks.streamPauseSiteRva       = 0x1057682;
-    profile.audioHooks.streamPauseRva           = 0x6E8B410;
-    profile.audioHooks.memorySoundLookup        = MemorySoundLookup::PlayFromMemory4Arg;
-    profile.audioHooks.playFromMemoryRva        = 0x26BFCD0;
-    profile.audioHooks.playFromMemoryPrologue   = {
+    profile.audioHooks.streamPauseLookup                     = StreamPauseLookup::DirectCallSite;
+    profile.audioHooks.streamPauseSiteRva                    = 0x1057682;
+    profile.audioHooks.streamPauseRva                        = 0x6E8B410;
+    profile.audioHooks.memorySound.memorySoundLookup         = MemorySoundLookup::PlayFromMemory4Arg;
+    profile.audioHooks.memorySound.playFromMemoryRva         = 0x26BFCD0;
+    profile.audioHooks.memorySound.playFromMemoryPrologue    = {
         0x40,
         0x53,
         0x55,
@@ -53,15 +53,15 @@ constexpr TargetProfile makeProfile() noexcept {
         0xDA,
         0x80,
     };
-    profile.audioHooks.playFromMemoryPrologueSize = 16;
-    profile.audioHooks.loadFromMemorySlot         = 20;
-    profile.audioHooks.loadFromMemoryRva          = 0x6E874C0;
-    profile.audioHooks.playAtSlot                 = 34;
-    profile.audioHooks.playAtRva                  = 0x6E893A0;
-    profile.audioHooks.nextSoundHandleSlot        = 60;
-    profile.audioHooks.nextSoundHandleRva         = 0x6E82400;
-    profile.audioHooks.soundEngineMutedOffset     = 0xF80;
-    profile.audioHooks.soundEngineSystemOffset    = 0x18;
+    profile.audioHooks.memorySound.playFromMemoryPrologueSize = 16;
+    profile.audioHooks.memorySound.loadFromMemorySlot         = 20;
+    profile.audioHooks.memorySound.loadFromMemoryRva          = 0x6E874C0;
+    profile.audioHooks.memorySound.playAtSlot                 = 34;
+    profile.audioHooks.memorySound.playAtRva                  = 0x6E893A0;
+    profile.audioHooks.memorySound.nextSoundHandleSlot        = 60;
+    profile.audioHooks.memorySound.nextSoundHandleRva         = 0x6E82400;
+    profile.audioHooks.memorySound.soundEngineMutedOffset     = 0xF80;
+    profile.audioHooks.memorySound.soundEngineSystemOffset    = 0x18;
 
     profile.symbols = kSymbols;
     return profile;

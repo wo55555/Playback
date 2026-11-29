@@ -74,6 +74,18 @@ template <class T>
             if (isJmpRax) return slotFromDisp(disp);
         }
     }
+#elif defined(__aarch64__) || defined(__x86_64__)
+    struct ItaniumMemPtr {
+        uintptr_t ptr;
+        ptrdiff_t adj;
+    };
+    static_assert(sizeof(T) == sizeof(ItaniumMemPtr));
+    ItaniumMemPtr decoded{};
+    std::memcpy(&decoded, &memberFn, sizeof(decoded));
+    if ((decoded.ptr & 1u) != 0) {
+        uintptr_t const vtableOffset = decoded.ptr - 1u;
+        return (vtableOffset % sizeof(void*) == 0) ? std::optional<size_t>{vtableOffset / sizeof(void*)} : std::nullopt;
+    }
 #endif
     return std::nullopt;
 }

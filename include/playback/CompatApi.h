@@ -85,6 +85,27 @@ inline bool queryState(PlaybackCompatState& out) noexcept {
 }
 
 } // namespace playback::compat
+#elif defined(__cplusplus) && (defined(__ANDROID__) || defined(__linux__))
+#include <dlfcn.h>
+
+namespace playback::compat {
+
+inline bool queryState(PlaybackCompatState& out) noexcept {
+    out                = PlaybackCompatState{};
+    out.structSize     = static_cast<uint32_t>(sizeof(PlaybackCompatState));
+    void* const handle = ::dlopen("libplayback.so", RTLD_NOLOAD | RTLD_LAZY);
+    if (!handle) return false;
+    using GetCompatApiVersionFn = uint32_t (*)(void);
+    using GetCompatStateFn      = bool (*)(PlaybackCompatState*);
+    auto const versionFn =
+        reinterpret_cast<GetCompatApiVersionFn>(::dlsym(handle, "playback_get_compat_api_version"));
+    auto const stateFn = reinterpret_cast<GetCompatStateFn>(::dlsym(handle, "playback_get_compat_state"));
+    bool const ok      = versionFn && stateFn && versionFn() == PLAYBACK_COMPAT_API_VERSION && stateFn(&out);
+    ::dlclose(handle);
+    return ok;
+}
+
+} // namespace playback::compat
 #endif
 
 #endif // PLAYBACK_COMPAT_API_H

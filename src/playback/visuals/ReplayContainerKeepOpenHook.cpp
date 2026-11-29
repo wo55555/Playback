@@ -43,13 +43,13 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 void install() {
-    gInstalled   = true;
     int const result = ContainerStillValidHook::hook();
     if (result != 0) {
         ports::logError("Unable to install the container keep-open hook (code {})", result);
         return;
     }
-    gHooked = true;
+    gInstalled = true;
+    gHooked    = true;
 #if PLAYBACK_SDK_HAS_MC_CONTAINER_IS_STILL_VALID
     auto const target = reinterpret_cast<uintptr_t>(ll::memory::toFuncPtr(&ContainerScreenController::$_isStillValid));
 #else
@@ -71,8 +71,10 @@ void setReplayContainerKeepOpen(bool enable) {
 void releaseReplayContainerKeepOpen() {
     gKeepOpen.store(false, std::memory_order_release);
     if (!gHooked) return;
-    if (!ContainerStillValidHook::unhook())
+    if (!ContainerStillValidHook::unhook()) {
         ports::logError("Unable to remove the container keep-open hook");
+        return;
+    }
     gHooked    = false;
     gInstalled = false;
 }

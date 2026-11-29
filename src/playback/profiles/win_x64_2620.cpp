@@ -35,13 +35,13 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.audioHooks.setOutputDeviceRva       = 0x49A5DA0;
     profile.audioHooks.enableSlot               = 6;
     profile.audioHooks.enableRva                = 0x49A6B10;
-    profile.audioHooks.streamPauseLookup        = StreamPauseLookup::JumpThunk;
-    profile.audioHooks.streamPauseSiteRva       = 0x606600;
-    profile.audioHooks.streamPauseRva           = 0x49AF080;
-    profile.audioHooks.memorySoundLookup        = MemorySoundLookup::PlayFromMemory11Arg;
-    profile.audioHooks.playFromMemoryRva        = 0x6062C0;
-    profile.audioHooks.loadFromMemorySlot       = 20;
-    profile.audioHooks.loadFromMemoryRva        = 0x49A8D80;
+    profile.audioHooks.streamPauseLookup               = StreamPauseLookup::JumpThunk;
+    profile.audioHooks.streamPauseSiteRva              = 0x606600;
+    profile.audioHooks.streamPauseRva                  = 0x49AF080;
+    profile.audioHooks.memorySound.memorySoundLookup   = MemorySoundLookup::PlayFromMemory11Arg;
+    profile.audioHooks.memorySound.playFromMemoryRva   = 0x6062C0;
+    profile.audioHooks.memorySound.loadFromMemorySlot  = 20;
+    profile.audioHooks.memorySound.loadFromMemoryRva   = 0x49A8D80;
 
     profile.fields = kFields;
     return profile;

@@ -5,6 +5,8 @@
 
 #if defined(_WIN32)
 #include <Windows.h>
+#elif defined(__ANDROID__) || defined(__linux__)
+#include <dlfcn.h>
 #endif
 
 #include <string>
@@ -12,6 +14,19 @@
 namespace playback::game::sym {
 
 namespace {
+
+#if defined(_WIN32)
+std::wstring utf8ToWide(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    int const len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring wide(static_cast<size_t>(len), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), len) <= 0) {
+        return {};
+    }
+    return wide;
+}
+#endif
 
 VerifiedGameImage resolveVerifiedGameImage() noexcept {
 #if defined(_WIN32)
@@ -76,13 +91,40 @@ uintptr_t resolveAddress(std::string_view key) noexcept {
         case profiles::ModuleId::Loader:
             mod = GetModuleHandleW(L"LeviLamina.dll");
             break;
-        case profiles::ModuleId::Fmod:
-            mod = GetModuleHandleW(L"fmod.dll");
+        case profiles::ModuleId::Fmod: {
+            auto const wideFmod = utf8ToWide(profiles::activeTargetProfile().fmodLibraryName);
+            mod                 = GetModuleHandleW(wideFmod.empty() ? L"fmod.dll" : wideFmod.c_str());
             break;
+        }
         }
         if (mod) {
             std::string name(binding->exportName);
             return reinterpret_cast<uintptr_t>(GetProcAddress(mod, name.c_str()));
+        }
+    }
+#elif defined(__ANDROID__) || defined(__linux__)
+    if (!binding->exportName.empty()) {
+        std::string libName;
+        switch (binding->module) {
+        case profiles::ModuleId::Game:
+            break;
+        case profiles::ModuleId::Loader:
+            libName = "libLeviLamina.so";
+            break;
+        case profiles::ModuleId::Fmod: {
+            auto const fmodName = profiles::activeTargetProfile().fmodLibraryName;
+            libName             = fmodName.empty() ? "libfmod.so" : std::string(fmodName);
+            break;
+        }
+        }
+        if (!libName.empty()) {
+            void* handle = dlopen(libName.c_str(), RTLD_NOLOAD | RTLD_LAZY);
+            if (handle) {
+                std::string const name(binding->exportName);
+                void* const       sym = dlsym(handle, name.c_str());
+                dlclose(handle);
+                return reinterpret_cast<uintptr_t>(sym);
+            }
         }
     }
 #endif

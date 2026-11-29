@@ -459,7 +459,7 @@ local sdk_export_probes = {
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS",
-        headers = {"mc/deps/audio/fmod/SoundSystemFMOD.h"},
+        header  = "mc/deps/audio/fmod/SoundSystemFMOD.h",
         pattern = "MCAPI[^;]*%$update",
     },
     {
