@@ -1477,6 +1477,7 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
     auto*      syncSequenceCounter = &mObserverServerSyncSequence;
     Vec3 const serverPosition{feetPosition.x, feetPosition.y - kServerEyeHeight, feetPosition.z};
     mObserverServerPositionDirty = false;
+    allowServerSubTicks(2);
     ll::thread::ServerThreadExecutor::getDefault().execute([playerUuid,
                                                             replayLevelId,
                                                             serverPosition,

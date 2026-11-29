@@ -372,7 +372,8 @@ void ReplaySession::clearReplayData() {
     mStopRequested.store(false, std::memory_order_release);
     mRequestedSeekTick.store(-1, std::memory_order_release);
     integration::clearReplayClock();
-    mActive                      = false;
+    mActive.store(false, std::memory_order_release);
+    mAllowedServerSubTicks.store(0, std::memory_order_release);
     mIsPaused                    = false;
     mWorldReady                  = false;
     mReplayFailed                = false;
@@ -441,6 +442,7 @@ void ReplaySession::clearReplayData() {
     mLoadedWithServerResourcePacksDisabled = false;
     visuals::setReplayWorldEnvActive(false);
     mPendingReplayDimension.reset();
+    mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();
     if (mDimensionTransitionRequest) {
         mDimensionTransitionRequest->status.store(DimensionTransitionStatus::Cancelled, std::memory_order_release);
@@ -1472,6 +1474,7 @@ void ReplaySession::updateControlPlane() {
                 )) {
                 mPendingSnapshotApply.reset();
                 mPendingReplayDimension.reset();
+                mDimensionTransitionPending.store(false, std::memory_order_release);
                 mDimensionTransitionRequest.reset();
                 mDimensionTransitionStartedAt      = {};
                 mDimensionTransitionSettledUpdates = 0;
@@ -1621,6 +1624,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mPlaybackTickAccumulator   = 0.0f;
     mReplayTime.reset();
     mPendingReplayDimension.reset();
+    mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();
     mDimensionTransitionRequest.reset();
     mDimensionTransitionSettledUpdates = 0;
@@ -1628,7 +1632,8 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mCompletedDimensionGeneration      = 0;
     mDimensionTransitionStartedAt      = {};
     mRequestedSeekTick.store(-1, std::memory_order_relaxed);
-    mReplayWorldJoined           = false;
+    mReplayWorldJoined.store(false, std::memory_order_release);
+    mAllowedServerSubTicks.store(0, std::memory_order_release);
     mWorldReady                  = false;
     mReplayFailed                = false;
     mSkippedCustomPacketWarnings = 0;
