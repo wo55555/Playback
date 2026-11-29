@@ -2,7 +2,6 @@
 
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
-#include "playback/editor/ui/ReplayEditor.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/io/ReplayLibrary.h"
 #include "playback/keyframe/CameraFollowMath.h"
@@ -16,6 +15,7 @@
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
+#include "playback/state/EditorLayoutStore.h"
 #include "playback/state/editing/CameraBindingOps.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/ProjectStore.h"
@@ -1443,7 +1443,7 @@ void EditorController::tick(bool hudVisible) {
         }
         if (action.type == EditorActionType::SetDisableServerResourcePacks) {
             ports::platformHost().config().replay.disableServerResourcePacks = action.value;
-            editor::ui::ReplayEditor::getInstance().saveLayoutPreferences();
+            saveEditorLayoutPreferences();
             continue;
         }
         if (action.type == EditorActionType::ReloadReplayAtCurrentTick) {

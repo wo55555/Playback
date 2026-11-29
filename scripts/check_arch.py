@@ -36,6 +36,7 @@ FORBIDDEN_EDITOR_D3D_INCLUDES = re.compile(
     r'^\s*#\s*include\s*[<"](d3d11\.h|d3d12\.h|d3dcompiler\.h|dxgi[^>"]*\.h|wrl/[^>"]*\.h)[>"]',
     re.IGNORECASE,
 )
+FORBIDDEN_STATE_UI_INCLUDES = re.compile(r'^\s*#\s*include\s*[<"]playback/editor/ui/')
 REQUIRED_STRATEGY_KEYS = (
     "weather_hook",
     "rain_update_hook",
@@ -288,6 +289,25 @@ def check_editor_d3d_isolation() -> list[str]:
     return errors
 
 
+def check_state_ui_isolation() -> list[str]:
+    errors: list[str] = []
+    state_dir = ROOT / "src" / "playback" / "state"
+    if not state_dir.exists():
+        return errors
+    for file_path in sorted(state_dir.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if FORBIDDEN_STATE_UI_INCLUDES.search(line):
+                errors.append(
+                    f"[state-ui-isolation] {rel}:{lineno}: state layer must not include "
+                    f"playback/editor/ui/: {line.strip()}"
+                )
+    return errors
+
+
 def parse_windows_only_files() -> tuple[list[str], list[str]]:
     xmake_path = ROOT / "xmake.lua"
     if not xmake_path.is_file():
@@ -372,6 +392,7 @@ def main() -> int:
     errors.extend(check_host_port_discipline())
     errors.extend(check_ui_shell_purity())
     errors.extend(check_editor_d3d_isolation())
+    errors.extend(check_state_ui_isolation())
     errors.extend(check_platform_isolation())
     errors.extend(check_windows_only_files())
     errors.extend(check_matrix_and_tooth())

@@ -415,66 +415,87 @@ HookSlot makeSlot(char const* name) {
 
 bool hookReplayWorldEnv(bool enable) {
     static bool                  installed = false;
-    static bool                  complete  = false;
     static std::vector<HookSlot> slots;
 
     if (enable) {
-        if (installed) return complete;
-        slots = {
-            makeSlot<DimensionGetTimeOfDayHook>("Dimension::$getTimeOfDay"),
+        if (installed) return true;
+        if (slots.empty()) {
+            slots = {
+                makeSlot<DimensionGetTimeOfDayHook>("Dimension::$getTimeOfDay"),
 #if PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_GETTERS
-            makeSlot<WeatherRainLevelHook>("Weather::getRainLevel"),
-            makeSlot<WeatherLightningLevelHook>("Weather::getLightningLevel"),
-            makeSlot<WeatherIsRainingHook>("Weather::isRaining"),
-            makeSlot<WeatherIsLightningHook>("Weather::isLightning"),
-            makeSlot<BiomeCanHaveSnowfallHook>("Biome::canHaveSnowfall"),
+                makeSlot<WeatherRainLevelHook>("Weather::getRainLevel"),
+                makeSlot<WeatherLightningLevelHook>("Weather::getLightningLevel"),
+                makeSlot<WeatherIsRainingHook>("Weather::isRaining"),
+                makeSlot<WeatherIsLightningHook>("Weather::isLightning"),
+                makeSlot<BiomeCanHaveSnowfallHook>("Biome::canHaveSnowfall"),
 #elif PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_WEATHER_TICK
-            makeSlot<WeatherTickHook>("Weather::tick"),
+                makeSlot<WeatherTickHook>("Weather::tick"),
 #elif PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_DIMENSION_TICK
-            makeSlot<DimensionTickHook>("Dimension::$tick"),
+                makeSlot<DimensionTickHook>("Dimension::$tick"),
 #endif
 #if (PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_GETTERS) \
     || (PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_WEATHER_TICK && PLAYBACK_SDK_HAS_MC_WEATHER_SHOULD_SNOW)
-            makeSlot<WeatherShouldSnowHook>("WeatherHelpers::shouldSnow"),
+                makeSlot<WeatherShouldSnowHook>("WeatherHelpers::shouldSnow"),
 #endif
-            makeSlot<WeatherGetTopSnowBlockPosHook>("WeatherHelpers::getTopSnowBlockPos"),
-            makeSlot<BlockSourceGetBiomeHook>("BlockSource::getBiome"),
-            makeSlot<BiomeGetTemperatureHook>("Biome::getTemperature"),
-            makeSlot<LevelRendererPlayerTickRainHook>("LevelRendererPlayer::$tickRain"),
+                makeSlot<WeatherGetTopSnowBlockPosHook>("WeatherHelpers::getTopSnowBlockPos"),
+                makeSlot<BlockSourceGetBiomeHook>("BlockSource::getBiome"),
+                makeSlot<BiomeGetTemperatureHook>("Biome::getTemperature"),
+                makeSlot<LevelRendererPlayerTickRainHook>("LevelRendererPlayer::$tickRain"),
 #if PLAYBACK_STRATEGY_RAIN_UPDATE_HOOK == PLAYBACK_RAIN_UPDATE_CALC_RAIN_STATE
-            makeSlot<LevelRendererCameraCalcRainStateHook>("LevelRendererCamera::calcRainState"),
+                makeSlot<LevelRendererCameraCalcRainStateHook>("LevelRendererCamera::calcRainState"),
 #elif PLAYBACK_STRATEGY_RAIN_UPDATE_HOOK == PLAYBACK_RAIN_UPDATE_DO_RAIN_UPDATE
-            makeSlot<LevelRendererCameraDoRainUpdateHook>("LevelRendererCamera::doRainUpdate"),
+                makeSlot<LevelRendererCameraDoRainUpdateHook>("LevelRendererCamera::doRainUpdate"),
 #endif
-            makeSlot<LevelRendererPlayerCreateViewHook>("LevelRendererPlayer::createViewRenderObject"),
-        };
-        complete = true;
+                makeSlot<LevelRendererPlayerCreateViewHook>("LevelRendererPlayer::createViewRenderObject"),
+            };
+        }
+        bool complete = true;
         for (auto& slot : slots) {
-            slot.ok   = slot.hook();
+            if (!slot.ok) {
+                slot.ok = slot.hook();
+            }
             complete &= slot.ok;
         }
-        installed = true;
         if (!complete) {
             std::string missing;
             for (auto const& slot : slots) {
                 if (!slot.ok) missing += std::string(" ") + slot.name;
             }
-            ports::logWarn("Replay world env hooks incomplete:{}", missing);
+            ports::logWarn("Replay world env hooks incomplete:{}; rolling back", missing);
+            bool rolledBack = true;
+            for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
+                if (it->ok) {
+                    if (it->unhook()) it->ok = false;
+                    else rolledBack = false;
+                }
+            }
+            if (rolledBack) slots.clear();
+            installed = false;
+            return false;
         }
-        return complete;
+        installed = true;
+        return true;
     }
 
-    if (!installed) return true;
+    bool anyInstalled = installed;
+    for (auto const& slot : slots) {
+        anyInstalled |= slot.ok;
+    }
+    if (!anyInstalled) {
+        slots.clear();
+        installed = false;
+        setReplayWorldEnvActive(false);
+        return true;
+    }
     bool allUnhooked = true;
-    for (auto& slot : slots) {
-        if (slot.ok) {
-            if (slot.unhook()) slot.ok = false;
+    for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
+        if (it->ok) {
+            if (it->unhook()) it->ok = false;
             else allUnhooked = false;
         }
     }
     if (allUnhooked) slots.clear();
-    installed = !allUnhooked;
-    complete  = false;
+    installed = false;
     setReplayWorldEnvActive(false);
     return allUnhooked;
 }

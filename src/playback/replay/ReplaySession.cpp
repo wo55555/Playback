@@ -11,6 +11,7 @@
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/visuals/ReplayHudHooks.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplaySubjectHideHooks.h"
 
 #include "ll/api/service/Bedrock.h"
@@ -328,6 +329,7 @@ bool ReplaySession::start(std::filesystem::path filePath) {
         mCleanupState = CleanupState::None;
         mActive       = true;
         integration::setCompatReplayClock(mCurrentTick, true);
+        publishCompatSnapshot();
         screenModel->startLocalServerAsync(mReplayLevelId, "Playback Replay", settings);
         getLogger().debug("Starting replay from {} in {}", mReplayFilePath, mReplayLevelId);
         return true;
@@ -350,6 +352,7 @@ void ReplaySession::clearReplayData() {
     mRequestedSeekTick.store(-1, std::memory_order_release);
     integration::clearCompatReplayClock();
     mActive.store(false, std::memory_order_release);
+    integration::clearCompatSessionSnapshot();
     mAllowedServerSubTicks.store(0, std::memory_order_release);
     mIsPaused                    = false;
     mWorldReady                  = false;
@@ -588,6 +591,7 @@ bool ReplaySession::setPaused(bool paused) {
             syncObserverServerPosition(position, rotation);
         }
     }
+    publishCompatSnapshot();
     return true;
 }
 
@@ -623,6 +627,33 @@ int64_t ReplaySession::getFollowedActorRuntimeId() const noexcept {
         return static_cast<int64_t>(actor->getRuntimeID().rawID);
     }
     return 0;
+}
+
+void ReplaySession::publishCompatSnapshot() const {
+    bool const active = isActive();
+    if (!active) {
+        integration::clearCompatSessionSnapshot();
+        return;
+    }
+
+    bool const firstPersonFollow = isFirstPersonFollowView();
+    bool const thirdPersonFollow = isThirdPersonFollowView();
+
+    integration::CompatSessionSnapshot snapshot{};
+    snapshot.replayActive             = true;
+    snapshot.previewing               = isPreviewing();
+    snapshot.paused                   = isPaused();
+    snapshot.firstPersonFollow        = firstPersonFollow;
+    snapshot.thirdPersonFollow        = thirdPersonFollow;
+    snapshot.firstPersonModHudVisible = visuals::shouldShowFirstPersonModHud();
+    snapshot.wholeHudHidden           = visuals::isWholeHudHiddenNow();
+    snapshot.currentTick              = static_cast<int32_t>(getCurrentTick());
+    snapshot.totalTicks               = static_cast<int32_t>(getTotalTicks());
+    snapshot.playbackSpeed            = static_cast<double>(effectivePlaybackSpeed());
+    snapshot.replayTimeSeconds        = getCompatReplayTimeSeconds();
+    snapshot.recordedPlayerRuntimeId  = static_cast<uint64_t>(getRecordedPlayerRuntimeId());
+    snapshot.followedActorRuntimeId   = static_cast<uint64_t>(getFollowedActorRuntimeId());
+    integration::publishCompatSessionSnapshot(snapshot);
 }
 
 core::format::ReplayCompatibilityReport ReplaySession::compatibilityReport() const {
@@ -681,6 +712,7 @@ float ReplaySession::effectivePlaybackSpeed() const noexcept {
 
 void ReplaySession::setClipSpeedScale(float scale) noexcept {
     mClipSpeedScale = std::isfinite(scale) ? std::clamp(scale, 0.01f, 32.0f) : 1.0f;
+    if (isActive()) publishCompatSnapshot();
 }
 
 void ReplaySession::adjustPlaybackSpeed(int direction) {
@@ -701,6 +733,7 @@ void ReplaySession::adjustPlaybackSpeed(int direction) {
     ));
     mPlaybackSpeed           = PlaybackSpeeds[nextIndex];
     mPlaybackTickAccumulator = 0.0f;
+    publishCompatSnapshot();
     getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
 }
 
@@ -715,6 +748,7 @@ void ReplaySession::setPlaybackSpeed(float speed) {
     if (std::abs(PlaybackSpeeds[nearest] - mPlaybackSpeed) < 0.0001f) return;
     mPlaybackSpeed           = PlaybackSpeeds[nearest];
     mPlaybackTickAccumulator = 0.0f;
+    publishCompatSnapshot();
     getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
 }
 
@@ -828,6 +862,7 @@ bool ReplaySession::beginExportTimeline(int startTick) {
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
+    publishCompatSnapshot();
     getLogger().debug("Export timeline initialization queued (startTick={}, currentTick={})", startTick, mCurrentTick);
     return true;
 }
@@ -848,6 +883,7 @@ bool ReplaySession::beginExportCutSeek(int targetTick, bool forceSnapshot) {
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
+    publishCompatSnapshot();
     getLogger().debug(
         "Export cut seek queued (targetTick={}, currentTick={}, forceSnapshot={})",
         targetTick,
@@ -962,6 +998,7 @@ bool ReplaySession::finishExportTimelineInitialization() {
     mExportForceSnapshotOnSeek = false;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Continuous;
     syncScreenPreviewAfterSeek();
+    publishCompatSnapshot();
     return true;
 }
 
@@ -987,6 +1024,7 @@ void ReplaySession::endExportTimeline() {
             syncObserverServerPosition(position, rotation);
         }
     }
+    if (isActive()) publishCompatSnapshot();
 }
 
 void ReplaySession::finishSeek() {
@@ -1015,6 +1053,7 @@ void ReplaySession::finishSeek() {
         mFrozenPreviewPartial.store(0.0f, std::memory_order_release);
     }
     syncScreenPreviewAfterSeek();
+    publishCompatSnapshot();
 }
 
 // Per-action snapping misses entities that never moved during catch-up, so settle every recorded one here.
@@ -1110,6 +1149,7 @@ void ReplaySession::beginSeek(int targetTick) {
             targetTick
         );
         rebindReplaySubject();
+        publishCompatSnapshot();
         return;
     }
 
@@ -1134,6 +1174,7 @@ void ReplaySession::beginSeek(int targetTick) {
     mCurrentTick        = selectedStart;
     integration::setCompatReplayClock(mCurrentTick, true);
     applySnapshot(*mReaders[mReaderIndex], followRecordedPlayer);
+    publishCompatSnapshot();
     getLogger()
         .debug("Seeking replay to tick {} from snapshot {} at tick {}", targetTick, selectedReader, selectedStart);
 }
@@ -1141,6 +1182,7 @@ void ReplaySession::beginSeek(int targetTick) {
 void ReplaySession::tick() {
     if (!mActive) return;
     try {
+        CompatSnapshotGuard compatScope{*this};
         if (!mReplayWorldJoined || !mNetworkHandler || !refreshReplayPlayer()) return;
         // The level stays live on every early return; only a settled pause or slow-motion gap freezes it.
         struct LevelFreezeScope {
@@ -1472,6 +1514,7 @@ void ReplaySession::updateControlPlane() {
     if (!mActive || !mReplayWorldJoined || !mPendingReplayDimension) return;
 
     try {
+        CompatSnapshotGuard compatScope{*this};
         auto request = mDimensionTransitionRequest;
         if (!request) throw std::runtime_error("Replay dimension transition lost its server request");
 

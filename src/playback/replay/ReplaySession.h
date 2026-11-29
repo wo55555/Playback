@@ -866,6 +866,7 @@ public:
     [[nodiscard]] double  getCompatReplayTimeSeconds() const noexcept;
     [[nodiscard]] int64_t getRecordedPlayerRuntimeId() const noexcept;
     [[nodiscard]] int64_t getFollowedActorRuntimeId() const noexcept;
+    void                  publishCompatSnapshot() const;
 
     [[nodiscard]] std::vector<int> const& getDimensionTransitionTicks() const noexcept {
         return mDimensionTransitionTicks;
@@ -986,6 +987,13 @@ public:
     void handlePersistentItemUpdate(PlaybackBuffer& data);
 
 private:
+    struct CompatSnapshotGuard {
+        ReplaySession const& session;
+        ~CompatSnapshotGuard() {
+            if (session.isActive()) session.publishCompatSnapshot();
+        }
+    };
+
     ReplaySession();
     ~ReplaySession();
 

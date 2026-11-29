@@ -29,6 +29,7 @@
 #include <cstring>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace playback::editor::graphics {
 
@@ -561,81 +562,138 @@ bool hookRendererInit(bool enable) {
 #endif
 
     if (enable) {
+        std::vector<std::pair<bool*, bool (*)()>> installedInCall;
+        auto rollbackCall = [&] {
+            gRendererInitHookStopping.store(true, std::memory_order_release);
+            for (auto it = installedInCall.rbegin(); it != installedInCall.rend(); ++it) {
+                if ((*it->second)()) {
+                    *it->first = false;
+                }
+            }
+        };
+        auto installHook = [&](bool& installed, bool (*hookFn)(), bool (*unhookFn)(), char const* errorMsg = nullptr) {
+            if (installed) return true;
+            if (!hookFn()) {
+                if (errorMsg) ports::logError("{}", errorMsg);
+                rollbackCall();
+                return false;
+            }
+            installed = true;
+            installedInCall.emplace_back(&installed, unhookFn);
+            return true;
+        };
+
         if (!initInstalled) {
             gRendererInitHookStopping.store(true, std::memory_order_release);
-            if (RendererInitHook::hook() != 0) return false;
-            initInstalled = true;
+            if (!installHook(
+                    initInstalled,
+                    [] { return RendererInitHook::hook() == 0; },
+                    [] { return RendererInitHook::unhook(); }
+                )) {
+                return false;
+            }
         }
 #if PLAYBACK_STRATEGY_BGFX_LIFECYCLE == PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN
-        if (!initD3D11Installed) {
-            if (RendererD3D11InitHook::hook() != 0) return false;
-            initD3D11Installed = true;
+        if (!installHook(
+                initD3D11Installed,
+                [] { return RendererD3D11InitHook::hook() == 0; },
+                [] { return RendererD3D11InitHook::unhook(); }
+            )) {
+            return false;
         }
 #else
-        if (!bgfxInitFinalizeInstalled) {
-            if (BgfxInitFinalizeHook::hook() != 0) return false;
-            bgfxInitFinalizeInstalled = true;
+        if (!installHook(
+                bgfxInitFinalizeInstalled,
+                [] { return BgfxInitFinalizeHook::hook() == 0; },
+                [] { return BgfxInitFinalizeHook::unhook(); }
+            )) {
+            return false;
         }
 #endif
-        if (!preResetInstalled) {
-            if (RendererPreResetHook::hook() != 0) return false;
-            preResetInstalled = true;
+        if (!installHook(
+                preResetInstalled,
+                [] { return RendererPreResetHook::hook() == 0; },
+                [] { return RendererPreResetHook::unhook(); }
+            )) {
+            return false;
         }
-        if (!preResetD3D11Installed) {
-            if (RendererD3D11PreResetHook::hook() != 0) return false;
-            preResetD3D11Installed = true;
+        if (!installHook(
+                preResetD3D11Installed,
+                [] { return RendererD3D11PreResetHook::hook() == 0; },
+                [] { return RendererD3D11PreResetHook::unhook(); }
+            )) {
+            return false;
         }
-        if (!postResetInstalled) {
-            if (RendererPostResetHook::hook() != 0) return false;
-            postResetInstalled = true;
+        if (!installHook(
+                postResetInstalled,
+                [] { return RendererPostResetHook::hook() == 0; },
+                [] { return RendererPostResetHook::unhook(); }
+            )) {
+            return false;
         }
-        if (!postResetD3D11Installed) {
-            if (RendererD3D11PostResetHook::hook() != 0) return false;
-            postResetD3D11Installed = true;
+        if (!installHook(
+                postResetD3D11Installed,
+                [] { return RendererD3D11PostResetHook::hook() == 0; },
+                [] { return RendererD3D11PostResetHook::unhook(); }
+            )) {
+            return false;
         }
-        if (!shutdownInstalled) {
-            if (RendererShutdownHook::hook() != 0) return false;
-            shutdownInstalled = true;
+        if (!installHook(
+                shutdownInstalled,
+                [] { return RendererShutdownHook::hook() == 0; },
+                [] { return RendererShutdownHook::unhook(); }
+            )) {
+            return false;
         }
 #if PLAYBACK_STRATEGY_BGFX_LIFECYCLE == PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN
-        if (!shutdownD3D11Installed) {
-            if (RendererD3D11ShutdownHook::hook() != 0) return false;
-            shutdownD3D11Installed = true;
+        if (!installHook(
+                shutdownD3D11Installed,
+                [] { return RendererD3D11ShutdownHook::hook() == 0; },
+                [] { return RendererD3D11ShutdownHook::unhook(); }
+            )) {
+            return false;
         }
 #else
-        if (!bgfxShutdownBeginInstalled) {
-            if (BgfxShutdownBeginHook::hook() != 0) return false;
-            bgfxShutdownBeginInstalled = true;
+        if (!installHook(
+                bgfxShutdownBeginInstalled,
+                [] { return BgfxShutdownBeginHook::hook() == 0; },
+                [] { return BgfxShutdownBeginHook::unhook(); }
+            )) {
+            return false;
         }
 #endif
         // Both backend hooks are installed up front; only the backend BGFX actually selected will run.
-        if (!submitInstalled) {
-            if (OfflineRenderSubmitHook::hook() != 0) {
-                ports::logError("Unable to install the BGFX D3D12 scene submission capture hook");
-                return false;
-            }
-            submitInstalled = true;
+        if (!installHook(
+                submitInstalled,
+                [] { return OfflineRenderSubmitHook::hook() == 0; },
+                [] { return OfflineRenderSubmitHook::unhook(); },
+                "Unable to install the BGFX D3D12 scene submission capture hook"
+            )) {
+            return false;
         }
-        if (!submitD3D11Installed) {
-            if (OfflineRenderSubmitD3D11Hook::hook() != 0) {
-                ports::logError("Unable to install the BGFX D3D11 scene submission capture hook");
-                return false;
-            }
-            submitD3D11Installed = true;
+        if (!installHook(
+                submitD3D11Installed,
+                [] { return OfflineRenderSubmitD3D11Hook::hook() == 0; },
+                [] { return OfflineRenderSubmitD3D11Hook::unhook(); },
+                "Unable to install the BGFX D3D11 scene submission capture hook"
+            )) {
+            return false;
         }
-        if (!flipInstalled) {
-            if (RendererFlipHook::hook() != 0) {
-                ports::logError("Unable to install the BGFX D3D12 flip overlay hook");
-                return false;
-            }
-            flipInstalled = true;
+        if (!installHook(
+                flipInstalled,
+                [] { return RendererFlipHook::hook() == 0; },
+                [] { return RendererFlipHook::unhook(); },
+                "Unable to install the BGFX D3D12 flip overlay hook"
+            )) {
+            return false;
         }
-        if (!flipD3D11Installed) {
-            if (RendererFlipD3D11Hook::hook() != 0) {
-                ports::logError("Unable to install the BGFX D3D11 flip overlay hook");
-                return false;
-            }
-            flipD3D11Installed = true;
+        if (!installHook(
+                flipD3D11Installed,
+                [] { return RendererFlipD3D11Hook::hook() == 0; },
+                [] { return RendererFlipD3D11Hook::unhook(); },
+                "Unable to install the BGFX D3D11 flip overlay hook"
+            )) {
+            return false;
         }
 
         gRendererInitHookStopping.store(false, std::memory_order_release);

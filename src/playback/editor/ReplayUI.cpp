@@ -33,7 +33,19 @@ bool hookReplayUIRendererInit(bool enable) { return editor::graphics::hookRender
 bool isReplayUiHooked() { return gUiHooked.load(std::memory_order_acquire); }
 
 bool hookReplayUI(bool enable) {
+    auto cleanupUiState = [] {
+        editor::graphics::setReplayUIActive(false);
+        editor::graphics::setReplayMouseInputActive(false);
+        record::Recorder::getInstance().setThumbnailCaptureProvider(nullptr);
+        if (gController) gController->setRendererAvailable(false);
+        ui::ReplayEditor::getInstance().shutdown();
+        editor::graphics::gImGuiRenderer.setContext(nullptr);
+        if (gController) gController->reset();
+        if (gContext) gContext->reset();
+    };
+
     if (enable) {
+        if (gUiHooked.load(std::memory_order_acquire)) return true;
         if (!gContext || !gController) {
             ports::logError("Cannot hook replay UI before editor runtime is attached");
             return false;
@@ -49,24 +61,28 @@ bool hookReplayUI(bool enable) {
 
         // Install early because the renderer-init callback is not guaranteed during enable().
         if (!hookReplayUIRendererInit(true)) {
-            editor::graphics::setReplayUIActive(false);
-            record::Recorder::getInstance().setThumbnailCaptureProvider(nullptr);
-            gController->setRendererAvailable(false);
-            editor::graphics::gImGuiRenderer.setContext(nullptr);
-            ui::ReplayEditor::getInstance().shutdown();
-            gContext->reset();
+            cleanupUiState();
             ports::logError("Unable to install the early D3D12 renderer hook; the replay timeline may be unavailable");
             return false;
         }
         if (!editor::graphics::hookD3D12(true)) {
-            ports::logWarn("Replay ImGui timeline is unavailable; replay support will continue without it");
+            (void)hookReplayUIRendererInit(false);
+            cleanupUiState();
+            ports::logError("Unable to install replay ImGui timeline hooks");
+            return false;
         }
         if (!editor::graphics::hookReplayMouse(true)) {
-            ports::logWarn("Replay mouse hook unavailable; timeline may not be interactive");
+            (void)editor::graphics::hookD3D12(false);
+            (void)hookReplayUIRendererInit(false);
+            cleanupUiState();
+            ports::logError("Unable to install replay mouse hook");
+            return false;
         }
         gUiHooked.store(true, std::memory_order_release);
         return true;
     }
+
+    if (!gUiHooked.load(std::memory_order_acquire)) return true;
 
     gUiHooked.store(false, std::memory_order_release);
     editor::graphics::setReplayUIActive(false);
@@ -87,8 +103,6 @@ bool hookReplayUI(bool enable) {
         ports::logError("Unable to remove replay mouse hook");
         ok = false;
     }
-
-    if (!ok) return false;
 
     ui::ReplayEditor::getInstance().shutdown();
     editor::graphics::gImGuiRenderer.setContext(nullptr);

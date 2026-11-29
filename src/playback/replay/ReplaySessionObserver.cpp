@@ -331,6 +331,7 @@ void ReplaySession::applyFollowView() {
         visuals::setReplaySubjectThirdPerson(third);
         mFollowHeldPose.reset();
     }
+    if (isActive()) publishCompatSnapshot();
 }
 
 void ReplaySession::setFollowRecordedPlayer(bool follow) {
@@ -344,6 +345,7 @@ void ReplaySession::setFollowRecordedPlayer(bool follow) {
         setShotSubject(std::nullopt);
     }
     applyFollowView();
+    if (isActive()) publishCompatSnapshot();
     getLogger().debug("Observer {} the recorded player", follow ? "follows" : "stopped following");
 }
 
@@ -352,6 +354,7 @@ void ReplaySession::setFollowThirdPerson(bool thirdPerson) {
     if (mFollowThirdPerson.exchange(thirdPerson, std::memory_order_acq_rel) == thirdPerson) return;
     if (thirdPerson) resetThirdPersonOrbit();
     applyFollowView();
+    if (isActive()) publishCompatSnapshot();
     getLogger().debug("Follow view switched to {} person", thirdPerson ? "third" : "first");
 }
 
@@ -1145,6 +1148,8 @@ void ReplaySession::syncFollowedPlayerHud() {
 }
 
 void ReplaySession::rebindReplaySubject() {
+    CompatSnapshotGuard compatScope{*this};
+
     auto const loseSubject = [this](std::string const& missing) {
         visuals::setReplaySubject(std::nullopt);
         restoreObserverSkin();
@@ -1499,6 +1504,7 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
 
 void ReplaySession::updateObserverPreview() {
     if (!mReplayPlayer || !mReplayWorldJoined) return;
+    CompatSnapshotGuard compatScope{*this};
     updatePreviewShot();
     if (updateSubjectFollow()) {
         mPendingObserverPark.reset();

@@ -1,0 +1,42 @@
+#pragma once
+
+#include "playback/core/ui/DisplayMetrics.h"
+#include "playback/ports/PlatformHost.h"
+
+#include <map>
+#include <optional>
+#include <string>
+
+namespace playback::state {
+
+struct TimelineViewPreferences {
+    float zoomScale{1.0f};
+    float horizontalScroll{};
+};
+
+struct EditorLayoutPreferences {
+    float                                          detailsWidthRatio{0.22f};
+    float                                          timelineHeightRatio{0.24f};
+    float                                          videoAspectRatio{16.0f / 9.0f};
+    bool                                           cameraPathVisible{true};
+    bool                                           infoOverlayVisible{true};
+    bool                                           autoPreviewEnabled{true};
+    bool                                           snapEnabled{true};
+    std::string                                    uiScaleTierName{"auto"};
+    core::ui::LayoutPreference                     layoutPreference{core::ui::LayoutPreference::Auto};
+    std::optional<ports::InputMode>                simulatedInputMode{};
+    bool                                           compactTimelineExpanded{false};
+    bool                                           shortcutKeyframeLensFreeCamera{false};
+    float                                          trackListWidthRatio{0.18f};
+    std::map<std::string, TimelineViewPreferences> timelineViews;
+};
+
+void loadIgnoredCustomPacketsPreference();
+
+[[nodiscard]] EditorLayoutPreferences loadEditorLayoutPreferences();
+
+void saveEditorLayoutPreferences(EditorLayoutPreferences const& prefs);
+
+void saveEditorLayoutPreferences();
+
+} // namespace playback::state

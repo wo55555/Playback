@@ -1,6 +1,7 @@
 #include "ExportAudioMuxer.h"
 
 #include "playback/ports/PlatformHost.h"
+#include "playback/utils/FfmpegLocator.h"
 
 #include <windows.h>
 
@@ -12,45 +13,6 @@
 namespace playback::audio::exportmux {
 
 namespace {
-
-// Same resolution order as the video writer: bundled tool first, then PATH.
-std::filesystem::path locateFfmpeg() {
-    std::error_code ec;
-    auto const      bundled = ports::platformHost().modDir() / "tools" / "ffmpeg.exe";
-    if (std::filesystem::is_regular_file(bundled, ec)) return bundled;
-
-    DWORD const required = SearchPathW(nullptr, L"ffmpeg.exe", nullptr, 0, nullptr, nullptr);
-    if (required == 0) return {};
-    std::vector<wchar_t> buffer(static_cast<size_t>(required) + 1);
-    DWORD const          copied =
-        SearchPathW(nullptr, L"ffmpeg.exe", nullptr, static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
-    if (copied == 0 || copied >= buffer.size()) return {};
-    return std::filesystem::path(std::wstring(buffer.data(), copied));
-}
-
-std::wstring quote(std::wstring const& arg) {
-    if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring::npos) return arg;
-    std::wstring result      = L"\"";
-    size_t       backslashes = 0;
-    for (wchar_t c : arg) {
-        if (c == L'\\') {
-            ++backslashes;
-            continue;
-        }
-        if (c == L'"') {
-            result.append(backslashes * 2 + 1, L'\\');
-            result.push_back(L'"');
-            backslashes = 0;
-            continue;
-        }
-        result.append(backslashes, L'\\');
-        backslashes = 0;
-        result.push_back(c);
-    }
-    result.append(backslashes * 2, L'\\');
-    result.push_back(L'"');
-    return result;
-}
 
 // Run ffmpeg to completion, capturing stderr to a log file. Returns the process exit code.
 DWORD runFfmpeg(
@@ -123,14 +85,15 @@ bool muxIntoMp4(
         );
         return false;
     }
-    auto const ffmpeg = locateFfmpeg();
-    if (ffmpeg.empty()) {
+    auto const ffmpegOpt = utils::locateFfmpeg();
+    if (!ffmpegOpt) {
         ports::logWarn(
             "Export audio mux: ffmpeg.exe not found; keeping silent video and sidecar {}",
             sidecarWav.string()
         );
         return false;
     }
+    auto const& ffmpeg = *ffmpegOpt;
 
     auto const stem      = videoPath.stem().wstring();
     auto const extension = videoPath.extension().wstring();
@@ -138,10 +101,10 @@ bool muxIntoMp4(
     auto const logPath   = videoPath.parent_path() / (stem + L".mux.log");
     std::filesystem::remove(muxed, ec);
 
-    std::wstring command  = quote(ffmpeg.wstring());
+    std::wstring command  = utils::quoteWindowsArg(ffmpeg.wstring());
     command              += L" -hide_banner -loglevel error -nostdin -y";
-    command              += L" -i " + quote(videoPath.wstring());
-    command              += L" -i " + quote(sidecarWav.wstring());
+    command              += L" -i " + utils::quoteWindowsArg(videoPath.wstring());
+    command              += L" -i " + utils::quoteWindowsArg(sidecarWav.wstring());
     command               += L" -map 0:v:0 -map 1:a:0 -c:v copy -c:a ";
     for (char const* c = exporting::ffmpegAudioEncoder(codec); *c != '\0'; ++c) command.push_back(wchar_t(*c));
     // ffmpeg's own Opus encoder, and FLAC inside MP4 on older builds, only run with the experimental flag.
@@ -152,7 +115,7 @@ bool muxIntoMp4(
         command += L" -b:a " + std::to_wstring(kbps) + L"k";
     }
     command += L" -shortest ";
-    command += quote(muxed.wstring());
+    command += utils::quoteWindowsArg(muxed.wstring());
 
     DWORD const exitCode = runFfmpeg(command, ffmpeg, logPath);
     std::filesystem::remove(logPath, ec);

@@ -8,19 +8,15 @@
 #include "playback/editor/ui/ErrorDialog.h"
 #include "playback/editor/ui/components/HistoryLabel.h"
 #include "playback/editor/ui/components/Widgets.h"
-#include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/state/EditorLayoutStore.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
 #include "imgui.h"
 #include "playback/core/i18n/I18n.h"
-#include "nlohmann/json.hpp"
 
 #include <algorithm>
-#include <array>
-#include <cmath>
-#include <fstream>
 #include <ranges>
 #include <utility>
 
@@ -30,84 +26,12 @@ using namespace playback::i18n::literals;
 
 namespace {
 
-std::filesystem::path layoutPreferencesPath() {
-    return ports::platformHost().configDir() / "editor-layout.json";
-}
-
-std::filesystem::path legacyLayoutPreferencesPath() {
-    return ports::platformHost().modDir() / "editor-layout.json";
-}
-
-std::ifstream openLayoutPreferencesInput() {
-    auto const    primaryPath = layoutPreferencesPath();
-    std::ifstream input(primaryPath);
-    if (!input) {
-        auto const legacyPath = legacyLayoutPreferencesPath();
-        if (legacyPath != primaryPath) input.open(legacyPath);
-    }
-    return input;
-}
-
-constexpr float kExitHoldDuration        = 0.8f;
-constexpr float kExitHoldFeedbackDelay   = 0.12f;
-
-float readFiniteFloat(nlohmann::ordered_json const& object, char const* key, float fallback) {
-    auto const value = object.find(key);
-    if (value == object.end() || !value->is_number()) return fallback;
-    float const result = value->get<float>();
-    return std::isfinite(result) ? result : fallback;
-}
-
-bool readBool(nlohmann::ordered_json const& object, char const* key, bool fallback) {
-    auto const value = object.find(key);
-    return value != object.end() && value->is_boolean() ? value->get<bool>() : fallback;
-}
-
-void applyIgnoredCustomPacketsPreference(nlohmann::ordered_json const& config) {
-    auto& packets = ports::platformHost().config().replay.ignoredCustomPackets;
-    packets.clear();
-    auto const ignored = config.find("ignoredCustomPackets");
-    if (ignored != config.end() && ignored->is_array()) {
-        for (auto const& item : *ignored) {
-            if (item.is_string()) packets.push_back(item.get<std::string>());
-        }
-    }
-    packet::setIgnoredCustomPackets(packets);
-}
-
-struct HudPreferenceKey {
-    visuals::HudElement element;
-    char const*         key;
-};
-constexpr std::array<HudPreferenceKey, visuals::HudElementCount> kHudPreferenceKeys{
-    {
-     {visuals::HudElement::Chat, "chat"},
-     {visuals::HudElement::BossBar, "bossBar"},
-     {visuals::HudElement::Title, "title"},
-     {visuals::HudElement::Scoreboard, "scoreboard"},
-     {visuals::HudElement::ActionBar, "actionBar"},
-     {visuals::HudElement::Hotbar, "hotbar"},
-     }
-};
+constexpr float kExitHoldDuration      = 0.8f;
+constexpr float kExitHoldFeedbackDelay = 0.12f;
 
 } // namespace
 
-void loadIgnoredCustomPacketsPreference() {
-    auto&         packets = ports::platformHost().config().replay.ignoredCustomPackets;
-    std::ifstream input   = openLayoutPreferencesInput();
-    if (!input) {
-        packets.clear();
-        packet::setIgnoredCustomPackets({});
-        return;
-    }
-    auto const config = nlohmann::ordered_json::parse(input, nullptr, false);
-    if (!config.is_object()) {
-        packets.clear();
-        packet::setIgnoredCustomPackets({});
-        return;
-    }
-    applyIgnoredCustomPacketsPreference(config);
-}
+void loadIgnoredCustomPacketsPreference() { playback::state::loadIgnoredCustomPacketsPreference(); }
 
 ReplayEditor& ReplayEditor::getInstance() {
     static ReplayEditor instance;
@@ -268,115 +192,29 @@ void ReplayEditor::focusWeatherKeyframe(int tick) {
 }
 
 void ReplayEditor::loadLayoutPreferences() {
-    mDetailsWidthRatio        = 0.22f;
-    mTimelineHeightRatio      = 0.24f;
-    mVideoAspectRatio         = 16.0f / 9.0f;
-    mCameraPathVisible        = true;
-    mUiScaleTier              = UiScaleTier::Auto;
-    mShortcutKeyframeLensMode = ShortcutKeyframeLensMode::MatchPreview;
-    mLayoutPreference         = core::ui::LayoutPreference::Auto;
-    mSimulatedInputMode.reset();
-    mCompactTimelineExpanded = false;
-    mViewportPanel.setInfoOverlayVisible(true);
-    mViewportPanel.setAutoPreviewEnabled(true);
-    mTimelinePanel.setSnapEnabled(true);
-    mTimelinePanel.setViewPreferences(0.18f, 1.0f, 0.0f);
+    auto const prefs          = playback::state::loadEditorLayoutPreferences();
+    mDetailsWidthRatio        = prefs.detailsWidthRatio;
+    mTimelineHeightRatio      = prefs.timelineHeightRatio;
+    mVideoAspectRatio         = prefs.videoAspectRatio;
+    mCameraPathVisible        = prefs.cameraPathVisible;
+    mUiScaleTier              = uiScaleTierFromName(prefs.uiScaleTierName);
+    mShortcutKeyframeLensMode = prefs.shortcutKeyframeLensFreeCamera ? ShortcutKeyframeLensMode::FreeCamera
+                                                                     : ShortcutKeyframeLensMode::MatchPreview;
+    mLayoutPreference         = prefs.layoutPreference;
+    mSimulatedInputMode       = prefs.simulatedInputMode;
+    mCompactTimelineExpanded  = prefs.compactTimelineExpanded;
+    mViewportPanel.setInfoOverlayVisible(prefs.infoOverlayVisible);
+    mViewportPanel.setAutoPreviewEnabled(prefs.autoPreviewEnabled);
+    mTimelinePanel.setSnapEnabled(prefs.snapEnabled);
+    mTimelinePanel.setViewPreferences(prefs.trackListWidthRatio, 1.0f, 0.0f);
     mTimelineViewPreferences.clear();
-    mActiveReplayPath.clear();
-    ports::platformHost().config().replay.ignoredCustomPackets.clear();
-    packet::setIgnoredCustomPackets({});
-
-    std::ifstream input = openLayoutPreferencesInput();
-    if (input) {
-        auto const config = nlohmann::ordered_json::parse(input, nullptr, false);
-        if (config.is_object()) {
-            auto const cameraPath = config.find("showCameraPath");
-            if (cameraPath != config.end() && cameraPath->is_boolean()) mCameraPathVisible = cameraPath->get<bool>();
-            mViewportPanel.setInfoOverlayVisible(
-                readBool(config, "infoOverlay", mViewportPanel.isInfoOverlayVisible())
-            );
-            mViewportPanel.setAutoPreviewEnabled(
-                readBool(config, "autoPreview", mViewportPanel.isAutoPreviewEnabled())
-            );
-            mTimelinePanel.setSnapEnabled(readBool(config, "snap", mTimelinePanel.isSnapEnabled()));
-            auto const uiScale = config.find("uiScale");
-            if (uiScale != config.end() && uiScale->is_string()) {
-                mUiScaleTier = uiScaleTierFromName(uiScale->get<std::string>());
-            }
-            auto const layoutPref = config.find("layoutPreference");
-            if (layoutPref != config.end() && layoutPref->is_string()) {
-                mLayoutPreference = core::ui::layoutPreferenceFromName(layoutPref->get<std::string>());
-            }
-            auto const simInput = config.find("simulatedInputMode");
-            if (simInput != config.end() && simInput->is_string()) {
-                mSimulatedInputMode = core::ui::inputModeFromName(simInput->get<std::string>());
-            }
-            auto const compactTouch = config.find("compactTouch");
-            if (compactTouch != config.end() && compactTouch->is_object()) {
-                mCompactTimelineExpanded = readBool(*compactTouch, "timelineExpanded", mCompactTimelineExpanded);
-            }
-            auto const shortcutKeyframeLens        = config.find("shortcutKeyframeLens");
-            auto const shortcutKeyframeLensVersion = config.find("shortcutKeyframeLensVersion");
-            int const  lensVersion =
-                shortcutKeyframeLensVersion != config.end() && shortcutKeyframeLensVersion->is_number_integer()
-                     ? shortcutKeyframeLensVersion->get<int>()
-                     : 1;
-            if (shortcutKeyframeLens != config.end() && shortcutKeyframeLens->is_string()) {
-                if (shortcutKeyframeLens->get<std::string>() == "free" && lensVersion >= 2) {
-                    mShortcutKeyframeLensMode = ShortcutKeyframeLensMode::FreeCamera;
-                } else if (shortcutKeyframeLens->get<std::string>() == "matchPreview") {
-                    mShortcutKeyframeLensMode = ShortcutKeyframeLensMode::MatchPreview;
-                }
-            }
-            mDetailsWidthRatio =
-                std::clamp(readFiniteFloat(config, "detailsWidthRatio", mDetailsWidthRatio), 0.15f, 0.50f);
-            mTimelineHeightRatio =
-                std::clamp(readFiniteFloat(config, "timelineHeightRatio", mTimelineHeightRatio), 0.15f, 0.65f);
-            mVideoAspectRatio = std::clamp(readFiniteFloat(config, "videoAspectRatio", mVideoAspectRatio), 0.25f, 4.0f);
-            float const trackListWidthRatio =
-                readFiniteFloat(config, "trackListWidthRatio", mTimelinePanel.trackListWidthRatio());
-            mTimelinePanel.setViewPreferences(trackListWidthRatio, 1.0f, 0.0f);
-            auto& replayConfig = ports::platformHost().config().replay;
-            replayConfig.disableServerResourcePacks =
-                readBool(config, "disableServerResourcePacks", replayConfig.disableServerResourcePacks);
-            applyIgnoredCustomPacketsPreference(config);
-
-            auto const hud = config.find("hud");
-            if (hud != config.end() && hud->is_object()) {
-                for (auto const& entry : kHudPreferenceKeys) {
-                    visuals::setHudElementShown(
-                        entry.element,
-                        readBool(*hud, entry.key, visuals::isHudElementShown(entry.element))
-                    );
-                }
-            }
-            auto const previewAudio = config.find("previewAudio");
-            if (previewAudio != config.end() && previewAudio->is_object()) {
-                audio::preview::setMuted(readBool(*previewAudio, "muted", audio::preview::isMuted()));
-                audio::preview::setVolume(readFiniteFloat(*previewAudio, "volume", audio::preview::volume()));
-                audio::preview::setSilentWhilePaused(
-                    readBool(*previewAudio, "silentWhilePaused", audio::preview::isSilentWhilePaused())
-                );
-            }
-
-            auto const views = config.find("timelineViews");
-            if (views != config.end() && views->is_object()) {
-                for (auto const& [replayPath, view] : views->items()) {
-                    if (replayPath.empty() || !view.is_object()) continue;
-                    auto const zoomScale = view.find("zoomScale");
-                    mTimelineViewPreferences.insert_or_assign(
-                        replayPath,
-                        TimelineViewPreferences{
-                            zoomScale == view.end() ? 1.0f
-                                                    : std::clamp(readFiniteFloat(view, "zoomScale", 1.0f), 1.0f, 20.0f),
-                            zoomScale == view.end() ? 0.0f
-                                                    : std::max(0.0f, readFiniteFloat(view, "horizontalScroll", 0.0f))
-                        }
-                    );
-                }
-            }
-        }
+    for (auto const& [replayPath, view] : prefs.timelineViews) {
+        mTimelineViewPreferences.insert_or_assign(
+            replayPath,
+            TimelineViewPreferences{view.zoomScale, view.horizontalScroll}
+        );
     }
+    mActiveReplayPath.clear();
     mViewportPanel.setVideoAspectRatio(mVideoAspectRatio);
     setCurrentUiScaleTier(mUiScaleTier);
     setCurrentLayoutPreference(mLayoutPreference);
@@ -384,61 +222,34 @@ void ReplayEditor::loadLayoutPreferences() {
 }
 
 void ReplayEditor::saveLayoutPreferences() const {
-    nlohmann::ordered_json timelineViews = nlohmann::ordered_json::object();
+    playback::state::EditorLayoutPreferences prefs;
+    prefs.detailsWidthRatio              = mDetailsWidthRatio;
+    prefs.timelineHeightRatio            = mTimelineHeightRatio;
+    prefs.videoAspectRatio               = mVideoAspectRatio;
+    prefs.cameraPathVisible              = mCameraPathVisible;
+    prefs.infoOverlayVisible             = mViewportPanel.isInfoOverlayVisible();
+    prefs.autoPreviewEnabled             = mViewportPanel.isAutoPreviewEnabled();
+    prefs.snapEnabled                    = mTimelinePanel.isSnapEnabled();
+    prefs.uiScaleTierName                = std::string(uiScaleTierName(mUiScaleTier));
+    prefs.layoutPreference               = mLayoutPreference;
+    prefs.simulatedInputMode             = mSimulatedInputMode;
+    prefs.compactTimelineExpanded        = mCompactTimelineExpanded;
+    prefs.shortcutKeyframeLensFreeCamera = (mShortcutKeyframeLensMode == ShortcutKeyframeLensMode::FreeCamera);
+    prefs.trackListWidthRatio            = mTimelinePanel.trackListWidthRatio();
     for (auto const& [replayPath, preferences] : mTimelineViewPreferences) {
         if (replayPath == mActiveReplayPath) continue;
-        timelineViews[replayPath] = {
-            {"zoomScale",        preferences.zoomScale       },
-            {"horizontalScroll", preferences.horizontalScroll}
-        };
+        prefs.timelineViews.insert_or_assign(
+            replayPath,
+            playback::state::TimelineViewPreferences{preferences.zoomScale, preferences.horizontalScroll}
+        );
     }
     if (!mActiveReplayPath.empty()) {
-        timelineViews[mActiveReplayPath] = {
-            {"zoomScale",        mTimelinePanel.zoomScale()       },
-            {"horizontalScroll", mTimelinePanel.horizontalScroll()}
-        };
+        prefs.timelineViews.insert_or_assign(
+            mActiveReplayPath,
+            playback::state::TimelineViewPreferences{mTimelinePanel.zoomScale(), mTimelinePanel.horizontalScroll()}
+        );
     }
-
-    nlohmann::ordered_json hud = nlohmann::ordered_json::object();
-    for (auto const& entry : kHudPreferenceKeys) hud[entry.key] = visuals::isHudElementShown(entry.element);
-    nlohmann::ordered_json previewAudio{
-        {"muted",             audio::preview::isMuted()            },
-        {"volume",            audio::preview::volume()             },
-        {"silentWhilePaused", audio::preview::isSilentWhilePaused()}
-    };
-
-    nlohmann::ordered_json const config{
-        {"detailsWidthRatio",           mDetailsWidthRatio                                                   },
-        {"timelineHeightRatio",         mTimelineHeightRatio                                                 },
-        {"videoAspectRatio",            mVideoAspectRatio                                                    },
-        {"showCameraPath",              mCameraPathVisible                                                   },
-        {"infoOverlay",                 mViewportPanel.isInfoOverlayVisible()                                },
-        {"autoPreview",                 mViewportPanel.isAutoPreviewEnabled()                                },
-        {"snap",                        mTimelinePanel.isSnapEnabled()                                       },
-        {"uiScale",                     std::string(uiScaleTierName(mUiScaleTier))                           },
-        {"layoutPreference",            std::string(core::ui::layoutPreferenceName(mLayoutPreference))       },
-        {"simulatedInputMode",
-         mSimulatedInputMode ? std::string(core::ui::inputModeName(*mSimulatedInputMode)) : std::string("auto")},
-        {"compactTouch",                nlohmann::ordered_json{{"timelineExpanded", mCompactTimelineExpanded}}},
-        {"shortcutKeyframeLens",
-         mShortcutKeyframeLensMode == ShortcutKeyframeLensMode::MatchPreview ? "matchPreview" : "free"       },
-        {"shortcutKeyframeLensVersion", 2                                                                    },
-        {"trackListWidthRatio",         mTimelinePanel.trackListWidthRatio()                                 },
-        {"disableServerResourcePacks",  ports::platformHost().config().replay.disableServerResourcePacks},
-        {"ignoredCustomPackets",        ports::platformHost().config().replay.ignoredCustomPackets      },
-        {"hud",                         std::move(hud)                                                       },
-        {"previewAudio",                std::move(previewAudio)                                              },
-        {"timelineViews",               std::move(timelineViews)                                             }
-    };
-    auto const path = layoutPreferencesPath();
-    std::error_code ec;
-    if (auto const parent = path.parent_path(); !parent.empty()) {
-        std::filesystem::create_directories(parent, ec);
-    }
-    std::ofstream output(path, std::ios::trunc);
-    if (output) {
-        output << config.dump(2);
-    }
+    playback::state::saveEditorLayoutPreferences(prefs);
 }
 
 void ReplayEditor::syncTimelineViewPreferences(std::string_view replayPath) {

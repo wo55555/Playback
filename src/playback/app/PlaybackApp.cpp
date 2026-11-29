@@ -238,38 +238,67 @@ bool PlaybackApp::unhook() {
     if (!mRuntimeInstalled) return true;
 
     if (mGuiScaleInstalled && !exporting::hookGuiScale(false)) return false;
-    if (mCameraRenderInstalled && !editor::graphics::hookCameraRender(false)) return false;
+    if (mCameraRenderInstalled && !editor::graphics::hookCameraRender(false)) {
+        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
+        ports::logError("Unable to remove camera render hooks (GUI scale restoration={})", guiScaleRestored);
+        return false;
+    }
     if (!runtime::hookClientTick(false)) {
-        if (mCameraRenderInstalled) (void)editor::graphics::hookCameraRender(true);
+        bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
+        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
+        ports::logError(
+            "Unable to remove client tick hooks (camera hook restoration={}, GUI scale restoration={})",
+            cameraRestored,
+            guiScaleRestored
+        );
         return false;
     }
     if (!record::hookNetwork(false)) {
-        bool tickRestored   = runtime::hookClientTick(true);
-        bool cameraRestored = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
+        bool tickRestored     = runtime::hookClientTick(true);
+        bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
+        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
         ports::logError(
-            "Unable to remove replay network hooks; client tick hook restoration={}, camera hook restoration={}",
+            "Unable to remove replay network hooks; client tick hook restoration={}, camera hook restoration={}, "
+            "GUI scale restoration={}",
             tickRestored,
-            cameraRestored
+            cameraRestored,
+            guiScaleRestored
         );
         return false;
     }
     if (!editor::hookReplayUI(false)) {
-        bool uiRestored      = editor::hookReplayUI(true);
-        bool networkRestored = record::hookNetwork(true);
-        bool tickRestored    = runtime::hookClientTick(true);
-        bool cameraRestored  = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
+        bool uiRestored       = editor::hookReplayUI(true);
+        bool networkRestored  = record::hookNetwork(true);
+        bool tickRestored     = runtime::hookClientTick(true);
+        bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
+        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
         ports::logError(
             "Unable to remove replay UI hooks (ui restoration={}, network restoration={}, "
-            "client tick restoration={}, camera hook restoration={})",
+            "client tick restoration={}, camera hook restoration={}, GUI scale restoration={})",
             uiRestored,
             networkRestored,
             tickRestored,
-            cameraRestored
+            cameraRestored,
+            guiScaleRestored
         );
         return false;
     }
     if (!exporting::hookOfflineRenderClock(false)) {
-        ports::logError("Unable to remove export-scoped offline render hooks during shutdown");
+        bool uiRestored       = editor::hookReplayUI(true);
+        bool networkRestored  = record::hookNetwork(true);
+        bool tickRestored     = runtime::hookClientTick(true);
+        bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
+        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
+        ports::logError(
+            "Unable to remove export-scoped offline render hooks during shutdown "
+            "(ui restoration={}, network restoration={}, client tick restoration={}, "
+            "camera hook restoration={}, GUI scale restoration={})",
+            uiRestored,
+            networkRestored,
+            tickRestored,
+            cameraRestored,
+            guiScaleRestored
+        );
         return false;
     }
     exporting::releaseOfflineRenderTimeHooks();
@@ -280,17 +309,19 @@ bool PlaybackApp::unhook() {
     visuals::releaseReplayContainerKeepOpen();
     visuals::releaseReplayHudHooks();
     if (!exporting::hookIdleDetection(false)) {
-        bool uiRestored      = editor::hookReplayUI(true);
-        bool networkRestored = record::hookNetwork(true);
-        bool tickRestored    = runtime::hookClientTick(true);
-        bool cameraRestored  = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
+        bool uiRestored       = editor::hookReplayUI(true);
+        bool networkRestored  = record::hookNetwork(true);
+        bool tickRestored     = runtime::hookClientTick(true);
+        bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
+        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
         ports::logError(
             "Unable to remove the idle detection guard (UI restoration={}, network restoration={}, client tick "
-            "restoration={}, camera hook restoration={})",
+            "restoration={}, camera hook restoration={}, GUI scale restoration={})",
             uiRestored,
             networkRestored,
             tickRestored,
-            cameraRestored
+            cameraRestored,
+            guiScaleRestored
         );
         return false;
     }
@@ -429,6 +460,7 @@ bool PlaybackApp::enable() {
     // Creating a probe DXGI factory is invalid while load() holds the loader lock.
     if (!editor::hookReplayUI(true)) {
         detachEditorRuntime();
+        mActiveRuntime = false;
         ports::logError("Replay UI hooks are unavailable; replay support will continue without them");
     }
     return true;

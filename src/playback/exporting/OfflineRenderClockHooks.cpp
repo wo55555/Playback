@@ -475,6 +475,7 @@ bool hookOfflineRenderClock(bool enable) {
     };
 
     if (enable) {
+        if (gHookInstalled.load(std::memory_order_acquire)) return true;
         if (!state.clock) state.clock = OfflineRenderClockUpdateGraphicsHook::hook() == 0;
         if (!state.gameFrame) state.gameFrame = OfflineRenderGameFrameHook::hook() == 0;
 #if PLAYBACK_SDK_HAS_MC_TIMER_ADVANCE_TIME_2ARG

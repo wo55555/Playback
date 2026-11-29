@@ -1,5 +1,7 @@
 #include "ExternalAudioCache.h"
 
+#include "playback/utils/FfmpegLocator.h"
+
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -427,59 +429,17 @@ WavDecodeOutcome tryDecodeWav(std::filesystem::path const& filePath, DecodedAudi
 std::mutex            gFfmpegDirMutex;
 std::filesystem::path gFfmpegSearchDir;
 
-std::filesystem::path locateFfmpeg() {
+std::optional<std::string> decodeViaFfmpeg(std::filesystem::path const& filePath, DecodedAudioAsset& asset) {
     std::filesystem::path searchDir;
     {
         std::lock_guard lock(gFfmpegDirMutex);
         searchDir = gFfmpegSearchDir;
     }
-
-    std::error_code ec;
-    if (!searchDir.empty()) {
-        auto const inTools = searchDir / "tools" / "ffmpeg.exe";
-        if (std::filesystem::is_regular_file(inTools, ec)) return inTools;
-        auto const direct = searchDir / "ffmpeg.exe";
-        if (std::filesystem::is_regular_file(direct, ec)) return direct;
-    }
-
-    DWORD const required = SearchPathW(nullptr, L"ffmpeg.exe", nullptr, 0, nullptr, nullptr);
-    if (required == 0) return {};
-    std::vector<wchar_t> buffer(static_cast<size_t>(required) + 1);
-    DWORD const          copied =
-        SearchPathW(nullptr, L"ffmpeg.exe", nullptr, static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
-    if (copied == 0 || copied >= buffer.size()) return {};
-    return std::filesystem::path(std::wstring(buffer.data(), copied));
-}
-
-std::wstring quoteWinArg(std::wstring const& arg) {
-    if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring::npos) return arg;
-    std::wstring result      = L"\"";
-    size_t       backslashes = 0;
-    for (wchar_t c : arg) {
-        if (c == L'\\') {
-            ++backslashes;
-            continue;
-        }
-        if (c == L'"') {
-            result.append(backslashes * 2 + 1, L'\\');
-            result.push_back(L'"');
-            backslashes = 0;
-            continue;
-        }
-        result.append(backslashes, L'\\');
-        backslashes = 0;
-        result.push_back(c);
-    }
-    result.append(backslashes * 2, L'\\');
-    result.push_back(L'"');
-    return result;
-}
-
-std::optional<std::string> decodeViaFfmpeg(std::filesystem::path const& filePath, DecodedAudioAsset& asset) {
-    auto const ffmpeg = locateFfmpeg();
-    if (ffmpeg.empty()) {
+    auto const ffmpegOpt = utils::locateFfmpeg(searchDir);
+    if (!ffmpegOpt) {
         return "ffmpeg.exe not found for non-WAV audio decoding";
     }
+    auto const& ffmpeg = *ffmpegOpt;
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength        = sizeof(sa);
@@ -513,8 +473,8 @@ std::optional<std::string> decodeViaFfmpeg(std::filesystem::path const& filePath
     startup.hStdOutput = stdoutWrite;
     startup.hStdError  = nulHandle != INVALID_HANDLE_VALUE ? nulHandle : GetStdHandle(STD_ERROR_HANDLE);
 
-    std::wstring command  = quoteWinArg(ffmpeg.wstring());
-    command              += L" -v error -nostdin -i " + quoteWinArg(filePath.wstring());
+    std::wstring command  = utils::quoteWindowsArg(ffmpeg.wstring());
+    command              += L" -v error -nostdin -i " + utils::quoteWindowsArg(filePath.wstring());
     command              += L" -vn -sn -dn -f f32le -ac 2 -ar 48000 pipe:1";
 
     std::vector<wchar_t> cmdBuf(command.begin(), command.end());
