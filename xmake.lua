@@ -462,6 +462,11 @@ local sdk_export_probes = {
         headers = {"mc/deps/audio/fmod/SoundSystemFMOD.h"},
         pattern = "MCAPI[^;]*%$update",
     },
+    {
+        macro   = "PLAYBACK_SDK_HAS_LL_MAKE_PACKET_RUNTIME_ID",
+        header  = "ll/api/network/packet/Packet.h",
+        pattern = "makePacketRuntimeId%(",
+    },
 }
 
 local function generate_sdk_exports_header(target, os, io, path, project)

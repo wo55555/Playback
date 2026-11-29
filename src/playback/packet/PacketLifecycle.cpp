@@ -1,9 +1,19 @@
 ﻿#include "PacketLifecycle.h"
 
+#include "playback/generated/SdkExports.h"
+
+#if PLAYBACK_SDK_HAS_LL_MAKE_PACKET_RUNTIME_ID
+#include "ll/api/network/packet/Packet.h"
+#else
+#include "ll/api/utils/HashUtils.h"
+#endif
+
 #include "mc/network/MinecraftPacketIds.h"
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 
 namespace playback::packet {
 
@@ -92,6 +102,18 @@ PacketLifecycleSemantics describePacketLifecycle(MinecraftPacketIds packetId) {
         if (entry.packetId == packetId) return entry.semantics;
     }
     return {};
+}
+
+bool isLeviLaminaRegisterPacket(std::string_view payload) noexcept {
+#if PLAYBACK_SDK_HAS_LL_MAKE_PACKET_RUNTIME_ID
+    constexpr auto registerRuntimeId = ll::network::makePacketRuntimeId("levilamina:register", 0);
+#else
+    constexpr auto registerRuntimeId = ll::hash_utils::doHash("levilamina:register");
+#endif
+    if (payload.size() < sizeof(uint64_t)) return false;
+    uint64_t runtimeId{};
+    std::memcpy(&runtimeId, payload.data(), sizeof(runtimeId));
+    return runtimeId == registerRuntimeId;
 }
 
 } // namespace playback::packet

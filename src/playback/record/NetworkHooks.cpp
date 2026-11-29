@@ -2,6 +2,7 @@
 
 #include "playback/game/compat/AbiCompat.h"
 #include "playback/generated/SdkExports.h"
+#include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/replay/ReplaySession.h"
@@ -481,10 +482,10 @@ LL_TYPE_INSTANCE_HOOK(
 #endif
 
 // The renderer smooths the FOV per frame (option FOV times the sprint/potion modifier); the final value is what replays
-// need.
+// need. Highest priority runs outer to mod FOV hooks so the stored value captures their final adjustments.
 LL_TYPE_INSTANCE_HOOK(
     PlaybackRenderedFovHook,
-    ll::memory::HookPriority::Lowest,
+    ll::memory::HookPriority::Highest,
     LevelRendererPlayer,
     &LevelRendererPlayer::getFov,
     float,
@@ -794,6 +795,13 @@ void dispatchPacket(
             return;
         }
 #endif
+        // Post-join integrated-server custom runtime packets are dropped so loaded mods cannot alter the replay world,
+        // while keeping LeviLamina's own registration handshake intact.
+        if (packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket
+            && !replaySession.isInjectingPacket(packet.get()) && replaySession.hasJoinedReplayWorld()
+            && !playback::packet::isLeviLaminaRegisterPacket(payload)) {
+            return;
+        }
         // The server's own table carries the data-driven item versions and components (icons) that a table rebuilt
         // from the client registry loses. The client builds its registry from the first table only, so during replay
         // the local world's table is swapped for the recorded one.
@@ -811,7 +819,10 @@ void dispatchPacket(
     }
     auto const received = packet;
     auto&      recorder = Recorder::getInstance();
-    recorder.recordReceivedPacket(*received, payload);
+    if (received->getId() != MinecraftPacketIds::LeviLaminaRuntimePacket
+        || !playback::packet::isLeviLaminaRegisterPacket(payload)) {
+        recorder.recordReceivedPacket(*received, payload);
+    }
     original(dispatcher, source, callback, packet);
     recorder.recordHandledPacket(*received);
 }
@@ -846,9 +857,10 @@ void unwrapDispatchers() {
 }
 
 #if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
+// Highest priority runs outer to mod packet-read hooks so custom runtime packets get wrapped cleanly.
 LL_TYPE_INSTANCE_HOOK(
     PlaybackPacketReadHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::Highest,
     Packet,
     &Packet::readNoHeader,
     Bedrock::Result<void>,
@@ -950,9 +962,10 @@ void unwrapReaders() {
     }
 }
 
+// Highest priority runs outer to mod packet-creation hooks so custom runtime packets get wrapped cleanly.
 LL_STATIC_HOOK(
     PlaybackCreatePacketHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::Highest,
     &MinecraftPackets::createPacket,
     std::shared_ptr<Packet>,
     MinecraftPacketIds id
