@@ -58,7 +58,7 @@ void endCaptureHold() noexcept {
 }
 
 game::compat::ClientLevelT* getCurrentLevel() {
-    auto level = ll::service::getLevel();
+    auto level = ll::service::getMultiPlayerLevel();
     return level ? game::compat::asClientLevel(*level) : nullptr;
 }
 
