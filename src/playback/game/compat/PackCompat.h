@@ -1,7 +1,6 @@
 #pragma once
 
 #include "playback/game/compat/PackCompatFwd.h"
-#include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
 
 #include "mc/deps/core/file/PathBuffer.h"
@@ -32,14 +31,7 @@ template <class PackT = ResourcePack>
 }
 
 [[nodiscard]] inline std::string resourceLocationFullPathUtf8(ResourceLocation const& location) {
-#if PLAYBACK_SDK_HAS_MC_RESOURCE_LOCATION_GET_FULL_PATH
     return location.getFullPath().value;
-#else
-    static auto const fn = game::sym::resolveMember<Core::PathBuffer<std::string> (ResourceLocation::*)() const>(
-        game::sym::keys::ResourceLocationGetFullPath
-    );
-    return fn ? (location.*fn)().value : std::string{};
-#endif
 }
 
 [[nodiscard]] inline auto const& resourcePacksOf(ResourcePacksInfoPacket const& packet) {

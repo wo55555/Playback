@@ -1,7 +1,6 @@
 #include "ReplaySessionInternal.h"
 
 #include "playback/editor/input/EditorInput.h"
-#include "playback/game/sym/GameSymbols.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -115,15 +114,7 @@ void updateAttributeValue(
     AttributeInstanceRef          instance,
     AttributeModificationContext& context
 ) {
-#if PLAYBACK_SDK_HAS_MC_BASE_ATTR_UPDATE_ATTRIBUTE
     BaseAttributeMap::updateAttribute(data, instance, context);
-#else
-    static auto const update =
-        game::sym::resolveFunction<void (*)(AttributeData const&, AttributeInstanceRef, AttributeModificationContext&)>(
-            game::sym::keys::UpdateAttribute
-        );
-    if (update) update(data, instance, context);
-#endif
 }
 
 void forceFirstPersonCamera() {
@@ -206,7 +197,6 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     AttributeModificationContext context{};
     context.mAttributeMap = attributes;
     // Built from the live instance so the modifiers stay; only the values are replaced.
-#if PLAYBACK_SDK_HAS_MC_ATTR_DATA_INSTANCE_CTOR
     AttributeData data{*instance.mPtr};
     data.mCurrentValue    = value.current;
     data.mMinValue        = value.min;
@@ -216,24 +206,6 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     data.mDefaultMaxValue = value.defaultMax;
     if (value.name == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
     updateAttributeValue(data, instance, context);
-#else
-    static auto const construct = game::sym::resolveFunction<void* (*)(void*, AttributeInstance const&)>(
-        game::sym::keys::AttributeDataConstructor
-    );
-    static auto const destroy = game::sym::resolveFunction<void (*)(void*)>(game::sym::keys::AttributeDataDestructor);
-    if (!construct || !destroy) return;
-    alignas(AttributeData) std::byte storage[sizeof(AttributeData)];
-    auto& data            = *static_cast<AttributeData*>(construct(storage, *instance.mPtr));
-    data.mCurrentValue    = value.current;
-    data.mMinValue        = value.min;
-    data.mMaxValue        = value.max;
-    data.mDefaultValue    = value.defaultValue;
-    data.mDefaultMinValue = value.defaultMin;
-    data.mDefaultMaxValue = value.defaultMax;
-    if (value.name == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
-    updateAttributeValue(data, instance, context);
-    destroy(&data);
-#endif
 }
 
 // Like vanilla third person: back along the view ray from the eyes, stopping short of the first camera-blocking block.

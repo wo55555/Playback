@@ -143,7 +143,8 @@ ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, Block
         game::sym::resolveMember<ItemStack (NetworkItemStackDescriptor::*)(BlockPalette const&) const>(
             game::sym::keys::NetworkItemStackDescriptorGetItemStack
         );
-    return getItemStack ? (descriptor.*getItemStack)(palette) : ItemStack{};
+    if (!getItemStack) return {};
+    return (descriptor.*getItemStack)(palette);
 #endif
 }
 
@@ -2053,15 +2054,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                     );
                 }
                 if (saved->mPixels->empty()) {
-#if PLAYBACK_SDK_HAS_MC_MAP_DATA_APPLY_TO_MAP
                     map.applyToMap(*saved, false);
-#else
-                    static auto const applyToMap =
-                        game::sym::resolveMember<void (ClientboundMapItemDataPacketPayload::*)(MapItemSavedData&, bool) const>(
-                            game::sym::keys::MapDataApplyToMap
-                        );
-                    if (applyToMap) (map.*applyToMap)(*saved, false);
-#endif
                 }
             }
         }

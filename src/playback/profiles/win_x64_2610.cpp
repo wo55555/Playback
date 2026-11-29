@@ -14,10 +14,6 @@ constexpr std::array<SymbolBinding, 1> kSymbols{{
     {sym::DataDrivenModelSetupAttachableNoChecks, ModuleId::Game, 0x209F1E0},
 }};
 
-constexpr std::array<uint8_t, 10> kSharedClockPrologue{
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20
-};
-
 constexpr TargetProfile makeProfile() noexcept {
     auto profile                              = makeWindowsX64ProfileBase("win-x64-26.10", "26.10", 2610);
     profile.fingerprint.expectedBuildLabel    = "Minecraft 1.26.10.4";
@@ -38,13 +34,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.audioHooks.streamPauseSiteRva       = 0x1057682;
     profile.audioHooks.streamPauseRva           = 0x6E8B410;
 
-    // Client QPC return RVAs (1.26.10.04).
-    profile.renderTimeHooks.siteReturnRvas          = {0x16F6EC, 0x7317584, 0x7318A78, 0x731686C};
-    profile.renderTimeHooks.sharedClockRva          = 0x16F6D0;
-    profile.renderTimeHooks.sharedClockCallerOffset = 0x30;
-    profile.renderTimeHooks.vibrantCallerReturnRva  = 0x70DE5D6;
-    profile.renderTimeHooks.sharedClockPrologue     = kSharedClockPrologue;
-    profile.symbols                                 = kSymbols;
+    profile.symbols = kSymbols;
     return profile;
 }
 

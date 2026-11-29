@@ -24,9 +24,6 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.audioHooks.streamPauseLookup        = StreamPauseLookup::VtableSlot;
     profile.audioHooks.streamPauseSlot          = 67;
     profile.audioHooks.streamPauseRva           = 0xB3B9EC0;
-
-    // Client QPC return RVAs (1.26.51.01).
-    profile.renderTimeHooks.siteReturnRvas = {0x52A28A4, 0xDFCA35D, 0xDFC8390, 0xDFCC62D};
     return profile;
 }
 

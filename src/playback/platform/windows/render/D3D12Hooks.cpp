@@ -145,8 +145,11 @@ bool renderPresentFrame(IDXGISwapChain* swapChain) {
     return gImGuiRenderer.renderExportOverlay(swapChain);
 }
 
-// m_renderItem is a 128-byte union slot and RenderDraw is only one of its members, so this is not sizeof().
-constexpr size_t RenderItemStride = 8388608u / 65536u;
+// m_renderItem is a union slot array and RenderDraw is only one of its members, so stride comes from the array.
+constexpr size_t RenderItemCount  = 65536u;
+constexpr size_t RenderItemStride = sizeof(bgfx::Frame::m_renderItem) / RenderItemCount;
+static_assert(sizeof(bgfx::Frame::m_renderItem) % RenderItemCount == 0);
+static_assert(RenderItemStride >= sizeof(bgfx::RenderDraw));
 
 // Every submission carries exactly one draw with this declaration, overlay or not, so it cannot mark a scene.
 constexpr uint32_t SharedVertexDeclIndex  = 4;
@@ -167,7 +170,7 @@ uint32_t readRenderItemCount(bgfx::Frame const* render) {
 exporting::SceneSubmissionKind classifySubmission(bgfx::Frame const* render) {
     if (!render) return exporting::SceneSubmissionKind::OverlayOnly;
     auto const items = readRenderItemCount(render);
-    if (items == 0 || items > 65536u) return exporting::SceneSubmissionKind::OverlayOnly;
+    if (items == 0 || items > RenderItemCount) return exporting::SceneSubmissionKind::OverlayOnly;
     auto const* base = reinterpret_cast<std::byte const*>(&render->m_renderItem[0].get());
     for (uint32_t i = 0; i < items; ++i) {
         auto const& draw = *reinterpret_cast<bgfx::RenderDraw const*>(base + i * RenderItemStride);
@@ -224,16 +227,11 @@ LL_TYPE_INSTANCE_HOOK(
     (void)exporting::finishOfflineRenderSceneSubmission(entry, carriesScene);
 }
 
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D12_FLIP
-#define PLAYBACK_BGFX_D3D12_FLIP_TARGET &bgfx::d3d12::RendererContextD3D12::$flip
-#else
-#define PLAYBACK_BGFX_D3D12_FLIP_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D12Flip)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererFlipHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d12::RendererContextD3D12,
-    PLAYBACK_BGFX_D3D12_FLIP_TARGET,
+    &bgfx::d3d12::RendererContextD3D12::$flip,
     void
 ) {
     ActiveDetour    activeDetour;
@@ -266,18 +264,12 @@ LL_TYPE_INSTANCE_HOOK(
         }
     });
 }
-#undef PLAYBACK_BGFX_D3D12_FLIP_TARGET
 
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_FLIP
-#define PLAYBACK_BGFX_D3D11_FLIP_TARGET &bgfx::d3d11::RendererContextD3D11::$flip
-#else
-#define PLAYBACK_BGFX_D3D11_FLIP_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D11Flip)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererFlipD3D11Hook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    PLAYBACK_BGFX_D3D11_FLIP_TARGET,
+    &bgfx::d3d11::RendererContextD3D11::$flip,
     void
 ) {
     ActiveDetour    activeDetour;
@@ -388,18 +380,11 @@ LL_TYPE_INSTANCE_HOOK(
     return initialized;
 }
 
-#undef PLAYBACK_BGFX_D3D11_FLIP_TARGET
-
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_PRE_RESET
-#define PLAYBACK_BGFX_D3D11_PRE_RESET_TARGET &bgfx::d3d11::RendererContextD3D11::preReset
-#else
-#define PLAYBACK_BGFX_D3D11_PRE_RESET_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D11PreReset)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererD3D11PreResetHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    PLAYBACK_BGFX_D3D11_PRE_RESET_TARGET,
+    &bgfx::d3d11::RendererContextD3D11::preReset,
     void
 ) {
     ActiveRendererInitDetour activeDetour;
@@ -408,25 +393,18 @@ LL_TYPE_INSTANCE_HOOK(
     }
     origin();
 }
-#undef PLAYBACK_BGFX_D3D11_PRE_RESET_TARGET
 
-#if PLAYBACK_SDK_HAS_MC_BGFX_D3D11_POST_RESET
-#define PLAYBACK_BGFX_D3D11_POST_RESET_TARGET &bgfx::d3d11::RendererContextD3D11::postReset
-#else
-#define PLAYBACK_BGFX_D3D11_POST_RESET_TARGET game::sym::resolveAddress(game::sym::keys::BgfxD3D11PostReset)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     RendererD3D11PostResetHook,
     ll::memory::HookPriority::Highest,
     bgfx::d3d11::RendererContextD3D11,
-    PLAYBACK_BGFX_D3D11_POST_RESET_TARGET,
+    &bgfx::d3d11::RendererContextD3D11::postReset,
     void
 ) {
     ActiveRendererInitDetour activeDetour;
     origin();
     if (!gRendererInitHookStopping.load(std::memory_order_acquire)) gImGuiRenderer.afterRendererReset();
 }
-#undef PLAYBACK_BGFX_D3D11_POST_RESET_TARGET
 
 #if PLAYBACK_STRATEGY_BGFX_LIFECYCLE == PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN
 LL_TYPE_INSTANCE_HOOK(
@@ -487,16 +465,11 @@ LL_TYPE_INSTANCE_HOOK(
 }
 #undef PLAYBACK_BGFX_SHUTDOWN_BEGIN_TARGET
 
-#if PLAYBACK_SDK_HAS_MC_BGFX_CONTEXT_INIT_FINALIZE
-#define PLAYBACK_BGFX_INIT_FINALIZE_TARGET &bgfx::Context::_initFinalize
-#else
-#define PLAYBACK_BGFX_INIT_FINALIZE_TARGET playback::game::sym::resolveAddress(playback::game::sym::keys::BgfxContextInitFinalize)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     BgfxInitFinalizeHook,
     ll::memory::HookPriority::Highest,
     bgfx::Context,
-    PLAYBACK_BGFX_INIT_FINALIZE_TARGET,
+    &bgfx::Context::_initFinalize,
     bool
 ) {
     ActiveRendererInitDetour activeDetour;
@@ -509,7 +482,6 @@ LL_TYPE_INSTANCE_HOOK(
     }
     return initialized;
 }
-#undef PLAYBACK_BGFX_INIT_FINALIZE_TARGET
 #endif
 
 } // namespace

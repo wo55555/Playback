@@ -39,9 +39,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.audioHooks.streamPauseSiteRva       = 0x606600;
     profile.audioHooks.streamPauseRva           = 0x49AF080;
 
-    // Client QPC return RVAs (1.26.20.04).
-    profile.renderTimeHooks.siteReturnRvas = {0x9300A86, 0xA303CE3, 0xA30850D, 0xA30AE79};
-    profile.fields                         = kFields;
+    profile.fields = kFields;
     return profile;
 }
 

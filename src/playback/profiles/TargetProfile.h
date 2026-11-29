@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -50,15 +49,6 @@ struct AudioHooksProfile {
     uintptr_t         streamPauseRva{0};
 };
 
-struct RenderTimeHooksProfile {
-    std::array<uintptr_t, 4> siteReturnRvas{};
-    // Optional shared-clock filter when Vibrant Visuals reads QPC through a shared helper (26.10).
-    uintptr_t                sharedClockRva{0};
-    size_t                   sharedClockCallerOffset{0};
-    uintptr_t                vibrantCallerReturnRva{0};
-    std::span<uint8_t const> sharedClockPrologue{};
-};
-
 struct BinaryFingerprint {
     uint32_t         peTimeDateStamp{0};
     uint32_t         peSizeOfCode{0};
@@ -100,7 +90,6 @@ struct TargetProfile {
     BinaryFingerprint              fingerprint{};
     ProfileQuirks                  quirks{};
     AudioHooksProfile              audioHooks{};
-    RenderTimeHooksProfile         renderTimeHooks{};
     std::span<SymbolBinding const> symbols{};
     std::span<FieldBinding const>  fields{};
 

@@ -50,9 +50,6 @@
 #include "mc/world/level/storage/GameRules.h"
 #include "mc/world/level/storage/ILevelListCache.h"
 #include "mc/world/level/storage/LevelData.h"
-#if !PLAYBACK_SDK_HAS_MC_LEVEL_DATA_SET_DAYLIGHT_CYCLE
-#include "mc/world/level/storage/LevelDataValue.h"
-#endif
 
 #include "uuid.h"
 
@@ -886,29 +883,7 @@ void ReplaySession::onLevelJoined(Player& player) {
 
     auto& level = player.getLevel();
     lockReplayWorldRules(level.getGameRules());
-#if PLAYBACK_SDK_HAS_MC_LEVEL_DATA_SET_DAYLIGHT_CYCLE
     level.getLevelData().setDaylightCycle(DaylightCycle::LockTime);
-#else
-    auto& levelData = level.getLevelData();
-    if (auto fn = game::sym::resolveMember<void (LevelData::*)(DaylightCycle)>(
-            game::sym::keys::LevelDataSetDaylightCycle
-        )) {
-        (levelData.*fn)(DaylightCycle::LockTime);
-    } else {
-        for (auto& [key, entry] : *levelData.mValues) {
-            (void)key;
-            if (std::holds_alternative<DaylightCycle>(*entry.mValue)) {
-                *entry.mValue = DaylightCycle::LockTime;
-            }
-        }
-        for (auto& [key, entry] : *levelData.mOverrides) {
-            (void)key;
-            if (std::holds_alternative<DaylightCycle>(*entry.mValue)) {
-                *entry.mValue = DaylightCycle::LockTime;
-            }
-        }
-    }
-#endif
     visuals::setReplayWorldEnvActive(true);
     enforceReplayWorldTime();
 

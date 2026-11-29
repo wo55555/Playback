@@ -2,8 +2,6 @@
 
 #include "playback/Playback.h"
 #include "playback/exporting/ExportActivity.h"
-#include "playback/game/sym/GameSymbols.h"
-#include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 
@@ -94,16 +92,11 @@ LL_TYPE_INSTANCE_HOOK(
     return result;
 }
 
-#if PLAYBACK_SDK_HAS_MC_HUD_SCREEN_TICK
-#define PLAYBACK_HUD_VISIBILITY_TICK_TARGET &HudScreenController::$tick
-#else
-#define PLAYBACK_HUD_VISIBILITY_TICK_TARGET game::sym::resolveAddress(game::sym::keys::HudScreenTick)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     HudVisibilityTickHook,
     ll::memory::HookPriority::Normal,
     HudScreenController,
-    PLAYBACK_HUD_VISIBILITY_TICK_TARGET,
+    &HudScreenController::$tick,
     ::ui::DirtyFlag
 ) {
     auto result = origin();

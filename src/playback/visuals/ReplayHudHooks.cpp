@@ -2,8 +2,6 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHudVisibility.h"
-#include "playback/game/sym/GameSymbols.h"
-#include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
@@ -47,16 +45,11 @@ std::optional<GameType> drivenGameType() {
 // The tick copies the screen model's creative / spectator answers into mIsCreative / mIsSpectator; those flags drive
 // the HUD bindings. Overwrite them after the copy. When the replay stops, the next tick sees the observer's answer
 // differ from the value left here and rewrites and dirties it itself.
-#if PLAYBACK_SDK_HAS_MC_HUD_SCREEN_TICK
-#define PLAYBACK_HUD_TICK_TARGET &HudScreenController::$tick
-#else
-#define PLAYBACK_HUD_TICK_TARGET game::sym::resolveAddress(game::sym::keys::HudScreenTick)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     HudTickHook,
     ll::memory::HookPriority::High,
     HudScreenController,
-    PLAYBACK_HUD_TICK_TARGET,
+    &HudScreenController::$tick,
     ui::DirtyFlag
 ) {
     auto       flags = origin();
@@ -73,16 +66,11 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 // Vanilla asks the local player directly, so the tick hook above cannot reach this answer.
-#if PLAYBACK_SDK_HAS_MC_HUD_SHOW_SURVIVAL_UI
-#define PLAYBACK_HUD_SHOW_SURVIVAL_TARGET &HudScreenController::_showSurvivalUI
-#else
-#define PLAYBACK_HUD_SHOW_SURVIVAL_TARGET game::sym::resolveAddress(game::sym::keys::HudShowSurvivalUi)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     HudShowSurvivalUiHook,
     ll::memory::HookPriority::High,
     HudScreenController,
-    PLAYBACK_HUD_SHOW_SURVIVAL_TARGET,
+    &HudScreenController::_showSurvivalUI,
     bool
 ) {
     bool const value = origin();

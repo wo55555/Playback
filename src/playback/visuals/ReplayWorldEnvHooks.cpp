@@ -1,7 +1,6 @@
 ﻿#include "ReplayWorldEnvHooks.h"
 
 #include "ReplayWorldEnvState.h"
-#include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
 
@@ -41,21 +40,9 @@ namespace {
     if (auto const* forest = registry.lookupByName("forest"); forest && forest->mRain) {
         return forest;
     }
-#if PLAYBACK_SDK_HAS_MC_BIOME_GET_BIOMES_IN_DIM
     for (auto const* biome : registry.getBiomesInDimension(DimensionType{0})) {
         if (biome && biome->mRain) return biome;
     }
-#else
-    static auto const getBiomesInDimensionFn =
-        game::sym::resolveMember<std::vector<Biome const*> (BiomeRegistry::*)(DimensionType) const>(
-            game::sym::keys::BiomeRegistryGetBiomesInDimension
-        );
-    if (getBiomesInDimensionFn) {
-        for (auto const* biome : (registry.*getBiomesInDimensionFn)(DimensionType{0})) {
-            if (biome && biome->mRain) return biome;
-        }
-    }
-#endif
     return nullptr;
 }
 
@@ -153,20 +140,14 @@ LL_TYPE_INSTANCE_HOOK(
     return origin(region, pos);
 }
 #elif PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_WEATHER_TICK
-#if PLAYBACK_SDK_HAS_MC_WEATHER_TICK
-#define PLAYBACK_WEATHER_TICK_TARGET &Weather::tick
-#else
-#define PLAYBACK_WEATHER_TICK_TARGET game::sym::resolveAddress(game::sym::keys::WeatherTick)
-#endif
 // Keeps overridden Weather rain, lightning, and fog levels pinned across vanilla Weather::tick updates.
-LL_TYPE_INSTANCE_HOOK(WeatherTickHook, ll::memory::HookPriority::Normal, Weather, PLAYBACK_WEATHER_TICK_TARGET, void) {
+LL_TYPE_INSTANCE_HOOK(WeatherTickHook, ll::memory::HookPriority::Normal, Weather, &Weather::tick, void) {
     origin();
     if (!isReplayWorldEnvActive()) return;
     auto const mode = activeWeatherMode();
     if (mode == ReplayWeatherMode::Recorded) return;
     pinWeatherLevels(*this, mode);
 }
-#undef PLAYBACK_WEATHER_TICK_TARGET
 #elif PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_DIMENSION_TICK
 // Keeps overridden Weather rain, lightning, and fog levels pinned across vanilla Dimension::$tick updates.
 LL_TYPE_INSTANCE_HOOK(DimensionTickHook, ll::memory::HookPriority::Normal, Dimension, &Dimension::$tick, void) {
@@ -200,15 +181,10 @@ LL_STATIC_HOOK(
 }
 #endif
 
-#if PLAYBACK_SDK_HAS_MC_WEATHER_TOP_SNOW_BLOCK
-#define PLAYBACK_WEATHER_TOP_SNOW_TARGET &WeatherHelpers::getTopSnowBlockPos
-#else
-#define PLAYBACK_WEATHER_TOP_SNOW_TARGET game::sym::resolveAddress(game::sym::keys::WeatherGetTopSnowBlockPos)
-#endif
 LL_STATIC_HOOK(
     WeatherGetTopSnowBlockPosHook,
     ll::memory::HookPriority::Normal,
-    PLAYBACK_WEATHER_TOP_SNOW_TARGET,
+    &WeatherHelpers::getTopSnowBlockPos,
     ::BlockPos const,
     ::BlockSource&    region,
     ::BlockPos const& pos
@@ -217,22 +193,13 @@ LL_STATIC_HOOK(
         if (auto* chunk = region.getChunkAt(pos)) {
 #if PLAYBACK_STRATEGY_WEATHER_HOOK == PLAYBACK_WEATHER_HOOK_GETTERS
             return WeatherHelpers::getTopRainBlockPos(chunk, pos);
-#elif PLAYBACK_SDK_HAS_MC_LEVEL_CHUNK_GET_TOP_RAIN_BLOCK_POS
-            return chunk->getTopRainBlockPos(ChunkBlockPos{pos, region.getMinHeight()});
 #else
-            static auto const getTopRainBlockPosFn =
-                game::sym::resolveMember<BlockPos const (LevelChunk::*)(ChunkBlockPos const&)>(
-                    game::sym::keys::LevelChunkGetTopRainBlockPos
-                );
-            if (getTopRainBlockPosFn) {
-                return (chunk->*getTopRainBlockPosFn)(ChunkBlockPos{pos, region.getMinHeight()});
-            }
+            return chunk->getTopRainBlockPos(ChunkBlockPos{pos, region.getMinHeight()});
 #endif
         }
     }
     return origin(region, pos);
 }
-#undef PLAYBACK_WEATHER_TOP_SNOW_TARGET
 
 LL_TYPE_INSTANCE_HOOK(
     BlockSourceGetBiomeHook,
@@ -271,16 +238,11 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 // Drives precipitation updates across dry/warm biomes and enforces immediate sky/fog levels.
-#if PLAYBACK_SDK_HAS_MC_LEVEL_RENDERER_TICK_RAIN
-#define PLAYBACK_TICK_RAIN_TARGET &LevelRendererPlayer::$tickRain
-#else
-#define PLAYBACK_TICK_RAIN_TARGET game::sym::resolveAddress(game::sym::keys::LevelRendererPlayerTickRain)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     LevelRendererPlayerTickRainHook,
     ll::memory::HookPriority::Normal,
     LevelRendererPlayer,
-    PLAYBACK_TICK_RAIN_TARGET,
+    &LevelRendererPlayer::$tickRain,
     void
 ) {
     if (!isReplayWorldEnvActive()) {
@@ -314,7 +276,6 @@ LL_TYPE_INSTANCE_HOOK(
     }
     syncWeatherFog();
 }
-#undef PLAYBACK_TICK_RAIN_TARGET
 
 template <typename OriginFn>
 ::LevelRendererCamera::RainState runRainUpdateWithOverride(

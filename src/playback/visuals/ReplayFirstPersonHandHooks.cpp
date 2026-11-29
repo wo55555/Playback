@@ -3,7 +3,6 @@
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHandArm.h"
 #include "playback/game/compat/EntityCompat.h"
-#include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
@@ -143,7 +142,17 @@ void syncRenderer(ItemInHandRenderer& renderer, Player& subject) {
 
     // Old and current heights match so the native alpha cannot change the interpolated value.
     auto applyToRenderer = [&](auto& r) {
-        if constexpr (requires { r.mHandAnimationState; }) {
+        if constexpr (requires { (*r.mHandAnimationState)[HandSlot::Mainhand].mItem; }) {
+            auto& main           = (*r.mHandAnimationState)[HandSlot::Mainhand];
+            auto& off            = (*r.mHandAnimationState)[HandSlot::Offhand];
+            main.mItem           = state.main.item;
+            main.mSlot           = state.main.slot;
+            main.mHeight         = mainHeight;
+            main.mPreviousHeight = mainHeight;
+            off.mItem            = state.off.item;
+            off.mHeight          = offHeight;
+            off.mPreviousHeight  = offHeight;
+        } else if constexpr (requires { r.mHandAnimationState; }) {
             using RendererT = std::remove_cvref_t<decltype(r)>;
             struct HandAnimation {
                 ItemStack item;
@@ -459,16 +468,11 @@ LL_TYPE_INSTANCE_HOOK(
 }
 #endif
 
-#if PLAYBACK_SDK_HAS_MC_IN_GAME_RENDER_ITEM_IN_HAND
-#define PLAYBACK_HAND_RENDER_TARGET &InGamePlayScreen::$_renderItemInHand
-#else
-#define PLAYBACK_HAND_RENDER_TARGET game::sym::resolveAddress(game::sym::keys::RenderItemInHand)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     HandItemInHandHook,
     ll::memory::HookPriority::High,
     InGamePlayScreen,
-    PLAYBACK_HAND_RENDER_TARGET,
+    &InGamePlayScreen::$_renderItemInHand,
     void,
     ScreenContext& screenContext,
     Player&        player
@@ -775,46 +779,25 @@ LL_TYPE_INSTANCE_HOOK(
     origin(screenContext, levelRenderer, cameraEntity);
 }
 
-#if PLAYBACK_SDK_HAS_MC_IN_GAME_SHOULD_RENDER_FP
-#define PLAYBACK_SHOULD_RENDER_FP_OBJECTS_TARGET &InGamePlayScreen::$_shouldRenderFirstPersonObjects
-#else
-#define PLAYBACK_SHOULD_RENDER_FP_OBJECTS_TARGET                                                                       \
-    game::sym::resolveAddress(game::sym::keys::ShouldRenderFirstPersonObjects)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     OverlayShouldRenderFirstPersonObjectsHook,
     ll::memory::HookPriority::High,
     InGamePlayScreen,
-    PLAYBACK_SHOULD_RENDER_FP_OBJECTS_TARGET,
+    &InGamePlayScreen::$_shouldRenderFirstPersonObjects,
     bool,
     LevelRenderer& levelRenderer
 ) {
     ScopedOverlayCameraTarget guard;
     return origin(levelRenderer);
 }
-#undef PLAYBACK_SHOULD_RENDER_FP_OBJECTS_TARGET
-
-bool isPlayerScoping(Player const& player) {
-#if PLAYBACK_SDK_HAS_MC_PLAYER_IS_SCOPING
-    return player.isScoping();
-#else
-    static auto const fn = game::sym::resolveMember<bool (Player::*)() const>(game::sym::keys::PlayerIsScoping);
-    return fn && (player.*fn)();
-#endif
-}
 
 // Follow mode parks the observer on the subject, so only the overlays are redirected; the render list and name tags
 // keep the observer.
-#if PLAYBACK_SDK_HAS_MC_CLIENT_GET_CAMERA_TARGET
-#define PLAYBACK_CAMERA_TARGET_HOOK_TARGET &ClientInstance::$getCameraTargetActor
-#else
-#define PLAYBACK_CAMERA_TARGET_HOOK_TARGET game::sym::resolveAddress(game::sym::keys::GetCameraTargetActor)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     CameraTargetHook,
     ll::memory::HookPriority::High,
     ClientInstance,
-    PLAYBACK_CAMERA_TARGET_HOOK_TARGET,
+    &ClientInstance::$getCameraTargetActor,
     Actor*
 ) {
     auto* actor = origin();
@@ -824,7 +807,7 @@ LL_TYPE_INSTANCE_HOOK(
     // The scope overlay reads LocalPlayer-only members, which a remote subject lacks; it follows the observer via
     // isScoping.
     bool const usingItem = !subject->mItemInUse->mItem->isNull();
-    return !isPlayerScoping(*subject) && !usingItem ? subject : actor;
+    return !subject->isScoping() && !usingItem ? subject : actor;
 }
 
 // Vanilla darkens a sleeping player's screen with PlayerSleepFadeEffectSystem::Fade, which runs the registry-context
@@ -839,16 +822,11 @@ constexpr float SleepFadeRed      = 16.0f / 255.0f;
 constexpr float SleepFadeGreen    = 16.0f / 255.0f;
 constexpr float SleepFadeBlue     = 32.0f / 255.0f;
 
-#if PLAYBACK_SDK_HAS_MC_HUD_VIGNETTE_RENDER
-#define PLAYBACK_SLEEP_VIGNETTE_TARGET &HudVignetteRenderer::$render
-#else
-#define PLAYBACK_SLEEP_VIGNETTE_TARGET game::sym::resolveAddress(game::sym::keys::HudVignetteRender)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     SleepVignetteHook,
     ll::memory::HookPriority::High,
     HudVignetteRenderer,
-    PLAYBACK_SLEEP_VIGNETTE_TARGET,
+    &HudVignetteRenderer::$render,
     void,
     MinecraftUIRenderContext& renderContext,
     IClientInstance&          client,
@@ -896,22 +874,17 @@ LL_TYPE_STATIC_HOOK(
     origin(client);
 }
 
-#if PLAYBACK_SDK_HAS_MC_PLAYER_IS_SCOPING
-#define PLAYBACK_PLAYER_IS_SCOPING_TARGET &Player::isScoping
-#else
-#define PLAYBACK_PLAYER_IS_SCOPING_TARGET game::sym::resolveAddress(game::sym::keys::PlayerIsScoping)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     PlayerIsScopingHook,
     ll::memory::HookPriority::High,
     Player,
-    PLAYBACK_PLAYER_IS_SCOPING_TARGET,
+    &Player::isScoping,
     bool
 ) {
     bool const scoping = origin();
     if (!isLocalPlayer()) return scoping;
     auto* subject = subjectPlayer();
-    return scoping || !subject || subject == this ? scoping : isPlayerScoping(*subject);
+    return scoping || !subject || subject == this ? scoping : subject->isScoping();
 }
 
 // Vanilla grows the distortion 0.0066667 per tick while nausea lasts over 60 ticks and fades it 0.05 per tick.
@@ -966,16 +939,11 @@ void resetWarp() {
 
 // The distortion reads the observer's own effects, which have none; follow mode feeds it the subject's nausea.
 // A portal uses the same data at 20 per tick; nausea, when it is warping, stays at 7 and hides the purple screen.
-#if PLAYBACK_SDK_HAS_MC_VANILLA_CAMERA_PORTAL_DATA
-#define PLAYBACK_PORTAL_DATA_TARGET &VanillaCameraAPI::$tryGetPortalData
-#else
-#define PLAYBACK_PORTAL_DATA_TARGET game::sym::resolveAddress(game::sym::keys::TryGetPortalData)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     PortalDataHook,
     ll::memory::HookPriority::High,
     VanillaCameraAPI,
-    PLAYBACK_PORTAL_DATA_TARGET,
+    &VanillaCameraAPI::$tryGetPortalData,
     std::optional<IVanillaCameraAPI::PortalData>
 ) {
     auto       data   = origin();
@@ -1041,16 +1009,11 @@ thread_local Actor* gOverlayLocal  = nullptr;
 
 // On 26.50+, the observer's own render offset sits on a block face and the overlay strobes, so the pass samples the
 // subject.
-#if PLAYBACK_SDK_HAS_MC_VANILLA_OFFSET_GET_CAM_POS
-#define PLAYBACK_OVERLAY_EYE_SAMPLE_TARGET &VanillaOffsetSystem::getCameraPosition
-#else
-#define PLAYBACK_OVERLAY_EYE_SAMPLE_TARGET game::sym::resolveAddress(game::sym::keys::GetCameraPosition)
-#endif
 LL_TYPE_STATIC_HOOK(
     OverlayEyeSampleHook,
     ll::memory::HookPriority::High,
     VanillaOffsetSystem,
-    PLAYBACK_OVERLAY_EYE_SAMPLE_TARGET,
+    &VanillaOffsetSystem::getCameraPosition,
     Vec3,
     Actor const& actor,
     float        alpha
@@ -1074,16 +1037,11 @@ struct ScopedOverlaySample {
 };
 
 // The flame quads call Actor::isOnFire on the camera actor. The observer is never burning; the subject is.
-#if PLAYBACK_SDK_HAS_MC_ACTOR_DOLLAR_IS_ON_FIRE
-#define PLAYBACK_OVERLAY_ON_FIRE_TARGET &Actor::$isOnFire
-#else
-#define PLAYBACK_OVERLAY_ON_FIRE_TARGET game::sym::resolveAddress(game::sym::keys::ActorIsOnFire)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     OverlayOnFireHook,
     ll::memory::HookPriority::High,
     Actor,
-    PLAYBACK_OVERLAY_ON_FIRE_TARGET,
+    &Actor::$isOnFire,
     bool
 ) {
     if (gOverlaySample && this == gOverlayLocal) {
@@ -1094,16 +1052,11 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 // The purple warp and the flames draw here. Redirecting its actor would read past a remote player.
-#if PLAYBACK_SDK_HAS_MC_IN_GAME_RENDER_TRANS_FP3D
-#define PLAYBACK_TRANSPARENT_OVERLAY_TARGET &InGamePlayScreen::$_renderTransparentFirstPerson3DObjects
-#else
-#define PLAYBACK_TRANSPARENT_OVERLAY_TARGET game::sym::resolveAddress(game::sym::keys::RenderTransparentFirstPerson3DObjects)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     TransparentOverlayHook,
     ll::memory::HookPriority::High,
     InGamePlayScreen,
-    PLAYBACK_TRANSPARENT_OVERLAY_TARGET,
+    &InGamePlayScreen::$_renderTransparentFirstPerson3DObjects,
     void,
     ScreenContext& screenContext,
     LevelRenderer& levelRenderer

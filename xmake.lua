@@ -107,9 +107,9 @@ local target_list = {
         platform     = "win-x64",
         mc_version   = "26.60",
         mc_code      = 2660,
-        levilamina   = "26.60.*",
+        levilamina   = ">=26.60.10 <26.61.0",
         tooth_label  = "client_mc26_60",
-        tooth_ll_dep = "26.60.*",
+        tooth_ll_dep = ">=26.60.10 <26.61.0",
         asset_name   = "Playback-mc26.60-windows-x64.zip",
         toolchain    = "clang-cl",
         profile      = "src/playback/profiles/win_x64_2660.cpp",
@@ -268,29 +268,9 @@ local sdk_export_probes = {
         pattern = "openPauseMenu",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_RESOURCE_LOCATION_GET_FULL_PATH",
-        header  = "mc/deps/core/resource/ResourceLocation.h",
-        pattern = "MCAPI[^;]*getFullPath",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_HUD_SCREEN_TICK",
-        header  = "mc/client/gui/screens/controllers/HudScreenController.h",
-        pattern = "MCAPI[^;]*%$tick%(",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_HUD_SHOW_SURVIVAL_UI",
-        header  = "mc/client/gui/screens/controllers/HudScreenController.h",
-        pattern = "MCAPI[^;]*_showSurvivalUI",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_CONTAINER_IS_STILL_VALID",
         header  = "mc/client/gui/screens/controllers/ContainerScreenController.h",
         pattern = "MCAPI[^;]*%$_isStillValid",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_BASIC",
-        header  = "mc/client/renderer/actor/ActorRenderDispatcher.h",
-        pattern = "MCAPI%s+void%s+render%([^;\n]*Actor&[^;\n]*ignoreLighting%)",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_POS_ROT",
@@ -298,29 +278,14 @@ local sdk_export_probes = {
         pattern = "MCAPI%s+void%s+render%([^;]*Actor&%s+entity,%s*::Vec3 const&%s+pos,%s*::Vec2 const&",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_CLIENT_ON_TICK",
-        header  = "mc/client/game/ClientInstance.h",
-        pattern = "MCAPI[^;]*%$onTick",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_CLIENT_UPDATE_2ARG",
         header  = "mc/client/game/ClientInstance.h",
         pattern = "%$update%([^;]*allowGameUpdate",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_CLIENT_GET_CAMERA_TARGET",
-        header  = "mc/client/game/ClientInstance.h",
-        pattern = "MCAPI[^;]*%$getCameraTargetActor",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER",
         header  = "mc/network/Packet.h",
         pattern = "MCAPI[^;]*readNoHeader",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_PLAY_PREDICTIVE_SYNC_SOUND",
-        header  = "mc/world/level/LevelSoundManager.h",
-        pattern = "MCAPI[^;]*playPredictiveSynchronizedSound",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_START_MENU_REGISTER_EVENTS",
@@ -336,11 +301,6 @@ local sdk_export_probes = {
         macro   = "PLAYBACK_SDK_HAS_MC_HUD_REGISTER_EVENTS",
         header  = "mc/client/gui/screens/controllers/HudScreenController.h",
         pattern = "MCAPI[^;]*_registerEventHandlers",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_PLAYER_IS_SCOPING",
-        header  = "mc/world/actor/player/Player.h",
-        pattern = "MCAPI[^;]*isScoping",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_HAS_FINISHED_LOADING",
@@ -366,16 +326,6 @@ local sdk_export_probes = {
         macro   = "PLAYBACK_SDK_HAS_MC_ACTOR_IS_INSIDE_PORTAL",
         header  = "mc/world/actor/Actor.h",
         pattern = "MCAPI[^;]*isInsidePortal",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_ACTOR_IS_ON_FIRE",
-        header  = "mc/world/actor/Actor.h",
-        pattern = "MCAPI[^;]*isOnFire",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_ACTOR_DOLLAR_IS_ON_FIRE",
-        header  = "mc/world/actor/Actor.h",
-        pattern = "MCAPI[^;]*%$isOnFire",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_MOB_EFFECT_CONFUSION",
@@ -408,34 +358,14 @@ local sdk_export_probes = {
         pattern = "mData",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_MAP_GET_FULL_DATA_PACKET",
-        header  = "mc/world/level/saveddata/maps/MapItemSavedData.h",
-        pattern = "MCAPI[^;]*getFullDataPacket",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_UPDATE_ATTR_PAYLOAD_CTOR",
-        header  = "mc/network/packet/UpdateAttributesPacket.h",
-        pattern = "MCAPI%s+explicit%s+UpdateAttributesPacket%([^;]*UpdateAttributesPacketPayload",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_ITEM_STACK_FROM_DESCRIPTOR",
         header  = "mc/world/item/ItemStack.h",
         pattern = "MCAPI[^;]*fromDescriptor",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_IN_GAME_RENDER_ITEM_IN_HAND",
-        header  = "mc/client/gui/screens/InGamePlayScreen.h",
-        pattern = "MCAPI[^;]*%$_renderItemInHand",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_IN_GAME_SHOW_HAND",
         header  = "mc/client/gui/screens/InGamePlayScreen.h",
         pattern = "MCAPI[^;]*_showHand",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_IN_GAME_RENDER_TRANS_FP3D",
-        header  = "mc/client/gui/screens/InGamePlayScreen.h",
-        pattern = "MCAPI[^;]*%$_renderTransparentFirstPerson3DObjects",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_HAND_RENDER_OFFHAND_ITEM",
@@ -446,21 +376,6 @@ local sdk_export_probes = {
         macro   = "PLAYBACK_SDK_HAS_MC_HAND_RENDER_MAINHAND_ITEM",
         header  = "mc/client/renderer/game/ItemInHandRenderer.h",
         pattern = "MCAPI[^;]*renderMainhandItem",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_HUD_VIGNETTE_RENDER",
-        header  = "mc/client/gui/controls/renderers/HudVignetteRenderer.h",
-        pattern = "MCAPI[^;]*%$render",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_VANILLA_CAMERA_PORTAL_DATA",
-        header  = "mc/deps/vanilla_camera/VanillaCameraAPI.h",
-        pattern = "MCAPI[^;]*%$tryGetPortalData",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_VANILLA_OFFSET_GET_CAM_POS",
-        header  = "mc/entity/systems/VanillaOffsetSystem.h",
-        pattern = "MCAPI[^;]*getCameraPosition",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_COMMON_GET_GAME_VERSION",
@@ -478,11 +393,6 @@ local sdk_export_probes = {
         pattern = "getBobView",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_IN_GAME_SHOULD_RENDER_FP",
-        header  = "mc/client/gui/screens/InGamePlayScreen.h",
-        pattern = "MCAPI[^;]*%$_shouldRenderFirstPersonObjects",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_HAND_RENDER_FP_3ARG",
         header  = "mc/client/renderer/game/ItemInHandRenderer.h",
         pattern = "renderFirstPerson%([^;]*Matrix const&",
@@ -498,19 +408,9 @@ local sdk_export_probes = {
         pattern = "PlayerInputTick%(%)",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_UPDATE_ATTRIBUTES_PAYLOAD_CTOR",
-        header  = "mc/network/packet/UpdateAttributesPacketPayload.h",
-        pattern = "MCAPI UpdateAttributesPacketPayload%(",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_BASE_ATTR_INVALID_INSTANCE",
         header  = "mc/world/attribute/BaseAttributeMap.h",
         pattern = "MCAPI[^;]*mInvalidInstance",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_ATTR_DATA_INSTANCE_CTOR",
-        header  = "mc/world/attribute/AttributeData.h",
-        pattern = "MCAPI%s+explicit%s+AttributeData%(::AttributeInstance const&",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_PACK_MANAGER_ITERATE_PACKS",
@@ -528,19 +428,6 @@ local sdk_export_probes = {
         pattern = "MCAPI[^;]*createTrustedDefaultSerializedSkin",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_BASE_ATTR_UPDATE_ATTRIBUTE",
-        header  = "mc/world/attribute/BaseAttributeMap.h",
-        pattern = "MCAPI%s+static%s+void%s+updateAttribute",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_MAP_DATA_APPLY_TO_MAP",
-        headers = {
-            "mc/network/packet/ClientboundMapItemDataPacket.h",
-            "mc/network/packet/ClientboundMapItemDataPacketPayload.h",
-        },
-        pattern = "MCAPI[^;]*applyToMap",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS",
         header  = "mc/world/level/BlockPalette.h",
         pattern = "initFromBlockDefinitions",
@@ -551,59 +438,9 @@ local sdk_export_probes = {
         pattern = "MCAPI[^;]*setupAttachableNoChecks",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_TICK",
-        header  = "mc/world/level/Weather.h",
-        pattern = "MCAPI%s+void%s+tick%(%)",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_SHOULD_SNOW",
         header  = "mc/world/level/WeatherHelpers.h",
         pattern = "MCAPI[^;]*shouldSnow",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_TOP_SNOW_BLOCK",
-        header  = "mc/world/level/WeatherHelpers.h",
-        pattern = "MCAPI[^;]*getTopSnowBlockPos",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_LEVEL_CHUNK_GET_TOP_RAIN_BLOCK_POS",
-        header  = "mc/world/level/chunk/LevelChunk.h",
-        pattern = "MCAPI[^;]*getTopRainBlockPos",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BIOME_GET_BIOMES_IN_DIM",
-        header  = "mc/world/level/biome/registry/BiomeRegistry.h",
-        pattern = "MCAPI[^;]*getBiomesInDimension",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_LEVEL_RENDERER_TICK_RAIN",
-        header  = "mc/client/renderer/game/LevelRendererPlayer.h",
-        pattern = "MCAPI[^;]*%$tickRain",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BGFX_D3D12_FLIP",
-        header  = "mc/external/bgfx/RendererContextD3D12.h",
-        pattern = "MCAPI[^;]*%$flip",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BGFX_D3D11_FLIP",
-        header  = "mc/external/bgfx/RendererContextD3D11.h",
-        pattern = "MCAPI[^;]*%$flip",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BGFX_D3D11_PRE_RESET",
-        header  = "mc/external/bgfx/RendererContextD3D11.h",
-        pattern = "MCAPI[^;]*preReset",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BGFX_D3D11_POST_RESET",
-        header  = "mc/external/bgfx/RendererContextD3D11.h",
-        pattern = "MCAPI[^;]*postReset",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BGFX_CONTEXT_INIT_FINALIZE",
-        header  = "mc/external/bgfx/Context.h",
-        pattern = "MCAPI[^;]*_initFinalize%(",
     },
     {
         macro   = "PLAYBACK_SDK_HAS_MC_BGFX_CONTEXT_SHUTDOWN_BEGIN",
@@ -616,14 +453,14 @@ local sdk_export_probes = {
         pattern = "MCAPI[^;]*_setGameRule%(",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_LEVEL_DATA_SET_DAYLIGHT_CYCLE",
-        header  = "mc/world/level/storage/LevelData.h",
-        pattern = "MCAPI[^;]*setDaylightCycle",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_BLOCK_COMPONENT_INIT_CONTEXT",
         header  = "mc/world/level/block/components/BlockComponentDescription.h",
         pattern = "struct InitializationContext",
+    },
+    {
+        macro   = "PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS",
+        headers = {"mc/deps/audio/fmod/SoundSystemFMOD.h"},
+        pattern = "MCAPI[^;]*%$update",
     },
 }
 

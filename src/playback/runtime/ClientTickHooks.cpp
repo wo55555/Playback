@@ -9,7 +9,6 @@
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/game/compat/ClientLevelCompat.h"
-#include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/record/ChunkMutationBarrier.h"
@@ -143,16 +142,11 @@ bool offlineTickGateActive() {
 // and sky colour transitions, clouds, rain, block particles, item name and title timers. It does so once per tick of
 // its real-time timer, which runs at 20 Hz however fast an export goes, so an export drops those calls and makes one
 // for every replay tick it runs instead.
-#if PLAYBACK_SDK_HAS_MC_CLIENT_ON_TICK
-#define PLAYBACK_CLIENT_ON_TICK_TARGET &ClientInstance::$onTick
-#else
-#define PLAYBACK_CLIENT_ON_TICK_TARGET game::sym::resolveAddress(game::sym::keys::ClientOnTick)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     PlaybackClientRealTickHook,
     ll::memory::HookPriority::Normal,
     ClientInstance,
-    PLAYBACK_CLIENT_ON_TICK_TARGET,
+    &ClientInstance::$onTick,
     void,
     int nTick,
     int maxTick
@@ -163,28 +157,19 @@ LL_TYPE_INSTANCE_HOOK(
     }
     origin(nTick, maxTick);
 }
-#undef PLAYBACK_CLIENT_ON_TICK_TARGET
 
 void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
     exporting::endOfflineReplayTickGrant();
     // The ticks stay owed until the game has made the call once.
     if (auto* const target = gOfflineRealTickTarget.load(std::memory_order_acquire)) {
         if (int const owed = gOfflineRealTicksOwed.exchange(0, std::memory_order_acq_rel); owed > 0) {
-#if !PLAYBACK_SDK_HAS_MC_CLIENT_ON_TICK
-            static auto const onTick =
-                game::sym::resolveFunction<void (*)(ClientInstance*, int, int)>(game::sym::keys::ClientOnTick);
-#endif
             tOfflineRealTick = true;
             for (int index = 0; index < owed; ++index) {
                 // The held item's sway runs on a timer each of those ticks moves by the real time since the last.
                 if (auto* const hand = self.getItemInHandRenderer()) {
                     hand->mLastTime = std::chrono::steady_clock::now() - std::chrono::milliseconds{50};
                 }
-#if PLAYBACK_SDK_HAS_MC_CLIENT_ON_TICK
                 target->$onTick(index, owed);
-#else
-                if (onTick) onTick(target, index, owed);
-#endif
             }
             tOfflineRealTick = false;
         }

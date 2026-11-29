@@ -2,7 +2,6 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayFirstPersonHandHooks.h"
-#include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
 
@@ -26,16 +25,11 @@ using RenderPosRot = void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Ac
 using RenderCamera =
     void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Actor&, Vec3 const&, Vec3 const&, Vec2 const&, bool);
 
-#if PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_BASIC
-#define PLAYBACK_ACTOR_RENDER_BASIC_TARGET static_cast<RenderBasic>(&ActorRenderDispatcher::render)
-#else
-#define PLAYBACK_ACTOR_RENDER_BASIC_TARGET game::sym::resolveAddress(game::sym::keys::ActorRenderDispatcherRender)
-#endif
 LL_TYPE_INSTANCE_HOOK(
     SubjectHideRenderBasicHook,
     ll::memory::HookPriority::Lowest,
     ActorRenderDispatcher,
-    PLAYBACK_ACTOR_RENDER_BASIC_TARGET,
+    static_cast<RenderBasic>(&ActorRenderDispatcher::render),
     void,
     BaseActorRenderContext& context,
     Actor&                  entity,

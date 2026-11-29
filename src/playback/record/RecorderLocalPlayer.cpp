@@ -2,8 +2,6 @@
 
 #include "playback/action/Action.h"
 #include "playback/game/compat/DimensionCompat.h"
-#include "playback/game/sym/GameSymbols.h"
-#include "playback/generated/SdkExports.h"
 #include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/keyframe/ClientCameraCapture.h"
@@ -113,30 +111,11 @@ std::shared_ptr<Packet> makeHudAttributePacket(Player& player, ActorRuntimeID ru
         handles.push_back(handle);
     }
 #if __has_include("mc/network/packet/UpdateAttributesPacketPayload.h")
-#if PLAYBACK_SDK_HAS_MC_UPDATE_ATTRIBUTES_PAYLOAD_CTOR && PLAYBACK_SDK_HAS_MC_UPDATE_ATTR_PAYLOAD_CTOR
     // The payload is a prvalue so it initializes the by-value parameter in place; AttributeModifier has no exported
     // copy constructor, so make_shared's forwarding copy would not link.
     return std::shared_ptr<UpdateAttributesPacket>(new UpdateAttributesPacket(
         UpdateAttributesPacketPayload(runtimeId, *player.getAttributes(), handles, PlayerInputTick{})
     ));
-#else
-    using PayloadConstructor = void* (*)(void*,
-                                         ActorRuntimeID const&,
-                                         BaseAttributeMap const&,
-                                         std::vector<AttributeInstanceHandle> const&,
-                                         PlayerInputTick);
-    // The packet takes the payload by value, so it destroys it.
-    using PacketConstructor = void* (*)(void*, void*);
-    static auto const constructPayload =
-        game::sym::resolveFunction<PayloadConstructor>(game::sym::keys::UpdateAttributesPacketPayloadConstructor);
-    static auto const constructPacket =
-        game::sym::resolveFunction<PacketConstructor>(game::sym::keys::UpdateAttributesPacketConstructor);
-    alignas(UpdateAttributesPacketPayload) std::byte payload[sizeof(UpdateAttributesPacketPayload)];
-    constructPayload(payload, runtimeId, *player.getAttributes(), handles, PlayerInputTick{});
-    return std::shared_ptr<UpdateAttributesPacket>(
-        static_cast<UpdateAttributesPacket*>(constructPacket(::operator new(sizeof(UpdateAttributesPacket)), payload))
-    );
-#endif
 #else
     return std::make_shared<UpdateAttributesPacket>(runtimeId, *player.getAttributes(), handles, PlayerInputTick{});
 #endif
@@ -156,15 +135,7 @@ std::optional<int64_t> heldMapId(ItemStack const& item) { return utils::readMapU
 std::unique_ptr<Packet> makeHeldMapPacket(Player& player, int64_t mapId) {
     auto* data = player.getLevel().getMapSavedData(ActorUniqueID{mapId});
     if (!data) return nullptr;
-#if PLAYBACK_SDK_HAS_MC_MAP_GET_FULL_DATA_PACKET
     return data->getFullDataPacket();
-#else
-    static auto const getFullDataPacket =
-        game::sym::resolveMember<std::unique_ptr<Packet> (MapItemSavedData::*)() const>(
-            game::sym::keys::MapGetFullDataPacket
-        );
-    return (data->*getFullDataPacket)();
-#endif
 }
 
 LiveActorTransform readLiveActorTransform(Actor const& actor) {
@@ -225,13 +196,7 @@ PlaybackCameraSample captureLocalCameraSample(LocalPlayer& player) {
     auto const position = player.getPosition();
     Vec3       offset{0.0f, 0.0f, 0.0f};
     if (player.getEntityContext().hasComponent<VanillaOffsetComponent>()) {
-#if PLAYBACK_SDK_HAS_MC_VANILLA_OFFSET_GET_CAM_POS
         auto const camera = VanillaOffsetSystem::getCameraPosition(player, 1.0f);
-#else
-        static auto const getCameraPosition =
-            game::sym::resolveFunction<Vec3 (*)(Actor const&, float)>(game::sym::keys::GetCameraPosition);
-        auto const camera = getCameraPosition(player, 1.0f);
-#endif
         offset = {camera.x - position.x, camera.y - position.y, camera.z - position.z};
     }
 

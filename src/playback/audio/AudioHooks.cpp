@@ -3,10 +3,17 @@
 #include "FmodMinimal.h"
 #include "PreviewAudio.h"
 
+#include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
+#if !PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
 #include "playback/profiles/TargetProfile.h"
+#endif
 
 #include "ll/api/memory/Hook.h"
+
+#if PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
+#include "mc/deps/audio/fmod/SoundSystemFMOD.h"
+#endif
 
 #include <Windows.h>
 
@@ -24,7 +31,11 @@ namespace {
 // FMOD C handle and C++ object share the same pointer.
 using InitFn        = int (*)(void* system, int maxChannels, unsigned flags, void* extra);
 using PlaySoundFn   = int (*)(void* system, void* sound, void* group, bool paused, void** channel);
+#if PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
+using StreamPauseFn = void (*)(void* soundSystem, uint64_t key);
+#else
 using StreamPauseFn = uint64_t (*)(void* soundSystem, uint64_t key);
+#endif
 
 struct Hook {
     void*               target{};
@@ -94,10 +105,17 @@ void setOutputDeviceDetour(void* soundSystem, void const* deviceId) {
     reinterpret_cast<OrigSetOutputDeviceFn>(gSetOutputDeviceHook.original)(soundSystem, deviceId);
 }
 
+#if PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
+void streamPauseDetour(void* soundSystem, uint64_t key) {
+    if (gPolicy.skipStreamPauseWait && gPolicy.skipStreamPauseWait()) return;
+    reinterpret_cast<StreamPauseFn>(gStreamPauseHook.original)(soundSystem, key);
+}
+#else
 uint64_t streamPauseDetour(void* soundSystem, uint64_t key) {
     if (gPolicy.skipStreamPauseWait && gPolicy.skipStreamPauseWait()) return 0;
     return reinterpret_cast<StreamPauseFn>(gStreamPauseHook.original)(soundSystem, key);
 }
+#endif
 
 template <class Detour>
 bool installHook(Hook& hook, Detour detour, char const* name) {
@@ -120,6 +138,7 @@ void removeHook(Hook& hook, Detour detour) {
     if (hook.installed && ll::memory::unhook(hook.target, ll::memory::toFuncPtr(detour))) hook.installed = false;
 }
 
+#if !PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
 uintptr_t gameImageSize(uintptr_t base) {
     if (!base) return 0;
     auto const dos = reinterpret_cast<IMAGE_DOS_HEADER const*>(base);
@@ -204,6 +223,7 @@ void* resolveStreamPause(profiles::AudioHooksProfile const& cfg) {
     }
     return nullptr;
 }
+#endif
 
 } // namespace
 
@@ -232,6 +252,12 @@ bool install() {
     gUpdateHook.target = reinterpret_cast<void*>(GetProcAddress(fmod, "?update@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ"));
     gInitHook.target =
         reinterpret_cast<void*>(GetProcAddress(fmod, "?init@System@FMOD@@QEAA?AW4FMOD_RESULT@@HIPEAX@Z"));
+#if PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
+    gUpdateFloatHook.target     = ll::memory::resolveIdentifier(&SoundSystemFMOD::$update);
+    gEnableHook.target          = ll::memory::resolveIdentifier(&SoundSystemFMOD::$enable);
+    gSetOutputDeviceHook.target = ll::memory::resolveIdentifier(&SoundSystemFMOD::$setOutputDevice);
+    gStreamPauseHook.target     = ll::memory::resolveIdentifier(&SoundSystemFMOD::$pauseRawUISoundStream);
+#else
     auto const& audioCfg = profiles::activeTargetProfile().audioHooks;
     gUpdateFloatHook.target = resolveSoundSystemSlot(
         audioCfg.soundSystemFmodVtableRva,
@@ -252,6 +278,7 @@ bool install() {
         "setOutputDevice"
     );
     gStreamPauseHook.target = resolveStreamPause(audioCfg);
+#endif
     gPlaySoundHook.target   = reinterpret_cast<void*>(GetProcAddress(
         fmod,
         "?playSound@System@FMOD@@QEAA?AW4FMOD_RESULT@@PEAVSound@2@PEAVChannelGroup@2@_NPEAPEAVChannel@2@@Z"

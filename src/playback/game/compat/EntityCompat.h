@@ -65,23 +65,9 @@ inline void setActorStatusFlag(Actor& actor, ActorFlags flag, bool value) {
     return actor.getVehicle() != nullptr;
 }
 
-[[nodiscard]] inline bool isPlayerScoping(Player const& player) {
-#if PLAYBACK_SDK_HAS_MC_PLAYER_IS_SCOPING
-    return player.isScoping();
-#else
-    static auto const fn = game::sym::resolveMember<bool (Player::*)() const>(game::sym::keys::PlayerIsScoping);
-    return fn ? (player.*fn)() : false;
-#endif
-}
+[[nodiscard]] inline bool isPlayerScoping(Player const& player) { return player.isScoping(); }
 
-[[nodiscard]] inline bool isActorOnFire(Actor const& actor) {
-#if PLAYBACK_SDK_HAS_MC_ACTOR_IS_ON_FIRE
-    return actor.isOnFire();
-#else
-    static auto const fn = game::sym::resolveMember<bool (Actor::*)() const>(game::sym::keys::ActorIsOnFire);
-    return fn ? (actor.*fn)() : false;
-#endif
-}
+[[nodiscard]] inline bool isActorOnFire(Actor const& actor) { return actor.isOnFire(); }
 
 [[nodiscard]] inline bool sameHandItem(ItemStack const& a, ItemStack const& b) {
     return a.isNull() ? b.isNull() : !b.isNull() && a.getId() == b.getId() && a.hasSameAuxValue(b);
