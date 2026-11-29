@@ -62,6 +62,42 @@ void drawCompactIconAtCentre(
     ImU32         color
 );
 
+void drawKeyframeDiamond(ImDrawList* drawList, float x, float centerY, float radius, ImU32 fill, ImU32 outline);
+
+void drawKeyframeSquare(ImDrawList* drawList, float x, float centerY, float radius, ImU32 fill, ImU32 outline);
+
+void drawKeyframeCircle(
+    ImDrawList* drawList,
+    float       x,
+    float       centerY,
+    float       radius,
+    ImU32       fill,
+    ImU32       outline,
+    bool        thirdPerson,
+    bool        thirdPersonCustom = false,
+    bool        hold              = false
+);
+
+void drawDiagonalHatch(
+    ImDrawList*   drawList,
+    ImVec2 const& min,
+    ImVec2 const& max,
+    ImU32         color,
+    float         spacing,
+    float         thickness = 1.0f
+);
+
+void drawDashedHorizontalLine(
+    ImDrawList* drawList,
+    float       x0,
+    float       x1,
+    float       y,
+    ImU32       color,
+    float       dashLen,
+    float       gapLen,
+    float       thickness = 1.0f
+);
+
 [[nodiscard]] bool defaultFreezeStateAt(state::editing::model::FreezeTrack const& track, int tick);
 
 [[nodiscard]] char const* weatherModeIcon(state::editing::model::WeatherOverride mode);

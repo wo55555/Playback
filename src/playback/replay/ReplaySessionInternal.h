@@ -190,6 +190,7 @@ std::vector<visuals::EntityRenderTarget> collectEntityRenderTargets(
 
 void lockReplayWorldRules(GameRules& gameRules);
 void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 const& rotation, float headYaw);
+void updateReplayHandBob(Actor& actor, float horizontalSpeed);
 
 std::array<Attribute const*, 6> hudAttributes();
 bool                            isHudAttribute(HashedString const& name);
@@ -201,6 +202,7 @@ void                            updateAttributeValue(
 );
 
 void forceFirstPersonCamera();
+bool isContainerScreenOpener(MinecraftPacketIds packetId);
 void popReplayScreen();
 
 } // namespace playback::replay::detail

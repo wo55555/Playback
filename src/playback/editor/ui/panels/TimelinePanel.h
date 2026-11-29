@@ -8,6 +8,7 @@
 
 #include "imgui.h"
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <functional>
@@ -18,6 +19,10 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace playback::keyframe {
+class SpeedTimeMapping;
+}
 
 namespace playback::editor::ui {
 
@@ -81,6 +86,52 @@ private:
         float  listWidth{};
         float  canvasLeft{};
         float  canvasWidth{};
+    };
+
+    struct DrawPass {
+        PanelContext const&                                  ctx;
+        Layout const&                                        layout;
+        TimelineScale const&                                 scale;
+        ImDrawList*                                          drawList{nullptr};
+        bool                                                 allowInput{false};
+        float                                                uiScale{1.0f};
+        ImVec2                                               mouse{};
+        bool                                                 shiftSnap{false};
+        float                                                keyRadius{};
+        float                                                keyHitRadius{};
+        float                                                keyHitExtra{};
+        ImVec2                                               boxMin{};
+        ImVec2                                               boxMax{};
+        int                                                  displayTick{};
+        bool                                                 clickConsumed{false};
+        std::vector<state::editing::model::SelectedKeyframe> boxHits;
+        std::vector<state::editing::model::SelectedClipCut>  cutBoxHits;
+        std::vector<int>                                     timeOfDayBoxHits;
+        std::vector<int>                                     weatherBoxHits;
+        state::editing::model::SelectedClip const*           selectedClip{nullptr};
+        keyframe::SpeedTimeMapping const*                    audioTimeMapping{nullptr};
+
+        [[nodiscard]] bool boxContains(float x, float centerY) const {
+            return x + keyRadius >= boxMin.x && x - keyRadius <= boxMax.x && centerY + keyRadius >= boxMin.y
+                && centerY - keyRadius <= boxMax.y;
+        }
+
+        [[nodiscard]] int tickFromMouse() const {
+            return std::clamp(scale.tickAt(ImGui::GetMousePos().x), 0, ctx.state.totalTicks);
+        }
+    };
+
+    struct RowMetrics {
+        float rowTop{};
+        float rowBottom{};
+        float blockTop{};
+        float blockBot{};
+        float keyCenterY{};
+        float cornerFontSize{};
+        float cornerH{};
+        float cornerCenterY{};
+        float eyeIconSize{};
+        float belowFontSize{};
     };
 
     struct ClipboardKey {
@@ -151,6 +202,20 @@ private:
     void drawExportRange(PanelContext const& ctx, Layout const& layout, TimelineScale const& scale, bool allowInput);
 
     void drawContextMenus(PanelContext const& ctx);
+
+    [[nodiscard]] int snapTick(int tick, int totalTicks) const;
+
+    void drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetrics);
+    void drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetrics);
+    void drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowMetrics);
+    void drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowMetrics);
+    void drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMetrics);
+    void drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, RowMetrics const& rowMetrics);
+    void drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, RowMetrics const& rowMetrics);
+
+    void handleCanvasLongPress(DrawPass& pass);
+    void updateActiveDrags(DrawPass& pass);
+    void updatePlayheadAndBoxSelect(DrawPass& pass);
 
     void drawRangeBar(PanelContext const& ctx, Layout const& layout, bool allowInput);
     float drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick);

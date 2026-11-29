@@ -1,48 +1,26 @@
 #include "ReplaySessionInternal.h"
 
-#include "playback/action/Action.h"
-#include "playback/audio/MemorySoundAttenuation.h"
-#include "playback/audio/MemorySoundHooks.h"
-#include "playback/audio/PreviewAudio.h"
-#include "playback/core/format/PersistentChunkCodec.h"
-#include "playback/editor/graphics/CameraRenderHooks.h"
-#include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/packet/PacketLifecycle.h"
-#include "playback/visuals/ReplayAttachableHooks.h"
-#include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayHudHooks.h"
 
 #include "ll/api/service/Bedrock.h"
 #include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
-#include "mc/client/gui/screens/interfaces/ISceneStack.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
 #include "mc/client/player/LocalPlayer.h"
-#include "mc/client/sound/SoundEngine.h"
-#include "mc/deps/core/file/Path.h"
-#include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
-#include "mc/deps/nbt/CompoundTag.h"
 #include "mc/deps/shared_types/legacy/LevelEvent.h"
-#include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
-#include "mc/deps/vanilla_components/OnGroundFlagComponent.h"
 #include "mc/deps/vanilla_components/PlayerBobComponent.h"
-#include "mc/entity/components/ActorHeadRotationComponent.h"
 #include "mc/entity/components/ActorRotationComponent.h"
 #include "mc/entity/components/DynamicRenderOffsetComponent.h"
 #include "mc/entity/components/FallFlyTicksComponent.h"
-#include "mc/entity/components/MobBodyRotationComponent.h"
-#if __has_include("mc/entity/components/MobWalkAnimationComponent.h")
-#include "mc/entity/components/MobWalkAnimationComponent.h"
-#endif
 #include "mc/entity/components/MovementInterpolatorComponent.h"
 #include "mc/entity/components/MovementWasCorrectedComponent.h"
 #include "mc/entity/components/RenderPositionComponent.h"
 #include "mc/entity/components/RenderRotationComponent.h"
-#include "mc/entity/components/WalkDistComponent.h"
 #include "mc/network/IPacketHandlerDispatcher.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/packet/AddActorPacket.h"
@@ -51,17 +29,11 @@
 #include "mc/network/packet/AddPlayerPacket.h"
 #include "mc/network/packet/ChangeDimensionPacket.h"
 #include "mc/network/packet/ClientboundMapItemDataPacket.h"
-#include "mc/network/packet/ContainerClosePacket.h"
-#include "mc/network/packet/ContainerOpenPacket.h"
-#include "mc/network/packet/ContainerSetDataPacket.h"
 #include "mc/network/packet/GameRulesChangedPacket.h"
 #include "mc/network/packet/InventoryContentPacket.h"
 #include "mc/network/packet/InventorySlotPacket.h"
 #include "mc/network/packet/LevelEventPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
-#include "mc/network/packet/MoveActorAbsolutePacket.h"
-#include "mc/network/packet/PlayerActionPacket.h"
-#include "mc/network/packet/PlayerActionType.h"
 #include "mc/network/packet/PlayerHotbarPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
 #if __has_include("mc/network/packet/PlayerListPacketPayload.h")
@@ -74,15 +46,10 @@
 #include "mc/network/packet/SetDisplayObjectivePacket.h"
 #include "mc/network/packet/SetTimePacket.h"
 #include "mc/network/packet/UpdateAttributesPacket.h"
-#include "mc/network/packet/UpdateEquipPacket.h"
 #include "mc/network/packet/UpdatePlayerGameTypePacket.h"
-#include "mc/network/packet/UpdateTradePacket.h"
 #include "mc/world/ContainerID.h"
-#include "mc/world/actor/ActorCategory.h"
 #include "mc/world/actor/ActorFlags.h"
-#include "mc/world/actor/ActorType.h"
 #include "mc/world/actor/BuiltInActorComponents.h"
-#include "mc/world/actor/Mob.h"
 #include "mc/world/actor/player/LayeredAbilities.h"
 #include "mc/world/actor/player/PlayerListEntry.h"
 #include "mc/world/actor/player/SerializedSkinImpl.h"
@@ -93,41 +60,32 @@
 #include "mc/world/attribute/AttributeModificationContext.h"
 #include "mc/world/attribute/AttributeModifier.h"
 #include "mc/world/attribute/SharedAttributes.h"
-#include "mc/world/containers/managers/models/ContainerManagerModel.h"
 #include "mc/world/level/BlockPalette.h"
-#include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
-#include "mc/world/level/block/BlockChangeContext.h"
-#include "mc/world/level/block/StatelessBlockChangeContext.h"
-#include "mc/world/level/block/block_serialization_utils/BlockSerializationUtils.h"
-#include "mc/world/level/block/block_serialization_utils/NBTState.h"
 #include "mc/world/level/chunk/ChunkSource.h"
 #include "mc/world/level/chunk/LevelChunk.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/saveddata/maps/MapItemSavedData.h"
 #include "mc/world/level/storage/GameRule.h"
 
-#include "zip.h"
-
 #include <algorithm>
-#include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <format>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace playback::replay {
-using namespace playback::action;
 using namespace playback::packet;
 using namespace playback::record;
 using namespace detail;
@@ -179,15 +137,6 @@ bool equalsIgnoreCase(std::string_view left, std::string_view right) noexcept {
     return true;
 }
 
-// Replay disables interpolation steps, so packet head/body yaw must be applied directly.
-void pinReplayEntityHeadRotation(Actor& actor, float headYaw, float bodyYaw) {
-    actor.setYHeadRotations(headYaw, headYaw);
-    if (auto bodyRotation = actor.getEntityContext().tryGetComponent<MobBodyRotationComponent>()) {
-        bodyRotation->mYBodyRot  = bodyYaw;
-        bodyRotation->mYBodyRotO = bodyYaw;
-    }
-}
-
 // The HUD draws health, hunger, armor and experience from the observer's own attributes, so the recorded player's
 // are copied onto it. Only those: movement speed would carry the recorder's sprint into the free camera's FOV.
 // Health never drops below 1: a dead local player would open the death screen.
@@ -233,9 +182,6 @@ void keepRecordedAttributes(FollowedHudMirror& mirror, UpdateAttributesPacket co
     }
 }
 
-// Bedrock's WalkDistComponent advances by exactly the horizontal distance moved (measured live, ratio 1.000).
-constexpr float WalkDistancePerBlock = 1.0f;
-
 bool hasUsableReplaySkin(SerializedSkinRef const& skin) {
     if (!skin.mSkinImpl) return false;
     auto const& image = *skin.mSkinImpl->mObject.mSkinImage;
@@ -244,20 +190,6 @@ bool hasUsableReplaySkin(SerializedSkinRef const& skin) {
     }
     auto const expectedBytes = static_cast<size_t>(image.mWidth) * static_cast<size_t>(image.mHeight) * 4u;
     return image.mImageBytes.size() == expectedBytes;
-}
-
-// PlayerTickBobSystem (1.26.20.04): the held map sways from this component. A remote player never runs that system.
-void updateReplayHandBob(Actor& actor, float horizontalSpeed) {
-    auto& context = actor.getEntityContext();
-    auto  bob     = context.tryGetComponent<PlayerBobComponent>();
-    if (!bob) {
-        context.getRegistry().emplace<PlayerBobComponent>(context.mEntity);
-        bob = context.tryGetComponent<PlayerBobComponent>();
-        if (!bob) return;
-    }
-    float const target = actor.getStatusFlag(ActorFlags::Swimming) ? 0.0f : std::min(0.1f, horizontalSpeed);
-    bob->mBobPrev      = bob->mBob;
-    bob->mBob         += (target - bob->mBob) * 0.08f;
 }
 
 // GlideInputSystem only ticks players with a local/server input request, leaving RemotePlayer::FallFlyTicksComponent
@@ -278,182 +210,6 @@ void updateReplayGlidingTicks(Player& player, bool snapToFull) {
     } else {
         ticks = 0;
     }
-}
-
-void applyReplayEntityMovement(
-    Actor&                           actor,
-    Vec3 const&                      position,
-    visuals::EntityRenderPose const& previousPose,
-    Vec2 const&                      rotation,
-    float                            headYaw,
-    int                              tick
-) {
-    Vec3 const previousPosition{
-        previousPose.position.x,
-        previousPose.position.y,
-        previousPose.position.z,
-    };
-    auto& state     = *actor.mBuiltInComponents->mStateVectorComponent;
-    state.mPos      = position;
-    state.mPosPrev  = previousPosition;
-    state.mPosDelta = Vec3{
-        position.x - previousPosition.x,
-        position.y - previousPosition.y,
-        position.z - previousPosition.z,
-    };
-    if (isActorRiding(actor)) {
-        if (actor.isPlayer()) {
-            if (auto distance = actor.getEntityContext().tryGetComponent<WalkDistComponent>()) {
-                distance->mPrevious = distance->mCurrent;
-            }
-            updateReplayHandBob(actor, 0.0f);
-            gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
-        }
-    } else {
-        auto updateWalkMovement = [&](auto* walk) {
-            if (!walk) return;
-            float const dx          = state.mPos->x - state.mPosPrev->x;
-            float const dz          = state.mPos->z - state.mPosPrev->z;
-            walk->mMovementThisTick = std::sqrt(dx * dx + dz * dz);
-        };
-        [&](auto& entity) {
-            if constexpr (requires { entity.mBuiltInComponents->mWalkAnimationComponent; }) {
-                updateWalkMovement(entity.mBuiltInComponents->mWalkAnimationComponent.get());
-            } else {
-                if (entity.isType(ActorType::Mob)) {
-                    [&](auto& mob) {
-                        if constexpr (requires { mob.mBuiltInMobComponents->mWalkAnimationComponent; }) {
-                            updateWalkMovement(mob.mBuiltInMobComponents->mWalkAnimationComponent.get());
-                        }
-                    }(static_cast<Mob&>(entity));
-                }
-            }
-        }(actor);
-        // The native system needs a move request the replayed player never has; query.walk_distance drives the hand
-        // bob.
-        if (actor.isPlayer()) {
-            float const horizontal = std::hypot(state.mPosDelta->x, state.mPosDelta->z);
-            if (auto distance = actor.getEntityContext().tryGetComponent<WalkDistComponent>()) {
-                distance->mPrevious  = distance->mCurrent;
-                distance->mCurrent  += horizontal * WalkDistancePerBlock;
-            }
-            updateReplayHandBob(actor, horizontal);
-            gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
-        }
-    }
-    actor.mBuiltInComponents->mActorRotationComponent->mRot     = rotation;
-    actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rotation;
-    syncReplayRenderTransform(actor, position, rotation);
-    visuals::syncReplayEntityBoundingBox(actor, {position.x, position.y, position.z});
-
-    auto const interpolator = actor.getEntityContext().tryGetComponent<MovementInterpolatorComponent>();
-    if (!interpolator) return;
-    *interpolator->mPos          = position;
-    *interpolator->mRot          = rotation;
-    interpolator->mHeadYaw       = headYaw;
-    interpolator->mPositionSteps = 0;
-    interpolator->mRotationSteps = 0;
-    interpolator->mHeadYawSteps  = 0;
-}
-
-void applyReplayRidingMovement(
-    Actor&      actor,
-    Vec3 const& position,
-    Vec2 const& rotation,
-    float       headYaw,
-    float       bodyYaw,
-    bool        onGround,
-    bool        snapMovement,
-    int         tick
-) {
-    actor.mBuiltInComponents->mActorRotationComponent->mRot     = rotation;
-    actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rotation;
-    pinReplayEntityHeadRotation(actor, headYaw, bodyYaw);
-
-    auto& entityContext = actor.getEntityContext();
-    if (auto renderRotation = entityContext.tryGetComponent<RenderRotationComponent>()) {
-        renderRotation->mRot = rotation;
-    }
-
-    if (onGround) {
-        if (!entityContext.hasComponent<OnGroundFlagComponent>()) {
-            entityContext.getRegistry().emplace<OnGroundFlagComponent>(entityContext.mEntity);
-        }
-    } else {
-        entityContext.removeComponent<OnGroundFlagComponent>();
-    }
-
-    if (auto interpolator = entityContext.tryGetComponent<MovementInterpolatorComponent>()) {
-        *interpolator->mRot          = rotation;
-        interpolator->mHeadYaw       = headYaw;
-        interpolator->mRotationSteps = 0;
-        interpolator->mHeadYawSteps  = 0;
-    }
-
-    if (actor.isPlayer()) {
-        updateReplayHandBob(actor, 0.0f);
-        gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
-        if (auto distance = entityContext.tryGetComponent<WalkDistComponent>()) {
-            distance->mPrevious = distance->mCurrent;
-        }
-    }
-
-    if (snapMovement) {
-        Actor* vehicle        = actor.getVehicle();
-        bool   farFromVehicle = false;
-        if (vehicle) {
-            Vec3 const delta = actor.getPosition() - vehicle->getPosition();
-            farFromVehicle   = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z > 16.0f;
-        }
-        if (!vehicle || farFromVehicle) {
-            auto& state     = *actor.mBuiltInComponents->mStateVectorComponent;
-            state.mPos      = position;
-            state.mPosPrev  = position;
-            state.mPosDelta = Vec3{};
-            if (auto renderPosition = entityContext.tryGetComponent<RenderPositionComponent>()) {
-                renderPosition->mValue = position;
-            }
-            visuals::syncReplayEntityBoundingBox(actor, {position.x, position.y, position.z});
-        }
-    }
-}
-
-float decodeRotationByte(uchar value) { return static_cast<float>(static_cast<schar>(value)) * (360.0f / 256.0f); }
-
-bool isContainerScreenOpener(MinecraftPacketIds packetId) {
-    return packetId == MinecraftPacketIds::ContainerOpen || packetId == MinecraftPacketIds::UpdateTrade
-        || packetId == MinecraftPacketIds::UpdateEquip;
-}
-
-bool isReplayPoppableScreen(std::string_view name) {
-    constexpr std::array<std::string_view, 28> kScreens{
-        "inventory_screen",     "crafting_screen",       "trade_screen",       "trade2.trade_screen",
-        "trade.trade_screen",   "horse_screen",          "small_chest_screen", "large_chest_screen",
-        "ender_chest_screen",   "shulker_box_screen",    "barrel_screen",      "furnace_screen",
-        "blast_furnace_screen", "smoker_screen",         "dispenser_screen",   "dropper_screen",
-        "hopper_screen",        "brewing_stand_screen",  "beacon_screen",      "anvil_screen",
-        "enchanting_screen",    "loom_screen",           "cartography_screen", "grindstone_screen",
-        "stonecutter_screen",   "smithing_table_screen", "crafter_screen",     "third_party_server_screen",
-    };
-    return std::find(kScreens.begin(), kScreens.end(), name) != kScreens.end();
-}
-
-// The replay observer cannot use every container the recorder opened, so some are not previewed.
-char const* containerPreviewSkip(Player& observer, ContainerOpenPacket& open, int& blockEntity) {
-    using Type     = SharedTypes::Legacy::ContainerType;
-    auto const raw = open.mEntityUniqueID.get().rawID;
-    // The player inventory screen does not follow the recorded player yet, so it is not previewed.
-    if (open.mType == Type::Inventory) return "skip:inventory";
-    if (raw != -1 && raw != 0) {
-        return observer.getLevel().fetchEntity(open.mEntityUniqueID.get(), false) ? nullptr : "skip:entityMissing";
-    }
-    auto const kind             = open.mType;
-    bool const needsBlockEntity = kind == Type::Container || kind == Type::Furnace || kind == Type::BrewingStand
-                               || kind == Type::Dispenser || kind == Type::Dropper || kind == Type::Hopper
-                               || kind == Type::BlastFurnace || kind == Type::Smoker;
-    if (!needsBlockEntity) return nullptr;
-    blockEntity = observer.getDimensionBlockSource().getBlockEntity(open.mPos.get()) ? 1 : 0;
-    return blockEntity ? nullptr : "skip:noBlockEntity";
 }
 
 // While another player's HUD is shown, the recorded local player's inventory packets describe the observer. Keeping
@@ -516,6 +272,20 @@ bool divertRecordedHudPacket(Packet& packet, FollowedHudMirror& mirror) {
 
 namespace detail {
 
+// PlayerTickBobSystem (1.26.20.04): the held map sways from this component. A remote player never runs that system.
+void updateReplayHandBob(Actor& actor, float horizontalSpeed) {
+    auto& context = actor.getEntityContext();
+    auto  bob     = context.tryGetComponent<PlayerBobComponent>();
+    if (!bob) {
+        context.getRegistry().emplace<PlayerBobComponent>(context.mEntity);
+        bob = context.tryGetComponent<PlayerBobComponent>();
+        if (!bob) return;
+    }
+    float const target = actor.getStatusFlag(ActorFlags::Swimming) ? 0.0f : std::min(0.1f, horizontalSpeed);
+    bob->mBobPrev      = bob->mBob;
+    bob->mBob         += (target - bob->mBob) * 0.08f;
+}
+
 void syncReplayRenderTransform(Actor& actor, Vec3 const& position, Vec2 const& rotation) {
     auto& context = actor.getEntityContext();
     if (auto renderPos = context.tryGetComponent<RenderPositionComponent>()) renderPos->mValue = position;
@@ -551,20 +321,6 @@ void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 
     interpolator->mPositionSteps = 0;
     interpolator->mRotationSteps = 0;
     interpolator->mHeadYawSteps  = 0;
-}
-
-// ContainerClose does not always dismiss a replay screen (player inventory, or a screen whose backing entity/block
-// was cleared). Pop only known container, trade, and form screens so user menus are left alone.
-void popReplayScreen() {
-    auto client = ll::service::getClientInstance();
-    if (!client) return;
-    auto const name = client->getTopScreenName();
-    if (!isReplayPoppableScreen(name)) return;
-    auto         sceneStackHolder = client->getCurrentSceneStack();
-    ISceneStack* sceneStack       = sceneStackHolder.get();
-    if (!sceneStack || sceneStack->getScheduledPopCount() > 0) return;
-    sceneStack->schedulePopScreenWithExpectedNames(std::vector<std::string>{name});
-    getLogger().info("screenPreview pop screen={}", name);
 }
 
 } // namespace detail
@@ -722,622 +478,6 @@ void ReplaySession::handleGamePacket(PlaybackBuffer& data) {
     }
 }
 
-void ReplaySession::handleLocalCameraOffset(PlaybackBuffer& data) {
-    float const x   = data.getFloat().value();
-    float const y   = data.getFloat().value();
-    float const z   = data.getFloat().value();
-    float const fov = data.getFloat().value();
-    bool const  hasView   = data.getBool().value();
-    float const viewX     = data.getFloat().value();
-    float const viewY     = data.getFloat().value();
-    float const viewZ     = data.getFloat().value();
-    float const viewYaw   = data.getFloat().value();
-    float const viewPitch = data.getFloat().value();
-    std::optional<visuals::EntityRenderPose> view;
-    if (hasView)
-        view = visuals::EntityRenderPose{
-            {viewX, viewY, viewZ},
-            viewPitch,
-            viewYaw,
-            viewYaw,
-            viewYaw
-        };
-    visuals::queueReplaySubjectCameraOffset({x, y, z}, fov, view);
-}
-
-void ReplaySession::handleLocalViewSamples(PlaybackBuffer& data) {
-    // The recorder writes at most 32; anything far larger is a corrupt stream.
-    constexpr int MaxSamples = 1024;
-    auto const    count      = data.getVarInt().value();
-    if (count < 0 || count > MaxSamples) throw std::runtime_error("Local view sample count is out of range");
-    std::vector<visuals::LocalViewSample> samples;
-    samples.reserve(static_cast<size_t>(count));
-    for (int index = 0; index < count; ++index) {
-        float const fraction = data.getFloat().value();
-        float const pitch    = data.getFloat().value();
-        float const yaw      = data.getFloat().value();
-        samples.push_back({fraction, pitch, yaw});
-    }
-
-    if (!mRecordedLocalPlayerId || !mReplayPlayer) return;
-    auto* actor = mReplayPlayer->getLevel().fetchEntity(*mRecordedLocalPlayerId, false);
-    // The observer is the free camera; its view is not the recording's.
-    if (!actor || (!mIsPaused && actor == mReplayPlayer)) return;
-    auto const renderKey = replayEntityRenderKey(actor->getLevel(), *mRecordedLocalPlayerId);
-    if (!renderKey) return;
-    visuals::queueReplayLocalViewSamples(*renderKey, std::move(samples));
-}
-
-void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
-    constexpr uint64_t MaxMemorySoundNameLength = 65536;
-
-    uint64_t const    contentHash          = data.getUnsignedInt64().value();
-    std::string const soundName            = data.getString(MaxMemorySoundNameLength).value();
-    bool const        is3D                 = data.getBool().value();
-    float const       minDistance          = data.getFloat().value();
-    float const       maxDistance          = data.getFloat().value();
-    float const       volume               = data.getFloat().value();
-    float const       pitch                = data.getFloat().value();
-    bool const        useLegacyMaxDistance = data.getBool().value();
-    bool const        isTTS                = data.getBool().value();
-    (void)soundName;
-
-    bool const pausedNonExport = isPaused() && mExportTimelinePhase != ReplayExportTimelinePhase::Continuous;
-    if (isSeekPending() || mIsProcessingSnapshot || pausedNonExport || audio::preview::shouldDropNewSounds()) {
-        return;
-    }
-
-    float      effectiveVolume             = volume;
-    bool const isFirstPersonRecorderFollow = isFirstPersonFollowView() && visuals::isReplaySubjectRecorder();
-    if (!isFirstPersonRecorderFollow && !is3D) {
-        std::optional<Vec3> recorderPos;
-        if (auto const sampleTime = getCameraRenderSampleTime()) {
-            if (auto const anchor = sampleEntityAnchor(*sampleTime, "")) {
-                recorderPos = Vec3{anchor->x, anchor->y, anchor->z};
-            }
-        }
-        if (!recorderPos && mReplayPlayer && mRecordedLocalPlayerId) {
-            if (auto* recordedActor = mReplayPlayer->getLevel().fetchEntity(*mRecordedLocalPlayerId, false)) {
-                recorderPos = recordedActor->getPosition();
-            }
-        }
-        std::optional<Vec3> cameraPos;
-        if (auto const cam = editor::graphics::currentRendererCameraState()) {
-            cameraPos = Vec3{cam->x, cam->y, cam->z};
-        } else if (mReplayPlayer) {
-            cameraPos = mReplayPlayer->getPosition();
-        }
-        float distanceToRecorder = -1.0f;
-        if (recorderPos && cameraPos) {
-            float const dx     = cameraPos->x - recorderPos->x;
-            float const dy     = cameraPos->y - recorderPos->y;
-            float const dz     = cameraPos->z - recorderPos->z;
-            distanceToRecorder = std::sqrt(dx * dx + dy * dy + dz * dz);
-        }
-        effectiveVolume = audio::computeMemorySoundVolume(
-            volume,
-            isFirstPersonRecorderFollow,
-            is3D,
-            minDistance,
-            maxDistance,
-            distanceToRecorder
-        );
-        if (effectiveVolume < 0.005f) return;
-    }
-
-    constexpr size_t MaxMemorySoundCacheBytes  = 64u * 1024u * 1024u;
-    constexpr size_t MaxSingleMemorySoundBytes = 16u * 1024u * 1024u;
-
-    auto it = mMemorySoundCache.find(contentHash);
-    if (it == mMemorySoundCache.end()) {
-        std::shared_ptr<std::string> loaded;
-        if (!mReplayFilePath.empty()) {
-            auto const archivePath = core::util::pathToUtf8(mReplayFilePath);
-            int        errorCode   = 0;
-            if (auto* rawArchive = zip_open(archivePath.c_str(), ZIP_RDONLY, &errorCode)) {
-                std::unique_ptr<zip_t, decltype(&zip_close)> archive(rawArchive, &zip_close);
-                auto const entryName = std::format("sounds/{:016x}.bin", contentHash);
-                if (auto dataBytes = detail::readArchiveEntry(archive.get(), entryName, MaxSingleMemorySoundBytes);
-                    dataBytes && !dataBytes->empty()) {
-                    loaded = std::make_shared<std::string>(std::move(*dataBytes));
-                }
-            }
-        }
-        if (loaded) {
-            if (loaded->size() > MaxMemorySoundCacheBytes) {
-                loaded.reset();
-            } else {
-                size_t totalCachedBytes = 0;
-                for (auto const& [cachedHash, cachedClip] : mMemorySoundCache) {
-                    (void)cachedHash;
-                    if (cachedClip) totalCachedBytes += cachedClip->size();
-                }
-                if (totalCachedBytes > MaxMemorySoundCacheBytes - loaded->size()) {
-                    mMemorySoundCache.clear();
-                }
-            }
-        }
-        it = mMemorySoundCache.emplace(contentHash, std::move(loaded)).first;
-    }
-
-    auto const& clip = it->second;
-    if (!clip || clip->empty()) return;
-
-    auto client = ll::service::getClientInstance();
-    if (!client) return;
-    auto const soundEngine = client->getSoundEngine().get();
-    if (!soundEngine) return;
-
-    uint8_t const slot  = mMemorySoundSlot;
-    mMemorySoundSlot    = static_cast<uint8_t>((mMemorySoundSlot + 1) & 7);
-    auto const    alias = std::format("playback_mem/{:016x}#{}", contentHash, slot);
-
-    audio::MemorySoundReplayScope const replayScope;
-    (void)audio::playMemorySound(
-        *soundEngine,
-        Core::Path(alias),
-        clip->data(),
-        static_cast<uint64_t>(clip->size()),
-        is3D,
-        minDistance,
-        maxDistance,
-        effectiveVolume,
-        pitch,
-        useLegacyMaxDistance,
-        isTTS
-    );
-}
-
-void ReplaySession::handlePersistentBlockUpdate(PlaybackBuffer& data) {
-    if (!isCrossVersionMode()) {
-        data.mReadPointer = data.getWritePointer();
-        return;
-    }
-
-    auto const updates   = core::format::readPersistentBlockUpdates(data);
-    bool const fullyRead = (data.mReadPointer == data.getWritePointer());
-    data.mReadPointer    = data.getWritePointer();
-    if (!updates || !fullyRead) {
-        recordDroppedFrames();
-        return;
-    }
-
-    if (updates->entries.empty()) return;
-
-    auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
-    if (!replayDimension) {
-        recordDroppedBlocks(static_cast<uint32_t>(updates->entries.size()));
-        return;
-    }
-    if (game::compat::dimensionIdValue(replayDimension->getDimensionId()) != updates->dimensionId) {
-        return;
-    }
-
-    auto& blockSource = replayDimension->getBlockSourceFromMainChunkSource();
-    auto const changeContext = []<typename Ctx = BlockChangeContext>() -> Ctx {
-        if constexpr (requires { Ctx::structureChange(); }) {
-            return Ctx::structureChange();
-        } else {
-            Ctx ctx{};
-            ctx.mContextSource = StatelessBlockChangeContext::Structure;
-            return ctx;
-        }
-    }();
-
-    for (auto const& entry : updates->entries) {
-        try {
-            auto tag = CompoundTag::fromBinaryNbt(entry.blockNbt, true);
-            if (!tag) {
-                recordDroppedBlocks();
-                continue;
-            }
-            auto const [state, block] = BlockSerializationUtils::tryGetBlockFromNBT(*tag, nullptr);
-            if (state != BlockSerializationUtils::NBTState::Success || !block) {
-                recordDroppedBlocks();
-                continue;
-            }
-            BlockPos const pos{entry.x, entry.y, entry.z};
-            bool const     applied = entry.layer == 0
-                                       ? blockSource.setBlock(pos, *block, 3, nullptr, changeContext)
-                                       : blockSource.setExtraBlock(pos, *block, 3);
-            if (!applied) {
-                recordDroppedBlocks();
-                continue;
-            }
-            mDirtySnapshotColumns.emplace(ChunkPos{pos});
-        } catch (std::exception const& exception) {
-            getLogger().warn("Dropping persistent block update after error: {}", exception.what());
-            recordDroppedBlocks();
-        } catch (...) {
-            getLogger().warn("Dropping persistent block update after unknown error");
-            recordDroppedBlocks();
-        }
-    }
-}
-
-void ReplaySession::handlePersistentItemUpdate(PlaybackBuffer& data) {
-    if (!isCrossVersionMode()) {
-        data.mReadPointer = data.getWritePointer();
-        return;
-    }
-
-    auto const updates   = core::format::readPersistentItemUpdates(data);
-    bool const fullyRead = (data.mReadPointer == data.getWritePointer());
-    data.mReadPointer    = data.getWritePointer();
-    if (!updates || !fullyRead) {
-        recordDroppedFrames();
-        return;
-    }
-
-    if (updates->entries.empty()) return;
-
-    if (!mReplayPlayer) {
-        recordDroppedItems(static_cast<uint32_t>(updates->entries.size()));
-        return;
-    }
-
-    auto& level        = mReplayPlayer->getLevel();
-    auto  resolveActor = [&](core::format::PersistentItemUpdateEntry const& entry) -> Actor* {
-        bool const isRecordedLocal =
-            entry.actorUniqueId == record::RecordedPlayerUniqueIdValue
-            || entry.actorRuntimeId == record::RecordedPlayerRuntimeIdValue
-            || (mRecordedLocalPlayerId && entry.actorUniqueId == mRecordedLocalPlayerId->rawID);
-        if (isRecordedLocal) {
-            if (mRecordedLocalPlayerId) {
-                if (auto* actor = level.fetchEntity(*mRecordedLocalPlayerId, false)) return actor;
-            }
-            return mReplayPlayer;
-        }
-        if (entry.actorUniqueId != 0) {
-            if (auto* actor = level.fetchEntity(ActorUniqueID{entry.actorUniqueId}, false)) return actor;
-        }
-        if (entry.actorRuntimeId != 0) {
-            if (auto* actor = level.getRuntimeEntity(ActorRuntimeID{entry.actorRuntimeId}, false)) return actor;
-        }
-        return nullptr;
-    };
-
-    auto applySlot = [&](Actor& actor, core::format::PersistentItemSlotKind slot, ItemStack const& item) {
-        if (mFollowedHudMirror && mFollowedHudMirror->active && &actor == mReplayPlayer) {
-            switch (slot) {
-            case core::format::PersistentItemSlotKind::Offhand:
-                mFollowedHudMirror->savedOffhand = item;
-                break;
-            case core::format::PersistentItemSlotKind::ArmorHead:
-                mFollowedHudMirror->savedArmor[0] = item;
-                break;
-            case core::format::PersistentItemSlotKind::ArmorChest:
-                mFollowedHudMirror->savedArmor[1] = item;
-                break;
-            case core::format::PersistentItemSlotKind::ArmorLegs:
-                mFollowedHudMirror->savedArmor[2] = item;
-                break;
-            case core::format::PersistentItemSlotKind::ArmorFeet:
-                mFollowedHudMirror->savedArmor[3] = item;
-                break;
-            case core::format::PersistentItemSlotKind::MainHand:
-            case core::format::PersistentItemSlotKind::ArmorBody:
-                break;
-            }
-            return;
-        }
-        switch (slot) {
-        case core::format::PersistentItemSlotKind::MainHand:
-            actor.setCarriedItem(item);
-            break;
-        case core::format::PersistentItemSlotKind::Offhand:
-            actor.setOffhandSlot(item);
-            break;
-        case core::format::PersistentItemSlotKind::ArmorHead:
-            actor.setArmor(SharedTypes::Legacy::ArmorSlot::Head, item);
-            break;
-        case core::format::PersistentItemSlotKind::ArmorChest:
-            actor.setArmor(SharedTypes::Legacy::ArmorSlot::Torso, item);
-            break;
-        case core::format::PersistentItemSlotKind::ArmorLegs:
-            actor.setArmor(SharedTypes::Legacy::ArmorSlot::Legs, item);
-            break;
-        case core::format::PersistentItemSlotKind::ArmorFeet:
-            actor.setArmor(SharedTypes::Legacy::ArmorSlot::Feet, item);
-            break;
-        case core::format::PersistentItemSlotKind::ArmorBody:
-            actor.setArmor(SharedTypes::Legacy::ArmorSlot::Body, item);
-            break;
-        }
-    };
-
-    for (auto const& entry : updates->entries) {
-        try {
-            Actor* actor = resolveActor(entry);
-            if (!actor) {
-                recordDroppedItems();
-                continue;
-            }
-            if (!entry.wasNonEmpty) {
-                applySlot(*actor, entry.slot, ItemStack::EMPTY_ITEM());
-                continue;
-            }
-            auto tag = CompoundTag::fromBinaryNbt(entry.itemNbt, true);
-            if (!tag) {
-                recordDroppedItems();
-                continue;
-            }
-            ItemStack item = ItemStack::fromTag(*tag, level);
-            if (item.isNull()) {
-                recordDroppedItems();
-                continue;
-            }
-            applySlot(*actor, entry.slot, item);
-        } catch (std::exception const& exception) {
-            getLogger().warn("Dropping persistent item update after error: {}", exception.what());
-            recordDroppedItems();
-        } catch (...) {
-            getLogger().warn("Dropping persistent item update after unknown error");
-            recordDroppedItems();
-        }
-    }
-}
-
-void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
-
-    auto dispatchMovementPacket = [this](std::shared_ptr<Packet>& packet) {
-        if (!mNetworkHandler) {
-            mReplayFailed = true;
-            return false;
-        }
-        if (!packet || !packet->mHandler) {
-            if (isCrossVersionMode()) {
-                recordDroppedEntities();
-                return true;
-            }
-            mReplayFailed = true;
-            return false;
-        }
-        mInjectingPacket.store(packet.get(), std::memory_order_release);
-        InjectionReset reset{mInjectingPacket};
-        if (isCrossVersionMode()) {
-            try {
-                packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
-            } catch (...) {
-                recordDroppedEntities();
-            }
-        } else {
-            packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
-        }
-        return true;
-    };
-
-    bool const observerIsFree = !mIsPaused;
-
-    auto const markerOrCount = data.getVarInt().value();
-    if (markerOrCount == 0) {
-        auto const count = data.getVarInt().value();
-        if (count < 0) throw std::runtime_error("Entity movement count cannot be negative");
-
-        bool const snapMovement = mSeekTargetTick >= 0 && mSnapMovementDuringSeek;
-        for (int index = 0; index < count; ++index) {
-            ActorUniqueID const id{data.getVarInt64().value()};
-            Vec3 const          position{data.getFloat().value(), data.getFloat().value(), data.getFloat().value()};
-            Vec2 const          rotation{data.getFloat().value(), data.getFloat().value()};
-            float const         headYaw  = data.getFloat().value();
-            float const         bodyYaw  = data.getFloat().value();
-            bool const          onGround = data.getBool().value();
-
-            if (!mRecordedEntityIds.contains(id) || !mReplayPlayer) continue;
-            auto* actor = mReplayPlayer->getLevel().fetchEntity(id, false);
-            if (!actor) continue;
-            // The observer is the free camera; skip its recorded movement.
-            if (observerIsFree && actor == mReplayPlayer) {
-                continue;
-            }
-
-            auto const previousPose = replayRenderPose(*actor);
-            auto const renderKey    = replayEntityRenderKey(actor->getLevel(), id);
-            auto const currentPose  = visuals::EntityRenderPose{
-                replayRenderPosition(position),
-                rotation.x,
-                rotation.y,
-                headYaw,
-                bodyYaw,
-            };
-
-            if (renderKey) {
-                mEntityRenderKeys.insert_or_assign(id, *renderKey);
-                visuals::queueReplayEntityPose(*renderKey, previousPose, currentPose);
-            }
-
-            if (isActorRiding(*actor)) {
-                applyReplayRidingMovement(
-                    *actor,
-                    position,
-                    rotation,
-                    headYaw,
-                    bodyYaw,
-                    onGround,
-                    snapMovement,
-                    mCurrentTick
-                );
-                continue;
-            }
-
-            std::shared_ptr<Packet> packet;
-            if (actor->isPlayer()) {
-                packet = MinecraftPackets::createPacket(MinecraftPacketIds::MovePlayer);
-                if (packet) {
-                    auto& move          = static_cast<MovePlayerPacket&>(*packet);
-                    move.mPlayerID      = actor->getRuntimeID();
-                    move.mPos           = position;
-                    move.mRot           = rotation;
-                    move.mYHeadRot      = headYaw;
-                    move.mResetPosition = PlayerPositionModeComponent::PositionMode::Teleport;
-                    setMovePlayerTeleportData(move);
-                    move.mOnGround = onGround;
-                }
-            } else {
-                auto quantizeRotation = [](float degrees) {
-                    return static_cast<schar>(std::floor(degrees * 256.0f / 360.0f));
-                };
-
-                packet = MinecraftPackets::createPacket(MinecraftPacketIds::MoveAbsoluteActor);
-                if (packet) {
-                    auto& move         = *static_cast<MoveActorAbsolutePacket&>(*packet).mMoveData;
-                    move.mRuntimeId    = actor->getRuntimeID();
-                    move.mHeader->mRaw = static_cast<uchar>((onGround ? 1 : 0) | 2);
-                    move.mPos          = position;
-                    move.mRotX         = quantizeRotation(rotation.x);
-                    move.mRotY         = quantizeRotation(rotation.y);
-                    move.mRotYHead     = quantizeRotation(headYaw);
-                    move.mRotYBody     = quantizeRotation(bodyYaw);
-                }
-            }
-
-            if (!dispatchMovementPacket(packet)) return;
-
-            pinReplayEntityHeadRotation(*actor, headYaw, bodyYaw);
-            if (snapMovement) cancelNativeMovementInterpolation(*actor, position, rotation, headYaw);
-            else applyReplayEntityMovement(*actor, position, previousPose, rotation, headYaw, mCurrentTick);
-        }
-        return;
-    }
-
-    auto const count = markerOrCount;
-    if (count < 0) throw std::runtime_error("Entity movement count cannot be negative");
-
-    bool const snapMovement = mSeekTargetTick >= 0 && mSnapMovementDuringSeek;
-    for (int index = 0; index < count; ++index) {
-        ActorUniqueID const id{data.getVarInt64().value()};
-        bool const          isPlayer = data.getBool().value();
-        auto const          x        = data.getFloat().value();
-        auto const          y        = data.getFloat().value();
-        auto const          z        = data.getFloat().value();
-
-        Vec3 const                              targetPosition{x, y, z};
-        visuals::EntityRenderPose               previousPose{};
-        visuals::EntityRenderPose               currentPose{};
-        std::optional<visuals::EntityRenderKey> renderKey;
-        std::shared_ptr<Packet>                 packet;
-        Actor*                                  actor{};
-        bool                                    onGround = false;
-        if (isPlayer) {
-            auto const pitch   = data.getFloat().value();
-            auto const yaw     = data.getFloat().value();
-            auto const headYaw = data.getFloat().value();
-            onGround           = data.getBool().value();
-
-            if (!mRecordedEntityIds.contains(id) || !mReplayPlayer) continue;
-            actor = mReplayPlayer->getLevel().fetchEntity(id, false);
-            if (!actor || !actor->isPlayer()) continue;
-            // The observer is the free camera; skip its recorded movement.
-            if (observerIsFree && actor == mReplayPlayer) {
-                continue;
-            }
-
-            previousPose = replayRenderPose(*actor);
-            renderKey    = replayEntityRenderKey(actor->getLevel(), id);
-            Vec2 const rotation{pitch, yaw};
-            currentPose = {
-                replayRenderPosition(targetPosition),
-                pitch,
-                yaw,
-                headYaw,
-                yaw,
-            };
-
-            if (!isActorRiding(*actor)) {
-                packet = MinecraftPackets::createPacket(MinecraftPacketIds::MovePlayer);
-                if (!packet) {
-                    mReplayFailed = true;
-                    return;
-                }
-                auto& move          = static_cast<MovePlayerPacket&>(*packet);
-                move.mPlayerID      = actor->getRuntimeID();
-                move.mPos           = targetPosition;
-                move.mRot           = rotation;
-                move.mYHeadRot      = headYaw;
-                move.mResetPosition = PlayerPositionModeComponent::PositionMode::Teleport;
-                setMovePlayerTeleportData(move);
-                move.mOnGround = onGround;
-            }
-        } else {
-            auto const header   = data.getByte().value();
-            auto const rotX     = data.getByte().value();
-            auto const rotY     = data.getByte().value();
-            auto const headRotY = data.getByte().value();
-            auto const bodyRotY = data.getByte().value();
-            onGround            = (header & 1) != 0;
-
-            if (!mRecordedEntityIds.contains(id) || !mReplayPlayer) continue;
-            actor = mReplayPlayer->getLevel().fetchEntity(id, false);
-            if (!actor || actor->isPlayer()) continue;
-
-            previousPose = replayRenderPose(*actor);
-            renderKey    = replayEntityRenderKey(actor->getLevel(), id);
-            Vec2 const rotation{decodeRotationByte(rotX), decodeRotationByte(rotY)};
-            currentPose = {
-                replayRenderPosition(targetPosition),
-                rotation.x,
-                rotation.y,
-                decodeRotationByte(headRotY),
-                decodeRotationByte(bodyRotY),
-            };
-
-            if (!isActorRiding(*actor)) {
-                packet = MinecraftPackets::createPacket(MinecraftPacketIds::MoveAbsoluteActor);
-                if (!packet) {
-                    mReplayFailed = true;
-                    return;
-                }
-                auto& move         = *static_cast<MoveActorAbsolutePacket&>(*packet).mMoveData;
-                move.mRuntimeId    = actor->getRuntimeID();
-                move.mHeader->mRaw = static_cast<uchar>(header | 2);
-                move.mPos          = targetPosition;
-                move.mRotX         = static_cast<schar>(rotX);
-                move.mRotY         = static_cast<schar>(rotY);
-                move.mRotYHead     = static_cast<schar>(headRotY);
-                move.mRotYBody     = static_cast<schar>(bodyRotY);
-            }
-        }
-
-        if (actor && isActorRiding(*actor)) {
-            if (renderKey) {
-                mEntityRenderKeys.insert_or_assign(id, *renderKey);
-                visuals::queueReplayEntityPose(*renderKey, previousPose, currentPose);
-            }
-            applyReplayRidingMovement(
-                *actor,
-                targetPosition,
-                Vec2{currentPose.pitch, currentPose.yaw},
-                currentPose.headYaw,
-                currentPose.bodyYaw,
-                onGround,
-                snapMovement,
-                mCurrentTick
-            );
-            continue;
-        }
-
-        if (!dispatchMovementPacket(packet)) return;
-        if (renderKey) {
-            mEntityRenderKeys.insert_or_assign(id, *renderKey);
-            visuals::queueReplayEntityPose(*renderKey, previousPose, currentPose);
-        }
-        if (actor) {
-            Vec2 const rotation{currentPose.pitch, currentPose.yaw};
-            pinReplayEntityHeadRotation(*actor, currentPose.headYaw, currentPose.bodyYaw);
-            if (snapMovement) cancelNativeMovementInterpolation(*actor, targetPosition, rotation, currentPose.headYaw);
-            else
-                applyReplayEntityMovement(
-                    *actor,
-                    targetPosition,
-                    previousPose,
-                    rotation,
-                    currentPose.headYaw,
-                    mCurrentTick
-                );
-        }
-    }
-}
-
 bool ReplaySession::applyPendingSnapshotLocalPlayer() {
     if (!mPendingSnapshotLocalPlayer) {
         getLogger().error("Replay snapshot {} has no pending local player to create", mReaderIndex);
@@ -1351,295 +491,6 @@ bool ReplaySession::applyPendingSnapshotLocalPlayer() {
         return false;
     }
     return true;
-}
-
-bool ReplaySession::dispatchUiPacket(std::shared_ptr<Packet> packet) {
-    if (!packet || !mNetworkHandler || !packet->mHandler) return false;
-    mInjectingPacket.store(packet.get(), std::memory_order_release);
-    InjectionReset reset{mInjectingPacket};
-    packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
-    return true;
-}
-
-bool ReplaySession::hasPoppableReplayScreenOpen() const {
-    auto client = ll::service::getClientInstance();
-    return client && isReplayPoppableScreen(client->getTopScreenName());
-}
-
-bool ReplaySession::ensureReplayScreenClosedForMutation(char const* reason) {
-    if (mScreenPreview) closeScreenPreview(reason);
-    if (hasPoppableReplayScreenOpen()) {
-        popReplayScreen();
-        if (mScreenCloseWaitTicks < 20) {
-            ++mScreenCloseWaitTicks;
-            mWaitingForScreenClose.store(true, std::memory_order_release);
-            return false;
-        }
-        getLogger().warn(
-            "Timed out waiting for replay screen to close before {}; proceeding after {} ticks",
-            reason,
-            mScreenCloseWaitTicks
-        );
-    }
-    mScreenCloseWaitTicks = 0;
-    mWaitingForScreenClose.store(false, std::memory_order_release);
-    return true;
-}
-
-// Container screens and server forms are only previewed for a followed, settled replay; every other case skips.
-bool ReplaySession::trackScreenPacket(MinecraftPacketIds packetId, std::string_view payload) {
-    bool const isOpener = isContainerScreenOpener(packetId) || packetId == MinecraftPacketIds::ShowModalForm;
-    if (!isOpener) {
-        int closeId = static_cast<int>(ContainerID::None);
-        if (packetId == MinecraftPacketIds::ContainerClose) {
-            if (auto packet = MinecraftPackets::createPacket(packetId)) {
-                ReadOnlyBinaryStream stream(payload, false);
-                if (packet->read(stream) && stream.ensureReadCompleted()) {
-                    closeId = static_cast<int>(static_cast<ContainerClosePacket const&>(*packet).mContainerId);
-                }
-            }
-        }
-        // ContainerClose leaves a form alone and matches its container ID (unless None); ClientboundCloseScreen closes
-        // whichever screen is open.
-        auto const closes = [&](MinecraftPacketIds opener, int openId) {
-            if (packetId != MinecraftPacketIds::ContainerClose) return true;
-            if (!isContainerScreenOpener(opener)) return false;
-            return closeId == static_cast<int>(ContainerID::None) || openId == closeId;
-        };
-        for (auto it = mRecordedScreens.rbegin(); it != mRecordedScreens.rend(); ++it) {
-            if (it->openTick > mCurrentTick || !closes(it->packetId, it->id)) continue;
-            if (it->closeTick < 0) it->closeTick = mCurrentTick;
-            break;
-        }
-        // A seek records every packet it crosses and decides the screen once, at the landing tick.
-        if (mSeekTargetTick < 0 && mScreenPreview && closes(mScreenPreview->packetId, mScreenPreview->id)) {
-            closeScreenPreview(packetId == MinecraftPacketIds::ContainerClose ? "recordedClose" : "closeScreen");
-            popReplayScreen();
-        }
-        return true;
-    }
-
-    int                     id = 0;
-    std::shared_ptr<Packet> decodedPacket;
-    if (isContainerScreenOpener(packetId)) {
-        decodedPacket = MinecraftPackets::createPacket(packetId);
-        if (!decodedPacket) return true;
-        ReadOnlyBinaryStream stream(payload, false);
-        if (!decodedPacket->read(stream) || !stream.ensureReadCompleted()) return true;
-        if (packetId == MinecraftPacketIds::ContainerOpen) {
-            auto const& open = static_cast<ContainerOpenPacket const&>(*decodedPacket);
-            // The player inventory screen is not previewed and must not enter mRecordedScreens or close active ones.
-            if (open.mType == SharedTypes::Legacy::ContainerType::Inventory) return true;
-            id = static_cast<int>(open.mContainerId);
-        } else if (packetId == MinecraftPacketIds::UpdateTrade) {
-            id = static_cast<int>(static_cast<UpdateTradePacket const&>(*decodedPacket).mContainerId);
-        } else if (packetId == MinecraftPacketIds::UpdateEquip) {
-            id = static_cast<int>(static_cast<UpdateEquipPacket const&>(*decodedPacket).mContainerId);
-        }
-    }
-
-    if (packetId == MinecraftPacketIds::UpdateTrade) {
-        // Trade offer refreshes arrive as additional UpdateTrade packets on the same container ID; update in place
-        // instead of creating duplicate intervals or reopening the screen.
-        for (auto it = mRecordedScreens.rbegin(); it != mRecordedScreens.rend(); ++it) {
-            if (it->packetId == MinecraftPacketIds::UpdateTrade && it->id == id && it->openTick <= mCurrentTick
-                && (it->closeTick < 0 || it->closeTick > mCurrentTick)) {
-                it->payload = std::string(payload);
-                if (mSeekTargetTick < 0) {
-                    if (mScreenPreview && mScreenPreview->packetId == MinecraftPacketIds::UpdateTrade
-                        && mScreenPreview->id == id) {
-                        (void)dispatchUiPacket(std::move(decodedPacket));
-                    } else {
-                        if (mScreenPreview) {
-                            closeScreenPreview("replaced");
-                            popReplayScreen();
-                        }
-                        openScreenPreview(*it);
-                    }
-                }
-                return true;
-            }
-        }
-    }
-
-    // Reads repeat after a backward seek, so an interval is only recorded once.
-    RecordedScreen const* screen = nullptr;
-    for (auto& record : mRecordedScreens) {
-        if (record.closeTick < 0 && record.openTick < mCurrentTick) record.closeTick = mCurrentTick;
-        if (record.packetId == packetId && record.id == id && record.openTick == mCurrentTick) screen = &record;
-    }
-    if (!screen) screen = &mRecordedScreens.emplace_back(packetId, id, mCurrentTick, -1, std::string(payload));
-
-    if (mSeekTargetTick >= 0) return true;
-    if (mScreenPreview && !mScreenPreview->shows(*screen)) {
-        closeScreenPreview("replaced");
-        popReplayScreen();
-    }
-    openScreenPreview(*screen);
-    return true;
-}
-
-void ReplaySession::openScreenPreview(RecordedScreen const& screen) {
-    auto packet = MinecraftPackets::createPacket(screen.packetId);
-    if (!packet) return;
-    ReadOnlyBinaryStream stream(screen.payload, false);
-    if (!packet->read(stream) || !stream.ensureReadCompleted()) return;
-
-    auto* const open =
-        screen.packetId == MinecraftPacketIds::ContainerOpen ? &static_cast<ContainerOpenPacket&>(*packet) : nullptr;
-    auto* const trade =
-        screen.packetId == MinecraftPacketIds::UpdateTrade ? &static_cast<UpdateTradePacket&>(*packet) : nullptr;
-    auto* const equip =
-        screen.packetId == MinecraftPacketIds::UpdateEquip ? &static_cast<UpdateEquipPacket&>(*packet) : nullptr;
-    bool const container = isContainerScreenOpener(screen.packetId);
-    int const  type      = open  ? static_cast<int>(open->mType)
-                         : trade ? static_cast<int>(trade->mType)
-                         : equip ? static_cast<int>(equip->mType)
-                                 : -1;
-    auto const entityId  = open  ? open->mEntityUniqueID.get()
-                         : trade ? trade->mEntityUniqueID.get()
-                         : equip ? equip->mEntityUniqueID.get()
-                                 : ActorUniqueID{-1};
-    auto const entityRaw = entityId.rawID;
-    bool const following = visuals::isReplaySubjectViewDriven() && visuals::isReplaySubjectRecorder();
-
-    char const* action      = "inject";
-    int         blockEntity = -1;
-    if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler) action = "skip:noWorld";
-    else if (!following) action = "skip:notFollowing";
-    else if (mSeekTargetTick >= 0 || mIsProcessingSnapshot || mPendingSnapshotApply || mPendingReplayDimension)
-        action = "skip:seeking";
-    // The export waits for a menu-free scene while it initializes; finishExportTimelineInitialization reopens it.
-    else if (mExportTimelinePhase == ReplayExportTimelinePhase::Initializing) action = "skip:exportInit";
-    else if (mScreenPreview) action = "skip:alreadyOpen";
-    else if (open) {
-        if (auto const skip = containerPreviewSkip(*mReplayPlayer, *open, blockEntity)) action = skip;
-    } else if (trade || equip) {
-        if (entityRaw != -1 && entityRaw != 0 && !mReplayPlayer->getLevel().fetchEntity(entityId, false)) {
-            action = "skip:entityMissing";
-        }
-    }
-
-    char const* const screenKind = open ? "container" : trade ? "trade" : equip ? "equip" : "form";
-    bool const        injecting  = std::string_view(action) == "inject";
-    if (injecting || screen.openTick != mLastScreenSkipTick || action != mLastScreenSkipAction) {
-        getLogger().info(
-            "screenPreview open action={} screen={} id={} type={} entity={} blockEntity={} following={} tick={} "
-            "openTick={}",
-            action,
-            screenKind,
-            screen.id,
-            type,
-            entityRaw,
-            blockEntity,
-            following,
-            mCurrentTick,
-            screen.openTick
-        );
-    }
-    if (!injecting) {
-        if (std::string_view(action) == "skip:inventory") mTriedScreenOpenTick = screen.openTick;
-        mLastScreenSkipTick   = screen.openTick;
-        mLastScreenSkipAction = action;
-        return;
-    }
-
-    mTriedScreenOpenTick = screen.openTick;
-    mLastScreenSkipTick  = -1;
-    mLastScreenSkipAction.clear();
-    mScreenPreview      = ScreenPreview{screen.packetId, screen.id, type, screen.openTick, entityRaw};
-    mScreenPreviewTicks = 0;
-    if (container) visuals::setReplayContainerKeepOpen(true);
-    (void)dispatchUiPacket(std::move(packet));
-}
-
-void ReplaySession::closeScreenPreview(char const* reason) {
-    if (!mScreenPreview) return;
-    auto const preview   = *mScreenPreview;
-    bool const container = isContainerScreenOpener(preview.packetId);
-    if (container) visuals::setReplayContainerKeepOpen(false);
-    char const* const screenKind = preview.packetId == MinecraftPacketIds::ContainerOpen ? "container"
-                                 : preview.packetId == MinecraftPacketIds::UpdateTrade   ? "trade"
-                                 : preview.packetId == MinecraftPacketIds::UpdateEquip   ? "equip"
-                                                                                         : "form";
-    getLogger().info(
-        "screenPreview close reason={} screen={} id={} type={} openTick={} tick={} keepOpenOverrides={}",
-        reason,
-        screenKind,
-        preview.id,
-        preview.type,
-        preview.openTick,
-        mCurrentTick,
-        visuals::replayContainerKeepOpenOverrides()
-    );
-    if (mReplayPlayer && mReplayWorldJoined && mNetworkHandler) {
-        if (!container) {
-            if (auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::ClientboundCloseScreen)) {
-                (void)dispatchUiPacket(std::move(packet));
-            }
-        } else if (auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::ContainerClose)) {
-            auto& close                 = static_cast<ContainerClosePacket&>(*packet);
-            close.mContainerId          = static_cast<ContainerID>(preview.id);
-            close.mContainerType        = static_cast<SharedTypes::Legacy::ContainerType>(preview.type);
-            close.mServerInitiatedClose = true;
-            (void)dispatchUiPacket(std::move(packet));
-        }
-    }
-    mScreenPreview.reset();
-    mScreenPreviewTicks = 0;
-}
-
-void ReplaySession::updateScreenPreview() {
-    bool const following = visuals::isReplaySubjectViewDriven() && visuals::isReplaySubjectRecorder();
-    if (!mScreenPreview) {
-        // Following the recorder again shows the screen it still has open, tried once per interval.
-        if (!following) mTriedScreenOpenTick = -1;
-        else if (auto const* wanted = recordedScreenOpenAt(mCurrentTick);
-                 wanted && wanted->openTick != mTriedScreenOpenTick && mSeekTargetTick < 0
-                 && mRequestedSeekTick.load(std::memory_order_acquire) < 0 && mScreenCloseWaitTicks == 0) {
-            openScreenPreview(*wanted);
-        }
-        return;
-    }
-    ++mScreenPreviewTicks;
-    // A native screen would keep the dimension loading screen from clearing, so it closes before the transition.
-    if (!following) closeScreenPreview("followEnded");
-    else if (mPendingReplayDimension) closeScreenPreview("dimension");
-    else if (mSeekTargetTick < 0 && mScreenPreviewTicks >= 4) {
-        if (auto client = ll::service::getClientInstance(); client && client->getTopScreenName() == "hud_screen") {
-            auto const preview = *mScreenPreview;
-            visuals::setReplayContainerKeepOpen(false);
-            mScreenPreview.reset();
-            mScreenPreviewTicks = 0;
-            getLogger().info(
-                "screenPreview closed natively id={} type={} openTick={} tick={}",
-                preview.id,
-                preview.type,
-                preview.openTick,
-                mCurrentTick
-            );
-            return;
-        }
-    }
-    if (!mScreenPreview) popReplayScreen();
-}
-
-// The landing tick has applied every action before it, so a screen opened earlier and not yet closed is the one to
-// show.
-ReplaySession::RecordedScreen const* ReplaySession::recordedScreenOpenAt(int tick) const {
-    RecordedScreen const* wanted = nullptr;
-    for (auto const& record : mRecordedScreens) {
-        if (record.openTick < tick && (record.closeTick < 0 || record.closeTick >= tick)) wanted = &record;
-    }
-    return wanted;
-}
-
-void ReplaySession::syncScreenPreviewAfterSeek() {
-    auto const* wanted = recordedScreenOpenAt(mCurrentTick);
-    if (mScreenPreview && wanted && mScreenPreview->shows(*wanted)) return;
-    closeScreenPreview("seek");
-    if (wanted) openScreenPreview(*wanted);
-    else popReplayScreen();
 }
 
 void ReplaySession::warnSkippedCustomPacket(std::string_view reason) {
