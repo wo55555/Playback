@@ -1,6 +1,6 @@
 ﻿#include "ReplayUI.h"
 
-#include "playback/editor/graphics/ImGuiRenderer.h"
+#include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayMouseHook.h"
 
@@ -39,7 +39,7 @@ bool hookReplayUI(bool enable) {
         record::Recorder::getInstance().setThumbnailCaptureProvider(nullptr);
         if (gController) gController->setRendererAvailable(false);
         ui::ReplayEditor::getInstance().shutdown();
-        editor::graphics::gImGuiRenderer.setContext(nullptr);
+        editor::graphics::overlayRenderer().setContext(nullptr);
         if (gController) gController->reset();
         if (gContext) gContext->reset();
     };
@@ -52,9 +52,9 @@ bool hookReplayUI(bool enable) {
         }
         gController->reset();
         gContext->reset();
-        editor::graphics::gImGuiRenderer.setContext(gContext);
+        editor::graphics::overlayRenderer().setContext(gContext);
         gController->setRendererAvailable(true);
-        record::Recorder::getInstance().setThumbnailCaptureProvider(&editor::graphics::gImGuiRenderer);
+        record::Recorder::getInstance().setThumbnailCaptureProvider(&editor::graphics::overlayRenderer());
         editor::graphics::setReplayUIActive(true);
 
         ui::ReplayEditor::getInstance().initialize();
@@ -105,7 +105,7 @@ bool hookReplayUI(bool enable) {
     }
 
     ui::ReplayEditor::getInstance().shutdown();
-    editor::graphics::gImGuiRenderer.setContext(nullptr);
+    editor::graphics::overlayRenderer().setContext(nullptr);
     if (gController) gController->reset();
     if (gContext) gContext->reset();
     return ok;

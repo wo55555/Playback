@@ -1,4 +1,4 @@
-#include "playback/editor/graphics/ImGuiRenderer.h"
+#include "playback/platform/windows/render/ImGuiRenderer.h"
 
 #include "playback/platform/windows/render/D3D11FrameTapBackend.h"
 #include "playback/platform/windows/render/D3D12Compat.h"
@@ -1963,4 +1963,12 @@ bool ImGuiRenderer::shutdown() {
     return true;
 }
 
+IOverlayRenderer& overlayRenderer() { return gImGuiRenderer; }
+
 } // namespace playback::editor::graphics
+
+namespace playback::visuals {
+
+IExportFrameCapture& exportFrameCapture() { return editor::graphics::gImGuiRenderer; }
+
+} // namespace playback::visuals

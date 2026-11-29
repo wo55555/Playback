@@ -128,7 +128,6 @@ constexpr auto SeekCatchUpBudget = std::chrono::milliseconds(2000);
 // An interactive seek leaves the rest of each client tick to the editor, so it lands over a few frames instead of one.
 constexpr auto SeekFrameBudget = std::chrono::milliseconds(100);
 
-constexpr std::array PlaybackSpeeds{0.05f, 0.1f, 0.2f, 0.5f, 1.0f, 2.0f, 5.0f, 10.0f, 20.0f};
 // A seek keeps only the particle events from this many ticks before its landing, and ticks the level once per replay
 // tick across them. Emitters such as lingering clouds are spawned by actor ticks and live about 27 ticks.
 constexpr int SeekParticleWindowTicks = 40;
@@ -718,20 +717,20 @@ void ReplaySession::setClipSpeedScale(float scale) noexcept {
 void ReplaySession::adjustPlaybackSpeed(int direction) {
     if (!mActive || direction == 0) return;
 
-    size_t currentIndex = 0;
-    for (size_t index = 1; index < PlaybackSpeeds.size(); ++index) {
-        if (std::abs(PlaybackSpeeds[index] - mPlaybackSpeed)
-            < std::abs(PlaybackSpeeds[currentIndex] - mPlaybackSpeed)) {
+    auto const& speeds       = core::replay::PlaybackSpeeds;
+    size_t      currentIndex = 0;
+    for (size_t index = 1; index < speeds.size(); ++index) {
+        if (std::abs(speeds[index] - mPlaybackSpeed) < std::abs(speeds[currentIndex] - mPlaybackSpeed)) {
             currentIndex = index;
         }
     }
 
-    auto const nextIndex     = static_cast<size_t>(std::clamp(
+    auto const nextIndex = static_cast<size_t>(std::clamp(
         static_cast<int>(currentIndex) + (direction < 0 ? -1 : 1),
         0,
-        static_cast<int>(PlaybackSpeeds.size() - 1)
+        static_cast<int>(speeds.size() - 1)
     ));
-    mPlaybackSpeed           = PlaybackSpeeds[nextIndex];
+    mPlaybackSpeed           = speeds[nextIndex];
     mPlaybackTickAccumulator = 0.0f;
     publishCompatSnapshot();
     getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
@@ -741,18 +740,19 @@ void ReplaySession::setPlaybackSpeed(float speed) {
     if (!mActive || !std::isfinite(speed)) return;
 
     // Snap to the same ladder the stepping shortcuts walk, so both entry points agree.
-    size_t nearest = 0;
-    for (size_t index = 1; index < PlaybackSpeeds.size(); ++index) {
-        if (std::abs(PlaybackSpeeds[index] - speed) < std::abs(PlaybackSpeeds[nearest] - speed)) nearest = index;
+    auto const& speeds  = core::replay::PlaybackSpeeds;
+    size_t      nearest = 0;
+    for (size_t index = 1; index < speeds.size(); ++index) {
+        if (std::abs(speeds[index] - speed) < std::abs(speeds[nearest] - speed)) nearest = index;
     }
-    if (std::abs(PlaybackSpeeds[nearest] - mPlaybackSpeed) < 0.0001f) return;
-    mPlaybackSpeed           = PlaybackSpeeds[nearest];
+    if (std::abs(speeds[nearest] - mPlaybackSpeed) < 0.0001f) return;
+    mPlaybackSpeed           = speeds[nearest];
     mPlaybackTickAccumulator = 0.0f;
     publishCompatSnapshot();
     getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
 }
 
-std::span<float const> ReplaySession::playbackSpeeds() noexcept { return PlaybackSpeeds; }
+std::span<float const> ReplaySession::playbackSpeeds() noexcept { return core::replay::playbackSpeeds(); }
 
 void ReplaySession::markReplayTickAdvanced() noexcept {
     mTickAdvancedAt.store(std::chrono::steady_clock::now(), std::memory_order_release);

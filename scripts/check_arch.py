@@ -36,7 +36,12 @@ FORBIDDEN_EDITOR_D3D_INCLUDES = re.compile(
     r'^\s*#\s*include\s*[<"](d3d11\.h|d3d12\.h|d3dcompiler\.h|dxgi[^>"]*\.h|wrl/[^>"]*\.h)[>"]',
     re.IGNORECASE,
 )
+FORBIDDEN_D3D_TYPES = re.compile(r'\b(IDXGISwapChain\w*|ID3D12\w*|ID3D11\w*)\b')
 FORBIDDEN_STATE_UI_INCLUDES = re.compile(r'^\s*#\s*include\s*[<"]playback/editor/ui/')
+FORBIDDEN_UI_SESSION_INCLUDES = re.compile(r'^\s*#\s*include\s*[<"]playback/(replay|record)/')
+FORBIDDEN_EXPORTING_RENDER_INCLUDES = re.compile(
+    r'^\s*#\s*include\s*[<"]playback/(platform/windows/|editor/graphics/ImGuiRenderer\.h)'
+)
 REQUIRED_STRATEGY_KEYS = (
     "weather_hook",
     "rain_update_hook",
@@ -273,19 +278,26 @@ def check_platform_isolation() -> list[str]:
 
 def check_editor_d3d_isolation() -> list[str]:
     errors: list[str] = []
-    editor_dir = ROOT / "src" / "playback" / "editor"
-    if not editor_dir.exists():
-        return errors
-    for file_path in sorted(editor_dir.rglob("*")):
-        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+    for rel_dir in ("src/playback/editor", "src/playback/exporting", "src/playback/platform/android"):
+        base_dir = ROOT / rel_dir
+        if not base_dir.exists():
             continue
-        rel = file_path.relative_to(ROOT).as_posix()
-        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
-            if FORBIDDEN_EDITOR_D3D_INCLUDES.search(line):
-                errors.append(
-                    f"[editor-d3d-isolation] {rel}:{lineno}: DirectX/WRL headers belong in "
-                    f"src/playback/platform/windows/render/: {line.strip()}"
-                )
+        for file_path in sorted(base_dir.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(cleaned.splitlines(), 1):
+                if FORBIDDEN_EDITOR_D3D_INCLUDES.search(line):
+                    errors.append(
+                        f"[editor-d3d-isolation] {rel}:{lineno}: DirectX/WRL headers belong in "
+                        f"src/playback/platform/windows/render/: {line.strip()}"
+                    )
+                if FORBIDDEN_D3D_TYPES.search(line):
+                    errors.append(
+                        f"[editor-d3d-isolation] {rel}:{lineno}: DirectX/DXGI types belong in "
+                        f"src/playback/platform/windows/render/: {line.strip()}"
+                    )
     return errors
 
 
@@ -304,6 +316,44 @@ def check_state_ui_isolation() -> list[str]:
                 errors.append(
                     f"[state-ui-isolation] {rel}:{lineno}: state layer must not include "
                     f"playback/editor/ui/: {line.strip()}"
+                )
+    return errors
+
+
+def check_ui_layer_isolation() -> list[str]:
+    errors: list[str] = []
+    ui_dir = ROOT / "src" / "playback" / "editor" / "ui"
+    if not ui_dir.exists():
+        return errors
+    for file_path in sorted(ui_dir.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if FORBIDDEN_UI_SESSION_INCLUDES.search(line):
+                errors.append(
+                    f"[ui-layer-isolation] {rel}:{lineno}: editor/ui must not include "
+                    f"playback/replay/ or playback/record/: {line.strip()}"
+                )
+    return errors
+
+
+def check_exporting_isolation() -> list[str]:
+    errors: list[str] = []
+    export_dir = ROOT / "src" / "playback" / "exporting"
+    if not export_dir.exists():
+        return errors
+    for file_path in sorted(export_dir.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if FORBIDDEN_EXPORTING_RENDER_INCLUDES.search(line):
+                errors.append(
+                    f"[exporting-isolation] {rel}:{lineno}: exporting must use "
+                    f"playback/visuals/ExportFrameCapture.h instead of Windows renderer headers: {line.strip()}"
                 )
     return errors
 
@@ -393,6 +443,8 @@ def main() -> int:
     errors.extend(check_ui_shell_purity())
     errors.extend(check_editor_d3d_isolation())
     errors.extend(check_state_ui_isolation())
+    errors.extend(check_ui_layer_isolation())
+    errors.extend(check_exporting_isolation())
     errors.extend(check_platform_isolation())
     errors.extend(check_windows_only_files())
     errors.extend(check_matrix_and_tooth())

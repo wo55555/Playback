@@ -2,7 +2,6 @@
 
 #include "ExportActivity.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
-#include "playback/editor/graphics/ImGuiRenderer.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
@@ -10,6 +9,7 @@
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
+#include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/ReplaySampleTime.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
@@ -64,8 +64,8 @@ bool OfflineRenderBoundary::open(
     setOfflineRenderActivityActive(false);
     if (!isOfflineRenderClockInstalled()) return false;
     if (!mExecutor.open(settings, project, std::move(cameraFallback))) return false;
-    if (!editor::graphics::gImGuiRenderer.openExportCapture(capacity, settings.ssaa)) {
-        editor::graphics::gImGuiRenderer.closeExportCapture();
+    if (!visuals::exportFrameCapture().openExportCapture(capacity, settings.ssaa)) {
+        visuals::exportFrameCapture().closeExportCapture();
         mExecutor.close();
         return false;
     }
@@ -122,7 +122,7 @@ bool OfflineRenderBoundary::open(
             return startTick;
         }()))) {
         mReplay.endExportTimeline();
-        editor::graphics::gImGuiRenderer.closeExportCapture();
+        visuals::exportFrameCapture().closeExportCapture();
         mExecutor.close();
         mMaximumReplayTick = 0;
         return false;
@@ -195,7 +195,7 @@ void OfflineRenderBoundary::close() {
         mTickGateOpen = false;
     }
     mReplay.endExportTimeline();
-    editor::graphics::gImGuiRenderer.closeExportCapture();
+    visuals::exportFrameCapture().closeExportCapture();
     mExecutor.close();
     mPendingFrame.reset();
     mLastSubmittedFrame.reset();
@@ -233,7 +233,7 @@ void OfflineRenderBoundary::cancel() {
         mTickGateOpen = false;
     }
     mReplay.endExportTimeline();
-    editor::graphics::gImGuiRenderer.closeExportCapture();
+    visuals::exportFrameCapture().closeExportCapture();
     mExecutor.close();
     mPendingFrame.reset();
     mLastSubmittedFrame.reset();
@@ -309,7 +309,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         return OfflineRenderStepResult::Failed;
     }
     if (!mPendingFrame) {
-        auto const capture = editor::graphics::gImGuiRenderer.exportCaptureStatus();
+        auto const capture = visuals::exportFrameCapture().exportCaptureStatus();
         if (capture.state != visuals::FrameTapState::Active) {
             fault(OfflineRenderBoundaryError::CaptureUnavailable, "The export frame capture is not open");
             return OfflineRenderStepResult::Failed;
@@ -580,11 +580,11 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
 
     // Retried every step: the tap refuses while a previous capture is in flight.
     if (!mCaptureArmed) {
-        mCaptureArmed = editor::graphics::gImGuiRenderer.armExportCapture(mPendingFrame->ticket);
+        mCaptureArmed = visuals::exportFrameCapture().armExportCapture(mPendingFrame->ticket);
         if (mCaptureArmed) markOfflineRenderClockCaptureArmed(mStep->token);
     }
 
-    auto const captureStatus = editor::graphics::gImGuiRenderer.exportCaptureStatus();
+    auto const captureStatus = visuals::exportFrameCapture().exportCaptureStatus();
     if (captureStatus.state == visuals::FrameTapState::Faulted) {
         fault(
             OfflineRenderBoundaryError::CaptureFailed,
@@ -661,7 +661,7 @@ bool OfflineRenderBoundary::beginDrain() {
 bool OfflineRenderBoundary::isDrained() {
     if (mState != OfflineRenderBoundaryState::Draining) return false;
     mExecutor.pollCapture();
-    auto const capture = editor::graphics::gImGuiRenderer.exportCaptureStatus();
+    auto const capture = visuals::exportFrameCapture().exportCaptureStatus();
     return capture.bufferedFrames == 0 && capture.inFlightFrames == 0 && !capture.armed;
 }
 
@@ -673,7 +673,7 @@ std::chrono::milliseconds OfflineRenderBoundary::submittedCaptureWait() {
         || !hasStep(OfflineRenderClockKind::Capture)) {
         return {};
     }
-    if (!editor::graphics::gImGuiRenderer.canCaptureSubmittedScene()) return {};
+    if (!visuals::exportFrameCapture().canCaptureSubmittedScene()) return {};
     if (!wasOfflineRenderClockSampleApplied(mStep->token)) return {};
     mSubmittedCaptureAwaited = true;
     return SubmittedCaptureWait;
@@ -682,7 +682,7 @@ std::chrono::milliseconds OfflineRenderBoundary::submittedCaptureWait() {
 std::optional<visuals::CapturedFrame> OfflineRenderBoundary::finishDownload() {
     mExecutor.pollCapture();
     auto const wait  = submittedCaptureWait();
-    auto       frame = editor::graphics::gImGuiRenderer.collectExportFrame(wait);
+    auto       frame = visuals::exportFrameCapture().collectExportFrame(wait);
     if (wait > std::chrono::milliseconds::zero()) {
         ++mCaptureWaits;
         if (!frame) ++mCaptureWaitsMissed;
@@ -722,7 +722,7 @@ OfflineRenderBoundaryStatus OfflineRenderBoundary::status() {
     result.state                 = mState;
     result.error                 = mError;
     result.message               = mMessage;
-    result.capture               = editor::graphics::gImGuiRenderer.exportCaptureStatus();
+    result.capture               = visuals::exportFrameCapture().exportCaptureStatus();
     result.executor              = mExecutor.status();
     result.warmupFramesRemaining = mWarmupFramesRemaining;
     result.warmupStableFrames    = mWarmupStableFrames;
@@ -1026,7 +1026,7 @@ void OfflineRenderBoundary::fault(OfflineRenderBoundaryError error, std::string 
         mTickGateOpen = false;
     }
     mReplay.endExportTimeline();
-    editor::graphics::gImGuiRenderer.closeExportCapture();
+    visuals::exportFrameCapture().closeExportCapture();
     mExecutor.close();
     mPendingFrame.reset();
     mCompletedFrameTicket.reset();

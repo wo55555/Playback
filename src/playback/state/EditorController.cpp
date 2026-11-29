@@ -1255,8 +1255,12 @@ void EditorController::publishState(bool hudVisible) {
     }
     auto const replayEntities = session.replayEntities();
     state.replayEntities.reserve(replayEntities.size());
+    state.viewportEntities.reserve(replayEntities.size());
     for (auto const& entity : replayEntities) {
         if (!entity.player) state.replayEntities.push_back({entity.choice, entity.label, entity.distance, entity.mob});
+        state.viewportEntities.push_back(
+            {entity.choice, entity.label, entity.x, entity.y, entity.z, entity.height, entity.recorder}
+        );
     }
     state.playbackSpeed = session.getPlaybackSpeed();
     state.currentTick             = std::max(0, session.getCurrentTick());

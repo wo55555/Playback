@@ -1,6 +1,7 @@
 #include "TimelinePanel.h"
 #include "TimelinePanelInternal.h"
 
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/editor/input/KeyMap.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/HistoryLabel.h"
@@ -8,7 +9,6 @@
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
-#include "playback/replay/ReplaySession.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
@@ -258,7 +258,7 @@ float TimelinePanel::drawTransportGroup(
     }
     // The menu lists the speeds themselves; stepping up and down stays on the keyboard shortcuts.
     if (widgets::beginAnchoredPopup("##transport-speed-menu")) {
-        for (float const speed : replay::ReplaySession::playbackSpeeds()) {
+        for (float const speed : core::replay::playbackSpeeds()) {
             char label[16]{};
             std::snprintf(label, sizeof(label), "%gx", static_cast<double>(speed));
             if (ImGui::MenuItem(label, nullptr, std::abs(state.playbackSpeed - speed) < 0.0001f)) {

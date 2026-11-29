@@ -1,7 +1,7 @@
-﻿#pragma once
+#pragma once
 
-#include "playback/visuals/FrameTap.h"
-#include "playback/visuals/ReplayThumbnail.h"
+#include "playback/editor/graphics/OverlayRenderer.h"
+#include "playback/visuals/ExportFrameCapture.h"
 
 #include <chrono>
 #include <cstdint>
@@ -22,23 +22,25 @@ class EditorContext;
 
 namespace playback::editor::graphics {
 
-class ImGuiRenderer final : public visuals::ReplayThumbnailCaptureProvider {
+class ImGuiRenderer final : public IOverlayRenderer, public visuals::IExportFrameCapture {
 public:
     ImGuiRenderer();
-    ~ImGuiRenderer();
+    ~ImGuiRenderer() override;
 
-    void               setContext(state::EditorContext* context);
+    void               setContext(state::EditorContext* context) override;
     void               requestReplayThumbnailCapture() override;
     [[nodiscard]] bool saveReplayThumbnail(std::filesystem::path const& output) override;
 
     // Export capture of the back buffer, which holds the overlay-free world, so no MSAA or resize is needed.
-    [[nodiscard]] bool                                  openExportCapture(uint32_t capacity, uint32_t downsample);
-    void                                                closeExportCapture();
-    [[nodiscard]] bool                                  armExportCapture(visuals::FrameTicket const& ticket);
+    [[nodiscard]] bool openExportCapture(uint32_t capacity, uint32_t downsample) override;
+    void               closeExportCapture() override;
+    [[nodiscard]] bool armExportCapture(visuals::FrameTicket const& ticket) override;
     // Blocks for up to `wait` when no frame is ready yet.
-    [[nodiscard]] std::optional<visuals::CapturedFrame> collectExportFrame(std::chrono::milliseconds wait = {});
-    [[nodiscard]] visuals::FrameTapStatus               exportCaptureStatus() const;
-    [[nodiscard]] void* acquireReplayThumbnailTexture(std::filesystem::path const& path);
+    [[nodiscard]] std::optional<visuals::CapturedFrame> collectExportFrame(
+        std::chrono::milliseconds wait = {}
+    ) override;
+    [[nodiscard]] visuals::FrameTapStatus exportCaptureStatus() const override;
+    [[nodiscard]] void*                   acquireReplayThumbnailTexture(std::filesystem::path const& path) override;
 
     bool               render(IDXGISwapChain* swapChain, bool allowFrameCapture = true);
     bool               renderExportOverlay(IDXGISwapChain* swapChain);
@@ -46,8 +48,8 @@ public:
     // without waiting for the Present that follows. False leaves the capture to that Present.
     bool               captureSubmittedScene();
     // True while captureSubmittedScene has a backend to capture with.
-    [[nodiscard]] bool canCaptureSubmittedScene() const;
-    void               pollFrameCapture();
+    [[nodiscard]] bool canCaptureSubmittedScene() const override;
+    void               pollFrameCapture() override;
     [[nodiscard]] bool isD3D12RendererActive() const;
     [[nodiscard]] bool beforeRendererReset(bool shuttingDown = false);
     void               afterRendererReset();

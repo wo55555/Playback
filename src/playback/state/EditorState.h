@@ -54,6 +54,16 @@ struct ReplayEntityView {
     bool        mob{};
 };
 
+struct ViewportEntityView {
+    std::string choice;
+    std::string label;
+    float       x{};
+    float       y{};
+    float       z{};
+    float       height{};
+    bool        recorder{};
+};
+
 struct EditorState {
     bool                                                         replayVisible{};
     bool                                                         editorVisible{};
@@ -71,6 +81,7 @@ struct EditorState {
     std::string                                                  activeCameraId;
     std::vector<ReplayPlayerView>                                replayPlayers;
     std::vector<ReplayEntityView>                                replayEntities;
+    std::vector<ViewportEntityView>                              viewportEntities;
     float                                                        playbackSpeed{1.0f};
     int                                                          currentTick{};
     int                                                          totalTicks{};

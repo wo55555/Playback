@@ -1,7 +1,7 @@
 #include "SelectReplayScreen.h"
 
 #include "playback/Playback.h"
-#include "playback/editor/graphics/ImGuiRenderer.h"
+#include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/MessageDialog.h"
 #include "playback/editor/ui/iconfont.h"
@@ -1090,7 +1090,7 @@ void SelectReplayScreen::drawPreview(playback::state::ReplayBrowserEntry const& 
     auto* const drawList = ImGui::GetWindowDrawList();
     drawList->AddRectFilled(start, end, kColorPreviewBg, rounding);
 
-    auto  texture = playback::editor::graphics::gImGuiRenderer.acquireReplayThumbnailTexture(replay.path);
+    auto  texture = playback::editor::graphics::overlayRenderer().acquireReplayThumbnailTexture(replay.path);
     float shown   = 1.0f;
     if (texture) {
         // Only thumbnails that were seen loading fade in; cached ones appear at once.

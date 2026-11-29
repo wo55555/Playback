@@ -1,7 +1,7 @@
 #include "playback/platform/windows/render/D3D12Hooks.h"
 
 #include "playback/editor/graphics/CameraRenderHooks.h"
-#include "playback/editor/graphics/ImGuiRenderer.h"
+#include "playback/platform/windows/render/ImGuiRenderer.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/game/field/FieldAccess.h"

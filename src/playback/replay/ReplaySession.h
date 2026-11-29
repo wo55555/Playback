@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/record/Recorder.h"
 #include "playback/state/editing/models/MathTypes.h"
@@ -805,10 +806,10 @@ public:
     [[nodiscard]] std::vector<ReplayPlayerInfo> replayPlayers() const;
 
     // Choice string that follows one replay entity. Player uuids never carry this prefix.
-    static constexpr std::string_view EntityChoicePrefix = "entity:";
+    static constexpr std::string_view EntityChoicePrefix = core::replay::EntityChoicePrefix;
 
     [[nodiscard]] static std::string entityChoice(int64_t rawId) {
-        return std::string{EntityChoicePrefix} + std::to_string(rawId);
+        return core::replay::makeEntityChoice(rawId);
     }
 
     [[nodiscard]] static std::optional<int64_t> parseEntityChoice(std::string_view choice);

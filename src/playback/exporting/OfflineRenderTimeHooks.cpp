@@ -1,5 +1,6 @@
 #include "OfflineRenderTimeHooks.h"
 
+#include "playback/game/sym/GameSymbols.h"
 #include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
@@ -473,7 +474,9 @@ std::string formatHex(uintptr_t value) {
 }
 
 bool writeSlot(QueryCounterFn* slot, QueryCounterFn expected, QueryCounterFn replacement) {
-    DWORD previous{};
+    static std::mutex slotMutex;
+    std::scoped_lock  lock(slotMutex);
+    DWORD             previous{};
     if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &previous)) return false;
     auto const old = InterlockedCompareExchangePointer(
         reinterpret_cast<PVOID volatile*>(slot),
@@ -488,14 +491,12 @@ bool writeSlot(QueryCounterFn* slot, QueryCounterFn expected, QueryCounterFn rep
 // Discovers QPC call sites in the loaded binary at runtime; any unexpected layout falls back to the wall clock.
 std::string installDetour() {
     auto const startTime = std::chrono::steady_clock::now();
-    auto const base      = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    auto const dos       = reinterpret_cast<IMAGE_DOS_HEADER const*>(base);
-    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return "image";
-    auto const nt = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + static_cast<uintptr_t>(dos->e_lfanew));
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return "image";
-    }
-    uintptr_t const imageSize = nt->OptionalHeader.SizeOfImage;
+    auto const image     = game::sym::verifiedGameImage();
+    if (image.base == 0 || image.size == 0) return "image";
+    uintptr_t const base      = image.base;
+    uintptr_t const imageSize = image.size;
+    auto const*     dos       = reinterpret_cast<IMAGE_DOS_HEADER const*>(base);
+    auto const*     nt        = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + static_cast<uintptr_t>(dos->e_lfanew));
 
     auto const textOpt  = findSection(*nt, imageSize, ".text");
     auto const rdataOpt = findSection(*nt, imageSize, ".rdata");

@@ -803,12 +803,7 @@ void ReplaySession::setReplaySubjectChoice(std::string uuid) {
 }
 
 std::optional<int64_t> ReplaySession::parseEntityChoice(std::string_view choice) {
-    if (!choice.starts_with(EntityChoicePrefix)) return std::nullopt;
-    choice.remove_prefix(EntityChoicePrefix.size());
-    int64_t value{};
-    auto const [end, error] = std::from_chars(choice.data(), choice.data() + choice.size(), value);
-    if (error != std::errc{} || end != choice.data() + choice.size()) return std::nullopt;
-    return value;
+    return core::replay::parseEntityChoice(choice);
 }
 
 std::optional<ActorUniqueID> ReplaySession::resolveReplaySubjectId(std::string const& choice) const {

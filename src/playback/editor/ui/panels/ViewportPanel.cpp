@@ -6,7 +6,6 @@
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportTypes.h"
-#include "playback/replay/ReplaySession.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
@@ -123,7 +122,7 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
     std::optional<PickedEntitySummary> best;
     double                             bestDepth = std::numeric_limits<double>::max();
     float const                        pickSlack = std::max(kPickSlackPixels, ctx.tokens.entityPickSlackPx);
-    for (auto const& entity : replay::ReplaySession::getInstance().replayEntities()) {
+    for (auto const& entity : ctx.state.viewportEntities) {
         // A screen rectangle from the feet and head points, widened to the box half width at that depth.
         auto const feet = project(entity.x, entity.y, entity.z);
         auto const head = project(entity.x, entity.y + entity.height, entity.z);
@@ -153,11 +152,10 @@ void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
     ImGui::PopStyleColor();
     if (!open) return;
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10.0f * scale, 8.0f * scale});
-    auto&      session   = replay::ReplaySession::getInstance();
     bool const following = ctx.state.followingRecordedPlayer;
     if (mPickedEntity) {
         auto const& entity   = *mPickedEntity;
-        bool const  selected = following && session.userReplaySubjectChoice() == entity.choice;
+        bool const  selected = following && ctx.state.replaySubjectChoice == entity.choice;
         std::string const label =
             "playback.refactorEditor.viewport.followEntity"_tr(entityMenuLabel(entity)) + "##pick-follow";
         if (ImGui::MenuItem(label.c_str(), nullptr, selected)) submitFollow(ctx, entity.choice);

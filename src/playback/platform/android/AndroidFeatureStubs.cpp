@@ -1,7 +1,7 @@
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioPreview.h"
-#include "playback/editor/graphics/ImGuiRenderer.h"
+#include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayMouseHook.h"
 #include "playback/editor/input/EditorInput.h"
@@ -9,6 +9,7 @@
 #include "playback/exporting/EcoModeJournal.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
+#include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 
 namespace playback::editor::graphics {
@@ -33,94 +34,30 @@ bool hookRendererInit(bool enable) {
 
 bool waitForActiveDetours() { return false; }
 
-// --- ImGuiRenderer.h ---
+// --- OverlayRenderer.h ---
 
-struct ImGuiRenderer::Impl {};
+namespace {
 
-ImGuiRenderer::ImGuiRenderer()  = default;
-ImGuiRenderer::~ImGuiRenderer() = default;
+class NullOverlayRenderer final : public IOverlayRenderer {
+public:
+    void               setContext(state::EditorContext* context) override { (void)context; }
+    void               requestReplayThumbnailCapture() override {}
+    [[nodiscard]] bool saveReplayThumbnail(std::filesystem::path const& output) override {
+        (void)output;
+        return false;
+    }
+    [[nodiscard]] void* acquireReplayThumbnailTexture(std::filesystem::path const& path) override {
+        (void)path;
+        return nullptr;
+    }
+};
 
-void ImGuiRenderer::setContext(state::EditorContext* context) { (void)context; }
+} // namespace
 
-void ImGuiRenderer::requestReplayThumbnailCapture() {}
-
-bool ImGuiRenderer::saveReplayThumbnail(std::filesystem::path const& output) {
-    (void)output;
-    return false;
+IOverlayRenderer& overlayRenderer() {
+    static NullOverlayRenderer instance;
+    return instance;
 }
-
-bool ImGuiRenderer::openExportCapture(uint32_t capacity, uint32_t downsample) {
-    (void)capacity;
-    (void)downsample;
-    return false;
-}
-
-void ImGuiRenderer::closeExportCapture() {}
-
-bool ImGuiRenderer::armExportCapture(visuals::FrameTicket const& ticket) {
-    (void)ticket;
-    return false;
-}
-
-std::optional<visuals::CapturedFrame> ImGuiRenderer::collectExportFrame(std::chrono::milliseconds wait) {
-    (void)wait;
-    return std::nullopt;
-}
-
-visuals::FrameTapStatus ImGuiRenderer::exportCaptureStatus() const { return {}; }
-
-void* ImGuiRenderer::acquireReplayThumbnailTexture(std::filesystem::path const& path) {
-    (void)path;
-    return nullptr;
-}
-
-bool ImGuiRenderer::render(IDXGISwapChain* swapChain, bool allowFrameCapture) {
-    (void)swapChain;
-    (void)allowFrameCapture;
-    return false;
-}
-
-bool ImGuiRenderer::renderExportOverlay(IDXGISwapChain* swapChain) {
-    (void)swapChain;
-    return false;
-}
-
-bool ImGuiRenderer::captureSubmittedScene() { return false; }
-
-bool ImGuiRenderer::canCaptureSubmittedScene() const { return false; }
-
-void ImGuiRenderer::pollFrameCapture() {}
-
-bool ImGuiRenderer::isD3D12RendererActive() const { return false; }
-
-bool ImGuiRenderer::beforeRendererReset(bool shuttingDown) {
-    (void)shuttingDown;
-    return false;
-}
-
-void ImGuiRenderer::afterRendererReset() {}
-
-void ImGuiRenderer::onDeviceLost(IDXGISwapChain* swapChain, long result) {
-    (void)swapChain;
-    (void)result;
-}
-
-bool ImGuiRenderer::shutdown() { return false; }
-
-bool ImGuiRenderer::renderInternal(
-    IDXGISwapChain* swapChain,
-    bool            allowUi,
-    bool            allowFrameCapture,
-    bool            forceExportOverlay
-) {
-    (void)swapChain;
-    (void)allowUi;
-    (void)allowFrameCapture;
-    (void)forceExportOverlay;
-    return false;
-}
-
-ImGuiRenderer gImGuiRenderer;
 
 // --- ReplayMouseHook.h ---
 
@@ -346,6 +283,38 @@ void shutdownPreview() {}
 } // namespace playback::audio::external
 
 namespace playback::visuals {
+
+// --- ExportFrameCapture.h ---
+
+namespace {
+
+class NullExportFrameCapture final : public IExportFrameCapture {
+public:
+    [[nodiscard]] bool openExportCapture(uint32_t capacity, uint32_t downsample) override {
+        (void)capacity;
+        (void)downsample;
+        return false;
+    }
+    void               closeExportCapture() override {}
+    [[nodiscard]] bool armExportCapture(FrameTicket const& ticket) override {
+        (void)ticket;
+        return false;
+    }
+    [[nodiscard]] std::optional<CapturedFrame> collectExportFrame(std::chrono::milliseconds wait) override {
+        (void)wait;
+        return std::nullopt;
+    }
+    [[nodiscard]] FrameTapStatus exportCaptureStatus() const override { return {}; }
+    [[nodiscard]] bool           canCaptureSubmittedScene() const override { return false; }
+    void                         pollFrameCapture() override {}
+};
+
+} // namespace
+
+IExportFrameCapture& exportFrameCapture() {
+    static NullExportFrameCapture instance;
+    return instance;
+}
 
 // --- ReplayContainerKeepOpenHook.h ---
 

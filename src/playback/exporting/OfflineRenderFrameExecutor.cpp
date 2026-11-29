@@ -1,10 +1,10 @@
 ﻿#include "OfflineRenderFrameExecutor.h"
 
-#include "playback/editor/graphics/ImGuiRenderer.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/game/compat/RenderCompat.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
+#include "playback/visuals/ExportFrameCapture.h"
 
 #include "ll/api/service/TargetedBedrock.h"
 
@@ -300,7 +300,7 @@ void OfflineRenderFrameExecutor::completeSample(visuals::FrameTicket const& tick
     mSampleRenderInvoked = false;
 }
 
-void OfflineRenderFrameExecutor::pollCapture() { editor::graphics::gImGuiRenderer.pollFrameCapture(); }
+void OfflineRenderFrameExecutor::pollCapture() { visuals::exportFrameCapture().pollFrameCapture(); }
 
 bool OfflineRenderFrameExecutor::prepareNativeRender() {
     auto client = ll::service::getClientInstance();

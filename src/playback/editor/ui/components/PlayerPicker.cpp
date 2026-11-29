@@ -1,9 +1,9 @@
 ﻿#include "PlayerPicker.h"
 
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
-#include "playback/replay/ReplaySession.h"
 
 #include "imgui.h"
 #include "playback/core/i18n/I18n.h"
@@ -89,8 +89,8 @@ int searchCallback(ImGuiInputTextCallbackData* data) {
 }
 
 [[nodiscard]] std::string entityIdTag(std::string_view choice) {
-    if (choice.starts_with(replay::ReplaySession::EntityChoicePrefix)) {
-        return "#" + std::string(choice.substr(replay::ReplaySession::EntityChoicePrefix.size()));
+    if (choice.starts_with(core::replay::EntityChoicePrefix)) {
+        return "#" + std::string(choice.substr(core::replay::EntityChoicePrefix.size()));
     }
     return std::string(choice);
 }
@@ -320,12 +320,12 @@ std::string playerSubjectLabel(
     std::string_view                         uuid
 ) {
     if (uuid.empty()) return "playback.refactorEditor.playerPicker.recorder"_tr();
-    // A mob picked in the viewport or list; fall back to the session cache or id when currently unloaded.
-    if (replay::ReplaySession::parseEntityChoice(uuid)) {
+    // A mob picked in the viewport or list; fall back to the choice id when currently unloaded.
+    if (core::replay::parseEntityChoice(uuid)) {
         for (auto const& entity : entities) {
             if (entity.choice == uuid) return entity.label;
         }
-        return replay::ReplaySession::getInstance().replaySubjectLabel(std::string{uuid});
+        return std::string{uuid};
     }
     for (auto const& player : players) {
         if (player.uuid != uuid) continue;
