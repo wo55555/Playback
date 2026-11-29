@@ -134,29 +134,6 @@ using namespace detail;
 
 namespace {
 
-std::optional<std::string> readArchiveEntry(zip_t* archive, std::string const& name) {
-    zip_stat_t stat;
-    zip_stat_init(&stat);
-    if (zip_stat(archive, name.c_str(), 0, &stat) != 0) return std::nullopt;
-
-    auto* file = zip_fopen(archive, name.c_str(), 0);
-    if (!file) return std::nullopt;
-
-    std::string data(static_cast<size_t>(stat.size), '\0');
-    size_t      offset = 0;
-    while (offset < data.size()) {
-        auto const read = zip_fread(file, data.data() + offset, data.size() - offset);
-        if (read <= 0) {
-            zip_fclose(file);
-            return std::nullopt;
-        }
-        offset += static_cast<size_t>(read);
-    }
-
-    zip_fclose(file);
-    return data;
-}
-
 SerializedSkinRef createTrustedDefaultSkin() {
 #if PLAYBACK_SDK_HAS_MC_SKIN_CREATE_TRUSTED_DEFAULT
     return SerializedSkinRef::createTrustedDefaultSerializedSkin();
@@ -848,6 +825,9 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
         if (effectiveVolume < 0.005f) return;
     }
 
+    constexpr size_t MaxMemorySoundCacheBytes  = 64u * 1024u * 1024u;
+    constexpr size_t MaxSingleMemorySoundBytes = 16u * 1024u * 1024u;
+
     auto it = mMemorySoundCache.find(contentHash);
     if (it == mMemorySoundCache.end()) {
         std::shared_ptr<std::string> loaded;
@@ -857,8 +837,23 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
             if (auto* rawArchive = zip_open(archivePath.c_str(), ZIP_RDONLY, &errorCode)) {
                 std::unique_ptr<zip_t, decltype(&zip_close)> archive(rawArchive, &zip_close);
                 auto const entryName = std::format("sounds/{:016x}.bin", contentHash);
-                if (auto dataBytes = readArchiveEntry(archive.get(), entryName); dataBytes && !dataBytes->empty()) {
+                if (auto dataBytes = detail::readArchiveEntry(archive.get(), entryName, MaxSingleMemorySoundBytes);
+                    dataBytes && !dataBytes->empty()) {
                     loaded = std::make_shared<std::string>(std::move(*dataBytes));
+                }
+            }
+        }
+        if (loaded) {
+            if (loaded->size() > MaxMemorySoundCacheBytes) {
+                loaded.reset();
+            } else {
+                size_t totalCachedBytes = 0;
+                for (auto const& [cachedHash, cachedClip] : mMemorySoundCache) {
+                    (void)cachedHash;
+                    if (cachedClip) totalCachedBytes += cachedClip->size();
+                }
+                if (totalCachedBytes > MaxMemorySoundCacheBytes - loaded->size()) {
+                    mMemorySoundCache.clear();
                 }
             }
         }

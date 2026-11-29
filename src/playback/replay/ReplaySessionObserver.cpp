@@ -1,6 +1,7 @@
 #include "ReplaySessionInternal.h"
 
 #include "playback/editor/input/EditorInput.h"
+#include "playback/game/compat/OptionsCompat.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -13,13 +14,6 @@
 #include "ll/api/service/TargetedBedrock.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
 
-#if PLAYBACK_SDK_HAS_MC_OPTION_REGISTRY_FULL
-#include "mc/client/options/IOptionRegistry.h"
-#elif __has_include("mc/client/options/IOptionRegistry.h")
-#include "mc-external/IOptionRegistry.h"
-#else
-#include "mc/client/options/IOptions.h"
-#endif
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
 #include "mc/client/player/LocalPlayer.h"

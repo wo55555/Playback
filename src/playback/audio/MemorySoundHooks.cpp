@@ -10,6 +10,7 @@
 #include "mc/deps/core/file/Path.h"
 
 #if !PLAYBACK_SDK_HAS_MC_SOUND_ENGINE_PLAY_FROM_MEMORY
+#include "playback/game/sym/GameSymbols.h"
 #include "playback/profiles/TargetProfile.h"
 #if defined(_WIN32)
 #include <Windows.h>
@@ -17,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -141,19 +143,8 @@ using PlayAtFn          = uint64_t (*)(
 );
 
 void*                       gPlayFromMemoryTarget   = nullptr;
-ll::memory::FuncPtr         gOriginalPlayFromMemory = nullptr;
+std::atomic<void*>          gOriginalPlayFromMemory{nullptr};
 profiles::MemorySoundLookup gInstalledLookup        = profiles::MemorySoundLookup::None;
-
-uintptr_t gameImageSize(uintptr_t base) {
-    if (!base) return 0;
-    auto const* dos = reinterpret_cast<IMAGE_DOS_HEADER const*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return 0;
-    auto const* nt = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + static_cast<uintptr_t>(dos->e_lfanew));
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return 0;
-    }
-    return nt->OptionalHeader.SizeOfImage;
-}
 
 bool verifyStaticSoundSystemSlot(
     uintptr_t base,
@@ -170,16 +161,15 @@ bool verifyStaticSoundSystemSlot(
 
 void* resolvePlayFromMemoryTarget(profiles::AudioHooksProfile const& cfg) {
     if (cfg.playFromMemoryRva == 0) return nullptr;
-    auto const base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    auto const size = gameImageSize(base);
-    if (!size) return nullptr;
+    auto const image = game::sym::verifiedGameImage();
+    if (!image.base || !image.size) return nullptr;
 
     size_t const minCheckBytes = std::max<size_t>(cfg.playFromMemoryPrologueSize, 1);
-    if (cfg.playFromMemoryRva + minCheckBytes > size) return nullptr;
+    if (cfg.playFromMemoryRva + minCheckBytes > image.size) return nullptr;
 
     if (!verifyStaticSoundSystemSlot(
-            base,
-            size,
+            image.base,
+            image.size,
             cfg.soundSystemFmodVtableRva,
             cfg.loadFromMemorySlot,
             cfg.loadFromMemoryRva
@@ -189,13 +179,13 @@ void* resolvePlayFromMemoryTarget(profiles::AudioHooksProfile const& cfg) {
 
     if (cfg.playFromMemoryPrologueSize > 0) {
         if (cfg.playFromMemoryPrologueSize > cfg.playFromMemoryPrologue.size()) return nullptr;
-        auto const* prologue = reinterpret_cast<uint8_t const*>(base + cfg.playFromMemoryRva);
+        auto const* prologue = reinterpret_cast<uint8_t const*>(image.base + cfg.playFromMemoryRva);
         if (std::memcmp(prologue, cfg.playFromMemoryPrologue.data(), cfg.playFromMemoryPrologueSize) != 0) {
             return nullptr;
         }
     }
 
-    return reinterpret_cast<void*>(base + cfg.playFromMemoryRva);
+    return reinterpret_cast<void*>(image.base + cfg.playFromMemoryRva);
 }
 
 void* resolveLiveSoundSystemSlot(
@@ -205,21 +195,22 @@ void* resolveLiveSoundSystemSlot(
     uintptr_t   expectedRva
 ) {
     if (!soundSystem || vtableRva == 0 || expectedRva == 0) return nullptr;
-    auto const      base    = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    auto const      size    = gameImageSize(base);
+    auto const      image   = game::sym::verifiedGameImage();
     uintptr_t const vtable  = *reinterpret_cast<uintptr_t const*>(soundSystem);
     uintptr_t const slotRva = vtableRva + slotIndex * sizeof(void*);
-    if (!size || vtable != base + vtableRva || slotRva + sizeof(void*) > size || expectedRva >= size) {
+    if (!image.base || !image.size || vtable != image.base + vtableRva || slotRva + sizeof(void*) > image.size
+        || expectedRva >= image.size) {
         return nullptr;
     }
     uintptr_t const fn = *reinterpret_cast<uintptr_t const*>(vtable + slotIndex * sizeof(void*));
-    return fn == base + expectedRva ? reinterpret_cast<void*>(fn) : nullptr;
+    return fn == image.base + expectedRva ? reinterpret_cast<void*>(fn) : nullptr;
 }
 
 uint64_t playFromMemory4ArgDetour(SoundEngine* self, Core::Path const& soundName, char const* data, uint64_t dataSize) {
     recordMemorySoundIfActive(soundName, data, dataSize, false, 0.0f, 0.0f, 1.0f, 1.0f, false, true);
-    if (!gOriginalPlayFromMemory) return static_cast<uint64_t>(-1);
-    return reinterpret_cast<PlayFromMemory4ArgFn>(gOriginalPlayFromMemory)(self, soundName, data, dataSize);
+    auto const fn = reinterpret_cast<PlayFromMemory4ArgFn>(gOriginalPlayFromMemory.load(std::memory_order_acquire));
+    if (!fn) return static_cast<uint64_t>(-1);
+    return fn(self, soundName, data, dataSize);
 }
 
 uint64_t playFromMemory11ArgDetour(
@@ -247,8 +238,9 @@ uint64_t playFromMemory11ArgDetour(
         useLegacyMaxDistance,
         isTTS
     );
-    if (!gOriginalPlayFromMemory) return static_cast<uint64_t>(-1);
-    return reinterpret_cast<PlayFromMemory11ArgFn>(gOriginalPlayFromMemory)(
+    auto const fn = reinterpret_cast<PlayFromMemory11ArgFn>(gOriginalPlayFromMemory.load(std::memory_order_acquire));
+    if (!fn) return static_cast<uint64_t>(-1);
+    return fn(
         self,
         soundName,
         data,
@@ -307,18 +299,20 @@ bool hookMemorySounds(bool enable) {
             ports::logWarn("Memory sound hooks: SoundEngine::playFromMemory unavailable on this build");
             return false;
         }
-        installed = ll::memory::hook(
+        ll::memory::FuncPtr original = nullptr;
+        installed                    = ll::memory::hook(
                         gPlayFromMemoryTarget,
                         detour,
-                        &gOriginalPlayFromMemory,
+                        &original,
                         ll::memory::HookPriority::Normal
                     )
                  == 0;
         if (!installed) {
-            gPlayFromMemoryTarget   = nullptr;
-            gOriginalPlayFromMemory = nullptr;
+            gPlayFromMemoryTarget = nullptr;
+            gOriginalPlayFromMemory.store(nullptr, std::memory_order_release);
             return false;
         }
+        gOriginalPlayFromMemory.store(original, std::memory_order_release);
         gInstalledLookup = cfg.memorySoundLookup;
         return true;
     }
@@ -338,10 +332,10 @@ bool hookMemorySounds(bool enable) {
         ports::logWarn("Unable to remove SoundEngine::playFromMemory hook");
         return false;
     }
-    gPlayFromMemoryTarget   = nullptr;
-    gOriginalPlayFromMemory = nullptr;
-    gInstalledLookup        = profiles::MemorySoundLookup::None;
-    installed               = false;
+    gPlayFromMemoryTarget = nullptr;
+    gOriginalPlayFromMemory.store(nullptr, std::memory_order_release);
+    gInstalledLookup = profiles::MemorySoundLookup::None;
+    installed        = false;
     return true;
 #else
     if (enable) {
@@ -433,7 +427,8 @@ uint64_t playMemorySound(
         );
     }
     case profiles::MemorySoundLookup::PlayFromMemory11Arg: {
-        auto fn = reinterpret_cast<PlayFromMemory11ArgFn>(gOriginalPlayFromMemory);
+        auto fn =
+            reinterpret_cast<PlayFromMemory11ArgFn>(gOriginalPlayFromMemory.load(std::memory_order_acquire));
         if (!fn) fn = reinterpret_cast<PlayFromMemory11ArgFn>(resolvePlayFromMemoryTarget(cfg));
         if (!fn) return static_cast<uint64_t>(-1);
         return fn(

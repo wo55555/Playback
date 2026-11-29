@@ -2,7 +2,7 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHudVisibility.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/compat/OptionsCompat.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/runtime/VtablePatch.h"
@@ -12,16 +12,6 @@
 #include "ll/api/event/render/UIRenderEvent.h"
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
-#if PLAYBACK_SDK_HAS_MC_OPTION_REGISTRY_FULL
-#include "mc/client/options/IOptionRegistry.h"
-using HideHudOptionsT = IOptionRegistry;
-#elif __has_include("mc/client/options/IOptionRegistry.h")
-#include "mc-external/IOptionRegistry.h"
-using HideHudOptionsT = IOptionRegistry;
-#else
-#include "mc/client/options/IOptions.h"
-using HideHudOptionsT = IOptions;
-#endif
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/gui/DirtyFlag.h"
 #include "mc/client/gui/controls/VisualTree.h"
@@ -34,9 +24,6 @@ using HideHudOptionsT = IOptions;
 #include <atomic>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace playback::visuals {
 
@@ -52,17 +39,17 @@ ll::event::ListenerPtr gAfterUiHighest;
 ll::event::ListenerPtr gAfterUiLowest;
 thread_local bool      gInModHudRender = false;
 
-using GetHideHudFn = bool (*)(HideHudOptionsT const*);
+using HideHudOptionsT = playback::game::compat::OptionsType;
+using GetHideHudFn    = bool (*)(HideHudOptionsT const*);
 
-struct HideHudHookState {
-    std::shared_mutex                        mutex;
-    std::unordered_map<void**, GetHideHudFn> originals;
-    std::unordered_set<void**>               activeWrapped;
-};
+runtime::VtableSlotPatcher<GetHideHudFn>& hideHudPatcher() {
+    static runtime::VtableSlotPatcher<GetHideHudFn> patcher;
+    return patcher;
+}
 
-HideHudHookState& hideHudHookState() {
-    static HideHudHookState state;
-    return state;
+std::mutex& lifecycleMutex() {
+    static std::mutex mutex;
+    return mutex;
 }
 
 std::optional<size_t> hideHudSlot() {
@@ -78,14 +65,8 @@ std::optional<size_t> hideHudSlot() {
 }
 
 bool getHideHudDetour(HideHudOptionsT const* self) {
-    GetHideHudFn original = nullptr;
-    {
-        auto&            state = hideHudHookState();
-        std::shared_lock lock(state.mutex);
-        auto const       it = state.originals.find(*reinterpret_cast<void** const*>(self));
-        if (it != state.originals.end()) original = it->second;
-    }
-    bool const hidden = original ? original(self) : false;
+    GetHideHudFn const original = hideHudPatcher().findOriginal(*reinterpret_cast<void** const*>(self));
+    bool const         hidden   = original ? original(self) : false;
     if (!gInModHudRender) return hidden;
     return hidden || !shouldShowFirstPersonModHud();
 }
@@ -93,29 +74,14 @@ bool getHideHudDetour(HideHudOptionsT const* self) {
 void wrapHideHud(HideHudOptionsT const& options) {
     auto const slotIndex = hideHudSlot();
     if (!slotIndex) return;
-    auto** const vtable = *reinterpret_cast<void** const*>(&options);
-    auto* const  detour = reinterpret_cast<void*>(&getHideHudDetour);
-    if (std::atomic_ref(vtable[*slotIndex]).load(std::memory_order_acquire) == detour) return;
-    auto&            state = hideHudHookState();
-    std::unique_lock lock(state.mutex);
-    if (vtable[*slotIndex] == detour || state.activeWrapped.contains(vtable)) return;
-    state.originals.try_emplace(vtable, reinterpret_cast<GetHideHudFn>(vtable[*slotIndex]));
-    state.activeWrapped.insert(vtable);
-    runtime::setVtableSlot(vtable, *slotIndex, detour);
+    (void)hideHudPatcher().wrap(*reinterpret_cast<void** const*>(&options), *slotIndex, &getHideHudDetour);
 }
 
 void unwrapHideHud() {
-    auto&            state = hideHudHookState();
-    std::unique_lock lock(state.mutex);
-    if (state.originals.empty()) return;
+    if (hideHudPatcher().empty()) return;
     auto const slotIndex = hideHudSlot();
     if (!slotIndex) return;
-    for (auto const& [vtable, original] : state.originals) {
-        if (vtable[*slotIndex] == reinterpret_cast<void*>(&getHideHudDetour)) {
-            runtime::setVtableSlot(vtable, *slotIndex, reinterpret_cast<void*>(original));
-            state.activeWrapped.erase(vtable);
-        }
-    }
+    hideHudPatcher().unwrapAll(*slotIndex, &getHideHudDetour);
 }
 
 // While a replay subject is on screen. Another player's unknown or spectator mode still shows the survival HUD,
@@ -163,6 +129,7 @@ LL_TYPE_INSTANCE_HOOK(ActorIsSpectatorHook, ll::memory::HookPriority::Normal, Ac
 } // namespace
 
 void installReplayHudHooks() {
+    std::lock_guard lock(lifecycleMutex());
     if (gInstalled.load(std::memory_order_acquire)) return;
     gSurvivalUiOk = HudShowSurvivalUiHook::hook() == 0;
     gSpectatorOk  = ActorIsSpectatorHook::hook() == 0;
@@ -201,6 +168,7 @@ void installReplayHudHooks() {
 }
 
 void releaseReplayHudHooks() {
+    std::lock_guard lock(lifecycleMutex());
     gGameType.store(UnknownGameType, std::memory_order_release);
     if (!gInstalled.exchange(false, std::memory_order_acq_rel)) return;
     auto& bus = ll::event::EventBus::getInstance();

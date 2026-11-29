@@ -151,29 +151,6 @@ std::string createReplayLevelId() {
     return std::string(ReplayLevelIdPrefix) + uuids::to_string(id);
 }
 
-std::optional<std::string> readArchiveEntry(zip_t* archive, std::string const& name) {
-    zip_stat_t stat;
-    zip_stat_init(&stat);
-    if (zip_stat(archive, name.c_str(), 0, &stat) != 0) return std::nullopt;
-
-    auto* file = zip_fopen(archive, name.c_str(), 0);
-    if (!file) return std::nullopt;
-
-    std::string data(static_cast<size_t>(stat.size), '\0');
-    size_t      offset = 0;
-    while (offset < data.size()) {
-        auto read = zip_fread(file, data.data() + offset, data.size() - offset);
-        if (read <= 0) {
-            zip_fclose(file);
-            return std::nullopt;
-        }
-        offset += static_cast<size_t>(read);
-    }
-
-    zip_fclose(file);
-    return data;
-}
-
 bool appendChunkCache(std::string const& compressed, std::vector<std::string>& packets) {
     std::string data;
     if (!snappy::Uncompress(compressed.data(), compressed.size(), &data)) return false;
@@ -1543,7 +1520,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     }
     std::unique_ptr<zip_t, decltype(&zip_close)> archive(rawArchive, &zip_close);
 
-    auto metadata = readArchiveEntry(archive.get(), "metadata.json");
+    auto metadata = detail::readArchiveEntry(archive.get(), "metadata.json");
     if (!metadata) {
         getLogger().error("Replay archive does not contain metadata.json");
         return false;
@@ -1600,7 +1577,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
 
     int64_t chunkStartTick = 0;
     for (auto const& [chunkName, chunkMeta] : mMeta.chunks) {
-        auto chunk = readArchiveEntry(archive.get(), chunkName);
+        auto chunk = detail::readArchiveEntry(archive.get(), chunkName);
         if (!chunk) {
             getLogger().error("Replay archive does not contain {}", chunkName);
             return false;
@@ -1637,7 +1614,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
         auto entryName = "level_chunk_caches/" + std::to_string(cacheIndex) + ".bin";
         if (zip_name_locate(archive.get(), entryName.c_str(), 0) < 0) break;
 
-        auto cache = readArchiveEntry(archive.get(), entryName);
+        auto cache = detail::readArchiveEntry(archive.get(), entryName);
         if (!cache || !appendChunkCache(*cache, mChunkPackets)) {
             getLogger().error("Unable to read replay chunk cache {}", entryName);
             return false;

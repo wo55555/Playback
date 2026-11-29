@@ -3,6 +3,7 @@
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHandArm.h"
 #include "playback/game/compat/EntityCompat.h"
+#include "playback/game/compat/OptionsCompat.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
@@ -10,13 +11,6 @@
 
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
-#if PLAYBACK_SDK_HAS_MC_OPTION_REGISTRY_FULL
-#include "mc/client/options/IOptionRegistry.h"
-#elif __has_include("mc/client/options/IOptions.h")
-#include "mc/client/options/IOptions.h"
-#else
-#include "mc-external/IOptionRegistry.h"
-#endif
 #include "mc/client/game/ClientInputCallbacks.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/gui/controls/UIControl.h"

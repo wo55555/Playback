@@ -6,6 +6,7 @@
 #include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
 #if !PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
+#include "playback/game/sym/GameSymbols.h"
 #include "playback/profiles/TargetProfile.h"
 #endif
 
@@ -15,7 +16,9 @@
 #include "mc/deps/audio/fmod/SoundSystemFMOD.h"
 #endif
 
+#if defined(_WIN32)
 #include <Windows.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -58,10 +61,12 @@ std::atomic<void*> gSoundSystem{nullptr};
 std::atomic<bool>  gGateUpdateFloat{false};
 thread_local bool  gDrivingUpdateFloat = false;
 
+#if defined(_WIN32)
 template <class Fn>
 void resolve(HMODULE module, char const* name, Fn& out) {
     out = reinterpret_cast<Fn>(GetProcAddress(module, name));
 }
+#endif
 
 int updateDetour(void* system) {
     if (gPolicy.shouldGateUpdate && gPolicy.shouldGateUpdate()) return 0; // FMOD_OK; the export ledger drives mixing.
@@ -117,6 +122,7 @@ uint64_t streamPauseDetour(void* soundSystem, uint64_t key) {
 }
 #endif
 
+#if defined(_WIN32)
 template <class Detour>
 bool installHook(Hook& hook, Detour detour, char const* name) {
     if (hook.installed) return true;
@@ -132,38 +138,29 @@ bool installHook(Hook& hook, Detour detour, char const* name) {
     hook.installed = true;
     return true;
 }
+#endif
 
 template <class Detour>
 void removeHook(Hook& hook, Detour detour) {
     if (hook.installed && ll::memory::unhook(hook.target, ll::memory::toFuncPtr(detour))) hook.installed = false;
 }
 
-#if !PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
-uintptr_t gameImageSize(uintptr_t base) {
-    if (!base) return 0;
-    auto const dos = reinterpret_cast<IMAGE_DOS_HEADER const*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
-    auto const nt = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
-    return nt->OptionalHeader.SizeOfImage;
-}
-
+#if !PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS && defined(_WIN32)
 // The RVAs belong to one game build; the vtable slot must point at the function, otherwise this is another build.
 void* resolveSoundSystemSlot(uintptr_t vtableRva, size_t slotIndex, uintptr_t fnRva, char const* name) {
     if (vtableRva == 0 || fnRva == 0) return nullptr;
-    auto const      base    = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    auto const      size    = gameImageSize(base);
+    auto const      image   = game::sym::verifiedGameImage();
     uintptr_t const slotRva = vtableRva + slotIndex * sizeof(void*);
-    if (slotRva + sizeof(void*) > size || fnRva >= size) {
+    if (!image.base || slotRva + sizeof(void*) > image.size || fnRva >= image.size) {
         ports::logWarn("Export audio hooks: {} RVA is outside this game image", name);
         return nullptr;
     }
-    uintptr_t const slot = *reinterpret_cast<uintptr_t const*>(base + slotRva);
-    if (slot != base + fnRva) {
+    uintptr_t const slot = *reinterpret_cast<uintptr_t const*>(image.base + slotRva);
+    if (slot != image.base + fnRva) {
         ports::logWarn(
             "Export audio hooks: {} vtable slot mismatch (slot rva=0x{:X}); unsupported game build",
             name,
-            slot - base
+            slot - image.base
         );
         return nullptr;
     }
@@ -183,10 +180,11 @@ void* resolveStreamPause(profiles::AudioHooksProfile const& cfg) {
             "stream pause"
         );
     case profiles::StreamPauseLookup::JumpThunk: {
-        auto const base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        auto const size = gameImageSize(base);
-        if (cfg.streamPauseSiteRva + 9 > size || cfg.streamPauseRva >= size) return nullptr;
-        auto const*                      thunk = reinterpret_cast<uint8_t const*>(base + cfg.streamPauseSiteRva);
+        auto const image = game::sym::verifiedGameImage();
+        if (!image.base || cfg.streamPauseSiteRva + 9 > image.size || cfg.streamPauseRva >= image.size) {
+            return nullptr;
+        }
+        auto const*                      thunk = reinterpret_cast<uint8_t const*>(image.base + cfg.streamPauseSiteRva);
         constexpr std::array<uint8_t, 5> Expected{0x48, 0x83, 0xC1, 0x18, 0xE9};
         if (std::memcmp(thunk, Expected.data(), Expected.size()) != 0) {
             ports::logWarn("Export audio hooks: stream pause thunk bytes differ; unsupported game build");
@@ -194,18 +192,19 @@ void* resolveStreamPause(profiles::AudioHooksProfile const& cfg) {
         }
         int32_t rel = 0;
         std::memcpy(&rel, thunk + 5, sizeof(rel));
-        uintptr_t const target = base + cfg.streamPauseSiteRva + 9 + intptr_t(rel);
-        if (target != base + cfg.streamPauseRva) {
-            ports::logWarn("Export audio hooks: stream pause thunk target mismatch (rva=0x{:X})", target - base);
+        uintptr_t const target = image.base + cfg.streamPauseSiteRva + 9 + intptr_t(rel);
+        if (target != image.base + cfg.streamPauseRva) {
+            ports::logWarn("Export audio hooks: stream pause thunk target mismatch (rva=0x{:X})", target - image.base);
             return nullptr;
         }
         return reinterpret_cast<void*>(target);
     }
     case profiles::StreamPauseLookup::DirectCallSite: {
-        auto const base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        auto const size = gameImageSize(base);
-        if (cfg.streamPauseSiteRva + 12 > size || cfg.streamPauseRva >= size) return nullptr;
-        auto const*                      site = reinterpret_cast<uint8_t const*>(base + cfg.streamPauseSiteRva);
+        auto const image = game::sym::verifiedGameImage();
+        if (!image.base || cfg.streamPauseSiteRva + 12 > image.size || cfg.streamPauseRva >= image.size) {
+            return nullptr;
+        }
+        auto const*                      site = reinterpret_cast<uint8_t const*>(image.base + cfg.streamPauseSiteRva);
         constexpr std::array<uint8_t, 8> Expected{0x48, 0x83, 0xC1, 0x18, 0x48, 0x8B, 0x13, 0xE8};
         if (std::memcmp(site, Expected.data(), Expected.size()) != 0) {
             ports::logWarn("Export audio hooks: stream pause call site bytes differ; unsupported game build");
@@ -213,9 +212,9 @@ void* resolveStreamPause(profiles::AudioHooksProfile const& cfg) {
         }
         int32_t rel = 0;
         std::memcpy(&rel, site + 8, sizeof(rel));
-        uintptr_t const target = base + cfg.streamPauseSiteRva + 12 + intptr_t(rel);
-        if (target != base + cfg.streamPauseRva) {
-            ports::logWarn("Export audio hooks: stream pause call target mismatch (rva=0x{:X})", target - base);
+        uintptr_t const target = image.base + cfg.streamPauseSiteRva + 12 + intptr_t(rel);
+        if (target != image.base + cfg.streamPauseRva) {
+            ports::logWarn("Export audio hooks: stream pause call target mismatch (rva=0x{:X})", target - image.base);
             return nullptr;
         }
         return reinterpret_cast<void*>(target);
@@ -228,6 +227,10 @@ void* resolveStreamPause(profiles::AudioHooksProfile const& cfg) {
 } // namespace
 
 bool install() {
+#if !defined(_WIN32)
+    ports::logWarn("Export audio hooks: FMOD hooks unavailable on this platform");
+    return false;
+#else
     HMODULE const fmod = GetModuleHandleW(L"fmod.dll");
     if (!fmod) {
         ports::logWarn("Export audio hooks: fmod.dll is not loaded; audio export disabled");
@@ -300,6 +303,7 @@ bool install() {
         uninstall();
     }
     return complete;
+#endif
 }
 
 void uninstall() {

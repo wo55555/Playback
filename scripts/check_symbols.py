@@ -14,6 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 GAME_SYMBOLS_PATH = ROOT / "src" / "playback" / "game" / "sym" / "GameSymbols.h"
 PROFILES_DIR = ROOT / "src" / "playback" / "profiles"
 SRC_PLAYBACK_DIR = ROOT / "src" / "playback"
+INCLUDE_DIR = ROOT / "include"
 XMAKE_LUA_PATH = ROOT / "xmake.lua"
 MATRIX_JSON_PATH = ROOT / "targets" / "matrix.json"
 
@@ -126,27 +127,34 @@ def check_static_symbols() -> list[str]:
             errors.extend(prof_errors)
             referenced_keys.update(bound_names)
 
-    # 2. Scan callsites under src/playback/ (excluding GameSymbols.h and profiles/)
+    # 2. Scan callsites under src/playback/ (excluding GameSymbols.h and profiles/) and include/ for SDK probes
     referenced_probes: set[str] = set()
-    if SRC_PLAYBACK_DIR.is_dir():
-        for file_path in sorted(SRC_PLAYBACK_DIR.rglob("*")):
+    referenced_probe_locs: dict[str, list[str]] = defaultdict(list)
+    for scan_dir in (SRC_PLAYBACK_DIR, INCLUDE_DIR):
+        if not scan_dir.is_dir():
+            continue
+        for file_path in sorted(scan_dir.rglob("*")):
             if file_path.suffix not in (".h", ".hpp", ".cpp"):
                 continue
-            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
-            for match in SRC_PROBE_MACRO_RE.finditer(cleaned):
-                referenced_probes.add(match.group(1))
-
-            if file_path == GAME_SYMBOLS_PATH or file_path.is_relative_to(PROFILES_DIR):
-                continue
-
             rel = file_path.relative_to(ROOT).as_posix()
+            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+            is_playback_callsite = (
+                scan_dir == SRC_PLAYBACK_DIR
+                and file_path != GAME_SYMBOLS_PATH
+                and not file_path.is_relative_to(PROFILES_DIR)
+            )
             for lineno, line in enumerate(cleaned.splitlines(), 1):
-                for match in CALLSITE_KEY_RE.finditer(line):
-                    key_name = match.group(1)
-                    if key_name not in name_to_lit:
-                        errors.append(f"[check_symbols] {rel}:{lineno}: unknown symbol key 'keys::{key_name}'")
-                    else:
-                        referenced_keys.add(key_name)
+                for match in SRC_PROBE_MACRO_RE.finditer(line):
+                    macro = match.group(1)
+                    referenced_probes.add(macro)
+                    referenced_probe_locs[macro].append(f"{rel}:{lineno}")
+                if is_playback_callsite:
+                    for match in CALLSITE_KEY_RE.finditer(line):
+                        key_name = match.group(1)
+                        if key_name not in name_to_lit:
+                            errors.append(f"[check_symbols] {rel}:{lineno}: unknown symbol key 'keys::{key_name}'")
+                        else:
+                            referenced_keys.add(key_name)
 
     # 3. Dead key check
     for dead_key in sorted(set(name_to_lit.keys()) - referenced_keys):
@@ -155,14 +163,21 @@ def check_static_symbols() -> list[str]:
             f"is not referenced anywhere in src/playback/"
         )
 
-    # 4. Dead SDK probe check in xmake.lua
+    # 4. SDK probe check in xmake.lua (dead probes & undefined referenced probes)
     if XMAKE_LUA_PATH.is_file():
         xmake_cleaned = strip_lua_comments(XMAKE_LUA_PATH.read_text(encoding="utf-8"))
-        defined_probes = sorted(set(XMAKE_PROBE_MACRO_RE.findall(xmake_cleaned)))
-        for probe in defined_probes:
+        probes_match = re.search(r'\blocal\s+sdk_export_probes\s*=\s*\{(.*?)\n\}', xmake_cleaned, re.DOTALL)
+        probe_source = probes_match.group(1) if probes_match else xmake_cleaned
+        defined_probes = set(XMAKE_PROBE_MACRO_RE.findall(probe_source))
+        for probe in sorted(defined_probes):
             if probe not in referenced_probes:
                 errors.append(
-                    f"[check_symbols] xmake.lua: dead SDK probe macro '{probe}' is not referenced in src/playback/"
+                    f"[check_symbols] xmake.lua: dead SDK probe macro '{probe}' is not referenced in src/playback/ or include/"
+                )
+        for probe in sorted(referenced_probes - defined_probes):
+            for loc in referenced_probe_locs[probe]:
+                errors.append(
+                    f"[check_symbols] {loc}: undefined SDK probe macro '{probe}' (not in xmake.lua sdk_export_probes)"
                 )
 
     return errors

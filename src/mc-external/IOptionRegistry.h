@@ -1,3 +1,5 @@
+#pragma once
+
 #include "mc-external/IOptionReader.h"
 #include "mc/client/input/GamePadRemappingLayout.h"
 #include "mc/client/input/KeyboardRemappingLayout.h"

@@ -66,12 +66,8 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace playback::record {
@@ -673,14 +669,8 @@ std::optional<size_t> packetDispatchSlot() {
 }
 
 // Entries are never erased, so a dispatch already past its lookup can still call its original.
-struct PacketDispatchers {
-    std::shared_mutex                            mutex;
-    std::unordered_map<void**, PacketDispatchFn> originals;
-    std::unordered_set<void**>                   activeWrapped;
-};
-
-PacketDispatchers& packetDispatchers() {
-    static PacketDispatchers dispatchers;
+runtime::VtableSlotPatcher<PacketDispatchFn>& packetDispatchers() {
+    static runtime::VtableSlotPatcher<PacketDispatchFn> dispatchers;
     return dispatchers;
 }
 
@@ -708,12 +698,8 @@ void dispatchPacket(
     NetEventCallback&               callback,
     std::shared_ptr<Packet>&        packet
 ) {
-    PacketDispatchFn original;
-    {
-        auto&            dispatchers = packetDispatchers();
-        std::shared_lock lock(dispatchers.mutex);
-        original = dispatchers.originals.at(dispatcherVtable(dispatcher));
-    }
+    PacketDispatchFn const original = packetDispatchers().findOriginal(dispatcherVtable(dispatcher));
+    if (!original) return;
     std::string payload;
     if (packet && gReadPacket.packet == packet.get()) payload = std::move(gReadPacket.bytes);
     gReadPacket.packet = nullptr;
@@ -781,29 +767,14 @@ void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
     if (!dispatcher) return;
     auto const slotIndex = packetDispatchSlot();
     if (!slotIndex) return;
-    auto** const vtable = dispatcherVtable(dispatcher);
-    auto* const  detour = reinterpret_cast<void*>(&dispatchPacket);
-    if (std::atomic_ref(vtable[*slotIndex]).load(std::memory_order_acquire) == detour) return;
-    auto&            dispatchers = packetDispatchers();
-    std::unique_lock lock(dispatchers.mutex);
-    if (vtable[*slotIndex] == detour || dispatchers.activeWrapped.contains(vtable)) return;
-    dispatchers.originals.try_emplace(vtable, reinterpret_cast<PacketDispatchFn>(vtable[*slotIndex]));
-    dispatchers.activeWrapped.insert(vtable);
-    runtime::setVtableSlot(vtable, *slotIndex, detour);
+    (void)packetDispatchers().wrap(dispatcherVtable(dispatcher), *slotIndex, &dispatchPacket);
 }
 
 void unwrapDispatchers() {
+    if (packetDispatchers().empty()) return;
     auto const slotIndex = packetDispatchSlot();
     if (!slotIndex) return;
-    auto&            dispatchers = packetDispatchers();
-    std::unique_lock lock(dispatchers.mutex);
-    // A slot another mod has since taken keeps its chain.
-    for (auto const& [vtable, original] : dispatchers.originals) {
-        if (vtable[*slotIndex] == reinterpret_cast<void*>(&dispatchPacket)) {
-            runtime::setVtableSlot(vtable, *slotIndex, reinterpret_cast<void*>(original));
-            dispatchers.activeWrapped.erase(vtable);
-        }
-    }
+    packetDispatchers().unwrapAll(*slotIndex, &dispatchPacket);
 }
 
 #if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
@@ -858,14 +829,8 @@ std::optional<size_t> packetReadSlot() {
 }
 
 // Entries are never erased, so a read already past its lookup can still call its original.
-struct PacketReaders {
-    std::shared_mutex                        mutex;
-    std::unordered_map<void**, PacketReadFn> originals;
-    std::unordered_set<void**>               activeWrapped;
-};
-
-PacketReaders& packetReaders() {
-    static PacketReaders readers;
+runtime::VtableSlotPatcher<PacketReadFn>& packetReaders() {
+    static runtime::VtableSlotPatcher<PacketReadFn> readers;
     return readers;
 }
 
@@ -875,12 +840,7 @@ PacketReadSret::ReturnStorage readPacket(
     ReadOnlyBinaryStream&         stream,
     cereal::ReflectionCtx const&  reflectionCtx
 ) {
-    PacketReadFn original;
-    {
-        auto&            readers = packetReaders();
-        std::shared_lock lock(readers.mutex);
-        original = readers.originals.at(*reinterpret_cast<void** const*>(packet));
-    }
+    PacketReadFn const            original = packetReaders().findOriginal(*reinterpret_cast<void** const*>(packet));
     auto const                    begin  = stream.mReadPointer;
     PacketReadSret::ReturnStorage result = callOriginal(original, stream, reflectionCtx);
     if (result) {
@@ -896,29 +856,18 @@ PacketReadSret::ReturnStorage readPacket(
 void wrapReader(Packet const& packet) {
     auto const slotIndex = packetReadSlot();
     if (!slotIndex) return;
-    auto** const vtable = *reinterpret_cast<void** const*>(&packet);
-    auto* const  detour = reinterpret_cast<void*>(&PacketReadSret::detour<&readPacket>);
-    if (std::atomic_ref(vtable[*slotIndex]).load(std::memory_order_acquire) == detour) return;
-    auto&            readers = packetReaders();
-    std::unique_lock lock(readers.mutex);
-    if (vtable[*slotIndex] == detour || readers.activeWrapped.contains(vtable)) return;
-    readers.originals.try_emplace(vtable, reinterpret_cast<PacketReadFn>(vtable[*slotIndex]));
-    readers.activeWrapped.insert(vtable);
-    runtime::setVtableSlot(vtable, *slotIndex, detour);
+    (void)packetReaders().wrap(
+        *reinterpret_cast<void** const*>(&packet),
+        *slotIndex,
+        &PacketReadSret::detour<&readPacket>
+    );
 }
 
 void unwrapReaders() {
+    if (packetReaders().empty()) return;
     auto const slotIndex = packetReadSlot();
     if (!slotIndex) return;
-    auto&            readers = packetReaders();
-    std::unique_lock lock(readers.mutex);
-    auto* const      detour = reinterpret_cast<void*>(&PacketReadSret::detour<&readPacket>);
-    for (auto const& [vtable, original] : readers.originals) {
-        if (vtable[*slotIndex] == detour) {
-            runtime::setVtableSlot(vtable, *slotIndex, reinterpret_cast<void*>(original));
-            readers.activeWrapped.erase(vtable);
-        }
-    }
+    packetReaders().unwrapAll(*slotIndex, &PacketReadSret::detour<&readPacket>);
 }
 
 // Highest priority runs outer to mod packet-creation hooks so custom runtime packets get wrapped cleanly.

@@ -1,6 +1,7 @@
 #include "playback/exporting/ExportEcoMode.h"
 
 #include "playback/exporting/EcoModeJournal.h"
+#include "playback/game/compat/OptionsCompat.h"
 #include "playback/ports/PlatformHost.h"
 
 #include "ll/api/service/Bedrock.h"
@@ -9,13 +10,6 @@
 #include "mc/client/settings/DataProvider.h"
 #include "mc/client/settings/IBooleanDataProvider.h"
 #include "mc/options/option_types/OptionID.h"
-
-#if __has_include("mc/client/options/IOptionRegistry.h")
-#include "mc/client/options/IOptionRegistry.h"
-#endif
-#if __has_include("mc/client/options/IOptions.h")
-#include "mc/client/options/IOptions.h"
-#endif
 
 #include <atomic>
 #include <concepts>

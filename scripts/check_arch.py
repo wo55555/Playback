@@ -14,7 +14,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from check_symbols import check_static_symbols
+from check_symbols import check_static_symbols, strip_cpp_comments, strip_lua_comments
 
 ROOT = SCRIPT_DIR.parent
 
@@ -288,6 +288,83 @@ def check_editor_d3d_isolation() -> list[str]:
     return errors
 
 
+def parse_windows_only_files() -> tuple[list[str], list[str]]:
+    xmake_path = ROOT / "xmake.lua"
+    if not xmake_path.is_file():
+        return [], ["[windows-only] xmake.lua is missing"]
+
+    cleaned = strip_lua_comments(xmake_path.read_text(encoding="utf-8"))
+    match = re.search(r'\blocal\s+windows_only_files\s*=\s*\{([^}]*)\}', cleaned, re.DOTALL)
+    if not match:
+        return [], ["[windows-only] could not find windows_only_files block in xmake.lua"]
+
+    files = re.findall(r'["\']([^"\']+)["\']', match.group(1))
+    return files, []
+
+
+def check_windows_only_files() -> list[str]:
+    windows_only_list, errors = parse_windows_only_files()
+    if errors:
+        return errors
+
+    for rel_path in windows_only_list:
+        if not (ROOT / rel_path).is_file():
+            errors.append(f"[windows-only] xmake.lua lists missing file: '{rel_path}'")
+
+    windows_only_set = set(windows_only_list)
+    windows_include_re = re.compile(r'^\s*#\s*include\s*[<"]Windows\.h[>"]', re.IGNORECASE)
+    pp_directive_re = re.compile(r'^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$')
+
+    src_root = ROOT / "src" / "playback"
+    if not src_root.exists():
+        return errors
+
+    for file_path in sorted(src_root.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        if rel.startswith("src/playback/platform/windows/") or rel in windows_only_set:
+            continue
+
+        cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+        # Stack of (is_positive_win32_guard, is_ifndef_win32) for active #if blocks.
+        pp_stack: list[tuple[bool, bool]] = []
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            pp_match = pp_directive_re.match(line)
+            if pp_match:
+                directive, rest = pp_match.group(1), pp_match.group(2)
+                if directive == "ifdef":
+                    pp_stack.append((bool(re.search(r'\b_WIN32\b', rest)), False))
+                elif directive == "ifndef":
+                    is_ifndef_win32 = bool(re.search(r'\b_WIN32\b', rest))
+                    pp_stack.append((False, is_ifndef_win32))
+                elif directive == "if":
+                    is_win32 = bool(re.search(r'\b_WIN32\b', rest)) and not bool(
+                        re.search(r'!\s*defined\s*(?:\(\s*_WIN32\s*\)|_WIN32\b)', rest)
+                    )
+                    pp_stack.append((is_win32, False))
+                elif directive == "elif" and pp_stack:
+                    is_win32 = bool(re.search(r'\b_WIN32\b', rest)) and not bool(
+                        re.search(r'!\s*defined\s*(?:\(\s*_WIN32\s*\)|_WIN32\b)', rest)
+                    )
+                    pp_stack[-1] = (is_win32, False)
+                elif directive == "else" and pp_stack:
+                    _, was_ifndef_win32 = pp_stack[-1]
+                    pp_stack[-1] = (was_ifndef_win32, False)
+                elif directive == "endif" and pp_stack:
+                    pp_stack.pop()
+                continue
+
+            if windows_include_re.search(line):
+                if not any(is_win32 for is_win32, _ in pp_stack):
+                    errors.append(
+                        f"[windows-guard] {rel}:{lineno}: unguarded Windows.h include outside "
+                        f"platform/windows/ and windows_only_files: {line.strip()}"
+                    )
+
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
@@ -296,6 +373,7 @@ def main() -> int:
     errors.extend(check_ui_shell_purity())
     errors.extend(check_editor_d3d_isolation())
     errors.extend(check_platform_isolation())
+    errors.extend(check_windows_only_files())
     errors.extend(check_matrix_and_tooth())
     errors.extend(check_static_symbols())
 

@@ -13,11 +13,6 @@ namespace playback::game::sym {
 
 namespace {
 
-struct VerifiedGameImage {
-    uintptr_t base{0};
-    uint32_t  sizeOfImage{0};
-};
-
 VerifiedGameImage resolveVerifiedGameImage() noexcept {
 #if defined(_WIN32)
     auto const& profile = profiles::activeTargetProfile();
@@ -25,9 +20,9 @@ VerifiedGameImage resolveVerifiedGameImage() noexcept {
     if (!base) return {};
 
     auto const* dos = reinterpret_cast<IMAGE_DOS_HEADER const*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return {};
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return {};
     auto const* nt = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + static_cast<uintptr_t>(dos->e_lfanew));
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return {};
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return {};
 
     auto const& fp = profile.fingerprint;
     if (fp.peTimeDateStamp != 0 || fp.peSizeOfCode != 0 || fp.peMinSizeOfImage != 0) {
@@ -46,18 +41,18 @@ VerifiedGameImage resolveVerifiedGameImage() noexcept {
             return {};
         }
     }
-    return {base, static_cast<uint32_t>(nt->OptionalHeader.SizeOfImage)};
+    return {base, static_cast<size_t>(nt->OptionalHeader.SizeOfImage)};
 #else
     return {};
 #endif
 }
 
-VerifiedGameImage const& verifiedGameImage() noexcept {
+} // namespace
+
+VerifiedGameImage verifiedGameImage() noexcept {
     static VerifiedGameImage const image = resolveVerifiedGameImage();
     return image;
 }
-
-} // namespace
 
 uintptr_t verifiedGameImageBase() noexcept { return verifiedGameImage().base; }
 
@@ -67,7 +62,7 @@ uintptr_t resolveAddress(std::string_view key) noexcept {
 
     if (binding->module == profiles::ModuleId::Game) {
         auto const image = verifiedGameImage();
-        if (!image.base || binding->rva == 0 || binding->rva >= image.sizeOfImage) return 0;
+        if (!image.base || binding->rva == 0 || binding->rva >= image.size) return 0;
         return image.base + binding->rva;
     }
 

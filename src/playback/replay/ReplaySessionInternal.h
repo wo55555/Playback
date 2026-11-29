@@ -2,9 +2,8 @@
 
 #include "ReplaySession.h"
 
-#include "playback/core/util/PathUtf8.h"
 #include "playback/generated/SdkExports.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/ports/PortLogger.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 
 #include "mc/deps/core/math/Vec2.h"
@@ -22,18 +21,18 @@
 #include "mc/world/attribute/BaseAttributeMap.h"
 #include "mc/world/item/ItemStack.h"
 
+#include <zip.h>
+
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <filesystem>
-#include <format>
 #include <optional>
+#include <string>
 #include <string_view>
-#include <system_error>
 #include <type_traits>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 class AttributeData;
@@ -75,87 +74,38 @@ struct FollowedHudMirror {
 
 namespace playback::replay::detail {
 
-template <typename T>
-[[nodiscard]] inline decltype(auto) normalizeLogArg(T&& arg) {
-    using Decayed = std::decay_t<T>;
-    if constexpr (std::is_same_v<Decayed, std::filesystem::path>) {
-        return playback::core::util::pathToUtf8(arg);
-    } else if constexpr (std::is_same_v<Decayed, std::error_code>) {
-        return arg.message();
-    } else {
-        return std::forward<T>(arg);
+using PortLogger = playback::ports::PortLogger;
+
+[[nodiscard]] inline PortLogger const& getLogger() noexcept { return playback::ports::portLogger(); }
+
+[[nodiscard]] inline std::optional<std::string> readArchiveEntry(
+    zip_t*             archive,
+    std::string const& name,
+    size_t             maxBytes = 64u * 1024u * 1024u
+) {
+    if (!archive) return std::nullopt;
+    zip_stat_t stat;
+    zip_stat_init(&stat);
+    if (zip_stat(archive, name.c_str(), 0, &stat) != 0) return std::nullopt;
+    if ((stat.valid & ZIP_STAT_SIZE) == 0 || stat.size > static_cast<zip_uint64_t>(maxBytes)) return std::nullopt;
+
+    auto* file = zip_fopen(archive, name.c_str(), 0);
+    if (!file) return std::nullopt;
+
+    std::string data(static_cast<size_t>(stat.size), '\0');
+    size_t      offset = 0;
+    while (offset < data.size()) {
+        auto const read = zip_fread(file, data.data() + offset, data.size() - offset);
+        if (read <= 0) {
+            zip_fclose(file);
+            return std::nullopt;
+        }
+        offset += static_cast<size_t>(read);
     }
+
+    zip_fclose(file);
+    return data;
 }
-
-struct PortLogger {
-    template <typename First, typename... Rest>
-    using FormatString = std::format_string<
-        std::decay_t<decltype(normalizeLogArg(std::declval<First>()))>,
-        std::decay_t<decltype(normalizeLogArg(std::declval<Rest>()))>...>;
-
-    void trace(std::string_view message) const { ports::logMessage(ports::LogLevel::Trace, message); }
-    template <typename First, typename... Rest>
-    void trace(FormatString<First, Rest...> fmt, First&& first, Rest&&... rest) const {
-        logFormatted(
-            ports::LogLevel::Trace,
-            fmt.get(),
-            normalizeLogArg(std::forward<First>(first)),
-            normalizeLogArg(std::forward<Rest>(rest))...
-        );
-    }
-
-    void debug(std::string_view message) const { ports::logMessage(ports::LogLevel::Debug, message); }
-    template <typename First, typename... Rest>
-    void debug(FormatString<First, Rest...> fmt, First&& first, Rest&&... rest) const {
-        logFormatted(
-            ports::LogLevel::Debug,
-            fmt.get(),
-            normalizeLogArg(std::forward<First>(first)),
-            normalizeLogArg(std::forward<Rest>(rest))...
-        );
-    }
-
-    void info(std::string_view message) const { ports::logMessage(ports::LogLevel::Info, message); }
-    template <typename First, typename... Rest>
-    void info(FormatString<First, Rest...> fmt, First&& first, Rest&&... rest) const {
-        logFormatted(
-            ports::LogLevel::Info,
-            fmt.get(),
-            normalizeLogArg(std::forward<First>(first)),
-            normalizeLogArg(std::forward<Rest>(rest))...
-        );
-    }
-
-    void warn(std::string_view message) const { ports::logMessage(ports::LogLevel::Warn, message); }
-    template <typename First, typename... Rest>
-    void warn(FormatString<First, Rest...> fmt, First&& first, Rest&&... rest) const {
-        logFormatted(
-            ports::LogLevel::Warn,
-            fmt.get(),
-            normalizeLogArg(std::forward<First>(first)),
-            normalizeLogArg(std::forward<Rest>(rest))...
-        );
-    }
-
-    void error(std::string_view message) const { ports::logMessage(ports::LogLevel::Error, message); }
-    template <typename First, typename... Rest>
-    void error(FormatString<First, Rest...> fmt, First&& first, Rest&&... rest) const {
-        logFormatted(
-            ports::LogLevel::Error,
-            fmt.get(),
-            normalizeLogArg(std::forward<First>(first)),
-            normalizeLogArg(std::forward<Rest>(rest))...
-        );
-    }
-
-private:
-    template <typename... Args>
-    static void logFormatted(ports::LogLevel level, std::string_view fmt, Args&&... args) {
-        ports::logMessage(level, std::vformat(fmt, std::make_format_args(args...)));
-    }
-};
-
-inline PortLogger getLogger() noexcept { return {}; }
 
 inline constexpr std::string_view ReplayLevelIdPrefix       = "__playback_replay_world__";
 inline constexpr auto             OuterChunkInjectionBudget = std::chrono::milliseconds(4);

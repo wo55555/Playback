@@ -189,10 +189,14 @@ void ReplayExportDriver::tick() try {
                 std::filesystem::path finalAudioWav;
                 bool                  cleanupTempMixWav = false;
                 if (hasExternalAudio) {
+                    auto mixPath = mPlan->outputPath;
+                    mixPath += ".mix.wav";
+                    auto wavPath = mPlan->outputPath;
+                    wavPath += ".wav";
                     std::filesystem::path const mixedPath =
                         (mPlan->settings.format == ExportFormat::Mp4Video)
-                            ? std::filesystem::path(mPlan->outputPath.native() + L".mix.wav")
-                            : (hasGameAudio ? sidecar : std::filesystem::path(mPlan->outputPath.native() + L".wav"));
+                            ? mixPath
+                            : (hasGameAudio ? sidecar : wavPath);
                     if (playback::audio::external::mixExternalAudioForExport(
                             *mPlan,
                             mExportAudioTracks,

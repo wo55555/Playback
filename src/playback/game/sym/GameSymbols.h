@@ -3,6 +3,7 @@
 #include "playback/game/compat/AbiCompat.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 #include <type_traits>
@@ -25,6 +26,14 @@ inline constexpr std::string_view GameRulesSetGameRule                   = "mc.g
 inline constexpr std::array<std::string_view, 1> kOptionalKeys{
     keys::HasFinishedLoading,
 };
+
+struct VerifiedGameImage {
+    uintptr_t base{0};
+    size_t    size{0};
+};
+
+// Verifies the active target's binary fingerprint (when specified) and returns the game image base and size, or {} on mismatch.
+[[nodiscard]] VerifiedGameImage verifiedGameImage() noexcept;
 
 // Verifies the active target's binary fingerprint (when specified) and returns the game image base, or 0 on mismatch.
 [[nodiscard]] uintptr_t verifiedGameImageBase() noexcept;

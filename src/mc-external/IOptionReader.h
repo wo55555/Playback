@@ -1,3 +1,5 @@
+#pragma once
+
 #include "mc/deviceinfo/DeviceMemoryTier.h"
 #include "mc/options/GraphicsMode.h"
 #include "mc/options/UIProfile.h"
