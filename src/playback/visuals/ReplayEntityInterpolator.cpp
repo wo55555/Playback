@@ -428,6 +428,21 @@ void resetPosture() noexcept {
     gPostureTick = -1;
 }
 
+Vec3 computeSampledDelta(EntityPoseHistory const& history, Vec3 const& fallbackDelta) noexcept {
+    if (history.currentTick > history.previousTick) {
+        float const invTicks = 1.0f / static_cast<float>(history.currentTick - history.previousTick);
+        Vec3 const  sampledDelta{
+            (history.current.position.x - history.previous.position.x) * invTicks,
+            (history.current.position.y - history.previous.position.y) * invTicks,
+            (history.current.position.z - history.previous.position.z) * invTicks,
+        };
+        if (std::isfinite(sampledDelta.x) && std::isfinite(sampledDelta.y) && std::isfinite(sampledDelta.z)) {
+            return sampledDelta;
+        }
+    }
+    return fallbackDelta;
+}
+
 } // namespace
 
 struct ScopedReplayEntityPose::State {
@@ -636,9 +651,10 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                 auto sampled = samplePose(history->second, sample);
                 applyLocalView(sampled, localView.get(), target.key, history->second, sample);
 
-                Vec3 const  origStatePos = stateVector->mPos.get();
-                float const origYaw      = static_cast<float>(actorRotation->mRot.get().y);
-                bool const  positioned   = !game::compat::isActorRiding(*target.actor) || lockedPos.has_value();
+                Vec3 const  origStatePos    = stateVector->mPos.get();
+                float const origYaw         = static_cast<float>(actorRotation->mRot.get().y);
+                bool const  positioned      = !game::compat::isActorRiding(*target.actor) || lockedPos.has_value();
+                bool const  isHiddenSubject = state->hidden && state->hidden->actor == target.actor;
                 Vec3 const  exportPos =
                     lockedPos ? *lockedPos : Vec3{sampled.position.x, sampled.position.y, sampled.position.z};
 
@@ -675,34 +691,19 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                 );
 
                 auto& applied = state->actors.back();
+                if (!isHiddenSubject) {
+                    target.actor->mIsOnScreen            = true;
+                    target.actor->mUpdateBonesAndEffects = true;
+                    target.actor->mUpdateEffects         = true;
+                }
                 if (positioned) {
                     applied.stateVector->mPos     = applied.exportPosition;
                     applied.stateVector->mPosPrev = applied.stateVector->mPos;
-                    // The hidden subject keeps its per-tick movement for first-person hand bob; a gliding entity
-                    // needs its flight velocity for body banking, gliding speed damping, and elytra wing spread.
-                    bool const isSubject = state->hidden && state->hidden->actor == target.actor;
-                    if (isSubject) {
-                        applied.stateVector->mPosDelta = applied.statePositionDelta;
-                    } else if (target.actor->getStatusFlag(ActorFlags::Gliding)) {
-                        Vec3 glideDelta = applied.statePositionDelta;
-                        if (history->second.currentTick > history->second.previousTick) {
-                            float const invTicks =
-                                1.0f / static_cast<float>(history->second.currentTick - history->second.previousTick);
-                            Vec3 const sampledDelta{
-                                (history->second.current.position.x - history->second.previous.position.x) * invTicks,
-                                (history->second.current.position.y - history->second.previous.position.y) * invTicks,
-                                (history->second.current.position.z - history->second.previous.position.z) * invTicks,
-                            };
-                            if (std::isfinite(sampledDelta.x) && std::isfinite(sampledDelta.y)
-                                && std::isfinite(sampledDelta.z)
-                                && (sampledDelta.x != 0.0f || sampledDelta.y != 0.0f || sampledDelta.z != 0.0f)) {
-                                glideDelta = sampledDelta;
-                            }
-                        }
-                        applied.stateVector->mPosDelta = glideDelta;
-                    } else {
-                        applied.stateVector->mPosDelta = Vec3{};
-                    }
+                    // The hidden subject keeps its per-tick movement for first-person hand bob; visible actors need
+                    // their per-tick velocity for gliding posture and Molang locomotion queries.
+                    applied.stateVector->mPosDelta =
+                        isHiddenSubject ? applied.statePositionDelta
+                                        : computeSampledDelta(history->second, applied.statePositionDelta);
                     applied.renderPosition->mValue = applied.exportPosition;
                     vehicleDeltas.emplace(
                         target.actor,

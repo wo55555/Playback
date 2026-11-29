@@ -11,13 +11,18 @@
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/RenderParams.h"
 #include "mc/world/actor/SkeletalHierarchyIndex.h"
-#if __has_include("mc/world/actor/animation/ActorAnimationControllerStatePlayer.h") \
-    && __has_include("mc/world/actor/animation/ActorAnimationPlayer.h") \
+#if __has_include("mc/world/actor/animation/ActorAnimationPlayer.h")
+#define PLAYBACK_HAS_ACTOR_ANIMATION_PLAYER_HEADER 1
+#include "mc/world/actor/animation/ActorAnimationPlayer.h"
+#else
+#define PLAYBACK_HAS_ACTOR_ANIMATION_PLAYER_HEADER 0
+#endif
+#if PLAYBACK_HAS_ACTOR_ANIMATION_PLAYER_HEADER \
+    && __has_include("mc/world/actor/animation/ActorAnimationControllerStatePlayer.h") \
     && __has_include("mc/world/actor/animation/ApplyAnimationContext.h") \
     && __has_include("mc/world/actor/animation/BoneOrientationTransform.h")
 #define PLAYBACK_HAS_ANIMATION_APPLY_CONTEXT_HEADERS 1
 #include "mc/world/actor/animation/ActorAnimationControllerStatePlayer.h"
-#include "mc/world/actor/animation/ActorAnimationPlayer.h"
 #include "mc/world/actor/animation/ApplyAnimationContext.h"
 #include "mc/world/actor/animation/BoneOrientationTransform.h"
 #else
@@ -31,8 +36,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <compare>
 #include <cstdint>
+#include <mutex>
+#include <set>
 #include <utility>
+#include <vector>
 
 namespace playback::visuals {
 
@@ -91,49 +100,140 @@ void applyParentAnimations(Ac& parentAc) {
 }
 #endif
 
+struct UnresolvedParentHierarchyKey {
+    void const*            parentAc{};
+    SkeletalHierarchyIndex hierarchy{};
+    size_t                 boneMapSize{};
+
+    auto operator<=>(UnresolvedParentHierarchyKey const&) const = default;
+};
+
+constexpr size_t kMaxUnresolvedParentHierarchies = 256;
+
+std::mutex                             gUnresolvedParentHierarchiesMutex;
+std::set<UnresolvedParentHierarchyKey> gUnresolvedParentHierarchies;
+
+void clearUnresolvedParentHierarchies() {
+    std::scoped_lock lock(gUnresolvedParentHierarchiesMutex);
+    gUnresolvedParentHierarchies.clear();
+}
+
 void repairMissingParentHierarchies(
     AnimationComponent&                     parentAc,
     gsl::span<SkeletalHierarchyIndex const> activeHierarchies
 ) {
-    bool missing = false;
+    std::vector<SkeletalHierarchyIndex> missingHierarchies;
+    missingHierarchies.reserve(activeHierarchies.size());
     for (auto const hierarchy : activeHierarchies) {
         if (findBoneOrientations(parentAc, hierarchy) == nullptr) {
-            missing = true;
-            break;
+            missingHierarchies.push_back(hierarchy);
         }
     }
-    if (!missing) return;
+    if (missingHierarchies.empty()) return;
+
+    auto const&  boneMap           = parentAc.mBoneOrientations.get();
+    size_t const boneMapSizeBefore = boneMap.size();
+    {
+        std::scoped_lock lock(gUnresolvedParentHierarchiesMutex);
+        bool const allAlreadyUnresolved =
+            std::ranges::all_of(missingHierarchies, [&](SkeletalHierarchyIndex hierarchy) {
+                return gUnresolvedParentHierarchies.contains(
+                    UnresolvedParentHierarchyKey{&parentAc, hierarchy, boneMapSizeBefore}
+                );
+            });
+        if (allAlreadyUnresolved) return;
+    }
 
     auto initFn = parentAc.mAnimationComponentInitFunction.get();
     if (!initFn) return;
-    parentAc.initializeClientAnimationComponent(std::move(initFn));
-    [](auto& ac) {
-        if constexpr (requires {
-                          ac.forceNextUpdateToApplyAnimations();
-                          ac.applyAnimations(true);
-                      }) {
-            ac.forceNextUpdateToApplyAnimations();
-            ac.applyAnimations(true);
-        }
-#if PLAYBACK_HAS_ANIMATION_APPLY_CONTEXT_HEADERS
-        else if constexpr (requires {
-                               ac.visitApplyContext([](ApplyAnimationContext const&) {});
-                               ac.mRenderParams;
-                               ac.mPlaySingleAnimation;
-                               ac.mCurrentAnimationControllerStatePlayer;
-                               ac.mComponentAnimationPlayers;
-                           }) {
-            applyParentAnimations(ac);
-        }
+
+    std::vector<std::pair<SkeletalHierarchyIndex, size_t>> boneCountsBefore;
+    boneCountsBefore.reserve(boneMapSizeBefore);
+    for (auto const& [hierarchy, bones] : boneMap) {
+        boneCountsBefore.emplace_back(hierarchy, bones.size());
+    }
+
+#if PLAYBACK_HAS_ACTOR_ANIMATION_PLAYER_HEADER
+    auto savedPlayers = parentAc.mComponentAnimationPlayers.get();
 #endif
-        else {
-            ac.mApplyAnimations = true;
-            ac.mLastUpdateFrame = -1;
-            if constexpr (requires { ac.setDirty(); }) {
-                ac.setDirty();
+    parentAc.initializeClientAnimationComponent(std::move(initFn));
+
+#if PLAYBACK_HAS_ACTOR_ANIMATION_PLAYER_HEADER
+    auto& currentPlayers = parentAc.mComponentAnimationPlayers.get();
+    for (auto& savedPlayer : savedPlayers) {
+        if (!savedPlayer) continue;
+        auto const& rawName = savedPlayer->getRawName();
+        bool const  exists  = std::ranges::any_of(currentPlayers, [&](auto const& existing) {
+            return existing && existing->getRawName() == rawName;
+        });
+        if (!exists) currentPlayers.push_back(std::move(savedPlayer));
+    }
+#endif
+
+    auto const&                         boneMapAfter      = parentAc.mBoneOrientations.get();
+    size_t const                        boneMapSizeAfter  = boneMapAfter.size();
+    bool                                anyNewlyPopulated = false;
+    std::vector<SkeletalHierarchyIndex> stillMissing;
+    for (auto const hierarchy : activeHierarchies) {
+        if (findBoneOrientations(parentAc, hierarchy) == nullptr) {
+            stillMissing.push_back(hierarchy);
+        } else if (std::ranges::find(missingHierarchies, hierarchy) != missingHierarchies.end()) {
+            anyNewlyPopulated = true;
+        }
+    }
+
+    if (!stillMissing.empty()) {
+        std::scoped_lock lock(gUnresolvedParentHierarchiesMutex);
+        if (gUnresolvedParentHierarchies.size() + stillMissing.size() > kMaxUnresolvedParentHierarchies) {
+            gUnresolvedParentHierarchies.clear();
+        }
+        for (auto const hierarchy : stillMissing) {
+            gUnresolvedParentHierarchies.insert(
+                UnresolvedParentHierarchyKey{&parentAc, hierarchy, boneMapSizeAfter}
+            );
+        }
+    }
+
+    bool boneMapChanged = boneMapSizeAfter != boneMapSizeBefore;
+    if (!boneMapChanged) {
+        for (auto const& [hierarchy, countBefore] : boneCountsBefore) {
+            auto const* const bonesAfter = findBoneOrientations(parentAc, hierarchy);
+            if (!bonesAfter || bonesAfter->size() != countBefore) {
+                boneMapChanged = true;
+                break;
             }
         }
-    }(parentAc);
+    }
+
+    if (anyNewlyPopulated || boneMapChanged) {
+        [](auto& ac) {
+            if constexpr (requires {
+                              ac.forceNextUpdateToApplyAnimations();
+                              ac.applyAnimations(true);
+                          }) {
+                ac.forceNextUpdateToApplyAnimations();
+                ac.applyAnimations(true);
+            }
+#if PLAYBACK_HAS_ANIMATION_APPLY_CONTEXT_HEADERS
+            else if constexpr (requires {
+                                   ac.visitApplyContext([](ApplyAnimationContext const&) {});
+                                   ac.mRenderParams;
+                                   ac.mPlaySingleAnimation;
+                                   ac.mCurrentAnimationControllerStatePlayer;
+                                   ac.mComponentAnimationPlayers;
+                               }) {
+                applyParentAnimations(ac);
+            }
+#endif
+            else {
+                ac.mApplyAnimations = true;
+                ac.mLastUpdateFrame = -1;
+                if constexpr (requires { ac.setDirty(); }) {
+                    ac.setDirty();
+                }
+            }
+        }(parentAc);
+    }
 }
 
 void repairAttachableBoneBindings(AnimationComponent& parentAc, AttachableSlotIndex attachableSlotIndex) {
@@ -264,6 +364,7 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
 
     if (!installed || owners != 0) return;
     if (hooked) AttachableBoneBindingHook::unhook();
+    clearUnresolvedParentHierarchies();
     hooked    = false;
     installed = false;
 }
