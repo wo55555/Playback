@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Attenuated non-spatial in-memory mod sound effects by distance to the recorded player when viewing from a free camera, camera path, or third-person view.
 - Added a configurable `ignoredCustomPackets` list in `mods/playback/editor-layout.json` to skip recording and replaying selected third-party custom runtime packets by packet name, `name@version`, or hex runtime ID.
 - Added a persistent recording indicator position setting (`top_right`, `top_left`, or `hidden`) accessible from the Replay Browser settings menu, the Editor settings page, `mods/playback/editor-layout.json`, and `/record indicator`.
+- Added configurable Player Name Tags and Mob Name Tags toggles in the editor Preview panel (persisted in `mods/playback/editor-layout.json`) to show or hide entity name tags during both replay preview and export independently of the export Hide HUD option.
 
 ### Changed
 
