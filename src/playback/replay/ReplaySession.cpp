@@ -56,6 +56,7 @@
 #include "mc/entity/components/ActorRotationComponent.h"
 #include "mc/entity/components/DynamicRenderOffsetComponent.h"
 #include "mc/entity/components/FallFlyTicksComponent.h"
+#include "mc/entity/components/ActorWalkAnimationComponent.h"
 #include "mc/entity/components/ItemInUseComponent.h"
 #include "mc/entity/components/ItemInUseTicksDuringMovementComponent.h"
 #include "mc/entity/components/LocalPlayerDimensionWaitComponent.h"
@@ -377,6 +378,11 @@ void lockReplayWorldRules(GameRules& gameRules) {
     }
 }
 
+void resetReplayWalkAnimation(
+    Actor&                                  actor,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
+);
+
 void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 const& rotation, float headYaw) {
     // Pin the pose directly so the vanilla movement system cannot re-apply the previous one.
     actor.mBuiltInComponents->mStateVectorComponent->mPos       = position;
@@ -396,6 +402,8 @@ void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 
         dynamicOffset->mInterpolationSpeed = 0.0f;
         dynamicOffset->mCurrentPosDelta    = Vec3{};
     }
+
+    resetReplayWalkAnimation(actor);
 
     auto const interpolator = context.tryGetComponent<MovementInterpolatorComponent>();
     if (!interpolator) return;
@@ -535,6 +543,109 @@ void tickReplayItemUse(Actor& actor) {
 // Tick of the last real step written into each player's PlayerBobComponent. A tick with no movement decays it.
 std::unordered_map<int64_t, int> gReplayHandBobTick;
 
+// Per-actor limb-swing state advanced once per replay tick so native client ticks cannot zero mWalkAnimSpeed
+// between replay ticks (especially during slow motion, pause, or before movement packets apply).
+struct ReplayWalkAnimationState {
+    float speedOld{0.0f};
+    float speedNew{0.0f};
+    float pos{0.0f};
+    int   lastTick{-1};
+};
+std::unordered_map<int64_t, ReplayWalkAnimationState> gReplayWalkAnimState;
+
+void resetReplayWalkAnimation(Actor& actor, std::optional<visuals::EntityRenderKey> renderKey) {
+    gReplayWalkAnimState.erase(actor.getOrCreateUniqueID().rawID);
+    if (auto* walk = actor.mBuiltInComponents->mWalkAnimationComponent.get()) {
+        walk->mWalkAnimSpeedO   = 0.0f;
+        walk->mWalkAnimSpeed    = 0.0f;
+        walk->mWalkAnimPos      = 0.0f;
+        walk->mMovementThisTick = 0.0f;
+    }
+    if (renderKey) {
+        visuals::removeReplayEntityWalkAnimation(*renderKey);
+    }
+}
+
+void advanceReplayWalkAnimation(
+    Actor&                                  actor,
+    float                                   horizontalDistance,
+    bool                                    riding,
+    int                                     tick,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
+) {
+    auto&       state       = gReplayWalkAnimState[actor.getOrCreateUniqueID().rawID];
+    float const prevSpeed   = state.speedNew;
+    float const prevPos     = state.pos;
+    float const targetSpeed = riding ? 0.0f : std::min(horizontalDistance * 4.0f, 1.0f);
+    state.speedOld          = state.speedNew;
+    state.speedNew         += (targetSpeed - state.speedNew) * 0.4f;
+    state.pos              += state.speedNew;
+    state.lastTick          = tick;
+
+    if (auto* walk = actor.mBuiltInComponents->mWalkAnimationComponent.get()) {
+        walk->mWalkAnimSpeedO = state.speedOld;
+        walk->mWalkAnimSpeed  = state.speedNew;
+        walk->mWalkAnimPos    = state.pos;
+    }
+    if (renderKey) {
+        visuals::queueReplayEntityWalkAnimation(*renderKey, prevSpeed, state.speedNew, prevPos, state.pos);
+    }
+}
+
+void decayIdleReplayWalkAnimation(
+    Level&       level,
+    Actor const* replayPlayer,
+    auto const&  recordedEntityIds,
+    auto const&  entityRenderKeys,
+    int          tick
+) {
+    for (auto it = gReplayWalkAnimState.begin(); it != gReplayWalkAnimState.end();) {
+        auto& state = it->second;
+        if (state.lastTick == tick) {
+            ++it;
+            continue;
+        }
+        ActorUniqueID const id{it->first};
+        if (!recordedEntityIds.contains(id)) {
+            it = gReplayWalkAnimState.erase(it);
+            continue;
+        }
+        auto* actor = level.fetchEntity(id, false);
+        if (!actor || actor == replayPlayer) {
+            ++it;
+            continue;
+        }
+        float const prevSpeed = state.speedNew;
+        float const prevPos   = state.pos;
+        state.speedOld        = state.speedNew;
+        state.speedNew       += (0.0f - state.speedNew) * 0.4f;
+        state.pos            += state.speedNew;
+        state.lastTick        = tick;
+
+        bool const settled = state.speedNew < 1e-4f && state.speedOld < 1e-4f;
+        if (settled) {
+            state.speedOld = 0.0f;
+            state.speedNew = 0.0f;
+        }
+        if (auto* walk = actor->mBuiltInComponents->mWalkAnimationComponent.get()) {
+            walk->mWalkAnimSpeedO = state.speedOld;
+            walk->mWalkAnimSpeed  = state.speedNew;
+            walk->mWalkAnimPos    = state.pos;
+        }
+        if (auto distance = actor->getEntityContext().tryGetComponent<WalkDistComponent>()) {
+            distance->mPrevious = distance->mCurrent;
+        }
+        if (auto const keyIt = entityRenderKeys.find(id); keyIt != entityRenderKeys.end()) {
+            visuals::queueReplayEntityWalkAnimation(keyIt->second, prevSpeed, state.speedNew, prevPos, state.pos);
+        }
+        if (settled) {
+            it = gReplayWalkAnimState.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 // A remote player's inventory is never sent to clients; only the held item and its hotbar slot are (MobEquipment).
 // The slots seen so far are kept per runtime id so a followed player's hotbar can be shown.
 struct ReplayHotbar {
@@ -578,12 +689,14 @@ void updateReplayGlidingTicks(Player& player, bool snapToFull) {
 }
 
 void applyReplayEntityMovement(
-    Actor&                           actor,
-    Vec3 const&                      position,
-    visuals::EntityRenderPose const& previousPose,
-    Vec2 const&                      rotation,
-    float                            headYaw,
-    int                              tick
+    Actor&                                  actor,
+    Vec3 const&                             position,
+    visuals::EntityRenderPose const&        previousPose,
+    Vec2 const&                             rotation,
+    float                                   headYaw,
+    bool                                    onGround,
+    int                                     tick,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
 ) {
     Vec3 const previousPosition{
         previousPose.position.x,
@@ -598,33 +711,28 @@ void applyReplayEntityMovement(
         position.y - previousPosition.y,
         position.z - previousPosition.z,
     };
-    if (actor.getVehicle() != nullptr) {
-        if (actor.isPlayer()) {
-            if (auto distance = actor.getEntityContext().tryGetComponent<WalkDistComponent>()) {
-                distance->mPrevious = distance->mCurrent;
-            }
-            updateReplayHandBob(actor, 0.0f);
-            gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
+
+    auto& entityContext = actor.getEntityContext();
+    if (onGround) {
+        if (!entityContext.hasComponent<OnGroundFlagComponent>()) {
+            entityContext.getRegistry().emplace<OnGroundFlagComponent>(entityContext.mEntity);
         }
     } else {
-        if (auto walk = actor.mBuiltInComponents->mWalkAnimationComponent.get()) {
-            // 26.51 dropped the HardcodedAnimationSystem.h helper, which only ever existed as a header inline; the
-            // engine still folds this same horizontal-distance formula into its own tick, so compute it here.
-            float const dx          = state.mPos->x - state.mPosPrev->x;
-            float const dz          = state.mPos->z - state.mPosPrev->z;
-            walk->mMovementThisTick = std::sqrt(dx * dx + dz * dz);
+        entityContext.removeComponent<OnGroundFlagComponent>();
+    }
+
+    float const horizontal = std::hypot(state.mPosDelta->x, state.mPosDelta->z);
+    bool const  riding     = actor.getVehicle() != nullptr;
+    if (auto distance = entityContext.tryGetComponent<WalkDistComponent>()) {
+        distance->mPrevious = distance->mCurrent;
+        if (!riding) {
+            distance->mCurrent += horizontal * WalkDistancePerBlock;
         }
-        // The native system needs a move request the replayed player never has; query.walk_distance drives the hand
-        // bob.
-        if (actor.isPlayer()) {
-            float const horizontal = std::hypot(state.mPosDelta->x, state.mPosDelta->z);
-            if (auto distance = actor.getEntityContext().tryGetComponent<WalkDistComponent>()) {
-                distance->mPrevious  = distance->mCurrent;
-                distance->mCurrent  += horizontal * WalkDistancePerBlock;
-            }
-            updateReplayHandBob(actor, horizontal);
-            gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
-        }
+    }
+    advanceReplayWalkAnimation(actor, horizontal, riding, tick, renderKey);
+    if (actor.isPlayer()) {
+        updateReplayHandBob(actor, riding ? 0.0f : horizontal);
+        gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
     }
     actor.mBuiltInComponents->mActorRotationComponent->mRot     = rotation;
     actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rotation;
@@ -642,14 +750,15 @@ void applyReplayEntityMovement(
 }
 
 void applyReplayRidingMovement(
-    Actor&      actor,
-    Vec3 const& position,
-    Vec2 const& rotation,
-    float       headYaw,
-    float       bodyYaw,
-    bool        onGround,
-    bool        snapMovement,
-    int         tick
+    Actor&                                  actor,
+    Vec3 const&                             position,
+    Vec2 const&                             rotation,
+    float                                   headYaw,
+    float                                   bodyYaw,
+    bool                                    onGround,
+    bool                                    snapMovement,
+    int                                     tick,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
 ) {
     actor.mBuiltInComponents->mActorRotationComponent->mRot     = rotation;
     actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rotation;
@@ -675,12 +784,20 @@ void applyReplayRidingMovement(
         interpolator->mHeadYawSteps  = 0;
     }
 
+    if (auto distance = entityContext.tryGetComponent<WalkDistComponent>()) {
+        distance->mPrevious = distance->mCurrent;
+    }
+    if (snapMovement) {
+        resetReplayWalkAnimation(actor, renderKey);
+    } else if (gReplayWalkAnimState.contains(actor.getOrCreateUniqueID().rawID)) {
+        advanceReplayWalkAnimation(actor, 0.0f, true, tick, renderKey);
+    } else if (auto* walk = actor.mBuiltInComponents->mWalkAnimationComponent.get()) {
+        walk->mWalkAnimSpeedO = 0.0f;
+        walk->mWalkAnimSpeed  = 0.0f;
+    }
     if (actor.isPlayer()) {
         updateReplayHandBob(actor, 0.0f);
         gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
-        if (auto distance = entityContext.tryGetComponent<WalkDistComponent>()) {
-            distance->mPrevious = distance->mCurrent;
-        }
     }
 
     if (snapMovement) {
@@ -1252,6 +1369,7 @@ void ReplaySession::clearReplayData() {
     mRecordedEntityIds.clear();
     mRecordedLocalPlayerId.reset();
     gReplayHandBobTick.clear();
+    gReplayWalkAnimState.clear();
     gReplayHotbars.clear();
     clearReplayPlayers(true);
     visuals::setReplaySubject(std::nullopt);
@@ -3831,6 +3949,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mRecordedEntityIds.clear();
     mRecordedLocalPlayerId.reset();
     gReplayHandBobTick.clear();
+    gReplayWalkAnimState.clear();
     gReplayHotbars.clear();
     clearReplayPlayers(true);
     visuals::setReplaySubject(std::nullopt);
@@ -4845,6 +4964,7 @@ void ReplaySession::resetDimensionScopedReplayState() {
     mCenterChunkPositions.clear();
     mRecordedEntityIds.clear();
     gReplayHandBobTick.clear();
+    gReplayWalkAnimState.clear();
     gReplayHotbars.clear();
     clearReplayPlayers(false);
     mRecordedLocalPlayerId.reset();
@@ -5741,6 +5861,7 @@ void ReplaySession::handleNextTick() {
             updateReplayHandBob(*actor, 0.0f);
             bobTick = mCurrentTick;
         }
+        decayIdleReplayWalkAnimation(level, mReplayPlayer, mRecordedEntityIds, mEntityRenderKeys, mCurrentTick);
         level.forEachPlayer([&](Player& player) {
             if (&player == mReplayPlayer) return true;
             if (!mRecordedEntityIds.contains(player.getOrCreateUniqueID())) return true;
@@ -6528,7 +6649,8 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                     bodyYaw,
                     onGround,
                     snapMovement,
-                    mCurrentTick
+                    mCurrentTick,
+                    renderKey
                 );
                 continue;
             }
@@ -6567,8 +6689,21 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
             if (!dispatchMovementPacket(packet)) return;
 
             pinReplayEntityHeadRotation(*actor, headYaw, bodyYaw);
-            if (snapMovement) cancelNativeMovementInterpolation(*actor, position, rotation, headYaw);
-            else applyReplayEntityMovement(*actor, position, previousPose, rotation, headYaw, mCurrentTick);
+            if (snapMovement) {
+                cancelNativeMovementInterpolation(*actor, position, rotation, headYaw);
+                if (renderKey) visuals::removeReplayEntityWalkAnimation(*renderKey);
+            } else {
+                applyReplayEntityMovement(
+                    *actor,
+                    position,
+                    previousPose,
+                    rotation,
+                    headYaw,
+                    onGround,
+                    mCurrentTick,
+                    renderKey
+                );
+            }
         }
         return;
     }
@@ -6684,7 +6819,8 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                 currentPose.bodyYaw,
                 onGround,
                 snapMovement,
-                mCurrentTick
+                mCurrentTick,
+                renderKey
             );
             continue;
         }
@@ -6697,16 +6833,21 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
         if (actor) {
             Vec2 const rotation{currentPose.pitch, currentPose.yaw};
             pinReplayEntityHeadRotation(*actor, currentPose.headYaw, currentPose.bodyYaw);
-            if (snapMovement) cancelNativeMovementInterpolation(*actor, targetPosition, rotation, currentPose.headYaw);
-            else
+            if (snapMovement) {
+                cancelNativeMovementInterpolation(*actor, targetPosition, rotation, currentPose.headYaw);
+                if (renderKey) visuals::removeReplayEntityWalkAnimation(*renderKey);
+            } else {
                 applyReplayEntityMovement(
                     *actor,
                     targetPosition,
                     previousPose,
                     rotation,
                     currentPose.headYaw,
-                    mCurrentTick
+                    onGround,
+                    mCurrentTick,
+                    renderKey
                 );
+            }
         }
     }
 }
@@ -7510,6 +7651,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             mEntityRenderKeys.erase(renderKey);
         }
         gReplayHandBobTick.erase(id.rawID);
+        gReplayWalkAnimState.erase(id.rawID);
         markReplayPlayerAbsent(id);
         if (removedKey && visuals::isReplaySubject(*removedKey)) visuals::setReplaySubject(std::nullopt);
         rebindReplaySubject();
@@ -7641,6 +7783,7 @@ bool ReplaySession::clearRecordedEntities() {
     visuals::setReplaySubject(std::nullopt);
     clearReplayPlayers(false);
     gReplayHandBobTick.clear();
+    gReplayWalkAnimState.clear();
     gReplayHotbars.clear();
     mEntityRenderKeys.clear();
     visuals::clearReplayEntityPoses();

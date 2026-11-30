@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Worlds recorded with Always Day or a locked daylight cycle now stay frozen at their recorded time of day during replay instead of advancing.
 - Add-on entity animations targeting the recorded player and custom actor properties across multiple entity types now play back accurately during replay.
 - First-person add-on item and hand animations, held attachables, and movement-driven entity animations now play accurately across first-person, third-person, and free-camera replay views.
+- Mob walking limb swing, walk-distance queries, airborne and on-ground animations, and stationary mob animations now play back accurately across normal playback, slow motion, pause, and timeline seeks.
 
 ## [0.4.2-mc26.50] - 2026-11-27
 
