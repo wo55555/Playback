@@ -112,6 +112,7 @@
 #include "mc/world/item/MapItem.h"
 #include "mc/world/item/SaveContextFactory.h"
 #include "mc/world/level/BlockPalette.h"
+#include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/block/BedrockBlockNames.h"
 #include "mc/world/level/block/Block.h"
@@ -124,6 +125,7 @@
 #include "mc/world/level/storage/GameRuleId.h"
 #include "mc/world/level/storage/GameRules.h"
 #include "mc/world/level/storage/LevelData.h"
+#include "mc/world/level/storage/LevelDataValue.h"
 #include "mc/world/scores/DisplayObjective.h"
 #include "mc/world/scores/Objective.h"
 #include "mc/world/scores/ObjectiveCriteria.h"
@@ -2101,14 +2103,37 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         static_cast<SetTimePacket&>(*timePacket).mTime = level.getTime();
         appendEntityPacket(*timePacket);
 
+        auto const& levelData = level.getLevelData();
+
         if (auto rulesPacket = MinecraftPackets::createPacket(MinecraftPacketIds::GameRulesChanged)) {
             auto&       rulesOut  = static_cast<GameRulesChangedPacket&>(*rulesPacket);
             auto const& gameRules = level.getGameRules();
             auto const& rulesVec  = *gameRules.mGameRules;
+            auto const  findDaylightCycle = [](auto const& values) -> std::optional<DaylightCycle> {
+                for (auto const& [key, entry] : values) {
+                    if (auto const* cycle = std::get_if<DaylightCycle>(&entry.mValue.get())) {
+                        return *cycle;
+                    }
+                }
+                return std::nullopt;
+            };
+            auto const          overrideCycle = findDaylightCycle(*levelData.mOverrides);
+            DaylightCycle const daylightCycle =
+                overrideCycle ? *overrideCycle
+                              : findDaylightCycle(*levelData.mValues).value_or(DaylightCycle::Normal);
+            // Always Day / LockTime keep the raw dodaylightcycle rule true even while world time is frozen.
+            bool const daylightLocked = daylightCycle != DaylightCycle::Normal;
             for (auto const index :
                  {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
                 if (auto const idx = static_cast<size_t>(index); idx < rulesVec.size()) {
-                    rulesOut.mRuleData->mRules->push_back(rulesVec[idx]);
+                    if (index == GameRules::GameRulesIndex::DoDaylightCycle && daylightLocked) {
+                        GameRule lockedRule = rulesVec[idx];
+                        lockedRule.mType    = GameRule::Type::Bool;
+                        lockedRule.mValue.get().emplace<bool>(false);
+                        rulesOut.mRuleData->mRules->push_back(std::move(lockedRule));
+                    } else {
+                        rulesOut.mRuleData->mRules->push_back(rulesVec[idx]);
+                    }
                 }
             }
             if (!rulesOut.mRuleData->mRules->empty()) appendEntityPacket(*rulesPacket);
@@ -2137,7 +2162,6 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             appendEntityPacket(*packet);
             return true;
         };
-        auto const& levelData = level.getLevelData();
         if (!appendWeatherEvent(
                 levelData.mRainLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartRaining
                                             : SharedTypes::Legacy::LevelEvent::StopRaining
