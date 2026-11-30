@@ -5507,6 +5507,48 @@ void DetailsPanel::drawPreviewPage(PanelContext const& ctx) {
         property::endCard();
     }
 
+    if (property::beginCard("##card-preview-nametags", "playback.refactorEditor.inspector.nameTags"_tr().c_str())) {
+        struct Toggle {
+            visuals::HudElement element;
+            std::string         label;
+        };
+        std::array const toggles{
+            Toggle{visuals::HudElement::PlayerNameTags, "playback.refactorEditor.inspector.nameTagsPlayers"_tr()},
+            Toggle{visuals::HudElement::MobNameTags,    "playback.refactorEditor.inspector.nameTagsMobs"_tr()   },
+        };
+        float const scale = metrics::scale();
+        int const   cols  = ImGui::GetContentRegionAvail().x >= 180.0f * scale ? 2 : 1;
+        if (cols == 2) {
+            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {4.0f * scale, 2.0f * scale});
+            if (ImGui::BeginTable(
+                    "##nametags-grid",
+                    2,
+                    ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX
+                )) {
+                for (auto const& toggle : toggles) {
+                    ImGui::TableNextColumn();
+                    bool shown = ctx.commands.isHudElementShown(toggle.element);
+                    ImGui::PushID(static_cast<int>(toggle.element));
+                    if (ImGui::Checkbox((toggle.label + "##set-nametag").c_str(), &shown))
+                        ctx.commands.setHudElementShown(toggle.element, shown);
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::PopStyleVar();
+        } else {
+            for (auto const& toggle : toggles) {
+                bool shown = ctx.commands.isHudElementShown(toggle.element);
+                ImGui::PushID(static_cast<int>(toggle.element));
+                if (ImGui::Checkbox((toggle.label + "##set-nametag").c_str(), &shown))
+                    ctx.commands.setHudElementShown(toggle.element, shown);
+                ImGui::PopID();
+            }
+        }
+        drawWrappedHint("playback.refactorEditor.inspector.nameTagsHint"_tr());
+        property::endCard();
+    }
+
     if (property::beginCard("##card-preview-audio", "playback.refactorEditor.inspector.previewAudio"_tr().c_str())) {
         bool muted = ctx.commands.isPreviewAudioMuted();
         if (ImGui::Checkbox(("playback.refactorEditor.inspector.previewMute"_tr() + "##set-mute").c_str(), &muted))
