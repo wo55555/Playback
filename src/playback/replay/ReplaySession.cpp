@@ -23,6 +23,7 @@
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplaySubjectHideHooks.h"
 
+#include "ll/api/memory/Signature.h"
 #include "ll/api/service/Bedrock.h"
 #include "ll/api/service/TargetedBedrock.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
@@ -37,6 +38,7 @@
 #include "mc/client/particle/ParticleEngine.h"
 #include "mc/client/particlesystem/particle/ParticleSystemEngine.h"
 #include "mc/client/player/LocalPlayer.h"
+#include "mc/client/renderer/chunks/RenderChunkCoordinator.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/client/renderer/game/LevelRendererPlayer.h"
 #include "mc/client/sound/SoundEngine.h"
@@ -152,6 +154,7 @@
 #include "mc/world/item/registry/ItemRegistryRef.h"
 #include "mc/world/level/BlockPalette.h"
 #include "mc/world/level/BlockSource.h"
+#include "mc/world/level/BlockSourceListener.h"
 #include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/DimensionManager.h"
 #include "mc/world/level/Level.h"
@@ -161,6 +164,7 @@
 #include "mc/world/level/block/BlockRenderLayer.h"
 #include "mc/world/level/block/BlockType.h"
 #include "mc/world/level/block/TintMethod.h"
+#include "mc/world/level/block/actor/BlockActor.h"
 #include "mc/world/level/block/components/BlockComponentDescription.h"
 #include "mc/world/level/block/components/BlockComponentStorageFinalizer.h"
 #include "mc/world/level/block/components/BlockGeometryDescription.h"
@@ -207,6 +211,7 @@
 #include <format>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -5481,8 +5486,10 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
         return false;
     }
     if (mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterEntities) {
+        for (auto const& [pos, _] : mPendingSnapshotColumns) {
+            mDirtySnapshotColumns.erase(pos);
+        }
         mAppliedSnapshotColumns = std::move(mPendingSnapshotColumns);
-        mDirtySnapshotColumns.clear();
         mReusableSnapshotColumns.clear();
         mDirectSnapshotColumns.clear();
         mDirectSubChunkColumns.clear();
@@ -7889,6 +7896,61 @@ bool ReplaySession::applyRequestModeLevelChunkData(LevelChunkPacket const& level
     return true;
 }
 
+namespace {
+
+void clearBlockEntitiesInSubChunk(LevelChunk& chunk, short absY, BlockSource& region) {
+    int const                                minY = static_cast<int>(absY) * 16;
+    int const                                maxY = minY + 15;
+    std::vector<std::shared_ptr<BlockActor>> removedBlockEntities;
+    {
+        std::lock_guard lock(*chunk.mBlockEntityAccessLock);
+        auto const&     blockEntities = chunk.mBlockEntities->mMap.get();
+        if (!blockEntities.empty()) {
+            BlockPos const        chunkMin = *chunk.mMin;
+            std::vector<BlockPos> positions;
+            for (auto const& [localPos, actor] : blockEntities) {
+                BlockPos const worldPos = actor ? actor->getPosition()
+                                                : BlockPos{
+                                                      chunkMin.x + static_cast<int>(localPos.x),
+                                                      chunkMin.y + static_cast<int>(localPos.y.mVal),
+                                                      chunkMin.z + static_cast<int>(localPos.z),
+                                                  };
+                if (worldPos.y >= minY && worldPos.y <= maxY) {
+                    positions.emplace_back(worldPos);
+                }
+            }
+            removedBlockEntities.reserve(positions.size());
+            for (auto const& pos : positions) {
+                if (auto removed = chunk.removeBlockEntity(pos)) {
+                    removedBlockEntities.emplace_back(std::move(removed));
+                }
+            }
+        }
+    }
+    for (auto const& removed : removedBlockEntities) {
+        if (removed) {
+            removed->onRemoved(region);
+        }
+    }
+}
+
+void resetSubChunkToAir(SubChunk* sc, Block const* airBlock) {
+    if (!sc || !airBlock) return;
+    using ll::memory_literals::operator""_sig;
+    using SubChunkResetFn                = void (*)(SubChunk*, Block const*, bool, bool);
+    static SubChunkResetFn const resetFn = reinterpret_cast<SubChunkResetFn>(
+        "55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 48 48 8D 6C 24 40 48 C7 45 00 FE FF FF FF 44 89 CB 44 89 C7"_sig
+            .resolve(true)
+    );
+    if (resetFn != nullptr) {
+        resetFn(sc, airBlock, true, false);
+    } else {
+        sc->setBlocksToUniform(*airBlock, true, false);
+    }
+}
+
+} // namespace
+
 bool ReplaySession::applySubChunkDirect(std::string_view payload) {
     if (!mNetworkHandler) return false;
     if (!refreshReplayPlayer()) return false;
@@ -7910,14 +7972,101 @@ bool ReplaySession::applySubChunkDirect(std::string_view payload) {
 
     size_t appliedEntries = 0;
     try {
+        auto&                     chunkSource = *replayDimension->mChunkSource;
+        auto&                     region      = replayDimension->getBlockSourceFromMainChunkSource();
+        auto const&               center      = *subChunk.mCenterPos;
+        static HashedString const airName{"minecraft:air"};
+        auto const                airRef   = Block::tryGetFromRegistry(airName);
+        Block const*              airBlock = airRef ? &*airRef : nullptr;
+        std::vector<std::pair<std::shared_ptr<LevelChunk>, SubChunkPos>> dirtyAirSubChunks;
+        std::unordered_set<ChunkPos>                                     dirtyChunkPos;
+        std::vector<std::shared_ptr<LevelChunk>>                         dirtyChunks;
+        dirtyAirSubChunks.reserve(subChunk.mSubChunkData->size());
+
         localPlayer->getLevel().notifySubChunkRequestManager(subChunk);
         for (auto const& entry : *subChunk.mSubChunkData) {
-            if (!isSuccessfulSubChunkResult(static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult))) {
+            auto const result = static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult);
+            if (!isSuccessfulSubChunkResult(result)) {
                 continue;
             }
+
+            auto const&       offset = *entry.mSubChunkPosOffset;
+            SubChunkPos const scPos{
+                center.x + static_cast<int>(offset.mX),
+                center.y + static_cast<int>(offset.mY),
+                center.z + static_cast<int>(offset.mZ),
+            };
+            ChunkPos const chunkPos{scPos.x, scPos.z};
+            short const    absY  = static_cast<short>(scPos.y);
+            auto           chunk = chunkSource.getExistingChunk(chunkPos);
+            SubChunk*      sc    = (chunk && !chunk->mIsEmptyClientChunk
+                            && chunk->mLoadState->load(std::memory_order_acquire) == ChunkState::Loaded)
+                                     ? chunk->getSubChunk(absY)
+                                     : nullptr;
+            bool const     serializedEmpty =
+                !entry.mSerializedSubChunk->has_value() || (*entry.mSerializedSubChunk)->empty();
+            if (chunk && sc && result == SubChunkPacket::SubChunkRequestResult::SuccessAllAir && serializedEmpty
+                && airBlock) {
+                clearBlockEntitiesInSubChunk(*chunk, absY, region);
+                if (sc->mBlocksReadPtr[0] == nullptr || !sc->isUniform(*airBlock) || sc->mBlocksReadPtr[1] != nullptr) {
+                    resetSubChunkToAir(sc, airBlock);
+                    sc->mHashDirty     = true;
+                    sc->mSubChunkState = SubChunk::SubChunkState::RequestFinished;
+                    auto& dt           = *sc->mDirtyTicksCounter;
+                    if (dt.totalTime < 0) dt.totalTime = 0;
+                    dt.lastChange = dt.totalTime;
+                    sc->mRenderChunkTrackingVersionNumber =
+                        static_cast<uchar>(static_cast<uchar>(sc->mRenderChunkTrackingVersionNumber) + 1);
+                    if (dirtyChunkPos.emplace(chunkPos).second) {
+                        dirtyChunks.emplace_back(chunk);
+                    }
+                    dirtyAirSubChunks.emplace_back(std::move(chunk), scPos);
+                }
+                ++appliedEntries;
+                continue;
+            }
+
+            if (chunk && sc) {
+                clearBlockEntitiesInSubChunk(*chunk, absY, region);
+                if (result == SubChunkPacket::SubChunkRequestResult::SuccessAllAir && airBlock) {
+                    resetSubChunkToAir(sc, airBlock);
+                    sc->mHashDirty = true;
+                }
+                sc->mSubChunkState = SubChunk::SubChunkState::NeedsRequest;
+                if (dirtyChunkPos.emplace(chunkPos).second) {
+                    dirtyChunks.emplace_back(std::move(chunk));
+                }
+            }
+
             mNetworkHandler
                 ->_handleSubChunkData(mNetworkHandler->mServerGuid.get(), subChunk, entry, localPlayer, true);
             ++appliedEntries;
+        }
+
+        for (auto const& chunk : dirtyChunks) {
+            chunk->recomputeHeightMap(false);
+        }
+        auto&                                  level = localPlayer->getLevel();
+        StackRefResult<RenderChunkCoordinator> coordinator{};
+        if (!dirtyAirSubChunks.empty()) {
+            if (auto client = ll::service::getClientInstance()) {
+                if (auto* renderer = client->getLevelRenderer()) {
+                    coordinator = renderer->getRenderChunkCoordinator(replayDimension->getDimensionId());
+                }
+            }
+        }
+        for (auto const& [chunk, scPos] : dirtyAirSubChunks) {
+            level.onSubChunkLoaded(chunkSource, *chunk, static_cast<short>(scPos.y), true);
+            BlockPos const minPos{scPos.x * 16, scPos.y * 16, scPos.z * 16};
+            BlockPos const maxPos{minPos.x + 15, minPos.y + 15, minPos.z + 15};
+            for (auto* listener : *region.mListeners) {
+                if (listener) {
+                    listener->onAreaChanged(region, minPos, maxPos);
+                }
+            }
+            if (coordinator) {
+                coordinator->_setDirty(minPos, maxPos, true, true, false);
+            }
         }
     } catch (std::exception const& exception) {
         getLogger().error("Unable to apply replay SubChunk data directly: {}", exception.what());
