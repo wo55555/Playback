@@ -75,6 +75,7 @@ private:
     std::vector<std::string> mExportSelectedSceneIds;
     bool                     mExportTimelapse{false};
     int                      mExportTimelapseIntervalMs{1000};
+    int                      mRangePreviewDragTick{-1};
     std::array<char, 128>    mExportName{"replay-export"};
     std::array<char, 260>    mExportDirectory{"mods/playback/exports"};
 };

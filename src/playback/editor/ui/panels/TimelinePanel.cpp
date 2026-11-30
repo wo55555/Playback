@@ -49,6 +49,7 @@ constexpr float kMarkerHalfWidth = 5.0f;
 constexpr float kBoxDragThreshold = 4.0f;
 // Queued actions run on the controller's next tick; give up on a pending selection after this many frames.
 constexpr int   kPendingSelectionFrames = 30;
+constexpr auto  kSeekDebounceWindow      = std::chrono::milliseconds(100);
 constexpr ImU32 kFreezeAccent           = IM_COL32(96, 200, 255, 255);
 constexpr ImU32 kFreezeDelayTint        = IM_COL32(150, 232, 255, 255);
 constexpr ImU32 kFreezeKeyFill          = IM_COL32(82, 205, 255, 255);
@@ -602,8 +603,15 @@ void TimelinePanel::setViewPreferences(float trackListWidthRatio, float zoomScal
     mZoomScale           = std::clamp(zoomScale, kMinZoomScale, kMaxZoomScale);
     mScrollX             = std::max(0.0f, horizontalScroll);
     mScrollY             = 0.0f;
-    mPendingSeekTick     = -1;
-    mRulerDragTick       = -1;
+    mPendingSeekTick       = -1;
+    mSubmittedSeekTick     = -1;
+    mSeekSubmitFrame       = -1;
+    mObservedSeekPending   = false;
+    mHasDebouncedSeek      = false;
+    mHasLastSeekSubmitTime = false;
+    mHasLastPaused         = false;
+    mLastProjectPath.clear();
+    mRulerDragTick = -1;
     mAnimator.clear();
     mDraggingKeyframeCameraId.clear();
     mDraggingKeyframeStartTick = -1;
@@ -644,18 +652,154 @@ void TimelinePanel::setViewPreferences(float trackListWidthRatio, float zoomScal
     mExportDragOutTick         = -1;
 }
 
-void TimelinePanel::submitSeek(PanelContext const& ctx, int tick) {
-    mPendingSeekTick = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
+bool TimelinePanel::isSeekInFlight(PanelContext const& ctx) const {
+    return ctx.state.seekPending || mSubmittedSeekTick >= 0;
+}
+
+void TimelinePanel::syncSeekState(PanelContext const& ctx) {
+    if (exporting::isExportActive(ctx.state.exportStatus.state) || !ctx.state.project) {
+        mPendingSeekTick       = -1;
+        mSubmittedSeekTick     = -1;
+        mSeekSubmitFrame       = -1;
+        mObservedSeekPending   = false;
+        mHasDebouncedSeek      = false;
+        mHasLastSeekSubmitTime = false;
+        mHasLastPaused         = false;
+        if (!ctx.state.project) mLastProjectPath.clear();
+        return;
+    }
+
+    auto const& projectPath = ctx.state.project->projectPath;
+    if (mLastProjectPath != projectPath) {
+        bool const switched = !mLastProjectPath.empty();
+        mLastProjectPath    = projectPath;
+        if (switched) {
+            mPendingSeekTick       = -1;
+            mSubmittedSeekTick     = -1;
+            mSeekSubmitFrame       = -1;
+            mObservedSeekPending   = false;
+            mHasDebouncedSeek      = false;
+            mHasLastSeekSubmitTime = false;
+            mHasLastPaused         = false;
+        }
+    }
+
+    if (!mHasLastPaused) {
+        mLastPaused    = ctx.state.paused;
+        mHasLastPaused = true;
+    } else if (mLastPaused != ctx.state.paused) {
+        mLastPaused = ctx.state.paused;
+        flushDebouncedSeek(ctx);
+    }
+
+    if (!ctx.state.editorVisible) {
+        flushDebouncedSeek(ctx);
+    }
+
+    if (mSubmittedSeekTick >= 0) {
+        if (ctx.state.seekPending) {
+            mObservedSeekPending = true;
+        } else if (mObservedSeekPending || mSeekSubmitFrame < 0 || ImGui::GetFrameCount() - mSeekSubmitFrame >= 2) {
+            mSubmittedSeekTick   = -1;
+            mSeekSubmitFrame     = -1;
+            mObservedSeekPending = false;
+        }
+    }
+
+    if (!mHasDebouncedSeek && mPendingSeekTick >= 0 && mSubmittedSeekTick < 0 && !ctx.state.seekPending) {
+        mPendingSeekTick = -1;
+    }
+}
+
+void TimelinePanel::submitSeekNow(PanelContext const& ctx, int tick) {
+    int const clamped      = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
+    mPendingSeekTick       = clamped;
+    mSubmittedSeekTick     = clamped;
+    mSeekSubmitFrame       = ImGui::GetFrameCount();
+    mObservedSeekPending   = false;
+    mHasDebouncedSeek      = false;
+    mLastSeekSubmitTime    = std::chrono::steady_clock::now();
+    mHasLastSeekSubmitTime = true;
     EditorAction action{EditorActionType::Seek};
-    action.tick = mPendingSeekTick;
+    action.tick = clamped;
     ctx.submitAction(std::move(action));
+}
+
+void TimelinePanel::flushDebouncedSeek(PanelContext const& ctx) {
+    if (!mHasDebouncedSeek) return;
+    mHasDebouncedSeek = false;
+    if (mPendingSeekTick < 0 || !ctx.state.project || exporting::isExportActive(ctx.state.exportStatus.state)
+        || (!mLastProjectPath.empty() && mLastProjectPath != ctx.state.project->projectPath)) {
+        mPendingSeekTick = -1;
+        return;
+    }
+    int const clamped = std::clamp(mPendingSeekTick, 0, std::max(0, ctx.state.totalTicks));
+    if (clamped == ctx.state.currentTick && !isSeekInFlight(ctx)) {
+        mPendingSeekTick = -1;
+        return;
+    }
+    if (isSeekInFlight(ctx) && clamped == mSubmittedSeekTick) {
+        mPendingSeekTick = clamped;
+        return;
+    }
+    submitSeekNow(ctx, clamped);
+}
+
+int TimelinePanel::displayTick(PanelContext const& ctx) const {
+    return std::clamp(
+        mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
+        0,
+        std::max(0, ctx.state.totalTicks)
+    );
+}
+
+void TimelinePanel::updatePendingSeek(PanelContext const& ctx) {
+    syncSeekState(ctx);
+    if (mHasDebouncedSeek && std::chrono::steady_clock::now() >= mDebouncedSeekDeadline) {
+        flushDebouncedSeek(ctx);
+    }
+}
+
+void TimelinePanel::submitSeek(PanelContext const& ctx, int tick) {
+    syncSeekState(ctx);
+    int const  clamped      = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
+    bool const seekInFlight = isSeekInFlight(ctx);
+    mHasDebouncedSeek       = false;
+    if (clamped == ctx.state.currentTick && !seekInFlight) {
+        mPendingSeekTick = -1;
+        return;
+    }
+    if (seekInFlight && clamped == mSubmittedSeekTick) {
+        mPendingSeekTick = clamped;
+        return;
+    }
+    submitSeekNow(ctx, clamped);
 }
 
 void TimelinePanel::seekTo(PanelContext const& ctx, int tick) { submitSeek(ctx, tick); }
 
 void TimelinePanel::seekRelative(PanelContext const& ctx, int tickDelta) {
+    syncSeekState(ctx);
+    int const total    = std::max(0, ctx.state.totalTicks);
     int const baseTick = mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick;
-    submitSeek(ctx, baseTick + tickDelta);
+    int const target   = std::clamp(baseTick + tickDelta, 0, total);
+    if (target == ctx.state.currentTick && !isSeekInFlight(ctx)) {
+        mPendingSeekTick  = -1;
+        mHasDebouncedSeek = false;
+        return;
+    }
+    if (mPendingSeekTick >= 0 && target == mPendingSeekTick) return;
+
+    auto const now          = std::chrono::steady_clock::now();
+    bool const recentSubmit = mHasLastSeekSubmitTime && (now - mLastSeekSubmitTime) < kSeekDebounceWindow;
+    if (!mHasDebouncedSeek && !isSeekInFlight(ctx) && !recentSubmit) {
+        submitSeekNow(ctx, target);
+        return;
+    }
+
+    mPendingSeekTick       = target;
+    mHasDebouncedSeek      = true;
+    mDebouncedSeekDeadline = now + kSeekDebounceWindow;
 }
 
 void TimelinePanel::seekSmartEdge(PanelContext const& ctx, bool toEnd) {
@@ -1529,6 +1673,7 @@ void TimelinePanel::queueAudioClipSelection(std::string trackId, std::string cli
 }
 
 void TimelinePanel::applyPendingSelection(PanelContext const& ctx) {
+    updatePendingSeek(ctx);
     if (mPendingSelectionFrames <= 0) return;
     auto const project = ctx.state.project;
     if (!project) return;
@@ -1782,6 +1927,7 @@ float TimelinePanel::drawTransportGroup(
             false,
             total > 0
         )) {
+        flushDebouncedSeek(ctx);
         ctx.submitAction({EditorActionType::TogglePause});
     }
     ImGui::SameLine(0.0f, 1.0f);
@@ -5274,7 +5420,6 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
     mTrackTree.rebuild(*project);
     int displayTick = mPendingSeekTick >= 0 ? mPendingSeekTick : state.currentTick;
     if (mRulerDragTick >= 0) displayTick = mRulerDragTick;
-    if (mPendingSeekTick >= 0 && state.currentTick == mPendingSeekTick) mPendingSeekTick = -1;
 
     ImVec2 const fullMin   = ImGui::GetCursorScreenPos();
     ImVec2 const available = ImGui::GetContentRegionAvail();
