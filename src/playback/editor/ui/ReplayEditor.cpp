@@ -9,6 +9,7 @@
 #include "playback/editor/ui/components/HistoryLabel.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
@@ -57,6 +58,15 @@ void applyIgnoredCustomPacketsPreference(nlohmann::ordered_json const& config) {
     packet::setIgnoredCustomPackets(packets);
 }
 
+void applyRecordingIndicatorPreference(nlohmann::ordered_json const& config) {
+    auto const position = config.find("recordingIndicatorPosition");
+    if (position != config.end() && position->is_string()) {
+        screen::setRecordingIndicatorPosition(
+            configuration::recordingIndicatorPositionFromName(position->get<std::string>())
+        );
+    }
+}
+
 struct HudPreferenceKey {
     visuals::HudElement element;
     char const*         key;
@@ -88,6 +98,20 @@ void loadIgnoredCustomPacketsPreference() {
         return;
     }
     applyIgnoredCustomPacketsPreference(config);
+    applyRecordingIndicatorPreference(config);
+}
+
+void saveRecordingIndicatorPreference(configuration::RecordingIndicatorPosition position) {
+    nlohmann::ordered_json config = nlohmann::ordered_json::object();
+    if (std::ifstream input(kLayoutPreferencesPath); input) {
+        auto parsed = nlohmann::ordered_json::parse(input, nullptr, false);
+        if (parsed.is_object()) config = std::move(parsed);
+    }
+    config["recordingIndicatorPosition"] = configuration::recordingIndicatorPositionName(position);
+    std::ofstream output(kLayoutPreferencesPath, std::ios::trunc);
+    if (output) {
+        output << config.dump(2);
+    }
 }
 
 ReplayEditor& ReplayEditor::getInstance() {
@@ -283,6 +307,7 @@ void ReplayEditor::loadLayoutPreferences() {
             replayConfig.disableServerResourcePacks =
                 readBool(config, "disableServerResourcePacks", replayConfig.disableServerResourcePacks);
             applyIgnoredCustomPacketsPreference(config);
+            applyRecordingIndicatorPreference(config);
 
             auto const hud = config.find("hud");
             if (hud != config.end() && hud->is_object()) {
@@ -363,6 +388,8 @@ void ReplayEditor::saveLayoutPreferences() const {
         {"trackListWidthRatio",         mTimelinePanel.trackListWidthRatio()                                 },
         {"disableServerResourcePacks",  Playback::getInstance().getConfig().replay.disableServerResourcePacks},
         {"ignoredCustomPackets",        Playback::getInstance().getConfig().replay.ignoredCustomPackets      },
+        {"recordingIndicatorPosition",
+         std::string(configuration::recordingIndicatorPositionName(screen::recordingIndicatorPosition()))    },
         {"hud",                         std::move(hud)                                                       },
         {"previewAudio",                std::move(previewAudio)                                              },
         {"timelineViews",               std::move(timelineViews)                                             }
