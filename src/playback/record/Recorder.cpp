@@ -108,6 +108,7 @@
 #include "mc/world/item/MapItem.h"
 #include "mc/world/item/SaveContextFactory.h"
 #include "mc/world/level/BlockPalette.h"
+#include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/block/BedrockBlockNames.h"
 #include "mc/world/level/block/Block.h"
@@ -2084,14 +2085,25 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         static_cast<SetTimePacket&>(*timePacket).mTime = level.getTime();
         appendEntityPacket(*timePacket);
 
+        auto const& levelData = level.getLevelData();
+
         if (auto rulesPacket = MinecraftPackets::createPacket(MinecraftPacketIds::GameRulesChanged)) {
             auto&       rulesOut  = static_cast<GameRulesChangedPacket&>(*rulesPacket);
             auto const& gameRules = level.getGameRules();
             auto const& rulesVec  = *gameRules.mGameRules;
+            // Always Day keeps the raw dodaylightcycle rule true even while world time is frozen.
+            // The 26.10 SDK exposes neither LevelData::getDaylightCycle() nor GameRule::setBool().
+            bool const daylightLocked = levelData.isAlwaysDay();
             for (auto const index :
                  {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
                 if (auto const idx = static_cast<size_t>(index); idx < rulesVec.size()) {
-                    rulesOut.mRuleData->mRules->push_back(rulesVec[idx]);
+                    if (index == GameRules::GameRulesIndex::DoDaylightCycle && daylightLocked) {
+                        GameRule lockedRule = rulesVec[idx];
+                        if (lockedRule.mType == GameRule::Type::Bool) lockedRule.mValue->emplace<bool>(false);
+                        rulesOut.mRuleData->mRules->push_back(std::move(lockedRule));
+                    } else {
+                        rulesOut.mRuleData->mRules->push_back(rulesVec[idx]);
+                    }
                 }
             }
             if (!rulesOut.mRuleData->mRules->empty()) appendEntityPacket(*rulesPacket);
@@ -2120,7 +2132,6 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             appendEntityPacket(*packet);
             return true;
         };
-        auto const& levelData = level.getLevelData();
         if (!appendWeatherEvent(
                 levelData.mRainLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartRaining
                                             : SharedTypes::Legacy::LevelEvent::StopRaining

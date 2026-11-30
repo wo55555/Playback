@@ -1026,22 +1026,27 @@ bool ReplaySession::start(std::filesystem::path filePath) {
         prepareRecordedItemRegistry(configurationPackets);
         auto const& context = mSnapshotContexts.front();
 
-        mRecordedDoDaylightCycle = true;
-        mRecordedDoWeatherCycle  = true;
-        mRecordedRainLevel       = 0.0f;
-        mRecordedLightningLevel  = 0.0f;
+        mStartGameDaylightLocked        = false;
+        mInitialRecordedDoDaylightCycle = true;
+        mRecordedDoDaylightCycle        = true;
+        mRecordedDoWeatherCycle         = true;
+        mRecordedRainLevel              = 0.0f;
+        mRecordedLightningLevel         = 0.0f;
         if (mReplayStartGame) {
             auto const&         recordedSettings = *mReplayStartGame->mSettings;
             DaylightCycle const recordedCycle    = recordedSettings.mDaylightCycle;
-            if (recordedCycle == DaylightCycle::AlwaysDay || recordedCycle == DaylightCycle::LockTime) {
-                mRecordedDoDaylightCycle = false;
+            mStartGameDaylightLocked =
+                recordedCycle == DaylightCycle::AlwaysDay || recordedCycle == DaylightCycle::LockTime;
+            if (mStartGameDaylightLocked) {
+                mInitialRecordedDoDaylightCycle = false;
             } else {
-                mRecordedDoDaylightCycle = recordedSettings.mGameRules->getBool(
+                mInitialRecordedDoDaylightCycle = recordedSettings.mGameRules->getBool(
                     GameRuleId{static_cast<int>(GameRules::GameRulesIndex::DoDaylightCycle)},
                     true
                 );
             }
-            mRecordedDoWeatherCycle = recordedSettings.mGameRules->getBool(
+            mRecordedDoDaylightCycle = mInitialRecordedDoDaylightCycle;
+            mRecordedDoWeatherCycle  = recordedSettings.mGameRules->getBool(
                 GameRuleId{static_cast<int>(GameRules::GameRulesIndex::DoWeatherCycle)},
                 true
             );
@@ -1183,8 +1188,10 @@ void ReplaySession::clearReplayData() {
     mLastObserverServerSyncChunk.reset();
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mReplayTime.reset();
-    mRecordedDoDaylightCycle = true;
-    mRecordedDoWeatherCycle  = true;
+    mRecordedDoDaylightCycle        = true;
+    mInitialRecordedDoDaylightCycle = true;
+    mStartGameDaylightLocked        = false;
+    mRecordedDoWeatherCycle         = true;
     mRecordedRainLevel       = 0.0f;
     mRecordedLightningLevel  = 0.0f;
     mTimeOfDayOverride.reset();
@@ -2569,22 +2576,27 @@ void ReplaySession::setWeatherOverride(visuals::ReplayWeatherMode mode) noexcept
 void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
     if (!mActive) return;
 
-    int const recordedWhole = mReplayTime.value_or(0);
-    int const effectiveInt  = mTimeOfDayOverride ? static_cast<int>(std::floor(*mTimeOfDayOverride)) : recordedWhole;
-
     if (mReplayPlayer && (mReplayTime || mTimeOfDayOverride)) {
+        int const effectiveInt =
+            mTimeOfDayOverride ? static_cast<int>(std::floor(*mTimeOfDayOverride)) : *mReplayTime;
         auto& level = mReplayPlayer->getLevel();
         if (level.getTime() != effectiveInt) level.setTime(effectiveInt);
     }
 
-    float partial = 0.0f;
-    if (partialTickOverride.has_value()) {
-        partial = *partialTickOverride;
-    } else if (!mIsPaused && mSeekTargetTick < 0 && mRecordedDoDaylightCycle) {
-        if (auto const sample = getEntityRenderSampleTime()) partial = sample->partialTick();
+    if (mReplayTime) {
+        bool const daylightRunning =
+            mRecordedDoDaylightCycle
+            && (partialTickOverride.has_value() ? (mSeekTargetTick < 0) : (!mIsPaused && mSeekTargetTick < 0));
+        float partial = 0.0f;
+        if (daylightRunning) {
+            if (partialTickOverride.has_value()) {
+                partial = *partialTickOverride;
+            } else if (auto const sample = getEntityRenderSampleTime()) {
+                partial = sample->partialTick();
+            }
+        }
+        visuals::setReplayWorldTimeState(*mReplayTime, daylightRunning, partial);
     }
-
-    visuals::setReplayWorldTimeState(recordedWhole, mRecordedDoDaylightCycle, partial);
     visuals::setReplayWorldTimeOverride(mTimeOfDayOverride);
     visuals::setReplayWeatherOverride(mWeatherOverride);
 
@@ -4404,6 +4416,7 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     clearSeekChunkDeferral();
     mPendingSnapshotLocalPlayer.reset();
     mPendingSnapshotGamePackets.clear();
+    mRecordedDoDaylightCycle = mInitialRecordedDoDaylightCycle;
     if (!clearRecordedEntities()) {
         mReplayFailed = true;
         return;
@@ -6310,7 +6323,8 @@ void ReplaySession::handleGamePacket(PlaybackBuffer& data) {
     }
 
     if (mIsProcessingSnapshot) {
-        if (packetId == MinecraftPacketIds::DimensionDataPacket || packetId == MinecraftPacketIds::SetTime) {
+        if (packetId == MinecraftPacketIds::DimensionDataPacket || packetId == MinecraftPacketIds::SetTime
+            || packetId == MinecraftPacketIds::GameRulesChanged) {
             if (!applyGamePacket(packetId, payload)) mReplayFailed = true;
             return;
         }
@@ -7078,7 +7092,14 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         bool        hasTimeOrWeatherRule = false;
         for (auto const& rule : rules) {
             if (equalsIgnoreCase(*rule.mName, "dodaylightcycle")) {
-                if (rule.mType == GameRule::Type::Bool) mRecordedDoDaylightCycle = rule.getBool();
+                if (rule.mType == GameRule::Type::Bool) {
+                    bool const nextValue = rule.getBool();
+                    // Earlier recordings emitted raw dodaylightcycle=true in snapshots for Always Day worlds.
+                    if (!(nextValue && mStartGameDaylightLocked
+                          && (mIsProcessingSnapshot || mChunkInjectionPending))) {
+                        mRecordedDoDaylightCycle = nextValue;
+                    }
+                }
                 hasTimeOrWeatherRule = true;
             } else if (equalsIgnoreCase(*rule.mName, "doweathercycle")) {
                 if (rule.mType == GameRule::Type::Bool) mRecordedDoWeatherCycle = rule.getBool();
