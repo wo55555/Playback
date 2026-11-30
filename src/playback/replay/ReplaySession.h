@@ -273,6 +273,8 @@ private:
     std::atomic<uint64_t>                       mObserverServerSyncSequence{0};
     std::optional<int>                          mReplayTime;
     bool                                        mRecordedDoDaylightCycle{true};
+    bool                                        mInitialRecordedDoDaylightCycle{true};
+    bool                                        mStartGameDaylightLocked{false};
     bool                                        mRecordedDoWeatherCycle{true};
     float                                       mRecordedRainLevel{0.0f};
     float                                       mRecordedLightningLevel{0.0f};
