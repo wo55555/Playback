@@ -6,8 +6,6 @@
 
 #include "mc/network/MinecraftPacketIds.h"
 
-#include <array>
-#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <shared_mutex>
@@ -17,81 +15,6 @@ namespace playback::packet {
 
 namespace {
 
-struct PacketLifecycleEntry {
-    MinecraftPacketIds       packetId;
-    PacketLifecycleSemantics semantics;
-};
-
-// Unlisted packet IDs are ordinary timeline packets. The table only describes lifecycle exceptions.
-constexpr auto PacketLifecycleTable = std::to_array<PacketLifecycleEntry>({
-    {MinecraftPacketIds::MoveAbsoluteActor,                       {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::MoveDeltaActor,                          {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::MovePlayer,                              {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::NetworkChunkPublisherUpdate,             {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::ChunkRadiusUpdated,                      {PacketLifecycle::Ignore}                        },
-    // The recording player's own movement authority: in a replay the local player is the free camera, which an input
-    // lock (/inputpermission, cutscene add-ons), camera command, or game-mode override would freeze or break.
-    {MinecraftPacketIds::PlayerClientInputPermissions,            {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::CorrectPlayerMovePredictionPacket,       {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::ServerPlayerPostMovePosition,            {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::CameraInstruction,                       {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::CameraAimAssist,                         {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::ClientCameraAimAssist,                   {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::ClientboundControlSchemeSetPacket,       {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::SetPlayerGameType,                       {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::SetDefaultGameType,                      {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::PlayerVideoCapturePacket,                {PacketLifecycle::Ignore}                        },
-    // Session transitions and screens the server opens for the recording player to answer. A replay can neither answer
-    // nor close them, and an open one keeps the input from the free camera. Forms are previewed instead, with the close
-    // the recorder adds.
-    {MinecraftPacketIds::Disconnect,                              {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::Transfer,                                {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::ShowCredits,                             {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::CodeBuilderPacket,                       {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::ServerSettingsResponse,                  {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::ClientboundDataDrivenUIShowScreen,       {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::ClientboundDataDrivenUICloseScreen,      {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::NpcDialoguePacket,                       {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::OpenSign,                                {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::ShowStoreOffer,                          {PacketLifecycle::Ignore}                        },
-    {MinecraftPacketIds::ShowProfile,                             {PacketLifecycle::Ignore}                        },
-
-    {MinecraftPacketIds::ResourcePacksInfo,                       {PacketLifecycle::PreWorldHandshake, false, true}},
-    {MinecraftPacketIds::ResourcePackStack,                       {PacketLifecycle::PreWorldHandshake}             },
-    // Recorded for mBlockProperties; the local world keeps its own StartGame, so this is stored and never replayed.
-    {MinecraftPacketIds::StartGame,                               {PacketLifecycle::PreWorldHandshake}             },
-
-    {MinecraftPacketIds::AvailableActorIDList,                    {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::BiomeDefinitionList,                     {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::CreativeContent,                         {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::AvailableCommands,
-     {PacketLifecycle::SnapshotLatest, true, false, MinecraftPacketIds::UpdateSoftEnum}                            },
-    {MinecraftPacketIds::ItemRegistryPacket,                      {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::DimensionDataPacket,                     {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::FeatureRegistryPacket,                   {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::CameraPresets,                           {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::CompressedBiomeDefinitionListDeprecated, {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::TrimData,                                {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::VoxelShapesPacket,                       {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::CameraSpline,                            {PacketLifecycle::SnapshotLatest}                },
-    {MinecraftPacketIds::CameraAimAssistActorPriority,            {PacketLifecycle::SnapshotLatest}                },
-
-    {MinecraftPacketIds::SyncActorProperty,                       {PacketLifecycle::SnapshotSequence}              },
-    {MinecraftPacketIds::CraftingData,                            {PacketLifecycle::SnapshotSequence}              },
-    {MinecraftPacketIds::UpdateSoftEnum,                          {PacketLifecycle::SnapshotSequence}              },
-    {MinecraftPacketIds::CameraAimAssistPresets,                  {PacketLifecycle::SnapshotSequence}              },
-});
-
-consteval bool hasUniquePacketIds() {
-    for (std::size_t left = 0; left < PacketLifecycleTable.size(); ++left) {
-        for (std::size_t right = left + 1; right < PacketLifecycleTable.size(); ++right) {
-            if (PacketLifecycleTable[left].packetId == PacketLifecycleTable[right].packetId) return false;
-        }
-    }
-    return true;
-}
-
-static_assert(hasUniquePacketIds(), "Packet lifecycle table contains duplicate packet IDs");
 static_assert(hashCustomPacketId("levilamina:register", 0) == ll::hash_utils::doHash("levilamina:register"));
 static_assert(
     hashCustomPacketId("compat:test", 3)
@@ -111,10 +34,73 @@ IgnoredCustomPacketState& ignoredCustomPacketState() {
 } // namespace
 
 PacketLifecycleSemantics describePacketLifecycle(MinecraftPacketIds packetId) {
-    for (auto const& entry : PacketLifecycleTable) {
-        if (entry.packetId == packetId) return entry.semantics;
+    switch (packetId) {
+    case MinecraftPacketIds::MoveAbsoluteActor:
+    case MinecraftPacketIds::MoveDeltaActor:
+    case MinecraftPacketIds::MovePlayer:
+    case MinecraftPacketIds::NetworkChunkPublisherUpdate:
+    case MinecraftPacketIds::ChunkRadiusUpdated:
+    // The recording player's own movement authority: in a replay the local player is the free camera, which an input
+    // lock (/inputpermission, cutscene add-ons), camera command, or game-mode override would freeze or break.
+    case MinecraftPacketIds::PlayerClientInputPermissions:
+    case MinecraftPacketIds::CorrectPlayerMovePredictionPacket:
+    case MinecraftPacketIds::ServerPlayerPostMovePosition:
+    case MinecraftPacketIds::CameraInstruction:
+    case MinecraftPacketIds::CameraAimAssist:
+    case MinecraftPacketIds::ClientCameraAimAssist:
+    case MinecraftPacketIds::ClientboundControlSchemeSetPacket:
+    case MinecraftPacketIds::SetPlayerGameType:
+    case MinecraftPacketIds::SetDefaultGameType:
+    case MinecraftPacketIds::PlayerVideoCapturePacket:
+    // Session transitions and screens the server opens for the recording player to answer. A replay can neither answer
+    // nor close them, and an open one keeps the input from the free camera. Forms are previewed instead, with the close
+    // the recorder adds.
+    case MinecraftPacketIds::Disconnect:
+    case MinecraftPacketIds::Transfer:
+    case MinecraftPacketIds::ShowCredits:
+    case MinecraftPacketIds::CodeBuilderPacket:
+    case MinecraftPacketIds::ServerSettingsResponse:
+    case MinecraftPacketIds::ClientboundDataDrivenUIShowScreen:
+    case MinecraftPacketIds::ClientboundDataDrivenUICloseScreen:
+    case MinecraftPacketIds::NpcDialoguePacket:
+    case MinecraftPacketIds::OpenSign:
+    case MinecraftPacketIds::ShowStoreOffer:
+    case MinecraftPacketIds::ShowProfile:
+        return {PacketLifecycle::Ignore};
+
+    case MinecraftPacketIds::ResourcePacksInfo:
+        return {PacketLifecycle::PreWorldHandshake, false, true};
+    case MinecraftPacketIds::ResourcePackStack:
+    // Recorded for mBlockProperties; the local world keeps its own StartGame, so this is stored and never replayed.
+    case MinecraftPacketIds::StartGame:
+        return {PacketLifecycle::PreWorldHandshake};
+
+    case MinecraftPacketIds::AvailableCommands:
+        return {PacketLifecycle::SnapshotLatest, true, false, MinecraftPacketIds::UpdateSoftEnum};
+    case MinecraftPacketIds::AvailableActorIDList:
+    case MinecraftPacketIds::BiomeDefinitionList:
+    case MinecraftPacketIds::CreativeContent:
+    case MinecraftPacketIds::ItemRegistryPacket:
+    case MinecraftPacketIds::DimensionDataPacket:
+    case MinecraftPacketIds::FeatureRegistryPacket:
+    case MinecraftPacketIds::CameraPresets:
+    case MinecraftPacketIds::CompressedBiomeDefinitionListDeprecated:
+    case MinecraftPacketIds::TrimData:
+    case MinecraftPacketIds::VoxelShapesPacket:
+    case MinecraftPacketIds::CameraSpline:
+    case MinecraftPacketIds::CameraAimAssistActorPriority:
+        return {PacketLifecycle::SnapshotLatest};
+
+    case MinecraftPacketIds::SyncActorProperty:
+    case MinecraftPacketIds::CraftingData:
+    case MinecraftPacketIds::UpdateSoftEnum:
+    case MinecraftPacketIds::CameraAimAssistPresets:
+        return {PacketLifecycle::SnapshotSequence};
+
+    default:
+        // Unlisted packet IDs are ordinary timeline packets. The switch only describes lifecycle exceptions.
+        return {};
     }
-    return {};
 }
 
 bool isLeviLaminaRegisterPacket(std::string_view payload) noexcept {

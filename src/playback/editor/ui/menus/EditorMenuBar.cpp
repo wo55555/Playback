@@ -267,15 +267,15 @@ void trailingText(char const* text, float rightEdge) {
 }
 
 // Slim bar showing the chosen range against the whole replay, with the playhead marked.
-// Returns the clicked/scrubbed tick when the user interacts with the bar.
-std::optional<int> rangePreview(int start, int end, int current, int total, float width) {
-    float const  h     = 6.0f * metrics::scale();
-    float const  w     = std::max(1.0f, width);
-    float const  slotH = ImGui::GetFrameHeight();
-    ImVec2 const slot  = ImGui::GetCursorScreenPos();
-    ImGui::InvisibleButton("##export-range-bar", {w, slotH});
-    bool const hovered = ImGui::IsItemHovered();
-    bool const active  = ImGui::IsItemActive();
+// Returns the tick committed when a click or drag ends, while updating `dragTick` locally during scrubbing.
+std::optional<int> rangePreview(int start, int end, int current, int total, float width, int& dragTick) {
+    float const  h       = 6.0f * metrics::scale();
+    float const  w       = std::max(1.0f, width);
+    float const  slotH   = ImGui::GetFrameHeight();
+    ImVec2 const slot    = ImGui::GetCursorScreenPos();
+    bool const   pressed = ImGui::InvisibleButton("##export-range-bar", {w, slotH});
+    bool const   hovered = ImGui::IsItemHovered();
+    bool const   active  = ImGui::IsItemActive();
     if (hovered && total > 0) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     widgets::itemTooltip("playback.refactorEditor.export.rangePreviewHint"_tr().c_str());
 
@@ -283,18 +283,39 @@ std::optional<int> rangePreview(int start, int end, int current, int total, floa
     ImVec2 const min{slot.x, slot.y + (slotH - h) * 0.5f};
     auto*        drawList = ImGui::GetWindowDrawList();
     drawList->AddRectFilled(min, {min.x + w, min.y + h}, theme::kInputBg, h * 0.5f);
-    if (total <= 0) return std::nullopt;
+    if (total <= 0) {
+        dragTick = -1;
+        return std::nullopt;
+    }
+
+    auto const tickFromMouse = [&]() {
+        float const t = std::clamp((ImGui::GetMousePos().x - min.x) / w, 0.0f, 1.0f);
+        return std::clamp(static_cast<int>(std::lround(t * static_cast<float>(total))), 0, total);
+    };
+
+    std::optional<int> committedTick;
+    if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        dragTick = tickFromMouse();
+    }
+    if (ImGui::IsItemDeactivated()) {
+        if (dragTick >= 0 && !ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            committedTick = dragTick;
+        }
+        dragTick = -1;
+    } else if (pressed && dragTick < 0 && !ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        committedTick = tickFromMouse();
+    } else if (!active && dragTick >= 0) {
+        dragTick = -1;
+    }
+
     auto const at = [&](int tick) {
         return min.x + w * static_cast<float>(std::clamp(tick, 0, total)) / static_cast<float>(total);
     };
     if (end > start) drawList->AddRectFilled({at(start), min.y}, {at(end), min.y + h}, theme::kAccent, h * 0.5f);
-    float const px = at(current);
+    int const   displayTick = dragTick >= 0 ? dragTick : current;
+    float const px          = at(displayTick);
     drawList->AddLine({px, min.y - 2.0f}, {px, min.y + h + 2.0f}, theme::kPlayhead, 2.0f);
-    if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        float const t = std::clamp((ImGui::GetMousePos().x - min.x) / w, 0.0f, 1.0f);
-        return std::clamp(static_cast<int>(std::lround(t * static_cast<float>(total))), 0, total);
-    }
-    return std::nullopt;
+    return committedTick;
 }
 
 void shortcutRow(std::string const& keys, std::string const& description) {
@@ -428,6 +449,7 @@ void EditorMenuBar::openExportDialog(int totalTicks, bool ffmpegAvailable, int e
     mExportTab            = 0;
     mExportBodyHeight     = 0.0f;
     mExportBodyScrollable = false;
+    mRangePreviewDragTick = -1;
     mExportDialogOpen     = true;
 }
 
@@ -883,7 +905,10 @@ void EditorMenuBar::drawExportDialog(PanelContext const& ctx) {
     auto const  exportActive = exporting::isExportActive(state.exportStatus.state);
 
     if (mExportDialogOpen) ImGui::OpenPopup("##ExportVideo");
-    if (!ImGui::IsPopupOpen("##ExportVideo")) return;
+    if (!ImGui::IsPopupOpen("##ExportVideo")) {
+        mRangePreviewDragTick = -1;
+        return;
+    }
 
     ImGuiStyle const& style          = ImGui::GetStyle();
     ImVec2 const      exportWorkSize = ImGui::GetMainViewport()->WorkSize;
@@ -1090,6 +1115,10 @@ void EditorMenuBar::drawExportDialog(PanelContext const& ctx) {
         // Known a frame late, which only delays the scrollbar grab appearing by that frame.
         mExportBodyScrollable = ImGui::GetScrollMaxY() > 0.0f;
 
+        if (mExportTab != TabGeneral
+            || mExportRangeMode != static_cast<int>(exporting::ExportRangeMode::SequenceInOut)) {
+            mRangePreviewDragTick = -1;
+        }
         if (mExportTab == TabGeneral) {
             sectionHeader("playback.refactorEditor.export.output"_tr().c_str(), 6.0f);
             if (beginPropertyTable("##export-output", labelWidth)) {
@@ -1306,7 +1335,8 @@ void EditorMenuBar::drawExportDialog(PanelContext const& ctx) {
                             mExportEndTick,
                             state.currentTick,
                             maximumReplayTick,
-                            valueWidth - frameH - style.ItemSpacing.x
+                            valueWidth - frameH - style.ItemSpacing.x,
+                            mRangePreviewDragTick
                         )) {
                         ctx.commands.seekTo(*seekTick);
                     }
@@ -1949,7 +1979,8 @@ void EditorMenuBar::drawExportDialog(PanelContext const& ctx) {
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonHover);
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonActive);
         auto const closeDialog = [&] {
-            mExportDialogOpen = false;
+            mRangePreviewDragTick = -1;
+            mExportDialogOpen     = false;
             ImGui::CloseCurrentPopup();
         };
         if (ImGui::Button(cancelLabel.c_str(), {cancelWidth, buttonH})) {
@@ -1976,7 +2007,10 @@ void EditorMenuBar::drawExportDialog(PanelContext const& ctx) {
             closeDialog();
         }
         ImGui::EndPopup();
+    } else {
+        mRangePreviewDragTick = -1;
     }
+    if (!mExportDialogOpen) mRangePreviewDragTick = -1;
 }
 
 } // namespace playback::editor::ui
