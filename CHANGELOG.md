@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Suspended background world simulation on the local replay world's integrated server after joining while preserving login, dimension changes, observer chunk tracking, and clean world exit.
+- Significantly sped up backward and timeline seeking while coalescing rapid arrow-key jumps, timeline ruler scrubbing, and export range bar drags to avoid redundant world reloads and playback hitches.
 
 ### Removed
 
