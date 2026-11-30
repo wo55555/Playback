@@ -35,8 +35,11 @@ constexpr std::string_view kButtonToggle = "button.playback_record_toggle";
 constexpr std::string_view kButtonFinish = "button.playback_record_finish";
 constexpr std::string_view kButtonCancel = "button.playback_record_cancel";
 
-std::atomic_bool gIndicatorEnabled{true};
-int64_t          gLastHudSignature = -1;
+std::atomic<uint8_t> gIndicatorPosition{static_cast<uint8_t>(configuration::RecordingIndicatorPosition::TopRight)};
+std::atomic<uint8_t> gLastVisibleIndicatorPosition{
+    static_cast<uint8_t>(configuration::RecordingIndicatorPosition::TopRight)
+};
+int64_t gLastHudSignature = -1;
 
 enum class RecordUiState : int { Hidden, Idle, Recording, Paused };
 
@@ -56,7 +59,7 @@ RecordUiState recordUiState() {
 
 bool indicatorVisible() {
     auto const state = recordUiState();
-    return gIndicatorEnabled.load(std::memory_order_relaxed)
+    return recordingIndicatorPosition() != configuration::RecordingIndicatorPosition::Hidden
         && (state == RecordUiState::Recording || state == RecordUiState::Paused)
         && !record::Recorder::getInstance().isThumbnailPending();
 }
@@ -72,7 +75,8 @@ std::string formatRecordedTime() {
 
 int64_t hudSignature() {
     if (!indicatorVisible()) return 0;
-    return int64_t{recordedSeconds()} * 4 + static_cast<int>(recordUiState());
+    return int64_t{recordedSeconds()} * 16 + static_cast<int>(recordUiState()) * 4
+         + static_cast<int>(recordingIndicatorPosition());
 }
 
 // Mirrors the vanilla "return to game" handler, which leaves the screen and then requests Exit.
@@ -159,6 +163,22 @@ void registerHudIndicator(HudScreenController& ctrl) {
         [] { return true; }
     );
     ctrl.bindBool(
+        StringHash("#playback_record_indicator_top_right_visible"),
+        [] {
+            return indicatorVisible()
+                && recordingIndicatorPosition() == configuration::RecordingIndicatorPosition::TopRight;
+        },
+        [] { return true; }
+    );
+    ctrl.bindBool(
+        StringHash("#playback_record_indicator_top_left_visible"),
+        [] {
+            return indicatorVisible()
+                && recordingIndicatorPosition() == configuration::RecordingIndicatorPosition::TopLeft;
+        },
+        [] { return true; }
+    );
+    ctrl.bindBool(
         StringHash("#playback_record_is_recording"),
         [] { return recordUiState() == RecordUiState::Recording; },
         [] { return true; }
@@ -241,8 +261,36 @@ void hookRecordControls(bool enable) {
     gLastHudSignature = -1;
 }
 
-void setRecordingIndicatorEnabled(bool enabled) { gIndicatorEnabled.store(enabled, std::memory_order_relaxed); }
+void setRecordingIndicatorPosition(configuration::RecordingIndicatorPosition position) {
+    auto const raw = static_cast<uint8_t>(position);
+    gIndicatorPosition.store(raw, std::memory_order_relaxed);
+    if (position != configuration::RecordingIndicatorPosition::Hidden) {
+        gLastVisibleIndicatorPosition.store(raw, std::memory_order_relaxed);
+    }
+    Playback::getInstance().getConfig().record.indicatorPosition = position;
+}
 
-bool isRecordingIndicatorEnabled() { return gIndicatorEnabled.load(std::memory_order_relaxed); }
+configuration::RecordingIndicatorPosition recordingIndicatorPosition() {
+    return static_cast<configuration::RecordingIndicatorPosition>(gIndicatorPosition.load(std::memory_order_relaxed));
+}
+
+void setRecordingIndicatorEnabled(bool enabled) {
+    if (enabled) {
+        auto const fallback = static_cast<configuration::RecordingIndicatorPosition>(
+            gLastVisibleIndicatorPosition.load(std::memory_order_relaxed)
+        );
+        setRecordingIndicatorPosition(
+            fallback == configuration::RecordingIndicatorPosition::Hidden
+                ? configuration::RecordingIndicatorPosition::TopRight
+                : fallback
+        );
+        return;
+    }
+    setRecordingIndicatorPosition(configuration::RecordingIndicatorPosition::Hidden);
+}
+
+bool isRecordingIndicatorEnabled() {
+    return recordingIndicatorPosition() != configuration::RecordingIndicatorPosition::Hidden;
+}
 
 } // namespace playback::screen
