@@ -13,6 +13,8 @@
                 "rate": "第一人称视角录制频率：每秒 {} 次（20 = 仅每 tick）",
                 "rateSet": "第一人称视角录制频率已设为每秒 {} 次，下次开始录制时生效",
                 "indicatorShown": "已显示录制指示器",
+                "indicatorTopRight": "录制指示器位置已设为右上角",
+                "indicatorTopLeft": "录制指示器位置已设为左上角",
                 "indicatorHidden": "已隐藏录制指示器"
             }
         },
@@ -23,6 +25,11 @@
             "stop": "结束录制",
             "recording": "录制中",
             "paused": "已暂停",
+            "indicatorPosition": "录制状态显示",
+            "indicatorTopRight": "右上角",
+            "indicatorTopLeft": "左上角",
+            "indicatorHidden": "隐藏",
+            "indicatorPositionHint": "设置录制时 HUD 录制状态指示器的显示位置或将其隐藏。",
             "dialog": {
                 "confirmCancelTitle": "放弃录制？",
                 "confirmCancelMessage": "当前录制内容将被永久删除。",

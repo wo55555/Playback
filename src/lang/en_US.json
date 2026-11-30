@@ -13,6 +13,8 @@
                 "rate": "First-person view recording rate: {} per second (20 = per tick only)",
                 "rateSet": "First-person view recording rate set to {} per second; applies to the next recording",
                 "indicatorShown": "Recording indicator shown",
+                "indicatorTopRight": "Recording indicator set to top right",
+                "indicatorTopLeft": "Recording indicator set to top left",
                 "indicatorHidden": "Recording indicator hidden"
             }
         },
@@ -23,6 +25,11 @@
             "stop": "Finish Recording",
             "recording": "REC",
             "paused": "Paused",
+            "indicatorPosition": "Recording Indicator",
+            "indicatorTopRight": "Top Right",
+            "indicatorTopLeft": "Top Left",
+            "indicatorHidden": "Hidden",
+            "indicatorPositionHint": "Choose where the HUD recording indicator appears while recording, or hide it.",
             "dialog": {
                 "confirmCancelTitle": "Discard Recording?",
                 "confirmCancelMessage": "The current recording will be permanently deleted.",

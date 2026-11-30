@@ -2,6 +2,7 @@
 
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/editor/ui/EditorTheme.h"
+#include "playback/editor/ui/ReplayEditor.h"
 #include "playback/editor/ui/components/PlayerPicker.h"
 #include "playback/editor/ui/components/PropertyControls.h"
 #include "playback/editor/ui/components/Widgets.h"
@@ -11,6 +12,7 @@
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
+#include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/ShellUtils.h"
 
@@ -5792,6 +5794,47 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
             )) {
             ctx.submitAction({EditorActionType::ReloadReplayAtCurrentTick});
         }
+        property::endCard();
+    }
+
+    if (property::beginCard(
+            "##card-settings-record-indicator",
+            "playback.recordControls.indicatorPosition"_tr().c_str()
+        )) {
+        using IndicatorPos = configuration::RecordingIndicatorPosition;
+        struct Option {
+            IndicatorPos pos;
+            std::string  label;
+        };
+        float const        scale   = metrics::scale();
+        IndicatorPos const current = screen::recordingIndicatorPosition();
+        std::array const   options{
+            Option{IndicatorPos::TopRight, "playback.recordControls.indicatorTopRight"_tr()},
+            Option{IndicatorPos::TopLeft,  "playback.recordControls.indicatorTopLeft"_tr() },
+            Option{IndicatorPos::Hidden,   "playback.recordControls.indicatorHidden"_tr()  },
+        };
+        float const gap    = 4.0f * scale;
+        float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        float const cellW  = (availW - gap * 2.0f) / 3.0f;
+        bool        fits3  = true;
+        for (auto const& entry : options) {
+            if (ImGui::CalcTextSize(entry.label.c_str()).x + 12.0f * scale > cellW) {
+                fits3 = false;
+                break;
+            }
+        }
+        for (size_t i = 0; i < options.size(); ++i) {
+            auto const& entry = options[i];
+            if (fits3 && i > 0) ImGui::SameLine(0.0f, gap);
+            float const w = !fits3 ? -1.0f : (i == options.size() - 1 ? -1.0f : std::floor(cellW));
+            ImGui::PushID(static_cast<int>(entry.pos));
+            if (property::choiceChip(entry.label.c_str(), current == entry.pos, w, theme::kTextDim)) {
+                screen::setRecordingIndicatorPosition(entry.pos);
+                saveRecordingIndicatorPreference(entry.pos);
+            }
+            ImGui::PopID();
+        }
+        drawWrappedHint("playback.recordControls.indicatorPositionHint"_tr());
         property::endCard();
     }
 }
