@@ -93,6 +93,17 @@ public:
         mBuffer.clear();
         mReadPointer = 0;
     }
+
+    void resetFromSlice(char const* ptr, size_t size) {
+        if (size == 0) {
+            mBuffer.clear();
+        } else {
+            mBuffer.assign(ptr, size);
+        }
+        mView          = mBuffer;
+        mReadPointer   = 0;
+        mHasOverflowed = false;
+    }
 };
 
 void writeSnapshotContext(PlaybackBuffer& buffer, PlaybackSnapshotContext const& context);
@@ -138,13 +149,17 @@ class ReplayReader {
 private:
     std::string    mBuffer;
     PlaybackBuffer mStream{mBuffer};
-    uint32_t       mSnapshotSize   = 0;
-    uint64_t       mSnapshotOffset = 0;
-    uint64_t       mActionsOffset  = 0;
+    PlaybackBuffer mActionBuffer;
+    bool           mActionBufferInUse = false;
+    uint32_t       mSnapshotSize      = 0;
+    uint64_t       mSnapshotOffset    = 0;
+    uint64_t       mActionsOffset     = 0;
 
     std::string mLastActionName;
 
     std::unordered_map<int32_t, Action*> mActionMap;
+
+    void dispatchAction(Action& action, ReplaySession& session, uint32_t dataSize);
 
 public:
     explicit ReplayReader(std::string_view data);

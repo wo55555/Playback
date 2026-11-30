@@ -218,6 +218,24 @@ private:
     bool mSeekWindowEntered{};
     bool mSeekTickResuming{};
 
+    struct DeferredSeekEntityMove {
+        ::Vec3  position{};
+        ::Vec2  rotation{};
+        float   headYaw{};
+        float   bodyYaw{};
+        bool    onGround{};
+        bool    hasRawBytes{};
+        bool    requirePlayer{};
+        bool    requireNonPlayer{};
+        uint8_t rawHeader{};
+        uint8_t rawRotX{};
+        uint8_t rawRotY{};
+        uint8_t rawHeadRotY{};
+        uint8_t rawBodyRotY{};
+    };
+    std::unordered_map<ActorUniqueID, DeferredSeekEntityMove> mDeferredSeekEntityMoves;
+    bool                                                      mSeekBulkCatchUpDirty{};
+
     std::atomic<bool>                    mStopRequested{false};
     std::atomic<int>                     mRequestedSeekTick{-1};
     int                                  mSeekTargetTick{-1};
@@ -311,6 +329,22 @@ private:
     std::vector<PlaybackSnapshotContext>                        mSnapshotContexts;
     std::vector<int>                                            mDimensionTransitionTicks;
     std::vector<std::string>                                    mChunkPackets;
+    struct SubChunkEntryMeta {
+        ChunkPos column;
+        int      subChunk{};
+        bool     successful{};
+    };
+    struct ChunkPacketMeta {
+        bool                           initialized{};
+        bool                           isLevelChunk{};
+        bool                           cacheEnabled{};
+        bool                           clientNeedsToRequestSubchunks{};
+        DimensionType                  dimensionId{};
+        ChunkPos                       pos;
+        size_t                         totalSubChunkEntries{};
+        std::vector<SubChunkEntryMeta> subChunkEntries;
+    };
+    std::vector<ChunkPacketMeta>                                mChunkPacketMetaCache;
     std::unordered_map<size_t, std::vector<int>>                mInlineLevelChunkPacketIndices;
     std::unordered_map<size_t, std::vector<int>>                mInlineSubChunkPacketIndices;
     std::mutex                                                  mPendingLevelChunksMutex;
@@ -333,9 +367,14 @@ private:
     std::vector<std::pair<MinecraftPacketIds, std::string>>     mPendingSnapshotGamePackets;
     std::unordered_map<int32_t, std::string>                    mAppliedConfigurationPackets;
     std::unordered_set<int32_t>                                 mUnknownConfigurationPackets;
+    std::optional<size_t>                                       mAppliedSnapshotConfigReaderIndex;
+    bool                                                        mSnapshotConfigDirty{true};
+    bool                                                        mSkipCurrentSnapshotConfigPackets{};
+    bool                                                        mFlushingSnapshotGamePackets{};
     std::unordered_map<uint64_t, std::shared_ptr<std::string>>  mMemorySoundCache;
     uint8_t                                                     mMemorySoundSlot{0};
     std::unordered_set<ActorUniqueID>                           mRecordedEntityIds;
+    std::unordered_set<ActorUniqueID>                           mRecordedPlayerIds;
     std::optional<ActorUniqueID>                                mRecordedLocalPlayerId;
     struct ReplayPlayerRecord {
         ActorUniqueID id;
@@ -461,12 +500,16 @@ private:
     // Live actor of the camera's current non-recorder subject, only when that actor is in this snapshot's dimension.
     [[nodiscard]] std::optional<FollowedChunkCenter> followedPlayerChunkCenter(DimensionType const& snapshotDimension);
 
+    [[nodiscard]] ChunkPacketMeta const* getOrDecodeChunkPacketMeta(int index, bool levelChunk);
+
     [[nodiscard]] bool prepareChunkInjectionPlan(PlaybackView const& view);
 
     [[nodiscard]] bool
     tryFinishChunkInjection(std::optional<std::chrono::steady_clock::time_point> catchUpDeadline = std::nullopt);
 
     [[nodiscard]] bool finishChunkInjection();
+
+    void completeSnapshotChunkInjection();
 
     [[nodiscard]] bool injectPendingLevelChunks(std::chrono::steady_clock::time_point deadline);
 
@@ -582,6 +625,18 @@ private:
     [[nodiscard]] int                                previewWorldTargetTick(int playheadTick) const;
 
     void beginSeek(int targetTick);
+
+    [[nodiscard]] bool isInSeekBulkCatchUp() const noexcept;
+
+    [[nodiscard]] bool applyDeferredSeekEntityMove(ActorUniqueID id, DeferredSeekEntityMove const& move);
+
+    [[nodiscard]] bool flushDeferredSeekEntityMove(ActorUniqueID id);
+
+    [[nodiscard]] bool flushDeferredSeekEntityMoves();
+
+    void restoreAfterSeekBulkCatchUp(bool syncRosterAndObserver);
+
+    [[nodiscard]] bool tryRedirectSeekInPlace(bool duringChunkInjection);
 
     void finishSeek();
 
