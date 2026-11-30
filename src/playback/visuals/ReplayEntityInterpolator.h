@@ -50,6 +50,14 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
 void syncReplayEntityBoundingBox(Actor& actor, Vec3 const& position);
 
 void queueReplayEntityPose(EntityRenderKey key, EntityRenderPose previous, EntityRenderPose current);
+void queueReplayEntityWalkAnimation(
+    EntityRenderKey key,
+    float           previousSpeed,
+    float           currentSpeed,
+    float           previousPos,
+    float           currentPos
+);
+void removeReplayEntityWalkAnimation(EntityRenderKey key);
 
 // Vehicle seat relation published at tick/render time so a riding passenger stays locked to its vehicle's
 // interpolated position and yaw during both rendering and camera sampling.
