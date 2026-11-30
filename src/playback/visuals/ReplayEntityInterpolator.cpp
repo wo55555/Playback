@@ -7,6 +7,7 @@
 #include "mc/deps/vanilla_components/StateVectorComponent.h"
 #include "mc/entity/components/ActorHeadRotationComponent.h"
 #include "mc/entity/components/ActorRotationComponent.h"
+#include "mc/entity/components/ActorWalkAnimationComponent.h"
 #include "mc/entity/components/MobBodyRotationComponent.h"
 #include "mc/entity/components/MovementInterpolatorComponent.h"
 #include "mc/entity/components/RenderPositionComponent.h"
@@ -51,6 +52,22 @@ struct PendingEntityPose {
     EntityRenderPose current{};
 };
 
+struct EntityWalkAnimationHistory {
+    int64_t previousTick{};
+    int64_t currentTick{};
+    float   previousSpeed{};
+    float   currentSpeed{};
+    float   previousPos{};
+    float   currentPos{};
+};
+
+struct PendingEntityWalkAnimation {
+    float previousSpeed{};
+    float currentSpeed{};
+    float previousPos{};
+    float currentPos{};
+};
+
 // Camera position minus entity position of the replay subject; it changes while the subject stands still.
 struct CameraOffsetSample {
     EntityRenderPosition            offset{};
@@ -79,14 +96,17 @@ struct LocalViewHistory {
     std::vector<LocalViewSample> samples; // sorted by fraction, all inside (0, 1)
 };
 
-using EntityPoseMap       = std::unordered_map<EntityRenderKey, EntityPoseHistory, EntityRenderKeyHash>;
-using RidingAttachmentMap = std::unordered_map<EntityRenderKey, ReplayRidingAttachment, EntityRenderKeyHash>;
+using EntityPoseMap          = std::unordered_map<EntityRenderKey, EntityPoseHistory, EntityRenderKeyHash>;
+using EntityWalkAnimationMap = std::unordered_map<EntityRenderKey, EntityWalkAnimationHistory, EntityRenderKeyHash>;
+using RidingAttachmentMap    = std::unordered_map<EntityRenderKey, ReplayRidingAttachment, EntityRenderKeyHash>;
 
-std::atomic<std::shared_ptr<EntityPoseMap const>>                           gEntityPoses;
-std::atomic<std::shared_ptr<RidingAttachmentMap const>>                     gRidingAttachments;
-std::atomic<std::shared_ptr<CameraOffsetHistory const>>                     gCameraOffset;
-std::mutex                                                                  gPendingMutex;
-std::unordered_map<EntityRenderKey, PendingEntityPose, EntityRenderKeyHash> gPending;
+std::atomic<std::shared_ptr<EntityPoseMap const>>                                    gEntityPoses;
+std::atomic<std::shared_ptr<EntityWalkAnimationMap const>>                           gEntityWalkAnimations;
+std::atomic<std::shared_ptr<RidingAttachmentMap const>>                              gRidingAttachments;
+std::atomic<std::shared_ptr<CameraOffsetHistory const>>                              gCameraOffset;
+std::mutex                                                                           gPendingMutex;
+std::unordered_map<EntityRenderKey, PendingEntityPose, EntityRenderKeyHash>          gPending;
+std::unordered_map<EntityRenderKey, PendingEntityWalkAnimation, EntityRenderKeyHash> gPendingWalkAnimations;
 std::optional<PendingCameraOffset>                                          gPendingCameraOffset;
 std::atomic<std::shared_ptr<LocalViewHistory const>>                        gLocalView;
 std::optional<LocalViewHistory>                                             gPendingLocalView;
@@ -271,6 +291,31 @@ EntityRenderPose samplePose(EntityPoseHistory const& history, ReplaySampleTime c
         interpolateAngle(history.previous.yaw, history.current.yaw, amount),
         interpolateAngle(history.previous.headYaw, history.current.headYaw, amount),
         interpolateAngle(history.previous.bodyYaw, history.current.bodyYaw, amount),
+    };
+}
+
+struct SampledWalkAnimation {
+    float speed{};
+    float pos{};
+};
+
+SampledWalkAnimation
+sampleWalkAnimation(EntityWalkAnimationHistory const& history, ReplaySampleTime const& sample) noexcept {
+    auto const time = sample.value();
+    if (time <= static_cast<long double>(history.previousTick)) {
+        return {history.previousSpeed, history.previousPos};
+    }
+    if (time >= static_cast<long double>(history.currentTick) || history.currentTick <= history.previousTick) {
+        return {history.currentSpeed, history.currentPos};
+    }
+
+    float const amount = static_cast<float>(
+        (time - static_cast<long double>(history.previousTick))
+        / static_cast<long double>(history.currentTick - history.previousTick)
+    );
+    return {
+        std::lerp(history.previousSpeed, history.currentSpeed, amount),
+        std::lerp(history.previousPos, history.currentPos, amount),
     };
 }
 
@@ -469,15 +514,23 @@ struct ScopedReplayEntityPose::State {
         float                          previousBodyYaw{};
     };
 
+    struct WalkAnimationState {
+        ActorWalkAnimationComponent* component{};
+        float                        speedOld{};
+        float                        speed{};
+        float                        pos{};
+    };
+
     struct HiddenActor {
         Actor* actor{};
         bool   invisible{};
         bool   hiddenWhenInvisible{};
     };
 
-    std::vector<ActorState>    actors;
-    std::optional<HiddenActor> hidden;
-    State*                     previous{};
+    std::vector<ActorState>         actors;
+    std::vector<WalkAnimationState> walkAnimations;
+    std::optional<HiddenActor>      hidden;
+    State*                          previous{};
 
     ~State() {
         if (gActiveState == this) gActiveState = previous;
@@ -485,6 +538,11 @@ struct ScopedReplayEntityPose::State {
             auto& context = hidden->actor->getEntityContext();
             SynchedActorDataAccess::setActorFlag(context, ActorFlags::HiddenWhenInvisible, hidden->hiddenWhenInvisible);
             SynchedActorDataAccess::setActorFlag(context, ActorFlags::Invisible, hidden->invisible);
+        }
+        for (auto walk = walkAnimations.rbegin(); walk != walkAnimations.rend(); ++walk) {
+            walk->component->mWalkAnimSpeedO = walk->speedOld;
+            walk->component->mWalkAnimSpeed  = walk->speed;
+            walk->component->mWalkAnimPos    = walk->pos;
         }
         for (auto state = actors.rbegin(); state != actors.rend(); ++state) {
             state->stateVector->mPos      = state->statePosition;
@@ -574,10 +632,12 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
     if (!sample.isValid() || ScopedReplayEntityPose::State::gActiveState) return {};
 
     try {
-        auto const poses = gEntityPoses.load(std::memory_order_acquire);
-        auto const localView = gLocalView.load(std::memory_order_acquire);
-        auto       state = std::make_unique<ScopedReplayEntityPose::State>();
+        auto const poses          = gEntityPoses.load(std::memory_order_acquire);
+        auto const walkAnimations = gEntityWalkAnimations.load(std::memory_order_acquire);
+        auto const localView      = gLocalView.load(std::memory_order_acquire);
+        auto       state          = std::make_unique<ScopedReplayEntityPose::State>();
         state->actors.reserve(targets.size());
+        if (walkAnimations) state->walkAnimations.reserve(targets.size());
 
         // Frames right after a dimension switch have no committed poses yet; the hidden subject must still be hidden.
         uint8_t hiddenMask = gSubjectHidden.load(std::memory_order_acquire);
@@ -609,6 +669,31 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                 SynchedActorDataAccess::setActorFlag(context, ActorFlags::Invisible, true);
                 SynchedActorDataAccess::setActorFlag(context, ActorFlags::HiddenWhenInvisible, true);
                 publishSubjectNausea(*target.actor, sample.value());
+            }
+
+            bool const isHiddenSubject = state->hidden && state->hidden->actor == target.actor;
+            if (!isHiddenSubject) {
+                target.actor->mIsOnScreen            = true;
+                target.actor->mUpdateBonesAndEffects = true;
+                target.actor->mUpdateEffects         = true;
+            }
+            if (walkAnimations) {
+                if (auto const walkIt = walkAnimations->find(target.key); walkIt != walkAnimations->end()) {
+                    if (auto* walkAnim = target.actor->mBuiltInComponents->mWalkAnimationComponent.get()) {
+                        auto const sampledWalk = sampleWalkAnimation(walkIt->second, sample);
+                        state->walkAnimations.emplace_back(
+                            ScopedReplayEntityPose::State::WalkAnimationState{
+                                walkAnim,
+                                static_cast<float>(walkAnim->mWalkAnimSpeedO),
+                                static_cast<float>(walkAnim->mWalkAnimSpeed),
+                                static_cast<float>(walkAnim->mWalkAnimPos),
+                            }
+                        );
+                        walkAnim->mWalkAnimSpeedO = sampledWalk.speed;
+                        walkAnim->mWalkAnimSpeed  = sampledWalk.speed;
+                        walkAnim->mWalkAnimPos    = sampledWalk.pos;
+                    }
+                }
             }
 
             if (target.actor->getVehicle() != nullptr) ridingTargets.push_back(&target);
@@ -686,11 +771,6 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                 );
 
                 auto& applied = state->actors.back();
-                if (!isHiddenSubject) {
-                    target.actor->mIsOnScreen            = true;
-                    target.actor->mUpdateBonesAndEffects = true;
-                    target.actor->mUpdateEffects         = true;
-                }
                 if (positioned) {
                     applied.stateVector->mPos     = applied.exportPosition;
                     applied.stateVector->mPosPrev = applied.stateVector->mPos;
@@ -796,7 +876,7 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
         }
 
         if (!state->hidden) gNauseaStamp.store(0, std::memory_order_release);
-        if (!poses && !state->hidden) return {};
+        if (!poses && !state->hidden && state->walkAnimations.empty()) return {};
 
         state->previous                             = ScopedReplayEntityPose::State::gActiveState;
         ScopedReplayEntityPose::State::gActiveState = state.get();
@@ -832,6 +912,38 @@ void queueReplayEntityPose(EntityRenderKey key, EntityRenderPose previous, Entit
     std::scoped_lock lock(gPendingMutex);
     auto [entry, inserted] = gPending.try_emplace(key, PendingEntityPose{previous, current});
     if (!inserted) entry->second.current = current;
+}
+
+void queueReplayEntityWalkAnimation(
+    EntityRenderKey key,
+    float           previousSpeed,
+    float           currentSpeed,
+    float           previousPos,
+    float           currentPos
+) {
+    if (!std::isfinite(previousSpeed) || !std::isfinite(currentSpeed) || !std::isfinite(previousPos)
+        || !std::isfinite(currentPos)) {
+        return;
+    }
+    std::scoped_lock lock(gPendingMutex);
+    auto [entry, inserted] = gPendingWalkAnimations.try_emplace(
+        key,
+        PendingEntityWalkAnimation{previousSpeed, currentSpeed, previousPos, currentPos}
+    );
+    if (!inserted) {
+        entry->second.currentSpeed = currentSpeed;
+        entry->second.currentPos   = currentPos;
+    }
+}
+
+void removeReplayEntityWalkAnimation(EntityRenderKey key) {
+    std::scoped_lock lock(gPendingMutex);
+    gPendingWalkAnimations.erase(key);
+    auto const current = gEntityWalkAnimations.load(std::memory_order_acquire);
+    if (!current || !current->contains(key)) return;
+    auto next = std::make_shared<EntityWalkAnimationMap>(*current);
+    next->erase(key);
+    gEntityWalkAnimations.store(std::move(next), std::memory_order_release);
 }
 
 void noteReplayEntityRidingAttachment(EntityRenderKey passengerKey, std::optional<ReplayRidingAttachment> attachment) {
@@ -910,6 +1022,27 @@ void commitReplayEntityPoses(int64_t tick) {
     } else if (gLocalView.load(std::memory_order_acquire)) {
         gLocalView.store({}, std::memory_order_release);
     }
+    if (!gPendingWalkAnimations.empty()) {
+        auto const currentWalk = gEntityWalkAnimations.load(std::memory_order_acquire);
+        auto       nextWalk    = currentWalk ? std::make_shared<EntityWalkAnimationMap>(*currentWalk)
+                                             : std::make_shared<EntityWalkAnimationMap>();
+        nextWalk->reserve(nextWalk->size() + gPendingWalkAnimations.size());
+        for (auto const& [key, pending] : gPendingWalkAnimations) {
+            nextWalk->insert_or_assign(
+                key,
+                EntityWalkAnimationHistory{
+                    std::max<int64_t>(0, tick - 1),
+                    tick,
+                    pending.previousSpeed,
+                    pending.currentSpeed,
+                    pending.previousPos,
+                    pending.currentPos,
+                }
+            );
+        }
+        gPendingWalkAnimations.clear();
+        gEntityWalkAnimations.store(std::move(nextWalk), std::memory_order_release);
+    }
     if (gPending.empty()) return;
 
     auto const current = gEntityPoses.load(std::memory_order_acquire);
@@ -927,6 +1060,13 @@ void commitReplayEntityPoses(int64_t tick) {
 void removeReplayEntityPose(EntityRenderKey key) {
     std::scoped_lock lock(gPendingMutex);
     gPending.erase(key);
+    gPendingWalkAnimations.erase(key);
+    if (auto const walkAnims = gEntityWalkAnimations.load(std::memory_order_acquire);
+        walkAnims && walkAnims->contains(key)) {
+        auto nextWalk = std::make_shared<EntityWalkAnimationMap>(*walkAnims);
+        nextWalk->erase(key);
+        gEntityWalkAnimations.store(std::move(nextWalk), std::memory_order_release);
+    }
     if (gPendingLocalView && gPendingLocalView->key == key) gPendingLocalView.reset();
     if (auto const view = gLocalView.load(std::memory_order_acquire); view && view->key == key) {
         gLocalView.store({}, std::memory_order_release);
@@ -953,11 +1093,13 @@ void removeReplayEntityPose(EntityRenderKey key) {
 void clearReplayEntityPoses() {
     std::scoped_lock lock(gPendingMutex);
     gPending.clear();
+    gPendingWalkAnimations.clear();
     gPendingCameraOffset.reset();
     gCameraOffset.store({}, std::memory_order_release);
     gPendingLocalView.reset();
     gLocalView.store({}, std::memory_order_release);
     gRidingAttachments.store({}, std::memory_order_release);
+    gEntityWalkAnimations.store({}, std::memory_order_release);
     gEntityPoses.store({}, std::memory_order_release);
 }
 
