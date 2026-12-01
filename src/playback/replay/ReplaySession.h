@@ -102,6 +102,8 @@ private:
         uint64_t                               generation{};
     };
 
+    enum class SubChunkApplyResult { Applied, TargetBusy, Failed };
+
     struct PendingSubChunkPacket {
         int                   index = -1;
         std::string           payload;
@@ -153,6 +155,8 @@ private:
     size_t mDirectLevelChunks       = 0;
     size_t mDirectSubChunkPackets   = 0;
     size_t mDirectSubChunkEntries   = 0;
+
+    size_t mBusySubChunkPackets = 0;
 
     std::atomic<bool>             mActive{false};
     bool                          mIsPaused = false;
@@ -530,7 +534,8 @@ private:
     [[nodiscard]] bool
     injectReadySubChunkPackets(size_t& injectedPackets, std::chrono::steady_clock::time_point deadline);
 
-    [[nodiscard]] bool injectReadySubChunkPacket(PendingSubChunkPacket& pending, size_t& injectedPackets);
+    [[nodiscard]] SubChunkApplyResult
+    injectReadySubChunkPacket(PendingSubChunkPacket& pending, size_t& injectedPackets);
 
     void prepareSubChunkReadiness();
 
@@ -543,7 +548,7 @@ private:
     [[nodiscard]] bool applyRequestModeLevelChunkDirect(std::string_view payload);
     [[nodiscard]] bool applyRequestModeLevelChunkData(LevelChunkPacket const& packet);
 
-    [[nodiscard]] bool applySubChunkDirect(std::string_view payload);
+    [[nodiscard]] SubChunkApplyResult applySubChunkDirect(std::string_view payload);
 
     [[nodiscard]] bool
     applyGamePacket(MinecraftPacketIds packetId, std::string_view payload, bool recordedLocalPlayer = false);

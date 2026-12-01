@@ -6005,11 +6005,13 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
     }
     if (mChunkInjectionIdleTicks >= CHUNK_INJECTION_STALL_TIMEOUT_TICKS) {
         getLogger().error(
-            "Replay chunk streaming made no progress for {} ticks ({} LevelChunks in flight, SubChunk {}/{})",
+            "Replay chunk streaming made no progress for {} ticks ({} LevelChunks in flight, SubChunk {}/{}, {} "
+            "waiting for native subchunk processing)",
             mChunkInjectionIdleTicks,
             inFlight,
             mPendingSubChunkCursor,
-            mPendingSubChunkPackets.size()
+            mPendingSubChunkPackets.size(),
+            mBusySubChunkPackets
         );
         mReplayFailed = true;
     }
@@ -6085,14 +6087,42 @@ bool ReplaySession::injectReadySubChunkPackets(
         completed.clear();
         if (mReadySubChunkPackets.empty()) return true;
 
+        // Packets whose subchunks are still being processed natively wait for a later injection pass. Later packets
+        // for the same columns wait with them so the updates keep their recorded order.
+        std::vector<size_t>          busy;
+        std::unordered_set<ChunkPos> busyColumns;
+        auto const                   requeueBusy = [&] {
+            for (size_t const index : busy) mReadySubChunkPackets.push(index);
+            mBusySubChunkPackets = busy.size();
+        };
         // Injection completes columns synchronously, so new completions are collected again once these are drained.
         while (!mReadySubChunkPackets.empty()) {
-            if (std::chrono::steady_clock::now() >= deadline) return true;
-            if (!injectReadySubChunkPacket(mPendingSubChunkPackets[mReadySubChunkPackets.top()], injectedPackets)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                requeueBusy();
+                return true;
+            }
+            size_t const index = mReadySubChunkPackets.top();
+            mReadySubChunkPackets.pop();
+            auto&      pending  = mPendingSubChunkPackets[index];
+            bool const waitsFor = std::any_of(pending.targets.begin(), pending.targets.end(), [&](ChunkPos const& pos) {
+                return busyColumns.contains(pos);
+            });
+            auto const result =
+                waitsFor ? SubChunkApplyResult::TargetBusy : injectReadySubChunkPacket(pending, injectedPackets);
+            if (result == SubChunkApplyResult::Failed) {
+                requeueBusy();
                 return false;
             }
-            mReadySubChunkPackets.pop();
+            if (result == SubChunkApplyResult::TargetBusy) {
+                busy.emplace_back(index);
+                busyColumns.insert(pending.targets.begin(), pending.targets.end());
+            }
         }
+        if (!busy.empty()) {
+            requeueBusy();
+            return true;
+        }
+        mBusySubChunkPackets = 0;
     }
 }
 
@@ -6118,7 +6148,8 @@ void ReplaySession::clearSubChunkReadiness() {
     mUnmetSubChunkDependencies.clear();
 }
 
-bool ReplaySession::injectReadySubChunkPacket(PendingSubChunkPacket& pending, size_t& injectedPackets) {
+ReplaySession::SubChunkApplyResult
+ReplaySession::injectReadySubChunkPacket(PendingSubChunkPacket& pending, size_t& injectedPackets) {
     bool const       direct  = std::all_of(pending.targets.begin(), pending.targets.end(), [this](ChunkPos const& pos) {
         return mDirectSubChunkColumns.contains(pos) || mDirectSnapshotColumns.contains(pos)
             || mReusableSnapshotColumns.contains(pos);
@@ -6126,8 +6157,16 @@ bool ReplaySession::injectReadySubChunkPacket(PendingSubChunkPacket& pending, si
     std::string_view payload = pending.payload.empty()
                                  ? std::string_view{mChunkPackets[static_cast<size_t>(pending.index)]}
                                  : std::string_view{pending.payload};
-    bool             applied =
-        direct ? applySubChunkDirect(payload) : injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
+    bool             applied = false;
+    if (direct) {
+        auto const result = applySubChunkDirect(payload);
+        if (result == SubChunkApplyResult::TargetBusy) return result;
+        applied = result == SubChunkApplyResult::Applied;
+    } else {
+        applied = injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
+    }
+    // Native SubChunk handling only accepts subchunks waiting for a response, so it cannot disturb a subchunk that
+    // is still being processed.
     if (direct && !applied) {
         getLogger().debug("Direct replay SubChunk update unavailable; using native loading");
         for (auto const& target : pending.targets) {
@@ -6140,7 +6179,7 @@ bool ReplaySession::injectReadySubChunkPacket(PendingSubChunkPacket& pending, si
         getLogger()
             .error("Unable to {} replay SubChunk packet {}", direct ? "apply directly" : "inject", pending.index);
         mReplayFailed = true;
-        return false;
+        return SubChunkApplyResult::Failed;
     }
 
     pending.injected = true;
@@ -6152,7 +6191,7 @@ bool ReplaySession::injectReadySubChunkPacket(PendingSubChunkPacket& pending, si
             --remaining->second;
         }
     }
-    return true;
+    return SubChunkApplyResult::Applied;
 }
 
 void ReplaySession::updateCenterChunkReadiness() {
@@ -8523,30 +8562,65 @@ bool ReplaySession::applyRequestModeLevelChunkData(LevelChunkPacket const& level
     return true;
 }
 
-bool ReplaySession::applySubChunkDirect(std::string_view payload) {
-    if (!mNetworkHandler) return false;
-    if (!refreshReplayPlayer()) return false;
+ReplaySession::SubChunkApplyResult ReplaySession::applySubChunkDirect(std::string_view payload) {
+    if (!mNetworkHandler) return SubChunkApplyResult::Failed;
+    if (!refreshReplayPlayer()) return SubChunkApplyResult::Failed;
     auto*       localPlayer     = static_cast<LocalPlayer*>(mReplayPlayer);
     auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
-    if (!replayDimension) return false;
+    if (!replayDimension) return SubChunkApplyResult::Failed;
 
     auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
-    if (!packet) return false;
+    if (!packet) return SubChunkApplyResult::Failed;
 
     ReadOnlyBinaryStream stream(payload, false);
-    if (!packet->read(stream) || !stream.ensureReadCompleted()) return false;
+    if (!packet->read(stream) || !stream.ensureReadCompleted()) return SubChunkApplyResult::Failed;
 
     auto const& subChunk = static_cast<SubChunkPacket const&>(*packet);
     if (static_cast<bool>(subChunk.mCacheEnabled)
         || static_cast<DimensionType const&>(subChunk.mDimensionType) != replayDimension->getDimensionId()) {
-        return false;
+        return SubChunkApplyResult::Failed;
+    }
+
+    auto&       chunkSource = replayDimension->getChunkSource();
+    auto const& center      = *subChunk.mCenterPos;
+    auto const  subChunkPos = [&center](SubChunkPacket::SubChunkPacketData const& entry) {
+        auto const& offset = *entry.mSubChunkPosOffset;
+        return SubChunkPos{
+            center.x + static_cast<int>(offset.mX),
+            center.y + static_cast<int>(offset.mY),
+            center.z + static_cast<int>(offset.mZ),
+        };
+    };
+    auto const loadedSubChunk = [](std::shared_ptr<LevelChunk> const& chunk, short absY) -> SubChunk* {
+        return chunk && !chunk->mIsEmptyClientChunk
+                    && chunk->mLoadState->load(std::memory_order_acquire) == ChunkState::Loaded
+                 ? chunk->getSubChunk(absY)
+                 : nullptr;
+    };
+    // Handling a subchunk again while an earlier response for it is still processed makes that processing discard its
+    // result and wait for a new response, which a replay never sends.
+    for (auto const& entry : *subChunk.mSubChunkData) {
+        if (!isSuccessfulSubChunkResult(static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult))) {
+            continue;
+        }
+        auto const      scPos = subChunkPos(entry);
+        SubChunk const* sc =
+            loadedSubChunk(chunkSource.getExistingChunk(ChunkPos{scPos.x, scPos.z}), static_cast<short>(scPos.y));
+        if (!sc) continue;
+        switch (static_cast<SubChunk::SubChunkState>(sc->mSubChunkState)) {
+        case SubChunk::SubChunkState::ReceivedResponseFromServer:
+        case SubChunk::SubChunkState::ProcessingSubChunk:
+        case SubChunk::SubChunkState::WaitingForCacheResponse:
+        case SubChunk::SubChunkState::ProcessedSubChunk:
+            return SubChunkApplyResult::TargetBusy;
+        default:
+            break;
+        }
     }
 
     size_t appliedEntries = 0;
     try {
-        auto&                                    chunkSource = replayDimension->getChunkSource();
-        auto&                                    region      = replayDimension->getBlockSourceFromMainChunkSource();
-        auto const&                              center      = *subChunk.mCenterPos;
+        auto&                                    region = replayDimension->getBlockSourceFromMainChunkSource();
         static HashedString const                airName{"minecraft:air"};
         auto const                               airRef   = Block::tryGetFromRegistry(airName);
         Block const*                             airBlock = airRef ? &*airRef : nullptr;
@@ -8562,19 +8636,11 @@ bool ReplaySession::applySubChunkDirect(std::string_view payload) {
                 continue;
             }
 
-            auto const&       offset = *entry.mSubChunkPosOffset;
-            SubChunkPos const scPos{
-                center.x + static_cast<int>(offset.mX),
-                center.y + static_cast<int>(offset.mY),
-                center.z + static_cast<int>(offset.mZ),
-            };
-            ChunkPos const chunkPos{scPos.x, scPos.z};
-            short const    absY  = static_cast<short>(scPos.y);
-            auto           chunk = chunkSource.getExistingChunk(chunkPos);
-            SubChunk*      sc    = (chunk && !chunk->mIsEmptyClientChunk
-                                    && chunk->mLoadState->load(std::memory_order_acquire) == ChunkState::Loaded)
-                                     ? chunk->getSubChunk(absY)
-                                     : nullptr;
+            SubChunkPos const scPos = subChunkPos(entry);
+            ChunkPos const    chunkPos{scPos.x, scPos.z};
+            short const       absY  = static_cast<short>(scPos.y);
+            auto              chunk = chunkSource.getExistingChunk(chunkPos);
+            SubChunk*         sc    = loadedSubChunk(chunk, absY);
             if (chunk && sc && result == SubChunkPacket::SubChunkRequestResult::SuccessAllAir
                 && entry.mSerializedSubChunk->empty() && airBlock) {
                 chunk->clearBlockEntitiesInSubChunk(static_cast<schar>(absY), nullptr, &region);
@@ -8600,7 +8666,10 @@ bool ReplaySession::applySubChunkDirect(std::string_view payload) {
                 if (result == SubChunkPacket::SubChunkRequestResult::SuccessAllAir && airBlock) {
                     sc->reset(airBlock, true, false);
                 }
-                sc->mSubChunkState = SubChunk::SubChunkState::NeedsRequest;
+                auto const state = static_cast<SubChunk::SubChunkState>(sc->mSubChunkState);
+                if (state == SubChunk::SubChunkState::Normal || state == SubChunk::SubChunkState::RequestFinished) {
+                    sc->mSubChunkState = SubChunk::SubChunkState::NeedsRequest;
+                }
                 if (dirtyChunkPos.emplace(chunkPos).second) {
                     dirtyChunks.emplace_back(std::move(chunk));
                 }
@@ -8637,15 +8706,15 @@ bool ReplaySession::applySubChunkDirect(std::string_view payload) {
         }
     } catch (std::exception const& exception) {
         getLogger().error("Unable to apply replay SubChunk data directly: {}", exception.what());
-        return false;
+        return SubChunkApplyResult::Failed;
     } catch (...) {
         getLogger().error("Unable to apply replay SubChunk data directly");
-        return false;
+        return SubChunkApplyResult::Failed;
     }
 
     ++mDirectSubChunkPackets;
     mDirectSubChunkEntries += appliedEntries;
-    return true;
+    return SubChunkApplyResult::Applied;
 }
 
 bool ReplaySession::injectChunkPacket(std::string_view payload, MinecraftPacketIds packetId) {
