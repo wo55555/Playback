@@ -40,16 +40,32 @@ struct InspectorHeaderOptions {
 struct CardOptions {
     bool        defaultOpen{true};
     bool        collapsible{true};
+    // Dim text after the title, such as a count.
     char const* badgeText{};
-    ImU32       badgeColor{theme::kAccent};
     bool*       toggleValue{nullptr};
     bool*       toggleChanged{nullptr};
     bool        toggleDisabled{false};
 };
 
+struct CardHeaderLook {
+    char const*      title{};
+    std::string_view badge{};
+    // Shown instead of badge when the full badge does not fit; when neither fits, the badge is left out.
+    std::string_view badgeCompact{};
+    // Right edge for the title and badge; header controls such as actions sit to the right of it.
+    float rightX{};
+    bool  collapsible{true};
+    bool  open{true};
+    bool  hovered{false};
+    // The header sits inside the open card's child window instead of standing alone as a collapsed card.
+    bool inChild{false};
+};
+
 void beginInspector(std::string_view title, std::string_view objectName);
 void beginInspector(std::string_view title, std::string_view subtitle, InspectorHeaderOptions const& options);
 [[nodiscard]] float inspectorHeaderIconSlotWidth(int buttonCount);
+// Draws the shared card header row (metrics::cardHeader() high): background, collapse arrow, bold title, dim badge.
+void drawCardHeader(ImDrawList* drawList, ImVec2 cardMin, float cardMaxX, CardHeaderLook const& look);
 // Begins a bordered dark card container; pair with endCard() only when this returns true.
 bool beginCard(char const* id, char const* title, CardOptions const& options = {});
 void endCard();

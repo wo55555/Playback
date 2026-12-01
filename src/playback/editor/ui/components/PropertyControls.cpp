@@ -311,6 +311,65 @@ float inspectorHeaderIconSlotWidth(int buttonCount) {
          + static_cast<float>(buttonCount - 1) * ImGui::GetStyle().ItemSpacing.x;
 }
 
+void drawCardHeader(ImDrawList* drawList, ImVec2 cardMin, float cardMaxX, CardHeaderLook const& look) {
+    float const scale      = uiScale();
+    float const fontSize   = ImGui::GetFontSize();
+    float const padX       = 8.0f * scale;
+    float const rounding   = theme::kButtonRounding * scale;
+    float const headerH    = metrics::cardHeader();
+    float const headerMaxY = cardMin.y + headerH;
+    ImU32 const headerBg   = look.hovered ? theme::kSectionHover : theme::kInspectorCardHeader;
+    if (look.inChild) {
+        drawList->AddRectFilled(
+            {cardMin.x + 1.0f, cardMin.y + 1.0f},
+            {cardMaxX - 1.0f, headerMaxY},
+            headerBg,
+            std::max(0.0f, rounding - 1.0f),
+            ImDrawFlags_RoundCornersTop
+        );
+        drawList
+            ->AddLine({cardMin.x + 1.0f, headerMaxY}, {cardMaxX - 1.0f, headerMaxY}, theme::kInspectorCardBorder, 1.0f);
+    } else {
+        drawList->AddRectFilled(cardMin, {cardMaxX, headerMaxY}, headerBg, rounding);
+        drawList->AddRect(cardMin, {cardMaxX, headerMaxY}, theme::kInspectorCardBorder, rounding, 0, 1.0f);
+    }
+
+    float titleX = cardMin.x + padX;
+    if (look.collapsible) {
+        drawChevron(
+            drawList,
+            {cardMin.x + padX + 4.0f * scale, cardMin.y + headerH * 0.5f},
+            3.0f * scale,
+            look.open,
+            look.hovered ? theme::kIconActive : theme::kTextDim,
+            std::max(1.3f, 1.4f * scale)
+        );
+        titleX += 13.0f * scale;
+    }
+
+    // The editor loads a single weight, so the title gets its weight from a second pass one pixel to the right.
+    char const* const title = look.title ? look.title : "";
+    float const       bold  = 1.0f;
+    float const       clipR = std::max(titleX + 1.0f, look.rightX);
+    float const       textY = cardMin.y + std::floor((headerH - fontSize) * 0.5f);
+    drawList->PushClipRect({titleX, cardMin.y}, {clipR, headerMaxY}, true);
+    drawList->AddText({titleX, textY}, theme::kIconActive, title);
+    drawList->AddText({titleX + bold, textY}, theme::kIconActive, title);
+    if (!look.badge.empty()) {
+        auto const width = [](std::string_view text) {
+            return ImGui::CalcTextSize(text.data(), text.data() + text.size()).x;
+        };
+        float const      badgeX = titleX + ImGui::CalcTextSize(title).x + bold + 6.0f * scale;
+        float const      room   = clipR - badgeX;
+        std::string_view badge  = look.badge;
+        if (width(badge) > room && !look.badgeCompact.empty()) badge = look.badgeCompact;
+        if (width(badge) <= room) {
+            drawList->AddText({badgeX, textY}, theme::kTextDim, badge.data(), badge.data() + badge.size());
+        }
+    }
+    drawList->PopClipRect();
+}
+
 bool beginCard(char const* id, char const* title, CardOptions const& options) {
     char const* const safeId    = (id && *id != '\0') ? id : "##card";
     char const* const safeTitle = title ? title : "";
@@ -321,7 +380,7 @@ bool beginCard(char const* id, char const* title, CardOptions const& options) {
     float const padX     = 8.0f * scale;
     float const padY     = 6.0f * scale;
     float const rounding = theme::kButtonRounding * scale;
-    float const headerH  = std::round(fontSize + 12.0f * scale);
+    float const headerH  = metrics::cardHeader();
     float const availW   = availContentWidth();
 
     ImGui::PushID(safeId);
@@ -375,25 +434,15 @@ bool beginCard(char const* id, char const* title, CardOptions const& options) {
             ImGui::EndDisabled();
         }
 
-        ImU32 const headerBg = headerHovered ? theme::kSectionHover : theme::kInspectorCardHeader;
-        if (inChild) {
-            drawList->AddRectFilled(
-                {cardMin.x + 1.0f, cardMin.y + 1.0f},
-                {cardMaxX - 1.0f, headerMaxY},
-                headerBg,
-                std::max(0.0f, rounding - 1.0f),
-                ImDrawFlags_RoundCornersTop
-            );
-            drawList->AddLine(
-                {cardMin.x + 1.0f, headerMaxY},
-                {cardMaxX - 1.0f, headerMaxY},
-                theme::kInspectorCardBorder,
-                1.0f
-            );
-        } else {
-            drawList->AddRectFilled(cardMin, {cardMaxX, headerMaxY}, headerBg, rounding);
-            drawList->AddRect(cardMin, {cardMaxX, headerMaxY}, theme::kInspectorCardBorder, rounding, 0, 1.0f);
-        }
+        CardHeaderLook look{};
+        look.title       = safeTitle;
+        look.badge       = options.badgeText ? std::string_view(options.badgeText) : std::string_view{};
+        look.rightX      = rightX;
+        look.collapsible = options.collapsible;
+        look.open        = inChild;
+        look.hovered     = headerHovered;
+        look.inChild     = inChild;
+        drawCardHeader(drawList, cardMin, cardMaxX, look);
 
         if (options.toggleValue) {
             drawSwitchControl(
@@ -405,39 +454,6 @@ bool beginCard(char const* id, char const* title, CardOptions const& options) {
                 options.toggleDisabled
             );
         }
-
-        if (options.badgeText && *options.badgeText != '\0') {
-            StatusPillLayout const pillLayout = measureStatusPill(options.badgeText);
-            float const            titleGap   = 8.0f * scale;
-            float const            leftMinW   = (options.collapsible ? 13.0f * scale : 0.0f) + padX + 40.0f * scale;
-            float const            maxPillW   = std::max(0.0f, rightX - (cardMin.x + leftMinW + titleGap));
-            float const            pillW      = std::min(pillLayout.size.x, maxPillW);
-            if (pillW >= 12.0f * scale) {
-                ImVec2 const pillPos{rightX - pillW, cardMin.y + std::floor((headerH - pillLayout.size.y) * 0.5f)};
-                drawStatusPill(drawList, pillPos, options.badgeText, options.badgeColor, maxPillW);
-                rightX = pillPos.x - titleGap;
-            }
-        }
-
-        float titleX = cardMin.x + padX;
-        if (options.collapsible) {
-            ImU32 const caretColor = headerHovered ? theme::kIconActive : theme::kTextDim;
-            drawChevron(
-                drawList,
-                {cardMin.x + padX + 4.0f * scale, cardMin.y + headerH * 0.5f},
-                3.0f * scale,
-                inChild,
-                caretColor,
-                std::max(1.3f, 1.4f * scale)
-            );
-            titleX += 13.0f * scale;
-        }
-
-        float const titleRight = std::max(titleX + 1.0f, rightX);
-        float const titleY     = cardMin.y + std::floor((headerH - fontSize) * 0.5f);
-        drawList->PushClipRect({titleX, cardMin.y}, {titleRight, headerMaxY}, true);
-        drawList->AddText({titleX, titleY}, theme::kIconActive, safeTitle);
-        drawList->PopClipRect();
     };
 
     if (!open) {

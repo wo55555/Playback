@@ -1321,6 +1321,9 @@ void DetailsPanel::draw(PanelContext const& ctx) {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {6.0f * scale, 4.0f * scale});
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kFrameRounding * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    float const scrollbarSize = std::round(theme::kInspectorScrollbar * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, scrollbarSize);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, scrollbarSize * 0.5f);
     ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonSubtleBorder);
     ImGui::BeginChild(
         "##InspectorBody",
@@ -1380,7 +1383,7 @@ void DetailsPanel::draw(PanelContext const& ctx) {
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
-    ImGui::PopStyleVar(5);
+    ImGui::PopStyleVar(7);
 }
 
 void DetailsPanel::drawRail(float width, float height) {
@@ -2218,8 +2221,7 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
 
     std::string const     scopeAll = "playback.refactorEditor.details.scopeAll"_tr(selection.keyframeCount());
     property::CardOptions lensCardOpts{};
-    lensCardOpts.badgeText  = scopeAll.c_str();
-    lensCardOpts.badgeColor = theme::kAccent;
+    lensCardOpts.badgeText = scopeAll.c_str();
     if (property::beginCard(
             "##card-batch-lens",
             "playback.refactorEditor.details.cardBatchLens"_tr().c_str(),
@@ -2262,8 +2264,7 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
         std::string const scopeRatio =
             "playback.refactorEditor.details.scopeRatio"_tr(evaluatorCount, selection.keyframeCount());
         property::CardOptions curveCardOpts{};
-        curveCardOpts.badgeText  = scopeRatio.c_str();
-        curveCardOpts.badgeColor = theme::kAccent;
+        curveCardOpts.badgeText = scopeRatio.c_str();
         if (property::beginCard(
                 "##card-batch-curve",
                 "playback.refactorEditor.details.cardBatchCurve"_tr().c_str(),
@@ -2330,8 +2331,7 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
     if (anyInterpolated) {
         std::string const     scopeFree = "playback.refactorEditor.details.scopeFreeOnly"_tr(freeCount);
         property::CardOptions lookAtCardOpts{};
-        lookAtCardOpts.badgeText  = scopeFree.c_str();
-        lookAtCardOpts.badgeColor = theme::kKeyframe;
+        lookAtCardOpts.badgeText = scopeFree.c_str();
         if (property::beginCard(
                 "##card-batch-lookat",
                 "playback.refactorEditor.details.cardLookAt"_tr().c_str(),
@@ -2378,8 +2378,7 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
     if (anyThirdPerson) {
         std::string const     scope3P = "playback.refactorEditor.details.scopeThirdPersonOnly"_tr(thirdPersonCount);
         property::CardOptions thirdPersonCardOpts{};
-        thirdPersonCardOpts.badgeText  = scope3P.c_str();
-        thirdPersonCardOpts.badgeColor = theme::kKeyframeThirdPerson;
+        thirdPersonCardOpts.badgeText = scope3P.c_str();
         if (property::beginCard(
                 "##card-batch-3p",
                 "playback.refactorEditor.details.cardBatchThirdPerson"_tr().c_str(),
@@ -2692,8 +2691,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
         std::string const lookAtBadge =
             key->second.lookAtEnabled ? "playback.refactorEditor.details.lookAtOverrideBadge"_tr() : std::string{};
         property::CardOptions transformOpts{};
-        transformOpts.badgeText  = lookAtBadge.empty() ? nullptr : lookAtBadge.c_str();
-        transformOpts.badgeColor = theme::kWarning;
+        transformOpts.badgeText = lookAtBadge.empty() ? nullptr : lookAtBadge.c_str();
         if (property::beginCard(
                 "##card-kf-transform",
                 "playback.refactorEditor.details.cardTransform"_tr().c_str(),
@@ -4170,8 +4168,7 @@ bool DetailsPanel::drawTimeOfDayKeyframes(PanelContext const& ctx) {
 
     std::string const     scopeText = "playback.refactorEditor.details.scopeAll"_tr(validTicks.size());
     property::CardOptions curveOpts{};
-    curveOpts.badgeText  = scopeText.c_str();
-    curveOpts.badgeColor = theme::kTimeOfDayAccent;
+    curveOpts.badgeText = scopeText.c_str();
     if (property::beginCard(
             "##card-tod-batch-curve",
             "playback.refactorEditor.details.cardBatchCurve"_tr().c_str(),
@@ -4633,8 +4630,7 @@ bool DetailsPanel::drawWeatherKeyframes(PanelContext const& ctx) {
 
     std::string const     scopeText = "playback.refactorEditor.details.scopeAll"_tr(validTicks.size());
     property::CardOptions cardOpts{};
-    cardOpts.badgeText  = scopeText.c_str();
-    cardOpts.badgeColor = theme::kAccent;
+    cardOpts.badgeText = scopeText.c_str();
     if (property::beginCard(
             "##card-weather-batch",
             "playback.refactorEditor.details.cardParameters"_tr().c_str(),
@@ -6083,18 +6079,9 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
     }
 
     if (property::beginCard("##card-settings-view", "playback.refactorEditor.inspector.viewSettings"_tr().c_str())) {
-        bool infoOverlay = ctx.commands.isInfoOverlayVisible();
-        if (ImGui::Checkbox(("playback.refactorEditor.viewport.infoOverlay"_tr() + "##set-info").c_str(), &infoOverlay))
-            ctx.commands.setInfoOverlayVisible(infoOverlay);
-        bool autoPreview = ctx.commands.isAutoPreviewEnabled();
-        if (ImGui::Checkbox(("playback.refactorEditor.viewport.autoPreview"_tr() + "##set-auto").c_str(), &autoPreview))
-            ctx.commands.setAutoPreviewEnabled(autoPreview);
         bool cameraPath = ctx.commands.isCameraPathVisible();
         if (ImGui::Checkbox(("playback.refactorEditor.menu.cameraPath"_tr() + "##set-path").c_str(), &cameraPath))
             ctx.commands.toggleCameraPath();
-        bool snap = ctx.commands.isSnapEnabled();
-        if (ImGui::Checkbox(("playback.refactorEditor.timeline.snap"_tr() + "##set-snap").c_str(), &snap))
-            ctx.commands.setSnapEnabled(snap);
         property::endCard();
     }
 
@@ -6140,28 +6127,6 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
             ImGui::PopID();
         }
         drawWrappedHint("playback.refactorEditor.inspector.shortcutKeyframeLensHint"_tr());
-        property::endCard();
-    }
-
-    if (property::beginCard("##card-settings-aspect", "playback.refactorEditor.viewport.aspectTooltip"_tr().c_str())) {
-        float const scale   = metrics::scale();
-        float const current = ctx.commands.videoAspectRatio();
-        float const gap     = 4.0f * scale;
-        float const availW  = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-        int const   cols    = availW >= 200.0f * scale ? 3 : 2;
-        float const cellW   = std::max(1.0f, (availW - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
-        int         index   = 0;
-        for (auto const& preset : widgets::kAspectPresets) {
-            int const col = index % cols;
-            if (col > 0) ImGui::SameLine(0.0f, gap);
-            float const w = (col == cols - 1) ? -1.0f : std::floor(cellW);
-            ImGui::PushID(index);
-            if (property::choiceChip(preset.label, std::abs(current - preset.ratio) < 0.01f, w, theme::kTextDim)) {
-                ctx.commands.setVideoAspectRatio(preset.ratio);
-            }
-            ImGui::PopID();
-            ++index;
-        }
         property::endCard();
     }
 

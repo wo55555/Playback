@@ -117,7 +117,7 @@ constexpr int kTrackFillSelectedAlpha = 0x52;
 constexpr ImU32 kInspectorHeader     = IM_COL32(0x1e, 0x1e, 0x1e, 0xff);
 constexpr ImU32 kInspectorCard       = IM_COL32(0x1e, 0x1e, 0x21, 0xff);
 constexpr ImU32 kInspectorCardHeader = IM_COL32(0x24, 0x24, 0x28, 0xff);
-constexpr ImU32 kInspectorCardBorder = IM_COL32(0x2d, 0x2f, 0x36, 0xff);
+constexpr ImU32 kInspectorCardBorder = IM_COL32(0x2c, 0x2c, 0x2c, 0xff);
 constexpr ImU32 kSection             = IM_COL32(0x24, 0x24, 0x24, 0xff);
 constexpr ImU32 kSectionHover        = IM_COL32(0x2e, 0x2e, 0x2e, 0xff);
 constexpr ImU32 kFineDivider         = IM_COL32(0x33, 0x33, 0x33, 0xd2);
@@ -160,6 +160,7 @@ constexpr float kIconSize             = 16.0f;
 constexpr float kIconTextGap          = 6.0f;
 constexpr float kToolbarDividerHeight = 20.0f;
 constexpr float kCardHeaderHeight     = 36.0f;
+constexpr float kInspectorScrollbar   = 7.0f;
 constexpr ImU32 kToolbarDivider       = IM_COL32(0x3a, 0x3a, 0x3a, 0xff);
 
 void apply();

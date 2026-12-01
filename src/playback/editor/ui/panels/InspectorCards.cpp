@@ -1,6 +1,7 @@
 #include "InspectorCards.h"
 
 #include "playback/editor/ui/EditorTheme.h"
+#include "playback/editor/ui/components/PropertyControls.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -119,14 +120,13 @@ bool beginCollapsibleCard(CollapsibleCardSpec const& spec, bool& open, bool* act
     float const padX     = 8.0f * scale;
     float const padY     = 6.0f * scale;
     float const rounding = theme::kButtonRounding * scale;
-    float const headerH  = std::round(fontSize + 12.0f * scale);
+    float const headerH  = metrics::cardHeader();
     float const availW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     char const* title    = spec.title ? spec.title : "";
 
     auto const drawHeader = [&](ImVec2 cardMin, float cardMaxX, bool inChild) {
         ImDrawList* drawList   = ImGui::GetWindowDrawList();
         float const inset      = inChild ? 1.0f : 0.0f;
-        float const headerMaxY = cardMin.y + headerH;
         float       rightX     = cardMaxX - padX;
         float       headerHitR = cardMaxX - inset;
 
@@ -177,25 +177,15 @@ bool beginCollapsibleCard(CollapsibleCardSpec const& spec, bool& open, bool* act
         }
         bool const headerHovered = ImGui::IsItemHovered();
 
-        ImU32 const headerBg = headerHovered ? theme::kSectionHover : theme::kInspectorCardHeader;
-        if (inChild) {
-            drawList->AddRectFilled(
-                {cardMin.x + 1.0f, cardMin.y + 1.0f},
-                {cardMaxX - 1.0f, headerMaxY},
-                headerBg,
-                std::max(0.0f, rounding - 1.0f),
-                ImDrawFlags_RoundCornersTop
-            );
-            drawList->AddLine(
-                {cardMin.x + 1.0f, headerMaxY},
-                {cardMaxX - 1.0f, headerMaxY},
-                theme::kInspectorCardBorder,
-                1.0f
-            );
-        } else {
-            drawList->AddRectFilled(cardMin, {cardMaxX, headerMaxY}, headerBg, rounding);
-            drawList->AddRect(cardMin, {cardMaxX, headerMaxY}, theme::kInspectorCardBorder, rounding, 0, 1.0f);
-        }
+        property::CardHeaderLook look{};
+        look.title        = title;
+        look.badge        = spec.badge;
+        look.badgeCompact = spec.badgeCompact;
+        look.rightX       = rightX;
+        look.open         = open;
+        look.hovered      = headerHovered;
+        look.inChild      = inChild;
+        property::drawCardHeader(drawList, cardMin, cardMaxX, look);
         if (spec.switchValue) {
             float const switchH = switchMax.y - switchMin.y;
             bool const  on      = *spec.switchValue;
@@ -213,49 +203,13 @@ bool beginCollapsibleCard(CollapsibleCardSpec const& spec, bool& open, bool* act
             );
         }
 
-        float const  textY = cardMin.y + std::floor((headerH - fontSize) * 0.5f);
-        ImVec2 const chevron{cardMin.x + padX + 4.0f * scale, cardMin.y + headerH * 0.5f};
-        float const  r         = 3.0f * scale;
-        float const  thickness = std::max(1.3f, 1.4f * scale);
-        ImU32 const  caret     = headerHovered ? theme::kIconActive : theme::kTextDim;
-        if (open) {
-            ImVec2 const points[]{
-                {chevron.x - r, chevron.y - r * 0.5f},
-                {chevron.x,     chevron.y + r * 0.5f},
-                {chevron.x + r, chevron.y - r * 0.5f}
-            };
-            drawList->AddPolyline(points, 3, caret, ImDrawFlags_None, thickness);
-        } else {
-            ImVec2 const points[]{
-                {chevron.x - r * 0.5f, chevron.y - r},
-                {chevron.x + r * 0.5f, chevron.y    },
-                {chevron.x - r * 0.5f, chevron.y + r}
-            };
-            drawList->AddPolyline(points, 3, caret, ImDrawFlags_None, thickness);
-        }
-
         if (hasAction) {
             ImU32 const actionColor = !spec.actionEnabled ? theme::withAlpha(theme::kAccent, 0x66)
                                     : actionHovered       ? theme::kAccentHover
                                                           : theme::kAccent;
+            float const textY       = cardMin.y + std::floor((headerH - fontSize) * 0.5f);
             drawList->AddText({actionX, textY}, actionColor, spec.actionLabel);
         }
-
-        float const titleX = cardMin.x + padX + 13.0f * scale;
-        float const clipR  = std::max(titleX + 1.0f, rightX);
-        drawList->PushClipRect({titleX, cardMin.y}, {clipR, headerMaxY}, true);
-        drawList->AddText({titleX, textY}, theme::kIconActive, title);
-        if (!spec.badge.empty()) {
-            float const        badgeX = titleX + ImGui::CalcTextSize(title).x + 6.0f * scale;
-            float const        room   = clipR - badgeX;
-            std::string        badge  = spec.badge;
-            if (ImGui::CalcTextSize(badge.c_str()).x > room && !spec.badgeCompact.empty()) badge = spec.badgeCompact;
-            if (ImGui::CalcTextSize(badge.c_str()).x > room) badge = ellipsizeEnd(badge, room);
-            if (!badge.empty() && ImGui::CalcTextSize(badge.c_str()).x <= room) {
-                drawList->AddText({badgeX, textY}, theme::kTextDim, badge.c_str());
-            }
-        }
-        drawList->PopClipRect();
     };
 
     ImGui::PushID(spec.id);
