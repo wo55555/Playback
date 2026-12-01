@@ -1,5 +1,8 @@
 ﻿#include "FfmpegVideoWriter.h"
 
+#include "EncoderCatalog.h"
+#include "EncoderDetection.h"
+#include "FfmpegTool.h"
 #include "FrameWriterUtils.h"
 #include "playback/Playback.h"
 
@@ -53,51 +56,6 @@ private:
     HANDLE mHandle{};
 };
 
-[[nodiscard]] std::filesystem::path locateFfmpeg() {
-    std::error_code ec;
-    auto const      bundled = Playback::getInstance().getSelf().getModDir() / "tools" / "ffmpeg.exe";
-    if (std::filesystem::is_regular_file(bundled, ec)) return bundled;
-
-    DWORD const required = SearchPathW(nullptr, L"ffmpeg.exe", nullptr, 0, nullptr, nullptr);
-    if (required == 0) return {};
-    std::vector<wchar_t> buffer(static_cast<size_t>(required) + 1);
-    DWORD const          copied =
-        SearchPathW(nullptr, L"ffmpeg.exe", nullptr, static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
-    if (copied == 0 || copied >= buffer.size()) return {};
-    return std::filesystem::path(std::wstring(buffer.data(), copied));
-}
-
-[[nodiscard]] std::filesystem::path const& ffmpegPath() {
-    static std::filesystem::path const path = locateFfmpeg();
-    return path;
-}
-
-[[nodiscard]] std::wstring quoteWindowsArgument(std::wstring const& argument) {
-    if (!argument.empty() && argument.find_first_of(L" \t\"") == std::wstring::npos) return argument;
-    std::wstring result;
-    result.reserve(argument.size() + 2);
-    result.push_back(L'"');
-    size_t backslashes = 0;
-    for (wchar_t const character : argument) {
-        if (character == L'\\') {
-            ++backslashes;
-            continue;
-        }
-        if (character == L'"') {
-            result.append(backslashes * 2 + 1, L'\\');
-            result.push_back(L'"');
-            backslashes = 0;
-            continue;
-        }
-        result.append(backslashes, L'\\');
-        backslashes = 0;
-        result.push_back(character);
-    }
-    result.append(backslashes * 2, L'\\');
-    result.push_back(L'"');
-    return result;
-}
-
 [[nodiscard]] std::string windowsErrorMessage(char const* prefix, DWORD error) {
     return std::string(prefix) + " (Windows error " + std::to_string(error) + ")";
 }
@@ -130,6 +88,16 @@ private:
 }
 
 auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
+
+// Falls back to the software encoder when the requested one is not usable, so an export still produces a file.
+[[nodiscard]] std::string chooseEncoder(ExportSettings const& settings) {
+    bool const alpha   = settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec);
+    auto       encoder = resolveEncoder(settings.videoCodec, settings.encoder, encoderCapabilitiesOrSoftware(), alpha);
+    if (!encoder.empty()) return encoder;
+    encoder = encoderNameFor(settings.videoCodec, ExportEncoderBackend::Software);
+    getLogger().warn("Export encoder for the chosen backend is unavailable; falling back to {}", encoder);
+    return encoder;
+}
 
 } // namespace
 
@@ -270,11 +238,9 @@ struct FfmpegVideoWriter::Impl {
         command += std::to_wstring(frameWidth) + L"x" + std::to_wstring(frameHeight);
         command += L" -framerate ";
         command += std::to_wstring(frameRateNumerator) + L"/" + std::to_wstring(frameRateDenominator);
-        std::string const preset = x264Preset(encodeSpeed);
-        command += L" -i pipe:0 -an -c:v libx264 -preset " + std::wstring(preset.begin(), preset.end());
-        command += L" -crf " + std::to_wstring(videoCrf);
-        command += L" -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -pix_fmt yuv420p -movflags +faststart ";
-        command += quoteWindowsArgument(temporary.wstring());
+        command += L" -i pipe:0 -an";
+        for (auto const& arg : encodeArgs) command += L" " + quoteWindowsArgument(std::wstring(arg.begin(), arg.end()));
+        command += L" " + quoteWindowsArgument(temporary.wstring());
         std::vector<wchar_t> commandLine(command.begin(), command.end());
         commandLine.push_back(L'\0');
 
@@ -605,11 +571,10 @@ struct FfmpegVideoWriter::Impl {
         output               = plan.outputPath;
         temporary            = temporaryVideoPath(output);
         log                  = ffmpegLogPath(temporary);
-        executable           = ffmpegPath();
+        executable           = ffmpegExecutable();
         frameRateNumerator   = plan.settings.frameRate.numerator;
         frameRateDenominator = plan.settings.frameRate.denominator;
-        encodeSpeed          = plan.settings.encodeSpeed;
-        videoCrf             = plan.settings.videoCrf;
+        encodeArgs           = buildVideoEncodeArgs(plan.settings, chooseEncoder(plan.settings));
         targetWidth          = plan.settings.resolutionX;
         targetHeight         = plan.settings.resolutionY;
         state                = FrameWriterState::Idle;
@@ -626,17 +591,16 @@ struct FfmpegVideoWriter::Impl {
         recycleQueuesLocked();
     }
 
-    int64_t          frameRateNumerator{60};
-    int64_t          frameRateDenominator{1};
-    VideoEncodeSpeed encodeSpeed{VideoEncodeSpeed::Quality};
-    uint32_t         videoCrf{18};
+    int64_t                  frameRateNumerator{60};
+    int64_t                  frameRateDenominator{1};
+    std::vector<std::string> encodeArgs;
 };
 
 FfmpegVideoWriter::FfmpegVideoWriter(uint32_t capacity) : mImpl(std::make_unique<Impl>(capacity)) {}
 
 FfmpegVideoWriter::~FfmpegVideoWriter() = default;
 
-bool FfmpegVideoWriter::isAvailable() { return !ffmpegPath().empty(); }
+bool FfmpegVideoWriter::isAvailable() { return !ffmpegExecutable().empty(); }
 
 bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
     mImpl->requestCancel();

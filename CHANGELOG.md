@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- MP4 exports with audio now keep their index at the start of the file after the audio is added, so they start playing right away when streamed or opened before fully loading.
+
 ## [0.4.3-mc26.20] - 2026-12-04
 
 ### Added
@@ -23,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Suspended background world simulation on the local replay world's integrated server after joining while preserving login, dimension changes, observer chunk tracking, and clean world exit.
 - Significantly sped up backward and timeline seeking, including seeks that cross a dimension change, while coalescing rapid arrow-key jumps, timeline ruler scrubbing, and export range bar drags to avoid redundant world reloads and playback hitches.
+- Updated the bundled FFmpeg to 8.1.2 and trimmed it to only the formats and encoders Playback uses.
 
 ### Removed
 

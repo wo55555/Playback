@@ -114,7 +114,7 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
         mImpl->pendingMessage.clear();
         mImpl->currentStatus        = {};
         mImpl->currentStatus.state  = ExportState::Preparing;
-        mImpl->currentStatus.format = settings.format;
+        mImpl->currentStatus.format = exportFormatForContainer(settings.container);
     }
     if (previousWriter) {
         previousWriter->requestCancel();
