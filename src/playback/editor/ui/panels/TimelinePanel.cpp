@@ -5324,36 +5324,6 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
     float const uiScale = metrics::scale();
     float const centreY = (barTop + 1.0f + layout.fullMax.y) * 0.5f;
 
-    {
-        float const   hintFontSize = std::max(10.5f, std::round(metrics::font() * 0.74f));
-        ImFont* const font         = ImGui::GetFont();
-        float const   stripLeft    = layout.fullMin.x + metrics::gutter();
-        float const   stripRight   = layout.listLeft + layout.listWidth - metrics::gutter();
-        if (stripRight > stripLeft + 24.0f * uiScale) {
-            char zoomLabel[16]{};
-            std::snprintf(zoomLabel, sizeof(zoomLabel), "%d%%", static_cast<int>(std::round(mZoomScale * 100.0f)));
-            ImVec2 const zoomSize    = font->CalcTextSizeA(hintFontSize, FLT_MAX, 0.0f, zoomLabel);
-            float const  zoomX       = std::max(stripLeft, stripRight - zoomSize.x);
-            float const  textY       = std::floor(centreY - zoomSize.y * 0.5f + 0.5f);
-            bool         zoomHovered = false;
-            if (mZoomScale > 1.01f) {
-                ImGui::SetCursorScreenPos({zoomX - 3.0f * uiScale, barTop + 1.0f});
-                ImGui::InvisibleButton("##timeline-zoom-pct", {zoomSize.x + 6.0f * uiScale, barHeight - 1.0f});
-                zoomHovered = allowInput && ImGui::IsItemHovered();
-                if (zoomHovered) {
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    widgets::hoverTooltip("playback.refactorEditor.timeline.zoomReset"_tr().c_str());
-                }
-                if (allowInput && ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-                    resetZoom();
-                }
-            }
-            ImU32 const zoomCol =
-                zoomHovered ? theme::kIconHighlight : (mZoomScale > 1.01f ? theme::kAccent : theme::kTextDim);
-            drawList->AddText(font, hintFontSize, {zoomX, textY}, zoomCol, zoomLabel);
-        }
-    }
-
     if (barWidth <= 8.0f) return;
 
     // The thumb is the visible window over the whole replay: its end handles scale, the body pans.
