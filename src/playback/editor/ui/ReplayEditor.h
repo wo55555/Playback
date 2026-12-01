@@ -73,6 +73,8 @@ public:
     void                      setInfoOverlayVisible(bool visible) override;
     [[nodiscard]] bool  isAutoPreviewEnabled() const override { return mViewportPanel.isAutoPreviewEnabled(); }
     void                      setAutoPreviewEnabled(bool enabled) override;
+    [[nodiscard]] guides::GuideSet compositionGuides() const override { return mViewportPanel.compositionGuides(); }
+    void                           setCompositionGuides(guides::GuideSet set) override;
     [[nodiscard]] bool  isSnapEnabled() const override { return mTimelinePanel.isSnapEnabled(); }
     void                      setSnapEnabled(bool enabled) override;
     [[nodiscard]] float videoAspectRatio() const override { return mVideoAspectRatio; }

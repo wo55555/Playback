@@ -21,6 +21,8 @@
 #include <cstdio>
 #include <iterator>
 #include <limits>
+#include <optional>
+#include <string>
 #include <utility>
 
 namespace playback::editor::ui {
@@ -95,6 +97,152 @@ LookAtSelectionInfo collectSelectedFreeKeyframes(PanelContext const& ctx, std::s
         info.allSameTarget &= (key->second.lookAtEnabled && key->second.lookAtTarget == choice);
     }
     return info;
+}
+
+// A preview toolbar control at the shared control height: icon and/or label, an optional caret for dropdowns, and a
+// lit state for toggles. A control with neither label nor caret is a square icon button.
+struct ToolbarControl {
+    char const*                        id{};
+    char const*                        icon{};
+    std::optional<widgets::VectorIcon> vectorIcon;
+    char const*                        label{};
+    char const*                        tooltip{};
+    bool                               caret{};
+    bool                               active{};
+    // Toggle buttons with a label lead with a status dot instead of an icon.
+    bool  dot{};
+    bool  framed{true};
+    bool  enabled{true};
+    float maxLabelWidth{};
+};
+
+float controlPadX() { return std::round(8.0f * metrics::scale()); }
+float controlDot() { return std::round(6.0f * metrics::scale()); }
+float controlCaret() { return std::round(8.0f * metrics::scale()); }
+
+float labelWidth(ToolbarControl const& control) {
+    if (!control.label) return 0.0f;
+    float const width = ImGui::CalcTextSize(control.label).x;
+    return control.maxLabelWidth > 0.0f ? std::min(width, control.maxLabelWidth) : width;
+}
+
+float controlWidth(ToolbarControl const& control) {
+    if (!control.label && !control.caret) return metrics::control();
+    float const gap   = metrics::iconTextGap();
+    float       width = controlPadX() * 2.0f;
+    float       parts = 0.0f;
+    int         count = 0;
+    if (control.dot) {
+        parts += controlDot();
+        ++count;
+    }
+    if (control.icon || control.vectorIcon) {
+        parts += metrics::icon();
+        ++count;
+    }
+    if (control.label) {
+        parts += labelWidth(control);
+        ++count;
+    }
+    if (control.caret) {
+        parts += controlCaret();
+        ++count;
+    }
+    return width + parts + gap * static_cast<float>(std::max(0, count - 1));
+}
+
+// Disabled controls keep their place and draw at 40%.
+ImU32 fade(ImU32 colour, bool enabled) {
+    if (enabled) return colour;
+    int const alpha = static_cast<int>((colour >> IM_COL32_A_SHIFT) & 0xff);
+    return theme::withAlpha(colour, alpha * 2 / 5);
+}
+
+std::string ellipsize(char const* text, float maxWidth) {
+    std::string out = text;
+    if (maxWidth <= 0.0f || ImGui::CalcTextSize(out.c_str()).x <= maxWidth) return out;
+    float const ellipsis = ImGui::CalcTextSize("…").x;
+    while (!out.empty() && ImGui::CalcTextSize(out.c_str()).x + ellipsis > maxWidth) {
+        // Drop one whole UTF-8 sequence at a time.
+        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
+        if (!out.empty()) out.pop_back();
+    }
+    return out + "…";
+}
+
+bool toolbarControl(ToolbarControl const& control) {
+    float const  height = metrics::control();
+    float const  width  = controlWidth(control);
+    ImVec2 const origin = ImGui::GetCursorScreenPos();
+
+    ImGui::BeginDisabled(!control.enabled);
+    bool const clicked = ImGui::InvisibleButton(control.id, {width, height});
+    bool const hovered = ImGui::IsItemHovered();
+    bool const held    = ImGui::IsItemActive();
+    ImGui::EndDisabled();
+
+    auto*        drawList = ImGui::GetWindowDrawList();
+    ImVec2 const max{origin.x + width, origin.y + height};
+    float const  rounding = std::round(theme::kButtonRounding * metrics::scale());
+    bool const   live     = control.enabled && (hovered || held);
+    ImU32        fill     = 0;
+    ImU32        border   = 0;
+    if (control.active) {
+        fill   = theme::withAlpha(theme::kAccent, held ? 0x55 : hovered ? 0x44 : 0x33);
+        border = theme::kAccent;
+    } else if (control.framed) {
+        fill   = held ? theme::kInputBgActive : live ? theme::kInputBgHover : theme::kInputBg;
+        border = live ? theme::kButtonBorder : theme::kFineDivider;
+    } else if (live) {
+        fill = held ? theme::kButtonActive : theme::kButtonHover;
+    }
+    if (fill) drawList->AddRectFilled(origin, max, fade(fill, control.enabled), rounding);
+    if (border) drawList->AddRect(origin, max, fade(border, control.enabled), rounding, 0, 1.0f);
+
+    ImU32 const textColour = fade(theme::kText, control.enabled);
+    ImU32 const iconColour = fade(
+        control.active ? theme::kIconActive : (live ? theme::kIconHighlight : theme::kIconInactive),
+        control.enabled
+    );
+    float const centreY = origin.y + height * 0.5f;
+    float const gap     = metrics::iconTextGap();
+    bool const  square  = !control.label && !control.caret;
+    float       x       = square ? origin.x + (width - metrics::icon()) * 0.5f : origin.x + controlPadX();
+
+    if (control.dot) {
+        float const d = controlDot();
+        drawList->AddCircleFilled(
+            {x + d * 0.5f, centreY},
+            d * 0.5f,
+            fade(control.active ? theme::kAccent : theme::kTextDim, control.enabled)
+        );
+        x += d + gap;
+    }
+    if (control.icon || control.vectorIcon) {
+        ImVec2 const centre{x + metrics::icon() * 0.5f, centreY};
+        if (control.vectorIcon) {
+            widgets::drawVectorIcon(drawList, centre, metrics::iconButton(), iconColour, *control.vectorIcon);
+        } else {
+            widgets::drawIconAtCentre(drawList, control.icon, centre, iconColour);
+        }
+        x += metrics::icon() + gap;
+    }
+    if (control.label) {
+        std::string const text = ellipsize(control.label, control.maxLabelWidth);
+        drawList->AddText({x, widgets::textYForCentre(centreY, text.c_str())}, textColour, text.c_str());
+        x += labelWidth(control) + gap;
+    }
+    if (control.caret) {
+        // Same stroked chevron as the shared dropdown chip.
+        float const  stroke = std::max(1.5f, height * 0.045f);
+        float const  w      = controlCaret() * 0.5f;
+        ImVec2 const c{x + w, centreY};
+        drawList->AddLine({c.x - w, c.y - w * 0.5f}, {c.x, c.y + w * 0.5f}, iconColour, stroke);
+        drawList->AddLine({c.x, c.y + w * 0.5f}, {c.x + w, c.y - w * 0.5f}, iconColour, stroke);
+    }
+
+    widgets::itemTooltip(control.tooltip);
+    return clicked && control.enabled;
 }
 
 } // namespace
@@ -234,20 +382,24 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
     ImVec2 const sceneMax{sceneMin.x + sceneSize.x, sceneMin.y + sceneSize.y};
     drawList->AddRectFilled(sceneMin, sceneMax, theme::kViewportBg);
 
-    float const  sceneAspectRatio = sceneSize.x / std::max(1.0f, sceneSize.y);
-    ImVec2 const videoSize        = sceneAspectRatio > mVideoAspectRatio
-                                      ? ImVec2(sceneSize.y * mVideoAspectRatio, sceneSize.y)
-                                      : ImVec2(sceneSize.x, sceneSize.x / mVideoAspectRatio);
-    ImVec2 const videoMin(
-        sceneMin.x + (sceneSize.x - videoSize.x) * 0.5f,
-        sceneMin.y + (sceneSize.y - videoSize.y) * 0.5f
+    guides::Box const frame = guides::fitAspect(
+        {
+            {sceneMin.x, sceneMin.y},
+            {sceneMax.x, sceneMax.y}
+    },
+        mVideoAspectRatio
     );
-    ImVec2 const videoMax(videoMin.x + videoSize.x, videoMin.y + videoSize.y);
+    ImVec2 const videoMin(frame.min.x, frame.min.y);
+    ImVec2 const videoMax(frame.max.x, frame.max.y);
+    ImVec2 const videoSize(frame.width(), frame.height());
     mVideoRect = {videoMin, videoMax};
 
     if (mGameTexture) {
         drawList->AddImage(ImTextureRef(mGameTexture), videoMin, videoMax);
         mCameraPath.draw(ctx, mVideoRect, drawList);
+        // Guides live only on this window's draw list, which the export capture never sees; while an export runs they
+        // are skipped as well so the preview matches the frames being written.
+        if (mGuides.any() && !exporting::isExportActive(ctx.state.exportStatus.state)) drawCompositionGuides(drawList);
     } else {
         mCameraPath.clear();
     }
@@ -295,7 +447,10 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
 void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     auto const&  state    = ctx.state;
     auto const   project  = state.project;
-    float const  height   = metrics::toolbarRow();
+    float const  scale    = metrics::scale();
+    float const  control  = metrics::control();
+    float const  height   = control + std::round(8.0f * scale);
+    float const  controlY = std::round((height - control) * 0.5f);
     ImVec2 const origin   = ImGui::GetCursorScreenPos();
     float const  width    = ImGui::GetContentRegionAvail().x;
     ImDrawList*  drawList = ImGui::GetWindowDrawList();
@@ -304,7 +459,10 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGui::BeginChild("##ViewportToolbar", {width, height}, false, ImGuiWindowFlags_NoScrollbar);
-    ImGui::SetCursorPos({metrics::gutter(), (height - metrics::iconButton()) * 0.5f});
+    float const pad      = metrics::gutter();
+    float const innerGap = std::round(4.0f * scale);
+    float const groupGap = std::round(8.0f * scale);
+    ImGui::SetCursorPos({pad, controlY});
 
     auto const* selectedCamera   = project ? state::editing::ClipOps::selectedCamera(*project, ctx.selection) : nullptr;
     bool const  following        = state.followingRecordedPlayer;
@@ -351,15 +509,97 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
             if (upper != selectedCamera->keysByTick.begin()) cameraIcon = modeIcon(std::prev(upper)->second.mode);
         }
     }
-    if (widgets::dropdownChip(
-            "viewport-camera",
-            cameraLabel.c_str(),
-            "playback.refactorEditor.viewport.cameraTooltip"_tr().c_str(),
-            project != nullptr,
-            cameraIcon
-        )) {
-        widgets::openAnchoredPopup("##viewport-camera-menu");
+    char aspectText[32]{};
+    if (char const* label = widgets::aspectPresetLabel(mVideoAspectRatio))
+        std::snprintf(aspectText, sizeof(aspectText), "%s", label);
+    else std::snprintf(aspectText, sizeof(aspectText), "%.2f:1", mVideoAspectRatio);
+
+    std::string const cameraTooltip = project ? "playback.refactorEditor.viewport.cameraTooltip"_tr()
+                                              : "playback.refactorEditor.viewport.cameraDisabled"_tr();
+    std::string const autoLabel     = "playback.refactorEditor.viewport.autoPreview"_tr();
+    std::string const autoTooltip   = autoLabel + "\n" + "playback.refactorEditor.viewport.autoPreviewTooltip"_tr();
+    std::string const guidesTooltip =
+        "playback.refactorEditor.viewport.guides"_tr() + "\n" + "playback.refactorEditor.viewport.guidesTooltip"_tr();
+    std::string const infoTooltip = "playback.refactorEditor.viewport.infoOverlayTooltip"_tr();
+    bool const        maximized   = ctx.commands.isViewportMaximized();
+    std::string const fullTooltip = maximized
+                                      ? "playback.refactorEditor.viewport.exitFullscreen"_tr()
+                                      : "playback.refactorEditor.viewport.fullscreen"_tr(
+                                            input::KeyMap::displayString(input::EditorKeybind::ToggleViewportMaximized)
+                                        );
+
+    ToolbarControl cameraControl{
+        .id      = "##viewport-camera",
+        .icon    = cameraIcon,
+        .label   = cameraLabel.c_str(),
+        .tooltip = cameraTooltip.c_str(),
+        .caret   = true,
+        .enabled = project != nullptr,
+    };
+    std::string const    aspectTooltip = "playback.refactorEditor.viewport.aspectTooltip"_tr();
+    ToolbarControl const aspectControl{
+        .id      = "##viewport-aspect",
+        .label   = aspectText,
+        .tooltip = aspectTooltip.c_str(),
+        .caret   = true,
+    };
+    ToolbarControl autoControl{
+        .id      = "##viewport-auto-preview",
+        .label   = autoLabel.c_str(),
+        .tooltip = autoTooltip.c_str(),
+        .active  = mAutoPreview,
+        .dot     = true,
+    };
+    ToolbarControl const guidesControl{
+        .id      = "##viewport-guides",
+        .icon    = ICON_GRID,
+        .tooltip = guidesTooltip.c_str(),
+        .caret   = true,
+        .active  = mGuides.any(),
+    };
+    ToolbarControl const infoControl{
+        .id      = "##viewport-info",
+        .icon    = ICON_INFO,
+        .tooltip = infoTooltip.c_str(),
+        .active  = mInfoOverlayVisible,
+        .framed  = false,
+    };
+    ToolbarControl const fullControl{
+        .id         = "##viewport-fullscreen",
+        .vectorIcon = maximized ? widgets::VectorIcon::Restore : widgets::VectorIcon::Maximize,
+        .tooltip    = fullTooltip.c_str(),
+        .framed     = false,
+    };
+
+    // Groups: view and camera | preview toggles | frame aids, with a divider centred in each group gap.
+    float const separator  = groupGap * 2.0f + 1.0f;
+    auto const  totalWidth = [&] {
+        return pad * 2.0f + controlWidth(cameraControl) + innerGap + controlWidth(aspectControl) + separator
+             + controlWidth(autoControl) + separator + controlWidth(guidesControl) + innerGap
+             + controlWidth(infoControl) + innerGap + controlWidth(fullControl);
+    };
+    // Too narrow: the auto preview toggle goes icon-only first, then the camera name is shortened.
+    if (totalWidth() > width) {
+        autoControl.label = nullptr;
+        autoControl.dot   = false;
+        autoControl.icon  = ICON_REFRESH;
     }
+    if (float const overflow = totalWidth() - width; overflow > 0.0f) {
+        float const text            = ImGui::CalcTextSize(cameraLabel.c_str()).x;
+        cameraControl.maxLabelWidth = std::max(ImGui::GetFontSize() * 2.0f, text - overflow);
+    }
+    auto const divider = [&] {
+        ImGui::SameLine(0.0f, separator);
+        float const x = ImGui::GetCursorScreenPos().x - groupGap - 1.0f;
+        widgets::toolbarDivider(drawList, std::round(x) + 0.5f, origin.y, height);
+        ImGui::SetCursorPosY(controlY);
+    };
+    auto const next = [&] {
+        ImGui::SameLine(0.0f, innerGap);
+        ImGui::SetCursorPosY(controlY);
+    };
+
+    if (toolbarControl(cameraControl)) widgets::openAnchoredPopup("##viewport-camera-menu");
     playerAnchorMin = ImGui::GetItemRectMin();
     playerAnchorMax = ImGui::GetItemRectMax();
     if (widgets::beginAnchoredPopup("##viewport-camera-menu")) {
@@ -475,18 +715,8 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         ctx.submitAction(std::move(action));
     }
 
-    ImGui::SameLine(0.0f, metrics::gutter());
-    char aspectText[32]{};
-    if (char const* label = widgets::aspectPresetLabel(mVideoAspectRatio))
-        std::snprintf(aspectText, sizeof(aspectText), "%s", label);
-    else std::snprintf(aspectText, sizeof(aspectText), "%.2f:1", mVideoAspectRatio);
-    if (widgets::dropdownChip(
-            "viewport-aspect",
-            aspectText,
-            "playback.refactorEditor.viewport.aspectTooltip"_tr().c_str()
-        )) {
-        widgets::openAnchoredPopup("##viewport-aspect-menu");
-    }
+    next();
+    if (toolbarControl(aspectControl)) widgets::openAnchoredPopup("##viewport-aspect-menu");
     if (widgets::beginAnchoredPopup("##viewport-aspect-menu")) {
         for (auto const& preset : widgets::kAspectPresets) {
             bool const current = std::abs(preset.ratio - mVideoAspectRatio) < 0.01f;
@@ -496,30 +726,55 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         widgets::endAnchoredPopup();
     }
 
-    ImGui::SameLine(0.0f, metrics::gutter() * 2.0f);
-    ImGui::SetCursorPosY((height - ImGui::GetFrameHeight()) * 0.5f);
-    bool autoPreview = mAutoPreview;
-    if (ImGui::Checkbox(
-            ("playback.refactorEditor.viewport.autoPreview"_tr() + "##viewport-auto-preview").c_str(),
-            &autoPreview
-        )) {
-        ctx.commands.setAutoPreviewEnabled(autoPreview);
-    }
-    widgets::itemTooltip("playback.refactorEditor.viewport.autoPreviewTooltip"_tr().c_str());
+    divider();
+    if (toolbarControl(autoControl)) ctx.commands.setAutoPreviewEnabled(!mAutoPreview);
 
-    // Maximize sits with the transport controls; the camera-path toggle stays in the View menu.
-    ImGui::SameLine(std::max(0.0f, width - metrics::iconButton() - metrics::gutter()));
-    ImGui::SetCursorPosY((height - metrics::iconButton()) * 0.5f);
-    if (widgets::iconToggle(
-            "viewport-info",
-            ICON_INFO,
-            "playback.refactorEditor.viewport.infoOverlay"_tr().c_str(),
-            mInfoOverlayVisible
-        )) {
-        ctx.commands.setInfoOverlayVisible(!mInfoOverlayVisible);
+    divider();
+    if (toolbarControl(guidesControl)) widgets::openAnchoredPopup("##viewport-guides-menu");
+    if (widgets::beginAnchoredPopup("##viewport-guides-menu")) {
+        // Several guides can be on at once, so ticking one keeps the menu open.
+        ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+        guides::GuideSet set = mGuides;
+        ImGui::MenuItem("playback.refactorEditor.viewport.guideThirds"_tr().c_str(), nullptr, &set.thirds);
+        ImGui::MenuItem("playback.refactorEditor.viewport.guideCentre"_tr().c_str(), nullptr, &set.centre);
+        ImGui::MenuItem("playback.refactorEditor.viewport.guideSafe"_tr().c_str(), nullptr, &set.safe);
+        ImGui::PopItemFlag();
+        if (!(set == mGuides)) ctx.commands.setCompositionGuides(set);
+        widgets::endAnchoredPopup();
     }
+    next();
+    if (toolbarControl(infoControl)) ctx.commands.setInfoOverlayVisible(!mInfoOverlayVisible);
+    next();
+    if (toolbarControl(fullControl)) ctx.commands.toggleViewportMaximized();
+
     ImGui::EndChild();
     ImGui::PopStyleVar();
+}
+
+void ViewportPanel::drawCompositionGuides(ImDrawList* drawList) const {
+    guides::Box const frame{
+        {mVideoRect.min.x, mVideoRect.min.y},
+        {mVideoRect.max.x, mVideoRect.max.y}
+    };
+    auto const geometry = guides::buildGuides(frame, mGuides);
+    // Thin white over a wider dark stroke so the guides read on both bright and dark scenes.
+    float const line   = std::max(1.0f, std::round(metrics::scale()));
+    float const halo   = line + 2.0f;
+    ImU32 const stroke = IM_COL32(0xff, 0xff, 0xff, 0x8c);
+    ImU32 const shadow = IM_COL32(0x00, 0x00, 0x00, 0x66);
+    auto const  snap   = [](guides::Point p) { return ImVec2{std::floor(p.x) + 0.5f, std::floor(p.y) + 0.5f}; };
+
+    drawList->PushClipRect(mVideoRect.min, mVideoRect.max, true);
+    for (auto const [colour, thickness] : {
+             std::pair{shadow, halo},
+             std::pair{stroke, line}
+    }) {
+        for (auto const& segment : geometry.lines)
+            drawList->AddLine(snap(segment.a), snap(segment.b), colour, thickness);
+        for (auto const& box : geometry.frames)
+            drawList->AddRect(snap(box.min), snap(box.max), colour, 0.0f, 0, thickness);
+    }
+    drawList->PopClipRect();
 }
 
 void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const {

@@ -165,6 +165,11 @@ void ReplayEditor::setAutoPreviewEnabled(bool enabled) {
     saveLayoutPreferences();
 }
 
+void ReplayEditor::setCompositionGuides(guides::GuideSet set) {
+    mViewportPanel.setCompositionGuides(set);
+    saveLayoutPreferences();
+}
+
 void ReplayEditor::setSnapEnabled(bool enabled) {
     mTimelinePanel.setSnapEnabled(enabled);
     saveLayoutPreferences();
@@ -260,6 +265,7 @@ void ReplayEditor::loadLayoutPreferences() {
     mShortcutKeyframeLensMode = ShortcutKeyframeLensMode::MatchPreview;
     mViewportPanel.setInfoOverlayVisible(true);
     mViewportPanel.setAutoPreviewEnabled(true);
+    mViewportPanel.setCompositionGuides({});
     mTimelinePanel.setSnapEnabled(true);
     mTimelinePanel.setViewPreferences(0.18f, 1.0f, 0.0f);
     mTimelineViewPreferences.clear();
@@ -280,6 +286,14 @@ void ReplayEditor::loadLayoutPreferences() {
                 readBool(config, "autoPreview", mViewportPanel.isAutoPreviewEnabled())
             );
             mTimelinePanel.setSnapEnabled(readBool(config, "snap", mTimelinePanel.isSnapEnabled()));
+            auto const compositionGuides = config.find("compositionGuides");
+            if (compositionGuides != config.end() && compositionGuides->is_object()) {
+                mViewportPanel.setCompositionGuides({
+                    .thirds = readBool(*compositionGuides, "thirds", false),
+                    .centre = readBool(*compositionGuides, "centre", false),
+                    .safe   = readBool(*compositionGuides, "safe", false),
+                });
+            }
             auto const uiScale = config.find("uiScale");
             if (uiScale != config.end() && uiScale->is_string()) {
                 mUiScaleTier = uiScaleTierFromName(uiScale->get<std::string>());
@@ -374,6 +388,12 @@ void ReplayEditor::saveLayoutPreferences() const {
         {"volume",            audio::preview::volume()             },
         {"silentWhilePaused", audio::preview::isSilentWhilePaused()}
     };
+    auto const             guideSet = mViewportPanel.compositionGuides();
+    nlohmann::ordered_json compositionGuides{
+        {"thirds", guideSet.thirds},
+        {"centre", guideSet.centre},
+        {"safe",   guideSet.safe  }
+    };
 
     nlohmann::ordered_json const config{
         {"detailsWidthRatio",           mDetailsWidthRatio                                                   },
@@ -382,6 +402,7 @@ void ReplayEditor::saveLayoutPreferences() const {
         {"showCameraPath",              mCameraPathVisible                                                   },
         {"infoOverlay",                 mViewportPanel.isInfoOverlayVisible()                                },
         {"autoPreview",                 mViewportPanel.isAutoPreviewEnabled()                                },
+        {"compositionGuides",           std::move(compositionGuides)                                         },
         {"snap",                        mTimelinePanel.isSnapEnabled()                                       },
         {"uiScale",                     std::string(uiScaleTierName(mUiScaleTier))                           },
         {"shortcutKeyframeLens",
