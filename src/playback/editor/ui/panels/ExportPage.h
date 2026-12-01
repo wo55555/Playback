@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/panels/ExportPageLayout.h"
 #include "playback/exporting/ExportPageModel.h"
 
 #include "imgui.h"
@@ -77,9 +78,9 @@ private:
     float                                         mInspectorLeft{};
     bool                                          mInitialized{};
     float                                         mFooterHeight{};
-    float                                         mCardsScrollY{};
-    int                                           mRestoreCardsScrollFrames{};
-    bool                                          mWasExporting{};
+    export_layout::ScrollKeeper                   mCardsScroll;
+    int                                           mLastDrawFrame{-1};
+    int                                           mLastExportState{-1};
     int                                           mTickDraftIn{};
     int                                           mTickDraftOut{};
     bool                                          mPresetsOpen{true};

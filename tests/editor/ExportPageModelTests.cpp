@@ -67,23 +67,59 @@ void testSceneLabelFallback() {
 }
 
 void testNormalizeNoteTimeout() {
-    NormalizeNote note;
-    CHECK(!note.visible(0.0));
-    note.changes = {NormalizeChange::VideoCodec};
-    note.shownAt = 10.0;
-    CHECK(note.visible(10.0));
-    CHECK(note.visible(10.0 + NormalizeNoteSeconds - 0.01));
-    CHECK(!note.visible(10.0 + NormalizeNoteSeconds));
+    // No timer: the note stays however long the settings stay as they were when it was shown.
+    ExportSettings settings;
+    NormalizeNote  note;
+    CHECK(!note.visible());
+    note.show({NormalizeChange::VideoCodec}, settings);
+    note.track(settings);
+    CHECK(note.visible());
+    note.track(settings);
+    CHECK(note.visible());
+    note.clear();
+    CHECK(!note.visible());
 }
 
 void testNormalizeNoteHeldUnderClick() {
-    NormalizeNote note;
-    note.changes = {NormalizeChange::VideoCodec};
-    note.shownAt = 10.0;
-    CHECK(note.update(11.0, false));
-    CHECK(note.update(10.0 + NormalizeNoteSeconds + 1.0, true));
-    CHECK(!note.update(10.0 + NormalizeNoteSeconds + 1.1, false));
-    CHECK(!note.update(10.0 + NormalizeNoteSeconds + 1.2, true));
+    // Only another change by the user takes it away.
+    ExportSettings settings;
+    NormalizeNote  note;
+    note.show({NormalizeChange::VideoCodec, NormalizeChange::AudioCodec}, settings);
+    settings.outputName = "renamed";
+    note.track(settings);
+    CHECK(note.visible());
+    settings.resolutionX = settings.resolutionX == 1280 ? 1920 : 1280;
+    note.track(settings);
+    CHECK(!note.visible());
+}
+
+void testCardsScrollKeeper() {
+    using playback::editor::ui::export_layout::ScrollKeeper;
+    ScrollKeeper keeper;
+    CHECK(!keeper.frame(400.0f, 900.0f));
+    keeper.arm();
+    // Back from the export: the cards have no height yet, so the scroll range cannot hold 400.
+    CHECK(!keeper.frame(0.0f, 0.0f));
+    CHECK(!keeper.frame(0.0f, 120.0f));
+    auto target = keeper.frame(0.0f, 900.0f);
+    CHECK(target && *target == 400.0f);
+    CHECK(!keeper.frame(400.0f, 900.0f) && !keeper.restoring());
+    CHECK(!keeper.frame(380.0f, 900.0f) && keeper.saved == 380.0f);
+
+    // A range that never grows back gives up and keeps what is there.
+    keeper.arm();
+    for (int i = 0; i <= ScrollKeeper::MaxFrames; ++i) (void)keeper.frame(0.0f, 50.0f);
+    CHECK(!keeper.restoring());
+    CHECK(!keeper.frame(50.0f, 50.0f) && keeper.saved == 50.0f);
+
+    // Nothing to restore at the top, and the wheel stops a restore.
+    ScrollKeeper top;
+    top.arm();
+    CHECK(!top.restoring());
+    keeper.saved = 300.0f;
+    keeper.arm();
+    keeper.cancel();
+    CHECK(!keeper.frame(10.0f, 900.0f) && keeper.saved == 10.0f);
 }
 
 void testTickRangeEdits() {
@@ -459,6 +495,7 @@ void runExportPageModelTests() {
     testSceneLabelFallback();
     testNormalizeNoteTimeout();
     testNormalizeNoteHeldUnderClick();
+    testCardsScrollKeeper();
     testTickRangeEdits();
     testCodecChoiceComesBack();
     testCodecAndAudioReasons();

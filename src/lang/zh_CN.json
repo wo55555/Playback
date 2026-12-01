@@ -399,6 +399,8 @@
                 "normalizeVideoCodec": "视频编码已改为该容器支持的格式。",
                 "normalizeBackend": "所选硬件编码器不支持该编码格式，已改为自动。",
                 "normalizeAudioCodec": "音频编码已改为该容器支持的格式。",
+                "normalizeVideoCodecTo": "视频改用 {}",
+                "normalizeAudioCodecTo": "音频改用 {}",
                 "normalizeQuality": "画质已调整为该编码器支持的最高档。",
                 "normalizeTransparent": "该格式无法保存透明背景，已关闭透明背景。",
                 "estimateApprox": "约 {}",

@@ -399,6 +399,8 @@
                 "normalizeVideoCodec": "Video codec changed to one this container supports.",
                 "normalizeBackend": "Encoder set to Auto: the chosen hardware encoder has no version for this codec.",
                 "normalizeAudioCodec": "Audio codec changed to one this container supports.",
+                "normalizeVideoCodecTo": "Video now {}",
+                "normalizeAudioCodecTo": "Audio now {}",
                 "normalizeQuality": "Quality lowered to the highest level this encoder supports.",
                 "normalizeTransparent": "Transparent background turned off: this format cannot store it.",
                 "estimateApprox": "≈ {}",

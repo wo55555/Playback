@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -66,5 +68,39 @@ segmentWidths(std::span<float const> textWidths, float pad, float gap, float wid
     }
     return lines;
 }
+
+// Puts a scroll position back once the page is drawn again after it was away: another inspector page, or the export,
+// which swaps the editor for the progress screen. On the first frames back the cards are new child windows without
+// their height, the area is too short to hold the position and ImGui clamps the scroll, so the position is set only
+// on frames where the area can hold it, until the scroll reads it back.
+struct ScrollKeeper {
+    static constexpr int Attempts  = 30;
+    static constexpr int MaxFrames = 120;
+
+    float saved{};
+    int   attempts{};
+    int   frames{};
+
+    void arm() {
+        if (saved > 0.5f) {
+            attempts = Attempts;
+            frames   = MaxFrames;
+        }
+    }
+    void               cancel() { attempts = 0; }
+    [[nodiscard]] bool restoring() const { return attempts > 0; }
+
+    // Once a frame the area is drawn, before anything moves its scroll. Returns the scroll to set this frame, if any.
+    std::optional<float> frame(float scroll, float scrollMax) {
+        if (attempts > 0 && (std::abs(scroll - saved) < 1.0f || --frames < 0)) attempts = 0;
+        if (attempts <= 0) {
+            saved = scroll;
+            return std::nullopt;
+        }
+        if (scrollMax + 1.0f < saved) return std::nullopt;
+        --attempts;
+        return saved;
+    }
+};
 
 } // namespace playback::editor::ui::export_layout

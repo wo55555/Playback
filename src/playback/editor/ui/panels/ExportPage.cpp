@@ -535,9 +535,11 @@ void ExportPage::ensureInitialized() {
     mCaps             = ex::detectedEncoderCapabilities();
     auto changes      = ex::initializeExportPage(mState, mCaps);
     mCustomResolution = false;
-    if (changes.empty()) return;
-    mState.normalizeNote.changes = std::move(changes);
-    mState.normalizeNote.shownAt = ImGui::GetTime();
+    if (changes.empty()) {
+        mState.normalizeNote.clear();
+        return;
+    }
+    mState.normalizeNote.show(std::move(changes), mState.settings);
 }
 
 void ExportPage::presetSingleClip(std::string const& clipId) {
@@ -562,9 +564,11 @@ int ExportPage::fps() const {
 
 void ExportPage::settingsChanged() {
     auto changes = ex::normalizeSettings(mState.settings, mCaps ? &*mCaps : nullptr, &mState.codecChoice);
-    if (changes.empty()) return;
-    mState.normalizeNote.changes = std::move(changes);
-    mState.normalizeNote.shownAt = ImGui::GetTime();
+    if (changes.empty()) {
+        mState.normalizeNote.clear();
+        return;
+    }
+    mState.normalizeNote.show(std::move(changes), mState.settings);
 }
 
 void ExportPage::draw(PanelContext const& ctx) {
@@ -572,6 +576,18 @@ void ExportPage::draw(PanelContext const& ctx) {
     if (!state.project) return;
     auto const& project = *state.project;
     auto&       s       = mState.settings;
+    // Back after another page or an export (whose progress screen replaces the editor, so this page is not drawn):
+    // restore the cards' scroll and drop the note about the last change.
+    int const  frame       = ImGui::GetFrameCount();
+    int const  exportState = static_cast<int>(state.exportStatus.state);
+    bool const resumed     = (mLastDrawFrame >= 0 && frame - mLastDrawFrame > 1)
+                      || (mLastExportState >= 0 && exportState != mLastExportState);
+    mLastDrawFrame   = frame;
+    mLastExportState = exportState;
+    if (resumed) {
+        mCardsScroll.arm();
+        mState.normalizeNote.clear();
+    }
     mCaps               = ex::detectedEncoderCapabilities();
     ensureInitialized();
 
@@ -600,6 +616,7 @@ void ExportPage::draw(PanelContext const& ctx) {
     s.frameRate           = {fps(), 1};
     s.videoCrf.reset();
     if (!ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)) s.ssaa = 1;
+    mState.normalizeNote.track(s);
 
     bool const timelapseTrackActive = keyframe::hasActiveTimelapseTrack(project);
     bool const fixedTimelapseActive = s.timelapse && !timelapseTrackActive;
@@ -796,15 +813,19 @@ void ExportPage::draw(PanelContext const& ctx) {
     // the cards are child windows of their own and the wheel has to reach it from any of them.
     ImGui::SetScrollY(0.0f);
     ImGui::BeginChild("##ExportCards", {0.0f, cardsH}, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse);
-    // An export changes the footer height and the page content, which moves the cards; put them back afterwards.
-    bool const exporting = ex::isExportActive(ctx.state.exportStatus.state);
-    if (mWasExporting && !exporting) mRestoreCardsScrollFrames = 3;
-    mWasExporting = exporting;
-    if (mRestoreCardsScrollFrames > 0) {
-        ImGui::SetScrollY(mCardsScrollY);
-        --mRestoreCardsScrollFrames;
-    } else if (!exporting) {
-        mCardsScrollY = ImGui::GetScrollY();
+    {
+        bool const  restoring = mCardsScroll.restoring();
+        float const wanted    = mCardsScroll.saved;
+        if (auto const target = mCardsScroll.frame(ImGui::GetScrollY(), ImGui::GetScrollMaxY())) {
+            ImGui::SetScrollY(*target);
+        } else if (restoring && !mCardsScroll.restoring()) {
+            getLogger().debug(
+                "Export page cards scroll: wanted {:.0f}px, now {:.0f}px of {:.0f}px",
+                wanted,
+                ImGui::GetScrollY(),
+                ImGui::GetScrollMaxY()
+            );
+        }
     }
     property::InspectorHeaderOptions headerOpts{};
     property::beginInspector("playback.refactorEditor.inspector.export"_tr(), mReadiness.summary, headerOpts);
@@ -819,6 +840,7 @@ void ExportPage::draw(PanelContext const& ctx) {
     if (float const wheel = ImGui::GetIO().MouseWheel;
         wheel != 0.0f && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
         float const step = std::min(ImGui::GetFontSize() * 5.0f, ImGui::GetWindowHeight() * 0.67f);
+        mCardsScroll.cancel();
         ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - wheel * step, 0.0f, ImGui::GetScrollMaxY()));
     }
     ImGui::EndChild();
@@ -834,9 +856,11 @@ void ExportPage::selectPreset(ex::ExportPreset const& preset) {
     ex::ExportPreset const copy    = preset;
     auto changes = ex::selectExportPreset(mState, copy, mCaps, ex::queryTransparentBackground(mState.settings));
     mCustomResolution              = false;
-    if (changes.empty()) return;
-    mState.normalizeNote.changes = std::move(changes);
-    mState.normalizeNote.shownAt = ImGui::GetTime();
+    if (changes.empty()) {
+        mState.normalizeNote.clear();
+        return;
+    }
+    mState.normalizeNote.show(std::move(changes), mState.settings);
 }
 
 void ExportPage::openPresetDialog(PresetDialog dialog, std::string targetId, std::string const& name) {
@@ -1406,12 +1430,25 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
         mState.codecChoice.video = s.videoCodec;
         settingsChanged();
     }
-    bool const pointerBusy = ImGui::IsAnyMouseDown() || ImGui::IsMouseReleased(ImGuiMouseButton_Left)
-                          || ImGui::IsMouseReleased(ImGuiMouseButton_Right);
-    if (mState.normalizeNote.update(ImGui::GetTime(), pointerBusy)) {
+    if (mState.normalizeNote.visible()) {
+        // One short line per change in the control column; the full sentence is in the tooltip.
+        constexpr std::array kAudioNames{"AAC", "Opus", "FLAC"};
         for (auto const change : mState.normalizeNote.changes) {
+            std::string line;
+            if (change == ex::NormalizeChange::VideoCodec) {
+                line = "playback.refactorEditor.export.normalizeVideoCodecTo"_tr(
+                    std::string(ex::codecDisplayName(s.videoCodec))
+                );
+            } else if (change == ex::NormalizeChange::AudioCodec) {
+                line = "playback.refactorEditor.export.normalizeAudioCodecTo"_tr(
+                    std::string(kAudioNames[static_cast<std::size_t>(s.audioCodec) % kAudioNames.size()])
+                );
+            } else {
+                line = trKey(ex::normalizeChangeLangKey(change));
+            }
             alignControl();
-            drawWrappedHint(trKey(ex::normalizeChangeLangKey(change)));
+            drawWrappedHint(line);
+            widgets::itemTooltip(trKey(ex::normalizeChangeLangKey(change)).c_str());
         }
     }
 

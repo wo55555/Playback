@@ -13,8 +13,6 @@
 
 namespace playback::exporting {
 
-// How long the dim "what changed" note stays under the video card after a normalize.
-constexpr double NormalizeNoteSeconds = 4.0;
 
 // The frame rate buttons; anything else is the custom field.
 inline constexpr int ExportFpsChoices[] = {30, 60, 120};
@@ -49,20 +47,22 @@ void noteNameEdited(ExportNameDraft& draft);
 // Scene::name, or the localized fallback ("场景 2") when the name is blank.
 [[nodiscard]] std::string exportSceneLabel(std::string_view sceneName, std::string_view fallback);
 
+// The dim "what changed" note under the codec row. It has no timer: it stays until the user changes another setting,
+// picks a preset or leaves the page, so the layout only moves right after the user's own action.
 struct NormalizeNote {
     std::vector<NormalizeChange> changes;
-    double                       shownAt{};
+    ExportPreset                 shownWith;
 
-    [[nodiscard]] bool visible(double now) const {
-        return !changes.empty() && now >= shownAt && now - shownAt < NormalizeNoteSeconds;
+    void show(std::vector<NormalizeChange> next, ExportSettings const& settings) {
+        changes   = std::move(next);
+        shownWith = capturePreset(settings, {});
     }
-    // Once a frame where the note is drawn. It expires by time, but not while a mouse button is held or on the frame
-    // a click ends, so the controls below it never move under a click.
-    bool update(double now, bool pointerBusy) {
-        shown = visible(now) || (shown && pointerBusy && !changes.empty());
-        return shown;
+    void clear() { changes.clear(); }
+    // Once a frame: a setting that differs from the ones the note was shown with clears it.
+    void track(ExportSettings const& settings) {
+        if (!changes.empty() && !presetMatches(settings, shownWith)) changes.clear();
     }
-    bool shown{};
+    [[nodiscard]] bool visible() const { return !changes.empty(); }
 };
 
 // Everything the export page edits. One instance lives in the inspector and survives page switches.
