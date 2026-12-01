@@ -29,6 +29,9 @@ public:
     void seekSmartEdge(PanelContext const& ctx, bool toEnd);
     void seekAdjacentEditPoint(PanelContext const& ctx, bool forward);
     bool addKeyframeAtPlayhead(PanelContext const& ctx);
+    // Always a camera keyframe, even while a speed, freeze or other non-camera track is selected.
+    bool                      addCameraKeyframeAtPlayhead(PanelContext const& ctx);
+    [[nodiscard]] std::string addCameraKeyframeBlockedReason(PanelContext const& ctx) const;
     bool deleteSelection(PanelContext const& ctx);
     bool selectAllKeyframes(PanelContext const& ctx);
     // Copies the selected keyframes; paste keeps their spacing and lands the earliest one on the playhead.

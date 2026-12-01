@@ -618,6 +618,18 @@ std::string resolveKeyframeTargetCamera(model::EditorStateExt const& state, mode
     return {};
 }
 
+CameraKeyframeTarget
+resolveCameraKeyframeTarget(model::EditorStateExt const& state, model::SelectionModel const& selection, int tick) {
+    if (auto const* selected = selectedCamera(state, selection); selected && selected->locked) {
+        return {{}, CameraKeyframeBlock::SelectedCameraLocked};
+    }
+    std::string cameraId = resolveKeyframeTargetCamera(state, selection);
+    if (cameraId.empty()) return {{}, CameraKeyframeBlock::NoCamera};
+    auto const* camera = findCameraById(state, cameraId);
+    if (camera && camera->keysByTick.contains(tick)) return {{}, CameraKeyframeBlock::KeyframeExists};
+    return {std::move(cameraId), CameraKeyframeBlock::None};
+}
+
 ClipWithCamera resolveExportToggleClip(
     model::EditorStateExt const& state,
     model::SelectionModel const& selection,

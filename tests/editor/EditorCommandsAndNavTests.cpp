@@ -829,6 +829,33 @@ EditorStateExt makeMultiCameraState(int totalTicks = 200) {
     return state;
 }
 
+void testClipOpsResolveCameraKeyframeTarget() {
+    using ClipOps::CameraKeyframeBlock;
+    EditorStateExt state = makeMultiCameraState(200);
+    SelectionModel sel;
+
+    // A non-camera track selection still targets a camera track.
+    sel.select(SelectedSpeedTrack{});
+    auto target = ClipOps::resolveCameraKeyframeTarget(state, sel, 40);
+    CHECK(target.block == CameraKeyframeBlock::None && target.cameraId == "cam_1");
+
+    sel.select(SelectedCamera{"cam_2"});
+    target = ClipOps::resolveCameraKeyframeTarget(state, sel, 40);
+    CHECK(target.block == CameraKeyframeBlock::None && target.cameraId == "cam_2");
+
+    state.cameras[1].keysByTick[40] = {};
+    target                          = ClipOps::resolveCameraKeyframeTarget(state, sel, 40);
+    CHECK(target.block == CameraKeyframeBlock::KeyframeExists && target.cameraId.empty());
+    CHECK(ClipOps::resolveCameraKeyframeTarget(state, sel, 41).block == CameraKeyframeBlock::None);
+
+    state.cameras[1].locked = true;
+    CHECK(ClipOps::resolveCameraKeyframeTarget(state, sel, 41).block == CameraKeyframeBlock::SelectedCameraLocked);
+
+    for (auto& camera : state.cameras) camera.locked = true;
+    sel.select(SelectedSpeedTrack{});
+    CHECK(ClipOps::resolveCameraKeyframeTarget(state, sel, 41).block == CameraKeyframeBlock::NoCamera);
+}
+
 void testClipOpsSelectedCamera() {
     EditorStateExt state = makeMultiCameraState(200);
     SelectionModel sel;
@@ -1029,6 +1056,7 @@ void runTextWrapTests();
 void runTransparentExportTests();
 void runDownsampleShaderTests();
 void runStatusBarTextTests();
+void runEntityMenuTests();
 
 void testEscapeClosesTopPopup() {
     using playback::editor::ui::widgets::escapeClosesTopPopup;
@@ -1056,6 +1084,7 @@ int main() {
     testFollowModeSuppressesActiveCameraId();
     testClipOpsSelectedCamera();
     testClipOpsResolveKeyframeTargetCamera();
+    testClipOpsResolveCameraKeyframeTarget();
     testClipOpsResolveExportToggleClip();
     testEscapeClosesTopPopup();
     runTimeOfDayTests();
@@ -1071,6 +1100,7 @@ int main() {
     runTransparentExportTests();
     runDownsampleShaderTests();
     runStatusBarTextTests();
+    runEntityMenuTests();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " test(s) failed\n";
         return EXIT_FAILURE;

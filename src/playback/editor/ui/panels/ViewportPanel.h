@@ -38,6 +38,7 @@ private:
     // Nearest entity whose projected box covers the mouse in the last rendered view.
     [[nodiscard]] std::optional<replay::ReplaySession::ReplayEntityInfo>
          pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const;
+    void pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse);
     void drawEntityPickMenu(PanelContext const& ctx);
 
     ImTextureID       mGameTexture{};
@@ -50,6 +51,9 @@ private:
     guides::GuideSet  mGuides{};
     // Entity under the cursor when the viewport was right-clicked; the menu acts on it.
     std::optional<replay::ReplaySession::ReplayEntityInfo> mPickedEntity;
+    // Empty-space menu: the block under the cursor, else the rendered camera position, as command-ready text.
+    std::string mPickedCoords;
+    bool        mPickedCoordsIsBlock{};
 };
 
 } // namespace playback::editor::ui

@@ -41,6 +41,30 @@ aimAngles(state::editing::model::Vec3 const& from, state::editing::model::Vec3 c
     return std::pair<float, float>{yaw, pitch};
 }
 
+// A free camera at `position` aimed at `target`; keeps `fallback`'s angles when the two points coincide.
+[[nodiscard]] inline CameraRenderState cameraAimedAt(
+    state::editing::model::Vec3 const& position,
+    state::editing::model::Vec3 const& target,
+    CameraRenderState const&           fallback
+) noexcept {
+    CameraRenderState result{position.x, position.y, position.z, fallback.yaw, fallback.pitch, 0.0f, fallback.fov};
+    if (auto const aim = aimAngles(position, target)) {
+        result.yaw   = aim->first;
+        result.pitch = aim->second;
+    }
+    return result;
+}
+
+// Free camera pose beside an entity: `back` blocks behind it along its horizontal facing, `up` blocks above its eye,
+// aimed at the eye. Callers pull the position toward the eye when a block is in between.
+[[nodiscard]] inline CameraRenderState
+placeBesideEntity(CameraRenderState const& eye, float back = 3.0f, float up = 1.0f) noexcept {
+    float const                       yawRad = (std::isfinite(eye.yaw) ? eye.yaw : 0.0f) * kDegToRad;
+    state::editing::model::Vec3 const forward{-std::sin(yawRad), 0.0f, std::cos(yawRad)};
+    state::editing::model::Vec3 const position{eye.x - forward.x * back, eye.y + up, eye.z - forward.z * back};
+    return cameraAimedAt(position, {eye.x, eye.y, eye.z}, CameraRenderState{0, 0, 0, eye.yaw, 0.0f, 0.0f, 70.0f});
+}
+
 struct CustomThirdPersonPoseResult {
     state::editing::model::Vec3 anchor;
     CameraRenderState           camera;

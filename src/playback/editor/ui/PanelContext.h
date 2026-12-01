@@ -37,6 +37,10 @@ public:
     [[nodiscard]] virtual bool isCameraPathVisible() const = 0;
     virtual bool               deleteSelection()           = 0;
     virtual bool               addKeyframeAtPlayhead()     = 0;
+    // A camera keyframe from the current view, on the selected or resolved camera track whatever else is selected.
+    virtual bool addCameraKeyframeAtPlayhead() = 0;
+    // Why addCameraKeyframeAtPlayhead() can't add a keyframe now; empty when it can.
+    [[nodiscard]] virtual std::string  addCameraKeyframeBlockedReason()   = 0;
     virtual bool               selectAllKeyframes()        = 0;
     virtual bool               copySelection()             = 0;
     virtual bool               pasteAtPlayhead()           = 0;

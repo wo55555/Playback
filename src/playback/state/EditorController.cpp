@@ -1659,6 +1659,23 @@ void EditorController::tick(bool hudVisible) {
         case EditorActionType::TeleportToRecordedPlayer:
             session.requestTeleportToRecordedPlayer();
             break;
+        case EditorActionType::TeleportToEntity: {
+            auto const sampleTime =
+                session.getEntityRenderSampleTime().value_or(session.getCameraRenderSampleTime().value_or(
+                    visuals::ReplaySampleTime{std::max(0, session.getCurrentTick()), 1}
+                ));
+            auto const eye = session.sampleEntityAnchor(sampleTime, action.id);
+            if (!eye) break;
+            session.setFollowRecordedPlayer(false);
+            if (mPreviewCameraId.has_value()) {
+                mPreviewCameraId.reset();
+                publishCameraTimeline();
+            }
+            auto const placed  = keyframe::placeBesideEntity(*eye);
+            auto const clipped = session.clipCameraRay({eye->x, eye->y, eye->z}, {placed.x, placed.y, placed.z});
+            session.requestParkObserver(keyframe::cameraAimedAt(clipped, {eye->x, eye->y, eye->z}, placed));
+            break;
+        }
         case EditorActionType::SetFollowRecordedPlayer:
             if (action.value) {
                 if (mPreviewCameraId.has_value()) {

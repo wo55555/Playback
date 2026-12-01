@@ -728,12 +728,6 @@
                 "thirdPerson": "第三人称",
                 "followSubject": "第一人称：{}",
                 "nearbyEntities": "附近的实体",
-                "followEntity": "第一人称：{}",
-                "setKeyframeSubject": "设为关键帧主体：{}",
-                "setKeyframesSubject": "设为 {} 个关键帧的主体：{}",
-                "lookAtEntity": "关键帧注视实体：{}",
-                "lookAtEntityKeyframes": "为 {} 个关键帧注视实体：{}",
-                "noEntityHere": "这里没有实体",
                 "followSubjectThird": "第三人称：{}",
                 "cameraTooltip": "预览相机",
                 "aspectTooltip": "画幅比例",
@@ -751,7 +745,21 @@
                 "cameraDisabled": "打开录像后才能选择预览相机",
                 "position": "位置",
                 "rotation": "朝向",
-                "lensOverlay": "FOV {:.1f}    游戏刻 {}"
+                "lensOverlay": "FOV {:.1f}    游戏刻 {}",
+                "menuFollowFirstPerson": "跟随（第一人称）",
+                "menuFollowThirdPerson": "跟随（第三人称）",
+                "menuSetSubject": "设为关键帧主体",
+                "menuLookAt": "看向此实体",
+                "menuHide": "隐藏此实体",
+                "menuCopyUuid": "复制 UUID",
+                "menuCopyEntityId": "复制实体 ID",
+                "menuAddKeyframeHere": "在此处添加关键帧",
+                "menuCopyCoords": "复制坐标",
+                "menuCopyCameraCoords": "复制相机坐标",
+                "whyNeedPersonKeyframe": "先选中第一/第三人称关键帧",
+                "whyNeedFreeKeyframe": "先选中自由相机关键帧",
+                "whyOnlyPlayersHaveUuid": "只有玩家有 UUID",
+                "whyUuidUnknown": "还没读到该玩家的 UUID"
             },
             "playerPicker": {
                 "searchHint": "搜索玩家、实体或 ID",
@@ -1142,7 +1150,10 @@
                     "projectiles": "弹射物",
                     "otherEntities": "其他实体",
                     "particles": "粒子"
-                }
+                },
+                "followEntity": "跟随",
+                "teleportEntity": "把相机移到该实体旁",
+                "whyAbsent": "当前时间不在场"
             }
         }
     }

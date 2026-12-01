@@ -56,6 +56,8 @@ public:
     [[nodiscard]] bool isCameraPathVisible() const override { return mCameraPathVisible; }
     bool               deleteSelection() override;
     bool               addKeyframeAtPlayhead() override;
+    bool                       addCameraKeyframeAtPlayhead() override;
+    std::string                addCameraKeyframeBlockedReason() override;
     bool               selectAllKeyframes() override;
     bool               copySelection() override;
     bool               pasteAtPlayhead() override;

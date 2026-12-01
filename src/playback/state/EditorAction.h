@@ -39,6 +39,7 @@ enum class EditorActionType {
     SaveProject,
     LoadProject,
     TeleportToRecordedPlayer,
+    TeleportToEntity,
     SetFollowRecordedPlayer,
     SetReplaySubjectChoice,
     SetFollowThirdPerson,

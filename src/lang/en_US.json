@@ -728,12 +728,6 @@
                 "thirdPerson": "Third person",
                 "followSubject": "First person: {}",
                 "nearbyEntities": "Nearby entities",
-                "followEntity": "First person: {}",
-                "setKeyframeSubject": "Set keyframe subject: {}",
-                "setKeyframesSubject": "Set subject for {} keyframes: {}",
-                "lookAtEntity": "Look at entity: {}",
-                "lookAtEntityKeyframes": "Look at entity for {} keyframes: {}",
-                "noEntityHere": "No entity here",
                 "followSubjectThird": "Third person: {}",
                 "cameraTooltip": "Preview camera",
                 "aspectTooltip": "Aspect ratio",
@@ -751,7 +745,21 @@
                 "cameraDisabled": "Open a replay to choose a preview camera",
                 "position": "Position",
                 "rotation": "Rotation",
-                "lensOverlay": "FOV {:.1f}    Tick {}"
+                "lensOverlay": "FOV {:.1f}    Tick {}",
+                "menuFollowFirstPerson": "Follow (first person)",
+                "menuFollowThirdPerson": "Follow (third person)",
+                "menuSetSubject": "Set as keyframe subject",
+                "menuLookAt": "Look at this entity",
+                "menuHide": "Hide this entity",
+                "menuCopyUuid": "Copy UUID",
+                "menuCopyEntityId": "Copy entity ID",
+                "menuAddKeyframeHere": "Add keyframe here",
+                "menuCopyCoords": "Copy coordinates",
+                "menuCopyCameraCoords": "Copy camera coordinates",
+                "whyNeedPersonKeyframe": "Select a first- or third-person keyframe first",
+                "whyNeedFreeKeyframe": "Select a free camera keyframe first",
+                "whyOnlyPlayersHaveUuid": "Only players have a UUID",
+                "whyUuidUnknown": "This player's UUID isn't known yet"
             },
             "playerPicker": {
                 "searchHint": "Search player, entity, or ID",
@@ -1142,7 +1150,10 @@
                     "projectiles": "Projectiles",
                     "otherEntities": "Other entities",
                     "particles": "Particles"
-                }
+                },
+                "followEntity": "Follow",
+                "teleportEntity": "Move the camera next to this entity",
+                "whyAbsent": "Not present at this time"
             }
         }
     }
