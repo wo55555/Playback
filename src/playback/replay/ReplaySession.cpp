@@ -2167,6 +2167,12 @@ std::optional<ActorUniqueID> ReplaySession::resolveReplaySubjectId(std::string c
     return it->second.id;
 }
 
+std::optional<int64_t> ReplaySession::resolveReplaySubjectRawId(std::string const& choice) const {
+    auto const id = resolveReplaySubjectId(choice);
+    if (!id) return std::nullopt;
+    return id->rawID;
+}
+
 void ReplaySession::refreshReplayEntityList() {
     std::vector<ReplayEntityInfo>                 entities;
     std::unordered_map<int64_t, EntityAnchorMeta> anchors;

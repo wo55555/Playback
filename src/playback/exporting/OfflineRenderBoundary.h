@@ -5,6 +5,7 @@
 #include "OfflineRenderFrameExecutor.h"
 #include "OfflineRenderWaitReason.h"
 
+#include "playback/replay/EntityVisibilitySync.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/state/editing/models/Track.h"
 #include "playback/visuals/FrameTap.h"
@@ -157,6 +158,8 @@ private:
     bool                                   mExportDaytimeOverrideEnabled{false};
     int                                    mExportDaytimeOverrideTicks{6000};
     state::editing::model::WeatherOverride mExportWeatherOverride{state::editing::model::WeatherOverride::Recorded};
+    state::editing::model::SceneVisibility mExportVisibility;
+    replay::EntityVisibilitySync           mExportVisibilitySync;
     OfflineRenderBoundaryState             mState{OfflineRenderBoundaryState::Closed};
     OfflineRenderBoundaryError            mError{OfflineRenderBoundaryError::None};
     OfflineRenderWaitReason               mLastWaitReason{OfflineRenderWaitReason::Unknown};

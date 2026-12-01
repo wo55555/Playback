@@ -12,6 +12,7 @@
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
+#include "playback/replay/ReplaySession.h"
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/ShellUtils.h"
@@ -28,6 +29,8 @@
 #include <iterator>
 #include <optional>
 #include <span>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace playback::editor::ui {
@@ -590,13 +593,14 @@ void drawPresetChips(
     FormatLabelFn&&    formatLabel,
     IsActiveFn&&       isActive,
     AccentFn&&         accentFor,
-    OnSelectFn&&       onSelect
+    OnSelectFn&&       onSelect,
+    bool               wrapRows = false
 ) {
     if (presets.empty()) return;
     float const  scale    = metrics::scale();
     size_t const count    = presets.size();
     float const  spacing  = 3.0f * scale;
-    float const  availW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    float        availW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     float const  totalGap = spacing * static_cast<float>(count - 1);
     float const  chipH    = std::round(ImGui::GetFontSize() + 8.0f * scale);
 
@@ -613,17 +617,47 @@ void drawPresetChips(
     float const extra   = std::max(0.0f, usableW - sumTextW) / static_cast<float>(count);
     float const shrink  = (sumTextW > usableW && sumTextW > 1.0f) ? (usableW / sumTextW) : 1.0f;
 
+    // Wrapped rows keep each label at its natural width plus padding and stretch every row to the inner edge.
+    std::vector<float> widths(count);
+    std::vector<bool>  rowStart(count);
+    if (wrapRows) {
+        float const padX  = 8.0f * scale;
+        float const inner = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
+        float const rowR  = std::min(ImGui::GetCursorScreenPos().x + availW, inner);
+        availW            = std::max(1.0f, rowR - ImGui::GetCursorScreenPos().x);
+        size_t first      = 0;
+        while (first < count) {
+            size_t last = first;
+            float  used = textWidths[first] + padX * 2.0f;
+            while (last + 1 < count && used + spacing + textWidths[last + 1] + padX * 2.0f <= availW) {
+                ++last;
+                used += spacing + textWidths[last] + padX * 2.0f;
+            }
+            float const rowExtra = std::max(0.0f, availW - used) / static_cast<float>(last - first + 1);
+            float       x        = rowR - availW;
+            for (size_t i = first; i <= last; ++i) {
+                float const right = i == last ? rowR : std::round(x + textWidths[i] + padX * 2.0f + rowExtra);
+                widths[i]         = std::max(1.0f, right - x);
+                x                 = right + spacing;
+            }
+            rowStart[first] = true;
+            first           = last + 1;
+        }
+    }
+
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing, spacing});
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kButtonRounding * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0.0f, 0.0f});
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
     for (size_t i = 0; i < count; ++i) {
-        if (i > 0) ImGui::SameLine();
+        if (i > 0 && !(wrapRows && rowStart[i])) ImGui::SameLine();
         auto const& preset       = presets[i];
         bool const  active       = isActive(preset);
         ImU32 const presetAccent = accentFor(preset);
         float const targetW      = textWidths[i] * shrink + extra;
-        float const w = (i == count - 1) ? std::max(1.0f, ImGui::GetContentRegionAvail().x) : std::round(targetW);
+        float const w            = wrapRows         ? widths[i]
+                                 : (i == count - 1) ? std::max(1.0f, ImGui::GetContentRegionAvail().x)
+                                                    : std::round(targetW);
         if (active) {
             ImGui::PushStyleColor(ImGuiCol_Button, theme::withAlpha(presetAccent, 0x44));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::withAlpha(presetAccent, 0x5c));
@@ -1156,6 +1190,274 @@ void drawPlayheadActionCard(
     }
 }
 
+struct CollapsibleCardSpec {
+    char const* id{};
+    char const* title{};
+    std::string badge;
+    char const* actionLabel{};
+    bool        actionEnabled{true};
+};
+
+// Like property::beginCard, plus a right-aligned text action in the header. The open state lives in `open`.
+// Pair with endCollapsibleCard() only when this returns true.
+bool beginCollapsibleCard(CollapsibleCardSpec const& spec, bool& open, bool* actionClicked = nullptr) {
+    if (actionClicked) *actionClicked = false;
+    float const scale    = metrics::scale();
+    float const fontSize = ImGui::GetFontSize();
+    float const padX     = 8.0f * scale;
+    float const padY     = 6.0f * scale;
+    float const rounding = theme::kButtonRounding * scale;
+    float const headerH  = std::round(fontSize + 12.0f * scale);
+    float const availW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    char const* title    = spec.title ? spec.title : "";
+
+    auto const drawHeader = [&](ImVec2 cardMin, float cardMaxX, bool inChild) {
+        ImDrawList* drawList   = ImGui::GetWindowDrawList();
+        float const inset      = inChild ? 1.0f : 0.0f;
+        float const headerMaxY = cardMin.y + headerH;
+        float       rightX     = cardMaxX - padX;
+        float       headerHitR = cardMaxX - inset;
+
+        bool       actionHovered = false;
+        float      actionX       = rightX;
+        bool const hasAction     = spec.actionLabel && *spec.actionLabel != '\0';
+        if (hasAction) {
+            float const textW = ImGui::CalcTextSize(spec.actionLabel).x;
+            actionX           = rightX - textW;
+            float const hitX  = actionX - 4.0f * scale;
+            ImGui::SetCursorScreenPos({hitX, cardMin.y + inset});
+            ImGui::BeginDisabled(!spec.actionEnabled);
+            if (ImGui::InvisibleButton("##card_action", {std::max(1.0f, cardMaxX - inset - hitX), headerH - inset})
+                && actionClicked) {
+                *actionClicked = true;
+            }
+            actionHovered = spec.actionEnabled && ImGui::IsItemHovered();
+            ImGui::EndDisabled();
+            headerHitR = hitX;
+            rightX     = actionX - 8.0f * scale;
+        }
+
+        ImGui::SetCursorScreenPos({cardMin.x + inset, cardMin.y + inset});
+        if (ImGui::InvisibleButton(
+                "##card_header",
+                {std::max(1.0f, headerHitR - cardMin.x - inset), headerH - inset}
+            )) {
+            open = !open;
+        }
+        bool const headerHovered = ImGui::IsItemHovered();
+
+        ImU32 const headerBg = headerHovered ? theme::kSectionHover : theme::kInspectorCardHeader;
+        if (inChild) {
+            drawList->AddRectFilled(
+                {cardMin.x + 1.0f, cardMin.y + 1.0f},
+                {cardMaxX - 1.0f, headerMaxY},
+                headerBg,
+                std::max(0.0f, rounding - 1.0f),
+                ImDrawFlags_RoundCornersTop
+            );
+            drawList->AddLine(
+                {cardMin.x + 1.0f, headerMaxY},
+                {cardMaxX - 1.0f, headerMaxY},
+                theme::kInspectorCardBorder,
+                1.0f
+            );
+        } else {
+            drawList->AddRectFilled(cardMin, {cardMaxX, headerMaxY}, headerBg, rounding);
+            drawList->AddRect(cardMin, {cardMaxX, headerMaxY}, theme::kInspectorCardBorder, rounding, 0, 1.0f);
+        }
+
+        float const  textY = cardMin.y + std::floor((headerH - fontSize) * 0.5f);
+        ImVec2 const chevron{cardMin.x + padX + 4.0f * scale, cardMin.y + headerH * 0.5f};
+        float const  r         = 3.0f * scale;
+        float const  thickness = std::max(1.3f, 1.4f * scale);
+        ImU32 const  caret     = headerHovered ? theme::kIconActive : theme::kTextDim;
+        if (open) {
+            ImVec2 const points[]{
+                {chevron.x - r, chevron.y - r * 0.5f},
+                {chevron.x,     chevron.y + r * 0.5f},
+                {chevron.x + r, chevron.y - r * 0.5f}
+            };
+            drawList->AddPolyline(points, 3, caret, ImDrawFlags_None, thickness);
+        } else {
+            ImVec2 const points[]{
+                {chevron.x - r * 0.5f, chevron.y - r},
+                {chevron.x + r * 0.5f, chevron.y    },
+                {chevron.x - r * 0.5f, chevron.y + r}
+            };
+            drawList->AddPolyline(points, 3, caret, ImDrawFlags_None, thickness);
+        }
+
+        if (hasAction) {
+            ImU32 const actionColor = !spec.actionEnabled ? theme::withAlpha(theme::kAccent, 0x66)
+                                    : actionHovered       ? theme::kAccentHover
+                                                          : theme::kAccent;
+            drawList->AddText({actionX, textY}, actionColor, spec.actionLabel);
+        }
+
+        float const titleX = cardMin.x + padX + 13.0f * scale;
+        float const clipR  = std::max(titleX + 1.0f, rightX);
+        drawList->PushClipRect({titleX, cardMin.y}, {clipR, headerMaxY}, true);
+        drawList->AddText({titleX, textY}, theme::kIconActive, title);
+        if (!spec.badge.empty()) {
+            float const badgeX = titleX + ImGui::CalcTextSize(title).x + 6.0f * scale;
+            drawList->AddText({badgeX, textY}, theme::kTextDim, spec.badge.c_str());
+        }
+        drawList->PopClipRect();
+    };
+
+    ImGui::PushID(spec.id);
+    if (!open) {
+        ImVec2 const cardMin = ImGui::GetCursorScreenPos();
+        drawHeader(cardMin, cardMin.x + availW, false);
+        ImGui::SetCursorScreenPos(cardMin);
+        ImGui::Dummy({availW, headerH});
+        ImGui::PopID();
+        return false;
+    }
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::kInspectorCard);
+    ImGui::PushStyleColor(ImGuiCol_Border, theme::kInspectorCardBorder);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, rounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {padX, padY});
+    bool const visible = ImGui::BeginChild(
+        "##card",
+        {availW, 0.0f},
+        ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
+    );
+    if (!visible) {
+        ImGui::EndChild();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(2);
+        ImGui::PopID();
+        return false;
+    }
+    ImVec2 const cardMin = ImGui::GetWindowPos();
+    drawHeader(cardMin, cardMin.x + ImGui::GetWindowSize().x, true);
+    ImGui::SetCursorScreenPos({cardMin.x + padX, cardMin.y + headerH});
+    ImGui::Dummy({0.0f, std::max(0.0f, padY - ImGui::GetStyle().ItemSpacing.y)});
+    ImGui::PushItemWidth(-FLT_MIN);
+    return true;
+}
+
+void endCollapsibleCard() {
+    ImGui::PopItemWidth();
+    ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+    ImGui::PopID();
+}
+
+[[nodiscard]] std::string foldAscii(std::string_view text) {
+    std::string out(text);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+enum class WorldEntityKind { Player, Mob, Other };
+
+struct WorldEntityRow {
+    std::string     key;
+    std::string     label;
+    WorldEntityKind kind{WorldEntityKind::Other};
+    bool            recorder{};
+    bool            present{};
+};
+
+[[nodiscard]] std::string worldPlayerLabel(state::ReplayPlayerView const& player) {
+    if (!player.name.empty() && player.name != player.uuid) return player.name;
+    return player.recorder ? "playback.refactorEditor.playerPicker.recorder"_tr()
+                           : "playback.refactorEditor.playerPicker.unnamed"_tr();
+}
+
+// Present players (recorder first), present entities nearest first, then hidden keys that are not present.
+[[nodiscard]] std::vector<WorldEntityRow> buildWorldEntityRows(
+    std::span<state::ReplayPlayerView const>      players,
+    std::span<state::ReplayEntityView const>      entities,
+    state::editing::model::SceneVisibility const& visibility
+) {
+    std::vector<WorldEntityRow> rows;
+    rows.reserve(players.size() + entities.size() + visibility.hiddenEntities.size());
+    auto const playerKey = [](state::ReplayPlayerView const& player) {
+        return player.recorder ? std::string{} : player.uuid;
+    };
+    std::unordered_set<std::string> listed;
+
+    for (bool const recorderPass : {true, false}) {
+        for (auto const& player : players) {
+            if (!player.present || player.recorder != recorderPass) continue;
+            std::string key = playerKey(player);
+            if (!listed.insert(key).second) continue;
+            rows.push_back({std::move(key), worldPlayerLabel(player), WorldEntityKind::Player, player.recorder, true});
+        }
+    }
+    // replayEntities is already ordered nearest first.
+    for (auto const& entity : entities) {
+        if (!listed.insert(entity.choice).second) continue;
+        rows.push_back(
+            {entity.choice, entity.label, entity.mob ? WorldEntityKind::Mob : WorldEntityKind::Other, false, true}
+        );
+    }
+
+    std::string_view const prefix = replay::ReplaySession::EntityChoicePrefix;
+    for (std::string const& key : visibility.hiddenEntities) {
+        if (listed.contains(key)) continue;
+        WorldEntityRow row;
+        row.key      = key;
+        row.recorder = key.empty();
+        auto const player =
+            std::ranges::find_if(players, [&](state::ReplayPlayerView const& p) { return playerKey(p) == key; });
+        if (player != players.end()) {
+            row.label = worldPlayerLabel(*player);
+            row.kind  = WorldEntityKind::Player;
+        } else if (key.starts_with(prefix)) {
+            row.label = "playback.refactorEditor.world.entityFallback"_tr(key.substr(prefix.size()));
+            row.kind  = WorldEntityKind::Other;
+        } else {
+            row.label = key.empty() ? "playback.refactorEditor.playerPicker.recorder"_tr() : key;
+            row.kind  = WorldEntityKind::Player;
+        }
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+void drawEyeToggle(ImVec2 min, float size, bool hidden, bool hovered) {
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    if (hovered)
+        drawList->AddRectFilled(min, {min.x + size, min.y + size}, theme::kButtonHover, 3.0f * metrics::scale());
+    ImU32 const color = hidden ? theme::kTextDim : (hovered ? theme::kIconActive : theme::kIconInactive);
+    widgets::drawIconCentred(drawList, hidden ? ICON_HIDE : ICON_EYE, min, size, color);
+}
+
+// Same look as widgets::hoverTooltip, but anchored left of (or above) a control at the panel's right edge.
+void drawSideTooltip(char const* text, ImVec2 anchorMin, ImVec2 anchorMax) {
+    float const  scale    = metrics::scale();
+    ImVec2 const pad      = {6.0f * scale, 4.0f * scale};
+    ImVec2 const textSize = ImGui::CalcTextSize(text);
+    ImVec2 const size{textSize.x + pad.x * 2.0f, textSize.y + pad.y * 2.0f};
+    float const  gap   = 4.0f * scale;
+    float const  leftX = ImGui::GetWindowPos().x;
+    ImVec2       origin{anchorMin.x - gap - size.x, std::round((anchorMin.y + anchorMax.y - size.y) * 0.5f)};
+    if (origin.x < leftX) origin = {std::max(leftX, anchorMax.x - size.x), anchorMin.y - gap - size.y};
+
+    auto*        drawList = ImGui::GetForegroundDrawList();
+    ImVec2 const max{origin.x + size.x, origin.y + size.y};
+    float const  shadow = 3.0f * scale;
+    drawList->AddRectFilled(
+        {origin.x + shadow * 0.5f, origin.y + shadow},
+        {max.x + shadow * 0.5f, max.y + shadow},
+        theme::kTooltipShadow,
+        theme::kFrameRounding * 2.0f
+    );
+    drawList->AddRectFilled(origin, max, theme::kTooltipBg, theme::kFrameRounding * 2.0f);
+    drawList->AddRect(origin, max, theme::kTooltipBorder, theme::kFrameRounding * 2.0f);
+    drawList->AddText({origin.x + pad.x, origin.y + pad.y}, theme::kText, text);
+}
+
 } // namespace
 
 void DetailsPanel::resetAudioDrafts() {
@@ -1250,7 +1552,7 @@ void DetailsPanel::draw(PanelContext const& ctx) {
         if (mPage != InspectorPage::Selection) {
             resetSelectionDrafts();
         }
-        if (mPage != InspectorPage::Preview) {
+        if (mPage != InspectorPage::World) {
             mDaytimeOverrideDragging = false;
         }
         switch (mPage) {
@@ -1260,8 +1562,8 @@ void DetailsPanel::draw(PanelContext const& ctx) {
         case InspectorPage::Export:
             drawExportPage(ctx);
             break;
-        case InspectorPage::Preview:
-            drawPreviewPage(ctx);
+        case InspectorPage::World:
+            drawWorldPage(ctx);
             break;
         case InspectorPage::Settings:
             drawSettingsPage(ctx);
@@ -1288,8 +1590,8 @@ void DetailsPanel::drawRail(float width, float height) {
     };
     std::array const entries{
         Entry{InspectorPage::Selection, ICON_PANEL_LEFT, "playback.refactorEditor.inspector.selection"_tr(), true},
+        Entry{InspectorPage::World,     ICON_WORLD,      "playback.refactorEditor.inspector.world"_tr(),     true},
         Entry{InspectorPage::Export,    ICON_EXPORT,     "playback.refactorEditor.inspector.export"_tr(),    true},
-        Entry{InspectorPage::Preview,   ICON_EYE,        "playback.refactorEditor.inspector.preview"_tr(),   true},
         Entry{InspectorPage::Settings,  ICON_SETTINGS,   "playback.refactorEditor.inspector.settings"_tr(),  true},
     };
 
@@ -5449,19 +5751,289 @@ void DetailsPanel::drawExportPage(PanelContext const& ctx) {
     }
 }
 
-void DetailsPanel::drawPreviewPage(PanelContext const& ctx) {
+void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
+    auto const*                      scene    = state::editing::ClipOps::activeScene(*ctx.state.project);
+    std::string const                affects  = "playback.refactorEditor.world.affects"_tr();
+    std::string const                subtitle = scene && !scene->name.empty() ? scene->name + " · " + affects : affects;
     property::InspectorHeaderOptions headerOpts{};
     headerOpts.accentColor = theme::kTextDim;
-    property::beginInspector(
-        "playback.refactorEditor.inspector.preview"_tr(),
-        "playback.refactorEditor.inspector.previewSubtitle"_tr(),
-        headerOpts
-    );
+    property::beginInspector("playback.refactorEditor.inspector.world"_tr(), subtitle, headerOpts);
 
     // An export renders what these say, so they stay put while one is running.
     ImGui::BeginDisabled(exporting::isExportActive(ctx.state.exportStatus.state));
 
-    if (property::beginCard("##card-preview-hud", "playback.refactorEditor.inspector.hud"_tr().c_str())) {
+    drawWorldEntitiesCard(ctx);
+    drawWorldRenderFilterCard(ctx);
+    drawWorldEnvironmentCard(ctx);
+    drawWorldHudCard(ctx);
+
+    std::string const audioTitle = "playback.refactorEditor.inspector.previewAudio"_tr();
+    if (beginCollapsibleCard({"##card-world-audio", audioTitle.c_str()}, mWorldAudioOpen)) {
+        bool muted = ctx.commands.isPreviewAudioMuted();
+        if (ImGui::Checkbox(("playback.refactorEditor.inspector.previewMute"_tr() + "##set-mute").c_str(), &muted))
+            ctx.commands.setPreviewAudioMuted(muted);
+
+        ImGui::BeginDisabled(muted);
+        ImGui::TextUnformatted("playback.refactorEditor.inspector.previewVolume"_tr().c_str());
+        float percent = ctx.commands.previewAudioVolume() * 100.0f;
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::SliderFloat("##set-preview-volume", &percent, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
+            ctx.commands.setPreviewAudioVolume(percent / 100.0f, false);
+        if (ImGui::IsItemDeactivatedAfterEdit()) ctx.commands.setPreviewAudioVolume(percent / 100.0f, true);
+        ImGui::EndDisabled();
+
+        bool silent = ctx.commands.isPreviewSilentWhilePaused();
+        if (ImGui::Checkbox(
+                ("playback.refactorEditor.inspector.previewSilentPaused"_tr() + "##set-silent-paused").c_str(),
+                &silent
+            ))
+            ctx.commands.setPreviewSilentWhilePaused(silent);
+        widgets::itemTooltip("playback.refactorEditor.inspector.previewSilentPausedHint"_tr().c_str());
+        drawWrappedHint("playback.refactorEditor.inspector.previewAudioHint"_tr());
+        endCollapsibleCard();
+    }
+
+    ImGui::EndDisabled();
+}
+
+void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
+    auto const& visibility = ctx.state.project->visibility;
+    auto const  rows       = buildWorldEntityRows(ctx.state.replayPlayers, ctx.state.replayEntities, visibility);
+    bool const  empty      = rows.empty();
+
+    std::string const   title   = "playback.refactorEditor.world.entities"_tr();
+    std::string const   showAll = "playback.refactorEditor.world.showAll"_tr();
+    bool                showAllClicked{};
+    CollapsibleCardSpec spec{"##card-world-entities", title.c_str(), std::to_string(rows.size())};
+    spec.actionLabel   = showAll.c_str();
+    spec.actionEnabled = !visibility.isDefault();
+    bool const open    = beginCollapsibleCard(spec, mWorldEntitiesOpen, &showAllClicked);
+    if (showAllClicked) ctx.submitAction({EditorActionType::ShowAllEntities});
+    if (!open) return;
+
+    float const scale = metrics::scale();
+    ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
+    ImGui::BeginDisabled(empty);
+    std::string const searchHint = "playback.refactorEditor.world.search"_tr();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::InputTextWithHint(
+        "##world-entity-search",
+        searchHint.c_str(),
+        mWorldEntitySearch.data(),
+        mWorldEntitySearch.size()
+    );
+
+    std::string const                  query = foldAscii(mWorldEntitySearch.data());
+    std::vector<WorldEntityRow const*> matched;
+    matched.reserve(rows.size());
+    std::array<size_t, 4> counts{};
+    for (auto const& row : rows) {
+        if (!query.empty() && foldAscii(row.label).find(query) == std::string::npos) continue;
+        matched.push_back(&row);
+        ++counts[0];
+        ++counts[static_cast<size_t>(row.kind) + 1];
+    }
+
+    struct FilterChip {
+        int         filter;
+        std::string label;
+    };
+    std::array const chips{
+        FilterChip{0, "playback.refactorEditor.world.filterAll"_tr(counts[0])    },
+        FilterChip{1, "playback.refactorEditor.world.filterPlayers"_tr(counts[1])},
+        FilterChip{2, "playback.refactorEditor.world.filterMobs"_tr(counts[2])   },
+        FilterChip{3, "playback.refactorEditor.world.filterOther"_tr(counts[3])  },
+    };
+    ImGui::PushID("world-entity-filter");
+    drawPresetChips<FilterChip>(
+        chips,
+        [](FilterChip const& chip) { return chip.label; },
+        [this](FilterChip const& chip) { return chip.filter == mWorldEntityFilter; },
+        [](FilterChip const&) { return theme::kAccent; },
+        [this](FilterChip const& chip) { mWorldEntityFilter = chip.filter; },
+        true
+    );
+    ImGui::PopID();
+    ImGui::EndDisabled();
+    ImGui::PopStyleVar();
+
+    if (empty) {
+        drawWrappedHint("playback.refactorEditor.world.entitiesEmpty"_tr());
+        endCollapsibleCard();
+        return;
+    }
+
+    std::vector<WorldEntityRow const*> listed;
+    listed.reserve(matched.size());
+    for (auto const* row : matched) {
+        if (mWorldEntityFilter == 0 || static_cast<int>(row->kind) + 1 == mWorldEntityFilter) listed.push_back(row);
+    }
+
+    if (listed.empty()) {
+        ImGui::TextDisabled("%s", "playback.refactorEditor.world.noMatches"_tr().c_str());
+    } else {
+        float const       rowH       = std::round(ImGui::GetFontSize() + 8.0f * scale);
+        int const         rowCount   = static_cast<int>(listed.size());
+        std::string const recorder   = "playback.refactorEditor.world.recorderTag"_tr();
+        std::string const absent     = "playback.refactorEditor.world.absentTag"_tr();
+        std::string const showTip    = "playback.refactorEditor.world.showEntity"_tr();
+        std::string const hideTip    = "playback.refactorEditor.world.hideEntity"_tr();
+        float const       listHeight = rowH * static_cast<float>(std::min(rowCount, 10));
+        ImGui::BeginChild("##world-entity-list", {-FLT_MIN, listHeight});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0.0f, 0.0f});
+        ImDrawList*      drawList = ImGui::GetWindowDrawList();
+        ImGuiListClipper clipper;
+        clipper.Begin(rowCount, rowH);
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                auto const&  row    = *listed[static_cast<size_t>(i)];
+                bool const   hidden = visibility.isHidden(row.key);
+                ImVec2 const min    = ImGui::GetCursorScreenPos();
+                float const  width  = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+                ImVec2 const max{min.x + width, min.y + rowH};
+                ImVec2 const eyeMin{max.x - rowH, min.y};
+
+                ImGui::PushID(i);
+                ImGui::SetCursorScreenPos(eyeMin);
+                bool const toggled    = ImGui::InvisibleButton("##eye", {rowH, rowH});
+                bool const eyeHovered = ImGui::IsItemHovered();
+                if (eyeHovered) drawSideTooltip((hidden ? showTip : hideTip).c_str(), eyeMin, {max.x, max.y});
+                if (toggled) {
+                    EditorAction action{EditorActionType::SetEntityHidden};
+                    action.entityKeys = {row.key};
+                    action.value      = !hidden;
+                    ctx.submitAction(std::move(action));
+                }
+
+                if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(min, max)) {
+                    drawList->AddRectFilled(min, max, theme::kRowHighlight, 3.0f * scale);
+                }
+                ImU32 const marker = row.kind == WorldEntityKind::Player ? theme::kAccent
+                                   : row.kind == WorldEntityKind::Mob    ? theme::kSuccess
+                                                                         : theme::kTextDim;
+                drawList->AddCircleFilled(
+                    {min.x + 7.0f * scale, min.y + rowH * 0.5f},
+                    2.5f * scale,
+                    hidden ? theme::withAlpha(marker, 0x66) : marker
+                );
+
+                float const textY = min.y + std::floor((rowH - ImGui::GetFontSize()) * 0.5f);
+                float       textX = min.x + 16.0f * scale;
+                drawList->PushClipRect(min, {eyeMin.x - 4.0f * scale, max.y}, true);
+                drawList->AddText({textX, textY}, hidden ? theme::kTextDim : theme::kText, row.label.c_str());
+                textX              += ImGui::CalcTextSize(row.label.c_str()).x + 6.0f * scale;
+                auto const drawTag  = [&](std::string const& tag) {
+                    drawList->AddText({textX, textY}, theme::kTextDim, tag.c_str());
+                    textX += ImGui::CalcTextSize(tag.c_str()).x + 6.0f * scale;
+                };
+                if (row.recorder) drawTag(recorder);
+                if (!row.present) drawTag(absent);
+                drawList->PopClipRect();
+                drawEyeToggle(eyeMin, rowH, hidden, eyeHovered);
+
+                ImGui::SetCursorScreenPos(min);
+                ImGui::Dummy({width, rowH});
+                ImGui::PopID();
+            }
+        }
+        ImGui::PopStyleVar();
+        ImGui::EndChild();
+    }
+
+    if (!visibility.hiddenEntities.empty()) {
+        std::string const footer = "playback.refactorEditor.world.hiddenFooter"_tr(visibility.hiddenEntities.size());
+        std::string_view constexpr separator = " \xc2\xb7 ";
+        size_t const split                   = footer.find(separator);
+        if (split == std::string::npos || ImGui::CalcTextSize(footer.c_str()).x <= ImGui::GetContentRegionAvail().x) {
+            drawWrappedHint(footer);
+        } else {
+            drawWrappedHint(footer.substr(0, split));
+            drawWrappedHint(footer.substr(split + separator.size()));
+        }
+    }
+    endCollapsibleCard();
+}
+
+void DetailsPanel::drawWorldRenderFilterCard(PanelContext const& ctx) {
+    using Visibility = state::editing::model::SceneVisibility;
+    struct Pill {
+        bool Visibility::* flag;
+        std::string        label;
+    };
+    std::array const pills{
+        Pill{&Visibility::hidePlayers,       "playback.refactorEditor.world.filter.players"_tr()      },
+        Pill{&Visibility::hideSpectators,    "playback.refactorEditor.world.filter.spectators"_tr()   },
+        Pill{&Visibility::hideHostileMobs,   "playback.refactorEditor.world.filter.hostileMobs"_tr()  },
+        Pill{&Visibility::hidePassiveMobs,   "playback.refactorEditor.world.filter.passiveMobs"_tr()  },
+        Pill{&Visibility::hideItemDrops,     "playback.refactorEditor.world.filter.itemDrops"_tr()    },
+        Pill{&Visibility::hideXpOrbs,        "playback.refactorEditor.world.filter.xpOrbs"_tr()       },
+        Pill{&Visibility::hideProjectiles,   "playback.refactorEditor.world.filter.projectiles"_tr()  },
+        Pill{&Visibility::hideOtherEntities, "playback.refactorEditor.world.filter.otherEntities"_tr()},
+        Pill{&Visibility::hideParticles,     "playback.refactorEditor.world.filter.particles"_tr()    },
+    };
+    auto const& visibility = ctx.state.project->visibility;
+    auto const  shown      = std::ranges::count_if(pills, [&](Pill const& pill) { return !(visibility.*pill.flag); });
+
+    std::string const         title = "playback.refactorEditor.world.renderFilter"_tr();
+    CollapsibleCardSpec const spec{
+        "##card-world-render-filter",
+        title.c_str(),
+        std::to_string(shown) + "/" + std::to_string(pills.size())
+    };
+    if (!beginCollapsibleCard(spec, mWorldRenderFilterOpen)) return;
+
+    float const scale  = metrics::scale();
+    float const gap    = 4.0f * scale;
+    float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    float       textW  = 0.0f;
+    for (auto const& pill : pills) textW = std::max(textW, ImGui::CalcTextSize(pill.label.c_str()).x);
+    float const needW   = textW + 16.0f * scale;
+    auto const  cellFor = [&](int cols) {
+        return std::floor((availW - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
+    };
+    int const   cols  = cellFor(3) >= needW ? 3 : (cellFor(2) >= needW ? 2 : 1);
+    float const cellW = cellFor(cols);
+    for (size_t i = 0; i < pills.size(); ++i) {
+        if (i % static_cast<size_t>(cols) != 0) ImGui::SameLine(0.0f, gap);
+        auto const& pill = pills[i];
+        bool const  on   = !(visibility.*pill.flag);
+        ImGui::PushID(static_cast<int>(i));
+        if (property::choiceChip((pill.label + "##world-filter").c_str(), on, cellW)) {
+            Visibility next = visibility;
+            next.*pill.flag = on;
+            EditorAction action{EditorActionType::SetVisibilityFilter};
+            action.visibility = std::move(next);
+            ctx.submitAction(std::move(action));
+        }
+        ImGui::PopID();
+    }
+    endCollapsibleCard();
+}
+
+void DetailsPanel::drawWorldHudCard(PanelContext const& ctx) {
+    static constexpr std::array kElements{
+        visuals::HudElement::Chat,
+        visuals::HudElement::BossBar,
+        visuals::HudElement::Title,
+        visuals::HudElement::Scoreboard,
+        visuals::HudElement::ActionBar,
+        visuals::HudElement::Hotbar,
+        visuals::HudElement::PlayerNameTags,
+        visuals::HudElement::MobNameTags,
+    };
+    auto const                shownCount = std::ranges::count_if(kElements, [&](visuals::HudElement element) {
+        return ctx.commands.isHudElementShown(element);
+    });
+    std::string const         title      = "playback.refactorEditor.world.hudNameTags"_tr();
+    CollapsibleCardSpec const spec{
+        "##card-world-hud",
+        title.c_str(),
+        "playback.refactorEditor.world.shownCount"_tr(shownCount, kElements.size())
+    };
+    if (!beginCollapsibleCard(spec, mWorldHudOpen)) return;
+
+    ImGui::TextDisabled("%s", "playback.refactorEditor.inspector.hud"_tr().c_str());
+    {
         struct Toggle {
             visuals::HudElement element;
             std::string         label;
@@ -5504,10 +6076,11 @@ void DetailsPanel::drawPreviewPage(PanelContext const& ctx) {
             }
         }
         drawWrappedHint("playback.refactorEditor.inspector.hudHint"_tr());
-        property::endCard();
     }
 
-    if (property::beginCard("##card-preview-nametags", "playback.refactorEditor.inspector.nameTags"_tr().c_str())) {
+    property::separator();
+    ImGui::TextDisabled("%s", "playback.refactorEditor.inspector.nameTags"_tr().c_str());
+    {
         struct Toggle {
             visuals::HudElement element;
             std::string         label;
@@ -5546,35 +6119,17 @@ void DetailsPanel::drawPreviewPage(PanelContext const& ctx) {
             }
         }
         drawWrappedHint("playback.refactorEditor.inspector.nameTagsHint"_tr());
-        property::endCard();
     }
+    endCollapsibleCard();
+}
 
-    if (property::beginCard("##card-preview-audio", "playback.refactorEditor.inspector.previewAudio"_tr().c_str())) {
-        bool muted = ctx.commands.isPreviewAudioMuted();
-        if (ImGui::Checkbox(("playback.refactorEditor.inspector.previewMute"_tr() + "##set-mute").c_str(), &muted))
-            ctx.commands.setPreviewAudioMuted(muted);
-
-        ImGui::BeginDisabled(muted);
-        ImGui::TextUnformatted("playback.refactorEditor.inspector.previewVolume"_tr().c_str());
-        float percent = ctx.commands.previewAudioVolume() * 100.0f;
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::SliderFloat("##set-preview-volume", &percent, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
-            ctx.commands.setPreviewAudioVolume(percent / 100.0f, false);
-        if (ImGui::IsItemDeactivatedAfterEdit()) ctx.commands.setPreviewAudioVolume(percent / 100.0f, true);
-        ImGui::EndDisabled();
-
-        bool silent = ctx.commands.isPreviewSilentWhilePaused();
-        if (ImGui::Checkbox(
-                ("playback.refactorEditor.inspector.previewSilentPaused"_tr() + "##set-silent-paused").c_str(),
-                &silent
-            ))
-            ctx.commands.setPreviewSilentWhilePaused(silent);
-        widgets::itemTooltip("playback.refactorEditor.inspector.previewSilentPausedHint"_tr().c_str());
-        drawWrappedHint("playback.refactorEditor.inspector.previewAudioHint"_tr());
-        property::endCard();
+void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
+    std::string const title = "playback.refactorEditor.world.environment"_tr();
+    if (!beginCollapsibleCard({"##card-world-env", title.c_str()}, mWorldEnvironmentOpen)) {
+        mDaytimeOverrideDragging = false;
+        return;
     }
-
-    if (property::beginCard("##card-preview-world-env", "playback.refactorEditor.worldEnv.section"_tr().c_str())) {
+    {
         auto const project        = ctx.state.project;
         bool       daytimeEnabled = project->daytimeOverrideEnabled;
         if (ImGui::Checkbox(
@@ -5649,12 +6204,8 @@ void DetailsPanel::drawPreviewPage(PanelContext const& ctx) {
             theme::kTextDim
         );
         drawWrappedHint("playback.refactorEditor.worldEnv.weatherHint"_tr());
-        property::endCard();
-    } else {
-        mDaytimeOverrideDragging = false;
     }
-
-    ImGui::EndDisabled();
+    endCollapsibleCard();
 }
 
 void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {

@@ -2,6 +2,7 @@
 
 #include "playback/exporting/ExportCoordinator.h"
 #include "playback/exporting/ReplayExportDriver.h"
+#include "playback/replay/EntityVisibilitySync.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/editing/commands/CommandStack.h"
 #include "playback/state/editing/models/SelectionModel.h"
@@ -65,6 +66,7 @@ private:
     std::unique_ptr<exporting::ReplayExportDriver> mExportDriver;
     std::string                                    mActiveReplayPath;
     std::optional<std::string>                     mPreviewCameraId;
+    replay::EntityVisibilitySync                   mEntityVisibility;
     int                                            mProjectTotalTicks{-1};
     bool                                           mExportTickedBeforeClientUpdate{};
     bool                                           mExportTickReentered{};

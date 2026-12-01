@@ -174,6 +174,7 @@ void EditorController::reset() {
     mProject         = {};
     mPreviewCameraId.reset();
     replay::ReplaySession::getInstance().setPreviewFreezeTrack({});
+    mEntityVisibility.clear();
     audio::preview::setClipMuted(false);
     audio::external::stopPreview();
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview);
@@ -1099,6 +1100,17 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             mProject
         );
         break;
+    case EditorActionType::SetEntityHidden:
+        mCommandStack.push(CommandFactory::createSetEntityHidden(action.entityKeys, action.value), mProject);
+        break;
+    case EditorActionType::SetVisibilityFilter:
+        if (action.visibility) {
+            mCommandStack.push(CommandFactory::createSetVisibilityFilter(*action.visibility), mProject);
+        }
+        break;
+    case EditorActionType::ShowAllEntities:
+        mCommandStack.push(CommandFactory::createShowAllEntities(), mProject);
+        break;
     case EditorActionType::AddAudioTrack:
         mCommandStack.push(CommandFactory::createAddAudioTrack(action.name), mProject);
         break;
@@ -1276,6 +1288,7 @@ void EditorController::publishState(bool hudVisible) {
     if (!sessionActive && !session.hasPendingReload()) {
         flushProjectOnClose();
         mActiveReplayPath.clear();
+        mEntityVisibility.clear();
     } else if (sessionActive && mActiveReplayPath.empty() && !session.getReplayFilePath().empty()) {
         mActiveReplayPath = replayPreferenceKey(session.getReplayFilePath());
     }
@@ -1298,6 +1311,16 @@ void EditorController::publishState(bool hudVisible) {
             )
         );
         session.enforceReplayWorldTime();
+        size_t subjectGeneration = replayPlayers.size();
+        for (auto const& player : replayPlayers) {
+            subjectGeneration = subjectGeneration * 31 + std::hash<std::string>{}(player.uuid);
+            subjectGeneration = subjectGeneration * 31 + (player.present ? 1 : 0) + (player.recorder ? 2 : 0);
+        }
+        subjectGeneration = subjectGeneration * 31 + (session.resolveReplaySubjectRawId({}) ? 1 : 0);
+        mEntityVisibility.apply(session, mProject.visibility, subjectGeneration);
+    } else {
+        // Exports apply their own scene's visibility, and a reload may renumber actors: resolve again afterwards.
+        mEntityVisibility.invalidate();
     }
     state.project                    = std::make_shared<state::editing::model::EditorStateExt>(mProject);
     state.cameraTimeline             = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview);

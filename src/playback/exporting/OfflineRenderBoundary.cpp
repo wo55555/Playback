@@ -137,6 +137,8 @@ bool OfflineRenderBoundary::open(
     mExportDaytimeOverrideEnabled  = project.daytimeOverrideEnabled;
     mExportDaytimeOverrideTicks    = state::editing::model::clampTimeOfDayTicks(project.daytimeOverrideTicks);
     mExportWeatherOverride         = project.weatherOverride;
+    mExportVisibility              = project.visibility;
+    mExportVisibilitySync.invalidate();
     applyExportWorldEnv(static_cast<double>(startTick), 0.0f);
     mCaptureArmed                  = false;
     mWarmupFrames                  = settings.warmupFrames;
@@ -218,6 +220,8 @@ void OfflineRenderBoundary::close() {
     mExportDaytimeOverrideEnabled  = false;
     mExportDaytimeOverrideTicks    = 6000;
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
+    mExportVisibility              = {};
+    mExportVisibilitySync.invalidate();
     mCaptureArmed                  = false;
     mState                         = OfflineRenderBoundaryState::Closed;
     mError                         = OfflineRenderBoundaryError::None;
@@ -256,6 +260,8 @@ void OfflineRenderBoundary::cancel() {
     mExportDaytimeOverrideEnabled  = false;
     mExportDaytimeOverrideTicks    = 6000;
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
+    mExportVisibility              = {};
+    mExportVisibilitySync.invalidate();
     mCaptureArmed                  = false;
     mState                         = OfflineRenderBoundaryState::Cancelled;
     mError                         = OfflineRenderBoundaryError::None;
@@ -1045,6 +1051,8 @@ void OfflineRenderBoundary::fault(OfflineRenderBoundaryError error, std::string 
     mExportDaytimeOverrideEnabled  = false;
     mExportDaytimeOverrideTicks    = 6000;
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
+    mExportVisibility              = {};
+    mExportVisibilitySync.invalidate();
     mState                         = OfflineRenderBoundaryState::Faulted;
     mError                         = error;
     mMessage                       = std::move(message);
@@ -1060,6 +1068,9 @@ void OfflineRenderBoundary::applyExportWorldEnv(double replayTick, std::optional
         keyframe::evaluateWeatherAt(mExportWeatherTrack, replayTick).value_or(mExportWeatherOverride);
     mReplay.setWeatherOverride(static_cast<visuals::ReplayWeatherMode>(static_cast<uint8_t>(weatherOverride)));
     mReplay.enforceReplayWorldTime(partialTick);
+    // Player keys resolve once the player has been seen, so retry when the player list grows.
+    size_t const subjectGeneration = mExportVisibility.hiddenEntities.empty() ? 0 : mReplay.replayPlayers().size();
+    mExportVisibilitySync.apply(mReplay, mExportVisibility, subjectGeneration);
 }
 
 } // namespace playback::exporting

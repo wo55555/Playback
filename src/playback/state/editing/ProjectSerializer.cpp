@@ -661,6 +661,41 @@ WeatherTrack weatherTrackFrom(json const& node) {
     return track;
 }
 
+json toJson(SceneVisibility const& visibility) {
+    return {
+        {"hiddenEntities",    visibility.hiddenEntities   },
+        {"hidePlayers",       visibility.hidePlayers      },
+        {"hideSpectators",    visibility.hideSpectators   },
+        {"hideHostileMobs",   visibility.hideHostileMobs  },
+        {"hidePassiveMobs",   visibility.hidePassiveMobs  },
+        {"hideItemDrops",     visibility.hideItemDrops    },
+        {"hideXpOrbs",        visibility.hideXpOrbs       },
+        {"hideProjectiles",   visibility.hideProjectiles  },
+        {"hideOtherEntities", visibility.hideOtherEntities},
+        {"hideParticles",     visibility.hideParticles    },
+    };
+}
+
+SceneVisibility sceneVisibilityFrom(json const& node) {
+    SceneVisibility visibility;
+    if (auto const* hidden = arrayAt(node, "hiddenEntities")) {
+        for (auto const& entry : *hidden) {
+            if (entry.is_string()) visibility.hiddenEntities.push_back(entry.get<std::string>());
+        }
+    }
+    visibility.normalize();
+    visibility.hidePlayers       = boolOr(node, "hidePlayers", false);
+    visibility.hideSpectators    = boolOr(node, "hideSpectators", false);
+    visibility.hideHostileMobs   = boolOr(node, "hideHostileMobs", false);
+    visibility.hidePassiveMobs   = boolOr(node, "hidePassiveMobs", false);
+    visibility.hideItemDrops     = boolOr(node, "hideItemDrops", false);
+    visibility.hideXpOrbs        = boolOr(node, "hideXpOrbs", false);
+    visibility.hideProjectiles   = boolOr(node, "hideProjectiles", false);
+    visibility.hideOtherEntities = boolOr(node, "hideOtherEntities", false);
+    visibility.hideParticles     = boolOr(node, "hideParticles", false);
+    return visibility;
+}
+
 json toJson(Scene const& scene) {
     auto cameras = json::array();
     for (auto const& camera : scene.cameras) cameras.push_back(toJson(camera));
@@ -694,6 +729,9 @@ json toJson(Scene const& scene) {
     result["daytimeOverrideEnabled"] = scene.daytimeOverrideEnabled;
     result["daytimeOverrideTicks"]   = clampTimeOfDayTicks(scene.daytimeOverrideTicks);
     result["weatherOverride"]        = weatherOverrideToString(scene.weatherOverride);
+    if (!scene.visibility.isDefault()) {
+        result["visibility"] = toJson(scene.visibility);
+    }
     if (!scene.audioTracks.empty()) {
         auto audioTracks = json::array();
         for (auto const& track : scene.audioTracks) audioTracks.push_back(toJson(track));
@@ -762,6 +800,9 @@ Scene sceneFrom(json const& node) {
     scene.daytimeOverrideEnabled = boolOr(node, "daytimeOverrideEnabled", false);
     scene.daytimeOverrideTicks   = clampTimeOfDayTicks(intOr(node, "daytimeOverrideTicks", 6000));
     scene.weatherOverride        = weatherOverrideFrom(node, "weatherOverride");
+    if (auto const* visibility = objectAt(node, "visibility")) {
+        scene.visibility = sceneVisibilityFrom(*visibility);
+    }
     scene.audioTracks = audioTracksFrom(node);
     return scene;
 }
@@ -815,6 +856,7 @@ std::string serializeProject(model::EditorStateExt const& project) {
                 synced.daytimeOverrideEnabled = project.daytimeOverrideEnabled;
                 synced.daytimeOverrideTicks   = project.daytimeOverrideTicks;
                 synced.weatherOverride        = project.weatherOverride;
+                synced.visibility             = project.visibility;
                 synced.audioTracks    = project.audioTracks;
                 synced.exportInTick   = project.exportInTick;
                 synced.exportOutTick  = project.exportOutTick;
@@ -838,6 +880,7 @@ std::string serializeProject(model::EditorStateExt const& project) {
         fallback.daytimeOverrideEnabled = project.daytimeOverrideEnabled;
         fallback.daytimeOverrideTicks   = project.daytimeOverrideTicks;
         fallback.weatherOverride        = project.weatherOverride;
+        fallback.visibility             = project.visibility;
         fallback.audioTracks    = project.audioTracks;
         fallback.exportInTick   = project.exportInTick;
         fallback.exportOutTick = project.exportOutTick;
@@ -1013,6 +1056,7 @@ bool deserializeProject(std::string const& payload, model::EditorStateExt& proje
         loaded.daytimeOverrideEnabled = it->daytimeOverrideEnabled;
         loaded.daytimeOverrideTicks   = it->daytimeOverrideTicks;
         loaded.weatherOverride        = it->weatherOverride;
+        loaded.visibility             = it->visibility;
         loaded.audioTracks    = it->audioTracks;
         loaded.exportInTick   = it->exportInTick;
         loaded.exportOutTick = it->exportOutTick;

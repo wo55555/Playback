@@ -8,6 +8,7 @@
 #include "playback/state/editing/commands/SpeedCommands.h"
 #include "playback/state/editing/commands/TimeOfDayCommands.h"
 #include "playback/state/editing/commands/TimelapseCommands.h"
+#include "playback/state/editing/commands/VisibilityCommands.h"
 #include "playback/state/editing/commands/WeatherCommands.h"
 
 namespace playback::state::editing::command {
@@ -415,6 +416,15 @@ CommandFactory::createSetWeatherKeyframeValue(int tick, model::WeatherOverride w
 std::unique_ptr<model::IEditCommand>
 CommandFactory::createSetWeatherKeyframesValue(std::vector<int> ticks, model::WeatherOverride weather) {
     return std::make_unique<SetWeatherKeyframesValue>(std::move(ticks), weather);
+}
+std::unique_ptr<model::IEditCommand> CommandFactory::createSetEntityHidden(std::vector<std::string> keys, bool hidden) {
+    return std::make_unique<SetEntityHidden>(std::move(keys), hidden);
+}
+std::unique_ptr<model::IEditCommand> CommandFactory::createSetVisibilityFilter(model::SceneVisibility visibility) {
+    return std::make_unique<SetVisibilityFilter>(std::move(visibility));
+}
+std::unique_ptr<model::IEditCommand> CommandFactory::createShowAllEntities() {
+    return std::make_unique<ShowAllEntities>();
 }
 std::unique_ptr<model::IEditCommand> CommandFactory::createAddAudioTrack(const std::string& name) {
     return std::make_unique<AddAudioTrack>(name);

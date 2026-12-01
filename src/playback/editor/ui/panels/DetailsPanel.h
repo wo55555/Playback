@@ -9,7 +9,7 @@
 
 namespace playback::editor::ui {
 
-enum class InspectorPage { Selection, Export, Preview, Settings };
+enum class InspectorPage { Selection, World, Export, Settings };
 
 class DetailsPanel {
 public:
@@ -22,7 +22,11 @@ private:
     void drawRail(float width, float height);
     void drawSelectionPage(PanelContext const& ctx);
     void drawExportPage(PanelContext const& ctx);
-    void drawPreviewPage(PanelContext const& ctx);
+    void drawWorldPage(PanelContext const& ctx);
+    void drawWorldEntitiesCard(PanelContext const& ctx);
+    void drawWorldRenderFilterCard(PanelContext const& ctx);
+    void drawWorldEnvironmentCard(PanelContext const& ctx);
+    void drawWorldHudCard(PanelContext const& ctx);
     void drawSettingsPage(PanelContext const& ctx);
     void resetAudioDrafts();
     void resetSelectionDrafts();
@@ -94,6 +98,13 @@ private:
     int                         mTimeOfDayKeyDragValue{6000};
     bool                        mDaytimeOverrideDragging{false};
     int                         mDaytimeOverrideDragValue{6000};
+    bool                                                                mWorldEntitiesOpen{true};
+    bool                                                                mWorldRenderFilterOpen{true};
+    bool                                                                mWorldEnvironmentOpen{true};
+    bool                                                                mWorldHudOpen{false};
+    bool                                                                mWorldAudioOpen{true};
+    std::array<char, 128>                                               mWorldEntitySearch{};
+    int                                                                 mWorldEntityFilter{0};
     std::string                 mAudioTrackNameId;
     std::array<char, 128>       mAudioTrackNameBuffer{};
     bool                        mAudioTrackNameEditing{false};

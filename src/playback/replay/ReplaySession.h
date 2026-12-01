@@ -907,6 +907,9 @@ public:
     // Display label of a choice: the player's name, the entity's label, or the choice itself.
     [[nodiscard]] std::string replaySubjectLabel(std::string const& choice) const;
 
+    // ActorUniqueID::rawID a choice names, or nullopt while the player is not known yet.
+    [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawId(std::string const& choice) const;
+
     [[nodiscard]] bool isFollowingRecordedPlayer() const noexcept {
         return mFollowRecordedPlayer.load(std::memory_order_acquire);
     }
