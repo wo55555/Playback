@@ -1,6 +1,7 @@
 #include "playback/editor/ui/panels/ExportPageLayout.h"
 #include "playback/exporting/ExportPageModel.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <iterator>
@@ -229,6 +230,48 @@ void testCodecChoiceComesBack() {
         settings.container = ExportContainer::Mkv;
         (void)normalizeSettings(settings, nullptr, &choice);
         CHECK(settings.audioCodec == AudioCodec::Flac);
+    }
+}
+
+void testEncoderChoiceComesBack() {
+    ExportSettings settings;
+    settings.container  = ExportContainer::Mp4;
+    settings.videoCodec = ExportVideoCodec::H264;
+    settings.encoder    = ExportEncoderBackend::Nvenc;
+    CodecChoice choice{ExportVideoCodec::H264, std::nullopt, ExportEncoderBackend::Nvenc};
+
+    // MOV ProRes has no NVENC encoder, so the backend falls back to Auto; MP4 H.264 brings NVENC back.
+    settings.container  = ExportContainer::Mov;
+    choice.video        = ExportVideoCodec::ProRes;
+    settings.videoCodec = ExportVideoCodec::ProRes;
+    auto changes        = normalizeSettings(settings, nullptr, &choice);
+    CHECK(settings.encoder == ExportEncoderBackend::Auto);
+    CHECK(std::find(changes.begin(), changes.end(), NormalizeChange::Backend) != changes.end());
+    settings.container  = ExportContainer::Mp4;
+    choice.video        = ExportVideoCodec::H264;
+    settings.videoCodec = ExportVideoCodec::H264;
+    changes             = normalizeSettings(settings, nullptr, &choice);
+    CHECK(settings.encoder == ExportEncoderBackend::Nvenc);
+    CHECK(std::find(changes.begin(), changes.end(), NormalizeChange::Backend) != changes.end());
+    CHECK(normalizeSettings(settings, nullptr, &choice).empty());
+
+    // A machine with NVENC detected gets it back too; one without it stays on Auto.
+    EncoderCapabilities withNvenc;
+    withNvenc.encoders = {"libx264", "h264_nvenc", "prores_ks"};
+    EncoderCapabilities softwareOnly;
+    softwareOnly.encoders = {"libx264", "prores_ks"};
+    for (bool const hasNvenc : {true, false}) {
+        auto const* caps    = hasNvenc ? &withNvenc : &softwareOnly;
+        settings.container  = ExportContainer::Mov;
+        choice.video        = ExportVideoCodec::ProRes;
+        settings.videoCodec = ExportVideoCodec::ProRes;
+        (void)normalizeSettings(settings, caps, &choice);
+        CHECK(settings.encoder == ExportEncoderBackend::Auto);
+        settings.container  = ExportContainer::Mp4;
+        choice.video        = ExportVideoCodec::H264;
+        settings.videoCodec = ExportVideoCodec::H264;
+        (void)normalizeSettings(settings, caps, &choice);
+        CHECK(settings.encoder == (hasNvenc ? ExportEncoderBackend::Nvenc : ExportEncoderBackend::Auto));
     }
 }
 
@@ -559,6 +602,7 @@ void runExportPageModelTests() {
     testResumeWatch();
     testTickRangeEdits();
     testCodecChoiceComesBack();
+    testEncoderChoiceComesBack();
     testCodecAndAudioReasons();
     testBackendReasons();
     testQualityReasons();

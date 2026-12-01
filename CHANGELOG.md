@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A video export with audio no longer deletes the audio WAV kept next to an earlier PNG sequence or GIF export of the same name; new exports pick a name that none of the earlier outputs use.
 - Cancelled or failed video exports no longer leave their audio WAV file behind.
 - Right-clicking a long clip on the timeline opens its menu at the cursor at its usual width instead of as wide as the clip.
+- Esc closes the open context menu or popup in the editor, one per press, without also clearing the selection.
 
 ## [0.4.3-mc26.20] - 2026-12-04
 

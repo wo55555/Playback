@@ -1139,7 +1139,10 @@ void ExportPage::drawPresetPopups() {
         }
         close = choice != 0;
     }
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) close = true;
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        close = true;
+        widgets::consumeEscape();
+    }
     if (close) {
         ImGui::CloseCurrentPopup();
         mPresetDialog = PresetDialog::None;
@@ -1454,7 +1457,9 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
                     std::string(kAudioNames[static_cast<std::size_t>(s.audioCodec) % kAudioNames.size()])
                 );
             } else if (change == ex::NormalizeChange::Backend) {
-                line = "playback.refactorEditor.export.normalizeBackendShort"_tr();
+                line = s.encoder == ex::ExportEncoderBackend::Auto
+                         ? "playback.refactorEditor.export.normalizeBackendShort"_tr()
+                         : "playback.refactorEditor.export.normalizeBackendTo"_tr(backendLabel(s.encoder));
             } else {
                 line = trKey(ex::normalizeChangeLangKey(change));
             }
@@ -1472,6 +1477,7 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
             backendLabel,
             [&](ex::ExportEncoderBackend backend) { return ex::backendDisabledReason(s.videoCodec, backend, mCaps); }
         )) {
+        mState.codecChoice.encoder = s.encoder;
         settingsChanged();
     }
     alignControl();
@@ -2009,6 +2015,7 @@ void ExportPage::drawFormatTable(float panelLeftX) {
     bool const onButton = ImGui::IsMouseHoveringRect(mFormatButtonMin, mFormatButtonMax);
     if ((ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !hovered && !onButton)
         || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) widgets::consumeEscape();
         mFormatTableOpen = false;
     }
 }

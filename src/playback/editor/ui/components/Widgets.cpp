@@ -1,4 +1,5 @@
 ﻿#include "playback/editor/ui/components/Widgets.h"
+#include "playback/editor/ui/components/PopupEscape.h"
 
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/iconfont.h"
@@ -6,6 +7,7 @@
 #include "ll/api/i18n/I18n.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -636,6 +638,26 @@ bool beginAnchoredPopup(char const* popupId, float minWidth) {
 void endAnchoredPopup() {
     ImGui::PopStyleVar();
     ImGui::EndPopup();
+}
+
+void consumeEscape() {
+    ImGui::SetKeyOwner(ImGuiKey_Escape, ImGui::GetID("##escape-handled"), ImGuiInputFlags_LockUntilRelease);
+}
+
+void closeTopPopupOnEscape() {
+    ImGuiContext const& g    = *ImGui::GetCurrentContext();
+    int const           open = g.OpenPopupStack.Size;
+    ImGuiWindow const*  top  = open > 0 ? g.OpenPopupStack.back().Window : nullptr;
+    EscapeState const   state{
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false),
+        ImGui::GetIO().WantTextInput,
+        open,
+        top != nullptr,
+        top != nullptr && (top->Flags & ImGuiWindowFlags_Modal) != 0
+    };
+    if (!escapeClosesTopPopup(state)) return;
+    ImGui::ClosePopupToLevel(open - 1, true);
+    consumeEscape();
 }
 
 bool beginMenu(char const* label, bool enabled) {

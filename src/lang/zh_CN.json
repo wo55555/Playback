@@ -402,6 +402,7 @@
                 "normalizeVideoCodecTo": "视频改用 {}",
                 "normalizeAudioCodecTo": "音频改用 {}",
                 "normalizeBackendShort": "编码器改用自动",
+                "normalizeBackendTo": "编码器改回 {}",
                 "normalizeQuality": "画质已调整为该编码器支持的最高档。",
                 "normalizeTransparent": "该格式无法保存透明背景，已关闭透明背景。",
                 "estimateApprox": "约 {}",

@@ -25,6 +25,9 @@ enum class NormalizeChange : uint8_t {
 struct CodecChoice {
     std::optional<ExportVideoCodec> video;
     std::optional<AudioCodec>       audio;
+    // The same for the encoder backend: one a codec cannot use falls back to Auto, and the next codec that has an
+    // encoder for it on this machine gets it back.
+    std::optional<ExportEncoderBackend> encoder;
 };
 
 std::vector<NormalizeChange> normalizeSettings(

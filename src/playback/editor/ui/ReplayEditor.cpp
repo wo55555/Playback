@@ -644,6 +644,7 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     bool const escapeConsumedByUi = !exportActive
                                  && (mViewportMaximized || ImGui::GetIO().WantTextInput
                                      || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId));
+    if (!exportActive && state.editorVisible) widgets::closeTopPopupOnEscape();
 
     if (state.historyEvent.seq != mLastHistoryEventSeq) {
         mLastHistoryEventSeq = state.historyEvent.seq;

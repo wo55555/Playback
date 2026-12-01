@@ -402,6 +402,7 @@
                 "normalizeVideoCodecTo": "Video now {}",
                 "normalizeAudioCodecTo": "Audio now {}",
                 "normalizeBackendShort": "Encoder now Auto",
+                "normalizeBackendTo": "Encoder back to {}",
                 "normalizeQuality": "Quality lowered to the highest level this encoder supports.",
                 "normalizeTransparent": "Transparent background turned off: this format cannot store it.",
                 "estimateApprox": "≈ {}",

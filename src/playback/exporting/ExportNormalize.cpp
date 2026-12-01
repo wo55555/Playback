@@ -20,8 +20,16 @@ normalizeSettings(ExportSettings& settings, EncoderCapabilities const* caps, Cod
     }
 
     // A hardware backend that has no encoder for this codec at all (ProRes on NVENC) falls back to Auto.
-    if (settings.encoder != ExportEncoderBackend::Auto && settings.encoder != ExportEncoderBackend::Software
-        && std::string_view(encoderNameFor(settings.videoCodec, settings.encoder)).empty()) {
+    auto const backendFits = [&](ExportEncoderBackend backend) {
+        if (backend == ExportEncoderBackend::Auto || backend == ExportEncoderBackend::Software) return true;
+        std::string_view const name = encoderNameFor(settings.videoCodec, backend);
+        return !name.empty() && (!caps || caps->has(name));
+    };
+    if (choice && choice->encoder && settings.encoder != *choice->encoder && backendFits(*choice->encoder)) {
+        settings.encoder = *choice->encoder;
+        changes.push_back(NormalizeChange::Backend);
+    } else if (settings.encoder != ExportEncoderBackend::Auto && settings.encoder != ExportEncoderBackend::Software
+               && std::string_view(encoderNameFor(settings.videoCodec, settings.encoder)).empty()) {
         settings.encoder = ExportEncoderBackend::Auto;
         changes.push_back(NormalizeChange::Backend);
     }

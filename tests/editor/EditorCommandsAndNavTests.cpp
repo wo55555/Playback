@@ -1,3 +1,4 @@
+#include "playback/editor/ui/components/PopupEscape.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/ClientCameraCapture.h"
 #include "playback/keyframe/KeyframeTrack.h"
@@ -1025,6 +1026,18 @@ void runExportPageModelTests();
 void runTransparentExportTests();
 void runDownsampleShaderTests();
 
+void testEscapeClosesTopPopup() {
+    using playback::editor::ui::widgets::escapeClosesTopPopup;
+    using playback::editor::ui::widgets::EscapeState;
+    CHECK(escapeClosesTopPopup(EscapeState{true, false, 1, true, false}));
+    CHECK(escapeClosesTopPopup(EscapeState{true, false, 3, true, false}));
+    CHECK(!escapeClosesTopPopup(EscapeState{false, false, 1, true, false}));
+    CHECK(!escapeClosesTopPopup(EscapeState{true, true, 1, true, false}));
+    CHECK(!escapeClosesTopPopup(EscapeState{true, false, 0, false, false}));
+    CHECK(!escapeClosesTopPopup(EscapeState{true, false, 1, false, false}));
+    CHECK(!escapeClosesTopPopup(EscapeState{true, false, 2, true, true}));
+}
+
 int main() {
     testTimelineNavigationSmartEdges();
     testTimelineNavigationExportPointJump();
@@ -1040,6 +1053,7 @@ int main() {
     testClipOpsSelectedCamera();
     testClipOpsResolveKeyframeTargetCamera();
     testClipOpsResolveExportToggleClip();
+    testEscapeClosesTopPopup();
     runTimeOfDayTests();
     runCompatP2Tests();
     runSceneVisibilityTests();

@@ -1,6 +1,7 @@
 #include "MessageDialog.h"
 
 #include "playback/editor/ui/EditorTheme.h"
+#include "playback/editor/ui/components/Widgets.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -152,7 +153,10 @@ int dialogButtons(std::initializer_list<DialogButton> buttons) {
         bool const enter =
             ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
         if (enter && confirm >= 0) clicked = confirm;
-        else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && cancel >= 0) clicked = cancel;
+        else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && cancel >= 0) {
+            clicked = cancel;
+            widgets::consumeEscape();
+        }
     }
     return clicked;
 }

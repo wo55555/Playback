@@ -71,7 +71,7 @@ std::vector<NormalizeChange> selectExportPreset(
         }
     }
     if (alphaDroppedNote) notes.push_back(alphaDroppedNote);
-    state.codecChoice = {settings.videoCodec, settings.audioCodec};
+    state.codecChoice = {settings.videoCodec, settings.audioCodec, settings.encoder};
     auto changes      = normalizeSettings(settings, caps ? &*caps : nullptr, &state.codecChoice);
     setPageFrameRate(state, settings.frameRate);
     settings.frameRate = {
