@@ -82,9 +82,8 @@ struct ReplayCameraViewpoint {
 
 class ReplaySession {
 private:
-    static constexpr size_t MAX_LEVEL_CHUNKS_IN_FLIGHT = 64;
-    // A seek waits on its batch, so it keeps more columns loading at once than normal playback.
-    static constexpr size_t SEEK_LEVEL_CHUNKS_IN_FLIGHT         = 128;
+    // Interactive seeks wait on their batch, so they inject every column without this limit.
+    static constexpr size_t MAX_LEVEL_CHUNKS_IN_FLIGHT          = 64;
     static constexpr size_t MAX_SUB_CHUNK_ENTRIES_PER_PACKET    = 1536;
     static constexpr size_t SNAPSHOT_GAME_PACKETS_PER_TICK      = 16;
     static constexpr int    CHUNK_INJECTION_STALL_TIMEOUT_TICKS = 20 * 30;
@@ -528,7 +527,7 @@ private:
 
     void completeSnapshotChunkInjection();
 
-    [[nodiscard]] size_t levelChunksInFlightLimit() const;
+    [[nodiscard]] std::optional<size_t> levelChunksInFlightLimit() const;
 
     [[nodiscard]] bool injectPendingLevelChunks(std::chrono::steady_clock::time_point deadline);
 
