@@ -82,6 +82,7 @@ private:
     std::array<uint64_t, WaitReasonCount>  mWaitMicros{};
     std::array<uint64_t, WaitReasonCount>  mWaitHits{};
     std::chrono::steady_clock::time_point  mWaitChargedAt{};
+    std::chrono::steady_clock::time_point          mStartedAt{};
     std::optional<OfflineRenderWaitReason> mWaitCharged;
     uint64_t                               mDriverTicks{};
     Phase                                  mPhase{Phase::Idle};
