@@ -1022,6 +1022,7 @@ void runExportEncoderTests();
 void runExportPresetTests();
 void runExportPauseTests();
 void runExportPageModelTests();
+void runTransparentExportTests();
 
 int main() {
     testTimelineNavigationSmartEdges();
@@ -1045,6 +1046,7 @@ int main() {
     runExportPresetTests();
     runExportPauseTests();
     runExportPageModelTests();
+    runTransparentExportTests();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " test(s) failed\n";
         return EXIT_FAILURE;

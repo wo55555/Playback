@@ -133,6 +133,7 @@ struct FfmpegVideoWriter::Impl {
     uint32_t                frameHeight{};
     uint32_t                targetWidth{};
     uint32_t                targetHeight{};
+    bool                    requireAlpha{};
     uint32_t                sourceWidth{};
     uint32_t                sourceHeight{};
     ExportError             error{ExportError::None};
@@ -400,6 +401,18 @@ struct FfmpegVideoWriter::Impl {
                 }
                 break;
             }
+            if (requireAlpha && !item.frame.alphaKeyed) {
+                std::scoped_lock lock(mutex);
+                visuals::framePixelBufferPool().release(std::move(item.frame.pixels));
+                if (state != FrameWriterState::Cancelling) {
+                    setFailureLocked(
+                        ExportError::InvalidFrame,
+                        "Transparent background was requested but the captured frame has no alpha; the export was "
+                        "stopped"
+                    );
+                }
+                break;
+            }
 
             {
                 std::scoped_lock lock(mutex);
@@ -577,6 +590,8 @@ struct FfmpegVideoWriter::Impl {
         encodeArgs           = buildVideoEncodeArgs(plan.settings, chooseEncoder(plan.settings));
         targetWidth          = plan.settings.resolutionX;
         targetHeight         = plan.settings.resolutionY;
+        requireAlpha =
+            plan.settings.transparentBackground && supportsAlpha(plan.settings.container, plan.settings.videoCodec);
         state                = FrameWriterState::Idle;
         submitted = written = nextFrameIndex = 0;
         frameWidth = frameHeight = 0;

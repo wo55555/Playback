@@ -140,6 +140,8 @@ void copySceneScopeFields(Dst& dst, Src const& src) {
     dst.daytimeOverrideEnabled = src.daytimeOverrideEnabled;
     dst.daytimeOverrideTicks   = src.daytimeOverrideTicks;
     dst.weatherOverride        = src.weatherOverride;
+    dst.skyMode                = src.skyMode;
+    dst.skyColor               = src.skyColor;
     dst.visibility             = src.visibility;
     dst.audioTracks            = src.audioTracks;
     dst.exportInTick   = src.exportInTick;

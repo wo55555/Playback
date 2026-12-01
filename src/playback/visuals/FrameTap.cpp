@@ -125,6 +125,11 @@ uint32_t FrameTap::captureDownsample() const {
     return mActive && mActive->config.downsample != 0 ? mActive->config.downsample : 1;
 }
 
+std::optional<uint32_t> FrameTap::captureAlphaKey() const {
+    std::scoped_lock lock(mMutex);
+    return mActive ? mActive->config.alphaKey : std::nullopt;
+}
+
 std::optional<FrameTapBackendCapture> FrameTap::beginCapture() {
     FrameTapBackendCapture capture;
     {
@@ -152,6 +157,7 @@ void FrameTap::complete(FrameTapBackendCapture capture, CapturedFrame frame) {
         --mActive->inFlightFrames;
         frame.ticket     = capture.ticket;
         frame.submission = capture.submission;
+        frame.alphaKey   = mActive->config.alphaKey;
         mActive->readyFrames.emplace_back(std::move(frame));
         if (mActive->config.oneShot) mActive->state = FrameTapState::Completed;
     }

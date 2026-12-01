@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "AlphaKey.h"
 #include "FrameWorkerPool.h"
 
 #include "playback/visuals/FrameCaptureTypes.h"
@@ -54,7 +55,12 @@ inline void copyPackedRgba(visuals::CapturedFrame const& frame, std::vector<uint
 }
 
 [[nodiscard]] inline bool normalizeFrame(visuals::CapturedFrame& frame, uint32_t targetWidth, uint32_t targetHeight) {
-    if (targetWidth == 0 && targetHeight == 0) return validateFrame(frame);
+    bool const needsKey = frame.alphaKey.has_value() && !frame.alphaKeyed;
+    if (targetWidth == 0 && targetHeight == 0) {
+        if (!needsKey) return validateFrame(frame);
+        targetWidth  = frame.width;
+        targetHeight = frame.height;
+    }
     if (targetWidth == 0 || targetHeight == 0 || targetWidth > MaxFrameDimension || targetHeight > MaxFrameDimension) {
         return false;
     }
@@ -62,6 +68,40 @@ inline void copyPackedRgba(visuals::CapturedFrame const& frame, std::vector<uint
     uint64_t const targetBytes    = targetRowPitch * targetHeight;
     if (targetBytes > MaxFrameBytes || targetBytes > std::numeric_limits<size_t>::max()) return false;
     if (!validateFrame(frame)) return false;
+
+    if (needsKey) {
+        // Keying has to see every source sample, so it replaces the plain downsample instead of following it.
+        if (frame.width < targetWidth || frame.height < targetHeight) return false;
+        auto           keyed  = visuals::framePixelBufferPool().acquire(static_cast<size_t>(targetBytes));
+        auto const*    pixels = reinterpret_cast<uint8_t const*>(frame.pixels.data());
+        auto* const    target = reinterpret_cast<uint8_t*>(keyed.data());
+        bool const     bgra   = frame.pixelFormat == visuals::FramePixelFormat::Bgra8;
+        uint32_t const key    = *frame.alphaKey;
+        std::function<void(uint32_t, uint32_t)> const rows = [&](uint32_t firstRow, uint32_t lastRow) {
+            keyDownsampleRows(
+                pixels,
+                frame.width,
+                frame.height,
+                frame.rowPitch,
+                bgra,
+                key,
+                target,
+                targetWidth,
+                targetHeight,
+                firstRow,
+                lastRow
+            );
+        };
+        frameWorkerPool().runRows(targetHeight, rows);
+        frame.width       = targetWidth;
+        frame.height      = targetHeight;
+        frame.rowPitch    = static_cast<uint32_t>(targetRowPitch);
+        frame.pixelFormat = visuals::FramePixelFormat::Rgba8;
+        frame.alphaKeyed  = true;
+        visuals::framePixelBufferPool().release(std::move(frame.pixels));
+        frame.pixels = std::move(keyed);
+        return true;
+    }
 
     if (frame.width == targetWidth && frame.height == targetHeight && frame.rowPitch == targetRowPitch
         && frame.pixelFormat == visuals::FramePixelFormat::Rgba8) {

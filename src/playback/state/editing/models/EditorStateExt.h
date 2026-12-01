@@ -23,6 +23,8 @@ struct Scene {
     bool                      daytimeOverrideEnabled{false};
     int                       daytimeOverrideTicks{6000};
     WeatherOverride           weatherOverride{WeatherOverride::Recorded};
+    SkyMode                   skyMode{SkyMode::Vanilla};
+    int                       skyColor{DefaultSkyColor};
     SceneVisibility           visibility;
     std::vector<AudioTrack>   audioTracks;
 
@@ -53,6 +55,8 @@ struct EditorStateExt {
     bool                      daytimeOverrideEnabled{false};
     int                       daytimeOverrideTicks{6000};
     WeatherOverride           weatherOverride{WeatherOverride::Recorded};
+    SkyMode                   skyMode{SkyMode::Vanilla};
+    int                       skyColor{DefaultSkyColor};
     SceneVisibility           visibility;
     std::vector<AudioTrack>   audioTracks;
     int                       exportInTick{-1};

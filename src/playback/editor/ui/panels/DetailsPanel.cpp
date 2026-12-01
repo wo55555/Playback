@@ -17,6 +17,7 @@
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/ShellUtils.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include "ll/api/i18n/I18n.h"
 
@@ -5870,6 +5871,132 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
             theme::kTextDim
         );
         drawWrappedHint("playback.refactorEditor.worldEnv.weatherHint"_tr());
+
+        property::separator();
+        ImGui::TextDisabled("%s", "playback.refactorEditor.worldEnv.skyLabel"_tr().c_str());
+        using state::editing::model::SkyMode;
+        bool const rendererSupported = visuals::isReplaySolidSkyRendererSupported();
+        bool const solid             = project->skyMode == SkyMode::Solid;
+        auto const submitSky         = [&](SkyMode mode, int color) {
+            if (project->skyMode != mode || project->skyColor != color) {
+                EditorAction action{EditorActionType::SetSkyOverride};
+                action.kind = static_cast<int>(mode);
+                action.tick = color;
+                ctx.submitAction(std::move(action));
+            }
+        };
+        std::string const rendererReason = "playback.refactorEditor.worldEnv.skyRendererUnsupported"_tr();
+        float const       scale          = metrics::scale();
+        float const       gap            = 4.0f * scale;
+        float const       halfW          = std::floor((std::max(1.0f, ImGui::GetContentRegionAvail().x) - gap) * 0.5f);
+        ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
+        if (property::choiceChip(
+                ("playback.refactorEditor.worldEnv.skyVanilla"_tr() + "##world-sky-vanilla").c_str(),
+                !solid,
+                halfW,
+                theme::kTextDim
+            )) {
+            submitSky(SkyMode::Vanilla, project->skyColor);
+        }
+        ImGui::SameLine(0.0f, gap);
+        ImGui::BeginDisabled(!rendererSupported && !solid);
+        if (property::choiceChip(
+                ("playback.refactorEditor.worldEnv.skySolid"_tr() + "##world-sky-solid").c_str(),
+                solid,
+                -1.0f,
+                theme::kTextDim
+            )) {
+            submitSky(SkyMode::Solid, project->skyColor);
+        }
+        ImGui::EndDisabled();
+        if (!rendererSupported && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", rendererReason.c_str());
+        }
+        if (solid) {
+            struct SkyPreset {
+                int         color;
+                char const* key;
+            };
+            static constexpr std::array kSkyPresets{
+                SkyPreset{0x00FF00, "playback.refactorEditor.worldEnv.skyGreen"  },
+                SkyPreset{0x0000FF, "playback.refactorEditor.worldEnv.skyBlue"   },
+                SkyPreset{0xFF00FF, "playback.refactorEditor.worldEnv.skyMagenta"},
+                SkyPreset{0x000000, "playback.refactorEditor.worldEnv.skyBlack"  },
+                SkyPreset{0xFFFFFF, "playback.refactorEditor.worldEnv.skyWhite"  },
+            };
+            auto const toVec4 = [](int rgb) {
+                return ImVec4(
+                    static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
+                    static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
+                    static_cast<float>(rgb & 0xFF) / 255.0f,
+                    1.0f
+                );
+            };
+            float const swatch = ImGui::GetFrameHeight();
+            ImGui::BeginDisabled(!rendererSupported);
+            for (size_t i = 0; i < kSkyPresets.size(); ++i) {
+                auto const& preset = kSkyPresets[i];
+                if (i > 0) ImGui::SameLine(0.0f, gap);
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::ColorButton(
+                        "##world-sky-preset",
+                        toVec4(preset.color),
+                        ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoAlpha,
+                        ImVec2(swatch, swatch)
+                    )) {
+                    submitSky(SkyMode::Solid, preset.color);
+                }
+                if (project->skyColor == preset.color) {
+                    ImGui::GetWindowDrawList()->AddRect(
+                        ImGui::GetItemRectMin(),
+                        ImGui::GetItemRectMax(),
+                        ImGui::GetColorU32(ImGuiCol_Text),
+                        0.0f,
+                        0,
+                        2.0f * scale
+                    );
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip(
+                        "%s",
+                        rendererSupported ? std::string(ll::i18n::getInstance().get(preset.key, {})).c_str()
+                                          : rendererReason.c_str()
+                    );
+                }
+                ImGui::PopID();
+            }
+            ImGui::SameLine(0.0f, gap * 2.0f);
+            ImVec4 custom = toVec4(project->skyColor);
+            float  rgb[3]{custom.x, custom.y, custom.z};
+            if (ImGui::ColorEdit3(
+                    "##world-sky-custom",
+                    rgb,
+                    ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_DisplayHex
+                )) {
+                auto const channel = [](float v) {
+                    return static_cast<int>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+                };
+                submitSky(SkyMode::Solid, (channel(rgb[0]) << 16) | (channel(rgb[1]) << 8) | channel(rgb[2]));
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip(
+                    "%s",
+                    rendererSupported ? "playback.refactorEditor.worldEnv.skyCustom"_tr().c_str()
+                                      : rendererReason.c_str()
+                );
+            }
+            ImGui::EndDisabled();
+            auto const status = visuals::getReplaySkyStatus();
+            if (!rendererSupported) {
+                drawWrappedHint(rendererReason);
+            } else if (status.reason == visuals::ReplaySkyInactiveReason::UnderLiquid) {
+                drawWrappedHint("playback.refactorEditor.worldEnv.skyInactiveLiquid"_tr());
+            } else if (status.reason == visuals::ReplaySkyInactiveReason::Dimension) {
+                drawWrappedHint("playback.refactorEditor.worldEnv.skyInactiveDimension"_tr());
+            }
+        }
+        ImGui::PopStyleVar();
+        drawWrappedHint("playback.refactorEditor.worldEnv.skyHint"_tr());
     }
     endCollapsibleCard();
 }
