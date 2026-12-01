@@ -1,0 +1,180 @@
+#include "playback/exporting/ExportEstimate.h"
+
+#include "playback/exporting/EncoderCatalog.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+
+namespace playback::exporting {
+
+namespace {
+
+constexpr double ReferencePixels = 1920.0 * 1080.0;
+constexpr double ReferenceFps    = 60.0;
+
+// Bits per pixel per frame of the software encoder at 1080p 60 for replay footage, indexed Low / Medium / High /
+// Lossless. The middle of the estimate; the range spans LossyLowFactor..LossyHighFactor around it.
+constexpr std::array<double, 4> H264Bpp{0.050, 0.095, 0.180, 2.0};
+constexpr std::array<double, 4> H265Bpp{0.035, 0.065, 0.120, 1.6};
+constexpr std::array<double, 4> Av1Bpp{0.030, 0.055, 0.100, 0.100};
+constexpr std::array<double, 4> Vp9Bpp{0.040, 0.075, 0.140, 1.6};
+constexpr double                LossyLowFactor  = 0.6;
+constexpr double                LossyHighFactor = 1.6;
+// Hardware encoders spend more bits than the software ones at the same quality setting.
+constexpr double HardwareFactor = 1.3;
+// Bits per pixel fall a little as the frame grows or the frame rate rises.
+constexpr double ResolutionExponent = -0.15;
+constexpr double FpsExponent        = -0.3;
+
+// ProRes data rates in Mb/s at 1080p 60: 422 LT / 422 / 422 HQ, and 4444 when alpha is kept.
+constexpr std::array<double, 3> ProResMbps{102.0, 147.0, 220.0};
+constexpr double                ProRes4444Mbps = 330.0;
+
+// Bytes per pixel per frame.
+constexpr double PngLowBytes  = 1.2;
+constexpr double PngHighBytes = 2.5;
+constexpr double PngAlpha     = 1.33;
+constexpr double GifLowBytes  = 0.15;
+constexpr double GifHighBytes = 0.6;
+
+constexpr double FlacStereoKbps = 900.0;
+// The sidecar WAV is 48 kHz 16-bit PCM.
+constexpr double WavStereoKbps = 1536.0;
+
+[[nodiscard]] std::size_t qualityIndex(ExportQuality quality) {
+    auto const index = static_cast<std::size_t>(quality);
+    return index < 4 ? index : 2;
+}
+
+[[nodiscard]] double framesPerSecond(FrameRate rate) {
+    if (rate.numerator <= 0 || rate.denominator <= 0) return ReferenceFps;
+    return static_cast<double>(rate.numerator) / static_cast<double>(rate.denominator);
+}
+
+[[nodiscard]] double audioKbps(ExportSettings const& settings) {
+    if (!settings.audio) return 0.0;
+    double const channels = settings.audioStereo ? 1.0 : 0.5;
+    if (!containerMuxesAudio(settings.container)) return WavStereoKbps * channels;
+    if (!audioCodecUsesBitrate(settings.audioCodec)) return FlacStereoKbps * (settings.audioStereo ? 1.0 : 0.55);
+    return std::clamp(settings.audioBitrateKbps, MinExportAudioBitrateKbps, MaxExportAudioBitrateKbps);
+}
+
+[[nodiscard]] uint64_t toBytes(double value) { return value <= 0.0 ? 0 : static_cast<uint64_t>(std::llround(value)); }
+
+} // namespace
+
+ByteRange estimateOutputBytes(ExportSettings const& settings, uint64_t frameCount, std::string_view encoderName) {
+    if (frameCount == 0 || settings.resolutionX == 0 || settings.resolutionY == 0) return {};
+    double const fps     = framesPerSecond(settings.frameRate);
+    double const frames  = static_cast<double>(frameCount);
+    double const seconds = frames / fps;
+    double const pixels  = static_cast<double>(settings.resolutionX) * settings.resolutionY;
+    bool const   alpha   = settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec);
+
+    std::string encoder(encoderName);
+    if (encoder.empty() || backendOfEncoder(encoder) == ExportEncoderBackend::Auto) {
+        encoder = encoderNameFor(settings.videoCodec, ExportEncoderBackend::Software);
+    }
+    auto       quality   = settings.quality;
+    auto const qualities = supportedQualities(settings.videoCodec, encoder);
+    if (quality == ExportQuality::Lossless
+        && std::find(qualities.begin(), qualities.end(), ExportQuality::Lossless) == qualities.end()) {
+        quality = ExportQuality::High;
+    }
+
+    double low  = 0.0;
+    double high = 0.0;
+    switch (settings.videoCodec) {
+    case ExportVideoCodec::ProRes: {
+        double const mbps  = alpha ? ProRes4444Mbps : ProResMbps[std::min<std::size_t>(qualityIndex(quality), 2)];
+        double const scale = (pixels * fps) / (ReferencePixels * ReferenceFps);
+        double const bytes = mbps * 1e6 / 8.0 * scale * seconds;
+        low                = bytes * 0.85;
+        high               = bytes * 1.1;
+        break;
+    }
+    case ExportVideoCodec::Png:
+        low  = pixels * frames * PngLowBytes * (alpha ? PngAlpha : 1.0);
+        high = pixels * frames * PngHighBytes * (alpha ? PngAlpha : 1.0);
+        break;
+    case ExportVideoCodec::Gif:
+        low  = pixels * frames * GifLowBytes;
+        high = pixels * frames * GifHighBytes;
+        break;
+    default: {
+        auto const& table = settings.videoCodec == ExportVideoCodec::H265 ? H265Bpp
+                          : settings.videoCodec == ExportVideoCodec::Av1  ? Av1Bpp
+                          : settings.videoCodec == ExportVideoCodec::Vp9  ? Vp9Bpp
+                                                                          : H264Bpp;
+        double      bpp   = table[qualityIndex(quality)];
+        if (quality != ExportQuality::Lossless) {
+            bpp *= std::pow(pixels / ReferencePixels, ResolutionExponent) * std::pow(fps / ReferenceFps, FpsExponent);
+        }
+        if (backendOfEncoder(encoder) != ExportEncoderBackend::Software) bpp *= HardwareFactor;
+        double const bytes = pixels * frames * bpp / 8.0;
+        bool const   exact = quality == ExportQuality::Lossless;
+        low                = bytes * (exact ? 0.75 : LossyLowFactor);
+        high               = bytes * (exact ? 1.3 : LossyHighFactor);
+        break;
+    }
+    }
+
+    double const audioBytes = audioKbps(settings) * 1000.0 / 8.0 * seconds;
+    return {toBytes(low + audioBytes), toBytes(high + audioBytes)};
+}
+
+uint64_t exportWorkPixels(ExportSettings const& settings, uint64_t frameCount) {
+    uint64_t const ssaa    = std::max<uint32_t>(settings.ssaa, 1);
+    uint64_t const pixels  = static_cast<uint64_t>(settings.resolutionX) * settings.resolutionY * ssaa * ssaa;
+    uint64_t const renders = frameCount * (1ull + settings.extraRenders) + settings.warmupFrames;
+    return pixels * renders;
+}
+
+std::optional<double>
+estimateDurationSeconds(ExportSettings const& settings, uint64_t frameCount, ExportStats const& stats) {
+    if (!stats.pixelsPerSecond || *stats.pixelsPerSecond <= 0.0) return std::nullopt;
+    return static_cast<double>(exportWorkPixels(settings, frameCount)) / *stats.pixelsPerSecond;
+}
+
+namespace {
+
+struct ScaledUnit {
+    double      divisor;
+    char const* unit;
+};
+
+[[nodiscard]] ScaledUnit unitFor(uint64_t bytes) {
+    constexpr double Kb = 1024.0;
+    if (bytes >= Kb * Kb * Kb) return {Kb * Kb * Kb, "GB"};
+    if (bytes >= Kb * Kb) return {Kb * Kb, "MB"};
+    if (bytes >= Kb) return {Kb, "KB"};
+    return {1.0, "B"};
+}
+
+[[nodiscard]] std::string number(double value) {
+    char buffer[32]{};
+    std::snprintf(buffer, sizeof(buffer), value < 10.0 && value != std::floor(value) ? "%.1f" : "%.0f", value);
+    return buffer;
+}
+
+} // namespace
+
+std::string formatBytes(uint64_t bytes) {
+    auto const unit = unitFor(bytes);
+    return number(static_cast<double>(bytes) / unit.divisor) + " " + unit.unit;
+}
+
+std::string formatByteRange(ByteRange range) {
+    auto const unit = unitFor(range.high);
+    auto const low  = number(static_cast<double>(range.low) / unit.divisor);
+    auto const high = number(static_cast<double>(range.high) / unit.divisor);
+    if (low == high) return high + " " + unit.unit;
+    return low + "-" + high + " " + unit.unit;
+}
+
+char const* estimateApproxLangKey() { return "estimateApprox"; }
+char const* estimateTimeUnknownLangKey() { return "estimateTimeUnknown"; }
+
+} // namespace playback::exporting

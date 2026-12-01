@@ -8,6 +8,8 @@
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/exporting/EncoderCatalog.h"
+#include "playback/exporting/ExportEstimate.h"
+#include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/runtime/ClientTickHooks.h"
@@ -144,7 +146,8 @@ bool ReplayExportDriver::start(
     mDriverTicks = 0;
     (void)runtime::takeOfflineReplayTickPacing();
     setExportActivityActive(true);
-    mPhase = Phase::Rendering;
+    mPhase     = Phase::Rendering;
+    mStartedAt = std::chrono::steady_clock::now();
     getLogger().info(
         "Video export started: output={}, frames={}, ticks={}-{}, fps={}/{}, resolution={}x{}, ssaa={}, "
         "warmup={}, extraRenders={}, container={} codec={} backend={} quality={} preset={} crf={}, hideHud={}, "
@@ -181,6 +184,11 @@ void ReplayExportDriver::tick() try {
     auto const coordinatorStatus = mCoordinator.status();
     if (mPhase == Phase::Finalizing || mPhase == Phase::Cancelling) {
         if (coordinatorStatus.state == ExportState::Completed) {
+            // Measured before the audio mux, which does not scale with the rendered pixels.
+            if (mPlan) {
+                std::chrono::duration<double> const elapsed = std::chrono::steady_clock::now() - mStartedAt;
+                recordExportThroughput(exportWorkPixels(mPlan->settings, mPlan->frameCount), elapsed.count());
+            }
             // The video file is final at this point; close the sidecar WAV and mux audio into the MP4 if applicable.
             playback::audio::exportcap::finalizeSidecar();
             // capturing() is already false here: finish() runs exportEnd() before the Completed state is reached.

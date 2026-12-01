@@ -1019,6 +1019,7 @@ void runTimeOfDayTests();
 void runCompatP2Tests();
 void runSceneVisibilityTests();
 void runExportEncoderTests();
+void runExportPresetTests();
 
 int main() {
     testTimelineNavigationSmartEdges();
@@ -1039,6 +1040,7 @@ int main() {
     runCompatP2Tests();
     runSceneVisibilityTests();
     runExportEncoderTests();
+    runExportPresetTests();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " test(s) failed\n";
         return EXIT_FAILURE;
