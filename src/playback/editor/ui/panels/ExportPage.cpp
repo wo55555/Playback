@@ -3,6 +3,7 @@
 #include "ExportPageLayout.h"
 
 #include "InspectorCards.h"
+#include "playback/Playback.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
 #include "playback/editor/ui/components/Widgets.h"
@@ -197,6 +198,8 @@ constexpr float kMinControlWidth = 120.0f;
 constexpr float kSegmentPad      = 8.0f;
 constexpr float kCompactSegmentPad = 4.0f;
 
+auto& getLogger() { return playback::Playback::getInstance().getSelf().getLogger(); }
+
 [[nodiscard]] export_layout::RowLayout rowLayoutFor(float avail) {
     return export_layout::rowLayout(avail, gLabelWidth, kMinLabelColumn, kMinControlWidth);
 }
@@ -274,7 +277,13 @@ void pushButtonColors(bool active) {
 }
 
 // Equal segments that stack when a label would not fit. A non-null reason grays that segment and becomes its tooltip.
-bool segmented(char const* id, std::span<std::string const> labels, int& index, std::span<char const* const> reasons) {
+bool segmented(
+    char const*                  id,
+    std::span<std::string const> labels,
+    int&                         index,
+    std::span<char const* const> reasons,
+    std::span<std::string const> shortLabels = {}
+) {
     float const        gap   = 2.0f * metrics::scale();
     auto const         count = static_cast<int>(labels.size());
     std::vector<float> textWidths;
@@ -293,11 +302,39 @@ bool segmented(char const* id, std::span<std::string const> labels, int& index, 
             std::max(1.0f, ImGui::GetContentRegionAvail().x)
         );
     }
-    float pad = kSegmentPad;
+    float       pad    = kSegmentPad;
+    float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     if (widths.empty()) {
         // Tighter padding keeps a row of longer labels together before they stack.
         pad    = kCompactSegmentPad;
-        widths = export_layout::segmentWidths(textWidths, pad, gap, std::max(1.0f, ImGui::GetContentRegionAvail().x));
+        widths = export_layout::segmentWidths(textWidths, pad, gap, availW);
+    }
+    std::span<std::string const> shown = labels;
+    if (widths.empty() && shortLabels.size() == labels.size()) {
+        // Short names, with the full ones in the tooltips, still beat a column of buttons.
+        std::vector<float> shortWidths;
+        for (auto const& label : shortLabels) shortWidths.push_back(ImGui::CalcTextSize(label.c_str()).x);
+        pad    = kSegmentPad;
+        widths = export_layout::segmentWidths(shortWidths, pad, gap, availW);
+        if (widths.empty()) {
+            pad    = kCompactSegmentPad;
+            widths = export_layout::segmentWidths(shortWidths, pad, gap, availW);
+        }
+        if (!widths.empty()) shown = shortLabels;
+    }
+    if (static std::unordered_set<std::string> logged; logged.insert(id).second) {
+        float need = gap * static_cast<float>(count - 1);
+        for (float const w : textWidths) need += w + kSegmentPad;
+        getLogger().debug(
+            "Export page segments {}: available {:.1f}px, labels need {:.1f}px with {:.0f}px padding, {}",
+            id,
+            availW,
+            need,
+            kSegmentPad,
+            widths.empty()                  ? "stacked"
+            : shown.data() == labels.data() ? "one row"
+                                            : "one row of short labels"
+        );
     }
     bool const  stack   = widths.empty();
     float const startX  = ImGui::GetCursorPosX();
@@ -312,13 +349,19 @@ bool segmented(char const* id, std::span<std::string const> labels, int& index, 
         pushButtonColors(i == index);
         ImGui::BeginDisabled(reason != nullptr);
         float const width = stack ? -FLT_MIN : widths[static_cast<std::size_t>(i)];
-        if (ImGui::Button(labels[i].c_str(), {width, controlHeight()}) && i != index) {
+        if (ImGui::Button(shown[static_cast<std::size_t>(i)].c_str(), {width, controlHeight()}) && i != index) {
             index   = i;
             changed = true;
         }
         ImGui::EndDisabled();
         ImGui::PopStyleColor(4);
-        if (reason) widgets::itemTooltip(trKey(reason).c_str());
+        bool const shortened = shown.data() != labels.data();
+        if (reason) {
+            std::string const why = trKey(reason);
+            widgets::itemTooltip((shortened ? labels[i] + "\n" + why : why).c_str());
+        } else if (shortened) {
+            widgets::itemTooltip(labels[i].c_str());
+        }
         ImGui::PopID();
     }
     ImGui::PopStyleVar();
@@ -753,6 +796,16 @@ void ExportPage::draw(PanelContext const& ctx) {
     // the cards are child windows of their own and the wheel has to reach it from any of them.
     ImGui::SetScrollY(0.0f);
     ImGui::BeginChild("##ExportCards", {0.0f, cardsH}, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse);
+    // An export changes the footer height and the page content, which moves the cards; put them back afterwards.
+    bool const exporting = ex::isExportActive(ctx.state.exportStatus.state);
+    if (mWasExporting && !exporting) mRestoreCardsScrollFrames = 3;
+    mWasExporting = exporting;
+    if (mRestoreCardsScrollFrames > 0) {
+        ImGui::SetScrollY(mCardsScrollY);
+        --mRestoreCardsScrollFrames;
+    } else if (!exporting) {
+        mCardsScrollY = ImGui::GetScrollY();
+    }
     property::InspectorHeaderOptions headerOpts{};
     property::beginInspector("playback.refactorEditor.inspector.export"_tr(), mReadiness.summary, headerOpts);
     drawPresetsCard();
@@ -837,7 +890,7 @@ void ExportPage::drawPresetsCard() {
     ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetBuiltInLabel"_tr().c_str());
     {
         constexpr float          chipPad = 4.0f;
-        constexpr float          lockGap = 2.0f;
+        float const              lockGap = std::round(2.0f * scale);
         float const              gap     = std::round(3.0f * scale);
         float const              availW  = ImGui::GetContentRegionAvail().x;
         float const              lockW   = ImGui::CalcTextSize(ICON_LOCK).x;
@@ -1082,8 +1135,15 @@ void ExportPage::drawRangeCard(PanelContext const& ctx) {
         : orderedClips.empty() ? "playback.refactorEditor.export.disabledSingleClipNone"
                                : nullptr,
     };
+    std::array const shortLabels{
+        "playback.refactorEditor.export.rangeEnabledClipsShort"_tr(),
+        "playback.refactorEditor.export.rangeSequenceInOutShort"_tr(),
+        "playback.refactorEditor.export.rangeSingleClipShort"_tr(),
+    };
     int mode = static_cast<int>(s.rangeMode);
-    if (segmented("##range-mode", labels, mode, reasons)) s.rangeMode = static_cast<ex::ExportRangeMode>(mode);
+    if (segmented("##range-mode", labels, mode, reasons, shortLabels)) {
+        s.rangeMode = static_cast<ex::ExportRangeMode>(mode);
+    }
 
     auto const& scenes = project.scenes;
     if (scenes.size() > 1) {
@@ -1202,14 +1262,18 @@ void ExportPage::drawRangeCard(PanelContext const& ctx) {
         auto const        tickRow     = [&](char const* labelKey, char const* id, bool isIn) {
             rowLabel(trKey(labelKey).c_str());
             float const btnW = metrics::iconButton();
-            ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - 2.0f * (btnW + gap)));
+            float const fieldW = std::max(1.0f, ImGui::GetContentRegionAvail().x - 2.0f * (btnW + gap));
+            float const stepsW = 2.0f * (ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x)
+                               + ImGui::CalcTextSize("000000").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+            bool const steps = fieldW >= stepsW;
+            ImGui::SetNextItemWidth(fieldW);
             ImGui::PushID(id);
             int value = isIn ? start : end;
             if (ImGui::InputInt(
                     "##tick",
                     &value,
-                    1,
-                    10,
+                    steps ? 1 : 0,
+                    steps ? 10 : 0,
                     ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_AutoSelectAll
                 )
                 && totalTicks > 0) {
@@ -1352,7 +1416,13 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
     }
     alignControl();
     alignControl();
-    if (!mCaps) {
+    bool const hardwareExists = std::ranges::any_of(kBackends, [&](ex::ExportEncoderBackend backend) {
+        return backend != ex::ExportEncoderBackend::Auto && backend != ex::ExportEncoderBackend::Software
+            && !std::string_view(ex::encoderNameFor(s.videoCodec, backend)).empty();
+    });
+    if (!hardwareExists) {
+        drawWrappedHint("playback.refactorEditor.export.encoderFormatSoftwareOnly"_tr());
+    } else if (!mCaps) {
         drawWrappedHint("playback.refactorEditor.export.encoderDetecting"_tr());
     } else if (auto const hardware = ex::availableBackends(s.videoCodec, *mCaps);
                std::ranges::any_of(hardware, [](ex::ExportEncoderBackend backend) {

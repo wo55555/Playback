@@ -345,8 +345,16 @@ void testEstimate() {
     auto png      = hd(ExportVideoCodec::Png, ExportQuality::High);
     png.container = ExportContainer::PngSequence;
     png.audio     = false;
-    auto pngRange = estimateOutputBytes(png, 10, "png");
-    CHECK(pngRange.low >= 2 * MB * 10 && pngRange.high <= 6 * MB * 10);
+    auto const opaquePng = estimateVideoMidpointBytes(png, 90, "png");
+    // A measured export: 90 frames of 1080p RGBA PNG (SSAA 2x) came to 99.3 MB.
+    png.transparentBackground = true;
+    auto const     pngRange   = estimateOutputBytes(png, 90, "png");
+    uint64_t const pngMid     = estimateVideoMidpointBytes(png, 90, "png");
+    std::cout << "estimate 1080p png rgba 90 frames: " << pngRange.low << "-" << pngRange.high << " B, midpoint "
+              << pngMid << " B (" << formatByteRange(pngRange) << ")\n";
+    CHECK(pngRange.low <= 99'300'000 && pngRange.high >= 99'300'000);
+    CHECK(pngMid >= 97'000'000 && pngMid <= 102'000'000);
+    CHECK(opaquePng > pngMid * 80 / 100 && opaquePng < pngMid * 90 / 100);
 
     ExportSettings gif;
     applyPreset(gif, builtInExportPresets()[3]);
@@ -421,6 +429,23 @@ void testNaming() {
     CHECK(uniqueOutputName(dir, "frames", ExportContainer::PngSequence) == "frames (2)");
     writeText(dir / utf8Path("风扇.mp4"), "x");
     CHECK(uniqueOutputName(dir, "风扇", ExportContainer::Mp4) == "风扇 (2)");
+    // A PNG sequence's kept audio sidecar holds its name for every later export.
+    std::filesystem::create_directories(dir / "scene");
+    writeText(dir / "scene.audio.wav", "x");
+    CHECK(uniqueOutputName(dir, "scene", ExportContainer::WebM) == "scene (2)");
+    writeText(dir / "mix.wav", "x");
+    CHECK(uniqueOutputName(dir, "mix", ExportContainer::Mp4) == "mix (2)");
+
+    ExportSettings capture;
+    capture.outputName = "scene";
+    capture.container  = ExportContainer::WebM;
+    CHECK(audioCaptureFileName(capture) == "scene.audio.tmp.wav");
+    capture.container = ExportContainer::PngSequence;
+    capture.format    = ExportFormat::PngSequence;
+    CHECK(audioCaptureFileName(capture) == "scene.audio.wav");
+    capture.container = ExportContainer::Gif;
+    capture.format    = ExportFormat::Mp4Video;
+    CHECK(audioCaptureFileName(capture) == "scene.audio.wav");
 }
 
 void testSummary() {

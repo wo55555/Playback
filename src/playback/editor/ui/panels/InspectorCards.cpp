@@ -248,10 +248,11 @@ bool beginCollapsibleCard(CollapsibleCardSpec const& spec, bool& open, bool* act
         if (!spec.badge.empty()) {
             float const        badgeX = titleX + ImGui::CalcTextSize(title).x + 6.0f * scale;
             float const        room   = clipR - badgeX;
-            std::string const* badge  = &spec.badge;
-            if (ImGui::CalcTextSize(badge->c_str()).x > room) badge = &spec.badgeCompact;
-            if (!badge->empty() && ImGui::CalcTextSize(badge->c_str()).x <= room) {
-                drawList->AddText({badgeX, textY}, theme::kTextDim, badge->c_str());
+            std::string        badge  = spec.badge;
+            if (ImGui::CalcTextSize(badge.c_str()).x > room && !spec.badgeCompact.empty()) badge = spec.badgeCompact;
+            if (ImGui::CalcTextSize(badge.c_str()).x > room) badge = ellipsizeEnd(badge, room);
+            if (!badge.empty() && ImGui::CalcTextSize(badge.c_str()).x <= room) {
+                drawList->AddText({badgeX, textY}, theme::kTextDim, badge.c_str());
             }
         }
         drawList->PopClipRect();

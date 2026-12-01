@@ -118,9 +118,11 @@ buildDefaultExportName(std::string_view worldName, std::chrono::year_month_day d
 std::string uniqueOutputName(std::filesystem::path const& dir, std::string_view name, ExportContainer container) {
     std::string const extension = containerExtension(container);
     auto              taken     = [&](std::string const& candidate) {
-        std::error_code ec;
-        auto const      path = dir / utf8Path(candidate + extension);
-        return std::filesystem::exists(path, ec) || ec;
+        for (std::string const& file : {candidate + extension, candidate + ".audio.wav", candidate + ".wav"}) {
+            std::error_code ec;
+            if (std::filesystem::exists(dir / utf8Path(file), ec) || ec) return true;
+        }
+        return false;
     };
     std::string base(name);
     if (!taken(base)) return base;
@@ -129,6 +131,11 @@ std::string uniqueOutputName(std::filesystem::path const& dir, std::string_view 
         if (!taken(candidate)) return candidate;
     }
     return withSuffix(base, 10'000);
+}
+
+std::string audioCaptureFileName(ExportSettings const& settings) {
+    bool const muxed = settings.format == ExportFormat::Mp4Video && containerMuxesAudio(settings.container);
+    return settings.outputName + (muxed ? ".audio.tmp.wav" : ".audio.wav");
 }
 
 } // namespace playback::exporting

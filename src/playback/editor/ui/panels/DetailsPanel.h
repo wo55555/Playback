@@ -105,6 +105,7 @@ private:
     bool                                                                mWorldEnvironmentOpen{true};
     // Frames left for the export page link to scroll the world page to the environment card.
     int                                                                 mScrollToEnvironment{};
+    float                                                               mScrollToEnvironmentY{-1.0f};
     bool                                                                mWorldHudOpen{false};
     bool                                                                mWorldAudioOpen{true};
     std::array<char, 128>                                               mWorldEntitySearch{};

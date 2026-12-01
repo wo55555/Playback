@@ -39,9 +39,11 @@ constexpr std::array<double, 3> ProResMbps{474.0, 683.0, 1022.0};
 constexpr double                ProRes4444Mbps = 1573.0;
 
 // Bytes per pixel per frame.
-constexpr double PngLowBytes  = 1.2;
-constexpr double PngHighBytes = 2.5;
-constexpr double PngAlpha     = 1.33;
+// PNG bytes per pixel of replay footage. Measured: 90 frames of 1080p RGBA came to 99.3 MB, 0.53 bytes per pixel;
+// opaque RGB of the same scene is taken as 0.85 of that.
+constexpr double PngLowBytes  = 0.28;
+constexpr double PngHighBytes = 0.625;
+constexpr double PngAlpha     = 1.0 / 0.85;
 constexpr double GifLowBytes  = 0.15;
 constexpr double GifHighBytes = 0.6;
 

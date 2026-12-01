@@ -1367,7 +1367,7 @@ void DetailsPanel::draw(PanelContext const& ctx) {
             if (mExportPage.takeWorldPageRequest()) {
                 mPage                 = InspectorPage::World;
                 mWorldEnvironmentOpen = true;
-                mScrollToEnvironment  = 10;
+                mScrollToEnvironment  = 30;
             }
             break;
         case InspectorPage::World:
@@ -5437,12 +5437,19 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
     drawWorldEntitiesCard(ctx);
     drawWorldRenderFilterCard(ctx);
     if (mScrollToEnvironment > 0) {
-        // Kept for a few frames: on the first one the card may not be laid out yet and the scroll range is short.
-        ImGui::SetScrollHereY(0.0f);
-        float const y        = ImGui::GetCursorScreenPos().y;
-        float const top      = ImGui::GetWindowPos().y;
-        bool const  landed   = y >= top - 1.0f && y <= top + ImGui::GetWindowHeight() * 0.25f;
-        mScrollToEnvironment = landed ? 0 : mScrollToEnvironment - 1;
+        // Kept for a few frames: on the first visit the cards above are new child windows that take their height a
+        // frame late, so the card moves down and the scroll range is short until they have.
+        float const target = std::max(0.0f, ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y);
+        float const scroll = ImGui::GetScrollY();
+        bool const  landed = std::abs(target - mScrollToEnvironmentY) < 0.5f
+                         && std::abs(scroll - std::min(target, ImGui::GetScrollMaxY())) < 1.0f;
+        mScrollToEnvironmentY = target;
+        if (landed) {
+            mScrollToEnvironment = 0;
+        } else {
+            ImGui::SetScrollY(target);
+            --mScrollToEnvironment;
+        }
     }
     drawWorldEnvironmentCard(ctx);
     drawWorldHudCard(ctx);

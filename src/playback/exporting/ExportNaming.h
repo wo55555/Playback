@@ -21,10 +21,15 @@ buildDefaultExportName(std::string_view worldName, std::chrono::year_month_day d
 // Never returns an empty name.
 [[nodiscard]] std::string sanitizeFileName(std::string_view name);
 
-// name, or "name (2)", "name (3)" ... when dir already holds the output file (the folder for a PNG sequence).
+// name, or "name (2)", "name (3)" ... when dir already holds any output of that name: the output file (the folder
+// for a PNG sequence), its kept audio sidecar "<name>.audio.wav" or its external audio mix "<name>.wav".
 [[nodiscard]] std::string
 uniqueOutputName(std::filesystem::path const& dir, std::string_view name, ExportContainer container);
 
 [[nodiscard]] std::filesystem::path utf8Path(std::string_view text);
+
+// The file the export records game audio into. Formats without an audio stream keep it as "<name>.audio.wav"; for
+// the others it is muxed and deleted, so it gets a name of its own that never matches a kept sidecar.
+[[nodiscard]] std::string audioCaptureFileName(ExportSettings const& settings);
 
 } // namespace playback::exporting

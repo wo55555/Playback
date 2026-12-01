@@ -77,6 +77,9 @@ private:
     float                                         mInspectorLeft{};
     bool                                          mInitialized{};
     float                                         mFooterHeight{};
+    float                                         mCardsScrollY{};
+    int                                           mRestoreCardsScrollFrames{};
+    bool                                          mWasExporting{};
     bool                                          mPresetsOpen{true};
     PresetDialog                                  mPresetDialog{PresetDialog::None};
     bool                                          mPresetDialogPending{};
