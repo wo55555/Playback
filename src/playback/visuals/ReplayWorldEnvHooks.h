@@ -39,5 +39,7 @@ void setReplaySolidSky(bool enabled, uint32_t color) noexcept;
 // Solid sky only replaces the vanilla renderer's sky; Vibrant Visuals and ray tracing are left alone.
 [[nodiscard]] bool            isReplaySolidSkyRendererSupported() noexcept;
 [[nodiscard]] ReplaySkyStatus getReplaySkyStatus() noexcept;
+// Why the solid sky would be inactive for the last rendered view, whether or not it is currently enabled.
+[[nodiscard]] ReplaySkyInactiveReason getReplaySolidSkyBlocker() noexcept;
 
 } // namespace playback::visuals

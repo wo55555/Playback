@@ -57,6 +57,7 @@ std::atomic<bool>     gSolidSky{false};
 std::atomic<uint32_t> gSolidSkyColor{0x00FF00};
 std::atomic<bool>     gSolidSkyApplied{false};
 std::atomic<uint8_t>  gSolidSkyReason{static_cast<uint8_t>(ReplaySkyInactiveReason::None)};
+std::atomic<uint8_t>  gSolidSkyBlocker{static_cast<uint8_t>(ReplaySkyInactiveReason::None)};
 
 thread_local bool         tInTickRain        = false;
 thread_local Biome const* tRainFallbackBiome = nullptr;
@@ -329,17 +330,17 @@ LL_TYPE_INSTANCE_HOOK(
 void applySolidSky(::ViewRenderObject& view, ::Dimension const* dim, bool active) noexcept {
     auto reason = ReplaySkyInactiveReason::None;
     bool apply  = active && gSolidSky.load(std::memory_order_acquire);
-    if (apply && !isReplaySolidSkyRendererSupported()) {
+    if (active && !isReplaySolidSkyRendererSupported()) {
         reason = ReplaySkyInactiveReason::Renderer;
-        apply  = false;
-    } else if (apply
+    } else if (active
                && (dim == nullptr || dim->getDimensionId() != DimensionType{0} || view.mViewData->mIsEndDimension)) {
         reason = ReplaySkyInactiveReason::Dimension;
-        apply  = false;
-    } else if (apply && view.mViewData->mCameraUnderLiquid) {
+    } else if (active && view.mViewData->mCameraUnderLiquid) {
         reason = ReplaySkyInactiveReason::UnderLiquid;
-        apply  = false;
     }
+    if (reason != ReplaySkyInactiveReason::None) apply = false;
+    // Recorded even while the solid sky is off, so an export can tell beforehand whether it would apply.
+    gSolidSkyBlocker.store(static_cast<uint8_t>(reason), std::memory_order_relaxed);
     gSolidSkyReason.store(static_cast<uint8_t>(reason), std::memory_order_relaxed);
     gSolidSkyApplied.store(apply, std::memory_order_release);
     if (!apply) return;
@@ -739,6 +740,11 @@ ReplaySkyStatus getReplaySkyStatus() noexcept {
                           : ReplaySkyInactiveReason::Renderer;
     }
     return status;
+}
+
+ReplaySkyInactiveReason getReplaySolidSkyBlocker() noexcept {
+    if (!isReplaySolidSkyRendererSupported()) return ReplaySkyInactiveReason::Renderer;
+    return static_cast<ReplaySkyInactiveReason>(gSolidSkyBlocker.load(std::memory_order_relaxed));
 }
 
 } // namespace playback::visuals

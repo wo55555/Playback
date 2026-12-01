@@ -1,5 +1,6 @@
 ﻿#include "PngSequenceWriter.h"
 
+#include "EncoderCatalog.h"
 #include "FrameWriterUtils.h"
 #include "playback/Playback.h"
 #include "playback/visuals/ReplayThumbnail.h"
@@ -75,6 +76,7 @@ struct PngSequenceWriter::Impl {
     uint32_t                frameHeight{};
     uint32_t                targetWidth{};
     uint32_t                targetHeight{};
+    bool                    requireAlpha{};
     ExportError             error{ExportError::None};
     std::string             message;
     std::filesystem::path   latestFramePath;
@@ -132,6 +134,17 @@ struct PngSequenceWriter::Impl {
                     setFailureLocked(
                         ExportError::InvalidFrame,
                         "The captured frame could not be normalized to the export resolution"
+                    );
+                }
+                break;
+            }
+            if (requireAlpha && !item.frame.alphaKeyed) {
+                std::scoped_lock lock(mutex);
+                if (state != FrameWriterState::Cancelling) {
+                    setFailureLocked(
+                        ExportError::InvalidFrame,
+                        "Transparent background was requested but the captured frame has no alpha; the export was "
+                        "stopped"
                     );
                 }
                 break;
@@ -216,6 +229,8 @@ bool PngSequenceWriter::open(CompiledExportPlan const& plan) {
         mImpl->directory    = plan.outputPath;
         mImpl->targetWidth  = plan.settings.resolutionX;
         mImpl->targetHeight = plan.settings.resolutionY;
+        mImpl->requireAlpha =
+            plan.settings.transparentBackground && supportsAlpha(plan.settings.container, plan.settings.videoCodec);
     }
 
     std::error_code ec;

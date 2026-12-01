@@ -9,6 +9,7 @@
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/IdleDetectionHooks.h"
+#include "playback/exporting/TransparentBackground.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/state/editing/models/EditorStateExt.h"
@@ -99,6 +100,15 @@ bool ReplayExportDriver::start(
         );
         mPhase = Phase::Faulted;
         return false;
+    }
+
+    if (settings.transparentBackground) {
+        if (auto const block = queryTransparentBackground(settings); block != TransparentBackgroundBlock::None) {
+            (void)hookOfflineRenderClock(false);
+            mCoordinator.fail(ExportError::InvalidSettings, transparentBackgroundBlockMessage(block));
+            mPhase = Phase::Faulted;
+            return false;
+        }
     }
 
     if (!mCoordinator.start(std::move(settings), project)) {

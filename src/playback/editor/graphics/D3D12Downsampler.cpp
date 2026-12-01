@@ -3,6 +3,7 @@
 #include "playback/editor/graphics/D3D12Compat.h"
 
 #include "playback/Playback.h"
+#include "playback/exporting/AlphaKey.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -24,23 +25,48 @@ constexpr char const* DownsampleSource = R"(
 Texture2D<float4> Source : register(t0);
 RWTexture2D<float4> Destination : register(u0);
 
+// With a key, matching samples weigh nothing and the output keeps straight alpha, the same as AlphaKeySum on the CPU.
+constexpr char const* DownsampleSource = R"(
+Texture2D<float4> Source : register(t0);
+RWTexture2D<float4> Destination : register(u0);
+
 cbuffer Params : register(b0) {
     uint2 DestinationSize;
     uint Factor;
-    uint Padding;
+    uint KeyEnabled;
+    uint KeyColor;
+    uint KeyTolerance;
+    uint2 Padding;
 };
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= DestinationSize.x || id.y >= DestinationSize.y) return;
     uint2 origin = id.xy * Factor;
-    float4 total = 0.0f;
+    float samples = (float)(Factor * Factor);
+    if (KeyEnabled == 0) {
+        float4 total = 0.0f;
+        for (uint y = 0; y < Factor; ++y) {
+            for (uint x = 0; x < Factor; ++x) {
+                total += Source.Load(int3(origin + uint2(x, y), 0));
+            }
+        }
+        Destination[id.xy] = total / samples;
+        return;
+    }
+    int3 key = int3((KeyColor >> 16) & 0xFF, (KeyColor >> 8) & 0xFF, KeyColor & 0xFF);
+    float3 color = 0.0f;
+    float opaque = 0.0f;
     for (uint y = 0; y < Factor; ++y) {
         for (uint x = 0; x < Factor; ++x) {
-            total += Source.Load(int3(origin + uint2(x, y), 0));
+            float3 value = Source.Load(int3(origin + uint2(x, y), 0)).rgb;
+            int3 bytes = int3(round(saturate(value) * 255.0f));
+            if (all(uint3(abs(bytes - key)) <= KeyTolerance)) continue;
+            color += value;
+            opaque += 1.0f;
         }
     }
-    Destination[id.xy] = total / (float)(Factor * Factor);
+    Destination[id.xy] = opaque > 0.0f ? float4(color / opaque, opaque / samples) : 0.0f;
 }
 )";
 
@@ -48,7 +74,10 @@ struct Params {
     uint32_t width{};
     uint32_t height{};
     uint32_t factor{};
-    uint32_t padding{};
+    uint32_t keyEnabled{};
+    uint32_t keyColor{};
+    uint32_t keyTolerance{};
+    uint32_t padding[2]{};
 };
 
 } // namespace
@@ -190,7 +219,8 @@ bool D3D12Downsampler::dispatch(
     ID3D12Resource*            destination,
     uint32_t                   destinationWidth,
     uint32_t                   destinationHeight,
-    uint32_t                   factor
+    uint32_t                   factor,
+    std::optional<uint32_t>    alphaKey
 ) {
     if (!commandList || !source || !destination || factor < 2 || !mImpl->pipeline) return false;
 
@@ -209,7 +239,14 @@ bool D3D12Downsampler::dispatch(
     D3D12_CPU_DESCRIPTOR_HANDLE uavHandle{base.ptr + mImpl->descriptorSize};
     mImpl->device->CreateUnorderedAccessView(destination, nullptr, &uav, uavHandle);
 
-    Params const params{destinationWidth, destinationHeight, factor, 0};
+    Params const params{
+        destinationWidth,
+        destinationHeight,
+        factor,
+        alphaKey ? 1u : 0u,
+        alphaKey.value_or(0) & 0xFFFFFF,
+        exporting::AlphaKeyTolerance,
+    };
 
     ID3D12DescriptorHeap* heaps[]{mImpl->descriptorHeap.Get()};
     commandList->SetDescriptorHeaps(1, heaps);

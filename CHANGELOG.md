@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added a World page to the editor inspector that lists the replay's players and entities with search and category filters, lets you hide or show each one individually or show them all again at once, and provides a render filter for players, spectators, hostile mobs, passive mobs, item drops, XP orbs, projectiles, other entities, and particles; hidden entities and filters are saved with the project, can be undone, and apply to both replay preview and export.
 - World page: a Sky option (Vanilla / Solid color) replaces the sky, sun, moon, stars and clouds with one key color in preview and export, with green, blue, magenta, black and white presets and a custom color. Vanilla renderer, Overworld only.
+- Transparent background export: PNG sequence, ProRes 4444 and VP9 WebM keep the sky transparent on the vanilla renderer. The export draws the solid sky itself and keys it out before SSAA downsampling, so sky edges get partial alpha without a key-colored fringe.
 
 ### Changed
 

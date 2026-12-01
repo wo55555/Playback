@@ -1,6 +1,8 @@
 #include "OfflineRenderBoundary.h"
 
+#include "EncoderCatalog.h"
 #include "ExportActivity.h"
+#include "TransparentBackground.h"
 #include "playback/Playback.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ImGuiRenderer.h"
@@ -64,7 +66,14 @@ bool OfflineRenderBoundary::open(
     setOfflineRenderActivityActive(false);
     if (!isOfflineRenderClockInstalled()) return false;
     if (!mExecutor.open(settings, project, std::move(cameraFallback))) return false;
-    if (!editor::graphics::gImGuiRenderer.openExportCapture(capacity, settings.ssaa)) {
+    std::optional<uint32_t> alphaKey;
+    if (settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec)) {
+        alphaKey = transparentKeyColor(
+            project.skyMode == state::editing::model::SkyMode::Solid,
+            static_cast<uint32_t>(project.skyColor)
+        );
+    }
+    if (!editor::graphics::gImGuiRenderer.openExportCapture(capacity, settings.ssaa, alphaKey)) {
         editor::graphics::gImGuiRenderer.closeExportCapture();
         mExecutor.close();
         return false;
@@ -139,6 +148,13 @@ bool OfflineRenderBoundary::open(
     mExportWeatherOverride         = project.weatherOverride;
     mExportSkyMode                 = project.skyMode;
     mExportSkyColor                = project.skyColor;
+    if (alphaKey) {
+        // The key only exists while the solid sky is drawn, so the export forces it whatever the world page says.
+        auto const before = visuals::getReplaySkyStatus();
+        mSkyBeforeExport  = std::pair{before.solid, before.color};
+        mExportSkyMode    = state::editing::model::SkyMode::Solid;
+        mExportSkyColor   = static_cast<int>(*alphaKey);
+    }
     mExportVisibility              = project.visibility;
     mExportVisibilitySync.invalidate();
     applyExportWorldEnv(static_cast<double>(startTick), 0.0f);
@@ -223,6 +239,7 @@ void OfflineRenderBoundary::close() {
     mExportDaytimeOverrideTicks    = 6000;
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
     mExportSkyMode                 = state::editing::model::SkyMode::Vanilla;
+    restoreForcedSky();
     mExportVisibility              = {};
     mExportVisibilitySync.invalidate();
     mCaptureArmed                  = false;
@@ -264,6 +281,7 @@ void OfflineRenderBoundary::cancel() {
     mExportDaytimeOverrideTicks    = 6000;
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
     mExportSkyMode                 = state::editing::model::SkyMode::Vanilla;
+    restoreForcedSky();
     mExportVisibility              = {};
     mExportVisibilitySync.invalidate();
     mCaptureArmed                  = false;
@@ -1021,6 +1039,12 @@ bool OfflineRenderBoundary::advanceExtraRenders(ExportFramePlan const& frame) {
     return true;
 }
 
+void OfflineRenderBoundary::restoreForcedSky() {
+    if (!mSkyBeforeExport) return;
+    visuals::setReplaySolidSky(mSkyBeforeExport->first, mSkyBeforeExport->second);
+    mSkyBeforeExport.reset();
+}
+
 void OfflineRenderBoundary::clearStep() {
     if (!mStep) return;
     clearOfflineRenderClockSample(mStep->token);
@@ -1056,6 +1080,7 @@ void OfflineRenderBoundary::fault(OfflineRenderBoundaryError error, std::string 
     mExportDaytimeOverrideTicks    = 6000;
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
     mExportSkyMode                 = state::editing::model::SkyMode::Vanilla;
+    restoreForcedSky();
     mExportVisibility              = {};
     mExportVisibilitySync.invalidate();
     mState                         = OfflineRenderBoundaryState::Faulted;
