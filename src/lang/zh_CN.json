@@ -146,6 +146,12 @@
         },
         "refactorEditor": {
             "menu": {
+                "saved": "已保存",
+                "unsaved": "未保存",
+                "projectFile": "项目文件：{}",
+                "noProjectFile": "还没有保存为项目文件",
+                "exportBusy": "正在导出",
+                "exportTooltip": "打开导出页（{}）",
                 "file": "文件",
                 "edit": "编辑",
                 "view": "视图",
@@ -350,11 +356,21 @@
             },
             "status": {
                 "replay": "[回放]",
-                "tick": "游戏刻 {} / {}",
-                "ready": "可开始导出",
+                "readyWith": "可以导出 · {}",
                 "exportUnavailable": "导出不可用",
-                "projectSaved": "{} 已保存",
-                "projectUnsaved": "{} *"
+                "selection": {
+                    "selected": "已选 {}",
+                    "keyframeOne": "{} 个关键帧",
+                    "keyframes": "{} 个关键帧",
+                    "cutOne": "{} 处切点",
+                    "cuts": "{} 处切点",
+                    "clip": "{} 个片段",
+                    "audioClip": "{} 个音频片段",
+                    "marker": "{} 个标记",
+                    "transition": "{} 个转场",
+                    "camera": "{} 个机位",
+                    "track": "{} 条轨道"
+                }
             },
             "export": {
                 "presetBuiltIn1080pH264": "1080p H.264",
