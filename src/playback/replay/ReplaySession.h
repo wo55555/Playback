@@ -224,6 +224,11 @@ private:
     bool mSeekTickInterrupted{};
     bool mSeekWindowEntered{};
     bool mSeekTickResuming{};
+    // Set while the pending batch is a timeline batch that playback keeps advancing through. Its columns go into the
+    // seek maps above, so block updates for them wait for the batch the same way a seek holds them.
+    bool mTimelineChunksStreaming{};
+    // The first batch after a recorded dimension change still holds playback until it lands.
+    bool mDimensionEntryChunks{};
 
     struct DeferredSeekEntityMove {
         ::Vec3  position{};
@@ -519,6 +524,8 @@ private:
 
     [[nodiscard]] bool prepareChunkInjectionPlan(PlaybackView const& view);
 
+    [[nodiscard]] bool ensureChunkInjectionPlan();
+
     [[nodiscard]] bool
     tryFinishChunkInjection(std::optional<std::chrono::steady_clock::time_point> catchUpDeadline = std::nullopt);
 
@@ -601,6 +608,14 @@ private:
     [[nodiscard]] bool deferSeekChunk(int index, bool levelChunk);
 
     [[nodiscard]] bool holdSeekBlockPacket(Packet const& packet, std::string_view payload);
+
+    [[nodiscard]] bool canStreamTimelineChunks() const;
+
+    void trackStreamingChunk(int index, bool levelChunk);
+
+    [[nodiscard]] bool injectStreamingLevelChunk(ChunkPos const& column);
+
+    void queueHeldBlockPacketsForRelease();
 
     void flushSeekChunks();
 
@@ -734,11 +749,15 @@ public:
         return mReplayWorldJoined.load(std::memory_order_acquire);
     }
 
-    // True once the snapshot and chunks are in and no transition is pending; gates the editor UI.
+    // True once the snapshot and chunks are in and no transition is pending; gates the editor UI. Timeline chunks that
+    // stream in while playback goes on leave it ready.
     [[nodiscard]] bool isReplayWorldReady() const {
         return mActive && mReplayWorldJoined && mWorldReady && !mReplayFailed && !mPendingReplayDimension
-            && !mApplyingChunkSnapshot && !mChunkInjectionPending;
+            && !mApplyingChunkSnapshot && !chunkInjectionHoldsReplay();
     }
+
+    // True while the pending chunk batch stops replay ticks: snapshots, seeks, exports and dimension entries.
+    [[nodiscard]] bool chunkInjectionHoldsReplay() const;
 
     [[nodiscard]] Player* getReplayPlayer() const noexcept { return mReplayPlayer; }
 
