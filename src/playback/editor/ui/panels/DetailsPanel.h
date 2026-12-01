@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/panels/ExportPage.h"
 
 #include <array>
 #include <optional>
@@ -17,11 +18,12 @@ public:
 
     [[nodiscard]] InspectorPage page() const { return mPage; }
     void                        setPage(InspectorPage page) { mPage = page; }
+    [[nodiscard]] ExportPage&       exportPage() { return mExportPage; }
+    [[nodiscard]] ExportPage const& exportPage() const { return mExportPage; }
 
 private:
     void drawRail(float width, float height);
     void drawSelectionPage(PanelContext const& ctx);
-    void drawExportPage(PanelContext const& ctx);
     void drawWorldPage(PanelContext const& ctx);
     void drawWorldEntitiesCard(PanelContext const& ctx);
     void drawWorldRenderFilterCard(PanelContext const& ctx);
@@ -118,6 +120,7 @@ private:
     bool                                                                mAudioClipVolumeDragging{false};
     float                                                               mAudioClipVolumeDragValue{1.0f};
     std::unordered_map<std::string, state::editing::model::CameraShake> mCameraShakeDrafts;
+    ExportPage                                                          mExportPage;
 };
 
 } // namespace playback::editor::ui

@@ -11,11 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added a World page to the editor inspector that lists the replay's players and entities with search and category filters, lets you hide or show each one individually or show them all again at once, and provides a render filter for players, spectators, hostile mobs, passive mobs, item drops, XP orbs, projectiles, other entities, and particles; hidden entities and filters are saved with the project, can be undone, and apply to both replay preview and export.
 - Exports can now be paused and resumed from the export progress panel; elapsed time and the remaining-time estimate leave the paused time out.
+- Added an Export page to the editor inspector with built-in and saved export presets, a file size estimate that adjusts to earlier exports, a time estimate once an export has been timed, and default file names made from the world name, date and scene.
+- Export now writes MP4, MKV, MOV, WebM, GIF or PNG sequences with H.264, H.265, AV1, VP9 or ProRes, using NVIDIA, AMD, Intel or Media Foundation hardware encoders when the installed GPU driver supports them. Choices that cannot be used on this machine or with the chosen format stay visible but grayed out with the reason.
 
 ### Changed
 
 - Updated the bundled FFmpeg to 8.1.2 and trimmed it to only the formats and encoders Playback uses.
 - Moved the Player Name Tags and Mob Name Tags toggles from the Preview panel to the new World panel.
+- Export settings moved from the export dialog to the inspector's Export page, which the Export button, `Ctrl+E` and the clip and scene export actions now open with the matching range. The export progress screen shows frames, elapsed and remaining time on one line with pause and cancel buttons.
 
 ### Fixed
 

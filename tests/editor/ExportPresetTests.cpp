@@ -167,6 +167,9 @@ void testStoreRoundTrip() {
         CHECK(!store.remove("user.2"));
         store.recordThroughput(1000.0);
         store.recordThroughput(3000.0);
+        store.recordSize(ExportVideoCodec::H264, 500, 1000);
+        store.recordSize(ExportVideoCodec::H264, 1000, 1000);
+        store.recordSize(ExportVideoCodec::Vp9, 1000, 0);
         CHECK(store.save());
         CHECK(!std::filesystem::exists(file.string() + ".tmp"));
     }
@@ -183,6 +186,8 @@ void testStoreRoundTrip() {
     }
     CHECK(loaded.stats().pixelsPerSecond && *loaded.stats().pixelsPerSecond == 2000.0);
     CHECK(loaded.stats().samples == 2);
+    CHECK(loaded.stats().sizeCorrection.size() == 1);
+    CHECK(sizeCorrection(loaded.stats(), ExportVideoCodec::H264) == 0.75);
     CHECK(loaded.add(ExportPreset{}).id == "user.6");
 }
 
@@ -268,10 +273,36 @@ void testNormalize() {
 void testEstimate() {
     auto h265 = hd(ExportVideoCodec::H265, ExportQuality::High);
     auto sw   = estimateOutputBytes(h265, 180, "libx265");
-    CHECK(sw.low >= 3 * MB && sw.high <= 12 * MB && sw.low < sw.high);
+    CHECK(sw.low >= 0.15 * MB && sw.high <= 2 * MB && sw.low < sw.high);
     auto nv = estimateOutputBytes(h265, 180, "hevc_nvenc");
     CHECK(nv.low > sw.low && nv.high > sw.high);
-    CHECK(nv.high <= 12 * MB * 1.5);
+    CHECK(nv.high <= 3 * MB);
+
+    // A measured export: 240 frames of 1080p 60 through h264_nvenc at High came to 864,477 bytes with AAC 192.
+    auto const     measured = hd(ExportVideoCodec::H264, ExportQuality::High);
+    auto const     range    = estimateOutputBytes(measured, 240, "h264_nvenc");
+    uint64_t const midpoint = estimateVideoMidpointBytes(measured, 240, "h264_nvenc") + 192'000 / 8 * 4;
+    std::cout << "estimate 1080p60 h264_nvenc High 240 frames: " << range.low << "-" << range.high << " B, midpoint "
+              << midpoint << " B (" << formatByteRange(range) << ")\n";
+    CHECK(midpoint >= 1 * MB && midpoint <= 2 * MB);
+    CHECK(range.low <= 864'477 && range.high >= 864'477);
+    CHECK(range.high >= midpoint * 2 && range.low <= midpoint / 2);
+
+    // The learned correction scales the video part only and stays within 0.25..4.
+    ExportStats stats;
+    CHECK(sizeCorrection(stats, ExportVideoCodec::H264) == 1.0);
+    auto const plain = estimateOutputBytes(measured, 240, "h264_nvenc", &stats);
+    CHECK(plain.low == range.low && plain.high == range.high);
+    stats.sizeCorrection["h264"] = 0.5;
+    auto const halved            = estimateOutputBytes(measured, 240, "h264_nvenc", &stats);
+    CHECK(halved.high < range.high && halved.high > range.high / 2);
+    CHECK(estimateOutputBytes(h265, 180, "libx265", &stats).high == sw.high);
+    stats.sizeCorrection["h264"] = 100.0;
+    CHECK(sizeCorrection(stats, ExportVideoCodec::H264) == 4.0);
+    CHECK(blendSizeCorrection(std::nullopt, 10.0) == 4.0);
+    CHECK(blendSizeCorrection(std::nullopt, 0.01) == 0.25);
+    CHECK(blendSizeCorrection(2.0, 1.0) == 1.5);
+    CHECK(blendSizeCorrection(0.25, 0.0) == 0.25);
 
     uint64_t previous = 0;
     for (auto quality : {ExportQuality::Low, ExportQuality::Medium, ExportQuality::High, ExportQuality::Lossless}) {

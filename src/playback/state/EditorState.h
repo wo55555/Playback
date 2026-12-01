@@ -87,6 +87,8 @@ struct EditorState {
     ProjectPersistenceState                                      persistence;
     exporting::ExportStatus                                      exportStatus;
     ReplayBrowserState                                           browser;
+    // World name of the open replay, for default export file names.
+    std::string activeReplayWorldName;
 };
 
 } // namespace playback::state

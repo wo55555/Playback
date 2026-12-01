@@ -82,7 +82,7 @@ public:
     void                      openExportScene(std::string const& sceneId) override;
     [[nodiscard]] int         exportStartTick() const override;
     [[nodiscard]] int         exportEndTick() const override;
-    [[nodiscard]] int         exportFps() const override { return mMenuBar.exportFps(); }
+    [[nodiscard]] int         exportFps() const override { return mDetailsPanel.exportPage().fps(); }
     void                      setExportRange(int inTick, int outTick) override;
     void                      markExportPoint(bool isIn) override;
     void                      clearExportRange() override;
@@ -119,6 +119,8 @@ public:
     [[nodiscard]] bool        thirdPersonOrbitModeActive() const { return mThirdPersonOrbitModeActive; }
 
 private:
+    // Presets the inspector export page and shows it; false when an export cannot start now.
+    bool prepareExportPage();
     ReplayEditor() = default;
 
     [[nodiscard]] PanelContext frameContext();

@@ -8,6 +8,7 @@
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/exporting/EncoderCatalog.h"
+#include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportEstimate.h"
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/IdleDetectionHooks.h"
@@ -29,6 +30,14 @@ namespace {
 constexpr uint32_t ExportCaptureCapacity = 6;
 
 auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
+
+// The encoder the video writer picks for these settings, with the same software fallback.
+std::string resolvedEncoder(ExportSettings const& settings) {
+    bool const alpha   = settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec);
+    auto       encoder = resolveEncoder(settings.videoCodec, settings.encoder, encoderCapabilitiesOrSoftware(), alpha);
+    if (encoder.empty()) encoder = encoderNameFor(settings.videoCodec, ExportEncoderBackend::Software);
+    return encoder;
+}
 
 // Draining the counters means a second close of the same export prints nothing.
 void reportTickPacing() {
@@ -153,7 +162,8 @@ bool ReplayExportDriver::start(
     mPauseClock.reset(mStartedAt);
     getLogger().info(
         "Video export started: output={}, frames={}, ticks={}-{}, fps={}/{}, resolution={}x{}, ssaa={}, "
-        "warmup={}, extraRenders={}, container={} codec={} backend={} quality={} preset={} crf={}, hideHud={}, "
+        "warmup={}, extraRenders={}, container={} codec={} backend={} encoder={} quality={} preset={} crf={}, "
+        "hideHud={}, "
         "audio={} ({} ch, {} {}k)",
         mPlan->outputPath,
         mPlan->frameCount,
@@ -169,6 +179,7 @@ bool ReplayExportDriver::start(
         containerName(mPlan->settings.container),
         videoCodecName(mPlan->settings.videoCodec),
         backendName(mPlan->settings.encoder),
+        resolvedEncoder(mPlan->settings),
         qualityName(mPlan->settings.quality),
         x264Preset(mPlan->settings.encodeSpeed),
         mPlan->settings.videoCrf ? std::to_string(*mPlan->settings.videoCrf) : std::string("-"),
@@ -193,6 +204,18 @@ void ReplayExportDriver::tick() try {
                 std::chrono::duration<double> const elapsed =
                     mPauseClock.activeElapsed(std::chrono::steady_clock::now());
                 recordExportThroughput(exportWorkPixels(mPlan->settings, mPlan->frameCount), elapsed.count());
+                // Before the audio mux, so the file holds only the video stream the estimate's video part predicts.
+                std::error_code sizeEc;
+                auto const      videoBytes = std::filesystem::is_regular_file(mPlan->outputPath, sizeEc)
+                                               ? std::filesystem::file_size(mPlan->outputPath, sizeEc)
+                                               : 0;
+                if (!sizeEc && videoBytes > 0) {
+                    recordExportSize(
+                        mPlan->settings.videoCodec,
+                        videoBytes,
+                        estimateVideoMidpointBytes(mPlan->settings, mPlan->frameCount, resolvedEncoder(mPlan->settings))
+                    );
+                }
             }
             // The video file is final at this point; close the sidecar WAV and mux audio into the MP4 if applicable.
             playback::audio::exportcap::finalizeSidecar();

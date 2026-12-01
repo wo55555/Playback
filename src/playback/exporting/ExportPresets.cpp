@@ -298,6 +298,14 @@ bool ExportPresetStore::load() {
         auto const& pps = field(stats, "pixelsPerSecond");
         if (pps.is_number() && pps.get<double>() > 0.0) mStats.pixelsPerSecond = pps.get<double>();
         mStats.samples = readNumber<uint32_t>(stats, "samples", 0, 0, 1'000'000);
+        auto const& corrections = field(stats, "sizeCorrection");
+        if (corrections.is_object()) {
+            for (auto const& [codec, value] : corrections.items()) {
+                if (value.is_number() && value.get<double>() > 0.0) {
+                    mStats.sizeCorrection[codec] = blendSizeCorrection(std::nullopt, value.get<double>());
+                }
+            }
+        }
     }
     return true;
 }
@@ -309,11 +317,18 @@ bool ExportPresetStore::save() const {
         {"version", SchemaVersion     },
         {"presets", std::move(presets)}
     };
-    if (mStats.pixelsPerSecond) {
-        root["stats"] = json{
-            {"pixelsPerSecond", *mStats.pixelsPerSecond},
-            {"samples",         mStats.samples         }
-        };
+    if (mStats.pixelsPerSecond || !mStats.sizeCorrection.empty()) {
+        json stats = json::object();
+        if (mStats.pixelsPerSecond) {
+            stats["pixelsPerSecond"] = *mStats.pixelsPerSecond;
+            stats["samples"]         = mStats.samples;
+        }
+        if (!mStats.sizeCorrection.empty()) {
+            json corrections = json::object();
+            for (auto const& [codec, value] : mStats.sizeCorrection) corrections[codec] = value;
+            stats["sizeCorrection"] = std::move(corrections);
+        }
+        root["stats"] = std::move(stats);
     }
 
     std::error_code ec;
@@ -371,6 +386,17 @@ bool ExportPresetStore::rename(std::string_view id, std::string_view newName) {
     return true;
 }
 
+bool ExportPresetStore::overwrite(std::string_view id, ExportPreset const& settings) {
+    auto const it = std::find_if(mPresets.begin(), mPresets.end(), [&](ExportPreset const& p) { return p.id == id; });
+    if (it == mPresets.end()) return false;
+    ExportPreset replacement = settings;
+    replacement.id           = it->id;
+    replacement.name         = it->name;
+    replacement.builtIn      = false;
+    *it                      = std::move(replacement);
+    return true;
+}
+
 ExportPreset const* ExportPresetStore::duplicate(std::string_view id, std::string_view displayName) {
     ExportPreset const* source = find(id);
     if (!source) {
@@ -398,6 +424,15 @@ void ExportPresetStore::recordThroughput(double pixelsPerSecond) {
     mStats.pixelsPerSecond =
         mStats.pixelsPerSecond ? *mStats.pixelsPerSecond * 0.5 + pixelsPerSecond * 0.5 : pixelsPerSecond;
     if (mStats.samples < 1'000'000) ++mStats.samples;
+}
+
+void ExportPresetStore::recordSize(ExportVideoCodec codec, uint64_t actualBytes, uint64_t estimatedMidpointBytes) {
+    if (actualBytes == 0 || estimatedMidpointBytes == 0) return;
+    double const          ratio = static_cast<double>(actualBytes) / static_cast<double>(estimatedMidpointBytes);
+    auto const            it    = mStats.sizeCorrection.find(videoCodecName(codec));
+    std::optional<double> previous;
+    if (it != mStats.sizeCorrection.end()) previous = it->second;
+    mStats.sizeCorrection[videoCodecName(codec)] = blendSizeCorrection(previous, ratio);
 }
 
 } // namespace playback::exporting

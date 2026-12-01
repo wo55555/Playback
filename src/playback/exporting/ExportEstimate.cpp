@@ -16,12 +16,16 @@ constexpr double ReferenceFps    = 60.0;
 
 // Bits per pixel per frame of the software encoder at 1080p 60 for replay footage, indexed Low / Medium / High /
 // Lossless. The middle of the estimate; the range spans LossyLowFactor..LossyHighFactor around it.
-constexpr std::array<double, 4> H264Bpp{0.050, 0.095, 0.180, 2.0};
-constexpr std::array<double, 4> H265Bpp{0.035, 0.065, 0.120, 1.6};
-constexpr std::array<double, 4> Av1Bpp{0.030, 0.055, 0.100, 0.100};
-constexpr std::array<double, 4> Vp9Bpp{0.040, 0.075, 0.140, 1.6};
-constexpr double                LossyLowFactor  = 0.6;
-constexpr double                LossyHighFactor = 1.6;
+// Measured: 240 frames of 1080p 60 through h264_nvenc at High (CQ 19) came to 864,477 bytes, 0.014 bits per pixel.
+constexpr std::array<double, 4> H264Bpp{0.0047, 0.0090, 0.0170, 2.0};
+constexpr std::array<double, 4> H265Bpp{0.0033, 0.0061, 0.0113, 1.6};
+constexpr std::array<double, 4> Av1Bpp{0.0028, 0.0052, 0.0094, 0.0094};
+constexpr std::array<double, 4> Vp9Bpp{0.0038, 0.0071, 0.0132, 1.6};
+constexpr double                LossyLowFactor  = 0.4;
+constexpr double                LossyHighFactor = 2.5;
+// Bounds of the learned actual / estimated size ratio.
+constexpr double MinSizeCorrection = 0.25;
+constexpr double MaxSizeCorrection = 4.0;
 // Hardware encoders spend more bits than the software ones at the same quality setting.
 constexpr double HardwareFactor = 1.3;
 // Bits per pixel fall a little as the frame grows or the frame rate rises.
@@ -63,9 +67,15 @@ constexpr double WavStereoKbps = 1536.0;
 
 [[nodiscard]] uint64_t toBytes(double value) { return value <= 0.0 ? 0 : static_cast<uint64_t>(std::llround(value)); }
 
-} // namespace
+// The video stream alone, before any learned correction.
+struct VideoEstimate {
+    double low{};
+    double mid{};
+    double high{};
+};
 
-ByteRange estimateOutputBytes(ExportSettings const& settings, uint64_t frameCount, std::string_view encoderName) {
+[[nodiscard]] VideoEstimate
+estimateVideoBytes(ExportSettings const& settings, uint64_t frameCount, std::string_view encoderName) {
     if (frameCount == 0 || settings.resolutionX == 0 || settings.resolutionY == 0) return {};
     double const fps     = framesPerSecond(settings.frameRate);
     double const frames  = static_cast<double>(frameCount);
@@ -84,24 +94,24 @@ ByteRange estimateOutputBytes(ExportSettings const& settings, uint64_t frameCoun
         quality = ExportQuality::High;
     }
 
-    double low  = 0.0;
-    double high = 0.0;
+    VideoEstimate video;
     switch (settings.videoCodec) {
     case ExportVideoCodec::ProRes: {
         double const mbps  = alpha ? ProRes4444Mbps : ProResMbps[std::min<std::size_t>(qualityIndex(quality), 2)];
         double const scale = (pixels * fps) / (ReferencePixels * ReferenceFps);
         double const bytes = mbps * 1e6 / 8.0 * scale * seconds;
-        low                = bytes * 0.85;
-        high               = bytes * 1.1;
+        video              = {bytes * 0.85, bytes, bytes * 1.1};
         break;
     }
     case ExportVideoCodec::Png:
-        low  = pixels * frames * PngLowBytes * (alpha ? PngAlpha : 1.0);
-        high = pixels * frames * PngHighBytes * (alpha ? PngAlpha : 1.0);
+        video.low  = pixels * frames * PngLowBytes * (alpha ? PngAlpha : 1.0);
+        video.high = pixels * frames * PngHighBytes * (alpha ? PngAlpha : 1.0);
+        video.mid  = (video.low + video.high) * 0.5;
         break;
     case ExportVideoCodec::Gif:
-        low  = pixels * frames * GifLowBytes;
-        high = pixels * frames * GifHighBytes;
+        video.low  = pixels * frames * GifLowBytes;
+        video.high = pixels * frames * GifHighBytes;
+        video.mid  = (video.low + video.high) * 0.5;
         break;
     default: {
         auto const& table = settings.videoCodec == ExportVideoCodec::H265 ? H265Bpp
@@ -115,14 +125,43 @@ ByteRange estimateOutputBytes(ExportSettings const& settings, uint64_t frameCoun
         if (backendOfEncoder(encoder) != ExportEncoderBackend::Software) bpp *= HardwareFactor;
         double const bytes = pixels * frames * bpp / 8.0;
         bool const   exact = quality == ExportQuality::Lossless;
-        low                = bytes * (exact ? 0.75 : LossyLowFactor);
-        high               = bytes * (exact ? 1.3 : LossyHighFactor);
+        video              = {bytes * (exact ? 0.75 : LossyLowFactor), bytes, bytes * (exact ? 1.3 : LossyHighFactor)};
         break;
     }
     }
+    return video;
+}
 
+} // namespace
+
+double sizeCorrection(ExportStats const& stats, ExportVideoCodec codec) {
+    auto const it = stats.sizeCorrection.find(videoCodecName(codec));
+    if (it == stats.sizeCorrection.end() || !(it->second > 0.0)) return 1.0;
+    return std::clamp(it->second, MinSizeCorrection, MaxSizeCorrection);
+}
+
+double blendSizeCorrection(std::optional<double> previous, double ratio) {
+    double const clamped = std::clamp(ratio, MinSizeCorrection, MaxSizeCorrection);
+    if (!previous || !(*previous > 0.0)) return clamped;
+    return std::clamp(*previous * 0.5 + clamped * 0.5, MinSizeCorrection, MaxSizeCorrection);
+}
+
+ByteRange estimateOutputBytes(
+    ExportSettings const& settings,
+    uint64_t              frameCount,
+    std::string_view      encoderName,
+    ExportStats const*    stats
+) {
+    auto const video = estimateVideoBytes(settings, frameCount, encoderName);
+    if (video.high <= 0.0) return {};
+    double const correction = stats ? sizeCorrection(*stats, settings.videoCodec) : 1.0;
+    double const seconds    = static_cast<double>(frameCount) / framesPerSecond(settings.frameRate);
     double const audioBytes = audioKbps(settings) * 1000.0 / 8.0 * seconds;
-    return {toBytes(low + audioBytes), toBytes(high + audioBytes)};
+    return {toBytes(video.low * correction + audioBytes), toBytes(video.high * correction + audioBytes)};
+}
+
+uint64_t estimateVideoMidpointBytes(ExportSettings const& settings, uint64_t frameCount, std::string_view encoderName) {
+    return toBytes(estimateVideoBytes(settings, frameCount, encoderName).mid);
 }
 
 uint64_t exportWorkPixels(ExportSettings const& settings, uint64_t frameCount) {

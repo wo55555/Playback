@@ -90,12 +90,16 @@ public:
     // Assigns a fresh id and a unique name; the stored copy is never a built-in.
     ExportPreset const& add(ExportPreset preset);
     bool                rename(std::string_view id, std::string_view newName);
+    // Replaces the settings of a user preset with those of `settings`, keeping its id and name.
+    bool overwrite(std::string_view id, ExportPreset const& settings);
     // Accepts a built-in id too; built-in names are lang keys, so the caller passes the displayed name.
     ExportPreset const* duplicate(std::string_view id, std::string_view displayName = {});
     bool                remove(std::string_view id);
 
     // Blends one finished export into the stored throughput. Does not save.
     void recordThroughput(double pixelsPerSecond);
+    // Blends actual / estimated video bytes of one finished export into the codec's size correction. Does not save.
+    void recordSize(ExportVideoCodec codec, uint64_t actualBytes, uint64_t estimatedMidpointBytes);
 
 private:
     void warn(std::string const& message) const;
@@ -111,5 +115,7 @@ private:
 [[nodiscard]] ExportPresetStore& userExportPresets();
 // Records and saves the throughput of a finished export; workPixels comes from exportWorkPixels().
 void recordExportThroughput(uint64_t workPixels, double wallSeconds);
+// Records and saves how far the video size estimate was off; the midpoint comes from estimateVideoMidpointBytes().
+void recordExportSize(ExportVideoCodec codec, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes);
 
 } // namespace playback::exporting

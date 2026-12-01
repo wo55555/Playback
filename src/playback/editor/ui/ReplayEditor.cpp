@@ -436,51 +436,35 @@ void ReplayEditor::submitAction(playback::state::EditorAction action) const {
     if (mSubmit) (*mSubmit)(std::move(action));
 }
 
-void ReplayEditor::openExportDialog() {
+bool ReplayEditor::prepareExportPage() {
     auto const& currentState = state();
     if (!currentState.capabilities.videoExport || currentState.totalTicks <= 0
         || exporting::isExportActive(currentState.exportStatus.state)) {
-        return;
+        return false;
     }
-    mMenuBar.openExportDialog(
+    mDetailsPanel.exportPage().prepare(
         currentState.totalTicks,
         currentState.capabilities.ffmpegVideoExport,
         exportStartTick(),
         exportEndTick()
     );
+    mDetailsPanel.setPage(InspectorPage::Export);
+    return true;
 }
 
+void ReplayEditor::openExportDialog() { prepareExportPage(); }
+
 void ReplayEditor::openExportSingleClip(std::string const& clipId) {
-    auto const& currentState = state();
-    if (!currentState.capabilities.videoExport || currentState.totalTicks <= 0
-        || exporting::isExportActive(currentState.exportStatus.state)) {
-        return;
-    }
-    mMenuBar.openExportSingleClip(
-        clipId,
-        currentState.totalTicks,
-        currentState.capabilities.ffmpegVideoExport,
-        exportStartTick(),
-        exportEndTick()
-    );
+    if (prepareExportPage()) mDetailsPanel.exportPage().presetSingleClip(clipId);
 }
 
 void ReplayEditor::openExportScene(std::string const& sceneId) {
-    auto const& currentState = state();
-    if (!currentState.capabilities.videoExport || currentState.totalTicks <= 0
-        || exporting::isExportActive(currentState.exportStatus.state)) {
-        return;
-    }
-    std::string const activeSceneId = currentState.project ? currentState.project->activeSceneId : std::string{};
-    size_t const      sceneCount    = currentState.project ? currentState.project->scenes.size() : size_t{0};
-    mMenuBar.openExportScene(
+    if (!prepareExportPage()) return;
+    auto const& project = state().project;
+    mDetailsPanel.exportPage().presetScene(
         sceneId,
-        activeSceneId,
-        sceneCount,
-        currentState.totalTicks,
-        currentState.capabilities.ffmpegVideoExport,
-        exportStartTick(),
-        exportEndTick()
+        project ? project->activeSceneId : std::string{},
+        project ? project->scenes.size() : std::size_t{0}
     );
 }
 

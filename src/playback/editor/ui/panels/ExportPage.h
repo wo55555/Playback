@@ -1,0 +1,90 @@
+#pragma once
+
+#include "playback/editor/ui/PanelContext.h"
+#include "playback/exporting/ExportPageModel.h"
+
+#include "imgui.h"
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace playback::editor::ui {
+
+// The inspector's export page. Owns every export setting; the open commands preset its range before showing it.
+class ExportPage {
+public:
+    void draw(PanelContext const& ctx);
+
+    // Range from the timeline's export points; a valid in/out pair starts on 入点到出点.
+    void prepare(int totalTicks, bool ffmpegAvailable, int exportInTick, int exportOutTick);
+    void presetSingleClip(std::string const& clipId);
+    void presetScene(std::string const& sceneId, std::string const& activeSceneId, std::size_t sceneCount);
+
+    // The preview's screen rectangle, which the format popover stays inside. Set before draw().
+    // inspectorLeft is the inspector panel's left edge; the popover keeps 12 px away from it.
+    void setPreviewArea(ImVec2 min, ImVec2 max, float inspectorLeft) {
+        mPreviewMin    = min;
+        mPreviewMax    = max;
+        mInspectorLeft = inspectorLeft;
+    }
+
+    [[nodiscard]] int fps() const;
+    // Last drawn summary and whether the export could start, for a status line outside the page.
+    [[nodiscard]] exporting::ExportReadiness const& readiness() const { return mReadiness; }
+
+private:
+    enum class PresetDialog : uint8_t { None, Save, Rename, Delete };
+
+    void drawPresetsCard();
+    void drawPresetPopups();
+    void selectPreset(exporting::ExportPreset const& preset);
+    void openPresetDialog(PresetDialog dialog, std::string targetId, std::string const& name);
+    void savePresetStore();
+    void drawRangeCard(PanelContext const& ctx);
+    void drawVideoCard(PanelContext const& ctx);
+    void drawBackgroundCard();
+    void drawAudioCard(PanelContext const& ctx);
+    void drawOutputCard();
+    void drawAdvancedCard(PanelContext const& ctx);
+    void drawFooter(PanelContext const& ctx);
+    void drawFormatTable(float panelLeftX);
+    void settingsChanged();
+    void ensureInitialized();
+
+    exporting::ExportPageState                    mState;
+    std::optional<exporting::EncoderCapabilities> mCaps;
+    exporting::ExportReadiness                    mReadiness;
+    std::vector<state::QueuedExportJob>           mJobs;
+    uint64_t                                      mFrameCount{};
+    bool                                          mTimelineValid{};
+    bool                                          mRangeOpen{true};
+    bool                                          mVideoOpen{true};
+    bool                                          mBackgroundOpen{true};
+    bool                                          mOutputOpen{true};
+    bool                                          mFormatTableOpen{};
+    bool                                          mCustomResolution{};
+    ImVec2                                        mFormatButtonMin{};
+    ImVec2                                        mFormatButtonMax{};
+    ImVec2                                        mFormatTableSize{};
+    ImVec2                                        mPreviewMin{};
+    ImVec2                                        mPreviewMax{};
+    float                                         mInspectorLeft{};
+    bool                                          mInitialized{};
+    float                                         mFooterHeight{};
+    bool                                          mPresetsOpen{true};
+    PresetDialog                                  mPresetDialog{PresetDialog::None};
+    bool                                          mPresetDialogPending{};
+    bool                                          mPresetMenuPending{};
+    bool                                          mPresetMenuVisible{};
+    std::string                                   mPresetTargetId;
+    std::array<char, 128>                         mPresetNameBuffer{};
+    std::string                                   mPresetStoreError;
+    ImVec2                                        mPresetMenuMin{};
+    ImVec2                                        mPresetMenuMax{};
+    int                                           mRangeDragTick{-1};
+};
+
+} // namespace playback::editor::ui

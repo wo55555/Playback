@@ -30,6 +30,9 @@ public:
     void tickExportDuringGraphics();
     void tick(bool hudVisible);
 
+    // World name of the replay that is open, from the browser list; empty when unknown.
+    [[nodiscard]] std::string activeReplayWorldName() const;
+
 private:
     void               publishState(bool hudVisible);
     void               publishCameraTimeline();

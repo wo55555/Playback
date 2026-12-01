@@ -1358,7 +1358,16 @@ void EditorController::publishState(bool hudVisible) {
     state.browser.operation = mBrowserOperation;
     state.browser.error     = mBrowserError;
     state.browser.snapshot  = mBrowserSnapshot;
+    state.activeReplayWorldName = activeReplayWorldName();
     mContext.publish(std::move(state));
+}
+
+std::string EditorController::activeReplayWorldName() const {
+    if (!mBrowserSnapshot || mActiveReplayPath.empty()) return {};
+    for (auto const& entry : mBrowserSnapshot->replays) {
+        if (replayPreferenceKey(entry.path) == mActiveReplayPath) return entry.worldName;
+    }
+    return {};
 }
 
 void EditorController::refreshBrowser() {

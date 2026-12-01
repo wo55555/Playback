@@ -101,6 +101,8 @@ void EditMode::draw(PanelContext const& ctx) {
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | panelLayer
                 | inputBlock
         );
+        Rect const preview = editor.viewportVideoRect();
+        editor.mDetailsPanel.exportPage().setPreviewArea(preview.min, preview.max, detailsX);
         editor.mDetailsPanel.draw(ctx);
         ImGui::End();
     }
