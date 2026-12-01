@@ -10,6 +10,7 @@
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportEstimate.h"
+#include "playback/exporting/ExportNaming.h"
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/TransparentBackground.h"
@@ -170,11 +171,20 @@ bool ReplayExportDriver::start(
     mPhase     = Phase::Rendering;
     mStartedAt = std::chrono::steady_clock::now();
     mPauseClock.reset(mStartedAt);
+    auto const& planned  = mPlan->settings;
+    std::string audioLog = "false";
+    if (planned.audio) {
+        std::string const channels = std::to_string(planned.audioStereo ? 2 : 1) + " ch";
+        audioLog                   = planned.format == ExportFormat::Mp4Video && containerMuxesAudio(planned.container)
+                                       ? "true (" + channels + ", " + std::string(ffmpegAudioEncoder(planned.audioCodec)) + " "
+                           + std::to_string(planned.audioBitrateKbps) + "k)"
+                                       : "sidecar wav (" + channels + ")";
+    }
     getLogger().info(
         "Video export started: output={}, frames={}, ticks={}-{}, fps={}/{}, resolution={}x{}, ssaa={}, "
         "warmup={}, extraRenders={}, container={} codec={} backend={} encoder={} quality={} preset={} crf={}, "
         "hideHud={}, "
-        "audio={} ({} ch, {} {}k)",
+        "audio={}",
         mPlan->outputPath,
         mPlan->frameCount,
         mPlan->settings.startTick,
@@ -194,10 +204,7 @@ bool ReplayExportDriver::start(
         x264Preset(mPlan->settings.encodeSpeed),
         mPlan->settings.videoCrf ? std::to_string(*mPlan->settings.videoCrf) : std::string("-"),
         mPlan->settings.hideHud,
-        mPlan->settings.audio,
-        mPlan->settings.audioStereo ? 2 : 1,
-        ffmpegAudioEncoder(mPlan->settings.audioCodec),
-        mPlan->settings.audioBitrateKbps
+        audioLog
     );
     return true;
 }
@@ -244,6 +251,7 @@ void ReplayExportDriver::tick() try {
                     mPlan->settings.format == ExportFormat::Mp4Video && containerMuxesAudio(mPlan->settings.container);
                 std::filesystem::path finalAudioWav;
                 bool                  cleanupTempMixWav = false;
+                bool                  muxFailed         = false;
                 if (hasExternalAudio) {
                     std::filesystem::path const mixedPath =
                         muxesAudio
@@ -277,6 +285,7 @@ void ReplayExportDriver::tick() try {
                             mPlan->settings.audioCodec,
                             mPlan->settings.audioBitrateKbps
                         );
+                        muxFailed = !muxed;
                         if (muxed && hasGameAudio && finalAudioWav != sidecar) {
                             std::error_code removeEc;
                             std::filesystem::remove(sidecar, removeEc);
@@ -289,6 +298,9 @@ void ReplayExportDriver::tick() try {
                         getLogger().info("Export audio written to {}", finalAudioWav);
                     }
                 }
+                // The capture of a muxed export is temporary; it only stays when muxing it failed, and the mux has
+                // logged its path then.
+                if (!(muxFailed && finalAudioWav == sidecar)) discardMuxedAudioCapture();
             }
             mExportAudioTracks.clear();
             restoreReplayState();
@@ -298,11 +310,13 @@ void ReplayExportDriver::tick() try {
         } else if (coordinatorStatus.state == ExportState::Cancelled) {
             mExportAudioTracks.clear();
             restoreReplayState();
+            discardMuxedAudioCapture();
             setExportActivityActive(false);
             mPhase = Phase::Cancelled;
         } else if (coordinatorStatus.state == ExportState::Faulted) {
             mExportAudioTracks.clear();
             restoreReplayState();
+            discardMuxedAudioCapture();
             setExportActivityActive(false);
             mPhase = Phase::Faulted;
         }
@@ -315,6 +329,7 @@ void ReplayExportDriver::tick() try {
     if (coordinatorStatus.state == ExportState::Faulted) {
         closeCapture(true);
         restoreReplayState();
+        discardMuxedAudioCapture();
         setExportActivityActive(false);
         mPhase = Phase::Faulted;
         return;
@@ -322,6 +337,7 @@ void ReplayExportDriver::tick() try {
     if (coordinatorStatus.state == ExportState::Cancelled) {
         closeCapture(true);
         restoreReplayState();
+        discardMuxedAudioCapture();
         setExportActivityActive(false);
         mPhase = Phase::Cancelled;
         return;
@@ -605,6 +621,21 @@ void ReplayExportDriver::fail(ExportError error, std::string message) {
     mCoordinator.fail(error, std::move(message));
     restoreReplayState();
     mPhase = Phase::Cancelling;
+}
+
+void ReplayExportDriver::discardMuxedAudioCapture() {
+    // Runs after restoreReplayState(), whose exportEnd() has closed the capture file.
+    if (!mPlan || !mPlan->settings.audio || mPlan->settings.format != ExportFormat::Mp4Video
+        || !containerMuxesAudio(mPlan->settings.container)) {
+        return;
+    }
+    auto const sidecar = playback::audio::exportcap::sidecarPath();
+    if (sidecar.empty()
+        || sidecar != mPlan->settings.outputDirectory / utf8Path(audioCaptureFileName(mPlan->settings))) {
+        return;
+    }
+    std::error_code ec;
+    if (std::filesystem::remove(sidecar, ec)) getLogger().debug("Removed the export audio capture {}", sidecar);
 }
 
 void ReplayExportDriver::restoreReplayState() {

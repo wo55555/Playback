@@ -152,8 +152,14 @@ struct PngSequenceWriter::Impl {
             detail::copyPackedRgba(item.frame, rgba);
             auto const output  = framePath(directory, item.index);
             auto const partial = temporaryFramePath(directory, item.index);
-            bool const encoded =
-                visuals::writeRgbaPng(partial, item.frame.width, item.frame.height, rgba.data(), item.frame.width * 4);
+            bool const encoded = visuals::writeRgbaPng(
+                partial,
+                item.frame.width,
+                item.frame.height,
+                rgba.data(),
+                item.frame.width * 4,
+                requireAlpha
+            );
 
             bool committed = false;
             {

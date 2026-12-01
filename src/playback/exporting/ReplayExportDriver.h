@@ -69,6 +69,7 @@ private:
     void                      finish();
     void                      fail(ExportError error, std::string message);
     void                      restoreReplayState();
+    void                      discardMuxedAudioCapture();
     void                      closeCapture(bool cancelled);
     // Charges elapsed time to whichever reason the driver was parked on, so a frame's cost splits by cause.
     void accumulateWait(std::chrono::steady_clock::time_point now);

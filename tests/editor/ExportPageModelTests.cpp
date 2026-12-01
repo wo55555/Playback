@@ -76,6 +76,66 @@ void testNormalizeNoteTimeout() {
     CHECK(!note.visible(10.0 + NormalizeNoteSeconds));
 }
 
+void testNormalizeNoteHeldUnderClick() {
+    NormalizeNote note;
+    note.changes = {NormalizeChange::VideoCodec};
+    note.shownAt = 10.0;
+    CHECK(note.update(11.0, false));
+    CHECK(note.update(10.0 + NormalizeNoteSeconds + 1.0, true));
+    CHECK(!note.update(10.0 + NormalizeNoteSeconds + 1.1, false));
+    CHECK(!note.update(10.0 + NormalizeNoteSeconds + 1.2, true));
+}
+
+void testTickRangeEdits() {
+    ExportTickRange const range{100, 200};
+    // Typing 140 into the out field passes through 1 and 14, which must not move the in point.
+    CHECK(!editedTickRange(range, 1000, false, 1, false));
+    CHECK(!editedTickRange(range, 1000, false, 14, false));
+    auto edited = editedTickRange(range, 1000, false, 140, false);
+    CHECK(edited && edited->in == 100 && edited->out == 140);
+    edited = editedTickRange(range, 1000, false, 140, true);
+    CHECK(edited && edited->in == 100 && edited->out == 140);
+    edited = editedTickRange(range, 1000, true, 150, true);
+    CHECK(edited && edited->in == 150 && edited->out == 200);
+    CHECK(!editedTickRange(range, 1000, true, 250, false));
+    edited = editedTickRange(range, 1000, true, 250, true);
+    CHECK(edited && edited->in == 250 && edited->out == 1000);
+    edited = editedTickRange(range, 1000, false, 50, true);
+    CHECK(edited && edited->in == 0 && edited->out == 50);
+    edited = editedTickRange(range, 1000, false, 5000, true);
+    CHECK(edited && edited->in == 100 && edited->out == 1000);
+    CHECK(!editedTickRange(range, 0, true, 5, true));
+}
+
+void testCodecChoiceComesBack() {
+    ExportSettings settings;
+    settings.container  = ExportContainer::Mp4;
+    settings.videoCodec = ExportVideoCodec::H265;
+    settings.audioCodec = AudioCodec::Aac;
+    CodecChoice choice{ExportVideoCodec::H265, std::nullopt};
+    settings.container = ExportContainer::WebM;
+    (void)normalizeSettings(settings, nullptr, &choice);
+    CHECK(settings.videoCodec != ExportVideoCodec::H265 && settings.audioCodec == AudioCodec::Opus);
+    settings.container = ExportContainer::Mp4;
+    auto changes       = normalizeSettings(settings, nullptr, &choice);
+    CHECK(settings.videoCodec == ExportVideoCodec::H265 && settings.audioCodec == AudioCodec::Aac);
+    CHECK(changes.size() == 2);
+    CHECK(normalizeSettings(settings, nullptr, &choice).empty());
+
+    if (supportsAudio(ExportContainer::Mkv, AudioCodec::Flac)) {
+        choice.audio       = AudioCodec::Flac;
+        settings.container = ExportContainer::Mkv;
+        (void)normalizeSettings(settings, nullptr, &choice);
+        CHECK(settings.audioCodec == AudioCodec::Flac);
+        settings.container = ExportContainer::WebM;
+        (void)normalizeSettings(settings, nullptr, &choice);
+        CHECK(settings.audioCodec == AudioCodec::Opus);
+        settings.container = ExportContainer::Mkv;
+        (void)normalizeSettings(settings, nullptr, &choice);
+        CHECK(settings.audioCodec == AudioCodec::Flac);
+    }
+}
+
 void testCodecAndAudioReasons() {
     CHECK(videoCodecDisabledReason(ExportContainer::Mp4, ExportVideoCodec::H264) == nullptr);
     CHECK(sameKey(
@@ -398,6 +458,9 @@ void runExportPageModelTests() {
     testDefaultNameFollowsUntilEdited();
     testSceneLabelFallback();
     testNormalizeNoteTimeout();
+    testNormalizeNoteHeldUnderClick();
+    testTickRangeEdits();
+    testCodecChoiceComesBack();
     testCodecAndAudioReasons();
     testBackendReasons();
     testQualityReasons();

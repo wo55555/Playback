@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Campfire smoke, torch and candle flames, end rod sparkles, drips, portal particles, and other continuous block particles now keep appearing after seeking on the timeline instead of stopping for the rest of the session.
 - MP4 exports with audio now keep their index at the start of the file after the audio is added, so they start playing right away when streamed or opened before fully loading.
 - A video export with audio no longer deletes the audio WAV kept next to an earlier PNG sequence or GIF export of the same name; new exports pick a name that none of the earlier outputs use.
+- Cancelled or failed video exports no longer leave their audio WAV file behind.
 
 ## [0.4.3-mc26.20] - 2026-12-04
 
@@ -44,6 +45,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Suspended background world simulation on the local replay world's integrated server after joining while preserving login, dimension changes, observer chunk tracking, and clean world exit.
 - Significantly sped up backward and timeline seeking, including seeks that cross a dimension change, while coalescing rapid arrow-key jumps, timeline ruler scrubbing, and export range bar drags to avoid redundant world reloads and playback hitches.
+<<<<<<< HEAD
+=======
+- Updated the bundled FFmpeg to 8.1.2 and trimmed it to only the formats and encoders Playback uses.
+- Export settings moved from the export dialog to the inspector's Export page, which the Export button, `Ctrl+E` and the clip and scene export actions now open with the matching range. The export progress screen shows frames, elapsed and remaining time on one line with pause and cancel buttons.
+- PNG sequence exports without a transparent background are written as 24-bit RGB, which makes the files smaller.
+>>>>>>> 269a06c648 (fix(export): keep the other tick when typing one and restore picked codecs)
 
 ### Removed
 

@@ -4,6 +4,7 @@
 #include "playback/exporting/ExportTypes.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace playback::exporting {
@@ -18,7 +19,19 @@ enum class NormalizeChange : uint8_t {
 
 // Brings the other settings back in line after the user changed one of them, and keeps format in sync with the
 // container. Without caps the quality is checked against the software encoder (or the chosen backend's encoder).
-std::vector<NormalizeChange> normalizeSettings(ExportSettings& settings, EncoderCapabilities const* caps = nullptr);
+// The codecs the user picked (or the applied preset set). A container that cannot hold one switches to its default,
+// and the next container that can hold it again gets it back. An audio codec nobody picked follows the container's
+// default.
+struct CodecChoice {
+    std::optional<ExportVideoCodec> video;
+    std::optional<AudioCodec>       audio;
+};
+
+std::vector<NormalizeChange> normalizeSettings(
+    ExportSettings&            settings,
+    EncoderCapabilities const* caps   = nullptr,
+    CodecChoice const*         choice = nullptr
+);
 
 // Lang key under playback.refactorEditor.export for the short note shown after a change.
 [[nodiscard]] char const* normalizeChangeLangKey(NormalizeChange change);

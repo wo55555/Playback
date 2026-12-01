@@ -80,6 +80,8 @@ private:
     float                                         mCardsScrollY{};
     int                                           mRestoreCardsScrollFrames{};
     bool                                          mWasExporting{};
+    int                                           mTickDraftIn{};
+    int                                           mTickDraftOut{};
     bool                                          mPresetsOpen{true};
     PresetDialog                                  mPresetDialog{PresetDialog::None};
     bool                                          mPresetDialogPending{};

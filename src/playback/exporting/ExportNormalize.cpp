@@ -5,11 +5,16 @@
 
 namespace playback::exporting {
 
-std::vector<NormalizeChange> normalizeSettings(ExportSettings& settings, EncoderCapabilities const* caps) {
+std::vector<NormalizeChange>
+normalizeSettings(ExportSettings& settings, EncoderCapabilities const* caps, CodecChoice const* choice) {
     std::vector<NormalizeChange> changes;
     settings.format = exportFormatForContainer(settings.container);
 
-    if (!containerSupportsCodec(settings.container, settings.videoCodec)) {
+    if (choice && choice->video && settings.videoCodec != *choice->video
+        && containerSupportsCodec(settings.container, *choice->video)) {
+        settings.videoCodec = *choice->video;
+        changes.push_back(NormalizeChange::VideoCodec);
+    } else if (!containerSupportsCodec(settings.container, settings.videoCodec)) {
         settings.videoCodec = defaultCodecForContainer(settings.container);
         changes.push_back(NormalizeChange::VideoCodec);
     }
@@ -22,9 +27,17 @@ std::vector<NormalizeChange> normalizeSettings(ExportSettings& settings, Encoder
     }
 
     auto const audioCodecs = audioCodecsForContainer(settings.container);
-    if (!audioCodecs.empty() && !supportsAudio(settings.container, settings.audioCodec)) {
-        settings.audioCodec = audioCodecs.front();
-        changes.push_back(NormalizeChange::AudioCodec);
+    if (!audioCodecs.empty()) {
+        AudioCodec next = settings.audioCodec;
+        if (choice && supportsAudio(settings.container, choice->audio.value_or(audioCodecs.front()))) {
+            next = choice->audio.value_or(audioCodecs.front());
+        } else if (!supportsAudio(settings.container, next)) {
+            next = audioCodecs.front();
+        }
+        if (next != settings.audioCodec) {
+            settings.audioCodec = next;
+            changes.push_back(NormalizeChange::AudioCodec);
+        }
     }
 
     if (settings.transparentBackground && !supportsAlpha(settings.container, settings.videoCodec)) {

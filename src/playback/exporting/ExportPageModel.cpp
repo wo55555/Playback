@@ -71,7 +71,8 @@ std::vector<NormalizeChange> selectExportPreset(
         }
     }
     if (alphaDroppedNote) notes.push_back(alphaDroppedNote);
-    auto changes = normalizeSettings(settings, caps ? &*caps : nullptr);
+    state.codecChoice = {settings.videoCodec, settings.audioCodec};
+    auto changes      = normalizeSettings(settings, caps ? &*caps : nullptr, &state.codecChoice);
     setPageFrameRate(state, settings.frameRate);
     settings.frameRate = {
         state.fpsPreset < static_cast<int>(std::size(ExportFpsChoices)) ? ExportFpsChoices[state.fpsPreset]
@@ -195,6 +196,20 @@ ExportReadiness exportReadiness(
         readiness.issueLangKey = transparentDisabledReason(transparentBlock);
     }
     return readiness;
+}
+
+std::optional<ExportTickRange>
+editedTickRange(ExportTickRange current, int totalTicks, bool editingIn, int value, bool final) {
+    if (totalTicks <= 0) return std::nullopt;
+    value                 = std::clamp(value, 0, totalTicks);
+    ExportTickRange range = current;
+    if (editingIn) range.in = std::min(value, totalTicks - 1);
+    else range.out = std::max(value, 1);
+    if (range.in < range.out) return range;
+    if (!final) return std::nullopt;
+    if (editingIn) range.out = totalTicks;
+    else range.in = 0;
+    return range;
 }
 
 } // namespace playback::exporting

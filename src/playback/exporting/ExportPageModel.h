@@ -56,6 +56,13 @@ struct NormalizeNote {
     [[nodiscard]] bool visible(double now) const {
         return !changes.empty() && now >= shownAt && now - shownAt < NormalizeNoteSeconds;
     }
+    // Once a frame where the note is drawn. It expires by time, but not while a mouse button is held or on the frame
+    // a click ends, so the controls below it never move under a click.
+    bool update(double now, bool pointerBusy) {
+        shown = visible(now) || (shown && pointerBusy && !changes.empty());
+        return shown;
+    }
+    bool shown{};
 };
 
 // Everything the export page edits. One instance lives in the inspector and survives page switches.
@@ -72,6 +79,7 @@ struct ExportPageState {
     std::string                          singleClipId;
     ExportNameDraft                      name;
     NormalizeNote                        normalizeNote;
+    CodecChoice                          codecChoice;
     bool                                 advancedOpen{false};
     bool                                 audioOpen{false};
     std::optional<ExportPresetSelection> preset;
@@ -89,6 +97,18 @@ std::vector<NormalizeChange> selectExportPreset(
     std::optional<EncoderCapabilities> const& caps,
     TransparentBackgroundBlock                liveBlock = TransparentBackgroundBlock::None
 );
+struct ExportTickRange {
+    int in{};
+    int out{};
+};
+
+// The range after value was typed into the in (editingIn) or out field. Every keystroke changes the value, so while
+// the field is still being edited (final false) a value that would move the other end is not applied: typing 140 must
+// not pass through 1 and reset the in point. Once the field is left, an in point at or past the out point moves the
+// out point to the end and an out point at or before the in point moves the in point to 0.
+[[nodiscard]] std::optional<ExportTickRange>
+editedTickRange(ExportTickRange current, int totalTicks, bool editingIn, int value, bool final);
+
 // First use in a session: selects the built-in 1080p H.264 preset. Returns what normalizeSettings changed.
 std::vector<NormalizeChange>
 initializeExportPage(ExportPageState& state, std::optional<EncoderCapabilities> const& caps);

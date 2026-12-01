@@ -561,7 +561,7 @@ int ExportPage::fps() const {
 }
 
 void ExportPage::settingsChanged() {
-    auto changes = ex::normalizeSettings(mState.settings, mCaps ? &*mCaps : nullptr);
+    auto changes = ex::normalizeSettings(mState.settings, mCaps ? &*mCaps : nullptr, &mState.codecChoice);
     if (changes.empty()) return;
     mState.normalizeNote.changes = std::move(changes);
     mState.normalizeNote.shownAt = ImGui::GetTime();
@@ -1268,21 +1268,23 @@ void ExportPage::drawRangeCard(PanelContext const& ctx) {
             bool const steps = fieldW >= stepsW;
             ImGui::SetNextItemWidth(fieldW);
             ImGui::PushID(id);
-            int value = isIn ? start : end;
-            if (ImGui::InputInt(
-                    "##tick",
-                    &value,
-                    steps ? 1 : 0,
-                    steps ? 10 : 0,
-                    ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_AutoSelectAll
-                )
-                && totalTicks > 0) {
-                value   = std::clamp(value, 0, totalTicks);
-                int in  = isIn ? std::min(value, totalTicks - 1) : start;
-                int out = isIn ? end : std::max(value, 1);
-                if (isIn && in >= out) out = totalTicks;
-                if (!isIn && out <= in) in = 0;
-                ctx.commands.setExportRange(in, out);
+            int        value = isIn ? start : end;
+            bool const typed = ImGui::InputInt(
+                "##tick",
+                &value,
+                steps ? 1 : 0,
+                steps ? 10 : 0,
+                ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_AutoSelectAll
+            );
+            // The field shows the stored tick again once a frame, so the last typed value is kept for the frame the
+            // field is left on.
+            bool const left  = ImGui::IsItemDeactivatedAfterEdit();
+            int&       draft = isIn ? mTickDraftIn : mTickDraftOut;
+            if (typed) draft = value;
+            if (typed || left) {
+                if (auto const range = ex::editedTickRange({start, end}, totalTicks, isIn, draft, left)) {
+                    ctx.commands.setExportRange(range->in, range->out);
+                }
             }
             ImGui::SameLine(0.0f, gap);
             if (widgets::iconButton("##use-playhead", ICON_CLOCK, usePlayhead.c_str())) {
@@ -1401,7 +1403,16 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
             [](ex::ExportVideoCodec codec) { return std::string(ex::codecDisplayName(codec)); },
             [&](ex::ExportVideoCodec codec) { return ex::videoCodecDisabledReason(s.container, codec); }
         )) {
+        mState.codecChoice.video = s.videoCodec;
         settingsChanged();
+    }
+    bool const pointerBusy = ImGui::IsAnyMouseDown() || ImGui::IsMouseReleased(ImGuiMouseButton_Left)
+                          || ImGui::IsMouseReleased(ImGuiMouseButton_Right);
+    if (mState.normalizeNote.update(ImGui::GetTime(), pointerBusy)) {
+        for (auto const change : mState.normalizeNote.changes) {
+            alignControl();
+            drawWrappedHint(trKey(ex::normalizeChangeLangKey(change)));
+        }
     }
 
     rowLabel("playback.refactorEditor.export.encoder"_tr().c_str());
@@ -1561,11 +1572,6 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
         if (segmented("##export-ssaa", labels, index, reasons)) s.ssaa = kSsaaFactors[index];
         widgets::itemTooltip("playback.refactorEditor.export.ssaaHint"_tr().c_str());
     }
-
-    if (mState.normalizeNote.visible(ImGui::GetTime())) {
-        for (auto const change : mState.normalizeNote.changes)
-            drawWrappedHint(trKey(ex::normalizeChangeLangKey(change)));
-    }
     endCollapsibleCard();
 }
 
@@ -1676,7 +1682,8 @@ void ExportPage::drawAudioCard(PanelContext const& ctx) {
         }
         int codec = static_cast<int>(codecIndex);
         if (segmented("##export-audio-codec", labels, codec, reasons)) {
-            s.audioCodec = kAudioCodecs[codec];
+            s.audioCodec             = kAudioCodecs[codec];
+            mState.codecChoice.audio = s.audioCodec;
             settingsChanged();
         }
 
