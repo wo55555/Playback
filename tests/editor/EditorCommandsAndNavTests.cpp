@@ -1018,6 +1018,7 @@ void testClipOpsResolveExportToggleClip() {
 
 void runTimeOfDayTests();
 void runCompatP2Tests();
+void runCompositionGuideTests();
 void runSceneVisibilityTests();
 void runExportEncoderTests();
 void runExportPresetTests();
@@ -1056,6 +1057,7 @@ int main() {
     testEscapeClosesTopPopup();
     runTimeOfDayTests();
     runCompatP2Tests();
+    runCompositionGuideTests();
     runSceneVisibilityTests();
     runExportEncoderTests();
     runExportPresetTests();

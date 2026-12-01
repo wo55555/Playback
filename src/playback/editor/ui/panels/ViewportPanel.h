@@ -27,9 +27,12 @@ public:
     void               setInfoOverlayVisible(bool visible) { mInfoOverlayVisible = visible; }
     [[nodiscard]] bool isAutoPreviewEnabled() const { return mAutoPreview; }
     void               setAutoPreviewEnabled(bool enabled) { mAutoPreview = enabled; }
+    [[nodiscard]] guides::GuideSet compositionGuides() const { return mGuides; }
+    void                           setCompositionGuides(guides::GuideSet set) { mGuides = set; }
 
 private:
     void drawToolbar(PanelContext const& ctx);
+    void drawCompositionGuides(ImDrawList* drawList) const;
     void drawInfoOverlay(PanelContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const;
     void drawFloatingTransport(PanelContext const& ctx, ImVec2 const& sceneMin, ImVec2 const& sceneMax);
     // Nearest entity whose projected box covers the mouse in the last rendered view.
@@ -44,6 +47,7 @@ private:
     CameraPathOverlay mCameraPath;
     bool              mInfoOverlayVisible{true};
     bool              mAutoPreview{true};
+    guides::GuideSet  mGuides{};
     // Entity under the cursor when the viewport was right-clicked; the menu acts on it.
     std::optional<replay::ReplaySession::ReplayEntityInfo> mPickedEntity;
 };

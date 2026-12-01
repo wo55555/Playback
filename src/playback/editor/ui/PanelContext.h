@@ -2,6 +2,7 @@
 
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
+#include "playback/editor/ui/CompositionGuides.h"
 #include "playback/state/EditorAction.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/editing/models/SelectionModel.h"
@@ -52,6 +53,8 @@ public:
     virtual void                setInfoOverlayVisible(bool visible) = 0;
     [[nodiscard]] virtual bool  isAutoPreviewEnabled() const        = 0;
     virtual void                setAutoPreviewEnabled(bool enabled) = 0;
+    [[nodiscard]] virtual guides::GuideSet compositionGuides() const                       = 0;
+    virtual void                           setCompositionGuides(guides::GuideSet set)      = 0;
     [[nodiscard]] virtual bool  isSnapEnabled() const               = 0;
     virtual void                setSnapEnabled(bool enabled)        = 0;
     [[nodiscard]] virtual float videoAspectRatio() const            = 0;

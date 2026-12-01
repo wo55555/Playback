@@ -261,6 +261,7 @@ target("editor-unit-tests")
     end)
     add_files(
         "tests/editor/CompatP2Tests.cpp",
+        "tests/editor/CompositionGuideTests.cpp",
         "tests/editor/DownsampleShaderTests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/ExportEncoderTests.cpp",
