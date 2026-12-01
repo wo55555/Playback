@@ -5592,7 +5592,9 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
                     ctx.submitAction(std::move(action));
                 }
 
-                bool const rowHovered = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(min, max);
+                // A pressed row button is the active item, which would otherwise end the hover and drop the button.
+                bool const rowHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
+                                     && ImGui::IsMouseHoveringRect(min, max);
                 if (rowHovered) drawList->AddRectFilled(min, max, theme::kRowHighlight, 3.0f * scale);
 
                 // Follow and move-camera buttons appear on hover, and stay on the row the camera follows.
