@@ -18,9 +18,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <span>
 #include <string>
 #include <string_view>
@@ -353,6 +355,9 @@ private:
     std::mutex                                                  mPendingLevelChunksMutex;
     std::unordered_multiset<ChunkPos>                           mPendingLevelChunks;
     std::unordered_set<ChunkPos>                                mCompletedLevelChunkPositions;
+    // Guarded by mPendingLevelChunksMutex; positions newly added to mCompletedLevelChunkPositions, not yet applied to
+    // the SubChunk readiness below.
+    std::vector<ChunkPos>                                       mNewlyCompletedLevelChunkPositions;
     std::vector<int>                                            mPendingLevelChunkIndices;
     std::unordered_set<ChunkPos>                                mSnapshotChunks;
     std::unordered_set<ChunkPos>                                mApplyingSnapshotChunks;
@@ -366,6 +371,10 @@ private:
     std::unordered_set<int>                                     mDirectLevelChunkIndices;
     std::vector<int>                                            mPendingSubChunkIndices;
     std::vector<PendingSubChunkPacket>                          mPendingSubChunkPackets;
+    // Indices into mPendingSubChunkPackets: those with every dependency completed, and those still waiting per column.
+    std::priority_queue<size_t, std::vector<size_t>, std::greater<>> mReadySubChunkPackets;
+    std::unordered_map<ChunkPos, std::vector<size_t>>                mSubChunkPacketsAwaitingColumn;
+    std::vector<size_t>                                              mUnmetSubChunkDependencies;
     std::optional<std::string>                                  mPendingSnapshotLocalPlayer;
     std::vector<std::pair<MinecraftPacketIds, std::string>>     mPendingSnapshotGamePackets;
     std::unordered_map<int32_t, std::string>                    mAppliedConfigurationPackets;
@@ -514,10 +523,18 @@ private:
 
     void completeSnapshotChunkInjection();
 
+    [[nodiscard]] size_t levelChunksInFlightLimit() const;
+
     [[nodiscard]] bool injectPendingLevelChunks(std::chrono::steady_clock::time_point deadline);
 
     [[nodiscard]] bool
     injectReadySubChunkPackets(size_t& injectedPackets, std::chrono::steady_clock::time_point deadline);
+
+    [[nodiscard]] bool injectReadySubChunkPacket(PendingSubChunkPacket& pending, size_t& injectedPackets);
+
+    void prepareSubChunkReadiness();
+
+    void clearSubChunkReadiness();
 
     void updateCenterChunkReadiness();
 
