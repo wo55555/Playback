@@ -279,6 +279,7 @@ bool EditorController::saveProject(std::filesystem::path const& path) {
     mProjectError.clear();
     mCommandStack.markSaved();
     mLastAutosave  = std::chrono::steady_clock::now();
+    mLastSavedAt   = std::chrono::system_clock::now();
     logger().debug("Saved editor project {}", path);
     return true;
 }
@@ -1352,6 +1353,13 @@ void EditorController::publishState(bool hudVisible) {
     state.persistence.dirty          = state.editorVisible && isProjectDirty();
     state.persistence.projectFile    = mProjectFile.empty() ? std::string{} : mProjectFile.filename().string();
     state.persistence.error          = mProjectError;
+    state.persistence.savedAt           = mLastSavedAt;
+    state.persistence.autosaveInSeconds = -1;
+    if (state.persistence.dirty && !mProjectFile.empty()) {
+        auto const left = kAutosaveInterval - (std::chrono::steady_clock::now() - mLastAutosave);
+        state.persistence.autosaveInSeconds =
+            std::max(0, static_cast<int>(std::chrono::ceil<std::chrono::seconds>(left).count()));
+    }
     state.capabilities.cameraEditing = state.editorVisible;
     state.capabilities.videoEditing  = state.editorVisible;
     state.capabilities.videoExport   = state.editorVisible && mExportDriver && mExportDriver->isAvailable();

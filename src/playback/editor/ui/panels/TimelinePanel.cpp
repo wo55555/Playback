@@ -9320,6 +9320,11 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
             drawList->AddRectFilled(boxMin, boxMax, theme::withAlpha(theme::kAccent, 0x30));
             drawList->AddRect(boxMin, boxMax, theme::withAlpha(theme::kAccent, 0xc0));
         }
+        // Dragging a clip that already fills the room it can move in starts a box instead; say why it stays put.
+        if (mBoxSelecting && !mBoxClickClipId.empty() && boxHits.empty() && cutBoxHits.empty()
+            && timeOfDayBoxHits.empty() && weatherBoxHits.empty()) {
+            ImGui::SetTooltip("%s", "playback.refactorEditor.timeline.whyClipCannotMove"_tr().c_str());
+        }
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             if (mBoxSelecting) {
                 auto const selectTimeOfDayHits = [&](std::vector<int> ticks) {
@@ -9377,7 +9382,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                     selectTimeOfDayHits(std::move(timeOfDayBoxHits));
                 } else if (!weatherBoxHits.empty()) {
                     selectWeatherHits(std::move(weatherBoxHits));
-                } else {
+                } else if (mBoxClickClipId.empty()) {
+                    // An empty box started on a clip keeps that clip selected.
                     ctx.selection.clear();
                 }
             } else if (mPenPendingAdd && mPenPendingTimeOfDay && mPenPendingTick >= 0) {

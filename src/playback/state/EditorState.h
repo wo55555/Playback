@@ -5,6 +5,7 @@
 #include "playback/state/ReplayBrowserState.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -37,6 +38,10 @@ struct ProjectPersistenceState {
     bool        dirty{};
     std::string projectFile;
     std::string error;
+    // When the project file was last written this session; empty before the first write.
+    std::chrono::system_clock::time_point savedAt{};
+    // Seconds until the edits not yet written are autosaved, or -1 when nothing is waiting.
+    int autosaveInSeconds{-1};
 };
 
 struct ReplayPlayerView {

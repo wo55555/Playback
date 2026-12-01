@@ -222,6 +222,24 @@ bool drawStyledButton(
     return clicked;
 }
 
+// Cuts text to whole UTF-8 characters that fit maxWidth together with a trailing "…".
+std::string ellipsizeToWidth(std::string_view text, float maxWidth) {
+    auto const width = [](std::string_view s) { return ImGui::CalcTextSize(s.data(), s.data() + s.size()).x; };
+    if (width(text) <= maxWidth) return std::string(text);
+    constexpr std::string_view kEllipsis = "\xE2\x80\xA6";
+    std::size_t                end       = text.size();
+    while (end > 0) {
+        do {
+            --end;
+        } while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80);
+        std::string out(text.substr(0, end));
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        out += kEllipsis;
+        if (width(out) <= maxWidth) return out;
+    }
+    return std::string(kEllipsis);
+}
+
 } // namespace
 
 void beginInspector(std::string_view title, std::string_view objectName) {
@@ -294,9 +312,12 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
         }
         float const minSubtitleW = options.badgeText.empty() ? 1.0f : 24.0f * scale;
         if (!subtitle.empty() && (textRight - line2X) >= minSubtitleW) {
-            drawList->PushClipRect({line2X, line2Y}, {textRight, maximum.y}, true);
-            drawList->AddText({line2X, line2Y}, theme::kTextDim, subtitle.data(), subtitle.data() + subtitle.size());
-            drawList->PopClipRect();
+            std::string const shown = ellipsizeToWidth(subtitle, textRight - line2X);
+            drawList->AddText({line2X, line2Y}, theme::kTextDim, shown.c_str());
+            if (shown.size() != subtitle.size() && ImGui::IsWindowHovered()
+                && ImGui::IsMouseHoveringRect({line2X, line2Y}, {textRight, line2Y + fontSize})) {
+                ImGui::SetTooltip("%.*s", static_cast<int>(subtitle.size()), subtitle.data());
+            }
         }
     }
     drawList->PopClipRect();

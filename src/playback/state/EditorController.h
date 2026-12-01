@@ -78,6 +78,7 @@ private:
     std::string                           mProjectError;
     EditorHistoryEvent                    mLastHistoryEvent;
     std::chrono::steady_clock::time_point mLastAutosave{};
+    std::chrono::system_clock::time_point mLastSavedAt{};
     bool                                  mEditorVisibleLogged{};
     bool                                  mEditorReadyLatched{};
     bool                                  mResumePlaybackAfterSeek{};

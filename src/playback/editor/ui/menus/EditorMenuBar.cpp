@@ -453,8 +453,12 @@ void EditorMenuBar::drawExportGroup(PanelContext const& ctx) {
     float const       iconW     = ImGui::CalcTextSize(icon.c_str()).x;
     float const       labelW    = ImGui::CalcTextSize(label.c_str()).x;
     float const       buttonW   = padX * 2.0f + iconW + metrics::iconTextGap() + labelW;
-    float const       buttonH   = std::min(metrics::control(), ImGui::GetFrameHeight());
-    float const       saveW     = ImGui::CalcTextSize(saveLabel.c_str()).x;
+    // The bar is the whole window; the button keeps half the frame padding clear above and below.
+    float const barHeight = ImGui::GetWindowHeight();
+    float const buttonH =
+        std::min(metrics::control(), barHeight - 2.0f * std::round(ImGui::GetStyle().FramePadding.y * 0.5f));
+    float const       dotD      = std::round(6.0f * scale);
+    float const       saveW     = dotD + metrics::iconTextGap() + ImGui::CalcTextSize(saveLabel.c_str()).x;
     float const       barRight  = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
     float const       buttonX   = barRight - buttonW;
     float const       saveX     = buttonX - groupGap - saveW;
@@ -462,9 +466,16 @@ void EditorMenuBar::drawExportGroup(PanelContext const& ctx) {
     // Nothing is drawn over the menus when the bar is too narrow.
     if (saveX < cursor.x + groupGap) return;
 
-    float const barTop    = ImGui::GetWindowPos().y;
-    float const barHeight = ImGui::GetFrameHeight();
-    ImGui::SetCursorScreenPos({saveX, barTop + (barHeight - ImGui::GetTextLineHeight()) * 0.5f});
+    float const barTop = ImGui::GetWindowPos().y;
+    // Saved means the project file holds every edit; autosave writes pending edits within its interval.
+    ImGui::GetWindowDrawList()->AddCircleFilled(
+        {saveX + dotD * 0.5f, std::round(barTop + barHeight * 0.5f)},
+        dotD * 0.5f,
+        state.persistence.dirty ? theme::kWarning : theme::withAlpha(theme::kSuccess, 0xa0)
+    );
+    ImGui::SetCursorScreenPos(
+        {saveX + dotD + metrics::iconTextGap(), barTop + (barHeight - ImGui::GetTextLineHeight()) * 0.5f}
+    );
     ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextDim);
     ImGui::TextUnformatted(saveLabel.c_str());
     ImGui::PopStyleColor();
@@ -472,8 +483,19 @@ void EditorMenuBar::drawExportGroup(PanelContext const& ctx) {
         auto const&       file = state.persistence.projectFile;
         std::string const name =
             file.substr(file.find_last_of("/\\") == std::string::npos ? 0 : file.find_last_of("/\\") + 1);
-        std::string const text = file.empty() ? "playback.refactorEditor.menu.noProjectFile"_tr()
-                                              : "playback.refactorEditor.menu.projectFile"_tr(name);
+        std::string text = file.empty() ? "playback.refactorEditor.menu.noProjectFile"_tr()
+                                        : "playback.refactorEditor.menu.projectFile"_tr(name);
+        if (state.persistence.dirty && state.persistence.autosaveInSeconds >= 0) {
+            text += "\n"
+                  + "playback.refactorEditor.menu.autosaveIn"_tr(std::to_string(state.persistence.autosaveInSeconds));
+        } else if (!state.persistence.dirty && state.persistence.savedAt != std::chrono::system_clock::time_point{}) {
+            std::time_t const savedTime = std::chrono::system_clock::to_time_t(state.persistence.savedAt);
+            std::tm           local{};
+            localtime_s(&local, &savedTime);
+            char clock[16]{};
+            std::strftime(clock, sizeof(clock), "%H:%M:%S", &local);
+            text += "\n" + "playback.refactorEditor.menu.lastSaved"_tr(std::string(clock));
+        }
         ImGui::SetTooltip("%s", text.c_str());
     }
 

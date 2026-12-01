@@ -942,7 +942,7 @@ void ExportPage::drawPresetsCard() {
     ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetBuiltInLabel"_tr().c_str());
     {
         constexpr float          chipPad = 4.0f;
-        float const              lockGap = std::round(2.0f * scale);
+        float const              lockGap = metrics::iconTextGap();
         float const              gap     = std::round(3.0f * scale);
         float const              availW  = ImGui::GetContentRegionAvail().x;
         float const              lockW   = ImGui::CalcTextSize(ICON_LOCK).x;
@@ -1512,13 +1512,26 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
                std::ranges::any_of(hardware, [](ex::ExportEncoderBackend backend) {
                    return backend != ex::ExportEncoderBackend::Software;
                })) {
-        std::string names;
+        std::string const separator = "playback.refactorEditor.export.encoderListSeparator"_tr();
+        std::string       names;
+        int               count = 0;
         for (auto const backend : hardware) {
             if (backend == ex::ExportEncoderBackend::Software) continue;
-            if (!names.empty()) names += ", ";
+            if (!names.empty()) names += separator;
             names += backendLabel(backend);
+            ++count;
         }
-        drawWrappedHint("playback.refactorEditor.export.encoderDetected"_tr(names));
+        // One line: the names when they fit, otherwise the count with the names in a tooltip.
+        std::string const full = "playback.refactorEditor.export.encoderDetected"_tr(names);
+        if (ImGui::CalcTextSize(full.c_str()).x <= ImGui::GetContentRegionAvail().x) {
+            ImGui::TextDisabled("%s", full.c_str());
+        } else {
+            ImGui::TextDisabled(
+                "%s",
+                "playback.refactorEditor.export.encoderDetectedCount"_tr(std::to_string(count)).c_str()
+            );
+            widgets::itemTooltip(names.c_str());
+        }
     } else if (std::ranges::any_of(kCodecs, [&](ex::ExportVideoCodec codec) {
                    return std::ranges::any_of(
                        ex::availableBackends(codec, *mCaps),
