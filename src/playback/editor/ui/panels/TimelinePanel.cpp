@@ -932,6 +932,52 @@ bool TimelinePanel::addKeyframeAtPlayhead(PanelContext const& ctx) {
     return true;
 }
 
+bool TimelinePanel::addCameraKeyframeAtPlayhead(PanelContext const& ctx) {
+    if (!addCameraKeyframeBlockedReason(ctx).empty()) return false;
+    int const tick = std::clamp(
+        mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
+        0,
+        std::max(0, ctx.state.totalTicks)
+    );
+    auto         target = state::editing::ClipOps::resolveCameraKeyframeTarget(*ctx.state.project, ctx.selection, tick);
+    EditorAction action{EditorActionType::AddCameraKeyframe};
+    action.id   = target.cameraId;
+    action.tick = tick;
+    if (ctx.commands.shortcutKeyframeLensMode() == ShortcutKeyframeLensMode::FreeCamera) {
+        action.value = true;
+        action.kind  = static_cast<int>(state::editing::model::CameraKeyframeMode::Interpolated);
+    }
+    ctx.submitAction(std::move(action));
+    queueCameraKeyframeSelection(std::move(target.cameraId), tick);
+    ctx.commands.showSelectionInspector();
+    return true;
+}
+
+std::string TimelinePanel::addCameraKeyframeBlockedReason(PanelContext const& ctx) const {
+    if (exporting::isExportActive(ctx.state.exportStatus.state)) {
+        return "playback.refactorEditor.timeline.whyExporting"_tr();
+    }
+    auto const project = ctx.state.project;
+    if (!project) return "playback.refactorEditor.timeline.whyNoProject"_tr();
+    int const tick = std::clamp(
+        mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
+        0,
+        std::max(0, ctx.state.totalTicks)
+    );
+    using state::editing::ClipOps::CameraKeyframeBlock;
+    switch (state::editing::ClipOps::resolveCameraKeyframeTarget(*project, ctx.selection, tick).block) {
+    case CameraKeyframeBlock::None:
+        return {};
+    case CameraKeyframeBlock::SelectedCameraLocked:
+        return "playback.refactorEditor.timeline.whyTrackLocked"_tr();
+    case CameraKeyframeBlock::KeyframeExists:
+        return "playback.refactorEditor.timeline.whyKeyframeExists"_tr();
+    case CameraKeyframeBlock::NoCamera:
+        break;
+    }
+    return "playback.refactorEditor.timeline.whyNoKeyframeCamera"_tr();
+}
+
 // Resolves a target track so the shortcut works without a prior selection.
 std::string TimelinePanel::resolveKeyframeTargetCamera(PanelContext const& ctx) const {
     if (!ctx.state.project) return {};

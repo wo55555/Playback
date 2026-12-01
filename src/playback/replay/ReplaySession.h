@@ -862,6 +862,13 @@ public:
     [[nodiscard]] state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const;
 
+    // Block under a ray from `origin` along `direction`, up to `maxDistance` blocks, by its outline shape.
+    [[nodiscard]] std::optional<std::array<int, 3>> pickBlock(
+        state::editing::model::Vec3 const& origin,
+        state::editing::model::Vec3 const& direction,
+        float                              maxDistance
+    ) const;
+
     struct ReplayPlayerInfo {
         std::string uuid;
         std::string name;

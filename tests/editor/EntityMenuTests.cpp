@@ -1,0 +1,151 @@
+#include "playback/editor/ui/panels/EntityMenuModel.h"
+
+#include <glm/gtc/matrix_transform.hpp>
+
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <optional>
+#include <string>
+
+namespace {
+
+using namespace playback::editor::ui::entity_menu;
+using playback::keyframe::CameraRenderState;
+
+int gFailureCount = 0;
+
+void check(bool condition, char const* expr, int line) {
+    if (condition) return;
+    std::cerr << "FAIL line " << line << ": " << expr << '\n';
+    ++gFailureCount;
+}
+
+#define CHECK(cond) check((cond), #cond, __LINE__)
+
+bool near(float a, float b, float eps = 1e-3f) { return std::abs(a - b) <= eps; }
+
+bool sameDirection(Vec3 const& a, ::glm::dvec3 b) {
+    b = ::glm::normalize(b);
+    return near(a.x, static_cast<float>(b.x)) && near(a.y, static_cast<float>(b.y))
+        && near(a.z, static_cast<float>(b.z));
+}
+
+void testScreenToNdc() {
+    auto const [cx, cy] = screenToNdc(150.0f, 100.0f, 100.0f, 50.0f, 100.0f, 100.0f);
+    CHECK(std::abs(cx) < 1e-9 && std::abs(cy) < 1e-9);
+    auto const [lx, ty] = screenToNdc(100.0f, 50.0f, 100.0f, 50.0f, 100.0f, 100.0f);
+    CHECK(lx == -1.0 && ty == 1.0);
+    auto const [rx, by] = screenToNdc(200.0f, 150.0f, 100.0f, 50.0f, 100.0f, 100.0f);
+    CHECK(rx == 1.0 && by == -1.0);
+}
+
+void testUnprojectRoundTrip() {
+    ::glm::dvec3 const eye{10.0, 70.0, -5.0};
+    ::glm::dvec3 const centre{14.0, 66.0, 3.0};
+    ::glm::dmat4 const view = ::glm::lookAt(eye, centre, ::glm::dvec3{0.0, 1.0, 0.0});
+    ::glm::dmat4 const proj = ::glm::perspective(::glm::radians(70.0), 16.0 / 9.0, 0.05, 1000.0);
+    ::glm::dmat4 const vp   = proj * view;
+
+    auto const forward = unprojectDirection(vp, 0.0, 0.0);
+    CHECK(forward && sameDirection(*forward, centre - eye));
+
+    // A world point projected to the screen and back gives the ray through it.
+    ::glm::dvec3 const point{3.0, 72.0, 20.0};
+    ::glm::dvec4 const clip = vp * ::glm::dvec4{point, 1.0};
+    auto const         dir  = unprojectDirection(vp, clip.x / clip.w, clip.y / clip.w);
+    CHECK(dir && sameDirection(*dir, point - eye));
+
+    // Reversed depth (far plane at 0) must still point away from the camera.
+    ::glm::dmat4 reverse{1.0};
+    reverse[2][2]                = -1.0;
+    reverse[3][2]                = 1.0;
+    auto const reversedDirection = unprojectDirection(reverse * vp, clip.x / clip.w, clip.y / clip.w);
+    CHECK(reversedDirection && sameDirection(*reversedDirection, point - eye));
+
+    CHECK(!unprojectDirection(::glm::dmat4{0.0}, 0.0, 0.0));
+}
+
+void testCoordinateText() {
+    CHECK(formatBlockCoords(-12, 64, 305) == "-12 64 305");
+    CHECK(
+        formatCameraCoords(1.25f, -64.0f, 0.04f) == "1.2 -64.0 0.0"
+        || formatCameraCoords(1.25f, -64.0f, 0.04f) == "1.3 -64.0 0.0"
+    );
+    CHECK(
+        formatCameraCoords(10.5f, 70.0f, -3.75f) == "10.5 70.0 -3.8"
+        || formatCameraCoords(10.5f, 70.0f, -3.75f) == "10.5 70.0 -3.7"
+    );
+}
+
+void testTeleportPlacement() {
+    CameraRenderState const facingZ{10.0f, 64.0f, 10.0f, 0.0f, 30.0f, 0.0f, 70.0f};
+    auto const              placed = playback::keyframe::placeBesideEntity(facingZ);
+    CHECK(near(placed.x, 10.0f) && near(placed.y, 65.0f) && near(placed.z, 7.0f));
+    CHECK(near(placed.yaw, 0.0f));
+    CHECK(near(placed.pitch, std::atan2(1.0f, 3.0f) * playback::keyframe::kRadToDeg));
+
+    CameraRenderState const facingNegX{0.0f, 0.0f, 0.0f, 90.0f, 0.0f, 0.0f, 70.0f};
+    auto const              side = playback::keyframe::placeBesideEntity(facingNegX, 2.0f, 0.0f);
+    CHECK(near(side.x, 2.0f) && near(side.y, 0.0f) && near(side.z, 0.0f));
+    CHECK(near(side.yaw, 90.0f) && near(side.pitch, 0.0f));
+
+    // A clipped position is re-aimed at the eye; a position on the eye keeps the fallback angles.
+    auto const pulled = playback::keyframe::cameraAimedAt({10.0f, 65.0f, 9.0f}, {10.0f, 64.0f, 10.0f}, placed);
+    CHECK(near(pulled.yaw, 0.0f) && near(pulled.pitch, 45.0f));
+    auto const same = playback::keyframe::cameraAimedAt({10.0f, 64.0f, 10.0f}, {10.0f, 64.0f, 10.0f}, placed);
+    CHECK(near(same.yaw, placed.yaw) && near(same.pitch, placed.pitch));
+}
+
+void testCopyId() {
+    auto const player = resolveCopyId("8d3a-uuid", true, std::nullopt);
+    CHECK(player.kind == CopyIdKind::PlayerUuid && player.text == "8d3a-uuid");
+    auto const recorder = resolveCopyId("", true, std::string{"rec-uuid"});
+    CHECK(recorder.kind == CopyIdKind::PlayerUuid && recorder.text == "rec-uuid");
+    auto const unknownRecorder = resolveCopyId("", true, std::nullopt);
+    CHECK(unknownRecorder.kind == CopyIdKind::None && !copyIdState(unknownRecorder).enabled);
+    CHECK(unknownRecorder.reasonKey == "playback.refactorEditor.viewport.whyUuidUnknown");
+    auto const mob = resolveCopyId("entity:-4294967291", false, std::nullopt);
+    CHECK(mob.kind == CopyIdKind::EntityId && mob.text == "-4294967291" && copyIdState(mob).enabled);
+    auto const broken = resolveCopyId("entity:", false, std::nullopt);
+    CHECK(broken.kind == CopyIdKind::None);
+    CHECK(broken.reasonKey == "playback.refactorEditor.viewport.whyOnlyPlayersHaveUuid");
+}
+
+void testItemStates() {
+    CHECK(followState(false).enabled);
+    CHECK(!followState(true).enabled && followState(true).reasonKey == "playback.refactorEditor.timeline.whyExporting");
+
+    CHECK(!setSubjectState({0, false}, false).enabled);
+    CHECK(setSubjectState({0, false}, false).reasonKey == "playback.refactorEditor.viewport.whyNeedPersonKeyframe");
+    CHECK(setSubjectState({2, false}, false).reasonKey == "playback.refactorEditor.timeline.whyTrackLocked");
+    CHECK(setSubjectState({1, true}, false).enabled);
+    CHECK(!setSubjectState({1, true}, true).enabled);
+
+    CHECK(lookAtState({0, false}, false).reasonKey == "playback.refactorEditor.viewport.whyNeedFreeKeyframe");
+    CHECK(lookAtState({3, true}, false).enabled);
+    CHECK(!lookAtState({3, false}, false).enabled);
+
+    CHECK(hideState(false).enabled && !hideState(true).enabled);
+
+    CHECK(rowButtonState(true, false).enabled);
+    CHECK(!rowButtonState(false, false).enabled);
+    CHECK(rowButtonState(false, false).reasonKey == "playback.refactorEditor.world.whyAbsent");
+    CHECK(rowButtonState(true, true).reasonKey == "playback.refactorEditor.timeline.whyExporting");
+}
+
+} // namespace
+
+void runEntityMenuTests() {
+    gFailureCount = 0;
+    testScreenToNdc();
+    testUnprojectRoundTrip();
+    testCoordinateText();
+    testTeleportPlacement();
+    testCopyId();
+    testItemStates();
+    if (gFailureCount != 0) {
+        std::cerr << gFailureCount << " EntityMenu test(s) failed\n";
+        std::exit(EXIT_FAILURE);
+    }
+}

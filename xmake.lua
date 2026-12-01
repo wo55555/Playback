@@ -253,7 +253,7 @@ target("editor-unit-tests")
         local ll_pkg = project.required_package("levilamina")
         if ll_pkg then
             for _, dir in ipairs(ll_pkg:get("sysincludedirs") or {}) do
-                if dir:find("nlohmann_json", 1, true) then
+                if dir:find("nlohmann_json", 1, true) or dir:find("glm", 1, true) then
                     target:add("sysincludedirs", dir)
                 end
             end
@@ -264,6 +264,7 @@ target("editor-unit-tests")
         "tests/editor/CompositionGuideTests.cpp",
         "tests/editor/DownsampleShaderTests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
+        "tests/editor/EntityMenuTests.cpp",
         "tests/editor/ExportEncoderTests.cpp",
         "tests/editor/ExportPresetTests.cpp",
         "tests/editor/ExportPageModelTests.cpp",

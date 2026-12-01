@@ -1909,6 +1909,35 @@ state::editing::model::Vec3 ReplaySession::clipCameraRay(
     return {anchor.x + dx * scale, anchor.y + dy * scale, anchor.z + dz * scale};
 }
 
+std::optional<std::array<int, 3>> ReplaySession::pickBlock(
+    state::editing::model::Vec3 const& origin,
+    state::editing::model::Vec3 const& direction,
+    float                              maxDistance
+) const {
+    if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return std::nullopt;
+    if (!std::isfinite(maxDistance) || maxDistance <= 0.0f) return std::nullopt;
+    ::Vec3 const start{origin.x, origin.y, origin.z};
+    ::Vec3 const end{
+        origin.x + direction.x * maxDistance,
+        origin.y + direction.y * maxDistance,
+        origin.z + direction.z * maxDistance,
+    };
+    auto const hit = mReplayPlayer->getDimensionBlockSource().clip(
+        start,
+        end,
+        false,
+        ShapeType::Outline,
+        static_cast<int>(std::ceil(maxDistance)) + 1,
+        false,
+        false,
+        nullptr,
+        [](BlockSource const&, Block const&, bool) { return true; },
+        false
+    );
+    if (hit.mType != HitResultType::Tile) return std::nullopt;
+    return std::array<int, 3>{hit.mBlock.x, hit.mBlock.y, hit.mBlock.z};
+}
+
 void ReplaySession::parkObserverAfterFollow() {
     if (!mFollowExitParkPending) return;
     // An export drives the observer and syncs it when it ends; a dimension change teleports it on both sides.

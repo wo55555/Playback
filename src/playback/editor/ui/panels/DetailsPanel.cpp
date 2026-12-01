@@ -8,6 +8,7 @@
 #include "playback/editor/ui/components/PropertyControls.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/editor/ui/panels/EntityMenuModel.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
@@ -5561,6 +5562,11 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
         std::string const absent     = "playback.refactorEditor.world.absentTag"_tr();
         std::string const showTip    = "playback.refactorEditor.world.showEntity"_tr();
         std::string const hideTip    = "playback.refactorEditor.world.hideEntity"_tr();
+        std::string const followTip    = "playback.refactorEditor.world.followEntity"_tr();
+        std::string const moveTip      = "playback.refactorEditor.world.teleportEntity"_tr();
+        bool const        exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
+        std::string const subjectChoice =
+            ctx.state.followingRecordedPlayer ? replay::ReplaySession::getInstance().userReplaySubjectChoice() : "";
         float const       listHeight = rowH * static_cast<float>(std::min(rowCount, 10));
         ImGui::BeginChild("##world-entity-list", {-FLT_MIN, listHeight});
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0.0f, 0.0f});
@@ -5588,8 +5594,55 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
                     ctx.submitAction(std::move(action));
                 }
 
-                if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(min, max)) {
-                    drawList->AddRectFilled(min, max, theme::kRowHighlight, 3.0f * scale);
+                bool const rowHovered = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(min, max);
+                if (rowHovered) drawList->AddRectFilled(min, max, theme::kRowHighlight, 3.0f * scale);
+
+                // Follow and move-camera buttons appear on hover, and stay on the row the camera follows.
+                bool const        isSubject   = ctx.state.followingRecordedPlayer && subjectChoice == row.key;
+                bool const        showActions = rowHovered || isSubject;
+                ImVec2 const      followMin{eyeMin.x - rowH * 2.0f, min.y};
+                ImVec2 const      moveMin{eyeMin.x - rowH, min.y};
+                float const       textRight   = (showActions ? followMin.x : eyeMin.x) - 4.0f * scale;
+                auto const        actionState = entity_menu::rowButtonState(row.present, exportActive);
+                std::string const reason      = actionState.reasonKey.empty()
+                                                  ? std::string{}
+                                                  : std::string(ll::i18n::getInstance().get(actionState.reasonKey, {}));
+                auto const        rowButton =
+                    [&](char const* id, ImVec2 buttonMin, char const* icon, bool on, std::string const& tip) {
+                        ImGui::SetCursorScreenPos(buttonMin);
+                        ImGui::BeginDisabled(!actionState.enabled);
+                        bool const clicked = ImGui::InvisibleButton(id, {rowH, rowH});
+                        ImGui::EndDisabled();
+                        bool const   hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+                        ImVec2 const buttonMax{buttonMin.x + rowH, buttonMin.y + rowH};
+                        if (hovered)
+                            drawSideTooltip((actionState.enabled ? tip : reason).c_str(), buttonMin, buttonMax);
+                        if (hovered && actionState.enabled) {
+                            drawList->AddRectFilled(buttonMin, buttonMax, theme::kButtonHover, 3.0f * scale);
+                        }
+                        ImU32 colour = on ? theme::kAccent : (hovered ? theme::kIconActive : theme::kIconInactive);
+                        if (!actionState.enabled) colour = theme::withAlpha(colour, 0x66);
+                        return std::pair{clicked && actionState.enabled, colour};
+                    };
+                std::optional<ImU32> followColour;
+                std::optional<ImU32> moveColour;
+                if (showActions) {
+                    auto const [followClicked, followIcon] =
+                        rowButton("##follow", followMin, ICON_CAMERA, isSubject, followTip);
+                    followColour = followIcon;
+                    if (followClicked) {
+                        EditorAction action{EditorActionType::SetFollowRecordedPlayer};
+                        action.value = true;
+                        action.id    = row.key;
+                        ctx.submitAction(std::move(action));
+                    }
+                    auto const [moveClicked, moveIcon] = rowButton("##teleport", moveMin, ICON_MOVE, false, moveTip);
+                    moveColour                         = moveIcon;
+                    if (moveClicked) {
+                        EditorAction action{EditorActionType::TeleportToEntity};
+                        action.id = row.key;
+                        ctx.submitAction(std::move(action));
+                    }
                 }
                 ImU32 const marker = row.kind == WorldEntityKind::Player ? theme::kAccent
                                    : row.kind == WorldEntityKind::Mob    ? theme::kSuccess
@@ -5602,7 +5655,7 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
 
                 float const textY = min.y + std::floor((rowH - ImGui::GetFontSize()) * 0.5f);
                 float       textX = min.x + 16.0f * scale;
-                drawList->PushClipRect(min, {eyeMin.x - 4.0f * scale, max.y}, true);
+                drawList->PushClipRect(min, {textRight, max.y}, true);
                 drawList->AddText({textX, textY}, hidden ? theme::kTextDim : theme::kText, row.label.c_str());
                 textX              += ImGui::CalcTextSize(row.label.c_str()).x + 6.0f * scale;
                 auto const drawTag  = [&](std::string const& tag) {
@@ -5612,6 +5665,8 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
                 if (row.recorder) drawTag(recorder);
                 if (!row.present) drawTag(absent);
                 drawList->PopClipRect();
+                if (followColour) widgets::drawIconCentred(drawList, ICON_CAMERA, followMin, rowH, *followColour);
+                if (moveColour) widgets::drawIconCentred(drawList, ICON_MOVE, moveMin, rowH, *moveColour);
                 drawEyeToggle(eyeMin, rowH, hidden, eyeHovered);
 
                 ImGui::SetCursorScreenPos(min);

@@ -553,6 +553,16 @@ bool ReplayEditor::addKeyframeAtPlayhead() {
     return mTimelinePanel.addKeyframeAtPlayhead(ctx);
 }
 
+bool ReplayEditor::addCameraKeyframeAtPlayhead() {
+    auto const ctx = frameContext();
+    mTimelinePanel.flushDebouncedSeek(ctx);
+    return mTimelinePanel.addCameraKeyframeAtPlayhead(ctx);
+}
+
+std::string ReplayEditor::addCameraKeyframeBlockedReason() {
+    return mTimelinePanel.addCameraKeyframeBlockedReason(frameContext());
+}
+
 bool ReplayEditor::selectAllKeyframes() { return mTimelinePanel.selectAllKeyframes(frameContext()); }
 
 bool ReplayEditor::copySelection() { return mTimelinePanel.copySelection(frameContext()); }

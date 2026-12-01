@@ -1,5 +1,8 @@
 ﻿#include "ViewportPanel.h"
 
+#include "EntityMenuModel.h"
+
+#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/KeyMap.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PlayerPicker.h"
@@ -36,6 +39,8 @@ namespace {
 constexpr float kPickSlackPixels = 6.0f;
 // Entries in the nearby entities menu.
 constexpr size_t kNearbyEntityLimit = 30;
+// Farthest block the empty-space menu reports under the cursor.
+constexpr float kPickBlockDistance = 256.0f;
 
 void submitFollow(PanelContext const& ctx, std::string choice) {
     EditorAction action{EditorActionType::SetFollowRecordedPlayer};
@@ -267,9 +272,21 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
         };
     };
 
+    auto&                                                  session    = replay::ReplaySession::getInstance();
+    auto const                                             sampleTime = ctx.cameraProjection->sampleTime;
     std::optional<replay::ReplaySession::ReplayEntityInfo> best;
     double                                                 bestDepth = std::numeric_limits<double>::max();
-    for (auto const& entity : replay::ReplaySession::getInstance().replayEntities()) {
+    for (auto entity : session.replayEntities()) {
+        // The pose at the instant the frame was drawn, so a moving entity is hit where it is seen. The anchor is the
+        // eye; the feet sit an eye height below it (vanilla players 1.62, most mobs about 85% of the box).
+        if (sampleTime) {
+            if (auto const eye = session.sampleEntityAnchor(*sampleTime, entity.choice)) {
+                float const eyeHeight = entity.player ? std::min(1.62f, entity.height) : entity.height * 0.85f;
+                entity.x              = eye->x;
+                entity.y              = eye->y - eyeHeight;
+                entity.z              = eye->z;
+            }
+        }
         // A screen rectangle from the feet and head points, widened to the box half width at that depth.
         auto const feet = project(entity.x, entity.y, entity.z);
         auto const head = project(entity.x, entity.y + entity.height, entity.z);
@@ -283,9 +300,34 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
         double const depth = std::min(feet->second, head->second);
         if (depth >= bestDepth) continue;
         bestDepth = depth;
-        best      = entity;
+        best      = std::move(entity);
     }
     return best;
+}
+
+void ViewportPanel::pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse) {
+    mPickedCoords.clear();
+    mPickedCoordsIsBlock = false;
+    auto const camera    = graphics::currentRendererCameraState();
+    if (ctx.cameraProjection && camera) {
+        auto const [ndcX, ndcY] = entity_menu::screenToNdc(
+            mouse.x,
+            mouse.y,
+            mVideoRect.min.x,
+            mVideoRect.min.y,
+            mVideoRect.GetWidth(),
+            mVideoRect.GetHeight()
+        );
+        if (auto const direction = entity_menu::unprojectDirection(ctx.cameraProjection->viewProjection, ndcX, ndcY)) {
+            if (auto const block = replay::ReplaySession::getInstance()
+                                       .pickBlock({camera->x, camera->y, camera->z}, *direction, kPickBlockDistance)) {
+                mPickedCoords        = entity_menu::formatBlockCoords((*block)[0], (*block)[1], (*block)[2]);
+                mPickedCoordsIsBlock = true;
+                return;
+            }
+        }
+    }
+    if (camera) mPickedCoords = entity_menu::formatCameraCoords(camera->x, camera->y, camera->z);
 }
 
 void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
@@ -300,74 +342,128 @@ void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
     if (!open) return;
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10.0f * scale, 8.0f * scale});
     auto&      session   = replay::ReplaySession::getInstance();
-    bool const following = ctx.state.followingRecordedPlayer;
+    bool const exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
+    auto const item         = [](std::string const& label, entity_menu::ItemState const& state, bool selected = false) {
+        bool const clicked = ImGui::MenuItem(label.c_str(), nullptr, selected, state.enabled);
+        if (!state.enabled && !state.reasonKey.empty()) {
+            widgets::itemTooltip(std::string(ll::i18n::getInstance().get(state.reasonKey, {})).c_str());
+        }
+        return clicked && state.enabled;
+    };
     if (mPickedEntity) {
-        auto const& entity   = *mPickedEntity;
-        bool const  selected = following && session.userReplaySubjectChoice() == entity.choice;
-        std::string const label =
-            "playback.refactorEditor.viewport.followEntity"_tr(entityMenuLabel(entity)) + "##pick-follow";
-        if (ImGui::MenuItem(label.c_str(), nullptr, selected)) submitFollow(ctx, entity.choice);
-        auto target = collectSelectedPersonKeyframes(ctx, entity.choice);
-        if (!target.refs.empty()) {
-            std::string const setLabel =
-                (target.refs.size() == 1
-                     ? "playback.refactorEditor.viewport.setKeyframeSubject"_tr(entityMenuLabel(entity))
-                     : "playback.refactorEditor.viewport.setKeyframesSubject"_tr(
-                           target.refs.size(),
-                           entityMenuLabel(entity)
-                       ))
-                + "##pick-keyframe-subject";
-            if (ImGui::MenuItem(setLabel.c_str(), nullptr, target.allSameSubject, target.anyUnlocked)) {
-                if (target.refs.size() == 1) {
-                    EditorAction action{EditorActionType::SetKeyframeSubject};
-                    action.id          = target.refs[0].cameraId;
-                    action.tick        = target.refs[0].tick;
-                    action.secondaryId = entity.choice;
-                    ctx.submitAction(std::move(action));
-                } else {
-                    EditorAction action{EditorActionType::SetKeyframesSubject};
-                    action.keyframeRefs = std::move(target.refs);
-                    action.secondaryId  = entity.choice;
-                    ctx.submitAction(std::move(action));
+        auto const& entity = *mPickedEntity;
+        ImGui::TextDisabled("%s", entityMenuLabel(entity).c_str());
+        bool const following = ctx.state.followingRecordedPlayer && session.userReplaySubjectChoice() == entity.choice;
+        bool const thirdPerson = session.isFollowThirdPerson();
+        auto const follow      = entity_menu::followState(exportActive);
+        if (item(
+                "playback.refactorEditor.viewport.menuFollowFirstPerson"_tr() + "##pick-follow-1p",
+                follow,
+                following && !thirdPerson
+            )) {
+            submitFollow(ctx, entity.choice);
+            EditorAction action{EditorActionType::SetFollowThirdPerson};
+            action.value = false;
+            ctx.submitAction(std::move(action));
+        }
+        if (item(
+                "playback.refactorEditor.viewport.menuFollowThirdPerson"_tr() + "##pick-follow-3p",
+                follow,
+                following && thirdPerson
+            )) {
+            submitFollow(ctx, entity.choice);
+            EditorAction action{EditorActionType::SetFollowThirdPerson};
+            action.value = true;
+            ctx.submitAction(std::move(action));
+        }
+        ImGui::Separator();
+
+        auto       target       = collectSelectedPersonKeyframes(ctx, entity.choice);
+        auto const subjectState = entity_menu::setSubjectState({target.refs.size(), target.anyUnlocked}, exportActive);
+        if (item(
+                "playback.refactorEditor.viewport.menuSetSubject"_tr() + "##pick-keyframe-subject",
+                subjectState,
+                !target.refs.empty() && target.allSameSubject
+            )) {
+            if (target.refs.size() == 1) {
+                EditorAction action{EditorActionType::SetKeyframeSubject};
+                action.id          = target.refs[0].cameraId;
+                action.tick        = target.refs[0].tick;
+                action.secondaryId = entity.choice;
+                ctx.submitAction(std::move(action));
+            } else {
+                EditorAction action{EditorActionType::SetKeyframesSubject};
+                action.keyframeRefs = std::move(target.refs);
+                action.secondaryId  = entity.choice;
+                ctx.submitAction(std::move(action));
+            }
+        }
+        auto       lookAtTarget = collectSelectedFreeKeyframes(ctx, entity.choice);
+        auto const lookAtState =
+            entity_menu::lookAtState({lookAtTarget.refs.size(), lookAtTarget.anyUnlocked}, exportActive);
+        if (item(
+                "playback.refactorEditor.viewport.menuLookAt"_tr() + "##pick-keyframe-lookat",
+                lookAtState,
+                !lookAtTarget.refs.empty() && lookAtTarget.allSameTarget
+            )) {
+            if (lookAtTarget.refs.size() == 1) {
+                EditorAction action{EditorActionType::SetKeyframeLookAt};
+                action.id          = lookAtTarget.refs[0].cameraId;
+                action.tick        = lookAtTarget.refs[0].tick;
+                action.value       = true;
+                action.secondaryId = entity.choice;
+                action.speed       = lookAtTarget.firstOffsetY;
+                ctx.submitAction(std::move(action));
+            } else {
+                EditorAction action{EditorActionType::SetKeyframesLookAt};
+                action.keyframeRefs  = std::move(lookAtTarget.refs);
+                action.value         = true;
+                action.secondaryId   = entity.choice;
+                action.secondaryTick = 1;
+                ctx.submitAction(std::move(action));
+            }
+        }
+        ImGui::Separator();
+
+        if (item(
+                "playback.refactorEditor.viewport.menuHide"_tr() + "##pick-hide",
+                entity_menu::hideState(exportActive)
+            )) {
+            EditorAction action{EditorActionType::SetEntityHidden};
+            action.entityKeys = {entity.choice};
+            action.value      = true;
+            ctx.submitAction(std::move(action));
+        }
+        std::optional<std::string> recorderUuid;
+        if (entity.choice.empty()) {
+            for (auto const& player : session.replayPlayers()) {
+                if (player.recorder) {
+                    recorderUuid = player.uuid;
+                    break;
                 }
             }
         }
-        auto lookAtTarget = collectSelectedFreeKeyframes(ctx, entity.choice);
-        if (!lookAtTarget.refs.empty()) {
-            std::string const lookAtLabel =
-                (lookAtTarget.refs.size() == 1
-                     ? "playback.refactorEditor.viewport.lookAtEntity"_tr(entityMenuLabel(entity))
-                     : "playback.refactorEditor.viewport.lookAtEntityKeyframes"_tr(
-                           lookAtTarget.refs.size(),
-                           entityMenuLabel(entity)
-                       ))
-                + "##pick-keyframe-lookat";
-            if (ImGui::MenuItem(lookAtLabel.c_str(), nullptr, lookAtTarget.allSameTarget, lookAtTarget.anyUnlocked)) {
-                if (lookAtTarget.refs.size() == 1) {
-                    EditorAction action{EditorActionType::SetKeyframeLookAt};
-                    action.id          = lookAtTarget.refs[0].cameraId;
-                    action.tick        = lookAtTarget.refs[0].tick;
-                    action.value       = true;
-                    action.secondaryId = entity.choice;
-                    action.speed       = lookAtTarget.firstOffsetY;
-                    ctx.submitAction(std::move(action));
-                } else {
-                    EditorAction action{EditorActionType::SetKeyframesLookAt};
-                    action.keyframeRefs  = std::move(lookAtTarget.refs);
-                    action.value         = true;
-                    action.secondaryId   = entity.choice;
-                    action.secondaryTick = 1;
-                    ctx.submitAction(std::move(action));
-                }
-            }
+        auto const copyId = entity_menu::resolveCopyId(entity.choice, entity.player || entity.recorder, recorderUuid);
+        auto const copyLabel = copyId.kind == entity_menu::CopyIdKind::EntityId
+                                 ? "playback.refactorEditor.viewport.menuCopyEntityId"_tr()
+                                 : "playback.refactorEditor.viewport.menuCopyUuid"_tr();
+        if (item(copyLabel + "##pick-copy-id", entity_menu::copyIdState(copyId))) {
+            ImGui::SetClipboardText(copyId.text.c_str());
         }
+        if (!copyId.text.empty()) widgets::itemTooltip(copyId.text.c_str());
     } else {
-        ImGui::TextDisabled("%s", "playback.refactorEditor.viewport.noEntityHere"_tr().c_str());
-    }
-    ImGui::Separator();
-    if (ImGui::MenuItem("playback.refactorEditor.viewport.freeCamera"_tr().c_str(), nullptr, !following)) {
-        ctx.selection.clear();
-        ctx.submitAction({EditorActionType::ClearPreviewCamera});
+        std::string const            blocked = ctx.commands.addCameraKeyframeBlockedReason();
+        entity_menu::ItemState const addState{blocked.empty(), {}};
+        if (item("playback.refactorEditor.viewport.menuAddKeyframeHere"_tr() + "##pick-add-key", addState)) {
+            (void)ctx.commands.addCameraKeyframeAtPlayhead();
+        }
+        if (!blocked.empty()) widgets::itemTooltip(blocked.c_str());
+        std::string const            coordsLabel = mPickedCoordsIsBlock
+                                                     ? "playback.refactorEditor.viewport.menuCopyCoords"_tr()
+                                                     : "playback.refactorEditor.viewport.menuCopyCameraCoords"_tr();
+        entity_menu::ItemState const coordsState{!mPickedCoords.empty(), {}};
+        if (item(coordsLabel + "##pick-copy-coords", coordsState)) ImGui::SetClipboardText(mPickedCoords.c_str());
+        if (!mPickedCoords.empty()) widgets::itemTooltip(mPickedCoords.c_str());
     }
     ImGui::PopStyleVar();
     ImGui::EndPopup();
@@ -431,10 +527,13 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
             }
         }
     }
-    // Left click hands the mouse to the game (or orbits in 3P follow mode); right click picks whatever entity is under
-    // the cursor.
-    if (ctx.state.replayVisible && mGameTexture && ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+    // Left click hands the mouse to the game (or orbits in 3P follow mode); a right click without a drag picks whatever
+    // entity or block is under the cursor.
+    if (ctx.state.replayVisible && mGameTexture && ImGui::IsItemHovered()
+        && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).x == 0.0f
+        && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).y == 0.0f) {
         mPickedEntity = pickEntityAt(ctx, ImGui::GetMousePos());
+        if (!mPickedEntity) pickCoordsAt(ctx, ImGui::GetMousePos());
         ImGui::OpenPopup("##viewport-entity-menu");
     }
     drawEntityPickMenu(ctx);
