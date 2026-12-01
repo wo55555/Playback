@@ -79,8 +79,8 @@ private:
     bool                                          mInitialized{};
     float                                         mFooterHeight{};
     export_layout::ScrollKeeper                   mCardsScroll;
-    int                                           mLastDrawFrame{-1};
-    int                                           mLastExportState{-1};
+    export_layout::ResumeWatch                    mResume;
+    bool                                          mLogScrollRestore{};
     int                                           mTickDraftIn{};
     int                                           mTickDraftOut{};
     bool                                          mPresetsOpen{true};

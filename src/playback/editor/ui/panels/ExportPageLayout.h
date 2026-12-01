@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <optional>
 #include <span>
 #include <vector>
@@ -74,32 +75,103 @@ segmentWidths(std::span<float const> textWidths, float pad, float gap, float wid
 // their height, the area is too short to hold the position and ImGui clamps the scroll, so the position is set only
 // on frames where the area can hold it, until the scroll reads it back.
 struct ScrollKeeper {
-    static constexpr int Attempts  = 30;
-    static constexpr int MaxFrames = 120;
+    static constexpr int Attempts      = 30;
+    static constexpr int MaxWaitFrames = 600;
+    // Drawn frames a hold lasts when nothing arms the restore, such as an export that did not start.
+    static constexpr int HoldFrames = 10;
 
-    float saved{};
-    int   attempts{};
-    int   frames{};
+    struct Outcome {
+        float wanted{};
+        float scroll{};
+        float scrollMax{};
+        bool  restored{};
+        int   attempts{};
+        int   waited{};
+    };
 
-    void arm() {
-        if (saved > 0.5f) {
-            attempts = Attempts;
-            frames   = MaxFrames;
-        }
+    float                  saved{};
+    bool                   active{};
+    int                    attempts{};
+    int                    waited{};
+    int                    held{};
+    std::optional<Outcome> outcome;
+
+    // Keeps the saved position while the page goes away, so frames drawn on the way out cannot replace it.
+    void hold() { held = HoldFrames; }
+    // Starts a restore; false when there is nothing to put back.
+    bool arm() {
+        held = 0;
+        if (saved <= 0.5f) return false;
+        active   = true;
+        attempts = 0;
+        waited   = 0;
+        return true;
     }
-    void               cancel() { attempts = 0; }
-    [[nodiscard]] bool restoring() const { return attempts > 0; }
+    void cancel() {
+        active = false;
+        held   = 0;
+    }
+    [[nodiscard]] bool restoring() const { return active; }
 
     // Once a frame the area is drawn, before anything moves its scroll. Returns the scroll to set this frame, if any.
     std::optional<float> frame(float scroll, float scrollMax) {
-        if (attempts > 0 && (std::abs(scroll - saved) < 1.0f || --frames < 0)) attempts = 0;
-        if (attempts <= 0) {
-            saved = scroll;
+        if (active) {
+            bool const restored = std::abs(scroll - saved) < 1.0f;
+            if (restored || attempts >= Attempts || waited >= MaxWaitFrames) {
+                active  = false;
+                outcome = Outcome{saved, scroll, scrollMax, restored, attempts, waited};
+            }
+        }
+        if (!active) {
+            if (held > 0) --held;
+            else saved = scroll;
             return std::nullopt;
         }
-        if (scrollMax + 1.0f < saved) return std::nullopt;
-        --attempts;
+        if (scrollMax + 1.0f < saved) {
+            ++waited;
+            return std::nullopt;
+        }
+        ++attempts;
         return saved;
+    }
+};
+
+// Tells when the page is drawn again after it was away. Another page leaves a gap in the frame count. An export
+// need not: its progress screen can stop the editor's frames, so the page may come back on the next frame number in
+// the same state it left in, Completed after Completed. An export started from the page therefore also counts as
+// over once the state or the output path differs from when it started, or after a pause in wall-clock time.
+struct ResumeWatch {
+    static constexpr double PauseSeconds = 0.25;
+    static constexpr int    StartFrames  = 10;
+
+    int         lastFrame{-1};
+    double      lastSeconds{};
+    int         lastState{};
+    bool        pending{};
+    int         pendingFrames{};
+    int         startState{};
+    std::size_t startOutput{};
+    // Whether the last resume ended an export.
+    bool afterExport{};
+
+    void startExport(int state, std::size_t output) {
+        pending       = true;
+        pendingFrames = 0;
+        startState    = state;
+        startOutput   = output;
+    }
+    // Once a frame the page is drawn; true when it is back after being away.
+    bool update(int frame, double seconds, int state, std::size_t output) {
+        bool const seen     = lastFrame >= 0;
+        bool const away     = seen && (frame - lastFrame > 1 || seconds - lastSeconds > PauseSeconds);
+        bool const changed  = seen && state != lastState;
+        bool const exported = pending && (state != startState || output != startOutput);
+        afterExport         = changed || exported || (pending && away);
+        if (pending && (afterExport || ++pendingFrames > StartFrames)) pending = false;
+        lastFrame   = frame;
+        lastSeconds = seconds;
+        lastState   = state;
+        return away || changed || exported;
     }
 };
 

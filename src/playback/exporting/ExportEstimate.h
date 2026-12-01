@@ -18,16 +18,19 @@ struct ByteRange {
 
 // Measured on this machine from finished exports.
 struct ExportStats {
+    // Bumped whenever the estimate tables change; corrections saved against another model are dropped on load.
+    static constexpr int EstimateModel = 2;
+
     // Output pixels x ssaa^2 of every rendered frame (warm-up and extra renders included) per wall-clock second.
     std::optional<double> pixelsPerSecond;
     uint32_t              samples{};
-    // Actual video bytes / estimated midpoint, blended over finished exports; keyed by videoCodecName().
+    // Actual video bytes / estimated midpoint, blended over finished exports; keyed by sizeCorrectionKey().
     std::map<std::string, double, std::less<>> sizeCorrection;
 };
 
 // encoderName is the resolved FFmpeg encoder; empty or unknown is treated as the software encoder of the codec.
 // Includes the muxed audio track, or the sidecar WAV for containers that keep audio outside the video.
-// With stats, the video part is scaled by the codec's learned size correction.
+// With stats, the video part is scaled by the learned size correction of its sizeCorrectionKey().
 [[nodiscard]] ByteRange estimateOutputBytes(
     ExportSettings const& settings,
     uint64_t              frameCount,
@@ -37,8 +40,11 @@ struct ExportStats {
 // The middle of the video stream's estimate without audio or correction; what a finished export is compared with.
 [[nodiscard]] uint64_t
 estimateVideoMidpointBytes(ExportSettings const& settings, uint64_t frameCount, std::string_view encoderName);
-// The learned factor for the codec, 1 when nothing was measured; always within 0.25..4.
-[[nodiscard]] double sizeCorrection(ExportStats const& stats, ExportVideoCodec codec);
+// What a learned size correction applies to: the codec, whether alpha is kept and the ProRes profile, as in "h264",
+// "prores-hq" or "prores-alpha".
+[[nodiscard]] std::string sizeCorrectionKey(ExportSettings const& settings);
+// The learned factor for the key, 1 when nothing was measured; always within 0.25..4.
+[[nodiscard]] double sizeCorrection(ExportStats const& stats, std::string_view key);
 // Blends one measured ratio into the previous factor, clamped to 0.25..4.
 [[nodiscard]] double blendSizeCorrection(std::optional<double> previous, double ratio);
 

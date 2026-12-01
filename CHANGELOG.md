@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MP4 exports with audio now keep their index at the start of the file after the audio is added, so they start playing right away when streamed or opened before fully loading.
 - A video export with audio no longer deletes the audio WAV kept next to an earlier PNG sequence or GIF export of the same name; new exports pick a name that none of the earlier outputs use.
 - Cancelled or failed video exports no longer leave their audio WAV file behind.
+- Right-clicking a long clip on the timeline opens its menu at the cursor at its usual width instead of as wide as the clip.
 
 ## [0.4.3-mc26.20] - 2026-12-04
 

@@ -96,30 +96,90 @@ void testNormalizeNoteHeldUnderClick() {
 void testCardsScrollKeeper() {
     using playback::editor::ui::export_layout::ScrollKeeper;
     ScrollKeeper keeper;
-    CHECK(!keeper.frame(400.0f, 900.0f));
-    keeper.arm();
-    // Back from the export: the cards have no height yet, so the scroll range cannot hold 400.
-    CHECK(!keeper.frame(0.0f, 0.0f));
-    CHECK(!keeper.frame(0.0f, 120.0f));
-    auto target = keeper.frame(0.0f, 900.0f);
-    CHECK(target && *target == 400.0f);
-    CHECK(!keeper.frame(400.0f, 900.0f) && !keeper.restoring());
-    CHECK(!keeper.frame(380.0f, 900.0f) && keeper.saved == 380.0f);
+    CHECK(!keeper.frame(400.0f, 900.0f) && keeper.saved == 400.0f);
+
+    // Three exports in a row, each started at 400px. A frame drawn on the way out with the content short must not
+    // replace the position, and on the way back the scroll range cannot hold 400 for a few frames.
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        CHECK(!keeper.frame(400.0f, 900.0f));
+        keeper.hold();
+        CHECK(!keeper.frame(0.0f, 0.0f) && keeper.saved == 400.0f);
+        CHECK(keeper.arm());
+        CHECK(!keeper.frame(0.0f, 0.0f));
+        CHECK(!keeper.frame(0.0f, 120.0f));
+        auto const target = keeper.frame(0.0f, 900.0f);
+        CHECK(target && *target == 400.0f);
+        CHECK(!keeper.frame(400.0f, 900.0f) && !keeper.restoring());
+        CHECK(keeper.outcome && keeper.outcome->restored && keeper.outcome->attempts == 1);
+        CHECK(keeper.outcome && keeper.outcome->waited == 2);
+        keeper.outcome.reset();
+        CHECK(!keeper.frame(380.0f, 900.0f) && keeper.saved == 380.0f);
+        CHECK(!keeper.frame(400.0f, 900.0f) && keeper.saved == 400.0f);
+    }
+
+    // A hold nothing arms runs out and saving resumes.
+    keeper.hold();
+    for (int i = 0; i < ScrollKeeper::HoldFrames; ++i) (void)keeper.frame(10.0f, 900.0f);
+    CHECK(keeper.saved == 400.0f);
+    (void)keeper.frame(10.0f, 900.0f);
+    CHECK(keeper.saved == 10.0f);
 
     // A range that never grows back gives up and keeps what is there.
-    keeper.arm();
-    for (int i = 0; i <= ScrollKeeper::MaxFrames; ++i) (void)keeper.frame(0.0f, 50.0f);
-    CHECK(!keeper.restoring());
-    CHECK(!keeper.frame(50.0f, 50.0f) && keeper.saved == 50.0f);
+    keeper.saved = 400.0f;
+    CHECK(keeper.arm());
+    for (int i = 0; i < ScrollKeeper::MaxWaitFrames; ++i) CHECK(!keeper.frame(0.0f, 50.0f));
+    CHECK(!keeper.frame(50.0f, 50.0f) && !keeper.restoring() && keeper.saved == 50.0f);
+    CHECK(keeper.outcome && !keeper.outcome->restored);
+
+    // A scroll that never reads the position back stops after the last attempt.
+    keeper.saved = 400.0f;
+    CHECK(keeper.arm());
+    for (int i = 0; i < ScrollKeeper::Attempts; ++i) CHECK(keeper.frame(0.0f, 900.0f).has_value());
+    CHECK(!keeper.frame(0.0f, 900.0f) && !keeper.restoring());
 
     // Nothing to restore at the top, and the wheel stops a restore.
     ScrollKeeper top;
-    top.arm();
-    CHECK(!top.restoring());
+    CHECK(!top.arm() && !top.restoring());
     keeper.saved = 300.0f;
-    keeper.arm();
+    CHECK(keeper.arm());
     keeper.cancel();
     CHECK(!keeper.frame(10.0f, 900.0f) && keeper.saved == 10.0f);
+}
+
+void testResumeWatch() {
+    using playback::editor::ui::export_layout::ResumeWatch;
+    ResumeWatch watch;
+    double      now   = 0.0;
+    int         frame = 1;
+    auto        draw  = [&](int state, std::size_t output, double seconds = 0.016) {
+        now += seconds;
+        return watch.update(frame++, now, state, output);
+    };
+    CHECK(!draw(5, 1));
+    CHECK(!draw(5, 1));
+
+    // Three exports in a row that each end Completed, like the one before, on the next frame number.
+    for (std::size_t output = 2; output < 5; ++output) {
+        watch.startExport(5, output - 1);
+        CHECK(!draw(5, output - 1));
+        CHECK(draw(5, output, 0.016) && watch.afterExport);
+        CHECK(!draw(5, output));
+    }
+    // One that keeps the output path still took time.
+    watch.startExport(5, 4);
+    CHECK(draw(5, 4, 3.0) && watch.afterExport);
+    // One the page saw start, then end.
+    watch.startExport(5, 4);
+    CHECK(draw(2, 4) && watch.afterExport);
+    CHECK(draw(5, 6, 4.0) && watch.afterExport);
+
+    // Another page in between is a resume, but not after an export.
+    ++frame;
+    CHECK(draw(5, 6) && !watch.afterExport);
+    // A start that never happens stops waiting.
+    watch.startExport(5, 6);
+    for (int i = 0; i <= ResumeWatch::StartFrames; ++i) CHECK(!draw(5, 6));
+    CHECK(!watch.pending);
 }
 
 void testTickRangeEdits() {
@@ -496,6 +556,7 @@ void runExportPageModelTests() {
     testNormalizeNoteTimeout();
     testNormalizeNoteHeldUnderClick();
     testCardsScrollKeeper();
+    testResumeWatch();
     testTickRangeEdits();
     testCodecChoiceComesBack();
     testCodecAndAudioReasons();

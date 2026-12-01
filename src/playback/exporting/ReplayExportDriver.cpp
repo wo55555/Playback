@@ -228,7 +228,7 @@ void ReplayExportDriver::tick() try {
                                                : 0;
                 if (!sizeEc && videoBytes > 0) {
                     recordExportSize(
-                        mPlan->settings.videoCodec,
+                        sizeCorrectionKey(mPlan->settings),
                         videoBytes,
                         estimateVideoMidpointBytes(mPlan->settings, mPlan->frameCount, resolvedEncoder(mPlan->settings))
                     );

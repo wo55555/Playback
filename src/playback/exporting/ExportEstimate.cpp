@@ -33,17 +33,19 @@ constexpr double ResolutionExponent = -0.15;
 constexpr double FpsExponent        = -0.3;
 
 // ProRes data rates in Mb/s at 1080p 60 as prores_ks writes replay footage: 422 LT / 422 / 422 HQ, and 4444 when
-// alpha is kept. Measured: 90 frames of 1080p 60 in 4444 with alpha (yuva444p12le) came to 294,966,702 bytes,
-// 1573 Mb/s; 422 HQ is taken as 0.65 of that and LT / 422 keep their usual ratios to HQ.
-constexpr std::array<double, 3> ProResMbps{474.0, 683.0, 1022.0};
+// alpha is kept. Measured: 180 frames of 1080p 60 in 422 HQ (yuv422p10le) came to 159.1 MB, 424 Mb/s, and 90 frames
+// in 4444 with alpha came to 294,966,702 bytes, 1573 Mb/s. LT and 422 keep their nominal ratios to HQ (0.47, 0.67).
+constexpr std::array<double, 3> ProResMbps{198.0, 283.0, 424.0};
 constexpr double                ProRes4444Mbps = 1573.0;
 
 // Bytes per pixel per frame.
-// PNG bytes per pixel of replay footage. Measured: 90 frames of 1080p RGBA came to 99.3 MB, 0.53 bytes per pixel;
-// opaque RGB of the same scene is taken as 0.85 of that.
-constexpr double PngLowBytes  = 0.28;
-constexpr double PngHighBytes = 0.625;
-constexpr double PngAlpha     = 1.0 / 0.85;
+// PNG bytes per pixel of replay footage. Measured at 1080p: 180 opaque RGB frames came to 306.2 MB, 0.82 bytes per
+// pixel, and 90 RGBA frames with a transparent background to 99.3 MB, 0.53 bytes per pixel, as the keyed sky
+// compresses to almost nothing.
+constexpr double PngRgbLowBytes   = 0.55;
+constexpr double PngRgbHighBytes  = 1.10;
+constexpr double PngRgbaLowBytes  = 0.33;
+constexpr double PngRgbaHighBytes = 0.735;
 constexpr double GifLowBytes  = 0.15;
 constexpr double GifHighBytes = 0.6;
 
@@ -108,8 +110,8 @@ estimateVideoBytes(ExportSettings const& settings, uint64_t frameCount, std::str
         break;
     }
     case ExportVideoCodec::Png:
-        video.low  = pixels * frames * PngLowBytes * (alpha ? PngAlpha : 1.0);
-        video.high = pixels * frames * PngHighBytes * (alpha ? PngAlpha : 1.0);
+        video.low  = pixels * frames * (alpha ? PngRgbaLowBytes : PngRgbLowBytes);
+        video.high = pixels * frames * (alpha ? PngRgbaHighBytes : PngRgbHighBytes);
         video.mid  = (video.low + video.high) * 0.5;
         break;
     case ExportVideoCodec::Gif:
@@ -138,8 +140,18 @@ estimateVideoBytes(ExportSettings const& settings, uint64_t frameCount, std::str
 
 } // namespace
 
-double sizeCorrection(ExportStats const& stats, ExportVideoCodec codec) {
-    auto const it = stats.sizeCorrection.find(videoCodecName(codec));
+std::string sizeCorrectionKey(ExportSettings const& settings) {
+    std::string key(videoCodecName(settings.videoCodec));
+    if (settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec)) return key + "-alpha";
+    if (settings.videoCodec == ExportVideoCodec::ProRes) {
+        constexpr std::array<char const*, 3> Profiles{"-lt", "-422", "-hq"};
+        key += Profiles[std::min<std::size_t>(qualityIndex(settings.quality), 2)];
+    }
+    return key;
+}
+
+double sizeCorrection(ExportStats const& stats, std::string_view key) {
+    auto const it = stats.sizeCorrection.find(key);
     if (it == stats.sizeCorrection.end() || !(it->second > 0.0)) return 1.0;
     return std::clamp(it->second, MinSizeCorrection, MaxSizeCorrection);
 }
@@ -158,7 +170,7 @@ ByteRange estimateOutputBytes(
 ) {
     auto const video = estimateVideoBytes(settings, frameCount, encoderName);
     if (video.high <= 0.0) return {};
-    double const correction = stats ? sizeCorrection(*stats, settings.videoCodec) : 1.0;
+    double const correction = stats ? sizeCorrection(*stats, sizeCorrectionKey(settings)) : 1.0;
     double const seconds    = static_cast<double>(frameCount) / framesPerSecond(settings.frameRate);
     double const audioBytes = audioKbps(settings) * 1000.0 / 8.0 * seconds;
     return {toBytes(video.low * correction + audioBytes), toBytes(video.high * correction + audioBytes)};

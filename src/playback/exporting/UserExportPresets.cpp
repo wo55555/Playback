@@ -31,11 +31,11 @@ void recordExportThroughput(uint64_t workPixels, double wallSeconds) {
     (void)store.save();
 }
 
-void recordExportSize(ExportVideoCodec codec, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes) {
+void recordExportSize(std::string const& key, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes) {
     if (actualVideoBytes == 0 || estimatedMidpointBytes == 0) return;
     std::scoped_lock lock(gStoreMutex);
     auto&            store = userExportPresets();
-    store.recordSize(codec, actualVideoBytes, estimatedMidpointBytes);
+    store.recordSize(key, actualVideoBytes, estimatedMidpointBytes);
     (void)store.save();
 }
 

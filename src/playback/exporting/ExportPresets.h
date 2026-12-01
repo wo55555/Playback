@@ -99,7 +99,7 @@ public:
     // Blends one finished export into the stored throughput. Does not save.
     void recordThroughput(double pixelsPerSecond);
     // Blends actual / estimated video bytes of one finished export into the codec's size correction. Does not save.
-    void recordSize(ExportVideoCodec codec, uint64_t actualBytes, uint64_t estimatedMidpointBytes);
+    void recordSize(std::string const& key, uint64_t actualBytes, uint64_t estimatedMidpointBytes);
 
 private:
     void warn(std::string const& message) const;
@@ -116,6 +116,6 @@ private:
 // Records and saves the throughput of a finished export; workPixels comes from exportWorkPixels().
 void recordExportThroughput(uint64_t workPixels, double wallSeconds);
 // Records and saves how far the video size estimate was off; the midpoint comes from estimateVideoMidpointBytes().
-void recordExportSize(ExportVideoCodec codec, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes);
+void recordExportSize(std::string const& key, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes);
 
 } // namespace playback::exporting

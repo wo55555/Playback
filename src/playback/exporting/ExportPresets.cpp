@@ -299,7 +299,9 @@ bool ExportPresetStore::load() {
         if (pps.is_number() && pps.get<double>() > 0.0) mStats.pixelsPerSecond = pps.get<double>();
         mStats.samples = readNumber<uint32_t>(stats, "samples", 0, 0, 1'000'000);
         auto const& corrections = field(stats, "sizeCorrection");
-        if (corrections.is_object()) {
+        auto const& model       = field(stats, "estimateModel");
+        bool const  sameModel   = model.is_number_integer() && model.get<int>() == ExportStats::EstimateModel;
+        if (sameModel && corrections.is_object()) {
             for (auto const& [codec, value] : corrections.items()) {
                 if (value.is_number() && value.get<double>() > 0.0) {
                     mStats.sizeCorrection[codec] = blendSizeCorrection(std::nullopt, value.get<double>());
@@ -327,6 +329,7 @@ bool ExportPresetStore::save() const {
             json corrections = json::object();
             for (auto const& [codec, value] : mStats.sizeCorrection) corrections[codec] = value;
             stats["sizeCorrection"] = std::move(corrections);
+            stats["estimateModel"]  = ExportStats::EstimateModel;
         }
         root["stats"] = std::move(stats);
     }
@@ -426,13 +429,13 @@ void ExportPresetStore::recordThroughput(double pixelsPerSecond) {
     if (mStats.samples < 1'000'000) ++mStats.samples;
 }
 
-void ExportPresetStore::recordSize(ExportVideoCodec codec, uint64_t actualBytes, uint64_t estimatedMidpointBytes) {
+void ExportPresetStore::recordSize(std::string const& key, uint64_t actualBytes, uint64_t estimatedMidpointBytes) {
     if (actualBytes == 0 || estimatedMidpointBytes == 0) return;
     double const          ratio = static_cast<double>(actualBytes) / static_cast<double>(estimatedMidpointBytes);
-    auto const            it    = mStats.sizeCorrection.find(videoCodecName(codec));
+    auto const            it    = mStats.sizeCorrection.find(key);
     std::optional<double> previous;
     if (it != mStats.sizeCorrection.end()) previous = it->second;
-    mStats.sizeCorrection[videoCodecName(codec)] = blendSizeCorrection(previous, ratio);
+    mStats.sizeCorrection[key] = blendSizeCorrection(previous, ratio);
 }
 
 } // namespace playback::exporting

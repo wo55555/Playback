@@ -167,9 +167,9 @@ void testStoreRoundTrip() {
         CHECK(!store.remove("user.2"));
         store.recordThroughput(1000.0);
         store.recordThroughput(3000.0);
-        store.recordSize(ExportVideoCodec::H264, 500, 1000);
-        store.recordSize(ExportVideoCodec::H264, 1000, 1000);
-        store.recordSize(ExportVideoCodec::Vp9, 1000, 0);
+        store.recordSize("h264", 500, 1000);
+        store.recordSize("h264", 1000, 1000);
+        store.recordSize("vp9", 1000, 0);
         CHECK(store.save());
         CHECK(!std::filesystem::exists(file.string() + ".tmp"));
     }
@@ -187,8 +187,17 @@ void testStoreRoundTrip() {
     CHECK(loaded.stats().pixelsPerSecond && *loaded.stats().pixelsPerSecond == 2000.0);
     CHECK(loaded.stats().samples == 2);
     CHECK(loaded.stats().sizeCorrection.size() == 1);
-    CHECK(sizeCorrection(loaded.stats(), ExportVideoCodec::H264) == 0.75);
+    CHECK(sizeCorrection(loaded.stats(), "h264") == 0.75);
     CHECK(loaded.add(ExportPreset{}).id == "user.6");
+
+    // Corrections saved against an older estimate model are dropped; the throughput stays.
+    writeText(
+        file,
+        R"({"version":1,"presets":[],"stats":{"pixelsPerSecond":500,"samples":3,"sizeCorrection":{"prores":4.0}}})"
+    );
+    CHECK(loaded.load());
+    CHECK(loaded.stats().sizeCorrection.empty());
+    CHECK(loaded.stats().pixelsPerSecond && *loaded.stats().pixelsPerSecond == 500.0);
 }
 
 void testStoreCorruptAndTolerant() {
@@ -290,7 +299,7 @@ void testEstimate() {
 
     // The learned correction scales the video part only and stays within 0.25..4.
     ExportStats stats;
-    CHECK(sizeCorrection(stats, ExportVideoCodec::H264) == 1.0);
+    CHECK(sizeCorrection(stats, "h264") == 1.0);
     auto const plain = estimateOutputBytes(measured, 240, "h264_nvenc", &stats);
     CHECK(plain.low == range.low && plain.high == range.high);
     stats.sizeCorrection["h264"] = 0.5;
@@ -298,7 +307,7 @@ void testEstimate() {
     CHECK(halved.high < range.high && halved.high > range.high / 2);
     CHECK(estimateOutputBytes(h265, 180, "libx265", &stats).high == sw.high);
     stats.sizeCorrection["h264"] = 100.0;
-    CHECK(sizeCorrection(stats, ExportVideoCodec::H264) == 4.0);
+    CHECK(sizeCorrection(stats, "h264") == 4.0);
     CHECK(blendSizeCorrection(std::nullopt, 10.0) == 4.0);
     CHECK(blendSizeCorrection(std::nullopt, 0.01) == 0.25);
     CHECK(blendSizeCorrection(2.0, 1.0) == 1.5);
@@ -327,11 +336,24 @@ void testEstimate() {
     auto prores  = hd(ExportVideoCodec::ProRes, ExportQuality::High);
     prores.audio = false;
     auto hq      = estimateOutputBytes(prores, 60, "prores_ks");
-    // 1022 Mb/s for one second.
-    CHECK(hq.low <= 127'750'000 && hq.high >= 127'750'000);
+    // 424 Mb/s for one second.
+    CHECK(hq.low <= 53'000'000 && hq.high >= 53'000'000);
+    // A measured export: 180 frames of 1080p 60 in ProRes 422 HQ (yuv422p10le) came to 159.1 MB.
+    auto const     measuredHq = estimateOutputBytes(prores, 180, "prores_ks");
+    uint64_t const midHq      = estimateVideoMidpointBytes(prores, 180, "prores_ks");
+    std::cout << "estimate 1080p60 prores 422 hq 180 frames: " << measuredHq.low << "-" << measuredHq.high
+              << " B, midpoint " << midHq << " B (" << formatByteRange(measuredHq) << ")\n";
+    CHECK(measuredHq.low <= 159'100'000 && measuredHq.high >= 159'100'000);
+    CHECK(midHq >= 155'000'000 && midHq <= 163'000'000);
+    // A correction learned for 4444 with alpha leaves 422 HQ alone.
+    CHECK(sizeCorrectionKey(prores) == "prores-hq");
+    ExportStats alphaOnly;
+    alphaOnly.sizeCorrection["prores-alpha"] = 4.0;
+    CHECK(estimateOutputBytes(prores, 180, "prores_ks", &alphaOnly).high == measuredHq.high);
     prores.transparentBackground = true;
     auto alpha                   = estimateOutputBytes(prores, 60, "prores_ks");
     CHECK(alpha.low <= 196'625'000 && alpha.high >= 196'625'000);
+    CHECK(sizeCorrectionKey(prores) == "prores-alpha");
     CHECK(hq.high < alpha.high);
 
     // A measured export: 90 frames of 1080p 60 in ProRes 4444 with alpha came to 294,966,702 bytes.
@@ -354,7 +376,16 @@ void testEstimate() {
               << pngMid << " B (" << formatByteRange(pngRange) << ")\n";
     CHECK(pngRange.low <= 99'300'000 && pngRange.high >= 99'300'000);
     CHECK(pngMid >= 97'000'000 && pngMid <= 102'000'000);
-    CHECK(opaquePng > pngMid * 80 / 100 && opaquePng < pngMid * 90 / 100);
+    // The keyed sky of a transparent export compresses to almost nothing, so opaque frames are the larger ones.
+    CHECK(opaquePng > pngMid * 7 / 5);
+    // A measured export: 180 frames of opaque 1080p RGB PNG came to 306.2 MB.
+    png.transparentBackground = false;
+    auto const     rgbRange   = estimateOutputBytes(png, 180, "png");
+    uint64_t const rgbMid     = estimateVideoMidpointBytes(png, 180, "png");
+    std::cout << "estimate 1080p png rgb 180 frames: " << rgbRange.low << "-" << rgbRange.high << " B, midpoint "
+              << rgbMid << " B (" << formatByteRange(rgbRange) << ")\n";
+    CHECK(rgbRange.low <= 306'200'000 && rgbRange.high >= 306'200'000);
+    CHECK(rgbMid >= 300'000'000 && rgbMid <= 315'000'000);
 
     ExportSettings gif;
     applyPreset(gif, builtInExportPresets()[3]);

@@ -578,15 +578,23 @@ void ExportPage::draw(PanelContext const& ctx) {
     auto&       s       = mState.settings;
     // Back after another page or an export (whose progress screen replaces the editor, so this page is not drawn):
     // restore the cards' scroll and drop the note about the last change.
-    int const  frame       = ImGui::GetFrameCount();
-    int const  exportState = static_cast<int>(state.exportStatus.state);
-    bool const resumed     = (mLastDrawFrame >= 0 && frame - mLastDrawFrame > 1)
-                      || (mLastExportState >= 0 && exportState != mLastExportState);
-    mLastDrawFrame   = frame;
-    mLastExportState = exportState;
+    bool const exportActive = ex::isExportActive(state.exportStatus.state);
+    bool const resumed      = mResume.update(
+        ImGui::GetFrameCount(),
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+        static_cast<int>(state.exportStatus.state),
+        std::filesystem::hash_value(state.exportStatus.outputPath)
+    );
+    if (exportActive) mCardsScroll.hold();
     if (resumed) {
-        mCardsScroll.arm();
         mState.normalizeNote.clear();
+        if (!exportActive) {
+            bool const restoring = mCardsScroll.arm();
+            mLogScrollRestore    = mResume.afterExport && restoring;
+            if (mResume.afterExport && !restoring) {
+                getLogger().info("Export page cards scroll after the export: nothing to restore");
+            }
+        }
     }
     mCaps               = ex::detectedEncoderCapabilities();
     ensureInitialized();
@@ -813,19 +821,21 @@ void ExportPage::draw(PanelContext const& ctx) {
     // the cards are child windows of their own and the wheel has to reach it from any of them.
     ImGui::SetScrollY(0.0f);
     ImGui::BeginChild("##ExportCards", {0.0f, cardsH}, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse);
-    {
-        bool const  restoring = mCardsScroll.restoring();
-        float const wanted    = mCardsScroll.saved;
-        if (auto const target = mCardsScroll.frame(ImGui::GetScrollY(), ImGui::GetScrollMaxY())) {
-            ImGui::SetScrollY(*target);
-        } else if (restoring && !mCardsScroll.restoring()) {
-            getLogger().debug(
-                "Export page cards scroll: wanted {:.0f}px, now {:.0f}px of {:.0f}px",
-                wanted,
-                ImGui::GetScrollY(),
-                ImGui::GetScrollMaxY()
-            );
-        }
+    if (auto const target = mCardsScroll.frame(ImGui::GetScrollY(), ImGui::GetScrollMaxY())) {
+        ImGui::SetScrollY(*target);
+    }
+    if (auto const outcome = std::exchange(mCardsScroll.outcome, std::nullopt); outcome && mLogScrollRestore) {
+        mLogScrollRestore = false;
+        getLogger().info(
+            "Export page cards scroll after the export: {} {:.0f}px, now {:.0f}px of {:.0f}px ({} tries, {} short "
+            "frames)",
+            outcome->restored ? "restored" : "gave up on",
+            outcome->wanted,
+            outcome->scroll,
+            outcome->scrollMax,
+            outcome->attempts,
+            outcome->waited
+        );
     }
     property::InspectorHeaderOptions headerOpts{};
     property::beginInspector("playback.refactorEditor.inspector.export"_tr(), mReadiness.summary, headerOpts);
@@ -1443,6 +1453,8 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
                 line = "playback.refactorEditor.export.normalizeAudioCodecTo"_tr(
                     std::string(kAudioNames[static_cast<std::size_t>(s.audioCodec) % kAudioNames.size()])
                 );
+            } else if (change == ex::NormalizeChange::Backend) {
+                line = "playback.refactorEditor.export.normalizeBackendShort"_tr();
             } else {
                 line = trKey(ex::normalizeChangeLangKey(change));
             }
@@ -1891,6 +1903,9 @@ void ExportPage::drawFooter(PanelContext const& ctx) {
     ImGui::EndDisabled();
     if (!mReadiness.ready && mReadiness.issueLangKey) widgets::itemTooltip(trKey(mReadiness.issueLangKey).c_str());
     if (start) {
+        mCardsScroll.hold();
+        mResume.startExport(static_cast<int>(status.state), std::filesystem::hash_value(status.outputPath));
+        mState.normalizeNote.clear();
         auto jobs = mJobs;
         for (auto& job : jobs) {
             job.settings.outputName =

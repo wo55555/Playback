@@ -7424,10 +7424,12 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                         ctx.commands.showSelectionInspector();
                         mAudioClipMenuTrackId = audioTrack->id;
                         mAudioClipMenuClipId  = hoveredAudioClip->id;
+                        // At the cursor: an anchored menu is at least as wide as its anchor, and a clip can span the
+                        // whole timeline.
                         widgets::openAnchoredPopup(
                             "##timeline-audio-clip-menu",
-                            {hoveredAudioX0, blockTop},
-                            {hoveredAudioX1, blockBot}
+                            {ImGui::GetMousePos().x, blockTop},
+                            {ImGui::GetMousePos().x, blockBot}
                         );
                     } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && !altBoxSelect
                                && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
@@ -8246,11 +8248,9 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                 mClipMenuTick   = std::clamp(scale.tickAt(mouse.x), hoveredClipPtr->inTick, hoveredClipPtr->outTick);
                 mClipRenameId.clear();
                 mFocusClipRename = false;
-                widgets::openAnchoredPopup(
-                    "##timeline-clip-menu",
-                    {hoveredClipX0, blockTop},
-                    {hoveredClipX1, blockBot}
-                );
+                // At the cursor: an anchored menu is at least as wide as its anchor, and a clip can span the whole
+                // timeline.
+                widgets::openAnchoredPopup("##timeline-clip-menu", {mouse.x, blockTop}, {mouse.x, blockBot});
             }
 
             // BoxSelect tool: left-drag anywhere on the camera row starts marquee selection.
@@ -8301,11 +8301,9 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
                             std::clamp(scale.tickAt(mouse.x), hoveredClipPtr->inTick, hoveredClipPtr->outTick);
                         mClipRenameId.clear();
                         mFocusClipRename = true;
-                        widgets::openAnchoredPopup(
-                            "##timeline-clip-menu",
-                            {hoveredClipX0, blockTop},
-                            {hoveredClipX1, blockBot}
-                        );
+                        // At the cursor: an anchored menu is at least as wide as its anchor, and a clip can span the
+                        // whole timeline.
+                        widgets::openAnchoredPopup("##timeline-clip-menu", {mouse.x, blockTop}, {mouse.x, blockBot});
                     } else if (!clickConsumed && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                         clickConsumed = true;
                         ctx.selection.select(state::editing::model::SelectedClip{hoveredClipPtr->id});
