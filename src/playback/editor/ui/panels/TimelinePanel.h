@@ -157,15 +157,8 @@ private:
     void drawContextMenus(PanelContext const& ctx);
 
     void drawRangeBar(PanelContext const& ctx, Layout const& layout, bool allowInput);
-    float drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick);
-    float drawTransportGroup(
-        PanelContext const& ctx,
-        float               height,
-        float               width,
-        float               minStartX,
-        float               maxRightX,
-        float               fallbackRightX
-    );
+    float drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick, bool showTotal);
+    void  drawTransportGroup(PanelContext const& ctx, float height, float startX, float ioStartX);
 
     TrackTreeModel mTrackTree;
     Animator       mAnimator;

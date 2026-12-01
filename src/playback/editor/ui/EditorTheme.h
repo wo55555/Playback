@@ -192,6 +192,8 @@ namespace playback::editor::ui::metrics {
 [[nodiscard]] inline float keyframeRadius() { return std::max(3.5f, font() * 0.31f); }
 [[nodiscard]] inline float gutter() { return 6.0f * scale(); }
 [[nodiscard]] inline float control() { return std::round(theme::kControlHeight * scale()); }
+// A toolbar row holding design-height controls, with the same vertical padding as toolbarRow().
+[[nodiscard]] inline float controlRow() { return control() + 4.0f * scale(); }
 [[nodiscard]] inline float icon() { return std::round(theme::kIconSize * scale()); }
 [[nodiscard]] inline float iconTextGap() { return std::round(theme::kIconTextGap * scale()); }
 [[nodiscard]] inline float toolbarDivider() { return std::round(theme::kToolbarDividerHeight * scale()); }

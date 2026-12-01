@@ -22,7 +22,7 @@ void EditMode::draw(PanelContext const& ctx) {
     float const kDetailsMinWidth   = std::max(240.0f, fontSize * 14.0f + metrics::rail());
     float const kViewportMinWidth  = std::max(320.0f, fontSize * 22.0f);
     float const kViewportMinHeight = std::max(180.0f, fontSize * 12.0f);
-    float const kTimelineMinHeight = metrics::toolbarRow() + metrics::sceneTabRow() + metrics::ruler()
+    float const kTimelineMinHeight = metrics::controlRow() + metrics::sceneTabRow() + metrics::ruler()
                                    + metrics::cameraRow() * 1.5f + metrics::rangeBar();
 
     ImVec2 displaySize                    = ImGui::GetIO().DisplaySize;

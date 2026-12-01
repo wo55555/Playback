@@ -1844,120 +1844,259 @@ void TimelinePanel::resetZoom() {
     mScrollX   = 0.0f;
 }
 
-float TimelinePanel::drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick) {
+namespace {
+
+// The timeline toolbar uses the design control and icon sizes; other panels still size buttons from the font.
+struct ToolbarIcon {
+    char const*         glyph  = nullptr;
+    widgets::VectorIcon vector = widgets::VectorIcon::Play;
+};
+
+constexpr float kToolbarButtonGap     = 2.0f;
+constexpr int   kToolbarDisabledAlpha = 0x66;
+
+float toolbarPadX() { return std::round(8.0f * metrics::scale()); }
+
+float toolbarButtonWidth(char const* label) {
+    if (!label) return metrics::control();
+    return toolbarPadX() * 2.0f + metrics::icon() + metrics::iconTextGap() + ImGui::CalcTextSize(label).x;
+}
+
+float toolbarCaretWidth() { return std::round(metrics::icon() * 0.5f); }
+
+float toolbarChipWidth(char const* label, bool caret) {
+    float const caretW = caret ? metrics::iconTextGap() + toolbarCaretWidth() : 0.0f;
+    return toolbarPadX() * 2.0f + ImGui::CalcTextSize(label).x + caretW;
+}
+
+unsigned int firstCodepoint(char const* text) {
+    auto const* s = reinterpret_cast<unsigned char const*>(text);
+    if (s[0] < 0x80) return s[0];
+    if ((s[0] & 0xe0) == 0xc0) return ((s[0] & 0x1fu) << 6) | (s[1] & 0x3fu);
+    if ((s[0] & 0xf0) == 0xe0) return ((s[0] & 0x0fu) << 12) | ((s[1] & 0x3fu) << 6) | (s[2] & 0x3fu);
+    return ((s[0] & 0x07u) << 18) | ((s[1] & 0x3fu) << 12) | ((s[2] & 0x3fu) << 6) | (s[3] & 0x3fu);
+}
+
+void drawToolbarIcon(ImDrawList* drawList, ToolbarIcon const& icon, ImVec2 const& centre, ImU32 color) {
+    float const size = metrics::icon();
+    if (!icon.glyph) {
+        // Vector marks fill less of their box than the glyphs do; this ratio keeps both at one ink height.
+        widgets::drawVectorIcon(
+            drawList,
+            centre,
+            size * metrics::iconButton() / metrics::iconGlyph(),
+            color,
+            icon.vector
+        );
+        return;
+    }
+    ImFont* const      font  = ImGui::GetFont();
+    ImFontGlyph const* glyph = nullptr;
+    if (ImFontBaked* baked = font->GetFontBaked(size)) {
+        glyph = baked->FindGlyphNoFallback(static_cast<ImWchar>(firstCodepoint(icon.glyph)));
+    }
+    ImVec2 position{centre.x - size * 0.5f, centre.y - size * 0.5f};
+    if (glyph) {
+        position = {
+            std::floor(centre.x - (glyph->X0 + glyph->X1) * 0.5f + 0.5f),
+            std::floor(centre.y - (glyph->Y0 + glyph->Y1) * 0.5f + 0.5f)
+        };
+    }
+    drawList->AddText(font, size, position, color, icon.glyph);
+}
+
+struct ToolbarItem {
+    ImVec2 min;
+    ImVec2 max;
+    bool   clicked;
+    bool   hovered;
+};
+
+// `boxed` items keep an input-style fill at rest, like a combo; the rest only light up on hover.
+ToolbarItem toolbarItem(char const* id, float width, bool enabled, bool active, bool boxed) {
+    ToolbarItem item{};
+    item.min = ImGui::GetCursorScreenPos();
+    item.max = {item.min.x + width, item.min.y + metrics::control()};
+
+    ImGui::BeginDisabled(!enabled);
+    item.clicked    = ImGui::InvisibleButton(id, {width, metrics::control()});
+    item.hovered    = enabled && ImGui::IsItemHovered();
+    bool const held = enabled && ImGui::IsItemActive();
+    ImGui::EndDisabled();
+
+    ImU32 fill   = IM_COL32(0, 0, 0, 0);
+    ImU32 border = IM_COL32(0, 0, 0, 0);
+    if (boxed) {
+        fill   = held ? theme::kInputBgActive : item.hovered ? theme::kInputBgHover : theme::kInputBg;
+        border = (held || item.hovered) ? theme::kButtonBorder : theme::kFineDivider;
+    } else if (active) {
+        fill   = held ? theme::kAccent : theme::withAlpha(theme::kAccent, item.hovered ? 0x70 : 0x48);
+        border = (held || item.hovered) ? theme::kButtonPrimaryBorder : theme::withAlpha(theme::kAccent, 0x98);
+    } else if (held || item.hovered) {
+        fill   = held ? theme::kButtonActive : theme::withAlpha(theme::kButtonHover, 0xb0);
+        border = theme::kButtonBorder;
+    }
+
+    float const rounding = theme::kButtonRounding * metrics::scale();
+    auto*       drawList = ImGui::GetWindowDrawList();
+    if ((fill & IM_COL32_A_MASK) != 0) drawList->AddRectFilled(item.min, item.max, fill, rounding);
+    if ((border & IM_COL32_A_MASK) != 0) drawList->AddRect(item.min, item.max, border, rounding, 0, 1.0f);
+    return item;
+}
+
+// Icon-only when `label` is null, otherwise icon and text; disabled buttons stay in place at 40%.
+bool toolbarButton(
+    char const*        id,
+    ToolbarIcon const& icon,
+    char const*        label,
+    char const*        tooltip,
+    bool               enabled,
+    bool               active = false
+) {
+    ToolbarItem const item      = toolbarItem(id, toolbarButtonWidth(label), enabled, active, false);
+    bool const        lit       = item.hovered || active;
+    ImU32             iconColor = lit ? theme::kIconHighlight : theme::kIconInactive;
+    ImU32             textColor = lit ? theme::kIconHighlight : theme::kText;
+    if (!enabled) {
+        iconColor = theme::withAlpha(theme::kIconInactive, kToolbarDisabledAlpha);
+        textColor = theme::withAlpha(theme::kText, kToolbarDisabledAlpha);
+    }
+
+    auto*       drawList = ImGui::GetWindowDrawList();
+    float const centreY  = (item.min.y + item.max.y) * 0.5f;
+    if (label) {
+        float const iconX = item.min.x + toolbarPadX() + metrics::icon() * 0.5f;
+        drawToolbarIcon(drawList, icon, {iconX, centreY}, iconColor);
+        drawList->AddText(
+            {iconX + metrics::icon() * 0.5f + metrics::iconTextGap(), widgets::textYForCentre(centreY, label)},
+            textColor,
+            label
+        );
+    } else {
+        drawToolbarIcon(drawList, icon, {(item.min.x + item.max.x) * 0.5f, centreY}, iconColor);
+    }
+    widgets::itemTooltip(tooltip);
+    return item.clicked;
+}
+
+// Text chip for readouts such as the speed and zoom; a disabled readout stays legible in the dim text colour.
+bool toolbarChip(char const* id, char const* label, float width, char const* tooltip, bool enabled, bool caret) {
+    ToolbarItem const item      = toolbarItem(id, width, enabled, false, caret);
+    ImU32 const       textColor = !enabled ? theme::kTextDim : item.hovered ? theme::kIconHighlight : theme::kText;
+    auto*             drawList  = ImGui::GetWindowDrawList();
+    float const       centreY   = (item.min.y + item.max.y) * 0.5f;
+    float const       textW     = ImGui::CalcTextSize(label).x;
+    float const       caretW    = caret ? metrics::iconTextGap() + toolbarCaretWidth() : 0.0f;
+    float const       textX = caret ? item.min.x + toolbarPadX() : std::round((item.min.x + item.max.x - textW) * 0.5f);
+    drawList->AddText({textX, widgets::textYForCentre(centreY, label)}, textColor, label);
+
+    if (caret) {
+        ImU32 const  caretColor = item.hovered ? theme::kIconHighlight : theme::kIconInactive;
+        float const  height     = metrics::control();
+        float const  stroke     = std::max(1.5f, height * 0.045f);
+        float const  w          = height * 0.11f;
+        ImVec2 const c{textX + textW + caretW - toolbarCaretWidth() * 0.5f, centreY};
+        drawList->AddLine({c.x - w, c.y - w * 0.5f}, {c.x, c.y + w * 0.5f}, caretColor, stroke);
+        drawList->AddLine({c.x, c.y + w * 0.5f}, {c.x + w, c.y - w * 0.5f}, caretColor, stroke);
+    }
+    widgets::itemTooltip(tooltip);
+    return item.clicked;
+}
+
+} // namespace
+
+float TimelinePanel::drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick, bool showTotal) {
     float const       scale    = metrics::scale();
     float const       x        = metrics::gutter() + 2.0f * scale;
     std::string const curStr   = formatTick(displayTick);
-    std::string const totalStr = "  /  " + formatTick(ctx.state.totalTicks);
+    std::string const totalStr = showTotal ? "  /  " + formatTick(ctx.state.totalTicks) : std::string{};
     float const       curW     = ImGui::CalcTextSize(curStr.c_str()).x;
-    float const       totalW   = ImGui::CalcTextSize(totalStr.c_str()).x;
+    float const       totalW   = showTotal ? ImGui::CalcTextSize(totalStr.c_str()).x : 0.0f;
     ImVec2 const      childPos = ImGui::GetWindowPos();
     float const       textY    = widgets::textYForCentre(childPos.y + height * 0.5f, curStr.c_str());
     auto*             drawList = ImGui::GetWindowDrawList();
     drawList->AddText({childPos.x + x, textY}, IM_COL32(0xf6, 0xb8, 0x4c, 0xff), curStr.c_str());
-    drawList->AddText({childPos.x + x + curW, textY}, theme::kTextDim, totalStr.c_str());
+    if (showTotal) drawList->AddText({childPos.x + x + curW, textY}, theme::kTextDim, totalStr.c_str());
     return x + curW + totalW;
 }
 
-float TimelinePanel::drawTransportGroup(
-    PanelContext const& ctx,
-    float               height,
-    float               width,
-    float               minStartX,
-    float               maxRightX,
-    float               fallbackRightX
-) {
-    auto const& state   = ctx.state;
-    float const scale   = metrics::scale();
-    float const unit    = metrics::iconButton();
-    float const rowY    = std::max(0.0f, (height - unit) * 0.5f);
-    float const divGap  = metrics::gutter();
-    float const chipGap = metrics::gutter();
+void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, float startX, float ioStartX) {
+    auto const& state = ctx.state;
+    float const unit  = metrics::control();
+    float const rowY  = std::max(0.0f, std::round((height - unit) * 0.5f));
+    float const gap   = kToolbarButtonGap;
     char        speedLabel[24]{};
     std::snprintf(speedLabel, sizeof(speedLabel), "%.2fx", state.playbackSpeed);
 
-    int const   total          = std::max(0, state.totalTicks);
-    int const   currentTick    = std::clamp(mPendingSeekTick >= 0 ? mPendingSeekTick : state.currentTick, 0, total);
-    bool const  canStepBack    = total > 0 && currentTick > 0;
-    bool const  canStepForward = total > 0 && currentTick < total;
-    int const   exportIn       = ctx.commands.exportStartTick();
-    int const   exportOut      = ctx.commands.exportEndTick();
-    bool const  hasIn          = total > 0 && exportIn > 0 && (exportOut < 0 || exportIn < exportOut);
-    bool const  hasOut     = total > 0 && exportOut >= 0 && exportOut < total && (exportIn < 0 || exportOut > exportIn);
-    bool const  ranged     = hasIn || hasOut;
-    float const speedWidth = widgets::dropdownChipWidth(speedLabel);
-    float const ioBtnW         = std::round(unit * 0.78f);
-    float const ioGap          = std::max(2.0f, std::round(2.0f * scale));
-    float const ioGroupW   = ioBtnW * 2.0f + ioGap;
-    float const groupWidth =
-        unit * 5.0f + 4.0f + divGap * 2.0f + 1.0f + speedWidth + chipGap + unit + divGap * 2.0f + 1.0f + ioGroupW;
-    float const idealStartX       = (width - groupWidth) * 0.5f;
-    float const maxStartX         = maxRightX - groupWidth;
-    float const fallbackMaxStartX = fallbackRightX - groupWidth;
-    float const startX            = maxStartX >= minStartX ? std::clamp(idealStartX, minStartX, maxStartX)
-                                  : fallbackMaxStartX >= minStartX ? std::clamp(idealStartX, minStartX, fallbackMaxStartX)
-                                                                   : minStartX;
+    int const  total          = std::max(0, state.totalTicks);
+    int const  currentTick    = std::clamp(mPendingSeekTick >= 0 ? mPendingSeekTick : state.currentTick, 0, total);
+    bool const canStepBack    = total > 0 && currentTick > 0;
+    bool const canStepForward = total > 0 && currentTick < total;
+    int const  exportIn       = ctx.commands.exportStartTick();
+    int const  exportOut      = ctx.commands.exportEndTick();
+    bool const hasIn          = total > 0 && exportIn > 0 && (exportOut < 0 || exportIn < exportOut);
+    bool const hasOut = total > 0 && exportOut >= 0 && exportOut < total && (exportIn < 0 || exportOut > exportIn);
+    bool const ranged = hasIn || hasOut;
 
-    ImGui::SetCursorPos({startX, rowY});
     using widgets::VectorIcon;
-    if (widgets::vectorIconButton(
+    ImGui::SetCursorPos({startX, rowY});
+    if (toolbarButton(
             "transport-start",
-            VectorIcon::SkipStart,
+            {nullptr, VectorIcon::SkipStart},
+            nullptr,
             "playback.refactorEditor.timeline.skipToStart"_tr().c_str(),
-            false,
             canStepBack
         ))
         seekSmartEdge(ctx, false);
-    ImGui::SameLine(0.0f, 1.0f);
-    if (widgets::vectorIconButton(
+    ImGui::SameLine(0.0f, gap);
+    if (toolbarButton(
             "transport-prev",
-            VectorIcon::StepBack,
+            {nullptr, VectorIcon::StepBack},
+            nullptr,
             "playback.refactorEditor.timeline.previousTick"_tr().c_str(),
-            false,
             canStepBack
         ))
         seekRelative(ctx, -1);
-    ImGui::SameLine(0.0f, 1.0f);
-    if (widgets::vectorIconButton(
+    ImGui::SameLine(0.0f, gap);
+    if (toolbarButton(
             "transport-play",
-            state.paused ? VectorIcon::Play : VectorIcon::Pause,
+            {nullptr, state.paused ? VectorIcon::Play : VectorIcon::Pause},
+            nullptr,
             (state.paused ? "playback.refactorEditor.timeline.play"_tr()
                           : "playback.refactorEditor.timeline.pause"_tr())
                 .c_str(),
-            false,
             total > 0
         )) {
         flushDebouncedSeek(ctx);
         ctx.submitAction({EditorActionType::TogglePause});
     }
-    ImGui::SameLine(0.0f, 1.0f);
-    if (widgets::vectorIconButton(
+    ImGui::SameLine(0.0f, gap);
+    if (toolbarButton(
             "transport-next",
-            VectorIcon::StepForward,
+            {nullptr, VectorIcon::StepForward},
+            nullptr,
             "playback.refactorEditor.timeline.nextTick"_tr().c_str(),
-            false,
             canStepForward
         ))
         seekRelative(ctx, 1);
-    ImGui::SameLine(0.0f, 1.0f);
-    if (widgets::vectorIconButton(
+    ImGui::SameLine(0.0f, gap);
+    if (toolbarButton(
             "transport-end",
-            VectorIcon::SkipEnd,
+            {nullptr, VectorIcon::SkipEnd},
+            nullptr,
             "playback.refactorEditor.timeline.skipToEnd"_tr().c_str(),
-            false,
             canStepForward
         ))
         seekSmartEdge(ctx, true);
 
-    ImVec2 const childPos = ImGui::GetWindowPos();
-    float const  divX     = childPos.x + startX + unit * 5.0f + 4.0f + divGap;
-    widgets::toolbarDivider(ImGui::GetWindowDrawList(), divX, childPos.y, height);
-
-    ImGui::SameLine(0.0f, divGap * 2.0f + 1.0f);
-    if (widgets::dropdownChip(
+    ImGui::SameLine(0.0f, metrics::gutter());
+    if (toolbarChip(
             "transport-speed",
             speedLabel,
-            "playback.refactorEditor.timeline.speedTooltip"_tr().c_str()
+            toolbarChipWidth(speedLabel, true),
+            "playback.refactorEditor.timeline.speedTooltip"_tr().c_str(),
+            true,
+            true
         )) {
         widgets::openAnchoredPopup("##transport-speed-menu");
     }
@@ -1975,23 +2114,6 @@ float TimelinePanel::drawTransportGroup(
         widgets::endAnchoredPopup();
     }
 
-    bool const maximized = ctx.commands.isViewportMaximized();
-    ImGui::SameLine(0.0f, chipGap);
-    if (widgets::vectorIconButton(
-            "transport-maximize",
-            maximized ? VectorIcon::Restore : VectorIcon::Maximize,
-            (maximized ? "playback.refactorEditor.timeline.restore"_tr()
-                       : "playback.refactorEditor.timeline.maximize"_tr())
-                .c_str(),
-            maximized
-        )) {
-        ctx.commands.toggleViewportMaximized();
-    }
-
-    float const div2X =
-        childPos.x + startX + unit * 5.0f + 4.0f + divGap * 2.0f + 1.0f + speedWidth + chipGap + unit + divGap;
-    widgets::toolbarDivider(ImGui::GetWindowDrawList(), div2X, childPos.y, height);
-
     std::string inTooltip = "playback.refactorEditor.timeline.setInPoint"_tr() + " ("
                           + input::KeyMap::displayString(input::EditorKeybind::MarkExportIn) + ")";
     if (hasIn) {
@@ -2006,72 +2128,24 @@ float TimelinePanel::drawTransportGroup(
     }
     outTooltip += "\n" + "playback.refactorEditor.timeline.ioButtonHint"_tr();
 
-    ImGui::SameLine(0.0f, divGap * 2.0f + 1.0f);
-    {
-        auto*        ioDrawList = ImGui::GetWindowDrawList();
-        ImVec2 const ioOrigin   = ImGui::GetCursorScreenPos();
-        float const  rounding   = theme::kButtonRounding * scale;
-
-        auto const drawIoButton = [&](char const* id, ImVec2 const btnOrigin, VectorIcon icon, char const* tooltip) {
-            ImVec2 const btnMax{btnOrigin.x + ioBtnW, btnOrigin.y + unit};
-            ImGui::SetCursorScreenPos(btnOrigin);
-            ImGui::BeginDisabled(total <= 0);
-            bool const clicked = ImGui::InvisibleButton(id, {ioBtnW, unit});
-            bool const hovered = total > 0 && ImGui::IsItemHovered();
-            bool const held    = total > 0 && ImGui::IsItemActive();
-            ImGui::EndDisabled();
-
-            if (held || hovered) {
-                ImU32 const fill = held ? theme::kButtonActive : theme::withAlpha(theme::kButtonHover, 0xb0);
-                ioDrawList->AddRectFilled(btnOrigin, btnMax, fill, rounding, ImDrawFlags_RoundCornersAll);
-                ioDrawList
-                    ->AddRect(btnOrigin, btnMax, theme::kButtonBorder, rounding, ImDrawFlags_RoundCornersAll, 1.0f);
-            }
-
-            ImU32 const iconColor =
-                total <= 0 ? theme::kTextDim : (hovered ? theme::kIconHighlight : theme::kIconInactive);
-            widgets::drawVectorIcon(
-                ioDrawList,
-                {btnOrigin.x + ioBtnW * 0.5f, btnOrigin.y + unit * 0.5f},
-                unit * 0.84f,
-                iconColor,
-                icon
-            );
-            widgets::itemTooltip(tooltip);
-            return clicked;
-        };
-
-        if (drawIoButton("transport-mark-in", ioOrigin, VectorIcon::MarkIn, inTooltip.c_str())) {
-            if (ImGui::GetIO().KeyShift) {
-                seekTo(
-                    ctx,
-                    state::editing::TimelineNavigation::resolveExportPointTick(total, exportIn, exportOut, false)
-                );
-            } else {
-                ctx.commands.markExportPoint(true);
-            }
+    ImGui::SetCursorPos({ioStartX, rowY});
+    if (toolbarButton("transport-mark-in", {nullptr, VectorIcon::MarkIn}, nullptr, inTooltip.c_str(), total > 0)) {
+        if (ImGui::GetIO().KeyShift) {
+            seekTo(ctx, state::editing::TimelineNavigation::resolveExportPointTick(total, exportIn, exportOut, false));
+        } else {
+            ctx.commands.markExportPoint(true);
         }
-        if (total > 0 && ImGui::IsItemClicked(ImGuiMouseButton_Right))
-            widgets::openAnchoredPopup("##transport-io-menu");
-
-        if (drawIoButton(
-                "transport-mark-out",
-                {ioOrigin.x + ioBtnW + ioGap, ioOrigin.y},
-                VectorIcon::MarkOut,
-                outTooltip.c_str()
-            )) {
-            if (ImGui::GetIO().KeyShift) {
-                seekTo(
-                    ctx,
-                    state::editing::TimelineNavigation::resolveExportPointTick(total, exportIn, exportOut, true)
-                );
-            } else {
-                ctx.commands.markExportPoint(false);
-            }
-        }
-        if (total > 0 && ImGui::IsItemClicked(ImGuiMouseButton_Right))
-            widgets::openAnchoredPopup("##transport-io-menu");
     }
+    if (total > 0 && ImGui::IsItemClicked(ImGuiMouseButton_Right)) widgets::openAnchoredPopup("##transport-io-menu");
+    ImGui::SameLine(0.0f, gap);
+    if (toolbarButton("transport-mark-out", {nullptr, VectorIcon::MarkOut}, nullptr, outTooltip.c_str(), total > 0)) {
+        if (ImGui::GetIO().KeyShift) {
+            seekTo(ctx, state::editing::TimelineNavigation::resolveExportPointTick(total, exportIn, exportOut, true));
+        } else {
+            ctx.commands.markExportPoint(false);
+        }
+    }
+    if (total > 0 && ImGui::IsItemClicked(ImGuiMouseButton_Right)) widgets::openAnchoredPopup("##transport-io-menu");
 
     if (widgets::beginAnchoredPopup("##transport-io-menu")) {
         if (ImGui::MenuItem(
@@ -2118,8 +2192,6 @@ float TimelinePanel::drawTransportGroup(
         }
         widgets::endAnchoredPopup();
     }
-
-    return startX;
 }
 
 void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, int displayTick) {
@@ -2132,124 +2204,162 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
     ImGui::SetCursorScreenPos(layout.fullMin);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGui::BeginChild("##TimelineTitle", {width, height}, false, ImGuiWindowFlags_NoScrollbar);
-    bool const  exportActive  = exporting::isExportActive(ctx.state.exportStatus.state);
-    float const timeRight     = drawTimecodeReadout(ctx, height, displayTick);
-    float const unit          = metrics::iconButton();
-    float const rowY          = std::max(0.0f, (height - unit) * 0.5f);
-    float const divGap        = metrics::gutter();
-    float const clusterGap    = 2.0f;
-    float const rightClusterW = unit * 2.0f + clusterGap;
-    float const rightClusterX = std::max(0.0f, width - rightClusterW - metrics::gutter());
-    float const rightDivX     = rightClusterX - divGap - 1.0f;
-    float const clusterW      = unit * 4.0f + clusterGap * 3.0f;
-    float const clusterX      = rightDivX - divGap - clusterW;
-    float const midDivX       = clusterX - divGap - 1.0f;
-    float const historyW      = unit * 2.0f + clusterGap;
-    float const historyX      = midDivX - divGap - historyW;
-    float const leftDivX      = historyX - divGap - 1.0f;
+    bool const  exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
+    float const unit         = metrics::control();
+    float const rowY         = std::max(0.0f, std::round((height - unit) * 0.5f));
+    float const gap          = kToolbarButtonGap;
+    float const divGap       = metrics::gutter();
+    float const separatorW   = divGap * 2.0f + 1.0f;
 
-    drawTransportGroup(
-        ctx,
-        height,
-        width,
-        timeRight + metrics::gutter() * 2.0f,
-        leftDivX - metrics::gutter(),
-        rightClusterX - metrics::gutter()
-    );
-    float const transportRight = ImGui::GetItemRectMax().x - layout.fullMin.x;
-    auto*       childDrawList  = ImGui::GetWindowDrawList();
+    char speedLabel[24]{};
+    std::snprintf(speedLabel, sizeof(speedLabel), "%.2fx", ctx.state.playbackSpeed);
+    char zoomLabel[16]{};
+    std::snprintf(zoomLabel, sizeof(zoomLabel), "%d%%", static_cast<int>(std::round(mZoomScale * 100.0f)));
+    char widestZoomLabel[16]{};
+    std::snprintf(widestZoomLabel, sizeof(widestZoomLabel), "%d%%", static_cast<int>(kMaxZoomScale * 100.0f));
+    std::string const splitLabel    = "playback.refactorEditor.timeline.splitLabel"_tr();
+    std::string const keyframeLabel = "playback.refactorEditor.timeline.keyframeLabel"_tr();
+    std::string const markerLabel   = "playback.refactorEditor.timeline.markerLabel"_tr();
+    std::string const deleteLabel   = "playback.refactorEditor.timeline.deleteLabel"_tr();
 
-    if (leftDivX >= transportRight + metrics::gutter()) {
-        widgets::toolbarDivider(childDrawList, layout.fullMin.x + leftDivX, layout.fullMin.y, height);
+    // Widths come first so the row can give up space in order: the gap between the halves, then the edit
+    // labels, then the total duration. Text is never shrunk or cut.
+    float const timecodeW =
+        metrics::gutter() + 2.0f * metrics::scale() + ImGui::CalcTextSize(formatTick(displayTick).c_str()).x;
+    float const totalW        = ImGui::CalcTextSize(("  /  " + formatTick(ctx.state.totalTicks)).c_str()).x;
+    float const playW         = unit * 5.0f + gap * 4.0f + metrics::gutter() + toolbarChipWidth(speedLabel, true);
+    float const ioW           = unit * 2.0f + gap;
+    float const historyW      = unit * 2.0f + gap;
+    float const editLabelledW = toolbarButtonWidth(splitLabel.c_str()) + toolbarButtonWidth(keyframeLabel.c_str())
+                              + toolbarButtonWidth(markerLabel.c_str()) + toolbarButtonWidth(deleteLabel.c_str())
+                              + gap * 3.0f;
+    float const editIconW   = unit * 4.0f + gap * 3.0f;
+    float const zoomW       = toolbarChipWidth(widestZoomLabel, false);
+    float const utilW       = unit + gap + zoomW;
+    float const rightFixedW = historyW + separatorW * 2.0f + utilW + metrics::gutter();
+    float const minMiddleW  = separatorW;
+    auto const  leftWidth   = [&](bool withTotal) {
+        return timecodeW + (withTotal ? totalW : 0.0f) + separatorW + playW + separatorW + ioW;
+    };
+    bool const  editLabels = leftWidth(true) + minMiddleW + rightFixedW + editLabelledW <= width;
+    bool const  showTotal  = editLabels || leftWidth(true) + minMiddleW + rightFixedW + editIconW <= width;
+    float const editW      = editLabels ? editLabelledW : editIconW;
+    float const leftW      = leftWidth(showTotal);
+    // Below the full icon-only width the right half starts after the left one and the child clips it.
+    float const rightX = std::max(leftW + minMiddleW, width - rightFixedW - editW);
+    bool const  packed = rightX - leftW < metrics::gutter() * 4.0f;
 
-        std::string const undoTooltip =
-            ((ctx.state.canUndo && !ctx.state.undoLabel.empty())
-                 ? "playback.refactorEditor.menu.undoAction"_tr(translateHistoryLabel(ctx.state.undoLabel))
-                 : "playback.refactorEditor.menu.undo"_tr())
-            + " (" + input::KeyMap::displayString(input::EditorKeybind::Undo) + ")";
-        std::string const redoTooltip =
-            ((ctx.state.canRedo && !ctx.state.redoLabel.empty())
-                 ? "playback.refactorEditor.menu.redoAction"_tr(translateHistoryLabel(ctx.state.redoLabel))
-                 : "playback.refactorEditor.menu.redo"_tr())
-            + " (" + input::KeyMap::displayString(input::EditorKeybind::Redo) + ")";
+    auto*      childDrawList = ImGui::GetWindowDrawList();
+    auto const separator     = [&](float x) {
+        widgets::toolbarDivider(childDrawList, layout.fullMin.x + std::round(x), layout.fullMin.y, height);
+    };
+    float const timeRight = drawTimecodeReadout(ctx, height, displayTick, showTotal);
+    float const playX     = timeRight + separatorW;
+    float const ioX       = playX + playW + separatorW;
+    separator(timeRight + divGap);
+    separator(playX + playW + divGap);
+    drawTransportGroup(ctx, height, playX, ioX);
+    if (packed) separator((leftW + rightX) * 0.5f);
 
-        ImGui::SetCursorPos({historyX, rowY});
-        if (iconButton("timeline-undo", ICON_UNDO, undoTooltip.c_str(), ctx.state.canUndo && !exportActive)) {
-            ctx.commands.undo();
-        }
-        ImGui::SameLine(0.0f, clusterGap);
-        if (iconButton("timeline-redo", ICON_REDO, redoTooltip.c_str(), ctx.state.canRedo && !exportActive)) {
-            ctx.commands.redo();
-        }
+    std::string const undoTooltip =
+        ((ctx.state.canUndo && !ctx.state.undoLabel.empty())
+             ? "playback.refactorEditor.menu.undoAction"_tr(translateHistoryLabel(ctx.state.undoLabel))
+             : "playback.refactorEditor.menu.undo"_tr())
+        + " (" + input::KeyMap::displayString(input::EditorKeybind::Undo) + ")";
+    std::string const redoTooltip =
+        ((ctx.state.canRedo && !ctx.state.redoLabel.empty())
+             ? "playback.refactorEditor.menu.redoAction"_tr(translateHistoryLabel(ctx.state.redoLabel))
+             : "playback.refactorEditor.menu.redo"_tr())
+        + " (" + input::KeyMap::displayString(input::EditorKeybind::Redo) + ")";
 
-        widgets::toolbarDivider(childDrawList, layout.fullMin.x + midDivX, layout.fullMin.y, height);
-
-        int const playheadTick = std::clamp(
-            mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
-            0,
-            std::max(0, ctx.state.totalTicks)
-        );
-        auto const markerExistsAt = [&](int tick) {
-            return ctx.state.project && std::ranges::any_of(ctx.state.project->markers, [tick](auto const& marker) {
-                       return marker.tick == tick;
-                   });
-        };
-
-        ImGui::SetCursorPos({clusterX, rowY});
-        if (iconButton(
-                "timeline-split-clip",
-                ICON_SPLIT,
-                "playback.refactorEditor.timeline.splitClip"_tr().c_str(),
-                !exportActive && canSplitClipAtPlayhead(ctx)
-            )) {
-            (void)splitClipAtPlayhead(ctx);
-        }
-        ImGui::SameLine(0.0f, clusterGap);
-        if (iconButton(
-                "timeline-add-keyframe",
-                ICON_ADD_KEYFRAME,
-                "playback.refactorEditor.timeline.addKeyframe"_tr().c_str(),
-                canAddKeyframeAtPlayhead(ctx)
-            )) {
-            (void)addKeyframeAtPlayhead(ctx);
-        }
-        ImGui::SameLine(0.0f, clusterGap);
-        if (iconButton(
-                "timeline-add-marker",
-                ICON_ADD_MARKER,
-                "playback.refactorEditor.timeline.addMarker"_tr().c_str(),
-                !exportActive && ctx.state.project != nullptr && !markerExistsAt(playheadTick)
-            )) {
-            (void)addMarkerAtPlayhead(ctx);
-        }
-        ImGui::SameLine(0.0f, clusterGap);
-        if (iconButton(
-                "timeline-delete",
-                ICON_TRASH,
-                "playback.refactorEditor.timeline.deleteSelection"_tr().c_str(),
-                canDeleteSelection(ctx)
-            )) {
-            (void)deleteSelection(ctx);
-        }
-        widgets::toolbarDivider(childDrawList, layout.fullMin.x + rightDivX, layout.fullMin.y, height);
+    ImGui::SetCursorPos({rightX, rowY});
+    if (toolbarButton("timeline-undo", {ICON_UNDO}, nullptr, undoTooltip.c_str(), ctx.state.canUndo && !exportActive)) {
+        ctx.commands.undo();
+    }
+    ImGui::SameLine(0.0f, gap);
+    if (toolbarButton("timeline-redo", {ICON_REDO}, nullptr, redoTooltip.c_str(), ctx.state.canRedo && !exportActive)) {
+        ctx.commands.redo();
     }
 
-    // Zooming lives on the range bar handles now; only snap and reset-to-fit stay in the right utility pair.
-    ImGui::SetCursorPos({rightClusterX, rowY});
-    if (widgets::vectorIconButton(
+    float const editX = rightX + historyW + separatorW;
+    separator(rightX + historyW + divGap);
+
+    int const playheadTick = std::clamp(
+        mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
+        0,
+        std::max(0, ctx.state.totalTicks)
+    );
+    auto const markerExistsAt = [&](int tick) {
+        return ctx.state.project && std::ranges::any_of(ctx.state.project->markers, [tick](auto const& marker) {
+                   return marker.tick == tick;
+               });
+    };
+    auto const editText = [&](std::string const& label) { return editLabels ? label.c_str() : nullptr; };
+
+    ImGui::SetCursorPos({editX, rowY});
+    if (toolbarButton(
+            "timeline-split-clip",
+            {ICON_SPLIT},
+            editText(splitLabel),
+            "playback.refactorEditor.timeline.splitClip"_tr().c_str(),
+            !exportActive && canSplitClipAtPlayhead(ctx)
+        )) {
+        (void)splitClipAtPlayhead(ctx);
+    }
+    ImGui::SameLine(0.0f, gap);
+    if (toolbarButton(
+            "timeline-add-keyframe",
+            {ICON_ADD_KEYFRAME},
+            editText(keyframeLabel),
+            "playback.refactorEditor.timeline.addKeyframe"_tr().c_str(),
+            canAddKeyframeAtPlayhead(ctx)
+        )) {
+        (void)addKeyframeAtPlayhead(ctx);
+    }
+    ImGui::SameLine(0.0f, gap);
+    if (toolbarButton(
+            "timeline-add-marker",
+            {ICON_ADD_MARKER},
+            editText(markerLabel),
+            "playback.refactorEditor.timeline.addMarker"_tr().c_str(),
+            !exportActive && ctx.state.project != nullptr && !markerExistsAt(playheadTick)
+        )) {
+        (void)addMarkerAtPlayhead(ctx);
+    }
+    ImGui::SameLine(0.0f, gap);
+    if (toolbarButton(
+            "timeline-delete",
+            {ICON_TRASH},
+            editText(deleteLabel),
+            "playback.refactorEditor.timeline.deleteSelection"_tr().c_str(),
+            canDeleteSelection(ctx)
+        )) {
+        (void)deleteSelection(ctx);
+    }
+
+    float const utilX = editX + editW + separatorW;
+    separator(editX + editW + divGap);
+
+    ImGui::SetCursorPos({utilX, rowY});
+    if (toolbarButton(
             "timeline-snap",
-            widgets::VectorIcon::SnapMagnet,
+            {nullptr, widgets::VectorIcon::SnapMagnet},
+            nullptr,
             "playback.refactorEditor.timeline.snapTooltip"_tr().c_str(),
+            true,
             mSnapEnabled
         )) {
         ctx.commands.setSnapEnabled(!mSnapEnabled);
     }
-    ImGui::SameLine(0.0f, clusterGap);
-    if (iconButton(
+    // The zoom readout doubles as the reset: clicking it fits the whole recording again.
+    ImGui::SameLine(0.0f, gap);
+    if (toolbarChip(
             "timeline-zoom-reset",
-            ICON_RESET,
+            zoomLabel,
+            zoomW,
             "playback.refactorEditor.timeline.zoomReset"_tr().c_str(),
-            mZoomScale > kMinZoomScale + 0.001f || mScrollX > 0.5f
+            mZoomScale > kMinZoomScale + 0.001f || mScrollX > 0.5f,
+            false
         ))
         resetZoom();
     ImGui::EndChild();
@@ -5409,7 +5519,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
     Layout      layout;
     layout.fullMin        = fullMin;
     layout.fullMax        = {fullMin.x + available.x, fullMin.y + available.y};
-    layout.titleBottom    = fullMin.y + metrics::toolbarRow();
+    layout.titleBottom    = fullMin.y + metrics::controlRow();
     layout.sceneTabBottom = layout.titleBottom + metrics::sceneTabRow();
     layout.rulerTop       = layout.sceneTabBottom;
     layout.headerHeight   = metrics::ruler();
