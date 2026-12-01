@@ -571,31 +571,11 @@ void ExportPage::settingsChanged() {
     mState.normalizeNote.show(std::move(changes), mState.settings);
 }
 
-void ExportPage::draw(PanelContext const& ctx) {
+void ExportPage::updateReadiness(PanelContext const& ctx) {
     auto const& state = ctx.state;
     if (!state.project) return;
     auto const& project = *state.project;
     auto&       s       = mState.settings;
-    // Back after another page or an export (whose progress screen replaces the editor, so this page is not drawn):
-    // restore the cards' scroll and drop the note about the last change.
-    bool const exportActive = ex::isExportActive(state.exportStatus.state);
-    bool const resumed      = mResume.update(
-        ImGui::GetFrameCount(),
-        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
-        static_cast<int>(state.exportStatus.state),
-        std::filesystem::hash_value(state.exportStatus.outputPath)
-    );
-    if (exportActive) mCardsScroll.hold();
-    if (resumed) {
-        mState.normalizeNote.clear();
-        if (!exportActive) {
-            bool const restoring = mCardsScroll.arm();
-            mLogScrollRestore    = mResume.afterExport && restoring;
-            if (mResume.afterExport && !restoring) {
-                getLogger().info("Export page cards scroll after the export: nothing to restore");
-            }
-        }
-    }
     mCaps               = ex::detectedEncoderCapabilities();
     ensureInitialized();
 
@@ -735,20 +715,30 @@ void ExportPage::draw(PanelContext const& ctx) {
         }
     }
 
-    mFrameCount    = 0;
-    mTimelineValid = !mJobs.empty();
-    for (auto const& job : mJobs) {
-        auto const* scene    = state::editing::ClipOps::findScene(project, job.sceneId);
-        auto const  compiled = scene ? ex::ExportPlanCompiler::compile(
-                                          job.settings,
-                                          state::editing::ClipOps::buildProjectForScene(project, *scene)
-                                      )
-                                     : ex::ExportPlanCompiler::compile(job.settings, project);
-        if (!compiled) {
-            mTimelineValid = false;
-            break;
+    // Compiling copies the project per scene, so it only runs again after an edit or a settings change.
+    bool const sameProject = !mCompiledProject.expired() && !mCompiledProject.owner_before(state.project)
+                          && !state.project.owner_before(mCompiledProject);
+    bool const sameJobs = std::ranges::equal(mJobs, mCompiledJobs, [](auto const& a, auto const& b) {
+        return a.sceneId == b.sceneId && a.settings == b.settings;
+    });
+    if (!sameProject || !sameJobs) {
+        mCompiledProject = state.project;
+        mCompiledJobs    = mJobs;
+        mFrameCount      = 0;
+        mTimelineValid   = !mJobs.empty();
+        for (auto const& job : mJobs) {
+            auto const* scene    = state::editing::ClipOps::findScene(project, job.sceneId);
+            auto const  compiled = scene ? ex::ExportPlanCompiler::compile(
+                                              job.settings,
+                                              state::editing::ClipOps::buildProjectForScene(project, *scene)
+                                          )
+                                         : ex::ExportPlanCompiler::compile(job.settings, project);
+            if (!compiled) {
+                mTimelineValid = false;
+                break;
+            }
+            mFrameCount += compiled.plan->frameCount;
         }
-        mFrameCount += compiled.plan->frameCount;
     }
 
     mReadiness = ex::exportReadiness(
@@ -780,6 +770,34 @@ void ExportPage::draw(PanelContext const& ctx) {
             mReadiness.issueLangKey = problem;
         }
     }
+}
+
+void ExportPage::draw(PanelContext const& ctx) {
+    auto const& state = ctx.state;
+    if (!state.project) return;
+    auto const& project = *state.project;
+    auto&       s       = mState.settings;
+    // Back after another page or an export (whose progress screen replaces the editor, so this page is not drawn):
+    // restore the cards' scroll and drop the note about the last change.
+    bool const exportActive = ex::isExportActive(state.exportStatus.state);
+    bool const resumed      = mResume.update(
+        ImGui::GetFrameCount(),
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+        static_cast<int>(state.exportStatus.state),
+        std::filesystem::hash_value(state.exportStatus.outputPath)
+    );
+    if (exportActive) mCardsScroll.hold();
+    if (resumed) {
+        mState.normalizeNote.clear();
+        if (!exportActive) {
+            bool const restoring = mCardsScroll.arm();
+            mLogScrollRestore    = mResume.afterExport && restoring;
+            if (mResume.afterExport && !restoring) {
+                getLogger().info("Export page cards scroll after the export: nothing to restore");
+            }
+        }
+    }
+    updateReadiness(ctx);
 
     // Layout: the cards scroll, the footer stays pinned under them.
     float const scale = metrics::scale();

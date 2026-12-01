@@ -5351,29 +5351,6 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
             ImU32 const zoomCol =
                 zoomHovered ? theme::kIconHighlight : (mZoomScale > 1.01f ? theme::kAccent : theme::kTextDim);
             drawList->AddText(font, hintFontSize, {zoomX, textY}, zoomCol, zoomLabel);
-
-            float const hintAvail = zoomX - metrics::gutter() - stripLeft;
-            if (hintAvail > 20.0f * uiScale) {
-                std::string const toolHint =
-                    mTool == TimelineTool::BoxSelect
-                        ? "playback.refactorEditor.timeline.toolHintBoxSelect"_tr()
-                        : (mTool == TimelineTool::Razor
-                               ? "playback.refactorEditor.timeline.toolHintRazor"_tr()
-                               : (mTool == TimelineTool::Pen ? "playback.refactorEditor.timeline.toolHintPen"_tr()
-                                                             : "playback.refactorEditor.timeline.toolHintSelect"_tr()));
-                std::string const elided = elideTextToWidth(font, hintFontSize, toolHint, hintAvail);
-                ImVec4 const      hintClip{stripLeft, barTop, zoomX - metrics::gutter(), layout.fullMax.y};
-                drawList->AddText(
-                    font,
-                    hintFontSize,
-                    {stripLeft, textY},
-                    theme::kTextDim,
-                    elided.c_str(),
-                    nullptr,
-                    0.0f,
-                    &hintClip
-                );
-            }
         }
     }
 

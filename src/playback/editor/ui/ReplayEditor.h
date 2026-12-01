@@ -83,6 +83,9 @@ public:
     [[nodiscard]] int         exportStartTick() const override;
     [[nodiscard]] int         exportEndTick() const override;
     [[nodiscard]] int         exportFps() const override { return mDetailsPanel.exportPage().fps(); }
+    [[nodiscard]] exporting::ExportReadiness const& exportReadiness() const override {
+        return mDetailsPanel.exportPage().readiness();
+    }
     void                      setExportRange(int inTick, int outTick) override;
     void                      markExportPoint(bool isIn) override;
     void                      clearExportRange() override;

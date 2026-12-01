@@ -146,6 +146,12 @@
         },
         "refactorEditor": {
             "menu": {
+                "saved": "Saved",
+                "unsaved": "Unsaved",
+                "projectFile": "Project file: {}",
+                "noProjectFile": "Not saved to a project file yet",
+                "exportBusy": "An export is running",
+                "exportTooltip": "Open the Export page ({})",
                 "file": "File",
                 "edit": "Edit",
                 "view": "View",
@@ -350,11 +356,21 @@
             },
             "status": {
                 "replay": "[Replay]",
-                "tick": "Tick {} / {}",
-                "ready": "Ready to export",
+                "readyWith": "Ready to export · {}",
                 "exportUnavailable": "Export unavailable",
-                "projectSaved": "{} saved",
-                "projectUnsaved": "{} *"
+                "selection": {
+                    "selected": "Selected {}",
+                    "keyframeOne": "{} keyframe",
+                    "keyframes": "{} keyframes",
+                    "cutOne": "{} cut",
+                    "cuts": "{} cuts",
+                    "clip": "{} clip",
+                    "audioClip": "{} audio clip",
+                    "marker": "{} marker",
+                    "transition": "{} transition",
+                    "camera": "{} camera",
+                    "track": "{} track"
+                }
             },
             "export": {
                 "presetBuiltIn1080pH264": "1080p H.264",

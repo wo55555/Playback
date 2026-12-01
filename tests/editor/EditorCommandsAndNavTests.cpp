@@ -1026,6 +1026,7 @@ void runExportPageModelTests();
 void runTimelineToolbarLayoutTests();
 void runTransparentExportTests();
 void runDownsampleShaderTests();
+void runStatusBarTextTests();
 
 void testEscapeClosesTopPopup() {
     using playback::editor::ui::widgets::escapeClosesTopPopup;
@@ -1065,6 +1066,7 @@ int main() {
     runTimelineToolbarLayoutTests();
     runTransparentExportTests();
     runDownsampleShaderTests();
+    runStatusBarTextTests();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " test(s) failed\n";
         return EXIT_FAILURE;

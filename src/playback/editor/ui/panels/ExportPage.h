@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -34,7 +35,10 @@ public:
     }
 
     [[nodiscard]] int fps() const;
-    // Last drawn summary and whether the export could start, for a status line outside the page.
+    // Brings the settings in line with the project and recomputes the summary and whether the export could start.
+    // Runs every frame whether or not the page is shown; the timeline plans are compiled again only when the
+    // project or the jobs change.
+    void                                            updateReadiness(PanelContext const& ctx);
     [[nodiscard]] exporting::ExportReadiness const& readiness() const { return mReadiness; }
     // True once after the 背景 card's link asked for the world page.
     [[nodiscard]] bool takeWorldPageRequest() { return std::exchange(mWorldPageRequested, false); }
@@ -64,6 +68,9 @@ private:
     std::vector<state::QueuedExportJob>           mJobs;
     uint64_t                                      mFrameCount{};
     bool                                          mTimelineValid{};
+    // What mFrameCount and mTimelineValid were compiled from.
+    std::weak_ptr<state::editing::model::EditorStateExt const> mCompiledProject;
+    std::vector<state::QueuedExportJob>                        mCompiledJobs;
     bool                                          mRangeOpen{true};
     bool                                          mVideoOpen{true};
     bool                                          mBackgroundOpen{true};

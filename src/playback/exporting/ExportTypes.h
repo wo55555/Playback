@@ -17,6 +17,8 @@ namespace playback::exporting {
 struct FrameRate {
     int64_t numerator{60};
     int64_t denominator{1};
+
+    bool operator==(FrameRate const&) const = default;
 };
 
 enum class ExportFormat : uint8_t { Mp4Video, PngSequence };
@@ -166,6 +168,8 @@ struct ExportSettings {
     std::vector<std::string> selectedClipIds;
     bool                     timelapse{false};
     uint32_t                 timelapseIntervalMs{1000};
+
+    bool operator==(ExportSettings const&) const = default;
 };
 
 enum class ExportError : uint8_t {

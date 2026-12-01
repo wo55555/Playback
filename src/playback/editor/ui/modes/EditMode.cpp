@@ -25,6 +25,10 @@ void EditMode::draw(PanelContext const& ctx) {
     float const kTimelineBodyMinHeight =
         metrics::sceneTabRow() + metrics::ruler() + metrics::cameraRow() * 1.5f + metrics::rangeBar();
 
+    // The status bar and the menu bar show the export readiness on every page, so it is kept current here.
+    if (!exporting::isExportActive(ctx.state.exportStatus.state))
+        editor.mDetailsPanel.exportPage().updateReadiness(ctx);
+
     ImVec2 displaySize                    = ImGui::GetIO().DisplaySize;
     float  contentHeight                  = std::max(1.0f, displaySize.y - kMenuHeight - kStatusHeight);
     float  maxDetailsRatio                = std::min(0.50f, 1.0f - kViewportMinWidth / std::max(1.0f, displaySize.x));

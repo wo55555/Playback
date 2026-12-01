@@ -2,6 +2,7 @@
 
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
+#include "playback/exporting/ExportPageModel.h"
 #include "playback/state/EditorAction.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/editing/models/SelectionModel.h"
@@ -65,6 +66,8 @@ public:
     [[nodiscard]] virtual int exportStartTick() const                 = 0;
     [[nodiscard]] virtual int exportEndTick() const                   = 0;
     [[nodiscard]] virtual int exportFps() const                       = 0;
+    // The export page's summary and whether its export could start, kept current every frame.
+    [[nodiscard]] virtual exporting::ExportReadiness const& exportReadiness() const                 = 0;
     virtual void              setExportRange(int inTick, int outTick) = 0;
     virtual void              markExportPoint(bool isIn)              = 0;
     virtual void              clearExportRange()                      = 0;
