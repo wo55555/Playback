@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace playback::editor::ui {
@@ -34,6 +35,8 @@ public:
     [[nodiscard]] int fps() const;
     // Last drawn summary and whether the export could start, for a status line outside the page.
     [[nodiscard]] exporting::ExportReadiness const& readiness() const { return mReadiness; }
+    // True once after the 背景 card's link asked for the world page.
+    [[nodiscard]] bool takeWorldPageRequest() { return std::exchange(mWorldPageRequested, false); }
 
 private:
     enum class PresetDialog : uint8_t { None, Save, Rename, Delete };
@@ -45,7 +48,7 @@ private:
     void savePresetStore();
     void drawRangeCard(PanelContext const& ctx);
     void drawVideoCard(PanelContext const& ctx);
-    void drawBackgroundCard();
+    void drawBackgroundCard(PanelContext const& ctx);
     void drawAudioCard(PanelContext const& ctx);
     void drawOutputCard();
     void drawAdvancedCard(PanelContext const& ctx);
@@ -85,6 +88,7 @@ private:
     ImVec2                                        mPresetMenuMin{};
     ImVec2                                        mPresetMenuMax{};
     int                                           mRangeDragTick{-1};
+    bool                                          mWorldPageRequested{};
 };
 
 } // namespace playback::editor::ui

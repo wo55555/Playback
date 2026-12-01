@@ -4,6 +4,7 @@
 #include "playback/exporting/ExportNormalize.h"
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/ExportTypes.h"
+#include "playback/exporting/TransparentBackground.h"
 
 #include <optional>
 #include <string>
@@ -11,9 +12,6 @@
 #include <vector>
 
 namespace playback::exporting {
-
-// Flipped once transparent capture is wired through the renderer; until then the toggle stays grayed.
-constexpr bool TransparentBackgroundAvailable = false;
 
 // How long the dim "what changed" note stays under the video card after a normalize.
 constexpr double NormalizeNoteSeconds = 4.0;
@@ -83,8 +81,14 @@ struct ExportPageState {
 void setPageFrameRate(ExportPageState& state, FrameRate rate);
 // applyPreset, then adaptToMachine when detection has finished, then normalizeSettings, and remembers the result.
 // Returns what normalizeSettings changed, for the page's normalize note.
-std::vector<NormalizeChange>
-selectExportPreset(ExportPageState& state, ExportPreset const& preset, std::optional<EncoderCapabilities> const& caps);
+// liveBlock is queryTransparentBackground() for the current view: a renderer or sky block drops the preset's
+// transparent background and notes the reason; a format block is left to adaptToMachine.
+std::vector<NormalizeChange> selectExportPreset(
+    ExportPageState&                          state,
+    ExportPreset const&                       preset,
+    std::optional<EncoderCapabilities> const& caps,
+    TransparentBackgroundBlock                liveBlock = TransparentBackgroundBlock::None
+);
 // First use in a session: selects the built-in 1080p H.264 preset. Returns what normalizeSettings changed.
 std::vector<NormalizeChange>
 initializeExportPage(ExportPageState& state, std::optional<EncoderCapabilities> const& caps);
@@ -110,7 +114,8 @@ void rebaselinePreset(ExportPageState& state, std::string id);
 [[nodiscard]] char const*
 qualityDisabledReason(ExportVideoCodec codec, std::string_view encoderName, ExportQuality quality);
 [[nodiscard]] char const* audioCodecDisabledReason(ExportContainer container, AudioCodec codec);
-[[nodiscard]] char const* transparentDisabledReason(ExportSettings const& settings);
+// Why the transparent background toggle is grayed; pass queryTransparentBackground(settings).
+[[nodiscard]] char const* transparentDisabledReason(TransparentBackgroundBlock block);
 
 // The encoder the summary and estimate describe; falls back to the software encoder while detection runs.
 [[nodiscard]] std::string

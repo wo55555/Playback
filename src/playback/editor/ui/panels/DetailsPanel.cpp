@@ -1364,6 +1364,10 @@ void DetailsPanel::draw(PanelContext const& ctx) {
             break;
         case InspectorPage::Export:
             mExportPage.draw(ctx);
+            if (mExportPage.takeWorldPageRequest()) {
+                mPage                 = InspectorPage::World;
+                mWorldEnvironmentOpen = true;
+            }
             break;
         case InspectorPage::World:
             drawWorldPage(ctx);

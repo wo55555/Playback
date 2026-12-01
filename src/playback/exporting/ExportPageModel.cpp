@@ -48,26 +48,29 @@ void setPageFrameRate(ExportPageState& state, FrameRate rate) {
     state.customFps = std::clamp(static_cast<int>(std::lround(fps)), 1, MaxExportFps);
 }
 
-std::vector<NormalizeChange>
-selectExportPreset(ExportPageState& state, ExportPreset const& preset, std::optional<EncoderCapabilities> const& caps) {
+std::vector<NormalizeChange> selectExportPreset(
+    ExportPageState&                          state,
+    ExportPreset const&                       preset,
+    std::optional<EncoderCapabilities> const& caps,
+    TransparentBackgroundBlock                liveBlock
+) {
     auto& settings = state.settings;
     applyPreset(settings, preset);
     std::vector<char const*> notes;
-    // Transparent capture is not wired up yet, so a preset asking for it loses the alpha channel like any
-    // format that cannot store it.
-    bool alphaDropped = false;
-    if (settings.transparentBackground && !TransparentBackgroundAvailable) {
+    char const*              alphaDroppedNote = nullptr;
+    if (settings.transparentBackground && liveBlock != TransparentBackgroundBlock::None
+        && liveBlock != TransparentBackgroundBlock::FormatWithoutAlpha) {
         settings.transparentBackground = false;
-        alphaDropped                   = true;
+        alphaDroppedNote               = transparentDisabledReason(liveBlock);
     }
     if (caps) {
         auto const adaptation = adaptToMachine(settings, *caps);
-        alphaDropped          = alphaDropped || adaptation.alphaDropped;
+        if (adaptation.alphaDropped && !alphaDroppedNote) alphaDroppedNote = alphaDroppedLangKey();
         if (adaptation.backend != BackendAdaptation::None) {
             notes.push_back(backendAdaptationLangKey(adaptation.backend));
         }
     }
-    if (alphaDropped) notes.push_back(alphaDroppedLangKey());
+    if (alphaDroppedNote) notes.push_back(alphaDroppedNote);
     auto changes = normalizeSettings(settings, caps ? &*caps : nullptr);
     setPageFrameRate(state, settings.frameRate);
     settings.frameRate = {
@@ -149,11 +152,18 @@ char const* audioCodecDisabledReason(ExportContainer container, AudioCodec codec
     return supportsAudio(container, codec) ? nullptr : "playback.refactorEditor.export.disabledAudioCodecContainer";
 }
 
-char const* transparentDisabledReason(ExportSettings const& settings) {
-    if (!supportsAlpha(settings.container, settings.videoCodec)) {
+char const* transparentDisabledReason(TransparentBackgroundBlock block) {
+    switch (block) {
+    case TransparentBackgroundBlock::Renderer:
+        return "playback.refactorEditor.export.disabledAlphaRenderer";
+    case TransparentBackgroundBlock::SkyInactive:
+        return "playback.refactorEditor.export.disabledAlphaSkyInactive";
+    case TransparentBackgroundBlock::FormatWithoutAlpha:
         return "playback.refactorEditor.export.disabledAlphaFormat";
+    case TransparentBackgroundBlock::None:
+        break;
     }
-    return TransparentBackgroundAvailable ? nullptr : "playback.refactorEditor.export.disabledAlphaNotYet";
+    return nullptr;
 }
 
 std::string resolvedEncoderName(ExportSettings const& settings, std::optional<EncoderCapabilities> const& caps) {

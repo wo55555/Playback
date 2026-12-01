@@ -129,16 +129,46 @@ void testQualityReasons() {
 }
 
 void testTransparentReasons() {
+    CHECK(transparentDisabledReason(TransparentBackgroundBlock::None) == nullptr);
+    CHECK(sameKey(
+        transparentDisabledReason(TransparentBackgroundBlock::Renderer),
+        "playback.refactorEditor.export.disabledAlphaRenderer"
+    ));
+    CHECK(sameKey(
+        transparentDisabledReason(TransparentBackgroundBlock::SkyInactive),
+        "playback.refactorEditor.export.disabledAlphaSkyInactive"
+    ));
+    CHECK(sameKey(
+        transparentDisabledReason(TransparentBackgroundBlock::FormatWithoutAlpha),
+        "playback.refactorEditor.export.disabledAlphaFormat"
+    ));
+
+    // The renderer wins over the format, so the page names the thing the user has to change first.
+    CHECK(sameKey(
+        transparentDisabledReason(transparentBackgroundBlock({.vanillaRenderer = false, .formatSupportsAlpha = false})),
+        "playback.refactorEditor.export.disabledAlphaRenderer"
+    ));
+    CHECK(sameKey(
+        transparentDisabledReason(transparentBackgroundBlock({.formatSupportsAlpha = false})),
+        "playback.refactorEditor.export.disabledAlphaFormat"
+    ));
+    CHECK(transparentDisabledReason(transparentBackgroundBlock({})) == nullptr);
+}
+
+void testTransparentFormatChangeTurnsOff() {
     ExportSettings settings;
+    settings.container             = ExportContainer::Mov;
+    settings.videoCodec            = ExportVideoCodec::ProRes;
+    settings.transparentBackground = true;
+    auto const caps                = softwareOnly();
+    (void)normalizeSettings(settings, &caps);
+    CHECK(settings.transparentBackground);
+
     settings.container  = ExportContainer::Mp4;
     settings.videoCodec = ExportVideoCodec::H264;
-    CHECK(sameKey(transparentDisabledReason(settings), "playback.refactorEditor.export.disabledAlphaFormat"));
-    settings.container  = ExportContainer::Mov;
-    settings.videoCodec = ExportVideoCodec::ProRes;
-    char const* const expected =
-        TransparentBackgroundAvailable ? nullptr : "playback.refactorEditor.export.disabledAlphaNotYet";
-    char const* const actual = transparentDisabledReason(settings);
-    CHECK(expected == nullptr ? actual == nullptr : sameKey(actual, expected));
+    auto const changes  = normalizeSettings(settings, &caps);
+    CHECK(!settings.transparentBackground);
+    CHECK(!changes.empty());
 }
 
 void testReadiness() {
@@ -234,11 +264,33 @@ void testPresetAdaptationNotes() {
     (void)selectExportPreset(state, builtIn("builtin.keying-prores"), softwareOnly());
     CHECK(state.preset && state.preset->id == "builtin.keying-prores");
     CHECK(state.settings.videoCodec == ExportVideoCodec::ProRes);
-    if (!TransparentBackgroundAvailable) {
-        CHECK(!state.settings.transparentBackground);
-        CHECK(hasNote(state, alphaDroppedLangKey()));
-    }
+    CHECK(state.settings.transparentBackground);
+    CHECK(!hasNote(state, alphaDroppedLangKey()));
     CHECK(!presetModified(state));
+
+    // A format block is only a property of the current settings; the preset's own format decides.
+    (void)selectExportPreset(
+        state,
+        builtIn("builtin.keying-prores"),
+        softwareOnly(),
+        TransparentBackgroundBlock::FormatWithoutAlpha
+    );
+    CHECK(state.settings.transparentBackground);
+    CHECK(state.preset->notes.empty());
+
+    (
+        void
+    )selectExportPreset(state, builtIn("builtin.keying-prores"), softwareOnly(), TransparentBackgroundBlock::Renderer);
+    CHECK(!state.settings.transparentBackground);
+    CHECK(hasNote(state, "playback.refactorEditor.export.disabledAlphaRenderer"));
+    CHECK(!hasNote(state, alphaDroppedLangKey()));
+    CHECK(!presetModified(state));
+
+    (
+        void
+    )selectExportPreset(state, builtIn("builtin.keying-prores"), std::nullopt, TransparentBackgroundBlock::SkyInactive);
+    CHECK(!state.settings.transparentBackground);
+    CHECK(hasNote(state, "playback.refactorEditor.export.disabledAlphaSkyInactive"));
 }
 
 void testPresetNamesAndOverwrite() {
@@ -288,6 +340,7 @@ void runExportPageModelTests() {
     testBackendReasons();
     testQualityReasons();
     testTransparentReasons();
+    testTransparentFormatChangeTurnsOff();
     testReadiness();
     testPresetModifiedBadge();
     testPresetFrameRates();

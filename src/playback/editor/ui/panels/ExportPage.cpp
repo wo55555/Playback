@@ -518,7 +518,10 @@ void ExportPage::draw(PanelContext const& ctx) {
     s.endTick             = hasRange ? outTick : totalTicks;
     s.frameRate           = {fps(), 1};
     s.videoCrf.reset();
-    if (!ex::TransparentBackgroundAvailable) s.transparentBackground = false;
+    if (auto const block = ex::queryTransparentBackground(s);
+        block == ex::TransparentBackgroundBlock::Renderer || block == ex::TransparentBackgroundBlock::SkyInactive) {
+        s.transparentBackground = false;
+    }
     if (!ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)) s.ssaa = 1;
 
     bool const timelapseTrackActive = keyframe::hasActiveTimelapseTrack(project);
@@ -716,7 +719,7 @@ void ExportPage::draw(PanelContext const& ctx) {
     drawPresetsCard();
     drawRangeCard(ctx);
     drawVideoCard(ctx);
-    drawBackgroundCard();
+    drawBackgroundCard(ctx);
     drawAudioCard(ctx);
     drawOutputCard();
     drawAdvancedCard(ctx);
@@ -737,7 +740,7 @@ void ExportPage::draw(PanelContext const& ctx) {
 
 void ExportPage::selectPreset(ex::ExportPreset const& preset) {
     ex::ExportPreset const copy    = preset;
-    auto                   changes = ex::selectExportPreset(mState, copy, mCaps);
+    auto changes = ex::selectExportPreset(mState, copy, mCaps, ex::queryTransparentBackground(mState.settings));
     mCustomResolution              = false;
     if (changes.empty()) return;
     mState.normalizeNote.changes = std::move(changes);
@@ -1446,11 +1449,11 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
     endCollapsibleCard();
 }
 
-void ExportPage::drawBackgroundCard() {
+void ExportPage::drawBackgroundCard(PanelContext const& ctx) {
     auto&             s     = mState.settings;
     std::string const title = "playback.refactorEditor.export.cardBackground"_tr();
     if (!beginCollapsibleCard({"##export-background", title.c_str()}, mBackgroundOpen)) return;
-    char const* const reason      = ex::transparentDisabledReason(s);
+    char const* const reason      = ex::transparentDisabledReason(ex::queryTransparentBackground(s));
     bool              transparent = s.transparentBackground;
     if (toggleRow(
             "##export-transparent",
@@ -1465,7 +1468,50 @@ void ExportPage::drawBackgroundCard() {
         widgets::itemTooltip(trKey(reason).c_str());
         drawWrappedHint(trKey(reason));
     }
-    // Sky line slot: the world page's sky setting and a link to change it there go below the toggle.
+
+    auto const& project  = *ctx.state.project;
+    bool const  solidSky = project.skyMode == playback::state::editing::model::SkyMode::Solid;
+    auto const  hexColor = [](uint32_t rgb) {
+        std::array<char, 8> buf{};
+        std::snprintf(buf.data(), buf.size(), "#%06X", static_cast<unsigned>(rgb & 0xFFFFFF));
+        return std::string(buf.data());
+    };
+    std::string const skyValue =
+        solidSky
+            ? "playback.refactorEditor.export.backgroundSkySolid"_tr(hexColor(static_cast<uint32_t>(project.skyColor)))
+            : "playback.refactorEditor.export.backgroundSkyVanilla"_tr();
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextDim);
+    ImGui::TextUnformatted("playback.refactorEditor.export.backgroundSky"_tr(skyValue).c_str());
+    ImGui::PopStyleColor();
+    if (solidSky) {
+        float const scale = metrics::scale();
+        float const lineH = ImGui::GetTextLineHeight();
+        float const size  = std::round(lineH * 0.75f);
+        int const   rgb   = project.skyColor;
+        ImGui::SameLine(0.0f, 6.0f * scale);
+        ImVec2 const pos = ImGui::GetCursorScreenPos();
+        ImVec2 const min{pos.x, pos.y + std::round((lineH - size) * 0.5f)};
+        ImVec2 const max{min.x + size, min.y + size};
+        auto* const  draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(min, max, IM_COL32((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF, 0xFF), 2.0f * scale);
+        draw->AddRect(min, max, theme::kBorder, 2.0f * scale);
+        ImGui::Dummy({size, lineH});
+    }
+    if (s.transparentBackground) {
+        uint32_t const key = ex::transparentKeyColor(solidSky, static_cast<uint32_t>(project.skyColor));
+        drawWrappedHint("playback.refactorEditor.export.backgroundKeyNote"_tr(hexColor(key)));
+    }
+    std::string const link = "playback.refactorEditor.export.backgroundEditInWorld"_tr();
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kAccent);
+    ImGui::TextUnformatted(link.c_str());
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImVec2 const min = ImGui::GetItemRectMin();
+        ImVec2 const max = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddLine({min.x, max.y}, max, theme::kAccent, 1.0f);
+    }
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) mWorldPageRequested = true;
     endCollapsibleCard();
 }
 
