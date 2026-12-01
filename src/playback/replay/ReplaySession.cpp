@@ -4984,12 +4984,13 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     );
 
     mChunkInjectionPending = true;
+    std::optional<size_t> const inFlightLimit = levelChunksInFlightLimit();
     getLogger().debug(
-        "Starting distance-prioritized replay chunk streaming with {} columns, {} SubChunk packets, and at most {} "
-        "LevelChunks in flight (plan {:.3f} ms)",
+        "Starting distance-prioritized replay chunk streaming with {} columns, {} SubChunk packets, and a LevelChunk "
+        "in-flight limit of {} (plan {:.3f} ms)",
         mPendingLevelChunkIndices.size(),
         mPendingSubChunkPackets.size(),
-        levelChunksInFlightLimit(),
+        inFlightLimit ? std::to_string(*inFlightLimit) : std::string("unlimited"),
         mChunkPlanPreparationMs
     );
 }
@@ -6006,13 +6007,16 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
     return false;
 }
 
-size_t ReplaySession::levelChunksInFlightLimit() const {
-    return mSeekTargetTick >= 0 && !mExportSeekRequested ? SEEK_LEVEL_CHUNKS_IN_FLIGHT : MAX_LEVEL_CHUNKS_IN_FLIGHT;
+std::optional<size_t> ReplaySession::levelChunksInFlightLimit() const {
+    if (mSeekTargetTick >= 0 && !mExportSeekRequested) {
+        return std::nullopt;
+    }
+    return MAX_LEVEL_CHUNKS_IN_FLIGHT;
 }
 
 bool ReplaySession::injectPendingLevelChunks(std::chrono::steady_clock::time_point deadline) {
-    size_t       processed     = 0;
-    size_t const inFlightLimit = levelChunksInFlightLimit();
+    size_t                      processed     = 0;
+    std::optional<size_t> const inFlightLimit = levelChunksInFlightLimit();
     while (mPendingLevelChunkCursor < mPendingLevelChunkIndices.size()) {
         if (processed != 0 && std::chrono::steady_clock::now() >= deadline) {
             break;
@@ -6020,9 +6024,9 @@ bool ReplaySession::injectPendingLevelChunks(std::chrono::steady_clock::time_poi
 
         int const  index  = mPendingLevelChunkIndices[mPendingLevelChunkCursor];
         bool const direct = mDirectLevelChunkIndices.contains(index);
-        if (!direct) {
+        if (!direct && inFlightLimit) {
             std::scoped_lock lock(mPendingLevelChunksMutex);
-            if (mPendingLevelChunks.size() >= inFlightLimit) {
+            if (mPendingLevelChunks.size() >= *inFlightLimit) {
                 break;
             }
         }
