@@ -87,6 +87,7 @@ private:
     state::editing::model::EditorStateExt                                       mProject;
     std::optional<std::string>                                                  mManualCameraId;
     bool                                                                        mHoldOutsideTracks{};
+    bool                                                                        mFreeView{false};
     bool                                                                        mAnyCameraHasClips{false};
     std::vector<int>                                                            mDimensionTransitionTicks;
     std::vector<SpeedSpan>                                                      mSpeedSpans;
@@ -145,6 +146,9 @@ public:
         EntityPoseSampler                     entityPoseSampler        = {},
         CameraRayClipper                      cameraRayClipper         = {}
     );
+
+    // The preview shows the free (parked observer) camera everywhere, inside clips too. Set before publishing.
+    void forceFreeView() noexcept { mFreeView = true; }
 
     [[nodiscard]] CameraShot shotAt(int64_t tick) const;
 

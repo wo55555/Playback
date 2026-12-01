@@ -64,6 +64,26 @@ void testUnprojectRoundTrip() {
     CHECK(reversedDirection && sameDirection(*reversedDirection, point - eye));
 
     CHECK(!unprojectDirection(::glm::dmat4{0.0}, 0.0, 0.0));
+
+    // Built like the render hook's fallback: float perspective (near 0.05, far 4096) times a float view, both with and
+    // without the camera translation. The ray direction is the same either way.
+    ::glm::mat4 const gameProj  = ::glm::perspective(::glm::radians(70.0f), 1600.0f / 900.0f, 0.05f, 4096.0f);
+    ::glm::mat4 const worldView = ::glm::lookAt(
+        ::glm::vec3{-1234.5f, 71.6f, 2048.25f},
+        ::glm::vec3{-1230.5f, 66.6f, 2052.25f},
+        ::glm::vec3{0, 1, 0}
+    );
+    ::glm::mat4 const relativeView =
+        ::glm::lookAt(::glm::vec3{0.0f}, ::glm::vec3{4.0f, -5.0f, 4.0f}, ::glm::vec3{0, 1, 0});
+    ::glm::dvec3 const stone{-1232.0, 68.5, 2050.0};
+    ::glm::dvec3 const gameEye{-1234.5, 71.6, 2048.25};
+    for (bool const relative : {false, true}) {
+        ::glm::dmat4 const game  = ::glm::dmat4{gameProj} * ::glm::dmat4{relative ? relativeView : worldView};
+        ::glm::dvec3 const local = relative ? stone - gameEye : stone;
+        ::glm::dvec4 const at    = game * ::glm::dvec4{local, 1.0};
+        auto const         ray   = unprojectDirection(game, at.x / at.w, at.y / at.w);
+        CHECK(ray && sameDirection(*ray, stone - gameEye));
+    }
 }
 
 void testCoordinateText() {
