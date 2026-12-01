@@ -6,6 +6,7 @@
 #include "playback/editor/ui/components/HistoryLabel.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
@@ -1705,8 +1706,10 @@ void EditorMenuBar::drawExportDialog(PanelContext const& ctx) {
         baseSettings.audioStereo      = mExportAudioChannels == 1;
         baseSettings.audioCodec       = audioCodec;
         baseSettings.audioBitrateKbps = kAudioBitratesKbps[mExportAudioBitrate];
-        baseSettings.format =
-            mExportFormat == 0 ? exporting::ExportFormat::Mp4Video : exporting::ExportFormat::PngSequence;
+        exporting::applyLegacyExportFormat(
+            baseSettings,
+            mExportFormat == 0 ? exporting::ExportFormat::Mp4Video : exporting::ExportFormat::PngSequence
+        );
         baseSettings.rangeMode = static_cast<exporting::ExportRangeMode>(mExportRangeMode);
         if (baseSettings.rangeMode == exporting::ExportRangeMode::SingleClip && !mExportSingleClipId.empty()) {
             baseSettings.selectedClipIds = {mExportSingleClipId};

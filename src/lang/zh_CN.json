@@ -461,6 +461,11 @@
                 "invalidFps": "帧率必须在 1 到 240 FPS 之间。",
                 "invalidCapture": "分辨率、SSAA 或预热帧数超出支持范围。",
                 "invalidSettings": "当前导出参数不受支持。",
+                "invalidCodec": "所选容器无法保存该视频编码。",
+                "invalidAlpha": "所选容器和编码无法保留透明背景。",
+                "encoderUnavailable": "此电脑上没有可用的所选编码器。",
+                "invalidQuality": "所选编码器不支持该质量等级。",
+                "invalidAudioCodec": "所选容器无法保存该音频编码。",
                 "state": {
                     "idle": "空闲",
                     "preparing": "准备导出",

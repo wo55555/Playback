@@ -4,6 +4,7 @@
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/ui/ReplayEditor.h"
+#include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/io/ReplayLibrary.h"
 #include "playback/keyframe/CameraFollowMath.h"
@@ -1513,6 +1514,7 @@ void EditorController::tick(bool hudVisible) {
             if (jobs.empty()) {
                 auto settings = action.exportSettings.value_or(exporting::ExportSettings{});
                 if (!action.exportSettings) {
+                    exporting::applyLegacyExportFormat(settings, exporting::ExportFormat::PngSequence);
                     settings.rangeMode = exporting::ExportRangeMode::SequenceInOut;
                     settings.startTick = 0;
                     settings.endTick   = std::max<int64_t>(0, session.getTotalTicks());

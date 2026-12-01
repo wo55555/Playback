@@ -13,7 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated the bundled FFmpeg to 8.1.2 and trimmed it to only the formats and encoders Playback uses.
 - Moved the Player Name Tags and Mob Name Tags toggles from the Preview panel to the new World panel.
+
+### Fixed
+
+- Campfire smoke, torch and candle flames, end rod sparkles, drips, portal particles, and other continuous block particles now keep appearing after seeking on the timeline instead of stopping for the rest of the session.
+- MP4 exports with audio now keep their index at the start of the file after the audio is added, so they start playing right away when streamed or opened before fully loading.
 
 ## [0.4.3-mc26.20] - 2026-12-04
 
@@ -38,7 +44,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Campfire smoke, torch and candle flames, end rod sparkles, drips, portal particles, and other continuous block particles now keep appearing after seeking on the timeline instead of stopping for the rest of the session.
 - Worlds recorded with Always Day or a locked daylight cycle now stay frozen at their recorded time of day during replay instead of advancing.
 - Add-on entity animations targeting the recorded player and custom actor properties across multiple entity types now play back accurately during replay.
 - First-person add-on item and hand animations, held attachables, and movement-driven entity animations now play accurately across first-person, third-person, and free-camera replay views.

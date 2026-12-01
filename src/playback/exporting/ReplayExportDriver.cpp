@@ -7,6 +7,7 @@
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioMixer.h"
+#include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/runtime/ClientTickHooks.h"
@@ -146,7 +147,8 @@ bool ReplayExportDriver::start(
     mPhase = Phase::Rendering;
     getLogger().info(
         "Video export started: output={}, frames={}, ticks={}-{}, fps={}/{}, resolution={}x{}, ssaa={}, "
-        "warmup={}, extraRenders={}, x264={}/crf{}, hideHud={}, audio={} ({} ch, {} {}k)",
+        "warmup={}, extraRenders={}, container={} codec={} backend={} quality={} preset={} crf={}, hideHud={}, "
+        "audio={} ({} ch, {} {}k)",
         mPlan->outputPath,
         mPlan->frameCount,
         mPlan->settings.startTick,
@@ -158,8 +160,12 @@ bool ReplayExportDriver::start(
         mPlan->settings.ssaa,
         mPlan->settings.warmupFrames,
         mPlan->settings.extraRenders,
+        containerName(mPlan->settings.container),
+        videoCodecName(mPlan->settings.videoCodec),
+        backendName(mPlan->settings.encoder),
+        qualityName(mPlan->settings.quality),
         x264Preset(mPlan->settings.encodeSpeed),
-        mPlan->settings.videoCrf,
+        mPlan->settings.videoCrf ? std::to_string(*mPlan->settings.videoCrf) : std::string("-"),
         mPlan->settings.hideHud,
         mPlan->settings.audio,
         mPlan->settings.audioStereo ? 2 : 1,
@@ -187,11 +193,14 @@ void ReplayExportDriver::tick() try {
                 bool const hasExternalAudio = mPlan->settings.externalAudio
                                            && playback::audio::external::hasPlayableExternalAudio(mExportAudioTracks);
 
+                // GIF has no audio stream, so like a PNG sequence it keeps the WAV next to the output.
+                bool const muxesAudio =
+                    mPlan->settings.format == ExportFormat::Mp4Video && containerMuxesAudio(mPlan->settings.container);
                 std::filesystem::path finalAudioWav;
                 bool                  cleanupTempMixWav = false;
                 if (hasExternalAudio) {
                     std::filesystem::path const mixedPath =
-                        (mPlan->settings.format == ExportFormat::Mp4Video)
+                        muxesAudio
                             ? std::filesystem::path(mPlan->outputPath.native() + L".mix.wav")
                             : (hasGameAudio ? sidecar : std::filesystem::path(mPlan->outputPath.native() + L".wav"));
                     if (playback::audio::external::mixExternalAudioForExport(
@@ -201,7 +210,7 @@ void ReplayExportDriver::tick() try {
                             mixedPath
                         )) {
                         finalAudioWav     = mixedPath;
-                        cleanupTempMixWav = (mPlan->settings.format == ExportFormat::Mp4Video);
+                        cleanupTempMixWav = muxesAudio;
                         if (hasGameAudio && mixedPath != sidecar) {
                             std::error_code removeEc;
                             std::filesystem::remove(sidecar, removeEc);
@@ -214,10 +223,11 @@ void ReplayExportDriver::tick() try {
                 }
 
                 if (!finalAudioWav.empty()) {
-                    if (mPlan->settings.format == ExportFormat::Mp4Video) {
-                        bool const muxed = playback::audio::exportmux::muxIntoMp4(
+                    if (muxesAudio) {
+                        bool const muxed = playback::audio::exportmux::muxAudioIntoVideo(
                             mPlan->outputPath,
                             finalAudioWav,
+                            mPlan->settings.container,
                             mPlan->settings.audioCodec,
                             mPlan->settings.audioBitrateKbps
                         );

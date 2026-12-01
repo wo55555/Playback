@@ -461,6 +461,11 @@
                 "invalidFps": "Frame rate must be between 1 and 240 FPS.",
                 "invalidCapture": "Resolution, SSAA, or warm-up frames are outside the supported range.",
                 "invalidSettings": "These export settings are not supported.",
+                "invalidCodec": "This video codec can't be saved in the chosen container.",
+                "invalidAlpha": "This container and codec can't keep a transparent background.",
+                "encoderUnavailable": "The chosen encoder isn't available on this computer.",
+                "invalidQuality": "The chosen encoder doesn't support this quality level.",
+                "invalidAudioCodec": "This audio codec can't be saved in the chosen container.",
                 "state": {
                     "idle": "Idle",
                     "preparing": "Preparing export",
