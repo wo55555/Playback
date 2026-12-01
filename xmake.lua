@@ -247,6 +247,7 @@ target("editor-unit-tests")
     set_languages("c++20")
     add_cxflags("/utf-8")
     add_includedirs("tests/stubs", "src", "include")
+    add_syslinks("d3d11", "d3dcompiler")
     on_load(function (target)
         import("core.project.project")
         local ll_pkg = project.required_package("levilamina")
@@ -260,6 +261,7 @@ target("editor-unit-tests")
     end)
     add_files(
         "tests/editor/CompatP2Tests.cpp",
+        "tests/editor/DownsampleShaderTests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/ExportEncoderTests.cpp",
         "tests/editor/ExportPresetTests.cpp",
