@@ -24,6 +24,9 @@ enum class EditorActionType {
     StopReplay,
     StartExport,
     CancelExport,
+    // Pause holds the export between two frames; cancel still works while paused.
+    PauseExport,
+    ResumeExport,
     OpenReplayBrowser,
     CloseReplayBrowser,
     RefreshReplayBrowser,

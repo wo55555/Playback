@@ -262,6 +262,7 @@ target("editor-unit-tests")
         "tests/editor/CompatP2Tests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/ExportEncoderTests.cpp",
+        "tests/editor/ExportPauseTests.cpp",
         "tests/editor/TimeOfDayTests.cpp",
         "src/playback/integration/ModDataCodec.cpp",
         "src/playback/integration/ModDataRegistry.cpp",

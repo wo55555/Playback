@@ -30,6 +30,8 @@ std::string exportStateLabel(exporting::ExportState state) {
         return "playback.refactorEditor.export.state.preparing"_tr();
     case exporting::ExportState::Running:
         return "playback.refactorEditor.export.state.running"_tr();
+    case exporting::ExportState::Paused:
+        return "playback.refactorEditor.export.state.paused"_tr();
     case exporting::ExportState::Finalizing:
         return "playback.refactorEditor.export.state.finalizing"_tr();
     case exporting::ExportState::Cancelling:
@@ -73,8 +75,8 @@ std::string pathUtf8(std::filesystem::path const& path) {
 } // namespace
 
 void RenderMode::reset() {
-    mStartedAt       = Clock::now();
-    mFirstFrameAt    = {};
+    mClock.reset(Clock::now());
+    mFirstFrameActive = {};
     mFirstFrameCount = 0;
     mHasFirstFrame   = false;
     mLastBatchIndex  = 0;
@@ -136,25 +138,28 @@ void RenderMode::draw(PanelContext const& ctx) {
         float const progress =
             status.totalFrames > 0 ? static_cast<float>(progressFrames) / static_cast<float>(status.totalFrames) : 0.0f;
 
+        auto const now    = Clock::now();
+        bool const paused = status.state == exporting::ExportState::Paused;
         if (status.batchIndex != mLastBatchIndex) {
-            mStartedAt       = Clock::now();
-            mFirstFrameAt    = {};
-            mFirstFrameCount = 0;
-            mHasFirstFrame   = false;
-            mLastBatchIndex  = status.batchIndex;
+            mClock.reset(now);
+            mFirstFrameActive = {};
+            mFirstFrameCount  = 0;
+            mHasFirstFrame    = false;
+            mLastBatchIndex   = status.batchIndex;
         }
+        mClock.setPaused(paused, now);
 
         // Speed is measured from the first delivered frame so warm-up does not drag the estimate down.
-        auto const now = Clock::now();
+        auto const active = mClock.activeElapsed(now);
         if (!mHasFirstFrame && progressFrames > 0) {
-            mHasFirstFrame   = true;
-            mFirstFrameAt    = now;
-            mFirstFrameCount = progressFrames;
+            mHasFirstFrame    = true;
+            mFirstFrameActive = active;
+            mFirstFrameCount  = progressFrames;
         }
-        double const elapsed = std::chrono::duration<double>(now - mStartedAt).count();
+        double const elapsed = std::chrono::duration<double>(active).count();
         double       speed   = 0.0;
         if (mHasFirstFrame && progressFrames > mFirstFrameCount) {
-            double const span = std::chrono::duration<double>(now - mFirstFrameAt).count();
+            double const span = std::chrono::duration<double>(active - mFirstFrameActive).count();
             if (span >= 1.0) speed = static_cast<double>(progressFrames - mFirstFrameCount) / span;
         }
         bool const   running   = status.state == exporting::ExportState::Running;
@@ -283,15 +288,33 @@ void RenderMode::draw(PanelContext const& ctx) {
         ImGui::Dummy({0.0f, 14.0f * uiScale});
         // Pill sized to the icon and label, so it reads as one compact control rather than a wide bar.
         std::string const cancelLabel  = std::string(ICON_CLOSE) + " " + "playback.refactorEditor.render.cancel"_tr();
+        std::string const pauseLabel =
+            paused ? "playback.refactorEditor.export.resume"_tr() : "playback.refactorEditor.export.pause"_tr();
         float const       buttonHeight = ImGui::GetFontSize() + 16.0f * uiScale;
         float const       buttonWidth  = std::min(
             ImGui::GetContentRegionAvail().x,
             ImGui::CalcTextSize(cancelLabel.c_str()).x + buttonHeight * 1.2f
         );
+        float const pauseWidth     = ImGui::CalcTextSize(pauseLabel.c_str()).x + buttonHeight * 1.2f;
+        float const rowWidth       = pauseWidth + style.ItemSpacing.x + buttonWidth;
         float const buttonRounding = buttonHeight * 0.5f;
         ImGui::SetCursorPosX(
-            ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - buttonWidth) * 0.5f)
+            ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - rowWidth) * 0.5f)
         );
+        {
+            // Disabled outside Running and Paused, so the pair keeps its place while the export starts or finishes.
+            bool const canToggle = exporting::canPauseExport(status.state) || exporting::canResumeExport(status.state);
+            ImGui::BeginDisabled(!canToggle);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, buttonRounding);
+            ImGui::PushStyleColor(ImGuiCol_Button, theme::kButton);
+            if (ImGui::Button(pauseLabel.c_str(), {pauseWidth, buttonHeight})) {
+                ctx.submitAction({paused ? EditorActionType::ResumeExport : EditorActionType::PauseExport});
+            }
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar();
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+        }
         if (cancelling) {
             // Same footprint as the button, holding only a spinner while the writer winds down.
             ImVec2 const min = ImGui::GetCursorScreenPos();

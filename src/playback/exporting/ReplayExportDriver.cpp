@@ -141,7 +141,9 @@ bool ReplayExportDriver::start(
     mWaitHits.fill(0);
     mWaitChargedAt = {};
     mWaitCharged.reset();
-    mDriverTicks = 0;
+    mDriverTicks     = 0;
+    mAtFrameBoundary = true;
+    mParked          = false;
     (void)runtime::takeOfflineReplayTickPacing();
     setExportActivityActive(true);
     mPhase = Phase::Rendering;
@@ -290,6 +292,9 @@ void ReplayExportDriver::tick() try {
         return;
     }
 
+    // Parked: nothing is submitted and the boundary is not advanced, so neither the replay nor the client tick moves.
+    if (mPhase == Phase::Rendering && parkIfPaused(coordinatorStatus.state)) return;
+
     auto const submission = collectDownloads();
     if (submission == SubmissionResult::Failed || submission == SubmissionResult::Backpressured) {
         waitFor(
@@ -312,6 +317,7 @@ void ReplayExportDriver::tick() try {
             return;
         }
 
+        mAtFrameBoundary = false;
         switch (mRenderBoundary->advance(*frame)) {
         case OfflineRenderStepResult::Waiting:
         case OfflineRenderStepResult::Backpressured:
@@ -330,12 +336,17 @@ void ReplayExportDriver::tick() try {
             mWaitCharged = OfflineRenderWaitReason::None;
             ++mWaitHits[static_cast<size_t>(OfflineRenderWaitReason::None)];
             ++mNextFrameIndex;
+            mAtFrameBoundary = true;
             if (mNextFrameIndex >= mPlan->frameCount) {
                 if (!mRenderBoundary->beginDrain()) {
                     fail(ExportError::CaptureFailed, "The offline renderer could not enter its drain phase");
                     return;
                 }
                 mPhase = Phase::Draining;
+                // Every frame is captured, so a pause that arrived during the last one has nothing left to hold.
+                if (mCoordinator.status().state == ExportState::Paused) (void)mCoordinator.resume();
+            } else if (parkIfPaused(mCoordinator.status().state)) {
+                return;
             }
             break;
         }
@@ -363,6 +374,16 @@ void ReplayExportDriver::cancel() try {
     throw;
 }
 
+bool ReplayExportDriver::pause() {
+    if (mPhase != Phase::Rendering) return false;
+    return mCoordinator.pause();
+}
+
+bool ReplayExportDriver::resume() {
+    // The frame loop unparks on its next tick.
+    return mPhase == Phase::Rendering && mCoordinator.resume();
+}
+
 void ReplayExportDriver::reset() {
     if (isActive() || mPhase == Phase::Faulted) cancel();
     closeCapture(true);
@@ -371,8 +392,30 @@ void ReplayExportDriver::reset() {
     mPlan.reset();
     mExportAudioTracks.clear();
     mReadyFrames.clear();
-    mNextFrameIndex = 0;
-    mPhase          = Phase::Idle;
+    mNextFrameIndex  = 0;
+    mAtFrameBoundary = true;
+    mParked          = false;
+    mPhase           = Phase::Idle;
+}
+
+bool ReplayExportDriver::parkIfPaused(ExportState state) {
+    auto const now = std::chrono::steady_clock::now();
+    if (state == ExportState::Paused && mAtFrameBoundary) {
+        if (!mParked) {
+            // Paused time is charged to no wait reason, so the wait profile only covers the export's own work.
+            accumulateWait(now);
+            mWaitCharged.reset();
+            mParked = true;
+            getLogger().info("Video export paused before frame {}", mNextFrameIndex);
+        }
+        return true;
+    }
+    if (mParked) {
+        mParked        = false;
+        mWaitChargedAt = now;
+        getLogger().info("Video export resumed at frame {}", mNextFrameIndex);
+    }
+    return false;
 }
 
 bool ReplayExportDriver::isAvailable() const {

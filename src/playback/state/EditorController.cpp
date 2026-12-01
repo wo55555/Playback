@@ -1460,6 +1460,7 @@ void EditorController::tick(bool hudVisible) {
 
     for (auto const& action : mContext.takeActions()) {
         if (mExportDriver && mExportDriver->isActive() && action.type != EditorActionType::CancelExport
+            && action.type != EditorActionType::PauseExport && action.type != EditorActionType::ResumeExport
             && action.type != EditorActionType::StopReplay) {
             continue;
         }
@@ -1527,6 +1528,12 @@ void EditorController::tick(bool hudVisible) {
         case EditorActionType::CancelExport:
             clearExportBatch();
             if (mExportDriver) mExportDriver->cancel();
+            break;
+        case EditorActionType::PauseExport:
+            if (mExportDriver) (void)mExportDriver->pause();
+            break;
+        case EditorActionType::ResumeExport:
+            if (mExportDriver) (void)mExportDriver->resume();
             break;
         case EditorActionType::OpenReplayBrowser:
             if (!session.isActive()) {

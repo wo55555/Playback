@@ -23,6 +23,8 @@ std::string exportStateLabel(exporting::ExportState state) {
         return "playback.refactorEditor.export.state.preparing"_tr();
     case exporting::ExportState::Running:
         return "playback.refactorEditor.export.state.running"_tr();
+    case exporting::ExportState::Paused:
+        return "playback.refactorEditor.export.state.paused"_tr();
     case exporting::ExportState::Finalizing:
         return "playback.refactorEditor.export.state.finalizing"_tr();
     case exporting::ExportState::Cancelling:

@@ -59,7 +59,8 @@ struct ExportCoordinator::Impl {
         currentStatus.writtenFrames   = writerStatus.writtenFrames;
         currentStatus.latestFramePath = writerStatus.latestFramePath;
 
-        if ((currentStatus.state == ExportState::Running || currentStatus.state == ExportState::Finalizing)
+        if ((currentStatus.state == ExportState::Running || currentStatus.state == ExportState::Paused
+             || currentStatus.state == ExportState::Finalizing)
             && writerStatus.error != ExportError::None) {
             requestFailureLocked(writerStatus.error, writerStatus.message);
             writer->requestCancel();
@@ -165,7 +166,10 @@ FrameWriterSubmitResult ExportCoordinator::trySubmit(visuals::CapturedFrame& fra
     bool             muteAudio{};
     {
         std::scoped_lock lock(mImpl->mutex);
-        if (mImpl->currentStatus.state != ExportState::Running || !mImpl->writer || !mImpl->compiledPlan) {
+        // A pause lands mid-frame; the frame already being captured is still accepted before the driver parks.
+        bool const accepting =
+            mImpl->currentStatus.state == ExportState::Running || mImpl->currentStatus.state == ExportState::Paused;
+        if (!accepting || !mImpl->writer || !mImpl->compiledPlan) {
             return mImpl->currentStatus.state == ExportState::Faulted ? FrameWriterSubmitResult::Failed
                                                                       : FrameWriterSubmitResult::Closed;
         }
@@ -266,6 +270,24 @@ void ExportCoordinator::cancel() {
         writer                       = mImpl->writer.get();
     }
     writer->requestCancel();
+}
+
+bool ExportCoordinator::pause() {
+    std::scoped_lock operationLock(mImpl->operationMutex);
+    std::scoped_lock lock(mImpl->mutex);
+    mImpl->refreshWriterStatusLocked();
+    if (!canPauseExport(mImpl->currentStatus.state) || !mImpl->writer) return false;
+    mImpl->currentStatus.state = ExportState::Paused;
+    return true;
+}
+
+bool ExportCoordinator::resume() {
+    std::scoped_lock operationLock(mImpl->operationMutex);
+    std::scoped_lock lock(mImpl->mutex);
+    mImpl->refreshWriterStatusLocked();
+    if (!canResumeExport(mImpl->currentStatus.state)) return false;
+    mImpl->currentStatus.state = ExportState::Running;
+    return true;
 }
 
 void ExportCoordinator::reset() {
