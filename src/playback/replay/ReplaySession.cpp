@@ -1262,6 +1262,7 @@ void ReplaySession::clearReplayData() {
     mReplayDimension.store(nullptr, std::memory_order_release);
     mInitialSnapshotApplied = false;
     mChunkInjectionPending  = false;
+    mDimensionEntryChunks   = false;
     clearSeekChunkDeferral();
     mDeferredSeekEntityMoves.clear();
     mSeekBulkCatchUpDirty = false;
@@ -1913,7 +1914,7 @@ void ReplaySession::clearReplayPlayers(bool clearChoice) {
 }
 
 void ReplaySession::refreshReplayPlayerRoster() {
-    if (!mReplayPlayer || mPendingReplayDimension || mPendingSnapshotApply || mChunkInjectionPending) return;
+    if (!mReplayPlayer || mPendingReplayDimension || mPendingSnapshotApply || chunkInjectionHoldsReplay()) return;
 
     auto&      level     = mReplayPlayer->getLevel();
     auto const dimension = mReplayPlayer->getDimensionId();
@@ -2530,7 +2531,7 @@ void ReplaySession::updateReplaySubjectPosture(bool snap) {
 
 // A snapshot wipes every player, and the chosen one may spawn a tick later or be absent from that snapshot.
 void ReplaySession::refreshReplaySubjectBinding() {
-    if (!mReplayPlayer || mPendingReplayDimension || mPendingSnapshotApply || mChunkInjectionPending) return;
+    if (!mReplayPlayer || mPendingReplayDimension || mPendingSnapshotApply || chunkInjectionHoldsReplay()) return;
     if (visuals::hasReplaySubject()) {
         mReplaySubjectGapChoice.clear();
         return;
@@ -3776,12 +3777,14 @@ void ReplaySession::tick() {
                 mApplyingChunkSnapshot || mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterPlayerList;
             if (!tryFinishChunkInjection(injectionDeadline())) {
                 if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
-                return;
+                // A timeline batch keeps loading under the per-tick budget while playback goes on.
+                if (chunkInjectionHoldsReplay()) return;
+            } else {
+                if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
+                // Yielding the tick that dispatches snapshot entities lets the client rebuild players/actors before
+                // catch-up.
+                if (snapshotEntitiesFinishing) return;
             }
-            if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
-            // Yielding the tick that dispatches snapshot entities lets the client rebuild players/actors before
-            // catch-up.
-            if (snapshotEntitiesFinishing) return;
         }
 
         if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick >= 0
@@ -3798,7 +3801,7 @@ void ReplaySession::tick() {
             }
             bool const stopAtEnd = mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick < 0;
             (void)advanceReplayReader(stopAtEnd);
-            if (mChunkInjectionPending || mPendingSnapshotApply || mPendingReplayDimension) return;
+            if (chunkInjectionHoldsReplay() || mPendingSnapshotApply || mPendingReplayDimension) return;
         }
 
         if (pendingRequestedSeek >= 0
@@ -3854,7 +3857,9 @@ void ReplaySession::tick() {
             }
         }
 
-        int const requestedSeek = mRequestedSeekTick.exchange(-1, std::memory_order_acq_rel);
+        // A seek may reload a snapshot, which needs the streaming batch to land first; the gate above waits for it.
+        int const requestedSeek =
+            mChunkInjectionPending ? -1 : mRequestedSeekTick.exchange(-1, std::memory_order_acq_rel);
         if (requestedSeek >= 0) {
             mResumeAfterFreezeSeek = false;
             if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) {
@@ -3872,8 +3877,9 @@ void ReplaySession::tick() {
             if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
         }
         // Start snapshot chunk injection on the same tick; if snapshot entities finish here, yield 1 tick so the
-        // client can rebuild newly spawned players/actors before catch-up resumes.
-        if (mChunkInjectionPending) {
+        // client can rebuild newly spawned players/actors before catch-up resumes. A streaming batch already had its
+        // budget for this tick above.
+        if (chunkInjectionHoldsReplay()) {
             bool const snapshotEntitiesFinishing =
                 mApplyingChunkSnapshot || mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterPlayerList;
             if (!tryFinishChunkInjection(injectionDeadline())) {
@@ -4015,7 +4021,8 @@ void ReplaySession::tick() {
             }
         }
         if (mIsPaused) {
-            levelFreeze.freeze = !exportActive;
+            // Like every other wait for chunks, a streaming batch keeps the level live until it lands.
+            levelFreeze.freeze = !exportActive && !mChunkInjectionPending;
             holdItemUseBetweenTicks();
             return;
         }
@@ -4027,7 +4034,7 @@ void ReplaySession::tick() {
         bool const hasFreeze        = !exportActive && keyframe::hasActiveFreezeTrack(freezeTrack);
         if (!hasFreeze) {
             if (ticksToAdvance == 0) holdItemUseBetweenTicks();
-            for (int tick = 0; tick < ticksToAdvance && !mChunkInjectionPending && !mPendingSnapshotApply
+            for (int tick = 0; tick < ticksToAdvance && !chunkInjectionHoldsReplay() && !mPendingSnapshotApply
                                && !mPendingReplayDimension && !hasPendingReplayReaderBoundary();
                  ++tick) {
                 int const before = mCurrentTick;
@@ -4045,7 +4052,7 @@ void ReplaySession::tick() {
         } else {
             bool      worldAdvanced = false;
             int const totalTicks    = getTotalTicks();
-            for (int tick = 0; tick < ticksToAdvance && !mChunkInjectionPending && !mPendingSnapshotApply
+            for (int tick = 0; tick < ticksToAdvance && !chunkInjectionHoldsReplay() && !mPendingSnapshotApply
                                && !mPendingReplayDimension && !hasPendingReplayReaderBoundary();
                  ++tick) {
                 if (mPreviewPlayheadTick >= totalTicks
@@ -4074,6 +4081,8 @@ void ReplaySession::tick() {
                     }
                     continue;
                 }
+                // The jump may reload a snapshot, so it waits for the streaming batch to land.
+                if (mChunkInjectionPending) break;
                 mPreviewPlayheadTick   = nextPlayhead;
                 mResumeAfterFreezeSeek = true;
                 beginSeek(nextWorldTick);
@@ -4250,6 +4259,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mReplayDimension.store(nullptr, std::memory_order_release);
     mInitialSnapshotApplied = false;
     mChunkInjectionPending  = false;
+    mDimensionEntryChunks   = false;
     clearSeekChunkDeferral();
     mDeferredSeekEntityMoves.clear();
     mSeekBulkCatchUpDirty    = false;
@@ -5288,6 +5298,7 @@ void ReplaySession::completeReplayDimensionTransition() {
     mDimensionTransitionStartedAt      = {};
     mCompletedDimensionGeneration      = completedGeneration;
     resetDimensionScopedReplayState();
+    mDimensionEntryChunks    = true;
     mChunkIsolationDimension = mReplayPlayer->getDimensionId();
     // The observer keeps its old coordinates in the new dimension; bring it to the recorded player once that is known.
     if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) mTeleportToSubjectPending = true;
@@ -5885,6 +5896,40 @@ void ReplaySession::completeSnapshotChunkInjection() {
     mChunkInjectionPending   = false;
 }
 
+bool ReplaySession::ensureChunkInjectionPlan() {
+    if (mChunkInjectionPlanPrepared) return true;
+    auto* player = mReplayPlayer;
+    if (!player) {
+        getLogger().error("Unable to finish replay chunk injection: replay player is unavailable");
+        mReplayFailed = true;
+        return false;
+    }
+    auto const&  rotation       = player->getRotation();
+    auto const&  playerPosition = player->getPosition();
+    auto const   position       = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive && mExportCameraViewpoint
+                                    ? *mExportCameraViewpoint
+                                    : ReplayCameraViewpoint{playerPosition.x, playerPosition.y, playerPosition.z};
+    PlaybackView view{position.x, position.y, position.z, rotation.y, rotation.x};
+    mChunkInjectionStartedAt = std::chrono::steady_clock::now();
+    if (!prepareChunkInjectionPlan(view)) {
+        getLogger().error("Unable to prepare the replay chunk injection plan");
+        mReplayFailed = true;
+        return false;
+    }
+    mChunkPlanPreparationMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mChunkInjectionStartedAt).count();
+    return true;
+}
+
+// A timeline batch streams in while playback advances; anything that may reload the world or must show finished
+// terrain waits for it.
+bool ReplaySession::chunkInjectionHoldsReplay() const {
+    if (!mChunkInjectionPending) return false;
+    return !mTimelineChunksStreaming || mSeekTargetTick >= 0 || mRequestedSeekTick.load(std::memory_order_acquire) >= 0
+        || mExportSeekRequested || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive
+        || (hasPendingReplayReaderBoundary() && nextReaderForcesSnapshot());
+}
+
 bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_clock::time_point> catchUpDeadline) {
     if (!mChunkInjectionPending) return true;
     if (mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterPlayerList) {
@@ -5914,29 +5959,7 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
         completeSnapshotChunkInjection();
         return true;
     }
-    if (!mChunkInjectionPlanPrepared) {
-        auto* player = mReplayPlayer;
-        if (!player) {
-            getLogger().error("Unable to finish replay chunk injection: replay player is unavailable");
-            mReplayFailed = true;
-            return false;
-        }
-        auto const&  rotation       = player->getRotation();
-        auto const&  playerPosition = player->getPosition();
-        auto const   position = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive && mExportCameraViewpoint
-                                  ? *mExportCameraViewpoint
-                                  : ReplayCameraViewpoint{playerPosition.x, playerPosition.y, playerPosition.z};
-        PlaybackView view{position.x, position.y, position.z, rotation.y, rotation.x};
-        mChunkInjectionStartedAt = std::chrono::steady_clock::now();
-        if (!prepareChunkInjectionPlan(view)) {
-            getLogger().error("Unable to prepare the replay chunk injection plan");
-            mReplayFailed = true;
-            return false;
-        }
-        mChunkPlanPreparationMs =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mChunkInjectionStartedAt)
-                .count();
-    }
+    if (!ensureChunkInjectionPlan()) return false;
 
     bool const   completionProgress = mChunkCompletionObserved.exchange(false, std::memory_order_acq_rel);
     size_t const levelCursorBefore  = mPendingLevelChunkCursor;
@@ -6246,6 +6269,7 @@ bool ReplaySession::finishChunkInjection() {
     }
     updateCenterChunkReadiness();
     bool const applyingSnapshot = mApplyingChunkSnapshot;
+    mDimensionEntryChunks       = false;
 
     size_t completedLevelChunks;
     size_t retainedReplayChunks;
@@ -6367,7 +6391,14 @@ bool ReplaySession::finishChunkInjection() {
         mDirectSubChunkPackets   = 0;
         mDirectSubChunkEntries   = 0;
         mChunkInjectionPending   = false;
-        // Block updates held behind a merged seek batch go on top of the data that just landed.
+        if (std::exchange(mTimelineChunksStreaming, false)) {
+            queueHeldBlockPacketsForRelease();
+            mSeekLatestLevelChunks.clear();
+            mSeekLatestBlockLevelChunks.clear();
+            mSeekLatestSubChunks.clear();
+            mSeekHeldBlockPackets.clear();
+        }
+        // Block updates held behind a merged seek or streaming batch go on top of the data that just landed.
         if (!mSeekReleasedPackets.empty() && !releaseSeekPackets()) {
             mReplayFailed = true;
             return false;
@@ -6632,9 +6663,11 @@ void ReplaySession::handleLevelChunkCached(int index) {
         mChunkInjectionIdleTicks = 0;
         mCenterChunksReady       = false;
         mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
+        mTimelineChunksStreaming = canStreamTimelineChunks();
     } else {
         compactPendingChunkInjectionQueue();
     }
+    if (mTimelineChunksStreaming) trackStreamingChunk(index, true);
     mPendingLevelChunkIndices.emplace_back(index);
     mChunkInjectionPending      = true;
     mChunkInjectionPlanPrepared = false;
@@ -6651,9 +6684,11 @@ void ReplaySession::handleSubChunkCached(int index) {
         mChunkInjectionIdleTicks = 0;
         mCenterChunksReady       = false;
         mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
+        mTimelineChunksStreaming = canStreamTimelineChunks();
     } else {
         compactPendingChunkInjectionQueue();
     }
+    if (mTimelineChunksStreaming) trackStreamingChunk(index, false);
     mPendingSubChunkIndices.emplace_back(index);
     mChunkInjectionPending      = true;
     mChunkInjectionPlanPrepared = false;
@@ -6759,6 +6794,74 @@ bool ReplaySession::holdSeekBlockPacket(Packet const& packet, std::string_view p
     return true;
 }
 
+bool ReplaySession::canStreamTimelineChunks() const {
+    return !mIsProcessingSnapshot && !mApplyingChunkSnapshot && mSeekTargetTick < 0 && !mExportSeekRequested
+        && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && !mPendingReplayDimension
+        && !mDimensionEntryChunks;
+}
+
+// Records the places a streaming batch rewrites, the same way a seek records the chunks it holds back.
+void ReplaySession::trackStreamingChunk(int index, bool levelChunk) {
+    auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
+    if (!replayDimension) return;
+    auto const* meta = getOrDecodeChunkPacketMeta(index, levelChunk);
+    if (!meta || meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId()) return;
+
+    auto const sequence = ++mSeekDeferredSequence;
+    if (levelChunk) {
+        mSeekLatestLevelChunks.insert_or_assign(meta->pos, sequence);
+        if (!meta->clientNeedsToRequestSubchunks) mSeekLatestBlockLevelChunks.insert_or_assign(meta->pos, sequence);
+        return;
+    }
+    for (auto const& entry : meta->subChunkEntries) {
+        if (entry.successful) mSeekLatestSubChunks[entry.column].insert_or_assign(entry.subChunk, sequence);
+    }
+}
+
+// The recording sends a column before the entities in it. A column still queued in the streaming batch goes to the
+// client ahead of the entity, as it did when recorded, instead of stopping playback until the batch lands.
+bool ReplaySession::injectStreamingLevelChunk(ChunkPos const& column) {
+    if (!mSeekLatestLevelChunks.contains(column)) return true;
+    if (!ensureChunkInjectionPlan()) return false;
+
+    auto const queuedBegin = mPendingLevelChunkIndices.begin() + static_cast<std::ptrdiff_t>(mPendingLevelChunkCursor);
+    auto const queued      = std::find_if(queuedBegin, mPendingLevelChunkIndices.end(), [&](int index) {
+        auto const* meta = getOrDecodeChunkPacketMeta(index, true);
+        return meta && meta->pos == column;
+    });
+    if (queued == mPendingLevelChunkIndices.end()) return true;
+    std::rotate(queuedBegin, queued, queued + 1);
+
+    int const index  = mPendingLevelChunkIndices[mPendingLevelChunkCursor];
+    bool      direct = mDirectLevelChunkIndices.contains(index);
+    if (direct && !applyRequestModeLevelChunkDirect(mChunkPackets[static_cast<size_t>(index)])) {
+        getLogger().debug("Direct replay LevelChunk update unavailable; using native loading");
+        mDirectLevelChunkIndices.erase(index);
+        direct = false;
+    }
+    if (!direct && !injectChunkPacket(mChunkPackets[static_cast<size_t>(index)], MinecraftPacketIds::FullChunkData)) {
+        getLogger().error("Unable to inject replay LevelChunk at ({}, {}) ahead of its entity", column.x, column.z);
+        mReplayFailed = true;
+        return false;
+    }
+    ++mPendingLevelChunkCursor;
+    return true;
+}
+
+// Held updates already covered by later data for their place are dropped; the rest apply in recorded order.
+void ReplaySession::queueHeldBlockPacketsForRelease() {
+    for (auto& held : mSeekHeldBlockPackets) {
+        auto const blockLevelChunk = mSeekLatestBlockLevelChunks.find(held.column);
+        if (blockLevelChunk != mSeekLatestBlockLevelChunks.end() && blockLevelChunk->second > held.sequence) continue;
+        auto const subChunks = mSeekLatestSubChunks.find(held.column);
+        if (subChunks != mSeekLatestSubChunks.end()) {
+            auto const latest = subChunks->second.find(held.subChunk);
+            if (latest != subChunks->second.end() && latest->second > held.sequence) continue;
+        }
+        mSeekReleasedPackets.push_back(SeekReleasedPacket{held.id, std::move(held.payload), false});
+    }
+}
+
 void ReplaySession::flushSeekChunks() {
     if (!mSeekChunksDeferred) return;
 
@@ -6841,13 +6944,7 @@ void ReplaySession::flushSeekChunks() {
         subIndices.push_back(cacheInlineChunkPacket(MinecraftPacketIds::SubChunkPacket, std::move(filtered.mBuffer)));
     }
 
-    for (auto& held : mSeekHeldBlockPackets) {
-        if (blockLevelChunkAfter(held.column, held.sequence)
-            || subChunkAfter(held.column, held.subChunk, held.sequence)) {
-            continue;
-        }
-        mSeekReleasedPackets.push_back(SeekReleasedPacket{held.id, std::move(held.payload), false});
-    }
+    queueHeldBlockPacketsForRelease();
 
     mSeekChunksDeferred = false;
     mSeekDeferredLevelChunkPackets.clear();
@@ -6902,6 +6999,7 @@ void ReplaySession::clearSeekChunkDeferral() {
     mSeekTickResuming    = false;
     mSeekWindowEntered   = false;
     mSeekFlushedBatch    = false;
+    mTimelineChunksStreaming = false;
 }
 
 int ReplaySession::cacheInlineChunkPacket(MinecraftPacketIds packetId, std::string payload) {
@@ -7911,7 +8009,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                     bool const nextValue = rule.getBool();
                     // Earlier recordings emitted raw dodaylightcycle=true in snapshots for Always Day worlds.
                     if (!(nextValue && mStartGameDaylightLocked
-                          && (mIsProcessingSnapshot || mChunkInjectionPending))) {
+                          && (mIsProcessingSnapshot || (mChunkInjectionPending && !mTimelineChunksStreaming)))) {
                         mRecordedDoDaylightCycle = nextValue;
                     }
                 }
@@ -8166,6 +8264,16 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                     return true;
                 }
             }
+        }
+    }
+    if (mTimelineChunksStreaming && !mIsProcessingSnapshot) {
+        if (holdSeekBlockPacket(*packet, payload)) return true;
+        if (addsEntity) {
+            ChunkPos const column{
+                static_cast<int>(std::floor(entityPosition.x)) >> 4,
+                static_cast<int>(std::floor(entityPosition.z)) >> 4
+            };
+            if (!injectStreamingLevelChunk(column)) return false;
         }
     }
 
