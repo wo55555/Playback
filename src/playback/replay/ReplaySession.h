@@ -139,6 +139,9 @@ private:
     size_t mReaderIndex             = 0;
     int    mChunkInjectionTicks     = 0;
     int    mChunkInjectionIdleTicks = 0;
+    // Lets chunk injection count each session tick once, even when catch-up drains it several times in one tick.
+    uint64_t mSessionTickSerial           = 0;
+    uint64_t mChunkInjectionCountedSerial = 0;
     size_t mPendingLevelChunkCursor = 0;
     size_t mPendingSubChunkCursor   = 0;
     size_t mInjectedLevelChunks     = 0;
