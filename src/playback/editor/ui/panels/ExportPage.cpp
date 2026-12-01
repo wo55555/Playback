@@ -1461,10 +1461,13 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
         mState.codecChoice.video = s.videoCodec;
         settingsChanged();
     }
-    if (mState.normalizeNote.visible()) {
+    // Each note sits under the row whose value it describes, such as the backend note under the encoder row.
+    auto const drawNormalizeNotes = [&](std::initializer_list<ex::NormalizeChange> rowChanges) {
+        if (!mState.normalizeNote.visible()) return;
         // One short line per change in the control column; the full sentence is in the tooltip.
         constexpr std::array kAudioNames{"AAC", "Opus", "FLAC"};
         for (auto const change : mState.normalizeNote.changes) {
+            if (std::ranges::find(rowChanges, change) == rowChanges.end()) continue;
             std::string line;
             if (change == ex::NormalizeChange::VideoCodec) {
                 line = "playback.refactorEditor.export.normalizeVideoCodecTo"_tr(
@@ -1485,7 +1488,10 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
             drawWrappedHint(line);
             widgets::itemTooltip(trKey(ex::normalizeChangeLangKey(change)).c_str());
         }
-    }
+    };
+    drawNormalizeNotes(
+        {ex::NormalizeChange::VideoCodec, ex::NormalizeChange::AudioCodec, ex::NormalizeChange::TransparentBackground}
+    );
 
     rowLabel("playback.refactorEditor.export.encoder"_tr().c_str());
     if (reasonCombo<ex::ExportEncoderBackend>(
@@ -1498,6 +1504,7 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
         mState.codecChoice.encoder = s.encoder;
         settingsChanged();
     }
+    drawNormalizeNotes({ex::NormalizeChange::Backend});
     alignControl();
     alignControl();
     bool const hardwareExists = std::ranges::any_of(kBackends, [&](ex::ExportEncoderBackend backend) {
@@ -1523,7 +1530,8 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
         }
         // One line: the names when they fit, otherwise the count with the names in a tooltip.
         std::string const full = "playback.refactorEditor.export.encoderDetected"_tr(names);
-        if (ImGui::CalcTextSize(full.c_str()).x <= ImGui::GetContentRegionAvail().x) {
+        // The card keeps its own padding clear on the right, as beginCard insets its content.
+        if (ImGui::CalcTextSize(full.c_str()).x <= ImGui::GetContentRegionAvail().x - 8.0f * metrics::scale()) {
             ImGui::TextDisabled("%s", full.c_str());
         } else {
             ImGui::TextDisabled(
@@ -1572,6 +1580,7 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
             ImGui::TextDisabled("%s", param.c_str());
         }
     }
+    drawNormalizeNotes({ex::NormalizeChange::Quality});
 
     rowLabel("playback.refactorEditor.export.resolution"_tr().c_str());
     {

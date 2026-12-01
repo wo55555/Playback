@@ -9316,7 +9316,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
         }
     }
     if (allowInput && mBoxPending) {
-        if (mBoxSelecting) {
+        // A box started on a clip that can't move stays hidden until it has some height.
+        if (mBoxSelecting && (mBoxClickClipId.empty() || std::abs(boxMax.y - boxMin.y) >= 4.0f * metrics::scale())) {
             drawList->AddRectFilled(boxMin, boxMax, theme::withAlpha(theme::kAccent, 0x30));
             drawList->AddRect(boxMin, boxMax, theme::withAlpha(theme::kAccent, 0xc0));
         }
@@ -9525,6 +9526,25 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
             {badge.playheadX, capTip},
             theme::kPlayhead
         );
+        // The badge covers the ruler at the playhead, so a marker there is drawn again on top of it.
+        if (std::ranges::any_of(project->markers, [&](auto const& marker) { return marker.tick == displayTick; })) {
+            float const half     = kMarkerHalfWidth * uiScale;
+            float const tip      = layout.bodyTop - 1.0f;
+            float const top      = std::min(tip - half * 2.0f, badge.badgeY + badge.badgeH);
+            float const shoulder = tip - half;
+            drawList->AddRectFilled(
+                {badge.playheadX - half, top},
+                {badge.playheadX + half, shoulder},
+                theme::kWarning,
+                1.5f
+            );
+            drawList->AddTriangleFilled(
+                {badge.playheadX - half, shoulder},
+                {badge.playheadX + half, shoulder},
+                {badge.playheadX, tip},
+                theme::kWarning
+            );
+        }
     }
     drawList->PopClipRect();
 

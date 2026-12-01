@@ -2416,9 +2416,7 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
             ctx.submitAction(std::move(action));
             ctx.selection.clear();
         }
-        ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", "playback.refactorEditor.details.multiKeyframeHint"_tr().c_str());
-        ImGui::PopTextWrapPos();
+        drawWrappedHint("playback.refactorEditor.details.multiKeyframeHint"_tr());
     }
     property::endDangerFooter();
     return true;

@@ -275,6 +275,7 @@ target("editor-unit-tests")
         "tests/editor/StatusBarTextTests.cpp",
         "tests/editor/TransparentExportTests.cpp",
         "tests/editor/TimelineToolbarLayoutTests.cpp",
+        "tests/editor/TextWrapTests.cpp",
         "src/playback/editor/ui/panels/StatusBarText.cpp",
         "src/playback/exporting/EncoderCatalog.cpp",
         "src/playback/exporting/ExportEstimate.cpp",

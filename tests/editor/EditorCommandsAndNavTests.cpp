@@ -1025,6 +1025,7 @@ void runExportPresetTests();
 void runExportPauseTests();
 void runExportPageModelTests();
 void runTimelineToolbarLayoutTests();
+void runTextWrapTests();
 void runTransparentExportTests();
 void runDownsampleShaderTests();
 void runStatusBarTextTests();
@@ -1066,6 +1067,7 @@ int main() {
     runExportPauseTests();
     runExportPageModelTests();
     runTimelineToolbarLayoutTests();
+    runTextWrapTests();
     runTransparentExportTests();
     runDownsampleShaderTests();
     runStatusBarTextTests();

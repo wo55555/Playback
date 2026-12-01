@@ -473,13 +473,15 @@ void EditorMenuBar::drawExportGroup(PanelContext const& ctx) {
         dotD * 0.5f,
         state.persistence.dirty ? theme::kWarning : theme::withAlpha(theme::kSuccess, 0xa0)
     );
-    ImGui::SetCursorScreenPos(
-        {saveX + dotD + metrics::iconTextGap(), barTop + (barHeight - ImGui::GetTextLineHeight()) * 0.5f}
-    );
-    ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextDim);
-    ImGui::TextUnformatted(saveLabel.c_str());
-    ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) {
+    // Drawn directly: a text item in the menu bar is pushed down by the bar's frame padding.
+    float const saveTextX = saveX + dotD + metrics::iconTextGap();
+    float const saveTextY = std::round(barTop + (barHeight - ImGui::GetTextLineHeight()) * 0.5f);
+    ImGui::GetWindowDrawList()->AddText({saveTextX, saveTextY}, theme::kTextDim, saveLabel.c_str());
+    if (ImGui::IsWindowHovered()
+        && ImGui::IsMouseHoveringRect(
+            {saveX, saveTextY},
+            {saveTextX + ImGui::CalcTextSize(saveLabel.c_str()).x, saveTextY + ImGui::GetTextLineHeight()}
+        )) {
         auto const&       file = state.persistence.projectFile;
         std::string const name =
             file.substr(file.find_last_of("/\\") == std::string::npos ? 0 : file.find_last_of("/\\") + 1);

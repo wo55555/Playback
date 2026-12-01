@@ -1,4 +1,5 @@
 #include "InspectorCards.h"
+#include "playback/editor/ui/components/TextWrap.h"
 
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
@@ -59,46 +60,24 @@ std::string ellipsizeMiddle(std::string const& text, float maxWidth) {
     return std::string(view.substr(0, head)) + kEllipsis + std::string(view.substr(tail));
 }
 
-namespace {
-
-// Closing punctuation that must not start a wrapped line.
-[[nodiscard]] bool startsWithClosingPunctuation(std::string_view text) {
-    for (std::string_view const mark :
-         {"。", "，", "、", "；", "：", "！", "？", "）", "」", "』", "》", ".", ",", ";", ":", "!", "?", ")"}) {
-        if (text.starts_with(mark)) return true;
-    }
-    return false;
-}
-
-} // namespace
+namespace {} // namespace
 
 void drawWrappedHint(std::string const& text) {
-    // Wraps by width like ImGui, but pulls the last character down when a line would start with punctuation.
-    ImFont* const font  = ImGui::GetFont();
-    float const   size  = ImGui::GetFontSize();
-    float const   startX = ImGui::GetCursorPosX();
-    float const   width  = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    char const*   line   = text.c_str();
-    char const*   end   = line + text.size();
+    // Breaks between CJK characters and whole Latin words, keeping brackets and punctuation with their neighbours.
+    ImFont* const font    = ImGui::GetFont();
+    float const   size    = ImGui::GetFontSize();
+    float const   startX  = ImGui::GetCursorPosX();
+    float const   width   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    auto const    measure = [&](std::string_view s) {
+        return font->CalcTextSizeA(size, FLT_MAX, 0.0f, s.data(), s.data() + s.size()).x;
+    };
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    while (line < end) {
-        char const* cut = font->CalcWordWrapPosition(size, line, end, width);
-        if (cut <= line) {
-            cut = line + 1;
-            while (cut < end && isContinuation(*cut)) ++cut;
-        }
-        if (cut < end && startsWithClosingPunctuation(std::string_view(cut, static_cast<std::size_t>(end - cut)))) {
-            char const* back = cut - 1;
-            while (back > line && isContinuation(*back)) --back;
-            if (back > line) cut = back;
-        }
-        char const* lineEnd = cut;
-        while (lineEnd > line && (lineEnd[-1] == ' ' || lineEnd[-1] == '\n')) --lineEnd;
+    bool first = true;
+    for (auto const line : text_wrap::wrap(text, width, measure)) {
         // Continuation lines start where the first one did, such as a row's control column.
-        if (line != text.c_str()) ImGui::SetCursorPosX(startX);
-        ImGui::TextUnformatted(line, lineEnd);
-        line = cut;
-        while (line < end && (*line == ' ' || *line == '\n')) ++line;
+        if (!first) ImGui::SetCursorPosX(startX);
+        first = false;
+        ImGui::TextUnformatted(text.data() + line.begin, text.data() + line.end);
     }
     ImGui::PopStyleColor();
 }

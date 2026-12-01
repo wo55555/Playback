@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated the bundled FFmpeg to 8.1.2 and trimmed it to only the formats and encoders Playback uses.
 - Moved the Player Name Tags and Mob Name Tags toggles from the Preview panel to the new World panel.
 - Export settings moved from the export dialog to the inspector's Export page, which the Export button, `Ctrl+E` and the clip and scene export actions now open with the matching range. The export progress screen shows frames, elapsed and remaining time on one line with pause and cancel buttons.
+- PNG sequence exports without a transparent background are written as 24-bit RGB, which makes the files smaller.
 
 ### Fixed
 
@@ -30,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cancelled or failed video exports no longer leave their audio WAV file behind.
 - Right-clicking a long clip on the timeline opens its menu at the cursor at its usual width instead of as wide as the clip.
 - Esc closes the open context menu or popup in the editor, one per press, without also clearing the selection.
+- Editor timeline: a marker at the playhead is drawn above the playhead time badge, so a marker just added with Add Marker no longer looks missing.
 
 ## [0.4.3-mc26.20] - 2026-12-04
 
@@ -47,12 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Suspended background world simulation on the local replay world's integrated server after joining while preserving login, dimension changes, observer chunk tracking, and clean world exit.
 - Significantly sped up backward and timeline seeking, including seeks that cross a dimension change, while coalescing rapid arrow-key jumps, timeline ruler scrubbing, and export range bar drags to avoid redundant world reloads and playback hitches.
-<<<<<<< HEAD
-=======
-- Updated the bundled FFmpeg to 8.1.2 and trimmed it to only the formats and encoders Playback uses.
-- Export settings moved from the export dialog to the inspector's Export page, which the Export button, `Ctrl+E` and the clip and scene export actions now open with the matching range. The export progress screen shows frames, elapsed and remaining time on one line with pause and cancel buttons.
-- PNG sequence exports without a transparent background are written as 24-bit RGB, which makes the files smaller.
->>>>>>> 269a06c648 (fix(export): keep the other tick when typing one and restore picked codecs)
 
 ### Removed
 
