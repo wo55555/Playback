@@ -3713,6 +3713,7 @@ void ReplaySession::beginSeek(int targetTick) {
 
 void ReplaySession::tick() {
     if (!mActive) return;
+    ++mSessionTickSerial;
     try {
         if (!mReplayWorldJoined || !mNetworkHandler) return;
         if (!refreshReplayPlayer()) return;
@@ -5888,7 +5889,12 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
     bool const   completionProgress = mChunkCompletionObserved.exchange(false, std::memory_order_acq_rel);
     size_t const levelCursorBefore  = mPendingLevelChunkCursor;
     size_t const subCursorBefore    = mPendingSubChunkCursor;
-    auto const   injectionStarted   = std::chrono::steady_clock::now();
+    bool const   newTick            = mChunkInjectionTicks == 0 || mChunkInjectionCountedSerial != mSessionTickSerial;
+    if (newTick) {
+        ++mChunkInjectionTicks;
+        mChunkInjectionCountedSerial = mSessionTickSerial;
+    }
+    auto const injectionStarted = std::chrono::steady_clock::now();
     // A seek shares one deadline across its whole catch-up; normal playback keeps the per-tick frame budget.
     auto const perTickBudget           = mCenterChunksReady ? OuterChunkInjectionBudget : CenterChunkInjectionBudget;
     auto const deadline                = catchUpDeadline ? *catchUpDeadline : injectionStarted + perTickBudget;
@@ -5924,9 +5930,9 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
     bool const madeProgress = completionProgress || mPendingLevelChunkCursor != levelCursorBefore
                            || mPendingSubChunkCursor != subCursorBefore;
     if (madeProgress) mChunkInjectionIdleTicks = 0;
-    else ++mChunkInjectionIdleTicks;
+    else if (newTick) ++mChunkInjectionIdleTicks;
 
-    if (mChunkInjectionTicks == 1 || mChunkInjectionTicks % 20 == 0) {
+    if (newTick && (mChunkInjectionTicks == 1 || mChunkInjectionTicks % 20 == 0)) {
         getLogger().debug(
             "Streaming replay chunks: LevelChunk {}/{} queued, {} completed, {} in flight; SubChunk {}/{} injected",
             mPendingLevelChunkCursor,
