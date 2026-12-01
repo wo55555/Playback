@@ -65,6 +65,10 @@ void testUnprojectRoundTrip() {
 
     CHECK(!unprojectDirection(::glm::dmat4{0.0}, 0.0, 0.0));
 
+    auto const vpEye = eyeFromViewProjection(vp);
+    CHECK(vpEye && near(vpEye->x, 10.0f) && near(vpEye->y, 70.0f) && near(vpEye->z, -5.0f));
+    CHECK(!eyeFromViewProjection(::glm::dmat4{0.0}));
+
     // Built like the render hook's fallback: float perspective (near 0.05, far 4096) times a float view, both with and
     // without the camera translation. The ray direction is the same either way.
     ::glm::mat4 const gameProj  = ::glm::perspective(::glm::radians(70.0f), 1600.0f / 900.0f, 0.05f, 4096.0f);
@@ -83,6 +87,14 @@ void testUnprojectRoundTrip() {
         ::glm::dvec4 const at    = game * ::glm::dvec4{local, 1.0};
         auto const         ray   = unprojectDirection(game, at.x / at.w, at.y / at.w);
         CHECK(ray && sameDirection(*ray, stone - gameEye));
+        // World-space matrices give the world eye, camera-relative ones the origin.
+        auto const         eye      = eyeFromViewProjection(game);
+        ::glm::dvec3 const expected = relative ? ::glm::dvec3{0.0} : gameEye;
+        CHECK(
+            eye && near(eye->x, static_cast<float>(expected.x), 0.02f)
+            && near(eye->y, static_cast<float>(expected.y), 0.02f)
+            && near(eye->z, static_cast<float>(expected.z), 0.02f)
+        );
     }
 }
 

@@ -1669,7 +1669,17 @@ void EditorController::tick(bool hudVisible) {
                 session.getEntityRenderSampleTime().value_or(session.getCameraRenderSampleTime().value_or(
                     visuals::ReplaySampleTime{std::max(0, session.getCurrentTick()), 1}
                 ));
-            auto const eye = session.sampleEntityAnchor(sampleTime, action.id);
+            auto eye = session.sampleEntityAnchor(sampleTime, action.id);
+            if (!eye) {
+                // No pose history yet: the last replay tick's position, the same estimate the preview pick uses.
+                for (auto const& entity : session.replayEntities()) {
+                    if (entity.choice != action.id) continue;
+                    float const eyeHeight = entity.player ? std::min(1.62f, entity.height) : entity.height * 0.85f;
+                    eye =
+                        keyframe::CameraRenderState{entity.x, entity.y + eyeHeight, entity.z, 0.0f, 0.0f, 0.0f, 70.0f};
+                    break;
+                }
+            }
             if (!eye) break;
             session.setFollowRecordedPlayer(false);
             // Inside a clip the clip's camera would cover the parked one, so the preview switches to the free camera.

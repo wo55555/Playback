@@ -52,6 +52,22 @@ unprojectDirection(::glm::dmat4 const& viewProjection, double ndcX, double ndcY)
     return Vec3{static_cast<float>(dir.x), static_cast<float>(dir.y), static_cast<float>(dir.z)};
 }
 
+// Camera position of a perspective view-projection in its own space: the point where clip x, y and w are all zero.
+[[nodiscard]] inline std::optional<Vec3> eyeFromViewProjection(::glm::dmat4 const& viewProjection) noexcept {
+    constexpr int rows[3]{0, 1, 3};
+    ::glm::dmat3  system{0.0};
+    ::glm::dvec3  rhs{0.0};
+    for (int i = 0; i < 3; ++i) {
+        for (int column = 0; column < 3; ++column) system[column][i] = viewProjection[column][rows[i]];
+        rhs[i] = -viewProjection[3][rows[i]];
+    }
+    double const determinant = ::glm::determinant(system);
+    if (!std::isfinite(determinant) || std::abs(determinant) < 1e-12) return std::nullopt;
+    ::glm::dvec3 const eye = ::glm::inverse(system) * rhs;
+    if (!std::isfinite(eye.x) || !std::isfinite(eye.y) || !std::isfinite(eye.z)) return std::nullopt;
+    return Vec3{static_cast<float>(eye.x), static_cast<float>(eye.y), static_cast<float>(eye.z)};
+}
+
 // Command-ready block coordinates: "x y z".
 [[nodiscard]] inline std::string formatBlockCoords(int x, int y, int z) {
     return std::to_string(x) + " " + std::to_string(y) + " " + std::to_string(z);

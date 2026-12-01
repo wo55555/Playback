@@ -308,8 +308,15 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
 void ViewportPanel::pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse) {
     mPickedCoords.clear();
     mPickedCoordsIsBlock = false;
-    auto const camera    = graphics::currentRendererCameraState();
-    if (ctx.cameraProjection && camera) {
+    // The eye of the matrix the frame was drawn with; the renderer pose is only a fallback.
+    std::optional<entity_menu::Vec3> eye;
+    if (ctx.cameraProjection) eye = entity_menu::eyeFromViewProjection(ctx.cameraProjection->viewProjection);
+    if (!eye) {
+        if (auto const camera = graphics::currentRendererCameraState())
+            eye = entity_menu::Vec3{camera->x, camera->y, camera->z};
+    }
+    if (!eye) return;
+    if (ctx.cameraProjection) {
         auto const [ndcX, ndcY] = entity_menu::screenToNdc(
             mouse.x,
             mouse.y,
@@ -319,15 +326,15 @@ void ViewportPanel::pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse) {
             mVideoRect.GetHeight()
         );
         if (auto const direction = entity_menu::unprojectDirection(ctx.cameraProjection->viewProjection, ndcX, ndcY)) {
-            if (auto const block = replay::ReplaySession::getInstance()
-                                       .pickBlock({camera->x, camera->y, camera->z}, *direction, kPickBlockDistance)) {
+            if (auto const block =
+                    replay::ReplaySession::getInstance().pickBlock(*eye, *direction, kPickBlockDistance)) {
                 mPickedCoords        = entity_menu::formatBlockCoords((*block)[0], (*block)[1], (*block)[2]);
                 mPickedCoordsIsBlock = true;
                 return;
             }
         }
     }
-    if (camera) mPickedCoords = entity_menu::formatCameraCoords(camera->x, camera->y, camera->z);
+    mPickedCoords = entity_menu::formatCameraCoords(eye->x, eye->y, eye->z);
 }
 
 void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
