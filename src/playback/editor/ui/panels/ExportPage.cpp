@@ -195,6 +195,7 @@ float gRowStartX = 0.0f;
 constexpr float kMinLabelColumn  = 56.0f;
 constexpr float kMinControlWidth = 120.0f;
 constexpr float kSegmentPad      = 8.0f;
+constexpr float kCompactSegmentPad = 4.0f;
 
 [[nodiscard]] export_layout::RowLayout rowLayoutFor(float avail) {
     return export_layout::rowLayout(avail, gLabelWidth, kMinLabelColumn, kMinControlWidth);
@@ -292,11 +293,17 @@ bool segmented(char const* id, std::span<std::string const> labels, int& index, 
             std::max(1.0f, ImGui::GetContentRegionAvail().x)
         );
     }
+    float pad = kSegmentPad;
+    if (widths.empty()) {
+        // Tighter padding keeps a row of longer labels together before they stack.
+        pad    = kCompactSegmentPad;
+        widths = export_layout::segmentWidths(textWidths, pad, gap, std::max(1.0f, ImGui::GetContentRegionAvail().x));
+    }
     bool const  stack   = widths.empty();
     float const startX  = ImGui::GetCursorPosX();
     bool        changed = false;
     ImGui::PushID(id);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {kSegmentPad * 0.5f, ImGui::GetStyle().FramePadding.y});
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {pad * 0.5f, ImGui::GetStyle().FramePadding.y});
     for (int i = 0; i < count; ++i) {
         if (i > 0 && !stack) ImGui::SameLine(0.0f, gap);
         else if (i > 0) ImGui::SetCursorPosX(startX);
@@ -415,11 +422,14 @@ std::optional<int> rangePreview(int start, int end, int current, int total, floa
     return committedTick;
 }
 
+// "×" when the font has it, otherwise a plain "x".
+char const* timesSign() { return ImGui::GetFont()->IsGlyphInFont(0x00D7) ? "×" : "x"; }
+
 // "1920×1080 · 60 FPS · H.264", the dim line next to a user preset's name.
 std::string presetSummary(ex::ExportPreset const& preset) {
     int64_t const     den = std::max<int64_t>(1, preset.frameRate.denominator);
     long long const   fps = std::llround(static_cast<double>(preset.frameRate.numerator) / static_cast<double>(den));
-    std::string const res = std::to_string(preset.resolutionX) + "×" + std::to_string(preset.resolutionY);
+    std::string const res = std::to_string(preset.resolutionX) + timesSign() + std::to_string(preset.resolutionY);
     return res + " · " + std::to_string(fps) + " FPS · " + std::string(ex::codecDisplayName(preset.videoCodec));
 }
 
@@ -677,7 +687,7 @@ void ExportPage::draw(PanelContext const& ctx) {
         base,
         mCaps,
         hasExternalTracks,
-        trKey(ex::summarySoftwareLangKey()),
+        mCaps ? trKey(ex::summarySoftwareLangKey()) : "playback.refactorEditor.export.encoderDetectingShort"_tr(),
         ex::queryTransparentBackground(base)
     );
     if (mReadiness.ready) {
@@ -826,9 +836,9 @@ void ExportPage::drawPresetsCard() {
     // The chips use the whole card width so several fit on a line in a narrow inspector.
     ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetBuiltInLabel"_tr().c_str());
     {
-        constexpr float          chipPad = 6.0f;
-        constexpr float          lockGap = 4.0f;
-        float const              gap     = std::round(4.0f * scale);
+        constexpr float          chipPad = 4.0f;
+        constexpr float          lockGap = 2.0f;
+        float const              gap     = std::round(3.0f * scale);
         float const              availW  = ImGui::GetContentRegionAvail().x;
         float const              lockW   = ImGui::CalcTextSize(ICON_LOCK).x;
         std::string const        locked  = "playback.refactorEditor.export.presetBuiltInLocked"_tr();
@@ -880,15 +890,15 @@ void ExportPage::drawPresetsCard() {
         if (ImGui::Selectable("##preset-row", preset.id == selectedId, ImGuiSelectableFlags_None, {selW, rowH})) {
             picked = preset;
         }
-        float const textY = std::round(pos.y + (rowH - ImGui::GetFontSize()) * 0.5f);
-        float const nameW = ImGui::CalcTextSize(preset.name.c_str()).x;
+        float const       textY    = std::round(pos.y + (rowH - ImGui::GetFontSize()) * 0.5f);
+        float const       nameW    = ImGui::CalcTextSize(preset.name.c_str()).x;
+        float const       summaryX = pos.x + 6.0f * scale + std::max(nameW + 14.0f * scale, 96.0f * scale);
+        std::string const summary  = presetSummary(preset);
+        std::string const shown    = ellipsizeEnd(summary, std::max(0.0f, pos.x + selW - 4.0f * scale - summaryX));
+        if (shown != summary) widgets::itemTooltip((preset.name + "\n" + summary).c_str());
         drawList->PushClipRect(pos, {pos.x + selW - 4.0f * scale, pos.y + rowH}, true);
         drawList->AddText({pos.x + 6.0f * scale, textY}, theme::kText, preset.name.c_str());
-        drawList->AddText(
-            {pos.x + 6.0f * scale + std::max(nameW + 14.0f * scale, 96.0f * scale), textY},
-            theme::kTextDim,
-            presetSummary(preset).c_str()
-        );
+        drawList->AddText({summaryX, textY}, theme::kTextDim, shown.c_str());
         drawList->PopClipRect();
         ImGui::SameLine(0.0f, 4.0f * scale);
         ImGui::SetCursorPosY(rowY + std::max(0.0f, (rowH - btnW) * 0.5f));
@@ -904,7 +914,11 @@ void ExportPage::drawPresetsCard() {
             mPresetMenuPending = true;
             mFormatTableOpen   = false;
         }
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), rowY + rowH + ImGui::GetStyle().ItemSpacing.y));
+        // Pad with an item: moving the cursor past the last item would extend the card without one.
+        float const rowEnd = rowY + rowH + ImGui::GetStyle().ItemSpacing.y;
+        if (ImGui::GetCursorPosY() < rowEnd) {
+            ImGui::Dummy({0.0f, std::max(0.0f, rowEnd - ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y)});
+        }
         ImGui::PopID();
     }
     if (picked) selectPreset(*picked);
@@ -1337,6 +1351,7 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
         settingsChanged();
     }
     alignControl();
+    alignControl();
     if (!mCaps) {
         drawWrappedHint("playback.refactorEditor.export.encoderDetecting"_tr());
     } else if (auto const hardware = ex::availableBackends(s.videoCodec, *mCaps);
@@ -1399,15 +1414,13 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
                 preset = i;
         }
         bool const        custom  = preset == static_cast<int>(std::size(kResolutionPresets)) || mCustomResolution;
-        std::string const preview = custom
-                                      ? "playback.refactorEditor.export.custom"_tr()
-                                      : std::string(kResolutionPresets[preset].label) + "  "
-                                            + std::to_string(s.resolutionX) + " × " + std::to_string(s.resolutionY);
+        std::string const preview =
+            custom ? "playback.refactorEditor.export.custom"_tr() : std::string(kResolutionPresets[preset].label);
         if (widgets::beginCombo("##export-resolution", preview.c_str())) {
             for (int i = 0; i < static_cast<int>(std::size(kResolutionPresets)); ++i) {
                 auto const&       item  = kResolutionPresets[i];
-                std::string const label = std::string(item.label) + "  " + std::to_string(item.width) + " × "
-                                        + std::to_string(item.height) + "##res" + std::to_string(i);
+                std::string const label = std::string(item.label) + "  " + std::to_string(item.width) + " "
+                                        + timesSign() + " " + std::to_string(item.height) + "##res" + std::to_string(i);
                 if (ImGui::Selectable(label.c_str(), !custom && preset == i)) {
                     s.resolutionX     = item.width;
                     s.resolutionY     = item.height;
@@ -1422,7 +1435,7 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
         if (custom) {
             alignControl();
             float const gap    = 4.0f * scale;
-            float const xW     = ImGui::CalcTextSize("×").x;
+            float const xW     = ImGui::CalcTextSize(timesSign()).x;
             float const fieldW = std::floor((ImGui::GetContentRegionAvail().x - xW - gap * 2.0f) * 0.5f);
             ImGui::SetNextItemWidth(fieldW);
             clampedIntInput(
@@ -1433,7 +1446,7 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
             );
             ImGui::SameLine(0.0f, gap);
             ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("×");
+            ImGui::TextDisabled("%s", timesSign());
             ImGui::SameLine(0.0f, gap);
             ImGui::SetNextItemWidth(-FLT_MIN);
             clampedIntInput(
@@ -1658,7 +1671,9 @@ void ExportPage::drawOutputCard() {
     shown.resize(std::max<std::size_t>(shown.size() + 1, 2));
     ImGui::SetNextItemWidth(fieldW);
     ImGui::InputText("##export-folder", shown.data(), shown.size(), ImGuiInputTextFlags_ReadOnly);
-    widgets::itemTooltip(folder.c_str());
+    std::error_code ec;
+    auto const      absolute = std::filesystem::absolute(s.outputDirectory, ec);
+    widgets::itemTooltip((ec ? folder : pathUtf8(absolute.lexically_normal())).c_str());
     if (!stacked) ImGui::SameLine(0.0f, gap);
     else alignControl();
     pushButtonColors(false);
@@ -1732,7 +1747,10 @@ void ExportPage::drawFooter(PanelContext const& ctx) {
     auto const& s            = mState.settings;
 
     ImGui::Separator();
-    if (mTimelineValid && mFrameCount > 0) {
+    if (mTimelineValid && mFrameCount > 0 && !mCaps) {
+        // The estimate depends on the encoder, so it waits for detection.
+        drawWrappedHint("playback.refactorEditor.export.encoderDetecting"_tr());
+    } else if (mTimelineValid && mFrameCount > 0) {
         std::string const encoderName = ex::resolvedEncoderName(s, mCaps);
         std::string       line        = "playback.refactorEditor.export.estimateApprox"_tr(
             ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &ex::userExportPresets().stats()))

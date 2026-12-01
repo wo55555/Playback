@@ -103,8 +103,8 @@ private:
     bool                                                                mWorldEntitiesOpen{true};
     bool                                                                mWorldRenderFilterOpen{true};
     bool                                                                mWorldEnvironmentOpen{true};
-    // Set by the export page link; the world page scrolls to the environment card once.
-    bool                                                                mScrollToEnvironment{};
+    // Frames left for the export page link to scroll the world page to the environment card.
+    int                                                                 mScrollToEnvironment{};
     bool                                                                mWorldHudOpen{false};
     bool                                                                mWorldAudioOpen{true};
     std::array<char, 128>                                               mWorldEntitySearch{};

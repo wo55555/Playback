@@ -512,6 +512,7 @@
                 "backgroundKeyNote": "The export draws the sky in key color {} and makes it transparent.",
                 "backgroundEditInWorld": "Change on the World page",
                 "encoderDetecting": "Checking for hardware encoders…",
+                "encoderDetectingShort": "Detecting…",
                 "encoderDetected": "{} hardware encoding detected",
                 "encoderSoftwareOnly": "No hardware encoder found; software encoding is used.",
                 "encoderNoHardwareForCodec": "No hardware encoder handles {}; software encoding is used.",

@@ -75,8 +75,9 @@ void drawWrappedHint(std::string const& text) {
     // Wraps by width like ImGui, but pulls the last character down when a line would start with punctuation.
     ImFont* const font  = ImGui::GetFont();
     float const   size  = ImGui::GetFontSize();
-    float const   width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    char const*   line  = text.c_str();
+    float const   startX = ImGui::GetCursorPosX();
+    float const   width  = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    char const*   line   = text.c_str();
     char const*   end   = line + text.size();
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     while (line < end) {
@@ -92,6 +93,8 @@ void drawWrappedHint(std::string const& text) {
         }
         char const* lineEnd = cut;
         while (lineEnd > line && (lineEnd[-1] == ' ' || lineEnd[-1] == '\n')) --lineEnd;
+        // Continuation lines start where the first one did, such as a row's control column.
+        if (line != text.c_str()) ImGui::SetCursorPosX(startX);
         ImGui::TextUnformatted(line, lineEnd);
         line = cut;
         while (line < end && (*line == ' ' || *line == '\n')) ++line;

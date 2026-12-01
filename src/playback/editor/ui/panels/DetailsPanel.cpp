@@ -1367,7 +1367,7 @@ void DetailsPanel::draw(PanelContext const& ctx) {
             if (mExportPage.takeWorldPageRequest()) {
                 mPage                 = InspectorPage::World;
                 mWorldEnvironmentOpen = true;
-                mScrollToEnvironment  = true;
+                mScrollToEnvironment  = 10;
             }
             break;
         case InspectorPage::World:
@@ -5436,9 +5436,13 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
 
     drawWorldEntitiesCard(ctx);
     drawWorldRenderFilterCard(ctx);
-    if (mScrollToEnvironment) {
+    if (mScrollToEnvironment > 0) {
+        // Kept for a few frames: on the first one the card may not be laid out yet and the scroll range is short.
         ImGui::SetScrollHereY(0.0f);
-        mScrollToEnvironment = false;
+        float const y        = ImGui::GetCursorScreenPos().y;
+        float const top      = ImGui::GetWindowPos().y;
+        bool const  landed   = y >= top - 1.0f && y <= top + ImGui::GetWindowHeight() * 0.25f;
+        mScrollToEnvironment = landed ? 0 : mScrollToEnvironment - 1;
     }
     drawWorldEnvironmentCard(ctx);
     drawWorldHudCard(ctx);

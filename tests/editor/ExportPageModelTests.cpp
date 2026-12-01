@@ -376,6 +376,15 @@ void testNarrowInspectorLayout() {
     for (float const w : q) sum += w;
     CHECK(sum <= 145.01f);
 
+    // 已启用片段 / 入点区间 / 单个片段 across a 232 px card: too wide with 8 px padding, one row with 4 px.
+    float const range[] = {80.0f, 64.0f, 64.0f};
+    CHECK(layout::segmentWidths(range, 8.0f, 2.86f, 232.0f).empty());
+    CHECK(layout::segmentWidths(range, 4.0f, 2.86f, 232.0f).size() == 3);
+
+    // 1080p H.264 and 4K H.265 with 4 px chip padding and a 4 px gap share a line in a 232 px card.
+    float const pair[] = {127.0f, 99.0f};
+    CHECK((layout::flowLines(pair, 4.0f, 232.0f) == std::vector<int>{0, 0}));
+
     float const chips[] = {123.0f, 102.0f, 116.0f, 98.0f};
     CHECK((layout::flowLines(chips, 6.0f, 233.0f) == std::vector<int>{0, 0, 1, 1}));
     float const wide[] = {300.0f, 50.0f, 50.0f};

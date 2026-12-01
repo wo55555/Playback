@@ -512,6 +512,7 @@
                 "backgroundKeyNote": "导出时使用抠像色 {} 绘制天空，并将其变为透明。",
                 "backgroundEditInWorld": "在世界页修改",
                 "encoderDetecting": "正在检测硬件编码器…",
+                "encoderDetectingShort": "检测中…",
                 "encoderDetected": "已检测到 {} 硬件编码",
                 "encoderSoftwareOnly": "未检测到硬件编码器，将使用软件编码。",
                 "encoderNoHardwareForCodec": "{} 没有可用的硬件编码器，将使用软件编码。",
