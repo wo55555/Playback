@@ -1042,6 +1042,12 @@ void EditorController::applyEditorAction(EditorAction const& action) {
     case EditorActionType::SetDaytimeOverride:
         mCommandStack.push(CommandFactory::createSetSceneDaytimeOverride(action.value, action.tick), mProject);
         break;
+    case EditorActionType::SetSkyOverride:
+        mCommandStack.push(
+            CommandFactory::createSetSceneSky(static_cast<state::editing::model::SkyMode>(action.kind), action.tick),
+            mProject
+        );
+        break;
     case EditorActionType::SetWeatherOverride:
         mCommandStack.push(
             CommandFactory::createSetSceneWeatherOverride(
@@ -1300,6 +1306,13 @@ void EditorController::publishState(bool hudVisible) {
     state.replayHasServerResourcePacks          = session.replayHasServerResourcePacks();
     state.loadedWithServerResourcePacksDisabled = session.loadedWithServerResourcePacksDisabled();
     state.disableServerResourcePacks            = Playback::getInstance().getConfig().replay.disableServerResourcePacks;
+    if (!exporting::isExportActive(mExportCoordinator.status().state)) {
+        visuals::setReplaySolidSky(
+            sessionActive && session.hasJoinedReplayWorld()
+                && mProject.skyMode == state::editing::model::SkyMode::Solid,
+            static_cast<uint32_t>(mProject.skyColor)
+        );
+    }
     if (sessionActive && session.hasJoinedReplayWorld()
         && !exporting::isExportActive(mExportCoordinator.status().state)) {
         double const sampleTick = session.getEntityRenderSampleTime()

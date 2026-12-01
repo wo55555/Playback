@@ -229,4 +229,18 @@ private:
     std::optional<model::EditorStateExt> mBefore;
 };
 
+class SetSceneSky final : public model::IEditCommand {
+public:
+    SetSceneSky(model::SkyMode mode, int color);
+    void                      execute(model::EditorStateExt& state) override;
+    void                      undo(model::EditorStateExt& state) override;
+    [[nodiscard]] bool        didChange() const override { return mBefore.has_value(); }
+    [[nodiscard]] std::string label() const override;
+
+private:
+    model::SkyMode                       mMode;
+    int                                  mColor;
+    std::optional<model::EditorStateExt> mBefore;
+};
+
 } // namespace playback::state::editing::command

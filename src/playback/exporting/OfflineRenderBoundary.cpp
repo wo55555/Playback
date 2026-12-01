@@ -137,6 +137,8 @@ bool OfflineRenderBoundary::open(
     mExportDaytimeOverrideEnabled  = project.daytimeOverrideEnabled;
     mExportDaytimeOverrideTicks    = state::editing::model::clampTimeOfDayTicks(project.daytimeOverrideTicks);
     mExportWeatherOverride         = project.weatherOverride;
+    mExportSkyMode                 = project.skyMode;
+    mExportSkyColor                = project.skyColor;
     mExportVisibility              = project.visibility;
     mExportVisibilitySync.invalidate();
     applyExportWorldEnv(static_cast<double>(startTick), 0.0f);
@@ -220,6 +222,7 @@ void OfflineRenderBoundary::close() {
     mExportDaytimeOverrideEnabled  = false;
     mExportDaytimeOverrideTicks    = 6000;
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
+    mExportSkyMode                 = state::editing::model::SkyMode::Vanilla;
     mExportVisibility              = {};
     mExportVisibilitySync.invalidate();
     mCaptureArmed                  = false;
@@ -260,6 +263,7 @@ void OfflineRenderBoundary::cancel() {
     mExportDaytimeOverrideEnabled  = false;
     mExportDaytimeOverrideTicks    = 6000;
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
+    mExportSkyMode                 = state::editing::model::SkyMode::Vanilla;
     mExportVisibility              = {};
     mExportVisibilitySync.invalidate();
     mCaptureArmed                  = false;
@@ -1051,6 +1055,7 @@ void OfflineRenderBoundary::fault(OfflineRenderBoundaryError error, std::string 
     mExportDaytimeOverrideEnabled  = false;
     mExportDaytimeOverrideTicks    = 6000;
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
+    mExportSkyMode                 = state::editing::model::SkyMode::Vanilla;
     mExportVisibility              = {};
     mExportVisibilitySync.invalidate();
     mState                         = OfflineRenderBoundaryState::Faulted;
@@ -1067,6 +1072,10 @@ void OfflineRenderBoundary::applyExportWorldEnv(double replayTick, std::optional
     auto const weatherOverride =
         keyframe::evaluateWeatherAt(mExportWeatherTrack, replayTick).value_or(mExportWeatherOverride);
     mReplay.setWeatherOverride(static_cast<visuals::ReplayWeatherMode>(static_cast<uint8_t>(weatherOverride)));
+    visuals::setReplaySolidSky(
+        mExportSkyMode == state::editing::model::SkyMode::Solid,
+        static_cast<uint32_t>(mExportSkyColor)
+    );
     mReplay.enforceReplayWorldTime(partialTick);
     // Player keys resolve once the player has been seen, so retry when the player list grows.
     size_t const subjectGeneration = mExportVisibility.hiddenEntities.empty() ? 0 : mReplay.replayPlayers().size();

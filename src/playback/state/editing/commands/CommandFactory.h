@@ -172,6 +172,7 @@ public:
     static std::unique_ptr<model::IEditCommand> createClearTimeOfDayKeyframes();
     static std::unique_ptr<model::IEditCommand> createSetSceneDaytimeOverride(bool enabled, int ticks);
     static std::unique_ptr<model::IEditCommand> createSetSceneWeatherOverride(model::WeatherOverride weather);
+    static std::unique_ptr<model::IEditCommand> createSetSceneSky(model::SkyMode mode, int color);
 
     static std::unique_ptr<model::IEditCommand> createAddWeatherTrack();
     static std::unique_ptr<model::IEditCommand> createRemoveWeatherTrack();

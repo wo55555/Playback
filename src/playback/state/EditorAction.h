@@ -169,6 +169,7 @@ enum class EditorActionType {
     SetDaytimeOverride,
     // kind (static_cast<int>(WeatherOverride)).
     SetWeatherOverride,
+    SetSkyOverride,
     AddWeatherTrack,
     RemoveWeatherTrack,
     // value (enabled).

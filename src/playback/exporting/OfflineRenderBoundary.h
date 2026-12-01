@@ -158,6 +158,8 @@ private:
     bool                                   mExportDaytimeOverrideEnabled{false};
     int                                    mExportDaytimeOverrideTicks{6000};
     state::editing::model::WeatherOverride mExportWeatherOverride{state::editing::model::WeatherOverride::Recorded};
+    state::editing::model::SkyMode         mExportSkyMode{state::editing::model::SkyMode::Vanilla};
+    int                                    mExportSkyColor{state::editing::model::DefaultSkyColor};
     state::editing::model::SceneVisibility mExportVisibility;
     replay::EntityVisibilitySync           mExportVisibilitySync;
     OfflineRenderBoundaryState             mState{OfflineRenderBoundaryState::Closed};

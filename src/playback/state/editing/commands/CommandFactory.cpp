@@ -381,6 +381,10 @@ std::unique_ptr<model::IEditCommand> CommandFactory::createSetSceneDaytimeOverri
 std::unique_ptr<model::IEditCommand> CommandFactory::createSetSceneWeatherOverride(model::WeatherOverride weather) {
     return std::make_unique<SetSceneWeatherOverride>(weather);
 }
+
+std::unique_ptr<model::IEditCommand> CommandFactory::createSetSceneSky(model::SkyMode mode, int color) {
+    return std::make_unique<SetSceneSky>(mode, color);
+}
 std::unique_ptr<model::IEditCommand> CommandFactory::createAddWeatherTrack() {
     return std::make_unique<AddWeatherTrack>();
 }

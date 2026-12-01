@@ -14,11 +14,30 @@ enum class ReplayWeatherMode : uint8_t {
     Thunder  = 5,
 };
 
+enum class ReplaySkyInactiveReason : uint8_t {
+    None        = 0,
+    UnderLiquid = 1,
+    Dimension   = 2,
+    Renderer    = 3,
+};
+
+struct ReplaySkyStatus {
+    bool                    solid{false};
+    uint32_t                color{0x00FF00};
+    bool                    active{false};
+    ReplaySkyInactiveReason reason{ReplaySkyInactiveReason::None};
+};
+
 bool hookReplayWorldEnv(bool enable);
 void setReplayWorldEnvActive(bool active) noexcept;
 void setReplayWorldTimeState(int recordedTimeTicks, bool daylightCycleRunning, float partialTick) noexcept;
 void setReplayWorldTimeOverride(std::optional<double> overrideTimeTicks) noexcept;
 void setReplayWeatherOverride(ReplayWeatherMode mode) noexcept;
 [[nodiscard]] ReplayWeatherMode getReplayWeatherOverride() noexcept;
+// color is 0xRRGGBB.
+void setReplaySolidSky(bool enabled, uint32_t color) noexcept;
+// Solid sky only replaces the vanilla renderer's sky; Vibrant Visuals and ray tracing are left alone.
+[[nodiscard]] bool            isReplaySolidSkyRendererSupported() noexcept;
+[[nodiscard]] ReplaySkyStatus getReplaySkyStatus() noexcept;
 
 } // namespace playback::visuals
