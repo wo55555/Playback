@@ -1035,6 +1035,8 @@ void clearReplayParticles() {
 
     if (auto particles = renderer->mParticleEngine.get()) particles->clear();
     if (auto systems = renderer->mParticleSystemEngine.get()) systems->clear();
+    // The legacy engine caches one emitter per particle type and only respawns unset ones, so drop the now stale cache.
+    if (auto particles = renderer->mParticleEngine.get()) particles->onDimensionChanged();
 }
 
 // The forced level ticks of a seek never tick the particle systems, which age by wall-clock time between their own
