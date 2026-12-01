@@ -103,6 +103,12 @@ float iconButtonSize() { return metrics::iconButton(); }
 
 float iconGlyphSize() { return metrics::iconGlyph(); }
 
+void toolbarDivider(ImDrawList* drawList, float x, float rowTop, float rowHeight) {
+    float const height = std::min(metrics::toolbarDivider(), rowHeight);
+    float const top    = std::round(rowTop + (rowHeight - height) * 0.5f);
+    drawList->AddLine({x, top}, {x, top + height}, theme::kToolbarDivider, 1.0f);
+}
+
 void itemTooltip(char const* text) {
     if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) return;
     hoverTooltip(text);

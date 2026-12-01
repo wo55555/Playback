@@ -1951,9 +1951,7 @@ float TimelinePanel::drawTransportGroup(
 
     ImVec2 const childPos = ImGui::GetWindowPos();
     float const  divX     = childPos.x + startX + unit * 5.0f + 4.0f + divGap;
-    float const  divPad   = 6.0f * scale;
-    ImGui::GetWindowDrawList()
-        ->AddLine({divX, childPos.y + divPad}, {divX, childPos.y + height - divPad}, theme::kLine, 1.0f);
+    widgets::toolbarDivider(ImGui::GetWindowDrawList(), divX, childPos.y, height);
 
     ImGui::SameLine(0.0f, divGap * 2.0f + 1.0f);
     if (widgets::dropdownChip(
@@ -1992,8 +1990,7 @@ float TimelinePanel::drawTransportGroup(
 
     float const div2X =
         childPos.x + startX + unit * 5.0f + 4.0f + divGap * 2.0f + 1.0f + speedWidth + chipGap + unit + divGap;
-    ImGui::GetWindowDrawList()
-        ->AddLine({div2X, childPos.y + divPad}, {div2X, childPos.y + height - divPad}, theme::kLine, 1.0f);
+    widgets::toolbarDivider(ImGui::GetWindowDrawList(), div2X, childPos.y, height);
 
     std::string inTooltip = "playback.refactorEditor.timeline.setInPoint"_tr() + " ("
                           + input::KeyMap::displayString(input::EditorKeybind::MarkExportIn) + ")";
@@ -2126,7 +2123,6 @@ float TimelinePanel::drawTransportGroup(
 }
 
 void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, int displayTick) {
-    float const scale    = metrics::scale();
     float const height   = layout.titleBottom - layout.fullMin.y;
     float const width    = layout.fullMax.x - layout.fullMin.x;
     auto*       drawList = ImGui::GetWindowDrawList();
@@ -2162,15 +2158,9 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
     );
     float const transportRight = ImGui::GetItemRectMax().x - layout.fullMin.x;
     auto*       childDrawList  = ImGui::GetWindowDrawList();
-    float const divPad         = 6.0f * scale;
 
     if (leftDivX >= transportRight + metrics::gutter()) {
-        childDrawList->AddLine(
-            {layout.fullMin.x + leftDivX, layout.fullMin.y + divPad},
-            {layout.fullMin.x + leftDivX, layout.titleBottom - divPad},
-            theme::kLine,
-            1.0f
-        );
+        widgets::toolbarDivider(childDrawList, layout.fullMin.x + leftDivX, layout.fullMin.y, height);
 
         std::string const undoTooltip =
             ((ctx.state.canUndo && !ctx.state.undoLabel.empty())
@@ -2192,12 +2182,7 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
             ctx.commands.redo();
         }
 
-        childDrawList->AddLine(
-            {layout.fullMin.x + midDivX, layout.fullMin.y + divPad},
-            {layout.fullMin.x + midDivX, layout.titleBottom - divPad},
-            theme::kLine,
-            1.0f
-        );
+        widgets::toolbarDivider(childDrawList, layout.fullMin.x + midDivX, layout.fullMin.y, height);
 
         int const playheadTick = std::clamp(
             mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
@@ -2246,12 +2231,7 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
             )) {
             (void)deleteSelection(ctx);
         }
-        childDrawList->AddLine(
-            {layout.fullMin.x + rightDivX, layout.fullMin.y + divPad},
-            {layout.fullMin.x + rightDivX, layout.titleBottom - divPad},
-            theme::kLine,
-            1.0f
-        );
+        widgets::toolbarDivider(childDrawList, layout.fullMin.x + rightDivX, layout.fullMin.y, height);
     }
 
     // Zooming lives on the range bar handles now; only snap and reset-to-fit stay in the right utility pair.

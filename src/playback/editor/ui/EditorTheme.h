@@ -151,8 +151,16 @@ constexpr float kInspectorPaddingX = 12.0f;
 constexpr float kInspectorPaddingY = 10.0f;
 constexpr float kItemSpacing       = 3.0f;
 constexpr float kFrameRounding     = 3.0f;
-constexpr float kButtonRounding    = 4.0f;
+constexpr float kButtonRounding    = 6.0f;
 constexpr float kFineDividerWidth  = 0.75f;
+
+// Design sizes at UI scale 1; metrics:: multiplies them by the active scale.
+constexpr float kControlHeight        = 28.0f;
+constexpr float kIconSize             = 16.0f;
+constexpr float kIconTextGap          = 6.0f;
+constexpr float kToolbarDividerHeight = 20.0f;
+constexpr float kCardHeaderHeight     = 36.0f;
+constexpr ImU32 kToolbarDivider       = IM_COL32(0x3a, 0x3a, 0x3a, 0xff);
 
 void apply();
 
@@ -183,5 +191,10 @@ namespace playback::editor::ui::metrics {
 [[nodiscard]] inline float trackSwatch() { return std::max(3.0f, 3.0f * scale()); }
 [[nodiscard]] inline float keyframeRadius() { return std::max(3.5f, font() * 0.31f); }
 [[nodiscard]] inline float gutter() { return 6.0f * scale(); }
+[[nodiscard]] inline float control() { return std::round(theme::kControlHeight * scale()); }
+[[nodiscard]] inline float icon() { return std::round(theme::kIconSize * scale()); }
+[[nodiscard]] inline float iconTextGap() { return std::round(theme::kIconTextGap * scale()); }
+[[nodiscard]] inline float toolbarDivider() { return std::round(theme::kToolbarDividerHeight * scale()); }
+[[nodiscard]] inline float cardHeader() { return std::round(theme::kCardHeaderHeight * scale()); }
 
 } // namespace playback::editor::ui::metrics
