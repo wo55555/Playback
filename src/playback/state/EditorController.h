@@ -69,6 +69,8 @@ private:
     std::unique_ptr<exporting::ReplayExportDriver> mExportDriver;
     std::string                                    mActiveReplayPath;
     std::optional<std::string>                     mPreviewCameraId;
+    // View-only: the preview shows the free camera even inside a clip, until a camera is chosen or playback starts.
+    bool                                           mPreviewFreeView{false};
     replay::EntityVisibilitySync                   mEntityVisibility;
     int                                            mProjectTotalTicks{-1};
     bool                                           mExportTickedBeforeClientUpdate{};

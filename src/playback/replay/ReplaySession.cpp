@@ -1916,26 +1916,28 @@ std::optional<std::array<int, 3>> ReplaySession::pickBlock(
 ) const {
     if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return std::nullopt;
     if (!std::isfinite(maxDistance) || maxDistance <= 0.0f) return std::nullopt;
-    ::Vec3 const start{origin.x, origin.y, origin.z};
-    ::Vec3 const end{
-        origin.x + direction.x * maxDistance,
-        origin.y + direction.y * maxDistance,
-        origin.z + direction.z * maxDistance,
-    };
-    auto const hit = mReplayPlayer->getDimensionBlockSource().clip(
-        start,
-        end,
-        false,
-        ShapeType::Outline,
-        static_cast<int>(std::ceil(maxDistance)) + 1,
-        false,
-        false,
-        nullptr,
-        [](BlockSource const&, Block const&, bool) { return true; },
-        false
-    );
-    if (hit.mType != HitResultType::Tile) return std::nullopt;
-    return std::array<int, 3>{hit.mBlock.x, hit.mBlock.y, hit.mBlock.z};
+    // Short segments, like the camera clip: one long ray can end in unloaded chunks before reaching nearby terrain.
+    constexpr float Segment = 16.0f;
+    auto&           region  = mReplayPlayer->getDimensionBlockSource();
+    for (float from = 0.0f; from < maxDistance; from += Segment) {
+        float const  to = std::min(maxDistance, from + Segment);
+        ::Vec3 const start{origin.x + direction.x * from, origin.y + direction.y * from, origin.z + direction.z * from};
+        ::Vec3 const end{origin.x + direction.x * to, origin.y + direction.y * to, origin.z + direction.z * to};
+        auto const   hit = region.clip(
+            start,
+            end,
+            false,
+            ShapeType::Outline,
+            static_cast<int>(Segment) + 1,
+            false,
+            false,
+            nullptr,
+            [](BlockSource const&, Block const&, bool) { return true; },
+            false
+        );
+        if (hit.mType == HitResultType::Tile) return std::array<int, 3>{hit.mBlock.x, hit.mBlock.y, hit.mBlock.z};
+    }
+    return std::nullopt;
 }
 
 void ReplaySession::parkObserverAfterFollow() {

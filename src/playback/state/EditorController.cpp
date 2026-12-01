@@ -129,25 +129,24 @@ void EditorController::publishCameraTimeline() {
     auto  dimensionTransitionTicks = session.getDimensionTransitionTicks();
     // No subject sampler: the replay session follows legacy person tracks natively, like the user's follow.
     // Entity pose sampler and ray clipper still power custom third-person and Free Look-At tracks.
-    keyframe::publishCameraTimeline(
-        keyframe::CameraTimelineSource::Preview,
-        std::make_shared<keyframe::CameraTimelineEvaluator>(
-            mProject,
-            mPreviewCameraId,
-            false,
-            std::move(dimensionTransitionTicks),
-            keyframe::SubjectViewSampler{},
-            [&session](visuals::ReplaySampleTime const& time, std::string const& subject)
-                -> std::optional<keyframe::CameraRenderState> {
-                // Entity pose history spans [appliedTick - 1, appliedTick], matching ScopedReplayEntityPose.
-                auto const entityTime = session.getEntityRenderSampleTime().value_or(time);
-                return session.sampleEntityAnchor(entityTime, subject);
-            },
-            [&session](state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) {
-                return session.clipCameraRay(anchor, target);
-            }
-        )
+    auto evaluator = std::make_shared<keyframe::CameraTimelineEvaluator>(
+        mProject,
+        mPreviewCameraId,
+        false,
+        std::move(dimensionTransitionTicks),
+        keyframe::SubjectViewSampler{},
+        [&session](visuals::ReplaySampleTime const& time, std::string const& subject)
+            -> std::optional<keyframe::CameraRenderState> {
+            // Entity pose history spans [appliedTick - 1, appliedTick], matching ScopedReplayEntityPose.
+            auto const entityTime = session.getEntityRenderSampleTime().value_or(time);
+            return session.sampleEntityAnchor(entityTime, subject);
+        },
+        [&session](state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) {
+            return session.clipCameraRay(anchor, target);
+        }
     );
+    if (mPreviewFreeView) evaluator->forceFreeView();
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, std::move(evaluator));
 }
 
 std::optional<state::editing::model::CameraKeyframe> EditorController::captureCameraKeyframe() const {
@@ -1169,6 +1168,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
     case EditorActionType::SetPreviewCamera:
         replay::ReplaySession::getInstance().setFollowRecordedPlayer(false);
         mPreviewCameraId.reset();
+        mPreviewFreeView = false;
         if (std::ranges::any_of(mProject.cameras, [&](auto const& camera) {
                 return camera.id == action.id && state::editing::model::isCameraRenderable(camera);
             })) {
@@ -1178,6 +1178,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
     case EditorActionType::ClearPreviewCamera:
         replay::ReplaySession::getInstance().setFollowRecordedPlayer(false);
         mPreviewCameraId.reset();
+        mPreviewFreeView = false;
         break;
     case EditorActionType::MoveViewToKeyframe: {
         auto const camera = std::ranges::find(mProject.cameras, action.id, &state::editing::model::CameraEntity::id);
@@ -1518,6 +1519,10 @@ void EditorController::tick(bool hudVisible) {
                 mResumePlaybackAfterSeek = true;
             } else {
                 mResumePlaybackAfterSeek = false;
+                if (session.isPaused() && mPreviewFreeView) {
+                    mPreviewFreeView = false;
+                    publishCameraTimeline();
+                }
                 (void)session.setPaused(!session.isPaused());
             }
             break;
@@ -1667,10 +1672,10 @@ void EditorController::tick(bool hudVisible) {
             auto const eye = session.sampleEntityAnchor(sampleTime, action.id);
             if (!eye) break;
             session.setFollowRecordedPlayer(false);
-            if (mPreviewCameraId.has_value()) {
-                mPreviewCameraId.reset();
-                publishCameraTimeline();
-            }
+            // Inside a clip the clip's camera would cover the parked one, so the preview switches to the free camera.
+            mPreviewCameraId.reset();
+            mPreviewFreeView = true;
+            publishCameraTimeline();
             auto const placed  = keyframe::placeBesideEntity(*eye);
             auto const clipped = session.clipCameraRay({eye->x, eye->y, eye->z}, {placed.x, placed.y, placed.z});
             session.requestParkObserver(keyframe::cameraAimedAt(clipped, {eye->x, eye->y, eye->z}, placed));
