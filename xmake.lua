@@ -272,6 +272,7 @@ target("editor-unit-tests")
         "src/playback/integration/ModDataRegistry.cpp",
         "tests/editor/SceneVisibilityTests.cpp",
         "tests/editor/TransparentExportTests.cpp",
+        "tests/editor/TimelineToolbarLayoutTests.cpp",
         "src/playback/exporting/EncoderCatalog.cpp",
         "src/playback/exporting/ExportEstimate.cpp",
         "src/playback/exporting/ExportNaming.cpp",

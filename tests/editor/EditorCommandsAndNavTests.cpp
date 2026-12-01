@@ -1023,6 +1023,7 @@ void runExportEncoderTests();
 void runExportPresetTests();
 void runExportPauseTests();
 void runExportPageModelTests();
+void runTimelineToolbarLayoutTests();
 void runTransparentExportTests();
 void runDownsampleShaderTests();
 
@@ -1061,6 +1062,7 @@ int main() {
     runExportPresetTests();
     runExportPauseTests();
     runExportPageModelTests();
+    runTimelineToolbarLayoutTests();
     runTransparentExportTests();
     runDownsampleShaderTests();
     if (gFailureCount != 0) {

@@ -22,8 +22,8 @@ void EditMode::draw(PanelContext const& ctx) {
     float const kDetailsMinWidth   = std::max(240.0f, fontSize * 14.0f + metrics::rail());
     float const kViewportMinWidth  = std::max(320.0f, fontSize * 22.0f);
     float const kViewportMinHeight = std::max(180.0f, fontSize * 12.0f);
-    float const kTimelineMinHeight = metrics::controlRow() + metrics::sceneTabRow() + metrics::ruler()
-                                   + metrics::cameraRow() * 1.5f + metrics::rangeBar();
+    float const kTimelineBodyMinHeight =
+        metrics::sceneTabRow() + metrics::ruler() + metrics::cameraRow() * 1.5f + metrics::rangeBar();
 
     ImVec2 displaySize                    = ImGui::GetIO().DisplaySize;
     float  contentHeight                  = std::max(1.0f, displaySize.y - kMenuHeight - kStatusHeight);
@@ -33,7 +33,9 @@ void EditMode::draw(PanelContext const& ctx) {
     float detailsWidth                    = displaySize.x * editor.mDetailsWidthRatio;
     float leftWidth                       = displaySize.x - detailsWidth;
     float maxTimelineRatio                = std::min(0.70f, 1.0f - kViewportMinHeight / contentHeight);
-    float minTimelineRatio                = std::min(kTimelineMinHeight / contentHeight, maxTimelineRatio);
+    // The timeline toolbar wraps to a second row on narrow panels, so its height depends on leftWidth.
+    float const timelineMinHeight = editor.mTimelinePanel.toolbarHeight(ctx, leftWidth) + kTimelineBodyMinHeight;
+    float       minTimelineRatio  = std::min(timelineMinHeight / contentHeight, maxTimelineRatio);
     editor.mTimelineHeightRatio           = std::clamp(editor.mTimelineHeightRatio, minTimelineRatio, maxTimelineRatio);
     float                  timelineHeight = contentHeight * editor.mTimelineHeightRatio;
     float                  viewportHeight = contentHeight - timelineHeight - kSplitterThickness;

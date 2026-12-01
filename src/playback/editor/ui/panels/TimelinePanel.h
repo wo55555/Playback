@@ -4,6 +4,7 @@
 #include "playback/editor/ui/components/Animator.h"
 #include "playback/editor/ui/components/TimelineScale.h"
 #include "playback/editor/ui/components/TrackTreeModel.h"
+#include "playback/editor/ui/panels/TimelineToolbarLayout.h"
 #include "playback/state/EditorAction.h"
 
 #include "imgui.h"
@@ -45,6 +46,8 @@ public:
 
     [[nodiscard]] float trackListWidthRatio() const { return mTrackListWidthRatio; }
     [[nodiscard]] float zoomScale() const { return mZoomScale; }
+    // Height of the toolbar at this panel width: one row, or two once the groups have to wrap.
+    [[nodiscard]] float toolbarHeight(PanelContext const& ctx, float width) const;
     [[nodiscard]] float horizontalScroll() const { return mScrollX; }
     void                setViewPreferences(float trackListWidthRatio, float zoomScale, float horizontalScroll);
 
@@ -81,6 +84,7 @@ private:
         float  listWidth{};
         float  canvasLeft{};
         float  canvasWidth{};
+        timeline_toolbar::Fit toolbarFit{};
     };
 
     struct ClipboardKey {
@@ -96,6 +100,7 @@ private:
     [[nodiscard]] bool        isSeekInFlight(PanelContext const& ctx) const;
     [[nodiscard]] std::string resolveKeyframeTargetCamera(PanelContext const& ctx) const;
     [[nodiscard]] bool        canAddKeyframeAtPlayhead(PanelContext const& ctx) const;
+    [[nodiscard]] std::string addKeyframeDisabledReason(PanelContext const& ctx) const;
     [[nodiscard]] bool        canDeleteSelection(PanelContext const& ctx) const;
     // Single-camera clips go to `targetCameraId` when given; multi-camera clips return to their own tracks.
     bool pasteKeyframes(PanelContext const& ctx, int anchorTick, std::string const& targetCameraId);
@@ -157,6 +162,7 @@ private:
     void drawContextMenus(PanelContext const& ctx);
 
     void drawRangeBar(PanelContext const& ctx, Layout const& layout, bool allowInput);
+    [[nodiscard]] timeline_toolbar::GroupWidths toolbarWidths(PanelContext const& ctx) const;
     float drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick, bool showTotal);
     void  drawTransportGroup(PanelContext const& ctx, float height, float startX, float ioStartX);
 
