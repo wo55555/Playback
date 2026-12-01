@@ -1381,6 +1381,7 @@ void ReplaySession::clearReplayData() {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
         mRetainedReplayChunks.clear();
     }
     mPendingLevelChunkIndices.clear();
@@ -1396,6 +1397,7 @@ void ReplaySession::clearReplayData() {
     mDirectLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mPendingSnapshotLocalPlayer.reset();
     mPendingSnapshotGamePackets.clear();
     mAppliedConfigurationPackets.clear();
@@ -3782,6 +3784,17 @@ void ReplaySession::tick() {
             onWorldReady();
             return;
         }
+        // An interactive seek holds the frame frozen until it lands, so its chunks drain under the seek's frame budget
+        // instead of the per-tick playback budget. Both injections below share one deadline.
+        std::optional<std::chrono::steady_clock::time_point> seekFrameDeadline;
+        auto const injectionDeadline = [&]() -> std::optional<std::chrono::steady_clock::time_point> {
+            if (mExportSeekRequested || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive
+                || mSeekTargetTick < 0) {
+                return std::nullopt;
+            }
+            if (!seekFrameDeadline) seekFrameDeadline = std::chrono::steady_clock::now() + SeekFrameBudget;
+            return seekFrameDeadline;
+        };
         if (mChunkInjectionPending) {
             if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive
                 && mSeekTargetTick >= 0 && mRequestedSeekTick.load(std::memory_order_acquire) >= 0) {
@@ -3789,7 +3802,7 @@ void ReplaySession::tick() {
             }
             bool const snapshotEntitiesFinishing =
                 mApplyingChunkSnapshot || mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterPlayerList;
-            if (!tryFinishChunkInjection()) {
+            if (!tryFinishChunkInjection(injectionDeadline())) {
                 if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
                 return;
             }
@@ -3891,7 +3904,7 @@ void ReplaySession::tick() {
         if (mChunkInjectionPending) {
             bool const snapshotEntitiesFinishing =
                 mApplyingChunkSnapshot || mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterPlayerList;
-            if (!tryFinishChunkInjection()) {
+            if (!tryFinishChunkInjection(injectionDeadline())) {
                 if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
                 return;
             }
@@ -4279,6 +4292,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
         mRetainedReplayChunks.clear();
     }
     mSnapshotChunks.clear();
@@ -4294,6 +4308,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mPendingSnapshotLocalPlayer.reset();
     mPendingSnapshotGamePackets.clear();
     mAppliedConfigurationPackets.clear();
@@ -4892,10 +4907,12 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
     }
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mCenterChunkPositions.clear();
     mRemainingSubChunkPacketsByColumn.clear();
     mChunkInjectionTicks     = 0;
@@ -4999,7 +5016,7 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
         "LevelChunks in flight (plan {:.3f} ms)",
         mPendingLevelChunkIndices.size(),
         mPendingSubChunkPackets.size(),
-        MAX_LEVEL_CHUNKS_IN_FLIGHT,
+        levelChunksInFlightLimit(),
         mChunkPlanPreparationMs
     );
 }
@@ -5318,6 +5335,7 @@ void ReplaySession::resetDimensionScopedReplayState() {
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mRemainingSubChunkPacketsByColumn.clear();
     mPendingSnapshotLocalPlayer.reset();
     mSnapshotChunks.clear();
@@ -5345,6 +5363,7 @@ void ReplaySession::resetDimensionScopedReplayState() {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
         mRetainedReplayChunks.clear();
     }
 }
@@ -5772,6 +5791,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
         return left.distanceSquared < right.distanceSquared;
     });
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mPendingSubChunkPackets.reserve(subChunks.size());
     for (auto& subChunk : subChunks) {
         bool const reusable =
@@ -5822,6 +5842,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
         }
         mPendingSubChunkPackets.emplace_back(std::move(subChunk.packet));
     }
+    prepareSubChunkReadiness();
     mPendingSubChunkIndices.clear();
 
     if (skippedBlobCachePackets != 0) {
@@ -5959,13 +5980,9 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
     if (!injectReadySubChunkPackets(injectedSubChunkPackets, deadline) || !injectPendingLevelChunks(deadline)) {
         return false;
     }
-    // Each SubChunk pass can unblock later ones, so keep going while a pass still injects something.
-    for (;;) {
-        size_t const before = injectedSubChunkPackets;
-        if (!injectReadySubChunkPackets(injectedSubChunkPackets, deadline)) {
-            return false;
-        }
-        if (injectedSubChunkPackets == before) break;
+    // LevelChunks injected just above can complete synchronously and unblock SubChunk packets.
+    if (!injectReadySubChunkPackets(injectedSubChunkPackets, deadline)) {
+        return false;
     }
     updateCenterChunkReadiness();
     mChunkInjectionDurationsMs.emplace_back(
@@ -6014,10 +6031,13 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
     return false;
 }
 
+size_t ReplaySession::levelChunksInFlightLimit() const {
+    return mSeekTargetTick >= 0 && !mExportSeekRequested ? SEEK_LEVEL_CHUNKS_IN_FLIGHT : MAX_LEVEL_CHUNKS_IN_FLIGHT;
+}
+
 bool ReplaySession::injectPendingLevelChunks(std::chrono::steady_clock::time_point deadline) {
-    size_t       processed = 0;
-    size_t const inFlightLimit =
-        mSeekTargetTick >= 0 && !mExportSeekRequested ? SEEK_LEVEL_CHUNKS_IN_FLIGHT : MAX_LEVEL_CHUNKS_IN_FLIGHT;
+    size_t       processed     = 0;
+    size_t const inFlightLimit = levelChunksInFlightLimit();
     while (mPendingLevelChunkCursor < mPendingLevelChunkIndices.size()) {
         if (processed != 0 && std::chrono::steady_clock::now() >= deadline) {
             break;
@@ -6063,53 +6083,88 @@ bool ReplaySession::injectReadySubChunkPackets(
     size_t&                               injectedPackets,
     std::chrono::steady_clock::time_point deadline
 ) {
-    // Injection completes columns synchronously, so re-read rather than snapshotting the set once up front.
-    auto dependenciesMet = [this](std::vector<ChunkPos> const& dependencies) {
-        if (dependencies.empty()) return true;
-        std::scoped_lock lock(mPendingLevelChunksMutex);
-        return std::all_of(dependencies.begin(), dependencies.end(), [this](ChunkPos const& pos) {
-            return mCompletedLevelChunkPositions.contains(pos);
-        });
-    };
-
-    for (auto& pending : mPendingSubChunkPackets) {
-        if (pending.injected) continue;
-        if (std::chrono::steady_clock::now() >= deadline) break;
-        if (!dependenciesMet(pending.dependencies)) {
-            continue;
+    std::vector<ChunkPos> completed;
+    for (;;) {
+        {
+            std::scoped_lock lock(mPendingLevelChunksMutex);
+            completed.swap(mNewlyCompletedLevelChunkPositions);
         }
-        bool const direct = std::all_of(pending.targets.begin(), pending.targets.end(), [this](ChunkPos const& pos) {
-            return mDirectSubChunkColumns.contains(pos) || mDirectSnapshotColumns.contains(pos)
-                || mReusableSnapshotColumns.contains(pos);
-        });
-        std::string_view payload = pending.payload.empty()
-                                     ? std::string_view{mChunkPackets[static_cast<size_t>(pending.index)]}
-                                     : std::string_view{pending.payload};
-        bool             applied =
-            direct ? applySubChunkDirect(payload) : injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
-        if (direct && !applied) {
-            getLogger().debug("Direct replay SubChunk update unavailable; using native loading");
-            for (auto const& target : pending.targets) {
-                mDirectSubChunkColumns.erase(target);
-                mDirectSnapshotColumns.erase(target);
+        for (auto const& pos : completed) {
+            auto waiting = mSubChunkPacketsAwaitingColumn.find(pos);
+            if (waiting == mSubChunkPacketsAwaitingColumn.end()) continue;
+            for (size_t const index : waiting->second) {
+                if (--mUnmetSubChunkDependencies[index] == 0) mReadySubChunkPackets.push(index);
             }
-            applied = injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
+            mSubChunkPacketsAwaitingColumn.erase(waiting);
         }
-        if (!applied) {
-            getLogger()
-                .error("Unable to {} replay SubChunk packet {}", direct ? "apply directly" : "inject", pending.index);
-            mReplayFailed = true;
-            return false;
-        }
+        completed.clear();
+        if (mReadySubChunkPackets.empty()) return true;
 
-        pending.injected = true;
-        ++mPendingSubChunkCursor;
-        ++injectedPackets;
+        // Injection completes columns synchronously, so new completions are collected again once these are drained.
+        while (!mReadySubChunkPackets.empty()) {
+            if (std::chrono::steady_clock::now() >= deadline) return true;
+            if (!injectReadySubChunkPacket(mPendingSubChunkPackets[mReadySubChunkPackets.top()], injectedPackets)) {
+                return false;
+            }
+            mReadySubChunkPackets.pop();
+        }
+    }
+}
+
+void ReplaySession::prepareSubChunkReadiness() {
+    clearSubChunkReadiness();
+    mUnmetSubChunkDependencies.assign(mPendingSubChunkPackets.size(), 0);
+    std::scoped_lock lock(mPendingLevelChunksMutex);
+    // Completions after this point are reported through mNewlyCompletedLevelChunkPositions.
+    mNewlyCompletedLevelChunkPositions.clear();
+    for (size_t index = 0; index < mPendingSubChunkPackets.size(); ++index) {
+        for (auto const& dependency : mPendingSubChunkPackets[index].dependencies) {
+            if (mCompletedLevelChunkPositions.contains(dependency)) continue;
+            ++mUnmetSubChunkDependencies[index];
+            mSubChunkPacketsAwaitingColumn[dependency].emplace_back(index);
+        }
+        if (mUnmetSubChunkDependencies[index] == 0) mReadySubChunkPackets.push(index);
+    }
+}
+
+void ReplaySession::clearSubChunkReadiness() {
+    mReadySubChunkPackets = {};
+    mSubChunkPacketsAwaitingColumn.clear();
+    mUnmetSubChunkDependencies.clear();
+}
+
+bool ReplaySession::injectReadySubChunkPacket(PendingSubChunkPacket& pending, size_t& injectedPackets) {
+    bool const       direct  = std::all_of(pending.targets.begin(), pending.targets.end(), [this](ChunkPos const& pos) {
+        return mDirectSubChunkColumns.contains(pos) || mDirectSnapshotColumns.contains(pos)
+            || mReusableSnapshotColumns.contains(pos);
+    });
+    std::string_view payload = pending.payload.empty()
+                                 ? std::string_view{mChunkPackets[static_cast<size_t>(pending.index)]}
+                                 : std::string_view{pending.payload};
+    bool             applied =
+        direct ? applySubChunkDirect(payload) : injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
+    if (direct && !applied) {
+        getLogger().debug("Direct replay SubChunk update unavailable; using native loading");
         for (auto const& target : pending.targets) {
-            auto remaining = mRemainingSubChunkPacketsByColumn.find(target);
-            if (remaining != mRemainingSubChunkPacketsByColumn.end() && remaining->second != 0) {
-                --remaining->second;
-            }
+            mDirectSubChunkColumns.erase(target);
+            mDirectSnapshotColumns.erase(target);
+        }
+        applied = injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
+    }
+    if (!applied) {
+        getLogger()
+            .error("Unable to {} replay SubChunk packet {}", direct ? "apply directly" : "inject", pending.index);
+        mReplayFailed = true;
+        return false;
+    }
+
+    pending.injected = true;
+    ++mPendingSubChunkCursor;
+    ++injectedPackets;
+    for (auto const& target : pending.targets) {
+        auto remaining = mRemainingSubChunkPacketsByColumn.find(target);
+        if (remaining != mRemainingSubChunkPacketsByColumn.end() && remaining->second != 0) {
+            --remaining->second;
         }
     }
     return true;
@@ -6257,6 +6312,7 @@ bool ReplaySession::finishChunkInjection() {
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mSeekFlushedBatch = false;
     mCenterChunkPositions.clear();
     mRemainingSubChunkPacketsByColumn.clear();
@@ -6264,6 +6320,7 @@ bool ReplaySession::finishChunkInjection() {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
     }
     mPendingLevelChunkCursor    = 0;
     mPendingSubChunkCursor      = 0;
@@ -6442,6 +6499,7 @@ void ReplaySession::compactPendingChunkInjectionQueue() {
         mPendingSubChunkIndices = std::move(remainingSubChunkIndices);
     }
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mPendingSubChunkCursor      = 0;
     mChunkInjectionPlanPrepared = false;
 }
@@ -8467,7 +8525,9 @@ bool ReplaySession::applyRequestModeLevelChunkDirect(std::string_view payload) {
     mDirectSubChunkColumns.emplace(*levelChunk.mPos);
     {
         std::scoped_lock lock(mPendingLevelChunksMutex);
-        mCompletedLevelChunkPositions.emplace(*levelChunk.mPos);
+        if (mCompletedLevelChunkPositions.emplace(*levelChunk.mPos).second) {
+            mNewlyCompletedLevelChunkPositions.emplace_back(*levelChunk.mPos);
+        }
     }
     mChunkCompletionObserved.store(true, std::memory_order_release);
     ++mDirectLevelChunks;
@@ -9090,7 +9150,7 @@ void ReplaySession::onLevelChunkHandled(ChunkPos const& pos, Dimension const& di
         if (it == mPendingLevelChunks.end()) return;
 
         mPendingLevelChunks.erase(it);
-        mCompletedLevelChunkPositions.emplace(pos);
+        if (mCompletedLevelChunkPositions.emplace(pos).second) mNewlyCompletedLevelChunkPositions.emplace_back(pos);
         if (retainable) mRetainedReplayChunks.insert_or_assign(pos, chunk);
         else mRetainedReplayChunks.erase(pos);
         mChunkCompletionObserved.store(true, std::memory_order_release);
