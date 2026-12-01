@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - First-person add-on item and hand animations, held attachables, and movement-driven entity animations now play accurately across first-person, third-person, and free-camera replay views.
 - Mob walking limb swing, walk-distance queries, airborne and on-ground animations, and stationary mob animations now play back accurately across normal playback, slow motion, pause, and timeline seeks.
 - Placed or broken blocks, buildings, and block entities now reliably revert when seeking backward on the timeline, including blocks built in previously empty air subchunks.
+- Replay preview no longer pauses briefly whenever the recorded player enters new chunks, and the first-person view no longer jumps forward after those pauses.
 
 ## [0.4.2-mc26.40] - 2026-11-27
 
