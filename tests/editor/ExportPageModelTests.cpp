@@ -1,3 +1,4 @@
+#include "playback/editor/ui/panels/ExportPageLayout.h"
 #include "playback/exporting/ExportPageModel.h"
 
 #include <cstdlib>
@@ -5,6 +6,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -353,6 +355,33 @@ void testInitializeFromDefaultPreset() {
     CHECK(zero.resolutionX == 1920 && zero.resolutionY == 1080);
 }
 
+void testNarrowInspectorLayout() {
+    namespace layout = playback::editor::ui::export_layout;
+    // From the game: a 233 px card row at UI scale 1.43 with a 16 px font; the widest label is 80 px.
+    auto const row = layout::rowLayout(233.0f, 80.0f, 56.0f, 120.0f);
+    CHECK(row.labelWidth == 88.0f && !row.stacked);
+    CHECK(layout::rowLayout(233.0f, 200.0f, 56.0f, 120.0f).labelWidth <= 233.0f * 0.38f);
+    CHECK(layout::rowLayout(400.0f, 20.0f, 56.0f, 120.0f).labelWidth == 56.0f);
+    CHECK(layout::rowLayout(170.0f, 30.0f, 56.0f, 120.0f).stacked);
+
+    // 30 / 60 / 120 / 自定义 need 152.6 px: not beside the label in 145 px, but in one row across the card.
+    float const fps[] = {18.0f, 18.0f, 28.0f, 48.0f};
+    CHECK(layout::segmentWidths(fps, 8.0f, 2.86f, 145.0f).empty());
+    auto const full = layout::segmentWidths(fps, 8.0f, 2.86f, 233.0f);
+    CHECK(full.size() == 4 && full[0] == full[3] && full[3] >= 56.0f);
+    float const quality[] = {16.0f, 16.0f, 16.0f, 32.0f};
+    auto const  q         = layout::segmentWidths(quality, 8.0f, 2.86f, 145.0f);
+    CHECK(q.size() == 4 && q[3] >= 40.0f && q[0] < q[3]);
+    float sum = 2.86f * 3.0f;
+    for (float const w : q) sum += w;
+    CHECK(sum <= 145.01f);
+
+    float const chips[] = {123.0f, 102.0f, 116.0f, 98.0f};
+    CHECK((layout::flowLines(chips, 6.0f, 233.0f) == std::vector<int>{0, 0, 1, 1}));
+    float const wide[] = {300.0f, 50.0f, 50.0f};
+    CHECK((layout::flowLines(wide, 6.0f, 233.0f) == std::vector<int>{0, 1, 1}));
+}
+
 } // namespace
 
 void runExportPageModelTests() {
@@ -372,6 +401,7 @@ void runExportPageModelTests() {
     testPresetAdaptationNotes();
     testPresetNamesAndOverwrite();
     testInitializeFromDefaultPreset();
+    testNarrowInspectorLayout();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " ExportPageModel test(s) failed\n";
         std::exit(EXIT_FAILURE);

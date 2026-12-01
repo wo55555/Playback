@@ -1,5 +1,7 @@
 #include "ExportPage.h"
 
+#include "ExportPageLayout.h"
+
 #include "InspectorCards.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
@@ -187,14 +189,21 @@ std::string encoderShortName(std::string const& encoderName) {
 // Window-local x of the current row's control column.
 float gControlX = 0.0f;
 
-// About 30% of the row, never narrower than the widest label.
-float labelColumn(float avail) { return std::max(avail * 0.3f, gLabelWidth); }
+// Window-local x where the current row starts.
+float gRowStartX = 0.0f;
+
+constexpr float kMinLabelColumn  = 56.0f;
+constexpr float kMinControlWidth = 120.0f;
+constexpr float kSegmentPad      = 8.0f;
+
+[[nodiscard]] export_layout::RowLayout rowLayoutFor(float avail) {
+    return export_layout::rowLayout(avail, gLabelWidth, kMinLabelColumn, kMinControlWidth);
+}
+
+float labelColumn(float avail) { return rowLayoutFor(avail).labelWidth; }
 
 // Narrow panels put the label above the control instead.
-bool rowStacks(float avail) {
-    float const column = labelColumn(avail);
-    return column > avail * 0.45f || avail - column < 120.0f * metrics::scale();
-}
+bool rowStacks(float avail) { return rowLayoutFor(avail).stacked; }
 
 // Moves a line below the control, such as a hint, into the control column.
 void alignControl() {
@@ -203,13 +212,22 @@ void alignControl() {
 
 // The label column of a card row; the next item fills the control column.
 void rowLabel(char const* label) {
-    float const startX  = ImGui::GetCursorPosX();
-    float const avail   = ImGui::GetContentRegionAvail().x;
-    bool const  stacked = rowStacks(avail);
+    float const startX = ImGui::GetCursorPosX();
+    auto const  row    = rowLayoutFor(ImGui::GetContentRegionAvail().x);
+    gRowStartX         = startX;
+    gControlX          = row.stacked ? startX : startX + row.labelWidth;
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("%s", label);
-    gControlX = stacked ? startX : startX + labelColumn(avail);
-    if (!stacked) ImGui::SameLine(gControlX);
+    if (!row.stacked && ImGui::CalcTextSize(label).x > row.labelWidth - kSegmentPad) {
+        // Too wide for the column: wrap inside it rather than stacking the row.
+        ImGui::PushTextWrapPos(gControlX - kSegmentPad);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextUnformatted(label);
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+    } else {
+        ImGui::TextDisabled("%s", label);
+    }
+    if (!row.stacked) ImGui::SameLine(gControlX);
     ImGui::SetNextItemWidth(-FLT_MIN);
 }
 
@@ -256,20 +274,29 @@ void pushButtonColors(bool active) {
 
 // Equal segments that stack when a label would not fit. A non-null reason grays that segment and becomes its tooltip.
 bool segmented(char const* id, std::span<std::string const> labels, int& index, std::span<char const* const> reasons) {
-    float const scale  = metrics::scale();
-    float const gap    = 2.0f * scale;
-    float const avail  = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    auto const  count  = static_cast<int>(labels.size());
-    float const width  = std::floor((avail - gap * static_cast<float>(count - 1)) / static_cast<float>(count));
-    float const padX   = 4.0f * scale;
-    float const startX = ImGui::GetCursorPosX();
-    bool        stack  = false;
-    for (auto const& label : labels) {
-        if (ImGui::CalcTextSize(label.c_str()).x + padX * 2.0f > width) stack = true;
+    float const        gap   = 2.0f * metrics::scale();
+    auto const         count = static_cast<int>(labels.size());
+    std::vector<float> textWidths;
+    for (auto const& label : labels) textWidths.push_back(ImGui::CalcTextSize(label.c_str()).x);
+    auto widths =
+        export_layout::segmentWidths(textWidths, kSegmentPad, gap, std::max(1.0f, ImGui::GetContentRegionAvail().x));
+    if (widths.empty() && gControlX > gRowStartX && ImGui::GetCursorPosX() >= gControlX - 0.5f) {
+        // No room beside the label: the segments take the full row under it.
+        ImGui::NewLine();
+        ImGui::SetCursorPosX(gRowStartX);
+        gControlX = gRowStartX;
+        widths    = export_layout::segmentWidths(
+            textWidths,
+            kSegmentPad,
+            gap,
+            std::max(1.0f, ImGui::GetContentRegionAvail().x)
+        );
     }
-    bool changed = false;
+    bool const  stack   = widths.empty();
+    float const startX  = ImGui::GetCursorPosX();
+    bool        changed = false;
     ImGui::PushID(id);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {padX, ImGui::GetStyle().FramePadding.y});
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {kSegmentPad * 0.5f, ImGui::GetStyle().FramePadding.y});
     for (int i = 0; i < count; ++i) {
         if (i > 0 && !stack) ImGui::SameLine(0.0f, gap);
         else if (i > 0) ImGui::SetCursorPosX(startX);
@@ -277,7 +304,8 @@ bool segmented(char const* id, std::span<std::string const> labels, int& index, 
         ImGui::PushID(i);
         pushButtonColors(i == index);
         ImGui::BeginDisabled(reason != nullptr);
-        if (ImGui::Button(labels[i].c_str(), {stack ? -FLT_MIN : width, controlHeight()}) && i != index) {
+        float const width = stack ? -FLT_MIN : widths[static_cast<std::size_t>(i)];
+        if (ImGui::Button(labels[i].c_str(), {width, controlHeight()}) && i != index) {
             index   = i;
             changed = true;
         }
@@ -707,7 +735,6 @@ void ExportPage::draw(PanelContext const& ctx) {
         gLabelWidth,
         ImGui::CalcTextSize("playback.refactorEditor.export.format"_tr().c_str()).x + 4.0f * scale + controlHeight()
     );
-    gLabelWidth += 8.0f * scale;
 
     float const panelLeft = ImGui::GetWindowPos().x - metrics::rail();
     float const footerH   = mFooterHeight > 0.0f ? mFooterHeight : 110.0f * scale;
@@ -796,30 +823,38 @@ void ExportPage::drawPresetsCard() {
     auto*             drawList   = ImGui::GetWindowDrawList();
 
     // Built-ins: chips with a dim lock, wrapping like the scene chips.
-    rowLabel("playback.refactorEditor.export.presetBuiltInLabel"_tr().c_str());
+    // The chips use the whole card width so several fit on a line in a narrow inspector.
+    ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetBuiltInLabel"_tr().c_str());
     {
-        float const       gap    = 4.0f * scale;
-        float const       availW = ImGui::GetContentRegionAvail().x;
-        float const       lockW  = ImGui::CalcTextSize(ICON_LOCK).x;
-        std::string const locked = "playback.refactorEditor.export.presetBuiltInLocked"_tr();
-        float             usedW  = 0.0f;
-        for (auto const& preset : ex::builtInExportPresets()) {
-            std::string const name = trKey(preset.name.c_str());
-            float const       w    = std::min(availW, lockW + ImGui::CalcTextSize(name.c_str()).x + 20.0f * scale);
-            if (usedW > 0.0f && usedW + gap + w <= availW) {
-                ImGui::SameLine(0.0f, gap);
-            } else {
-                usedW = 0.0f;
-                alignControl();
-            }
-            usedW += (usedW > 0.0f ? gap : 0.0f) + w;
+        constexpr float          chipPad = 6.0f;
+        constexpr float          lockGap = 4.0f;
+        float const              gap     = std::round(4.0f * scale);
+        float const              availW  = ImGui::GetContentRegionAvail().x;
+        float const              lockW   = ImGui::CalcTextSize(ICON_LOCK).x;
+        std::string const        locked  = "playback.refactorEditor.export.presetBuiltInLocked"_tr();
+        auto const&              presets = ex::builtInExportPresets();
+        std::vector<std::string> names;
+        std::vector<float>       widths;
+        for (auto const& preset : presets) {
+            names.push_back(trKey(preset.name.c_str()));
+            widths.push_back(
+                std::min(availW, chipPad * 2.0f + lockW + lockGap + ImGui::CalcTextSize(names.back().c_str()).x)
+            );
+        }
+        auto const lines = export_layout::flowLines(widths, gap, availW);
+        for (std::size_t i = 0; i < presets.size(); ++i) {
+            auto const&        preset = presets[i];
+            std::string const& name   = names[i];
+            float const        w      = widths[i];
+            if (i > 0 && lines[i] == lines[i - 1]) ImGui::SameLine(0.0f, gap);
             ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, {1.0f, 0.5f});
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {chipPad, ImGui::GetStyle().FramePadding.y});
             bool const clicked = property::choiceChip((name + "##" + preset.id).c_str(), preset.id == selectedId, w);
-            ImGui::PopStyleVar();
+            ImGui::PopStyleVar(2);
             ImVec2 const min = ImGui::GetItemRectMin();
             ImVec2 const max = ImGui::GetItemRectMax();
             drawList->AddText(
-                {min.x + 6.0f * scale, std::round((min.y + max.y - ImGui::GetFontSize()) * 0.5f)},
+                {min.x + chipPad, std::round((min.y + max.y - ImGui::GetFontSize()) * 0.5f)},
                 theme::kTextDim,
                 ICON_LOCK
             );
@@ -1605,6 +1640,11 @@ void ExportPage::drawOutputCard() {
     if (ImGui::InputTextWithHint("##export-name", mState.name.defaultName.c_str(), buffer.data(), buffer.size())) {
         mState.name.name = buffer.data();
         ex::noteNameEdited(mState.name);
+    }
+    if (!ImGui::IsItemActive()) {
+        std::string const& shown = mState.name.name.empty() ? mState.name.defaultName : mState.name.name;
+        if (ImGui::CalcTextSize(shown.c_str()).x > ImGui::GetItemRectSize().x - ImGui::GetStyle().FramePadding.x * 2.0f)
+            widgets::itemTooltip(shown.c_str());
     }
 
     rowLabel("playback.refactorEditor.export.folder"_tr().c_str());

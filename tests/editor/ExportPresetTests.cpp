@@ -327,11 +327,20 @@ void testEstimate() {
     auto prores  = hd(ExportVideoCodec::ProRes, ExportQuality::High);
     prores.audio = false;
     auto hq      = estimateOutputBytes(prores, 60, "prores_ks");
-    // 220 Mb/s for one second.
-    CHECK(hq.low <= 27'500'000 && hq.high >= 27'500'000);
+    // 1022 Mb/s for one second.
+    CHECK(hq.low <= 127'750'000 && hq.high >= 127'750'000);
     prores.transparentBackground = true;
     auto alpha                   = estimateOutputBytes(prores, 60, "prores_ks");
-    CHECK(alpha.low <= 41'250'000 && alpha.high >= 41'250'000);
+    CHECK(alpha.low <= 196'625'000 && alpha.high >= 196'625'000);
+    CHECK(hq.high < alpha.high);
+
+    // A measured export: 90 frames of 1080p 60 in ProRes 4444 with alpha came to 294,966,702 bytes.
+    auto const     measured4444 = estimateOutputBytes(prores, 90, "prores_ks");
+    uint64_t const mid4444      = estimateVideoMidpointBytes(prores, 90, "prores_ks");
+    std::cout << "estimate 1080p60 prores 4444 alpha 90 frames: " << measured4444.low << "-" << measured4444.high
+              << " B, midpoint " << mid4444 << " B (" << formatByteRange(measured4444) << ")\n";
+    CHECK(measured4444.low <= 294'966'702 && measured4444.high >= 294'966'702);
+    CHECK(mid4444 >= 292'000'000 && mid4444 <= 298'000'000);
 
     auto png      = hd(ExportVideoCodec::Png, ExportQuality::High);
     png.container = ExportContainer::PngSequence;

@@ -742,7 +742,7 @@
                 "previewVolume": "Volume",
                 "previewSilentPaused": "Silent while paused",
                 "previewSilentPausedHint": "Sounds triggered while the replay is paused or seeking are not played.",
-                "previewAudioHint": "Preview only. Exported audio is set in the export dialog.",
+                "previewAudioHint": "Preview only. Export audio is set on the Export page.",
                 "resourcePacks": "Resource Packs",
                 "disableServerResourcePacks": "Disable Server Resource Packs",
                 "disableServerResourcePacksHint": "Takes effect when loading a replay. Reload to apply to the current session.",

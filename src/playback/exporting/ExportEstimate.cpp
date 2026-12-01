@@ -32,9 +32,11 @@ constexpr double HardwareFactor = 1.3;
 constexpr double ResolutionExponent = -0.15;
 constexpr double FpsExponent        = -0.3;
 
-// ProRes data rates in Mb/s at 1080p 60: 422 LT / 422 / 422 HQ, and 4444 when alpha is kept.
-constexpr std::array<double, 3> ProResMbps{102.0, 147.0, 220.0};
-constexpr double                ProRes4444Mbps = 330.0;
+// ProRes data rates in Mb/s at 1080p 60 as prores_ks writes replay footage: 422 LT / 422 / 422 HQ, and 4444 when
+// alpha is kept. Measured: 90 frames of 1080p 60 in 4444 with alpha (yuva444p12le) came to 294,966,702 bytes,
+// 1573 Mb/s; 422 HQ is taken as 0.65 of that and LT / 422 keep their usual ratios to HQ.
+constexpr std::array<double, 3> ProResMbps{474.0, 683.0, 1022.0};
+constexpr double                ProRes4444Mbps = 1573.0;
 
 // Bytes per pixel per frame.
 constexpr double PngLowBytes  = 1.2;

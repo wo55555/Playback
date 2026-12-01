@@ -1367,6 +1367,7 @@ void DetailsPanel::draw(PanelContext const& ctx) {
             if (mExportPage.takeWorldPageRequest()) {
                 mPage                 = InspectorPage::World;
                 mWorldEnvironmentOpen = true;
+                mScrollToEnvironment  = true;
             }
             break;
         case InspectorPage::World:
@@ -5435,6 +5436,10 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
 
     drawWorldEntitiesCard(ctx);
     drawWorldRenderFilterCard(ctx);
+    if (mScrollToEnvironment) {
+        ImGui::SetScrollHereY(0.0f);
+        mScrollToEnvironment = false;
+    }
     drawWorldEnvironmentCard(ctx);
     drawWorldHudCard(ctx);
 
