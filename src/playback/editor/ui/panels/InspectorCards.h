@@ -29,6 +29,8 @@ void endCollapsibleCard();
 [[nodiscard]] std::string ellipsizeMiddle(std::string const& text, float maxWidth);
 
 void drawWrappedHint(std::string const& text);
+// Disabled text on one line, cut with an ellipsis to the space left of the cursor; tooltip is shown on hover.
+void drawFittedHint(std::string const& text, char const* tooltip = nullptr);
 void drawNoticeLine(std::string const& text, ImU32 color, char const* icon = nullptr);
 // A tooltip drawn left of the anchor (above it when there is no room), for controls at the panel's right edge.
 void drawSideTooltip(char const* text, ImVec2 anchorMin, ImVec2 anchorMax);

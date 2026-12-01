@@ -82,8 +82,14 @@ struct PlayheadBadgeMetrics {
     float       badgeH{};
     float       fontSize{};
     ImVec2      textSize{};
+    float       markerW{};
+    float       markerGap{};
     std::string text;
 };
+
+[[nodiscard]] bool hasMarkerAt(auto const& project, int tick) {
+    return project && std::ranges::any_of(project->markers, [tick](auto const& marker) { return marker.tick == tick; });
+}
 
 PlayheadBadgeMetrics computePlayheadBadge(
     float                canvasLeft,
@@ -91,7 +97,8 @@ PlayheadBadgeMetrics computePlayheadBadge(
     float                rulerTop,
     float                headerHeight,
     TimelineScale const& scale,
-    int                  displayTick
+    int                  displayTick,
+    bool                 markerHere
 ) {
     float const          uiScale = metrics::scale();
     PlayheadBadgeMetrics out;
@@ -99,7 +106,10 @@ PlayheadBadgeMetrics computePlayheadBadge(
     out.text      = formatTick(displayTick);
     out.fontSize  = std::max(10.5f, std::round(metrics::font() * 0.76f));
     out.textSize  = ImGui::GetFont()->CalcTextSizeA(out.fontSize, FLT_MAX, 0.0f, out.text.c_str());
-    out.badgeW    = out.textSize.x + 9.0f * uiScale;
+    // A marker at the playhead sits under the badge, so the badge shows a small flag for it before the time.
+    out.markerW   = markerHere ? std::round(6.0f * uiScale) : 0.0f;
+    out.markerGap = markerHere ? std::round(3.0f * uiScale) : 0.0f;
+    out.badgeW    = out.textSize.x + out.markerW + out.markerGap + 9.0f * uiScale;
     out.badgeH    = std::max(14.5f, headerHeight - 6.0f * uiScale);
     out.badgeX    = std::clamp(out.playheadX - out.badgeW * 0.5f, canvasLeft, canvasRight - out.badgeW);
     out.badgeY    = rulerTop + 1.5f * uiScale;
@@ -3558,7 +3568,8 @@ void TimelinePanel::drawRuler(
         layout.rulerTop,
         layout.headerHeight,
         scale,
-        displayTick
+        displayTick,
+        hasMarkerAt(ctx.state.project, displayTick)
     );
     int const   majorStep     = computeMajorTickStep(scale.pixelsPerTick, labelFontSize, state.totalTicks);
     int const   minorStep     = std::max(1, majorStep / 5);
@@ -9543,7 +9554,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
         layout.rulerTop,
         layout.headerHeight,
         scale,
-        displayTick
+        displayTick,
+        hasMarkerAt(ctx.state.project, displayTick)
     );
     drawList->AddLine({badge.playheadX, layout.bodyTop}, {badge.playheadX, layout.bodyBottom}, theme::kPlayhead, 1.5f);
     {
@@ -9555,10 +9567,25 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
             theme::kPlayhead,
             rounding
         );
+        float const contentX =
+            badge.badgeX + (badge.badgeW - badge.textSize.x - badge.markerW - badge.markerGap) * 0.5f;
+        if (badge.markerW > 0.0f) {
+            // The same tag shape as the marker pins, in the label colour so it reads on the orange badge.
+            float const flagH    = std::round(badge.textSize.y * 0.75f);
+            float const flagTop  = std::round(badge.badgeY + (badge.badgeH - flagH) * 0.5f);
+            float const shoulder = flagTop + flagH - std::round(badge.markerW * 0.5f);
+            drawList->AddRectFilled({contentX, flagTop}, {contentX + badge.markerW, shoulder}, theme::kPlayheadLabel);
+            drawList->AddTriangleFilled(
+                {contentX, shoulder},
+                {contentX + badge.markerW, shoulder},
+                {contentX + badge.markerW * 0.5f, flagTop + flagH},
+                theme::kPlayheadLabel
+            );
+        }
         drawList->AddText(
             font,
             badge.fontSize,
-            {badge.badgeX + (badge.badgeW - badge.textSize.x) * 0.5f,
+            {contentX + badge.markerW + badge.markerGap,
              std::floor(badge.badgeY + (badge.badgeH - badge.textSize.y) * 0.5f + 0.5f)},
             theme::kPlayheadLabel,
             badge.text.c_str()
@@ -9572,25 +9599,6 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
             {badge.playheadX, capTip},
             theme::kPlayhead
         );
-        // The badge covers the ruler at the playhead, so a marker there is drawn again on top of it.
-        if (std::ranges::any_of(project->markers, [&](auto const& marker) { return marker.tick == displayTick; })) {
-            float const half     = kMarkerHalfWidth * uiScale;
-            float const tip      = layout.bodyTop - 1.0f;
-            float const top      = std::min(tip - half * 2.0f, badge.badgeY + badge.badgeH);
-            float const shoulder = tip - half;
-            drawList->AddRectFilled(
-                {badge.playheadX - half, top},
-                {badge.playheadX + half, shoulder},
-                theme::kWarning,
-                1.5f
-            );
-            drawList->AddTriangleFilled(
-                {badge.playheadX - half, shoulder},
-                {badge.playheadX + half, shoulder},
-                {badge.playheadX, tip},
-                theme::kWarning
-            );
-        }
     }
     drawList->PopClipRect();
 

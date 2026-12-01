@@ -3,6 +3,7 @@
 
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
+#include "playback/editor/ui/components/Widgets.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -61,6 +62,29 @@ std::string ellipsizeMiddle(std::string const& text, float maxWidth) {
 }
 
 namespace {} // namespace
+
+void drawFittedHint(std::string const& text, char const* tooltip) {
+    // One line in the space left of the cursor; a cut line ends in an ellipsis and shows the whole text on hover.
+    constexpr std::string_view kCut  = "\xE2\x80\xA6";
+    float const                width = ImGui::GetContentRegionAvail().x;
+    std::size_t                end   = text.size();
+    bool const                 cut   = textWidth(text) > width;
+    if (cut) {
+        float const room = width - textWidth(kCut);
+        while (end > 0) {
+            do --end;
+            while (end > 0 && isContinuation(text[end]));
+            if (textWidth(std::string_view(text).substr(0, end)) <= room) break;
+        }
+    }
+    std::string const shown = cut ? text.substr(0, end) + std::string(kCut) : text;
+    ImGui::TextDisabled("%s", shown.c_str());
+    if (cut && tooltip) {
+        widgets::itemTooltip((text + "\n" + tooltip).c_str());
+    } else if (cut || tooltip) {
+        widgets::itemTooltip(cut ? text.c_str() : tooltip);
+    }
+}
 
 void drawWrappedHint(std::string const& text) {
     // Breaks between CJK characters and whole Latin words, keeping brackets and punctuation with their neighbours.

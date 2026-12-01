@@ -1370,7 +1370,7 @@ void ExportPage::drawRangeCard(PanelContext const& ctx) {
         std::string  line    = "playback.refactorEditor.export.rangeDuration"_tr(seconds, mFrameCount);
         if (mJobs.size() > 1) line += " · " + "playback.refactorEditor.export.rangeFiles"_tr(mJobs.size());
         drawRangeMark();
-        ImGui::TextDisabled("%s", line.c_str());
+        drawFittedHint(line);
     } else {
         drawWrappedHint("playback.refactorEditor.export.invalidTimeline"_tr());
     }
@@ -1530,15 +1530,13 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
         }
         // One line: the names when they fit, otherwise the count with the names in a tooltip.
         std::string const full = "playback.refactorEditor.export.encoderDetected"_tr(names);
-        // The card keeps its own padding clear on the right, as beginCard insets its content.
-        if (ImGui::CalcTextSize(full.c_str()).x <= ImGui::GetContentRegionAvail().x - 8.0f * metrics::scale()) {
+        if (ImGui::CalcTextSize(full.c_str()).x <= ImGui::GetContentRegionAvail().x) {
             ImGui::TextDisabled("%s", full.c_str());
         } else {
-            ImGui::TextDisabled(
-                "%s",
-                "playback.refactorEditor.export.encoderDetectedCount"_tr(std::to_string(count)).c_str()
+            drawFittedHint(
+                "playback.refactorEditor.export.encoderDetectedCount"_tr(std::to_string(count)),
+                names.c_str()
             );
-            widgets::itemTooltip(names.c_str());
         }
     } else if (std::ranges::any_of(kCodecs, [&](ex::ExportVideoCodec codec) {
                    return std::ranges::any_of(
@@ -1577,7 +1575,7 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
             alignControl();
             std::string const param = encoderShortName(encoderName) + " · "
                                     + ex::qualityParamLabel(encoderName, s.quality, s.transparentBackground);
-            ImGui::TextDisabled("%s", param.c_str());
+            drawFittedHint(param);
         }
     }
     drawNormalizeNotes({ex::NormalizeChange::Quality});
