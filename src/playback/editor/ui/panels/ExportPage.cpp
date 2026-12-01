@@ -518,10 +518,6 @@ void ExportPage::draw(PanelContext const& ctx) {
     s.endTick             = hasRange ? outTick : totalTicks;
     s.frameRate           = {fps(), 1};
     s.videoCrf.reset();
-    if (auto const block = ex::queryTransparentBackground(s);
-        block == ex::TransparentBackgroundBlock::Renderer || block == ex::TransparentBackgroundBlock::SkyInactive) {
-        s.transparentBackground = false;
-    }
     if (!ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)) s.ssaa = 1;
 
     bool const timelapseTrackActive = keyframe::hasActiveTimelapseTrack(project);
@@ -649,7 +645,13 @@ void ExportPage::draw(PanelContext const& ctx) {
         mFrameCount += compiled.plan->frameCount;
     }
 
-    mReadiness = ex::exportReadiness(base, mCaps, hasExternalTracks, trKey(ex::summarySoftwareLangKey()));
+    mReadiness = ex::exportReadiness(
+        base,
+        mCaps,
+        hasExternalTracks,
+        trKey(ex::summarySoftwareLangKey()),
+        ex::queryTransparentBackground(base)
+    );
     if (mReadiness.ready) {
         bool const formatAvailable =
             s.container == ex::ExportContainer::PngSequence || state.capabilities.ffmpegVideoExport;

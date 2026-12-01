@@ -188,6 +188,30 @@ void testReadiness() {
     CHECK(broken.issueLangKey != nullptr);
 }
 
+void testReadinessTransparentBlocked() {
+    ExportSettings settings;
+    settings.resolutionX           = 1920;
+    settings.resolutionY           = 1080;
+    settings.endTick               = 200;
+    settings.container             = ExportContainer::Mov;
+    settings.videoCodec            = ExportVideoCodec::ProRes;
+    settings.transparentBackground = true;
+    auto const caps                = softwareOnly();
+
+    auto const blocked = exportReadiness(settings, caps, false, "Software", TransparentBackgroundBlock::Renderer);
+    CHECK(!blocked.ready);
+    CHECK(sameKey(blocked.issueLangKey, "playback.refactorEditor.export.disabledAlphaRenderer"));
+    CHECK(settings.transparentBackground);
+
+    auto const ready = exportReadiness(settings, caps, false, "Software", TransparentBackgroundBlock::None);
+    CHECK(ready.ready);
+    CHECK(ready.issueLangKey == nullptr);
+
+    settings.transparentBackground = false;
+    auto const opaque = exportReadiness(settings, caps, false, "Software", TransparentBackgroundBlock::Renderer);
+    CHECK(opaque.ready);
+}
+
 ExportPreset const& builtIn(std::string const& id) {
     for (auto const& preset : builtInExportPresets()) {
         if (preset.id == id) return preset;
@@ -342,6 +366,7 @@ void runExportPageModelTests() {
     testTransparentReasons();
     testTransparentFormatChangeTurnsOff();
     testReadiness();
+    testReadinessTransparentBlocked();
     testPresetModifiedBadge();
     testPresetFrameRates();
     testPresetAdaptationNotes();

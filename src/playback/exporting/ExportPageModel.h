@@ -122,6 +122,8 @@ qualityDisabledReason(ExportVideoCodec codec, std::string_view encoderName, Expo
 resolvedEncoderName(ExportSettings const& settings, std::optional<EncoderCapabilities> const& caps);
 
 // What a status bar or the page footer shows: the summary line, and the first issue when the export can't start.
+// transparentBlock is queryTransparentBackground(settings); a renderer or sky block keeps an export with a
+// transparent background from starting, while the setting itself is left as the user chose it.
 struct ExportReadiness {
     bool        ready{false};
     std::string summary;
@@ -132,7 +134,8 @@ struct ExportReadiness {
     ExportSettings const&                     settings,
     std::optional<EncoderCapabilities> const& caps,
     bool                                      hasExternalAudioTracks,
-    std::string_view                          softwareLabel = {}
+    std::string_view                          softwareLabel    = {},
+    TransparentBackgroundBlock                transparentBlock = TransparentBackgroundBlock::None
 );
 
 } // namespace playback::exporting
