@@ -68,6 +68,27 @@ unprojectDirection(::glm::dmat4 const& viewProjection, double ndcX, double ndcY)
     return Vec3{static_cast<float>(eye.x), static_cast<float>(eye.y), static_cast<float>(eye.z)};
 }
 
+// Pose of a perspective view-projection: eye, the facing through the screen centre, and the vertical FOV.
+[[nodiscard]] inline std::optional<keyframe::CameraRenderState>
+poseFromViewProjection(::glm::dmat4 const& viewProjection) noexcept {
+    auto const eye     = eyeFromViewProjection(viewProjection);
+    auto const forward = unprojectDirection(viewProjection, 0.0, 0.0);
+    if (!eye || !forward) return std::nullopt;
+    // A rigid view keeps the clip-y row at the projection's y scale.
+    double const yScale = std::hypot(viewProjection[0][1], viewProjection[1][1], viewProjection[2][1]);
+    if (!std::isfinite(yScale) || yScale <= 1e-6) return std::nullopt;
+    constexpr double degrees = 180.0 / 3.14159265358979323846;
+    return keyframe::CameraRenderState{
+        eye->x,
+        eye->y,
+        eye->z,
+        static_cast<float>(std::atan2(-forward->x, forward->z) * degrees),
+        static_cast<float>(std::asin(std::clamp(-static_cast<double>(forward->y), -1.0, 1.0)) * degrees),
+        0.0f,
+        static_cast<float>(2.0 * std::atan(1.0 / yScale) * degrees),
+    };
+}
+
 // Command-ready block coordinates: "x y z".
 [[nodiscard]] inline std::string formatBlockCoords(int x, int y, int z) {
     return std::to_string(x) + " " + std::to_string(y) + " " + std::to_string(z);

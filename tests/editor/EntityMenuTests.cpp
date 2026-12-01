@@ -69,6 +69,21 @@ void testUnprojectRoundTrip() {
     CHECK(vpEye && near(vpEye->x, 10.0f) && near(vpEye->y, 70.0f) && near(vpEye->z, -5.0f));
     CHECK(!eyeFromViewProjection(::glm::dmat4{0.0}));
 
+    // The view looks along (4, -4, 8) with a 70 degree vertical FOV.
+    auto const pose = poseFromViewProjection(vp);
+    CHECK(pose && near(pose->x, 10.0f) && near(pose->y, 70.0f) && near(pose->z, -5.0f));
+    CHECK(pose && near(pose->yaw, static_cast<float>(std::atan2(-4.0, 8.0) * 180.0 / 3.14159265358979323846), 0.01f));
+    CHECK(
+        pose
+        && near(
+            pose->pitch,
+            static_cast<float>(std::asin(4.0 / std::sqrt(96.0)) * 180.0 / 3.14159265358979323846),
+            0.01f
+        )
+    );
+    CHECK(pose && near(pose->fov, 70.0f, 0.01f));
+    CHECK(!poseFromViewProjection(::glm::dmat4{0.0}));
+
     // Built like the render hook's fallback: float perspective (near 0.05, far 4096) times a float view, both with and
     // without the camera translation. The ray direction is the same either way.
     ::glm::mat4 const gameProj  = ::glm::perspective(::glm::radians(70.0f), 1600.0f / 900.0f, 0.05f, 4096.0f);

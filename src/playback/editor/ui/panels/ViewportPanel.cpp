@@ -577,7 +577,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     ImVec2      playerAnchorMax{};
     // Follow mode owns the viewport when active; otherwise the track at the playhead (or selected/free camera) does.
     state::editing::model::CameraEntity const* activeCamera = nullptr;
-    if (!following && project && !state.activeCameraId.empty()) {
+    if (!following && !state.previewFreeView && project && !state.activeCameraId.empty()) {
         auto const camera =
             std::ranges::find(project->cameras, state.activeCameraId, &state::editing::model::CameraEntity::id);
         if (camera != project->cameras.end()) activeCamera = &*camera;
@@ -608,7 +608,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         cameraLabel        = state.followThirdPerson ? "playback.refactorEditor.viewport.followSubjectThird"_tr(subject)
                                                      : "playback.refactorEditor.viewport.followSubject"_tr(subject);
         cameraIcon         = state.followThirdPerson ? ICON_USER : ICON_EYE;
-    } else if (selectedCamera) {
+    } else if (selectedCamera && !state.previewFreeView) {
         cameraLabel = selectedCamera->name;
         if (!selectedCamera->keysByTick.empty()) {
             auto const upper = selectedCamera->keysByTick.upper_bound(state.currentTick);
@@ -884,16 +884,18 @@ void ViewportPanel::drawCompositionGuides(ImDrawList* drawList) const {
 }
 
 void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const {
-    auto const& timeline = ctx.state.cameraTimeline;
-    if (!timeline) return;
+    // The timeline sample when the preview draws one, otherwise the pose the frame was drawn with.
+    std::optional<keyframe::CameraRenderState> drawn;
+    if (auto const& timeline = ctx.state.cameraTimeline; timeline && !ctx.state.followingRecordedPlayer) {
+        visuals::ReplaySampleTime const time{std::max(0, ctx.state.currentTick), 1};
+        if (auto const sample = timeline->sample(time)) drawn = sample->state;
+    }
+    if (!drawn) drawn = graphics::currentRendererCameraState();
+    if (!drawn && ctx.cameraProjection)
+        drawn = entity_menu::poseFromViewProjection(ctx.cameraProjection->viewProjection);
+    if (!drawn) return;
 
-    auto const* selectedCamera =
-        ctx.state.project ? state::editing::ClipOps::selectedCamera(*ctx.state.project, ctx.selection) : nullptr;
-    visuals::ReplaySampleTime const time{std::max(0, ctx.state.currentTick), 1};
-    auto const sample = selectedCamera ? timeline->sampleCameraById(selectedCamera->id, time) : timeline->sample(time);
-    if (!sample) return;
-
-    auto const& pose = sample->state;
+    auto const& pose = *drawn;
     char        position[64]{};
     char        rotation[64]{};
     char        lens[64]{};

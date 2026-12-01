@@ -72,6 +72,7 @@ struct EditorState {
     std::string                                                  replaySubjectChoice;
     // The camera track under the playhead, if any.
     std::string                                                  activeCameraId;
+    bool                                                         previewFreeView{}; // the free camera covers the clips
     std::vector<ReplayPlayerView>                                replayPlayers;
     std::vector<ReplayEntityView>                                replayEntities;
     float                                                        playbackSpeed{1.0f};

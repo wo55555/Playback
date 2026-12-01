@@ -1342,6 +1342,7 @@ void EditorController::publishState(bool hudVisible) {
     state.cameraTimeline             = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview);
     state.activeCameraId =
         keyframe::resolveActiveCameraId(state.followingRecordedPlayer, state.cameraTimeline.get(), state.currentTick);
+    state.previewFreeView               = mPreviewFreeView;
     state.canUndo                    = mCommandStack.canUndo();
     state.canRedo                    = mCommandStack.canRedo();
     state.undoCount                  = mCommandStack.undoCount();
