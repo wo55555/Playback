@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "ExportCoordinator.h"
+#include "ExportPauseClock.h"
 #include "OfflineRenderBoundary.h"
 
 #include "playback/state/editing/models/Track.h"
@@ -38,7 +39,10 @@ public:
     );
     void tick();
     void cancel();
-    void reset();
+    // The frame being captured still finishes; the driver then parks before the next one until resumed or cancelled.
+    [[nodiscard]] bool pause();
+    [[nodiscard]] bool resume();
+    void               reset();
 
     [[nodiscard]] bool isAvailable() const;
     [[nodiscard]] bool isActive() const;
@@ -69,6 +73,8 @@ private:
     // Charges elapsed time to whichever reason the driver was parked on, so a frame's cost splits by cause.
     void accumulateWait(std::chrono::steady_clock::time_point now);
     void reportWaitProfile() const;
+    // True when parked; only called where the boundary holds no frame, so none of its wait timers are running.
+    [[nodiscard]] bool parkIfPaused(ExportState state);
 
     ExportCoordinator&                     mCoordinator;
     replay::ReplaySession&                 mReplay;
@@ -83,8 +89,12 @@ private:
     std::array<uint64_t, WaitReasonCount>  mWaitHits{};
     std::chrono::steady_clock::time_point  mWaitChargedAt{};
     std::chrono::steady_clock::time_point          mStartedAt{};
+    ExportPauseClock                               mPauseClock;
     std::optional<OfflineRenderWaitReason> mWaitCharged;
     uint64_t                               mDriverTicks{};
+    // No frame has been handed to the boundary since the last one was submitted.
+    bool                                   mAtFrameBoundary{true};
+    bool                                   mParked{};
     Phase                                  mPhase{Phase::Idle};
 };
 

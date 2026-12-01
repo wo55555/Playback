@@ -190,6 +190,8 @@ enum class ExportState : uint8_t {
     Idle,
     Preparing,
     Running,
+    // Frame capture is parked between two frames; the writer and the encoder process stay open.
+    Paused,
     Finalizing,
     Cancelling,
     Completed,
@@ -197,10 +199,17 @@ enum class ExportState : uint8_t {
     Faulted,
 };
 
+// Paused counts as active: the export still owns the replay, the preview and the writer until it is resumed or
+// cancelled.
 [[nodiscard]] constexpr bool isExportActive(ExportState state) noexcept {
-    return state == ExportState::Preparing || state == ExportState::Running || state == ExportState::Finalizing
-        || state == ExportState::Cancelling;
+    return state == ExportState::Preparing || state == ExportState::Running || state == ExportState::Paused
+        || state == ExportState::Finalizing || state == ExportState::Cancelling;
 }
+
+// Only a running export can pause; once it is finishing or cancelling a pause request does nothing.
+[[nodiscard]] constexpr bool canPauseExport(ExportState state) noexcept { return state == ExportState::Running; }
+
+[[nodiscard]] constexpr bool canResumeExport(ExportState state) noexcept { return state == ExportState::Paused; }
 
 struct ExportStatus {
     ExportState           state{ExportState::Idle};

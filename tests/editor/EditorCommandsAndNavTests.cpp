@@ -1020,6 +1020,7 @@ void runCompatP2Tests();
 void runSceneVisibilityTests();
 void runExportEncoderTests();
 void runExportPresetTests();
+void runExportPauseTests();
 
 int main() {
     testTimelineNavigationSmartEdges();
@@ -1041,6 +1042,7 @@ int main() {
     runSceneVisibilityTests();
     runExportEncoderTests();
     runExportPresetTests();
+    runExportPauseTests();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " test(s) failed\n";
         return EXIT_FAILURE;
