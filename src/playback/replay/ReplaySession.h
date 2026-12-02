@@ -312,6 +312,7 @@ private:
     std::optional<double>                       mTimeOfDayOverride;
     visuals::ReplayWeatherMode                  mWeatherOverride{visuals::ReplayWeatherMode::Recorded};
     visuals::ReplayWeatherMode                  mLastAppliedWeatherMode{visuals::ReplayWeatherMode::Recorded};
+    float                                       mLastAppliedRecordedRainLevel{-1.0f};
     bool                                        mWeatherRendererNeedsPrime{false};
     std::optional<::Vec3>                       mLastPrimedWeatherPos;
     std::optional<DimensionType>                mPendingReplayDimension;
