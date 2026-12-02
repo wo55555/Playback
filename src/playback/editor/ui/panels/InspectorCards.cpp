@@ -271,7 +271,15 @@ void drawSideTooltip(char const* text, ImVec2 anchorMin, ImVec2 anchorMax) {
     float const  gap   = 4.0f * scale;
     float const  leftX = ImGui::GetWindowPos().x;
     ImVec2       origin{anchorMin.x - gap - size.x, std::round((anchorMin.y + anchorMax.y - size.y) * 0.5f)};
-    if (origin.x < leftX) origin = {std::max(leftX, anchorMax.x - size.x), anchorMin.y - gap - size.y};
+    if (origin.x < leftX) {
+        // Above the anchor, kept inside the window, or inside the display when wider than the window (a UUID).
+        float const rightX = leftX + ImGui::GetWindowWidth();
+        float const x      = std::min(std::max(leftX, anchorMax.x - size.x), rightX - size.x);
+        origin             = {
+            std::clamp(x, 0.0f, std::max(0.0f, ImGui::GetIO().DisplaySize.x - size.x)),
+            anchorMin.y - gap - size.y
+        };
+    }
 
     auto*        drawList = ImGui::GetForegroundDrawList();
     ImVec2 const max{origin.x + size.x, origin.y + size.y};

@@ -297,8 +297,15 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
         // Compare the text: a cut can keep the byte count ("NVENC" and "NV" plus an ellipsis are both five bytes).
         if (shown != subtitle && ImGui::IsWindowHovered()
             && ImGui::IsMouseHoveringRect({x, textY}, {textRight, textY + fontSize})) {
-            // ImGui's own tooltip window can land behind the panel windows, so use the editor's tooltip.
-            widgets::hoverTooltip(std::string(subtitle).c_str());
+            // Below the header line and inside the inspector, so it does not cover the side rail.
+            float const left = ImGui::GetWindowPos().x + 4.0f * scale;
+            widgets::hoverTooltipBelow(
+                std::string(subtitle).c_str(),
+                x,
+                textY + fontSize + 4.0f * scale,
+                left,
+                ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - 4.0f * scale
+            );
         }
     }
     drawList->PopClipRect();

@@ -1244,6 +1244,8 @@ struct WorldEntityRow {
     bool            present{};
     // visuals::EntityFilterCategory, or -1 when unknown.
     int filter{-1};
+    // Shown on hover; the recorder's key is empty, so it comes from the player view.
+    std::string uuid;
 };
 
 [[nodiscard]] std::string worldPlayerLabel(state::ReplayPlayerView const& player) {
@@ -1273,6 +1275,7 @@ struct WorldEntityRow {
             std::string key = playerKey(player);
             if (!listed.insert(key).second) continue;
             rows.push_back({std::move(key), worldPlayerLabel(player), WorldEntityKind::Player, player.recorder, true});
+            rows.back().uuid = player.uuid;
         }
     }
     // replayEntities is already ordered nearest first.
@@ -5503,7 +5506,6 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
 
     // An export renders what these say, so they stay put while one is running.
     bool const exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
-    if (exportActive) drawWrappedHint("playback.refactorEditor.world.exportLocked"_tr());
     ImGui::BeginDisabled(exportActive);
 
     drawWorldEntitiesCard(ctx);
@@ -5871,8 +5873,8 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
                 }
                 float const      labelW = ImGui::CalcTextSize(label.c_str()).x;
                 std::string_view idText = entity_menu::entityRawId(row.key);
-                // Players are listed by UUID; the recorder has none.
-                if (idText.empty() && row.kind == WorldEntityKind::Player) idText = row.key;
+                if (row.kind == WorldEntityKind::Player)
+                    idText = row.uuid.empty() ? std::string_view(row.key) : row.uuid;
                 if (!idText.empty() && !eyeHovered && ImGui::IsWindowHovered()
                     && ImGui::IsMouseHoveringRect({textX, min.y}, {textX + labelW, max.y})) {
                     std::string const idTip = "playback.refactorEditor.world.entityIdTip"_tr(idText);
@@ -6331,7 +6333,8 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
                 return preset.color == project->skyColor;
             });
 
-            // Each swatch sits centred over its caption; the cells wrap onto more lines when the row is narrow.
+            // Swatches line up in columns as wide as their widest caption, each caption centred under its swatch; the
+            // cells wrap onto more lines when the row is narrow.
             constexpr size_t         kCells = kSkyPresets.size() + 1;
             std::vector<std::string> captions;
             std::vector<float>       cellWidths;
@@ -6351,6 +6354,13 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
             float const  cellGap = std::clamp(gapRoom, 3.0f * scale, 8.0f * scale);
             float const  lineH   = swatch + 2.0f * scale + ImGui::GetFontSize();
             auto const   lines   = entity_menu::balancedFlowLines(cellWidths, cellGap, availRow);
+            std::vector<size_t> column(kCells);
+            std::vector<float>  columnW;
+            for (size_t i = 0; i < kCells; ++i) {
+                column[i] = (i == 0 || lines[i] != lines[i - 1]) ? 0 : column[i - 1] + 1;
+                if (columnW.size() <= column[i]) columnW.push_back(0.0f);
+                columnW[column[i]] = std::max(columnW[column[i]], cellWidths[i]);
+            }
             ImVec2 const origin  = ImGui::GetCursorScreenPos();
             ImDrawList*  dl      = ImGui::GetWindowDrawList();
             float        x       = origin.x;
@@ -6363,7 +6373,9 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
                     line = lines[i];
                     x    = origin.x;
                 }
-                float const  cellW = cellWidths[i];
+                float const cellW = columnW[column[i]];
+                x                 = origin.x;
+                for (size_t c = 0; c < column[i]; ++c) x += columnW[c] + cellGap;
                 float const  y     = top.y + static_cast<float>(line) * (lineH + 4.0f * scale);
                 ImVec2 const swatchMin{std::round(x + (cellW - swatch) * 0.5f), y};
                 ImGui::SetCursorScreenPos(swatchMin);

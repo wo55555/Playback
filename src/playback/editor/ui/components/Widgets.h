@@ -89,6 +89,8 @@ bool vectorIconButton(char const* id, VectorIcon icon, char const* tooltip, bool
 
 // Tooltip for the last item, drawn on the foreground list so panel windows never cover it.
 void itemTooltip(char const* text);
+// The editor tooltip at a fixed top edge, starting at startX but kept within [left, right].
+void hoverTooltipBelow(char const* text, float startX, float top, float left, float right);
 
 // Vertical rule between toolbar groups, centred in the row that starts at rowTop.
 void toolbarDivider(ImDrawList* drawList, float x, float rowTop, float rowHeight);

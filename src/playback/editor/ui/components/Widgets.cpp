@@ -114,6 +114,8 @@ void itemTooltip(char const* text) {
     hoverTooltip(text);
 }
 
+static void drawTooltipBox(char const* text, ImVec2 origin, ImVec2 size, float wrapWidth);
+
 void hoverTooltip(char const* text) {
     if (!text) return;
 
@@ -130,10 +132,25 @@ void hoverTooltip(char const* text) {
     ImVec2       origin{mouse.x + offset, mouse.y + offset};
     if (origin.x + width > display.x) origin.x = std::max(0.0f, mouse.x - width - offset * 0.5f);
     if (origin.y + height > display.y) origin.y = std::max(0.0f, mouse.y - height - offset * 0.5f);
+    drawTooltipBox(text, origin, {width, height}, wrapWidth);
+}
 
+void hoverTooltipBelow(char const* text, float startX, float top, float left, float right) {
+    if (!text) return;
+
+    ImVec2 const pad       = {6.0f * metrics::scale(), 4.0f * metrics::scale()};
+    float const  wrapWidth = std::max(1.0f, std::min(metrics::font() * 26.0f, right - left - pad.x * 2.0f));
+    ImVec2 const textSize  = ImGui::CalcTextSize(text, nullptr, false, wrapWidth);
+    float const  width     = textSize.x + pad.x * 2.0f;
+    float const  x         = std::max(left, std::min(startX, right - width));
+    drawTooltipBox(text, {x, top}, {width, textSize.y + pad.y * 2.0f}, wrapWidth);
+}
+
+static void drawTooltipBox(char const* text, ImVec2 origin, ImVec2 size, float wrapWidth) {
+    ImVec2 const pad = {6.0f * metrics::scale(), 4.0f * metrics::scale()};
     // Lifted well above the panel greys with a shadow: at kBgHeader the box vanished against the panels.
     auto*        drawList = ImGui::GetForegroundDrawList();
-    ImVec2 const max{origin.x + width, origin.y + height};
+    ImVec2 const max{origin.x + size.x, origin.y + size.y};
     float const  shadow = 3.0f * metrics::scale();
     drawList->AddRectFilled(
         {origin.x + shadow * 0.5f, origin.y + shadow},
