@@ -2274,29 +2274,31 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
     headerOpts.badgeColor  = theme::kWarning;
     property::beginInspector(title, subtitle, headerOpts);
 
-    std::vector<std::pair<std::string, ImU32>> distPills;
-    if (freeCount > 0) {
-        distPills.emplace_back(
-            lensModeChipLabel(state::editing::model::CameraKeyframeMode::Interpolated) + " "
-                + std::to_string(freeCount),
-            theme::kKeyframe
-        );
+    if (mixedMode) {
+        std::vector<std::pair<std::string, ImU32>> distPills;
+        if (freeCount > 0) {
+            distPills.emplace_back(
+                lensModeChipLabel(state::editing::model::CameraKeyframeMode::Interpolated) + " "
+                    + std::to_string(freeCount),
+                theme::kKeyframe
+            );
+        }
+        if (firstPersonCount > 0) {
+            distPills.emplace_back(
+                lensModeChipLabel(state::editing::model::CameraKeyframeMode::FirstPerson) + " "
+                    + std::to_string(firstPersonCount),
+                theme::kKeyframeFirstPerson
+            );
+        }
+        if (thirdPersonCount > 0) {
+            distPills.emplace_back(
+                lensModeChipLabel(state::editing::model::CameraKeyframeMode::ThirdPerson) + " "
+                    + std::to_string(thirdPersonCount),
+                theme::kKeyframeThirdPerson
+            );
+        }
+        drawInlineStatusPills(distPills);
     }
-    if (firstPersonCount > 0) {
-        distPills.emplace_back(
-            lensModeChipLabel(state::editing::model::CameraKeyframeMode::FirstPerson) + " "
-                + std::to_string(firstPersonCount),
-            theme::kKeyframeFirstPerson
-        );
-    }
-    if (thirdPersonCount > 0) {
-        distPills.emplace_back(
-            lensModeChipLabel(state::editing::model::CameraKeyframeMode::ThirdPerson) + " "
-                + std::to_string(thirdPersonCount),
-            theme::kKeyframeThirdPerson
-        );
-    }
-    drawInlineStatusPills(distPills);
 
     std::string const     scopeAll = "playback.refactorEditor.details.scopeAll"_tr(selection.keyframeCount());
     property::CardOptions lensCardOpts{};
@@ -6407,6 +6409,14 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
                         submitSky(SkyMode::Solid, (channel(rgb[0]) << 16) | (channel(rgb[1]) << 8) | channel(rgb[2]));
                     }
                     selectedCell = solid && customSelected;
+                    if (!selectedCell) {
+                        ImVec2 const min      = ImGui::GetItemRectMin();
+                        ImVec2 const max      = ImGui::GetItemRectMax();
+                        float const  rounding = theme::kFrameRounding * scale;
+                        dl->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_Button), rounding);
+                        dl->AddRect(min, max, ImGui::GetColorU32(ImGuiCol_Border), rounding, 0, 1.0f * scale);
+                        widgets::drawIconCentred(dl, ICON_ADD, min, swatch, ImGui::GetColorU32(theme::kText));
+                    }
                 }
                 drawDisabledItemTip(swatchesOff, offTip);
                 if (selectedCell) {
