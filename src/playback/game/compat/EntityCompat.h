@@ -9,6 +9,15 @@
 #include "mc/entity/components/LoadingStateComponent.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/ActorFlags.h"
+#if __has_include("mc/entity/components/MobWalkAnimationComponent.h")
+#include "mc/entity/components/MobWalkAnimationComponent.h"
+#include "mc/world/actor/ActorType.h"
+#include "mc/world/actor/BuiltInMobComponents.h"
+#include "mc/world/actor/Mob.h"
+#else
+#include "mc/entity/components/ActorWalkAnimationComponent.h"
+#include "mc/world/actor/BuiltInActorComponents.h"
+#endif
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/actor/provider/SynchedActorDataAccess.h"
 #include "mc/world/effect/EffectDuration.h"
@@ -64,6 +73,21 @@ inline void setActorStatusFlag(Actor& actor, ActorFlags flag, bool value) {
 [[nodiscard]] inline bool isActorRiding(Actor const& actor) {
     return actor.getVehicle() != nullptr;
 }
+
+#if __has_include("mc/entity/components/MobWalkAnimationComponent.h")
+using WalkAnimationComponent = MobWalkAnimationComponent;
+
+[[nodiscard]] inline WalkAnimationComponent* walkAnimationComponent(Actor& actor) {
+    if (!actor.isType(ActorType::Mob)) return nullptr;
+    return static_cast<Mob&>(actor).mBuiltInMobComponents->mWalkAnimationComponent.get();
+}
+#else
+using WalkAnimationComponent = ActorWalkAnimationComponent;
+
+[[nodiscard]] inline WalkAnimationComponent* walkAnimationComponent(Actor& actor) {
+    return actor.mBuiltInComponents->mWalkAnimationComponent.get();
+}
+#endif
 
 [[nodiscard]] inline bool isPlayerScoping(Player const& player) { return player.isScoping(); }
 

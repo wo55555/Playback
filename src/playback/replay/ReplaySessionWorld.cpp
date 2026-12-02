@@ -157,22 +157,27 @@ void ReplaySession::setWeatherOverride(visuals::ReplayWeatherMode mode) noexcept
 void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
     if (!mActive) return;
 
-    int const recordedWhole = mReplayTime.value_or(0);
-    int const effectiveInt  = mTimeOfDayOverride ? static_cast<int>(std::floor(*mTimeOfDayOverride)) : recordedWhole;
-
     if (mReplayPlayer && (mReplayTime || mTimeOfDayOverride)) {
+        int const effectiveInt =
+            mTimeOfDayOverride ? static_cast<int>(std::floor(*mTimeOfDayOverride)) : *mReplayTime;
         auto& level = mReplayPlayer->getLevel();
         if (level.getTime() != effectiveInt) level.setTime(effectiveInt);
     }
 
-    float partial = 0.0f;
-    if (partialTickOverride.has_value()) {
-        partial = *partialTickOverride;
-    } else if (!mIsPaused && mSeekTargetTick < 0 && mRecordedDoDaylightCycle) {
-        if (auto const sample = getEntityRenderSampleTime()) partial = sample->partialTick();
+    if (mReplayTime) {
+        bool const daylightRunning =
+            mRecordedDoDaylightCycle
+            && (partialTickOverride.has_value() ? (mSeekTargetTick < 0) : (!mIsPaused && mSeekTargetTick < 0));
+        float partial = 0.0f;
+        if (daylightRunning) {
+            if (partialTickOverride.has_value()) {
+                partial = *partialTickOverride;
+            } else if (auto const sample = getEntityRenderSampleTime()) {
+                partial = sample->partialTick();
+            }
+        }
+        visuals::setReplayWorldTimeState(*mReplayTime, daylightRunning, partial);
     }
-
-    visuals::setReplayWorldTimeState(recordedWhole, mRecordedDoDaylightCycle, partial);
     visuals::setReplayWorldTimeOverride(mTimeOfDayOverride);
     visuals::setReplayWeatherOverride(mWeatherOverride);
 
@@ -199,21 +204,26 @@ void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverr
             case visuals::ReplayWeatherMode::Recorded:
                 break;
             }
-            bool const modeChanged        = (mWeatherOverride != mLastAppliedWeatherMode);
-            mLastAppliedWeatherMode       = mWeatherOverride;
-            auto& weather                 = *dimension.mWeather.get();
-            weather.mRainLevel            = targetRain;
-            weather.mOldRainLevel         = targetRain;
-            weather.mTargetRainLevel      = targetRain;
-            weather.mLightningLevel       = targetLightning;
-            weather.mOldLightningLevel    = targetLightning;
-            weather.mTargetLightningLevel = targetLightning;
+            bool const modeChanged         = (mWeatherOverride != mLastAppliedWeatherMode);
+            bool const recordedRainChanged = (mRecordedRainLevel != mLastAppliedRecordedRainLevel);
+            mLastAppliedWeatherMode        = mWeatherOverride;
+            auto& weather                  = *dimension.mWeather.get();
+            weather.mRainLevel             = targetRain;
+            weather.mOldRainLevel          = targetRain;
+            weather.mTargetRainLevel       = targetRain;
+            weather.mLightningLevel        = targetLightning;
+            weather.mOldLightningLevel     = targetLightning;
+            weather.mTargetLightningLevel  = targetLightning;
             if (mWeatherOverride == visuals::ReplayWeatherMode::Clear) {
-                weather.mFogLevel = 0.0f;
+                weather.mFogLevel             = 0.0f;
+                mLastAppliedRecordedRainLevel = -1.0f;
             } else if (mWeatherOverride != visuals::ReplayWeatherMode::Recorded) {
-                weather.mFogLevel = 1.0f;
-            } else if (modeChanged) {
-                weather.mFogLevel = mRecordedRainLevel;
+                weather.mFogLevel             = 1.0f;
+                mLastAppliedRecordedRainLevel = -1.0f;
+            } else if (modeChanged || recordedRainChanged) {
+                weather.mFogLevel             = mRecordedRainLevel;
+                mLastAppliedRecordedRainLevel = mRecordedRainLevel;
+                if (mRecordedRainLevel > 0.0f) mWeatherRendererNeedsPrime = true;
             }
         }
     }
@@ -221,9 +231,10 @@ void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverr
 
 void ReplaySession::primePausedWeatherRenderer() {
     if (!mActive || !mWorldReady || mPendingReplayDimension) return;
-    bool const needsPrecipitation = mWeatherOverride == visuals::ReplayWeatherMode::Rain
-                                 || mWeatherOverride == visuals::ReplayWeatherMode::Snow
-                                 || mWeatherOverride == visuals::ReplayWeatherMode::Thunder;
+    bool const needsPrecipitation =
+        mWeatherOverride == visuals::ReplayWeatherMode::Rain || mWeatherOverride == visuals::ReplayWeatherMode::Snow
+        || mWeatherOverride == visuals::ReplayWeatherMode::Thunder
+        || (mWeatherOverride == visuals::ReplayWeatherMode::Recorded && mRecordedRainLevel > 0.0f);
     if (!needsPrecipitation) {
         mWeatherRendererNeedsPrime = false;
         mLastPrimedWeatherPos.reset();
@@ -316,6 +327,7 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     clearSeekChunkDeferral();
     mPendingSnapshotLocalPlayer.reset();
     mPendingSnapshotGamePackets.clear();
+    mRecordedDoDaylightCycle = mInitialRecordedDoDaylightCycle;
     if (!clearRecordedEntities()) {
         mReplayFailed = true;
         return;
@@ -329,10 +341,12 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
     }
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mCenterChunkPositions.clear();
     mRemainingSubChunkPacketsByColumn.clear();
     mChunkInjectionTicks     = 0;
@@ -361,12 +375,20 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     mDirectSubChunkPackets   = 0;
     mDirectSubChunkEntries   = 0;
 
+    mSkipCurrentSnapshotConfigPackets = !mSnapshotConfigDirty && !mExportForceSnapshotOnSeek
+                                     && mAppliedSnapshotConfigReaderIndex
+                                     && *mAppliedSnapshotConfigReaderIndex == mReaderIndex;
     reader.handleSnapshot(*this);
+    mSkipCurrentSnapshotConfigPackets = false;
     reader.resetToStart();
     if (mReplayFailed) {
+        mAppliedSnapshotConfigReaderIndex.reset();
+        mSnapshotConfigDirty   = true;
         mApplyingChunkSnapshot = false;
         return;
     }
+    mAppliedSnapshotConfigReaderIndex = mReaderIndex;
+    mSnapshotConfigDirty              = false;
     if (!mPendingSnapshotLocalPlayer) {
         getLogger().error("Replay snapshot {} is missing its CreateLocalPlayer action", mReaderIndex);
         mReplayFailed          = true;
@@ -423,12 +445,13 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     );
 
     mChunkInjectionPending = true;
+    std::optional<size_t> const inFlightLimit = levelChunksInFlightLimit();
     getLogger().debug(
-        "Starting distance-prioritized replay chunk streaming with {} columns, {} SubChunk packets, and at most {} "
-        "LevelChunks in flight (plan {:.3f} ms)",
+        "Starting distance-prioritized replay chunk streaming with {} columns, {} SubChunk packets, and a LevelChunk "
+        "in-flight limit of {} (plan {:.3f} ms)",
         mPendingLevelChunkIndices.size(),
         mPendingSubChunkPackets.size(),
-        MAX_LEVEL_CHUNKS_IN_FLIGHT,
+        inFlightLimit ? std::to_string(*inFlightLimit) : std::string("unlimited"),
         mChunkPlanPreparationMs
     );
 }
@@ -728,6 +751,7 @@ void ReplaySession::completeReplayDimensionTransition() {
     mDimensionTransitionStartedAt      = {};
     mCompletedDimensionGeneration      = completedGeneration;
     resetDimensionScopedReplayState();
+    mDimensionEntryChunks    = true;
     mChunkIsolationDimension = mReplayPlayer->getDimensionId();
     // The observer keeps its old coordinates in the new dimension; bring it to the recorded player once that is known.
     if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) mTeleportToSubjectPending = true;
@@ -735,14 +759,21 @@ void ReplaySession::completeReplayDimensionTransition() {
 
 void ReplaySession::resetDimensionScopedReplayState() {
     clearSeekChunkDeferral();
-    mChunkInjectionPending      = false;
-    mChunkInjectionPlanPrepared = false;
-    mApplyingChunkSnapshot      = false;
-    mCenterChunksReady          = false;
-    mSnapshotGamePacketPhase    = SnapshotGamePacketPhase::StreamingChunks;
+    mDeferredSeekEntityMoves.clear();
+    mSeekBulkCatchUpDirty = false;
+    mAppliedSnapshotConfigReaderIndex.reset();
+    mSnapshotConfigDirty              = true;
+    mSkipCurrentSnapshotConfigPackets = false;
+    mFlushingSnapshotGamePackets      = false;
+    mChunkInjectionPending            = false;
+    mChunkInjectionPlanPrepared       = false;
+    mApplyingChunkSnapshot            = false;
+    mCenterChunksReady                = false;
+    mSnapshotGamePacketPhase          = SnapshotGamePacketPhase::StreamingChunks;
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mRemainingSubChunkPacketsByColumn.clear();
     mPendingSnapshotLocalPlayer.reset();
     mSnapshotChunks.clear();
@@ -757,7 +788,9 @@ void ReplaySession::resetDimensionScopedReplayState() {
     mDirectLevelChunkIndices.clear();
     mCenterChunkPositions.clear();
     mRecordedEntityIds.clear();
+    mRecordedPlayerIds.clear();
     gReplayHandBobTick.clear();
+    gReplayWalkAnimState.clear();
     gReplayHotbars.clear();
     clearReplayPlayers(false);
     mRecordedLocalPlayerId.reset();
@@ -768,6 +801,7 @@ void ReplaySession::resetDimensionScopedReplayState() {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
         mRetainedReplayChunks.clear();
     }
 }
@@ -794,9 +828,13 @@ bool ReplaySession::clearRecordedEntities() {
     visuals::setReplaySubject(std::nullopt);
     clearReplayPlayers(false);
     gReplayHandBobTick.clear();
+    gReplayWalkAnimState.clear();
     gReplayHotbars.clear();
     mEntityRenderKeys.clear();
     visuals::clearReplayEntityPoses();
+    mRecordedPlayerIds.clear();
+    mDeferredSeekEntityMoves.clear();
+    mSeekBulkCatchUpDirty = false;
     if (mRecordedEntityIds.empty()) return true;
     if (!mNetworkHandler) return false;
 

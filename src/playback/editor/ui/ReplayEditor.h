@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "playback/configuration/Config.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/PanelContext.h"
 #include "playback/state/EditorAction.h"
@@ -195,5 +196,7 @@ private:
 };
 
 void loadIgnoredCustomPacketsPreference();
+void loadRecordingIndicatorPreference();
+void saveRecordingIndicatorPreference(configuration::RecordingIndicatorPosition position);
 
 } // namespace playback::editor::ui

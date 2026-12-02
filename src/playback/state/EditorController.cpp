@@ -185,6 +185,7 @@ void EditorController::reset() {
     mProjectError.clear();
     mLastHistoryEvent               = {};
     mEditorReadyLatched             = false;
+    mResumePlaybackAfterSeek        = false;
     mProjectTotalTicks              = -1;
     mExportTickedBeforeClientUpdate = false;
 }
@@ -1245,6 +1246,7 @@ void EditorController::publishState(bool hudVisible) {
     state.editorVisible           = mEditorReadyLatched;
     state.hudVisible              = hudVisible;
     state.paused                  = session.isPaused();
+    state.seekPending             = session.isSeekPending();
     state.followingRecordedPlayer = session.isFollowingRecordedPlayer();
     state.followThirdPerson       = session.isFollowThirdPerson();
     state.replaySubjectChoice     = session.userReplaySubjectChoice();
@@ -1372,6 +1374,7 @@ void EditorController::clearExportBatch() {
 
 void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool hudVisible) {
     clearExportBatch();
+    mResumePlaybackAfterSeek = false;
     if (!mExportDriver || jobs.empty()) return;
 
     state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
@@ -1451,6 +1454,7 @@ void EditorController::tick(bool hudVisible) {
             continue;
         }
         if (action.type == EditorActionType::ReloadReplayAtCurrentTick) {
+            mResumePlaybackAfterSeek = false;
             flushProjectOnClose();
             (void)session.requestReloadCurrentReplay(session.getCurrentTick());
             continue;
@@ -1461,9 +1465,18 @@ void EditorController::tick(bool hudVisible) {
         }
         switch (action.type) {
         case EditorActionType::TogglePause:
-            (void)session.setPaused(!session.isPaused());
+            if (mResumePlaybackAfterSeek && session.isSeekPending()) {
+                mResumePlaybackAfterSeek = false;
+                (void)session.setPaused(true);
+            } else if (session.isPaused() && session.isSeekPending()) {
+                mResumePlaybackAfterSeek = true;
+            } else {
+                mResumePlaybackAfterSeek = false;
+                (void)session.setPaused(!session.isPaused());
+            }
             break;
         case EditorActionType::Seek:
+            mResumePlaybackAfterSeek = false;
             session.requestSeek(action.tick);
             break;
         case EditorActionType::DecreaseSpeed:
@@ -1476,6 +1489,7 @@ void EditorController::tick(bool hudVisible) {
             session.setPlaybackSpeed(action.speed);
             break;
         case EditorActionType::StopReplay:
+            mResumePlaybackAfterSeek = false;
             clearExportBatch();
             if (mExportDriver) mExportDriver->cancel();
             session.requestStop();
@@ -1527,8 +1541,9 @@ void EditorController::tick(bool hudVisible) {
                 } else if (!session.start(replay->path)) {
                     mBrowserError = "playback.replayBrowser.error.openFailed"_tr();
                 } else {
-                    mActiveReplayPath = replayPreferenceKey(replay->path);
-                    mBrowserVisible   = false;
+                    mResumePlaybackAfterSeek = false;
+                    mActiveReplayPath        = replayPreferenceKey(replay->path);
+                    mBrowserVisible          = false;
                     mBrowserError.clear();
                 }
             });
@@ -1668,6 +1683,12 @@ void EditorController::tick(bool hudVisible) {
     mExportTickedBeforeClientUpdate = false;
     advanceExportBatchIfNeeded();
     autosaveIfDue();
+    if (!session.isActive() || (mExportDriver && mExportDriver->isActive())) {
+        mResumePlaybackAfterSeek = false;
+    } else if (mResumePlaybackAfterSeek && !session.isSeekPending()) {
+        mResumePlaybackAfterSeek = false;
+        (void)session.setPaused(false);
+    }
     publishState(hudVisible);
     if (session.isActive() && (!mExportDriver || !mExportDriver->isActive())) {
         int const         currentTick = std::max(0, session.getCurrentTick());

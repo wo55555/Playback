@@ -444,7 +444,6 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
     mTrackTree.rebuild(*project);
     int displayTick = mPendingSeekTick >= 0 ? mPendingSeekTick : state.currentTick;
     if (mRulerDragTick >= 0) displayTick = mRulerDragTick;
-    if (mPendingSeekTick >= 0 && state.currentTick == mPendingSeekTick) mPendingSeekTick = -1;
 
     ImVec2 const fullMin   = ImGui::GetCursorScreenPos();
     ImVec2 const available = ImGui::GetContentRegionAvail();

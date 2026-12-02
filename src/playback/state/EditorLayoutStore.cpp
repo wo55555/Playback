@@ -2,6 +2,7 @@
 
 #include "playback/audio/PreviewAudio.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/screen/RecordControlsHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include "nlohmann/json.hpp"
@@ -60,6 +61,15 @@ void applyIgnoredCustomPacketsPreference(nlohmann::ordered_json const& config) {
     packet::setIgnoredCustomPackets(packets);
 }
 
+void applyRecordingIndicatorPreference(nlohmann::ordered_json const& config) {
+    auto const position = config.find("recordingIndicatorPosition");
+    if (position != config.end() && position->is_string()) {
+        screen::setRecordingIndicatorPosition(
+            configuration::recordingIndicatorPositionFromName(position->get<std::string>())
+        );
+    }
+}
+
 struct HudPreferenceKey {
     visuals::HudElement element;
     char const*         key;
@@ -73,6 +83,8 @@ constexpr std::array<HudPreferenceKey, visuals::HudElementCount> kHudPreferenceK
      {visuals::HudElement::Scoreboard, "scoreboard"},
      {visuals::HudElement::ActionBar, "actionBar"},
      {visuals::HudElement::Hotbar, "hotbar"},
+     {visuals::HudElement::PlayerNameTags, "playerNameTags"},
+     {visuals::HudElement::MobNameTags, "mobNameTags"},
      }
 };
 
@@ -124,6 +136,8 @@ nlohmann::ordered_json buildLayoutPreferencesJson(EditorLayoutPreferences const&
         {"trackListWidthRatio",         prefs.trackListWidthRatio                                                    },
         {"disableServerResourcePacks",  ports::platformHost().config().replay.disableServerResourcePacks             },
         {"ignoredCustomPackets",        ports::platformHost().config().replay.ignoredCustomPackets                   },
+        {"recordingIndicatorPosition",
+         std::string(configuration::recordingIndicatorPositionName(screen::recordingIndicatorPosition()))             },
         {"hud",                         std::move(hud)                                                               },
         {"previewAudio",                std::move(previewAudio)                                                      },
         {"timelineViews",               std::move(timelineViews)                                                     }
@@ -147,6 +161,24 @@ void loadIgnoredCustomPacketsPreference() {
         return;
     }
     applyIgnoredCustomPacketsPreference(config);
+}
+
+void loadRecordingIndicatorPreference() {
+    std::ifstream input = openLayoutPreferencesInput();
+    if (!input) return;
+    auto const config = nlohmann::ordered_json::parse(input, nullptr, false);
+    if (!config.is_object()) return;
+    applyRecordingIndicatorPreference(config);
+}
+
+void saveRecordingIndicatorPreference(configuration::RecordingIndicatorPosition position) {
+    nlohmann::ordered_json config = nlohmann::ordered_json::object();
+    if (std::ifstream input = openLayoutPreferencesInput(); input) {
+        auto parsed = nlohmann::ordered_json::parse(input, nullptr, false);
+        if (parsed.is_object()) config = std::move(parsed);
+    }
+    config["recordingIndicatorPosition"] = configuration::recordingIndicatorPositionName(position);
+    writeLayoutPreferencesJson(config);
 }
 
 EditorLayoutPreferences loadEditorLayoutPreferences() {
@@ -209,6 +241,7 @@ EditorLayoutPreferences loadEditorLayoutPreferences() {
     replayConfig.disableServerResourcePacks =
         readBool(config, "disableServerResourcePacks", replayConfig.disableServerResourcePacks);
     applyIgnoredCustomPacketsPreference(config);
+    applyRecordingIndicatorPreference(config);
 
     auto const hud = config.find("hud");
     if (hud != config.end() && hud->is_object()) {
@@ -260,6 +293,8 @@ void saveEditorLayoutPreferences() {
             config["disableServerResourcePacks"] =
                 ports::platformHost().config().replay.disableServerResourcePacks;
             config["ignoredCustomPackets"] = ports::platformHost().config().replay.ignoredCustomPackets;
+            config["recordingIndicatorPosition"] =
+                std::string(configuration::recordingIndicatorPositionName(screen::recordingIndicatorPosition()));
             writeLayoutPreferencesJson(config);
             return;
         }

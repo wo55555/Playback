@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -62,7 +63,9 @@ public:
     [[nodiscard]] TimelineTool tool() const { return mTool; }
     void                       setTool(TimelineTool tool) { mTool = tool; }
 
-    void applyPendingSelection(PanelContext const& ctx);
+    void              applyPendingSelection(PanelContext const& ctx);
+    void              flushDebouncedSeek(PanelContext const& ctx);
+    [[nodiscard]] int displayTick(PanelContext const& ctx) const;
     void queueCameraKeyframeSelection(std::string cameraId, int tick);
     void queueSpeedKeyframeSelection(int tick);
     void queueFreezeKeyframeSelection(int tick);
@@ -141,6 +144,10 @@ private:
     };
 
     void                      submitSeek(PanelContext const& ctx, int tick);
+    void                      submitSeekNow(PanelContext const& ctx, int tick);
+    void                      syncSeekState(PanelContext const& ctx);
+    void                      updatePendingSeek(PanelContext const& ctx);
+    [[nodiscard]] bool        isSeekInFlight(PanelContext const& ctx) const;
     [[nodiscard]] std::string resolveKeyframeTargetCamera(PanelContext const& ctx) const;
     [[nodiscard]] bool        canAddKeyframeAtPlayhead(PanelContext const& ctx) const;
     [[nodiscard]] bool        canDeleteSelection(PanelContext const& ctx) const;
@@ -235,9 +242,19 @@ private:
     float          mZoomScale{1.0f};
     float          mScrollX{};
     float          mScrollY{};
-    float          mTrackListWidthRatio{0.18f};
-    int            mPendingSeekTick{-1};
-    int            mRulerDragTick{-1};
+    float                                 mTrackListWidthRatio{0.18f};
+    int                                   mPendingSeekTick{-1};
+    int                                   mSubmittedSeekTick{-1};
+    int                                   mSeekSubmitFrame{-1};
+    bool                                  mObservedSeekPending{false};
+    bool                                  mHasDebouncedSeek{false};
+    bool                                  mHasLastSeekSubmitTime{false};
+    std::chrono::steady_clock::time_point mLastSeekSubmitTime{};
+    std::chrono::steady_clock::time_point mDebouncedSeekDeadline{};
+    bool                                  mHasLastPaused{false};
+    bool                                  mLastPaused{false};
+    std::string                           mLastProjectPath;
+    int                                   mRulerDragTick{-1};
     std::string    mTrackSearch;
     bool           mSnapEnabled{true};
     bool           mDraggingPlayhead{};

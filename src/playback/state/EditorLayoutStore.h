@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/configuration/Config.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/ports/PlatformHost.h"
 
@@ -32,6 +33,10 @@ struct EditorLayoutPreferences {
 };
 
 void loadIgnoredCustomPacketsPreference();
+
+void loadRecordingIndicatorPreference();
+
+void saveRecordingIndicatorPreference(configuration::RecordingIndicatorPosition position);
 
 [[nodiscard]] EditorLayoutPreferences loadEditorLayoutPreferences();
 

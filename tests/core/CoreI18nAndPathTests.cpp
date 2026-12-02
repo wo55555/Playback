@@ -88,7 +88,7 @@ void testLoadRepoLangDirectory() {
     CORE_CHECK(res.loadedLocales >= 2);
     CORE_CHECK(res.loadedEntries > 100);
     CORE_CHECK(catalog.lookup("playback.command.record.started", "en_US") == "Recording started");
-    CORE_CHECK(catalog.lookup("playback.command.record.started", "zh_CN") == "录制已开始");
+    CORE_CHECK(catalog.lookup("playback.command.record.started", "zh_CN") == "已开始录制");
     catalog.clear();
 }
 

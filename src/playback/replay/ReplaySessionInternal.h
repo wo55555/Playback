@@ -33,6 +33,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 class AttributeData;
@@ -115,6 +116,16 @@ inline constexpr float            kServerEyeHeight          = 1.62f;
 // Tick of the last real step written into each player's PlayerBobComponent. A tick with no movement decays it.
 extern std::unordered_map<int64_t, int> gReplayHandBobTick;
 
+// Per-actor limb-swing state advanced once per replay tick so native client ticks cannot zero mWalkAnimSpeed
+// between replay ticks (especially during slow motion, pause, or before movement packets apply).
+struct ReplayWalkAnimationState {
+    float speedOld{0.0f};
+    float speedNew{0.0f};
+    float pos{0.0f};
+    int   lastTick{-1};
+};
+extern std::unordered_map<int64_t, ReplayWalkAnimationState> gReplayWalkAnimState;
+
 // A remote player's inventory is never sent to clients; only the held item and its hotbar slot are (MobEquipment).
 // The slots seen so far are kept per runtime id so a followed player's hotbar can be shown.
 struct ReplayHotbar {
@@ -189,8 +200,46 @@ std::vector<visuals::EntityRenderTarget> collectEntityRenderTargets(
 );
 
 void lockReplayWorldRules(GameRules& gameRules);
+void resetReplayWalkAnimation(Actor& actor, std::optional<visuals::EntityRenderKey> renderKey = std::nullopt);
+void advanceReplayWalkAnimation(
+    Actor&                                  actor,
+    float                                   horizontalDistance,
+    bool                                    riding,
+    int                                     tick,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
+);
+void decayIdleReplayWalkAnimation(
+    Level&                                                             level,
+    Actor const*                                                       replayPlayer,
+    std::unordered_set<ActorUniqueID> const&                           recordedEntityIds,
+    std::unordered_map<ActorUniqueID, visuals::EntityRenderKey> const& entityRenderKeys,
+    int                                                                tick
+);
+void pinReplayEntityHeadRotation(Actor& actor, float headYaw, float bodyYaw);
+void applyReplayEntityMovement(
+    Actor&                                  actor,
+    Vec3 const&                             position,
+    visuals::EntityRenderPose const&        previousPose,
+    Vec2 const&                             rotation,
+    float                                   headYaw,
+    bool                                    onGround,
+    int                                     tick,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
+);
+void applyReplayRidingMovement(
+    Actor&                                  actor,
+    Vec3 const&                             position,
+    Vec2 const&                             rotation,
+    float                                   headYaw,
+    float                                   bodyYaw,
+    bool                                    onGround,
+    bool                                    snapMovement,
+    int                                     tick,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
+);
 void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 const& rotation, float headYaw);
 void updateReplayHandBob(Actor& actor, float horizontalSpeed);
+void updateReplayGlidingTicks(Player& player, bool snapToFull);
 
 std::array<Attribute const*, 6> hudAttributes();
 bool                            isHudAttribute(HashedString const& name);

@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added a live-target searchable subject picker directly in the camera keyframe inspector for first-person, third-person, and Look at entity (`Aim`) keyframes.
 - Added an option to disable server resource packs when opening replays (available in both the Replay Browser settings menu and the editor Settings page, persisted across sessions) together with a Reload at Current Tick action to reopen the active replay in place.
 - Added a Box Select tool (`B`, also triggered via `Alt+drag` or dragging across full or fixed clips in Select mode) to marquee-select keyframes and clip cuts across tracks, with `Delete` removing selected keyframes, healing split seams, and restoring cut gaps in a single undoable step.
+- Synced third-party mod HUD overlays with first-person replay follow and export visibility, showing them when following a non-spectator player in first person with the hotbar enabled and hiding them in free camera, camera paths, third-person follow, and HUD-hidden exports.
+- Recorded and replayed in-memory mod sound effects (such as custom weapon and voice clips) during both live playback and offline video export, embedding deduplicated audio data inside the replay file so replays play with full audio even without the originating mod installed.
+- Added a zero-dependency C ABI compatibility header and exported state query so third-party mods can inspect Playback's recording, replay, export, camera mode, HUD visibility, followed-actor state, replay clock tick, partial tick, and seek generation at runtime without linking against Playback.
+- Attenuated non-spatial in-memory mod sound effects by distance to the recorded player when viewing from a free camera, camera path, or third-person view.
+- Added a configurable `ignoredCustomPackets` list in `mods/playback/editor-layout.json` to skip recording and replaying selected third-party custom runtime packets by packet name, `name@version`, or hex runtime ID.
+- Added a persistent recording indicator position setting (`top_right`, `top_left`, or `hidden`) accessible from the Replay Browser settings menu, the Editor settings page, `mods/playback/editor-layout.json`, and `/record indicator`.
+- Added configurable Player Name Tags and Mob Name Tags toggles in the editor Preview panel (persisted in `mods/playback/editor-layout.json`) to show or hide entity name tags during both replay preview and export independently of the export Hide HUD option.
 
 ### Changed
 
@@ -29,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Changed the `K` keyframe shortcut to match the active preview perspective (`1P`, `3P`, or Free) by default, supporting interactive third-person orbiting (drag to orbit, scroll to zoom, middle-click to reset) with smooth spherical interpolation around the focused entity, while keeping a Shortcut Keyframe Lens option on the Settings page to always insert Free Camera keyframes.
 - Redesigned the right inspector with modular cards, semantic action button tiers (read-only, create, overwrite, and bottom-isolated delete), inline header switches, Look-At override indicators, multi-keyframe scope badges, disabled states for no-op controls (untouched full-range clip reset, sole camera deletion, seek-here when already on the target tick, and locked or unhealable cut actions), concise "Cut Point" and "Delete Selected Cuts" wording, and a calm neutral Settings page, while automatically switching to the Selection page (resetting scroll position and stale edit drafts) when adding keyframes or selecting timeline tracks and cameras.
 - Unified the transport Export In and Out `[` and `]` buttons into a monochrome style matching adjacent transport controls with tighter spacing, placed the track search field ahead of the `+` button in the sidebar header and moved the Snap Magnet toggle beside Reset Zoom in the top transport utility cluster, disabled no-op transport and timeline actions (boundary seeks, unsplittable playhead positions, undeletable selections, 100% zoom reset, and untouched full-range clip resets), and updated camera tracks to render dashed baselines and static or held spans alongside solid animated interpolation spans, a crisp dark seam groove between adjacent clips, and a narrow rounded border-only cut-seam highlight.
+- Suspended background world simulation on the local replay world's integrated server after joining while preserving login, dimension changes, observer chunk tracking, and clean world exit.
+- Significantly sped up backward and timeline seeking, including seeks that cross a dimension change, while coalescing rapid arrow-key jumps, timeline ruler scrubbing, and export range bar drags to avoid redundant world reloads and playback hitches.
+
+### Removed
+
+- Removed the built-in OptiPiston bridge and its inspector settings card; external mods now consume replay clock, partial tick, and seek generation directly through the compatibility state query.
 
 ### Fixed
 
@@ -43,6 +56,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dropped items and non-player entities captured in snapshots or spawned mid-recording now appear at their current positions and orientations instead of resetting to where they originally spawned.
 - Players and entities riding boats, minecarts, horses, and other vehicles now stay synchronized with their vehicle across mid-recording snapshots, playback, and first-person or third-person follow cameras without jittering or drifting.
 - Adding or pasting keyframes, splitting or trimming clips, toggling clip export inclusion, and showing the selected camera in the viewport now consistently target the selected non-topmost camera track when clicking a clip, keyframe, or cut seam on that track, and no longer silently fall back to another camera track when the selected camera track is locked.
+- Worlds recorded with Always Day or a locked daylight cycle now stay frozen at their recorded time of day during replay instead of advancing.
+- Add-on entity animations targeting the recorded player and custom actor properties across multiple entity types now play back accurately during replay.
+- First-person add-on item and hand animations, held attachables, and movement-driven entity animations now play accurately across first-person, third-person, and free-camera replay views.
+- Mob walking limb swing, walk-distance queries, airborne and on-ground animations, and stationary mob animations now play back accurately across normal playback, slow motion, pause, and timeline seeks.
+- Placed or broken blocks, buildings, and block entities now reliably revert when seeking backward on the timeline, including blocks built in previously empty air subchunks.
+- Replay preview no longer pauses briefly whenever the recorded player enters new chunks, and the first-person view no longer jumps forward after those pauses.
+- Replays now accurately preserve the live weather state at recording start as well as weather intensity and fog changes during playback and timeline seeks, including when weather was changed in the world before starting a recording.
+- Free-camera positioning after cross-dimension seeks, teleporting to the recorded player, or leaving first-person follow now places the camera clear of the recorded player instead of inside their head, preventing proximity-dithered player model artifacts from covering the viewport.
+- First-person video exports no longer fail camera verification or stall frames when third-party mods tilt the first-person view with recoil, shake, or camera-bone animations.
 
 ## [0.4.1-mc26.20] - 2026-11-22
 

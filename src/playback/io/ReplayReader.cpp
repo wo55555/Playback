@@ -5,8 +5,10 @@
 
 #include "mc/network/MinecraftPacketIds.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,6 +19,40 @@ using namespace playback::action;
 namespace {
 
 constexpr uint64_t MAX_STRING_LENGTH = 65536;
+
+// Borrows ReplayReader::mActionBuffer for non-reentrant calls and falls back to a local buffer if re-entered.
+class ScopedSliceBuffer {
+public:
+    ScopedSliceBuffer(PlaybackBuffer& primary, bool& inUse, char const* ptr, size_t size)
+    : mInUseFlag(inUse),
+      mOwnsFlag(!inUse) {
+        if (mOwnsFlag) {
+            mInUseFlag = true;
+            mBuffer    = &primary;
+        } else {
+            mFallback.emplace();
+            mBuffer = &*mFallback;
+        }
+        mBuffer->resetFromSlice(ptr, size);
+    }
+
+    ~ScopedSliceBuffer() {
+        if (mOwnsFlag) {
+            mInUseFlag = false;
+        }
+    }
+
+    ScopedSliceBuffer(ScopedSliceBuffer const&)            = delete;
+    ScopedSliceBuffer& operator=(ScopedSliceBuffer const&) = delete;
+
+    [[nodiscard]] PlaybackBuffer& get() noexcept { return *mBuffer; }
+
+private:
+    bool&                         mInUseFlag;
+    bool                          mOwnsFlag;
+    std::optional<PlaybackBuffer> mFallback;
+    PlaybackBuffer*               mBuffer{};
+};
 
 [[noreturn]] void throwUnknownActionId(uint8_t raw, std::string_view lastActionName) {
     if (lastActionName.empty()) {
@@ -38,53 +74,6 @@ void skipUnknownActionPayload(PlaybackBuffer& stream, uint64_t limitOffset, char
     if (stream.mReadPointer > limitOffset || dataSize > limitOffset - stream.mReadPointer) {
         throw std::runtime_error(std::format("Unknown action {} extends beyond the replay {}", rawId, regionName));
     }
-    stream.mReadPointer += dataSize;
-}
-
-void dispatchActionFrame(
-    PlaybackBuffer&                  stream,
-    uint64_t                         limitOffset,
-    char const*                      regionName,
-    ReplaySession&                   session,
-    std::string&                     lastActionName,
-    core::format::UnknownFramePolicy unknownPolicy,
-    uint32_t&                        droppedUnknownFrames
-) {
-    uint8_t const rawId = stream.getByte().value();
-    if (!isValidActionId(rawId)) {
-        if (unknownPolicy == core::format::UnknownFramePolicy::DropAndCount) {
-            skipUnknownActionPayload(stream, limitOffset, regionName, rawId);
-            ++droppedUnknownFrames;
-            lastActionName = std::format("Unknown({})", rawId);
-            return;
-        }
-        throwUnknownActionId(rawId, lastActionName);
-    }
-
-    ActionId const id         = static_cast<ActionId>(rawId);
-    auto const     actionName = actionIdName(id);
-    lastActionName            = std::string(actionName);
-
-    uint32_t const dataSize = stream.getUnsignedInt().value();
-    if (stream.mReadPointer > limitOffset || dataSize > limitOffset - stream.mReadPointer) {
-        throw std::runtime_error(std::format("Action {} extends beyond the replay {}", actionName, regionName));
-    }
-
-    std::string    buf(stream.mView.data() + stream.mReadPointer, dataSize);
-    PlaybackBuffer actionStream(buf);
-    dispatchAction(id, session, actionStream);
-
-    if (actionStream.mReadPointer != actionStream.getWritePointer()) {
-        throw std::runtime_error(
-            std::format(
-                "Action {} failed to fully read. Had {} bytes available, only read {}",
-                actionName,
-                actionStream.getWritePointer(),
-                actionStream.mReadPointer
-            )
-        );
-    }
-
     stream.mReadPointer += dataSize;
 }
 
@@ -176,9 +165,10 @@ PlaybackSnapshotContext ReplayReader::readSnapshotContext() {
             throw std::runtime_error("Replay snapshot context extends beyond the replay snapshot");
         }
 
-        std::string    data(mStream.mView.data() + mStream.mReadPointer, dataSize);
-        PlaybackBuffer contextBuffer(data);
-        auto           context = io::readSnapshotContext(contextBuffer);
+        ScopedSliceBuffer
+              slice(mActionBuffer, mActionBufferInUse, mStream.mView.data() + mStream.mReadPointer, dataSize);
+        auto& contextBuffer = slice.get();
+        auto  context       = io::readSnapshotContext(contextBuffer);
         if (contextBuffer.mReadPointer != contextBuffer.getWritePointer()) {
             throw std::runtime_error("Replay snapshot context was not fully read");
         }
@@ -215,10 +205,11 @@ std::vector<PlaybackSerializedGamePacket> ReplayReader::readConfigurationPackets
             }
 
             if (actionId == ActionId::ConfigurationPacket) {
-                std::string    data(mStream.mView.data() + mStream.mReadPointer, dataSize);
-                PlaybackBuffer configuration(data);
-                auto const     packetId  = configuration.getVarInt().value();
-                auto const     remaining = configuration.getWritePointer() - configuration.mReadPointer;
+                ScopedSliceBuffer
+                      slice(mActionBuffer, mActionBufferInUse, mStream.mView.data() + mStream.mReadPointer, dataSize);
+                auto& configuration  = slice.get();
+                auto const packetId  = configuration.getVarInt().value();
+                auto const remaining = configuration.getWritePointer() - configuration.mReadPointer;
                 packets.push_back(
                     {packetId, std::string(configuration.mView.data() + configuration.mReadPointer, remaining)}
                 );
@@ -261,9 +252,9 @@ std::vector<int> ReplayReader::readDimensionTransitionTickOffsets() {
             if (actionId == ActionId::NextTick) {
                 ++currentTick;
             } else if (actionId == ActionId::GamePacket) {
-                std::string    data(mStream.mView.data() + mStream.mReadPointer, dataSize);
-                PlaybackBuffer packetData(data);
-                auto const     packetId = static_cast<MinecraftPacketIds>(packetData.getVarInt().value());
+                ScopedSliceBuffer
+                    slice(mActionBuffer, mActionBufferInUse, mStream.mView.data() + mStream.mReadPointer, dataSize);
+                auto const packetId = static_cast<MinecraftPacketIds>(slice.get().getVarInt().value());
                 if (packetId == MinecraftPacketIds::ChangeDimension) transitionTicks.emplace_back(currentTick);
             }
             mStream.mReadPointer += dataSize;
@@ -276,21 +267,53 @@ std::vector<int> ReplayReader::readDimensionTransitionTickOffsets() {
     }
 }
 
+void ReplayReader::dispatchActionFrame(uint64_t limitOffset, char const* regionName, ReplaySession& session) {
+    uint8_t const rawId = mStream.getByte().value();
+    if (!isValidActionId(rawId)) {
+        if (mUnknownFramePolicy == core::format::UnknownFramePolicy::DropAndCount) {
+            skipUnknownActionPayload(mStream, limitOffset, regionName, rawId);
+            ++mDroppedUnknownFrames;
+            mLastActionName = std::format("Unknown({})", rawId);
+            return;
+        }
+        throwUnknownActionId(rawId, mLastActionName);
+    }
+
+    ActionId const id         = static_cast<ActionId>(rawId);
+    auto const     actionName = actionIdName(id);
+    mLastActionName           = std::string(actionName);
+
+    uint32_t const dataSize = mStream.getUnsignedInt().value();
+    if (mStream.mReadPointer > limitOffset || dataSize > limitOffset - mStream.mReadPointer) {
+        throw std::runtime_error(std::format("Action {} extends beyond the replay {}", actionName, regionName));
+    }
+
+    ScopedSliceBuffer
+          slice(mActionBuffer, mActionBufferInUse, mStream.mView.data() + mStream.mReadPointer, dataSize);
+    auto& actionStream = slice.get();
+    dispatchAction(id, session, actionStream);
+
+    if (actionStream.mReadPointer != actionStream.getWritePointer()) {
+        throw std::runtime_error(
+            std::format(
+                "Action {} failed to fully read. Had {} bytes available, only read {}",
+                actionName,
+                actionStream.getWritePointer(),
+                actionStream.mReadPointer
+            )
+        );
+    }
+
+    mStream.mReadPointer += dataSize;
+}
+
 void ReplayReader::handleSnapshot(ReplaySession& session) {
     mStream.mReadPointer = mSnapshotOffset;
 
     session.mIsProcessingSnapshot = true;
 
     while (mStream.mReadPointer < mActionsOffset) {
-        dispatchActionFrame(
-            mStream,
-            mActionsOffset,
-            "snapshot",
-            session,
-            mLastActionName,
-            mUnknownFramePolicy,
-            mDroppedUnknownFrames
-        );
+        dispatchActionFrame(mActionsOffset, "snapshot", session);
     }
 
     session.mIsProcessingSnapshot = false;
@@ -302,15 +325,7 @@ bool ReplayReader::handleNextAction(ReplaySession& session) {
         mStream.mReadPointer = mActionsOffset;
     }
 
-    dispatchActionFrame(
-        mStream,
-        mStream.getWritePointer(),
-        "chunk",
-        session,
-        mLastActionName,
-        mUnknownFramePolicy,
-        mDroppedUnknownFrames
-    );
+    dispatchActionFrame(mStream.getWritePointer(), "chunk", session);
 
     return true;
 }

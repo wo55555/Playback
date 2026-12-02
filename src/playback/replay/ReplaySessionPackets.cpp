@@ -43,6 +43,7 @@
 #include "mc/network/packet/PlayerSkinPacket.h"
 #include "mc/network/packet/RemoveActorPacket.h"
 #include "mc/network/packet/RemoveObjectivePacket.h"
+#include "mc/network/packet/SetActorLinkPacket.h"
 #include "mc/network/packet/SetDisplayObjectivePacket.h"
 #include "mc/network/packet/SetTimePacket.h"
 #include "mc/network/packet/UpdateAttributesPacket.h"
@@ -192,26 +193,6 @@ bool hasUsableReplaySkin(SerializedSkinRef const& skin) {
     return image.mImageBytes.size() == expectedBytes;
 }
 
-// GlideInputSystem only ticks players with a local/server input request, leaving RemotePlayer::FallFlyTicksComponent
-// stuck at 0 so getDamageOrGlidingXYRotation keeps the gliding body nearly upright.
-constexpr int FullGlideFallFlyTicks = 10;
-
-void updateReplayGlidingTicks(Player& player, bool snapToFull) {
-    auto& context = player.getEntityContext();
-    auto  fallFly = context.tryGetComponent<FallFlyTicksComponent>();
-    if (!fallFly) {
-        context.getRegistry().emplace<FallFlyTicksComponent>(context.mEntity);
-        fallFly = context.tryGetComponent<FallFlyTicksComponent>();
-        if (!fallFly) return;
-    }
-    int& ticks = fallFly->mValue;
-    if (player.getStatusFlag(ActorFlags::Gliding)) {
-        ticks = snapToFull ? std::max(ticks, FullGlideFallFlyTicks) : (ticks + 1);
-    } else {
-        ticks = 0;
-    }
-}
-
 // While another player's HUD is shown, the recorded local player's inventory packets describe the observer. Keeping
 // them in the mirror's saved slots lets the restore put the recorder's items back, instead of writing them now.
 bool divertRecordedHudPacket(Packet& packet, FollowedHudMirror& mirror) {
@@ -312,6 +293,8 @@ void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 
         dynamicOffset->mCurrentPosDelta    = Vec3{};
     }
 
+    resetReplayWalkAnimation(actor);
+
     auto const interpolator = context.tryGetComponent<MovementInterpolatorComponent>();
     if (!interpolator) return;
 
@@ -323,11 +306,40 @@ void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 
     interpolator->mHeadYawSteps  = 0;
 }
 
+// GlideInputSystem only ticks players with a local/server input request, leaving RemotePlayer::FallFlyTicksComponent
+// stuck at 0 so getDamageOrGlidingXYRotation keeps the gliding body nearly upright.
+constexpr int FullGlideFallFlyTicks = 10;
+
+void updateReplayGlidingTicks(Player& player, bool snapToFull) {
+    auto& context = player.getEntityContext();
+    auto  fallFly = context.tryGetComponent<FallFlyTicksComponent>();
+    if (!fallFly) {
+        context.getRegistry().emplace<FallFlyTicksComponent>(context.mEntity);
+        fallFly = context.tryGetComponent<FallFlyTicksComponent>();
+        if (!fallFly) return;
+    }
+    int& ticks = fallFly->mValue;
+    if (player.getStatusFlag(ActorFlags::Gliding)) {
+        ticks = snapToFull ? std::max(ticks, FullGlideFallFlyTicks) : (ticks + 1);
+    } else {
+        ticks = 0;
+    }
+}
+
 } // namespace detail
 
 void ReplaySession::handleNextTick() {
     if (mIsProcessingSnapshot) {
         throw std::runtime_error("Can't go to next tick while processing snapshot");
+    }
+    if (isInSeekBulkCatchUp()) {
+        mCurrentTick += 1;
+        integration::setCompatReplayClock(mCurrentTick, false);
+        if (mReplayTime && mRecordedDoDaylightCycle) {
+            ++*mReplayTime;
+        }
+        mSeekBulkCatchUpDirty = true;
+        return;
     }
     // A tick a player did not move still has to settle that player's map bob; the last step would otherwise stick.
     if (mReplayPlayer) {
@@ -341,6 +353,7 @@ void ReplaySession::handleNextTick() {
             updateReplayHandBob(*actor, 0.0f);
             bobTick = mCurrentTick;
         }
+        decayIdleReplayWalkAnimation(level, mReplayPlayer, mRecordedEntityIds, mEntityRenderKeys, mCurrentTick);
         level.forEachPlayer([&](Player& player) {
             if (&player == mReplayPlayer) return true;
             if (!mRecordedEntityIds.contains(player.getOrCreateUniqueID())) return true;
@@ -373,8 +386,8 @@ void ReplaySession::handleSnapshotContext(PlaybackSnapshotContext const& context
 }
 
 void ReplaySession::handleCreateLocalPlayer(PlaybackBuffer& data) {
-    auto const  remaining = data.getWritePointer() - data.mReadPointer;
-    std::string payload(data.mView.data() + data.mReadPointer, remaining);
+    auto const       remaining = data.getWritePointer() - data.mReadPointer;
+    std::string_view payload(data.mView.data() + data.mReadPointer, remaining);
     data.mReadPointer += remaining;
 
     if (mIsProcessingSnapshot) {
@@ -388,7 +401,7 @@ void ReplaySession::handleCreateLocalPlayer(PlaybackBuffer& data) {
             mReplayFailed = true;
             return;
         }
-        mPendingSnapshotLocalPlayer = std::move(payload);
+        mPendingSnapshotLocalPlayer = std::string(payload);
         return;
     }
 
@@ -403,11 +416,15 @@ void ReplaySession::handleConfigurationPacket(PlaybackBuffer& data) {
         throw std::runtime_error("Configuration packet appeared outside a replay snapshot");
     }
 
-    auto const  packetIdValue = data.getVarInt().value();
-    auto const  packetId      = static_cast<MinecraftPacketIds>(packetIdValue);
-    auto const  remaining     = data.getWritePointer() - data.mReadPointer;
-    std::string payload(data.mView.data() + data.mReadPointer, remaining);
+    auto const       packetIdValue = data.getVarInt().value();
+    auto const       packetId      = static_cast<MinecraftPacketIds>(packetIdValue);
+    auto const       remaining     = data.getWritePointer() - data.mReadPointer;
+    std::string_view payload(data.mView.data() + data.mReadPointer, remaining);
     data.mReadPointer += remaining;
+
+    if (mSkipCurrentSnapshotConfigPackets) {
+        return;
+    }
 
     // A newer recorder may classify as configuration a packet this build still treats as timeline; skip it.
     auto const semantics = describePacketLifecycle(packetId);
@@ -429,7 +446,7 @@ void ReplaySession::handleConfigurationPacket(PlaybackBuffer& data) {
     }
 
     if (semantics.lifecycle == PacketLifecycle::PreWorldHandshake) {
-        mAppliedConfigurationPackets.insert_or_assign(packetIdValue, std::move(payload));
+        mAppliedConfigurationPackets.insert_or_assign(packetIdValue, std::string(payload));
         return;
     }
 
@@ -443,33 +460,46 @@ void ReplaySession::handleConfigurationPacket(PlaybackBuffer& data) {
         mReplayFailed = true;
         return;
     }
-    mAppliedConfigurationPackets.insert_or_assign(packetIdValue, std::move(payload));
+    mAppliedConfigurationPackets.insert_or_assign(packetIdValue, std::string(payload));
 }
 
 void ReplaySession::handleGamePacket(PlaybackBuffer& data) {
 
-    auto        packetId  = static_cast<MinecraftPacketIds>(data.getVarInt().value());
-    auto const  remaining = data.getWritePointer() - data.mReadPointer;
-    std::string payload(data.mView.data() + data.mReadPointer, remaining);
+    auto const       packetId  = static_cast<MinecraftPacketIds>(data.getVarInt().value());
+    auto const       remaining = data.getWritePointer() - data.mReadPointer;
+    std::string_view payload(data.mView.data() + data.mReadPointer, remaining);
     data.mReadPointer += remaining;
 
     if (packetId == MinecraftPacketIds::FullChunkData || packetId == MinecraftPacketIds::SubChunkPacket) {
         if (isCrossVersionMode() && mUsingPersistentChunks) return;
-        int const index = cacheInlineChunkPacket(packetId, std::move(payload));
+        int const index = cacheInlineChunkPacket(packetId, std::string(payload));
         if (packetId == MinecraftPacketIds::FullChunkData) handleLevelChunkCached(index);
         else handleSubChunkCached(index);
         return;
     }
 
     if (mIsProcessingSnapshot) {
-        if (packetId == MinecraftPacketIds::DimensionDataPacket || packetId == MinecraftPacketIds::SetTime) {
+        bool applyImmediately = packetId == MinecraftPacketIds::DimensionDataPacket
+                             || packetId == MinecraftPacketIds::SetTime
+                             || packetId == MinecraftPacketIds::GameRulesChanged;
+        if (!applyImmediately && packetId == MinecraftPacketIds::LevelEvent) {
+            ReadOnlyBinaryStream peek(payload, false);
+            if (auto const eventId = peek.getVarInt()) {
+                auto const event = static_cast<SharedTypes::Legacy::LevelEvent>(*eventId);
+                applyImmediately = event == SharedTypes::Legacy::LevelEvent::StartRaining
+                                || event == SharedTypes::Legacy::LevelEvent::StopRaining
+                                || event == SharedTypes::Legacy::LevelEvent::StartThunderstorm
+                                || event == SharedTypes::Legacy::LevelEvent::StopThunderstorm;
+            }
+        }
+        if (applyImmediately) {
             if (!applyGamePacket(packetId, payload)) {
                 if (isCrossVersionMode()) recordDroppedPacket();
                 else mReplayFailed = true;
             }
             return;
         }
-        mPendingSnapshotGamePackets.emplace_back(packetId, std::move(payload));
+        mPendingSnapshotGamePackets.emplace_back(packetId, std::string(payload));
         return;
     }
     if (!applyGamePacket(packetId, payload)) {
@@ -506,13 +536,26 @@ void ReplaySession::warnSkippedCustomPacket(std::string_view reason) {
     }
 }
 
+static bool isTransientLevelEventId(int eventId) noexcept {
+    // Only skip known transient sound/particle/FX ranges; preserve weather (3001-3004),
+    // pause/sim-time (3005-3007), block cracking (3600-3602), music (1900-1903), sleeping (9800-9801), etc.
+    return (eventId >= 1000 && eventId <= 1067) || (eventId >= 2000 && eventId <= 2040)
+        || (eventId >= 3500 && eventId <= 3515) || (eventId >= 3603 && eventId <= 3616)
+        || (eventId >= 9810 && eventId <= 9816) || eventId >= 16384;
+}
+
 bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_view payload, bool recordedLocalPlayer) {
     if (isContainerScreenOpener(packetId) || packetId == MinecraftPacketIds::ContainerClose
         || packetId == MinecraftPacketIds::ShowModalForm || packetId == MinecraftPacketIds::ClientboundCloseScreen) {
         return trackScreenPacket(packetId, payload);
     }
     // An older recording may still carry packets the recorder now ignores.
-    if (describePacketLifecycle(packetId).lifecycle == PacketLifecycle::Ignore) return true;
+    auto const semantics = describePacketLifecycle(packetId);
+    if (semantics.lifecycle == PacketLifecycle::Ignore) return true;
+    if (!mIsProcessingSnapshot && !mFlushingSnapshotGamePackets && semantics.isConfiguration()) {
+        mSnapshotConfigDirty = true;
+        mAppliedConfigurationPackets.erase(static_cast<int32_t>(packetId));
+    }
     // Registration handshakes belong only to the live peer connection and must not mutate PacketPeers during replay.
     if (packetId == MinecraftPacketIds::LeviLaminaRuntimePacket
         && (playback::packet::isLeviLaminaRegisterPacket(payload)
@@ -523,6 +566,33 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     if (packetId == MinecraftPacketIds::ItemRegistryPacket
         && mRecordedItemRegistryApplied.load(std::memory_order_acquire)) {
         return true;
+    }
+    if (isInSeekBulkCatchUp()) {
+        switch (packetId) {
+        case MinecraftPacketIds::LevelSoundEvent:
+        case MinecraftPacketIds::LevelSoundEventV2Deprecated:
+        case MinecraftPacketIds::LevelSoundEventV1Deprecated:
+        case MinecraftPacketIds::PlaySound:
+        case MinecraftPacketIds::SpawnParticleEffect:
+        case MinecraftPacketIds::HurtArmor:
+        case MinecraftPacketIds::PlayerArmorDamage:
+        case MinecraftPacketIds::CameraShake:
+        case MinecraftPacketIds::OnScreenTextureAnimation:
+        case MinecraftPacketIds::ToastRequest:
+        case MinecraftPacketIds::MotionPredictionHints:
+        case MinecraftPacketIds::SetActorMotion:
+            return true;
+        case MinecraftPacketIds::LevelEvent:
+        case MinecraftPacketIds::LevelEventGeneric: {
+            ReadOnlyBinaryStream peek(payload, false);
+            if (auto const eventId = peek.getVarInt(); eventId && isTransientLevelEventId(*eventId)) {
+                return true;
+            }
+            break;
+        }
+        default:
+            break;
+        }
     }
     if (isCrossVersionMode() && mMeta.storageVersion > 0
         && (packetId == MinecraftPacketIds::UpdateBlock || packetId == MinecraftPacketIds::UpdateBlockSynced
@@ -633,7 +703,14 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             auto const  ruleType = static_cast<GameRule::Type>(rule.mType);
             if (equalsIgnoreCase(ruleName, "dodaylightcycle")) {
                 if (ruleType == GameRule::Type::Bool) {
-                    if (auto const* value = std::get_if<bool>(&(*rule.mValue))) mRecordedDoDaylightCycle = *value;
+                    if (auto const* value = std::get_if<bool>(&(*rule.mValue))) {
+                        bool const nextValue = *value;
+                        // Earlier recordings emitted raw dodaylightcycle=true in snapshots for Always Day worlds.
+                        if (!(nextValue && mStartGameDaylightLocked
+                              && (mIsProcessingSnapshot || (mChunkInjectionPending && !mTimelineChunksStreaming)))) {
+                            mRecordedDoDaylightCycle = nextValue;
+                        }
+                    }
                 }
                 hasTimeOrWeatherRule = true;
             } else if (equalsIgnoreCase(ruleName, "doweathercycle")) {
@@ -662,12 +739,11 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
 
     bool weatherEventChanged = false;
     if (packetId == MinecraftPacketIds::LevelEvent) {
-        auto const eventId = static_cast<SharedTypes::Legacy::LevelEvent>(
-            static_cast<int>(static_cast<LevelEventPacket const&>(*packet).mEventId)
-        );
+        auto const& levelEvent = static_cast<LevelEventPacket const&>(*packet);
+        auto const  eventId    = static_cast<SharedTypes::Legacy::LevelEvent>(static_cast<int>(levelEvent.mEventId));
         switch (eventId) {
         case SharedTypes::Legacy::LevelEvent::StartRaining:
-            mRecordedRainLevel  = 1.0f;
+            mRecordedRainLevel  = std::clamp(static_cast<float>(levelEvent.mData) / 65535.0f, 0.0f, 1.0f);
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StopRaining:
@@ -675,7 +751,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StartThunderstorm:
-            mRecordedLightningLevel = 1.0f;
+            mRecordedLightningLevel = std::clamp(static_cast<float>(levelEvent.mData) / 65535.0f, 0.0f, 1.0f);
             weatherEventChanged     = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StopThunderstorm:
@@ -950,6 +1026,16 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             }
         }
     }
+    if (mTimelineChunksStreaming && !mIsProcessingSnapshot) {
+        if (holdSeekBlockPacket(*packet, payload)) return true;
+        if (addsEntity) {
+            ChunkPos const column{
+                static_cast<int>(std::floor(entityPosition.x)) >> 4,
+                static_cast<int>(std::floor(entityPosition.z)) >> 4
+            };
+            if (!injectStreamingLevelChunk(column)) return false;
+        }
+    }
 
     // Must also run while chunks are streaming: a seek keeps applying block updates between batches.
     if (!mIsProcessingSnapshot) invalidateSnapshotColumns(*packet);
@@ -977,6 +1063,27 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         if (mScreenPreview->entityRaw == id.rawID) {
             closeScreenPreview("entityRemoved");
             popReplayScreen();
+        }
+    }
+
+    if (!mDeferredSeekEntityMoves.empty()) {
+        if (packetId == MinecraftPacketIds::SetActorLink) {
+            auto const& link = *static_cast<SetActorLinkPacket const&>(*packet).mLink;
+            if (!flushDeferredSeekEntityMove(*link.A) || !flushDeferredSeekEntityMove(*link.B)) {
+                return false;
+            }
+        } else if (packetId == MinecraftPacketIds::AddActor) {
+            for (auto const& link : *static_cast<AddActorPacket const&>(*packet).mLinks) {
+                if (!flushDeferredSeekEntityMove(*link.A) || !flushDeferredSeekEntityMove(*link.B)) {
+                    return false;
+                }
+            }
+        } else if (packetId == MinecraftPacketIds::AddPlayer) {
+            for (auto const& link : *static_cast<AddPlayerPacket const&>(*packet).mLinks) {
+                if (!flushDeferredSeekEntityMove(*link.A) || !flushDeferredSeekEntityMove(*link.B)) {
+                    return false;
+                }
+            }
         }
     }
 
@@ -1016,7 +1123,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         enforceReplayWorldTime();
     }
 
-    if (mReplayPlayer) {
+    if (mReplayPlayer && (packetId == MinecraftPacketIds::PlayerSkin || packetId == MinecraftPacketIds::PlayerList)) {
         std::string const subject = [&]() -> std::string {
             std::string const choice = replaySubjectChoice();
             if (!choice.empty()) return choice;
@@ -1087,7 +1194,11 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         }
     }
 
-    if (addsEntity) mRecordedEntityIds.emplace(entityId);
+    if (addsEntity) {
+        mRecordedEntityIds.emplace(entityId);
+        mDeferredSeekEntityMoves.erase(entityId);
+        if (packetId == MinecraftPacketIds::AddPlayer) mRecordedPlayerIds.emplace(entityId);
+    }
 
     if ((packetId == MinecraftPacketIds::AddActor || packetId == MinecraftPacketIds::AddItemActor
          || packetId == MinecraftPacketIds::AddPainting)
@@ -1145,6 +1256,8 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     case MinecraftPacketIds::RemoveActor: {
         auto const id = *static_cast<RemoveActorPacket const&>(*packet).mEntityId;
         mRecordedEntityIds.erase(id);
+        mRecordedPlayerIds.erase(id);
+        mDeferredSeekEntityMoves.erase(id);
         std::optional<visuals::EntityRenderKey> removedKey;
         if (auto const renderKey = mEntityRenderKeys.find(id); renderKey != mEntityRenderKeys.end()) {
             removedKey = renderKey->second;
@@ -1152,6 +1265,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             mEntityRenderKeys.erase(renderKey);
         }
         gReplayHandBobTick.erase(id.rawID);
+        gReplayWalkAnimState.erase(id.rawID);
         markReplayPlayerAbsent(id);
         if (removedKey && visuals::isReplaySubject(*removedKey)) visuals::setReplaySubject(std::nullopt);
         rebindReplaySubject();
@@ -1207,6 +1321,13 @@ bool ReplaySession::flushPendingSnapshotGamePackets(
     size_t                                       maxPackets,
     std::chrono::steady_clock::time_point const& deadline
 ) {
+    struct SnapshotFlushGuard {
+        bool& active;
+        bool  previous;
+        explicit SnapshotFlushGuard(bool& flag) : active(flag), previous(flag) { active = true; }
+        ~SnapshotFlushGuard() { active = previous; }
+    } flushGuard{mFlushingSnapshotGamePackets};
+
     auto pending = std::move(mPendingSnapshotGamePackets);
     mPendingSnapshotGamePackets.clear();
 

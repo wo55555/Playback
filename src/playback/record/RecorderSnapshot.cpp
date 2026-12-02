@@ -1,5 +1,6 @@
 #include "RecorderInternal.h"
 
+#include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/record/ChunkMutationBarrier.h"
@@ -57,6 +58,7 @@
 #include "mc/world/effect/MobEffectInstance.h"
 #include "mc/world/item/SaveContextFactory.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/Weather.h"
 #include "mc/world/level/block/BedrockBlockNames.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/chunk/ChunkSource.h"
@@ -760,16 +762,27 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         static_cast<SetTimePacket&>(*timePacket).mTime = level.getTime();
         appendEntityPacket(*timePacket);
 
+        auto const& levelData = level.getLevelData();
+
         if (auto rulesPacket = MinecraftPackets::createPacket(MinecraftPacketIds::GameRulesChanged)) {
-            auto&       rulesOut  = static_cast<GameRulesChangedPacket&>(*rulesPacket);
-            auto const& gameRules = level.getGameRules();
-            bool        anyRule   = false;
-            auto const& rules     = *gameRules.mGameRules;
+            auto&       rulesOut       = static_cast<GameRulesChangedPacket&>(*rulesPacket);
+            auto const& gameRules      = level.getGameRules();
+            // Always Day / LockTime keep the raw dodaylightcycle rule true even while world time is frozen.
+            bool const  daylightLocked = game::compat::isDaylightCycleLocked(levelData);
+            bool        anyRule        = false;
+            auto const& rules          = *gameRules.mGameRules;
             for (auto const index :
                  {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
                 auto const ruleIndex = static_cast<size_t>(index);
                 if (ruleIndex < rules.size()) {
-                    rulesOut.mRuleData->mRules->push_back(rules[ruleIndex]);
+                    if (index == GameRules::GameRulesIndex::DoDaylightCycle && daylightLocked) {
+                        GameRule lockedRule = rules[ruleIndex];
+                        lockedRule.mType    = GameRule::Type::Bool;
+                        lockedRule.mValue.get().emplace<bool>(false);
+                        rulesOut.mRuleData->mRules->push_back(std::move(lockedRule));
+                    } else {
+                        rulesOut.mRuleData->mRules->push_back(rules[ruleIndex]);
+                    }
                     anyRule = true;
                 }
             }
@@ -789,24 +802,36 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         spawn.mSpawnBlockPos      = spawnPosition;
         appendEntityPacket(*spawnPacket);
 
-        auto appendWeatherEvent = [&appendEntityPacket](SharedTypes::Legacy::LevelEvent event) {
+        float rainLevel      = levelData.mRainLevel;
+        float lightningLevel = levelData.mLightningLevel;
+        if (auto const& currentDimension = finalPlayer->getDimension();
+            currentDimension.mHasWeather && currentDimension.mWeather.get() != nullptr) {
+            auto const& weather = *currentDimension.mWeather;
+            rainLevel           = weather.mTargetRainLevel;
+            lightningLevel      = weather.mTargetLightningLevel;
+        }
+        auto encodeWeatherLevel = [](float value) {
+            return std::clamp(static_cast<int>(std::lround(std::clamp(value, 0.0f, 1.0f) * 65535.0f)), 1, 65535);
+        };
+        auto appendWeatherEvent = [&appendEntityPacket](SharedTypes::Legacy::LevelEvent event, int data) {
             auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::LevelEvent);
             if (!packet) return false;
             auto& weather    = static_cast<LevelEventPacket&>(*packet);
             weather.mEventId = static_cast<int>(event);
             weather.mPos     = Vec3{};
-            weather.mData    = 0;
+            weather.mData    = data;
             appendEntityPacket(*packet);
             return true;
         };
-        auto const& levelData = level.getLevelData();
         if (!appendWeatherEvent(
-                levelData.mRainLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartRaining
-                                            : SharedTypes::Legacy::LevelEvent::StopRaining
+                rainLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartRaining
+                                 : SharedTypes::Legacy::LevelEvent::StopRaining,
+                rainLevel > 0.0f ? encodeWeatherLevel(rainLevel) : 0
             )
             || !appendWeatherEvent(
-                levelData.mLightningLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartThunderstorm
-                                                 : SharedTypes::Legacy::LevelEvent::StopThunderstorm
+                lightningLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartThunderstorm
+                                      : SharedTypes::Legacy::LevelEvent::StopThunderstorm,
+                lightningLevel > 0.0f ? encodeWeatherLevel(lightningLevel) : 0
             )) {
             mSnapshotFailure = "Unable to create snapshot weather packets";
             return SnapshotCaptureResult::Failed;

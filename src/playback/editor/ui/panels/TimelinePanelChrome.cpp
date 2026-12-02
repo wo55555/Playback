@@ -221,6 +221,7 @@ float TimelinePanel::drawTransportGroup(
             false,
             total > 0
         )) {
+        flushDebouncedSeek(ctx);
         ctx.submitAction({EditorActionType::TogglePause});
     }
     ImGui::SameLine(0.0f, 1.0f);

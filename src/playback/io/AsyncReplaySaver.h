@@ -75,6 +75,15 @@ struct PlaybackSnapshotContext {
 class PlaybackBuffer : public core::format::ByteBuffer {
 public:
     using ByteBuffer::ByteBuffer;
+
+    void resetFromSlice(char const* ptr, size_t size) {
+        clear();
+        if (size > 0) {
+            mBuffer.assign(ptr, size);
+        }
+        mView        = mBuffer;
+        mReadPointer = 0;
+    }
 };
 
 void writeSnapshotContext(PlaybackBuffer& buffer, PlaybackSnapshotContext const& context);
@@ -118,14 +127,18 @@ class ReplayReader {
 private:
     std::string    mBuffer;
     PlaybackBuffer mStream{mBuffer};
-    uint32_t       mSnapshotSize   = 0;
-    uint64_t       mSnapshotOffset = 0;
-    uint64_t       mActionsOffset  = 0;
+    PlaybackBuffer mActionBuffer;
+    bool           mActionBufferInUse = false;
+    uint32_t       mSnapshotSize      = 0;
+    uint64_t       mSnapshotOffset    = 0;
+    uint64_t       mActionsOffset     = 0;
 
     core::format::UnknownFramePolicy mUnknownFramePolicy{core::format::UnknownFramePolicy::StrictError};
     uint32_t                         mDroppedUnknownFrames{0};
 
     std::string mLastActionName;
+
+    void dispatchActionFrame(uint64_t limitOffset, char const* regionName, ReplaySession& session);
 
 public:
     explicit ReplayReader(std::string_view data);

@@ -5,6 +5,8 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/MessageDialog.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/screen/RecordControlsHooks.h"
+#include "playback/state/EditorLayoutStore.h"
 #include "playback/utils/PathUtils.h"
 #include "playback/utils/ShellUtils.h"
 
@@ -1057,6 +1059,21 @@ void SelectReplayScreen::drawNavigation() {
             submit(std::move(action));
         }
         tooltip("playback.replayBrowser.navigation.disableServerResourcePacksHint"_tr().c_str());
+        ImGui::Separator();
+        ImGui::TextDisabled("%s", "playback.recordControls.indicatorPosition"_tr().c_str());
+        using IndicatorPos    = configuration::RecordingIndicatorPosition;
+        auto const currentPos = screen::recordingIndicatorPosition();
+        std::array const indicatorOptions{
+            std::pair{IndicatorPos::TopRight, "playback.recordControls.indicatorTopRight"_tr()},
+            std::pair{IndicatorPos::TopLeft,  "playback.recordControls.indicatorTopLeft"_tr() },
+            std::pair{IndicatorPos::Hidden,   "playback.recordControls.indicatorHidden"_tr()  },
+        };
+        for (auto const& [pos, label] : indicatorOptions) {
+            if (ImGui::MenuItem(label.c_str(), nullptr, currentPos == pos)) {
+                screen::setRecordingIndicatorPosition(pos);
+                playback::state::saveRecordingIndicatorPreference(pos);
+            }
+        }
         ImGui::EndPopup();
     }
     x += iconW + kNavigationLayout.viewGroupGap;

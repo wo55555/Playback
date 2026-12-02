@@ -69,6 +69,7 @@ struct EditorState {
     bool                                                         editorVisible{};
     bool                                                         hudVisible{};
     bool                                                         paused{};
+    bool                                                         seekPending{};
     bool                                                         followingRecordedPlayer{};
     bool                                                         followThirdPerson{};
     bool                                                         replayHasServerResourcePacks{};

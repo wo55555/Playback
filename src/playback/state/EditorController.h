@@ -75,6 +75,7 @@ private:
     std::chrono::steady_clock::time_point mLastAutosave{};
     bool                                  mEditorVisibleLogged{};
     bool                                  mEditorReadyLatched{};
+    bool                                  mResumePlaybackAfterSeek{};
 
     std::deque<QueuedExportJob> mPendingExportBatch;
     std::uint32_t               mExportBatchIndex{0};

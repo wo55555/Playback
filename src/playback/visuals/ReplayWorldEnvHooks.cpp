@@ -1,6 +1,7 @@
 ﻿#include "ReplayWorldEnvHooks.h"
 
 #include "ReplayWorldEnvState.h"
+#include "playback/game/compat/RenderChunkCompat.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
 
@@ -399,6 +400,11 @@ LL_TYPE_INSTANCE_HOOK(
     return view;
 }
 
+#if PLAYBACK_HAS_RENDER_CHUNK_EVICTION_HOOKS
+PLAYBACK_DEFINE_RENDER_CHUNK_END_REBUILD_HOOK(RenderChunkGeometryEndRebuildHook, isReplayWorldEnvActive)
+PLAYBACK_DEFINE_RENDER_CHUNK_PROMOTE_HOOK(RenderChunkInstancedPromoteHook, isReplayWorldEnvActive)
+#endif
+
 struct HookSlot {
     char const* name;
     bool (*hook)();
@@ -447,6 +453,10 @@ bool hookReplayWorldEnv(bool enable) {
                 makeSlot<LevelRendererCameraDoRainUpdateHook>("LevelRendererCamera::doRainUpdate"),
 #endif
                 makeSlot<LevelRendererPlayerCreateViewHook>("LevelRendererPlayer::createViewRenderObject"),
+#if PLAYBACK_HAS_RENDER_CHUNK_EVICTION_HOOKS
+                makeSlot<RenderChunkGeometryEndRebuildHook>("RenderChunkGeometry::endRebuild"),
+                makeSlot<RenderChunkInstancedPromoteHook>("RenderChunkInstanced::promoteSortedGeometry"),
+#endif
             };
         }
         bool complete = true;

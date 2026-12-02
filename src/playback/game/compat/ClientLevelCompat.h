@@ -9,11 +9,15 @@
 #endif
 
 #include "mc/deps/core/threading/TaskGroup.h"
+#include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/storage/LevelData.h"
+#include "mc/world/level/storage/LevelDataValue.h"
 
 #include <chrono>
+#include <optional>
 #include <thread>
+#include <variant>
 
 namespace playback::game::compat {
 
@@ -28,6 +32,30 @@ namespace playback::game::compat {
 inline void incrementLevelTick(LevelData& levelData) {
     // 26.10 and 26.51+ do not export LevelData::incrementTick; advance the underlying tick counter directly.
     ++levelData.mCurrentTick->tickID;
+}
+
+[[nodiscard]] inline bool isDaylightCycleLocked(LevelData const& levelData) {
+#if PLAYBACK_MC_CODE == 2620
+    return levelData.isAlwaysDay() || levelData.getDaylightCycle() != DaylightCycle::Normal;
+#else
+    auto const findDaylightCycle = [](auto const& values) -> std::optional<DaylightCycle> {
+        for (auto const& [key, entry] : values) {
+            if (auto const* cycle = std::get_if<DaylightCycle>(&entry.mValue.get())) {
+                return *cycle;
+            }
+        }
+        return std::nullopt;
+    };
+    auto const          overrideCycle = findDaylightCycle(*levelData.mOverrides);
+    DaylightCycle const daylightCycle =
+        overrideCycle ? *overrideCycle : findDaylightCycle(*levelData.mValues).value_or(DaylightCycle::Normal);
+    if (daylightCycle != DaylightCycle::Normal) return true;
+#if PLAYBACK_MC_CODE == 2610
+    return levelData.isAlwaysDay();
+#else
+    return false;
+#endif
+#endif
 }
 
 inline void drainTaskGroup(TaskGroup& group, std::chrono::steady_clock::time_point deadline) {

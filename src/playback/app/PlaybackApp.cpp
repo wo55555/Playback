@@ -31,6 +31,7 @@
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
+#include "playback/state/EditorLayoutStore.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
@@ -418,6 +419,7 @@ void PlaybackApp::logStartupDiagnostics() {
 bool PlaybackApp::load() {
     configureLogLevel(mOwner);
     editor::ui::loadIgnoredCustomPacketsPreference();
+    state::loadRecordingIndicatorPreference();
 
     if (auto result = playback::i18n::loadDirectory(mOwner.getSelf().getLangDir(), mConfig.locale); !result.ok) {
         ports::logError("Failed to load I18n: {}", result.error);
