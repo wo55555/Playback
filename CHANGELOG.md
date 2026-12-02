@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Right-clicking a long clip on the timeline opens its menu at the cursor at its usual width instead of as wide as the clip.
 - Esc closes the open context menu or popup in the editor, one per press, without also clearing the selection.
 - Editor timeline: the playhead time badge shows a small marker flag when a marker sits at the playhead, so a marker just added with Add Marker no longer looks missing behind the badge.
+- Following a player in third-person preview no longer shows the hotbar.
 
 ## [0.4.3-mc26.20] - 2026-12-04
 
