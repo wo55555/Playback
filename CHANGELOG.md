@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Placed or broken blocks, buildings, and block entities now reliably revert when seeking backward on the timeline, including blocks built in previously empty air subchunks.
 - Replay preview no longer pauses briefly whenever the recorded player enters new chunks, and the first-person view no longer jumps forward after those pauses.
 - Replays now accurately preserve the live weather state at recording start as well as weather intensity and fog changes during playback and timeline seeks, including when weather was changed in the world before starting a recording.
+- Free-camera positioning after cross-dimension seeks, teleporting to the recorded player, or leaving first-person follow now places the camera clear of the recorded player instead of inside their head, preventing proximity-dithered player model artifacts from covering the viewport.
 
 ## [0.4.2-mc26.20] - 2026-11-27
 

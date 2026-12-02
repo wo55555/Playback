@@ -923,6 +923,99 @@ keyframe::CameraRenderState thirdPersonFollowPose(Player& observer, keyframe::Ca
     return state;
 }
 
+// Parks a free-camera observer just outside the recorded player's view-dithering radius, falling back to other
+// unobstructed directions when a wall or portal frame blocks the space directly behind them.
+keyframe::CameraRenderState freeCameraSubjectPose(Player& observer, keyframe::CameraRenderState state) {
+    constexpr float Distance         = 4.0f;
+    constexpr float WallMargin       = 0.2f;
+    constexpr float MinClearDistance = 2.0f;
+    constexpr float DegToRadians     = 0.017453292519943295f;
+    constexpr float RadToDegrees     = 57.29577951308232f;
+
+    Vec3 const  eye{state.x, state.y, state.z};
+    auto const  primary     = thirdPersonFollowPose(observer, state);
+    float const pDx         = primary.x - eye.x;
+    float const pDy         = primary.y - eye.y;
+    float const pDz         = primary.z - eye.z;
+    float const primaryDist = std::sqrt(pDx * pDx + pDy * pDy + pDz * pDz);
+    if (primaryDist >= MinClearDistance) return primary;
+
+    auto const probe = [&](float dirX, float dirY, float dirZ) {
+        float const len = std::sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
+        float const nx  = len > 0.0f ? dirX / len : 0.0f;
+        float const ny  = len > 0.0f ? dirY / len : 1.0f;
+        float const nz  = len > 0.0f ? dirZ / len : 0.0f;
+        Vec3 const  target{eye.x + nx * Distance, eye.y + ny * Distance, eye.z + nz * Distance};
+        float       clippedDist = Distance;
+        auto const  hit         = observer.getDimensionBlockSource().clip(
+            eye,
+            target,
+            false,
+            ShapeType::CollisionForCamera,
+            static_cast<int>(Distance) + 1,
+            false,
+            false,
+            nullptr,
+            [](BlockSource const&, Block const&, bool) { return true; },
+            false
+        );
+        if (hit.mType == HitResultType::Tile) {
+            float const hx = hit.mPos.x - eye.x;
+            float const hy = hit.mPos.y - eye.y;
+            float const hz = hit.mPos.z - eye.z;
+            clippedDist    = std::clamp(std::sqrt(hx * hx + hy * hy + hz * hz) - WallMargin, 0.0f, Distance);
+        }
+        Vec3 const clippedPos{eye.x + nx * clippedDist, eye.y + ny * clippedDist, eye.z + nz * clippedDist};
+        return std::pair{clippedPos, clippedDist};
+    };
+
+    float const yaw    = state.yaw * DegToRadians;
+    float const hBackX = std::sin(yaw);
+    float const hBackZ = -std::cos(yaw);
+
+    std::array<std::array<float, 3>, 5> const fallbacks{
+        {
+         {hBackX * 0.8660254f, 0.5f, hBackZ * 0.8660254f},
+         {-hBackX, 0.0f, -hBackZ},
+         {-hBackZ, 0.0f, hBackX},
+         {hBackZ, 0.0f, -hBackX},
+         {0.0f, 1.0f, 0.0f},
+         }
+    };
+
+    Vec3  bestPos   = {primary.x, primary.y, primary.z};
+    float bestDist  = primaryDist;
+    bool  isPrimary = true;
+
+    for (auto const& dir : fallbacks) {
+        auto const [pos, dist] = probe(dir[0], dir[1], dir[2]);
+        if (dist > bestDist) {
+            bestPos   = pos;
+            bestDist  = dist;
+            isPrimary = false;
+            if (bestDist >= MinClearDistance) break;
+        }
+    }
+
+    auto result = state;
+    result.x    = bestPos.x;
+    result.y    = bestPos.y;
+    result.z    = bestPos.z;
+    if (!isPrimary) {
+        float const dx    = eye.x - bestPos.x;
+        float const dy    = eye.y - bestPos.y;
+        float const dz    = eye.z - bestPos.z;
+        float const horiz = std::hypot(dx, dz);
+        if (horiz > 1e-4f) {
+            result.yaw   = std::atan2(-dx, dz) * RadToDegrees;
+            result.pitch = std::clamp(std::atan2(-dy, horiz) * RadToDegrees, -89.0f, 89.0f);
+        } else {
+            result.pitch = dy < 0.0f ? 89.0f : -89.0f;
+        }
+    }
+    return result;
+}
+
 void forceFirstPersonCamera() {
     auto client = ll::service::getClientInstance();
     if (!client) return;
@@ -1811,7 +1904,18 @@ void ReplaySession::parkObserverAfterFollow() {
     if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler) return;
     mFollowExitParkPending = false;
     if (auto const pose = mFollowHeldPose ? mFollowHeldPose : sampleSubjectFollowState()) {
-        parkObserverAtPose(*pose);
+        auto landed = *pose;
+        if (!editor::input::isGameInputCaptured()) {
+            if (auto const subject = sampleSubjectFollowState()) {
+                float const dx = landed.x - subject->x;
+                float const dy = landed.y - subject->y;
+                float const dz = landed.z - subject->z;
+                if (dx * dx + dy * dy + dz * dz < 1.0f) {
+                    landed = freeCameraSubjectPose(*mReplayPlayer, *subject);
+                }
+            }
+        }
+        parkObserverAtPose(landed);
         return;
     }
     // No pose to park at (a seek is streaming in): pin the server to where following left the client.
@@ -2551,17 +2655,17 @@ bool ReplaySession::updateSubjectFollow() {
 
     auto const sampled = sampleSubjectFollowState();
     if (!sampled) return following;
-    auto const& state    = *sampled;
-    auto const  position = Vec3{state.x, state.y, state.z};
-    bool const  oneShot  = std::exchange(mTeleportToSubjectPending, false);
+    auto const& state   = *sampled;
+    bool const  oneShot = std::exchange(mTeleportToSubjectPending, false);
     if (oneShot && !following) {
-        parkObserverAtPose(state);
+        auto const landed = freeCameraSubjectPose(*mReplayPlayer, state);
+        parkObserverAtPose(landed);
         getLogger().debug(
             "Observer teleported to the recorded player at tick {} ({:.2f}, {:.2f}, {:.2f})",
             mCurrentTick,
-            position.x,
-            position.y,
-            position.z
+            landed.x,
+            landed.y,
+            landed.z
         );
         return false;
     }
