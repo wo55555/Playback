@@ -902,6 +902,7 @@ public:
         bool        player{};
         bool        recorder{};
         bool        mob{};
+        uint8_t     filter{};      // visuals::EntityFilterCategory
         float       x{}, y{}, z{}; // feet
         float       height{};      // collision box height
         float       distance{};    // distance to the observer

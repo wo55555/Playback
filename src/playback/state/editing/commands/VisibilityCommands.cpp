@@ -55,11 +55,12 @@ std::string SetVisibilityFilter::label() const { return "playback.refactorEditor
 
 void ShowAllEntities::execute(model::EditorStateExt& state) {
     mBefore.reset();
-    if (state.visibility.isDefault()) return;
+    // Render filters are reset in their own card; this only clears the hides set per entity.
+    if (state.visibility.hiddenEntities.empty()) return;
 
     ClipOps::syncActiveSceneFromWorking(state);
-    mBefore          = state;
-    state.visibility = {};
+    mBefore = state;
+    state.visibility.hiddenEntities.clear();
     ClipOps::syncActiveSceneFromWorking(state);
 }
 

@@ -209,6 +209,55 @@ struct KeyframeTarget {
     return std::string{name} + " #" + shortId;
 }
 
+struct RowLabelParts {
+    std::string_view name;
+    // " #8015" when the label ends in an entity number, which is kept whole when the name is shortened.
+    std::string_view suffix;
+};
+
+[[nodiscard]] inline RowLabelParts splitRowLabel(std::string_view label) noexcept {
+    size_t const hash = label.rfind(" #");
+    if (hash == std::string_view::npos || hash + 2 == label.size()
+        || label.find_first_not_of("0123456789", hash + 2) != std::string_view::npos) {
+        return {label, {}};
+    }
+    return {label.substr(0, hash), label.substr(hash)};
+}
+
+// How many of a row's tags fit after its name, in order: the name keeps min(nameWidth, minNameWidth) first, so tags
+// drop from the end when the row is narrow.
+[[nodiscard]] inline size_t
+rowTagsShown(float available, float nameWidth, float minNameWidth, std::span<float const> tagWidths) noexcept {
+    float const keep  = std::min(nameWidth, minNameWidth);
+    float       used  = 0.0f;
+    size_t      count = 0;
+    for (float const w : tagWidths) {
+        if (available - used - w < keep) break;
+        used += w;
+        ++count;
+    }
+    return count;
+}
+
+// Line index per item, like export_layout::flowLines, but spread evenly over the same number of lines so the last
+// line is not left with a single item when the others could share.
+[[nodiscard]] inline std::vector<int> balancedFlowLines(std::span<float const> widths, float gap, float width) {
+    auto lines = export_layout::flowLines(widths, gap, width);
+    if (lines.empty() || lines.back() == 0) return lines;
+    size_t const     lineCount = static_cast<size_t>(lines.back()) + 1;
+    size_t const     perLine   = (widths.size() + lineCount - 1) / lineCount;
+    std::vector<int> balanced(widths.size());
+    for (size_t start = 0; start < widths.size(); start += perLine) {
+        float used = 0.0f;
+        for (size_t i = start; i < std::min(widths.size(), start + perLine); ++i) {
+            used += (i == start ? 0.0f : gap) + widths[i];
+            if (used > width) return lines;
+            balanced[i] = static_cast<int>(start / perLine);
+        }
+    }
+    return balanced;
+}
+
 // The search matches the folded label or, for entities, the digits of the raw id (a leading '#' is ignored).
 [[nodiscard]] inline bool
 entityRowMatches(std::string_view foldedLabel, std::string_view key, std::string_view foldedQuery) {

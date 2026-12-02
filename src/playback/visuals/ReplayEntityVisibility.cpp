@@ -61,15 +61,20 @@ std::atomic_bool gHideParticles{false};
 
 [[nodiscard]] bool isCategoryHidden(EntityVisibilitySnapshot const& s, Actor const& actor) {
     if (actor.isPlayer()) return s.hidePlayers || (s.hideSpectators && actor.isSpectator());
-
-    auto const type = static_cast<uint32_t>(actor.getEntityTypeId());
-    if (type == static_cast<uint32_t>(ActorType::ItemEntity)) return s.hideItemDrops;
-    if (type == static_cast<uint32_t>(ActorType::Experience)) return s.hideXpOrbs;
-    if (isProjectileType(type)) return s.hideProjectiles;
-    if (type == static_cast<uint32_t>(ActorType::ArmorStand)) return s.hideOtherEntities;
-    if (actor.hasCategory(ActorCategory::Monster)) return s.hideHostileMobs;
-    if (actor.hasCategory(ActorCategory::Mob)) return s.hidePassiveMobs;
-    return s.hideOtherEntities;
+    switch (replayEntityFilterCategory(actor)) {
+    case EntityFilterCategory::ItemDrops:
+        return s.hideItemDrops;
+    case EntityFilterCategory::XpOrbs:
+        return s.hideXpOrbs;
+    case EntityFilterCategory::Projectiles:
+        return s.hideProjectiles;
+    case EntityFilterCategory::HostileMobs:
+        return s.hideHostileMobs;
+    case EntityFilterCategory::PassiveMobs:
+        return s.hidePassiveMobs;
+    default:
+        return s.hideOtherEntities;
+    }
 }
 
 [[nodiscard]] bool isFilteredOut(Actor const& actor) {
@@ -375,6 +380,18 @@ bool isReplayEntityFilteredOut(Actor const& actor) noexcept {
 
 bool areReplayParticlesHidden() noexcept {
     return gHideParticles.load(std::memory_order_acquire) && isReplayHudContextActive();
+}
+
+EntityFilterCategory replayEntityFilterCategory(Actor const& actor) {
+    if (actor.isPlayer()) return EntityFilterCategory::Players;
+    auto const type = static_cast<uint32_t>(actor.getEntityTypeId());
+    if (type == static_cast<uint32_t>(ActorType::ItemEntity)) return EntityFilterCategory::ItemDrops;
+    if (type == static_cast<uint32_t>(ActorType::Experience)) return EntityFilterCategory::XpOrbs;
+    if (isProjectileType(type)) return EntityFilterCategory::Projectiles;
+    if (type == static_cast<uint32_t>(ActorType::ArmorStand)) return EntityFilterCategory::Other;
+    if (actor.hasCategory(ActorCategory::Monster)) return EntityFilterCategory::HostileMobs;
+    if (actor.hasCategory(ActorCategory::Mob)) return EntityFilterCategory::PassiveMobs;
+    return EntityFilterCategory::Other;
 }
 
 } // namespace playback::visuals

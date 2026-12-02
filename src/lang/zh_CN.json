@@ -1134,6 +1134,7 @@
                 "absentTag": "不在场",
                 "entityFallback": "实体 #{}",
                 "entityIdTip": "ID：{}",
+                "filteredOutTip": "已在渲染过滤中关闭「{}」",
                 "showEntity": "显示",
                 "hideEntity": "隐藏",
                 "noMatches": "没有匹配项",

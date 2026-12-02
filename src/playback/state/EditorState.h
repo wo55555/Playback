@@ -56,6 +56,8 @@ struct ReplayEntityView {
     std::string label;
     float       distance{};
     bool        mob{};
+    // visuals::EntityFilterCategory of the entity, for the render filter that hides it.
+    uint8_t filter{};
 };
 
 struct EditorState {

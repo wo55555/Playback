@@ -18,6 +18,7 @@
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/ShellUtils.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include "ll/api/i18n/I18n.h"
@@ -1241,6 +1242,8 @@ struct WorldEntityRow {
     WorldEntityKind kind{WorldEntityKind::Other};
     bool            recorder{};
     bool            present{};
+    // visuals::EntityFilterCategory, or -1 when unknown.
+    int filter{-1};
 };
 
 [[nodiscard]] std::string worldPlayerLabel(state::ReplayPlayerView const& player) {
@@ -1280,7 +1283,8 @@ struct WorldEntityRow {
              entity_menu::entityRowLabel(entity.label, entity.choice),
              entity.mob ? WorldEntityKind::Mob : WorldEntityKind::Other,
              false,
-             true}
+             true,
+             static_cast<int>(entity.filter)}
         );
     }
 
@@ -1310,17 +1314,22 @@ struct WorldEntityRow {
         }
         rows.push_back(std::move(row));
     }
+    for (auto& row : rows) {
+        if (row.kind == WorldEntityKind::Player) row.filter = static_cast<int>(visuals::EntityFilterCategory::Players);
+    }
     std::ranges::stable_sort(rows, [](WorldEntityRow const& a, WorldEntityRow const& b) {
         return entity_menu::worldEntityRowBefore(a.kind, a.recorder, a.present, b.kind, b.recorder, b.present);
     });
     return rows;
 }
 
-void drawEyeToggle(ImVec2 min, float size, bool hidden, bool hovered) {
+// A disabled eye is grayed at 40%.
+void drawEyeToggle(ImVec2 min, float size, bool hidden, bool hovered, bool disabled = false) {
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     if (hovered)
         drawList->AddRectFilled(min, {min.x + size, min.y + size}, theme::kButtonHover, 3.0f * metrics::scale());
-    ImU32 const color = hidden ? theme::kTextDim : (hovered ? theme::kIconActive : theme::kIconInactive);
+    ImU32 color = hidden ? theme::kTextDim : (hovered ? theme::kIconActive : theme::kIconInactive);
+    if (disabled) color = theme::withAlpha(color, 0x66);
     widgets::drawIconCentred(drawList, hidden ? ICON_HIDE : ICON_EYE, min, size, color);
 }
 
@@ -5557,7 +5566,7 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
     bool                showAllClicked{};
     CollapsibleCardSpec spec{"##card-world-entities", title.c_str(), std::to_string(rows.size())};
     spec.actionLabel   = showAll.c_str();
-    spec.actionEnabled = !visibility.isDefault();
+    spec.actionEnabled              = !visibility.hiddenEntities.empty();
     std::string const nothingHidden = "playback.refactorEditor.world.whyNothingHidden"_tr();
     spec.actionDisabledTooltip      = nothingHidden.c_str();
     bool const open                 = beginCollapsibleCard(spec, mWorldEntitiesOpen, &showAllClicked);
@@ -5703,6 +5712,22 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
         bool const        exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
         std::string const subjectChoice =
             ctx.state.followingRecordedPlayer ? replay::ReplaySession::getInstance().userReplaySubjectChoice() : "";
+        float const minNameW = ImGui::CalcTextSize("wo55\xE2\x80\xA6").x;
+        using Visibility     = state::editing::model::SceneVisibility;
+        struct RowFilter {
+            bool Visibility::* flag;
+            char const*        key;
+        };
+        // Indexed by visuals::EntityFilterCategory.
+        static constexpr std::array kRowFilters{
+            RowFilter{&Visibility::hidePlayers,       "playback.refactorEditor.world.filter.players"      },
+            RowFilter{&Visibility::hideHostileMobs,   "playback.refactorEditor.world.filter.hostileMobs"  },
+            RowFilter{&Visibility::hidePassiveMobs,   "playback.refactorEditor.world.filter.passiveMobs"  },
+            RowFilter{&Visibility::hideItemDrops,     "playback.refactorEditor.world.filter.itemDrops"    },
+            RowFilter{&Visibility::hideXpOrbs,        "playback.refactorEditor.world.filter.xpOrbs"       },
+            RowFilter{&Visibility::hideProjectiles,   "playback.refactorEditor.world.filter.projectiles"  },
+            RowFilter{&Visibility::hideOtherEntities, "playback.refactorEditor.world.filter.otherEntities"},
+        };
         float const       listHeight = rowH * static_cast<float>(std::min(rowCount, 10));
         ImGui::BeginChild("##world-entity-list", {-FLT_MIN, listHeight});
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0.0f, 0.0f});
@@ -5717,12 +5742,28 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
                 float const  width  = std::max(1.0f, ImGui::GetContentRegionAvail().x);
                 ImVec2 const max{min.x + width, min.y + rowH};
                 ImVec2 const eyeMin{max.x - rowH, min.y};
+                // A category turned off in the render filter is not drawn, whatever the row's own eye says.
+                char const* filterKey = nullptr;
+                if (row.filter >= 0 && static_cast<size_t>(row.filter) < kRowFilters.size()) {
+                    auto const& filter = kRowFilters[static_cast<size_t>(row.filter)];
+                    if (visibility.*filter.flag) filterKey = filter.key;
+                }
+                bool const filteredOut = filterKey != nullptr;
+                bool const dim         = hidden || filteredOut;
 
                 ImGui::PushID(i);
                 ImGui::SetCursorScreenPos(eyeMin);
-                bool const toggled    = ImGui::InvisibleButton("##eye", {rowH, rowH});
-                bool const eyeHovered = ImGui::IsItemHovered();
-                if (eyeHovered) drawSideTooltip((hidden ? showTip : hideTip).c_str(), eyeMin, {max.x, max.y});
+                ImGui::BeginDisabled(filteredOut);
+                bool const toggled = ImGui::InvisibleButton("##eye", {rowH, rowH}) && !filteredOut;
+                ImGui::EndDisabled();
+                bool const eyeHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+                if (eyeHovered) {
+                    std::string const tip = filteredOut ? "playback.refactorEditor.world.filteredOutTip"_tr(
+                                                              std::string(ll::i18n::getInstance().get(filterKey, {}))
+                                                          )
+                                                        : (hidden ? showTip : hideTip);
+                    drawSideTooltip(tip.c_str(), eyeMin, {max.x, max.y});
+                }
                 if (toggled) {
                     EditorAction action{EditorActionType::SetEntityHidden};
                     action.entityKeys = {row.key};
@@ -5794,41 +5835,64 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
                     kindIcon,
                     {min.x, min.y + std::floor((rowH - iconBox) * 0.5f)},
                     iconBox,
-                    hidden ? theme::withAlpha(marker, 0x66) : marker
+                    dim ? theme::withAlpha(marker, 0x66) : marker
                 );
 
                 float const textY = min.y + std::floor((rowH - ImGui::GetFontSize()) * 0.5f);
                 float       textX = min.x + 19.0f * scale;
-                // The tags stay readable: a long name gives up its end first.
+                // The name keeps its first few characters; the tags give way first, as when the row buttons show.
+                std::array<std::string const*, 2> tags{};
+                std::array<float, 2>              tagWidths{};
+                size_t                            tagCount = 0;
+                if (row.recorder) tags[tagCount++] = &recorder;
+                if (!row.present) tags[tagCount++] = &absent;
+                for (size_t t = 0; t < tagCount; ++t) {
+                    tagWidths[t] = ImGui::CalcTextSize(tags[t]->c_str()).x + 6.0f * scale;
+                }
+                float const  fullW     = ImGui::CalcTextSize(row.label.c_str()).x;
+                size_t const tagsShown = entity_menu::rowTagsShown(
+                    std::max(0.0f, textRight - textX - 6.0f * scale),
+                    fullW,
+                    minNameW,
+                    std::span<float const>(tagWidths.data(), tagCount)
+                );
                 float tagsWidth = 0.0f;
-                if (row.recorder) tagsWidth += ImGui::CalcTextSize(recorder.c_str()).x + 6.0f * scale;
-                if (!row.present) tagsWidth += ImGui::CalcTextSize(absent.c_str()).x + 6.0f * scale;
-                std::string const label =
-                    ellipsizeEnd(row.label, entity_menu::rowLabelWidth(textX, textRight, tagsWidth + 6.0f * scale));
-                float const labelW = ImGui::CalcTextSize(label.c_str()).x;
-                if (std::string_view const rawId = entity_menu::entityRawId(row.key);
-                    !rawId.empty() && !eyeHovered && ImGui::IsWindowHovered()
+                for (size_t t = 0; t < tagsShown; ++t) tagsWidth += tagWidths[t];
+                float const nameBudget = entity_menu::rowLabelWidth(textX, textRight, tagsWidth + 6.0f * scale);
+                auto const  parts      = entity_menu::splitRowLabel(row.label);
+                std::string label;
+                if (fullW <= nameBudget || parts.suffix.empty()) {
+                    label = ellipsizeEnd(row.label, nameBudget);
+                } else {
+                    // A shortened entity name keeps its number: "wandering_tr… #8801".
+                    std::string const suffix(parts.suffix);
+                    float const       suffixW = ImGui::CalcTextSize(suffix.c_str()).x;
+                    label = ellipsizeEnd(std::string(parts.name), std::max(0.0f, nameBudget - suffixW)) + suffix;
+                }
+                float const      labelW = ImGui::CalcTextSize(label.c_str()).x;
+                std::string_view idText = entity_menu::entityRawId(row.key);
+                // Players are listed by UUID; the recorder has none.
+                if (idText.empty() && row.kind == WorldEntityKind::Player) idText = row.key;
+                if (!idText.empty() && !eyeHovered && ImGui::IsWindowHovered()
                     && ImGui::IsMouseHoveringRect({textX, min.y}, {textX + labelW, max.y})) {
-                    std::string const idTip = "playback.refactorEditor.world.entityIdTip"_tr(rawId);
+                    std::string const idTip = "playback.refactorEditor.world.entityIdTip"_tr(idText);
                     drawSideTooltip(idTip.c_str(), {textX, min.y}, {textX + labelW, max.y});
                 }
                 drawList->PushClipRect(min, {textRight, max.y}, true);
-                drawList->AddText({textX, textY}, hidden ? theme::kTextDim : theme::kText, label.c_str());
-                textX              += labelW + 6.0f * scale;
-                auto const drawTag  = [&](std::string const& tag) {
+                drawList->AddText({textX, textY}, dim ? theme::kTextDim : theme::kText, label.c_str());
+                textX += labelW + 6.0f * scale;
+                for (size_t t = 0; t < tagsShown; ++t) {
                     drawList->AddText(
                         {textX, textY},
-                        hidden ? theme::withAlpha(theme::kTextDim, 0x80) : theme::kTextDim,
-                        tag.c_str()
+                        dim ? theme::withAlpha(theme::kTextDim, 0x80) : theme::kTextDim,
+                        tags[t]->c_str()
                     );
-                    textX += ImGui::CalcTextSize(tag.c_str()).x + 6.0f * scale;
-                };
-                if (row.recorder) drawTag(recorder);
-                if (!row.present) drawTag(absent);
+                    textX += tagWidths[t];
+                }
                 drawList->PopClipRect();
                 if (followColour) widgets::drawIconCentred(drawList, ICON_CAMERA, followMin, rowH, *followColour);
                 if (moveColour) widgets::drawIconCentred(drawList, ICON_MOVE, moveMin, rowH, *moveColour);
-                drawEyeToggle(eyeMin, rowH, hidden, eyeHovered);
+                drawEyeToggle(eyeMin, rowH, dim, eyeHovered && !filteredOut, filteredOut);
 
                 ImGui::SetCursorScreenPos(min);
                 ImGui::Dummy({width, rowH});
@@ -5839,7 +5903,8 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
         ImGui::EndChild();
     }
 
-    if (!visibility.hiddenEntities.empty()) {
+    // Always shown, with a count of 0 too, so hiding the first row does not push the cards below down.
+    {
         std::string const footer = "playback.refactorEditor.world.hiddenFooter"_tr(visibility.hiddenEntities.size());
         std::string_view constexpr separator = " \xc2\xb7 ";
         size_t const split                   = footer.find(separator);
@@ -6278,9 +6343,14 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
                 );
                 cellWidths.push_back(std::max(swatch, ImGui::CalcTextSize(captions.back().c_str()).x));
             }
-            float const  cellGap = 8.0f * scale;
+            float const availRow = ImGui::GetContentRegionAvail().x;
+            float       sumW     = 0.0f;
+            for (float const w : cellWidths) sumW += w;
+            // One row with a tighter gap when that fits; otherwise lines of even length, so no swatch is left alone.
+            float const  gapRoom = (availRow - sumW) / static_cast<float>(kCells - 1);
+            float const  cellGap = std::clamp(gapRoom, 3.0f * scale, 8.0f * scale);
             float const  lineH   = swatch + 2.0f * scale + ImGui::GetFontSize();
-            auto const   lines   = export_layout::flowLines(cellWidths, cellGap, ImGui::GetContentRegionAvail().x);
+            auto const   lines   = entity_menu::balancedFlowLines(cellWidths, cellGap, availRow);
             ImVec2 const origin  = ImGui::GetCursorScreenPos();
             ImDrawList*  dl      = ImGui::GetWindowDrawList();
             float        x       = origin.x;

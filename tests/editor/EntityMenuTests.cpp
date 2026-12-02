@@ -258,6 +258,32 @@ void testFilterChipLayout() {
     CHECK(layoutFilterChips(std::span<float const>{}, 100.0f, 4.0f).empty());
 }
 
+void testRowLabelParts() {
+    auto const trader = splitRowLabel(entityRowLabel("wandering_trader", "entity:-1288490188801"));
+    CHECK(trader.name == "wandering_trader" && trader.suffix == " #8801");
+    auto const player = splitRowLabel("wo555");
+    CHECK(player.name == "wo555" && player.suffix.empty());
+    CHECK(splitRowLabel("odd #").suffix.empty());
+    CHECK(splitRowLabel("tag #12a").suffix.empty());
+
+    std::array<float, 2> const tags{30.0f, 20.0f};
+    CHECK(rowTagsShown(200.0f, 50.0f, 40.0f, tags) == 2);
+    // 80 left: the name keeps 40, so only the first tag fits.
+    CHECK(rowTagsShown(80.0f, 50.0f, 40.0f, tags) == 1);
+    CHECK(rowTagsShown(60.0f, 50.0f, 40.0f, tags) == 0);
+    // A short name only reserves its own width.
+    CHECK(rowTagsShown(60.0f, 10.0f, 40.0f, tags) == 2);
+}
+
+void testBalancedFlowLines() {
+    std::array<float, 6> const cells{20.0f, 20.0f, 20.0f, 20.0f, 20.0f, 20.0f};
+    // Five fit on the first line; balancing puts three on each.
+    auto const lines = balancedFlowLines(cells, 4.0f, 116.0f);
+    CHECK((lines == std::vector<int>{0, 0, 0, 1, 1, 1}));
+    CHECK((balancedFlowLines(cells, 4.0f, 200.0f) == std::vector<int>(6, 0)));
+    CHECK(balancedFlowLines(std::span<float const>{}, 4.0f, 100.0f).empty());
+}
+
 void testWeatherRowLayout() {
     std::array<float, 6> const labels{24.0f, 12.0f, 12.0f, 12.0f, 12.0f, 12.0f};
     // 84 of text plus 6 x 12 of padding and 5 x 2 of gaps needs 166.
@@ -288,6 +314,8 @@ void runEntityMenuTests() {
     testWorldRowOrder();
     testFilterChipLayout();
     testWeatherRowLayout();
+    testRowLabelParts();
+    testBalancedFlowLines();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " EntityMenu test(s) failed\n";
         std::exit(EXIT_FAILURE);

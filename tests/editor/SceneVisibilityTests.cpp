@@ -262,14 +262,18 @@ void testShowAllEntitiesCommand() {
 
     CHECK(stack.push(CommandFactory::createShowAllEntities(), state));
     CHECK(stack.undoLabel() == "playback.refactorEditor.history.showAllEntities");
-    CHECK(state.visibility.isDefault());
-    CHECK(state.scenes[0].visibility.isDefault());
+    // Only the per-entity hides are cleared; the render filter stays as it was.
+    CHECK(state.visibility.hiddenEntities.empty() && state.visibility.hideXpOrbs);
+    CHECK(state.scenes[0].visibility.hiddenEntities.empty() && state.scenes[0].visibility.hideXpOrbs);
 
     CHECK(stack.undo(state));
     CHECK(state.visibility == before);
     CHECK(state.scenes[0].visibility == before);
     CHECK(stack.redo(state));
-    CHECK(state.visibility.isDefault());
+    CHECK(state.visibility.hiddenEntities.empty() && state.visibility.hideXpOrbs);
+
+    // With only a render filter off there is nothing for the command to do.
+    CHECK(!stack.push(CommandFactory::createShowAllEntities(), state));
 }
 
 } // namespace

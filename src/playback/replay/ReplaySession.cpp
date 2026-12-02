@@ -19,6 +19,7 @@
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -2283,6 +2284,7 @@ void ReplaySession::refreshReplayEntityList() {
             ReplayEntityInfo info;
             info.player   = player;
             info.mob      = isMob;
+            info.filter   = static_cast<uint8_t>(visuals::replayEntityFilterCategory(*actor));
             info.recorder = isRecorder;
             if (isRecorder) {
                 // the empty choice

@@ -34,6 +34,19 @@ void clearEntityVisibility();
 // True when the actor should not be drawn in replay preview or export.
 [[nodiscard]] bool isReplayEntityFilteredOut(Actor const& actor) noexcept;
 
+// The render filter category that decides whether an actor is drawn; spectators count as players.
+enum class EntityFilterCategory : uint8_t {
+    Players,
+    HostileMobs,
+    PassiveMobs,
+    ItemDrops,
+    XpOrbs,
+    Projectiles,
+    Other,
+};
+
+[[nodiscard]] EntityFilterCategory replayEntityFilterCategory(Actor const& actor);
+
 // True when particles should not be drawn in replay preview or export.
 [[nodiscard]] bool areReplayParticlesHidden() noexcept;
 

@@ -1134,6 +1134,7 @@
                 "absentTag": "not present",
                 "entityFallback": "Entity #{}",
                 "entityIdTip": "ID: {}",
+                "filteredOutTip": "Turned off in the render filter: {}",
                 "showEntity": "Show",
                 "hideEntity": "Hide",
                 "noMatches": "No matches",
