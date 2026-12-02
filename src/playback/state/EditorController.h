@@ -89,6 +89,7 @@ private:
     std::uint32_t               mExportBatchIndex{0};
     std::uint32_t               mExportBatchTotal{0};
     std::string                 mExportBatchLabel;
+    std::optional<int>          mPreExportTick;
 };
 
 } // namespace playback::state

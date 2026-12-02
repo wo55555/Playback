@@ -1422,6 +1422,7 @@ void EditorController::clearExportBatch() {
 
 void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool hudVisible) {
     clearExportBatch();
+    mPreExportTick.reset();
     mResumePlaybackAfterSeek = false;
     if (!mExportDriver || jobs.empty()) return;
 
@@ -1447,14 +1448,17 @@ void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool 
     mExportBatchLabel = jobs.front().label;
     for (size_t i = 1; i < jobs.size(); ++i) mPendingExportBatch.push_back(std::move(jobs[i]));
 
+    int const  preExportTick  = std::max(0, replay::ReplaySession::getInstance().getCurrentTick());
     auto       firstProject   = resolveExportJobProject(mProject, jobs.front());
     auto const cameraFallback = (jobs.front().sceneId.empty() || jobs.front().sceneId == mProject.activeSceneId)
                                   ? mPreviewCameraId
                                   : std::nullopt;
     if (!firstProject || !mExportDriver->start(std::move(jobs.front().settings), *firstProject, cameraFallback)) {
         clearExportBatch();
+        mPreExportTick.reset();
         return;
     }
+    mPreExportTick = preExportTick;
     publishState(hudVisible);
 }
 
@@ -1543,6 +1547,7 @@ void EditorController::tick(bool hudVisible) {
             break;
         case EditorActionType::StopReplay:
             mResumePlaybackAfterSeek = false;
+            mPreExportTick.reset();
             clearExportBatch();
             if (mExportDriver) mExportDriver->cancel();
             session.requestStop();
@@ -1602,6 +1607,7 @@ void EditorController::tick(bool hudVisible) {
                     mBrowserError = "playback.replayBrowser.error.openFailed"_tr();
                 } else {
                     mResumePlaybackAfterSeek = false;
+                    mPreExportTick.reset();
                     mActiveReplayPath        = replayPreferenceKey(replay->path);
                     mBrowserVisible          = false;
                     mBrowserError.clear();
@@ -1769,6 +1775,17 @@ void EditorController::tick(bool hudVisible) {
     if (mExportDriver && !mExportTickedBeforeClientUpdate) mExportDriver->tick();
     mExportTickedBeforeClientUpdate = false;
     advanceExportBatchIfNeeded();
+    if (!session.isActive()) {
+        mPreExportTick.reset();
+    } else if (mPreExportTick.has_value() && (!mExportDriver || !mExportDriver->isActive())
+               && mPendingExportBatch.empty()) {
+        int const restoreTick = *mPreExportTick;
+        mPreExportTick.reset();
+        if (session.getCurrentTick() != restoreTick || session.getAppliedReplayTick() != restoreTick) {
+            session.requestSeek(restoreTick);
+            if (!session.isPaused()) mResumePlaybackAfterSeek = true;
+        }
+    }
     autosaveIfDue();
     if (!session.isActive() || (mExportDriver && mExportDriver->isActive())) {
         mResumePlaybackAfterSeek = false;
