@@ -20,7 +20,10 @@
 #include "mc/world/actor/ActorCategory.h"
 #include "mc/world/actor/ActorType.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -147,6 +150,71 @@ LL_TYPE_STATIC_HOOK(
     return origin(batch, actor, key, flag);
 }
 
+struct ActorShadowEntry {
+    uint8_t flag;
+    Vec3    pos;
+    float   radius;
+};
+static_assert(sizeof(ActorShadowEntry) == 20);
+
+struct ActorShadowCollection {
+    void*             header[2];
+    ActorShadowEntry* begin;
+    ActorShadowEntry* end;
+    ActorShadowEntry* capacity;
+};
+
+// Offset of the renderer's std::vector<Actor*> that the shadow pass walks.
+constexpr std::ptrdiff_t ShadowActorListOffset = 640;
+
+using ShadowPositionFn = Vec3* (*)(Vec3*, EntityContext const*);
+
+[[nodiscard]] ShadowPositionFn shadowPositionFn() {
+    static ShadowPositionFn const fn = reinterpret_cast<ShadowPositionFn>(
+        "56 57 53 48 83 EC 30 0F 29 74 24 20 4C 8B 42 08 8B 42 10 45 8B 48 50 4D 8B 50 48"_sig.resolve(true)
+    );
+    return fn;
+}
+
+// Blob shadows are collected for every rendered actor in one pass, separate from the body render
+// hooks above. Each entry only carries the position the pass computed for its actor, so hidden
+// actors' entries are dropped by recomputing that same position.
+LL_TYPE_STATIC_HOOK(
+    EntityShadowExtractHook,
+    ll::memory::HookPriority::Normal,
+    ActorBatchHookTag,
+    "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 38 01 00 00 48 8D AC 24 80 00 00 00 44 0F 29 8D A0 00 00 00 44 0F 29 85 90 00 00 00 0F 29 BD 80 00 00 00 0F 29 75 70 48 C7 45 68 FE FF FF FF 48 89 CF"_sig,
+    ActorShadowCollection*,
+    void*                  renderer,
+    ActorShadowCollection* out,
+    void*                  context
+) {
+    auto* const result = origin(renderer, out, context);
+    if (!gFiltersActors.load(std::memory_order_acquire) || result == nullptr || result->begin == result->end) {
+        return result;
+    }
+    auto const position = shadowPositionFn();
+    if (position == nullptr) return result;
+
+    auto const& actors =
+        *reinterpret_cast<std::vector<Actor*> const*>(static_cast<char const*>(renderer) + ShadowActorListOffset);
+    std::vector<Vec3> hidden;
+    for (auto* actor : actors) {
+        if (actor == nullptr || !isFilteredOut(*actor)) continue;
+        Vec3 pos{};
+        position(&pos, &actor->getEntityContext());
+        hidden.push_back(pos);
+    }
+    if (hidden.empty()) return result;
+
+    result->end = std::remove_if(result->begin, result->end, [&](ActorShadowEntry const& entry) {
+        return std::ranges::any_of(hidden, [&](Vec3 const& pos) {
+            return pos.x == entry.pos.x && pos.y == entry.pos.y && pos.z == entry.pos.z;
+        });
+    });
+    return result;
+}
+
 LL_TYPE_INSTANCE_HOOK(
     EntityVisibilityEffectsHook,
     ll::memory::HookPriority::Normal,
@@ -224,26 +292,28 @@ LL_TYPE_INSTANCE_HOOK(
 } // namespace
 
 void hookReplayEntityVisibility(bool enable) {
-    static bool basic{}, posRot{}, camera{}, batch{}, effects{}, nameTag{};
+    static bool basic{}, posRot{}, camera{}, batch{}, shadows{}, effects{}, nameTag{};
     static bool particleLayer{}, customParticles{}, particleSystems{};
     if (enable) {
         if (!basic) basic = EntityVisibilityRenderBasicHook::hook() == 0;
         if (!posRot) posRot = EntityVisibilityRenderPosRotHook::hook() == 0;
         if (!camera) camera = EntityVisibilityRenderCameraHook::hook() == 0;
         if (!batch) batch = EntityVisibilityBatchAddHook::hook() == 0;
+        if (!shadows) shadows = EntityShadowExtractHook::hook() == 0;
         if (!effects) effects = EntityVisibilityEffectsHook::hook() == 0;
         if (!nameTag) nameTag = EntityVisibilityNameTagHook::hook() == 0;
         if (!particleLayer) particleLayer = ParticleLayerRenderHook::hook() == 0;
         if (!customParticles) customParticles = CustomParticleRenderHook::hook() == 0;
         if (!particleSystems) particleSystems = ParticleSystemRenderHook::hook() == 0;
-        if (!basic || !posRot || !camera || !batch || !effects || !nameTag) {
+        if (!basic || !posRot || !camera || !batch || !shadows || !effects || !nameTag) {
             Playback::getInstance().getSelf().getLogger().warn(
-                "Replay entity visibility hooks incomplete (basic={}, posRot={}, camera={}, batch={}, effects={}, "
-                "nameTag={})",
+                "Replay entity visibility hooks incomplete (basic={}, posRot={}, camera={}, batch={}, shadows={}, "
+                "effects={}, nameTag={})",
                 basic,
                 posRot,
                 camera,
                 batch,
+                shadows,
                 effects,
                 nameTag
             );
@@ -263,6 +333,7 @@ void hookReplayEntityVisibility(bool enable) {
     if (particleLayer) particleLayer = !ParticleLayerRenderHook::unhook();
     if (nameTag) nameTag = !EntityVisibilityNameTagHook::unhook();
     if (effects) effects = !EntityVisibilityEffectsHook::unhook();
+    if (shadows) shadows = !EntityShadowExtractHook::unhook();
     if (batch) batch = !EntityVisibilityBatchAddHook::unhook();
     if (camera) camera = !EntityVisibilityRenderCameraHook::unhook();
     if (posRot) posRot = !EntityVisibilityRenderPosRotHook::unhook();
