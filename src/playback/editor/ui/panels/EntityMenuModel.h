@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/editor/ui/panels/ExportPageLayout.h"
 #include "playback/keyframe/CameraFollowMath.h"
 
 #include <glm/mat4x4.hpp>
@@ -232,6 +233,21 @@ enum class WorldEntityKind { Player, Mob, Other };
     if (kindA != kindB) return static_cast<int>(kindA) < static_cast<int>(kindB);
     if (presentA != presentB) return presentA;
     return recorderA && !recorderB;
+}
+
+struct SegmentRowLayout {
+    // Segment widths when the options share one row; empty when they fall back to a chip grid.
+    std::vector<float> widths;
+    int                gridColumns{};
+};
+
+// One segmented row when every label fits with its padding; otherwise a chip grid of three columns, or two when the
+// row is narrower than threeColumnWidth.
+[[nodiscard]] inline SegmentRowLayout
+segmentRowOrGrid(std::span<float const> textWidths, float pad, float gap, float width, float threeColumnWidth) {
+    auto widths = export_layout::segmentWidths(textWidths, pad, gap, width);
+    if (!widths.empty()) return {std::move(widths), 0};
+    return {{}, width >= threeColumnWidth ? 3 : 2};
 }
 
 struct ChipPlacement {

@@ -767,7 +767,8 @@ void drawWeatherModeChips(
     char const*                                           idPrefix,
     std::optional<state::editing::model::WeatherOverride> activeMode,
     SubmitWeatherFn&&                                     onSelect,
-    ImU32                                                 accent = theme::kAccent
+    ImU32                                                 accent  = theme::kAccent,
+    int                                                   columns = 0
 ) {
     using Mode = state::editing::model::WeatherOverride;
     static constexpr std::array kWeatherModes{
@@ -781,7 +782,7 @@ void drawWeatherModeChips(
     float const scale  = metrics::scale();
     float const gap    = 4.0f * scale;
     float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    int const   cols   = availW >= 200.0f * scale ? 3 : 2;
+    int const   cols   = columns > 0 ? columns : (availW >= 200.0f * scale ? 3 : 2);
     float const cellW  = std::max(1.0f, (availW - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
     ImGui::PushID(idPrefix);
     for (int i = 0; i < static_cast<int>(kWeatherModes.size()); ++i) {
@@ -797,6 +798,77 @@ void drawWeatherModeChips(
         ImGui::PopID();
     }
     ImGui::PopID();
+}
+
+// A label with a switch at the right end of the row, drawn like the switches on the export page.
+bool drawSwitchRow(char const* id, std::string const& label, bool value) {
+    float const  scale   = metrics::scale();
+    float const  h       = ImGui::GetFrameHeight();
+    float const  width   = std::round(26.0f * scale);
+    float const  height  = std::round(14.0f * scale);
+    ImVec2 const rowMin  = ImGui::GetCursorScreenPos();
+    float const  rowW    = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    bool const   clicked = ImGui::InvisibleButton(id, {rowW, h});
+    bool const   hovered = ImGui::IsItemHovered();
+    auto* const  dl      = ImGui::GetWindowDrawList();
+    ImVec2 const switchMin{rowMin.x + rowW - width, std::round(rowMin.y + (h - height) * 0.5f)};
+    ImVec2 const switchMax{switchMin.x + width, switchMin.y + height};
+    dl->PushClipRect(rowMin, {switchMin.x - 4.0f * scale, rowMin.y + h}, true);
+    dl->AddText({rowMin.x, std::round(rowMin.y + (h - ImGui::GetFontSize()) * 0.5f)}, theme::kText, label.c_str());
+    dl->PopClipRect();
+    ImU32 const track = value ? theme::kAccent : (hovered ? theme::kButtonSubtleHover : theme::kButtonSubtle);
+    dl->AddRectFilled(switchMin, switchMax, track, height * 0.5f);
+    dl->AddRect(switchMin, switchMax, theme::kButtonSubtleBorder, height * 0.5f);
+    float const knobX = value ? switchMax.x - height * 0.5f : switchMin.x + height * 0.5f;
+    dl->AddCircleFilled({knobX, switchMin.y + height * 0.5f}, height * 0.5f - 2.0f * scale, theme::kText);
+    return clicked;
+}
+
+// Buttons side by side at the given widths, the selected one filled with the accent. A disabled segment is grayed;
+// a non-null tip is shown on hover either way. Returns the clicked index, or -1.
+int drawSegmentButtons(
+    char const*                  id,
+    std::span<std::string const> labels,
+    std::span<float const>       widths,
+    int                          selected,
+    std::span<bool const>        disabled = {},
+    std::span<char const* const> tips     = {}
+) {
+    float const gap     = 2.0f * metrics::scale();
+    int         clicked = -1;
+    ImGui::PushID(id);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0.0f, ImGui::GetStyle().FramePadding.y});
+    for (size_t i = 0; i < labels.size(); ++i) {
+        if (i > 0) ImGui::SameLine(0.0f, gap);
+        bool const active = static_cast<int>(i) == selected;
+        bool const off    = i < disabled.size() && disabled[i];
+        ImGui::PushID(static_cast<int>(i));
+        ImGui::PushStyleColor(ImGuiCol_Button, active ? theme::kAccent : theme::kButtonSubtle);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active ? theme::kAccentHover : theme::kButtonSubtleHover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, active ? theme::kAccent : theme::kButtonSubtleActive);
+        ImGui::PushStyleColor(ImGuiCol_Text, active ? theme::kIconHighlight : theme::kText);
+        ImGui::BeginDisabled(off);
+        if (ImGui::Button(labels[i].c_str(), {widths[i], ImGui::GetFrameHeight()}) && !active) {
+            clicked = static_cast<int>(i);
+        }
+        ImGui::EndDisabled();
+        ImGui::PopStyleColor(4);
+        if (i < tips.size() && tips[i] && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            drawSideTooltip(tips[i], ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        }
+        ImGui::PopID();
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopID();
+    return clicked;
+}
+
+// Shows text beside the last item while the pointer is over it, also when the item is disabled.
+void drawDisabledItemTip(bool disabled, std::string const& text) {
+    if (!disabled || !ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) return;
+    ImVec2 const min = ImGui::GetItemRectMin();
+    ImVec2 const max = ImGui::GetItemRectMax();
+    if (ImGui::IsMouseHoveringRect(min, max)) drawSideTooltip(text.c_str(), min, max);
 }
 
 template <typename CommitBezierFn>
@@ -5979,40 +6051,83 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
         return;
     }
     {
-        auto const project        = ctx.state.project;
-        bool       daytimeEnabled = project->daytimeOverrideEnabled;
-        if (ImGui::Checkbox(
-                ("playback.refactorEditor.worldEnv.daytimeOverride"_tr() + "##world-daytime-override").c_str(),
-                &daytimeEnabled
+        auto const  project = ctx.state.project;
+        float const scale   = metrics::scale();
+
+        // Wide cards put the group labels in a column left of the controls; narrow ones put them above.
+        std::string const timeLabel    = "playback.refactorEditor.worldEnv.timeLabel"_tr();
+        std::string const weatherLabel = "playback.refactorEditor.worldEnv.weatherLabel"_tr();
+        std::string const skyLabel     = "playback.refactorEditor.worldEnv.skyLabel"_tr();
+        float const       widestLabel  = std::max(
+            {ImGui::CalcTextSize(timeLabel.c_str()).x,
+                    ImGui::CalcTextSize(weatherLabel.c_str()).x,
+                    ImGui::CalcTextSize(skyLabel.c_str()).x}
+        );
+        auto const columns = export_layout::rowLayout(
+            std::max(1.0f, ImGui::GetContentRegionAvail().x),
+            widestLabel,
+            36.0f * scale,
+            220.0f * scale,
+            12.0f * scale
+        );
+        bool       firstGroup = true;
+        auto const beginGroup = [&](std::string const& label) {
+            if (!firstGroup) ImGui::Dummy({0.0f, 6.0f * scale});
+            firstGroup = false;
+            if (columns.stacked) {
+                ImGui::TextDisabled("%s", label.c_str());
+                return;
+            }
+            ImVec2 const pos = ImGui::GetCursorScreenPos();
+            ImGui::GetWindowDrawList()->AddText(
+                {pos.x, std::round(pos.y + (ImGui::GetFrameHeight() - ImGui::GetFontSize()) * 0.5f)},
+                theme::kTextDim,
+                label.c_str()
+            );
+            ImGui::Indent(columns.labelWidth);
+        };
+        auto const endGroup = [&] {
+            if (!columns.stacked) ImGui::Unindent(columns.labelWidth);
+        };
+        ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
+
+        beginGroup(timeLabel);
+        bool const daytimeEnabled = project->daytimeOverrideEnabled;
+        if (drawSwitchRow(
+                "##world-daytime-override",
+                "playback.refactorEditor.worldEnv.daytimeOverride"_tr(),
+                daytimeEnabled
             )) {
             EditorAction action{EditorActionType::SetDaytimeOverride};
-            action.value = daytimeEnabled;
+            action.value = !daytimeEnabled;
             action.tick  = state::editing::model::clampTimeOfDayTicks(project->daytimeOverrideTicks);
             ctx.submitAction(std::move(action));
         }
-        if (keyframe::hasActiveTimeOfDayTrack(*project)) {
-            drawWrappedHint("playback.refactorEditor.worldEnv.daytimeTrackActiveHint"_tr());
-        }
-        if (project->daytimeOverrideEnabled) {
-            int const displayedDaytime =
+        if (!daytimeEnabled) mDaytimeOverrideDragging = false;
+        {
+            std::string const offReason = "playback.refactorEditor.worldEnv.whyDaytimeOff"_tr();
+            int const         displayedDaytime =
                 mDaytimeOverrideDragging ? mDaytimeOverrideDragValue : project->daytimeOverrideTicks;
             auto const submitDaytime = [&](int nextTicks) {
                 int const clamped = state::editing::model::clampTimeOfDayTicks(nextTicks);
-                if (clamped != project->daytimeOverrideTicks) {
+                if (daytimeEnabled && clamped != project->daytimeOverrideTicks) {
                     EditorAction action{EditorActionType::SetDaytimeOverride};
                     action.value = true;
                     action.tick  = clamped;
                     ctx.submitAction(std::move(action));
                 }
             };
-            int daytimeInput = displayedDaytime;
-            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::BeginDisabled(!daytimeEnabled);
+            int               daytimeInput = displayedDaytime;
+            std::string const clock        = formatMinecraftClock(displayedDaytime);
+            ImGui::SetNextItemWidth(-FLT_MIN);
             if (ImGui::SliderInt(
                     "##world-daytime-ticks",
                     &daytimeInput,
                     state::editing::model::MinTimeOfDayTicks,
                     state::editing::model::DayCycleTicks,
-                    "%d"
+                    clock.c_str(),
+                    ImGuiSliderFlags_NoInput
                 )) {
                 if (ImGui::IsItemActive()) {
                     mDaytimeOverrideDragging  = true;
@@ -6025,37 +6140,70 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
             } else if (!ImGui::IsItemActive() && mDaytimeOverrideDragging) {
                 mDaytimeOverrideDragging = false;
             }
-            property::textRow(
-                "playback.refactorEditor.timeOfDay.clockLabel"_tr().c_str(),
-                formatMinecraftClock(displayedDaytime).c_str()
-            );
-            drawTimeOfDayPresetChips("world-daytime-presets", displayedDaytime, submitDaytime, theme::kTextDim);
-        } else {
-            mDaytimeOverrideDragging = false;
+            drawDisabledItemTip(!daytimeEnabled, offReason);
+            ImGui::BeginGroup();
+            drawTimeOfDayPresetChips("world-daytime-presets", displayedDaytime, submitDaytime, theme::kAccent);
+            ImGui::EndGroup();
+            drawDisabledItemTip(!daytimeEnabled, offReason);
+            ImGui::EndDisabled();
         }
-        drawWrappedHint("playback.refactorEditor.worldEnv.daytimeOverrideHint"_tr());
+        if (keyframe::hasActiveTimeOfDayTrack(*project)) {
+            drawWrappedHint("playback.refactorEditor.worldEnv.daytimeTrackActiveHint"_tr());
+        }
+        endGroup();
 
-        property::separator();
-        ImGui::TextDisabled("%s", "playback.refactorEditor.worldEnv.weatherLabel"_tr().c_str());
-        if (keyframe::hasActiveWeatherTrack(*project)) {
-            drawWrappedHint("playback.refactorEditor.worldEnv.weatherTrackActiveHint"_tr());
-        }
-        drawWeatherModeChips(
-            "world-weather-mode",
-            project->weatherOverride,
-            [&](state::editing::model::WeatherOverride mode) {
+        beginGroup(weatherLabel);
+        {
+            using Mode = state::editing::model::WeatherOverride;
+            static constexpr std::array kModes{
+                Mode::Recorded,
+                Mode::Clear,
+                Mode::Overcast,
+                Mode::Rain,
+                Mode::Snow,
+                Mode::Thunder,
+            };
+            auto const submitWeather = [&](Mode mode) {
                 if (project->weatherOverride != mode) {
                     EditorAction action{EditorActionType::SetWeatherOverride};
                     action.kind = static_cast<int>(mode);
                     ctx.submitAction(std::move(action));
                 }
-            },
-            theme::kTextDim
-        );
-        drawWrappedHint("playback.refactorEditor.worldEnv.weatherHint"_tr());
+            };
+            std::vector<std::string> labels;
+            std::vector<float>       textWidths;
+            int                      selected = -1;
+            for (size_t i = 0; i < kModes.size(); ++i) {
+                labels.push_back(weatherModeLabel(kModes[i]));
+                textWidths.push_back(ImGui::CalcTextSize(labels.back().c_str()).x);
+                if (project->weatherOverride == kModes[i]) selected = static_cast<int>(i);
+            }
+            auto const layout = entity_menu::segmentRowOrGrid(
+                textWidths,
+                12.0f * scale,
+                2.0f * scale,
+                std::max(1.0f, ImGui::GetContentRegionAvail().x),
+                200.0f * scale
+            );
+            if (!layout.widths.empty()) {
+                int const clicked = drawSegmentButtons("world-weather-mode", labels, layout.widths, selected);
+                if (clicked >= 0) submitWeather(kModes[static_cast<size_t>(clicked)]);
+            } else {
+                drawWeatherModeChips(
+                    "world-weather-mode",
+                    project->weatherOverride,
+                    submitWeather,
+                    theme::kAccent,
+                    layout.gridColumns
+                );
+            }
+        }
+        if (keyframe::hasActiveWeatherTrack(*project)) {
+            drawWrappedHint("playback.refactorEditor.worldEnv.weatherTrackActiveHint"_tr());
+        }
+        endGroup();
 
-        property::separator();
-        ImGui::TextDisabled("%s", "playback.refactorEditor.worldEnv.skyLabel"_tr().c_str());
+        beginGroup(skyLabel);
         using state::editing::model::SkyMode;
         bool const rendererSupported = visuals::isReplaySolidSkyRendererSupported();
         bool const solid             = project->skyMode == SkyMode::Solid;
@@ -6068,33 +6216,24 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
             }
         };
         std::string const rendererReason = "playback.refactorEditor.worldEnv.skyRendererUnsupported"_tr();
-        float const       scale          = metrics::scale();
-        float const       gap            = 4.0f * scale;
-        float const       halfW          = std::floor((std::max(1.0f, ImGui::GetContentRegionAvail().x) - gap) * 0.5f);
-        ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
-        if (property::choiceChip(
-                ("playback.refactorEditor.worldEnv.skyVanilla"_tr() + "##world-sky-vanilla").c_str(),
-                !solid,
-                halfW,
-                theme::kTextDim
-            )) {
-            submitSky(SkyMode::Vanilla, project->skyColor);
+        {
+            std::array const labels{
+                "playback.refactorEditor.worldEnv.skyVanilla"_tr(),
+                "playback.refactorEditor.worldEnv.skySolid"_tr(),
+            };
+            float const segmentPad = 10.0f * scale;
+            std::array  widths{
+                std::round(ImGui::CalcTextSize(labels[0].c_str()).x + segmentPad * 2.0f),
+                std::round(ImGui::CalcTextSize(labels[1].c_str()).x + segmentPad * 2.0f),
+            };
+            // An already selected solid sky stays clickable under an unsupported renderer so it can be left.
+            std::array<bool, 2> const        disabled{false, !rendererSupported && !solid};
+            std::array<char const*, 2> const tips{nullptr, rendererSupported ? nullptr : rendererReason.c_str()};
+            int const clicked = drawSegmentButtons("world-sky-mode", labels, widths, solid ? 1 : 0, disabled, tips);
+            if (clicked == 0) submitSky(SkyMode::Vanilla, project->skyColor);
+            if (clicked == 1) submitSky(SkyMode::Solid, project->skyColor);
         }
-        ImGui::SameLine(0.0f, gap);
-        ImGui::BeginDisabled(!rendererSupported && !solid);
-        if (property::choiceChip(
-                ("playback.refactorEditor.worldEnv.skySolid"_tr() + "##world-sky-solid").c_str(),
-                solid,
-                -1.0f,
-                theme::kTextDim
-            )) {
-            submitSky(SkyMode::Solid, project->skyColor);
-        }
-        ImGui::EndDisabled();
-        if (!rendererSupported && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("%s", rendererReason.c_str());
-        }
-        if (solid) {
+        {
             struct SkyPreset {
                 int         color;
                 char const* key;
@@ -6114,60 +6253,98 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
                     1.0f
                 );
             };
-            float const swatch = ImGui::GetFrameHeight();
-            ImGui::BeginDisabled(!rendererSupported);
-            for (size_t i = 0; i < kSkyPresets.size(); ++i) {
-                auto const& preset = kSkyPresets[i];
-                if (i > 0) ImGui::SameLine(0.0f, gap);
+            bool const        swatchesOff = !solid || !rendererSupported;
+            std::string const offTip = !solid ? "playback.refactorEditor.worldEnv.whySkyVanilla"_tr() : rendererReason;
+            bool const        customSelected = std::ranges::none_of(kSkyPresets, [&](SkyPreset const& preset) {
+                return preset.color == project->skyColor;
+            });
+
+            // Each swatch sits centred over its caption; the cells wrap onto more lines when the row is narrow.
+            constexpr size_t         kCells = kSkyPresets.size() + 1;
+            std::vector<std::string> captions;
+            std::vector<float>       cellWidths;
+            float const              swatch = ImGui::GetFrameHeight();
+            for (size_t i = 0; i < kCells; ++i) {
+                captions.push_back(
+                    i < kSkyPresets.size() ? std::string(ll::i18n::getInstance().get(kSkyPresets[i].key, {}))
+                                           : "playback.refactorEditor.worldEnv.skyCustom"_tr()
+                );
+                cellWidths.push_back(std::max(swatch, ImGui::CalcTextSize(captions.back().c_str()).x));
+            }
+            float const  cellGap = 8.0f * scale;
+            float const  lineH   = swatch + 2.0f * scale + ImGui::GetFontSize();
+            auto const   lines   = export_layout::flowLines(cellWidths, cellGap, ImGui::GetContentRegionAvail().x);
+            ImVec2 const origin  = ImGui::GetCursorScreenPos();
+            ImDrawList*  dl      = ImGui::GetWindowDrawList();
+            float        x       = origin.x;
+            int          line    = 0;
+            ImGui::Dummy({0.0f, 2.0f * scale});
+            ImVec2 const top{origin.x, ImGui::GetCursorScreenPos().y};
+            ImGui::BeginDisabled(swatchesOff);
+            for (size_t i = 0; i < kCells; ++i) {
+                if (lines[i] != line) {
+                    line = lines[i];
+                    x    = origin.x;
+                }
+                float const  cellW = cellWidths[i];
+                float const  y     = top.y + static_cast<float>(line) * (lineH + 4.0f * scale);
+                ImVec2 const swatchMin{std::round(x + (cellW - swatch) * 0.5f), y};
+                ImGui::SetCursorScreenPos(swatchMin);
                 ImGui::PushID(static_cast<int>(i));
-                if (ImGui::ColorButton(
-                        "##world-sky-preset",
-                        toVec4(preset.color),
-                        ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoAlpha,
-                        ImVec2(swatch, swatch)
-                    )) {
-                    submitSky(SkyMode::Solid, preset.color);
+                bool selectedCell = false;
+                if (i < kSkyPresets.size()) {
+                    auto const& preset = kSkyPresets[i];
+                    if (ImGui::ColorButton(
+                            "##world-sky-preset",
+                            toVec4(preset.color),
+                            ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoAlpha,
+                            ImVec2(swatch, swatch)
+                        )) {
+                        submitSky(SkyMode::Solid, preset.color);
+                    }
+                    selectedCell = solid && project->skyColor == preset.color;
+                } else {
+                    ImVec4 custom = toVec4(project->skyColor);
+                    float  rgb[3]{custom.x, custom.y, custom.z};
+                    if (ImGui::ColorEdit3(
+                            "##world-sky-custom",
+                            rgb,
+                            ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_NoTooltip
+                                | ImGuiColorEditFlags_DisplayHex
+                        )) {
+                        auto const channel = [](float v) {
+                            return static_cast<int>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+                        };
+                        submitSky(SkyMode::Solid, (channel(rgb[0]) << 16) | (channel(rgb[1]) << 8) | channel(rgb[2]));
+                    }
+                    selectedCell = solid && customSelected;
                 }
-                if (project->skyColor == preset.color) {
-                    ImGui::GetWindowDrawList()->AddRect(
-                        ImGui::GetItemRectMin(),
-                        ImGui::GetItemRectMax(),
-                        ImGui::GetColorU32(ImGuiCol_Text),
-                        0.0f,
+                drawDisabledItemTip(swatchesOff, offTip);
+                if (selectedCell) {
+                    float const ring = 2.0f * scale;
+                    dl->AddRect(
+                        {ImGui::GetItemRectMin().x - ring, ImGui::GetItemRectMin().y - ring},
+                        {ImGui::GetItemRectMax().x + ring, ImGui::GetItemRectMax().y + ring},
+                        ImGui::GetColorU32(theme::kText),
+                        3.0f * scale,
                         0,
-                        2.0f * scale
-                    );
-                }
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                    ImGui::SetTooltip(
-                        "%s",
-                        rendererSupported ? std::string(ll::i18n::getInstance().get(preset.key, {})).c_str()
-                                          : rendererReason.c_str()
+                        1.5f * scale
                     );
                 }
                 ImGui::PopID();
-            }
-            ImGui::SameLine(0.0f, gap * 2.0f);
-            ImVec4 custom = toVec4(project->skyColor);
-            float  rgb[3]{custom.x, custom.y, custom.z};
-            if (ImGui::ColorEdit3(
-                    "##world-sky-custom",
-                    rgb,
-                    ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_DisplayHex
-                )) {
-                auto const channel = [](float v) {
-                    return static_cast<int>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
-                };
-                submitSky(SkyMode::Solid, (channel(rgb[0]) << 16) | (channel(rgb[1]) << 8) | channel(rgb[2]));
-            }
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                ImGui::SetTooltip(
-                    "%s",
-                    rendererSupported ? "playback.refactorEditor.worldEnv.skyCustom"_tr().c_str()
-                                      : rendererReason.c_str()
+                float const captionW = ImGui::CalcTextSize(captions[i].c_str()).x;
+                dl->AddText(
+                    {std::round(x + (cellW - captionW) * 0.5f), y + swatch + 2.0f * scale},
+                    ImGui::GetColorU32(theme::kTextDim),
+                    captions[i].c_str()
                 );
+                x += cellW + cellGap;
             }
             ImGui::EndDisabled();
+            ImGui::SetCursorScreenPos(top);
+            ImGui::Dummy({1.0f, static_cast<float>(line + 1) * lineH + static_cast<float>(line) * 4.0f * scale});
+        }
+        if (solid) {
             auto const status = visuals::getReplaySkyStatus();
             if (!rendererSupported) {
                 drawWrappedHint(rendererReason);
@@ -6177,8 +6354,9 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
                 drawWrappedHint("playback.refactorEditor.worldEnv.skyInactiveDimension"_tr());
             }
         }
-        ImGui::PopStyleVar();
         drawWrappedHint("playback.refactorEditor.worldEnv.skyHint"_tr());
+        endGroup();
+        ImGui::PopStyleVar();
     }
     endCollapsibleCard();
 }

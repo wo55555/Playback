@@ -258,6 +258,22 @@ void testFilterChipLayout() {
     CHECK(layoutFilterChips(std::span<float const>{}, 100.0f, 4.0f).empty());
 }
 
+void testWeatherRowLayout() {
+    std::array<float, 6> const labels{24.0f, 12.0f, 12.0f, 12.0f, 12.0f, 12.0f};
+    // 84 of text plus 6 x 12 of padding and 5 x 2 of gaps needs 166.
+    auto const row = segmentRowOrGrid(labels, 12.0f, 2.0f, 200.0f, 300.0f);
+    CHECK(row.widths.size() == 6 && row.gridColumns == 0);
+    CHECK(near(row.widths[0], 41.6667f, 1e-2f) && near(row.widths[5], 29.6667f, 1e-2f));
+
+    auto const exact = segmentRowOrGrid(labels, 12.0f, 2.0f, 166.0f, 300.0f);
+    CHECK(exact.widths.size() == 6);
+
+    auto const two = segmentRowOrGrid(labels, 12.0f, 2.0f, 160.0f, 200.0f);
+    CHECK(two.widths.empty() && two.gridColumns == 2);
+    auto const three = segmentRowOrGrid(labels, 12.0f, 2.0f, 160.0f, 150.0f);
+    CHECK(three.widths.empty() && three.gridColumns == 3);
+}
+
 } // namespace
 
 void runEntityMenuTests() {
@@ -271,6 +287,7 @@ void runEntityMenuTests() {
     testWorldRowLabels();
     testWorldRowOrder();
     testFilterChipLayout();
+    testWeatherRowLayout();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " EntityMenu test(s) failed\n";
         std::exit(EXIT_FAILURE);
