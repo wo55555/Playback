@@ -6413,6 +6413,7 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
                         ImVec2 const min      = ImGui::GetItemRectMin();
                         ImVec2 const max      = ImGui::GetItemRectMax();
                         float const  rounding = theme::kFrameRounding * scale;
+                        dl->AddRectFilled(min, max, theme::kInspectorCard, rounding);
                         dl->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_Button), rounding);
                         dl->AddRect(min, max, ImGui::GetColorU32(ImGuiCol_Border), rounding, 0, 1.0f * scale);
                         widgets::drawIconCentred(dl, ICON_ADD, min, swatch, ImGui::GetColorU32(theme::kText));
