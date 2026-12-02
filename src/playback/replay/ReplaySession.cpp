@@ -4,6 +4,7 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/Services.h"
 #include "playback/integration/CompatClock.h"
+#include "playback/integration/ModDataRegistry.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -336,6 +337,8 @@ bool ReplaySession::start(std::filesystem::path filePath) {
 
         mCleanupState = CleanupState::None;
         mActive       = true;
+        mChunkModChannels.clear();
+        integration::ModDataRegistry::instance().beginReplaySession();
         integration::setCompatReplayClock(mCurrentTick, true);
         publishCompatSnapshot();
         screenModel->startLocalServerAsync(mReplayLevelId, "Playback Replay", settings);
@@ -361,6 +364,8 @@ void ReplaySession::clearReplayData() {
     integration::clearCompatReplayClock();
     mActive.store(false, std::memory_order_release);
     integration::clearCompatSessionSnapshot();
+    mChunkModChannels.clear();
+    integration::ModDataRegistry::instance().endReplaySession();
     mAllowedServerSubTicks.store(0, std::memory_order_release);
     mIsPaused                    = false;
     mWorldReady                  = false;
@@ -666,6 +671,7 @@ void ReplaySession::publishCompatSnapshot() const {
     snapshot.replayActive             = true;
     snapshot.previewing               = isPreviewing();
     snapshot.paused                   = isPaused();
+    snapshot.catchingUp               = isInSeekBulkCatchUp();
     snapshot.firstPersonFollow        = firstPersonFollow;
     snapshot.thirdPersonFollow        = thirdPersonFollow;
     snapshot.firstPersonModHudVisible = visuals::shouldShowFirstPersonModHud();
@@ -2151,6 +2157,11 @@ bool ReplaySession::advanceReplayReader(bool stopAtEnd) {
     if (chunkMeta->second.forcePlaySnapshot) {
         applySnapshot(*mReaders[mReaderIndex], false);
     } else {
+        mChunkModChannels.clear();
+        for (auto& entry : mReaders[mReaderIndex]->readSnapshotModChannelDict()) {
+            uint16_t const id = entry.channelId;
+            mChunkModChannels.insert_or_assign(id, std::move(entry));
+        }
         mReaders[mReaderIndex]->resetToStart();
     }
     drainReaderDroppedFrames();

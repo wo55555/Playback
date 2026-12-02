@@ -2,6 +2,7 @@
 
 #include "playback/action/Action.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/ReplayCompatibility.h"
 
@@ -163,6 +164,8 @@ public:
 
     [[nodiscard]] std::vector<PlaybackSerializedGamePacket> readConfigurationPackets();
 
+    [[nodiscard]] std::vector<core::format::ModChannelDictEntry> readSnapshotModChannelDict();
+
     [[nodiscard]] std::vector<int> readDimensionTransitionTickOffsets();
 
     void handleSnapshot(ReplaySession& replaySession);
@@ -247,6 +250,11 @@ public:
     bool writeGamePackets(std::vector<GamePacket> packets);
 
     bool writeMemorySounds(std::vector<MemorySoundEvent> sounds);
+
+    bool writeModData(
+        std::vector<core::format::ModChannelDictEntry> dictEntries,
+        std::vector<core::format::ModDataEntry>        records
+    );
 
     void writePersistentChunks(std::vector<std::string> persistentChunks);
 

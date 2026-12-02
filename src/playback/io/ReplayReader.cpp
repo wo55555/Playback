@@ -224,6 +224,51 @@ std::vector<PlaybackSerializedGamePacket> ReplayReader::readConfigurationPackets
     }
 }
 
+std::vector<core::format::ModChannelDictEntry> ReplayReader::readSnapshotModChannelDict() {
+    auto const savedReadPointer = mStream.mReadPointer;
+    mStream.mReadPointer        = mSnapshotOffset;
+
+    std::vector<core::format::ModChannelDictEntry> entries;
+    try {
+        while (mStream.mReadPointer < mActionsOffset) {
+            uint8_t const rawId = mStream.getByte().value();
+            if (!isValidActionId(rawId)) {
+                if (mUnknownFramePolicy == core::format::UnknownFramePolicy::DropAndCount) {
+                    skipUnknownActionPayload(mStream, mActionsOffset, "snapshot", rawId);
+                    continue;
+                }
+                throwUnknownActionId(rawId, {});
+            }
+            ActionId const actionId = static_cast<ActionId>(rawId);
+
+            auto const dataSize = mStream.getUnsignedInt().value();
+            if (mStream.mReadPointer > mActionsOffset || dataSize > mActionsOffset - mStream.mReadPointer) {
+                throw std::runtime_error(
+                    std::format("Action {} extends beyond the replay snapshot", actionIdName(actionId))
+                );
+            }
+
+            if (actionId == ActionId::ModChannelDict) {
+                ScopedSliceBuffer
+                      slice(mActionBuffer, mActionBufferInUse, mStream.mView.data() + mStream.mReadPointer, dataSize);
+                auto& dictBuf = slice.get();
+                if (auto decoded = core::format::readModChannelDict(dictBuf);
+                    decoded && dictBuf.mReadPointer == dictBuf.getWritePointer()) {
+                    for (auto& entry : *decoded) {
+                        entries.push_back(std::move(entry));
+                    }
+                }
+            }
+            mStream.mReadPointer += dataSize;
+        }
+        mStream.mReadPointer = savedReadPointer;
+        return entries;
+    } catch (...) {
+        mStream.mReadPointer = savedReadPointer;
+        throw;
+    }
+}
+
 std::vector<int> ReplayReader::readDimensionTransitionTickOffsets() {
     auto const savedReadPointer = mStream.mReadPointer;
     mStream.mReadPointer        = mActionsOffset;

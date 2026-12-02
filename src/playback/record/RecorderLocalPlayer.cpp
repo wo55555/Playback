@@ -1,5 +1,6 @@
 #include "RecorderInternal.h"
 
+#include "playback/CompatApi.h"
 #include "playback/action/Action.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
@@ -341,6 +342,69 @@ bool Recorder::writeSnapshot() {
         failRecording(error.value_or("Unable to queue generated snapshot packets"));
         return false;
     }
+
+    std::vector<core::format::ModChannelDictEntry> modDictEntries;
+    std::vector<core::format::ModDataEntry>        modBaselineEntries;
+    {
+        std::scoped_lock lock(mModDataMutex);
+        mChunkModChannelIds.clear();
+        mNextChunkModChannelId = 1;
+
+        modBaselineEntries.reserve(mModStateBaselines.size());
+        for (auto const& [key, value] : mModStateBaselines) {
+            ModChannelKey channelKey{key.channelName, PLAYBACK_CHANNEL_STATE, value.version};
+            uint16_t      channelId = 0;
+            if (auto const it = mChunkModChannelIds.find(channelKey); it != mChunkModChannelIds.end()) {
+                channelId = it->second;
+            } else {
+                if (mChunkModChannelIds.size() >= core::format::MaxModChannelDictEntries
+                    || mNextChunkModChannelId == 0) {
+                    continue;
+                }
+                channelId = mNextChunkModChannelId++;
+                mChunkModChannelIds.emplace(channelKey, channelId);
+                modDictEntries.push_back(
+                    core::format::ModChannelDictEntry{
+                        channelId,
+                        static_cast<uint8_t>(PLAYBACK_CHANNEL_STATE),
+                        value.version,
+                        key.channelName
+                    }
+                );
+            }
+
+            core::format::ModDataEntry entry;
+            entry.channelId      = channelId;
+            entry.isLocalPlayer  = key.isLocalPlayer;
+            entry.actorRuntimeId = key.actorRuntimeId;
+            entry.payload        = value.payload;
+            modBaselineEntries.push_back(std::move(entry));
+        }
+    }
+
+    if (!modDictEntries.empty()) {
+        auto sharedDict =
+            std::make_shared<std::vector<core::format::ModChannelDictEntry>>(std::move(modDictEntries));
+        auto sharedBaseline =
+            std::make_shared<std::vector<core::format::ModDataEntry>>(std::move(modBaselineEntries));
+        if (!mAsyncReplaySaver->submit(
+                [dict = std::move(sharedDict), baseline = std::move(sharedBaseline)](ReplayWriter& writer) {
+                    writer.startAction(ActionId::ModChannelDict);
+                    core::format::writeModChannelDict(writer.mStream, *dict);
+                    writer.finishAction(ActionId::ModChannelDict);
+                    if (!baseline->empty()) {
+                        writer.startAction(ActionId::ModStateBaseline);
+                        core::format::writeModStateBaseline(writer.mStream, *baseline);
+                        writer.finishAction(ActionId::ModStateBaseline);
+                    }
+                }
+            )) {
+            auto error = mAsyncReplaySaver->getError();
+            failRecording(error.value_or("Unable to queue replay snapshot mod data"));
+            return false;
+        }
+    }
+
     if (!mAsyncReplaySaver->submit([](ReplayWriter& writer) { writer.endSnapshot(); })) {
         auto error = mAsyncReplaySaver->getError();
         failRecording(error.value_or("Unable to queue the replay snapshot footer"));
@@ -369,15 +433,15 @@ bool Recorder::writeTickBoundary() {
     mOpenChunkHasData = true;
 
     ++mTicksInCurrentChunk;
-    ++mWrittenTicks;
-    if (!mThumbnailCaptureRequested && mWrittenTicks >= THUMBNAIL_CAPTURE_TICKS
+    int const writtenTicks = mWrittenTicks.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (!mThumbnailCaptureRequested && writtenTicks >= THUMBNAIL_CAPTURE_TICKS
         && mState.load(std::memory_order_acquire) == State::Recording) {
         auto clientInstance = playback::game::clientInstance();
         if (clientInstance && clientInstance->isInWorldAndNotShowingAnyMenuScreens()) {
             if (auto* provider = mThumbnailCaptureProvider.load(std::memory_order_acquire)) {
                 provider->requestReplayThumbnailCapture();
                 mThumbnailCaptureRequested = true;
-                mThumbnailRequestTick      = mWrittenTicks;
+                mThumbnailRequestTick      = writtenTicks;
             }
         }
     }

@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
@@ -504,6 +505,8 @@ private:
     std::atomic_bool mRecordedItemRegistryApplied{};
     // Observer hotbar saved while another player's HUD is shown, so the recorder's slots can be put back.
     std::unique_ptr<FollowedHudMirror> mFollowedHudMirror;
+
+    std::unordered_map<uint16_t, core::format::ModChannelDictEntry> mChunkModChannels;
 
 public:
     bool mIsProcessingSnapshot = false;
@@ -1087,6 +1090,9 @@ public:
     void handlePersistentChunkCached(PlaybackBuffer& data);
     void handlePersistentBlockUpdate(PlaybackBuffer& data);
     void handlePersistentItemUpdate(PlaybackBuffer& data);
+    void handleModChannelDict(PlaybackBuffer& data);
+    void handleModStateBaseline(PlaybackBuffer& data);
+    void handleModData(PlaybackBuffer& data);
 
 private:
     struct CompatSnapshotGuard {

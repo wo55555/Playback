@@ -1,8 +1,9 @@
-#define PLAYBACK_COMPAT_API_EXPORTS 1
+#define PLAYBACK_API_EXPORTS 1
 #include "playback/CompatApi.h"
 
 #include "playback/exporting/ExportActivity.h"
 #include "playback/integration/CompatClock.h"
+#include "playback/integration/ModDataRegistry.h"
 #include "playback/record/Recorder.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <span>
 
 namespace playback::integration {
 
@@ -30,6 +32,7 @@ std::atomic<uint64_t> gSessionSeq{0};
 std::atomic<bool>     gSessionReplayActive{false};
 std::atomic<bool>     gSessionPreviewing{false};
 std::atomic<bool>     gSessionPaused{false};
+std::atomic<bool>     gSessionCatchingUp{false};
 std::atomic<bool>     gSessionFirstPersonFollow{false};
 std::atomic<bool>     gSessionThirdPersonFollow{false};
 std::atomic<bool>     gSessionFirstPersonModHudVisible{false};
@@ -70,8 +73,8 @@ uint64_t packPartial(std::optional<float> partial) noexcept {
     return (1ULL << 32) | static_cast<uint64_t>(bits);
 }
 
-void unpackPartial(uint64_t packed, uint8_t& outHasPartial, float& outPartial) noexcept {
-    outHasPartial = (packed >> 32) != 0 ? 1 : 0;
+void unpackPartial(uint64_t packed, bool& outHasPartial, float& outPartial) noexcept {
+    outHasPartial = (packed >> 32) != 0;
     if (!outHasPartial) {
         outPartial = 0.0f;
         return;
@@ -79,6 +82,141 @@ void unpackPartial(uint64_t packed, uint8_t& outHasPartial, float& outPartial) n
     uint32_t const bits = static_cast<uint32_t>(packed & 0xFFFFFFFFULL);
     std::memcpy(&outPartial, &bits, sizeof(outPartial));
 }
+
+bool getStateImpl(PlaybackState* outState) {
+    if (!outState) return false;
+
+    constexpr size_t minSize = offsetof(PlaybackState, apiVersion) + sizeof(uint32_t);
+    if (outState->structSize < minSize) return false;
+    size_t const copySize = std::min(sizeof(PlaybackState), static_cast<size_t>(outState->structSize));
+
+    auto const& recorder = playback::record::Recorder::getInstance();
+
+    uint64_t seekGen       = 0;
+    int64_t  clockTick     = 0;
+    bool     clockHeld     = false;
+    uint64_t partialPacked = 0;
+    readSeqlockTuple(gClockSeq, [&] {
+        clockHeld     = gClockHeld.load(std::memory_order_relaxed);
+        clockTick     = gClockTick.load(std::memory_order_relaxed);
+        partialPacked = gPartialPacked.load(std::memory_order_relaxed);
+        seekGen       = gSeekGeneration.load(std::memory_order_relaxed);
+    });
+
+    CompatSessionSnapshot snapshot{};
+    readSeqlockTuple(gSessionSeq, [&] {
+        snapshot.replayActive             = gSessionReplayActive.load(std::memory_order_relaxed);
+        snapshot.previewing               = gSessionPreviewing.load(std::memory_order_relaxed);
+        snapshot.paused                   = gSessionPaused.load(std::memory_order_relaxed);
+        snapshot.catchingUp               = gSessionCatchingUp.load(std::memory_order_relaxed);
+        snapshot.firstPersonFollow        = gSessionFirstPersonFollow.load(std::memory_order_relaxed);
+        snapshot.thirdPersonFollow        = gSessionThirdPersonFollow.load(std::memory_order_relaxed);
+        snapshot.firstPersonModHudVisible = gSessionFirstPersonModHudVisible.load(std::memory_order_relaxed);
+        snapshot.wholeHudHidden           = gSessionWholeHudHidden.load(std::memory_order_relaxed);
+        snapshot.currentTick              = gSessionCurrentTick.load(std::memory_order_relaxed);
+        snapshot.totalTicks               = gSessionTotalTicks.load(std::memory_order_relaxed);
+        snapshot.playbackSpeed            = gSessionPlaybackSpeed.load(std::memory_order_relaxed);
+        snapshot.replayTimeSeconds        = gSessionReplayTimeSeconds.load(std::memory_order_relaxed);
+        snapshot.recordedPlayerRuntimeId  = gSessionRecordedPlayerRuntimeId.load(std::memory_order_relaxed);
+        snapshot.followedActorRuntimeId   = gSessionFollowedActorRuntimeId.load(std::memory_order_relaxed);
+    });
+
+    bool const isRecording       = recorder.isActive();
+    bool const isRecordingPaused = recorder.isPaused();
+    bool const replayActive      = snapshot.replayActive;
+    bool const firstPersonFollow = replayActive && snapshot.firstPersonFollow;
+    bool const thirdPersonFollow = replayActive && snapshot.thirdPersonFollow;
+
+    uint32_t flags = PLAYBACK_STATE_NONE;
+    if (isRecording) flags |= PLAYBACK_STATE_RECORDING;
+    if (isRecordingPaused) flags |= PLAYBACK_STATE_RECORDING_PAUSED;
+    if (replayActive) flags |= PLAYBACK_STATE_REPLAY_ACTIVE;
+    if (replayActive && snapshot.paused) flags |= PLAYBACK_STATE_REPLAY_PAUSED;
+    if (playback::exporting::isExportActivityActive()) flags |= PLAYBACK_STATE_EXPORTING;
+    if (replayActive && snapshot.previewing) flags |= PLAYBACK_STATE_PREVIEWING;
+    // Outside a replay or export context, Playback does not hide third-party mod HUDs.
+    if (!playback::visuals::isReplayHudContextActive() || (replayActive && snapshot.firstPersonModHudVisible)) {
+        flags |= PLAYBACK_STATE_SHOW_MOD_HUD;
+    }
+    if (replayActive && snapshot.wholeHudHidden) flags |= PLAYBACK_STATE_HIDE_HUD_ACTIVE;
+    if (replayActive && snapshot.catchingUp) flags |= PLAYBACK_STATE_CATCHING_UP;
+
+    uint32_t cameraMode = PLAYBACK_CAMERA_NONE;
+    if (replayActive) {
+        if (firstPersonFollow) {
+            cameraMode = PLAYBACK_CAMERA_FIRST_PERSON;
+        } else if (thirdPersonFollow) {
+            cameraMode = PLAYBACK_CAMERA_THIRD_PERSON;
+        } else {
+            cameraMode = PLAYBACK_CAMERA_FREECAM;
+        }
+    }
+
+    PlaybackState state{};
+    state.structSize        = static_cast<uint32_t>(copySize);
+    state.apiVersion        = PLAYBACK_API_VERSION;
+    state.cameraMode        = cameraMode;
+    state.playheadTick      = replayActive ? snapshot.currentTick : 0;
+    state.totalTicks        = replayActive ? snapshot.totalTicks : 0;
+    state.replaySpeed       = replayActive ? static_cast<float>(snapshot.playbackSpeed) : 0.0f;
+    state.replayTimeSeconds = replayActive ? snapshot.replayTimeSeconds : 0.0;
+    if (replayActive) {
+        state.worldTick = clockHeld ? clockTick : static_cast<int64_t>(snapshot.currentTick);
+        if (clockHeld) {
+            bool  hasPartial = false;
+            float partial    = 0.0f;
+            unpackPartial(partialPacked, hasPartial, partial);
+            if (hasPartial) {
+                flags           |= PLAYBACK_STATE_HAS_TICK_ALPHA;
+                state.tickAlpha  = partial;
+            }
+        }
+    } else if (isRecording) {
+        state.worldTick = recorder.getCurrentTick();
+    }
+    state.flags                   = flags;
+    state.followedActorRuntimeId  = replayActive ? static_cast<int64_t>(snapshot.followedActorRuntimeId) : 0;
+    state.recordedPlayerRuntimeId = replayActive ? static_cast<int64_t>(snapshot.recordedPlayerRuntimeId) : 0;
+    state.seekGeneration          = seekGen;
+
+    std::memcpy(outState, &state, copySize);
+    return true;
+}
+
+uint32_t registerChannelImpl(PlaybackChannelDesc const* desc) {
+    if (!desc) return 0;
+    return ModDataRegistry::instance().registerChannel(*desc);
+}
+
+void unregisterChannelImpl(uint32_t channelHandle) {
+    ModDataRegistry::instance().unregisterChannel(channelHandle);
+}
+
+bool writeRecordImpl(uint32_t channelHandle, int64_t actorRuntimeId, void const* data, uint32_t size) {
+    if (size > PLAYBACK_MOD_DATA_MAX_RECORD_SIZE || (size > 0 && data == nullptr)) {
+        return false;
+    }
+    auto const info = ModDataRegistry::instance().lookupChannel(channelHandle);
+    if (!info) return false;
+    std::span<uint8_t const> const bytes =
+        size > 0 ? std::span<uint8_t const>(static_cast<uint8_t const*>(data), size) : std::span<uint8_t const>{};
+    return playback::record::Recorder::getInstance().recordModData(
+        info->name,
+        info->kind,
+        info->version,
+        actorRuntimeId,
+        bytes
+    );
+}
+
+PlaybackApiV1 const gApiV1{
+    sizeof(PlaybackApiV1),
+    PLAYBACK_API_VERSION,
+    &getStateImpl,
+    &registerChannelImpl,
+    &unregisterChannelImpl,
+    &writeRecordImpl,
+};
 
 } // namespace
 
@@ -117,6 +255,7 @@ void publishCompatSessionSnapshot(CompatSessionSnapshot const& snapshot) noexcep
         gSessionReplayActive.store(snapshot.replayActive, std::memory_order_relaxed);
         gSessionPreviewing.store(snapshot.previewing, std::memory_order_relaxed);
         gSessionPaused.store(snapshot.paused, std::memory_order_relaxed);
+        gSessionCatchingUp.store(snapshot.catchingUp, std::memory_order_relaxed);
         gSessionFirstPersonFollow.store(snapshot.firstPersonFollow, std::memory_order_relaxed);
         gSessionThirdPersonFollow.store(snapshot.thirdPersonFollow, std::memory_order_relaxed);
         gSessionFirstPersonModHudVisible.store(snapshot.firstPersonModHudVisible, std::memory_order_relaxed);
@@ -130,96 +269,15 @@ void publishCompatSessionSnapshot(CompatSessionSnapshot const& snapshot) noexcep
     });
 }
 
-void clearCompatSessionSnapshot() noexcept {
-    publishCompatSessionSnapshot(CompatSessionSnapshot{});
-}
+void clearCompatSessionSnapshot() noexcept { publishCompatSessionSnapshot(CompatSessionSnapshot{}); }
 
 } // namespace playback::integration
 
 extern "C" {
 
-PLAYBACK_COMPAT_API uint32_t playback_get_compat_api_version(void) { return PLAYBACK_COMPAT_API_VERSION; }
-
-PLAYBACK_COMPAT_API bool playback_get_compat_state(PlaybackCompatState* outState) {
-    if (!outState) return false;
-
-    size_t const requestedSize =
-        outState->structSize ? static_cast<size_t>(outState->structSize) : sizeof(PlaybackCompatState);
-    if (requestedSize < offsetof(PlaybackCompatState, isRecording)) return false;
-    size_t const copySize = std::min(sizeof(PlaybackCompatState), requestedSize);
-
-    auto const& recorder = playback::record::Recorder::getInstance();
-
-    uint64_t seekGen       = 0;
-    int64_t  clockTick     = 0;
-    bool     clockHeld     = false;
-    uint64_t partialPacked = 0;
-    playback::integration::readSeqlockTuple(playback::integration::gClockSeq, [&] {
-        clockHeld     = playback::integration::gClockHeld.load(std::memory_order_relaxed);
-        clockTick     = playback::integration::gClockTick.load(std::memory_order_relaxed);
-        partialPacked = playback::integration::gPartialPacked.load(std::memory_order_relaxed);
-        seekGen       = playback::integration::gSeekGeneration.load(std::memory_order_relaxed);
-    });
-
-    playback::integration::CompatSessionSnapshot snapshot{};
-    playback::integration::readSeqlockTuple(playback::integration::gSessionSeq, [&] {
-        snapshot.replayActive = playback::integration::gSessionReplayActive.load(std::memory_order_relaxed);
-        snapshot.previewing   = playback::integration::gSessionPreviewing.load(std::memory_order_relaxed);
-        snapshot.paused       = playback::integration::gSessionPaused.load(std::memory_order_relaxed);
-        snapshot.firstPersonFollow =
-            playback::integration::gSessionFirstPersonFollow.load(std::memory_order_relaxed);
-        snapshot.thirdPersonFollow =
-            playback::integration::gSessionThirdPersonFollow.load(std::memory_order_relaxed);
-        snapshot.firstPersonModHudVisible =
-            playback::integration::gSessionFirstPersonModHudVisible.load(std::memory_order_relaxed);
-        snapshot.wholeHudHidden = playback::integration::gSessionWholeHudHidden.load(std::memory_order_relaxed);
-        snapshot.currentTick    = playback::integration::gSessionCurrentTick.load(std::memory_order_relaxed);
-        snapshot.totalTicks     = playback::integration::gSessionTotalTicks.load(std::memory_order_relaxed);
-        snapshot.playbackSpeed  = playback::integration::gSessionPlaybackSpeed.load(std::memory_order_relaxed);
-        snapshot.replayTimeSeconds =
-            playback::integration::gSessionReplayTimeSeconds.load(std::memory_order_relaxed);
-        snapshot.recordedPlayerRuntimeId =
-            playback::integration::gSessionRecordedPlayerRuntimeId.load(std::memory_order_relaxed);
-        snapshot.followedActorRuntimeId =
-            playback::integration::gSessionFollowedActorRuntimeId.load(std::memory_order_relaxed);
-    });
-
-    bool const replayActive      = snapshot.replayActive;
-    bool const firstPersonFollow = replayActive && snapshot.firstPersonFollow;
-    bool const thirdPersonFollow = replayActive && snapshot.thirdPersonFollow;
-
-    PlaybackCompatState state{};
-    state.structSize          = static_cast<uint32_t>(copySize);
-    state.apiVersion          = PLAYBACK_COMPAT_API_VERSION;
-    state.isRecording         = recorder.isActive() ? 1 : 0;
-    state.isRecordingPaused   = recorder.isPaused() ? 1 : 0;
-    state.isReplayActive      = replayActive ? 1 : 0;
-    state.isReplayPaused      = (replayActive && snapshot.paused) ? 1 : 0;
-    state.isExporting         = playback::exporting::isExportActivityActive() ? 1 : 0;
-    state.isPreviewing        = (replayActive && snapshot.previewing) ? 1 : 0;
-    state.isFirstPersonFollow = firstPersonFollow ? 1 : 0;
-    state.isThirdPersonFollow = thirdPersonFollow ? 1 : 0;
-    state.isFreecam           = (replayActive && !firstPersonFollow && !thirdPersonFollow) ? 1 : 0;
-    // Outside a replay or export context, Playback does not hide third-party mod HUDs.
-    state.shouldShowModHud =
-        (!playback::visuals::isReplayHudContextActive() || (replayActive && snapshot.firstPersonModHudVisible))
-            ? 1
-            : 0;
-    state.isHideHudActive         = (replayActive && snapshot.wholeHudHidden) ? 1 : 0;
-    state.currentTick             = replayActive ? snapshot.currentTick : 0;
-    state.totalTicks              = replayActive ? snapshot.totalTicks : 0;
-    state.replaySpeed             = replayActive ? static_cast<float>(snapshot.playbackSpeed) : 0.0f;
-    state.replayTimeSeconds       = replayActive ? snapshot.replayTimeSeconds : 0.0;
-    state.followedActorRuntimeId  = replayActive ? static_cast<int64_t>(snapshot.followedActorRuntimeId) : 0;
-    state.recordedPlayerRuntimeId = replayActive ? static_cast<int64_t>(snapshot.recordedPlayerRuntimeId) : 0;
-    state.seekGeneration          = seekGen;
-    if (replayActive && clockHeld) {
-        playback::integration::unpackPartial(partialPacked, state.hasReplayPartial, state.replayPartial);
-        state.replayClockTick = clockTick;
-    }
-
-    std::memcpy(outState, &state, copySize);
-    return true;
+PLAYBACK_API PlaybackApiV1 const* playback_acquire_api(uint32_t requestedVersion) {
+    if (requestedVersion != PLAYBACK_API_VERSION) return nullptr;
+    return &playback::integration::gApiV1;
 }
 
 } // extern "C"

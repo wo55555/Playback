@@ -418,10 +418,12 @@ local function apply_common_target_flags()
 end
 
 local playback_core_files = {
+    "src/playback/core/format/ModDataCodec.cpp",
     "src/playback/core/i18n/I18n.cpp",
     "src/playback/core/ui/GestureRecognizer.cpp",
     "src/playback/core/ui/InputModeTracker.cpp",
     "src/playback/core/ui/SettingsSchema.cpp",
+    "src/playback/integration/ModDataRegistry.cpp",
     "src/playback/ports/PlatformHost.cpp",
     "src/playback/utils/PathUtils.cpp",
     "src/playback/keyframe/CameraKeyframeChange.cpp",
@@ -469,7 +471,7 @@ end
 target("playback_core")
     set_kind("static")
     apply_common_target_flags()
-    add_includedirs("src", {public = true})
+    add_includedirs("include", "src", {public = true})
     on_load(add_nlohmann_json_headers)
     add_files(table.unpack(playback_core_files))
     add_files(active_target.profile)

@@ -9,6 +9,7 @@ struct CompatSessionSnapshot {
     bool     replayActive{false};
     bool     previewing{false};
     bool     paused{false};
+    bool     catchingUp{false};
     bool     firstPersonFollow{false};
     bool     thirdPersonFollow{false};
     bool     firstPersonModHudVisible{false};
@@ -21,7 +22,7 @@ struct CompatSessionSnapshot {
     uint64_t followedActorRuntimeId{0};
 };
 
-// Updates the live replay clock exposed through PlaybackCompatState; jumped marks a seek or restart.
+// Updates the live replay clock exposed through PlaybackState; jumped marks a seek or restart.
 void setCompatReplayClock(int64_t tick, bool jumped) noexcept;
 // Frame fraction in [0, 1] for the active replay clock; empty clears the override.
 void setCompatReplayPartial(std::optional<float> partial) noexcept;

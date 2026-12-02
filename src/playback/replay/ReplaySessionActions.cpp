@@ -1,14 +1,17 @@
 #include "ReplaySessionInternal.h"
 
+#include "playback/CompatApi.h"
 #include "playback/audio/MemorySoundAttenuation.h"
 #include "playback/audio/MemorySoundHooks.h"
 #include "playback/audio/PreviewAudio.h"
+#include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/compat/EntityCompat.h"
+#include "playback/integration/ModDataRegistry.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
@@ -473,6 +476,81 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
         pitch,
         useLegacyMaxDistance,
         isTTS
+    );
+}
+
+void ReplaySession::handleModChannelDict(PlaybackBuffer& data) {
+    auto       entries   = core::format::readModChannelDict(data);
+    bool const fullyRead = (data.mReadPointer == data.getWritePointer());
+    data.mReadPointer    = data.getWritePointer();
+    if (!entries || !fullyRead) {
+        recordDroppedFrames();
+        return;
+    }
+    for (auto& entry : *entries) {
+        uint16_t const id = entry.channelId;
+        mChunkModChannels.insert_or_assign(id, std::move(entry));
+    }
+}
+
+void ReplaySession::handleModStateBaseline(PlaybackBuffer& data) {
+    auto       entries   = core::format::readModStateBaseline(data);
+    bool const fullyRead = (data.mReadPointer == data.getWritePointer());
+    data.mReadPointer    = data.getWritePointer();
+    if (!entries || !fullyRead) {
+        recordDroppedFrames();
+        return;
+    }
+
+    uint32_t const flags = PLAYBACK_RECORD_BASELINE | (isInSeekBulkCatchUp() ? PLAYBACK_RECORD_CATCH_UP : 0u);
+    int64_t const  liveRecordedPlayerId = getRecordedPlayerRuntimeId();
+    int64_t const  localActorId =
+        liveRecordedPlayerId != 0 ? liveRecordedPlayerId : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
+    auto& registry = integration::ModDataRegistry::instance();
+    for (auto const& entry : *entries) {
+        auto const it = mChunkModChannels.find(entry.channelId);
+        if (it == mChunkModChannels.end()) continue;
+        auto const&   channel = it->second;
+        int64_t const actorId = entry.isLocalPlayer ? localActorId : entry.actorRuntimeId;
+        registry.deliverModRecord(
+            channel.name,
+            channel.kind,
+            channel.version,
+            static_cast<int64_t>(mCurrentTick),
+            actorId,
+            flags,
+            entry.payload
+        );
+    }
+}
+
+void ReplaySession::handleModData(PlaybackBuffer& data) {
+    auto       entry     = core::format::readModData(data);
+    bool const fullyRead = (data.mReadPointer == data.getWritePointer());
+    data.mReadPointer    = data.getWritePointer();
+    if (!entry || !fullyRead) {
+        recordDroppedFrames();
+        return;
+    }
+
+    auto const it = mChunkModChannels.find(entry->channelId);
+    if (it == mChunkModChannels.end()) return;
+    auto const& channel = it->second;
+    int64_t     actorId = entry->actorRuntimeId;
+    if (entry->isLocalPlayer) {
+        int64_t const liveRecordedPlayerId = getRecordedPlayerRuntimeId();
+        actorId = liveRecordedPlayerId != 0 ? liveRecordedPlayerId
+                                            : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
+    }
+    uint32_t const flags = isInSeekBulkCatchUp() ? PLAYBACK_RECORD_CATCH_UP : PLAYBACK_RECORD_NONE;
+    integration::ModDataRegistry::instance().deliverModRecord(
+        channel.name,
+        channel.kind,
+        channel.version,
+        static_cast<int64_t>(mCurrentTick),
+        actorId,
+        flags,
+        entry->payload
     );
 }
 

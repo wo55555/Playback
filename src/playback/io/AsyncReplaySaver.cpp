@@ -369,6 +369,35 @@ bool AsyncReplaySaver::writeMemorySounds(std::vector<MemorySoundEvent> sounds) {
     return false;
 }
 
+bool AsyncReplaySaver::writeModData(
+    std::vector<core::format::ModChannelDictEntry> dictEntries,
+    std::vector<core::format::ModDataEntry>        records
+) {
+    if (dictEntries.empty() && records.empty()) return true;
+    try {
+        auto sharedDict    = std::make_shared<std::vector<core::format::ModChannelDictEntry>>(std::move(dictEntries));
+        auto sharedRecords = std::make_shared<std::vector<core::format::ModDataEntry>>(std::move(records));
+
+        return submit([dict = std::move(sharedDict), records = std::move(sharedRecords)](ReplayWriter& writer) {
+            if (!dict->empty()) {
+                writer.startAction(ActionId::ModChannelDict);
+                core::format::writeModChannelDict(writer.mStream, *dict);
+                writer.finishAction(ActionId::ModChannelDict);
+            }
+            for (auto const& entry : *records) {
+                writer.startAction(ActionId::ModData);
+                core::format::writeModData(writer.mStream, entry);
+                writer.finishAction(ActionId::ModData);
+            }
+        });
+    } catch (std::exception const& exception) {
+        recordError("Failed to prepare mod data for writing: " + std::string(exception.what()));
+    } catch (...) {
+        recordError("Failed to prepare mod data for writing: unknown error");
+    }
+    return false;
+}
+
 void AsyncReplaySaver::writePersistentChunks(std::vector<std::string> persistentChunks) {
     if (persistentChunks.empty()) return;
 

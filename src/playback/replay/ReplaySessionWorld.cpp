@@ -4,6 +4,7 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/compat/SdkCompat.h"
+#include "playback/integration/ModDataRegistry.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 
@@ -333,6 +334,8 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     mSkipCurrentSnapshotConfigPackets = !mSnapshotConfigDirty && !mExportForceSnapshotOnSeek
                                      && mAppliedSnapshotConfigReaderIndex
                                      && *mAppliedSnapshotConfigReaderIndex == mReaderIndex;
+    mChunkModChannels.clear();
+    integration::ModDataRegistry::instance().resetReplayChannels();
     reader.handleSnapshot(*this);
     mSkipCurrentSnapshotConfigPackets = false;
     reader.resetToStart();

@@ -698,10 +698,29 @@ def check_game_service_discipline() -> list[str]:
     return errors
 
 
+def check_compat_api_header() -> list[str]:
+    errors: list[str] = []
+    header_path = ROOT / "include" / "playback" / "CompatApi.h"
+    if not header_path.is_file():
+        return ["[compat-abi] missing include/playback/CompatApi.h"]
+
+    cleaned = strip_cpp_comments(header_path.read_text(encoding="utf-8"))
+    if not re.search(r'^\s*#\s*define\s+PLAYBACK_API_VERSION\s+1u\b', cleaned, re.MULTILINE):
+        errors.append("[compat-abi] include/playback/CompatApi.h must define PLAYBACK_API_VERSION 1u")
+    if not re.search(r'\bplayback_acquire_api\s*\(', cleaned):
+        errors.append("[compat-abi] include/playback/CompatApi.h must declare playback_acquire_api")
+    if re.search(r'\bplayback_get_compat_state\b', cleaned):
+        errors.append(
+            "[compat-abi] include/playback/CompatApi.h must not declare legacy playback_get_compat_state"
+        )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
     errors.extend(check_no_legacy_compat_macros())
+    errors.extend(check_compat_api_header())
     errors.extend(check_host_port_discipline())
     errors.extend(check_game_service_discipline())
     errors.extend(check_ui_shell_purity())

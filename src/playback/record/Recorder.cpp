@@ -1,5 +1,6 @@
 ﻿#include "RecorderInternal.h"
 
+#include "playback/CompatApi.h"
 #include "playback/Playback.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/game/Services.h"
@@ -399,7 +400,7 @@ bool Recorder::closeRecording() {
         "Recorded local view samples: rate={} ticks={}/{} samples={}",
         mLocalViewRate,
         mLocalViewTicks,
-        mWrittenTicks,
+        mWrittenTicks.load(std::memory_order_relaxed),
         mLocalViewSamples
     );
     return true;
@@ -416,6 +417,7 @@ std::filesystem::path Recorder::finishSaver() {
     auto saverError = mAsyncReplaySaver->getError();
     mAsyncReplaySaver.reset();
     clearMemorySounds();
+    clearModData();
     mState = State::Idle;
 
     if (saverError || replayPath.empty()) {
@@ -577,7 +579,7 @@ void Recorder::resetStateForNewRecording() {
     }
     mChunkIndex                    = 0;
     mTicksInCurrentChunk           = 0;
-    mWrittenTicks                  = 0;
+    mWrittenTicks.store(0, std::memory_order_release);
     mLongestSnapshotStall          = {};
     mHasOpenChunk                  = false;
     mOpenChunkHasData              = false;
@@ -635,6 +637,7 @@ void Recorder::resetStateForNewRecording() {
         mPendingPortableChunks.clear();
     }
     clearMemorySounds();
+    clearModData();
 }
 
 void Recorder::endTick(bool close) {
@@ -658,11 +661,14 @@ void Recorder::endTick(bool close) {
         if (!localPlayer) {
             discardLocalViewFrames();
             if (!close && mDimensionTransitionPending.load(std::memory_order_acquire)) {
-                if (mHasOpenChunk && (!flushGamePackets() || !flushMemorySounds() || !writeTickBoundary())) return;
+                if (mHasOpenChunk
+                    && (!flushGamePackets() || !flushMemorySounds() || !flushModData() || !writeTickBoundary()))
+                    return;
                 return;
             }
             if (close && mHasOpenChunk) {
-                if (!flushGamePackets() || !flushMemorySounds() || !writeTickBoundary() || !finishCurrentChunk(true))
+                if (!flushGamePackets() || !flushMemorySounds() || !flushModData() || !writeTickBoundary()
+                    || !finishCurrentChunk(true))
                     return;
                 return;
             }
@@ -740,7 +746,8 @@ void Recorder::endTick(bool close) {
             // The local player is already in the new dimension, so flush only the old-dimension packets and close the
             // old chunk without writing new-dimension player/entity/camera samples into its tail.
             discardLocalViewFrames();
-            if (!flushGamePackets() || !flushMemorySounds() || !writeTickBoundary() || !finishCurrentChunk(close)) {
+            if (!flushGamePackets() || !flushMemorySounds() || !flushModData() || !writeTickBoundary()
+                || !finishCurrentChunk(close)) {
                 return;
             }
         } else {
@@ -757,6 +764,10 @@ void Recorder::endTick(bool close) {
                     if (!sound.blob.empty()) mSavedMemorySounds.erase(sound.contentHash);
                 }
                 mPendingMemorySounds.clear();
+            }
+            {
+                std::scoped_lock lock(mModDataMutex);
+                mPendingModRecords.clear();
             }
         }
         {
@@ -844,9 +855,10 @@ void Recorder::endTick(bool close) {
         }
 
         if (captureResult == SnapshotCaptureResult::Success) {
-            if (!writeLocalPlayerState() || !flushGamePackets() || !flushMemorySounds() || !writeEntityMovements()
-                || !writeLocalCameraOffset() || !writeLocalViewSamples() || !writeTickBoundary()
-                || !finishCurrentChunk(false) || !writeSnapshot() || !commitChunkSnapshot(elapsed, barrierWait)) {
+            if (!writeLocalPlayerState() || !flushGamePackets() || !flushMemorySounds() || !flushModData()
+                || !writeEntityMovements() || !writeLocalCameraOffset() || !writeLocalViewSamples()
+                || !writeTickBoundary() || !finishCurrentChunk(false) || !writeSnapshot()
+                || !commitChunkSnapshot(elapsed, barrierWait)) {
                 return;
             }
             return;
@@ -854,7 +866,8 @@ void Recorder::endTick(bool close) {
     }
 
     if (!writeInitialSnapshotIfNeeded() || !writeLocalPlayerState() || !flushGamePackets() || !flushMemorySounds()
-        || !writeEntityMovements() || !writeLocalCameraOffset() || !writeLocalViewSamples() || !writeTickBoundary()) {
+        || !flushModData() || !writeEntityMovements() || !writeLocalCameraOffset() || !writeLocalViewSamples()
+        || !writeTickBoundary()) {
         return;
     }
     if (close && !finishCurrentChunk(true)) return;
@@ -869,7 +882,7 @@ bool Recorder::finishCurrentChunk(bool close) {
     chunkMeta.duration          = mTicksInCurrentChunk;
     chunkMeta.forcePlaySnapshot = mCurrentChunkForcePlaySnapshot;
     mMetadata.chunks.insert_or_assign(chunkName, chunkMeta);
-    mMetadata.totalTicks = mWrittenTicks;
+    mMetadata.totalTicks = mWrittenTicks.load(std::memory_order_acquire);
 
     if (!mAsyncReplaySaver) {
         failRecording("Replay saver is not initialized while finishing a replay chunk");
@@ -975,6 +988,115 @@ void Recorder::recordMemorySound(
     mPendingMemorySounds.push_back(std::move(event));
 }
 
+bool Recorder::flushModData() {
+    if (!mAsyncReplaySaver) {
+        failRecording("Replay saver is not initialized while writing mod data");
+        return false;
+    }
+
+    std::vector<core::format::ModChannelDictEntry> pendingDict;
+    std::vector<core::format::ModDataEntry>        pendingData;
+    {
+        std::scoped_lock lock(mModDataMutex);
+        if (mPendingModRecords.empty()) return true;
+        std::vector<PendingModRecord> pending;
+        pending.swap(mPendingModRecords);
+
+        pendingData.reserve(pending.size());
+        for (auto& rec : pending) {
+            uint16_t channelId = 0;
+            if (auto const it = mChunkModChannelIds.find(rec.channel); it != mChunkModChannelIds.end()) {
+                channelId = it->second;
+            } else {
+                if (mChunkModChannelIds.size() >= core::format::MaxModChannelDictEntries
+                    || mNextChunkModChannelId == 0) {
+                    continue;
+                }
+                channelId = mNextChunkModChannelId++;
+                mChunkModChannelIds.emplace(rec.channel, channelId);
+                pendingDict.push_back(
+                    core::format::ModChannelDictEntry{
+                        channelId,
+                        static_cast<uint8_t>(rec.channel.kind),
+                        rec.channel.version,
+                        rec.channel.name
+                    }
+                );
+            }
+
+            core::format::ModDataEntry entry;
+            entry.channelId      = channelId;
+            entry.isLocalPlayer  = rec.isLocalPlayer;
+            entry.actorRuntimeId = rec.actorRuntimeId;
+            entry.payload        = std::move(rec.payload);
+            pendingData.push_back(std::move(entry));
+        }
+        if (pendingDict.empty() && pendingData.empty()) return true;
+    }
+
+    if (mAsyncReplaySaver->writeModData(std::move(pendingDict), std::move(pendingData))) return true;
+
+    auto error = mAsyncReplaySaver->getError();
+    failRecording(error.value_or("Unable to queue mod data"));
+    return false;
+}
+
+void Recorder::clearModData() {
+    std::scoped_lock lock(mModDataMutex);
+    mModStateBaselines.clear();
+    mChunkModChannelIds.clear();
+    mNextChunkModChannelId = 1;
+    mPendingModRecords.clear();
+}
+
+bool Recorder::recordModData(
+    std::string_view         name,
+    uint32_t                 kind,
+    uint32_t                 version,
+    int64_t                  actorRuntimeId,
+    std::span<uint8_t const> payload
+) {
+    if (mState.load(std::memory_order_acquire) != State::Recording) return false;
+    if (name.empty() || name.size() > core::format::MaxModChannelNameLength) return false;
+    if (kind > core::format::MaxModChannelKind) return false;
+    if (payload.size() > core::format::MaxModDataPayloadSize) return false;
+
+    bool    isLocalPlayer = false;
+    int64_t storedActorId = actorRuntimeId;
+    if (actorRuntimeId != 0) {
+        auto  clientInstance = playback::game::clientInstance();
+        auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
+        if (localPlayer && actorRuntimeId == static_cast<int64_t>(localPlayer->getRuntimeID().rawID)) {
+            isLocalPlayer = true;
+            storedActorId = 0;
+        }
+    }
+
+    constexpr size_t MaxPendingModDataPerTick = 8192;
+
+    std::scoped_lock lock(mModDataMutex);
+    if (mState.load(std::memory_order_acquire) != State::Recording) return false;
+
+    if (kind == PLAYBACK_CHANNEL_STATE) {
+        ModStateBaselineKey   baselineKey{std::string(name), isLocalPlayer, storedActorId};
+        ModStateBaselineValue baselineValue{version, std::vector<uint8_t>(payload.begin(), payload.end())};
+        mModStateBaselines.insert_or_assign(std::move(baselineKey), std::move(baselineValue));
+        if (!mHasOpenChunk) {
+            return true;
+        }
+    }
+
+    if (mPendingModRecords.size() >= MaxPendingModDataPerTick) return false;
+
+    PendingModRecord rec;
+    rec.channel        = ModChannelKey{std::string(name), kind, version};
+    rec.isLocalPlayer  = isLocalPlayer;
+    rec.actorRuntimeId = storedActorId;
+    rec.payload.assign(payload.begin(), payload.end());
+    mPendingModRecords.push_back(std::move(rec));
+    return true;
+}
+
 void Recorder::failRecording(std::string_view reason) { cancelRecording(reason); }
 
 void Recorder::cancelRecording(std::string_view reason) {
@@ -1025,6 +1147,8 @@ void Recorder::abortRecording() {
         mPendingPortableChunks.clear();
     }
     clearMemorySounds();
+    clearModData();
+    mWrittenTicks.store(0, std::memory_order_release);
 }
 
 } // namespace playback::record

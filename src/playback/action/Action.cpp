@@ -38,13 +38,19 @@ std::string_view actionIdName(ActionId id) noexcept {
         return "persistent_item_update";
     case ActionId::MemorySound:
         return "memory_sound";
+    case ActionId::ModChannelDict:
+        return "mod_channel_dict";
+    case ActionId::ModStateBaseline:
+        return "mod_state_baseline";
+    case ActionId::ModData:
+        return "mod_data";
     }
     return "unknown";
 }
 
 bool isValidActionId(uint8_t raw) noexcept {
     return raw >= static_cast<uint8_t>(ActionId::NextTick)
-        && raw <= static_cast<uint8_t>(ActionId::MemorySound);
+        && raw <= static_cast<uint8_t>(ActionId::ModData);
 }
 
 void dispatchAction(ActionId id, replay::ReplaySession& session, io::PlaybackBuffer& data) {
@@ -90,6 +96,15 @@ void dispatchAction(ActionId id, replay::ReplaySession& session, io::PlaybackBuf
         return;
     case ActionId::MemorySound:
         session.handleMemorySound(data);
+        return;
+    case ActionId::ModChannelDict:
+        session.handleModChannelDict(data);
+        return;
+    case ActionId::ModStateBaseline:
+        session.handleModStateBaseline(data);
+        return;
+    case ActionId::ModData:
+        session.handleModData(data);
         return;
     }
     throw std::runtime_error(std::format("Unknown action id: {}", static_cast<uint8_t>(id)));
