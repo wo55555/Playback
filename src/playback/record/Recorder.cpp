@@ -110,6 +110,7 @@
 #include "mc/world/level/BlockPalette.h"
 #include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/Weather.h"
 #include "mc/world/level/block/BedrockBlockNames.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/chunk/ChunkSource.h"
@@ -2122,23 +2123,36 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         spawn.mSpawnBlockPos      = spawnPosition;
         appendEntityPacket(*spawnPacket);
 
-        auto appendWeatherEvent = [&appendEntityPacket](SharedTypes::Legacy::LevelEvent event) {
+        float rainLevel      = levelData.mRainLevel;
+        float lightningLevel = levelData.mLightningLevel;
+        if (auto const& currentDimension = finalPlayer->getDimension();
+            currentDimension.mHasWeather && currentDimension.mWeather.get() != nullptr) {
+            auto const& weather = *currentDimension.mWeather;
+            rainLevel           = weather.mTargetRainLevel;
+            lightningLevel      = weather.mTargetLightningLevel;
+        }
+        auto encodeWeatherLevel = [](float level) {
+            return std::clamp(static_cast<int>(std::lround(std::clamp(level, 0.0f, 1.0f) * 65535.0f)), 1, 65535);
+        };
+        auto appendWeatherEvent = [&appendEntityPacket](SharedTypes::Legacy::LevelEvent event, int data) {
             auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::LevelEvent);
             if (!packet) return false;
             auto& weather    = static_cast<LevelEventPacket&>(*packet);
             weather.mEventId = static_cast<int>(event);
             weather.mPos     = Vec3{};
-            weather.mData    = 0;
+            weather.mData    = data;
             appendEntityPacket(*packet);
             return true;
         };
         if (!appendWeatherEvent(
-                levelData.mRainLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartRaining
-                                            : SharedTypes::Legacy::LevelEvent::StopRaining
+                rainLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartRaining
+                                 : SharedTypes::Legacy::LevelEvent::StopRaining,
+                rainLevel > 0.0f ? encodeWeatherLevel(rainLevel) : 0
             )
             || !appendWeatherEvent(
-                levelData.mLightningLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartThunderstorm
-                                                 : SharedTypes::Legacy::LevelEvent::StopThunderstorm
+                lightningLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartThunderstorm
+                                      : SharedTypes::Legacy::LevelEvent::StopThunderstorm,
+                lightningLevel > 0.0f ? encodeWeatherLevel(lightningLevel) : 0
             )) {
             mSnapshotFailure = "Unable to create snapshot weather packets";
             return SnapshotCaptureResult::Failed;
