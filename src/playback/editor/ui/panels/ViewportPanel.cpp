@@ -273,7 +273,9 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
     };
 
     auto&                                                  session    = replay::ReplaySession::getInstance();
-    auto const                                             sampleTime = ctx.cameraProjection->sampleTime;
+    // Entities are drawn at the entity render time, which the projection doesn't carry outside the timeline camera.
+    auto sampleTime = session.getEntityRenderSampleTime();
+    if (!sampleTime) sampleTime = ctx.cameraProjection->sampleTime;
     std::optional<replay::ReplaySession::ReplayEntityInfo> best;
     double                                                 bestDepth = std::numeric_limits<double>::max();
     for (auto entity : session.replayEntities()) {
@@ -596,6 +598,8 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     };
     std::string cameraLabel = "playback.refactorEditor.viewport.freeCamera"_tr();
     char const* cameraIcon  = ICON_CAMERA;
+    // The camera the chip names; the dropdown checks the same one.
+    state::editing::model::CameraEntity const* chipCamera = activeCamera;
     if (activeCamera) {
         cameraLabel = activeCamera->name;
         auto const activeMode =
@@ -609,6 +613,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
                                                      : "playback.refactorEditor.viewport.followSubject"_tr(subject);
         cameraIcon         = state.followThirdPerson ? ICON_USER : ICON_EYE;
     } else if (selectedCamera && !state.previewFreeView) {
+        chipCamera  = selectedCamera;
         cameraLabel = selectedCamera->name;
         if (!selectedCamera->keysByTick.empty()) {
             auto const upper = selectedCamera->keysByTick.upper_bound(state.currentTick);
@@ -712,7 +717,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         if (ImGui::MenuItem(
                 "playback.refactorEditor.viewport.freeCamera"_tr().c_str(),
                 nullptr,
-                !selectedCamera && !following
+                !chipCamera && !following
             )) {
             ctx.selection.clear();
             ctx.submitAction({EditorActionType::ClearPreviewCamera});
@@ -720,7 +725,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         if (project && !project->cameras.empty()) ImGui::Separator();
         if (project) {
             for (auto const& camera : project->cameras) {
-                bool const        current = !following && selectedCamera && selectedCamera->id == camera.id;
+                bool const        current = !following && chipCamera && chipCamera->id == camera.id;
                 std::string const label   = camera.name + "##cam-" + camera.id;
                 if (ImGui::MenuItem(label.c_str(), nullptr, current)) {
                     ctx.selection.select(state::editing::model::SelectedCamera{camera.id});
@@ -884,15 +889,16 @@ void ViewportPanel::drawCompositionGuides(ImDrawList* drawList) const {
 }
 
 void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const {
-    // The timeline sample when the preview draws one, otherwise the pose the frame was drawn with.
+    // The timeline sample when the preview draws one, otherwise the pose the frame was drawn with. The view-projection
+    // comes first: the renderer pose keeps the camera's FOV field, not the projection the frame used.
     std::optional<keyframe::CameraRenderState> drawn;
     if (auto const& timeline = ctx.state.cameraTimeline; timeline && !ctx.state.followingRecordedPlayer) {
         visuals::ReplaySampleTime const time{std::max(0, ctx.state.currentTick), 1};
         if (auto const sample = timeline->sample(time)) drawn = sample->state;
     }
-    if (!drawn) drawn = graphics::currentRendererCameraState();
     if (!drawn && ctx.cameraProjection)
         drawn = entity_menu::poseFromViewProjection(ctx.cameraProjection->viewProjection);
+    if (!drawn) drawn = graphics::currentRendererCameraState();
     if (!drawn) return;
 
     auto const& pose = *drawn;
