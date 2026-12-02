@@ -220,6 +220,10 @@ AttributeInstance const* findActorAttributeInstance(Actor& actor, Attribute cons
 
 SerializedSkinRef createTrustedDefaultSkin() { return SerializedSkinRef::createTrustedDefaultSerializedSkin(); }
 
+ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette) {
+    return ItemStack::fromDescriptor(descriptor, palette, true);
+}
+
 void forEachBlocksJsonResource(ClientInstance& client, std::function<void(std::string const&)> const& onContent) {
     client.getResourcePackManager().iteratePacks([&](PackInstance const& pack) {
         std::string content;

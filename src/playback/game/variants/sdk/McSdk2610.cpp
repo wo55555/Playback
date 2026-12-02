@@ -244,6 +244,10 @@ SerializedSkinRef createTrustedDefaultSkin() {
     return skin;
 }
 
+ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette) {
+    return ItemStack::fromDescriptor(descriptor, palette, true);
+}
+
 void forEachBlocksJsonResource(ClientInstance& client, std::function<void(std::string const&)> const& onContent) {
     client.getResourcePackRepository().forEachPack([&](ResourcePack const& pack) {
         std::string content;

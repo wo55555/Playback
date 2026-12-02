@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mc/world/actor/player/SerializedSkinRef.h"
+#include "mc/world/item/ItemStack.h"
 
 #include <cstddef>
 #include <functional>
@@ -11,12 +12,14 @@ class Actor;
 class Attribute;
 class AttributeInstance;
 class BlockComponentDescription;
+class BlockPalette;
 class BlockType;
 class BlockTypeRegistry;
 class ClientInstance;
 class GameRules;
 class IPacketHandlerDispatcher;
 class Level;
+class NetworkItemStackDescriptor;
 class Packet;
 class ResourcePack;
 class ResourcePackRepository;
@@ -54,6 +57,10 @@ void finalizeCachePackRemoval(ResourcePackRepository& repo);
 
 // Trusted default serialized skin construction.
 [[nodiscard]] SerializedSkinRef createTrustedDefaultSkin();
+
+// Constructs an ItemStack from a NetworkItemStackDescriptor (ItemStack::fromDescriptor on 26.10-26.50,
+// NetworkItemStackDescriptor::getItemStack symbol binding on 26.60).
+[[nodiscard]] ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette);
 
 // Resource pack blocks.json enumeration (PackManager::iteratePacks on 26.20+, Repository::forEachPack on 26.10).
 void forEachBlocksJsonResource(ClientInstance& client, std::function<void(std::string const&)> const& onContent);

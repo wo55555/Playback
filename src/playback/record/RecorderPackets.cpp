@@ -2,6 +2,7 @@
 
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
+#include "playback/game/compat/SdkCompat.h"
 #include "playback/packet/PacketLifecycle.h"
 
 #include "mc/client/game/ClientInstance.h"
@@ -344,7 +345,7 @@ bool referencesRecordedPlayer(
 }
 
 ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette) {
-    return ItemStack::fromDescriptor(descriptor, palette, true);
+    return game::compat::itemFromDescriptor(descriptor, palette);
 }
 
 void saveItemNbt(ItemStack const& item, SaveContext const& saveContext, bool& outWasNonEmpty, std::string& outNbt) {

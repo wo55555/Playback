@@ -94,7 +94,7 @@ namespace {
 SerializedSkinRef createTrustedDefaultSkin() { return game::compat::createTrustedDefaultSkin(); }
 
 ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette) {
-    return ItemStack::fromDescriptor(descriptor, palette, true);
+    return game::compat::itemFromDescriptor(descriptor, palette);
 }
 
 template <class MapPktT = ClientboundMapItemDataPacket>

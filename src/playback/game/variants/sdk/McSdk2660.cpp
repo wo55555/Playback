@@ -182,6 +182,14 @@ AttributeInstance const* findActorAttributeInstance(Actor& actor, Attribute cons
 
 SerializedSkinRef createTrustedDefaultSkin() { return SerializedSkinRef::createTrustedDefaultSerializedSkin(); }
 
+ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette) {
+    static auto const getItemStack =
+        game::sym::resolveMember<ItemStack (NetworkItemStackDescriptor::*)(BlockPalette const&) const>(
+            game::sym::keys::NetworkItemStackDescriptorGetItemStack
+        );
+    return getItemStack ? (descriptor.*getItemStack)(palette) : ItemStack{};
+}
+
 void forEachBlocksJsonResource(ClientInstance& client, std::function<void(std::string const&)> const& onContent) {
     client.getResourcePackManager().iteratePacks([&](PackInstance const& pack) {
         std::string content;

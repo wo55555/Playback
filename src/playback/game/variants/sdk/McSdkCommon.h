@@ -40,6 +40,8 @@
 #include "mc/world/attribute/AttributeInstanceConstRef.h"
 #include "mc/world/attribute/AttributeInstanceRef.h"
 #include "mc/world/attribute/BaseAttributeMap.h"
+#include "mc/world/item/ItemStack.h"
+#include "mc/world/item/NetworkItemStackDescriptor.h"
 #include "mc/world/level/BlockPalette.h"
 #include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/Level.h"
