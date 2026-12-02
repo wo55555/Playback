@@ -296,7 +296,8 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
         drawList->AddText({x, textY}, theme::kTextDim, shown.c_str());
         if (shown.size() != subtitle.size() && ImGui::IsWindowHovered()
             && ImGui::IsMouseHoveringRect({x, textY}, {textRight, textY + fontSize})) {
-            ImGui::SetTooltip("%.*s", static_cast<int>(subtitle.size()), subtitle.data());
+            // ImGui's own tooltip window can land behind the panel windows, so use the editor's tooltip.
+            widgets::hoverTooltip(std::string(subtitle).c_str());
         }
     }
     drawList->PopClipRect();
