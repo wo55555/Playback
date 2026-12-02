@@ -1,12 +1,6 @@
 #include "GuiScaleHooks.h"
 
-#include "playback/generated/SdkExports.h"
-
-#if !PLAYBACK_SDK_HAS_MC_GAME_SET_UI_SIZE_AND_SCALE
-
-#include "ll/api/memory/Hook.h"
-
-#include "mc/client/gui/GuiData.h"
+#include "playback/game/variants/screen/ScreenHooksVariant.h"
 
 #include <atomic>
 #include <chrono>
@@ -27,29 +21,25 @@ int64_t nowMs() {
         .count();
 }
 
-LL_TYPE_INSTANCE_HOOK(
-    PlaybackForcedGuiScaleHook,
-    ll::memory::HookPriority::Lowest,
-    GuiData,
-    &GuiData::calculateGuiScale,
-    float,
-    ::Vec2 const&                  totalScreenSize,
-    ::Vec2 const&                  safeZone,
-    ::cg::math::Rect<float> const& clientViewportModifiers
-) {
+float consumeForcedGuiScale() {
     float const forced = gForcedGuiScale.exchange(0.0f);
     if (forced > 0.0f && nowMs() <= gForcedGuiScaleExpiryMs.load(std::memory_order_relaxed)) return forced;
-    return origin(totalScreenSize, safeZone, clientViewportModifiers);
+    return 0.0f;
 }
 
 bool installHook() {
-    if (PlaybackForcedGuiScaleHook::hook() != 0) return false;
+    game::variants::setConsumeForcedGuiScaleCallback(&consumeForcedGuiScale);
+    if (!game::variants::installGuiScaleHook()) {
+        game::variants::setConsumeForcedGuiScaleCallback(nullptr);
+        return false;
+    }
     gHookInstalled.store(true, std::memory_order_release);
     return true;
 }
 
 bool removeHook() {
-    if (!PlaybackForcedGuiScaleHook::unhook()) return false;
+    if (!game::variants::uninstallGuiScaleHook()) return false;
+    game::variants::setConsumeForcedGuiScaleCallback(nullptr);
     clearForcedGuiScale();
     gHookInstalled.store(false, std::memory_order_release);
     return true;
@@ -58,12 +48,14 @@ bool removeHook() {
 } // namespace
 
 bool hookGuiScale(bool enable) {
+    if (!game::variants::supportsGuiScaleHook()) return true;
     if (enable == gHookInstalled.load(std::memory_order_acquire)) return true;
     if (enable) return installHook();
     return removeHook();
 }
 
 void forceGuiScale(float scale) {
+    if (!game::variants::supportsGuiScaleHook()) return;
     if (!(scale > 0.0f)) {
         clearForcedGuiScale();
         return;
@@ -73,20 +65,9 @@ void forceGuiScale(float scale) {
 }
 
 void clearForcedGuiScale() {
+    if (!game::variants::supportsGuiScaleHook()) return;
     gForcedGuiScale.store(0.0f, std::memory_order_release);
     gForcedGuiScaleExpiryMs.store(0, std::memory_order_relaxed);
 }
 
 } // namespace playback::exporting
-
-#else
-
-namespace playback::exporting {
-
-bool hookGuiScale(bool) { return true; }
-void forceGuiScale(float) {}
-void clearForcedGuiScale() {}
-
-} // namespace playback::exporting
-
-#endif

@@ -2,8 +2,6 @@
 
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
-#include "playback/game/sym/GameSymbols.h"
-#include "playback/generated/SdkExports.h"
 #include "playback/packet/PacketLifecycle.h"
 
 #include "mc/client/game/ClientInstance.h"
@@ -346,15 +344,7 @@ bool referencesRecordedPlayer(
 }
 
 ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette) {
-#if PLAYBACK_SDK_HAS_MC_ITEM_STACK_FROM_DESCRIPTOR
     return ItemStack::fromDescriptor(descriptor, palette, true);
-#else
-    static auto const getItemStack =
-        game::sym::resolveMember<ItemStack (NetworkItemStackDescriptor::*)(BlockPalette const&) const>(
-            game::sym::keys::NetworkItemStackDescriptorGetItemStack
-        );
-    return getItemStack ? (descriptor.*getItemStack)(palette) : ItemStack{};
-#endif
 }
 
 void saveItemNbt(ItemStack const& item, SaveContext const& saveContext, bool& outWasNonEmpty, std::string& outNbt) {

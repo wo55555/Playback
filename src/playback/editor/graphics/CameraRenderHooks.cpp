@@ -3,7 +3,7 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/RenderCompat.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/variants/client/ClientHooksVariant.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
@@ -24,9 +24,6 @@
 #include "mc/deps/minecraft_camera/components/RenderCameraComponent.h"
 #include "mc/deps/minecraft_renderer/objects/ViewRenderObject.h"
 #include "mc/deps/renderer/Camera.h"
-#if !PLAYBACK_SDK_HAS_MC_LEVEL_RENDERER_FOV_NO_GAMEPLAY
-#include "mc/deps/vanilla_camera/CameraAPI.h"
-#endif
 #include "mc/external/bgfx/Context.h"
 #include "mc/world/actor/player/Player.h"
 
@@ -739,44 +736,14 @@ LL_TYPE_INSTANCE_HOOK(
     return gParkedObserverCamera && observerStillParked() ? gParkedObserverCamera->fov : native;
 }
 
-#if PLAYBACK_SDK_HAS_MC_LEVEL_RENDERER_FOV_NO_GAMEPLAY
-LL_TYPE_INSTANCE_HOOK(
-    ReplayCameraFovWithoutGameplayHook,
-    ll::memory::HookPriority::Lowest,
-    LevelRendererPlayer,
-    &LevelRendererPlayer::getFovWithoutGameplay,
-    float
-) {
-    float const native = origin();
+std::optional<float> resolveOverrideFovDegrees() {
     if (gFollowCamera) return gFollowCamera->fov;
     auto const context = keyframe::currentCameraTimelineRenderContext();
     if (context && context->sample && finite(context->sample->state)) return context->sample->state.fov;
     if (gPausedFov && observerStillParked()) return *gPausedFov;
-    return gParkedObserverCamera && observerStillParked() ? gParkedObserverCamera->fov : native;
+    if (gParkedObserverCamera && observerStillParked()) return gParkedObserverCamera->fov;
+    return std::nullopt;
 }
-#else
-// 26.40+ inlined getFovWithoutGameplay into CameraAPI::$tryGetFOV, which reports radians rather than degrees.
-LL_TYPE_INSTANCE_HOOK(
-    ReplayCameraFovWithoutGameplayHook,
-    ll::memory::HookPriority::Lowest,
-    ::CameraAPI,
-    &::CameraAPI::$tryGetFOV,
-    ::std::optional<float>
-) {
-    auto const native = origin();
-    if (!native) return native;
-    if (gFollowCamera) return ::std::optional<float>{gFollowCamera->fov * RadiansPerDegree};
-    auto const context = keyframe::currentCameraTimelineRenderContext();
-    if (context && context->sample && finite(context->sample->state)) {
-        return ::std::optional<float>{context->sample->state.fov * RadiansPerDegree};
-    }
-    if (gPausedFov && observerStillParked()) return ::std::optional<float>{*gPausedFov * RadiansPerDegree};
-    if (gParkedObserverCamera && observerStillParked()) {
-        return ::std::optional<float>{gParkedObserverCamera->fov * RadiansPerDegree};
-    }
-    return native;
-}
-#endif
 
 LL_TYPE_INSTANCE_HOOK(
     ReplayCameraSetupHook,
@@ -834,67 +801,50 @@ LL_TYPE_INSTANCE_HOOK(
     }
 }
 
-#if PLAYBACK_SDK_HAS_MC_VIEW_RENDER_OBJECT_MOVE
-LL_TYPE_INSTANCE_HOOK(
-    ReplayCameraViewRenderObjectHook,
-    ll::memory::HookPriority::Lowest,
-    LevelRendererPlayer,
-    &LevelRendererPlayer::createViewRenderObject,
-    ::ViewRenderObject,
-    ::ScreenContext& screenContext,
-    ::SubClientId    clientSubId
-) {
-#else
-// ViewRenderObject has no available move constructor on 26.60+, so pass the caller's return slot straight through.
-LL_TYPE_INSTANCE_HOOK(
-    ReplayCameraViewRenderObjectHook,
-    ll::memory::HookPriority::Lowest,
-    LevelRendererPlayer,
-    ll::memory::unchecked(&LevelRendererPlayer::createViewRenderObject),
-    ::ViewRenderObject*,
-    ::ViewRenderObject* renderObject,
-    ::ScreenContext&    screenContext,
-    ::SubClientId       clientSubId
-) {
-#endif
-    auto callOrigin = [&]() -> decltype(auto) {
-#if PLAYBACK_SDK_HAS_MC_VIEW_RENDER_OBJECT_MOVE
-        return origin(screenContext, clientSubId);
-#else
-        return origin(renderObject, screenContext, clientSubId);
-#endif
+struct PendingViewRenderObject {
+    enum class Mode {
+        Passthrough,
+        NonExport,
+        Export,
     };
+    Mode                                        mode{Mode::Passthrough};
+    keyframe::CameraTimelineRenderContextHandle context;
+    ::glm::vec3                                 position{};
+    CameraBasis                                 basis{};
+    bool                                        rolled{};
+};
+
+thread_local std::vector<PendingViewRenderObject> gPendingViewRenderObjects;
+
+void beforeCreateViewRenderObject(LevelRendererPlayer& level) {
     auto const context = keyframe::currentCameraTimelineRenderContext();
     if (!context || context->source != keyframe::CameraTimelineSource::Export) {
         if (gFollowCamera) applyFollowCameraEcs(*gFollowCamera);
-        auto result = callOrigin();
-        if (gFollowCamera) (void)applyFollowCameraEcs(*gFollowCamera);
-        // Without a timeline camera the vanilla observer owns the view, so publish it here.
-        if (!context && keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
-            auto client = playback::game::clientInstance();
-            publishRenderCameraProjection(
-                static_cast<LevelRendererPlayer*>(this)->mWorldSpaceCamera.get(),
-                client ? &client->getCamera() : nullptr,
-                std::nullopt
-            );
-        }
-        return result;
+        gPendingViewRenderObjects.push_back(PendingViewRenderObject{
+            PendingViewRenderObject::Mode::NonExport,
+            context,
+        });
+        return;
     }
     if (!context->sample) {
         logMissingSample(*context);
-        return callOrigin();
+        gPendingViewRenderObjects.push_back(PendingViewRenderObject{PendingViewRenderObject::Mode::Passthrough});
+        return;
     }
 
     auto const& sample = *context->sample;
-    if (!finite(sample.state)) return callOrigin();
+    if (!finite(sample.state)) {
+        gPendingViewRenderObjects.push_back(PendingViewRenderObject{PendingViewRenderObject::Mode::Passthrough});
+        return;
+    }
 
     auto const position = ::glm::vec3{sample.state.x, sample.state.y, sample.state.z};
     auto const basis    = basisFromState(sample.state);
     if (!finite(position) || !finite(basis.right) || !finite(basis.up) || !finite(basis.forward)) {
-        return callOrigin();
+        gPendingViewRenderObjects.push_back(PendingViewRenderObject{PendingViewRenderObject::Mode::Passthrough});
+        return;
     }
 
-    auto& level        = *static_cast<LevelRendererPlayer*>(this);
     auto& worldCamera  = level.mWorldSpaceCamera.get();
     auto  client       = playback::game::clientInstance();
     auto* clientCamera = client ? &client->getCamera() : nullptr;
@@ -906,12 +856,47 @@ LL_TYPE_INSTANCE_HOOK(
         writeLevelCameraPose(level, position, basis);
     }
 
-    auto result = callOrigin();
-#if PLAYBACK_SDK_HAS_MC_VIEW_RENDER_OBJECT_MOVE
-    auto& view = result.mViewData.get();
-#else
-    auto& view = result->mViewData.get();
-#endif
+    gPendingViewRenderObjects.push_back(PendingViewRenderObject{
+        PendingViewRenderObject::Mode::Export,
+        context,
+        position,
+        basis,
+        rolled,
+    });
+}
+
+void afterCreateViewRenderObject(LevelRendererPlayer& level, ::ViewRenderObject* viewRenderObject) {
+    if (gPendingViewRenderObjects.empty()) return;
+    auto pending = std::move(gPendingViewRenderObjects.back());
+    gPendingViewRenderObjects.pop_back();
+
+    if (pending.mode == PendingViewRenderObject::Mode::Passthrough) return;
+
+    if (pending.mode == PendingViewRenderObject::Mode::NonExport) {
+        if (gFollowCamera) (void)applyFollowCameraEcs(*gFollowCamera);
+        // Without a timeline camera the vanilla observer owns the view, so publish it here.
+        if (!pending.context && keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
+            auto client = playback::game::clientInstance();
+            publishRenderCameraProjection(
+                level.mWorldSpaceCamera.get(),
+                client ? &client->getCamera() : nullptr,
+                std::nullopt
+            );
+        }
+        return;
+    }
+
+    if (!viewRenderObject || !pending.context || !pending.context->sample) return;
+
+    auto const& context      = pending.context;
+    auto const& sample       = *context->sample;
+    auto const& position     = pending.position;
+    auto const& basis        = pending.basis;
+    bool const  rolled       = pending.rolled;
+    auto&       worldCamera  = level.mWorldSpaceCamera.get();
+    auto        client       = playback::game::clientInstance();
+    auto*       clientCamera = client ? &client->getCamera() : nullptr;
+    auto&       view         = viewRenderObject->mViewData.get();
 
     (void)applyCameraEcs(*context);
     if (rolled) {
@@ -959,7 +944,6 @@ LL_TYPE_INSTANCE_HOOK(
             context->frameIndex
         );
     }
-    return result;
 }
 
 } // namespace
@@ -990,11 +974,13 @@ bool hookCameraRender(bool enable) {
         }
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
         setPreviewSubjectHidden(false);
-        if (state.finalView && ReplayCameraViewRenderObjectHook::unhook()) state.finalView = false;
+        if (state.finalView && game::variants::hookViewRenderObject(false)) state.finalView = false;
+        if (!state.finalView) game::variants::setViewRenderObjectCallbacks({});
         if (state.setupCamera && ReplayCameraSetupHook::unhook()) state.setupCamera = false;
-        if (state.fovWithoutGameplay && ReplayCameraFovWithoutGameplayHook::unhook()) {
+        if (state.fovWithoutGameplay && game::variants::hookFovWithoutGameplay(false)) {
             state.fovWithoutGameplay = false;
         }
+        if (!state.fovWithoutGameplay) game::variants::setFovWithoutGameplayOverrideCallback(nullptr);
         if (state.fov && ReplayCameraFovHook::unhook()) state.fov = false;
         if (state.submitFrame && ReplayCameraSubmitFrameHook::unhook()) state.submitFrame = false;
         if (state.frameScope && ReplayCameraFrameScopeHook::unhook()) state.frameScope = false;
@@ -1017,10 +1003,17 @@ bool hookCameraRender(bool enable) {
     if (!state.submitFrame) state.submitFrame = ReplayCameraSubmitFrameHook::hook() == 0;
     if (!state.fov) state.fov = ReplayCameraFovHook::hook() == 0;
     if (!state.fovWithoutGameplay) {
-        state.fovWithoutGameplay = ReplayCameraFovWithoutGameplayHook::hook() == 0;
+        game::variants::setFovWithoutGameplayOverrideCallback(&resolveOverrideFovDegrees);
+        state.fovWithoutGameplay = game::variants::hookFovWithoutGameplay(true);
     }
     if (!state.setupCamera) state.setupCamera = ReplayCameraSetupHook::hook() == 0;
-    if (!state.finalView) state.finalView = ReplayCameraViewRenderObjectHook::hook() == 0;
+    if (!state.finalView) {
+        game::variants::setViewRenderObjectCallbacks({
+            &beforeCreateViewRenderObject,
+            &afterCreateViewRenderObject,
+        });
+        state.finalView = game::variants::hookViewRenderObject(true);
+    }
 
     bool const installed = state.frameScope && state.submitFrame && state.fov && state.fovWithoutGameplay
                         && state.setupCamera && state.finalView;

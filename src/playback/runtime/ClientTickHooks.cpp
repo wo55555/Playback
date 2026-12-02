@@ -9,7 +9,7 @@
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/game/compat/ClientLevelCompat.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/variants/client/ClientHooksVariant.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/record/Recorder.h"
@@ -200,38 +200,10 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
     advanceWindowClose();
 }
 
-#if PLAYBACK_SDK_HAS_MC_CLIENT_UPDATE_2ARG
-LL_TYPE_INSTANCE_HOOK(
-    PlaybackClientUpdateHook,
-    ll::memory::HookPriority::Normal,
-    ClientInstance,
-    &ClientInstance::$update,
-    bool,
-    bool isInitFinished,
-    bool allowGameUpdate
-) {
+void beforeClientUpdate() {
     editor::tickReplayExportBeforeClientUpdate();
     exporting::grantPendingOfflineReplayTick();
-    auto result = origin(isInitFinished, allowGameUpdate);
-    finishClientUpdate(*this, isInitFinished);
-    return result;
 }
-#else
-LL_TYPE_INSTANCE_HOOK(
-    PlaybackClientUpdateHook,
-    ll::memory::HookPriority::Normal,
-    ClientInstance,
-    &ClientInstance::$update,
-    bool,
-    bool isInitFinished
-) {
-    editor::tickReplayExportBeforeClientUpdate();
-    exporting::grantPendingOfflineReplayTick();
-    auto result = origin(isInitFinished);
-    finishClientUpdate(*this, isInitFinished);
-    return result;
-}
-#endif
 
 LL_TYPE_INSTANCE_HOOK(
     PlaybackClientLevelTickHook,
@@ -296,7 +268,11 @@ bool hookClientTick(bool enable) {
     auto allInstalled  = [&] { return state.update && state.levelTick && state.serverSubTick; };
     auto noneInstalled = [&] { return !state.update && !state.levelTick && !state.serverSubTick; };
     auto installAll    = [&] {
-        if (!state.update) state.update = PlaybackClientUpdateHook::hook() == 0;
+        game::variants::setClientUpdateCallbacks({
+            &beforeClientUpdate,
+            &finishClientUpdate,
+        });
+        if (!state.update) state.update = game::variants::hookClientUpdate(true);
         if (!state.update) return false;
         if (!state.levelTick) state.levelTick = PlaybackClientLevelTickHook::hook() == 0;
         if (!state.levelTick) return false;
@@ -306,7 +282,8 @@ bool hookClientTick(bool enable) {
     auto removeAll = [&] {
         if (state.serverSubTick && PlaybackServerLevelSubTickHook::unhook()) state.serverSubTick = false;
         if (state.levelTick && PlaybackClientLevelTickHook::unhook()) state.levelTick = false;
-        if (state.update && PlaybackClientUpdateHook::unhook()) state.update = false;
+        if (state.update && game::variants::hookClientUpdate(false)) state.update = false;
+        if (!state.update) game::variants::setClientUpdateCallbacks({});
         return noneInstalled();
     };
 

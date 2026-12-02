@@ -1,7 +1,5 @@
 ﻿#include "PlaybackSetEquipmentPacket.h"
 
-#include "playback/generated/SdkExports.h"
-
 #include "mc/network/MinecraftPacketIds.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/Packet.h"
@@ -16,10 +14,6 @@
 
 #include <stdexcept>
 #include <utility>
-
-#if !PLAYBACK_SDK_HAS_MC_NET_ITEM_DESC_ASSIGN
-NetworkItemStackDescriptor& NetworkItemStackDescriptor::operator=(class NetworkItemStackDescriptor const&) = default;
-#endif
 
 namespace playback::packet {
 

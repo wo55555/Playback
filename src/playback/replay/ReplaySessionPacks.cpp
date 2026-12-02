@@ -2,7 +2,7 @@
 
 #include "playback/game/Services.h"
 #include "playback/game/compat/PackCompat.h"
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/game/compat/SdkCompat.h"
 #include "playback/io/ReplayResourcePacks.h"
 
 #include "mc/client/game/ClientInstance.h"
@@ -23,9 +23,6 @@
 #include "mc/network/packet/StartGamePacket.h"
 #include "mc/resources/IResourcePackRepository.h"
 #include "mc/resources/MinEngineVersion.h"
-#if PLAYBACK_SDK_HAS_MC_PACK_MANAGER_ITERATE_PACKS
-#include "mc/resources/PackInstance.h"
-#endif
 #include "mc/resources/ResourcePack.h"
 #include "mc/resources/ResourcePackManager.h"
 #include "mc/world/item/registry/ItemRegistryManager.h"
@@ -33,20 +30,8 @@
 #include "mc/world/level/BlockPalette.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/block/Block.h"
-#include "mc/world/level/block/BlockRenderLayer.h"
 #include "mc/world/level/block/BlockType.h"
-#include "mc/world/level/block/TintMethod.h"
 #include "mc/world/level/block/components/BlockComponentDescription.h"
-#include "mc/world/level/block/components/BlockComponentStorageFinalizer.h"
-#include "mc/world/level/block/components/BlockGeometryDescription.h"
-#include "mc/world/level/block/components/BlockMaterialInstance.h"
-#include "mc/world/level/block/components/BlockMaterialInstancesDescription.h"
-#if !PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS
-#include "mc/world/level/block/components/BlockRendererDescription.h"
-#include "mc/world/level/block/components/BlockRendererName.h"
-#include "mc/world/level/block/components/BlockTransformationComponent.h"
-#endif
-#include "mc/world/level/block/components/BlockTypeComponentStorageFinalizer.h"
 #include "mc/world/level/block/definition/BlockComponentGroupDescription.h"
 #include "mc/world/level/block/definition/BlockDefinition.h"
 #include "mc/world/level/block/definition/BlockDefinitionGroup.h"
@@ -115,7 +100,7 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
     if (serializedInfo) {
         try {
             info = std::static_pointer_cast<ResourcePacksInfoPacket>(decodePacket(*serializedInfo));
-            if (!game::compat::packsInfoPayloadOf(*info).mResourcePacks->empty()) mReplayHasServerResourcePacks = true;
+            if (!game::compat::resourcePacksOf(*info).empty()) mReplayHasServerResourcePacks = true;
         } catch (std::exception const& exception) {
             if (!isCrossVersionMode()) throw;
             getLogger().warn(
@@ -158,8 +143,7 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
         repository.addCachedResourcePacks(&keys);
         // Packs embedded in the replay take over from the local download cache; old replays keep using the cache.
         try {
-            mMountedReplayPacks =
-                io::packs::mountReplayPacks(repository, game::compat::packsInfoPayloadOf(*info), mReplayFilePath);
+            mMountedReplayPacks = io::packs::mountReplayPacks(repository, *info, mReplayFilePath);
         } catch (std::exception const& exception) {
             getLogger().warn("Unable to mount embedded resource packs, using the local cache: {}", exception.what());
         }
@@ -396,23 +380,15 @@ void ReplaySession::applyRecordedBlockRegistry() {
             definitions->initializeBlockFromDefinition(*definition, *level);
         }
 
-#if PLAYBACK_SDK_HAS_MC_BLOCK_SETUP_DIRECT_ACCESS
-        registry.setupDirectAccessBlocks();
-#endif
+        game::compat::setupDirectAccessBlocksIfSupported(registry);
         registry.finalizeBlockComponentStorage();
 
-#if PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS
-        auto& palette = level->getBlockPalette();
-        palette.initFromBlockDefinitions();
-        palette.cacheBlockComponentData();
+        std::vector<std::string> propertyNames;
+        propertyNames.reserve(properties.size());
         for (auto const& property : properties) {
-            auto blockType = registry.lookupByName(HashedString{propertyName(property)}, false);
-            if (!blockType) continue;
-            for (auto const& permutation : *blockType->mBlockPermutations) {
-                if (permutation) permutation->cacheComponentData();
-            }
+            propertyNames.push_back(propertyName(property));
         }
-#endif
+        game::compat::rebuildBlockPaletteFromDefinitions(*level, registry, propertyNames);
 
         getLogger().debug(
             "Registered {} recorded custom block types (geometry={}, visuals={})",
@@ -516,44 +492,11 @@ size_t ReplaySession::injectRecordedBlockMaterialComponents(std::vector<Recorded
                 }
             }
         };
-#if PLAYBACK_SDK_HAS_MC_PACK_MANAGER_ITERATE_PACKS
-        client->getResourcePackManager().iteratePacks([&](PackInstance const& pack) {
-            std::string content;
-            if (pack.getResource(Core::Path{"blocks.json"}, content)) collectLegacyTextures(content);
-        });
-#else
-        client->getResourcePackRepository().forEachPack([&](ResourcePack const& pack) {
-            std::string content;
-            if (pack.getResource(Core::Path{"blocks.json"}, content, 0)) collectLegacyTextures(content);
-        });
-#endif
+        game::compat::forEachBlocksJsonResource(*client, collectLegacyTextures);
     }
 
-#if !PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS
-    // Geometry-less blocks would fall back to BlockGraphics here, so legacy cubes get full_block geometry.
-    alignas(16) std::array<std::byte, 512> fullBlockGeometryStorage{};
-    auto& fullBlockGeometry = *reinterpret_cast<BlockGeometryDescription*>(fullBlockGeometryStorage.data());
-    HashedString const                               noCullingName;
-    std::variant<bool, std::set<HashedString>> const uvLock{false};
-    BlockRendererDescription const                   renderer{
-        BlockRendererName::Default,
-        Vec3{},
-        BlockTransformationComponent::RotationType{0, 0, 0, Vec3{0.5f}},
-        Vec3::ONE()
-    };
-    fullBlockGeometry.$ctor(
-        BlockGeometryDescription::FULL_BLOCK_GEO_NAME(),
-        noCullingName,
-        BlockGeometryDescription::CULLING_SHAPE_DEFAULT(),
-        BlockGeometryDescription::CULLING_LAYER_UNDEFINED(),
-        uvLock,
-        renderer,
-        false
-    );
-#endif
-
-    size_t modernInjected = 0;
-    size_t legacyInjected = 0;
+    std::vector<game::compat::BlockVisualInjectItem> items;
+    items.reserve(properties.size());
     for (auto const& property : properties) {
         auto const& name = [](auto const& prop) -> std::string const& {
             if constexpr (requires { prop.mName; }) {
@@ -572,87 +515,22 @@ size_t ReplaySession::injectRecordedBlockMaterialComponents(std::vector<Recorded
 
         auto blockType = registry.lookupByName(HashedString{name}, false);
         if (!blockType) continue;
-        auto& type = const_cast<BlockType&>(*blockType);
-
-        // Init layer only: the engine's rendering pass skips blocks whose Rendering layer is already marked.
-#if PLAYBACK_SDK_HAS_MC_BLOCK_COMPONENT_INIT_CONTEXT
-        auto inject = [&type](BlockComponentDescription const& description) {
-            auto initialize = [&](BlockComponentStorage& storage) {
-                struct {
-                    BlockComponentStorage* storage;
-                    BlockType*             blockType;
-                } layout{&storage, &type};
-                static_assert(sizeof(layout) == sizeof(BlockComponentDescription::InitializationContext));
-                description.initializeComponent(
-                    *reinterpret_cast<BlockComponentDescription::InitializationContext*>(&layout)
-                );
-            };
-
-            type.mComponents->mAllowComponentReplacement = true;
-            initialize(*type.mComponents);
-            BlockTypeComponentStorageFinalizer{}.finalizeComponentData(type);
-
-            for (auto const& permutation : *type.mBlockPermutations) {
-                if (!permutation) continue;
-                permutation->mComponents->mAllowComponentReplacement = true;
-                initialize(*permutation->mComponents);
-                BlockComponentStorageFinalizer{}.finalizeComponentData(*permutation);
-            }
-        };
-
-        if (materialDescription) {
-            if (geometryDescription) inject(*geometryDescription);
-            inject(*materialDescription);
-            ++modernInjected;
-            continue;
-        }
-#else
-        auto inject = [&type](auto const& description) {
-            type.mComponents->mAllowComponentReplacement = true;
-            description.$initializeComponent(*type.mComponents);
-            BlockTypeComponentStorageFinalizer{}.finalizeComponentData(type);
-
-            for (auto const& permutation : *type.mBlockPermutations) {
-                if (!permutation) continue;
-                permutation->mComponents->mAllowComponentReplacement = true;
-                description.$initializeComponent(*permutation->mComponents);
-                BlockComponentStorageFinalizer{}.finalizeComponentData(*permutation);
-            }
-        };
-
-        if (materialDescription) {
-            if (geometryDescription) inject(*reinterpret_cast<BlockGeometryDescription const*>(geometryDescription));
-            inject(*reinterpret_cast<BlockMaterialInstancesDescription const*>(materialDescription));
-            ++modernInjected;
-            continue;
-        }
-#endif
 
         auto const legacy = legacyTextures.find(name);
-        if (legacy == legacyTextures.end()) continue;
+        if (!materialDescription && legacy == legacyTextures.end()) continue;
 
-        BlockMaterialInstancesDescription const material{
-            legacy->second,
-            BlockRenderLayer::RenderlayerOpaque,
-            1.0f,
-            true,
-            TintMethod::None,
-            false,
-            false,
-            false,
-            false
-        };
-#if !PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS
-        inject(fullBlockGeometry);
-#endif
-        inject(material);
-        ++legacyInjected;
+        items.push_back(game::compat::BlockVisualInjectItem{
+            &const_cast<BlockType&>(*blockType),
+            materialDescription,
+            geometryDescription,
+            legacy != legacyTextures.end() ? &legacy->second : nullptr,
+        });
     }
-#if !PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS
-    fullBlockGeometry.$dtor();
-#endif
-    getLogger().debug("Injected recorded block visuals: material={} legacy={}", modernInjected, legacyInjected);
-    return modernInjected + legacyInjected;
+
+    // Init layer only: the engine's rendering pass skips blocks whose Rendering layer is already marked.
+    auto const counts = game::compat::injectBlockVisualComponents(items);
+    getLogger().debug("Injected recorded block visuals: material={} legacy={}", counts.modern, counts.legacy);
+    return counts.modern + counts.legacy;
 }
 
 void ReplaySession::releaseReplayResourcePacks() {

@@ -1,8 +1,5 @@
 #pragma once
 
-#include "playback/game/compat/PackCompatFwd.h"
-#include "playback/generated/SdkExports.h"
-
 #include "mc/deps/core/file/PathBuffer.h"
 #include "mc/deps/core/resource/ResourceLocation.h"
 #include "mc/network/packet/PacksInfoData.h"
@@ -34,28 +31,22 @@ template <class PackT = ResourcePack>
     return location.getFullPath().value;
 }
 
-[[nodiscard]] inline auto const& resourcePacksOf(ResourcePacksInfoPacket const& packet) {
-#if PLAYBACK_SDK_HAS_MC_RESOURCE_PACKS_INFO_MDATA
-    return *packet.mData->mResourcePacks;
-#else
-    return *packet.mResourcePacks;
-#endif
+template <class PacketT = ResourcePacksInfoPacket>
+[[nodiscard]] inline auto const& resourcePacksOf(PacketT const& packet) {
+    if constexpr (requires { packet.mData; }) {
+        return *packet.mData->mResourcePacks;
+    } else {
+        return *packet.mResourcePacks;
+    }
 }
 
-[[nodiscard]] inline PacksInfoPayloadT const& packsInfoPayloadOf(ResourcePacksInfoPacket const& packet) {
-#if PLAYBACK_SDK_HAS_MC_RESOURCE_PACKS_INFO_MDATA
-    return *packet.mData;
-#else
-    return packet;
-#endif
-}
-
-[[nodiscard]] inline auto collectPacksInfoKeys(ResourcePacksInfoPacket const& packet) {
-#if PLAYBACK_SDK_HAS_MC_RESOURCE_PACKS_INFO_MDATA
-    return packet.mData->collectKeys();
-#else
-    return packet.toPacksInfoData().collectKeys();
-#endif
+template <class PacketT = ResourcePacksInfoPacket>
+[[nodiscard]] inline auto collectPacksInfoKeys(PacketT const& packet) {
+    if constexpr (requires { packet.mData; }) {
+        return packet.mData->collectKeys();
+    } else {
+        return packet.toPacksInfoData().collectKeys();
+    }
 }
 
 } // namespace playback::game::compat

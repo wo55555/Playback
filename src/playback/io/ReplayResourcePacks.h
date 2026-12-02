@@ -1,6 +1,5 @@
 ﻿#pragma once
 
-#include "playback/game/compat/PackCompatFwd.h"
 #include "playback/io/AsyncReplaySaver.h"
 
 #include <condition_variable>
@@ -16,6 +15,7 @@
 struct zip;
 
 class IResourcePackRepository;
+class ResourcePacksInfoPacket;
 
 namespace playback::io::packs {
 
@@ -98,9 +98,9 @@ private:
 // Client thread, after addCachedResourcePacks: mounts the embedded packs, plus local cache copies of announced packs
 // the replay lacks, as the only cache pack source. Returns nullopt when the replay embeds no packs.
 [[nodiscard]] std::optional<std::filesystem::path> mountReplayPacks(
-    IResourcePackRepository&               repository,
-    game::compat::PacksInfoPayloadT const& info,
-    std::filesystem::path const&           replayFile
+    IResourcePackRepository&       repository,
+    ResourcePacksInfoPacket const& info,
+    std::filesystem::path const&   replayFile
 );
 
 // Keeps the extraction in the cache for the next load of the same replay, or deletes it.

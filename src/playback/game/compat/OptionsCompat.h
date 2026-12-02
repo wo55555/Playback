@@ -1,20 +1,22 @@
 #pragma once
 
-#include "playback/generated/SdkExports.h"
+class ClientInstance;
 
-#if PLAYBACK_SDK_HAS_MC_OPTION_REGISTRY_FULL
-#include "mc/client/options/IOptionRegistry.h"
 namespace playback::game::compat {
-using OptionsType = IOptionRegistry;
-}
-#elif __has_include("mc/client/options/IOptionRegistry.h")
-#include "mc-external/IOptionRegistry.h"
-namespace playback::game::compat {
-using OptionsType = IOptionRegistry;
-}
-#else
-#include "mc/client/options/IOptions.h"
-namespace playback::game::compat {
-using OptionsType = IOptions;
-}
-#endif
+
+struct EcoModeOptionState {
+    bool available{};
+    bool enabled{};
+};
+
+[[nodiscard]] bool isViewBobbingEnabled(ClientInstance const& client);
+
+void forceFirstPersonViewPerspective(ClientInstance& client);
+
+void wrapOptionsHideHud(ClientInstance& client, bool (*shouldForceHideHud)());
+void unwrapOptionsHideHud();
+
+[[nodiscard]] EcoModeOptionState queryEcoModeOption(ClientInstance& client);
+[[nodiscard]] bool               setEcoModeOption(ClientInstance& client, bool enabled);
+
+} // namespace playback::game::compat

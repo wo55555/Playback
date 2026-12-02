@@ -3,6 +3,7 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
+#include "playback/game/compat/SdkCompat.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -94,12 +95,7 @@ bool isHudAttribute(HashedString const& name) {
 }
 
 bool isValidAttributeInstance(AttributeInstance const* ptr) {
-    if (!ptr) return false;
-#if PLAYBACK_SDK_HAS_MC_BASE_ATTR_INVALID_INSTANCE
-    return ptr != &BaseAttributeMap::mInvalidInstance();
-#else
-    return true;
-#endif
+    return game::compat::isValidAttributeInstance(ptr);
 }
 
 void updateAttributeValue(
@@ -113,8 +109,7 @@ void updateAttributeValue(
 void forceFirstPersonCamera() {
     auto client = playback::game::clientInstance();
     if (!client) return;
-    auto& options = client->getOptions();
-    if (options.getPlayerViewPerspective() != 0) options.setPlayerViewPerspective(0);
+    game::compat::forceFirstPersonViewPerspective(*client);
 }
 
 } // namespace detail
@@ -160,15 +155,8 @@ float entityEyeHeight(Actor const& actor) {
 }
 
 std::optional<FollowedHudMirror::SavedAttribute> readHudAttribute(Actor& actor, Attribute const& attribute) {
-#if PLAYBACK_SDK_HAS_MC_BASE_ATTR_INVALID_INSTANCE
-    auto const  instance = actor.getAttribute(attribute);
-    auto const* value    = instance.mPtr;
-    if (!isValidAttributeInstance(value)) return std::nullopt;
-#else
-    auto const  instance = actor.getAttributes()->getMutableInstance(attribute);
-    auto const* value    = instance.mPtr;
+    auto const* value = game::compat::findActorAttributeInstance(actor, attribute);
     if (!value) return std::nullopt;
-#endif
     return FollowedHudMirror::SavedAttribute{
         *attribute.mName,
         value->mCurrentValue,

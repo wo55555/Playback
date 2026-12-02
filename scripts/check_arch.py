@@ -23,8 +23,24 @@ FORBIDDEN_CORE_INCLUDES = re.compile(
     re.IGNORECASE,
 )
 
-FORBIDDEN_PROFILE_MACRO = re.compile(r'\bPLAYBACK_MC_CODE\b')
-FORBIDDEN_STRATEGY_MACRO = re.compile(r'\bPLAYBACK_STRATEGY_')
+FORBIDDEN_LEGACY_COMPAT_PATTERNS = (
+    (
+        re.compile(r'\bPLAYBACK_STRATEGY_'),
+        "PLAYBACK_STRATEGY_* macros are forbidden; use per-target variants under src/playback/game/variants/",
+    ),
+    (
+        re.compile(r'\bPLAYBACK_SDK_HAS_'),
+        "PLAYBACK_SDK_HAS_* macros are forbidden; use per-target variants under src/playback/game/variants/",
+    ),
+    (
+        re.compile(r'playback/generated/SdkExports\.h'),
+        "playback/generated/SdkExports.h is removed; use per-target variants under src/playback/game/variants/",
+    ),
+    (
+        re.compile(r'\bPLAYBACK_MC_CODE\b'),
+        "PLAYBACK_MC_CODE is forbidden in src/playback/ (zero version conditionals); use TargetProfile or per-target variants",
+    ),
+)
 FORBIDDEN_LL_I18N_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/i18n/I18n\.h[>"]')
 DIRECT_MOD_LOGGER_CALL = re.compile(r'getSelf\(\)\.getLogger\(\)')
 FORBIDDEN_ANDROID_IN_WINDOWS = re.compile(r'^\s*#\s*include\s*[<"](jni\.h|android/)', re.IGNORECASE)
@@ -68,6 +84,11 @@ REQUIRED_VARIANT_KEYS = (
     "attachable_abi",
     "sound_hook",
     "chunk_hook",
+    "mc_sdk",
+    "hand_hooks",
+    "audio_hooks",
+    "screen_hooks",
+    "client_hooks",
 )
 
 
@@ -87,30 +108,7 @@ def check_core_purity() -> list[str]:
     return errors
 
 
-def check_version_macro_spread() -> list[str]:
-    errors: list[str] = []
-    src_root = ROOT / "src" / "playback"
-    allowed_prefixes = (
-        "src/playback/profiles/",
-        "src/playback/game/compat/",
-        "src/playback/game/sym/",
-        "src/playback/game/field/",
-    )
-    for file_path in sorted(src_root.rglob("*")):
-        if file_path.suffix not in (".h", ".hpp", ".cpp"):
-            continue
-        rel = file_path.relative_to(ROOT).as_posix()
-        if rel.startswith(allowed_prefixes):
-            continue
-        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
-            if FORBIDDEN_PROFILE_MACRO.search(line):
-                errors.append(
-                    f"[version-macro] {rel}:{lineno}: PLAYBACK_MC_CODE is restricted to profiles/ and game/compat/"
-                )
-    return errors
-
-
-def check_no_strategy_macros() -> list[str]:
+def check_no_legacy_compat_macros() -> list[str]:
     errors: list[str] = []
     src_root = ROOT / "src" / "playback"
     if not src_root.exists():
@@ -119,12 +117,13 @@ def check_no_strategy_macros() -> list[str]:
         if file_path.suffix not in (".h", ".hpp", ".cpp"):
             continue
         rel = file_path.relative_to(ROOT).as_posix()
-        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
-            if FORBIDDEN_STRATEGY_MACRO.search(line):
-                errors.append(
-                    f"[strategy-macro] {rel}:{lineno}: PLAYBACK_STRATEGY_* macros are forbidden; "
-                    f"use per-target variants under src/playback/game/variants/: {line.strip()}"
-                )
+        cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            for pattern, message in FORBIDDEN_LEGACY_COMPAT_PATTERNS:
+                if pattern.search(line):
+                    errors.append(
+                        f"[legacy-compat-macro] {rel}:{lineno}: {message}: {line.strip()}"
+                    )
     return errors
 
 
@@ -702,8 +701,7 @@ def check_game_service_discipline() -> list[str]:
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
-    errors.extend(check_version_macro_spread())
-    errors.extend(check_no_strategy_macros())
+    errors.extend(check_no_legacy_compat_macros())
     errors.extend(check_host_port_discipline())
     errors.extend(check_game_service_discipline())
     errors.extend(check_ui_shell_purity())

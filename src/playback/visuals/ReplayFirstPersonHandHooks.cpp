@@ -6,7 +6,7 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/game/compat/OptionsCompat.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/variants/hand/HandHooksVariant.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
@@ -184,7 +184,7 @@ void syncRenderer(ItemInHandRenderer& renderer, Player& subject) {
 // The game's view-bobbing setting; the hand bob follows it like the native first-person view does.
 bool viewBobbingEnabled() {
     auto client = playback::game::clientInstance();
-    return client && client->getOptions().getBobView();
+    return client && playback::game::compat::isViewBobbingEnabled(*client);
 }
 
 float wrapDegrees(float degrees) {
@@ -474,19 +474,6 @@ private:
     ItemStack mSavedOffhand;
 };
 
-#if PLAYBACK_SDK_HAS_MC_IN_GAME_SHOW_HAND
-LL_TYPE_INSTANCE_HOOK(
-    HandShowHook,
-    ll::memory::HookPriority::High,
-    InGamePlayScreen,
-    &InGamePlayScreen::_showHand,
-    bool
-) {
-    auto const shown = origin();
-    return shown || subjectPlayer() != nullptr;
-}
-#endif
-
 LL_TYPE_INSTANCE_HOOK(
     HandItemInHandHook,
     ll::memory::HookPriority::High,
@@ -573,155 +560,53 @@ private:
     bool    mSavedUpdateBonesAndEffects{};
 };
 
-#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_FP_3ARG
-LL_TYPE_INSTANCE_HOOK(
-    HandRenderFirstPersonHook,
-    ll::memory::HookPriority::High,
-    ItemInHandRenderer,
-    &ItemInHandRenderer::renderFirstPerson,
-    void,
+bool hasSubjectPlayer() { return subjectPlayer() != nullptr; }
+
+void withRenderFirstPerson(
+    ItemInHandRenderer&     renderer,
     BaseActorRenderContext& context,
-    Matrix const&           prevProj,
-    ItemContextFlags        itemFlags
+    bool                    guardObserverHandRenderer,
+    void (*invokeOrigin)(void*),
+    void* userData
 ) {
     auto* subject = subjectPlayer();
     if (!subject) {
-        origin(context, prevProj, itemFlags);
+        invokeOrigin(userData);
         return;
     }
     if (subjectSleepSuppressesHand()) return;
-    syncRenderer(*this, *subject);
+    syncRenderer(renderer, *subject);
     ScopedHandPass pass(*subject);
     if (auto* observer = context.mClientInstance.getLocalPlayer()) {
-#if !PLAYBACK_SDK_HAS_MC_HAND_RENDER_ATTACHABLES
-        ScopedObserverHandRenderer rendererGuard(context, *observer, subject);
-#endif
+        if (guardObserverHandRenderer) {
+            ScopedObserverHandRenderer rendererGuard(context, *observer, subject);
+            ScopedObserverOnScreen     onScreenGuard(*observer);
+            invokeOrigin(userData);
+            return;
+        }
         ScopedObserverOnScreen onScreenGuard(*observer);
-        origin(context, prevProj, itemFlags);
+        invokeOrigin(userData);
         return;
     }
-    origin(context, prevProj, itemFlags);
+    invokeOrigin(userData);
 }
-#else
-LL_TYPE_INSTANCE_HOOK(
-    HandRenderFirstPersonHook,
-    ll::memory::HookPriority::High,
-    ItemInHandRenderer,
-    &ItemInHandRenderer::renderFirstPerson,
-    void,
-    BaseActorRenderContext& context,
-    ItemContextFlags        itemFlags
-) {
-    auto* subject = subjectPlayer();
-    if (!subject) {
-        origin(context, itemFlags);
-        return;
-    }
-    if (subjectSleepSuppressesHand()) return;
-    syncRenderer(*this, *subject);
-    ScopedHandPass pass(*subject);
-    if (auto* observer = context.mClientInstance.getLocalPlayer()) {
-#if !PLAYBACK_SDK_HAS_MC_HAND_RENDER_ATTACHABLES
-        ScopedObserverHandRenderer rendererGuard(context, *observer, subject);
-#endif
-        ScopedObserverOnScreen onScreenGuard(*observer);
-        origin(context, itemFlags);
-        return;
-    }
-    origin(context, itemFlags);
-}
-#endif
 
-#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_ATTACHABLES
-LL_TYPE_INSTANCE_HOOK(
-    HandHandsHook,
-    ll::memory::HookPriority::High,
-    ItemInHandRenderer,
-    &ItemInHandRenderer::_renderFirstPersonHandsAndAttachables,
-    void,
-    BaseActorRenderContext& context,
-    Player&                 player
-) {
-    auto&                      target = handPlayer(player);
-    ScopedObserverHandRenderer rendererGuard(context, target, subjectPlayer());
-    origin(context, target);
-}
-#endif
-
-#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_MAINHAND_ITEM
-LL_TYPE_INSTANCE_HOOK(
-    HandMainHandHook,
-    ll::memory::HookPriority::High,
-    ItemInHandRenderer,
-    &ItemInHandRenderer::_renderItemInMainHand,
-    void,
+void withObserverHandRenderer(
     BaseActorRenderContext& context,
     Player&                 player,
-    float                   inverseArmHeight,
-    float                   attackValue,
-    float                   unknown
+    void (*invokeOrigin)(void*),
+    void* userData
 ) {
-    origin(context, handPlayer(player), inverseArmHeight, attackValue, unknown);
+    ScopedObserverHandRenderer rendererGuard(context, player, subjectPlayer());
+    invokeOrigin(userData);
 }
 
-LL_TYPE_INSTANCE_HOOK(
-    HandOffhandHook,
-    ll::memory::HookPriority::High,
-    ItemInHandRenderer,
-    &ItemInHandRenderer::_renderItemInOffhand,
-    void,
-    BaseActorRenderContext& context,
-    Player&                 player,
-    float                   a,
-    float                   b,
-    float                   c
-) {
-    origin(context, handPlayer(player), a, b, c);
-}
-
-LL_TYPE_INSTANCE_HOOK(
-    HandShouldRenderOffhandHook,
-    ll::memory::HookPriority::High,
-    ItemInHandRenderer,
-    &ItemInHandRenderer::_shouldRenderOffhandItem,
-    bool,
-    Player& player
-) {
-    return origin(handPlayer(player));
-}
-
-LL_TYPE_INSTANCE_HOOK(
-    HandMainhandItemHook,
-    ll::memory::HookPriority::High,
-    ItemInHandRenderer,
-    &ItemInHandRenderer::renderMainhandItem,
-    void,
-    BaseActorRenderContext& context,
-    Player&                 player,
-    ItemContextFlags        itemFlags
-) {
-    origin(context, handPlayer(player), itemFlags);
-}
-#endif
-
-#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_OFFHAND_ITEM
-LL_TYPE_INSTANCE_HOOK(
-    HandOffhandItemHook,
-    ll::memory::HookPriority::High,
-    ItemInHandRenderer,
-    &ItemInHandRenderer::renderOffhandItem,
-    void,
-    BaseActorRenderContext& context,
-    Player&                 player,
-    ItemContextFlags        itemFlags
-) {
-    auto& target = handPlayer(player);
-#if !PLAYBACK_SDK_HAS_MC_HAND_RENDER_ATTACHABLES
-    ScopedObserverHandRenderer rendererGuard(context, target, subjectPlayer());
-#endif
-    origin(context, target, itemFlags);
-}
-#endif
+constexpr game::variants::HandHookCallbacks kHandHookCallbacks{
+    &hasSubjectPlayer,
+    &handPlayer,
+    &withRenderFirstPerson,
+    &withObserverHandRenderer,
+};
 
 LL_TYPE_INSTANCE_HOOK(
     HandMiniMapHook,
@@ -1164,40 +1049,27 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
     if (enable) {
         if (installed) return;
         gHeights.reset();
-        hooks = game::HookGroup{
-#if PLAYBACK_SDK_HAS_MC_IN_GAME_SHOW_HAND
-            game::makeHookSlot<HandShowHook>("showHand"),
-#endif
+        game::variants::setHandHookCallbacks(&kHandHookCallbacks);
+        std::vector<game::HookSlot> slots{
             game::makeHookSlot<HandGameTypeHook>("gameType"),
             game::makeHookSlot<HandItemInHandHook>("itemInHand"),
-            game::makeHookSlot<HandRenderFirstPersonHook>("renderFirstPerson"),
-#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_ATTACHABLES
-            game::makeHookSlot<HandHandsHook>("hands"),
-#endif
-#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_MAINHAND_ITEM
-            game::makeHookSlot<HandMainHandHook>("mainHand"),
-            game::makeHookSlot<HandOffhandHook>("offhand"),
-            game::makeHookSlot<HandShouldRenderOffhandHook>("shouldRenderOffhand"),
-            game::makeHookSlot<HandMainhandItemHook>("mainhandItem"),
-#endif
-#if PLAYBACK_SDK_HAS_MC_HAND_RENDER_OFFHAND_ITEM
-            game::makeHookSlot<HandOffhandItemHook>("offhandItem"),
-#endif
-            game::makeHookSlot<HandMiniMapHook>("miniMap"),
-            game::makeHookSlot<OverlayRenderLevelPrepHook>("overlayRenderLevelPrep"),
-            game::makeHookSlot<OverlayShouldRenderFirstPersonObjectsHook>("overlayShouldRenderFpObjects"),
-            game::makeHookSlot<CameraTargetHook>("cameraTarget"),
-            game::makeHookSlot<BobViewHook>("bobView"),
-            game::makeHookSlot<PortalDataHook>("portalData"),
-            game::makeHookSlot<TransparentOverlayHook>("transparentOverlay"),
-            game::makeHookSlot<OverlayOnFireHook>("onFire"),
-            game::makeHookSlot<PlayerIsScopingHook>("isScoping"),
-            game::makeHookSlot<SleepVignetteHook>("sleepVignette"),
-            game::makeHookSlot<TogglePerspectiveHook>("togglePerspective"),
         };
+        game::variants::appendHandHookSlots(slots);
+        slots.push_back(game::makeHookSlot<HandMiniMapHook>("miniMap"));
+        slots.push_back(game::makeHookSlot<OverlayRenderLevelPrepHook>("overlayRenderLevelPrep"));
+        slots.push_back(game::makeHookSlot<OverlayShouldRenderFirstPersonObjectsHook>("overlayShouldRenderFpObjects"));
+        slots.push_back(game::makeHookSlot<CameraTargetHook>("cameraTarget"));
+        slots.push_back(game::makeHookSlot<BobViewHook>("bobView"));
+        slots.push_back(game::makeHookSlot<PortalDataHook>("portalData"));
+        slots.push_back(game::makeHookSlot<TransparentOverlayHook>("transparentOverlay"));
+        slots.push_back(game::makeHookSlot<OverlayOnFireHook>("onFire"));
+        slots.push_back(game::makeHookSlot<PlayerIsScopingHook>("isScoping"));
+        slots.push_back(game::makeHookSlot<SleepVignetteHook>("sleepVignette"));
+        slots.push_back(game::makeHookSlot<TogglePerspectiveHook>("togglePerspective"));
         if (profiles::activeTargetProfile().quirks.inBlockOverlayInlined) {
-            hooks.add<OverlayEyeSampleHook>("eyeSample");
+            slots.push_back(game::makeHookSlot<OverlayEyeSampleHook>("eyeSample"));
         }
+        hooks               = game::HookGroup{std::move(slots)};
         auto const begin    = std::chrono::steady_clock::now();
         bool const complete = hooks.installAll("Replay first-person hand hooks");
         installed           = true;
@@ -1214,6 +1086,7 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
     if (!installed || owners != 0) return;
     hooks.uninstall();
     hooks = game::HookGroup{};
+    game::variants::setHandHookCallbacks(nullptr);
     gHeights.reset();
     installed = false;
 }

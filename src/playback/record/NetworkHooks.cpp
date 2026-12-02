@@ -2,8 +2,7 @@
 #include "Recorder.h"
 
 #include "playback/game/Services.h"
-#include "playback/game/compat/AbiCompat.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/compat/SdkCompat.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/record/ChunkMutationBarrier.h"
@@ -210,16 +209,16 @@ void dispatchPacket(
         }
     };
     if (auto& replaySession = ReplaySession::getInstance(); replaySession.isIsolatingReplayWorld()) {
-#if !PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-        if (packet->getId() == MinecraftPacketIds::CorrectPlayerMovePredictionPacket
-            && !replaySession.isInjectingPacket(packet.get())) {
-            return;
+        if (game::compat::shouldFilterMovePacketsInDispatcher()) {
+            if (packet->getId() == MinecraftPacketIds::CorrectPlayerMovePredictionPacket
+                && !replaySession.isInjectingPacket(packet.get())) {
+                return;
+            }
+            if (packet->getId() == MinecraftPacketIds::MovePlayer && replaySession.hasJoinedReplayWorld()
+                && !replaySession.isDimensionTransitionPending() && !replaySession.isInjectingPacket(packet.get())) {
+                return;
+            }
         }
-        if (packet->getId() == MinecraftPacketIds::MovePlayer && replaySession.hasJoinedReplayWorld()
-            && !replaySession.isDimensionTransitionPending() && !replaySession.isInjectingPacket(packet.get())) {
-            return;
-        }
-#endif
         // Post-join integrated-server custom runtime packets are dropped so loaded mods cannot alter the replay world,
         // while keeping LeviLamina's own registration handshake intact.
         if (packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket
@@ -272,115 +271,20 @@ void unwrapDispatchers() {
     packetDispatchers().unwrapAll(*slotIndex, &dispatchPacket);
 }
 
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-// Highest priority runs outer to mod packet-read hooks so custom runtime packets get wrapped cleanly.
-LL_TYPE_INSTANCE_HOOK(
-    PlaybackPacketReadHook,
-    ll::memory::HookPriority::Highest,
-    Packet,
-    &Packet::readNoHeader,
-    Bedrock::Result<void>,
-    ReadOnlyBinaryStream&        stream,
-    cereal::ReflectionCtx const& reflectionCtx,
-    SubClientId const&           subId
-) {
-    wrapDispatcher(mHandler);
-    auto const begin  = stream.mReadPointer;
-    auto       result = origin(stream, reflectionCtx, subId);
-    if (result) {
-        gReadPacket.packet = this;
-        gReadPacket.bytes.assign(stream.mView.data() + begin, stream.mReadPointer - begin);
-    } else {
-        gReadPacket.packet = nullptr;
-        gReadPacket.bytes.clear();
-    }
-    return result;
-}
-#else
-// The client reads each received packet through Packet::read(ReadOnlyBinaryStream&, cereal::ReflectionCtx const&),
-// then dispatches it on the same thread. `MemberSret` abstracts the `sret` ABI difference between MSVC x64 and
-// Itanium/AAPCS64.
-using PacketReadSret = playback::game::compat::MemberSret<
-    Bedrock::Result<void>,
-    Packet,
-    ReadOnlyBinaryStream&,
-    cereal::ReflectionCtx const&>;
-using PacketReadFn = PacketReadSret::FnPtr;
-
-std::optional<size_t> packetReadSlot() {
-    static std::optional<size_t> const slot = []() -> std::optional<size_t> {
-        auto const index = runtime::resolveVtableIndex(
-            static_cast<Bedrock::Result<void> (Packet::*)(ReadOnlyBinaryStream&, cereal::ReflectionCtx const&)>(
-                &Packet::read
-            )
-        );
-        if (!index) {
-            ports::logError("Unable to resolve Packet::read vtable slot; packet read hook disabled");
-            return std::nullopt;
-        }
-        return index;
-    }();
-    return slot;
-}
-
-// Entries are never erased, so a read already past its lookup can still call its original.
-runtime::VtableSlotPatcher<PacketReadFn>& packetReaders() {
-    static runtime::VtableSlotPatcher<PacketReadFn> readers;
-    return readers;
-}
-
-PacketReadSret::ReturnStorage readPacket(
-    Packet*                       packet,
-    PacketReadSret::Origin const& callOriginal,
-    ReadOnlyBinaryStream&         stream,
-    cereal::ReflectionCtx const&  reflectionCtx
-) {
-    PacketReadFn const            original = packetReaders().findOriginal(*reinterpret_cast<void** const*>(packet));
-    auto const                    begin    = stream.mReadPointer;
-    PacketReadSret::ReturnStorage result   = callOriginal(original, stream, reflectionCtx);
-    if (result) {
+void onCapturedPacketRead(Packet const* packet, char const* data, size_t size, bool ok) {
+    if (ok) {
         gReadPacket.packet = packet;
-        gReadPacket.bytes.assign(stream.mView.data() + begin, stream.mReadPointer - begin);
+        gReadPacket.bytes.assign(data, size);
     } else {
         gReadPacket.packet = nullptr;
         gReadPacket.bytes.clear();
     }
-    return result;
 }
 
-void wrapReader(Packet const& packet) {
-    auto const slotIndex = packetReadSlot();
-    if (!slotIndex) return;
-    (void)packetReaders().wrap(
-        *reinterpret_cast<void** const*>(&packet),
-        *slotIndex,
-        &PacketReadSret::detour<&readPacket>
-    );
-}
-
-void unwrapReaders() {
-    if (packetReaders().empty()) return;
-    auto const slotIndex = packetReadSlot();
-    if (!slotIndex) return;
-    packetReaders().unwrapAll(*slotIndex, &PacketReadSret::detour<&readPacket>);
-}
-
-// Highest priority runs outer to mod packet-creation hooks so custom runtime packets get wrapped cleanly.
-LL_STATIC_HOOK(
-    PlaybackCreatePacketHook,
-    ll::memory::HookPriority::Highest,
-    &MinecraftPackets::createPacket,
-    std::shared_ptr<Packet>,
-    MinecraftPacketIds id
-) {
-    auto packet = origin(id);
-    if (packet) {
-        wrapDispatcher(packet->mHandler);
-        wrapReader(*packet);
-    }
-    return packet;
-}
-#endif
+constexpr game::compat::PacketReadHooksCallbacks kPacketReadCallbacks{
+    &wrapDispatcher,
+    &onCapturedPacketRead,
+};
 
 } // namespace
 
@@ -395,17 +299,16 @@ bool hookNetwork(bool enable) {
         return state.resourceHandlersRemoved() && !state.renderFinalizer && !state.packetRead && !state.clientWorld
             && !state.clientView;
     };
+    auto installPacketRead = [&] {
+        if (!state.packetRead) state.packetRead = game::compat::hookPacketReadCapture(true, kPacketReadCallbacks);
+        return state.packetRead;
+    };
     auto installAll = [&] {
         bool const coreInstalled =
             detail::installHookFlag<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo)
             && detail::installHookFlag<PlaybackResourcePackStackHook>(state.resourcePackStack)
             && detail::installHookFlag<PlaybackStartGameHook>(state.startGame)
-            && detail::installHookFlag<PlaybackRenderFinalizerHook>(state.renderFinalizer)
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-            && detail::installHookFlag<PlaybackPacketReadHook>(state.packetRead);
-#else
-            && detail::installHookFlag<PlaybackCreatePacketHook>(state.packetRead);
-#endif
+            && detail::installHookFlag<PlaybackRenderFinalizerHook>(state.renderFinalizer) && installPacketRead();
         if (!coreInstalled) return false;
         state.clientWorld = detail::hookClientWorld(true);
         if (!state.clientWorld) return false;
@@ -416,16 +319,10 @@ bool hookNetwork(bool enable) {
         if (detail::hookClientView(false)) state.clientView = false;
         if (detail::hookClientWorld(false)) state.clientWorld = false;
         detail::removeHookFlag<PlaybackRenderFinalizerHook>(state.renderFinalizer);
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-        detail::removeHookFlag<PlaybackPacketReadHook>(state.packetRead);
-        if (!state.packetRead) unwrapDispatchers();
-#else
-        detail::removeHookFlag<PlaybackCreatePacketHook>(state.packetRead);
-        if (!state.packetRead) {
-            unwrapReaders();
-            unwrapDispatchers();
+        if (state.packetRead && game::compat::hookPacketReadCapture(false, kPacketReadCallbacks)) {
+            state.packetRead = false;
         }
-#endif
+        if (!state.packetRead) unwrapDispatchers();
         detail::removeHookFlag<PlaybackStartGameHook>(state.startGame);
         detail::removeHookFlag<PlaybackResourcePackStackHook>(state.resourcePackStack);
         detail::removeHookFlag<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo);

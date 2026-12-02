@@ -1,24 +1,17 @@
 #include "RecordHooksInternal.h"
 #include "Recorder.h"
 
-#include "playback/generated/SdkExports.h"
+#include "playback/game/compat/SdkCompat.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 
 #include "ll/api/memory/Hook.h"
 
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-#include "mc/client/network/ClientNetworkHandler.h"
-#endif
 #include "mc/client/network/LegacyClientNetworkHandler.h"
 #include "mc/client/renderer/game/GameRenderer.h"
 #include "mc/client/renderer/game/LevelRendererPlayer.h"
 #include "mc/network/NetworkIdentifier.h"
 #include "mc/network/Packet.h"
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-#include "mc/network/packet/CorrectPlayerMovePredictionPacket.h"
-#include "mc/network/packet/MovePlayerPacket.h"
-#endif
 #include "mc/network/packet/InventoryContentPacket.h"
 #include "mc/network/packet/InventorySlotPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
@@ -34,10 +27,7 @@ using namespace playback::replay;
 namespace {
 
 struct ClientViewHookState {
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-    bool correctPlayerMovePrediction{};
-    bool movePlayer{};
-#endif
+    bool moveIsolation{};
     bool renderedFov{};
     bool localViewFrame{};
     bool inventorySlot{};
@@ -71,44 +61,6 @@ bool dropLocalHudPacket(Packet const* packet) {
 } // namespace
 
 float latestRenderedFov() noexcept { return gRenderedFov.load(std::memory_order_relaxed); }
-
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-// The integrated server runs an empty void world without recorded terrain or movement inputs, so its movement
-// reconciliation packets inject DynamicRenderOffsetComponent onto the observer and push the first-person camera into
-// nearby blocks.
-LL_TYPE_INSTANCE_HOOK(
-    PlaybackCorrectPlayerMovePredictionHook,
-    ll::memory::HookPriority::Normal,
-    ClientNetworkHandler,
-    &ClientNetworkHandler::$handle,
-    void,
-    NetworkIdentifier const&                 source,
-    CorrectPlayerMovePredictionPacket const& packet
-) {
-    auto& replaySession = replay::ReplaySession::getInstance();
-    if (replaySession.isIsolatingReplayWorld() && !replaySession.isInjectingPacket(&packet)) return;
-    origin(source, packet);
-}
-
-// Once the replay world is joined, any non-injected MovePlayerPacket outside a dimension transition comes from the
-// integrated server (e.g. echoing syncObserverServerPosition at server eye offset) and must not snap the observer.
-LL_TYPE_INSTANCE_HOOK(
-    PlaybackMovePlayerHook,
-    ll::memory::HookPriority::Normal,
-    LegacyClientNetworkHandler,
-    &LegacyClientNetworkHandler::$handle,
-    void,
-    NetworkIdentifier const& source,
-    MovePlayerPacket const&  packet
-) {
-    auto& replaySession = replay::ReplaySession::getInstance();
-    if (replaySession.isIsolatingReplayWorld() && replaySession.hasJoinedReplayWorld()
-        && !replaySession.isDimensionTransitionPending() && !replaySession.isInjectingPacket(&packet)) {
-        return;
-    }
-    origin(source, packet);
-}
-#endif
 
 LL_TYPE_INSTANCE_HOOK(
     PlaybackInventorySlotHook,
@@ -197,26 +149,17 @@ bool hookClientView(bool enable) {
     auto& state = clientViewHookState();
 
     auto allInstalled = [&] {
-        return
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-            state.correctPlayerMovePrediction && state.movePlayer &&
-#endif
-            state.renderedFov && state.localViewFrame && state.hudHandlersInstalled();
+        return state.moveIsolation && state.renderedFov && state.localViewFrame && state.hudHandlersInstalled();
     };
     auto noneInstalled = [&] {
-        return
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-            !state.correctPlayerMovePrediction && !state.movePlayer &&
-#endif
-            !state.renderedFov && !state.localViewFrame && state.hudHandlersRemoved();
+        return !state.moveIsolation && !state.renderedFov && !state.localViewFrame && state.hudHandlersRemoved();
+    };
+    auto installMoveIsolation = [&] {
+        if (!state.moveIsolation) state.moveIsolation = game::compat::hookClientMoveIsolation(true);
+        return state.moveIsolation;
     };
     auto installAll = [&] {
-        return
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-            installHookFlag<PlaybackCorrectPlayerMovePredictionHook>(state.correctPlayerMovePrediction)
-            && installHookFlag<PlaybackMovePlayerHook>(state.movePlayer) &&
-#endif
-            installHookFlag<PlaybackRenderedFovHook>(state.renderedFov)
+        return installMoveIsolation() && installHookFlag<PlaybackRenderedFovHook>(state.renderedFov)
             && installHookFlag<PlaybackLocalViewFrameHook>(state.localViewFrame)
             && installHookFlag<PlaybackInventorySlotHook>(state.inventorySlot)
             && installHookFlag<PlaybackInventoryContentHook>(state.inventoryContent)
@@ -230,10 +173,7 @@ bool hookClientView(bool enable) {
         removeHookFlag<PlaybackInventorySlotHook>(state.inventorySlot);
         removeHookFlag<PlaybackLocalViewFrameHook>(state.localViewFrame);
         removeHookFlag<PlaybackRenderedFovHook>(state.renderedFov);
-#if PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER
-        removeHookFlag<PlaybackMovePlayerHook>(state.movePlayer);
-        removeHookFlag<PlaybackCorrectPlayerMovePredictionHook>(state.correctPlayerMovePrediction);
-#endif
+        if (state.moveIsolation && game::compat::hookClientMoveIsolation(false)) state.moveIsolation = false;
         return noneInstalled();
     };
 

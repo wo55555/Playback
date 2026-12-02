@@ -3,7 +3,7 @@
 #include "playback/Playback.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/variants/screen/ScreenHooksVariant.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/record/Recorder.h"
 #include "playback/replay/ReplaySession.h"
@@ -201,62 +201,14 @@ void registerHudIndicator(HudScreenController& ctrl) {
     ctrl.bindString(StringHash("#playback_record_time_text"), [] { return formatRecordedTime(); }, [] { return true; });
 }
 
+void onPauseRegisterEvents(PauseScreenController& ctrl) { registerPauseControls(ctrl); }
+
+void onHudRegisterEvents(HudScreenController& ctrl) {
+    registerHudIndicator(ctrl);
+    gLastHudSignature = -1;
+}
+
 } // namespace
-
-#if PLAYBACK_SDK_HAS_MC_PAUSE_REGISTER_EVENTS
-LL_TYPE_INSTANCE_HOOK(
-    PauseRecordControlsHook,
-    ll::memory::HookPriority::Normal,
-    PauseScreenController,
-    &PauseScreenController::_registerEventHandlers,
-    void
-) {
-    origin();
-    registerPauseControls(*this);
-}
-#else
-LL_TYPE_INSTANCE_HOOK(
-    PauseRecordControlsHook,
-    ll::memory::HookPriority::Normal,
-    PauseScreenController,
-    &PauseScreenController::$ctor,
-    void*,
-    std::shared_ptr<PauseScreenModel> model,
-    bool                              overlaySocialDrawerOnce
-) {
-    auto* result = origin(std::move(model), overlaySocialDrawerOnce);
-    registerPauseControls(*this);
-    return result;
-}
-#endif
-
-#if PLAYBACK_SDK_HAS_MC_HUD_REGISTER_EVENTS
-LL_TYPE_INSTANCE_HOOK(
-    HudRecordIndicatorBindHook,
-    ll::memory::HookPriority::Normal,
-    HudScreenController,
-    &HudScreenController::_registerEventHandlers,
-    void
-) {
-    origin();
-    registerHudIndicator(*this);
-    gLastHudSignature = -1;
-}
-#else
-LL_TYPE_INSTANCE_HOOK(
-    HudRecordIndicatorBindHook,
-    ll::memory::HookPriority::Normal,
-    HudScreenController,
-    &HudScreenController::$ctor,
-    void*,
-    std::shared_ptr<ClientInstanceScreenModel> model
-) {
-    auto* result = origin(std::move(model));
-    registerHudIndicator(*this);
-    gLastHudSignature = -1;
-    return result;
-}
-#endif
 
 LL_TYPE_INSTANCE_HOOK(
     HudRecordIndicatorTickHook,
@@ -281,16 +233,24 @@ void hookRecordControls(bool enable) {
     static bool hudHooked   = false;
     static bool tickHooked  = false;
     if (enable) {
-        if (!pauseHooked) pauseHooked = PauseRecordControlsHook::hook() == 0;
-        if (!hudHooked) hudHooked = HudRecordIndicatorBindHook::hook() == 0;
+        game::variants::setPauseRegisterEventsCallback(&onPauseRegisterEvents);
+        game::variants::setHudRegisterEventsCallback(&onHudRegisterEvents);
+        if (!pauseHooked) pauseHooked = game::variants::installPauseRegisterEventsHook();
+        if (!hudHooked) hudHooked = game::variants::installHudRegisterEventsHook();
         if (!tickHooked) tickHooked = HudRecordIndicatorTickHook::hook() == 0;
-        if (!pauseHooked) ports::logWarn("Pause-menu recording controls are unavailable");
+        if (!pauseHooked) {
+            game::variants::setPauseRegisterEventsCallback(nullptr);
+            ports::logWarn("Pause-menu recording controls are unavailable");
+        }
+        if (!hudHooked) game::variants::setHudRegisterEventsCallback(nullptr);
         if (!hudHooked || !tickHooked) ports::logWarn("Recording indicator is unavailable");
         return;
     }
     if (tickHooked) tickHooked = !HudRecordIndicatorTickHook::unhook();
-    if (hudHooked) hudHooked = !HudRecordIndicatorBindHook::unhook();
-    if (pauseHooked) pauseHooked = !PauseRecordControlsHook::unhook();
+    if (hudHooked) hudHooked = !game::variants::uninstallHudRegisterEventsHook();
+    if (pauseHooked) pauseHooked = !game::variants::uninstallPauseRegisterEventsHook();
+    if (!hudHooked) game::variants::setHudRegisterEventsCallback(nullptr);
+    if (!pauseHooked) game::variants::setPauseRegisterEventsCallback(nullptr);
     gLastHudSignature = -1;
 }
 

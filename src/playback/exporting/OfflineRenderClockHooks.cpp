@@ -3,7 +3,7 @@
 #include "ExportActivity.h"
 #include "OfflineRenderTimeHooks.h"
 #include "playback/editor/ReplayUI.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/variants/client/ClientHooksVariant.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -407,21 +407,10 @@ LL_TYPE_INSTANCE_HOOK(
     origin(client, timer);
 }
 
-#if PLAYBACK_SDK_HAS_MC_TIMER_ADVANCE_TIME_2ARG
-LL_TYPE_INSTANCE_HOOK(
-    OfflineReplayTickGrantHook,
-    ll::memory::HookPriority::Normal,
-    Timer,
-    &Timer::advanceTime,
-    void,
-    float preferredFrameStep,
-    bool  forceOnlySingleTick
-) {
-    origin(preferredFrameStep, forceOnlySingleTick);
+void onTimerAfterAdvanceTime(Timer& timer) {
     if (!std::exchange(tTickGrantPending, false)) return;
-    if (mTicks < 1) mTicks = 1;
+    if (timer.mTicks < 1) timer.mTicks = 1;
 }
-#endif
 
 LL_TYPE_INSTANCE_HOOK(
     OfflineRenderGameFrameHook,
@@ -453,7 +442,8 @@ bool hookOfflineRenderClock(bool enable) {
     static HookState state;
 
     bool const usesTickGrantHook =
-        profiles::activeTargetProfile().quirks.offlineClock == profiles::OfflineClockStrategy::RenderClockOverride;
+        game::variants::hasTimerAdvanceTimeHook()
+        && profiles::activeTargetProfile().quirks.offlineClock == profiles::OfflineClockStrategy::RenderClockOverride;
 
     auto removeAll = [&] {
         gHookInstalled.store(false, std::memory_order_release);
@@ -464,11 +454,8 @@ bool hookOfflineRenderClock(bool enable) {
         resetOfflineRenderClock();
         reportSceneRetries();
         if (state.gameFrame && OfflineRenderGameFrameHook::unhook()) state.gameFrame = false;
-#if PLAYBACK_SDK_HAS_MC_TIMER_ADVANCE_TIME_2ARG
-        if (state.tickGrant && OfflineReplayTickGrantHook::unhook()) state.tickGrant = false;
-#else
-        state.tickGrant = false;
-#endif
+        if (state.tickGrant && game::variants::hookTimerAdvanceTime(false)) state.tickGrant = false;
+        if (!state.tickGrant) game::variants::setTimerAfterAdvanceTimeCallback(nullptr);
         if (state.clock && OfflineRenderClockUpdateGraphicsHook::unhook()) state.clock = false;
         gSimTimer.store(nullptr, std::memory_order_release);
         return !state.clock && !state.gameFrame && !state.tickGrant;
@@ -478,13 +465,11 @@ bool hookOfflineRenderClock(bool enable) {
         if (gHookInstalled.load(std::memory_order_acquire)) return true;
         if (!state.clock) state.clock = OfflineRenderClockUpdateGraphicsHook::hook() == 0;
         if (!state.gameFrame) state.gameFrame = OfflineRenderGameFrameHook::hook() == 0;
-#if PLAYBACK_SDK_HAS_MC_TIMER_ADVANCE_TIME_2ARG
-        if (usesTickGrantHook && !state.tickGrant) state.tickGrant = OfflineReplayTickGrantHook::hook() == 0;
+        if (usesTickGrantHook && !state.tickGrant) {
+            game::variants::setTimerAfterAdvanceTimeCallback(&onTimerAfterAdvanceTime);
+            state.tickGrant = game::variants::hookTimerAdvanceTime(true);
+        }
         bool const tickGrantReady = !usesTickGrantHook || state.tickGrant;
-#else
-        (void)usesTickGrantHook;
-        bool const tickGrantReady = true;
-#endif
         bool const ready = state.clock && state.gameFrame && tickGrantReady;
         gHookInstalled.store(ready, std::memory_order_release);
         if (ready) {

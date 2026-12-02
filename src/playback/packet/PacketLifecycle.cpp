@@ -1,13 +1,6 @@
 ﻿#include "PacketLifecycle.h"
 
-#include "playback/generated/SdkExports.h"
 #include "playback/packet/CustomPacketFilter.h"
-
-#if PLAYBACK_SDK_HAS_LL_MAKE_PACKET_RUNTIME_ID
-#include "ll/api/network/packet/Packet.h"
-#else
-#include "ll/api/utils/HashUtils.h"
-#endif
 
 #include "mc/network/MinecraftPacketIds.h"
 
@@ -20,21 +13,6 @@
 namespace playback::packet {
 
 namespace {
-
-#if PLAYBACK_SDK_HAS_LL_MAKE_PACKET_RUNTIME_ID
-static_assert(
-    hashCustomPacketId("levilamina:register", 0) == ll::network::makePacketRuntimeId("levilamina:register", 0)
-);
-static_assert(hashCustomPacketId("compat:test", 3) == ll::network::makePacketRuntimeId("compat:test", 3));
-#else
-static_assert(hashCustomPacketId("levilamina:register", 0) == ll::hash_utils::doHash("levilamina:register"));
-static_assert(
-    hashCustomPacketId("compat:test", 3)
-    == static_cast<uint64_t>(
-        ll::hash_utils::HashCombiner{ll::hash_utils::doHash("compat:test")}.add(uint32_t{3}).hash()
-    )
-);
-#endif
 
 struct IgnoredCustomPacketState {
     std::shared_mutex            mutex;

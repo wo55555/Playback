@@ -2,7 +2,7 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayFirstPersonHandHooks.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/variants/client/ClientHooksVariant.h"
 #include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
@@ -18,12 +18,13 @@ namespace playback::visuals {
 
 namespace {
 
-using RenderBasic  = void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Actor&, bool);
-#if PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_POS_ROT
-using RenderPosRot = void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Actor&, Vec3 const&, Vec2 const&, bool);
-#endif
+using RenderBasic = void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Actor&, bool);
 using RenderCamera =
     void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Actor&, Vec3 const&, Vec3 const&, Vec2 const&, bool);
+
+bool shouldHideReplaySubject(Actor& entity) {
+    return isReplayEntityHiddenInScope(entity) && !isReplayFirstPersonHandPass();
+}
 
 LL_TYPE_INSTANCE_HOOK(
     SubjectHideRenderBasicHook,
@@ -35,27 +36,9 @@ LL_TYPE_INSTANCE_HOOK(
     Actor&                  entity,
     bool                    ignoreLighting
 ) {
-    if (isReplayEntityHiddenInScope(entity) && !isReplayFirstPersonHandPass()) return;
+    if (shouldHideReplaySubject(entity)) return;
     origin(context, entity, ignoreLighting);
 }
-
-#if PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_POS_ROT
-LL_TYPE_INSTANCE_HOOK(
-    SubjectHideRenderPosRotHook,
-    ll::memory::HookPriority::Lowest,
-    ActorRenderDispatcher,
-    static_cast<RenderPosRot>(&ActorRenderDispatcher::render),
-    void,
-    BaseActorRenderContext& context,
-    Actor&                  entity,
-    Vec3 const&             pos,
-    Vec2 const&             rot,
-    bool                    ignoreLighting
-) {
-    if (isReplayEntityHiddenInScope(entity) && !isReplayFirstPersonHandPass()) return;
-    origin(context, entity, pos, rot, ignoreLighting);
-}
-#endif
 
 LL_TYPE_INSTANCE_HOOK(
     SubjectHideRenderCameraHook,
@@ -70,7 +53,7 @@ LL_TYPE_INSTANCE_HOOK(
     Vec2 const&             rot,
     bool                    ignoreLighting
 ) {
-    if (isReplayEntityHiddenInScope(entity) && !isReplayFirstPersonHandPass()) return;
+    if (shouldHideReplaySubject(entity)) return;
     origin(context, entity, cameraTargetPos, pos, rot, ignoreLighting);
 }
 
@@ -89,11 +72,8 @@ void hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
         if (installed) return;
         auto const begin = std::chrono::steady_clock::now();
         basic            = SubjectHideRenderBasicHook::hook() == 0;
-#if PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_POS_ROT
-        posRot           = SubjectHideRenderPosRotHook::hook() == 0;
-#else
-        posRot           = true;
-#endif
+        game::variants::setActorRenderPosRotHideCallback(&shouldHideReplaySubject);
+        posRot           = game::variants::hookActorRenderPosRot(true);
         camera           = SubjectHideRenderCameraHook::hook() == 0;
         installed        = true;
         ports::logDebug(
@@ -113,9 +93,8 @@ void hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
 
     if (!installed || owners != 0) return;
     if (basic) SubjectHideRenderBasicHook::unhook();
-#if PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_POS_ROT
-    if (posRot) SubjectHideRenderPosRotHook::unhook();
-#endif
+    if (posRot) (void)game::variants::hookActorRenderPosRot(false);
+    game::variants::setActorRenderPosRotHideCallback(nullptr);
     if (camera) SubjectHideRenderCameraHook::unhook();
     installed = false;
 }

@@ -23,7 +23,12 @@
         "bgfx_lifecycle": "src/playback/game/variants/bgfx/D3D11InitShutdown.cpp",
         "attachable_abi": "src/playback/game/variants/attachable/SixArgAttachable.cpp",
         "sound_hook": "src/playback/game/variants/sound/Legacy7ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp"
+        "chunk_hook": "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp",
+        "mc_sdk": "src/playback/game/variants/sdk/McSdk2610.cpp",
+        "hand_hooks": "src/playback/game/variants/hand/HandHooksLegacy.cpp",
+        "audio_hooks": "src/playback/game/variants/audio/AudioHooksLegacy.cpp",
+        "screen_hooks": "src/playback/game/variants/screen/ScreenHooksLegacy.cpp",
+        "client_hooks": "src/playback/game/variants/client/ClientHooks2610.cpp"
       },
       "tier": "active"
     },
@@ -48,7 +53,12 @@
         "bgfx_lifecycle": "src/playback/game/variants/bgfx/D3D11InitShutdown.cpp",
         "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
         "sound_hook": "src/playback/game/variants/sound/Legacy8ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp"
+        "chunk_hook": "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp",
+        "mc_sdk": "src/playback/game/variants/sdk/McSdk2620.cpp",
+        "hand_hooks": "src/playback/game/variants/hand/HandHooksLegacy.cpp",
+        "audio_hooks": "src/playback/game/variants/audio/AudioHooksLegacy.cpp",
+        "screen_hooks": "src/playback/game/variants/screen/ScreenHooksLegacy.cpp",
+        "client_hooks": "src/playback/game/variants/client/ClientHooks2620.cpp"
       },
       "tier": "active"
     },
@@ -73,7 +83,12 @@
         "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxContextDirect.cpp",
         "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
         "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp"
+        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
+        "mc_sdk": "src/playback/game/variants/sdk/McSdk2640.cpp",
+        "hand_hooks": "src/playback/game/variants/hand/HandHooksModern.cpp",
+        "audio_hooks": "src/playback/game/variants/audio/AudioHooksModern.cpp",
+        "screen_hooks": "src/playback/game/variants/screen/ScreenHooks2640.cpp",
+        "client_hooks": "src/playback/game/variants/client/ClientHooks2640.cpp"
       },
       "tier": "active"
     },
@@ -101,7 +116,12 @@
         "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxContextDirect.cpp",
         "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
         "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp"
+        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
+        "mc_sdk": "src/playback/game/variants/sdk/McSdk2650.cpp",
+        "hand_hooks": "src/playback/game/variants/hand/HandHooksModern.cpp",
+        "audio_hooks": "src/playback/game/variants/audio/AudioHooksModern.cpp",
+        "screen_hooks": "src/playback/game/variants/screen/ScreenHooks2650.cpp",
+        "client_hooks": "src/playback/game/variants/client/ClientHooks2640.cpp"
       },
       "tier": "active"
     },
@@ -126,7 +146,12 @@
         "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxContextSymbol.cpp",
         "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
         "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp"
+        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
+        "mc_sdk": "src/playback/game/variants/sdk/McSdk2660.cpp",
+        "hand_hooks": "src/playback/game/variants/hand/HandHooks2660.cpp",
+        "audio_hooks": "src/playback/game/variants/audio/AudioHooks2660.cpp",
+        "screen_hooks": "src/playback/game/variants/screen/ScreenHooks2660.cpp",
+        "client_hooks": "src/playback/game/variants/client/ClientHooks2660.cpp"
       },
       "tier": "active"
     },
@@ -151,7 +176,12 @@
         "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxStub.cpp",
         "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
         "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp"
+        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
+        "mc_sdk": "src/playback/game/variants/sdk/McSdk2670.cpp",
+        "hand_hooks": "src/playback/game/variants/hand/HandHooks2660.cpp",
+        "audio_hooks": "src/playback/game/variants/audio/AudioHooks2660.cpp",
+        "screen_hooks": "src/playback/game/variants/screen/ScreenHooksStub.cpp",
+        "client_hooks": "src/playback/game/variants/client/ClientHooks2660.cpp"
       },
       "tier": "experimental"
     }

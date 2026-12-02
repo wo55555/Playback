@@ -2,7 +2,7 @@
 
 #include "playback/game/Services.h"
 #include "playback/game/compat/PackCompat.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/compat/SdkCompat.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/utils/PathUtils.h"
 
@@ -773,9 +773,9 @@ size_t completeServerPacks(std::filesystem::path const& recordDir) {
 }
 
 std::optional<std::filesystem::path> mountReplayPacks(
-    IResourcePackRepository&               repository,
-    game::compat::PacksInfoPayloadT const& info,
-    std::filesystem::path const&           replayFile
+    IResourcePackRepository&       repository,
+    ResourcePacksInfoPacket const& info,
+    std::filesystem::path const&   replayFile
 ) {
     auto startedAt = std::chrono::steady_clock::now();
     auto path      = replayFile.string();
@@ -869,33 +869,24 @@ std::optional<std::filesystem::path> mountReplayPacks(
     }
 
     std::unordered_set<std::string> announced;
-    for (auto const& pack : *info.mResourcePacks) announced.insert(packKey(*pack.mPackIdVersion));
+    for (auto const& pack : game::compat::resourcePacksOf(info)) announced.insert(packKey(*pack.mPackIdVersion));
 
     // Packs the replay does not carry still come from the local cache, copied so the two sources never overlap.
     std::vector<std::pair<std::string, std::filesystem::path>> notEmbedded;
     size_t                                                     removed = 0;
-#if PLAYBACK_SDK_HAS_MC_REPO_REMOVE_PACKS_IF
-    repo._removePacksIf([&](ResourcePack const& pack) {
+    game::compat::inspectAndRemoveCachePacks(repo, [&](ResourcePack const& pack) {
         auto const& manifest = game::compat::manifestOf(pack);
         if (!isCacheOrigin(manifest.mPackOrigin) || manifest.mPackType != PackType::Resources) return false;
         auto key = packKey(*manifest.mIdentity);
         if (!index.keys.contains(key) && announced.contains(key)) {
-            notEmbedded.emplace_back(folderFor(key), fromUtf8(game::compat::resourceLocationFullPathUtf8(*manifest.mLocation)));
+            notEmbedded.emplace_back(
+                folderFor(key),
+                fromUtf8(game::compat::resourceLocationFullPathUtf8(*manifest.mLocation))
+            );
         }
         ++removed;
         return true;
     });
-#else
-    repo.forEachPack([&](ResourcePack const& pack) {
-        auto const& manifest = game::compat::manifestOf(pack);
-        if (!isCacheOrigin(manifest.mPackOrigin) || manifest.mPackType != PackType::Resources) return;
-        auto key = packKey(*manifest.mIdentity);
-        if (!index.keys.contains(key) && announced.contains(key)) {
-            notEmbedded.emplace_back(folderFor(key), fromUtf8(game::compat::resourceLocationFullPathUtf8(*manifest.mLocation)));
-        }
-        ++removed;
-    });
-#endif
 
     std::vector<PackSource*> kept;
     for (auto* source : sources) {
@@ -903,18 +894,7 @@ std::optional<std::filesystem::path> mountReplayPacks(
             kept.push_back(source);
         }
     }
-#if !PLAYBACK_SDK_HAS_MC_REPO_REMOVE_PACKS_IF
-    [](auto& repositoryImpl) {
-        if constexpr (requires(ContentIdentity const& id) { std::hash<ContentIdentity>{}(id); }) {
-            auto contentKeys = *repositoryImpl.mTempCacheContentKeys;
-            repositoryImpl.removePacksLoadedFromCache();
-            *repositoryImpl.mTempCacheContentKeys = std::move(contentKeys);
-            repositoryImpl.mContentAccessibility->setTempContentKeys(*repositoryImpl.mTempCacheContentKeys);
-        } else {
-            repositoryImpl.removePacksLoadedFromCache();
-        }
-    }(repo);
-#endif
+    game::compat::finalizeCachePackRemoval(repo);
 
     size_t fromLocalCache = 0;
     for (auto const& [folder, directory] : notEmbedded) {

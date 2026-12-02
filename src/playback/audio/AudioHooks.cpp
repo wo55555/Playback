@@ -3,18 +3,10 @@
 #include "FmodMinimal.h"
 #include "PreviewAudio.h"
 
-#include "playback/generated/SdkExports.h"
+#include "playback/game/variants/audio/AudioHooksVariant.h"
 #include "playback/ports/PlatformHost.h"
-#if !PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
-#include "playback/game/sym/GameSymbols.h"
-#include "playback/profiles/TargetProfile.h"
-#endif
 
 #include "ll/api/memory/Hook.h"
-
-#if PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
-#include "mc/deps/audio/fmod/SoundSystemFMOD.h"
-#endif
 
 #if defined(_WIN32)
 #include <Windows.h>
@@ -32,13 +24,8 @@ namespace playback::audio::hooks {
 namespace {
 
 // FMOD C handle and C++ object share the same pointer.
-using InitFn        = int (*)(void* system, int maxChannels, unsigned flags, void* extra);
-using PlaySoundFn   = int (*)(void* system, void* sound, void* group, bool paused, void** channel);
-#if PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
-using StreamPauseFn = void (*)(void* soundSystem, uint64_t key);
-#else
-using StreamPauseFn = uint64_t (*)(void* soundSystem, uint64_t key);
-#endif
+using InitFn      = int (*)(void* system, int maxChannels, unsigned flags, void* extra);
+using PlaySoundFn = int (*)(void* system, void* sound, void* group, bool paused, void** channel);
 
 struct Hook {
     void*               target{};
@@ -51,7 +38,6 @@ Hook gInitHook;
 Hook gUpdateFloatHook;
 Hook gEnableHook;
 Hook gSetOutputDeviceHook;
-Hook gStreamPauseHook;
 Hook gPlaySoundHook;
 
 fmod::CApi         gApi;
@@ -110,17 +96,7 @@ void setOutputDeviceDetour(void* soundSystem, void const* deviceId) {
     reinterpret_cast<OrigSetOutputDeviceFn>(gSetOutputDeviceHook.original)(soundSystem, deviceId);
 }
 
-#if PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
-void streamPauseDetour(void* soundSystem, uint64_t key) {
-    if (gPolicy.skipStreamPauseWait && gPolicy.skipStreamPauseWait()) return;
-    reinterpret_cast<StreamPauseFn>(gStreamPauseHook.original)(soundSystem, key);
-}
-#else
-uint64_t streamPauseDetour(void* soundSystem, uint64_t key) {
-    if (gPolicy.skipStreamPauseWait && gPolicy.skipStreamPauseWait()) return 0;
-    return reinterpret_cast<StreamPauseFn>(gStreamPauseHook.original)(soundSystem, key);
-}
-#endif
+bool shouldSkipStreamPauseWait() { return gPolicy.skipStreamPauseWait && gPolicy.skipStreamPauseWait(); }
 
 #if defined(_WIN32)
 template <class Detour>
@@ -144,85 +120,6 @@ template <class Detour>
 void removeHook(Hook& hook, Detour detour) {
     if (hook.installed && ll::memory::unhook(hook.target, ll::memory::toFuncPtr(detour))) hook.installed = false;
 }
-
-#if !PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS && defined(_WIN32)
-// The RVAs belong to one game build; the vtable slot must point at the function, otherwise this is another build.
-void* resolveSoundSystemSlot(uintptr_t vtableRva, size_t slotIndex, uintptr_t fnRva, char const* name) {
-    if (vtableRva == 0 || fnRva == 0) return nullptr;
-    auto const      image   = game::sym::verifiedGameImage();
-    uintptr_t const slotRva = vtableRva + slotIndex * sizeof(void*);
-    if (!image.base || slotRva + sizeof(void*) > image.size || fnRva >= image.size) {
-        ports::logWarn("Export audio hooks: {} RVA is outside this game image", name);
-        return nullptr;
-    }
-    uintptr_t const slot = *reinterpret_cast<uintptr_t const*>(image.base + slotRva);
-    if (slot != image.base + fnRva) {
-        ports::logWarn(
-            "Export audio hooks: {} vtable slot mismatch (slot rva=0x{:X}); unsupported game build",
-            name,
-            slot - image.base
-        );
-        return nullptr;
-    }
-    return reinterpret_cast<void*>(slot);
-}
-
-// Resolves the Ore UI stream pause target according to the active target profile's lookup strategy.
-void* resolveStreamPause(profiles::AudioHooksProfile const& cfg) {
-    switch (cfg.streamPauseLookup) {
-    case profiles::StreamPauseLookup::None:
-        return nullptr;
-    case profiles::StreamPauseLookup::VtableSlot:
-        return resolveSoundSystemSlot(
-            cfg.soundSystemFmodVtableRva,
-            cfg.streamPauseSlot,
-            cfg.streamPauseRva,
-            "stream pause"
-        );
-    case profiles::StreamPauseLookup::JumpThunk: {
-        auto const image = game::sym::verifiedGameImage();
-        if (!image.base || cfg.streamPauseSiteRva + 9 > image.size || cfg.streamPauseRva >= image.size) {
-            return nullptr;
-        }
-        auto const*                      thunk = reinterpret_cast<uint8_t const*>(image.base + cfg.streamPauseSiteRva);
-        constexpr std::array<uint8_t, 5> Expected{0x48, 0x83, 0xC1, 0x18, 0xE9};
-        if (std::memcmp(thunk, Expected.data(), Expected.size()) != 0) {
-            ports::logWarn("Export audio hooks: stream pause thunk bytes differ; unsupported game build");
-            return nullptr;
-        }
-        int32_t rel = 0;
-        std::memcpy(&rel, thunk + 5, sizeof(rel));
-        uintptr_t const target = image.base + cfg.streamPauseSiteRva + 9 + intptr_t(rel);
-        if (target != image.base + cfg.streamPauseRva) {
-            ports::logWarn("Export audio hooks: stream pause thunk target mismatch (rva=0x{:X})", target - image.base);
-            return nullptr;
-        }
-        return reinterpret_cast<void*>(target);
-    }
-    case profiles::StreamPauseLookup::DirectCallSite: {
-        auto const image = game::sym::verifiedGameImage();
-        if (!image.base || cfg.streamPauseSiteRva + 12 > image.size || cfg.streamPauseRva >= image.size) {
-            return nullptr;
-        }
-        auto const*                      site = reinterpret_cast<uint8_t const*>(image.base + cfg.streamPauseSiteRva);
-        constexpr std::array<uint8_t, 8> Expected{0x48, 0x83, 0xC1, 0x18, 0x48, 0x8B, 0x13, 0xE8};
-        if (std::memcmp(site, Expected.data(), Expected.size()) != 0) {
-            ports::logWarn("Export audio hooks: stream pause call site bytes differ; unsupported game build");
-            return nullptr;
-        }
-        int32_t rel = 0;
-        std::memcpy(&rel, site + 8, sizeof(rel));
-        uintptr_t const target = image.base + cfg.streamPauseSiteRva + 12 + intptr_t(rel);
-        if (target != image.base + cfg.streamPauseRva) {
-            ports::logWarn("Export audio hooks: stream pause call target mismatch (rva=0x{:X})", target - image.base);
-            return nullptr;
-        }
-        return reinterpret_cast<void*>(target);
-    }
-    }
-    return nullptr;
-}
-#endif
 
 } // namespace
 
@@ -255,34 +152,13 @@ bool install() {
     gUpdateHook.target = reinterpret_cast<void*>(GetProcAddress(fmod, "?update@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ"));
     gInitHook.target =
         reinterpret_cast<void*>(GetProcAddress(fmod, "?init@System@FMOD@@QEAA?AW4FMOD_RESULT@@HIPEAX@Z"));
-#if PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS
-    gUpdateFloatHook.target     = ll::memory::resolveIdentifier(&SoundSystemFMOD::$update);
-    gEnableHook.target          = ll::memory::resolveIdentifier(&SoundSystemFMOD::$enable);
-    gSetOutputDeviceHook.target = ll::memory::resolveIdentifier(&SoundSystemFMOD::$setOutputDevice);
-    gStreamPauseHook.target     = ll::memory::resolveIdentifier(&SoundSystemFMOD::$pauseRawUISoundStream);
-#else
-    auto const& audioCfg = profiles::activeTargetProfile().audioHooks;
-    gUpdateFloatHook.target = resolveSoundSystemSlot(
-        audioCfg.soundSystemFmodVtableRva,
-        audioCfg.updateFloatSlot,
-        audioCfg.updateFloatRva,
-        "update(float)"
-    );
-    gEnableHook.target = resolveSoundSystemSlot(
-        audioCfg.soundSystemFmodVtableRva,
-        audioCfg.enableSlot,
-        audioCfg.enableRva,
-        "enable"
-    );
-    gSetOutputDeviceHook.target = resolveSoundSystemSlot(
-        audioCfg.soundSystemFmodVtableRva,
-        audioCfg.setOutputDeviceSlot,
-        audioCfg.setOutputDeviceRva,
-        "setOutputDevice"
-    );
-    gStreamPauseHook.target = resolveStreamPause(audioCfg);
-#endif
-    gPlaySoundHook.target   = reinterpret_cast<void*>(GetProcAddress(
+    auto const targets          = game::variants::resolveSoundSystemFmodTargets();
+    gUpdateFloatHook.target     = targets.updateFloat;
+    gEnableHook.target          = targets.enable;
+    gSetOutputDeviceHook.target = targets.setOutputDevice;
+    game::variants::setSkipStreamPauseWaitCallback(&shouldSkipStreamPauseWait);
+
+    gPlaySoundHook.target = reinterpret_cast<void*>(GetProcAddress(
         fmod,
         "?playSound@System@FMOD@@QEAA?AW4FMOD_RESULT@@PEAVSound@2@PEAVChannelGroup@2@_NPEAPEAVChannel@2@@Z"
     ));
@@ -295,7 +171,7 @@ bool install() {
         installHook(gUpdateFloatHook, &updateFloatDetour, "update(float)"),
         installHook(gEnableHook, &enableDetour, "enable"),
         installHook(gSetOutputDeviceHook, &setOutputDeviceDetour, "setOutputDevice"),
-        installHook(gStreamPauseHook, &streamPauseDetour, "stream pause"),
+        game::variants::installStreamPauseHook(targets.streamPause),
     };
     bool const complete = std::ranges::all_of(installed, std::identity{});
     if (!complete) {
@@ -311,7 +187,8 @@ void uninstall() {
     gPolicy = {};
     gGateUpdateFloat.store(false, std::memory_order_relaxed);
     removeHook(gPlaySoundHook, &playSoundDetour);
-    removeHook(gStreamPauseHook, &streamPauseDetour);
+    game::variants::uninstallStreamPauseHook();
+    game::variants::setSkipStreamPauseWaitCallback(nullptr);
     removeHook(gSetOutputDeviceHook, &setOutputDeviceDetour);
     removeHook(gEnableHook, &enableDetour);
     removeHook(gUpdateFloatHook, &updateFloatDetour);

@@ -6,7 +6,6 @@
 #include "playback/game/compat/OptionsCompat.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
-#include "playback/runtime/VtablePatch.h"
 
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/ListenerBase.h"
@@ -39,50 +38,12 @@ ll::event::ListenerPtr gAfterUiHighest;
 ll::event::ListenerPtr gAfterUiLowest;
 thread_local bool      gInModHudRender = false;
 
-using HideHudOptionsT = playback::game::compat::OptionsType;
-using GetHideHudFn    = bool (*)(HideHudOptionsT const*);
-
-runtime::VtableSlotPatcher<GetHideHudFn>& hideHudPatcher() {
-    static runtime::VtableSlotPatcher<GetHideHudFn> patcher;
-    return patcher;
-}
-
 std::mutex& lifecycleMutex() {
     static std::mutex mutex;
     return mutex;
 }
 
-std::optional<size_t> hideHudSlot() {
-    static std::optional<size_t> const slot = []() -> std::optional<size_t> {
-        auto const index = runtime::resolveVtableIndex(&HideHudOptionsT::getHideHud);
-        if (!index) {
-            ports::logWarn("Unable to resolve getHideHud vtable slot; mod HUD hide-HUD sync disabled");
-            return std::nullopt;
-        }
-        return index;
-    }();
-    return slot;
-}
-
-bool getHideHudDetour(HideHudOptionsT const* self) {
-    GetHideHudFn const original = hideHudPatcher().findOriginal(*reinterpret_cast<void** const*>(self));
-    bool const         hidden   = original ? original(self) : false;
-    if (!gInModHudRender) return hidden;
-    return hidden || !shouldShowFirstPersonModHud();
-}
-
-void wrapHideHud(HideHudOptionsT const& options) {
-    auto const slotIndex = hideHudSlot();
-    if (!slotIndex) return;
-    (void)hideHudPatcher().wrap(*reinterpret_cast<void** const*>(&options), *slotIndex, &getHideHudDetour);
-}
-
-void unwrapHideHud() {
-    if (hideHudPatcher().empty()) return;
-    auto const slotIndex = hideHudSlot();
-    if (!slotIndex) return;
-    hideHudPatcher().unwrapAll(*slotIndex, &getHideHudDetour);
-}
+bool shouldForceHideHudForModRender() { return gInModHudRender && !shouldShowFirstPersonModHud(); }
 
 // While a replay subject is on screen. Another player's unknown or spectator mode still shows the survival HUD,
 // because the observer itself is a spectator and would otherwise hide the hotbar.
@@ -143,7 +104,7 @@ void installReplayHudHooks() {
             if (!tree || !tree->mRootControlName->ends_with(".hud_screen")) return;
             gInModHudRender = true;
             if (auto client = playback::game::clientInstance()) {
-                wrapHideHud(client->getOptions());
+                playback::game::compat::wrapOptionsHideHud(*client, &shouldForceHideHudForModRender);
             }
         },
         ll::event::EventPriority::Highest
@@ -181,7 +142,7 @@ void releaseReplayHudHooks() {
         gAfterUiLowest.reset();
     }
     gInModHudRender = false;
-    unwrapHideHud();
+    playback::game::compat::unwrapOptionsHideHud();
     if (gSpectatorOk) ActorIsSpectatorHook::unhook();
     if (gSurvivalUiOk) HudShowSurvivalUiHook::unhook();
     gSurvivalUiOk = gSpectatorOk = false;

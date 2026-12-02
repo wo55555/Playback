@@ -3,7 +3,7 @@
 #include "playback/action/Action.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/game/compat/SdkCompat.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 
@@ -75,51 +75,7 @@ using namespace detail;
 
 namespace detail {
 
-void lockReplayWorldRules(GameRules& gameRules) {
-    auto& rulesVec = *gameRules.mGameRules;
-#if PLAYBACK_SDK_HAS_MC_GAME_RULES_SET_GAME_RULE
-    for (auto const index : {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
-        if (auto const idx = static_cast<size_t>(index); idx < rulesVec.size()) {
-            gameRules._setGameRule(
-                &rulesVec[idx],
-                false,
-                GameRule::Type::Bool,
-                false,
-                nullptr,
-                nullptr,
-                nullptr
-            );
-        }
-    }
-#else
-    static auto const setGameRuleFn = game::sym::resolveMember<std::unique_ptr<GameRulesChangedPacket> (GameRules::*)(
-        GameRule*,
-        std::variant<cereal::NullType, bool, int, float>,
-        GameRule::Type,
-        bool,
-        bool*,
-        bool*,
-        GameRule::ValidationError*
-    )>(game::sym::keys::GameRulesSetGameRule);
-    for (auto const index : {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
-        if (auto const idx = static_cast<size_t>(index); idx < rulesVec.size()) {
-            if (setGameRuleFn) {
-                (gameRules.*setGameRuleFn)(
-                    &rulesVec[idx],
-                    false,
-                    GameRule::Type::Bool,
-                    false,
-                    nullptr,
-                    nullptr,
-                    nullptr
-                );
-            } else {
-                rulesVec[idx].mValue = false;
-            }
-        }
-    }
-#endif
-}
+void lockReplayWorldRules(GameRules& gameRules) { game::compat::lockReplayWorldGameRules(gameRules); }
 
 } // namespace detail
 

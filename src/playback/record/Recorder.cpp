@@ -4,7 +4,7 @@
 #include "playback/core/util/PathUtf8.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/compat/SdkCompat.h"
 #include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/utils/PathUtils.h"
@@ -14,17 +14,12 @@
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
-#include "mc/common/Common.h"
-#if !PLAYBACK_SDK_HAS_MC_COMMON_GET_GAME_VERSION
-#include "mc/common/StringConstants.h"
-#endif
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/network/MinecraftPacketIds.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/Packet.h"
 #include "mc/network/packet/ChangeDimensionPacket.h"
 #include "mc/network/packet/LevelChunkPacket.h"
-#include "mc/network/packet/PlayerInputTick.h"
 #include "mc/network/packet/SubChunkPacket.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/storage/LevelData.h"
@@ -53,10 +48,6 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
-#if PLAYBACK_SDK_HAS_MC_PLAYER_INPUT_TICK_DECL_CTOR
-PlayerInputTick::PlayerInputTick() { mValue = 0; }
-#endif
 
 namespace playback::record {
 using namespace playback::io;
@@ -211,13 +202,7 @@ PlaybackMeta PlaybackMeta::fromJson(std::string_view json) {
     return metaFromJson(j);
 }
 
-std::string PlaybackMeta::currentGameVersion() {
-#if PLAYBACK_SDK_HAS_MC_COMMON_GET_GAME_VERSION
-    return Common::getGameVersionString();
-#else
-    return Common::_buildStringConstants().mGameVersionString;
-#endif
-}
+std::string PlaybackMeta::currentGameVersion() { return game::compat::currentGameVersionString(); }
 
 int PlaybackMeta::currentProtocolVersion() { return static_cast<int>(ll::getNetworkProtocolVersion()); }
 

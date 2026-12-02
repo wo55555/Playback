@@ -1,7 +1,7 @@
 #include "ReplaySessionInternal.h"
 
 #include "playback/game/Services.h"
-#include "playback/game/sym/GameSymbols.h"
+#include "playback/game/compat/SdkCompat.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/visuals/ReplayHudHooks.h"
@@ -91,27 +91,10 @@ using namespace detail;
 
 namespace {
 
-SerializedSkinRef createTrustedDefaultSkin() {
-#if PLAYBACK_SDK_HAS_MC_SKIN_CREATE_TRUSTED_DEFAULT
-    return SerializedSkinRef::createTrustedDefaultSerializedSkin();
-#else
-    SerializedSkinRef skin{};
-    if (skin.mSkinImpl) skin.mSkinImpl->mObject.mIsTrustedSkin = TrustedSkinFlag::True;
-    return skin;
-#endif
-}
+SerializedSkinRef createTrustedDefaultSkin() { return game::compat::createTrustedDefaultSkin(); }
 
 ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette) {
-#if PLAYBACK_SDK_HAS_MC_ITEM_STACK_FROM_DESCRIPTOR
     return ItemStack::fromDescriptor(descriptor, palette, true);
-#else
-    static auto const getItemStack =
-        game::sym::resolveMember<ItemStack (NetworkItemStackDescriptor::*)(BlockPalette const&) const>(
-            game::sym::keys::NetworkItemStackDescriptorGetItemStack
-        );
-    if (!getItemStack) return {};
-    return (descriptor.*getItemStack)(palette);
-#endif
 }
 
 template <class MapPktT = ClientboundMapItemDataPacket>

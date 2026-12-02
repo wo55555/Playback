@@ -28,6 +28,11 @@ local target_list = {
             attachable_abi        = "src/playback/game/variants/attachable/SixArgAttachable.cpp",
             sound_hook            = "src/playback/game/variants/sound/Legacy7ArgSound.cpp",
             chunk_hook            = "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp",
+            mc_sdk                = "src/playback/game/variants/sdk/McSdk2610.cpp",
+            hand_hooks            = "src/playback/game/variants/hand/HandHooksLegacy.cpp",
+            audio_hooks           = "src/playback/game/variants/audio/AudioHooksLegacy.cpp",
+            screen_hooks          = "src/playback/game/variants/screen/ScreenHooksLegacy.cpp",
+            client_hooks          = "src/playback/game/variants/client/ClientHooks2610.cpp",
         },
         tier         = "active",
     },
@@ -52,6 +57,11 @@ local target_list = {
             attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
             sound_hook            = "src/playback/game/variants/sound/Legacy8ArgSound.cpp",
             chunk_hook            = "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp",
+            mc_sdk                = "src/playback/game/variants/sdk/McSdk2620.cpp",
+            hand_hooks            = "src/playback/game/variants/hand/HandHooksLegacy.cpp",
+            audio_hooks           = "src/playback/game/variants/audio/AudioHooksLegacy.cpp",
+            screen_hooks          = "src/playback/game/variants/screen/ScreenHooksLegacy.cpp",
+            client_hooks          = "src/playback/game/variants/client/ClientHooks2620.cpp",
         },
         tier         = "active",
     },
@@ -76,6 +86,11 @@ local target_list = {
             attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
             sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
             chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
+            mc_sdk                = "src/playback/game/variants/sdk/McSdk2640.cpp",
+            hand_hooks            = "src/playback/game/variants/hand/HandHooksModern.cpp",
+            audio_hooks           = "src/playback/game/variants/audio/AudioHooksModern.cpp",
+            screen_hooks          = "src/playback/game/variants/screen/ScreenHooks2640.cpp",
+            client_hooks          = "src/playback/game/variants/client/ClientHooks2640.cpp",
         },
         tier         = "active",
     },
@@ -101,6 +116,11 @@ local target_list = {
             attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
             sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
             chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
+            mc_sdk                = "src/playback/game/variants/sdk/McSdk2650.cpp",
+            hand_hooks            = "src/playback/game/variants/hand/HandHooksModern.cpp",
+            audio_hooks           = "src/playback/game/variants/audio/AudioHooksModern.cpp",
+            screen_hooks          = "src/playback/game/variants/screen/ScreenHooks2650.cpp",
+            client_hooks          = "src/playback/game/variants/client/ClientHooks2640.cpp",
         },
         tier          = "active",
     },
@@ -125,6 +145,11 @@ local target_list = {
             attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
             sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
             chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
+            mc_sdk                = "src/playback/game/variants/sdk/McSdk2660.cpp",
+            hand_hooks            = "src/playback/game/variants/hand/HandHooks2660.cpp",
+            audio_hooks           = "src/playback/game/variants/audio/AudioHooks2660.cpp",
+            screen_hooks          = "src/playback/game/variants/screen/ScreenHooks2660.cpp",
+            client_hooks          = "src/playback/game/variants/client/ClientHooks2660.cpp",
         },
         tier         = "active",
     },
@@ -149,6 +174,11 @@ local target_list = {
             attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
             sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
             chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
+            mc_sdk                = "src/playback/game/variants/sdk/McSdk2670.cpp",
+            hand_hooks            = "src/playback/game/variants/hand/HandHooks2660.cpp",
+            audio_hooks           = "src/playback/game/variants/audio/AudioHooks2660.cpp",
+            screen_hooks          = "src/playback/game/variants/screen/ScreenHooksStub.cpp",
+            client_hooks          = "src/playback/game/variants/client/ClientHooks2660.cpp",
         },
         tier         = "experimental",
     },
@@ -258,264 +288,6 @@ end
 
 if is_plat("windows") and not has_config("vs_runtime") then
     set_runtimes("MD")
-end
-
--- Exact SDK header symbol probes written to generated/playback/generated/SdkExports.h.
--- Uses Lua patterns against the installed LeviLamina / MC SDK headers.
-local sdk_export_probes = {
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_CLIENT_LEVEL",
-        header  = "mc/client/multiplayer/ClientLevel.h",
-        pattern = "class ClientLevel",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_SCENE_STACK_OPEN_PAUSE",
-        header  = "mc/client/gui/SceneStackNavigation.h",
-        pattern = "openPauseMenu",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_CONTAINER_IS_STILL_VALID",
-        header  = "mc/client/gui/screens/controllers/ContainerScreenController.h",
-        pattern = "MCAPI[^;]*%$_isStillValid",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_ACTOR_RENDER_POS_ROT",
-        header  = "mc/client/renderer/actor/ActorRenderDispatcher.h",
-        pattern = "MCAPI%s+void%s+render%([^;]*Actor&%s+entity,%s*::Vec3 const&%s+pos,%s*::Vec2 const&",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_CLIENT_UPDATE_2ARG",
-        header  = "mc/client/game/ClientInstance.h",
-        pattern = "%$update%([^;]*allowGameUpdate",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_PACKET_READ_NO_HEADER",
-        header  = "mc/network/Packet.h",
-        pattern = "MCAPI[^;]*readNoHeader",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_START_MENU_REGISTER_EVENTS",
-        header  = "mc/client/gui/screens/controllers/StartMenuScreenController.h",
-        pattern = "MCAPI[^;]*_registerEventHandlers",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_PAUSE_REGISTER_EVENTS",
-        header  = "mc/client/gui/screens/controllers/PauseScreenController.h",
-        pattern = "MCAPI[^;]*_registerEventHandlers",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_HUD_REGISTER_EVENTS",
-        header  = "mc/client/gui/screens/controllers/HudScreenController.h",
-        pattern = "MCAPI[^;]*_registerEventHandlers",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_HAS_FINISHED_LOADING",
-        header  = "mc/entity/systems/ClientLoadingProgressTickingSystem.h",
-        pattern = "MCAPI[^;]*hasFinishedLoading",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_REPO_REMOVE_PACKS_IF",
-        header  = "mc/resources/ResourcePackRepository.h",
-        pattern = "MCAPI[^;]*_removePacksIf",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_NET_ITEM_DESC_ASSIGN",
-        header  = "mc/world/item/NetworkItemStackDescriptor.h",
-        pattern = "MCAPI[^;]*operator=%([^;]*NetworkItemStackDescriptor const&%)",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_ACTOR_SET_STATUS_FLAG",
-        header  = "mc/world/actor/Actor.h",
-        pattern = "MCAPI[^;]*setStatusFlag",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_ACTOR_IS_INSIDE_PORTAL",
-        header  = "mc/world/actor/Actor.h",
-        pattern = "MCAPI[^;]*isInsidePortal",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_MOB_EFFECT_CONFUSION",
-        header  = "mc/world/effect/MobEffect.h",
-        pattern = "MCAPI[^;]*CONFUSION",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_LEVEL_RENDERER_FOV_NO_GAMEPLAY",
-        header  = "mc/client/renderer/game/LevelRendererPlayer.h",
-        pattern = "MCAPI[^;]*getFovWithoutGameplay",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_CAMERA_GET_PROJECTION_MATRIX",
-        header  = "mc/deps/renderer/Camera.h",
-        pattern = "MCAPI[^;]*getProjectionMatrix",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_VIEW_RENDER_OBJECT_MOVE",
-        header  = "mc/deps/minecraft_renderer/objects/ViewRenderObject.h",
-        pattern = "MCAPI%s+ViewRenderObject%([^;]*&&",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_GAME_SET_UI_SIZE_AND_SCALE",
-        header  = "mc/client/game/MinecraftGame.h",
-        pattern = "setUISizeAndScale",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_RESOURCE_PACKS_INFO_MDATA",
-        header  = "mc/network/packet/ResourcePacksInfoPacket.h",
-        pattern = "mData",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_ITEM_STACK_FROM_DESCRIPTOR",
-        header  = "mc/world/item/ItemStack.h",
-        pattern = "MCAPI[^;]*fromDescriptor",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_IN_GAME_SHOW_HAND",
-        header  = "mc/client/gui/screens/InGamePlayScreen.h",
-        pattern = "MCAPI[^;]*_showHand",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_HAND_RENDER_OFFHAND_ITEM",
-        header  = "mc/client/renderer/game/ItemInHandRenderer.h",
-        pattern = "MCAPI[^;]*renderOffhandItem",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_HAND_RENDER_MAINHAND_ITEM",
-        header  = "mc/client/renderer/game/ItemInHandRenderer.h",
-        pattern = "MCAPI[^;]*renderMainhandItem",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_COMMON_GET_GAME_VERSION",
-        header  = "mc/common/Common.h",
-        pattern = "MCAPI[^;]*getGameVersionString%(",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_TIMER_ADVANCE_TIME_2ARG",
-        header  = "mc/util/Timer.h",
-        pattern = "advanceTime%([^;]*forceOnlySingleTick",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_OPTION_REGISTRY_FULL",
-        header  = "mc/client/options/IOptionRegistry.h",
-        pattern = "getBobView",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_HAND_RENDER_FP_3ARG",
-        header  = "mc/client/renderer/game/ItemInHandRenderer.h",
-        pattern = "renderFirstPerson%([^;]*Matrix const&",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_HAND_RENDER_ATTACHABLES",
-        header  = "mc/client/renderer/game/ItemInHandRenderer.h",
-        pattern = "MCAPI[^;]*_renderFirstPersonHandsAndAttachables",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_PLAYER_INPUT_TICK_DECL_CTOR",
-        header  = "mc/network/packet/PlayerInputTick.h",
-        pattern = "PlayerInputTick%(%)",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BASE_ATTR_INVALID_INSTANCE",
-        header  = "mc/world/attribute/BaseAttributeMap.h",
-        pattern = "MCAPI[^;]*mInvalidInstance",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_PACK_MANAGER_ITERATE_PACKS",
-        header  = "mc/resources/ResourcePackManager.h",
-        pattern = "MCAPI[^;]*iteratePacks",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BLOCK_SETUP_DIRECT_ACCESS",
-        header  = "mc/world/level/block/registry/BlockTypeRegistry.h",
-        pattern = "MCAPI[^;]*setupDirectAccessBlocks",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_SKIN_CREATE_TRUSTED_DEFAULT",
-        header  = "mc/world/actor/player/SerializedSkinRef.h",
-        pattern = "MCAPI[^;]*createTrustedDefaultSerializedSkin",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BLOCK_PALETTE_INIT_FROM_DEFS",
-        header  = "mc/world/level/BlockPalette.h",
-        pattern = "initFromBlockDefinitions",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_GAME_RULES_SET_GAME_RULE",
-        header  = "mc/world/level/storage/GameRules.h",
-        pattern = "MCAPI[^;]*_setGameRule%(",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BLOCK_COMPONENT_INIT_CONTEXT",
-        header  = "mc/world/level/block/components/BlockComponentDescription.h",
-        pattern = "struct InitializationContext",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_SOUND_SYSTEM_FMOD_EXPORTS",
-        header  = "mc/deps/audio/fmod/SoundSystemFMOD.h",
-        pattern = "MCAPI[^;]*%$update",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_SOUND_ENGINE_PLAY_FROM_MEMORY",
-        header  = "mc/client/sound/SoundEngine.h",
-        pattern = "MCAPI[^;]*playFromMemory%(",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_LL_MAKE_PACKET_RUNTIME_ID",
-        header  = "ll/api/network/packet/Packet.h",
-        pattern = "makePacketRuntimeId%(",
-    },
-}
-
-local function generate_sdk_exports_header(target, os, io, path, project)
-    local ll_pkg = project.required_package("levilamina")
-    local include_dirs = {}
-    if ll_pkg then
-        for _, dir in ipairs(ll_pkg:get("sysincludedirs") or {}) do
-            table.insert(include_dirs, dir)
-        end
-        for _, dir in ipairs(ll_pkg:get("includedirs") or {}) do
-            table.insert(include_dirs, dir)
-        end
-    end
-
-    local lines = {
-        "#pragma once",
-        "// Auto-generated by xmake from installed LeviLamina / MC SDK headers.",
-        "",
-        '#define PLAYBACK_GENERATED_TARGET_ID "' .. active_target.id .. '"',
-        "#define PLAYBACK_GENERATED_MC_CODE " .. tostring(active_target.mc_code),
-        "",
-    }
-
-    for _, probe in ipairs(sdk_export_probes) do
-        local exported = 0
-        local headers = probe.headers or { probe.header }
-        for _, rel_header in ipairs(headers) do
-            for _, inc in ipairs(include_dirs) do
-                local full = path.join(inc, rel_header)
-                if os.isfile(full) then
-                    local content = io.readfile(full) or ""
-                    if content:match(probe.pattern) then
-                        exported = 1
-                    end
-                    break
-                end
-            end
-            if exported == 1 then
-                break
-            end
-        end
-        table.insert(lines, "#define " .. probe.macro .. " " .. tostring(exported))
-    end
-    table.insert(lines, "")
-
-    local out_dir = path.join(target:autogendir(), "include")
-    local out_file = path.join(out_dir, "playback", "generated", "SdkExports.h")
-    local rendered = table.concat(lines, "\n")
-    if not os.isfile(out_file) or io.readfile(out_file) ~= rendered then
-        os.mkdir(path.directory(out_file))
-        io.writefile(out_file, rendered)
-    end
-    target:add("includedirs", out_dir)
 end
 
 -- Verify targets/matrix.json and keep root multi-variant tooth.json in sync.
@@ -759,9 +531,7 @@ target("playback")
     set_symbols("debug")
     on_load(function (target)
         import("core.base.json")
-        import("core.project.project")
         sync_and_verify_manifests(io, os, path, json)
-        generate_sdk_exports_header(target, os, io, path, project)
         target:add("rules", "@levibuildscript/modpacker", {
             modVersion = resolve_mod_version(os),
         })

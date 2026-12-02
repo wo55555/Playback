@@ -1,7 +1,7 @@
 ﻿#include "MainMenuHooks.h"
 
 #include "playback/editor/ReplayUI.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/variants/screen/ScreenHooksVariant.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 
@@ -38,6 +38,8 @@ void ensureEvents(MinecraftScreenController& ctrl) {
     });
 }
 
+void onStartMenuEvents(StartMenuScreenController& ctrl) { ensureEvents(ctrl); }
+
 } // namespace
 
 LL_TYPE_INSTANCE_HOOK(
@@ -50,31 +52,6 @@ LL_TYPE_INSTANCE_HOOK(
     origin();
     ensureEvents(*this);
 }
-
-#if PLAYBACK_SDK_HAS_MC_START_MENU_REGISTER_EVENTS
-LL_TYPE_INSTANCE_HOOK(
-    StartMenuEventsHook,
-    ll::memory::HookPriority::Normal,
-    StartMenuScreenController,
-    &StartMenuScreenController::_registerEventHandlers,
-    void
-) {
-    origin();
-    ensureEvents(*this);
-}
-#else
-// 26.40+ inlined _registerEventHandlers into StartMenuScreenController's constructor; hook $onCreation instead.
-LL_TYPE_INSTANCE_HOOK(
-    StartMenuEventsHook,
-    ll::memory::HookPriority::Normal,
-    StartMenuScreenController,
-    &StartMenuScreenController::$onCreation,
-    void
-) {
-    origin();
-    ensureEvents(*this);
-}
-#endif
 
 LL_TYPE_INSTANCE_HOOK(
     StartMenuTickHook,
@@ -121,7 +98,12 @@ MenuHookSlot makeMenuSlot(char const* name) {
     static bool         hooked  = false;
     static MenuHookSlot slots[] = {
         makeMenuSlot<MainMenuOpenHook>("MainMenuScreenController::$onOpen"),
-        makeMenuSlot<StartMenuEventsHook>("StartMenuScreenController::events"),
+        MenuHookSlot{
+            "StartMenuScreenController::events",
+            &game::variants::installStartMenuEventsHook,
+            &game::variants::uninstallStartMenuEventsHook,
+            false,
+        },
         makeMenuSlot<StartMenuTickHook>("StartMenuScreenController::$tick"),
         makeMenuSlot<ScreenViewPointerLocationHook>("ScreenView::_handlePointerLocation"),
     };
@@ -133,6 +115,7 @@ MenuHookSlot makeMenuSlot(char const* name) {
         }
         if (hooked && allInstalled) return true;
 
+        game::variants::setStartMenuEventsCallback(&onStartMenuEvents);
         std::size_t const count = sizeof(slots) / sizeof(slots[0]);
         for (std::size_t i = 0; i < count; ++i) {
             if (slots[i].installed) continue;
@@ -143,6 +126,7 @@ MenuHookSlot makeMenuSlot(char const* name) {
                         slots[j].installed = false;
                     }
                 }
+                if (!slots[1].installed) game::variants::setStartMenuEventsCallback(nullptr);
                 hooked = false;
                 return false;
             }
@@ -157,6 +141,7 @@ MenuHookSlot makeMenuSlot(char const* name) {
         anyInstalled |= slot.installed;
     }
     if (!anyInstalled) {
+        game::variants::setStartMenuEventsCallback(nullptr);
         gEventControllers.clear();
         hooked = false;
         return true;
@@ -173,6 +158,7 @@ MenuHookSlot makeMenuSlot(char const* name) {
             }
         }
     }
+    if (!slots[1].installed) game::variants::setStartMenuEventsCallback(nullptr);
     if (!ok) return false;
     gEventControllers.clear();
     hooked = false;

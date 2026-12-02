@@ -1,14 +1,11 @@
 #include "ReplayContainerKeepOpenHook.h"
 
-#include "playback/game/sym/GameSymbols.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/variants/screen/ScreenHooksVariant.h"
 #include "playback/ports/PlatformHost.h"
-
-#include "ll/api/memory/Hook.h"
-#include "mc/client/gui/screens/controllers/ContainerScreenController.h"
 
 #include <Windows.h>
 #include <atomic>
+#include <cstdint>
 
 namespace playback::visuals {
 
@@ -22,39 +19,25 @@ bool                  gHooked    = false;
 // The replay observer is a spectator, so the validity check of every container screen controller (chest, barrel,
 // furnace, dispenser, ...) fails on its first tick and the controller requests to leave. While enabled, a failed
 // check is turned into a pass so the previewed screen stays up for the recorded interval.
-#if PLAYBACK_SDK_HAS_MC_CONTAINER_IS_STILL_VALID
-#define PLAYBACK_CONTAINER_STILL_VALID_TARGET &ContainerScreenController::$_isStillValid
-#else
-#define PLAYBACK_CONTAINER_STILL_VALID_TARGET game::sym::resolveAddress(game::sym::keys::ContainerScreenIsStillValid)
-#endif
-LL_TYPE_INSTANCE_HOOK(
-    ContainerStillValidHook,
-    ll::memory::HookPriority::High,
-    ContainerScreenController,
-    PLAYBACK_CONTAINER_STILL_VALID_TARGET,
-    bool
-) {
-    bool const valid = origin();
-    if (!valid && gKeepOpen.load(std::memory_order_acquire)) {
+bool shouldOverrideContainerInvalid() {
+    if (gKeepOpen.load(std::memory_order_acquire)) {
         gOverrides.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
-    return valid;
+    return false;
 }
 
 void install() {
-    int const result = ContainerStillValidHook::hook();
+    game::variants::setShouldKeepContainerOpenCallback(&shouldOverrideContainerInvalid);
+    uintptr_t target = 0;
+    int const result = game::variants::installContainerStillValidHook(&target);
     if (result != 0) {
+        game::variants::setShouldKeepContainerOpenCallback(nullptr);
         ports::logError("Unable to install the container keep-open hook (code {})", result);
         return;
     }
     gInstalled = true;
     gHooked    = true;
-#if PLAYBACK_SDK_HAS_MC_CONTAINER_IS_STILL_VALID
-    auto const target = reinterpret_cast<uintptr_t>(ll::memory::toFuncPtr(&ContainerScreenController::$_isStillValid));
-#else
-    auto const target = game::sym::resolveAddress(game::sym::keys::ContainerScreenIsStillValid);
-#endif
     ports::logInfo(
         "containerKeepOpen hook installed rva=0x{:X}",
         target - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))
@@ -71,10 +54,11 @@ void setReplayContainerKeepOpen(bool enable) {
 void releaseReplayContainerKeepOpen() {
     gKeepOpen.store(false, std::memory_order_release);
     if (!gHooked) return;
-    if (!ContainerStillValidHook::unhook()) {
+    if (!game::variants::uninstallContainerStillValidHook()) {
         ports::logError("Unable to remove the container keep-open hook");
         return;
     }
+    game::variants::setShouldKeepContainerOpenCallback(nullptr);
     gHooked    = false;
     gInstalled = false;
 }

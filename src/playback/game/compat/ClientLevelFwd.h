@@ -1,10 +1,8 @@
 #pragma once
 
-#include "playback/generated/SdkExports.h"
-
 #include <chrono>
 
-#if PLAYBACK_SDK_HAS_MC_CLIENT_LEVEL
+#if __has_include("mc/client/multiplayer/ClientLevel.h")
 class ClientLevel;
 #else
 class MultiPlayerLevel;
@@ -16,7 +14,7 @@ class TaskGroup;
 
 namespace playback::game::compat {
 
-#if PLAYBACK_SDK_HAS_MC_CLIENT_LEVEL
+#if __has_include("mc/client/multiplayer/ClientLevel.h")
 using ClientLevelT = ClientLevel;
 #else
 using ClientLevelT = MultiPlayerLevel;
