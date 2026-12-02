@@ -294,7 +294,8 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
     if (!subtitle.empty() && (textRight - x) >= 24.0f * scale) {
         std::string const shown = ellipsizeToWidth(subtitle, textRight - x);
         drawList->AddText({x, textY}, theme::kTextDim, shown.c_str());
-        if (shown.size() != subtitle.size() && ImGui::IsWindowHovered()
+        // Compare the text: a cut can keep the byte count ("NVENC" and "NV" plus an ellipsis are both five bytes).
+        if (shown != subtitle && ImGui::IsWindowHovered()
             && ImGui::IsMouseHoveringRect({x, textY}, {textRight, textY + fontSize})) {
             // ImGui's own tooltip window can land behind the panel windows, so use the editor's tooltip.
             widgets::hoverTooltip(std::string(subtitle).c_str());
