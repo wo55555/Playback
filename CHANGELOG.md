@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Editor timeline: the playhead time badge shows a small marker flag when a marker sits at the playhead, so a marker just added with Add Marker no longer looks missing behind the badge.
 - Following a player in third-person preview no longer shows the hotbar.
 - The editor playhead now returns to its pre-export position after an export finishes or is cancelled instead of jumping to the out point.
+- Exporting without camera keyframes now matches the preview camera's field of view instead of narrowing to 70 degrees.
 
 ## [0.4.3-mc26.20] - 2026-12-04
 

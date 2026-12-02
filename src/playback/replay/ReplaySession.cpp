@@ -3269,9 +3269,15 @@ void ReplaySession::setExportCameraViewpoint(std::optional<ReplayCameraViewpoint
 
 std::optional<ReplayCameraViewpoint> ReplaySession::currentCameraViewpoint() const noexcept {
     if (!isReadyForExport()) return std::nullopt;
-    auto const            position = mReplayPlayer->getPosition();
-    auto const            rotation = mReplayPlayer->getRotation();
-    ReplayCameraViewpoint viewpoint{position.x, position.y, position.z, rotation.x, rotation.y, 0.0f, 70.0f};
+    auto const position = mReplayPlayer->getPosition();
+    auto const rotation = mReplayPlayer->getRotation();
+    float      fov      = 70.0f;
+    if (auto const rendererCamera = editor::graphics::currentRendererCameraState();
+        rendererCamera && std::isfinite(rendererCamera->fov) && rendererCamera->fov > 1.0f
+        && rendererCamera->fov < 179.0f) {
+        fov = rendererCamera->fov;
+    }
+    ReplayCameraViewpoint viewpoint{position.x, position.y, position.z, rotation.x, rotation.y, 0.0f, fov};
     if (!std::isfinite(viewpoint.x) || !std::isfinite(viewpoint.y) || !std::isfinite(viewpoint.z)
         || !std::isfinite(viewpoint.pitch) || !std::isfinite(viewpoint.yaw)) {
         return std::nullopt;

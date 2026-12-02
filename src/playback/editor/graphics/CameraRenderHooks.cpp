@@ -736,11 +736,12 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera const& camera) noexcept {
-    auto const position  = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
-    auto       direction = normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
+    auto const position   = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
+    auto const projection = camera.getProjectionMatrix();
+    auto       direction  = normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
     if (!finite(direction) || dot(direction, direction) <= 0.5f) {
         // The observer camera can leave its target on its position; the camera's own matrices still hold the facing.
-        if (auto const projection = camera.getProjectionMatrix(); isPerspective(projection)) {
+        if (isPerspective(projection)) {
             auto const viewProjection = ::glm::dmat4{projection} * ::glm::dmat4{camera.viewMatrixStack->top()._m.get()};
             if (auto const forward = ui::entity_menu::unprojectDirection(viewProjection, 0.0, 0.0)) {
                 direction = ::glm::vec3{forward->x, forward->y, forward->z};
@@ -748,6 +749,11 @@ void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera co
         }
     }
     if (!finite(position) || !finite(direction) || dot(direction, direction) <= 0.5f) return;
+    auto const  projectedFov = ui::entity_menu::fovYFromProjection(projection);
+    float const fov =
+        projectedFov
+            ? *projectedFov
+            : (std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f);
     keyframe::CameraRenderState state{
         position.x,
         position.y,
@@ -755,7 +761,7 @@ void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera co
         std::atan2(-direction.x, direction.z) / RadiansPerDegree,
         std::asin(std::clamp(-direction.y, -1.0f, 1.0f)) / RadiansPerDegree,
         0.0f,
-        std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f,
+        fov,
     };
     std::scoped_lock lock(gRendererCameraMutex);
     gRendererCameraState = state;

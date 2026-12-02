@@ -72,6 +72,22 @@ unprojectDirection(::glm::dmat4 const& viewProjection, double ndcX, double ndcY)
     return Vec3{static_cast<float>(eye.x), static_cast<float>(eye.y), static_cast<float>(eye.z)};
 }
 
+// Vertical FOV in degrees from a perspective projection matrix.
+[[nodiscard]] inline std::optional<float> fovYFromProjection(::glm::mat4x4 const& projection) noexcept {
+    for (int column = 0; column < 4; ++column) {
+        for (int row = 0; row < 4; ++row) {
+            if (!std::isfinite(projection[column][row])) return std::nullopt;
+        }
+    }
+    if (std::abs(projection[2][3]) <= 0.5f) return std::nullopt;
+    double const yScale = std::abs(static_cast<double>(projection[1][1]));
+    if (yScale <= 1e-6) return std::nullopt;
+    constexpr double degrees = 180.0 / 3.14159265358979323846;
+    float const      fov     = static_cast<float>(2.0 * std::atan(1.0 / yScale) * degrees);
+    if (!std::isfinite(fov) || fov <= 1.0f || fov >= 179.0f) return std::nullopt;
+    return fov;
+}
+
 // Pose of a perspective view-projection: eye, the facing through the screen centre, and the vertical FOV.
 [[nodiscard]] inline std::optional<keyframe::CameraRenderState>
 poseFromViewProjection(::glm::dmat4 const& viewProjection) noexcept {
