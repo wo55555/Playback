@@ -6,7 +6,9 @@
 #include "mc/deps/core/math/Vec2.h"
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/world/ContainerID.h"
+#include "mc/world/item/ItemStack.h"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -16,6 +18,14 @@ class Actor;
 class LocalPlayer;
 class Packet;
 class Player;
+
+namespace playback::record {
+
+struct Recorder::HudItemCache {
+    std::array<ItemStack, 41> items{};
+};
+
+} // namespace playback::record
 
 namespace playback::record::detail {
 

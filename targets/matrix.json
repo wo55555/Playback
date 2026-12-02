@@ -16,13 +16,14 @@
       "toolchain": "msvc",
       "ci_runner": "windows-2022",
       "profile": "src/playback/profiles/win_x64_2610.cpp",
-      "strategies": {
-        "weather_hook": "dimension_tick",
-        "rain_update_hook": "calc_rain_state",
-        "bgfx_lifecycle": "d3d11_init_shutdown",
-        "attachable_abi": "six_arg",
-        "sound_hook": "legacy_7arg",
-        "chunk_hook": "client_on_chunk_handled"
+      "variants": {
+        "weather_hook": "src/playback/game/variants/weather/DimensionTickWeather.cpp",
+        "rain_update_hook": "src/playback/game/variants/rain/CalcRainState.cpp",
+        "render_chunk_eviction": "src/playback/game/variants/render_chunk/Eviction2610.cpp",
+        "bgfx_lifecycle": "src/playback/game/variants/bgfx/D3D11InitShutdown.cpp",
+        "attachable_abi": "src/playback/game/variants/attachable/SixArgAttachable.cpp",
+        "sound_hook": "src/playback/game/variants/sound/Legacy7ArgSound.cpp",
+        "chunk_hook": "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp"
       },
       "tier": "active"
     },
@@ -40,13 +41,14 @@
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",
       "profile": "src/playback/profiles/win_x64_2620.cpp",
-      "strategies": {
-        "weather_hook": "weather_getters",
-        "rain_update_hook": "calc_rain_state",
-        "bgfx_lifecycle": "d3d11_init_shutdown",
-        "attachable_abi": "seven_arg",
-        "sound_hook": "legacy_8arg",
-        "chunk_hook": "client_on_chunk_handled"
+      "variants": {
+        "weather_hook": "src/playback/game/variants/weather/WeatherGetters.cpp",
+        "rain_update_hook": "src/playback/game/variants/rain/CalcRainState.cpp",
+        "render_chunk_eviction": "src/playback/game/variants/render_chunk/Eviction2620.cpp",
+        "bgfx_lifecycle": "src/playback/game/variants/bgfx/D3D11InitShutdown.cpp",
+        "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
+        "sound_hook": "src/playback/game/variants/sound/Legacy8ArgSound.cpp",
+        "chunk_hook": "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp"
       },
       "tier": "active"
     },
@@ -64,13 +66,14 @@
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",
       "profile": "src/playback/profiles/win_x64_2640.cpp",
-      "strategies": {
-        "weather_hook": "weather_tick",
-        "rain_update_hook": "do_rain_update",
-        "bgfx_lifecycle": "bgfx_context",
-        "attachable_abi": "seven_arg",
-        "sound_hook": "event_id_8arg",
-        "chunk_hook": "dimension_on_chunk_loaded"
+      "variants": {
+        "weather_hook": "src/playback/game/variants/weather/WeatherTickWithShouldSnow.cpp",
+        "rain_update_hook": "src/playback/game/variants/rain/DoRainUpdate.cpp",
+        "render_chunk_eviction": "src/playback/game/variants/render_chunk/Eviction2640.cpp",
+        "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxContextDirect.cpp",
+        "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
+        "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
+        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp"
       },
       "tier": "active"
     },
@@ -91,13 +94,14 @@
         "_HAS_CXX23=1"
       ],
       "profile": "src/playback/profiles/win_x64_2650.cpp",
-      "strategies": {
-        "weather_hook": "weather_tick",
-        "rain_update_hook": "do_rain_update",
-        "bgfx_lifecycle": "bgfx_context",
-        "attachable_abi": "seven_arg",
-        "sound_hook": "event_id_8arg",
-        "chunk_hook": "dimension_on_chunk_loaded"
+      "variants": {
+        "weather_hook": "src/playback/game/variants/weather/WeatherTickWithShouldSnow.cpp",
+        "rain_update_hook": "src/playback/game/variants/rain/DoRainUpdate.cpp",
+        "render_chunk_eviction": "src/playback/game/variants/render_chunk/Eviction2650.cpp",
+        "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxContextDirect.cpp",
+        "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
+        "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
+        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp"
       },
       "tier": "active"
     },
@@ -115,13 +119,14 @@
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",
       "profile": "src/playback/profiles/win_x64_2660.cpp",
-      "strategies": {
-        "weather_hook": "weather_tick",
-        "rain_update_hook": "do_rain_update",
-        "bgfx_lifecycle": "bgfx_context",
-        "attachable_abi": "seven_arg",
-        "sound_hook": "event_id_8arg",
-        "chunk_hook": "dimension_on_chunk_loaded"
+      "variants": {
+        "weather_hook": "src/playback/game/variants/weather/WeatherTick.cpp",
+        "rain_update_hook": "src/playback/game/variants/rain/DoRainUpdate.cpp",
+        "render_chunk_eviction": "src/playback/game/variants/render_chunk/Eviction2660.cpp",
+        "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxContextSymbol.cpp",
+        "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
+        "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
+        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp"
       },
       "tier": "active"
     },
@@ -139,13 +144,14 @@
       "toolchain": "ndk",
       "ci_runner": "ubuntu-latest",
       "profile": "src/playback/profiles/android_arm64_2670.cpp",
-      "strategies": {
-        "weather_hook": "weather_tick",
-        "rain_update_hook": "do_rain_update",
-        "bgfx_lifecycle": "bgfx_context",
-        "attachable_abi": "seven_arg",
-        "sound_hook": "event_id_8arg",
-        "chunk_hook": "dimension_on_chunk_loaded"
+      "variants": {
+        "weather_hook": "src/playback/game/variants/weather/WeatherTick.cpp",
+        "rain_update_hook": "src/playback/game/variants/rain/DoRainUpdate.cpp",
+        "render_chunk_eviction": "src/playback/game/variants/render_chunk/EvictionStub.cpp",
+        "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxStub.cpp",
+        "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
+        "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
+        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp"
       },
       "tier": "experimental"
     }

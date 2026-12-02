@@ -19,7 +19,7 @@
 
 #include <cmath>
 
-namespace playback::keyframe {
+namespace playback::visuals {
 
 namespace {
 
@@ -160,7 +160,7 @@ void anglesFromBasis(CameraBasis const& basis, float& yaw, float& pitch, float& 
 
 } // namespace
 
-std::optional<CameraRenderState> captureClientCamera() noexcept {
+std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept {
     auto client = playback::game::clientInstance();
     if (!client) return std::nullopt;
 
@@ -204,7 +204,7 @@ std::optional<CameraRenderState> captureClientCamera() noexcept {
         pitch = rotation.x;
     }
 
-    return CameraRenderState{position.x, position.y, position.z, yaw, pitch, roll, fov};
+    return keyframe::CameraRenderState{position.x, position.y, position.z, yaw, pitch, roll, fov};
 }
 
-} // namespace playback::keyframe
+} // namespace playback::visuals

@@ -10,6 +10,7 @@
 #include "playback/utils/PathUtils.h"
 
 #include "ll/api/Versions.h"
+#include "ll/api/thread/ThreadPoolExecutor.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -244,11 +245,16 @@ bool PlaybackMeta::isCompatibleWithRuntime() const {
 
 std::string PlaybackMeta::toJson() const { return metaToJson(*this).dump(); }
 
-Recorder::Recorder() : mSnapshotLevelChunks{}, mSnapshotSubChunks{} {
+Recorder::Recorder()
+: mSnapshotLevelChunks{},
+  mSnapshotSubChunks{},
+  mLastLocalHudItems(std::make_unique<HudItemCache>()) {
     if (auto level = playback::game::clientLevel()) {
         mMetadata.worldName = level->getLevelData().mLevelName;
     }
 }
+
+Recorder::~Recorder() = default;
 
 void Recorder::start() {
     auto  clientInstance = playback::game::clientInstance();
@@ -612,7 +618,7 @@ void Recorder::resetStateForNewRecording() {
     mLastLocalPlayerSwingTime.reset();
     mLocalFormOpen = false;
     mLastLocalHudPackets.fill(std::nullopt);
-    mLastLocalHudItems.fill(ItemStack());
+    mLastLocalHudItems->items.fill(ItemStack());
     mLastLocalSelectedSlot         = -1;
     mLastLocalAttributeValuesValid = false;
     mLastLocalGameTypeValue        = -1;
@@ -1018,7 +1024,7 @@ void Recorder::abortRecording() {
     mLastLocalPlayerSwingTime.reset();
     mLocalFormOpen = false;
     mLastLocalHudPackets.fill(std::nullopt);
-    mLastLocalHudItems.fill(ItemStack());
+    mLastLocalHudItems->items.fill(ItemStack());
     mLastLocalSelectedSlot         = -1;
     mLastLocalAttributeValuesValid = false;
     mLastLocalGameTypeValue        = -1;

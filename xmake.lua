@@ -20,13 +20,14 @@ local target_list = {
         asset_name   = "Playback-mc26.10-windows-x64.zip",
         toolchain    = "msvc",
         profile      = "src/playback/profiles/win_x64_2610.cpp",
-        strategies   = {
-            weather_hook     = "dimension_tick",
-            rain_update_hook = "calc_rain_state",
-            bgfx_lifecycle   = "d3d11_init_shutdown",
-            attachable_abi   = "six_arg",
-            sound_hook       = "legacy_7arg",
-            chunk_hook       = "client_on_chunk_handled",
+        variants     = {
+            weather_hook          = "src/playback/game/variants/weather/DimensionTickWeather.cpp",
+            rain_update_hook      = "src/playback/game/variants/rain/CalcRainState.cpp",
+            render_chunk_eviction = "src/playback/game/variants/render_chunk/Eviction2610.cpp",
+            bgfx_lifecycle        = "src/playback/game/variants/bgfx/D3D11InitShutdown.cpp",
+            attachable_abi        = "src/playback/game/variants/attachable/SixArgAttachable.cpp",
+            sound_hook            = "src/playback/game/variants/sound/Legacy7ArgSound.cpp",
+            chunk_hook            = "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp",
         },
         tier         = "active",
     },
@@ -43,13 +44,14 @@ local target_list = {
         asset_name   = "Playback-mc26.20-windows-x64.zip",
         toolchain    = "clang-cl",
         profile      = "src/playback/profiles/win_x64_2620.cpp",
-        strategies   = {
-            weather_hook     = "weather_getters",
-            rain_update_hook = "calc_rain_state",
-            bgfx_lifecycle   = "d3d11_init_shutdown",
-            attachable_abi   = "seven_arg",
-            sound_hook       = "legacy_8arg",
-            chunk_hook       = "client_on_chunk_handled",
+        variants     = {
+            weather_hook          = "src/playback/game/variants/weather/WeatherGetters.cpp",
+            rain_update_hook      = "src/playback/game/variants/rain/CalcRainState.cpp",
+            render_chunk_eviction = "src/playback/game/variants/render_chunk/Eviction2620.cpp",
+            bgfx_lifecycle        = "src/playback/game/variants/bgfx/D3D11InitShutdown.cpp",
+            attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
+            sound_hook            = "src/playback/game/variants/sound/Legacy8ArgSound.cpp",
+            chunk_hook            = "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp",
         },
         tier         = "active",
     },
@@ -66,13 +68,14 @@ local target_list = {
         asset_name   = "Playback-mc26.40-windows-x64.zip",
         toolchain    = "clang-cl",
         profile      = "src/playback/profiles/win_x64_2640.cpp",
-        strategies   = {
-            weather_hook     = "weather_tick",
-            rain_update_hook = "do_rain_update",
-            bgfx_lifecycle   = "bgfx_context",
-            attachable_abi   = "seven_arg",
-            sound_hook       = "event_id_8arg",
-            chunk_hook       = "dimension_on_chunk_loaded",
+        variants     = {
+            weather_hook          = "src/playback/game/variants/weather/WeatherTickWithShouldSnow.cpp",
+            rain_update_hook      = "src/playback/game/variants/rain/DoRainUpdate.cpp",
+            render_chunk_eviction = "src/playback/game/variants/render_chunk/Eviction2640.cpp",
+            bgfx_lifecycle        = "src/playback/game/variants/bgfx/BgfxContextDirect.cpp",
+            attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
+            sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
+            chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
         },
         tier         = "active",
     },
@@ -90,13 +93,14 @@ local target_list = {
         toolchain     = "clang-cl",
         extra_defines = {"_HAS_CXX23=1"},
         profile       = "src/playback/profiles/win_x64_2650.cpp",
-        strategies    = {
-            weather_hook     = "weather_tick",
-            rain_update_hook = "do_rain_update",
-            bgfx_lifecycle   = "bgfx_context",
-            attachable_abi   = "seven_arg",
-            sound_hook       = "event_id_8arg",
-            chunk_hook       = "dimension_on_chunk_loaded",
+        variants      = {
+            weather_hook          = "src/playback/game/variants/weather/WeatherTickWithShouldSnow.cpp",
+            rain_update_hook      = "src/playback/game/variants/rain/DoRainUpdate.cpp",
+            render_chunk_eviction = "src/playback/game/variants/render_chunk/Eviction2650.cpp",
+            bgfx_lifecycle        = "src/playback/game/variants/bgfx/BgfxContextDirect.cpp",
+            attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
+            sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
+            chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
         },
         tier          = "active",
     },
@@ -113,13 +117,14 @@ local target_list = {
         asset_name   = "Playback-mc26.60-windows-x64.zip",
         toolchain    = "clang-cl",
         profile      = "src/playback/profiles/win_x64_2660.cpp",
-        strategies   = {
-            weather_hook     = "weather_tick",
-            rain_update_hook = "do_rain_update",
-            bgfx_lifecycle   = "bgfx_context",
-            attachable_abi   = "seven_arg",
-            sound_hook       = "event_id_8arg",
-            chunk_hook       = "dimension_on_chunk_loaded",
+        variants     = {
+            weather_hook          = "src/playback/game/variants/weather/WeatherTick.cpp",
+            rain_update_hook      = "src/playback/game/variants/rain/DoRainUpdate.cpp",
+            render_chunk_eviction = "src/playback/game/variants/render_chunk/Eviction2660.cpp",
+            bgfx_lifecycle        = "src/playback/game/variants/bgfx/BgfxContextSymbol.cpp",
+            attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
+            sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
+            chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
         },
         tier         = "active",
     },
@@ -136,13 +141,14 @@ local target_list = {
         asset_name   = "Playback-mc26.70-android-arm64.zip",
         toolchain    = "ndk",
         profile      = "src/playback/profiles/android_arm64_2670.cpp",
-        strategies   = {
-            weather_hook     = "weather_tick",
-            rain_update_hook = "do_rain_update",
-            bgfx_lifecycle   = "bgfx_context",
-            attachable_abi   = "seven_arg",
-            sound_hook       = "event_id_8arg",
-            chunk_hook       = "dimension_on_chunk_loaded",
+        variants     = {
+            weather_hook          = "src/playback/game/variants/weather/WeatherTick.cpp",
+            rain_update_hook      = "src/playback/game/variants/rain/DoRainUpdate.cpp",
+            render_chunk_eviction = "src/playback/game/variants/render_chunk/EvictionStub.cpp",
+            bgfx_lifecycle        = "src/playback/game/variants/bgfx/BgfxStub.cpp",
+            attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
+            sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
+            chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
         },
         tier         = "experimental",
     },
@@ -433,21 +439,6 @@ local sdk_export_probes = {
         pattern = "initFromBlockDefinitions",
     },
     {
-        macro   = "PLAYBACK_SDK_HAS_MC_DATA_DRIVEN_SETUP_ATTACHABLE",
-        header  = "mc/client/model/models/DataDrivenModel.h",
-        pattern = "MCAPI[^;]*setupAttachableNoChecks",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_WEATHER_SHOULD_SNOW",
-        header  = "mc/world/level/WeatherHelpers.h",
-        pattern = "MCAPI[^;]*shouldSnow",
-    },
-    {
-        macro   = "PLAYBACK_SDK_HAS_MC_BGFX_CONTEXT_SHUTDOWN_BEGIN",
-        header  = "mc/external/bgfx/Context.h",
-        pattern = "MCAPI[^;]*_shutdownBegin%(",
-    },
-    {
         macro   = "PLAYBACK_SDK_HAS_MC_GAME_RULES_SET_GAME_RULE",
         header  = "mc/world/level/storage/GameRules.h",
         pattern = "MCAPI[^;]*_setGameRule%(",
@@ -493,83 +484,7 @@ local function generate_sdk_exports_header(target, os, io, path, project)
         '#define PLAYBACK_GENERATED_TARGET_ID "' .. active_target.id .. '"',
         "#define PLAYBACK_GENERATED_MC_CODE " .. tostring(active_target.mc_code),
         "",
-        "// Explicit target behavior strategies (from targets/matrix.json).",
     }
-
-    local strats = active_target.strategies
-    if not strats then
-        os.raise("missing strategies for target: " .. active_target.id)
-    end
-    local strategy_specs = {
-        {
-            key = "weather_hook",
-            macro = "PLAYBACK_STRATEGY_WEATHER_HOOK",
-            options = {
-                { name = "dimension_tick",  define = "PLAYBACK_WEATHER_HOOK_DIMENSION_TICK", value = 1 },
-                { name = "weather_getters", define = "PLAYBACK_WEATHER_HOOK_GETTERS       ", value = 2 },
-                { name = "weather_tick",    define = "PLAYBACK_WEATHER_HOOK_WEATHER_TICK  ", value = 3 },
-            },
-        },
-        {
-            key = "rain_update_hook",
-            macro = "PLAYBACK_STRATEGY_RAIN_UPDATE_HOOK",
-            options = {
-                { name = "calc_rain_state", define = "PLAYBACK_RAIN_UPDATE_CALC_RAIN_STATE", value = 1 },
-                { name = "do_rain_update",  define = "PLAYBACK_RAIN_UPDATE_DO_RAIN_UPDATE ", value = 2 },
-            },
-        },
-        {
-            key = "bgfx_lifecycle",
-            macro = "PLAYBACK_STRATEGY_BGFX_LIFECYCLE",
-            options = {
-                { name = "d3d11_init_shutdown", define = "PLAYBACK_BGFX_LIFECYCLE_D3D11_INIT_SHUTDOWN", value = 1 },
-                { name = "bgfx_context",        define = "PLAYBACK_BGFX_LIFECYCLE_BGFX_CONTEXT       ", value = 2 },
-            },
-        },
-        {
-            key = "attachable_abi",
-            macro = "PLAYBACK_STRATEGY_ATTACHABLE_ABI",
-            options = {
-                { name = "six_arg",   define = "PLAYBACK_ATTACHABLE_ABI_SIX_ARG  ", value = 1 },
-                { name = "seven_arg", define = "PLAYBACK_ATTACHABLE_ABI_SEVEN_ARG", value = 2 },
-            },
-        },
-        {
-            key = "sound_hook",
-            macro = "PLAYBACK_STRATEGY_SOUND_HOOK",
-            options = {
-                { name = "legacy_7arg",   define = "PLAYBACK_SOUND_HOOK_LEGACY_7ARG  ", value = 1 },
-                { name = "legacy_8arg",   define = "PLAYBACK_SOUND_HOOK_LEGACY_8ARG  ", value = 2 },
-                { name = "event_id_8arg", define = "PLAYBACK_SOUND_HOOK_EVENT_ID_8ARG", value = 3 },
-            },
-        },
-        {
-            key = "chunk_hook",
-            macro = "PLAYBACK_STRATEGY_CHUNK_HOOK",
-            options = {
-                { name = "client_on_chunk_handled",   define = "PLAYBACK_CHUNK_HOOK_CLIENT_ON_CHUNK_HANDLED  ", value = 1 },
-                { name = "dimension_on_chunk_loaded", define = "PLAYBACK_CHUNK_HOOK_DIMENSION_ON_CHUNK_LOADED", value = 2 },
-            },
-        },
-    }
-
-    for _, spec in ipairs(strategy_specs) do
-        local selected = strats[spec.key]
-        local selected_val = nil
-        for _, opt in ipairs(spec.options) do
-            table.insert(lines, "#define " .. opt.define .. " " .. tostring(opt.value))
-            if opt.name == selected then
-                selected_val = opt.value
-            end
-        end
-        if selected_val == nil then
-            os.raise(
-                "Invalid strategy '" .. tostring(selected) .. "' for " .. active_target.id .. ".strategies." .. spec.key
-            )
-        end
-        table.insert(lines, "#define " .. spec.macro .. " " .. tostring(selected_val))
-        table.insert(lines, "")
-    end
 
     for _, probe in ipairs(sdk_export_probes) do
         local exported = 0
@@ -630,15 +545,19 @@ local function sync_and_verify_manifests(io, os, path, json)
                 os.raise("targets/matrix.json mismatch for " .. entry.id .. "." .. field)
             end
         end
-        local other_strategies = other.strategies or {}
-        for k, v in pairs(entry.strategies or {}) do
-            if other_strategies[k] ~= v then
-                os.raise("targets/matrix.json mismatch for " .. entry.id .. ".strategies." .. k)
+        local other_variants = other.variants or {}
+        for k, v in pairs(entry.variants or {}) do
+            if other_variants[k] ~= v then
+                os.raise("targets/matrix.json mismatch for " .. entry.id .. ".variants." .. k)
+            end
+            local variant_file = path.join(os.projectdir(), v)
+            if not os.isfile(variant_file) then
+                os.raise("Missing variant file for " .. entry.id .. ".variants." .. k .. ": " .. v)
             end
         end
-        for k, v in pairs(other_strategies) do
-            if not entry.strategies or entry.strategies[k] ~= v then
-                os.raise("targets/matrix.json unexpected strategy for " .. entry.id .. ".strategies." .. k)
+        for k, v in pairs(other_variants) do
+            if not entry.variants or entry.variants[k] ~= v then
+                os.raise("targets/matrix.json unexpected variant for " .. entry.id .. ".variants." .. k)
             end
         end
     end
@@ -804,9 +723,19 @@ target("playback")
         add_defines("DEBUG")
     end
     add_headerfiles("include/**.h", "src/**.h")
-    add_files("src/**.cpp")
+    add_files("src/**.cpp|playback/game/variants/**.cpp")
     remove_files(table.unpack(playback_core_files))
     remove_files("src/playback/profiles/*.cpp")
+    if active_target.variants then
+        local variant_keys = {}
+        for k, _ in pairs(active_target.variants) do
+            table.insert(variant_keys, k)
+        end
+        table.sort(variant_keys)
+        for _, k in ipairs(variant_keys) do
+            add_files(active_target.variants[k])
+        end
+    end
     if active_target.os == "windows" then
         remove_files("src/playback/platform/android/**.cpp")
     elseif active_target.os == "android" then

@@ -7,7 +7,6 @@
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
-#include "playback/keyframe/ClientCameraCapture.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
@@ -21,6 +20,7 @@
 #include "playback/state/editing/ProjectStore.h"
 #include "playback/state/editing/commands/CameraCommands.h"
 #include "playback/state/editing/commands/CommandFactory.h"
+#include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/FrameTap.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
@@ -151,7 +151,7 @@ void EditorController::publishCameraTimeline() {
 }
 
 std::optional<state::editing::model::CameraKeyframe> EditorController::captureCameraKeyframe() const {
-    auto const captured = keyframe::captureClientCamera();
+    auto const captured = visuals::captureClientCamera();
     if (!captured) return std::nullopt;
     auto const&                           state = *captured;
     state::editing::model::CameraKeyframe key;
@@ -466,7 +466,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             key.thirdPersonFov            = prevKey->thirdPersonFov;
             key.thirdPersonOffset         = prevKey->thirdPersonOffset;
 
-            auto const freeCam    = keyframe::captureClientCamera();
+            auto const freeCam    = visuals::captureClientCamera();
             auto const subjectEye = session.sampleEntityAnchor(sampleTime, key.subject);
             if (freeCam) {
                 key.position = {freeCam->x, freeCam->y, freeCam->z};
@@ -750,7 +750,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         if (camIt == mProject.cameras.end()) break;
         auto const keyIt = camIt->keysByTick.find(std::clamp(action.tick, 0, mProject.totalTicks));
         if (keyIt == camIt->keysByTick.end()) break;
-        auto const freeCam = keyframe::captureClientCamera();
+        auto const freeCam = visuals::captureClientCamera();
 
         auto updated = keyIt->second;
         if (updated.mode == state::editing::model::CameraKeyframeMode::Interpolated) {

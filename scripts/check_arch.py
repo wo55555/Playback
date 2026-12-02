@@ -24,6 +24,7 @@ FORBIDDEN_CORE_INCLUDES = re.compile(
 )
 
 FORBIDDEN_PROFILE_MACRO = re.compile(r'\bPLAYBACK_MC_CODE\b')
+FORBIDDEN_STRATEGY_MACRO = re.compile(r'\bPLAYBACK_STRATEGY_')
 FORBIDDEN_LL_I18N_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/i18n/I18n\.h[>"]')
 DIRECT_MOD_LOGGER_CALL = re.compile(r'getSelf\(\)\.getLogger\(\)')
 FORBIDDEN_ANDROID_IN_WINDOWS = re.compile(r'^\s*#\s*include\s*[<"](jni\.h|android/)', re.IGNORECASE)
@@ -59,9 +60,10 @@ XMAKE_MATRIX_SHARED_FIELDS = (
     "profile",
     "tier",
 )
-REQUIRED_STRATEGY_KEYS = (
+REQUIRED_VARIANT_KEYS = (
     "weather_hook",
     "rain_update_hook",
+    "render_chunk_eviction",
     "bgfx_lifecycle",
     "attachable_abi",
     "sound_hook",
@@ -71,7 +73,7 @@ REQUIRED_STRATEGY_KEYS = (
 
 def check_core_purity() -> list[str]:
     errors: list[str] = []
-    for rel_dir in ("src/playback/core", "src/playback/ports", "src/playback/profiles"):
+    for rel_dir in ("src/playback/core", "src/playback/ports", "src/playback/profiles", "src/playback/keyframe"):
         base = ROOT / rel_dir
         if not base.exists():
             continue
@@ -108,21 +110,42 @@ def check_version_macro_spread() -> list[str]:
     return errors
 
 
-def check_matrix_strategies(targets: list[dict]) -> list[str]:
+def check_no_strategy_macros() -> list[str]:
+    errors: list[str] = []
+    src_root = ROOT / "src" / "playback"
+    if not src_root.exists():
+        return errors
+    for file_path in sorted(src_root.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
+            if FORBIDDEN_STRATEGY_MACRO.search(line):
+                errors.append(
+                    f"[strategy-macro] {rel}:{lineno}: PLAYBACK_STRATEGY_* macros are forbidden; "
+                    f"use per-target variants under src/playback/game/variants/: {line.strip()}"
+                )
+    return errors
+
+
+def check_matrix_variants(targets: list[dict]) -> list[str]:
     errors: list[str] = []
     for target in targets:
         tid = target.get("id", "<unknown>")
-        strategies = target.get("strategies")
-        if not isinstance(strategies, dict):
-            errors.append(f"[matrix] target '{tid}' is missing 'strategies' object")
+        variants = target.get("variants")
+        if not isinstance(variants, dict):
+            errors.append(f"[matrix] target '{tid}' is missing 'variants' object")
             continue
-        for key in REQUIRED_STRATEGY_KEYS:
-            val = strategies.get(key)
+        for key in REQUIRED_VARIANT_KEYS:
+            val = variants.get(key)
             if not isinstance(val, str) or not val.strip():
-                errors.append(f"[matrix] target '{tid}' strategies.{key} must be a non-empty string")
-        extra_keys = sorted(set(strategies.keys()) - set(REQUIRED_STRATEGY_KEYS))
+                errors.append(f"[matrix] target '{tid}' variants.{key} must be a non-empty string")
+                continue
+            if not (ROOT / val).is_file():
+                errors.append(f"[matrix] target '{tid}' variants.{key} file does not exist: '{val}'")
+        extra_keys = sorted(set(variants.keys()) - set(REQUIRED_VARIANT_KEYS))
         if extra_keys:
-            errors.append(f"[matrix] target '{tid}' has unknown strategies keys: {extra_keys}")
+            errors.append(f"[matrix] target '{tid}' has unknown variants keys: {extra_keys}")
     return errors
 
 
@@ -271,9 +294,9 @@ def check_xmake_matrix_sync(matrix: dict, targets_by_id: dict[str, dict]) -> lis
                 f"!= targets/matrix.json ({matrix_entry.get('extra_defines')!r})"
             )
 
-        if (entry.get("strategies") or {}) != (matrix_entry.get("strategies") or {}):
+        if (entry.get("variants") or {}) != (matrix_entry.get("variants") or {}):
             errors.append(
-                f"[matrix] xmake.lua target '{tid}'.strategies != targets/matrix.json strategies"
+                f"[matrix] xmake.lua target '{tid}'.variants != targets/matrix.json variants"
             )
 
     missing_in_xmake = sorted(set(targets_by_id.keys()) - set(xmake_by_id.keys()))
@@ -370,7 +393,7 @@ def check_matrix_and_tooth() -> list[str]:
         errors.append(f"[tooth] unexpected variant(s) not marked active in targets/matrix.json: {extra_labels}")
 
     errors.extend(check_xmake_matrix_sync(matrix, seen_ids))
-    errors.extend(check_matrix_strategies(targets))
+    errors.extend(check_matrix_variants(targets))
     return errors
 
 
@@ -562,6 +585,26 @@ def parse_windows_only_files() -> tuple[list[str], list[str]]:
     return files, []
 
 
+def _collect_windows_only_variants() -> set[str]:
+    matrix_path = ROOT / "targets" / "matrix.json"
+    if not matrix_path.is_file():
+        return set()
+    try:
+        matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return set()
+    variant_oses: dict[str, set[str]] = {}
+    for target in matrix.get("targets", []):
+        os_name = target.get("os")
+        variants = target.get("variants")
+        if not isinstance(os_name, str) or not isinstance(variants, dict):
+            continue
+        for variant_path in variants.values():
+            if isinstance(variant_path, str) and variant_path.strip():
+                variant_oses.setdefault(variant_path, set()).add(os_name)
+    return {path for path, oses in variant_oses.items() if oses == {"windows"}}
+
+
 def check_windows_only_files() -> list[str]:
     windows_only_list, errors = parse_windows_only_files()
     if errors:
@@ -571,7 +614,7 @@ def check_windows_only_files() -> list[str]:
         if not (ROOT / rel_path).is_file():
             errors.append(f"[windows-only] xmake.lua lists missing file: '{rel_path}'")
 
-    windows_only_set = set(windows_only_list)
+    windows_only_set = set(windows_only_list) | _collect_windows_only_variants()
     windows_include_re = re.compile(r'^\s*#\s*include\s*[<"]Windows\.h[>"]', re.IGNORECASE)
     pp_directive_re = re.compile(r'^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$')
 
@@ -660,6 +703,7 @@ def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
     errors.extend(check_version_macro_spread())
+    errors.extend(check_no_strategy_macros())
     errors.extend(check_host_port_discipline())
     errors.extend(check_game_service_discipline())
     errors.extend(check_ui_shell_purity())

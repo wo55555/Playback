@@ -13,10 +13,7 @@
 #include "mc/legacy/ActorRuntimeID.h"
 #include "mc/legacy/ActorUniqueID.h"
 #include "mc/platform/UUID.h"
-#include "mc/world/item/ItemStack.h"
 #include "mc/world/level/ChunkPos.h"
-
-#include "ll/api/thread/ThreadPoolExecutor.h"
 
 #include <array>
 #include <atomic>
@@ -45,6 +42,10 @@ class SubChunkPacket;
 class Packet;
 class Dimension;
 class SaveContext;
+
+namespace ll::thread {
+class ThreadPoolExecutor;
+}
 
 namespace playback::packet {
 struct PacketLifecycleSemantics;
@@ -121,6 +122,7 @@ inline constexpr ActorUniqueID RecordedPlayerUniqueId{std::numeric_limits<int64_
 
 class Recorder {
 private:
+    struct HudItemCache;
     enum class State { Idle, Recording, Paused, Closing };
     enum class SnapshotCaptureResult { Success, NotReady, Failed };
     // Local player view after one rendered frame; fraction is the frame's partial tick after the previous tick.
@@ -275,7 +277,7 @@ private:
     // Inventory slots 0-35, armor, offhand, attributes and the selected slot. Must stay >= Recorder.cpp HudCacheSize.
     std::array<std::optional<std::string>, 48> mLastLocalHudPackets;
     // Last item written for inventory slots 0-35, armor and the offhand. Unchanged slots skip serialization.
-    std::array<ItemStack, 41>  mLastLocalHudItems{};
+    std::unique_ptr<HudItemCache> mLastLocalHudItems;
     int                        mLastLocalSelectedSlot{-1};
     std::array<float, 18>      mLastLocalAttributeValues{};
     bool                       mLastLocalAttributeValuesValid{};
@@ -483,6 +485,7 @@ private:
 
 public:
     Recorder();
+    ~Recorder();
 
     [[nodiscard]] bool isActive() const {
         auto const state = mState.load();

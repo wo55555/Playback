@@ -1,12 +1,10 @@
 #include "ReplayAttachableHooks.h"
 
 #include "playback/Playback.h"
-#include "playback/game/sym/GameSymbols.h"
-#include "playback/generated/SdkExports.h"
+#include "playback/game/HookGroup.h"
+#include "playback/game/variants/attachable/AttachableVariant.h"
 #include "playback/ports/PlatformHost.h"
 
-#include "ll/api/memory/Hook.h"
-#include "mc/client/model/models/DataDrivenModel.h"
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/RenderParams.h"
@@ -32,7 +30,6 @@
 #include "mc/world/actor/animation/AttachableSlotIndex.h"
 #include "mc/world/actor/animation/BoneBindingMethod.h"
 #include "mc/world/actor/animation/BoneOrientation.h"
-#include "mc/world/item/ItemStack.h"
 
 #include <algorithm>
 #include <chrono>
@@ -289,59 +286,26 @@ void maybeRepairAttachables(
     if (parentAc) repairAttachableBoneBindings(*parentAc, attachableSlotIndex);
 }
 
-#if PLAYBACK_STRATEGY_ATTACHABLE_ABI == PLAYBACK_ATTACHABLE_ABI_SEVEN_ARG
-#if PLAYBACK_SDK_HAS_MC_DATA_DRIVEN_SETUP_ATTACHABLE
-#define PLAYBACK_SETUP_ATTACHABLE_TARGET &DataDrivenModel::setupAttachableNoChecks
-#else
-#define PLAYBACK_SETUP_ATTACHABLE_TARGET game::sym::resolveAddress(game::sym::keys::DataDrivenModelSetupAttachableNoChecks)
-#endif
-LL_TYPE_INSTANCE_HOOK(
-    AttachableBoneBindingHook,
-    ll::memory::HookPriority::Normal,
-    DataDrivenModel,
-    PLAYBACK_SETUP_ATTACHABLE_TARGET,
-    void,
-    ItemStack const&           itemInstance,
-    AttachableSlotIndex const& attachableSlotIndex,
+void onSetupAttachable(
     RenderParams&              renderParams,
     Actor&                     actor,
-    bool                       isFirstPerson,
-    bool                       runParentSetup
-) {
-    if (Playback::getInstance().getMode() == PlaybackMode::Replay && runParentSetup) {
-        maybeRepairAttachables(renderParams, actor, attachableSlotIndex);
-    }
-    origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson, runParentSetup);
-}
-#undef PLAYBACK_SETUP_ATTACHABLE_TARGET
-#elif PLAYBACK_STRATEGY_ATTACHABLE_ABI == PLAYBACK_ATTACHABLE_ABI_SIX_ARG
-LL_TYPE_INSTANCE_HOOK(
-    AttachableBoneBindingHook,
-    ll::memory::HookPriority::Normal,
-    DataDrivenModel,
-    game::sym::resolveAddress(game::sym::keys::DataDrivenModelSetupAttachableNoChecks),
-    void,
-    ItemStack const&           itemInstance,
-    AttachableSlotIndex const& attachableSlotIndex,
-    RenderParams&              renderParams,
-    Actor&                     actor,
-    bool                       isFirstPerson
+    AttachableSlotIndex const& attachableSlotIndex
 ) {
     if (Playback::getInstance().getMode() == PlaybackMode::Replay) {
         maybeRepairAttachables(renderParams, actor, attachableSlotIndex);
     }
-    origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson);
 }
-#else
-#error "Unsupported PLAYBACK_STRATEGY_ATTACHABLE_ABI"
-#endif
 
 } // namespace
 
 void hookReplayAttachables(bool enable, SubjectHideReason owner) {
-    static bool    installed = false;
-    static bool    hooked{};
-    static uint8_t owners = 0;
+    static bool            installed = false;
+    static uint8_t         owners    = 0;
+    static game::HookGroup hooks     = [] {
+        std::vector<game::HookSlot> slots;
+        game::variants::appendAttachableHookSlots(slots);
+        return game::HookGroup(std::move(slots));
+    }();
 
     auto const bit = static_cast<uint8_t>(owner);
     if (enable) owners |= bit;
@@ -349,9 +313,10 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
 
     if (enable) {
         if (installed) return;
-        auto const begin = std::chrono::steady_clock::now();
-        hooked           = AttachableBoneBindingHook::hook() == 0;
-        installed        = true;
+        game::variants::setAttachableRepairCallback(&onSetupAttachable);
+        auto const begin  = std::chrono::steady_clock::now();
+        bool const hooked = hooks.install("ReplayAttachableHooks");
+        installed         = true;
         ports::logDebug(
             "Replay attachable hooks installed in {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
@@ -363,9 +328,8 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
     }
 
     if (!installed || owners != 0) return;
-    if (hooked) AttachableBoneBindingHook::unhook();
+    hooks.uninstall();
     clearUnresolvedParentHierarchies();
-    hooked    = false;
     installed = false;
 }
 

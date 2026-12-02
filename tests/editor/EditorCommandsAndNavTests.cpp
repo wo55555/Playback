@@ -1,11 +1,11 @@
 #include "playback/keyframe/CameraTimelineEvaluator.h"
-#include "playback/keyframe/ClientCameraCapture.h"
 #include "playback/keyframe/KeyframeTrack.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 #include "playback/state/editing/commands/CameraCommands.h"
 #include "playback/state/editing/commands/ClipCommands.h"
 #include "playback/state/editing/models/SelectionModel.h"
+#include "playback/visuals/ClientCameraCapture.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -14,15 +14,15 @@
 #include <string>
 #include <vector>
 
-namespace playback::keyframe {
+namespace playback::visuals {
 
 namespace {
-std::optional<CameraRenderState> gStubCapturedCamera;
+std::optional<keyframe::CameraRenderState> gStubCapturedCamera;
 }
 
-std::optional<CameraRenderState> captureClientCamera() noexcept { return gStubCapturedCamera; }
+std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept { return gStubCapturedCamera; }
 
-} // namespace playback::keyframe
+} // namespace playback::visuals
 
 namespace {
 
@@ -147,11 +147,11 @@ void testAddKeyframeOverwriteAndUndo() {
     state.cameras[0].locked = false;
 
     // Uncaptured add on an empty camera uses captureClientCamera() FOV when available.
-    EditorStateExt emptyState               = makeTestState(200);
-    playback::keyframe::gStubCapturedCamera = playback::keyframe::CameraRenderState{0, 0, 0, 0, 0, 0, 92.5f};
+    EditorStateExt emptyState              = makeTestState(200);
+    playback::visuals::gStubCapturedCamera = playback::keyframe::CameraRenderState{0, 0, 0, 0, 0, 0, 92.5f};
     AddKeyframe capturedFovCmd("cam_1", 10);
     capturedFovCmd.execute(emptyState);
-    playback::keyframe::gStubCapturedCamera.reset();
+    playback::visuals::gStubCapturedCamera.reset();
     CHECK(capturedFovCmd.didChange());
     CHECK(emptyState.cameras[0].keysByTick.at(10).fov == 92.5f);
 

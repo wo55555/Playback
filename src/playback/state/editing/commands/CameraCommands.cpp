@@ -1,8 +1,8 @@
 ﻿#include "CameraCommands.h"
 
-#include "playback/keyframe/ClientCameraCapture.h"
 #include "playback/state/editing/CameraBindingOps.h"
 #include "playback/state/editing/ClipOps.h"
+#include "playback/visuals/ClientCameraCapture.h"
 
 #include <algorithm>
 #include <cmath>
@@ -81,7 +81,7 @@ void AddKeyframe::execute(model::EditorStateExt& state) {
         key = camera->keysByTick.rbegin()->second;
         // New keyframes default to interpolated lens mode rather than inheriting a person keyframe.
         key.mode = model::CameraKeyframeMode::Interpolated;
-    } else if (auto captured = keyframe::captureClientCamera()) {
+    } else if (auto captured = visuals::captureClientCamera()) {
         key.fov = captured->fov;
     }
     camera->keysByTick.insert_or_assign(tick, std::move(key));

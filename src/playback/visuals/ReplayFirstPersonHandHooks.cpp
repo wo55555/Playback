@@ -2,6 +2,7 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHandArm.h"
+#include "playback/game/HookGroup.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/game/compat/OptionsCompat.h"
@@ -1145,18 +1146,6 @@ LL_TYPE_INSTANCE_HOOK(
     origin(screenContext, levelRenderer);
 }
 
-struct HookSlot {
-    char const* name;
-    bool (*hook)();
-    void (*unhook)();
-    bool ok;
-};
-
-template <class H>
-HookSlot makeSlot(char const* name) {
-    return HookSlot{name, [] { return H::hook() == 0; }, [] { H::unhook(); }, false};
-}
-
 } // namespace
 
 bool isReplayFirstPersonHandPass() { return gPassDepth > 0; }
@@ -1164,9 +1153,9 @@ bool isReplayFirstPersonHandPass() { return gPassDepth > 0; }
 bool isReplayNauseaDistortionActive() { return gNauseaDistorting.load(std::memory_order_acquire); }
 
 void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
-    static bool                  installed = false;
-    static std::vector<HookSlot> slots;
-    static uint8_t               owners = 0;
+    static bool            installed = false;
+    static game::HookGroup hooks;
+    static uint8_t         owners = 0;
 
     auto const bit = static_cast<uint8_t>(owner);
     if (enable) owners |= bit;
@@ -1175,66 +1164,56 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
     if (enable) {
         if (installed) return;
         gHeights.reset();
-        slots = {
+        hooks = game::HookGroup{
 #if PLAYBACK_SDK_HAS_MC_IN_GAME_SHOW_HAND
-            makeSlot<HandShowHook>("showHand"),
+            game::makeHookSlot<HandShowHook>("showHand"),
 #endif
-            makeSlot<HandGameTypeHook>("gameType"),
-            makeSlot<HandItemInHandHook>("itemInHand"),
-            makeSlot<HandRenderFirstPersonHook>("renderFirstPerson"),
+            game::makeHookSlot<HandGameTypeHook>("gameType"),
+            game::makeHookSlot<HandItemInHandHook>("itemInHand"),
+            game::makeHookSlot<HandRenderFirstPersonHook>("renderFirstPerson"),
 #if PLAYBACK_SDK_HAS_MC_HAND_RENDER_ATTACHABLES
-            makeSlot<HandHandsHook>("hands"),
+            game::makeHookSlot<HandHandsHook>("hands"),
 #endif
 #if PLAYBACK_SDK_HAS_MC_HAND_RENDER_MAINHAND_ITEM
-            makeSlot<HandMainHandHook>("mainHand"),
-            makeSlot<HandOffhandHook>("offhand"),
-            makeSlot<HandShouldRenderOffhandHook>("shouldRenderOffhand"),
-            makeSlot<HandMainhandItemHook>("mainhandItem"),
+            game::makeHookSlot<HandMainHandHook>("mainHand"),
+            game::makeHookSlot<HandOffhandHook>("offhand"),
+            game::makeHookSlot<HandShouldRenderOffhandHook>("shouldRenderOffhand"),
+            game::makeHookSlot<HandMainhandItemHook>("mainhandItem"),
 #endif
 #if PLAYBACK_SDK_HAS_MC_HAND_RENDER_OFFHAND_ITEM
-            makeSlot<HandOffhandItemHook>("offhandItem"),
+            game::makeHookSlot<HandOffhandItemHook>("offhandItem"),
 #endif
-            makeSlot<HandMiniMapHook>("miniMap"),
-            makeSlot<OverlayRenderLevelPrepHook>("overlayRenderLevelPrep"),
-            makeSlot<OverlayShouldRenderFirstPersonObjectsHook>("overlayShouldRenderFpObjects"),
-            makeSlot<CameraTargetHook>("cameraTarget"),
-            makeSlot<BobViewHook>("bobView"),
-            makeSlot<PortalDataHook>("portalData"),
-            makeSlot<TransparentOverlayHook>("transparentOverlay"),
-            makeSlot<OverlayOnFireHook>("onFire"),
-            makeSlot<PlayerIsScopingHook>("isScoping"),
-            makeSlot<SleepVignetteHook>("sleepVignette"),
-            makeSlot<TogglePerspectiveHook>("togglePerspective"),
+            game::makeHookSlot<HandMiniMapHook>("miniMap"),
+            game::makeHookSlot<OverlayRenderLevelPrepHook>("overlayRenderLevelPrep"),
+            game::makeHookSlot<OverlayShouldRenderFirstPersonObjectsHook>("overlayShouldRenderFpObjects"),
+            game::makeHookSlot<CameraTargetHook>("cameraTarget"),
+            game::makeHookSlot<BobViewHook>("bobView"),
+            game::makeHookSlot<PortalDataHook>("portalData"),
+            game::makeHookSlot<TransparentOverlayHook>("transparentOverlay"),
+            game::makeHookSlot<OverlayOnFireHook>("onFire"),
+            game::makeHookSlot<PlayerIsScopingHook>("isScoping"),
+            game::makeHookSlot<SleepVignetteHook>("sleepVignette"),
+            game::makeHookSlot<TogglePerspectiveHook>("togglePerspective"),
         };
         if (profiles::activeTargetProfile().quirks.inBlockOverlayInlined) {
-            slots.push_back(makeSlot<OverlayEyeSampleHook>("eyeSample"));
+            hooks.add<OverlayEyeSampleHook>("eyeSample");
         }
-        bool       complete = true;
         auto const begin    = std::chrono::steady_clock::now();
-        for (auto& slot : slots) {
-            slot.ok   = slot.hook();
-            complete &= slot.ok;
-        }
-        installed = true;
+        bool const complete = hooks.installAll("Replay first-person hand hooks");
+        installed           = true;
         ports::logDebug(
             "Replay first-person hand hooks installed in {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );
         if (!complete) {
-            std::string missing;
-            for (auto const& slot : slots) {
-                if (!slot.ok) missing += std::string(" ") + slot.name;
-            }
-            ports::logWarn("Replay first-person hand hooks incomplete:{}", missing);
+            ports::logWarn("Replay first-person hand hooks incomplete");
         }
         return;
     }
 
     if (!installed || owners != 0) return;
-    for (auto& slot : slots) {
-        if (slot.ok) slot.unhook();
-    }
-    slots.clear();
+    hooks.uninstall();
+    hooks = game::HookGroup{};
     gHeights.reset();
     installed = false;
 }

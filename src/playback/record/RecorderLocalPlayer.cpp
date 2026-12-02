@@ -5,8 +5,8 @@
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
-#include "playback/keyframe/ClientCameraCapture.h"
 #include "playback/utils/MapItemId.h"
+#include "playback/visuals/ClientCameraCapture.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -207,7 +207,7 @@ PlaybackCameraSample captureLocalCameraSample(LocalPlayer& player) {
     if (player.isSleeping() && !foreignCamera) {
         // The sleep camera system overrides every preset's pose, so a third-person sleep still carries the bed view;
         // only a /camera view is not the player's own.
-        if (auto const view = keyframe::captureClientCamera()) {
+        if (auto const view = visuals::captureClientCamera()) {
             sample.hasView   = true;
             sample.viewX     = view->x;
             sample.viewY     = view->y;
@@ -726,9 +726,9 @@ bool Recorder::writeLocalPlayerState() {
     // The replay observer's HUD reads its own hotbar, armor, attributes and game mode, so they are recorded as well.
     // Unchanged slots used to be serialized twice per tick just to find out they had not changed.
     auto recordSlot = [&](size_t index, ContainerID container, int slot, ItemStack const& item) {
-        if (sameHudItem(item, mLastLocalHudItems[index])) return;
+        if (sameHudItem(item, mLastLocalHudItems->items[index])) return;
         recordChanged(*detail::makeHudSlotPacket(container, slot, item), mLastLocalHudPackets[index]);
-        mLastLocalHudItems[index] = item;
+        mLastLocalHudItems->items[index] = item;
     };
     for (int slot = 0; slot < detail::HudHotbarSlots; ++slot) {
         recordSlot(
