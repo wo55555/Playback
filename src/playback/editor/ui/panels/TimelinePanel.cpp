@@ -1904,8 +1904,11 @@ void TimelinePanel::drawMarkers(PanelContext const& ctx, Layout const& layout, T
     auto const* selected = ctx.selection.getAs<state::editing::model::SelectedMarker>();
     float const half     = kMarkerHalfWidth * metrics::scale();
     float const bottom   = layout.bodyTop - 1.0f;
-    float const top      = layout.rulerTop + (layout.bodyTop - layout.rulerTop) * 0.35f;
-    ImVec2 const mouse   = ImGui::GetMousePos();
+    // The tag hangs below the tick label row so a marker on a labelled tick leaves the time readable.
+    float const  labelFontSize = std::max(10.5f, std::round(metrics::font() * 0.76f));
+    float const  labelBottom   = layout.rulerTop + 3.0f * metrics::scale() + labelFontSize;
+    float const  top           = std::min(labelBottom, bottom - half * 2.0f);
+    ImVec2 const mouse         = ImGui::GetMousePos();
     for (auto const& marker : project->markers) {
         bool const  dragging = mMarkerDragId == marker.id && mMarkerDragMoved;
         int const   tick     = dragging ? mMarkerDragTick : marker.tick;

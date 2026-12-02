@@ -123,6 +123,8 @@ private:
     bool                                                                mAudioClipVolumeDragging{false};
     float                                                               mAudioClipVolumeDragValue{1.0f};
     std::unordered_map<std::string, state::editing::model::CameraShake> mCameraShakeDrafts;
+    // Entity names seen during this session (name, is a mob), for hidden rows whose entity is absent now.
+    std::unordered_map<std::string, std::pair<std::string, bool>>       mSeenEntities;
     ExportPage                                                          mExportPage;
 };
 

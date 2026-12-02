@@ -169,6 +169,11 @@ struct KeyframeTarget {
     return {};
 }
 
+// Width left for a row's name between its left edge and the buttons once its tags are placed.
+[[nodiscard]] inline float rowLabelWidth(float textLeft, float textRight, float tagsWidth) noexcept {
+    return std::max(0.0f, textRight - textLeft - tagsWidth);
+}
+
 // Row buttons on the world page: an absent entity has no pose to follow or move to.
 [[nodiscard]] inline ItemState rowButtonState(bool present, bool exporting) {
     if (exporting) return {false, "playback.refactorEditor.timeline.whyExporting"};

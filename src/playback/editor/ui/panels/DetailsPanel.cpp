@@ -1202,10 +1202,12 @@ struct WorldEntityRow {
 }
 
 // Present players (recorder first), present entities nearest first, then hidden keys that are not present.
+// Hidden keys that are not present take the name last seen for them, if any.
 [[nodiscard]] std::vector<WorldEntityRow> buildWorldEntityRows(
-    std::span<state::ReplayPlayerView const>      players,
-    std::span<state::ReplayEntityView const>      entities,
-    state::editing::model::SceneVisibility const& visibility
+    std::span<state::ReplayPlayerView const>                             players,
+    std::span<state::ReplayEntityView const>                             entities,
+    state::editing::model::SceneVisibility const&                        visibility,
+    std::unordered_map<std::string, std::pair<std::string, bool>> const& seenEntities
 ) {
     std::vector<WorldEntityRow> rows;
     rows.reserve(players.size() + entities.size() + visibility.hiddenEntities.size());
@@ -1241,6 +1243,9 @@ struct WorldEntityRow {
         if (player != players.end()) {
             row.label = worldPlayerLabel(*player);
             row.kind  = WorldEntityKind::Player;
+        } else if (auto const seen = seenEntities.find(key); seen != seenEntities.end()) {
+            row.label = seen->second.first;
+            row.kind  = seen->second.second ? WorldEntityKind::Mob : WorldEntityKind::Other;
         } else if (key.starts_with(prefix)) {
             row.label = "playback.refactorEditor.world.entityFallback"_tr(key.substr(prefix.size()));
             row.kind  = WorldEntityKind::Other;
@@ -1307,6 +1312,9 @@ void DetailsPanel::resetSelectionDrafts() {
 }
 
 void DetailsPanel::draw(PanelContext const& ctx) {
+    for (auto const& entity : ctx.state.replayEntities) {
+        if (!entity.label.empty()) mSeenEntities.insert_or_assign(entity.choice, std::pair{entity.label, entity.mob});
+    }
     ImVec2 const origin = ImGui::GetCursorScreenPos();
     ImVec2 const avail  = ImGui::GetContentRegionAvail();
     float const  railW  = metrics::rail();
@@ -5480,7 +5488,8 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
 
 void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
     auto const& visibility = ctx.state.project->visibility;
-    auto const  rows       = buildWorldEntityRows(ctx.state.replayPlayers, ctx.state.replayEntities, visibility);
+    auto const  rows =
+        buildWorldEntityRows(ctx.state.replayPlayers, ctx.state.replayEntities, visibility, mSeenEntities);
     bool const  empty      = rows.empty();
 
     std::string const   title   = "playback.refactorEditor.world.entities"_tr();
@@ -5655,9 +5664,15 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
 
                 float const textY = min.y + std::floor((rowH - ImGui::GetFontSize()) * 0.5f);
                 float       textX = min.x + 16.0f * scale;
+                // The tags stay readable: a long name gives up its end first.
+                float tagsWidth = 0.0f;
+                if (row.recorder) tagsWidth += ImGui::CalcTextSize(recorder.c_str()).x + 6.0f * scale;
+                if (!row.present) tagsWidth += ImGui::CalcTextSize(absent.c_str()).x + 6.0f * scale;
+                std::string const label =
+                    ellipsizeEnd(row.label, entity_menu::rowLabelWidth(textX, textRight, tagsWidth + 6.0f * scale));
                 drawList->PushClipRect(min, {textRight, max.y}, true);
-                drawList->AddText({textX, textY}, hidden ? theme::kTextDim : theme::kText, row.label.c_str());
-                textX              += ImGui::CalcTextSize(row.label.c_str()).x + 6.0f * scale;
+                drawList->AddText({textX, textY}, hidden ? theme::kTextDim : theme::kText, label.c_str());
+                textX               += ImGui::CalcTextSize(label.c_str()).x + 6.0f * scale;
                 auto const drawTag  = [&](std::string const& tag) {
                     drawList->AddText({textX, textY}, theme::kTextDim, tag.c_str());
                     textX += ImGui::CalcTextSize(tag.c_str()).x + 6.0f * scale;

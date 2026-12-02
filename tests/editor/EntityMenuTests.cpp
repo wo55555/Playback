@@ -178,6 +178,8 @@ void testItemStates() {
     CHECK(rowButtonState(true, false).enabled);
     CHECK(!rowButtonState(false, false).enabled);
     CHECK(rowButtonState(false, false).reasonKey == "playback.refactorEditor.world.whyAbsent");
+    CHECK(rowLabelWidth(10.0f, 100.0f, 30.0f) == 60.0f);
+    CHECK(rowLabelWidth(10.0f, 30.0f, 30.0f) == 0.0f);
     CHECK(rowButtonState(true, true).reasonKey == "playback.refactorEditor.timeline.whyExporting");
 }
 
