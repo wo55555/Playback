@@ -1185,7 +1185,7 @@ void drawPlayheadActionCard(
     return out;
 }
 
-enum class WorldEntityKind { Player, Mob, Other };
+using entity_menu::WorldEntityKind;
 
 struct WorldEntityRow {
     std::string     key;
@@ -1201,8 +1201,8 @@ struct WorldEntityRow {
                            : "playback.refactorEditor.playerPicker.unnamed"_tr();
 }
 
-// Present players (recorder first), present entities nearest first, then hidden keys that are not present.
-// Hidden keys that are not present take the name last seen for them, if any.
+// Players (recorder first), then mobs, then others; present entities nearest first, and hidden keys that are not
+// present at the end of their kind. Those take the name last seen for them, if any. Entity labels end in a short id.
 [[nodiscard]] std::vector<WorldEntityRow> buildWorldEntityRows(
     std::span<state::ReplayPlayerView const>                             players,
     std::span<state::ReplayEntityView const>                             entities,
@@ -1228,7 +1228,11 @@ struct WorldEntityRow {
     for (auto const& entity : entities) {
         if (!listed.insert(entity.choice).second) continue;
         rows.push_back(
-            {entity.choice, entity.label, entity.mob ? WorldEntityKind::Mob : WorldEntityKind::Other, false, true}
+            {entity.choice,
+             entity_menu::entityRowLabel(entity.label, entity.choice),
+             entity.mob ? WorldEntityKind::Mob : WorldEntityKind::Other,
+             false,
+             true}
         );
     }
 
@@ -1244,10 +1248,13 @@ struct WorldEntityRow {
             row.label = worldPlayerLabel(*player);
             row.kind  = WorldEntityKind::Player;
         } else if (auto const seen = seenEntities.find(key); seen != seenEntities.end()) {
-            row.label = seen->second.first;
+            row.label = entity_menu::entityRowLabel(seen->second.first, key);
             row.kind  = seen->second.second ? WorldEntityKind::Mob : WorldEntityKind::Other;
         } else if (key.starts_with(prefix)) {
-            row.label = "playback.refactorEditor.world.entityFallback"_tr(key.substr(prefix.size()));
+            std::string const shortId = entity_menu::entityShortId(key);
+            row.label                 = "playback.refactorEditor.world.entityFallback"_tr(
+                shortId.empty() ? key.substr(prefix.size()) : shortId
+            );
             row.kind  = WorldEntityKind::Other;
         } else {
             row.label = key.empty() ? "playback.refactorEditor.playerPicker.recorder"_tr() : key;
@@ -1255,6 +1262,9 @@ struct WorldEntityRow {
         }
         rows.push_back(std::move(row));
     }
+    std::ranges::stable_sort(rows, [](WorldEntityRow const& a, WorldEntityRow const& b) {
+        return entity_menu::worldEntityRowBefore(a.kind, a.recorder, a.present, b.kind, b.recorder, b.present);
+    });
     return rows;
 }
 
@@ -5498,14 +5508,23 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
     CollapsibleCardSpec spec{"##card-world-entities", title.c_str(), std::to_string(rows.size())};
     spec.actionLabel   = showAll.c_str();
     spec.actionEnabled = !visibility.isDefault();
-    bool const open    = beginCollapsibleCard(spec, mWorldEntitiesOpen, &showAllClicked);
+    std::string const nothingHidden = "playback.refactorEditor.world.whyNothingHidden"_tr();
+    spec.actionDisabledTooltip      = nothingHidden.c_str();
+    bool const open                 = beginCollapsibleCard(spec, mWorldEntitiesOpen, &showAllClicked);
     if (showAllClicked) ctx.submitAction({EditorActionType::ShowAllEntities});
     if (!open) return;
 
-    float const scale = metrics::scale();
+    float const       scale        = metrics::scale();
+    std::string const emptyReason  = "playback.refactorEditor.world.whyNoEntities"_tr();
+    auto const        emptyTooltip = [&] {
+        if (empty && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            drawSideTooltip(emptyReason.c_str(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    };
     ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
     ImGui::BeginDisabled(empty);
     std::string const searchHint = "playback.refactorEditor.world.search"_tr();
+    float const       searchIconW = ImGui::GetFontSize() + 4.0f * scale;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {searchIconW + 2.0f * scale, ImGui::GetStyle().FramePadding.y});
     ImGui::SetNextItemWidth(-FLT_MIN);
     ImGui::InputTextWithHint(
         "##world-entity-search",
@@ -5513,38 +5532,98 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
         mWorldEntitySearch.data(),
         mWorldEntitySearch.size()
     );
+    ImGui::PopStyleVar();
+    {
+        ImVec2 const boxMin = ImGui::GetItemRectMin();
+        float const  boxH   = ImGui::GetItemRectSize().y;
+        widgets::drawIconCentred(
+            ImGui::GetWindowDrawList(),
+            ICON_SEARCH,
+            {boxMin.x + 2.0f * scale + (searchIconW - boxH) * 0.5f, boxMin.y},
+            boxH,
+            theme::withAlpha(theme::kTextDim, empty ? 0x66 : 0xff)
+        );
+    }
+    emptyTooltip();
 
     std::string const                  query = foldAscii(mWorldEntitySearch.data());
     std::vector<WorldEntityRow const*> matched;
     matched.reserve(rows.size());
     std::array<size_t, 4> counts{};
     for (auto const& row : rows) {
-        if (!query.empty() && foldAscii(row.label).find(query) == std::string::npos) continue;
+        if (!entity_menu::entityRowMatches(foldAscii(row.label), row.key, query)) continue;
         matched.push_back(&row);
         ++counts[0];
         ++counts[static_cast<size_t>(row.kind) + 1];
     }
 
-    struct FilterChip {
-        int         filter;
-        std::string label;
+    std::array const chipLabels{
+        "playback.refactorEditor.world.filterAll"_tr(),
+        "playback.refactorEditor.world.filterPlayers"_tr(),
+        "playback.refactorEditor.world.filterMobs"_tr(),
+        "playback.refactorEditor.world.filterOther"_tr(),
     };
-    std::array const chips{
-        FilterChip{0, "playback.refactorEditor.world.filterAll"_tr(counts[0])    },
-        FilterChip{1, "playback.refactorEditor.world.filterPlayers"_tr(counts[1])},
-        FilterChip{2, "playback.refactorEditor.world.filterMobs"_tr(counts[2])   },
-        FilterChip{3, "playback.refactorEditor.world.filterOther"_tr(counts[3])  },
-    };
-    ImGui::PushID("world-entity-filter");
-    drawPresetChips<FilterChip>(
-        chips,
-        [](FilterChip const& chip) { return chip.label; },
-        [this](FilterChip const& chip) { return chip.filter == mWorldEntityFilter; },
-        [](FilterChip const&) { return theme::kAccent; },
-        [this](FilterChip const& chip) { mWorldEntityFilter = chip.filter; },
-        true
-    );
-    ImGui::PopID();
+    {
+        float const                chipH   = std::round(ImGui::GetFontSize() + 6.0f * scale);
+        float const                chipPad = 7.0f * scale;
+        float const                gap     = 4.0f * scale;
+        float const                spacing = 4.0f * scale;
+        std::array<std::string, 4> countText;
+        std::array<float, 4>       natural{};
+        for (size_t i = 0; i < chipLabels.size(); ++i) {
+            countText[i] = std::to_string(counts[i]);
+            natural[i]   = std::round(
+                ImGui::CalcTextSize(chipLabels[i].c_str()).x + gap + ImGui::CalcTextSize(countText[i].c_str()).x
+                + chipPad * 2.0f
+            );
+        }
+        float const  availW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        auto const   layout   = entity_menu::layoutFilterChips(natural, availW, spacing);
+        ImVec2 const origin   = ImGui::GetCursorScreenPos();
+        ImDrawList*  chipDl   = ImGui::GetWindowDrawList();
+        float const  round    = theme::kButtonRounding * scale;
+        int          rowsUsed = 1;
+        ImGui::PushID("world-entity-filter");
+        for (size_t i = 0; i < chipLabels.size(); ++i) {
+            auto const&  place = layout[i];
+            ImVec2 const min{origin.x + place.x, origin.y + static_cast<float>(place.row) * (chipH + spacing)};
+            ImVec2 const max{min.x + place.width, min.y + chipH};
+            rowsUsed = std::max(rowsUsed, place.row + 1);
+            ImGui::SetCursorScreenPos(min);
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::InvisibleButton("##chip", {place.width, chipH})) mWorldEntityFilter = static_cast<int>(i);
+            ImGui::PopID();
+            bool const hovered  = !empty && ImGui::IsItemHovered();
+            bool const selected = mWorldEntityFilter == static_cast<int>(i);
+            emptyTooltip();
+            int const   alpha = empty ? 0x66 : 0xff;
+            ImU32 const fill  = selected ? theme::withAlpha(theme::kAccent, hovered ? 0x4c : 0x33)
+                              : hovered  ? theme::kButtonHover
+                                         : theme::kButtonSubtle;
+            chipDl->AddRectFilled(min, max, fill, round);
+            chipDl->AddRect(
+                min,
+                max,
+                theme::withAlpha(selected ? theme::kAccent : theme::kButtonSubtleBorder, alpha),
+                round
+            );
+            float const labelW = ImGui::CalcTextSize(chipLabels[i].c_str()).x;
+            float const textW  = labelW + gap + ImGui::CalcTextSize(countText[i].c_str()).x;
+            float const textX  = std::round(min.x + std::max(chipPad, (place.width - textW) * 0.5f));
+            float const textY  = min.y + std::floor((chipH - ImGui::GetFontSize()) * 0.5f);
+            chipDl->PushClipRect(min, max, true);
+            chipDl->AddText({textX, textY}, theme::withAlpha(theme::kText, alpha), chipLabels[i].c_str());
+            chipDl->AddText(
+                {textX + labelW + gap, textY},
+                theme::withAlpha(theme::kTextDim, empty ? 0x66 : 0xff),
+                countText[i].c_str()
+            );
+            chipDl->PopClipRect();
+        }
+        ImGui::PopID();
+        ImGui::SetCursorScreenPos(origin);
+        ImGui::Dummy({availW, static_cast<float>(rowsUsed) * chipH + static_cast<float>(rowsUsed - 1) * spacing});
+    }
     ImGui::EndDisabled();
     ImGui::PopStyleVar();
 
@@ -5656,25 +5735,42 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
                 ImU32 const marker = row.kind == WorldEntityKind::Player ? theme::kAccent
                                    : row.kind == WorldEntityKind::Mob    ? theme::kSuccess
                                                                          : theme::kTextDim;
-                drawList->AddCircleFilled(
-                    {min.x + 7.0f * scale, min.y + rowH * 0.5f},
-                    2.5f * scale,
+                char const* const kindIcon = row.kind == WorldEntityKind::Player ? ICON_USER
+                                           : row.kind == WorldEntityKind::Mob    ? ICON_ENTITY_MOB
+                                                                                 : ICON_ENTITY_OTHER;
+                float const       iconBox  = 16.0f * scale;
+                widgets::drawIconCentred(
+                    drawList,
+                    kindIcon,
+                    {min.x, min.y + std::floor((rowH - iconBox) * 0.5f)},
+                    iconBox,
                     hidden ? theme::withAlpha(marker, 0x66) : marker
                 );
 
                 float const textY = min.y + std::floor((rowH - ImGui::GetFontSize()) * 0.5f);
-                float       textX = min.x + 16.0f * scale;
+                float       textX = min.x + 19.0f * scale;
                 // The tags stay readable: a long name gives up its end first.
                 float tagsWidth = 0.0f;
                 if (row.recorder) tagsWidth += ImGui::CalcTextSize(recorder.c_str()).x + 6.0f * scale;
                 if (!row.present) tagsWidth += ImGui::CalcTextSize(absent.c_str()).x + 6.0f * scale;
                 std::string const label =
                     ellipsizeEnd(row.label, entity_menu::rowLabelWidth(textX, textRight, tagsWidth + 6.0f * scale));
+                float const labelW = ImGui::CalcTextSize(label.c_str()).x;
+                if (std::string_view const rawId = entity_menu::entityRawId(row.key);
+                    !rawId.empty() && !eyeHovered && ImGui::IsWindowHovered()
+                    && ImGui::IsMouseHoveringRect({textX, min.y}, {textX + labelW, max.y})) {
+                    std::string const idTip = "playback.refactorEditor.world.entityIdTip"_tr(rawId);
+                    drawSideTooltip(idTip.c_str(), {textX, min.y}, {textX + labelW, max.y});
+                }
                 drawList->PushClipRect(min, {textRight, max.y}, true);
                 drawList->AddText({textX, textY}, hidden ? theme::kTextDim : theme::kText, label.c_str());
-                textX               += ImGui::CalcTextSize(label.c_str()).x + 6.0f * scale;
+                textX              += labelW + 6.0f * scale;
                 auto const drawTag  = [&](std::string const& tag) {
-                    drawList->AddText({textX, textY}, theme::kTextDim, tag.c_str());
+                    drawList->AddText(
+                        {textX, textY},
+                        hidden ? theme::withAlpha(theme::kTextDim, 0x80) : theme::kTextDim,
+                        tag.c_str()
+                    );
                     textX += ImGui::CalcTextSize(tag.c_str()).x + 6.0f * scale;
                 };
                 if (row.recorder) drawTag(recorder);

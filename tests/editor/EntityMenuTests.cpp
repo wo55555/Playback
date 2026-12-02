@@ -2,11 +2,15 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <optional>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -183,6 +187,77 @@ void testItemStates() {
     CHECK(rowButtonState(true, true).reasonKey == "playback.refactorEditor.timeline.whyExporting");
 }
 
+void testWorldRowLabels() {
+    CHECK(entityShortId("entity:12348015") == "8015");
+    CHECK(entityShortId("entity:-12348015") == "8015");
+    CHECK(entityShortId("entity:42") == "42");
+    CHECK(entityShortId("entity:10005") == "0005");
+    CHECK(entityShortId("entity:abc").empty());
+    CHECK(entityShortId("entity:-").empty());
+    CHECK(entityShortId("").empty());
+    CHECK(entityShortId("0f8e-uuid").empty());
+
+    CHECK(entityRowLabel("cow", "entity:-77778015") == "cow #8015");
+    CHECK(entityRowLabel("Steve", "0f8e-uuid") == "Steve");
+    CHECK(entityRowLabel("wo555", "") == "wo555");
+
+    CHECK(entityRowMatches("cow #8015", "entity:-77778015", ""));
+    CHECK(entityRowMatches("cow #8015", "entity:-77778015", "co"));
+    CHECK(entityRowMatches("cow #8015", "entity:-77778015", "7777"));
+    CHECK(entityRowMatches("cow #8015", "entity:-77778015", "#7777"));
+    CHECK(!entityRowMatches("cow #8015", "entity:-77778015", "9999"));
+    CHECK(!entityRowMatches("steve", "0f8e-uuid", "#"));
+    CHECK(!entityRowMatches("steve", "0f8e-uuid", "0f8"));
+}
+
+void testWorldRowOrder() {
+    using K = WorldEntityKind;
+    struct Row {
+        K    kind;
+        bool recorder;
+        bool present;
+        int  id;
+    };
+    std::vector<Row> rows{
+        {K::Mob,    false, true,  1},
+        {K::Other,  false, false, 2},
+        {K::Player, false, true,  3},
+        {K::Mob,    false, false, 4},
+        {K::Other,  false, true,  5},
+        {K::Player, true,  true,  6},
+        {K::Mob,    false, true,  7},
+        {K::Player, false, false, 8},
+        {K::Player, false, true,  9},
+    };
+    std::ranges::stable_sort(rows, [](Row const& a, Row const& b) {
+        return worldEntityRowBefore(a.kind, a.recorder, a.present, b.kind, b.recorder, b.present);
+    });
+    std::vector<int> ids;
+    for (auto const& row : rows) ids.push_back(row.id);
+    CHECK((ids == std::vector<int>{6, 3, 9, 8, 1, 7, 4, 5, 2}));
+}
+
+void testFilterChipLayout() {
+    std::array<float, 4> const widths{50.0f, 40.0f, 40.0f, 45.0f};
+    auto const                 one = layoutFilterChips(widths, 200.0f, 4.0f);
+    CHECK(one[0].row == 0 && one[3].row == 0);
+    CHECK(near(one[0].x, 0.0f) && near(one[1].x, 54.0f) && near(one[3].x, 142.0f) && near(one[3].width, 45.0f));
+
+    // 3 + 1 would leave one chip alone, so the grid is 2 x 2 with equal widths.
+    auto const grid = layoutFilterChips(widths, 170.0f, 4.0f);
+    CHECK(grid[0].row == 0 && grid[1].row == 0 && grid[2].row == 1 && grid[3].row == 1);
+    CHECK(near(grid[0].width, 83.0f) && near(grid[3].width, 83.0f) && near(grid[1].x, 87.0f) && near(grid[2].x, 0.0f));
+
+    auto const column = layoutFilterChips(widths, 90.0f, 4.0f);
+    CHECK(column[3].row == 3 && near(column[3].x, 0.0f) && near(column[3].width, 90.0f));
+
+    std::array<float, 6> const six{30.0f, 30.0f, 30.0f, 30.0f, 30.0f, 30.0f};
+    auto const                 sixLayout = layoutFilterChips(six, 110.0f, 4.0f);
+    CHECK(sixLayout[2].row == 0 && sixLayout[3].row == 1 && sixLayout[5].row == 1);
+
+    CHECK(layoutFilterChips(std::span<float const>{}, 100.0f, 4.0f).empty());
+}
+
 } // namespace
 
 void runEntityMenuTests() {
@@ -193,6 +268,9 @@ void runEntityMenuTests() {
     testTeleportPlacement();
     testCopyId();
     testItemStates();
+    testWorldRowLabels();
+    testWorldRowOrder();
+    testFilterChipLayout();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " EntityMenu test(s) failed\n";
         std::exit(EXIT_FAILURE);

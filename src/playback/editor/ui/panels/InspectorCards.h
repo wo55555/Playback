@@ -14,6 +14,8 @@ struct CollapsibleCardSpec {
     std::string badgeCompact;
     char const* actionLabel{};
     bool        actionEnabled{true};
+    // Shown when the disabled action is hovered.
+    char const* actionDisabledTooltip{};
     // A switch at the right end of the header, left of the action. Flips the value when clicked.
     bool* switchValue{};
     bool  switchEnabled{true};

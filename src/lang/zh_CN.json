@@ -1124,13 +1124,14 @@
                 "entities": "实体",
                 "showAll": "全部显示",
                 "search": "搜索玩家或实体",
-                "filterAll": "全部 {}",
-                "filterPlayers": "玩家 {}",
-                "filterMobs": "生物 {}",
-                "filterOther": "其他 {}",
+                "filterAll": "全部",
+                "filterPlayers": "玩家",
+                "filterMobs": "生物",
+                "filterOther": "其他",
                 "recorderTag": "录制者",
                 "absentTag": "不在场",
                 "entityFallback": "实体 #{}",
+                "entityIdTip": "ID：{}",
                 "showEntity": "显示",
                 "hideEntity": "隐藏",
                 "noMatches": "没有匹配项",
@@ -1153,7 +1154,9 @@
                 },
                 "followEntity": "跟随",
                 "teleportEntity": "把相机移到该实体旁",
-                "whyAbsent": "当前时间不在场"
+                "whyAbsent": "当前时间不在场",
+                "whyNothingHidden": "没有隐藏的实体",
+                "whyNoEntities": "当前时间没有实体"
             }
         }
     }

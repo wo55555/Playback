@@ -6,13 +6,16 @@
 #include <glm/matrix.hpp>
 #include <glm/vec4.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // Pure parts of the preview's right-click menu: screen-to-world rays, coordinate text and which items are enabled.
 namespace playback::editor::ui::entity_menu {
@@ -179,6 +182,101 @@ struct KeyframeTarget {
     if (exporting) return {false, "playback.refactorEditor.timeline.whyExporting"};
     if (!present) return {false, "playback.refactorEditor.world.whyAbsent"};
     return {};
+}
+
+// Raw id of an "entity:<rawId>" key, or empty for players and other keys.
+[[nodiscard]] inline std::string_view entityRawId(std::string_view key) noexcept {
+    constexpr std::string_view prefix = "entity:";
+    if (!key.starts_with(prefix)) return {};
+    std::string_view const id     = key.substr(prefix.size());
+    std::string_view const digits = id.starts_with('-') ? id.substr(1) : id;
+    if (digits.empty() || digits.find_first_not_of("0123456789") != std::string_view::npos) return {};
+    return id;
+}
+
+// Last four digits of the raw id's absolute value: "entity:-1288490188801" -> "8801".
+[[nodiscard]] inline std::string entityShortId(std::string_view key) {
+    std::string_view id = entityRawId(key);
+    if (id.starts_with('-')) id.remove_prefix(1);
+    return std::string{id.size() > 4 ? id.substr(id.size() - 4) : id};
+}
+
+// "cow #8015" for entities; players and keys without a raw id keep the bare name.
+[[nodiscard]] inline std::string entityRowLabel(std::string_view name, std::string_view key) {
+    std::string const shortId = entityShortId(key);
+    if (shortId.empty()) return std::string{name};
+    return std::string{name} + " #" + shortId;
+}
+
+// The search matches the folded label or, for entities, the digits of the raw id (a leading '#' is ignored).
+[[nodiscard]] inline bool
+entityRowMatches(std::string_view foldedLabel, std::string_view key, std::string_view foldedQuery) {
+    if (foldedQuery.empty() || foldedLabel.find(foldedQuery) != std::string_view::npos) return true;
+    std::string_view const digits = foldedQuery.starts_with('#') ? foldedQuery.substr(1) : foldedQuery;
+    std::string_view const id     = entityRawId(key);
+    return !digits.empty() && !id.empty() && id.find(digits) != std::string_view::npos;
+}
+
+enum class WorldEntityKind { Player, Mob, Other };
+
+// World page order: players (recorder first), then mobs, then others; absent rows end their kind's block. Use with
+// a stable sort so rows that compare equal keep their nearest-first order.
+[[nodiscard]] inline bool worldEntityRowBefore(
+    WorldEntityKind kindA,
+    bool            recorderA,
+    bool            presentA,
+    WorldEntityKind kindB,
+    bool            recorderB,
+    bool            presentB
+) noexcept {
+    if (kindA != kindB) return static_cast<int>(kindA) < static_cast<int>(kindB);
+    if (presentA != presentB) return presentA;
+    return recorderA && !recorderB;
+}
+
+struct ChipPlacement {
+    float x{};
+    float width{};
+    int   row{};
+};
+
+// Chips at their natural widths on one left-aligned row when they fit. Otherwise equal-width columns, choosing the
+// most columns that fit without leaving one chip alone on the last row; one column is the last resort.
+[[nodiscard]] inline std::vector<ChipPlacement>
+layoutFilterChips(std::span<float const> naturalWidths, float availWidth, float spacing) {
+    size_t const               count = naturalWidths.size();
+    std::vector<ChipPlacement> out(count);
+    if (count == 0) return out;
+    float total  = spacing * static_cast<float>(count - 1);
+    float widest = 0.0f;
+    for (float const w : naturalWidths) {
+        total  += w;
+        widest  = std::max(widest, w);
+    }
+    if (total <= availWidth) {
+        float x = 0.0f;
+        for (size_t i = 0; i < count; ++i) {
+            out[i]  = {x, naturalWidths[i], 0};
+            x      += naturalWidths[i] + spacing;
+        }
+        return out;
+    }
+    size_t columns = 1;
+    for (size_t c = count - 1; c >= 2; --c) {
+        if (count % c == 1) continue;
+        float const cell = (availWidth - spacing * static_cast<float>(c - 1)) / static_cast<float>(c);
+        if (cell >= widest) {
+            columns = c;
+            break;
+        }
+    }
+    float const cell =
+        std::max(1.0f, (availWidth - spacing * static_cast<float>(columns - 1)) / static_cast<float>(columns));
+    for (size_t i = 0; i < count; ++i) {
+        size_t const column = i % columns;
+        out[i]              = {static_cast<float>(column) * (cell + spacing), cell, static_cast<int>(i / columns)};
+    }
+    return out;
 }
 
 } // namespace playback::editor::ui::entity_menu

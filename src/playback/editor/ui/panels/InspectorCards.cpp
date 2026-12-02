@@ -147,6 +147,10 @@ bool beginCollapsibleCard(CollapsibleCardSpec const& spec, bool& open, bool* act
                 *actionClicked = true;
             }
             actionHovered = spec.actionEnabled && ImGui::IsItemHovered();
+            if (!spec.actionEnabled && spec.actionDisabledTooltip
+                && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                drawSideTooltip(spec.actionDisabledTooltip, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+            }
             ImGui::EndDisabled();
             headerHitR = hitX;
             rightX     = actionX - 8.0f * scale;

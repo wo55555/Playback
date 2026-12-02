@@ -1124,13 +1124,14 @@
                 "entities": "Entities",
                 "showAll": "Show all",
                 "search": "Search players or entities",
-                "filterAll": "All {}",
-                "filterPlayers": "Players {}",
-                "filterMobs": "Mobs {}",
-                "filterOther": "Other {}",
+                "filterAll": "All",
+                "filterPlayers": "Players",
+                "filterMobs": "Mobs",
+                "filterOther": "Other",
                 "recorderTag": "recorder",
                 "absentTag": "not present",
                 "entityFallback": "Entity #{}",
+                "entityIdTip": "ID: {}",
                 "showEntity": "Show",
                 "hideEntity": "Hide",
                 "noMatches": "No matches",
@@ -1153,7 +1154,9 @@
                 },
                 "followEntity": "Follow",
                 "teleportEntity": "Move the camera next to this entity",
-                "whyAbsent": "Not present at this time"
+                "whyAbsent": "Not present at this time",
+                "whyNothingHidden": "No entities are hidden",
+                "whyNoEntities": "No entities at this time"
             }
         }
     }
