@@ -1,9 +1,9 @@
 ﻿#include "ChunkMutationBarrier.h"
 
+#include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 
 #include "ll/api/memory/Hook.h"
-#include "ll/api/service/Bedrock.h"
 
 #include "mc/deps/core/threading/TaskGroup.h"
 #include "mc/world/level/chunk/ChunkSource.h"
@@ -58,7 +58,7 @@ void endCaptureHold() noexcept {
 }
 
 game::compat::ClientLevelT* getCurrentLevel() {
-    auto level = ll::service::getMultiPlayerLevel();
+    auto level = playback::game::clientLevel();
     return level ? game::compat::asClientLevel(*level) : nullptr;
 }
 

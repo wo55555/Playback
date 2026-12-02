@@ -1,12 +1,10 @@
 #include "RecorderInternal.h"
 
+#include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/record/ChunkMutationBarrier.h"
-
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -224,7 +222,7 @@ Recorder::SnapshotCaptureResult Recorder::prepareSnapshotColumns(
     std::optional<DimensionType>                                  cacheDimension,
     std::unordered_set<ChunkPos> const*                           carriedDirty
 ) {
-    auto  clientInstance = ll::service::getClientInstance();
+    auto  clientInstance = playback::game::clientInstance();
     auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
     if (!localPlayer) {
         mSnapshotFailure = "The local player is not ready for a chunk snapshot";
@@ -730,7 +728,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         if (!result.persistentChunk.empty()) persistentChunks.emplace_back(std::move(result.persistentChunk));
     }
 
-    auto        clientInstance = ll::service::getClientInstance();
+    auto        clientInstance = playback::game::clientInstance();
     auto* const localPlayer    = job.player;
     auto const  dimension      = job.dimension;
     auto*       finalPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
@@ -1283,7 +1281,7 @@ bool Recorder::writeInitialSnapshotIfNeeded() {
 
 bool Recorder::isDimensionLoading() const {
     if (std::chrono::steady_clock::now() - mDimensionEnteredAt > DimensionLoadingTimeout) return false;
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return false;
     if (client->isShowingLoadingScreen() || client->isShowingProgressScreen()
         || client->isShowingWorldProgressScreen()) {

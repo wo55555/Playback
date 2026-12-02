@@ -1,8 +1,7 @@
 #include "ClientCameraCapture.h"
 
+#include "playback/game/Services.h"
 #include "playback/replay/ReplaySession.h"
-
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -162,7 +161,7 @@ void anglesFromBasis(CameraBasis const& basis, float& yaw, float& pitch, float& 
 } // namespace
 
 std::optional<CameraRenderState> captureClientCamera() noexcept {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return std::nullopt;
 
     auto* actor = resolveCameraActor(*client);

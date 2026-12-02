@@ -2,6 +2,7 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHandArm.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/game/compat/OptionsCompat.h"
 #include "playback/generated/SdkExports.h"
@@ -10,7 +11,6 @@
 #include "playback/profiles/TargetProfile.h"
 
 #include "ll/api/memory/Hook.h"
-#include "ll/api/service/Bedrock.h"
 #include "mc/client/game/ClientInputCallbacks.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/gui/controls/UIControl.h"
@@ -182,7 +182,7 @@ void syncRenderer(ItemInHandRenderer& renderer, Player& subject) {
 
 // The game's view-bobbing setting; the hand bob follows it like the native first-person view does.
 bool viewBobbingEnabled() {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     return client && client->getOptions().getBobView();
 }
 
@@ -792,7 +792,7 @@ LL_TYPE_INSTANCE_HOOK(
     float     alpha
 ) {
     auto* subject = isReplaySubjectViewDriven() ? subjectPlayer() : nullptr;
-    auto  client  = subject ? ll::service::getClientInstance() : nullptr;
+    auto  client  = subject ? playback::game::clientInstance() : nullptr;
     auto* local   = client ? client->getLocalPlayer() : nullptr;
     if (!local || static_cast<Actor*>(local) == static_cast<Actor*>(subject)) {
         origin(view, alpha);
@@ -1134,7 +1134,7 @@ LL_TYPE_INSTANCE_HOOK(
         return;
     }
     float const portal = sample->present ? 0.0f : advancePortal(*sample);
-    auto        client = ll::service::getClientInstance();
+    auto        client = playback::game::clientInstance();
     auto*       local  = client ? client->getLocalPlayer() : nullptr;
     if (!local) {
         origin(screenContext, levelRenderer);

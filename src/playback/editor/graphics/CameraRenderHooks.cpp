@@ -1,6 +1,7 @@
 ﻿#include "CameraRenderHooks.h"
 
 #include "playback/editor/input/EditorInput.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/RenderCompat.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/integration/CompatClock.h"
@@ -11,7 +12,6 @@
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 
 #include "ll/api/memory/Hook.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/renderer/game/GameRenderer.h"
@@ -318,7 +318,7 @@ bool applyCameraEcsPose(keyframe::CameraRenderState const& state, bool applyFov,
     targets = 0;
     if (!finite(state)) return false;
 
-    auto client   = ll::service::getClientInstance();
+    auto client   = playback::game::clientInstance();
     auto registry = client ? client->getCameraRegistry() : Bedrock::NonOwnerPointer<CameraRegistry>{};
     if (!registry) return false;
 
@@ -423,7 +423,7 @@ bool applyTimelineCamera(
     auto const basis    = basisFromState(sample.state);
     if (!finite(position) || !finite(basis.right) || !finite(basis.up) || !finite(basis.forward)) return false;
 
-    auto  client       = ll::service::getClientInstance();
+    auto  client       = playback::game::clientInstance();
     auto* clientCamera = client ? &client->getCamera() : nullptr;
     auto* worldCamera  = &level.mWorldSpaceCamera.get();
 
@@ -483,7 +483,7 @@ void applyObserverCamera(
     auto const basis    = basisFromState(state);
     if (!finite(position) || !finite(basis.right) || !finite(basis.up) || !finite(basis.forward)) return;
 
-    auto  client       = ll::service::getClientInstance();
+    auto  client       = playback::game::clientInstance();
     auto* clientCamera = client ? &client->getCamera() : nullptr;
     auto* worldCamera  = &level.mWorldSpaceCamera.get();
     writeCameraSpaces({&setupCamera, clientCamera}, *worldCamera, position, basis);
@@ -871,7 +871,7 @@ LL_TYPE_INSTANCE_HOOK(
         if (gFollowCamera) (void)applyFollowCameraEcs(*gFollowCamera);
         // Without a timeline camera the vanilla observer owns the view, so publish it here.
         if (!context && keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
-            auto client = ll::service::getClientInstance();
+            auto client = playback::game::clientInstance();
             publishRenderCameraProjection(
                 static_cast<LevelRendererPlayer*>(this)->mWorldSpaceCamera.get(),
                 client ? &client->getCamera() : nullptr,
@@ -896,7 +896,7 @@ LL_TYPE_INSTANCE_HOOK(
 
     auto& level        = *static_cast<LevelRendererPlayer*>(this);
     auto& worldCamera  = level.mWorldSpaceCamera.get();
-    auto  client       = ll::service::getClientInstance();
+    auto  client       = playback::game::clientInstance();
     auto* clientCamera = client ? &client->getCamera() : nullptr;
 
     bool const rolled = exportNeedsRoll(sample.state);

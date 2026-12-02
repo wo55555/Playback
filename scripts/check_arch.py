@@ -42,6 +42,23 @@ FORBIDDEN_UI_SESSION_INCLUDES = re.compile(r'^\s*#\s*include\s*[<"]playback/(rep
 FORBIDDEN_EXPORTING_RENDER_INCLUDES = re.compile(
     r'^\s*#\s*include\s*[<"]playback/(platform/windows/|editor/graphics/ImGuiRenderer\.h)'
 )
+FORBIDDEN_LL_SERVICE_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/service/')
+FORBIDDEN_LL_SERVICE_USAGE = re.compile(r'\bll::service::')
+LL_VERSION_CONSTRAINT_RE = re.compile(r'^\d+\.\d+\.\*$')
+XMAKE_MATRIX_SHARED_FIELDS = (
+    "os",
+    "arch",
+    "platform",
+    "mc_version",
+    "mc_code",
+    "levilamina",
+    "tooth_label",
+    "tooth_ll_dep",
+    "asset_name",
+    "toolchain",
+    "profile",
+    "tier",
+)
 REQUIRED_STRATEGY_KEYS = (
     "weather_hook",
     "rain_update_hook",
@@ -109,6 +126,163 @@ def check_matrix_strategies(targets: list[dict]) -> list[str]:
     return errors
 
 
+def _parse_xmake_targets(xmake_path: pathlib.Path) -> tuple[str | None, str | None, list[dict] | None, list[str]]:
+    if not xmake_path.is_file():
+        return None, None, None, ["[matrix] xmake.lua is missing"]
+
+    cleaned = strip_lua_comments(xmake_path.read_text(encoding="utf-8"))
+    ver_match = re.search(r'\blocal\s+playback_version\s*=\s*"([^"]*)"', cleaned)
+    def_match = re.search(r'\blocal\s+default_target_id\s*=\s*"([^"]*)"', cleaned)
+    list_match = re.search(r'\blocal\s+target_list\s*=\s*\{', cleaned)
+    if not list_match:
+        return None, None, None, ["[matrix] could not find local target_list in xmake.lua"]
+
+    pos = list_match.end() - 1
+    n = len(cleaned)
+
+    def skip_ws() -> None:
+        nonlocal pos
+        while pos < n and cleaned[pos].isspace():
+            pos += 1
+
+    def parse_string() -> str:
+        nonlocal pos
+        quote = cleaned[pos]
+        pos += 1
+        chars: list[str] = []
+        while pos < n:
+            ch = cleaned[pos]
+            pos += 1
+            if ch == "\\" and pos < n:
+                chars.append(cleaned[pos])
+                pos += 1
+            elif ch == quote:
+                return "".join(chars)
+            else:
+                chars.append(ch)
+        raise ValueError("unterminated string in xmake.lua target_list")
+
+    def parse_value():
+        nonlocal pos
+        skip_ws()
+        if pos >= n:
+            raise ValueError("unexpected EOF in xmake.lua target_list")
+        ch = cleaned[pos]
+        if ch == "{":
+            return parse_table()
+        if ch in ('"', "'"):
+            return parse_string()
+        m_int = re.match(r'-?\d+', cleaned[pos:])
+        if m_int:
+            pos += len(m_int.group(0))
+            return int(m_int.group(0))
+        m_bool = re.match(r'\b(true|false)\b', cleaned[pos:])
+        if m_bool:
+            pos += len(m_bool.group(0))
+            return m_bool.group(1) == "true"
+        raise ValueError(f"unsupported Lua literal in target_list at offset {pos}: {cleaned[pos:pos+20]!r}")
+
+    def parse_table():
+        nonlocal pos
+        assert cleaned[pos] == "{"
+        pos += 1
+        items: list = []
+        mapping: dict = {}
+        is_dict: bool | None = None
+        while True:
+            skip_ws()
+            if pos >= n:
+                raise ValueError("unterminated table in xmake.lua target_list")
+            if cleaned[pos] == "}":
+                pos += 1
+                return mapping if is_dict else items
+            m_key = re.match(r'([A-Za-z_]\w*)\s*=\s*', cleaned[pos:])
+            if m_key:
+                if is_dict is False:
+                    raise ValueError("mixed list and dict entries in xmake.lua target_list")
+                is_dict = True
+                pos += len(m_key.group(0))
+                mapping[m_key.group(1)] = parse_value()
+            else:
+                if is_dict is True:
+                    raise ValueError("mixed dict and list entries in xmake.lua target_list")
+                is_dict = False
+                items.append(parse_value())
+            skip_ws()
+            if pos < n and cleaned[pos] in (",", ";"):
+                pos += 1
+
+    try:
+        parsed = parse_table()
+    except ValueError as exc:
+        return None, None, None, [f"[matrix] failed to parse xmake.lua target_list: {exc}"]
+
+    if not isinstance(parsed, list):
+        return None, None, None, ["[matrix] xmake.lua target_list did not parse as a list"]
+
+    return (
+        ver_match.group(1) if ver_match else None,
+        def_match.group(1) if def_match else None,
+        parsed,
+        [],
+    )
+
+
+def check_xmake_matrix_sync(matrix: dict, targets_by_id: dict[str, dict]) -> list[str]:
+    xmake_ver, xmake_default, xmake_targets, errors = _parse_xmake_targets(ROOT / "xmake.lua")
+    if errors or xmake_targets is None:
+        return errors
+
+    if xmake_ver != matrix.get("version"):
+        errors.append(
+            f"[matrix] xmake.lua playback_version '{xmake_ver}' != targets/matrix.json '{matrix.get('version')}'"
+        )
+    if xmake_default != matrix.get("default_pr_target"):
+        errors.append(
+            f"[matrix] xmake.lua default_target_id '{xmake_default}' != targets/matrix.json '{matrix.get('default_pr_target')}'"
+        )
+
+    xmake_by_id: dict[str, dict] = {}
+    for entry in xmake_targets:
+        if not isinstance(entry, dict):
+            errors.append("[matrix] xmake.lua target_list contains a non-table entry")
+            continue
+        tid = entry.get("id", "")
+        if not tid or tid in xmake_by_id:
+            errors.append(f"[matrix] invalid or duplicate target id in xmake.lua: '{tid}'")
+            continue
+        xmake_by_id[tid] = entry
+
+        matrix_entry = targets_by_id.get(tid)
+        if not matrix_entry:
+            errors.append(f"[matrix] xmake.lua target '{tid}' is missing from targets/matrix.json")
+            continue
+
+        for field in XMAKE_MATRIX_SHARED_FIELDS:
+            if entry.get(field) != matrix_entry.get(field):
+                errors.append(
+                    f"[matrix] xmake.lua target '{tid}'.{field} ({entry.get(field)!r}) "
+                    f"!= targets/matrix.json ({matrix_entry.get(field)!r})"
+                )
+
+        if (entry.get("extra_defines") or []) != (matrix_entry.get("extra_defines") or []):
+            errors.append(
+                f"[matrix] xmake.lua target '{tid}'.extra_defines ({entry.get('extra_defines')!r}) "
+                f"!= targets/matrix.json ({matrix_entry.get('extra_defines')!r})"
+            )
+
+        if (entry.get("strategies") or {}) != (matrix_entry.get("strategies") or {}):
+            errors.append(
+                f"[matrix] xmake.lua target '{tid}'.strategies != targets/matrix.json strategies"
+            )
+
+    missing_in_xmake = sorted(set(targets_by_id.keys()) - set(xmake_by_id.keys()))
+    if missing_in_xmake:
+        errors.append(f"[matrix] targets/matrix.json target(s) missing from xmake.lua: {missing_in_xmake}")
+
+    return errors
+
+
 def check_matrix_and_tooth() -> list[str]:
     errors: list[str] = []
     matrix_path = ROOT / "targets" / "matrix.json"
@@ -127,7 +301,7 @@ def check_matrix_and_tooth() -> list[str]:
         errors.append(f"[tooth] version '{tooth.get('version')}' does not match targets/matrix.json '{version}'")
 
     targets = matrix.get("targets", [])
-    seen_ids: set[str] = set()
+    seen_ids: dict[str, dict] = {}
     active_by_label: dict[str, dict] = {}
     default_pr = matrix.get("default_pr_target")
     default_found = False
@@ -137,9 +311,24 @@ def check_matrix_and_tooth() -> list[str]:
         if not tid or tid in seen_ids:
             errors.append(f"[matrix] invalid or duplicate target id: '{tid}'")
             continue
-        seen_ids.add(tid)
+        seen_ids[tid] = target
         if tid == default_pr:
             default_found = True
+
+        ll_ver = target.get("levilamina", "")
+        tooth_dep = target.get("tooth_ll_dep", "")
+        if not isinstance(ll_ver, str) or not LL_VERSION_CONSTRAINT_RE.match(ll_ver):
+            errors.append(
+                f"[matrix] target '{tid}' levilamina '{ll_ver}' must match ^\\d+\\.\\d+\\.\\*$ (latest release per fixed game version)"
+            )
+        if not isinstance(tooth_dep, str) or not LL_VERSION_CONSTRAINT_RE.match(tooth_dep):
+            errors.append(
+                f"[matrix] target '{tid}' tooth_ll_dep '{tooth_dep}' must match ^\\d+\\.\\d+\\.\\*$ (latest release per fixed game version)"
+            )
+        if ll_ver != tooth_dep:
+            errors.append(
+                f"[matrix] target '{tid}' levilamina '{ll_ver}' != tooth_ll_dep '{tooth_dep}'"
+            )
 
         profile_rel = target.get("profile", "")
         if not profile_rel or not (ROOT / profile_rel).is_file():
@@ -180,6 +369,7 @@ def check_matrix_and_tooth() -> list[str]:
     if extra_labels:
         errors.append(f"[tooth] unexpected variant(s) not marked active in targets/matrix.json: {extra_labels}")
 
+    errors.extend(check_xmake_matrix_sync(matrix, seen_ids))
     errors.extend(check_matrix_strategies(targets))
     return errors
 
@@ -435,11 +625,43 @@ def check_windows_only_files() -> list[str]:
     return errors
 
 
+def check_game_service_discipline() -> list[str]:
+    errors: list[str] = []
+    src_root = ROOT / "src" / "playback"
+    if not src_root.exists():
+        return errors
+    allowed_file = "src/playback/game/Services.h"
+    guidance = (
+        "use playback/game/Services.h "
+        "(clientInstance(), clientLevel(), serverLevel(), serverNetworkHandler())"
+    )
+    for file_path in sorted(src_root.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        if rel == allowed_file:
+            continue
+        cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if FORBIDDEN_LL_SERVICE_INCLUDE.search(line):
+                errors.append(
+                    f"[game-service] {rel}:{lineno}: direct ll/api/service/ include is forbidden; "
+                    f"{guidance}: {line.strip()}"
+                )
+            if FORBIDDEN_LL_SERVICE_USAGE.search(line):
+                errors.append(
+                    f"[game-service] {rel}:{lineno}: direct ll::service:: access is forbidden; "
+                    f"{guidance}: {line.strip()}"
+                )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
     errors.extend(check_version_macro_spread())
     errors.extend(check_host_port_discipline())
+    errors.extend(check_game_service_discipline())
     errors.extend(check_ui_shell_purity())
     errors.extend(check_editor_d3d_isolation())
     errors.extend(check_state_ui_isolation())

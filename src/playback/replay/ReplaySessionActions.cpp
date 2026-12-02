@@ -6,10 +6,9 @@
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/compat/EntityCompat.h"
-
-#include "ll/api/service/Bedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
@@ -452,7 +451,7 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
     auto const& clip = it->second;
     if (!clip || clip->empty()) return;
 
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
     auto const soundEngine = client->getSoundEngine().get();
     if (!soundEngine) return;

@@ -2,12 +2,10 @@
 
 #include "playback/action/Action.h"
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/compat/SubChunkCompat.h"
 #include "playback/packet/PacketLifecycle.h"
-
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
@@ -1972,7 +1970,7 @@ ReplaySession::SubChunkApplyResult ReplaySession::applySubChunkDirect(std::strin
         auto&                                  level = localPlayer->getLevel();
         StackRefResult<RenderChunkCoordinator> coordinator{};
         if (!dirtyAirSubChunks.empty()) {
-            if (auto client = ll::service::getClientInstance()) {
+            if (auto client = playback::game::clientInstance()) {
                 if (auto* renderer = client->getLevelRenderer()) {
                     coordinator = renderer->getRenderChunkCoordinator(replayDimension->getDimensionId());
                 }
@@ -2132,7 +2130,7 @@ bool ReplaySession::injectChunkPacket(std::string_view payload, MinecraftPacketI
 bool ReplaySession::shouldIsolateChunkPackets() const {
     if (!mActive || mReplayLevelId.empty()) return false;
 
-    auto level = ll::service::getMultiPlayerLevel();
+    auto level = playback::game::clientLevel();
     return level && level->getLevelId() == mReplayLevelId;
 }
 

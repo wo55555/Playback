@@ -1,10 +1,9 @@
 #include "playback/exporting/ExportEcoMode.h"
 
 #include "playback/exporting/EcoModeJournal.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
 #include "playback/ports/PlatformHost.h"
-
-#include "ll/api/service/Bedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/settings/DataProvider.h"
@@ -82,7 +81,7 @@ private:
 void applyExportEcoMode(bool active) noexcept {
     if (!active && !gEcoModeSuspended.load(std::memory_order_acquire)) return;
 
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
 
     EcoModeOption<Options> option{client->getOptions()};
@@ -120,7 +119,7 @@ void recoverEcoModeAfterInterruptedExport() noexcept {
     static bool checked = false;
     if (checked) return;
 
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
     checked = true;
 

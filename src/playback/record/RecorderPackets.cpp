@@ -1,12 +1,10 @@
 #include "RecorderInternal.h"
 
+#include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/packet/PacketLifecycle.h"
-
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -786,7 +784,7 @@ void Recorder::recordHandledPacket(Packet const& packet) {
 void Recorder::recordSpawnedActor(ActorRuntimeID runtimeId, Packet const& fallbackPacket) {
     if (!isActive()) return;
 
-    auto  client      = ll::service::getClientInstance();
+    auto  client      = playback::game::clientInstance();
     auto* localPlayer = client ? client->getLocalPlayer() : nullptr;
     auto* actor       = localPlayer ? localPlayer->getLevel().getRuntimeEntity(runtimeId, false) : nullptr;
     if (!actor) {
@@ -1426,14 +1424,14 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
             mDimensionTransitionPending.store(true, std::memory_order_release);
         }
 
-        auto  clientInstance = ll::service::getClientInstance();
+        auto  clientInstance = playback::game::clientInstance();
         auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
 
         std::vector<core::format::PersistentBlockUpdateEntry> persistentBlockEntries;
         std::optional<int32_t>                                persistentBlockDimension;
         std::vector<core::format::PersistentItemUpdateEntry>  persistentItemEntries;
         try {
-            auto  level    = ll::service::getMultiPlayerLevel();
+            auto  level    = playback::game::clientLevel();
             auto* levelPtr = level ? &*level : (localPlayer ? &localPlayer->getLevel() : nullptr);
             if (levelPtr) {
                 if (packetCarriesBlockNetworkIds(packetId)) {
@@ -1474,7 +1472,7 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
         }
 
         if (packetCarriesBlockNetworkIds(packetId)) {
-            auto level = ll::service::getMultiPlayerLevel();
+            auto level = playback::game::clientLevel();
             if (level && !level->blockNetworkIdsAreHashes()) {
                 auto                 portablePacket = MinecraftPackets::createPacket(packetId);
                 ReadOnlyBinaryStream input(stream.mBuffer, false);

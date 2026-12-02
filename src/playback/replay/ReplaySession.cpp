@@ -2,6 +2,7 @@
 
 #include "playback/action/Action.h"
 #include "playback/editor/input/EditorInput.h"
+#include "playback/game/Services.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
@@ -13,9 +14,6 @@
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplaySubjectHideHooks.h"
-
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
@@ -176,7 +174,7 @@ bool appendChunkCache(std::string const& compressed, std::vector<std::string>& p
 
 // A seek replays every particle event it crosses, so they would all pile up on the landing frame.
 void clearReplayParticles() {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
     auto* renderer = client->getLevelRenderer();
     if (!renderer) return;
@@ -188,7 +186,7 @@ void clearReplayParticles() {
 // The forced level ticks of a seek never tick the particle systems, which age by wall-clock time between their own
 // ticks, so backdate that clock by one replay tick and tick them here.
 void ageReplayParticles() {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
     auto* renderer = client->getLevelRenderer();
     if (!renderer) return;
@@ -211,8 +209,8 @@ bool ReplaySession::start(std::filesystem::path filePath) {
         getLogger().error("Unable to start replay while another replay world is active or being removed");
         return false;
     }
-    auto client = ll::service::getClientInstance();
-    if (!client || ll::service::getMultiPlayerLevel() || client->hasLevel() || client->isWorldActive()
+    auto client = playback::game::clientInstance();
+    if (!client || playback::game::clientLevel() || client->hasLevel() || client->isWorldActive()
         || !client->isLeaveGameDone()) {
         getLogger().error("Replay can only be started from the main menu");
         return false;
@@ -562,7 +560,7 @@ void ReplaySession::stop() {
     }
     if (mCleanupState != CleanupState::None) return;
 
-    if (auto level = ll::service::getMultiPlayerLevel(); level && !isReplayLevel(level.value())) {
+    if (auto level = playback::game::clientLevel(); level && !isReplayLevel(level.value())) {
         getLogger().error("Cancelling replay without leaving the non-replay world {}", level->getLevelId());
         mCleanupState     = CleanupState::ReadyToDelete;
         mCleanupWaitTicks = 0;
@@ -575,7 +573,7 @@ void ReplaySession::stop() {
     mCleanupWaitTicks = 0;
     clearReplayData();
 
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) {
         getLogger().error("Unable to leave replay world {} because the client is unavailable", mReplayLevelId);
         return;

@@ -1,11 +1,9 @@
 #include "ReplaySessionInternal.h"
 
+#include "playback/game/Services.h"
 #include "playback/game/compat/PackCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/io/ReplayResourcePacks.h"
-
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/model/GeometryGroup.h"
@@ -88,7 +86,7 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
 
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return false;
 
     auto findPacket = [&packets](MinecraftPacketIds packetId) -> PlaybackSerializedGamePacket const* {
@@ -266,7 +264,7 @@ std::shared_ptr<ItemRegistryPacket const> ReplaySession::takeRecordedItemRegistr
     // that registry; if it has not, keep the bytes for a later packet instead of crashing.
     try {
         if (ItemRegistryManager::getItemRegistry().mWeakRegistry.expired()) {
-            auto client = ll::service::getClientInstance();
+            auto client = playback::game::clientInstance();
             if (!client) {
                 restore();
                 getLogger().error("Unable to decode the recorded item registry because the client is unavailable");
@@ -293,7 +291,7 @@ std::shared_ptr<ItemRegistryPacket const> ReplaySession::takeRecordedItemRegistr
 }
 
 void ReplaySession::logRecordedItemRegistryApplied(ItemRegistryPacket const& packet) const {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
     auto const registry = client->getItemRegistry();
     // lookupByName locks the ref and asserts when it is empty.
@@ -339,7 +337,7 @@ void ReplaySession::applyRecordedBlockRegistry() {
     };
 
     try {
-        auto level = ll::service::getLevel();
+        auto level = playback::game::serverLevel();
         if (!level) throw std::runtime_error("Level is unavailable");
         level->initializeBlockDefinitionGroup();
 
@@ -430,7 +428,7 @@ void ReplaySession::applyRecordedBlockRegistry() {
 }
 
 size_t ReplaySession::preloadRecordedBlockGeometry(std::vector<RecordedBlockProperty> const& properties) {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return 0;
 
     auto                            geometry         = client->getGeometryGroup();
@@ -483,7 +481,7 @@ size_t ReplaySession::preloadRecordedBlockGeometry(std::vector<RecordedBlockProp
 }
 
 size_t ReplaySession::injectRecordedBlockMaterialComponents(std::vector<RecordedBlockProperty> const& properties) {
-    auto level = ll::service::getLevel();
+    auto level = playback::game::serverLevel();
     if (!level) return 0;
 
     auto* definitions = level->getBlockDefinitions();
@@ -493,7 +491,7 @@ size_t ReplaySession::injectRecordedBlockMaterialComponents(std::vector<Recorded
 
     // Blocks without material_instances fall back to the legacy blocks.json texture aliases.
     std::unordered_map<std::string, std::string> legacyTextures;
-    if (auto client = ll::service::getClientInstance()) {
+    if (auto client = playback::game::clientInstance()) {
         auto collectLegacyTextures = [&](std::string const& content) {
             auto root = nlohmann::ordered_json::parse(content, nullptr, false);
             if (root.is_object()) {
@@ -663,7 +661,7 @@ void ReplaySession::releaseReplayResourcePacks() {
     if (!mReplayCachedResourcePacksLoaded) return;
     mReplayCachedResourcePacksLoaded = false;
 
-    if (auto client = ll::service::getClientInstance()) {
+    if (auto client = playback::game::clientInstance()) {
         try {
             client->getResourcePackRepository().removePacksLoadedFromCache();
         } catch (std::exception const& exception) {

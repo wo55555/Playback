@@ -1,11 +1,10 @@
 ﻿#include "ReplayResourcePacks.h"
 
+#include "playback/game/Services.h"
 #include "playback/game/compat/PackCompat.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/utils/PathUtils.h"
-
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/deps/core/file/Path.h"
@@ -608,7 +607,7 @@ bool writeIndexFile(std::filesystem::path const& root, nlohmann::json const& ind
 ServerPackSnapshot collectServerPacks(std::vector<PlaybackSerializedGamePacket> const& configurationPackets) {
     ServerPackSnapshot result;
     auto               info = decodeLatestPacksInfo(configurationPackets);
-    auto               client = ll::service::getClientInstance();
+    auto               client = playback::game::clientInstance();
     if (!info || game::compat::resourcePacksOf(*info).empty() || !client) return result;
 
     std::unordered_set<std::string> announced;

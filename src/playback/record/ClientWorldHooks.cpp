@@ -1,13 +1,12 @@
 #include "RecordHooksInternal.h"
 #include "Recorder.h"
 
+#include "playback/game/Services.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 
 #include "ll/api/memory/Hook.h"
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/network/ClientNetworkHandler.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
@@ -200,7 +199,7 @@ LL_TYPE_INSTANCE_HOOK(
         }
 
         if (!suppressedEntries.empty()) {
-            auto level = ll::service::getMultiPlayerLevel();
+            auto level = playback::game::clientLevel();
             if (level) level->notifySubChunkRequestManager(suppressedPacket);
         }
         if (filteredEntries.empty()) return;

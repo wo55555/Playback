@@ -1,6 +1,7 @@
 #include "RecordHooksInternal.h"
 #include "Recorder.h"
 
+#include "playback/game/Services.h"
 #include "playback/game/compat/AbiCompat.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -11,8 +12,6 @@
 
 #include "ll/api/memory/Hook.h"
 #include "ll/api/memory/Memory.h"
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/network/ClientNetworkHandler.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
@@ -184,7 +183,7 @@ struct ReadPacket {
 thread_local ReadPacket gReadPacket;
 
 bool isIntegratedServer(NetEventCallback const& callback) {
-    auto server = ll::service::getServerNetworkHandler();
+    auto server = playback::game::serverNetworkHandler();
     return server && &callback == static_cast<NetEventCallback const*>(server.as_ptr());
 }
 

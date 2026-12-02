@@ -2,6 +2,7 @@
 
 #include "playback/Playback.h"
 #include "playback/core/util/PathUtf8.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/generated/SdkExports.h"
 #include "playback/io/AsyncReplaySaver.h"
@@ -9,8 +10,6 @@
 #include "playback/utils/PathUtils.h"
 
 #include "ll/api/Versions.h"
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -246,13 +245,13 @@ bool PlaybackMeta::isCompatibleWithRuntime() const {
 std::string PlaybackMeta::toJson() const { return metaToJson(*this).dump(); }
 
 Recorder::Recorder() : mSnapshotLevelChunks{}, mSnapshotSubChunks{} {
-    if (auto level = ll::service::getMultiPlayerLevel()) {
+    if (auto level = playback::game::clientLevel()) {
         mMetadata.worldName = level->getLevelData().mLevelName;
     }
 }
 
 void Recorder::start() {
-    auto  clientInstance = ll::service::getClientInstance();
+    auto  clientInstance = playback::game::clientInstance();
     auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
     if (!localPlayer) {
         detail::getRecorderLogger().error("Recording requires a local player");
@@ -582,7 +581,7 @@ void Recorder::resetStateForNewRecording() {
     discardRotationSnapshot();
     resetChunkSnapshot();
     resetSnapshotColumnCache();
-    if (auto level = ll::service::getMultiPlayerLevel()) {
+    if (auto level = playback::game::clientLevel()) {
         mMetadata.worldName = level->getLevelData().mLevelName;
     }
     mChunkIndex                    = 0;
@@ -661,7 +660,7 @@ void Recorder::endTick(bool close) {
     // Keep the last completed chunk instead of forcing a snapshot of a dimension that is still loading.
     if (close && !mHasOpenChunk && mPendingDimensionSnapshot && !mMetadata.chunks.empty()) return;
 
-    auto  clientInstance   = ll::service::getClientInstance();
+    auto  clientInstance   = playback::game::clientInstance();
     auto* localPlayer      = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
     bool  dimensionChanged = false;
     if (mRecordingDimension) {

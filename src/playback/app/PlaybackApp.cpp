@@ -15,6 +15,7 @@
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/ports/GameChrome.h"
@@ -47,7 +48,6 @@
 #include "ll/api/event/client/ClientJoinLevelEvent.h"
 #include "ll/api/event/client/ClientStartJoinLevelEvent.h"
 #include "ll/api/event/command/ClientCommandRegisterEvent.h"
-#include "ll/api/service/Bedrock.h"
 
 #ifdef DEBUG
 #include "ll/api/io/LogLevel.h"
@@ -351,7 +351,7 @@ bool PlaybackApp::unhook() {
 }
 
 bool PlaybackApp::refreshMode() {
-    auto level = ll::service::getMultiPlayerLevel();
+    auto level = playback::game::clientLevel();
     if (!level) {
         if (mMode.load() != PlaybackMode::Unknown) {
             mLevelId.clear();

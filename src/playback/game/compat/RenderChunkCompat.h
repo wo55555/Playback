@@ -10,13 +10,13 @@
 
 #if PLAYBACK_HAS_RENDER_CHUNK_EVICTION_HOOKS
 
+#include "playback/game/Services.h"
 #include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
 #if PLAYBACK_MC_CODE != 2650
 #include "ll/api/memory/Signature.h"
 #endif
-#include "ll/api/service/Bedrock.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/client/renderer/chunks/RenderChunkBuilder.h"
@@ -161,7 +161,7 @@ inline bool evictStaleInstancedIfSharedEmpty(void* instanced) {
 }
 
 inline void evictEmptySubChunkInstances(::BlockPos const& worldPos) {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
     auto* renderer = client->getLevelRenderer();
     auto* player   = client->getLocalPlayer();
@@ -204,7 +204,7 @@ inline bool evictStaleInstancedIfSharedEmpty(::RenderChunkInstanced& instanced) 
 }
 
 inline void evictEmptySubChunkInstances(::BlockPos const& worldPos) {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
     auto* renderer = client->getLevelRenderer();
     auto* player   = client->getLocalPlayer();

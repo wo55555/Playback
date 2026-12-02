@@ -1,8 +1,7 @@
 #include "ReplaySessionInternal.h"
 
+#include "playback/game/Services.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
-
-#include "ll/api/service/Bedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/gui/screens/interfaces/ISceneStack.h"
@@ -75,7 +74,7 @@ bool isContainerScreenOpener(MinecraftPacketIds packetId) {
 // ContainerClose does not always dismiss a replay screen (player inventory, or a screen whose backing entity/block
 // was cleared). Pop only known container, trade, and form screens so user menus are left alone.
 void popReplayScreen() {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
     auto const name = client->getTopScreenName();
     if (!isReplayPoppableScreen(name)) return;
@@ -97,7 +96,7 @@ bool ReplaySession::dispatchUiPacket(std::shared_ptr<Packet> packet) {
 }
 
 bool ReplaySession::hasPoppableReplayScreenOpen() const {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     return client && isReplayPoppableScreen(client->getTopScreenName());
 }
 
@@ -341,7 +340,7 @@ void ReplaySession::updateScreenPreview() {
     if (!following) closeScreenPreview("followEnded");
     else if (mPendingReplayDimension) closeScreenPreview("dimension");
     else if (mSeekTargetTick < 0 && mScreenPreviewTicks >= 4) {
-        if (auto client = ll::service::getClientInstance(); client && client->getTopScreenName() == "hud_screen") {
+        if (auto client = playback::game::clientInstance(); client && client->getTopScreenName() == "hud_screen") {
             auto const preview = *mScreenPreview;
             visuals::setReplayContainerKeepOpen(false);
             mScreenPreview.reset();

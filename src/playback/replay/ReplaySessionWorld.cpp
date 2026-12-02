@@ -1,13 +1,12 @@
 #include "ReplaySessionInternal.h"
 
 #include "playback/action/Action.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
 
 #include "mc/client/game/ClientInstance.h"
@@ -240,7 +239,7 @@ void ReplaySession::primePausedWeatherRenderer() {
         mLastPrimedWeatherPos.reset();
         return;
     }
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
     auto* renderer = client->getLevelRenderer();
     if (!renderer) return;
@@ -568,7 +567,7 @@ bool ReplaySession::ensureReplayDimension(
 
         try {
             if (generationCounter->load(std::memory_order_acquire) != generation) return;
-            auto level = ll::service::getLevel();
+            auto level = playback::game::serverLevel();
             if (!level || level->getLevelId() != replayLevelId) {
                 getLogger().error("Unable to change replay dimension: replay server level is unavailable");
                 fail();
@@ -644,7 +643,7 @@ void ReplaySession::processPendingDimensionTransition() {
                         : nullptr;
     bool const waitingForAcknowledgment =
         waitComponent && waitComponent->mWaitingForServerDimensionChangeAcknowledgment;
-    auto const client               = ll::service::getClientInstance();
+    auto const client               = playback::game::clientInstance();
     bool const loadingScreenVisible = client
                                    && (client->isShowingLoadingScreen() || client->isShowingProgressScreen()
                                        || client->isShowingWorldProgressScreen());
@@ -807,7 +806,7 @@ void ReplaySession::resetDimensionScopedReplayState() {
 }
 
 bool ReplaySession::refreshReplayPlayer() {
-    auto  client = ll::service::getClientInstance();
+    auto  client = playback::game::clientInstance();
     auto* player = client ? client->getLocalPlayer() : nullptr;
     if (!player || !isReplayLevel(player->getLevel())) {
         // Stale on failure: callers must not act on a player object the engine may have already destroyed.
@@ -1003,7 +1002,7 @@ void ReplaySession::onLevelJoinCancelled() {
 }
 
 void ReplaySession::tryFinalizeWorldCleanup() {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client || !client->isLeaveGameDone() || client->hasLevel() || client->isWorldActive()) return;
 
     auto& game = client->getMinecraftGame_DEPRECATED();

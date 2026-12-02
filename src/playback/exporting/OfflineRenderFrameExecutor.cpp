@@ -1,12 +1,11 @@
 ﻿#include "OfflineRenderFrameExecutor.h"
 
+#include "playback/game/Services.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/game/compat/RenderCompat.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/visuals/ExportFrameCapture.h"
-
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
@@ -104,7 +103,7 @@ void OfflineRenderFrameExecutor::close() {
 }
 
 bool OfflineRenderFrameExecutor::configureClientThrottling() {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) {
         fail("The Bedrock client is unavailable while configuring offline rendering");
         return false;
@@ -124,7 +123,7 @@ bool OfflineRenderFrameExecutor::configureClientThrottling() {
 
 void OfflineRenderFrameExecutor::restoreClientThrottling() {
     if (!mClientThrottlingConfigured) return;
-    if (auto client = ll::service::getClientInstance()) {
+    if (auto client = playback::game::clientInstance()) {
         client->getGameRenderer().mUseLowFrequencyUIRender = mRestoreLowFrequencyUiRender;
         client->setClientUpdateAndRenderThrottling(
             mRestoreThrottleEnabled,
@@ -142,7 +141,7 @@ void OfflineRenderFrameExecutor::restoreClientThrottling() {
 bool OfflineRenderFrameExecutor::configureRenderSize(ExportSettings const& settings) {
     if (settings.resolutionX == 0 && settings.resolutionY == 0) return true;
 
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) {
         fail("The Bedrock client is unavailable while configuring the export render size");
         return false;
@@ -215,7 +214,7 @@ bool OfflineRenderFrameExecutor::configureRenderSize(ExportSettings const& setti
 
 void OfflineRenderFrameExecutor::restoreRenderSize() {
     if (!mRenderSizeChanged) return;
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (client && mRestoreRenderWidth != 0 && mRestoreRenderHeight != 0 && mRestoreUiWidth != 0
         && mRestoreUiHeight != 0) {
         auto& game = client->getMinecraftGame_DEPRECATED();
@@ -303,7 +302,7 @@ void OfflineRenderFrameExecutor::completeSample(visuals::FrameTicket const& tick
 void OfflineRenderFrameExecutor::pollCapture() { visuals::exportFrameCapture().pollFrameCapture(); }
 
 bool OfflineRenderFrameExecutor::prepareNativeRender() {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) {
         fail("The Bedrock client is unavailable for offline rendering");
         return false;
@@ -326,7 +325,7 @@ OfflineRenderFrameExecutorStatus OfflineRenderFrameExecutor::status() const {
 }
 
 bool OfflineRenderFrameExecutor::isUiStable() const {
-    auto  client = ll::service::getClientInstance();
+    auto  client = playback::game::clientInstance();
     auto& replay = replay::ReplaySession::getInstance();
     return client && replay.isActive() && replay.hasJoinedReplayWorld() && !replay.isDimensionTransitionPending()
         && client->isInWorldAndNotShowingAnyMenuScreens() && !client->isShowingLoadingScreen()
@@ -334,7 +333,7 @@ bool OfflineRenderFrameExecutor::isUiStable() const {
 }
 
 bool OfflineRenderFrameExecutor::forceFinishDimensionLoading() const {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     auto player = client ? client->getLocalPlayer() : nullptr;
     if (!player) return false;
     auto& context      = player->getEntityContext();

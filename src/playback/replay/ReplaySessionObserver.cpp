@@ -1,6 +1,7 @@
 #include "ReplaySessionInternal.h"
 
 #include "playback/editor/input/EditorInput.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -10,8 +11,6 @@
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplaySubjectHideHooks.h"
 
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 #include "ll/api/thread/ServerThreadExecutor.h"
 
 #include "mc/client/game/ClientInstance.h"
@@ -112,7 +111,7 @@ void updateAttributeValue(
 }
 
 void forceFirstPersonCamera() {
-    auto client = ll::service::getClientInstance();
+    auto client = playback::game::clientInstance();
     if (!client) return;
     auto& options = client->getOptions();
     if (options.getPlayerViewPerspective() != 0) options.setPlayerViewPerspective(0);
@@ -1589,7 +1588,7 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
             || syncSequenceCounter->load(std::memory_order_acquire) != syncSequence) {
             return;
         }
-        auto level = ll::service::getLevel();
+        auto level = playback::game::serverLevel();
         if (!level || level->getLevelId() != replayLevelId) return;
         auto* player = level->getPlayer(playerUuid);
         if (!player) return;

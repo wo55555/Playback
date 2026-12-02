@@ -1,12 +1,10 @@
 #include "ReplaySessionInternal.h"
 
+#include "playback/game/Services.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/visuals/ReplayHudHooks.h"
-
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
@@ -196,7 +194,7 @@ bool hasUsableReplaySkin(SerializedSkinRef const& skin) {
 // While another player's HUD is shown, the recorded local player's inventory packets describe the observer. Keeping
 // them in the mirror's saved slots lets the restore put the recorder's items back, instead of writing them now.
 bool divertRecordedHudPacket(Packet& packet, FollowedHudMirror& mirror) {
-    auto const level  = ll::service::getMultiPlayerLevel();
+    auto const level  = playback::game::clientLevel();
     auto const toItem = [&](NetworkItemStackDescriptor const& descriptor) {
         return itemFromDescriptor(descriptor, level->getBlockPalette());
     };
@@ -909,7 +907,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                 std::optional<ActorUniqueID> sourceId;
                 if (recordedLocalPlayer) {
                     sourceId = *pkt.mAbilitiesData->mTargetPlayer;
-                } else if (auto client = ll::service::getClientInstance(); client && client->getLocalPlayer()) {
+                } else if (auto client = playback::game::clientInstance(); client && client->getLocalPlayer()) {
                     sourceId = client->getLocalPlayer()->getOrCreateUniqueID();
                 }
                 if (sourceId) {
@@ -1283,7 +1281,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         auto const& equipment = static_cast<MobEquipmentPacket const&>(*packet);
         if (equipment.mContainerId != ContainerID::Inventory) break;
         if (equipment.mRuntimeId->rawID == record::RecordedPlayerRuntimeIdValue) break;
-        auto const level = ll::service::getMultiPlayerLevel();
+        auto const level = playback::game::clientLevel();
         if (!level) break;
         int const slot = equipment.mSlot;
         if (slot < 0 || slot >= 9) break;

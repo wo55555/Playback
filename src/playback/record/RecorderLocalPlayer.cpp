@@ -1,14 +1,12 @@
 #include "RecorderInternal.h"
 
 #include "playback/action/Action.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/keyframe/ClientCameraCapture.h"
 #include "playback/utils/MapItemId.h"
-
-#include "ll/api/service/Bedrock.h"
-#include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -200,7 +198,7 @@ PlaybackCameraSample captureLocalCameraSample(LocalPlayer& player) {
         offset = {camera.x - position.x, camera.y - position.y, camera.z - position.z};
     }
 
-    auto const client        = ll::service::getClientInstance();
+    auto const client        = playback::game::clientInstance();
     auto*      cameraActor   = client ? client->getCameraActor() : nullptr;
     bool const foreignCamera = cameraActor && cameraActor != &player;
 
@@ -374,7 +372,7 @@ bool Recorder::writeTickBoundary() {
     ++mWrittenTicks;
     if (!mThumbnailCaptureRequested && mWrittenTicks >= THUMBNAIL_CAPTURE_TICKS
         && mState.load(std::memory_order_acquire) == State::Recording) {
-        auto clientInstance = ll::service::getClientInstance();
+        auto clientInstance = playback::game::clientInstance();
         if (clientInstance && clientInstance->isInWorldAndNotShowingAnyMenuScreens()) {
             if (auto* provider = mThumbnailCaptureProvider.load(std::memory_order_acquire)) {
                 provider->requestReplayThumbnailCapture();
@@ -460,7 +458,7 @@ bool Recorder::writeEntityMovements() {
         return false;
     }
 
-    auto  clientInstance = ll::service::getClientInstance();
+    auto  clientInstance = playback::game::clientInstance();
     auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
     if (!localPlayer) {
         failRecording("The local player is not ready while writing entity movements");
@@ -553,7 +551,7 @@ bool Recorder::writeLocalCameraOffset() {
         return false;
     }
 
-    auto  clientInstance = ll::service::getClientInstance();
+    auto  clientInstance = playback::game::clientInstance();
     auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
     if (!localPlayer) {
         failRecording("The local player is not ready while writing the local camera offset");
@@ -591,7 +589,7 @@ void Recorder::recordLocalViewFrame(float alpha) {
         return;
     }
 
-    auto             clientInstance = ll::service::getClientInstance();
+    auto             clientInstance = playback::game::clientInstance();
     auto*            localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
     std::scoped_lock lock(mLocalViewMutex);
     if (!localPlayer || mLocalViewFrames.size() >= MaxBufferedLocalViewFrames) {
@@ -616,7 +614,7 @@ bool Recorder::writeLocalViewSamples() {
         return false;
     }
 
-    auto  clientInstance = ll::service::getClientInstance();
+    auto  clientInstance = playback::game::clientInstance();
     auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
     if (!localPlayer || mLocalViewRate <= 20) {
         discardLocalViewFrames();
@@ -694,7 +692,7 @@ bool Recorder::writeLocalViewSamples() {
 }
 
 bool Recorder::writeLocalPlayerState() {
-    auto  clientInstance = ll::service::getClientInstance();
+    auto  clientInstance = playback::game::clientInstance();
     auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
     if (!localPlayer || !mRecordedLocalPlayerRuntimeId) {
         failRecording("The local player is not ready while writing replayable player state");

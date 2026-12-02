@@ -2,6 +2,7 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHudVisibility.h"
+#include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/ReplaySession.h"
@@ -11,7 +12,6 @@
 #include "ll/api/event/ListenerBase.h"
 #include "ll/api/event/render/UIRenderEvent.h"
 #include "ll/api/memory/Hook.h"
-#include "ll/api/service/Bedrock.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/gui/DirtyFlag.h"
 #include "mc/client/gui/controls/VisualTree.h"
@@ -142,7 +142,7 @@ void installReplayHudHooks() {
             auto const& tree = event.screenView().mVisualTree;
             if (!tree || !tree->mRootControlName->ends_with(".hud_screen")) return;
             gInModHudRender = true;
-            if (auto client = ll::service::getClientInstance()) {
+            if (auto client = playback::game::clientInstance()) {
                 wrapHideHud(client->getOptions());
             }
         },
