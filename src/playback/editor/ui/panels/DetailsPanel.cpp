@@ -800,30 +800,6 @@ void drawWeatherModeChips(
     ImGui::PopID();
 }
 
-// A label with a switch at the right end of the row, drawn like the switches on the export page.
-bool drawSwitchRow(char const* id, std::string const& label, bool value) {
-    float const  scale   = metrics::scale();
-    float const  h       = ImGui::GetFrameHeight();
-    float const  width   = std::round(26.0f * scale);
-    float const  height  = std::round(14.0f * scale);
-    ImVec2 const rowMin  = ImGui::GetCursorScreenPos();
-    float const  rowW    = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    bool const   clicked = ImGui::InvisibleButton(id, {rowW, h});
-    bool const   hovered = ImGui::IsItemHovered();
-    auto* const  dl      = ImGui::GetWindowDrawList();
-    ImVec2 const switchMin{rowMin.x + rowW - width, std::round(rowMin.y + (h - height) * 0.5f)};
-    ImVec2 const switchMax{switchMin.x + width, switchMin.y + height};
-    dl->PushClipRect(rowMin, {switchMin.x - 4.0f * scale, rowMin.y + h}, true);
-    dl->AddText({rowMin.x, std::round(rowMin.y + (h - ImGui::GetFontSize()) * 0.5f)}, theme::kText, label.c_str());
-    dl->PopClipRect();
-    ImU32 const track = value ? theme::kAccent : (hovered ? theme::kButtonSubtleHover : theme::kButtonSubtle);
-    dl->AddRectFilled(switchMin, switchMax, track, height * 0.5f);
-    dl->AddRect(switchMin, switchMax, theme::kButtonSubtleBorder, height * 0.5f);
-    float const knobX = value ? switchMax.x - height * 0.5f : switchMin.x + height * 0.5f;
-    dl->AddCircleFilled({knobX, switchMin.y + height * 0.5f}, height * 0.5f - 2.0f * scale, theme::kText);
-    return clicked;
-}
-
 // Buttons side by side at the given widths, the selected one filled with the accent. A disabled segment is grayed;
 // a non-null tip is shown on hover either way. Returns the clicked index, or -1.
 int drawSegmentButtons(
@@ -5517,7 +5493,9 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
     property::beginInspector("playback.refactorEditor.inspector.world"_tr(), subtitle, headerOpts);
 
     // An export renders what these say, so they stay put while one is running.
-    ImGui::BeginDisabled(exporting::isExportActive(ctx.state.exportStatus.state));
+    bool const exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
+    if (exportActive) drawWrappedHint("playback.refactorEditor.world.exportLocked"_tr());
+    ImGui::BeginDisabled(exportActive);
 
     drawWorldEntitiesCard(ctx);
     drawWorldRenderFilterCard(ctx);
@@ -5908,18 +5886,47 @@ void DetailsPanel::drawWorldRenderFilterCard(PanelContext const& ctx) {
     float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     float       textW  = 0.0f;
     for (auto const& pill : pills) textW = std::max(textW, ImGui::CalcTextSize(pill.label.c_str()).x);
-    float const needW   = textW + 16.0f * scale;
+    // Each chip is an eye and a left-aligned label. These are independent toggles, so an on chip stays neutral.
+    float const padX    = 8.0f * scale;
+    float const iconW   = ImGui::GetFontSize();
+    float const iconGap = 6.0f * scale;
+    float const needW   = padX + iconW + iconGap + textW + padX;
     auto const  cellFor = [&](int cols) {
         return std::floor((availW - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
     };
     int const   cols  = cellFor(3) >= needW ? 3 : (cellFor(2) >= needW ? 2 : 1);
     float const cellW = cellFor(cols);
+    float const chipH = ImGui::GetFrameHeight();
+    ImDrawList* dl    = ImGui::GetWindowDrawList();
+    float const round = theme::kButtonRounding * scale;
     for (size_t i = 0; i < pills.size(); ++i) {
         if (i % static_cast<size_t>(cols) != 0) ImGui::SameLine(0.0f, gap);
         auto const& pill = pills[i];
         bool const  on   = !(visibility.*pill.flag);
         ImGui::PushID(static_cast<int>(i));
-        if (property::choiceChip((pill.label + "##world-filter").c_str(), on, cellW)) {
+        bool const   clicked = ImGui::InvisibleButton("##world-filter", {cellW, chipH});
+        bool const   hovered = ImGui::IsItemHovered();
+        ImVec2 const min     = ImGui::GetItemRectMin();
+        ImVec2 const max     = ImGui::GetItemRectMax();
+        ImU32 const  fill    = hovered ? theme::kButtonHover : theme::kButtonSubtle;
+        dl->AddRectFilled(min, max, ImGui::GetColorU32(on ? fill : theme::withAlpha(fill, 0x80)), round);
+        dl->AddRect(min, max, ImGui::GetColorU32(theme::kButtonSubtleBorder), round);
+        widgets::drawIconCentred(
+            dl,
+            on ? ICON_EYE : ICON_HIDE,
+            {min.x + padX, min.y + std::floor((chipH - iconW) * 0.5f)},
+            iconW,
+            ImGui::GetColorU32(on ? theme::kIconActive : theme::kTextDim)
+        );
+        float const textX = min.x + padX + iconW + iconGap;
+        dl->PushClipRect({textX, min.y}, {max.x - padX * 0.5f, max.y}, true);
+        dl->AddText(
+            {textX, min.y + std::floor((chipH - ImGui::GetFontSize()) * 0.5f)},
+            ImGui::GetColorU32(on ? theme::kText : theme::kTextDim),
+            pill.label.c_str()
+        );
+        dl->PopClipRect();
+        if (clicked) {
             Visibility next = visibility;
             next.*pill.flag = on;
             EditorAction action{EditorActionType::SetVisibilityFilter};
@@ -6093,7 +6100,7 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
 
         beginGroup(timeLabel);
         bool const daytimeEnabled = project->daytimeOverrideEnabled;
-        if (drawSwitchRow(
+        if (property::switchRow(
                 "##world-daytime-override",
                 "playback.refactorEditor.worldEnv.daytimeOverride"_tr(),
                 daytimeEnabled

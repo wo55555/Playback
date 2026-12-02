@@ -1122,6 +1122,7 @@
             },
             "world": {
                 "affects": "affects preview and export",
+                "exportLocked": "Export in progress. You can change these once it finishes.",
                 "entities": "Entities",
                 "showAll": "Show all",
                 "search": "Search players or entities",

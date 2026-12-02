@@ -90,5 +90,8 @@ bool actionButton(
 // Returns 0 if the first button was clicked, 1 if the second was clicked, or -1 otherwise.
 int actionButtonPair(ActionButtonSpec const& first, ActionButtonSpec const& second);
 bool choiceChip(char const* label, bool active, float width = -1.0f, ImU32 accent = theme::kAccent);
+// A label with a switch at the right end of the row, `height` high (the frame height when 0). A disabled switch keeps
+// its look at 40% opacity. Returns true when clicked; the caller flips the value.
+bool switchRow(char const* id, std::string_view label, bool value, bool enabled = true, float height = 0.0f);
 
 } // namespace playback::editor::ui::property

@@ -1122,6 +1122,7 @@
             },
             "world": {
                 "affects": "影响预览与导出",
+                "exportLocked": "导出进行中，完成后可修改",
                 "entities": "实体",
                 "showAll": "全部显示",
                 "search": "搜索玩家或实体",

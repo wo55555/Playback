@@ -235,40 +235,6 @@ void rowLabel(char const* label) {
     ImGui::SetNextItemWidth(-FLT_MIN);
 }
 
-// A label with a switch at the right end of the row. A disabled switch keeps its look at 40% opacity.
-bool toggleRow(char const* id, std::string const& label, bool& value, bool enabled) {
-    float const  scale  = metrics::scale();
-    float const  h      = controlHeight();
-    float const  width  = std::round(26.0f * scale);
-    float const  height = std::round(14.0f * scale);
-    ImVec2 const rowMin = ImGui::GetCursorScreenPos();
-    float const  rowW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    ImGui::BeginDisabled(!enabled);
-    bool const clicked = ImGui::InvisibleButton(id, {rowW, h}) && enabled;
-    bool const hovered = enabled && ImGui::IsItemHovered();
-    ImGui::EndDisabled();
-    if (clicked) value = !value;
-    int const   alpha = enabled ? 0xff : 0x66;
-    auto* const dl    = ImGui::GetWindowDrawList();
-    dl->AddText(
-        {rowMin.x, std::round(rowMin.y + (h - ImGui::GetFontSize()) * 0.5f)},
-        theme::withAlpha(theme::kText, alpha),
-        label.c_str()
-    );
-    ImVec2 const switchMin{rowMin.x + rowW - width, std::round(rowMin.y + (h - height) * 0.5f)};
-    ImVec2 const switchMax{switchMin.x + width, switchMin.y + height};
-    ImU32 const  track = value ? theme::kAccent : (hovered ? theme::kButtonSubtleHover : theme::kButtonSubtle);
-    dl->AddRectFilled(switchMin, switchMax, theme::withAlpha(track, alpha), height * 0.5f);
-    dl->AddRect(switchMin, switchMax, theme::withAlpha(theme::kButtonSubtleBorder, alpha), height * 0.5f);
-    float const knobX = value ? switchMax.x - height * 0.5f : switchMin.x + height * 0.5f;
-    dl->AddCircleFilled(
-        {knobX, switchMin.y + height * 0.5f},
-        height * 0.5f - 2.0f * scale,
-        theme::withAlpha(theme::kText, alpha)
-    );
-    return clicked;
-}
-
 void pushButtonColors(bool active) {
     ImGui::PushStyleColor(ImGuiCol_Button, active ? theme::kAccent : theme::kButtonSubtle);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active ? theme::kAccentHover : theme::kButtonSubtleHover);
@@ -1674,13 +1640,14 @@ void ExportPage::drawBackgroundCard(PanelContext const& ctx) {
     if (!beginCollapsibleCard({"##export-background", title.c_str()}, mBackgroundOpen)) return;
     char const* const reason      = ex::transparentDisabledReason(ex::queryTransparentBackground(s));
     bool              transparent = s.transparentBackground;
-    if (toggleRow(
+    if (property::switchRow(
             "##export-transparent",
             "playback.refactorEditor.export.transparentBackground"_tr(),
             transparent,
-            reason == nullptr
+            reason == nullptr,
+            controlHeight()
         )) {
-        s.transparentBackground = transparent;
+        s.transparentBackground = !transparent;
         settingsChanged();
     }
     if (reason) {
