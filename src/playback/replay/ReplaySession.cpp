@@ -1333,8 +1333,9 @@ void ReplaySession::clearReplayData() {
     mRecordedRainLevel       = 0.0f;
     mRecordedLightningLevel  = 0.0f;
     mTimeOfDayOverride.reset();
-    mWeatherOverride           = visuals::ReplayWeatherMode::Recorded;
-    mLastAppliedWeatherMode    = visuals::ReplayWeatherMode::Recorded;
+    mWeatherOverride              = visuals::ReplayWeatherMode::Recorded;
+    mLastAppliedWeatherMode       = visuals::ReplayWeatherMode::Recorded;
+    mLastAppliedRecordedRainLevel = -1.0f;
     mWeatherRendererNeedsPrime = false;
     mLastPrimedWeatherPos.reset();
     mReplayHasServerResourcePacks          = false;
@@ -2769,21 +2770,26 @@ void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverr
             case visuals::ReplayWeatherMode::Recorded:
                 break;
             }
-            bool const modeChanged        = (mWeatherOverride != mLastAppliedWeatherMode);
-            mLastAppliedWeatherMode       = mWeatherOverride;
-            auto& weather                 = *dimension.mWeather;
-            weather.mRainLevel            = targetRain;
-            weather.mOldRainLevel         = targetRain;
-            weather.mTargetRainLevel      = targetRain;
-            weather.mLightningLevel       = targetLightning;
-            weather.mOldLightningLevel    = targetLightning;
-            weather.mTargetLightningLevel = targetLightning;
+            bool const modeChanged         = (mWeatherOverride != mLastAppliedWeatherMode);
+            bool const recordedRainChanged = (mRecordedRainLevel != mLastAppliedRecordedRainLevel);
+            mLastAppliedWeatherMode        = mWeatherOverride;
+            auto& weather                  = *dimension.mWeather;
+            weather.mRainLevel             = targetRain;
+            weather.mOldRainLevel          = targetRain;
+            weather.mTargetRainLevel       = targetRain;
+            weather.mLightningLevel        = targetLightning;
+            weather.mOldLightningLevel     = targetLightning;
+            weather.mTargetLightningLevel  = targetLightning;
             if (mWeatherOverride == visuals::ReplayWeatherMode::Clear) {
-                weather.mFogLevel = 0.0f;
+                weather.mFogLevel             = 0.0f;
+                mLastAppliedRecordedRainLevel = -1.0f;
             } else if (mWeatherOverride != visuals::ReplayWeatherMode::Recorded) {
-                weather.mFogLevel = 1.0f;
-            } else if (modeChanged) {
-                weather.mFogLevel = mRecordedRainLevel;
+                weather.mFogLevel             = 1.0f;
+                mLastAppliedRecordedRainLevel = -1.0f;
+            } else if (modeChanged || recordedRainChanged) {
+                weather.mFogLevel             = mRecordedRainLevel;
+                mLastAppliedRecordedRainLevel = mRecordedRainLevel;
+                if (mRecordedRainLevel > 0.0f) mWeatherRendererNeedsPrime = true;
             }
         }
     }
@@ -2791,9 +2797,10 @@ void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverr
 
 void ReplaySession::primePausedWeatherRenderer() {
     if (!mActive || !mWorldReady || mPendingReplayDimension) return;
-    bool const needsPrecipitation = mWeatherOverride == visuals::ReplayWeatherMode::Rain
-                                 || mWeatherOverride == visuals::ReplayWeatherMode::Snow
-                                 || mWeatherOverride == visuals::ReplayWeatherMode::Thunder;
+    bool const needsPrecipitation =
+        mWeatherOverride == visuals::ReplayWeatherMode::Rain || mWeatherOverride == visuals::ReplayWeatherMode::Snow
+        || mWeatherOverride == visuals::ReplayWeatherMode::Thunder
+        || (mWeatherOverride == visuals::ReplayWeatherMode::Recorded && mRecordedRainLevel > 0.0f);
     if (!needsPrecipitation) {
         mWeatherRendererNeedsPrime = false;
         mLastPrimedWeatherPos.reset();
@@ -7109,8 +7116,20 @@ void ReplaySession::handleGamePacket(PlaybackBuffer& data) {
     }
 
     if (mIsProcessingSnapshot) {
-        if (packetId == MinecraftPacketIds::DimensionDataPacket || packetId == MinecraftPacketIds::SetTime
-            || packetId == MinecraftPacketIds::GameRulesChanged) {
+        bool applyImmediately = packetId == MinecraftPacketIds::DimensionDataPacket
+                             || packetId == MinecraftPacketIds::SetTime
+                             || packetId == MinecraftPacketIds::GameRulesChanged;
+        if (!applyImmediately && packetId == MinecraftPacketIds::LevelEvent) {
+            ReadOnlyBinaryStream peek(payload, false);
+            if (auto const eventId = peek.getVarInt()) {
+                auto const event = static_cast<SharedTypes::Legacy::LevelEvent>(*eventId);
+                applyImmediately = event == SharedTypes::Legacy::LevelEvent::StartRaining
+                                || event == SharedTypes::Legacy::LevelEvent::StopRaining
+                                || event == SharedTypes::Legacy::LevelEvent::StartThunderstorm
+                                || event == SharedTypes::Legacy::LevelEvent::StopThunderstorm;
+            }
+        }
+        if (applyImmediately) {
             if (!applyGamePacket(packetId, payload)) mReplayFailed = true;
             return;
         }
@@ -8068,12 +8087,11 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
 
     bool weatherEventChanged = false;
     if (packetId == MinecraftPacketIds::LevelEvent) {
-        auto const eventId = static_cast<SharedTypes::Legacy::LevelEvent>(
-            static_cast<int>(static_cast<LevelEventPacket const&>(*packet).mEventId)
-        );
+        auto const& levelEvent = static_cast<LevelEventPacket const&>(*packet);
+        auto const  eventId    = static_cast<SharedTypes::Legacy::LevelEvent>(static_cast<int>(levelEvent.mEventId));
         switch (eventId) {
         case SharedTypes::Legacy::LevelEvent::StartRaining:
-            mRecordedRainLevel  = 1.0f;
+            mRecordedRainLevel  = std::clamp(static_cast<float>(levelEvent.mData) / 65535.0f, 0.0f, 1.0f);
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StopRaining:
@@ -8081,7 +8099,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StartThunderstorm:
-            mRecordedLightningLevel = 1.0f;
+            mRecordedLightningLevel = std::clamp(static_cast<float>(levelEvent.mData) / 65535.0f, 0.0f, 1.0f);
             weatherEventChanged     = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StopThunderstorm:
