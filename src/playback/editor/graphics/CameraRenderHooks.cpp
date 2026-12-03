@@ -258,13 +258,9 @@ void writeCameraSpaces(
 
 void writeLevelCameraPose(LevelRendererPlayer& level, ::glm::vec3 const& position, CameraBasis const& basis) noexcept {
     level.mCameraPos       = Vec3{position.x, position.y, position.z};
-    level.mCameraTargetPos = Vec3{
-        position.x + basis.forward.x,
-        position.y + basis.forward.y,
-        position.z + basis.forward.z,
-    };
-    level.mCameraForward = Vec3{basis.forward.x, basis.forward.y, basis.forward.z};
-    level.mCameraUp      = Vec3{basis.up.x, basis.up.y, basis.up.z};
+    level.mCameraTargetPos = Vec3{position.x, position.y, position.z};
+    level.mCameraForward   = Vec3{basis.forward.x, basis.forward.y, basis.forward.z};
+    level.mCameraUp        = Vec3{basis.up.x, basis.up.y, basis.up.z};
 }
 
 // The export observer is teleported onto the sample and vanilla renders it; only roll needs the camera rewritten.
@@ -429,13 +425,10 @@ bool applyTimelineCamera(
     auto const clientCheck = clientCamera ? verifyCamera(*clientCamera, clientExpected, basis) : CameraVerification{};
     auto const worldCheck  = verifyCamera(*worldCamera, position, basis);
 
-    float const levelPositionError  = maxError(level.mCameraPos.get(), position);
+    float const levelPositionError =
+        std::max(maxError(level.mCameraPos.get(), position), maxError(level.mCameraTargetPos.get(), position));
     float const levelDirectionError = maxError(
-        normalized({
-            level.mCameraTargetPos->x - level.mCameraPos->x,
-            level.mCameraTargetPos->y - level.mCameraPos->y,
-            level.mCameraTargetPos->z - level.mCameraPos->z,
-        }),
+        normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z}),
         basis.forward
     );
     bool const verified = setupCheck.valid() && (!clientCamera || clientCheck.valid()) && worldCheck.valid()
@@ -749,6 +742,23 @@ LL_TYPE_INSTANCE_HOOK(
     return native;
 }
 
+void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera const& camera) noexcept {
+    auto const position  = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
+    auto const direction = normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
+    if (!finite(position) || !finite(direction) || dot(direction, direction) <= 0.5f) return;
+    keyframe::CameraRenderState state{
+        position.x,
+        position.y,
+        position.z,
+        std::atan2(-direction.x, direction.z) / RadiansPerDegree,
+        std::asin(std::clamp(-direction.y, -1.0f, 1.0f)) / RadiansPerDegree,
+        0.0f,
+        std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f,
+    };
+    std::scoped_lock lock(gRendererCameraMutex);
+    gRendererCameraState = state;
+}
+
 LL_TYPE_INSTANCE_HOOK(
     ReplayCameraSetupHook,
     ll::memory::HookPriority::Lowest,
@@ -760,27 +770,12 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     origin(camera, partialTick);
 
-    auto&      level    = *static_cast<LevelRendererPlayer*>(this);
-    auto const position = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
-    auto const target   = ::glm::vec3{
-        level.mCameraTargetPos->x,
-        level.mCameraTargetPos->y,
-        level.mCameraTargetPos->z,
-    };
-    auto const direction = normalized(target - position);
-    if (finite(position) && finite(direction) && dot(direction, direction) > 0.5f) {
-        keyframe::CameraRenderState nativeState{
-            position.x,
-            position.y,
-            position.z,
-            std::atan2(-direction.x, direction.z) / RadiansPerDegree,
-            std::asin(std::clamp(-direction.y, -1.0f, 1.0f)) / RadiansPerDegree,
-            0.0f,
-            std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f,
-        };
-        std::scoped_lock lock(gRendererCameraMutex);
-        gRendererCameraState = nativeState;
-    }
+    auto& level = *static_cast<LevelRendererPlayer*>(this);
+    struct RendererCameraPublishGuard {
+        LevelRendererPlayer const& level;
+        mce::Camera const&         camera;
+        ~RendererCameraPublishGuard() { publishRendererCameraState(level, camera); }
+    } publishRendererCamera{level, camera};
 
     auto const context = keyframe::currentCameraTimelineRenderContext();
     if (context) {
@@ -864,32 +859,28 @@ LL_TYPE_INSTANCE_HOOK(
         writeCameraSpaces({clientCamera, nullptr}, worldCamera, position, basis);
         writeLevelCameraPose(level, position, basis);
         view.mCameraPos       = position;
-        view.mCameraTargetPos = position + basis.forward;
+        view.mCameraTargetPos = position;
     }
 
     bool verified = vanillaViewReachedSample(level, position, basis)
                  && maxError(view.mCameraPos.get(), position) <= PositionTolerance;
     if (rolled) {
-        auto const  worldCheck          = verifyCamera(worldCamera, position, basis);
-        float const levelPositionError  = maxError(level.mCameraPos.get(), position);
+        auto const  worldCheck = verifyCamera(worldCamera, position, basis);
+        float const levelPositionError =
+            std::max(maxError(level.mCameraPos.get(), position), maxError(level.mCameraTargetPos.get(), position));
         float const levelDirectionError = maxError(
-            normalized({
-                level.mCameraTargetPos->x - level.mCameraPos->x,
-                level.mCameraTargetPos->y - level.mCameraPos->y,
-                level.mCameraTargetPos->z - level.mCameraPos->z,
-            }),
+            normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z}),
             basis.forward
         );
-        float const viewPositionError = maxError(view.mCameraPos.get(), position);
-        float const viewDirectionError =
-            maxError(normalized(view.mCameraTargetPos.get() - view.mCameraPos.get()), basis.forward);
+        float const viewPositionError =
+            std::max(maxError(view.mCameraPos.get(), position), maxError(view.mCameraTargetPos.get(), position));
         bool const nausea = visuals::isReplayNauseaDistortionActive();
         verified          = worldCheck.publicPositionError <= PositionTolerance
                 && worldCheck.publicDirectionError <= DirectionTolerance
                 && worldCheck.viewPositionError <= PositionTolerance
                 && (nausea || worldCheck.viewDirectionError <= DirectionTolerance)
                 && levelPositionError <= PositionTolerance && levelDirectionError <= DirectionTolerance
-                && viewPositionError <= PositionTolerance && viewDirectionError <= DirectionTolerance;
+                && viewPositionError <= PositionTolerance;
     }
 
     if (verified && context->appliedFlag) context->appliedFlag->store(true, std::memory_order_release);
@@ -927,6 +918,7 @@ bool hookCameraRender(bool enable) {
         gPausedAppliedPose.reset();
         {
             std::scoped_lock lock(gRendererCameraMutex);
+            gRendererCameraState.reset();
             gRenderCameraProjection.reset();
             gSubmittedCameraProjection.reset();
             gFrameProjections   = {};
@@ -953,6 +945,10 @@ bool hookCameraRender(bool enable) {
     for (auto& flag : gCameraEcsFailureLogged) flag.store(false, std::memory_order_release);
     gPreviewFrameSerial.store(0, std::memory_order_release);
     gParkedObserverCamera.reset();
+    {
+        std::scoped_lock lock(gRendererCameraMutex);
+        gRendererCameraState.reset();
+    }
     keyframe::setPreviewCameraApplied(false);
     keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
 
