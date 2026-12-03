@@ -47,4 +47,14 @@ void ActionMemorySound::handle(replay::ReplaySession& session, PlaybackBuffer& d
     session.handleMemorySound(data);
 }
 
+void ActionModChannelDict::handle(replay::ReplaySession& session, PlaybackBuffer& data) {
+    session.handleModChannelDict(data);
+}
+
+void ActionModStateBaseline::handle(replay::ReplaySession& session, PlaybackBuffer& data) {
+    session.handleModStateBaseline(data);
+}
+
+void ActionModData::handle(replay::ReplaySession& session, PlaybackBuffer& data) { session.handleModData(data); }
+
 } // namespace playback::action
