@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include "playback/integration/ModDataCodec.h"
+
 #include "mc/deps/core/utility/BinaryStream.h"
 
 #include <atomic>
@@ -176,6 +178,8 @@ public:
 
     [[nodiscard]] std::vector<PlaybackSerializedGamePacket> readConfigurationPackets();
 
+    [[nodiscard]] std::vector<integration::ModChannelDictEntry> readSnapshotModChannelDict();
+
     [[nodiscard]] std::vector<int> readDimensionTransitionTickOffsets();
 
     void handleSnapshot(ReplaySession& replaySession);
@@ -257,6 +261,11 @@ public:
     bool writeGamePackets(std::vector<GamePacket> packets);
 
     bool writeMemorySounds(std::vector<MemorySoundEvent> sounds);
+
+    bool writeModData(
+        std::vector<integration::ModChannelDictEntry> dictEntries,
+        std::vector<integration::ModDataEntry>        records
+    );
 
     void writeChunkCacheFile(PlaybackBuffer const& chunkCacheOutput, int index);
 

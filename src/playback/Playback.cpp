@@ -98,6 +98,9 @@ void Playback::registerActions() {
     registry.registerAction(std::make_unique<action::ActionLocalCameraOffset>());
     registry.registerAction(std::make_unique<action::ActionLocalViewSamples>());
     registry.registerAction(std::make_unique<action::ActionMemorySound>());
+    registry.registerAction(std::make_unique<action::ActionModChannelDict>());
+    registry.registerAction(std::make_unique<action::ActionModStateBaseline>());
+    registry.registerAction(std::make_unique<action::ActionModData>());
 }
 
 bool Playback::hook() {
