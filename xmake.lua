@@ -206,6 +206,8 @@ target("editor-unit-tests")
         "tests/editor/CompatP2Tests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/TimeOfDayTests.cpp",
+        "src/playback/integration/ModDataCodec.cpp",
+        "src/playback/integration/ModDataRegistry.cpp",
         "src/playback/keyframe/CameraKeyframeChange.cpp",
         "src/playback/keyframe/CameraKeyframeHandler.cpp",
         "src/playback/keyframe/CameraTimelineEvaluator.cpp",
