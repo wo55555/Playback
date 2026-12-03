@@ -170,4 +170,40 @@ public:
     }
 };
 
+// Dictionary mapping numeric mod channel IDs to their string names, kinds, and versions.
+struct ActionModChannelDict : Action {
+    ActionModChannelDict() : Action("mod_channel_dict") {}
+    void handle(replay::ReplaySession& replaySession, PlaybackBuffer& data) override;
+
+public:
+    [[nodiscard]] static ActionModChannelDict& getInstance() {
+        static ActionModChannelDict instance;
+        return instance;
+    }
+};
+
+// Snapshot baseline of mod state recorded at the start of a replay chunk.
+struct ActionModStateBaseline : Action {
+    ActionModStateBaseline() : Action("mod_state_baseline") {}
+    void handle(replay::ReplaySession& replaySession, PlaybackBuffer& data) override;
+
+public:
+    [[nodiscard]] static ActionModStateBaseline& getInstance() {
+        static ActionModStateBaseline instance;
+        return instance;
+    }
+};
+
+// Mod data record emitted during replay capture.
+struct ActionModData : Action {
+    ActionModData() : Action("mod_data") {}
+    void handle(replay::ReplaySession& replaySession, PlaybackBuffer& data) override;
+
+public:
+    [[nodiscard]] static ActionModData& getInstance() {
+        static ActionModData instance;
+        return instance;
+    }
+};
+
 } // namespace playback::action

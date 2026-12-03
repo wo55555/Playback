@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "playback/integration/ModDataCodec.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/record/Recorder.h"
 #include "playback/state/editing/models/MathTypes.h"
@@ -491,6 +492,8 @@ private:
     // Observer hotbar saved while another player's HUD is shown, so the recorder's slots can be put back.
     std::unique_ptr<FollowedHudMirror> mFollowedHudMirror;
 
+    std::unordered_map<uint16_t, integration::ModChannelDictEntry> mChunkModChannels;
+
 public:
     bool mIsProcessingSnapshot = false;
 
@@ -939,6 +942,7 @@ public:
     [[nodiscard]] double  getCompatReplayTimeSeconds() const noexcept;
     [[nodiscard]] int64_t getRecordedPlayerRuntimeId() const noexcept;
     [[nodiscard]] int64_t getFollowedActorRuntimeId() const noexcept;
+    void                  publishCompatSnapshot() const;
 
     [[nodiscard]] std::vector<int> const& getDimensionTransitionTicks() const noexcept {
         return mDimensionTransitionTicks;
@@ -1054,8 +1058,18 @@ public:
     void handleLocalCameraOffset(PlaybackBuffer& data);
     void handleLocalViewSamples(PlaybackBuffer& data);
     void handleMemorySound(PlaybackBuffer& data);
+    void handleModChannelDict(PlaybackBuffer& data);
+    void handleModStateBaseline(PlaybackBuffer& data);
+    void handleModData(PlaybackBuffer& data);
 
 private:
+    struct CompatSnapshotGuard {
+        ReplaySession const& session;
+        ~CompatSnapshotGuard() {
+            if (session.isActive()) session.publishCompatSnapshot();
+        }
+    };
+
     ReplaySession();
     ~ReplaySession();
 
