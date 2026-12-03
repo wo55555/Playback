@@ -371,6 +371,45 @@ bool AsyncReplaySaver::writeMemorySounds(std::vector<MemorySoundEvent> sounds) {
     return false;
 }
 
+bool AsyncReplaySaver::writeModData(
+    std::vector<integration::ModChannelDictEntry> dictEntries,
+    std::vector<integration::ModDataEntry>        records
+) {
+    if (dictEntries.empty() && records.empty()) return true;
+
+    try {
+        auto sharedDict    = std::make_shared<std::vector<integration::ModChannelDictEntry>>(std::move(dictEntries));
+        auto sharedRecords = std::make_shared<std::vector<integration::ModDataEntry>>(std::move(records));
+
+        return submit([dict = std::move(sharedDict), records = std::move(sharedRecords)](ReplayWriter& writer) {
+            std::vector<uint8_t> encoded;
+            if (!dict->empty()) {
+                integration::writeModChannelDict(encoded, *dict);
+                auto& action = ActionModChannelDict::getInstance();
+                writer.startAction(action);
+                if (!encoded.empty()) writer.mStream.write(reinterpret_cast<char const*>(encoded.data()), encoded.size());
+                writer.finishAction(action);
+            }
+
+            if (!records->empty()) {
+                auto& action = ActionModData::getInstance();
+                for (auto const& entry : *records) {
+                    encoded.clear();
+                    integration::writeModData(encoded, entry);
+                    writer.startAction(action);
+                    if (!encoded.empty()) writer.mStream.write(reinterpret_cast<char const*>(encoded.data()), encoded.size());
+                    writer.finishAction(action);
+                }
+            }
+        });
+    } catch (std::exception const& exception) {
+        recordError("Failed to prepare mod data for writing: " + std::string(exception.what()));
+    } catch (...) {
+        recordError("Failed to prepare mod data for writing: unknown error");
+    }
+    return false;
+}
+
 void AsyncReplaySaver::flushCurrentChunkCacheFile() {
     if (mCurrentChunkCacheIndex < 0) return;
 

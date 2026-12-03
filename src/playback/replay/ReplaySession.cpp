@@ -1,5 +1,6 @@
 ﻿#include "ReplaySession.h"
 
+#include "playback/CompatApi.h"
 #include "playback/Playback.h"
 #include "playback/action/Action.h"
 #include "playback/audio/MemorySoundAttenuation.h"
@@ -8,6 +9,7 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/integration/CompatClock.h"
+#include "playback/integration/ModDataRegistry.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -19,6 +21,7 @@
 #include "playback/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/visuals/ReplayHudHooks.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplaySubjectHideHooks.h"
 
 #include "ll/api/service/Bedrock.h"
@@ -1308,7 +1311,10 @@ bool ReplaySession::start(std::filesystem::path filePath) {
 
         mCleanupState = CleanupState::None;
         mActive       = true;
+        mChunkModChannels.clear();
+        integration::ModDataRegistry::instance().beginReplaySession();
         integration::setCompatReplayClock(mCurrentTick, true);
+        publishCompatSnapshot();
         screenModel->startLocalServerAsync(mReplayLevelId, "Playback Replay", settings);
         getLogger().debug("Starting replay from {} in {}", mReplayFilePath, mReplayLevelId);
         return true;
@@ -1331,6 +1337,9 @@ void ReplaySession::clearReplayData() {
     mRequestedSeekTick.store(-1, std::memory_order_release);
     integration::clearCompatReplayClock();
     mActive.store(false, std::memory_order_release);
+    integration::clearCompatSessionSnapshot();
+    mChunkModChannels.clear();
+    integration::ModDataRegistry::instance().endReplaySession();
     mAllowedServerSubTicks.store(0, std::memory_order_release);
     mIsPaused                    = false;
     mWorldReady                  = false;
@@ -1577,6 +1586,7 @@ bool ReplaySession::setPaused(bool paused) {
             syncObserverServerPosition(position, rotation);
         }
     }
+    publishCompatSnapshot();
     return true;
 }
 
@@ -1648,6 +1658,7 @@ void ReplaySession::applyFollowView() {
         visuals::setReplaySubjectThirdPerson(third);
         mFollowHeldPose.reset();
     }
+    if (isActive()) publishCompatSnapshot();
 }
 
 void ReplaySession::setFollowRecordedPlayer(bool follow) {
@@ -1661,6 +1672,7 @@ void ReplaySession::setFollowRecordedPlayer(bool follow) {
         setShotSubject(std::nullopt);
     }
     applyFollowView();
+    if (isActive()) publishCompatSnapshot();
     getLogger().debug("Observer {} the recorded player", follow ? "follows" : "stopped following");
 }
 
@@ -1669,6 +1681,7 @@ void ReplaySession::setFollowThirdPerson(bool thirdPerson) {
     if (mFollowThirdPerson.exchange(thirdPerson, std::memory_order_acq_rel) == thirdPerson) return;
     if (thirdPerson) resetThirdPersonOrbit();
     applyFollowView();
+    if (isActive()) publishCompatSnapshot();
     getLogger().debug("Follow view switched to {} person", thirdPerson ? "third" : "first");
 }
 
@@ -2479,6 +2492,8 @@ void ReplaySession::syncFollowedPlayerHud() {
 }
 
 void ReplaySession::rebindReplaySubject() {
+    CompatSnapshotGuard compatScope{*this};
+
     auto const loseSubject = [this](std::string const& missing) {
         visuals::setReplaySubject(std::nullopt);
         restoreObserverSkin();
@@ -2953,6 +2968,7 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
 
 void ReplaySession::updateObserverPreview() {
     if (!mReplayPlayer || !mReplayWorldJoined) return;
+    CompatSnapshotGuard compatScope{*this};
     updatePreviewShot();
     if (updateSubjectFollow()) {
         mPendingObserverPark.reset();
@@ -3167,6 +3183,7 @@ bool ReplaySession::beginExportTimeline(int startTick) {
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
+    publishCompatSnapshot();
     getLogger().debug("Export timeline initialization queued (startTick={}, currentTick={})", startTick, mCurrentTick);
     return true;
 }
@@ -3189,6 +3206,7 @@ bool ReplaySession::beginExportCutSeek(int targetTick, bool forceSnapshot) {
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
+    publishCompatSnapshot();
     getLogger().debug(
         "Export cut seek queued (targetTick={}, currentTick={}, forceSnapshot={})",
         targetTick,
@@ -3303,6 +3321,7 @@ bool ReplaySession::finishExportTimelineInitialization() {
     mExportForceSnapshotOnSeek = false;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Continuous;
     syncScreenPreviewAfterSeek();
+    publishCompatSnapshot();
     return true;
 }
 
@@ -3330,6 +3349,7 @@ void ReplaySession::endExportTimeline() {
             syncObserverServerPosition(position, rotation);
         }
     }
+    if (isActive()) publishCompatSnapshot();
 }
 
 int ReplaySession::getTotalTicks() const { return std::max(0, mMeta.totalTicks); }
@@ -3366,6 +3386,34 @@ int64_t ReplaySession::getFollowedActorRuntimeId() const noexcept {
     return 0;
 }
 
+void ReplaySession::publishCompatSnapshot() const {
+    bool const active = isActive();
+    if (!active) {
+        integration::clearCompatSessionSnapshot();
+        return;
+    }
+
+    bool const firstPersonFollow = isFirstPersonFollowView();
+    bool const thirdPersonFollow = isThirdPersonFollowView();
+
+    integration::CompatSessionSnapshot snapshot{};
+    snapshot.replayActive             = true;
+    snapshot.previewing               = isPreviewing();
+    snapshot.paused                   = isPaused();
+    snapshot.catchingUp               = isInSeekBulkCatchUp();
+    snapshot.firstPersonFollow        = firstPersonFollow;
+    snapshot.thirdPersonFollow        = thirdPersonFollow;
+    snapshot.firstPersonModHudVisible = visuals::shouldShowFirstPersonModHud();
+    snapshot.wholeHudHidden           = visuals::isWholeHudHiddenNow();
+    snapshot.currentTick              = static_cast<int32_t>(getCurrentTick());
+    snapshot.totalTicks               = static_cast<int32_t>(getTotalTicks());
+    snapshot.playbackSpeed            = static_cast<double>(effectivePlaybackSpeed());
+    snapshot.replayTimeSeconds        = getCompatReplayTimeSeconds();
+    snapshot.recordedPlayerRuntimeId  = static_cast<uint64_t>(getRecordedPlayerRuntimeId());
+    snapshot.followedActorRuntimeId   = static_cast<uint64_t>(getFollowedActorRuntimeId());
+    integration::publishCompatSessionSnapshot(snapshot);
+}
+
 float ReplaySession::effectivePlaybackSpeed() const noexcept {
     float const base = mPlaybackSpeed > 0.0f ? mPlaybackSpeed : 1.0f;
     return std::clamp(base * mClipSpeedScale, 0.01f, 32.0f);
@@ -3373,6 +3421,7 @@ float ReplaySession::effectivePlaybackSpeed() const noexcept {
 
 void ReplaySession::setClipSpeedScale(float scale) noexcept {
     mClipSpeedScale = std::isfinite(scale) ? std::clamp(scale, 0.01f, 32.0f) : 1.0f;
+    if (isActive()) publishCompatSnapshot();
 }
 
 void ReplaySession::adjustPlaybackSpeed(int direction) {
@@ -3393,6 +3442,7 @@ void ReplaySession::adjustPlaybackSpeed(int direction) {
     ));
     mPlaybackSpeed           = PlaybackSpeeds[nextIndex];
     mPlaybackTickAccumulator = 0.0f;
+    publishCompatSnapshot();
     getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
 }
 
@@ -3407,6 +3457,7 @@ void ReplaySession::setPlaybackSpeed(float speed) {
     if (std::abs(PlaybackSpeeds[nearest] - mPlaybackSpeed) < 0.0001f) return;
     mPlaybackSpeed           = PlaybackSpeeds[nearest];
     mPlaybackTickAccumulator = 0.0f;
+    publishCompatSnapshot();
     getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
 }
 
@@ -3443,6 +3494,7 @@ void ReplaySession::finishSeek() {
     }
     syncScreenPreviewAfterSeek();
     syncFollowedPlayerHud();
+    publishCompatSnapshot();
 }
 
 bool ReplaySession::isInSeekBulkCatchUp() const noexcept {
@@ -3724,6 +3776,7 @@ void ReplaySession::beginSeek(int targetTick) {
         mIsPaused                  = !resumeAfterSeek;
         mPlaybackTickAccumulator   = 0.0f;
         if (mIsPaused) mFrozenPreviewPartial.store(0.0f, std::memory_order_release);
+        publishCompatSnapshot();
         return;
     }
 
@@ -3792,6 +3845,7 @@ void ReplaySession::beginSeek(int targetTick) {
             targetTick
         );
         rebindReplaySubject();
+        publishCompatSnapshot();
         return;
     }
 
@@ -3816,6 +3870,7 @@ void ReplaySession::beginSeek(int targetTick) {
     mCurrentTick        = selectedStart;
     integration::setCompatReplayClock(mCurrentTick, true);
     applySnapshot(*mReaders[mReaderIndex], followRecordedPlayer);
+    publishCompatSnapshot();
     getLogger()
         .debug("Seeking replay to tick {} from snapshot {} at tick {}", targetTick, selectedReader, selectedStart);
 }
@@ -3824,6 +3879,7 @@ void ReplaySession::tick() {
     if (!mActive) return;
     ++mSessionTickSerial;
     try {
+        CompatSnapshotGuard compatScope{*this};
         if (!mReplayWorldJoined || !mNetworkHandler || !refreshReplayPlayer()) return;
         // The level stays live on every early return; only a settled pause or slow-motion gap freezes it.
         struct LevelFreezeScope {
@@ -4215,6 +4271,7 @@ void ReplaySession::updateControlPlane() {
     if (!mActive || !mReplayWorldJoined || !mPendingReplayDimension) return;
 
     try {
+        CompatSnapshotGuard compatScope{*this};
         auto request = mDimensionTransitionRequest;
         if (!request) throw std::runtime_error("Replay dimension transition lost its server request");
 
@@ -5007,6 +5064,8 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     mSkipCurrentSnapshotConfigPackets = !mSnapshotConfigDirty && !mExportForceSnapshotOnSeek
                                      && mAppliedSnapshotConfigReaderIndex
                                      && *mAppliedSnapshotConfigReaderIndex == mReaderIndex;
+    mChunkModChannels.clear();
+    integration::ModDataRegistry::instance().resetReplayChannels();
     reader.handleSnapshot(*this);
     mSkipCurrentSnapshotConfigPackets = false;
     reader.resetToStart();
@@ -6648,6 +6707,11 @@ bool ReplaySession::advanceReplayReader(bool stopAtEnd) {
         applySnapshot(*mReaders[mReaderIndex], false);
     } else {
         mReaders[mReaderIndex]->resetToStart();
+        mChunkModChannels.clear();
+        for (auto& entry : mReaders[mReaderIndex]->readSnapshotModChannelDict()) {
+            uint16_t const id = entry.channelId;
+            mChunkModChannels.insert_or_assign(id, std::move(entry));
+        }
     }
     if (mReplayFailed) throw std::runtime_error("Unable to apply a replay action");
     return true;
@@ -7337,6 +7401,108 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
         pitch,
         useLegacyMaxDistance,
         isTTS
+    );
+}
+
+void ReplaySession::handleModChannelDict(PlaybackBuffer& data) {
+    uint64_t const writePos = data.getWritePointer();
+    if (data.mReadPointer > writePos || writePos > data.mView.size()) {
+        data.mReadPointer = writePos;
+        return;
+    }
+    std::span<uint8_t const> const slice{
+        reinterpret_cast<uint8_t const*>(data.mView.data() + data.mReadPointer),
+        static_cast<size_t>(writePos - data.mReadPointer)
+    };
+    size_t offset     = 0;
+    auto   entries    = integration::readModChannelDict(slice, offset);
+    data.mReadPointer = writePos;
+    if (!entries || offset != slice.size()) {
+        getLogger().debug("Ignoring malformed ModChannelDict action ({} bytes)", slice.size());
+        return;
+    }
+    for (auto& entry : *entries) {
+        uint16_t const id = entry.channelId;
+        mChunkModChannels.insert_or_assign(id, std::move(entry));
+    }
+}
+
+void ReplaySession::handleModStateBaseline(PlaybackBuffer& data) {
+    uint64_t const writePos = data.getWritePointer();
+    if (data.mReadPointer > writePos || writePos > data.mView.size()) {
+        data.mReadPointer = writePos;
+        return;
+    }
+    std::span<uint8_t const> const slice{
+        reinterpret_cast<uint8_t const*>(data.mView.data() + data.mReadPointer),
+        static_cast<size_t>(writePos - data.mReadPointer)
+    };
+    size_t offset     = 0;
+    auto   entries    = integration::readModStateBaseline(slice, offset);
+    data.mReadPointer = writePos;
+    if (!entries || offset != slice.size()) {
+        getLogger().debug("Ignoring malformed ModStateBaseline action ({} bytes)", slice.size());
+        return;
+    }
+
+    uint32_t const flags = PLAYBACK_RECORD_BASELINE | (isInSeekBulkCatchUp() ? PLAYBACK_RECORD_CATCH_UP : 0u);
+    int64_t const  liveRecordedPlayerId = getRecordedPlayerRuntimeId();
+    int64_t const  localActorId =
+        liveRecordedPlayerId != 0 ? liveRecordedPlayerId : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
+    auto& registry = integration::ModDataRegistry::instance();
+    for (auto const& entry : *entries) {
+        auto const it = mChunkModChannels.find(entry.channelId);
+        if (it == mChunkModChannels.end()) continue;
+        auto const&   channel = it->second;
+        int64_t const actorId = entry.isLocalPlayer ? localActorId : entry.actorRuntimeId;
+        registry.deliverModRecord(
+            channel.name,
+            channel.kind,
+            channel.version,
+            static_cast<int64_t>(mCurrentTick),
+            actorId,
+            flags,
+            entry.payload
+        );
+    }
+}
+
+void ReplaySession::handleModData(PlaybackBuffer& data) {
+    uint64_t const writePos = data.getWritePointer();
+    if (data.mReadPointer > writePos || writePos > data.mView.size()) {
+        data.mReadPointer = writePos;
+        return;
+    }
+    std::span<uint8_t const> const slice{
+        reinterpret_cast<uint8_t const*>(data.mView.data() + data.mReadPointer),
+        static_cast<size_t>(writePos - data.mReadPointer)
+    };
+    size_t offset     = 0;
+    auto   entry      = integration::readModData(slice, offset);
+    data.mReadPointer = writePos;
+    if (!entry || offset != slice.size()) {
+        getLogger().debug("Ignoring malformed ModData action ({} bytes)", slice.size());
+        return;
+    }
+
+    auto const it = mChunkModChannels.find(entry->channelId);
+    if (it == mChunkModChannels.end()) return;
+    auto const& channel = it->second;
+    int64_t     actorId = entry->actorRuntimeId;
+    if (entry->isLocalPlayer) {
+        int64_t const liveRecordedPlayerId = getRecordedPlayerRuntimeId();
+        actorId = liveRecordedPlayerId != 0 ? liveRecordedPlayerId
+                                            : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
+    }
+    uint32_t const flags = isInSeekBulkCatchUp() ? PLAYBACK_RECORD_CATCH_UP : PLAYBACK_RECORD_NONE;
+    integration::ModDataRegistry::instance().deliverModRecord(
+        channel.name,
+        channel.kind,
+        channel.version,
+        static_cast<int64_t>(mCurrentTick),
+        actorId,
+        flags,
+        entry->payload
     );
 }
 

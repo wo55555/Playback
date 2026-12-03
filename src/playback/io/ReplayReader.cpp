@@ -9,8 +9,11 @@
 #include <cstdint>
 #include <format>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace playback::io {
 using namespace playback::action;
@@ -203,6 +206,49 @@ std::vector<PlaybackSerializedGamePacket> ReplayReader::readConfigurationPackets
         }
         mStream.mReadPointer = savedReadPointer;
         return packets;
+    } catch (...) {
+        mStream.mReadPointer = savedReadPointer;
+        throw;
+    }
+}
+
+std::vector<integration::ModChannelDictEntry> ReplayReader::readSnapshotModChannelDict() {
+    auto const savedReadPointer = mStream.mReadPointer;
+    mStream.mReadPointer        = mSnapshotOffset;
+
+    std::vector<integration::ModChannelDictEntry> entries;
+    try {
+        while (mStream.mReadPointer < mActionsOffset) {
+            auto const actionId = mStream.getVarInt().value();
+            auto const actionIt = mActionMap.find(actionId);
+            if (actionIt == mActionMap.end()) {
+                throw std::runtime_error(std::format("Unknown replay snapshot action id: {}", actionId));
+            }
+
+            auto const dataSize = mStream.getUnsignedInt().value();
+            if (mStream.mReadPointer > mActionsOffset || dataSize > mActionsOffset - mStream.mReadPointer) {
+                throw std::runtime_error(
+                    std::format("Action {} extends beyond the replay snapshot", actionIt->second->name)
+                );
+            }
+
+            if (actionIt->second->name == ActionModChannelDict::getInstance().name) {
+                std::span<uint8_t const> const slice(
+                    reinterpret_cast<uint8_t const*>(mStream.mView.data()) + mStream.mReadPointer,
+                    dataSize
+                );
+                size_t offset  = 0;
+                auto   decoded = integration::readModChannelDict(slice, offset);
+                if (decoded && offset == slice.size()) {
+                    for (auto& entry : *decoded) {
+                        entries.push_back(std::move(entry));
+                    }
+                }
+            }
+            mStream.mReadPointer += dataSize;
+        }
+        mStream.mReadPointer = savedReadPointer;
+        return entries;
     } catch (...) {
         mStream.mReadPointer = savedReadPointer;
         throw;

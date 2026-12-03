@@ -642,6 +642,7 @@ LL_TYPE_INSTANCE_HOOK(
         setPreviewSubjectHidden(false);
         // The offline clock already writes the sample fraction into the native alpha.
         integration::setCompatReplayPartial(std::nullopt);
+        replay::ReplaySession::getInstance().publishCompatSnapshot();
         (void)applyCameraEcs(*existing);
         origin(partialTick);
         return;
@@ -651,6 +652,7 @@ LL_TYPE_INSTANCE_HOOK(
     auto& replay = replay::ReplaySession::getInstance();
     // Native alpha keeps cycling while paused; pistons must hold the same fraction as the entity poses.
     integration::setCompatReplayPartial(replay.previewPartialTick());
+    replay.publishCompatSnapshot();
     // The native hand animation reads the frame alpha, so a paused frame must not feed it the cycling value.
     if (replay.isPaused()) partialTick = replay.previewPartialTick();
     // Person camera tracks render through the follow view, which hides the subject itself.
