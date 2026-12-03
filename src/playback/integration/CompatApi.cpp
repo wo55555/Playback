@@ -86,9 +86,11 @@ void unpackPartial(uint64_t packed, bool& outHasPartial, float& outPartial) noex
 bool getStateImpl(PlaybackState* outState) {
     if (!outState) return false;
 
+    uint32_t const callerSize =
+        outState->structSize == 0 ? static_cast<uint32_t>(sizeof(PlaybackState)) : outState->structSize;
     constexpr size_t minSize = offsetof(PlaybackState, apiVersion) + sizeof(uint32_t);
-    if (outState->structSize < minSize) return false;
-    size_t const copySize = std::min(sizeof(PlaybackState), static_cast<size_t>(outState->structSize));
+    if (callerSize < minSize) return false;
+    size_t const copySize = std::min(sizeof(PlaybackState), static_cast<size_t>(callerSize));
 
     auto const& recorder = playback::record::Recorder::getInstance();
 
@@ -139,7 +141,9 @@ bool getStateImpl(PlaybackState* outState) {
         flags |= PLAYBACK_STATE_SHOW_MOD_HUD;
     }
     if (replayActive && snapshot.wholeHudHidden) flags |= PLAYBACK_STATE_HIDE_HUD_ACTIVE;
-    if (replayActive && snapshot.catchingUp) flags |= PLAYBACK_STATE_CATCHING_UP;
+    if ((replayActive && snapshot.catchingUp) || ModDataRegistry::instance().isDeliveringLateJoinCatchUp()) {
+        flags |= PLAYBACK_STATE_CATCHING_UP;
+    }
 
     uint32_t cameraMode = PLAYBACK_CAMERA_NONE;
     if (replayActive) {
@@ -161,7 +165,7 @@ bool getStateImpl(PlaybackState* outState) {
     state.replaySpeed       = replayActive ? static_cast<float>(snapshot.playbackSpeed) : 0.0f;
     state.replayTimeSeconds = replayActive ? snapshot.replayTimeSeconds : 0.0;
     if (replayActive) {
-        state.worldTick = clockHeld ? clockTick : static_cast<int64_t>(snapshot.currentTick);
+        state.currentTick = clockHeld ? clockTick : static_cast<int64_t>(snapshot.currentTick);
         if (clockHeld) {
             bool  hasPartial = false;
             float partial    = 0.0f;
@@ -172,7 +176,7 @@ bool getStateImpl(PlaybackState* outState) {
             }
         }
     } else if (isRecording) {
-        state.worldTick = recorder.getCurrentTick();
+        state.currentTick = recorder.getCurrentTick();
     }
     state.flags                   = flags;
     state.followedActorRuntimeId  = replayActive ? static_cast<int64_t>(snapshot.followedActorRuntimeId) : 0;

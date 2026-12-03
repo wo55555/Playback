@@ -47,7 +47,7 @@ void testCompatApiLayoutAndVersion() {
     static_assert(offsetof(PlaybackState, replaySpeed) == 24);
     static_assert(offsetof(PlaybackState, tickAlpha) == 28);
     static_assert(offsetof(PlaybackState, replayTimeSeconds) == 32);
-    static_assert(offsetof(PlaybackState, worldTick) == 40);
+    static_assert(offsetof(PlaybackState, currentTick) == 40);
     static_assert(offsetof(PlaybackState, followedActorRuntimeId) == 48);
     static_assert(offsetof(PlaybackState, recordedPlayerRuntimeId) == 56);
     static_assert(offsetof(PlaybackState, seekGeneration) == 64);
@@ -226,13 +226,18 @@ struct CapturedModRecord {
 };
 
 struct ChannelSink {
-    std::vector<CapturedModRecord> records;
-    int                            resetCount{0};
+    std::vector<CapturedModRecord>                records;
+    int                                           resetCount{0};
+    playback::integration::ModDataRegistry const* registry{nullptr};
+    std::vector<bool>                             catchingUpDuringCallback;
 
     static void onRecord(void* userData, PlaybackRecord const* record) {
         auto* sink = static_cast<ChannelSink*>(userData);
         if (!sink || !record) return;
         CHECK(record->structSize == sizeof(PlaybackRecord));
+        if (sink->registry != nullptr) {
+            sink->catchingUpDuringCallback.push_back(sink->registry->isDeliveringLateJoinCatchUp());
+        }
         CapturedModRecord captured;
         captured.flags          = record->flags;
         captured.tick           = record->tick;
@@ -361,6 +366,7 @@ void testModDataRegistryAndLateJoin() {
 
     // Late-join registration of STATE channel immediately receives latest state per actor with BASELINE|CATCH_UP.
     ChannelSink         lateStateSink;
+    lateStateSink.registry = &registry;
     PlaybackChannelDesc lateStateDesc{};
     lateStateDesc.structSize = sizeof(PlaybackChannelDesc);
     lateStateDesc.kind       = PLAYBACK_CHANNEL_STATE;
@@ -370,8 +376,14 @@ void testModDataRegistryAndLateJoin() {
     lateStateDesc.onRecord   = &ChannelSink::onRecord;
     lateStateDesc.onReset    = &ChannelSink::onReset;
 
+    CHECK(!registry.isDeliveringLateJoinCatchUp());
     uint32_t const lateStateHandle = registry.registerChannel(lateStateDesc);
+    CHECK(!registry.isDeliveringLateJoinCatchUp());
     CHECK(lateStateHandle != 0u);
+    CHECK(lateStateSink.catchingUpDuringCallback.size() == 2);
+    for (bool const catchingUp : lateStateSink.catchingUpDuringCallback) {
+        CHECK(catchingUp);
+    }
     CHECK(lateStateSink.records.size() == 2);
     if (lateStateSink.records.size() == 2) {
         CHECK(lateStateSink.records[0].actorRuntimeId == 150);

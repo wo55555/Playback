@@ -126,6 +126,17 @@ uint32_t ModDataRegistry::registerChannel(PlaybackChannelDesc const& desc) {
             catchUpRecords.end(),
             [](auto const& a, auto const& b) { return a.first < b.first; }
         );
+        struct CatchUpScopeGuard {
+            std::atomic<uint32_t>& depth;
+
+            explicit CatchUpScopeGuard(std::atomic<uint32_t>& d) noexcept : depth(d) {
+                depth.fetch_add(1, std::memory_order_acq_rel);
+            }
+            ~CatchUpScopeGuard() { depth.fetch_sub(1, std::memory_order_acq_rel); }
+
+            CatchUpScopeGuard(CatchUpScopeGuard const&)            = delete;
+            CatchUpScopeGuard& operator=(CatchUpScopeGuard const&) = delete;
+        } const catchUpGuard{mLateJoinCatchUpDepth};
         for (size_t i = 0; i < catchUpRecords.size(); ++i) {
             if (i > 0) {
                 std::scoped_lock lock(mMutex);

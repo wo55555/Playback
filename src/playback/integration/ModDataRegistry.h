@@ -2,6 +2,7 @@
 
 #include "playback/CompatApi.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -34,6 +35,9 @@ public:
     void                   unregisterChannel(uint32_t handle);
 
     [[nodiscard]] std::optional<RegisteredChannelInfo> lookupChannel(uint32_t handle) const;
+    [[nodiscard]] bool isDeliveringLateJoinCatchUp() const noexcept {
+        return mLateJoinCatchUpDepth.load(std::memory_order_acquire) != 0;
+    }
 
     void beginReplaySession();
     void resetReplayChannels();
@@ -88,6 +92,7 @@ private:
     std::unordered_map<uint32_t, RegisteredChannel>                                    mChannels;
     std::unordered_map<std::string, uint32_t, TransparentStringHash, std::equal_to<>> mNameToHandle;
     bool                                                                               mReplayActive{false};
+    std::atomic<uint32_t>                                                              mLateJoinCatchUpDepth{0};
     std::unordered_map<
         std::string,
         std::unordered_map<int64_t, ActiveModState>,
