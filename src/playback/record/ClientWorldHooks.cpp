@@ -1,16 +1,18 @@
 #include "RecordHooksInternal.h"
 #include "Recorder.h"
 
+#include "playback/game/AdaptiveHook.h"
 #include "playback/game/Services.h"
-#include "playback/game/variants/chunk/ChunkHookVariant.h"
-#include "playback/game/variants/sound/SoundHookVariant.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/profiles/ActiveProfile.h"
 #include "playback/replay/ReplaySession.h"
 
 #include "ll/api/memory/Hook.h"
 
 #include "mc/client/network/ClientNetworkHandler.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
+#include "mc/deps/core/math/Vec3.h"
+#include "mc/deps/shared_types/legacy/LevelSoundEvent.h"
 #include "mc/network/MinecraftPacketIds.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/NetworkIdentifier.h"
@@ -18,9 +20,19 @@
 #include "mc/network/packet/LevelSoundEventPacket.h"
 #include "mc/network/packet/SetTimePacket.h"
 #include "mc/network/packet/SubChunkPacket.h"
+#if __has_include("mc/sound/SoundEventIdentifier.h")
+#define PLAYBACK_HAS_SOUND_EVENT_IDENTIFIER 1
+#include "mc/sound/SoundEventIdentifier.h"
+#else
+#define PLAYBACK_HAS_SOUND_EVENT_IDENTIFIER 0
+#endif
 #include "mc/world/actor/ActorDefinitionIdentifier.h"
 #include "mc/world/actor/ActorSoundIdentifier.h"
+#include "mc/world/level/ChunkPos.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/LevelSoundManager.h"
+#include "mc/world/level/chunk/ChunkSource.h"
+#include "mc/world/level/chunk/LevelChunk.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionArguments.h"
 #include "mc/world/level/dimension/end/TheEndDimension.h"
@@ -28,6 +40,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <variant>
 
@@ -56,13 +69,15 @@ ClientWorldHookState& clientWorldHookState() {
     return state;
 }
 
+using SoundEventValue = std::variant<std::monostate, SharedTypes::Legacy::LevelSoundEvent, std::string>;
+
 void recordSynthesizedSoundEvent(
-    game::variants::SoundEventValue const& soundValue,
-    Vec3 const&                            pos,
-    int                                    data,
-    ActorSoundIdentifier const&            actor,
-    bool                                   isGlobal,
-    std::optional<Vec3> const&             fireAtPosition
+    SoundEventValue const&      soundValue,
+    Vec3 const&                 pos,
+    int                         data,
+    ActorSoundIdentifier const& actor,
+    bool                        isGlobal,
+    std::optional<Vec3> const&  fireAtPosition
 ) {
     auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::LevelSoundEvent);
     if (!packet) return;
@@ -103,16 +118,231 @@ void onClientChunkCompleted(ChunkPos const& pos, Dimension const& dimension) {
 }
 
 void onClientPredictedSound(
-    game::variants::SoundEventValue const& soundValue,
-    Vec3 const&                            pos,
-    int                                    data,
-    ActorSoundIdentifier const&            actor,
-    bool                                   isGlobal,
-    std::optional<Vec3> const&             fireAtPosition
+    SoundEventValue const&      soundValue,
+    Vec3 const&                 pos,
+    int                         data,
+    ActorSoundIdentifier const& actor,
+    bool                        isGlobal,
+    std::optional<Vec3> const&  fireAtPosition
 ) {
     auto& recorder = Recorder::getInstance();
     if (!recorder.isActive() || recorder.isPaused()) return;
     recordSynthesizedSoundEvent(soundValue, pos, data, actor, isGlobal, fireAtPosition);
+}
+
+template <typename T = ClientNetworkHandler>
+struct PlaybackClientChunkHandledHook : game::MemberHookBase<
+                                            PlaybackClientChunkHandledHook<T>,
+                                            T,
+                                            ll::memory::HookPriority::Normal,
+                                            void(NetworkIdentifier const&, ChunkPos const&, Dimension const&)> {
+    static auto identifier() { return &T::onChunkHandleCompleted; }
+
+    void detour(NetworkIdentifier const& source, ChunkPos const& pos, Dimension const& dimension) {
+        this->origin(source, pos, dimension);
+        onClientChunkCompleted(pos, dimension);
+    }
+};
+
+// 26.40+ inlines network completion; observe the dimension's loaded-column lifecycle instead.
+template <typename T = Dimension>
+struct PlaybackDimensionChunkLoadedHook : game::MemberHookBase<
+                                              PlaybackDimensionChunkLoadedHook<T>,
+                                              T,
+                                              ll::memory::HookPriority::Normal,
+                                              void(ChunkSource&, LevelChunk&)> {
+    static auto identifier() { return &T::$onChunkLoaded; }
+
+    void detour(ChunkSource& source, LevelChunk& levelChunk) {
+        this->origin(source, levelChunk);
+        // `this` points at the LevelListener base here, so the chunk's own back-reference is the usable Dimension.
+        onClientChunkCompleted(*levelChunk.mPosition, levelChunk.mDimension);
+    }
+};
+
+#if PLAYBACK_HAS_SOUND_EVENT_IDENTIFIER
+template <typename T>
+inline constexpr bool kHasSoundEventId8Arg = requires {
+    static_cast<void (T::*)(
+        IDimension&,
+        SoundEventIdentifier const&,
+        Vec3 const&,
+        Player*,
+        int,
+        ActorSoundIdentifier const&,
+        bool,
+        std::optional<Vec3> const&
+    )>(&T::playPredictiveSynchronizedSound);
+};
+
+// The client plays the local player's predicted sounds (hits, landing, strong attacks) itself, and the server sends
+// them to every other player only, so they never arrive as packets.
+template <typename T = LevelSoundManager>
+struct PlaybackPredictedSoundEventId8ArgHook : game::MemberHookBase<
+                                                   PlaybackPredictedSoundEventId8ArgHook<T>,
+                                                   T,
+                                                   ll::memory::HookPriority::Normal,
+                                                   void(
+                                                       IDimension&,
+                                                       SoundEventIdentifier const&,
+                                                       Vec3 const&,
+                                                       Player*,
+                                                       int,
+                                                       ActorSoundIdentifier const&,
+                                                       bool,
+                                                       std::optional<Vec3> const&
+                                                   )> {
+    using Fn = void (T::*)(
+        IDimension&,
+        SoundEventIdentifier const&,
+        Vec3 const&,
+        Player*,
+        int,
+        ActorSoundIdentifier const&,
+        bool,
+        std::optional<Vec3> const&
+    );
+
+    static Fn identifier() { return static_cast<Fn>(&T::playPredictiveSynchronizedSound); }
+
+    void detour(
+        IDimension&                 dimension,
+        SoundEventIdentifier const& soundEvent,
+        Vec3 const&                 pos,
+        Player*                     targetPlayer,
+        int                         data,
+        ActorSoundIdentifier const& actor,
+        bool                        isGlobal,
+        std::optional<Vec3> const&  fireAtPosition
+    ) {
+        this->origin(dimension, soundEvent, pos, targetPlayer, data, actor, isGlobal, fireAtPosition);
+        if (!this->mIsClientSide) return;
+        onClientPredictedSound(soundEvent.mSound.get(), pos, data, actor, isGlobal, fireAtPosition);
+    }
+};
+#endif
+
+template <typename T>
+inline constexpr bool kHasLegacySound8Arg = requires {
+    static_cast<void (T::*)(
+        IDimension&,
+        SharedTypes::Legacy::LevelSoundEvent,
+        Vec3 const&,
+        Player*,
+        int,
+        ActorSoundIdentifier const&,
+        bool,
+        std::optional<Vec3> const&
+    )>(&T::playPredictiveSynchronizedSound);
+};
+
+template <typename T = LevelSoundManager>
+struct PlaybackPredictedSoundLegacy8ArgHook : game::MemberHookBase<
+                                                  PlaybackPredictedSoundLegacy8ArgHook<T>,
+                                                  T,
+                                                  ll::memory::HookPriority::Normal,
+                                                  void(
+                                                      IDimension&,
+                                                      SharedTypes::Legacy::LevelSoundEvent,
+                                                      Vec3 const&,
+                                                      Player*,
+                                                      int,
+                                                      ActorSoundIdentifier const&,
+                                                      bool,
+                                                      std::optional<Vec3> const&
+                                                  )> {
+    using Fn = void (T::*)(
+        IDimension&,
+        SharedTypes::Legacy::LevelSoundEvent,
+        Vec3 const&,
+        Player*,
+        int,
+        ActorSoundIdentifier const&,
+        bool,
+        std::optional<Vec3> const&
+    );
+
+    static Fn identifier() { return static_cast<Fn>(&T::playPredictiveSynchronizedSound); }
+
+    void detour(
+        IDimension&                          dimension,
+        SharedTypes::Legacy::LevelSoundEvent type,
+        Vec3 const&                          pos,
+        Player*                              targetPlayer,
+        int                                  data,
+        ActorSoundIdentifier const&          actor,
+        bool                                 isGlobal,
+        std::optional<Vec3> const&           fireAtPosition
+    ) {
+        this->origin(dimension, type, pos, targetPlayer, data, actor, isGlobal, fireAtPosition);
+        if (!this->mIsClientSide) return;
+        onClientPredictedSound(SoundEventValue{type}, pos, data, actor, isGlobal, fireAtPosition);
+    }
+};
+
+template <typename T = LevelSoundManager>
+struct PlaybackPredictedSoundLegacy7ArgHook : game::MemberHookBase<
+                                                  PlaybackPredictedSoundLegacy7ArgHook<T>,
+                                                  T,
+                                                  ll::memory::HookPriority::Normal,
+                                                  void(
+                                                      IDimension&,
+                                                      SharedTypes::Legacy::LevelSoundEvent,
+                                                      Vec3 const&,
+                                                      Player*,
+                                                      int,
+                                                      ActorSoundIdentifier const&,
+                                                      bool
+                                                  )> {
+    using Fn = void (T::*)(
+        IDimension&,
+        SharedTypes::Legacy::LevelSoundEvent,
+        Vec3 const&,
+        Player*,
+        int,
+        ActorSoundIdentifier const&,
+        bool
+    );
+
+    static Fn identifier() { return static_cast<Fn>(&T::playPredictiveSynchronizedSound); }
+
+    void detour(
+        IDimension&                          dimension,
+        SharedTypes::Legacy::LevelSoundEvent type,
+        Vec3 const&                          pos,
+        Player*                              targetPlayer,
+        int                                  data,
+        ActorSoundIdentifier const&          actor,
+        bool                                 isGlobal
+    ) {
+        this->origin(dimension, type, pos, targetPlayer, data, actor, isGlobal);
+        if (!this->mIsClientSide) return;
+        onClientPredictedSound(SoundEventValue{type}, pos, data, actor, isGlobal, std::nullopt);
+    }
+};
+
+bool hookClientWorldChunk(bool enable) {
+    if constexpr (profiles::kActiveProfile.quirks.useDimensionChunkLoadedHook) {
+        return enable ? PlaybackDimensionChunkLoadedHook<>::hook() == 0 : PlaybackDimensionChunkLoadedHook<>::unhook();
+    } else {
+        return enable ? PlaybackClientChunkHandledHook<>::hook() == 0 : PlaybackClientChunkHandledHook<>::unhook();
+    }
+}
+
+bool hookClientWorldPredictedSound(bool enable) {
+#if PLAYBACK_HAS_SOUND_EVENT_IDENTIFIER
+    if constexpr (kHasSoundEventId8Arg<LevelSoundManager>) {
+        return enable ? PlaybackPredictedSoundEventId8ArgHook<>::hook() == 0
+                      : PlaybackPredictedSoundEventId8ArgHook<>::unhook();
+    } else
+#endif
+        if constexpr (kHasLegacySound8Arg<LevelSoundManager>) {
+        return enable ? PlaybackPredictedSoundLegacy8ArgHook<>::hook() == 0
+                      : PlaybackPredictedSoundLegacy8ArgHook<>::unhook();
+    } else {
+        return enable ? PlaybackPredictedSoundLegacy7ArgHook<>::hook() == 0
+                      : PlaybackPredictedSoundLegacy7ArgHook<>::unhook();
+    }
 }
 
 } // namespace
@@ -277,7 +507,7 @@ LL_TYPE_INSTANCE_HOOK(
     origin(dimension, type, pos, data, actor, isGlobal);
     auto& recorder = Recorder::getInstance();
     if (!recorder.isActive() || recorder.isPaused()) return;
-    recordSynthesizedSoundEvent(game::variants::SoundEventValue{type}, pos, data, actor, isGlobal, std::nullopt);
+    recordSynthesizedSoundEvent(SoundEventValue{type}, pos, data, actor, isGlobal, std::nullopt);
 }
 
 namespace detail {
@@ -293,30 +523,28 @@ bool hookClientWorld(bool enable) {
         return !state.dimensionConstructor && !state.levelChunk && !state.subChunk && !state.setTime
             && !state.completion && state.soundHandlersRemoved() && !state.endTick;
     };
-    auto installVariant = [](bool& installed, bool (*hookFn)(bool)) {
+    auto installAdaptive = [](bool& installed, bool (*hookFn)(bool)) {
         if (!installed) installed = hookFn(true);
         return installed;
     };
-    auto removeVariant = [](bool& installed, bool (*hookFn)(bool)) {
+    auto removeAdaptive = [](bool& installed, bool (*hookFn)(bool)) {
         if (installed && hookFn(false)) installed = false;
     };
     auto installAll = [&] {
-        game::variants::setClientChunkCompletedCallback(&onClientChunkCompleted);
-        game::variants::setClientPredictedSoundCallback(&onClientPredictedSound);
         return installHookFlag<PlaybackDimensionConstructorHook>(state.dimensionConstructor)
             && installHookFlag<PlaybackLevelChunkHook>(state.levelChunk)
             && installHookFlag<PlaybackSubChunkHook>(state.subChunk)
             && installHookFlag<PlaybackSetTimeHook>(state.setTime)
-            && installVariant(state.completion, &game::variants::hookClientWorldChunk)
-            && installVariant(state.predictedSound, &game::variants::hookClientWorldSound)
+            && installAdaptive(state.completion, &hookClientWorldChunk)
+            && installAdaptive(state.predictedSound, &hookClientWorldPredictedSound)
             && installHookFlag<PlaybackActorSoundHook>(state.actorSound)
             && installHookFlag<PlaybackEndTickHook>(state.endTick);
     };
     auto removeAll = [&] {
         removeHookFlag<PlaybackEndTickHook>(state.endTick);
         removeHookFlag<PlaybackActorSoundHook>(state.actorSound);
-        removeVariant(state.predictedSound, &game::variants::hookClientWorldSound);
-        removeVariant(state.completion, &game::variants::hookClientWorldChunk);
+        removeAdaptive(state.predictedSound, &hookClientWorldPredictedSound);
+        removeAdaptive(state.completion, &hookClientWorldChunk);
         removeHookFlag<PlaybackSetTimeHook>(state.setTime);
         removeHookFlag<PlaybackSubChunkHook>(state.subChunk);
         removeHookFlag<PlaybackLevelChunkHook>(state.levelChunk);

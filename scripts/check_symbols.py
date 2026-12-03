@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static and build-time (.obj) symbol binding validator for GameSymbols.h."""
+"""Static and build-time (.obj) symbol & signature binding validator for GameSymbols.h."""
 
 from __future__ import annotations
 
@@ -13,12 +13,9 @@ from collections import defaultdict
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GAME_SYMBOLS_PATH = ROOT / "src" / "playback" / "game" / "sym" / "GameSymbols.h"
 PROFILES_DIR = ROOT / "src" / "playback" / "profiles"
+PROFILE_TARGETS_DIR = PROFILES_DIR / "targets"
 SRC_PLAYBACK_DIR = ROOT / "src" / "playback"
-INCLUDE_DIR = ROOT / "include"
-XMAKE_LUA_PATH = ROOT / "xmake.lua"
 MATRIX_JSON_PATH = ROOT / "targets" / "matrix.json"
-
-ALL_BUILD_VERSIONS = ("26.10", "26.20", "26.40", "26.50", "26.60")
 
 CPP_COMMENT_OR_STR_RE = re.compile(r'("(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/)', re.DOTALL)
 LUA_COMMENT_OR_STR_RE = re.compile(
@@ -28,10 +25,10 @@ LUA_COMMENT_OR_STR_RE = re.compile(
 KEY_DECL_RE = re.compile(r'inline\s+constexpr\s+std::string_view\s+([A-Za-z_]\w*)\s*=\s*"([^"]+)"\s*;')
 OPTIONAL_KEYS_BLOCK_RE = re.compile(r'\bkOptionalKeys\s*\{([^}]*)\}', re.DOTALL)
 NAMESPACE_ALIAS_RE = re.compile(r'\bnamespace\s+\w+\s*=\s*[^;]+;')
-PROFILE_SYM_RE = re.compile(r'(?:\b(?:playback::game::sym::keys|game::sym::keys|sym|keys))::([A-Za-z_]\w*)')
+PROFILE_SYM_RE = re.compile(
+    r'(?:\b(?:playback::game::sym::keys|game::sym::keys|playback::game::sig::keys|game::sig::keys|sym|sig|keys))::([A-Za-z_]\w*)'
+)
 CALLSITE_KEY_RE = re.compile(r'\bkeys::([A-Za-z_]\w*)')
-XMAKE_PROBE_MACRO_RE = re.compile(r'\bmacro\s*=\s*"(PLAYBACK_SDK_HAS_[^"]+)"')
-SRC_PROBE_MACRO_RE = re.compile(r'\b(PLAYBACK_SDK_HAS_[A-Z0-9_]+)\b')
 
 
 def strip_cpp_comments(text: str) -> str:
@@ -103,10 +100,10 @@ def parse_profile_bindings(
         for match in PROFILE_SYM_RE.finditer(line):
             name = match.group(1)
             if name not in name_to_lit:
-                errors.append(f"[check_symbols] {rel}:{lineno}: unknown symbol key '{name}' in profile")
+                errors.append(f"[check_symbols] {rel}:{lineno}: unknown symbol/signature key '{name}' in profile")
                 continue
             if name in bound_names:
-                errors.append(f"[check_symbols] {rel}:{lineno}: duplicate symbol key '{name}' in profile")
+                errors.append(f"[check_symbols] {rel}:{lineno}: duplicate symbol/signature key '{name}' in profile")
                 continue
             bound_names.add(name)
 
@@ -120,41 +117,29 @@ def check_static_symbols() -> list[str]:
 
     referenced_keys: set[str] = set()
 
-    # 1. Check every profile *.cpp under src/playback/profiles/
-    if PROFILES_DIR.is_dir():
-        for profile_path in sorted(PROFILES_DIR.glob("*.cpp")):
+    # 1. Check every profile target header under src/playback/profiles/targets/
+    if PROFILE_TARGETS_DIR.is_dir():
+        for profile_path in sorted(PROFILE_TARGETS_DIR.glob("*.h")):
             bound_names, prof_errors = parse_profile_bindings(profile_path, name_to_lit)
             errors.extend(prof_errors)
             referenced_keys.update(bound_names)
 
-    # 2. Scan callsites under src/playback/ (excluding GameSymbols.h and profiles/) and include/ for SDK probes
-    referenced_probes: set[str] = set()
-    referenced_probe_locs: dict[str, list[str]] = defaultdict(list)
-    for scan_dir in (SRC_PLAYBACK_DIR, INCLUDE_DIR):
-        if not scan_dir.is_dir():
-            continue
-        for file_path in sorted(scan_dir.rglob("*")):
+    # 2. Scan callsites under src/playback/ (excluding GameSymbols.h and profiles/)
+    if SRC_PLAYBACK_DIR.is_dir():
+        for file_path in sorted(SRC_PLAYBACK_DIR.rglob("*")):
             if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            if file_path == GAME_SYMBOLS_PATH or file_path.is_relative_to(PROFILES_DIR):
                 continue
             rel = file_path.relative_to(ROOT).as_posix()
             cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
-            is_playback_callsite = (
-                scan_dir == SRC_PLAYBACK_DIR
-                and file_path != GAME_SYMBOLS_PATH
-                and not file_path.is_relative_to(PROFILES_DIR)
-            )
             for lineno, line in enumerate(cleaned.splitlines(), 1):
-                for match in SRC_PROBE_MACRO_RE.finditer(line):
-                    macro = match.group(1)
-                    referenced_probes.add(macro)
-                    referenced_probe_locs[macro].append(f"{rel}:{lineno}")
-                if is_playback_callsite:
-                    for match in CALLSITE_KEY_RE.finditer(line):
-                        key_name = match.group(1)
-                        if key_name not in name_to_lit:
-                            errors.append(f"[check_symbols] {rel}:{lineno}: unknown symbol key 'keys::{key_name}'")
-                        else:
-                            referenced_keys.add(key_name)
+                for match in CALLSITE_KEY_RE.finditer(line):
+                    key_name = match.group(1)
+                    if key_name not in name_to_lit:
+                        errors.append(f"[check_symbols] {rel}:{lineno}: unknown symbol/signature key 'keys::{key_name}'")
+                    else:
+                        referenced_keys.add(key_name)
 
     # 3. Dead key check
     for dead_key in sorted(set(name_to_lit.keys()) - referenced_keys):
@@ -162,23 +147,6 @@ def check_static_symbols() -> list[str]:
             f'[check_symbols] GameSymbols.h: dead key \'{dead_key}\' ("{name_to_lit[dead_key]}") '
             f"is not referenced anywhere in src/playback/"
         )
-
-    # 4. SDK probe check in xmake.lua (dead probes & undefined referenced probes)
-    if XMAKE_LUA_PATH.is_file():
-        xmake_cleaned = strip_lua_comments(XMAKE_LUA_PATH.read_text(encoding="utf-8"))
-        probes_match = re.search(r'\blocal\s+sdk_export_probes\s*=\s*\{(.*?)\n\}', xmake_cleaned, re.DOTALL)
-        probe_source = probes_match.group(1) if probes_match else xmake_cleaned
-        defined_probes = set(XMAKE_PROBE_MACRO_RE.findall(probe_source))
-        for probe in sorted(defined_probes):
-            if probe not in referenced_probes:
-                errors.append(
-                    f"[check_symbols] xmake.lua: dead SDK probe macro '{probe}' is not referenced in src/playback/ or include/"
-                )
-        for probe in sorted(referenced_probes - defined_probes):
-            for loc in referenced_probe_locs[probe]:
-                errors.append(
-                    f"[check_symbols] {loc}: undefined SDK probe macro '{probe}' (not in xmake.lua sdk_export_probes)"
-                )
 
     return errors
 
@@ -242,7 +210,7 @@ def check_build_dir(build_dir: pathlib.Path, profile_path: pathlib.Path) -> tupl
         if len(objs) > 5:
             preview += f" (+{len(objs) - 5} more)"
         errors.append(
-            f'[check_symbols] {profile_path.name}: unbound required symbol sym::{key_name} ("{lit}") '
+            f'[check_symbols] {profile_path.name}: unbound required key {key_name} ("{lit}") '
             f"referenced in: {preview}"
         )
 
@@ -268,23 +236,24 @@ def check_all_builds() -> tuple[list[str], list[str]]:
         return [f"[check_symbols] missing {MATRIX_JSON_PATH}"], []
 
     matrix = json.loads(MATRIX_JSON_PATH.read_text(encoding="utf-8"))
-    by_target_id = {t.get("id"): t for t in matrix.get("targets", []) if t.get("id")}
 
     errors: list[str] = []
     summaries: list[str] = []
     checked = 0
 
-    for ver in ALL_BUILD_VERSIONS:
+    for target in matrix.get("targets", []):
+        if target.get("tier") != "active":
+            continue
+        ver = target.get("mc_version")
+        profile_rel = target.get("profile")
+        if not ver or not profile_rel:
+            errors.append(f"[check_symbols] active target '{target.get('id')}' missing mc_version or profile in targets/matrix.json")
+            continue
         build_dir = pathlib.Path(rf"E:\build\pb-arch-unified-{ver}")
         if not build_dir.exists():
             continue
-        target_id = f"win-x64-{ver}"
-        target = by_target_id.get(target_id)
-        if not target or not target.get("profile"):
-            errors.append(f"[check_symbols] target '{target_id}' or its profile missing in targets/matrix.json")
-            continue
         checked += 1
-        errs, summary = check_build_dir(build_dir, ROOT / target["profile"])
+        errs, summary = check_build_dir(build_dir, ROOT / profile_rel)
         errors.extend(errs)
         if summary:
             summaries.append(summary)
@@ -296,26 +265,26 @@ def check_all_builds() -> tuple[list[str], list[str]]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Validate Playback symbol bindings and SDK probes.")
+    parser = argparse.ArgumentParser(description="Validate Playback symbol and signature bindings.")
     parser.add_argument(
         "--static",
         action="store_true",
-        help="Run static symbol/profile/callsite/SDK-probe checks (default if no build flags are given).",
+        help="Run static symbol/signature/profile/callsite checks (default if no build flags are given).",
     )
     parser.add_argument(
         "--build-dir",
         type=str,
-        help="Build directory containing .objs/playback to scan for unbound required symbols.",
+        help="Build directory containing .objs/playback to scan for unbound required symbols/signatures.",
     )
     parser.add_argument(
         "--profile",
         type=str,
-        help="Profile .cpp path (relative to repo root or absolute) corresponding to --build-dir.",
+        help="Profile header path (relative to repo root or absolute) corresponding to --build-dir.",
     )
     parser.add_argument(
         "--all-builds",
         action="store_true",
-        help="Check E:\\build\\pb-arch-unified-{26.10,26.20,26.40,26.50,26.60} against targets/matrix.json when present.",
+        help="Check E:\\build\\pb-arch-unified-<mc_version> for all active targets in targets/matrix.json when present.",
     )
     args = parser.parse_args(argv)
 

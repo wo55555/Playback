@@ -132,3 +132,12 @@ uintptr_t resolveAddress(std::string_view key) noexcept {
 }
 
 } // namespace playback::game::sym
+
+namespace playback::game::sig {
+
+std::string_view signaturePattern(std::string_view key) noexcept {
+    auto const* binding = profiles::activeTargetProfile().findSignature(key);
+    return binding ? binding->pattern : std::string_view{};
+}
+
+} // namespace playback::game::sig

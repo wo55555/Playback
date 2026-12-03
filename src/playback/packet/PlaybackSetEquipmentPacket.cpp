@@ -12,6 +12,7 @@
 #include "mc/world/actor/Actor.h"
 #include "mc/world/item/NetworkItemStackDescriptor.h"
 
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -87,12 +88,16 @@ PlaybackSetEquipmentPacket::createPackets(PlaybackSetEquipmentPacket const* prev
             }
         };
         setSerMode(*armor);
+        auto assignDescriptor = [](NetworkItemStackDescriptor& dst, ItemStack const& stack) {
+            std::destroy_at(&dst);
+            std::construct_at(&dst, stack);
+        };
         armor->mRuntimeId = mRuntimeId;
-        armor->mHead      = NetworkItemStackDescriptor(item(SharedTypes::Legacy::EquipmentSlot::Head));
-        armor->mTorso     = NetworkItemStackDescriptor(item(SharedTypes::Legacy::EquipmentSlot::Torso));
-        armor->mLegs      = NetworkItemStackDescriptor(item(SharedTypes::Legacy::EquipmentSlot::Legs));
-        armor->mFeet      = NetworkItemStackDescriptor(item(SharedTypes::Legacy::EquipmentSlot::Feet));
-        armor->mBody      = NetworkItemStackDescriptor(item(SharedTypes::Legacy::EquipmentSlot::Body));
+        assignDescriptor(armor->mHead.get(), item(SharedTypes::Legacy::EquipmentSlot::Head));
+        assignDescriptor(armor->mTorso.get(), item(SharedTypes::Legacy::EquipmentSlot::Torso));
+        assignDescriptor(armor->mLegs.get(), item(SharedTypes::Legacy::EquipmentSlot::Legs));
+        assignDescriptor(armor->mFeet.get(), item(SharedTypes::Legacy::EquipmentSlot::Feet));
+        assignDescriptor(armor->mBody.get(), item(SharedTypes::Legacy::EquipmentSlot::Body));
         packets.emplace_back(std::move(armor));
     }
 

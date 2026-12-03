@@ -18,9 +18,6 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
-#include "playback/ports/GameChrome.h"
-#include "playback/ports/MediaBackend.h"
-#include "playback/ports/OverlayBackend.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/record/ChunkMutationBarrier.h"
@@ -91,15 +88,6 @@ PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundl
     if (mPlatformBundle.host) {
         ports::setPlatformHost(mPlatformBundle.host.get());
     }
-    if (mPlatformBundle.overlay) {
-        ports::setOverlayBackend(mPlatformBundle.overlay.get());
-    }
-    if (mPlatformBundle.media) {
-        ports::setMediaBackend(mPlatformBundle.media.get());
-    }
-    if (mPlatformBundle.chrome) {
-        ports::setGameChrome(mPlatformBundle.chrome.get());
-    }
 }
 
 PlaybackApp::~PlaybackApp() {
@@ -122,15 +110,6 @@ PlaybackApp::~PlaybackApp() {
         mEditorContext.reset();
     }
 
-    if (mPlatformBundle.chrome && ports::tryGameChrome() == mPlatformBundle.chrome.get()) {
-        ports::setGameChrome(nullptr);
-    }
-    if (mPlatformBundle.media && ports::tryMediaBackend() == mPlatformBundle.media.get()) {
-        ports::setMediaBackend(nullptr);
-    }
-    if (mPlatformBundle.overlay && ports::tryOverlayBackend() == mPlatformBundle.overlay.get()) {
-        ports::setOverlayBackend(nullptr);
-    }
     if (mPlatformBundle.host && ports::tryPlatformHost() == mPlatformBundle.host.get()) {
         ports::setPlatformHost(nullptr);
     }
@@ -443,15 +422,6 @@ bool PlaybackApp::enable() {
     if (mPlatformBundle.host && ports::tryPlatformHost() != mPlatformBundle.host.get()) {
         ports::setPlatformHost(mPlatformBundle.host.get());
     }
-    if (mPlatformBundle.overlay && ports::tryOverlayBackend() != mPlatformBundle.overlay.get()) {
-        ports::setOverlayBackend(mPlatformBundle.overlay.get());
-    }
-    if (mPlatformBundle.media && ports::tryMediaBackend() != mPlatformBundle.media.get()) {
-        ports::setMediaBackend(mPlatformBundle.media.get());
-    }
-    if (mPlatformBundle.chrome && ports::tryGameChrome() != mPlatformBundle.chrome.get()) {
-        ports::setGameChrome(mPlatformBundle.chrome.get());
-    }
     ports::logDebug("Recording replays for Minecraft {}", record::PlaybackMeta::currentGameVersion());
     logStartupDiagnostics();
     if (!hook()) {
@@ -489,15 +459,6 @@ bool PlaybackApp::disable() {
     // Keep mPlatformBundle owned until ~PlaybackApp() so a subsequent disable() -> enable() cycle
     // can cleanly re-register the ports without recreating them.
     detachEditorRuntime();
-    if (mPlatformBundle.chrome && ports::tryGameChrome() == mPlatformBundle.chrome.get()) {
-        ports::setGameChrome(nullptr);
-    }
-    if (mPlatformBundle.media && ports::tryMediaBackend() == mPlatformBundle.media.get()) {
-        ports::setMediaBackend(nullptr);
-    }
-    if (mPlatformBundle.overlay && ports::tryOverlayBackend() == mPlatformBundle.overlay.get()) {
-        ports::setOverlayBackend(nullptr);
-    }
     if (mPlatformBundle.host && ports::tryPlatformHost() == mPlatformBundle.host.get()) {
         ports::setPlatformHost(nullptr);
     }

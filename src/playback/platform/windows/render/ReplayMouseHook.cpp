@@ -8,7 +8,6 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/exporting/ExportActivity.h"
-#include "playback/ports/OverlayBackend.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/runtime/WindowCloseGuard.h"
 
@@ -95,7 +94,6 @@ std::mutex gOwnershipMutex;
 std::mutex                  gGestureMutex;
 core::ui::GestureRecognizer gGestureRecognizer;
 std::atomic<float>          gWindowDpiScale{1.0f};
-std::atomic_bool            gSoftKeyboardVisible{false};
 std::atomic_bool            gLastCursorVisible{true};
 
 // ImGui picks the cursor on the render thread, but SetCursor only takes effect on the window's own thread.
@@ -127,15 +125,8 @@ float queryWindowDpiScale(HWND window) noexcept {
 }
 
 void resetTouchAndKeyboardState() {
-    {
-        std::scoped_lock lock(gGestureMutex);
-        gGestureRecognizer.reset();
-    }
-    if (gSoftKeyboardVisible.exchange(false, std::memory_order_acq_rel)) {
-        if (auto* overlay = ports::tryOverlayBackend()) {
-            overlay->setSoftKeyboardVisible(false);
-        }
-    }
+    std::scoped_lock lock(gGestureMutex);
+    gGestureRecognizer.reset();
 }
 
 char const* mouseOwnerName(MouseOwner owner) {
@@ -831,23 +822,12 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
     auto const  activeMode = core::ui::globalInputModeTracker().activeMode();
     float const uiScale    = ui::calculateReplayUIScale(ui::currentUiScaleTier(), displayHeight);
     core::ui::DisplayMetrics dm{};
-    if (auto* overlay = ports::tryOverlayBackend()) {
-        dm = core::ui::DisplayMetrics::fromPort(
-            overlay->displayMetrics(),
-            activeMode,
-            ui::currentLayoutPreference(),
-            uiScale
-        );
-        if (displayWidth > 0.0f) dm.framebufferWidth = displayWidth;
-        if (displayHeight > 0.0f) dm.framebufferHeight = displayHeight;
-    } else {
-        dm.framebufferWidth  = displayWidth;
-        dm.framebufferHeight = displayHeight;
-        dm.dpiScale          = dpiScale;
-        dm.userScale         = uiScale;
-        dm.activeInput       = activeMode;
-        dm.preference        = ui::currentLayoutPreference();
-    }
+    dm.framebufferWidth  = displayWidth;
+    dm.framebufferHeight = displayHeight;
+    dm.dpiScale          = dpiScale;
+    dm.userScale         = uiScale;
+    dm.activeInput       = activeMode;
+    dm.preference        = ui::currentLayoutPreference();
     auto const tokens = core::ui::buildUiTokens(dm, uiScale);
     ui::setCurrentDisplayMetrics(dm);
     ui::setCurrentUiTokens(tokens);
@@ -932,13 +912,6 @@ void endReplayMouseFrame(void* window) {
     if (gLastCursorVisible.exchange(cursorVisible, std::memory_order_acq_rel) != cursorVisible) {
         if (HWND const cursorWindow = gCursorWindow.load(std::memory_order_acquire)) {
             PostMessageW(cursorWindow, applyCursorMessage(), 0, 0);
-        }
-    }
-
-    bool const wantSoftKeyboard = ui::currentUiTokens().autoSoftKeyboard && ImGui::GetIO().WantTextInput;
-    if (gSoftKeyboardVisible.exchange(wantSoftKeyboard, std::memory_order_acq_rel) != wantSoftKeyboard) {
-        if (auto* overlay = ports::tryOverlayBackend()) {
-            overlay->setSoftKeyboardVisible(wantSoftKeyboard);
         }
     }
 

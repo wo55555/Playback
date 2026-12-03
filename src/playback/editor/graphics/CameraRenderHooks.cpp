@@ -1,9 +1,9 @@
 ﻿#include "CameraRenderHooks.h"
 
 #include "playback/editor/input/EditorInput.h"
+#include "playback/game/AdaptiveHook.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/RenderCompat.h"
-#include "playback/game/variants/client/ClientHooksVariant.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
@@ -24,6 +24,7 @@
 #include "mc/deps/minecraft_camera/components/RenderCameraComponent.h"
 #include "mc/deps/minecraft_renderer/objects/ViewRenderObject.h"
 #include "mc/deps/renderer/Camera.h"
+#include "mc/deps/vanilla_camera/CameraAPI.h"
 #include "mc/external/bgfx/Context.h"
 #include "mc/world/actor/player/Player.h"
 
@@ -34,6 +35,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <limits>
 #include <mutex>
@@ -937,6 +939,95 @@ void afterCreateViewRenderObject(LevelRendererPlayer& level, ::ViewRenderObject*
     }
 }
 
+template <typename T>
+concept HasGetFovWithoutGameplay = requires(T const& player) {
+    { player.getFovWithoutGameplay() } -> std::same_as<float>;
+};
+
+template <typename T = ::LevelRendererPlayer>
+struct ReplayCameraFovWithoutGameplayLegacyHook
+: game::
+      MemberHookBase<ReplayCameraFovWithoutGameplayLegacyHook<T>, T, ll::memory::HookPriority::Lowest, float() const> {
+    using Base = game::
+        MemberHookBase<ReplayCameraFovWithoutGameplayLegacyHook<T>, T, ll::memory::HookPriority::Lowest, float() const>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::getFovWithoutGameplay; }
+
+    float detour() const {
+        float const native = this->origin();
+        if (auto const overrideFov = resolveOverrideFovDegrees()) return *overrideFov;
+        return native;
+    }
+};
+
+template <typename T = ::CameraAPI>
+struct ReplayCameraFovWithoutGameplayCameraApiHook : game::MemberHookBase<
+                                                         ReplayCameraFovWithoutGameplayCameraApiHook<T>,
+                                                         T,
+                                                         ll::memory::HookPriority::Lowest,
+                                                         ::std::optional<float>() const> {
+    using Base = game::MemberHookBase<
+        ReplayCameraFovWithoutGameplayCameraApiHook<T>,
+        T,
+        ll::memory::HookPriority::Lowest,
+        ::std::optional<float>() const>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::$tryGetFOV; }
+
+    ::std::optional<float> detour() const {
+        auto const native = this->origin();
+        if (!native) return native;
+        if (auto const overrideFov = resolveOverrideFovDegrees()) {
+            return ::std::optional<float>{*overrideFov * RadiansPerDegree};
+        }
+        return native;
+    }
+};
+
+template <typename PlayerT = ::LevelRendererPlayer, typename CameraApiT = ::CameraAPI>
+bool hookFovWithoutGameplay(bool enable) {
+    if constexpr (HasGetFovWithoutGameplay<PlayerT>) {
+        return enable ? ReplayCameraFovWithoutGameplayLegacyHook<PlayerT>::hook() == 0
+                      : ReplayCameraFovWithoutGameplayLegacyHook<PlayerT>::unhook();
+    } else {
+        return enable ? ReplayCameraFovWithoutGameplayCameraApiHook<CameraApiT>::hook() == 0
+                      : ReplayCameraFovWithoutGameplayCameraApiHook<CameraApiT>::unhook();
+    }
+}
+
+#if defined(_WIN32)
+LL_TYPE_INSTANCE_HOOK(
+    ReplayCameraViewRenderObjectHook,
+    ll::memory::HookPriority::Lowest,
+    LevelRendererPlayer,
+    ll::memory::unchecked(&LevelRendererPlayer::createViewRenderObject),
+    ::ViewRenderObject*,
+    ::ViewRenderObject* renderObject,
+    ::ScreenContext&    screenContext,
+    ::SubClientId       clientSubId
+) {
+    beforeCreateViewRenderObject(*this);
+    auto* result = origin(renderObject, screenContext, clientSubId);
+    afterCreateViewRenderObject(*this, result);
+    return result;
+}
+#else
+LL_TYPE_INSTANCE_HOOK(
+    ReplayCameraViewRenderObjectHook,
+    ll::memory::HookPriority::Lowest,
+    LevelRendererPlayer,
+    &LevelRendererPlayer::createViewRenderObject,
+    ::ViewRenderObject,
+    ::ScreenContext& screenContext,
+    ::SubClientId    clientSubId
+) {
+    beforeCreateViewRenderObject(*this);
+    auto result = origin(screenContext, clientSubId);
+    afterCreateViewRenderObject(*this, &result);
+    return result;
+}
+#endif
+
 } // namespace
 
 bool hookCameraRender(bool enable) {
@@ -966,13 +1057,9 @@ bool hookCameraRender(bool enable) {
         }
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
         setPreviewSubjectHidden(false);
-        if (state.finalView && game::variants::hookViewRenderObject(false)) state.finalView = false;
-        if (!state.finalView) game::variants::setViewRenderObjectCallbacks({});
+        if (state.finalView && ReplayCameraViewRenderObjectHook::unhook()) state.finalView = false;
         if (state.setupCamera && ReplayCameraSetupHook::unhook()) state.setupCamera = false;
-        if (state.fovWithoutGameplay && game::variants::hookFovWithoutGameplay(false)) {
-            state.fovWithoutGameplay = false;
-        }
-        if (!state.fovWithoutGameplay) game::variants::setFovWithoutGameplayOverrideCallback(nullptr);
+        if (state.fovWithoutGameplay && hookFovWithoutGameplay(false)) state.fovWithoutGameplay = false;
         if (state.fov && ReplayCameraFovHook::unhook()) state.fov = false;
         if (state.submitFrame && ReplayCameraSubmitFrameHook::unhook()) state.submitFrame = false;
         if (state.frameScope && ReplayCameraFrameScopeHook::unhook()) state.frameScope = false;
@@ -998,18 +1085,9 @@ bool hookCameraRender(bool enable) {
     if (!state.frameScope) state.frameScope = ReplayCameraFrameScopeHook::hook() == 0;
     if (!state.submitFrame) state.submitFrame = ReplayCameraSubmitFrameHook::hook() == 0;
     if (!state.fov) state.fov = ReplayCameraFovHook::hook() == 0;
-    if (!state.fovWithoutGameplay) {
-        game::variants::setFovWithoutGameplayOverrideCallback(&resolveOverrideFovDegrees);
-        state.fovWithoutGameplay = game::variants::hookFovWithoutGameplay(true);
-    }
+    if (!state.fovWithoutGameplay) state.fovWithoutGameplay = hookFovWithoutGameplay(true);
     if (!state.setupCamera) state.setupCamera = ReplayCameraSetupHook::hook() == 0;
-    if (!state.finalView) {
-        game::variants::setViewRenderObjectCallbacks({
-            &beforeCreateViewRenderObject,
-            &afterCreateViewRenderObject,
-        });
-        state.finalView = game::variants::hookViewRenderObject(true);
-    }
+    if (!state.finalView) state.finalView = ReplayCameraViewRenderObjectHook::hook() == 0;
 
     bool const installed = state.frameScope && state.submitFrame && state.fov && state.fovWithoutGameplay
                         && state.setupCamera && state.finalView;

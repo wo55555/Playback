@@ -26,19 +26,19 @@ FORBIDDEN_CORE_INCLUDES = re.compile(
 FORBIDDEN_LEGACY_COMPAT_PATTERNS = (
     (
         re.compile(r'\bPLAYBACK_STRATEGY_'),
-        "PLAYBACK_STRATEGY_* macros are forbidden; use per-target variants under src/playback/game/variants/",
+        "PLAYBACK_STRATEGY_* macros are forbidden; use compile-time SDK probing or TargetProfile",
     ),
     (
         re.compile(r'\bPLAYBACK_SDK_HAS_'),
-        "PLAYBACK_SDK_HAS_* macros are forbidden; use per-target variants under src/playback/game/variants/",
+        "PLAYBACK_SDK_HAS_* macros are forbidden; use compile-time SDK probing (`requires` / `__has_include`) or TargetProfile",
     ),
     (
         re.compile(r'playback/generated/SdkExports\.h'),
-        "playback/generated/SdkExports.h is removed; use per-target variants under src/playback/game/variants/",
+        "playback/generated/SdkExports.h is removed; use src/playback/game/compat/ and TargetProfile",
     ),
     (
         re.compile(r'\bPLAYBACK_MC_CODE\b'),
-        "PLAYBACK_MC_CODE is forbidden in src/playback/ (zero version conditionals); use TargetProfile or per-target variants",
+        "PLAYBACK_MC_CODE is forbidden in src/playback/ (zero version conditionals); use TargetProfile or compile-time SDK probing",
     ),
 )
 FORBIDDEN_LL_I18N_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/i18n/I18n\.h[>"]')
@@ -62,34 +62,6 @@ FORBIDDEN_EXPORTING_RENDER_INCLUDES = re.compile(
 FORBIDDEN_LL_SERVICE_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/service/')
 FORBIDDEN_LL_SERVICE_USAGE = re.compile(r'\bll::service::')
 LL_VERSION_CONSTRAINT_RE = re.compile(r'^\d+\.\d+\.\*$')
-XMAKE_MATRIX_SHARED_FIELDS = (
-    "os",
-    "arch",
-    "platform",
-    "mc_version",
-    "mc_code",
-    "levilamina",
-    "tooth_label",
-    "tooth_ll_dep",
-    "asset_name",
-    "toolchain",
-    "profile",
-    "tier",
-)
-REQUIRED_VARIANT_KEYS = (
-    "weather_hook",
-    "rain_update_hook",
-    "render_chunk_eviction",
-    "bgfx_lifecycle",
-    "attachable_abi",
-    "sound_hook",
-    "chunk_hook",
-    "mc_sdk",
-    "hand_hooks",
-    "audio_hooks",
-    "screen_hooks",
-    "client_hooks",
-)
 
 
 def check_core_purity() -> list[str]:
@@ -127,182 +99,14 @@ def check_no_legacy_compat_macros() -> list[str]:
     return errors
 
 
-def check_matrix_variants(targets: list[dict]) -> list[str]:
-    errors: list[str] = []
-    for target in targets:
-        tid = target.get("id", "<unknown>")
-        variants = target.get("variants")
-        if not isinstance(variants, dict):
-            errors.append(f"[matrix] target '{tid}' is missing 'variants' object")
-            continue
-        for key in REQUIRED_VARIANT_KEYS:
-            val = variants.get(key)
-            if not isinstance(val, str) or not val.strip():
-                errors.append(f"[matrix] target '{tid}' variants.{key} must be a non-empty string")
-                continue
-            if not (ROOT / val).is_file():
-                errors.append(f"[matrix] target '{tid}' variants.{key} file does not exist: '{val}'")
-        extra_keys = sorted(set(variants.keys()) - set(REQUIRED_VARIANT_KEYS))
-        if extra_keys:
-            errors.append(f"[matrix] target '{tid}' has unknown variants keys: {extra_keys}")
-    return errors
-
-
-def _parse_xmake_targets(xmake_path: pathlib.Path) -> tuple[str | None, str | None, list[dict] | None, list[str]]:
-    if not xmake_path.is_file():
-        return None, None, None, ["[matrix] xmake.lua is missing"]
-
-    cleaned = strip_lua_comments(xmake_path.read_text(encoding="utf-8"))
-    ver_match = re.search(r'\blocal\s+playback_version\s*=\s*"([^"]*)"', cleaned)
-    def_match = re.search(r'\blocal\s+default_target_id\s*=\s*"([^"]*)"', cleaned)
-    list_match = re.search(r'\blocal\s+target_list\s*=\s*\{', cleaned)
-    if not list_match:
-        return None, None, None, ["[matrix] could not find local target_list in xmake.lua"]
-
-    pos = list_match.end() - 1
-    n = len(cleaned)
-
-    def skip_ws() -> None:
-        nonlocal pos
-        while pos < n and cleaned[pos].isspace():
-            pos += 1
-
-    def parse_string() -> str:
-        nonlocal pos
-        quote = cleaned[pos]
-        pos += 1
-        chars: list[str] = []
-        while pos < n:
-            ch = cleaned[pos]
-            pos += 1
-            if ch == "\\" and pos < n:
-                chars.append(cleaned[pos])
-                pos += 1
-            elif ch == quote:
-                return "".join(chars)
-            else:
-                chars.append(ch)
-        raise ValueError("unterminated string in xmake.lua target_list")
-
-    def parse_value():
-        nonlocal pos
-        skip_ws()
-        if pos >= n:
-            raise ValueError("unexpected EOF in xmake.lua target_list")
-        ch = cleaned[pos]
-        if ch == "{":
-            return parse_table()
-        if ch in ('"', "'"):
-            return parse_string()
-        m_int = re.match(r'-?\d+', cleaned[pos:])
-        if m_int:
-            pos += len(m_int.group(0))
-            return int(m_int.group(0))
-        m_bool = re.match(r'\b(true|false)\b', cleaned[pos:])
-        if m_bool:
-            pos += len(m_bool.group(0))
-            return m_bool.group(1) == "true"
-        raise ValueError(f"unsupported Lua literal in target_list at offset {pos}: {cleaned[pos:pos+20]!r}")
-
-    def parse_table():
-        nonlocal pos
-        assert cleaned[pos] == "{"
-        pos += 1
-        items: list = []
-        mapping: dict = {}
-        is_dict: bool | None = None
-        while True:
-            skip_ws()
-            if pos >= n:
-                raise ValueError("unterminated table in xmake.lua target_list")
-            if cleaned[pos] == "}":
-                pos += 1
-                return mapping if is_dict else items
-            m_key = re.match(r'([A-Za-z_]\w*)\s*=\s*', cleaned[pos:])
-            if m_key:
-                if is_dict is False:
-                    raise ValueError("mixed list and dict entries in xmake.lua target_list")
-                is_dict = True
-                pos += len(m_key.group(0))
-                mapping[m_key.group(1)] = parse_value()
-            else:
-                if is_dict is True:
-                    raise ValueError("mixed dict and list entries in xmake.lua target_list")
-                is_dict = False
-                items.append(parse_value())
-            skip_ws()
-            if pos < n and cleaned[pos] in (",", ";"):
-                pos += 1
-
-    try:
-        parsed = parse_table()
-    except ValueError as exc:
-        return None, None, None, [f"[matrix] failed to parse xmake.lua target_list: {exc}"]
-
-    if not isinstance(parsed, list):
-        return None, None, None, ["[matrix] xmake.lua target_list did not parse as a list"]
-
-    return (
-        ver_match.group(1) if ver_match else None,
-        def_match.group(1) if def_match else None,
-        parsed,
-        [],
-    )
-
-
-def check_xmake_matrix_sync(matrix: dict, targets_by_id: dict[str, dict]) -> list[str]:
-    xmake_ver, xmake_default, xmake_targets, errors = _parse_xmake_targets(ROOT / "xmake.lua")
-    if errors or xmake_targets is None:
-        return errors
-
-    if xmake_ver != matrix.get("version"):
-        errors.append(
-            f"[matrix] xmake.lua playback_version '{xmake_ver}' != targets/matrix.json '{matrix.get('version')}'"
-        )
-    if xmake_default != matrix.get("default_pr_target"):
-        errors.append(
-            f"[matrix] xmake.lua default_target_id '{xmake_default}' != targets/matrix.json '{matrix.get('default_pr_target')}'"
-        )
-
-    xmake_by_id: dict[str, dict] = {}
-    for entry in xmake_targets:
-        if not isinstance(entry, dict):
-            errors.append("[matrix] xmake.lua target_list contains a non-table entry")
-            continue
-        tid = entry.get("id", "")
-        if not tid or tid in xmake_by_id:
-            errors.append(f"[matrix] invalid or duplicate target id in xmake.lua: '{tid}'")
-            continue
-        xmake_by_id[tid] = entry
-
-        matrix_entry = targets_by_id.get(tid)
-        if not matrix_entry:
-            errors.append(f"[matrix] xmake.lua target '{tid}' is missing from targets/matrix.json")
-            continue
-
-        for field in XMAKE_MATRIX_SHARED_FIELDS:
-            if entry.get(field) != matrix_entry.get(field):
-                errors.append(
-                    f"[matrix] xmake.lua target '{tid}'.{field} ({entry.get(field)!r}) "
-                    f"!= targets/matrix.json ({matrix_entry.get(field)!r})"
-                )
-
-        if (entry.get("extra_defines") or []) != (matrix_entry.get("extra_defines") or []):
-            errors.append(
-                f"[matrix] xmake.lua target '{tid}'.extra_defines ({entry.get('extra_defines')!r}) "
-                f"!= targets/matrix.json ({matrix_entry.get('extra_defines')!r})"
-            )
-
-        if (entry.get("variants") or {}) != (matrix_entry.get("variants") or {}):
-            errors.append(
-                f"[matrix] xmake.lua target '{tid}'.variants != targets/matrix.json variants"
-            )
-
-    missing_in_xmake = sorted(set(targets_by_id.keys()) - set(xmake_by_id.keys()))
-    if missing_in_xmake:
-        errors.append(f"[matrix] targets/matrix.json target(s) missing from xmake.lua: {missing_in_xmake}")
-
-    return errors
+def check_no_game_variants() -> list[str]:
+    variants_dir = ROOT / "src" / "playback" / "game" / "variants"
+    if variants_dir.exists():
+        return [
+            "[game-variants] src/playback/game/variants/ is forbidden; "
+            "use unified compile-time SDK probing and TargetProfile bindings"
+        ]
+    return []
 
 
 def check_matrix_and_tooth() -> list[str]:
@@ -356,6 +160,12 @@ def check_matrix_and_tooth() -> list[str]:
         if not profile_rel or not (ROOT / profile_rel).is_file():
             errors.append(f"[matrix] target '{tid}' profile does not exist: '{profile_rel}'")
 
+        if "variants" in target:
+            errors.append(
+                f"[matrix] target '{tid}' must not define legacy 'variants'; "
+                "all SDK adaptation belongs in unified sources and TargetProfile"
+            )
+
         if target.get("tier") == "active":
             label = target.get("tooth_label", "")
             if "." in label:
@@ -391,8 +201,6 @@ def check_matrix_and_tooth() -> list[str]:
     if extra_labels:
         errors.append(f"[tooth] unexpected variant(s) not marked active in targets/matrix.json: {extra_labels}")
 
-    errors.extend(check_xmake_matrix_sync(matrix, seen_ids))
-    errors.extend(check_matrix_variants(targets))
     return errors
 
 
@@ -584,26 +392,6 @@ def parse_windows_only_files() -> tuple[list[str], list[str]]:
     return files, []
 
 
-def _collect_windows_only_variants() -> set[str]:
-    matrix_path = ROOT / "targets" / "matrix.json"
-    if not matrix_path.is_file():
-        return set()
-    try:
-        matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return set()
-    variant_oses: dict[str, set[str]] = {}
-    for target in matrix.get("targets", []):
-        os_name = target.get("os")
-        variants = target.get("variants")
-        if not isinstance(os_name, str) or not isinstance(variants, dict):
-            continue
-        for variant_path in variants.values():
-            if isinstance(variant_path, str) and variant_path.strip():
-                variant_oses.setdefault(variant_path, set()).add(os_name)
-    return {path for path, oses in variant_oses.items() if oses == {"windows"}}
-
-
 def check_windows_only_files() -> list[str]:
     windows_only_list, errors = parse_windows_only_files()
     if errors:
@@ -613,7 +401,7 @@ def check_windows_only_files() -> list[str]:
         if not (ROOT / rel_path).is_file():
             errors.append(f"[windows-only] xmake.lua lists missing file: '{rel_path}'")
 
-    windows_only_set = set(windows_only_list) | _collect_windows_only_variants()
+    windows_only_set = set(windows_only_list)
     windows_include_re = re.compile(r'^\s*#\s*include\s*[<"]Windows\.h[>"]', re.IGNORECASE)
     pp_directive_re = re.compile(r'^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$')
 
@@ -720,6 +508,7 @@ def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
     errors.extend(check_no_legacy_compat_macros())
+    errors.extend(check_no_game_variants())
     errors.extend(check_compat_api_header())
     errors.extend(check_host_port_discipline())
     errors.extend(check_game_service_discipline())

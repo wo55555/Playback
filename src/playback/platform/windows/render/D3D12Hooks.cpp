@@ -1,16 +1,18 @@
 #include "playback/platform/windows/render/D3D12Hooks.h"
 
 #include "playback/editor/graphics/CameraRenderHooks.h"
-#include "playback/platform/windows/render/ImGuiRenderer.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
+#include "playback/game/AdaptiveHook.h"
 #include "playback/game/field/FieldAccess.h"
-#include "playback/game/variants/bgfx/BgfxLifecycleVariant.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/render/ImGuiRenderer.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/profiles/TargetProfile.h"
+#include "playback/profiles/ActiveProfile.h"
 
 #include "ll/api/memory/Hook.h"
 
+#include "mc/external/bgfx/Context.h"
 #include "mc/external/bgfx/Frame.h"
 #include "mc/external/bgfx/RenderDraw.h"
 #include "mc/external/bgfx/RendererContextD3D11.h"
@@ -19,6 +21,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -403,27 +406,143 @@ LL_TYPE_INSTANCE_HOOK(
     if (!gRendererInitHookStopping.load(std::memory_order_acquire)) gImGuiRenderer.afterRendererReset();
 }
 
-constexpr game::variants::BgfxLifecycleCallbacks kBgfxLifecycleCallbacks{
-    .enterDetour = [] { gActiveRendererInitDetours.fetch_add(1, std::memory_order_acq_rel); },
-    .leaveDetour =
-        [] {
-            if (gActiveRendererInitDetours.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                gActiveRendererInitDetoursChanged.notify_all();
-            }
-        },
-    .isStopping   = [] { return gRendererInitHookStopping.load(std::memory_order_acquire); },
-    .onBeforeInit = [] { return hookD3D12(true); },
-    .onAfterInit =
-        [](bool clearD3D12Active) {
-            if (clearD3D12Active) {
-                gD3D12RendererActive.store(false, std::memory_order_release);
-            }
+template <typename T>
+concept HasD3D11InitShutdown = requires(T& ctx, bgfx::Init const& init) {
+    { ctx.init(init) } -> std::same_as<bool>;
+    { ctx.shutdown() } -> std::same_as<void>;
+};
+
+template <typename T = ::bgfx::d3d11::RendererContextD3D11>
+struct RendererD3D11ShutdownHook
+: game::MemberHookBase<RendererD3D11ShutdownHook<T>, T, ll::memory::HookPriority::Highest, void()> {
+    using Base = game::MemberHookBase<RendererD3D11ShutdownHook<T>, T, ll::memory::HookPriority::Highest, void()>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::shutdown; }
+
+    void detour() {
+        ActiveRendererInitDetour activeDetour;
+        if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset(true)) {
+            ports::logError("D3D11 shutdown: overlay GPU work did not drain");
+        }
+        this->origin();
+    }
+};
+
+template <typename T = ::bgfx::d3d11::RendererContextD3D11>
+struct RendererD3D11InitHook
+: game::MemberHookBase<RendererD3D11InitHook<T>, T, ll::memory::HookPriority::Highest, bool(bgfx::Init const&)> {
+    using Base =
+        game::MemberHookBase<RendererD3D11InitHook<T>, T, ll::memory::HookPriority::Highest, bool(bgfx::Init const&)>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::init; }
+
+    bool detour(bgfx::Init const& init) {
+        ActiveRendererInitDetour activeDetour;
+        if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !hookD3D12(true)) {
+            ports::logError("Unable to install replay ImGui timeline hooks before D3D11 renderer initialization");
+        }
+        bool const initialized = this->origin(init);
+        if (initialized) {
+            gD3D12RendererActive.store(false, std::memory_order_release);
             if (!gRendererInitHookStopping.load(std::memory_order_acquire)) {
                 gImGuiRenderer.afterRendererReset();
             }
-        },
-    .onBeforeShutdown = [] { return gImGuiRenderer.beforeRendererReset(true); },
+        }
+        return initialized;
+    }
 };
+
+template <typename T = ::bgfx::Context>
+struct BgfxInitFinalizeHook
+: game::MemberHookBase<BgfxInitFinalizeHook<T>, T, ll::memory::HookPriority::Highest, bool()> {
+    using Base = game::MemberHookBase<BgfxInitFinalizeHook<T>, T, ll::memory::HookPriority::Highest, bool()>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::_initFinalize; }
+
+    bool detour() {
+        ActiveRendererInitDetour activeDetour;
+        if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !hookD3D12(true)) {
+            ports::logError("Unable to install replay ImGui timeline hooks before BGFX renderer initialization");
+        }
+        bool const initialized = this->origin();
+        if (initialized && !gRendererInitHookStopping.load(std::memory_order_acquire)) {
+            gImGuiRenderer.afterRendererReset();
+        }
+        return initialized;
+    }
+};
+
+template <typename T = ::bgfx::Context>
+struct BgfxShutdownBeginDirectHook
+: game::MemberHookBase<BgfxShutdownBeginDirectHook<T>, T, ll::memory::HookPriority::Highest, void()> {
+    using Base = game::MemberHookBase<BgfxShutdownBeginDirectHook<T>, T, ll::memory::HookPriority::Highest, void()>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::_shutdownBegin; }
+
+    void detour() {
+        ActiveRendererInitDetour activeDetour;
+        if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset(true)) {
+            ports::logError("BGFX shutdown: overlay GPU work did not drain");
+        }
+        this->origin();
+    }
+};
+
+template <typename T = ::bgfx::Context>
+struct BgfxShutdownBeginSymbolHook
+: game::MemberHookBase<BgfxShutdownBeginSymbolHook<T>, T, ll::memory::HookPriority::Highest, void()> {
+    static uintptr_t identifier() noexcept {
+        return game::sym::resolveAddress(game::sym::keys::BgfxContextShutdownBegin);
+    }
+
+    void detour() {
+        ActiveRendererInitDetour activeDetour;
+        if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset(true)) {
+            ports::logError("BGFX shutdown: overlay GPU work did not drain");
+        }
+        this->origin();
+    }
+};
+
+template <typename D3D11T = ::bgfx::d3d11::RendererContextD3D11, typename ContextT = ::bgfx::Context>
+bool installBgfxLifecycleInitHook() {
+    if constexpr (HasD3D11InitShutdown<D3D11T>) {
+        return RendererD3D11InitHook<D3D11T>::hook() == 0;
+    } else {
+        return BgfxInitFinalizeHook<ContextT>::hook() == 0;
+    }
+}
+
+template <typename D3D11T = ::bgfx::d3d11::RendererContextD3D11, typename ContextT = ::bgfx::Context>
+bool uninstallBgfxLifecycleInitHook() {
+    if constexpr (HasD3D11InitShutdown<D3D11T>) {
+        return RendererD3D11InitHook<D3D11T>::unhook();
+    } else {
+        return BgfxInitFinalizeHook<ContextT>::unhook();
+    }
+}
+
+template <typename D3D11T = ::bgfx::d3d11::RendererContextD3D11, typename ContextT = ::bgfx::Context>
+bool installBgfxLifecycleShutdownHook() {
+    if constexpr (HasD3D11InitShutdown<D3D11T>) {
+        return RendererD3D11ShutdownHook<D3D11T>::hook() == 0;
+    } else if constexpr (profiles::kActiveProfile.hasSymbol(game::sym::keys::BgfxContextShutdownBegin)) {
+        return BgfxShutdownBeginSymbolHook<ContextT>::hook() == 0;
+    } else {
+        return BgfxShutdownBeginDirectHook<ContextT>::hook() == 0;
+    }
+}
+
+template <typename D3D11T = ::bgfx::d3d11::RendererContextD3D11, typename ContextT = ::bgfx::Context>
+bool uninstallBgfxLifecycleShutdownHook() {
+    if constexpr (HasD3D11InitShutdown<D3D11T>) {
+        return RendererD3D11ShutdownHook<D3D11T>::unhook();
+    } else if constexpr (profiles::kActiveProfile.hasSymbol(game::sym::keys::BgfxContextShutdownBegin)) {
+        return BgfxShutdownBeginSymbolHook<ContextT>::unhook();
+    } else {
+        return BgfxShutdownBeginDirectHook<ContextT>::unhook();
+    }
+}
 
 } // namespace
 
@@ -497,7 +616,6 @@ bool hookRendererInit(bool enable) {
     static bool      variantShutdownInstalled{};
 
     if (enable) {
-        game::variants::setBgfxLifecycleCallbacks(&kBgfxLifecycleCallbacks);
         std::vector<std::pair<bool*, bool (*)()>> installedInCall;
         auto rollbackCall = [&] {
             gRendererInitHookStopping.store(true, std::memory_order_release);
@@ -531,8 +649,8 @@ bool hookRendererInit(bool enable) {
         }
         if (!installHook(
                 variantInitInstalled,
-                &game::variants::installBgfxLifecycleInitHook,
-                &game::variants::uninstallBgfxLifecycleInitHook
+                [] { return installBgfxLifecycleInitHook(); },
+                [] { return uninstallBgfxLifecycleInitHook(); }
             )) {
             return false;
         }
@@ -573,8 +691,8 @@ bool hookRendererInit(bool enable) {
         }
         if (!installHook(
                 variantShutdownInstalled,
-                &game::variants::installBgfxLifecycleShutdownHook,
-                &game::variants::uninstallBgfxLifecycleShutdownHook
+                [] { return installBgfxLifecycleShutdownHook(); },
+                [] { return uninstallBgfxLifecycleShutdownHook(); }
             )) {
             return false;
         }
@@ -627,7 +745,7 @@ bool hookRendererInit(bool enable) {
         else return false;
     }
     if (variantShutdownInstalled) {
-        if (game::variants::uninstallBgfxLifecycleShutdownHook()) variantShutdownInstalled = false;
+        if (uninstallBgfxLifecycleShutdownHook()) variantShutdownInstalled = false;
         else return false;
     }
     if (shutdownInstalled) {
@@ -659,7 +777,7 @@ bool hookRendererInit(bool enable) {
         else return false;
     }
     if (variantInitInstalled) {
-        if (game::variants::uninstallBgfxLifecycleInitHook()) variantInitInstalled = false;
+        if (uninstallBgfxLifecycleInitHook()) variantInitInstalled = false;
         else return false;
     }
     if (initInstalled) {

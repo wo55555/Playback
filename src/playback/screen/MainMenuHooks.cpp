@@ -1,8 +1,9 @@
 ﻿#include "MainMenuHooks.h"
 
 #include "playback/editor/ReplayUI.h"
-#include "playback/game/variants/screen/ScreenHooksVariant.h"
+#include "playback/game/AdaptiveHook.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/profiles/ActiveProfile.h"
 #include "playback/replay/ReplaySession.h"
 
 #include "ll/api/memory/Hook.h"
@@ -38,7 +39,64 @@ void ensureEvents(MinecraftScreenController& ctrl) {
     });
 }
 
-void onStartMenuEvents(StartMenuScreenController& ctrl) { ensureEvents(ctrl); }
+template <typename T>
+concept HasStartMenuRegisterEventHandlers = requires(T& c) { c._registerEventHandlers(); };
+
+template <typename T>
+concept HasStartMenuOnCreation = requires(T& c) { c.$onCreation(); };
+
+template <typename T = ::StartMenuScreenController>
+struct StartMenuRegisterEventsHook
+: game::MemberHookBase<StartMenuRegisterEventsHook<T>, T, ll::memory::HookPriority::Normal, void()> {
+    using Base = game::MemberHookBase<StartMenuRegisterEventsHook<T>, T, ll::memory::HookPriority::Normal, void()>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::_registerEventHandlers; }
+
+    void detour() {
+        this->origin();
+        ensureEvents(*this);
+    }
+};
+
+// 26.40+ inlined _registerEventHandlers into StartMenuScreenController's constructor; hook $onCreation instead.
+template <typename T = ::StartMenuScreenController>
+struct StartMenuOnCreationHook
+: game::MemberHookBase<StartMenuOnCreationHook<T>, T, ll::memory::HookPriority::Normal, void()> {
+    using Base = game::MemberHookBase<StartMenuOnCreationHook<T>, T, ll::memory::HookPriority::Normal, void()>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::$onCreation; }
+
+    void detour() {
+        this->origin();
+        ensureEvents(*this);
+    }
+};
+
+template <typename T = ::StartMenuScreenController>
+bool installStartMenuEventsHook() {
+    if constexpr (profiles::kActiveProfile.osName != "windows") {
+        return true;
+    } else if constexpr (HasStartMenuRegisterEventHandlers<T>) {
+        return StartMenuRegisterEventsHook<T>::hook() == 0;
+    } else if constexpr (HasStartMenuOnCreation<T>) {
+        return StartMenuOnCreationHook<T>::hook() == 0;
+    } else {
+        return true;
+    }
+}
+
+template <typename T = ::StartMenuScreenController>
+bool uninstallStartMenuEventsHook() {
+    if constexpr (profiles::kActiveProfile.osName != "windows") {
+        return true;
+    } else if constexpr (HasStartMenuRegisterEventHandlers<T>) {
+        return StartMenuRegisterEventsHook<T>::unhook();
+    } else if constexpr (HasStartMenuOnCreation<T>) {
+        return StartMenuOnCreationHook<T>::unhook();
+    } else {
+        return true;
+    }
+}
 
 } // namespace
 
@@ -99,11 +157,9 @@ MenuHookSlot makeMenuSlot(char const* name) {
     static MenuHookSlot slots[] = {
         makeMenuSlot<MainMenuOpenHook>("MainMenuScreenController::$onOpen"),
         MenuHookSlot{
-            "StartMenuScreenController::events",
-            &game::variants::installStartMenuEventsHook,
-            &game::variants::uninstallStartMenuEventsHook,
-            false,
-        },
+                     "StartMenuScreenController::events", [] { return installStartMenuEventsHook(); },
+                     [] { return uninstallStartMenuEventsHook(); },
+                     false, },
         makeMenuSlot<StartMenuTickHook>("StartMenuScreenController::$tick"),
         makeMenuSlot<ScreenViewPointerLocationHook>("ScreenView::_handlePointerLocation"),
     };
@@ -115,7 +171,6 @@ MenuHookSlot makeMenuSlot(char const* name) {
         }
         if (hooked && allInstalled) return true;
 
-        game::variants::setStartMenuEventsCallback(&onStartMenuEvents);
         std::size_t const count = sizeof(slots) / sizeof(slots[0]);
         for (std::size_t i = 0; i < count; ++i) {
             if (slots[i].installed) continue;
@@ -126,7 +181,6 @@ MenuHookSlot makeMenuSlot(char const* name) {
                         slots[j].installed = false;
                     }
                 }
-                if (!slots[1].installed) game::variants::setStartMenuEventsCallback(nullptr);
                 hooked = false;
                 return false;
             }
@@ -141,7 +195,6 @@ MenuHookSlot makeMenuSlot(char const* name) {
         anyInstalled |= slot.installed;
     }
     if (!anyInstalled) {
-        game::variants::setStartMenuEventsCallback(nullptr);
         gEventControllers.clear();
         hooked = false;
         return true;
@@ -158,7 +211,6 @@ MenuHookSlot makeMenuSlot(char const* name) {
             }
         }
     }
-    if (!slots[1].installed) game::variants::setStartMenuEventsCallback(nullptr);
     if (!ok) return false;
     gEventControllers.clear();
     hooked = false;

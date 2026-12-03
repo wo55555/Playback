@@ -1,6 +1,5 @@
 #pragma once
 
-#include "playback/ports/OverlayBackend.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <cstdint>
@@ -98,28 +97,6 @@ struct DisplayMetrics {
         return (activeInput == ports::InputMode::MouseKeyboard && logicalWidthDp() >= 900.0f)
                  ? LayoutProfile::Desktop
                  : LayoutProfile::CompactTouch;
-    }
-
-    [[nodiscard]] static constexpr DisplayMetrics fromPort(
-        ports::DisplayMetrics const& portMetrics,
-        ports::InputMode             inputMode,
-        LayoutPreference             pref,
-        float                        scale = 1.0f
-    ) noexcept {
-        DisplayMetrics out{};
-        out.framebufferWidth  = static_cast<float>(portMetrics.width);
-        out.framebufferHeight = static_cast<float>(portMetrics.height);
-        out.dpiScale          = portMetrics.dpiScale >= 0.5f ? portMetrics.dpiScale : 1.0f;
-        out.userScale         = scale > 0.5f ? scale : 1.0f;
-        out.safeArea          = SafeAreaInsets{
-            portMetrics.safeInsetLeft,
-            portMetrics.safeInsetTop,
-            portMetrics.safeInsetRight,
-            portMetrics.safeInsetBottom,
-        };
-        out.activeInput = inputMode;
-        out.preference  = pref;
-        return out;
     }
 };
 

@@ -2,197 +2,40 @@ add_rules("mode.debug", "mode.release")
 
 add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
 
--- Keep in sync with targets/matrix.json (verified in on_load and scripts/check_arch.py).
-local playback_version = "0.4.1"
-local default_target_id = "win-x64-26.20"
-
-local target_list = {
-    {
-        id           = "win-x64-26.10",
-        os           = "windows",
-        arch         = "x64",
-        platform     = "win-x64",
-        mc_version   = "26.10",
-        mc_code      = 2610,
-        levilamina   = "26.10.*",
-        tooth_label  = "client_mc26_10",
-        tooth_ll_dep = "26.10.*",
-        asset_name   = "Playback-mc26.10-windows-x64.zip",
-        toolchain    = "msvc",
-        profile      = "src/playback/profiles/win_x64_2610.cpp",
-        variants     = {
-            weather_hook          = "src/playback/game/variants/weather/DimensionTickWeather.cpp",
-            rain_update_hook      = "src/playback/game/variants/rain/CalcRainState.cpp",
-            render_chunk_eviction = "src/playback/game/variants/render_chunk/Eviction2610.cpp",
-            bgfx_lifecycle        = "src/playback/game/variants/bgfx/D3D11InitShutdown.cpp",
-            attachable_abi        = "src/playback/game/variants/attachable/SixArgAttachable.cpp",
-            sound_hook            = "src/playback/game/variants/sound/Legacy7ArgSound.cpp",
-            chunk_hook            = "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp",
-            mc_sdk                = "src/playback/game/variants/sdk/McSdk2610.cpp",
-            hand_hooks            = "src/playback/game/variants/hand/HandHooksLegacy.cpp",
-            audio_hooks           = "src/playback/game/variants/audio/AudioHooksLegacy.cpp",
-            screen_hooks          = "src/playback/game/variants/screen/ScreenHooksLegacy.cpp",
-            client_hooks          = "src/playback/game/variants/client/ClientHooks2610.cpp",
-        },
-        tier         = "active",
-    },
-    {
-        id           = "win-x64-26.20",
-        os           = "windows",
-        arch         = "x64",
-        platform     = "win-x64",
-        mc_version   = "26.20",
-        mc_code      = 2620,
-        levilamina   = "26.20.*",
-        tooth_label  = "client_mc26_20",
-        tooth_ll_dep = "26.20.*",
-        asset_name   = "Playback-mc26.20-windows-x64.zip",
-        toolchain    = "clang-cl",
-        profile      = "src/playback/profiles/win_x64_2620.cpp",
-        variants     = {
-            weather_hook          = "src/playback/game/variants/weather/WeatherGetters.cpp",
-            rain_update_hook      = "src/playback/game/variants/rain/CalcRainState.cpp",
-            render_chunk_eviction = "src/playback/game/variants/render_chunk/Eviction2620.cpp",
-            bgfx_lifecycle        = "src/playback/game/variants/bgfx/D3D11InitShutdown.cpp",
-            attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
-            sound_hook            = "src/playback/game/variants/sound/Legacy8ArgSound.cpp",
-            chunk_hook            = "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp",
-            mc_sdk                = "src/playback/game/variants/sdk/McSdk2620.cpp",
-            hand_hooks            = "src/playback/game/variants/hand/HandHooksLegacy.cpp",
-            audio_hooks           = "src/playback/game/variants/audio/AudioHooksLegacy.cpp",
-            screen_hooks          = "src/playback/game/variants/screen/ScreenHooksLegacy.cpp",
-            client_hooks          = "src/playback/game/variants/client/ClientHooks2620.cpp",
-        },
-        tier         = "active",
-    },
-    {
-        id           = "win-x64-26.40",
-        os           = "windows",
-        arch         = "x64",
-        platform     = "win-x64",
-        mc_version   = "26.40",
-        mc_code      = 2640,
-        levilamina   = "26.40.*",
-        tooth_label  = "client_mc26_40",
-        tooth_ll_dep = "26.40.*",
-        asset_name   = "Playback-mc26.40-windows-x64.zip",
-        toolchain    = "clang-cl",
-        profile      = "src/playback/profiles/win_x64_2640.cpp",
-        variants     = {
-            weather_hook          = "src/playback/game/variants/weather/WeatherTickWithShouldSnow.cpp",
-            rain_update_hook      = "src/playback/game/variants/rain/DoRainUpdate.cpp",
-            render_chunk_eviction = "src/playback/game/variants/render_chunk/Eviction2640.cpp",
-            bgfx_lifecycle        = "src/playback/game/variants/bgfx/BgfxContextDirect.cpp",
-            attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
-            sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-            chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
-            mc_sdk                = "src/playback/game/variants/sdk/McSdk2640.cpp",
-            hand_hooks            = "src/playback/game/variants/hand/HandHooksModern.cpp",
-            audio_hooks           = "src/playback/game/variants/audio/AudioHooksModern.cpp",
-            screen_hooks          = "src/playback/game/variants/screen/ScreenHooks2640.cpp",
-            client_hooks          = "src/playback/game/variants/client/ClientHooks2640.cpp",
-        },
-        tier         = "active",
-    },
-    {
-        id            = "win-x64-26.50",
-        os            = "windows",
-        arch          = "x64",
-        platform      = "win-x64",
-        mc_version    = "26.50",
-        mc_code       = 2650,
-        levilamina    = "26.51.*",
-        tooth_label   = "client_mc26_50",
-        tooth_ll_dep  = "26.51.*",
-        asset_name    = "Playback-mc26.50-windows-x64.zip",
-        toolchain     = "clang-cl",
-        extra_defines = {"_HAS_CXX23=1"},
-        profile       = "src/playback/profiles/win_x64_2650.cpp",
-        variants      = {
-            weather_hook          = "src/playback/game/variants/weather/WeatherTickWithShouldSnow.cpp",
-            rain_update_hook      = "src/playback/game/variants/rain/DoRainUpdate.cpp",
-            render_chunk_eviction = "src/playback/game/variants/render_chunk/Eviction2650.cpp",
-            bgfx_lifecycle        = "src/playback/game/variants/bgfx/BgfxContextDirect.cpp",
-            attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
-            sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-            chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
-            mc_sdk                = "src/playback/game/variants/sdk/McSdk2650.cpp",
-            hand_hooks            = "src/playback/game/variants/hand/HandHooksModern.cpp",
-            audio_hooks           = "src/playback/game/variants/audio/AudioHooksModern.cpp",
-            screen_hooks          = "src/playback/game/variants/screen/ScreenHooks2650.cpp",
-            client_hooks          = "src/playback/game/variants/client/ClientHooks2640.cpp",
-        },
-        tier          = "active",
-    },
-    {
-        id           = "win-x64-26.60",
-        os           = "windows",
-        arch         = "x64",
-        platform     = "win-x64",
-        mc_version   = "26.60",
-        mc_code      = 2660,
-        levilamina   = "26.60.*",
-        tooth_label  = "client_mc26_60",
-        tooth_ll_dep = "26.60.*",
-        asset_name   = "Playback-mc26.60-windows-x64.zip",
-        toolchain    = "clang-cl",
-        profile      = "src/playback/profiles/win_x64_2660.cpp",
-        variants     = {
-            weather_hook          = "src/playback/game/variants/weather/WeatherTick.cpp",
-            rain_update_hook      = "src/playback/game/variants/rain/DoRainUpdate.cpp",
-            render_chunk_eviction = "src/playback/game/variants/render_chunk/Eviction2660.cpp",
-            bgfx_lifecycle        = "src/playback/game/variants/bgfx/BgfxContextSymbol.cpp",
-            attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
-            sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-            chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
-            mc_sdk                = "src/playback/game/variants/sdk/McSdk2660.cpp",
-            hand_hooks            = "src/playback/game/variants/hand/HandHooks2660.cpp",
-            audio_hooks           = "src/playback/game/variants/audio/AudioHooks2660.cpp",
-            screen_hooks          = "src/playback/game/variants/screen/ScreenHooks2660.cpp",
-            client_hooks          = "src/playback/game/variants/client/ClientHooks2660.cpp",
-        },
-        tier         = "active",
-    },
-    {
-        id           = "android-arm64-26.70",
-        os           = "android",
-        arch         = "arm64",
-        platform     = "android-arm64",
-        mc_version   = "26.70",
-        mc_code      = 2670,
-        levilamina   = "26.70.*",
-        tooth_label  = "client_android_mc26_70",
-        tooth_ll_dep = "26.70.*",
-        asset_name   = "Playback-mc26.70-android-arm64.zip",
-        toolchain    = "ndk",
-        profile      = "src/playback/profiles/android_arm64_2670.cpp",
-        variants     = {
-            weather_hook          = "src/playback/game/variants/weather/WeatherTick.cpp",
-            rain_update_hook      = "src/playback/game/variants/rain/DoRainUpdate.cpp",
-            render_chunk_eviction = "src/playback/game/variants/render_chunk/EvictionStub.cpp",
-            bgfx_lifecycle        = "src/playback/game/variants/bgfx/BgfxStub.cpp",
-            attachable_abi        = "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
-            sound_hook            = "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-            chunk_hook            = "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
-            mc_sdk                = "src/playback/game/variants/sdk/McSdk2670.cpp",
-            hand_hooks            = "src/playback/game/variants/hand/HandHooks2660.cpp",
-            audio_hooks           = "src/playback/game/variants/audio/AudioHooks2660.cpp",
-            screen_hooks          = "src/playback/game/variants/screen/ScreenHooksStub.cpp",
-            client_hooks          = "src/playback/game/variants/client/ClientHooks2660.cpp",
-        },
-        tier         = "experimental",
-    },
-}
-
-local targets_by_id = {}
-local target_ids = {}
-local active_targets = {}
-for _, entry in ipairs(target_list) do
-    targets_by_id[entry.id] = entry
-    table.insert(target_ids, entry.id)
-    if entry.tier == "active" then
-        table.insert(active_targets, entry)
+-- Load targets/matrix.json as the Single Source of Truth in script scope.
+local function load_matrix(io, os, path, json)
+    local matrix_path = path.join(os.projectdir(), "targets", "matrix.json")
+    local matrix = json.loadfile(matrix_path)
+    if not matrix then
+        os.raise("Unable to load targets/matrix.json from " .. matrix_path)
     end
+    local targets_by_id = {}
+    local active_targets = {}
+    for _, entry in ipairs(matrix.targets or {}) do
+        targets_by_id[entry.id] = entry
+        if entry.tier == "active" then
+            table.insert(active_targets, entry)
+        end
+    end
+    return matrix, targets_by_id, active_targets
+end
+
+local function resolve_active_target(io, os, path, json, config)
+    local matrix, targets_by_id, active_targets = load_matrix(io, os, path, json)
+    local selected_id = config.get("target_id")
+    if not selected_id or selected_id == "" then
+        local mc_shorthand = config.get("mc")
+        if mc_shorthand and mc_shorthand ~= "" then
+            selected_id = "win-x64-" .. mc_shorthand
+        else
+            selected_id = matrix.default_pr_target
+        end
+    end
+    local entry = targets_by_id[selected_id]
+    if not entry then
+        os.raise("Unknown Playback target_id: " .. tostring(selected_id))
+    end
+    return matrix, entry, active_targets
 end
 
 package("playback-ffmpeg")
@@ -233,10 +76,9 @@ option("target_type")
 option_end()
 
 option("target_id")
-    set_default(default_target_id)
+    set_default("")
     set_showmenu(true)
     set_description("Target platform and Minecraft version id from targets/matrix.json")
-    set_values(table.unpack(target_ids))
 option_end()
 
 option("mc")
@@ -245,92 +87,85 @@ option("mc")
     set_description("Optional shorthand Minecraft release line (e.g. 26.20, 26.60)")
 option_end()
 
-local selected_target_id = get_config("target_id") or default_target_id
-local mc_shorthand = get_config("mc")
-if mc_shorthand and mc_shorthand ~= "" and selected_target_id == default_target_id then
-    local candidate = "win-x64-" .. mc_shorthand
-    if targets_by_id[candidate] then
-        selected_target_id = candidate
+local function resolve_mod_version(os, playback_version, active_target)
+    local version_override = os.getenv("PLAYBACK_VERSION")
+    local raw = (version_override and version_override:match("%S")) and version_override or playback_version
+    raw = raw:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^v", "")
+    local major, minor, patch, suffix = raw:match("^(%d+)%.(%d+)%.(%d+)(.*)$")
+    if not major then
+        return playback_version .. "-mc" .. active_target.mc_version
     end
+    local base = major .. "." .. minor .. "." .. patch .. (suffix or "")
+    if not base:find("-mc", 1, true) then
+        return base .. "-mc" .. active_target.mc_version
+    end
+    return base
 end
 
-local active_target = targets_by_id[selected_target_id]
-if not active_target then
-    raise("Unknown Playback target_id: " .. tostring(selected_target_id))
-end
+-- Resolves targets/matrix.json during `xmake f` before package resolution and target loading.
+option("playback_target")
+    set_showmenu(false)
+    add_deps("target_id", "mc")
+    on_check(function (option)
+        import("core.base.json")
+        import("core.project.config")
+        local matrix, entry = resolve_active_target(io, os, path, json, config)
+        option:set_value(entry.id)
+        config.set("_pb_target_id", entry.id, {force = true})
+        config.set("_pb_os", entry.os, {force = true})
+        config.set("_pb_levilamina", entry.levilamina, {force = true})
+        config.set("_pb_toolchain", entry.toolchain, {force = true})
+        config.set("_pb_mod_version", resolve_mod_version(os, matrix.version, entry), {force = true})
+    end)
+option_end()
 
-add_requires("levilamina " .. active_target.levilamina, {configs = {target_type = get_config("target_type")}})
-add_requires("levibuildscript")
+local pb_os         = get_config("_pb_os")
+local pb_levilamina = get_config("_pb_levilamina")
+local pb_toolchain  = get_config("_pb_toolchain")
 
-add_requires("stduuid")
-add_requires("xxhash")
-add_requires("openssl")
-add_requires("libzip")
-add_requires("stb 2025.03.14")
-if active_target.os == "android" then
-    add_requires("imgui v1.92.7", {configs = {opengl3 = true}})
-else
-    add_requires("imgui v1.92.7", {configs = {dx11 = true, dx12 = true}})
-end
--- Android uses AMediaCodec/AMediaMuxer via IMediaBackend rather than desktop ffmpeg.exe.
-if active_target.os == "windows" then
-    add_requires("playback-ffmpeg 7.1", {
-        configs = {
-            shared = false,
-            gpl = true,
-            ffmpeg = true,
-            ffprobe = false,
-            ffplay = false,
-            libx264 = true,
-        }
-    })
+if pb_levilamina and pb_levilamina ~= "" then
+    add_requires("levilamina " .. pb_levilamina, {configs = {target_type = get_config("target_type")}})
+    add_requires("levibuildscript")
+
+    add_requires("stduuid")
+    add_requires("xxhash")
+    add_requires("openssl")
+    add_requires("libzip")
+    add_requires("stb 2025.03.14")
+    if pb_os == "android" then
+        add_requires("imgui v1.92.7", {configs = {opengl3 = true}})
+    else
+        add_requires("imgui v1.92.7", {configs = {dx11 = true, dx12 = true}})
+    end
+    -- Android builds do not bundle desktop ffmpeg.exe.
+    if pb_os == "windows" then
+        add_requires("playback-ffmpeg 7.1", {
+            configs = {
+                shared = false,
+                gpl = true,
+                ffmpeg = true,
+                ffprobe = false,
+                ffplay = false,
+                libx264 = true,
+            }
+        })
+    end
 end
 
 if is_plat("windows") and not has_config("vs_runtime") then
     set_runtimes("MD")
 end
 
--- Verify targets/matrix.json and keep root multi-variant tooth.json in sync.
-local function sync_and_verify_manifests(io, os, path, json)
-    local matrix_file = path.join(os.projectdir(), "targets", "matrix.json")
-    local matrix_data = json.loadfile(matrix_file)
-    if not matrix_data then
-        os.raise("Unable to load targets/matrix.json")
+-- Verify target profile files exist and keep root multi-variant tooth.json in sync.
+local function sync_and_verify_manifests(io, os, path, json, matrix, active_targets)
+    local playback_version = matrix.version
+    if not playback_version then
+        os.raise("targets/matrix.json missing version")
     end
-    if matrix_data.version ~= playback_version then
-        os.raise("xmake.lua playback_version (" .. playback_version .. ") != targets/matrix.json (" .. tostring(matrix_data.version) .. ")")
-    end
-    if matrix_data.default_pr_target ~= default_target_id then
-        os.raise("xmake.lua default_target_id (" .. default_target_id .. ") != targets/matrix.json (" .. tostring(matrix_data.default_pr_target) .. ")")
-    end
-    local json_by_id = {}
-    for _, entry in ipairs(matrix_data.targets or {}) do
-        json_by_id[entry.id] = entry
-    end
-    for _, entry in ipairs(target_list) do
-        local other = json_by_id[entry.id]
-        if not other then
-            os.raise("targets/matrix.json is missing target: " .. entry.id)
-        end
-        for _, field in ipairs({"os", "arch", "platform", "mc_version", "mc_code", "levilamina", "tooth_label", "tooth_ll_dep", "asset_name", "toolchain", "profile", "tier"}) do
-            if other[field] ~= entry[field] then
-                os.raise("targets/matrix.json mismatch for " .. entry.id .. "." .. field)
-            end
-        end
-        local other_variants = other.variants or {}
-        for k, v in pairs(entry.variants or {}) do
-            if other_variants[k] ~= v then
-                os.raise("targets/matrix.json mismatch for " .. entry.id .. ".variants." .. k)
-            end
-            local variant_file = path.join(os.projectdir(), v)
-            if not os.isfile(variant_file) then
-                os.raise("Missing variant file for " .. entry.id .. ".variants." .. k .. ": " .. v)
-            end
-        end
-        for k, v in pairs(other_variants) do
-            if not entry.variants or entry.variants[k] ~= v then
-                os.raise("targets/matrix.json unexpected variant for " .. entry.id .. ".variants." .. k)
-            end
+    for _, entry in ipairs(matrix.targets or {}) do
+        local profile_file = path.join(os.projectdir(), entry.profile)
+        if not os.isfile(profile_file) then
+            os.raise("Missing profile header for " .. entry.id .. ": " .. entry.profile)
         end
     end
 
@@ -363,33 +198,13 @@ local function sync_and_verify_manifests(io, os, path, json)
     end
 end
 
-local function resolve_mod_version(os)
-    local version_override = os.getenv("PLAYBACK_VERSION")
-    local raw = (version_override and version_override:match("%S")) and version_override or playback_version
-    raw = raw:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^v", "")
-    local major, minor, patch, suffix = raw:match("^(%d+)%.(%d+)%.(%d+)(.*)$")
-    if not major then
-        return playback_version .. "-mc" .. active_target.mc_version
-    end
-    local base = major .. "." .. minor .. "." .. patch .. (suffix or "")
-    if not base:find("-mc", 1, true) then
-        return base .. "-mc" .. active_target.mc_version
-    end
-    return base
-end
-
 local function apply_common_target_flags()
     set_languages("c++20")
-    add_defines(
-        'PLAYBACK_TARGET_ID="' .. active_target.id .. '"',
-        'PLAYBACK_MC_VERSION="' .. active_target.mc_version .. '"',
-        "PLAYBACK_MC_CODE=" .. tostring(active_target.mc_code)
-    )
     if is_plat("windows") then
         add_defines("NOMINMAX", "UNICODE", "PLAYBACK_PLATFORM_WINDOWS=1")
         set_exceptions("none") -- To avoid conflicts with /EHa.
         add_cxflags("/EHa", "/utf-8", "/W4", "/w44265", "/w44289", "/w44296", "/w45263", "/w44738", "/w45204")
-        if active_target.toolchain == "clang-cl" then
+        if pb_toolchain == "clang-cl" then
             add_cxflags(
                 "/EHs",
                 "-Wno-microsoft-cast",
@@ -405,15 +220,24 @@ local function apply_common_target_flags()
             )
             add_defines("_USE_STD_VECTOR_ALGORITHMS=0")
             set_toolchains("clang-cl")
-        else
+        elseif pb_toolchain == "msvc" then
             set_toolchains("msvc")
         end
     elseif is_plat("android") then
         add_defines("PLAYBACK_PLATFORM_ANDROID=1")
         add_cxflags("-Wall", "-Wextra", "-Wno-unused-parameter", "-fPIC")
     end
+end
+
+local function apply_matrix_defines(target, active_target)
+    local active_profile_header = active_target.profile:gsub("^src/", "")
+    target:add("defines",
+        'PLAYBACK_TARGET_ID="' .. active_target.id .. '"',
+        'PLAYBACK_MC_VERSION="' .. active_target.mc_version .. '"',
+        'PLAYBACK_ACTIVE_PROFILE_HEADER="' .. active_profile_header .. '"'
+    )
     for _, def in ipairs(active_target.extra_defines or {}) do
-        add_defines(def)
+        target:add("defines", def)
     end
 end
 
@@ -425,6 +249,7 @@ local playback_core_files = {
     "src/playback/core/ui/SettingsSchema.cpp",
     "src/playback/integration/ModDataRegistry.cpp",
     "src/playback/ports/PlatformHost.cpp",
+    "src/playback/profiles/ActiveProfile.cpp",
     "src/playback/utils/PathUtils.cpp",
     "src/playback/keyframe/CameraKeyframeChange.cpp",
     "src/playback/keyframe/CameraKeyframeHandler.cpp",
@@ -455,8 +280,7 @@ local playback_core_files = {
     "src/playback/state/editing/commands/WeatherCommands.cpp",
 }
 
-local function add_nlohmann_json_headers(target)
-    import("core.project.project")
+local function add_nlohmann_json_headers(target, project)
     local ll_pkg = project.required_package("levilamina")
     if ll_pkg then
         for _, dir in ipairs(ll_pkg:get("sysincludedirs") or {}) do
@@ -472,12 +296,21 @@ target("playback_core")
     set_kind("static")
     apply_common_target_flags()
     add_includedirs("include", "src", {public = true})
-    on_load(add_nlohmann_json_headers)
     add_files(table.unpack(playback_core_files))
-    add_files(active_target.profile)
+    on_load(function (target)
+        import("core.base.json")
+        import("core.project.config")
+        import("core.project.project")
+        local _, active_target = resolve_active_target(io, os, path, json, config)
+        apply_matrix_defines(target, active_target)
+        add_nlohmann_json_headers(target, project)
+    end)
 
 target("playback")
     add_rules("@levibuildscript/linkrule")
+    add_rules("@levibuildscript/modpacker", {
+        modVersion = get_config("_pb_mod_version") or ""
+    })
     add_deps("playback_core")
     apply_common_target_flags()
     add_packages("levilamina")
@@ -497,22 +330,9 @@ target("playback")
         add_defines("DEBUG")
     end
     add_headerfiles("include/**.h", "src/**.h")
-    add_files("src/**.cpp|playback/game/variants/**.cpp")
+    add_files("src/**.cpp")
     remove_files(table.unpack(playback_core_files))
-    remove_files("src/playback/profiles/*.cpp")
-    if active_target.variants then
-        local variant_keys = {}
-        for k, _ in pairs(active_target.variants) do
-            table.insert(variant_keys, k)
-        end
-        table.sort(variant_keys)
-        for _, k in ipairs(variant_keys) do
-            add_files(active_target.variants[k])
-        end
-    end
-    if active_target.os == "windows" then
-        remove_files("src/playback/platform/android/**.cpp")
-    elseif active_target.os == "android" then
+    if pb_os == "android" then
         remove_files("src/playback/platform/windows/**.cpp")
         -- Windows-only D3D/Win32 hook and desktop FFmpeg/media TUs; replaced by
         -- src/playback/platform/android/ + cross-platform abstractions in Phase 4 implementation.
@@ -528,19 +348,25 @@ target("playback")
             "src/playback/editor/input/KeyMap.cpp",
         }
         remove_files(table.unpack(windows_only_files))
+    else
+        remove_files("src/playback/platform/android/**.cpp")
     end
     add_includedirs("include", "src")
     set_symbols("debug")
     on_load(function (target)
         import("core.base.json")
-        sync_and_verify_manifests(io, os, path, json)
-        target:add("rules", "@levibuildscript/modpacker", {
-            modVersion = resolve_mod_version(os),
-        })
+        import("core.project.config")
+        local matrix, active_target, active_targets = resolve_active_target(io, os, path, json, config)
+        sync_and_verify_manifests(io, os, path, json, matrix, active_targets)
+        apply_matrix_defines(target, active_target)
     end)
     after_build(function (target)
         import("utils.archive")
+        import("core.base.json")
+        import("core.project.config")
         import("core.project.project")
+
+        local _, active_target = resolve_active_target(io, os, path, json, config)
 
         local output_dir = path.join(os.projectdir(), "bin", target:name())
         os.mkdir(output_dir)
@@ -600,7 +426,6 @@ target("playback")
         end
 
         if active_target.os == "windows" then
-            import("core.project.config")
             import("lib.detect.find_tool")
             local script_path  = path.join(os.projectdir(), "scripts", "check_symbols.py")
             local buildir      = path.absolute(config.builddir())
@@ -633,3 +458,9 @@ target("editor-unit-tests")
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/TimeOfDayTests.cpp"
     )
+    on_load(function (target)
+        import("core.base.json")
+        import("core.project.config")
+        local _, active_target = resolve_active_target(io, os, path, json, config)
+        apply_matrix_defines(target, active_target)
+    end)

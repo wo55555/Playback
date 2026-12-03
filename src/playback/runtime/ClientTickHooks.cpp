@@ -8,8 +8,8 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
+#include "playback/game/AdaptiveHook.h"
 #include "playback/game/compat/ClientLevelCompat.h"
-#include "playback/game/variants/client/ClientHooksVariant.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/record/Recorder.h"
@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -205,6 +206,51 @@ void beforeClientUpdate() {
     exporting::grantPendingOfflineReplayTick();
 }
 
+template <typename T>
+concept Has2ArgClientUpdate = requires(T& client, bool isInitFinished, bool allowGameUpdate) {
+    { client.$update(isInitFinished, allowGameUpdate) } -> std::same_as<bool>;
+};
+
+template <typename T = ::ClientInstance>
+struct PlaybackClientUpdate1ArgHook
+: game::MemberHookBase<PlaybackClientUpdate1ArgHook<T>, T, ll::memory::HookPriority::Normal, bool(bool)> {
+    using Base = game::MemberHookBase<PlaybackClientUpdate1ArgHook<T>, T, ll::memory::HookPriority::Normal, bool(bool)>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::$update; }
+
+    bool detour(bool isInitFinished) {
+        beforeClientUpdate();
+        auto const result = this->origin(isInitFinished);
+        finishClientUpdate(*this, isInitFinished);
+        return result;
+    }
+};
+
+template <typename T = ::ClientInstance>
+struct PlaybackClientUpdate2ArgHook
+: game::MemberHookBase<PlaybackClientUpdate2ArgHook<T>, T, ll::memory::HookPriority::Normal, bool(bool, bool)> {
+    using Base =
+        game::MemberHookBase<PlaybackClientUpdate2ArgHook<T>, T, ll::memory::HookPriority::Normal, bool(bool, bool)>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::$update; }
+
+    bool detour(bool isInitFinished, bool allowGameUpdate) {
+        beforeClientUpdate();
+        auto const result = this->origin(isInitFinished, allowGameUpdate);
+        finishClientUpdate(*this, isInitFinished);
+        return result;
+    }
+};
+
+template <typename T = ::ClientInstance>
+bool hookClientUpdate(bool enable) {
+    if constexpr (Has2ArgClientUpdate<T>) {
+        return enable ? PlaybackClientUpdate2ArgHook<T>::hook() == 0 : PlaybackClientUpdate2ArgHook<T>::unhook();
+    } else {
+        return enable ? PlaybackClientUpdate1ArgHook<T>::hook() == 0 : PlaybackClientUpdate1ArgHook<T>::unhook();
+    }
+}
+
 LL_TYPE_INSTANCE_HOOK(
     PlaybackClientLevelTickHook,
     ll::memory::HookPriority::High,
@@ -268,11 +314,7 @@ bool hookClientTick(bool enable) {
     auto allInstalled  = [&] { return state.update && state.levelTick && state.serverSubTick; };
     auto noneInstalled = [&] { return !state.update && !state.levelTick && !state.serverSubTick; };
     auto installAll    = [&] {
-        game::variants::setClientUpdateCallbacks({
-            &beforeClientUpdate,
-            &finishClientUpdate,
-        });
-        if (!state.update) state.update = game::variants::hookClientUpdate(true);
+        if (!state.update) state.update = hookClientUpdate(true);
         if (!state.update) return false;
         if (!state.levelTick) state.levelTick = PlaybackClientLevelTickHook::hook() == 0;
         if (!state.levelTick) return false;
@@ -282,8 +324,7 @@ bool hookClientTick(bool enable) {
     auto removeAll = [&] {
         if (state.serverSubTick && PlaybackServerLevelSubTickHook::unhook()) state.serverSubTick = false;
         if (state.levelTick && PlaybackClientLevelTickHook::unhook()) state.levelTick = false;
-        if (state.update && game::variants::hookClientUpdate(false)) state.update = false;
-        if (!state.update) game::variants::setClientUpdateCallbacks({});
+        if (state.update && hookClientUpdate(false)) state.update = false;
         return noneInstalled();
     };
 

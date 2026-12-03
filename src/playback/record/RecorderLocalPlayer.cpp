@@ -56,6 +56,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -63,6 +64,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -109,22 +111,29 @@ std::shared_ptr<Packet> makeHudAttributePacket(Player& player, ActorRuntimeID ru
         handle.mAttributeID = attribute->mIDValue;
         handles.push_back(handle);
     }
+    auto const zeroTick = []() noexcept {
+        static_assert(sizeof(PlayerInputTick) == sizeof(uint64_t));
+        return std::bit_cast<PlayerInputTick>(uint64_t{0});
+    };
 #if __has_include("mc/network/packet/UpdateAttributesPacketPayload.h")
     // The payload is a prvalue so it initializes the by-value parameter in place; AttributeModifier has no exported
     // copy constructor, so make_shared's forwarding copy would not link.
     return std::shared_ptr<UpdateAttributesPacket>(new UpdateAttributesPacket(
-        UpdateAttributesPacketPayload(runtimeId, *player.getAttributes(), handles, PlayerInputTick{})
+        UpdateAttributesPacketPayload(runtimeId, *player.getAttributes(), handles, zeroTick())
     ));
 #else
-    return std::make_shared<UpdateAttributesPacket>(runtimeId, *player.getAttributes(), handles, PlayerInputTick{});
+    return std::make_shared<UpdateAttributesPacket>(runtimeId, *player.getAttributes(), handles, zeroTick());
 #endif
 }
 
 std::shared_ptr<Packet> makeHudGameTypePacket(Player& player, ActorUniqueID target) {
-    auto packet             = std::make_shared<UpdatePlayerGameTypePacket>();
+    auto packet = std::static_pointer_cast<UpdatePlayerGameTypePacket>(
+        MinecraftPackets::createPacket(MinecraftPacketIds::UpdatePlayerGameType)
+    );
+    if (!packet) throw std::runtime_error("Unable to create an UpdatePlayerGameType packet");
     packet->mPlayerGameType = player.getPlayerGameType();
     packet->mTargetPlayer   = target;
-    packet->mTick           = PlayerInputTick{};
+    packet->mTick->mValue   = 0;
     return packet;
 }
 

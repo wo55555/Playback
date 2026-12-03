@@ -72,3 +72,21 @@ template <class Fn>
 }
 
 } // namespace playback::game::sym
+
+namespace playback::game::sig {
+
+// Stable byte-signature keys resolved against the active TargetProfile.
+namespace keys {
+
+inline constexpr std::string_view RenderChunkResetIndices          = "mc.render_chunk.reset_indices";
+inline constexpr std::string_view RenderChunkClearMeshData         = "mc.render_chunk.clear_mesh_data";
+inline constexpr std::string_view RenderChunkPromoteSortedGeometry = "mc.render_chunk.promote_sorted_geometry";
+inline constexpr std::string_view RenderChunkGetInstancedAtShared  = "mc.render_chunk.get_instanced_at_shared";
+inline constexpr std::string_view SubChunkReset                    = "mc.sub_chunk.reset";
+
+} // namespace keys
+
+// Returns the byte signature pattern bound for `key` in activeTargetProfile(), or empty if unbound.
+[[nodiscard]] std::string_view signaturePattern(std::string_view key) noexcept;
+
+} // namespace playback::game::sig

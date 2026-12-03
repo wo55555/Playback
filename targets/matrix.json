@@ -15,21 +15,7 @@
       "asset_name": "Playback-mc26.10-windows-x64.zip",
       "toolchain": "msvc",
       "ci_runner": "windows-2022",
-      "profile": "src/playback/profiles/win_x64_2610.cpp",
-      "variants": {
-        "weather_hook": "src/playback/game/variants/weather/DimensionTickWeather.cpp",
-        "rain_update_hook": "src/playback/game/variants/rain/CalcRainState.cpp",
-        "render_chunk_eviction": "src/playback/game/variants/render_chunk/Eviction2610.cpp",
-        "bgfx_lifecycle": "src/playback/game/variants/bgfx/D3D11InitShutdown.cpp",
-        "attachable_abi": "src/playback/game/variants/attachable/SixArgAttachable.cpp",
-        "sound_hook": "src/playback/game/variants/sound/Legacy7ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp",
-        "mc_sdk": "src/playback/game/variants/sdk/McSdk2610.cpp",
-        "hand_hooks": "src/playback/game/variants/hand/HandHooksLegacy.cpp",
-        "audio_hooks": "src/playback/game/variants/audio/AudioHooksLegacy.cpp",
-        "screen_hooks": "src/playback/game/variants/screen/ScreenHooksLegacy.cpp",
-        "client_hooks": "src/playback/game/variants/client/ClientHooks2610.cpp"
-      },
+      "profile": "src/playback/profiles/targets/win_x64_2610.h",
       "tier": "active"
     },
     {
@@ -45,21 +31,7 @@
       "asset_name": "Playback-mc26.20-windows-x64.zip",
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",
-      "profile": "src/playback/profiles/win_x64_2620.cpp",
-      "variants": {
-        "weather_hook": "src/playback/game/variants/weather/WeatherGetters.cpp",
-        "rain_update_hook": "src/playback/game/variants/rain/CalcRainState.cpp",
-        "render_chunk_eviction": "src/playback/game/variants/render_chunk/Eviction2620.cpp",
-        "bgfx_lifecycle": "src/playback/game/variants/bgfx/D3D11InitShutdown.cpp",
-        "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
-        "sound_hook": "src/playback/game/variants/sound/Legacy8ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/ClientOnChunkHandled.cpp",
-        "mc_sdk": "src/playback/game/variants/sdk/McSdk2620.cpp",
-        "hand_hooks": "src/playback/game/variants/hand/HandHooksLegacy.cpp",
-        "audio_hooks": "src/playback/game/variants/audio/AudioHooksLegacy.cpp",
-        "screen_hooks": "src/playback/game/variants/screen/ScreenHooksLegacy.cpp",
-        "client_hooks": "src/playback/game/variants/client/ClientHooks2620.cpp"
-      },
+      "profile": "src/playback/profiles/targets/win_x64_2620.h",
       "tier": "active"
     },
     {
@@ -75,21 +47,7 @@
       "asset_name": "Playback-mc26.40-windows-x64.zip",
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",
-      "profile": "src/playback/profiles/win_x64_2640.cpp",
-      "variants": {
-        "weather_hook": "src/playback/game/variants/weather/WeatherTickWithShouldSnow.cpp",
-        "rain_update_hook": "src/playback/game/variants/rain/DoRainUpdate.cpp",
-        "render_chunk_eviction": "src/playback/game/variants/render_chunk/Eviction2640.cpp",
-        "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxContextDirect.cpp",
-        "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
-        "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
-        "mc_sdk": "src/playback/game/variants/sdk/McSdk2640.cpp",
-        "hand_hooks": "src/playback/game/variants/hand/HandHooksModern.cpp",
-        "audio_hooks": "src/playback/game/variants/audio/AudioHooksModern.cpp",
-        "screen_hooks": "src/playback/game/variants/screen/ScreenHooks2640.cpp",
-        "client_hooks": "src/playback/game/variants/client/ClientHooks2640.cpp"
-      },
+      "profile": "src/playback/profiles/targets/win_x64_2640.h",
       "tier": "active"
     },
     {
@@ -108,21 +66,7 @@
       "extra_defines": [
         "_HAS_CXX23=1"
       ],
-      "profile": "src/playback/profiles/win_x64_2650.cpp",
-      "variants": {
-        "weather_hook": "src/playback/game/variants/weather/WeatherTickWithShouldSnow.cpp",
-        "rain_update_hook": "src/playback/game/variants/rain/DoRainUpdate.cpp",
-        "render_chunk_eviction": "src/playback/game/variants/render_chunk/Eviction2650.cpp",
-        "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxContextDirect.cpp",
-        "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
-        "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
-        "mc_sdk": "src/playback/game/variants/sdk/McSdk2650.cpp",
-        "hand_hooks": "src/playback/game/variants/hand/HandHooksModern.cpp",
-        "audio_hooks": "src/playback/game/variants/audio/AudioHooksModern.cpp",
-        "screen_hooks": "src/playback/game/variants/screen/ScreenHooks2650.cpp",
-        "client_hooks": "src/playback/game/variants/client/ClientHooks2640.cpp"
-      },
+      "profile": "src/playback/profiles/targets/win_x64_2650.h",
       "tier": "active"
     },
     {
@@ -138,21 +82,7 @@
       "asset_name": "Playback-mc26.60-windows-x64.zip",
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",
-      "profile": "src/playback/profiles/win_x64_2660.cpp",
-      "variants": {
-        "weather_hook": "src/playback/game/variants/weather/WeatherTick.cpp",
-        "rain_update_hook": "src/playback/game/variants/rain/DoRainUpdate.cpp",
-        "render_chunk_eviction": "src/playback/game/variants/render_chunk/Eviction2660.cpp",
-        "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxContextSymbol.cpp",
-        "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
-        "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
-        "mc_sdk": "src/playback/game/variants/sdk/McSdk2660.cpp",
-        "hand_hooks": "src/playback/game/variants/hand/HandHooks2660.cpp",
-        "audio_hooks": "src/playback/game/variants/audio/AudioHooks2660.cpp",
-        "screen_hooks": "src/playback/game/variants/screen/ScreenHooks2660.cpp",
-        "client_hooks": "src/playback/game/variants/client/ClientHooks2660.cpp"
-      },
+      "profile": "src/playback/profiles/targets/win_x64_2660.h",
       "tier": "active"
     },
     {
@@ -168,21 +98,7 @@
       "asset_name": "Playback-mc26.70-android-arm64.zip",
       "toolchain": "ndk",
       "ci_runner": "ubuntu-latest",
-      "profile": "src/playback/profiles/android_arm64_2670.cpp",
-      "variants": {
-        "weather_hook": "src/playback/game/variants/weather/WeatherTick.cpp",
-        "rain_update_hook": "src/playback/game/variants/rain/DoRainUpdate.cpp",
-        "render_chunk_eviction": "src/playback/game/variants/render_chunk/EvictionStub.cpp",
-        "bgfx_lifecycle": "src/playback/game/variants/bgfx/BgfxStub.cpp",
-        "attachable_abi": "src/playback/game/variants/attachable/SevenArgAttachable.cpp",
-        "sound_hook": "src/playback/game/variants/sound/EventId8ArgSound.cpp",
-        "chunk_hook": "src/playback/game/variants/chunk/DimensionOnChunkLoaded.cpp",
-        "mc_sdk": "src/playback/game/variants/sdk/McSdk2670.cpp",
-        "hand_hooks": "src/playback/game/variants/hand/HandHooks2660.cpp",
-        "audio_hooks": "src/playback/game/variants/audio/AudioHooks2660.cpp",
-        "screen_hooks": "src/playback/game/variants/screen/ScreenHooksStub.cpp",
-        "client_hooks": "src/playback/game/variants/client/ClientHooks2660.cpp"
-      },
+      "profile": "src/playback/profiles/targets/android_arm64_2670.h",
       "tier": "experimental"
     }
   ]

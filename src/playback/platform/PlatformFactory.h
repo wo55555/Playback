@@ -1,8 +1,5 @@
 #pragma once
 
-#include "playback/ports/GameChrome.h"
-#include "playback/ports/MediaBackend.h"
-#include "playback/ports/OverlayBackend.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <memory>
@@ -14,10 +11,7 @@ class Playback;
 namespace playback::platform {
 
 struct PlatformBundle {
-    std::unique_ptr<ports::IPlatformHost>   host;
-    std::unique_ptr<ports::IOverlayBackend> overlay;
-    std::unique_ptr<ports::IMediaBackend>   media;
-    std::unique_ptr<ports::IGameChrome>     chrome;
+    std::unique_ptr<ports::IPlatformHost> host;
 };
 
 [[nodiscard]] PlatformBundle createPlatformBundle(Playback& owner);

@@ -3,8 +3,9 @@
 #include "playback/Playback.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"
-#include "playback/game/variants/screen/ScreenHooksVariant.h"
+#include "playback/game/AdaptiveHook.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/profiles/ActiveProfile.h"
 #include "playback/record/Recorder.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/screen/RecordDialogs.h"
@@ -26,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace playback::screen {
 
@@ -201,11 +203,145 @@ void registerHudIndicator(HudScreenController& ctrl) {
     ctrl.bindString(StringHash("#playback_record_time_text"), [] { return formatRecordedTime(); }, [] { return true; });
 }
 
-void onPauseRegisterEvents(PauseScreenController& ctrl) { registerPauseControls(ctrl); }
+[[maybe_unused]] void onPauseRegisterEvents(PauseScreenController& ctrl) { registerPauseControls(ctrl); }
 
-void onHudRegisterEvents(HudScreenController& ctrl) {
+[[maybe_unused]] void onHudRegisterEvents(HudScreenController& ctrl) {
     registerHudIndicator(ctrl);
     gLastHudSignature = -1;
+}
+
+template <typename T>
+concept HasPauseRegisterEventHandlers = requires(T& c) { c._registerEventHandlers(); };
+
+template <typename T>
+concept HasPauseCtor = requires(T& c, std::shared_ptr<PauseScreenModel> model, bool overlaySocialDrawerOnce) {
+    c.$ctor(std::move(model), overlaySocialDrawerOnce);
+};
+
+template <typename T>
+concept HasHudRegisterEventHandlers = requires(T& c) { c._registerEventHandlers(); };
+
+template <typename T>
+concept HasHudCtor = requires(T& c, std::shared_ptr<ClientInstanceScreenModel> model) { c.$ctor(std::move(model)); };
+
+template <typename T = ::PauseScreenController>
+struct PauseRegisterEventsHook
+: game::MemberHookBase<PauseRegisterEventsHook<T>, T, ll::memory::HookPriority::Normal, void()> {
+    using Base = game::MemberHookBase<PauseRegisterEventsHook<T>, T, ll::memory::HookPriority::Normal, void()>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::_registerEventHandlers; }
+
+    void detour() {
+        this->origin();
+        onPauseRegisterEvents(*this);
+    }
+};
+
+template <typename T = ::PauseScreenController>
+struct PauseCtorHook : game::MemberHookBase<
+                           PauseCtorHook<T>,
+                           T,
+                           ll::memory::HookPriority::Normal,
+                           void*(std::shared_ptr<PauseScreenModel>, bool)> {
+    using Base = game::MemberHookBase<
+        PauseCtorHook<T>,
+        T,
+        ll::memory::HookPriority::Normal,
+        void*(std::shared_ptr<PauseScreenModel>, bool)>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::$ctor; }
+
+    void* detour(std::shared_ptr<PauseScreenModel> model, bool overlaySocialDrawerOnce) {
+        auto* result = this->origin(std::move(model), overlaySocialDrawerOnce);
+        onPauseRegisterEvents(*this);
+        return result;
+    }
+};
+
+template <typename T = ::HudScreenController>
+struct HudRegisterEventsHook
+: game::MemberHookBase<HudRegisterEventsHook<T>, T, ll::memory::HookPriority::Normal, void()> {
+    using Base = game::MemberHookBase<HudRegisterEventsHook<T>, T, ll::memory::HookPriority::Normal, void()>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::_registerEventHandlers; }
+
+    void detour() {
+        this->origin();
+        onHudRegisterEvents(*this);
+    }
+};
+
+template <typename T = ::HudScreenController>
+struct HudCtorHook : game::MemberHookBase<
+                         HudCtorHook<T>,
+                         T,
+                         ll::memory::HookPriority::Normal,
+                         void*(std::shared_ptr<ClientInstanceScreenModel>)> {
+    using Base = game::MemberHookBase<
+        HudCtorHook<T>,
+        T,
+        ll::memory::HookPriority::Normal,
+        void*(std::shared_ptr<ClientInstanceScreenModel>)>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::$ctor; }
+
+    void* detour(std::shared_ptr<ClientInstanceScreenModel> model) {
+        auto* result = this->origin(std::move(model));
+        onHudRegisterEvents(*this);
+        return result;
+    }
+};
+
+template <typename T = ::PauseScreenController>
+bool installPauseRegisterEventsHook() {
+    if constexpr (profiles::kActiveProfile.osName != "windows") {
+        return true;
+    } else if constexpr (HasPauseRegisterEventHandlers<T>) {
+        return PauseRegisterEventsHook<T>::hook() == 0;
+    } else if constexpr (HasPauseCtor<T>) {
+        return PauseCtorHook<T>::hook() == 0;
+    } else {
+        return true;
+    }
+}
+
+template <typename T = ::PauseScreenController>
+bool uninstallPauseRegisterEventsHook() {
+    if constexpr (profiles::kActiveProfile.osName != "windows") {
+        return true;
+    } else if constexpr (HasPauseRegisterEventHandlers<T>) {
+        return PauseRegisterEventsHook<T>::unhook();
+    } else if constexpr (HasPauseCtor<T>) {
+        return PauseCtorHook<T>::unhook();
+    } else {
+        return true;
+    }
+}
+
+template <typename T = ::HudScreenController>
+bool installHudRegisterEventsHook() {
+    if constexpr (profiles::kActiveProfile.osName != "windows") {
+        return true;
+    } else if constexpr (HasHudRegisterEventHandlers<T>) {
+        return HudRegisterEventsHook<T>::hook() == 0;
+    } else if constexpr (HasHudCtor<T>) {
+        return HudCtorHook<T>::hook() == 0;
+    } else {
+        return true;
+    }
+}
+
+template <typename T = ::HudScreenController>
+bool uninstallHudRegisterEventsHook() {
+    if constexpr (profiles::kActiveProfile.osName != "windows") {
+        return true;
+    } else if constexpr (HasHudRegisterEventHandlers<T>) {
+        return HudRegisterEventsHook<T>::unhook();
+    } else if constexpr (HasHudCtor<T>) {
+        return HudCtorHook<T>::unhook();
+    } else {
+        return true;
+    }
 }
 
 } // namespace
@@ -233,24 +369,16 @@ void hookRecordControls(bool enable) {
     static bool hudHooked   = false;
     static bool tickHooked  = false;
     if (enable) {
-        game::variants::setPauseRegisterEventsCallback(&onPauseRegisterEvents);
-        game::variants::setHudRegisterEventsCallback(&onHudRegisterEvents);
-        if (!pauseHooked) pauseHooked = game::variants::installPauseRegisterEventsHook();
-        if (!hudHooked) hudHooked = game::variants::installHudRegisterEventsHook();
+        if (!pauseHooked) pauseHooked = installPauseRegisterEventsHook();
+        if (!hudHooked) hudHooked = installHudRegisterEventsHook();
         if (!tickHooked) tickHooked = HudRecordIndicatorTickHook::hook() == 0;
-        if (!pauseHooked) {
-            game::variants::setPauseRegisterEventsCallback(nullptr);
-            ports::logWarn("Pause-menu recording controls are unavailable");
-        }
-        if (!hudHooked) game::variants::setHudRegisterEventsCallback(nullptr);
+        if (!pauseHooked) ports::logWarn("Pause-menu recording controls are unavailable");
         if (!hudHooked || !tickHooked) ports::logWarn("Recording indicator is unavailable");
         return;
     }
     if (tickHooked) tickHooked = !HudRecordIndicatorTickHook::unhook();
-    if (hudHooked) hudHooked = !game::variants::uninstallHudRegisterEventsHook();
-    if (pauseHooked) pauseHooked = !game::variants::uninstallPauseRegisterEventsHook();
-    if (!hudHooked) game::variants::setHudRegisterEventsCallback(nullptr);
-    if (!pauseHooked) game::variants::setPauseRegisterEventsCallback(nullptr);
+    if (hudHooked) hudHooked = !uninstallHudRegisterEventsHook();
+    if (pauseHooked) pauseHooked = !uninstallPauseRegisterEventsHook();
     gLastHudSignature = -1;
 }
 

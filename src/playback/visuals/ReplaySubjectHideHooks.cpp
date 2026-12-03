@@ -2,7 +2,7 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayFirstPersonHandHooks.h"
-#include "playback/game/variants/client/ClientHooksVariant.h"
+#include "playback/game/AdaptiveHook.h"
 #include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
@@ -26,6 +26,10 @@ bool shouldHideReplaySubject(Actor& entity) {
     return isReplayEntityHiddenInScope(entity) && !isReplayFirstPersonHandPass();
 }
 
+template <typename T>
+inline constexpr bool kHasRenderPosRot =
+    requires { static_cast<void (T::*)(BaseActorRenderContext&, Actor&, Vec3 const&, Vec2 const&, bool)>(&T::render); };
+
 LL_TYPE_INSTANCE_HOOK(
     SubjectHideRenderBasicHook,
     ll::memory::HookPriority::Lowest,
@@ -39,6 +43,22 @@ LL_TYPE_INSTANCE_HOOK(
     if (shouldHideReplaySubject(entity)) return;
     origin(context, entity, ignoreLighting);
 }
+
+template <typename T = ActorRenderDispatcher>
+struct SubjectHideRenderPosRotHook : game::MemberHookBase<
+                                         SubjectHideRenderPosRotHook<T>,
+                                         T,
+                                         ll::memory::HookPriority::Lowest,
+                                         void(BaseActorRenderContext&, Actor&, Vec3 const&, Vec2 const&, bool)> {
+    using Fn = void (T::*)(BaseActorRenderContext&, Actor&, Vec3 const&, Vec2 const&, bool);
+
+    static Fn identifier() { return static_cast<Fn>(&T::render); }
+
+    void detour(BaseActorRenderContext& context, Actor& entity, Vec3 const& pos, Vec2 const& rot, bool ignoreLighting) {
+        if (shouldHideReplaySubject(entity)) return;
+        this->origin(context, entity, pos, rot, ignoreLighting);
+    }
+};
 
 LL_TYPE_INSTANCE_HOOK(
     SubjectHideRenderCameraHook,
@@ -72,10 +92,13 @@ void hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
         if (installed) return;
         auto const begin = std::chrono::steady_clock::now();
         basic            = SubjectHideRenderBasicHook::hook() == 0;
-        game::variants::setActorRenderPosRotHideCallback(&shouldHideReplaySubject);
-        posRot           = game::variants::hookActorRenderPosRot(true);
-        camera           = SubjectHideRenderCameraHook::hook() == 0;
-        installed        = true;
+        if constexpr (kHasRenderPosRot<ActorRenderDispatcher>) {
+            posRot = SubjectHideRenderPosRotHook<>::hook() == 0;
+        } else {
+            posRot = true;
+        }
+        camera    = SubjectHideRenderCameraHook::hook() == 0;
+        installed = true;
         ports::logDebug(
             "Replay subject hide hooks installed in {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
@@ -93,8 +116,9 @@ void hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
 
     if (!installed || owners != 0) return;
     if (basic) SubjectHideRenderBasicHook::unhook();
-    if (posRot) (void)game::variants::hookActorRenderPosRot(false);
-    game::variants::setActorRenderPosRotHideCallback(nullptr);
+    if constexpr (kHasRenderPosRot<ActorRenderDispatcher>) {
+        if (posRot) SubjectHideRenderPosRotHook<>::unhook();
+    }
     if (camera) SubjectHideRenderCameraHook::unhook();
     installed = false;
 }

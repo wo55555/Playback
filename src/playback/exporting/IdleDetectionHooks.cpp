@@ -2,10 +2,16 @@
 
 #include "playback/editor/input/EditorInput.h"
 #include "playback/exporting/ExportActivity.h"
-#include "playback/game/variants/screen/ScreenHooksVariant.h"
+#include "playback/game/AdaptiveHook.h"
+#include "playback/profiles/ActiveProfile.h"
 
 #include "ll/api/memory/Hook.h"
 
+#include "mc/client/game/MinecraftGame.h"
+#if __has_include("mc/client/gui/SceneStackNavigation.h")
+#include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/gui/SceneStackNavigation.h"
+#endif
 #include "mc/client/gui/oreui/Idle.h"
 #include "mc/client/gui/oreui/routing/Router.h"
 #include "mc/deps/application/AppPlatform.h"
@@ -24,6 +30,67 @@ std::atomic_bool gIdleDetectionGuardInstalled{false};
 bool shouldSuppressGameInterruptions() {
     if (exporting::isExportActivityActive()) return true;
     return editor::input::isUiVisible() && !editor::input::isGameInputCaptured();
+}
+
+template <typename T>
+concept HasMinecraftGameOpenPauseMenu = requires(T& game) { game.$openPauseMenu(); };
+
+template <typename T = ::MinecraftGame>
+struct LegacyOpenPauseMenuHook
+: game::MemberHookBase<LegacyOpenPauseMenuHook<T>, T, ll::memory::HookPriority::Highest, void()> {
+    using Base = game::MemberHookBase<LegacyOpenPauseMenuHook<T>, T, ll::memory::HookPriority::Highest, void()>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &T::$openPauseMenu; }
+
+    void detour() {
+        if (shouldSuppressGameInterruptions()) return;
+        this->origin();
+    }
+};
+
+#if __has_include("mc/client/gui/SceneStackNavigation.h")
+template <typename T = ::IMinecraftGame>
+struct ModernOpenPauseMenuHook
+: game::StaticHookBase<ModernOpenPauseMenuHook<T>, ll::memory::HookPriority::Highest, void(T&)> {
+    using Base = game::StaticHookBase<ModernOpenPauseMenuHook<T>, ll::memory::HookPriority::Highest, void(T&)>;
+
+    static constexpr typename Base::OriginFn identifier() noexcept { return &::SceneStackNavigation::openPauseMenu; }
+
+    static void detour(T& minecraftGame) {
+        if (shouldSuppressGameInterruptions()) return;
+        Base::origin(minecraftGame);
+    }
+};
+#endif
+
+template <typename T = ::MinecraftGame>
+bool installOpenPauseMenuHook() {
+    if constexpr (profiles::kActiveProfile.osName != "windows") {
+        return true;
+    } else if constexpr (HasMinecraftGameOpenPauseMenu<T>) {
+        return LegacyOpenPauseMenuHook<T>::hook() == 0;
+    } else {
+#if __has_include("mc/client/gui/SceneStackNavigation.h")
+        return ModernOpenPauseMenuHook<>::hook() == 0;
+#else
+        return true;
+#endif
+    }
+}
+
+template <typename T = ::MinecraftGame>
+bool uninstallOpenPauseMenuHook() {
+    if constexpr (profiles::kActiveProfile.osName != "windows") {
+        return true;
+    } else if constexpr (HasMinecraftGameOpenPauseMenu<T>) {
+        return LegacyOpenPauseMenuHook<T>::unhook();
+    } else {
+#if __has_include("mc/client/gui/SceneStackNavigation.h")
+        return ModernOpenPauseMenuHook<>::unhook();
+#else
+        return true;
+#endif
+    }
 }
 
 LL_TYPE_INSTANCE_HOOK(
@@ -66,19 +133,14 @@ bool hookIdleDetection(bool enable) {
     auto installAll    = [&] {
         if (!state.focusState) state.focusState = PlaybackFocusStateHook::hook() == 0;
         if (!state.focusState) return false;
-        game::variants::setShouldSuppressPauseMenuCallback(&shouldSuppressGameInterruptions);
-        if (!state.pause) state.pause = game::variants::installOpenPauseMenuHook();
-        if (!state.pause) {
-            game::variants::setShouldSuppressPauseMenuCallback(nullptr);
-            return false;
-        }
+        if (!state.pause) state.pause = installOpenPauseMenuHook();
+        if (!state.pause) return false;
         if (!state.idleRoute) state.idleRoute = PlaybackIdleRouteHook::hook() == 0;
         return state.idleRoute;
     };
     auto removeAll = [&] {
         if (state.idleRoute && PlaybackIdleRouteHook::unhook()) state.idleRoute = false;
-        if (state.pause && game::variants::uninstallOpenPauseMenuHook()) state.pause = false;
-        if (!state.pause) game::variants::setShouldSuppressPauseMenuCallback(nullptr);
+        if (state.pause && uninstallOpenPauseMenuHook()) state.pause = false;
         if (state.focusState && PlaybackFocusStateHook::unhook()) state.focusState = false;
         return noneInstalled();
     };

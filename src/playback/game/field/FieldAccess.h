@@ -29,17 +29,4 @@ template <class T>
     return *reinterpret_cast<T const*>(reinterpret_cast<std::byte const*>(base) + byteOffset);
 }
 
-// Tag must define `static constexpr std::string_view key` and `using value_type = ...`.
-template <class Tag, class Obj>
-[[nodiscard]] auto& ref(Obj& object) noexcept {
-    auto const off = offsetOf(Tag::key);
-    assert(off.has_value());
-    using Value = typename Tag::value_type;
-    if constexpr (std::is_const_v<Obj>) {
-        return atOffset<Value>(static_cast<void const*>(&object), *off);
-    } else {
-        return atOffset<Value>(static_cast<void*>(&object), *off);
-    }
-}
-
 } // namespace playback::game::field

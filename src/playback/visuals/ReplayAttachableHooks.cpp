@@ -1,14 +1,18 @@
 #include "ReplayAttachableHooks.h"
 
 #include "playback/Playback.h"
+#include "playback/game/AdaptiveHook.h"
 #include "playback/game/HookGroup.h"
-#include "playback/game/variants/attachable/AttachableVariant.h"
+#include "playback/game/sym/GameSymbols.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/profiles/ActiveProfile.h"
 
+#include "mc/client/model/models/DataDrivenModel.h"
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/RenderParams.h"
 #include "mc/world/actor/SkeletalHierarchyIndex.h"
+#include "mc/world/item/ItemStack.h"
 #if __has_include("mc/world/actor/animation/ActorAnimationPlayer.h")
 #define PLAYBACK_HAS_ACTOR_ANIMATION_PLAYER_HEADER 1
 #include "mc/world/actor/animation/ActorAnimationPlayer.h"
@@ -296,6 +300,52 @@ void onSetupAttachable(
     }
 }
 
+template <typename T = DataDrivenModel>
+struct AttachableFiveArgHook : game::MemberHookBase<
+                                   AttachableFiveArgHook<T>,
+                                   T,
+                                   ll::memory::HookPriority::Normal,
+                                   void(ItemStack const&, AttachableSlotIndex const&, RenderParams&, Actor&, bool)> {
+    static uintptr_t identifier() {
+        return game::sym::resolveAddress(game::sym::keys::DataDrivenModelSetupAttachableNoChecks);
+    }
+
+    void detour(
+        ItemStack const&           itemInstance,
+        AttachableSlotIndex const& attachableSlotIndex,
+        RenderParams&              renderParams,
+        Actor&                     actor,
+        bool                       isFirstPerson
+    ) {
+        onSetupAttachable(renderParams, actor, attachableSlotIndex);
+        this->origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson);
+    }
+};
+
+template <typename T = DataDrivenModel>
+struct AttachableSixArgHook
+: game::MemberHookBase<
+      AttachableSixArgHook<T>,
+      T,
+      ll::memory::HookPriority::Normal,
+      void(ItemStack const&, AttachableSlotIndex const&, RenderParams&, Actor&, bool, bool)> {
+    static auto identifier() { return &T::setupAttachableNoChecks; }
+
+    void detour(
+        ItemStack const&           itemInstance,
+        AttachableSlotIndex const& attachableSlotIndex,
+        RenderParams&              renderParams,
+        Actor&                     actor,
+        bool                       isFirstPerson,
+        bool                       runParentSetup
+    ) {
+        if (runParentSetup) {
+            onSetupAttachable(renderParams, actor, attachableSlotIndex);
+        }
+        this->origin(itemInstance, attachableSlotIndex, renderParams, actor, isFirstPerson, runParentSetup);
+    }
+};
+
 } // namespace
 
 void hookReplayAttachables(bool enable, SubjectHideReason owner) {
@@ -303,7 +353,11 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
     static uint8_t         owners    = 0;
     static game::HookGroup hooks     = [] {
         std::vector<game::HookSlot> slots;
-        game::variants::appendAttachableHookSlots(slots);
+        if constexpr (profiles::kActiveProfile.hasSymbol(game::sym::keys::DataDrivenModelSetupAttachableNoChecks)) {
+            slots.push_back(game::makeHookSlot<AttachableFiveArgHook<>>("DataDrivenModel::setupAttachableNoChecks"));
+        } else {
+            slots.push_back(game::makeHookSlot<AttachableSixArgHook<>>("DataDrivenModel::setupAttachableNoChecks"));
+        }
         return game::HookGroup(std::move(slots));
     }();
 
@@ -313,7 +367,6 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
 
     if (enable) {
         if (installed) return;
-        game::variants::setAttachableRepairCallback(&onSetupAttachable);
         auto const begin  = std::chrono::steady_clock::now();
         bool const hooked = hooks.install("ReplayAttachableHooks");
         installed         = true;

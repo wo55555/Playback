@@ -49,8 +49,6 @@ using WalkAnimationComponent = ActorWalkAnimationComponent;
 }
 #endif
 
-[[nodiscard]] inline bool isPlayerScoping(Player const& player) { return player.isScoping(); }
-
 [[nodiscard]] inline bool isActorOnFire(Actor const& actor) { return actor.isOnFire(); }
 
 [[nodiscard]] inline bool sameHandItem(ItemStack const& a, ItemStack const& b) {

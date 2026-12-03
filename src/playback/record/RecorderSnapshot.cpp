@@ -960,7 +960,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
                 payload.mEffectAmplifier     = effect.mAmplifier;
                 payload.mShowParticles       = effect.mEffectVisible;
                 payload.mAmbient             = effect.mAmbient;
-                payload.mTick                = PlayerInputTick{};
+                payload.mTick->mValue        = 0;
                 appendEntityPacket(*effectPacket);
             }
 

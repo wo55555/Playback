@@ -2,11 +2,11 @@
 
 #include "ReplayEntityInterpolator.h"
 #include "ReplayHandArm.h"
+#include "playback/game/AdaptiveHook.h"
 #include "playback/game/HookGroup.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/game/compat/OptionsCompat.h"
-#include "playback/game/variants/hand/HandHooksVariant.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
@@ -562,16 +562,16 @@ private:
 
 bool hasSubjectPlayer() { return subjectPlayer() != nullptr; }
 
+template <typename OriginFn>
 void withRenderFirstPerson(
     ItemInHandRenderer&     renderer,
     BaseActorRenderContext& context,
     bool                    guardObserverHandRenderer,
-    void (*invokeOrigin)(void*),
-    void* userData
+    OriginFn&&              invokeOrigin
 ) {
     auto* subject = subjectPlayer();
     if (!subject) {
-        invokeOrigin(userData);
+        invokeOrigin();
         return;
     }
     if (subjectSleepSuppressesHand()) return;
@@ -581,31 +581,150 @@ void withRenderFirstPerson(
         if (guardObserverHandRenderer) {
             ScopedObserverHandRenderer rendererGuard(context, *observer, subject);
             ScopedObserverOnScreen     onScreenGuard(*observer);
-            invokeOrigin(userData);
+            invokeOrigin();
             return;
         }
         ScopedObserverOnScreen onScreenGuard(*observer);
-        invokeOrigin(userData);
+        invokeOrigin();
         return;
     }
-    invokeOrigin(userData);
+    invokeOrigin();
 }
 
-void withObserverHandRenderer(
-    BaseActorRenderContext& context,
-    Player&                 player,
-    void (*invokeOrigin)(void*),
-    void* userData
-) {
+template <typename OriginFn>
+void withObserverHandRenderer(BaseActorRenderContext& context, Player& player, OriginFn&& invokeOrigin) {
     ScopedObserverHandRenderer rendererGuard(context, player, subjectPlayer());
-    invokeOrigin(userData);
+    invokeOrigin();
 }
 
-constexpr game::variants::HandHookCallbacks kHandHookCallbacks{
-    &hasSubjectPlayer,
-    &handPlayer,
-    &withRenderFirstPerson,
-    &withObserverHandRenderer,
+template <typename T>
+inline constexpr bool kHasModernRenderFirstPerson =
+    requires(T& r, BaseActorRenderContext& ctx, Matrix const& m, ItemContextFlags f) {
+        r.renderFirstPerson(ctx, m, f);
+    };
+
+template <typename T>
+inline constexpr bool kHasRenderOffhandItem =
+    requires(T& r, BaseActorRenderContext& ctx, Player& p, ItemContextFlags f) { r.renderOffhandItem(ctx, p, f); };
+
+template <typename ScreenT = InGamePlayScreen>
+struct HandShowHook
+: game::MemberHookBase<HandShowHook<ScreenT>, ScreenT, ll::memory::HookPriority::High, bool() const> {
+    static auto identifier() { return &ScreenT::_showHand; }
+
+    bool detour() const { return this->origin() || hasSubjectPlayer(); }
+};
+
+template <typename T = ItemInHandRenderer>
+struct HandRenderFirstPersonLegacyHook : game::MemberHookBase<
+                                             HandRenderFirstPersonLegacyHook<T>,
+                                             T,
+                                             ll::memory::HookPriority::High,
+                                             void(BaseActorRenderContext&, ItemContextFlags)> {
+    static auto identifier() { return &T::renderFirstPerson; }
+
+    void detour(BaseActorRenderContext& context, ItemContextFlags itemFlags) {
+        withRenderFirstPerson(*this, context, false, [&] { this->origin(context, itemFlags); });
+    }
+};
+
+template <typename T = ItemInHandRenderer>
+struct HandRenderFirstPersonModernHook : game::MemberHookBase<
+                                             HandRenderFirstPersonModernHook<T>,
+                                             T,
+                                             ll::memory::HookPriority::High,
+                                             void(BaseActorRenderContext&, Matrix const&, ItemContextFlags)> {
+    static auto identifier() { return &T::renderFirstPerson; }
+
+    void detour(BaseActorRenderContext& context, Matrix const& prevProj, ItemContextFlags itemFlags) {
+        withRenderFirstPerson(*this, context, true, [&] { this->origin(context, prevProj, itemFlags); });
+    }
+};
+
+template <typename T = ItemInHandRenderer>
+struct HandHandsHook
+: game::MemberHookBase<HandHandsHook<T>, T, ll::memory::HookPriority::High, void(BaseActorRenderContext&, Player&)> {
+    static auto identifier() { return &T::_renderFirstPersonHandsAndAttachables; }
+
+    void detour(BaseActorRenderContext& context, Player& player) {
+        auto& target = handPlayer(player);
+        withObserverHandRenderer(context, target, [&] { this->origin(context, target); });
+    }
+};
+
+template <typename T = ItemInHandRenderer>
+struct HandMainHandHook : game::MemberHookBase<
+                              HandMainHandHook<T>,
+                              T,
+                              ll::memory::HookPriority::High,
+                              void(BaseActorRenderContext&, Player&, float, float, float)> {
+    static auto identifier() { return &T::_renderItemInMainHand; }
+
+    void
+    detour(BaseActorRenderContext& context, Player& player, float inverseArmHeight, float attackValue, float unknown) {
+        this->origin(context, handPlayer(player), inverseArmHeight, attackValue, unknown);
+    }
+};
+
+template <typename T = ItemInHandRenderer>
+struct HandOffhandHook : game::MemberHookBase<
+                             HandOffhandHook<T>,
+                             T,
+                             ll::memory::HookPriority::High,
+                             void(BaseActorRenderContext&, Player&, float, float, float)> {
+    static auto identifier() { return &T::_renderItemInOffhand; }
+
+    void detour(BaseActorRenderContext& context, Player& player, float a, float b, float c) {
+        this->origin(context, handPlayer(player), a, b, c);
+    }
+};
+
+template <typename T = ItemInHandRenderer>
+struct HandShouldRenderOffhandHook
+: game::MemberHookBase<HandShouldRenderOffhandHook<T>, T, ll::memory::HookPriority::High, bool(Player&) const> {
+    static auto identifier() { return &T::_shouldRenderOffhandItem; }
+
+    bool detour(Player& player) const { return this->origin(handPlayer(player)); }
+};
+
+template <typename T = ItemInHandRenderer>
+struct HandMainhandItemHook : game::MemberHookBase<
+                                  HandMainhandItemHook<T>,
+                                  T,
+                                  ll::memory::HookPriority::High,
+                                  void(BaseActorRenderContext&, Player&, ItemContextFlags)> {
+    static auto identifier() { return &T::renderMainhandItem; }
+
+    void detour(BaseActorRenderContext& context, Player& player, ItemContextFlags itemFlags) {
+        this->origin(context, handPlayer(player), itemFlags);
+    }
+};
+
+template <typename T = ItemInHandRenderer>
+struct HandOffhandItemLegacyHook : game::MemberHookBase<
+                                       HandOffhandItemLegacyHook<T>,
+                                       T,
+                                       ll::memory::HookPriority::High,
+                                       void(BaseActorRenderContext&, Player&, ItemContextFlags)> {
+    static auto identifier() { return &T::renderOffhandItem; }
+
+    void detour(BaseActorRenderContext& context, Player& player, ItemContextFlags itemFlags) {
+        this->origin(context, handPlayer(player), itemFlags);
+    }
+};
+
+template <typename T = ItemInHandRenderer>
+struct HandOffhandItemModernHook : game::MemberHookBase<
+                                       HandOffhandItemModernHook<T>,
+                                       T,
+                                       ll::memory::HookPriority::High,
+                                       void(BaseActorRenderContext&, Player&, ItemContextFlags)> {
+    static auto identifier() { return &T::renderOffhandItem; }
+
+    void detour(BaseActorRenderContext& context, Player& player, ItemContextFlags itemFlags) {
+        auto& target = handPlayer(player);
+        withObserverHandRenderer(context, target, [&] { this->origin(context, target, itemFlags); });
+    }
 };
 
 LL_TYPE_INSTANCE_HOOK(
@@ -1049,12 +1168,25 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
     if (enable) {
         if (installed) return;
         gHeights.reset();
-        game::variants::setHandHookCallbacks(&kHandHookCallbacks);
         std::vector<game::HookSlot> slots{
             game::makeHookSlot<HandGameTypeHook>("gameType"),
             game::makeHookSlot<HandItemInHandHook>("itemInHand"),
         };
-        game::variants::appendHandHookSlots(slots);
+        if constexpr (kHasModernRenderFirstPerson<ItemInHandRenderer>) {
+            slots.push_back(game::makeHookSlot<HandRenderFirstPersonModernHook<>>("renderFirstPerson"));
+            if constexpr (kHasRenderOffhandItem<ItemInHandRenderer>) {
+                slots.push_back(game::makeHookSlot<HandOffhandItemModernHook<>>("offhandItem"));
+            }
+        } else {
+            slots.push_back(game::makeHookSlot<HandShowHook<>>("showHand"));
+            slots.push_back(game::makeHookSlot<HandRenderFirstPersonLegacyHook<>>("renderFirstPerson"));
+            slots.push_back(game::makeHookSlot<HandHandsHook<>>("hands"));
+            slots.push_back(game::makeHookSlot<HandMainHandHook<>>("mainHand"));
+            slots.push_back(game::makeHookSlot<HandOffhandHook<>>("offhand"));
+            slots.push_back(game::makeHookSlot<HandShouldRenderOffhandHook<>>("shouldRenderOffhand"));
+            slots.push_back(game::makeHookSlot<HandMainhandItemHook<>>("mainhandItem"));
+            slots.push_back(game::makeHookSlot<HandOffhandItemLegacyHook<>>("offhandItem"));
+        }
         slots.push_back(game::makeHookSlot<HandMiniMapHook>("miniMap"));
         slots.push_back(game::makeHookSlot<OverlayRenderLevelPrepHook>("overlayRenderLevelPrep"));
         slots.push_back(game::makeHookSlot<OverlayShouldRenderFirstPersonObjectsHook>("overlayShouldRenderFpObjects"));
@@ -1086,7 +1218,6 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
     if (!installed || owners != 0) return;
     hooks.uninstall();
     hooks = game::HookGroup{};
-    game::variants::setHandHookCallbacks(nullptr);
     gHeights.reset();
     installed = false;
 }
