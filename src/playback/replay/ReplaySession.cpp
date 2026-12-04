@@ -187,9 +187,11 @@ void clearReplayParticles() {
     if (auto systems = renderer->mParticleSystemEngine.get()) systems->clear();
     // The legacy engine caches one emitter per particle type and only respawns unset ones, so drop the now stale cache.
     if (particleEngine) {
-        if constexpr (requires(decltype(*particleEngine) p) { p.onDimensionChanged(); }) {
-            particleEngine->onDimensionChanged();
-        }
+        [](auto& p) {
+            if constexpr (requires { p.onDimensionChanged(); }) {
+                p.onDimensionChanged();
+            }
+        }(*particleEngine);
     }
 }
 

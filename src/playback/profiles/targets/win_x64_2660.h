@@ -39,6 +39,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.quirks.useRenderClockAdvanceTimeHook = true;
     profile.quirks.useVtablePacketReadCapture    = true;
     profile.quirks.weatherShouldSnowExported     = false;
+    profile.quirks.actorRenderEffectsExported    = false;
     profile.quirks.useDimensionChunkLoadedHook   = true;
 
     // 26.60.10 exports SoundSystemFMOD symbols directly, so no audioHooks RVA bindings are needed.

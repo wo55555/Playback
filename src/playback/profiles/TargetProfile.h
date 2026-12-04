@@ -89,6 +89,7 @@ struct ProfileQuirks {
     bool useRenderClockAdvanceTimeHook{false};
     bool useVtablePacketReadCapture{false};
     bool weatherShouldSnowExported{false};
+    bool actorRenderEffectsExported{true};
     bool useDimensionChunkLoadedHook{false};
 };
 

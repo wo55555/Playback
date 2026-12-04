@@ -414,16 +414,22 @@ struct ParticleSystemRenderTag {
 };
 
 template <typename EngineT>
-inline constexpr bool kHasParticleLayerRender =
-    requires { &EngineT::render; } && kIsVoidFnPtr<decltype(&EngineT::render)>;
+concept HasParticleLayerRender = requires {
+    &EngineT::render;
+    requires kIsVoidFnPtr<decltype(&EngineT::render)>;
+};
 
 template <typename EngineT>
-inline constexpr bool kHasCustomParticleRender =
-    requires { &EngineT::renderCustomParticles; } && kIsVoidFnPtr<decltype(&EngineT::renderCustomParticles)>;
+concept HasCustomParticleRender = requires {
+    &EngineT::renderCustomParticles;
+    requires kIsVoidFnPtr<decltype(&EngineT::renderCustomParticles)>;
+};
 
 template <typename SystemEngineT>
-inline constexpr bool kHasParticleSystemRender =
-    requires { &SystemEngineT::render; } && kIsVoidFnPtr<decltype(&SystemEngineT::render)>;
+concept HasParticleSystemRender = requires {
+    &SystemEngineT::render;
+    requires kIsVoidFnPtr<decltype(&SystemEngineT::render)>;
+};
 
 template <
     typename DispatcherT   = ::ActorRenderDispatcher,
@@ -454,7 +460,7 @@ game::HookGroup buildEntityVisibilityHooks() {
                   && profiles::kActiveProfile.hasField("renderer.shadow_actor_list")) {
         slots.push_back(game::makeHookSlot<EntityShadowExtractHook<>>("actor shadow extract"));
     }
-    if constexpr (kHasRenderEffects<DispatcherT>) {
+    if constexpr (profiles::kActiveProfile.quirks.actorRenderEffectsExported && kHasRenderEffects<DispatcherT>) {
         slots.push_back(
             game::makeHookSlot<EntityVisibilityEffectsHook<DispatcherT>>("ActorRenderDispatcher::renderEffects")
         );
@@ -464,16 +470,16 @@ game::HookGroup buildEntityVisibilityHooks() {
             "ActorRenderDispatcher::extractRenderTextObjects"
         ));
     }
-    if constexpr (kHasParticleLayerRender<EngineT>) {
+    if constexpr (HasParticleLayerRender<EngineT>) {
         using Hook = ParticleSkipHook<EngineT, decltype(&EngineT::render), ParticleLayerRenderTag<EngineT>>;
         slots.push_back(game::makeHookSlot<Hook>("ParticleEngine::render"));
     }
-    if constexpr (kHasCustomParticleRender<EngineT>) {
+    if constexpr (HasCustomParticleRender<EngineT>) {
         using Hook =
             ParticleSkipHook<EngineT, decltype(&EngineT::renderCustomParticles), CustomParticleRenderTag<EngineT>>;
         slots.push_back(game::makeHookSlot<Hook>("ParticleEngine::renderCustomParticles"));
     }
-    if constexpr (kHasParticleSystemRender<SystemEngineT>) {
+    if constexpr (HasParticleSystemRender<SystemEngineT>) {
         using Hook =
             ParticleSkipHook<SystemEngineT, decltype(&SystemEngineT::render), ParticleSystemRenderTag<SystemEngineT>>;
         slots.push_back(game::makeHookSlot<Hook>("ParticleSystemEngine::render"));

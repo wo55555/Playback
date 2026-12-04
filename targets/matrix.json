@@ -1,5 +1,5 @@
 {
-  "version": "0.4.1",
+  "version": "0.4.3",
   "default_pr_target": "win-x64-26.20",
   "targets": [
     {

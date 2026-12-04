@@ -593,19 +593,28 @@ struct RenderCloudsTag {
 };
 
 template <typename CamT>
-inline constexpr bool kHasVoidRenderSky = requires { &CamT::renderSky; } && kIsVoidFnPtr<decltype(&CamT::renderSky)>;
+concept HasVoidRenderSky = requires {
+    &CamT::renderSky;
+    requires kIsVoidFnPtr<decltype(&CamT::renderSky)>;
+};
 
 template <typename CamT>
-inline constexpr bool kHasVoidRenderSunAndMoon =
-    requires { &CamT::renderSunAndMoon; } && kIsVoidFnPtr<decltype(&CamT::renderSunAndMoon)>;
+concept HasVoidRenderSunAndMoon = requires {
+    &CamT::renderSunAndMoon;
+    requires kIsVoidFnPtr<decltype(&CamT::renderSunAndMoon)>;
+};
 
 template <typename CamT>
-inline constexpr bool kHasVoidRenderStars =
-    requires { &CamT::renderStars; } && kIsVoidFnPtr<decltype(&CamT::renderStars)>;
+concept HasVoidRenderStars = requires {
+    &CamT::renderStars;
+    requires kIsVoidFnPtr<decltype(&CamT::renderStars)>;
+};
 
 template <typename CamT>
-inline constexpr bool kHasVoidRenderClouds =
-    requires { &CamT::renderClouds; } && kIsVoidFnPtr<decltype(&CamT::renderClouds)>;
+concept HasVoidRenderClouds = requires {
+    &CamT::renderClouds;
+    requires kIsVoidFnPtr<decltype(&CamT::renderClouds)>;
+};
 
 // The scene pass clears to a color copied out during frame extraction; uncovered sky pixels show it.
 template <typename Tag = void>
@@ -636,8 +645,8 @@ struct ReplaySceneClearPassHook
 
 template <typename CamT = ::LevelRendererCamera>
 [[nodiscard]] bool appendSolidSkyHookSlots(std::vector<game::HookSlot>& slots) {
-    if constexpr (kHasVoidRenderSky<CamT> && kHasVoidRenderSunAndMoon<CamT> && kHasVoidRenderStars<CamT>
-                  && kHasVoidRenderClouds<CamT>
+    if constexpr (HasVoidRenderSky<CamT> && HasVoidRenderSunAndMoon<CamT> && HasVoidRenderStars<CamT>
+                  && HasVoidRenderClouds<CamT>
                   && profiles::kActiveProfile.hasSignature(game::sig::keys::SceneClearPass)) {
         using RenderSkyHook = SolidSkySkipHook<CamT, decltype(&CamT::renderSky), RenderSkyTag<CamT>>;
         using RenderSunAndMoonHook =

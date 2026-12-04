@@ -19,6 +19,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.quirks.useRenderClockAdvanceTimeHook = true;
     profile.quirks.useVtablePacketReadCapture    = true;
     profile.quirks.weatherShouldSnowExported     = false;
+    profile.quirks.actorRenderEffectsExported    = false;
     profile.quirks.useDimensionChunkLoadedHook   = true;
     return profile;
 }
