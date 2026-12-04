@@ -5,7 +5,7 @@
   <p>面向 Windows LeviLamina 的开源 Minecraft 基岩版回放录制与电影相机编辑模组，并提供实验性视频导出。</p>
 
   <p>
-    <img src="https://img.shields.io/badge/release-v0.4.2-4c8bf5?style=flat-square" alt="Playback v0.4.2">
+    <img src="https://img.shields.io/badge/release-v0.4.3-4c8bf5?style=flat-square" alt="Playback v0.4.3">
     <img src="https://img.shields.io/badge/Minecraft%20Bedrock-Windows%20x64-62b47a?style=flat-square" alt="Windows x64 Minecraft 基岩版">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0 许可证"></a>
   </p>
@@ -95,9 +95,9 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 
 ## 本版更新
 
-`v0.4.2` 为 MC 26.10、MC 26.20、MC 26.40、MC 26.51 和 MC 26.60 的时间线编辑器带来按需添加的变速、冻结、延时摄影、多音轨外部音频、昼夜时间与天气轨道，以及按场景设置的“世界环境”覆写。变速控制由相机片段统一迁至变速轨道（`0.01x` 至 `32x`）并支持三次贝塞尔曲线；冻结与延时摄影轨道可控制世界暂停与区间映射，外部音频轨道支持导入 WAV 与 FFmpeg 解码音频并在预览和导出中混音；撤销／重做扩展至 256 步，新增历史记录子菜单与 `.pbproj.old` 备份恢复。
+`v0.4.3` 为 MC 26.10、MC 26.20、MC 26.40、MC 26.51 和 MC 26.60 引入了带版本控制且零依赖的 V1 C ABI 兼容头文件与导出函数表，允许第三方模组无锁查询 Playback 的录制、回放、导出、相机、HUD 与时钟状态，并在回放文件中原生录制与回放自定义模组状态和事件数据（取代原有内置 OptiPiston 桥接）。本版本还新增了内存加载的第三方模组音效录制与离线视频导出（支持自由相机与第三人称距离衰减）、第一人称回放/导出时的第三方模组 HUD 显隐同步、可配置的自定义数据包忽略列表 `ignoredCustomPackets`、持久化录制指示器位置设置（`top_right`、`top_left` 或 `hidden`），以及独立的玩家与生物名称标签显示开关。
 
-本版本还新增框选工具（`B`）、两段式 `Home`/`End` 与 `Up`/`Down` 编辑点跳转、传输栏交互式导出入/出点胶囊控件、实时可搜索跟随目标选择器、重新设计的属性检查器与工具栏，以及打开回放时禁用服务器资源包的选项。同时修复了第三方 DXGI 覆盖或采集工具（如 RTSS）挂钩时的界面可见性、手持武器与玩家皮肤（含开启“仅允许受信任的皮肤”时）、鞘翅滑翔姿态、关闭昼夜循环世界的日月静止、快照实体位置、载具骑乘同步以及选中相机轨道的目标判定等问题。使用实验性渲染路径前请先阅读下方限制。
+本版本在回放期间暂停本地回放世界集成服务端的后台模拟，显著加快了向后及跨维度时间线跳转速度并合并连续拖动操作。同时修复了“终为白日”与锁定昼夜循环世界的时间流逝、附加包实体动画与第一/第三人称附着物动画、生物行走与滞空动画、向后跳转时的方块与空子区块还原、进入新区块时的预览停顿、录制起始实时天气与雾效同步、自由相机定位避免穿入录制玩家头部，以及相机轨道预览与滚转导出时的单格跳变问题。`26.60` 发行线现要求 LeviLamina `>=26.60.10 <26.61.0`。使用实验性渲染路径前请先阅读下方限制。
 
 > [!CAUTION]
 > Playback 仍为预发布版本，可能进行不兼容的格式或配置更新。早于 `v0.4.0` 的录像不再支持，必须重新录制；程序可能无法识别旧归档的不兼容性。相机切换轨道已移除，旧编辑器工程中的切换轨道数据会被丢弃。升级前请备份录像和工程，不提供迁移功能。
@@ -109,17 +109,17 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 
 ## 兼容性
 
-Playback 为 `0.4.2` 维护五条独立预发布线。请仅安装与 Minecraft 和 LeviLamina 运行时匹配的版本；发行标签后缀不一定与游戏版本相同。
+Playback 为 `0.4.3` 维护五条独立预发布线。请仅安装与 Minecraft 和 LeviLamina 运行时匹配的版本；发行标签后缀不一定与游戏版本相同。
 
 | Minecraft / LeviLamina | Playback 版本                                                                       | 状态   |
 | ---------------------- | ----------------------------------------------------------------------------------- | ------ |
-| `26.10.*`              | [`v0.4.2-mc26.10`](https://github.com/wo55555/Playback/releases/tag/v0.4.2-mc26.10) | 预发布 |
-| `26.20.*`              | [`v0.4.2-mc26.20`](https://github.com/wo55555/Playback/releases/tag/v0.4.2-mc26.20) | 预发布 |
-| `26.40.*`              | [`v0.4.2-mc26.40`](https://github.com/wo55555/Playback/releases/tag/v0.4.2-mc26.40) | 预发布 |
-| `26.51.*`              | [`v0.4.2-mc26.50`](https://github.com/wo55555/Playback/releases/tag/v0.4.2-mc26.50) | 预发布 |
-| `26.60.*`              | [`v0.4.2-mc26.60`](https://github.com/wo55555/Playback/releases/tag/v0.4.2-mc26.60) | 预发布 |
+| `26.10.*`              | [`v0.4.3-mc26.10`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.10) | 预发布 |
+| `26.20.*`              | [`v0.4.3-mc26.20`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.20) | 预发布 |
+| `26.40.*`              | [`v0.4.3-mc26.40`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.40) | 预发布 |
+| `26.51.*`              | [`v0.4.3-mc26.50`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.50) | 预发布 |
+| `>=26.60.10 <26.61.0`  | [`v0.4.3-mc26.60`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.60) | 预发布 |
 
-所有发行线均面向 Windows x64 平台的 Minecraft 基岩版，并以纯客户端模组形式发布。`mc26.50` 发行线对应 Minecraft 26.51；`mc26.60` 构建严格要求 Minecraft `1.26.60.5`，不支持其它 26.60 游戏构建。26.40 的依赖范围为 `>=26.40.5 <26.50.0`。
+所有发行线均面向 Windows x64 平台的 Minecraft 基岩版，并以纯客户端模组形式发布。`mc26.50` 发行线对应 Minecraft 26.51；`mc26.60` 构建要求 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.10 <26.61.0`，不支持其它 26.60 游戏构建。26.40 的依赖范围为 `>=26.40.5 <26.50.0`。
 
 > [!NOTE]
 > MC 26.20 有意跳过 `0.2.0` 版本。该运行时上的视频导出无法工作：26.20 头文件错误声明了结构体对齐，导致采集路径从填充字节读取渲染项数量，把所有提交都判定为纯覆盖层，每次导出都卡在第 0 帧。因此 26.20 发行线从 `v0.1.2-mc26.20` 直接进入包含该修复的 `v0.2.1-mc26.20`。MC 26.10 发行线不受影响，已正常发布 `v0.2.0-mc26.10`。
@@ -140,7 +140,7 @@ Playback 使用 Visual Studio 2022、xmake 和 Git 在 Windows x64 上构建。�
 | `record pause`              | 暂停当前录制。                                       |
 | `record stop`               | 停止录制并导出回放。                                 |
 | `record rate [20-120]`      | 查看或设置本地玩家视角每秒采样次数，重启游戏前有效。 |
-| `record indicator [on/off]` | 切换、显示或隐藏屏幕上的录制指示器。                 |
+| `record indicator [top_right\|top_left\|hidden\|on\|off]` | 设置录制指示器的显示位置或切换显隐状态。             |
 
 ## 语言
 
@@ -166,7 +166,7 @@ Playback 是面向 Windows x64 LeviLamina 客户端的 Minecraft 基岩版回放
 
 ### 应该安装哪个 Playback 版本？
 
-请按[兼容性](#兼容性)表选择。特别注意，Minecraft 26.51 对应 `v0.4.2-mc26.50`，而 `v0.4.2-mc26.60` 仅支持 Minecraft `1.26.60.5`。不要混装不同发行线。
+请按[兼容性](#兼容性)表选择。特别注意，Minecraft 26.51 对应 `v0.4.3-mc26.50`，而 `v0.4.3-mc26.60` 仅支持 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.10 <26.61.0`。不要混装不同发行线。
 
 ## 开发状态与计划
 
