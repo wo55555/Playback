@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include "playback/integration/ModDataCodec.h"
+
 #include "mc/deps/core/utility/BinaryStream.h"
 
 #include <atomic>
@@ -16,13 +18,14 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
 class Packet;
 
 namespace playback::action {
-class Action;
+struct Action;
 }
 namespace playback::replay {
 class ReplaySession;
@@ -92,6 +95,17 @@ public:
         mBuffer.clear();
         mReadPointer = 0;
     }
+
+    void resetFromSlice(char const* ptr, size_t size) {
+        if (size == 0) {
+            mBuffer.clear();
+        } else {
+            mBuffer.assign(ptr, size);
+        }
+        mView          = mBuffer;
+        mReadPointer   = 0;
+        mHasOverflowed = false;
+    }
 };
 
 void writeSnapshotContext(PlaybackBuffer& buffer, PlaybackSnapshotContext const& context);
@@ -137,13 +151,17 @@ class ReplayReader {
 private:
     std::string    mBuffer;
     PlaybackBuffer mStream{mBuffer};
-    uint32_t       mSnapshotSize   = 0;
-    uint64_t       mSnapshotOffset = 0;
-    uint64_t       mActionsOffset  = 0;
+    PlaybackBuffer mActionBuffer;
+    bool           mActionBufferInUse = false;
+    uint32_t       mSnapshotSize      = 0;
+    uint64_t       mSnapshotOffset    = 0;
+    uint64_t       mActionsOffset     = 0;
 
     std::string mLastActionName;
 
     std::unordered_map<int32_t, Action*> mActionMap;
+
+    void dispatchAction(Action& action, ReplaySession& session, uint32_t dataSize);
 
 public:
     explicit ReplayReader(std::string_view data);
@@ -160,6 +178,8 @@ public:
 
     [[nodiscard]] std::vector<PlaybackSerializedGamePacket> readConfigurationPackets();
 
+    [[nodiscard]] std::vector<integration::ModChannelDictEntry> readSnapshotModChannelDict();
+
     [[nodiscard]] std::vector<int> readDimensionTransitionTickOffsets();
 
     void handleSnapshot(ReplaySession& replaySession);
@@ -171,6 +191,19 @@ class AsyncReplaySaver {
 public:
     using WriteTask  = std::function<void(ReplayWriter&)>;
     using GamePacket = std::variant<std::shared_ptr<Packet>, PlaybackSerializedGamePacket>;
+
+    struct MemorySoundEvent {
+        uint64_t    contentHash{};
+        std::string soundName;
+        bool        is3D{};
+        float       minDistance{};
+        float       maxDistance{};
+        float       volume{};
+        float       pitch{};
+        bool        useLegacyMaxDistance{};
+        bool        isTTS{};
+        std::string blob;
+    };
 
 private:
     ReplayWriter mReplayWriter;
@@ -187,6 +220,7 @@ private:
     std::optional<std::string> mError;
 
     std::unordered_map<uint64_t, std::vector<CachedChunkPacket>> mCachedChunkPackets;
+    std::unordered_set<uint64_t>                                 mSavedMemorySounds;
     PlaybackBuffer                                               mChunkCacheOutput;
 
     int mTotalWrittenChunkPackets = 0;
@@ -225,6 +259,13 @@ public:
     bool writeConfigurationPackets(std::vector<PlaybackSerializedGamePacket> packets);
 
     bool writeGamePackets(std::vector<GamePacket> packets);
+
+    bool writeMemorySounds(std::vector<MemorySoundEvent> sounds);
+
+    bool writeModData(
+        std::vector<integration::ModChannelDictEntry> dictEntries,
+        std::vector<integration::ModDataEntry>        records
+    );
 
     void writeChunkCacheFile(PlaybackBuffer const& chunkCacheOutput, int index);
 

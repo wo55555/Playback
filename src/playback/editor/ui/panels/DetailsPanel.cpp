@@ -2,16 +2,17 @@
 
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/editor/ui/EditorTheme.h"
+#include "playback/editor/ui/ReplayEditor.h"
 #include "playback/editor/ui/components/PlayerPicker.h"
 #include "playback/editor/ui/components/PropertyControls.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportPlanCompiler.h"
-#include "playback/integration/OptiPistonBridge.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
+#include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/ShellUtils.h"
 
@@ -5506,6 +5507,48 @@ void DetailsPanel::drawPreviewPage(PanelContext const& ctx) {
         property::endCard();
     }
 
+    if (property::beginCard("##card-preview-nametags", "playback.refactorEditor.inspector.nameTags"_tr().c_str())) {
+        struct Toggle {
+            visuals::HudElement element;
+            std::string         label;
+        };
+        std::array const toggles{
+            Toggle{visuals::HudElement::PlayerNameTags, "playback.refactorEditor.inspector.nameTagsPlayers"_tr()},
+            Toggle{visuals::HudElement::MobNameTags,    "playback.refactorEditor.inspector.nameTagsMobs"_tr()   },
+        };
+        float const scale = metrics::scale();
+        int const   cols  = ImGui::GetContentRegionAvail().x >= 180.0f * scale ? 2 : 1;
+        if (cols == 2) {
+            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {4.0f * scale, 2.0f * scale});
+            if (ImGui::BeginTable(
+                    "##nametags-grid",
+                    2,
+                    ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX
+                )) {
+                for (auto const& toggle : toggles) {
+                    ImGui::TableNextColumn();
+                    bool shown = ctx.commands.isHudElementShown(toggle.element);
+                    ImGui::PushID(static_cast<int>(toggle.element));
+                    if (ImGui::Checkbox((toggle.label + "##set-nametag").c_str(), &shown))
+                        ctx.commands.setHudElementShown(toggle.element, shown);
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::PopStyleVar();
+        } else {
+            for (auto const& toggle : toggles) {
+                bool shown = ctx.commands.isHudElementShown(toggle.element);
+                ImGui::PushID(static_cast<int>(toggle.element));
+                if (ImGui::Checkbox((toggle.label + "##set-nametag").c_str(), &shown))
+                    ctx.commands.setHudElementShown(toggle.element, shown);
+                ImGui::PopID();
+            }
+        }
+        drawWrappedHint("playback.refactorEditor.inspector.nameTagsHint"_tr());
+        property::endCard();
+    }
+
     if (property::beginCard("##card-preview-audio", "playback.refactorEditor.inspector.previewAudio"_tr().c_str())) {
         bool muted = ctx.commands.isPreviewAudioMuted();
         if (ImGui::Checkbox(("playback.refactorEditor.inspector.previewMute"_tr() + "##set-mute").c_str(), &muted))
@@ -5736,8 +5779,6 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
         property::endCard();
     }
 
-    drawOptiPistonSection();
-
     if (property::beginCard("##card-settings-aspect", "playback.refactorEditor.viewport.aspectTooltip"_tr().c_str())) {
         float const scale   = metrics::scale();
         float const current = ctx.commands.videoAspectRatio();
@@ -5797,46 +5838,47 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
         }
         property::endCard();
     }
-}
 
-void DetailsPanel::drawOptiPistonSection() {
-    // Absent OptiPiston means no section at all, not a disabled one.
-    auto const piston = integration::optiPistonSettings();
-    if (!piston) {
-        mPistonDurationDraft.reset();
-        return;
-    }
-    if (!property::beginCard(
-            "##card-settings-optipiston",
-            "playback.refactorEditor.inspector.optiPiston"_tr().c_str()
+    if (property::beginCard(
+            "##card-settings-record-indicator",
+            "playback.recordControls.indicatorPosition"_tr().c_str()
         )) {
-        mPistonDurationDraft.reset();
-        return;
+        using IndicatorPos = configuration::RecordingIndicatorPosition;
+        struct Option {
+            IndicatorPos pos;
+            std::string  label;
+        };
+        float const        scale   = metrics::scale();
+        IndicatorPos const current = screen::recordingIndicatorPosition();
+        std::array const   options{
+            Option{IndicatorPos::TopRight, "playback.recordControls.indicatorTopRight"_tr()},
+            Option{IndicatorPos::TopLeft,  "playback.recordControls.indicatorTopLeft"_tr() },
+            Option{IndicatorPos::Hidden,   "playback.recordControls.indicatorHidden"_tr()  },
+        };
+        float const gap    = 4.0f * scale;
+        float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        float const cellW  = (availW - gap * 2.0f) / 3.0f;
+        bool        fits3  = true;
+        for (auto const& entry : options) {
+            if (ImGui::CalcTextSize(entry.label.c_str()).x + 12.0f * scale > cellW) {
+                fits3 = false;
+                break;
+            }
+        }
+        for (size_t i = 0; i < options.size(); ++i) {
+            auto const& entry = options[i];
+            if (fits3 && i > 0) ImGui::SameLine(0.0f, gap);
+            float const w = !fits3 ? -1.0f : (i == options.size() - 1 ? -1.0f : std::floor(cellW));
+            ImGui::PushID(static_cast<int>(entry.pos));
+            if (property::choiceChip(entry.label.c_str(), current == entry.pos, w, theme::kTextDim)) {
+                screen::setRecordingIndicatorPosition(entry.pos);
+                saveRecordingIndicatorPreference(entry.pos);
+            }
+            ImGui::PopID();
+        }
+        drawWrappedHint("playback.recordControls.indicatorPositionHint"_tr());
+        property::endCard();
     }
-
-    bool enabled = piston->enabled;
-    if (ImGui::Checkbox(("playback.refactorEditor.inspector.pistonEnabled"_tr() + "##set-piston").c_str(), &enabled))
-        integration::setOptiPistonEnabled(enabled);
-
-    ImGui::BeginDisabled(!piston->enabled);
-    ImGui::TextUnformatted("playback.refactorEditor.inspector.pistonDuration"_tr().c_str());
-    // Held locally while dragging so the config is written once, on release.
-    float duration = mPistonDurationDraft.value_or(piston->durationTicks);
-    ImGui::SetNextItemWidth(-1.0f);
-    ImGui::SliderFloat(
-        "##set-piston-duration",
-        &duration,
-        piston->minDurationTicks,
-        piston->maxDurationTicks,
-        "%.2f gt",
-        ImGuiSliderFlags_AlwaysClamp
-    );
-    if (ImGui::IsItemActive()) mPistonDurationDraft = duration;
-    if (ImGui::IsItemDeactivatedAfterEdit()) integration::setOptiPistonDuration(duration);
-    if (!ImGui::IsItemActive()) mPistonDurationDraft.reset();
-    ImGui::EndDisabled();
-    drawWrappedHint("playback.refactorEditor.inspector.optiPistonHint"_tr());
-    property::endCard();
 }
 
 } // namespace playback::editor::ui

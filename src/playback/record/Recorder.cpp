@@ -1,7 +1,9 @@
 ﻿#include "Recorder.h"
 
+#include "playback/CompatApi.h"
 #include "playback/Playback.h"
 #include "playback/action/Action.h"
+#include "playback/integration/ModDataCodec.h"
 #include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/keyframe/ClientCameraCapture.h"
@@ -33,12 +35,16 @@
 #include "mc/network/packet/AddActorPacket.h"
 #include "mc/network/packet/AddItemActorPacket.h"
 #include "mc/network/packet/AddPlayerPacket.h"
+#include "mc/network/packet/AnimateEntityPacket.h"
 #include "mc/network/packet/AnimatePacket.h"
 #include "mc/network/packet/BlockActorDataPacket.h"
 #include "mc/network/packet/BlockEventPacket.h"
+#include "mc/network/packet/BossEventPacket.h"
 #include "mc/network/packet/ChangeDimensionPacket.h"
 #include "mc/network/packet/ClientboundMapItemDataPacket.h"
 #include "mc/network/packet/DimensionDataPacket.h"
+#include "mc/network/packet/EmoteListPacket.h"
+#include "mc/network/packet/EmotePacket.h"
 #include "mc/network/packet/GameRulesChangedPacket.h"
 #include "mc/network/packet/InventorySlotPacket.h"
 #include "mc/network/packet/ItemData.h"
@@ -49,22 +55,31 @@
 #include "mc/network/packet/MobArmorEquipmentPacket.h"
 #include "mc/network/packet/MobEffectPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
+#include "mc/network/packet/MotionPredictionHintsPacket.h"
+#include "mc/network/packet/MovementEffectPacket.h"
 #include "mc/network/packet/PlayerActionPacket.h"
 #include "mc/network/packet/PlayerHotbarPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
 #include "mc/network/packet/PlayerListPacketType.h"
+#include "mc/network/packet/PlayerLocationPacket.h"
 #include "mc/network/packet/PlayerSkinPacket.h"
+#include "mc/network/packet/PlayerUpdateEntityOverridesPacket.h"
 #include "mc/network/packet/RemoveActorPacket.h"
+#include "mc/network/packet/RespawnPacket.h"
 #include "mc/network/packet/ScorePacketInfo.h"
+#include "mc/network/packet/ScoreboardIdentityPacketInfo.h"
 #include "mc/network/packet/SetActorDataPacket.h"
 #include "mc/network/packet/SetActorLinkPacket.h"
 #include "mc/network/packet/SetActorMotionPacket.h"
 #include "mc/network/packet/SetDisplayObjectivePacket.h"
 #include "mc/network/packet/SetScorePacket.h"
+#include "mc/network/packet/SetScoreboardIdentityPacket.h"
 #include "mc/network/packet/SetSpawnPositionPacket.h"
 #include "mc/network/packet/SetTimePacket.h"
+#include "mc/network/packet/SpawnParticleEffectPacket.h"
 #include "mc/network/packet/SubChunkPacket.h"
 #include "mc/network/packet/TakeItemActorPacket.h"
+#include "mc/network/packet/UpdateAbilitiesPacket.h"
 #include "mc/network/packet/UpdateAttributesPacket.h"
 #include "mc/network/packet/UpdateBlockPacket.h"
 #include "mc/network/packet/UpdateBlockSyncedPacket.h"
@@ -94,7 +109,9 @@
 #include "mc/world/item/MapItem.h"
 #include "mc/world/item/SaveContextFactory.h"
 #include "mc/world/level/BlockPalette.h"
+#include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/Weather.h"
 #include "mc/world/level/block/BedrockBlockNames.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/chunk/ChunkSource.h"
@@ -346,9 +363,22 @@ bool packetMayReferenceRecordedPlayer(MinecraftPacketIds packetId) {
     case MinecraftPacketIds::SetActorMotion:
     case MinecraftPacketIds::SetActorLink:
     case MinecraftPacketIds::Animate:
+    case MinecraftPacketIds::TriggerAnimation:
     case MinecraftPacketIds::PlayerAction:
     case MinecraftPacketIds::LevelSoundEvent:
     case MinecraftPacketIds::UpdatePlayerGameType:
+    case MinecraftPacketIds::UpdateAbilitiesPacket:
+    case MinecraftPacketIds::Emote:
+    case MinecraftPacketIds::EmoteList:
+    case MinecraftPacketIds::Respawn:
+    case MinecraftPacketIds::PlayerUpdateEntityOverridesPacket:
+    case MinecraftPacketIds::PlayerLocation:
+    case MinecraftPacketIds::MovementEffect:
+    case MinecraftPacketIds::MotionPredictionHints:
+    case MinecraftPacketIds::SpawnParticleEffect:
+    case MinecraftPacketIds::BossEvent:
+    case MinecraftPacketIds::SetScore:
+    case MinecraftPacketIds::SetScoreboardIdentity:
         return true;
     default:
         return false;
@@ -386,6 +416,8 @@ bool referencesRecordedPlayer(
             return unique(entry.mId) || *entry.mUUID == sourceUuid;
         });
     }
+    case MinecraftPacketIds::PlayerSkin:
+        return *static_cast<PlayerSkinPacket const&>(packet).mUUID == sourceUuid;
     case MinecraftPacketIds::RemoveActor:
         return unique(static_cast<RemoveActorPacket const&>(packet).mEntityId);
     case MinecraftPacketIds::TakeItemActor: {
@@ -412,12 +444,57 @@ bool referencesRecordedPlayer(
     }
     case MinecraftPacketIds::Animate:
         return runtime(static_cast<AnimatePacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::TriggerAnimation: {
+        auto const& runtimeIds = *static_cast<AnimateEntityPacket const&>(packet).mRuntimeIds;
+        return std::any_of(runtimeIds.begin(), runtimeIds.end(), runtime);
+    }
     case MinecraftPacketIds::PlayerAction:
         return runtime(static_cast<PlayerActionPacket const&>(packet).mRuntimeId);
     case MinecraftPacketIds::LevelSoundEvent:
         return unique(static_cast<LevelSoundEventPacket const&>(packet).mActor);
     case MinecraftPacketIds::UpdatePlayerGameType:
         return unique(static_cast<UpdatePlayerGameTypePacket const&>(packet).mTargetPlayer);
+    case MinecraftPacketIds::UpdateAbilitiesPacket:
+        return unique(*static_cast<UpdateAbilitiesPacket const&>(packet).mData->mTargetPlayer);
+    case MinecraftPacketIds::Emote:
+        return runtime(static_cast<EmotePacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::EmoteList:
+        return runtime(static_cast<EmoteListPacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::Respawn:
+        return runtime(static_cast<RespawnPacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::PlayerUpdateEntityOverridesPacket:
+        return unique(static_cast<PlayerUpdateEntityOverridesPacket const&>(packet).mId);
+    case MinecraftPacketIds::PlayerLocation:
+        return unique(static_cast<PlayerLocationPacket const&>(packet).mId);
+    case MinecraftPacketIds::MovementEffect:
+        return runtime(static_cast<MovementEffectPacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::MotionPredictionHints:
+        return runtime(static_cast<MotionPredictionHintsPacket const&>(packet).mRuntimeId);
+    case MinecraftPacketIds::SpawnParticleEffect:
+        return unique(static_cast<SpawnParticleEffectPacket const&>(packet).mActorId);
+    case MinecraftPacketIds::BossEvent:
+        return unique(static_cast<BossEventPacket const&>(packet).mBossID);
+    case MinecraftPacketIds::SetScore: {
+        auto const& setScore = static_cast<SetScorePacket const&>(packet);
+        if (setScore.mType != ScorePacketType::Change) return false;
+        auto const& scoreInfo = *setScore.mScoreInfo;
+        return std::any_of(scoreInfo.begin(), scoreInfo.end(), [&](auto const& info) {
+            if (info.mIdentityType == IdentityDefinition::Type::Player) {
+                return info.mPlayerId->mActorUniqueId == sourceUniqueId.rawID;
+            }
+            if (info.mIdentityType == IdentityDefinition::Type::Entity) {
+                return unique(info.mEntityId);
+            }
+            return false;
+        });
+    }
+    case MinecraftPacketIds::SetScoreboardIdentity: {
+        auto const& identity = static_cast<SetScoreboardIdentityPacket const&>(packet);
+        if (identity.mType != ScoreboardIdentityPacketType::Update) return false;
+        return std::any_of(identity.mIdentityInfo->begin(), identity.mIdentityInfo->end(), [&](auto const& info) {
+            return info.mPlayerId->mActorUniqueId == sourceUniqueId.rawID;
+        });
+    }
     default:
         return true;
     }
@@ -443,20 +520,23 @@ bool remapRecordedPlayerReferences(
         return changed;
     }
     case MinecraftPacketIds::AddPlayer: {
-        auto& addPlayer = static_cast<AddPlayerPacket&>(packet);
-        bool  changed   = addPlayer.mEntityId->rawID == sourceUniqueId.rawID
-                    || addPlayer.mRuntimeId->rawID == sourceRuntimeId.rawID || *addPlayer.mUuid == sourceUuid;
+        auto&      addPlayer        = static_cast<AddPlayerPacket&>(packet);
+        bool const isRecordedPlayer = addPlayer.mEntityId->rawID == sourceUniqueId.rawID
+                                   || addPlayer.mRuntimeId->rawID == sourceRuntimeId.rawID
+                                   || *addPlayer.mUuid == sourceUuid;
+        bool linksChanged = false;
         for (auto& link : *addPlayer.mLinks) {
-            changed |= remapUniqueId(link.A, sourceUniqueId, targetUniqueId);
-            changed |= remapUniqueId(link.B, sourceUniqueId, targetUniqueId);
+            linksChanged |= remapUniqueId(link.A, sourceUniqueId, targetUniqueId);
+            linksChanged |= remapUniqueId(link.B, sourceUniqueId, targetUniqueId);
         }
-        if (!changed) return false;
-        addPlayer.mUuid      = targetUuid;
-        addPlayer.mEntityId  = targetUniqueId;
-        addPlayer.mRuntimeId = targetRuntimeId;
-        addPlayer.mPlatformOnlineId->clear();
-        addPlayer.mDeviceId->clear();
-        return true;
+        if (isRecordedPlayer) {
+            addPlayer.mUuid      = targetUuid;
+            addPlayer.mEntityId  = targetUniqueId;
+            addPlayer.mRuntimeId = targetRuntimeId;
+            addPlayer.mPlatformOnlineId->clear();
+            addPlayer.mDeviceId->clear();
+        }
+        return isRecordedPlayer || linksChanged;
     }
     case MinecraftPacketIds::PlayerList: {
         bool  changed    = false;
@@ -515,6 +595,14 @@ bool remapRecordedPlayerReferences(
     }
     case MinecraftPacketIds::Animate:
         return remapRuntimeId(static_cast<AnimatePacket&>(packet).mRuntimeId, sourceRuntimeId, targetRuntimeId);
+    case MinecraftPacketIds::TriggerAnimation: {
+        auto& animateEntity = static_cast<AnimateEntityPacket&>(packet);
+        bool  changed       = false;
+        for (auto& runtimeId : *animateEntity.mRuntimeIds) {
+            changed |= remapRuntimeId(runtimeId, sourceRuntimeId, targetRuntimeId);
+        }
+        return changed;
+    }
     case MinecraftPacketIds::PlayerAction:
         return remapRuntimeId(static_cast<PlayerActionPacket&>(packet).mRuntimeId, sourceRuntimeId, targetRuntimeId);
     case MinecraftPacketIds::LevelSoundEvent:
@@ -525,6 +613,71 @@ bool remapRecordedPlayerReferences(
             sourceUniqueId,
             targetUniqueId
         );
+    case MinecraftPacketIds::UpdateAbilitiesPacket:
+        return remapUniqueId(
+            *static_cast<UpdateAbilitiesPacket&>(packet).mData->mTargetPlayer,
+            sourceUniqueId,
+            targetUniqueId
+        );
+    case MinecraftPacketIds::Emote: {
+        auto& emote = static_cast<EmotePacket&>(packet);
+        if (!remapRuntimeId(emote.mRuntimeId, sourceRuntimeId, targetRuntimeId)) return false;
+        emote.mXuid->clear();
+        emote.mPlatformId->clear();
+        return true;
+    }
+    case MinecraftPacketIds::EmoteList:
+        return remapRuntimeId(static_cast<EmoteListPacket&>(packet).mRuntimeId, sourceRuntimeId, targetRuntimeId);
+    case MinecraftPacketIds::Respawn:
+        return remapRuntimeId(static_cast<RespawnPacket&>(packet).mRuntimeId, sourceRuntimeId, targetRuntimeId);
+    case MinecraftPacketIds::PlayerUpdateEntityOverridesPacket:
+        return remapUniqueId(
+            static_cast<PlayerUpdateEntityOverridesPacket&>(packet).mId,
+            sourceUniqueId,
+            targetUniqueId
+        );
+    case MinecraftPacketIds::PlayerLocation:
+        return remapUniqueId(static_cast<PlayerLocationPacket&>(packet).mId, sourceUniqueId, targetUniqueId);
+    case MinecraftPacketIds::MovementEffect:
+        return remapRuntimeId(static_cast<MovementEffectPacket&>(packet).mRuntimeId, sourceRuntimeId, targetRuntimeId);
+    case MinecraftPacketIds::MotionPredictionHints:
+        return remapRuntimeId(
+            static_cast<MotionPredictionHintsPacket&>(packet).mRuntimeId,
+            sourceRuntimeId,
+            targetRuntimeId
+        );
+    case MinecraftPacketIds::SpawnParticleEffect:
+        return remapUniqueId(static_cast<SpawnParticleEffectPacket&>(packet).mActorId, sourceUniqueId, targetUniqueId);
+    case MinecraftPacketIds::BossEvent:
+        return remapUniqueId(static_cast<BossEventPacket&>(packet).mBossID, sourceUniqueId, targetUniqueId);
+    case MinecraftPacketIds::SetScore: {
+        auto& setScore = static_cast<SetScorePacket&>(packet);
+        if (setScore.mType != ScorePacketType::Change) return false;
+        bool changed = false;
+        for (auto& info : *setScore.mScoreInfo) {
+            if (info.mIdentityType == IdentityDefinition::Type::Player) {
+                if (info.mPlayerId->mActorUniqueId == sourceUniqueId.rawID) {
+                    info.mPlayerId->mActorUniqueId = targetUniqueId.rawID;
+                    changed                        = true;
+                }
+            } else if (info.mIdentityType == IdentityDefinition::Type::Entity) {
+                changed |= remapUniqueId(info.mEntityId, sourceUniqueId, targetUniqueId);
+            }
+        }
+        return changed;
+    }
+    case MinecraftPacketIds::SetScoreboardIdentity: {
+        auto& identity = static_cast<SetScoreboardIdentityPacket&>(packet);
+        if (identity.mType != ScoreboardIdentityPacketType::Update) return false;
+        bool changed = false;
+        for (auto& info : *identity.mIdentityInfo) {
+            if (info.mPlayerId->mActorUniqueId == sourceUniqueId.rawID) {
+                info.mPlayerId->mActorUniqueId = targetUniqueId.rawID;
+                changed                        = true;
+            }
+        }
+        return changed;
+    }
     default:
         return false;
     }
@@ -911,7 +1064,7 @@ bool Recorder::closeRecording() {
         "Recorded local view samples: rate={} ticks={}/{} samples={}",
         mLocalViewRate,
         mLocalViewTicks,
-        mWrittenTicks,
+        mWrittenTicks.load(std::memory_order_acquire),
         mLocalViewSamples
     );
     return true;
@@ -927,6 +1080,8 @@ std::filesystem::path Recorder::finishSaver() {
     auto replayPath = mAsyncReplaySaver->finish();
     auto saverError = mAsyncReplaySaver->getError();
     mAsyncReplaySaver.reset();
+    clearMemorySounds();
+    clearModData();
     mState = State::Idle;
 
     if (saverError || replayPath.empty()) {
@@ -1086,7 +1241,7 @@ void Recorder::resetStateForNewRecording() {
     }
     mChunkIndex                    = 0;
     mTicksInCurrentChunk           = 0;
-    mWrittenTicks                  = 0;
+    mWrittenTicks.store(0, std::memory_order_release);
     mLongestSnapshotStall          = {};
     mHasOpenChunk                  = false;
     mOpenChunkHasData              = false;
@@ -1143,6 +1298,8 @@ void Recorder::resetStateForNewRecording() {
         std::scoped_lock lock(mPendingPortableChunksMutex);
         mPendingPortableChunks.clear();
     }
+    clearMemorySounds();
+    clearModData();
 }
 
 void Recorder::endTick(bool close) {
@@ -1166,11 +1323,15 @@ void Recorder::endTick(bool close) {
         if (!localPlayer) {
             discardLocalViewFrames();
             if (!close && mDimensionTransitionPending.load(std::memory_order_acquire)) {
-                if (mHasOpenChunk && (!flushGamePackets() || !writeTickBoundary())) return;
+                if (mHasOpenChunk
+                    && (!flushGamePackets() || !flushMemorySounds() || !flushModData() || !writeTickBoundary()))
+                    return;
                 return;
             }
             if (close && mHasOpenChunk) {
-                if (!flushGamePackets() || !writeTickBoundary() || !finishCurrentChunk(true)) return;
+                if (!flushGamePackets() || !flushMemorySounds() || !flushModData() || !writeTickBoundary()
+                    || !finishCurrentChunk(true))
+                    return;
                 return;
             }
             if (!close && mPendingDimensionSnapshot) return;
@@ -1247,15 +1408,29 @@ void Recorder::endTick(bool close) {
             // The local player is already in the new dimension, so flush only the old-dimension packets and close the
             // old chunk without writing new-dimension player/entity/camera samples into its tail.
             discardLocalViewFrames();
-            if (!flushGamePackets() || !writeTickBoundary() || !finishCurrentChunk(close)) {
+            if (!flushGamePackets() || !flushMemorySounds() || !flushModData() || !writeTickBoundary()
+                || !finishCurrentChunk(close)) {
                 return;
             }
         } else {
             // The superseded dimension has no snapshot. Its queued actions must not leak into the next one.
             discardLocalViewFrames();
-            std::scoped_lock lock(mPendingGamePacketsMutex);
-            mPendingGamePackets.clear();
-            mDeferredCompletedChunks.clear();
+            {
+                std::scoped_lock lock(mPendingGamePacketsMutex);
+                mPendingGamePackets.clear();
+                mDeferredCompletedChunks.clear();
+            }
+            {
+                std::scoped_lock lock(mPendingMemorySoundsMutex);
+                for (auto const& sound : mPendingMemorySounds) {
+                    if (!sound.blob.empty()) mSavedMemorySounds.erase(sound.contentHash);
+                }
+                mPendingMemorySounds.clear();
+            }
+            {
+                std::scoped_lock lock(mModDataMutex);
+                mPendingModRecords.clear();
+            }
         }
         {
             std::scoped_lock lock(mPendingPortableChunksMutex);
@@ -1342,8 +1517,9 @@ void Recorder::endTick(bool close) {
         }
 
         if (captureResult == SnapshotCaptureResult::Success) {
-            if (!writeLocalPlayerState() || !flushGamePackets() || !writeEntityMovements() || !writeLocalCameraOffset()
-                || !writeLocalViewSamples() || !writeTickBoundary() || !finishCurrentChunk(false) || !writeSnapshot()
+            if (!writeLocalPlayerState() || !flushGamePackets() || !flushMemorySounds() || !flushModData()
+                || !writeEntityMovements() || !writeLocalCameraOffset() || !writeLocalViewSamples()
+                || !writeTickBoundary() || !finishCurrentChunk(false) || !writeSnapshot()
                 || !commitChunkSnapshot(elapsed, barrierWait)) {
                 return;
             }
@@ -1351,8 +1527,9 @@ void Recorder::endTick(bool close) {
         }
     }
 
-    if (!writeInitialSnapshotIfNeeded() || !writeLocalPlayerState() || !flushGamePackets() || !writeEntityMovements()
-        || !writeLocalCameraOffset() || !writeLocalViewSamples() || !writeTickBoundary()) {
+    if (!writeInitialSnapshotIfNeeded() || !writeLocalPlayerState() || !flushGamePackets() || !flushMemorySounds()
+        || !flushModData() || !writeEntityMovements() || !writeLocalCameraOffset() || !writeLocalViewSamples()
+        || !writeTickBoundary()) {
         return;
     }
     if (close && !finishCurrentChunk(true)) return;
@@ -1923,14 +2100,25 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         static_cast<SetTimePacket&>(*timePacket).mTime = level.getTime();
         appendEntityPacket(*timePacket);
 
+        auto const& levelData = level.getLevelData();
+
         if (auto rulesPacket = MinecraftPackets::createPacket(MinecraftPacketIds::GameRulesChanged)) {
             auto&       rulesOut  = static_cast<GameRulesChangedPacket&>(*rulesPacket);
             auto const& gameRules = level.getGameRules();
-            bool        anyRule   = false;
+            // Always Day / LockTime keep the raw dodaylightcycle rule true even while world time is frozen.
+            bool const daylightLocked =
+                levelData.isAlwaysDay() || levelData.getDaylightCycle() != DaylightCycle::Normal;
+            bool anyRule = false;
             for (auto const index :
                  {GameRules::GameRulesIndex::DoDaylightCycle, GameRules::GameRulesIndex::DoWeatherCycle}) {
                 if (auto const* rule = gameRules.getRule(GameRuleId{static_cast<int>(index)})) {
-                    rulesOut.mRuleData->addRule(*rule);
+                    if (index == GameRules::GameRulesIndex::DoDaylightCycle && daylightLocked) {
+                        GameRule lockedRule = *rule;
+                        lockedRule.setBool(false, nullptr, nullptr);
+                        rulesOut.mRuleData->addRule(lockedRule);
+                    } else {
+                        rulesOut.mRuleData->addRule(*rule);
+                    }
                     anyRule = true;
                 }
             }
@@ -1950,24 +2138,36 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         spawn.mSpawnBlockPos      = spawnPosition;
         appendEntityPacket(*spawnPacket);
 
-        auto appendWeatherEvent = [&appendEntityPacket](SharedTypes::Legacy::LevelEvent event) {
+        float rainLevel      = levelData.mRainLevel;
+        float lightningLevel = levelData.mLightningLevel;
+        if (auto const& currentDimension = finalPlayer->getDimension();
+            currentDimension.mHasWeather && currentDimension.mWeather.get() != nullptr) {
+            auto const& weather = *currentDimension.mWeather;
+            rainLevel           = weather.mTargetRainLevel;
+            lightningLevel      = weather.mTargetLightningLevel;
+        }
+        auto encodeWeatherLevel = [](float level) {
+            return std::clamp(static_cast<int>(std::lround(std::clamp(level, 0.0f, 1.0f) * 65535.0f)), 1, 65535);
+        };
+        auto appendWeatherEvent = [&appendEntityPacket](SharedTypes::Legacy::LevelEvent event, int data) {
             auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::LevelEvent);
             if (!packet) return false;
             auto& weather    = static_cast<LevelEventPacket&>(*packet);
             weather.mEventId = static_cast<int>(event);
             weather.mPos     = Vec3{};
-            weather.mData    = 0;
+            weather.mData    = data;
             appendEntityPacket(*packet);
             return true;
         };
-        auto const& levelData = level.getLevelData();
         if (!appendWeatherEvent(
-                levelData.mRainLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartRaining
-                                            : SharedTypes::Legacy::LevelEvent::StopRaining
+                rainLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartRaining
+                                 : SharedTypes::Legacy::LevelEvent::StopRaining,
+                rainLevel > 0.0f ? encodeWeatherLevel(rainLevel) : 0
             )
             || !appendWeatherEvent(
-                levelData.mLightningLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartThunderstorm
-                                                 : SharedTypes::Legacy::LevelEvent::StopThunderstorm
+                lightningLevel > 0.0f ? SharedTypes::Legacy::LevelEvent::StartThunderstorm
+                                      : SharedTypes::Legacy::LevelEvent::StopThunderstorm,
+                lightningLevel > 0.0f ? encodeWeatherLevel(lightningLevel) : 0
             )) {
             mSnapshotFailure = "Unable to create snapshot weather packets";
             return SnapshotCaptureResult::Failed;
@@ -2615,6 +2815,75 @@ bool Recorder::writeSnapshot() {
         failRecording(error.value_or("Unable to queue generated snapshot packets"));
         return false;
     }
+
+    std::vector<integration::ModChannelDictEntry> modDictEntries;
+    std::vector<integration::ModDataEntry>        modBaselineEntries;
+    {
+        std::scoped_lock lock(mModDataMutex);
+        mChunkModChannelIds.clear();
+        mNextChunkModChannelId = 1;
+
+        modBaselineEntries.reserve(mModStateBaselines.size());
+        for (auto const& [key, value] : mModStateBaselines) {
+            ModChannelKey channelKey{key.channelName, PLAYBACK_CHANNEL_STATE, value.version};
+            uint16_t      channelId = 0;
+            if (auto const it = mChunkModChannelIds.find(channelKey); it != mChunkModChannelIds.end()) {
+                channelId = it->second;
+            } else {
+                if (mChunkModChannelIds.size() >= integration::MaxModChannelDictEntries
+                    || mNextChunkModChannelId == 0) {
+                    continue;
+                }
+                channelId = mNextChunkModChannelId++;
+                mChunkModChannelIds.emplace(channelKey, channelId);
+                modDictEntries.push_back(
+                    integration::ModChannelDictEntry{
+                        channelId,
+                        static_cast<uint8_t>(PLAYBACK_CHANNEL_STATE),
+                        value.version,
+                        key.channelName
+                    }
+                );
+            }
+
+            integration::ModDataEntry entry;
+            entry.channelId      = channelId;
+            entry.isLocalPlayer  = key.isLocalPlayer;
+            entry.actorRuntimeId = key.actorRuntimeId;
+            entry.payload        = value.payload;
+            modBaselineEntries.push_back(std::move(entry));
+        }
+    }
+
+    if (!modDictEntries.empty()) {
+        auto sharedDict =
+            std::make_shared<std::vector<integration::ModChannelDictEntry>>(std::move(modDictEntries));
+        auto sharedBaseline =
+            std::make_shared<std::vector<integration::ModDataEntry>>(std::move(modBaselineEntries));
+        if (!mAsyncReplaySaver->submit(
+                [dict = std::move(sharedDict), baseline = std::move(sharedBaseline)](ReplayWriter& writer) {
+                    std::vector<uint8_t> encoded;
+                    integration::writeModChannelDict(encoded, *dict);
+                    auto& dictAction = ActionModChannelDict::getInstance();
+                    writer.startAction(dictAction);
+                    if (!encoded.empty()) writer.mStream.write(reinterpret_cast<char const*>(encoded.data()), encoded.size());
+                    writer.finishAction(dictAction);
+                    if (!baseline->empty()) {
+                        encoded.clear();
+                        integration::writeModStateBaseline(encoded, *baseline);
+                        auto& baselineAction = ActionModStateBaseline::getInstance();
+                        writer.startAction(baselineAction);
+                        if (!encoded.empty()) writer.mStream.write(reinterpret_cast<char const*>(encoded.data()), encoded.size());
+                        writer.finishAction(baselineAction);
+                    }
+                }
+            )) {
+            auto error = mAsyncReplaySaver->getError();
+            failRecording(error.value_or("Unable to queue replay snapshot mod data"));
+            return false;
+        }
+    }
+
     if (!mAsyncReplaySaver->submit([](ReplayWriter& writer) { writer.endSnapshot(); })) {
         auto error = mAsyncReplaySaver->getError();
         failRecording(error.value_or("Unable to queue the replay snapshot footer"));
@@ -2643,15 +2912,15 @@ bool Recorder::writeTickBoundary() {
     mOpenChunkHasData = true;
 
     ++mTicksInCurrentChunk;
-    ++mWrittenTicks;
-    if (!mThumbnailCaptureRequested && mWrittenTicks >= THUMBNAIL_CAPTURE_TICKS
+    int const writtenTicks = mWrittenTicks.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (!mThumbnailCaptureRequested && writtenTicks >= THUMBNAIL_CAPTURE_TICKS
         && mState.load(std::memory_order_acquire) == State::Recording) {
         auto clientInstance = ll::service::getClientInstance();
         if (clientInstance && clientInstance->isInWorldAndNotShowingAnyMenuScreens()) {
             if (auto* provider = mThumbnailCaptureProvider.load(std::memory_order_acquire)) {
                 provider->requestReplayThumbnailCapture();
                 mThumbnailCaptureRequested = true;
-                mThumbnailRequestTick      = mWrittenTicks;
+                mThumbnailRequestTick      = writtenTicks;
             }
         }
     }
@@ -2682,6 +2951,196 @@ bool Recorder::flushGamePackets() {
     auto error = mAsyncReplaySaver->getError();
     failRecording(error.value_or("Unable to queue game packets"));
     return false;
+}
+
+bool Recorder::flushMemorySounds() {
+    if (!mAsyncReplaySaver) {
+        failRecording("Replay saver is not initialized while writing memory sounds");
+        return false;
+    }
+
+    std::vector<AsyncReplaySaver::MemorySoundEvent> pending;
+    {
+        std::scoped_lock lock(mPendingMemorySoundsMutex);
+        if (mPendingMemorySounds.empty()) return true;
+        pending.swap(mPendingMemorySounds);
+    }
+
+    if (mAsyncReplaySaver->writeMemorySounds(std::move(pending))) return true;
+
+    auto error = mAsyncReplaySaver->getError();
+    failRecording(error.value_or("Unable to queue memory sounds"));
+    return false;
+}
+
+void Recorder::clearMemorySounds() {
+    std::scoped_lock lock(mPendingMemorySoundsMutex);
+    mPendingMemorySounds.clear();
+    mSavedMemorySounds.clear();
+}
+
+void Recorder::recordMemorySound(
+    std::string_view soundName,
+    char const*      data,
+    size_t           dataSize,
+    bool             is3D,
+    float            minDistance,
+    float            maxDistance,
+    float            volume,
+    float            pitch,
+    bool             useLegacyMaxDistance,
+    bool             isTTS
+) {
+    if (!data || dataSize == 0) return;
+    if (mState.load(std::memory_order_acquire) != State::Recording) return;
+
+    constexpr uint64_t FnvOffsetBasis     = 14695981039346656037ULL;
+    constexpr uint64_t FnvPrime           = 1099511628211ULL;
+    constexpr size_t   MaxSoundNameLength = 65536;
+    constexpr size_t   MaxPendingSounds   = 4096;
+
+    uint64_t hash = FnvOffsetBasis;
+    for (size_t i = 0; i < dataSize; ++i) {
+        hash ^= static_cast<uint8_t>(data[i]);
+        hash *= FnvPrime;
+    }
+    uint64_t const sizeVal = static_cast<uint64_t>(dataSize);
+    for (size_t byte = 0; byte < sizeof(sizeVal); ++byte) {
+        hash ^= (sizeVal >> (byte * 8)) & 0xFFu;
+        hash *= FnvPrime;
+    }
+
+    if (soundName.size() > MaxSoundNameLength) {
+        soundName = soundName.substr(0, MaxSoundNameLength);
+    }
+
+    std::scoped_lock lock(mPendingMemorySoundsMutex);
+    if (mState.load(std::memory_order_acquire) != State::Recording) return;
+    if (mPendingMemorySounds.size() >= MaxPendingSounds) return;
+
+    AsyncReplaySaver::MemorySoundEvent event;
+    event.contentHash          = hash;
+    event.soundName.assign(soundName);
+    event.is3D                 = is3D;
+    event.minDistance          = minDistance;
+    event.maxDistance          = maxDistance;
+    event.volume               = volume;
+    event.pitch                = pitch;
+    event.useLegacyMaxDistance = useLegacyMaxDistance;
+    event.isTTS                = isTTS;
+    if (mSavedMemorySounds.insert(hash).second) {
+        event.blob.assign(data, dataSize);
+    }
+    mPendingMemorySounds.push_back(std::move(event));
+}
+
+bool Recorder::flushModData() {
+    if (!mAsyncReplaySaver) {
+        failRecording("Replay saver is not initialized while writing mod data");
+        return false;
+    }
+
+    std::vector<integration::ModChannelDictEntry> pendingDict;
+    std::vector<integration::ModDataEntry>        pendingData;
+    {
+        std::scoped_lock lock(mModDataMutex);
+        if (mPendingModRecords.empty()) return true;
+        std::vector<PendingModRecord> pending;
+        pending.swap(mPendingModRecords);
+
+        pendingData.reserve(pending.size());
+        for (auto& rec : pending) {
+            uint16_t channelId = 0;
+            if (auto const it = mChunkModChannelIds.find(rec.channel); it != mChunkModChannelIds.end()) {
+                channelId = it->second;
+            } else {
+                if (mChunkModChannelIds.size() >= integration::MaxModChannelDictEntries
+                    || mNextChunkModChannelId == 0) {
+                    continue;
+                }
+                channelId = mNextChunkModChannelId++;
+                mChunkModChannelIds.emplace(rec.channel, channelId);
+                pendingDict.push_back(
+                    integration::ModChannelDictEntry{
+                        channelId,
+                        static_cast<uint8_t>(rec.channel.kind),
+                        rec.channel.version,
+                        rec.channel.name
+                    }
+                );
+            }
+
+            integration::ModDataEntry entry;
+            entry.channelId      = channelId;
+            entry.isLocalPlayer  = rec.isLocalPlayer;
+            entry.actorRuntimeId = rec.actorRuntimeId;
+            entry.payload        = std::move(rec.payload);
+            pendingData.push_back(std::move(entry));
+        }
+        if (pendingDict.empty() && pendingData.empty()) return true;
+    }
+
+    if (mAsyncReplaySaver->writeModData(std::move(pendingDict), std::move(pendingData))) return true;
+
+    auto error = mAsyncReplaySaver->getError();
+    failRecording(error.value_or("Unable to queue mod data"));
+    return false;
+}
+
+void Recorder::clearModData() {
+    std::scoped_lock lock(mModDataMutex);
+    mModStateBaselines.clear();
+    mChunkModChannelIds.clear();
+    mNextChunkModChannelId = 1;
+    mPendingModRecords.clear();
+}
+
+bool Recorder::recordModData(
+    std::string_view         name,
+    uint32_t                 kind,
+    uint32_t                 version,
+    int64_t                  actorRuntimeId,
+    std::span<uint8_t const> payload
+) {
+    if (mState.load(std::memory_order_acquire) != State::Recording) return false;
+    if (name.empty() || name.size() > integration::MaxModChannelNameLength) return false;
+    if (kind > integration::MaxModChannelKind) return false;
+    if (payload.size() > integration::MaxModDataPayloadSize) return false;
+
+    bool    isLocalPlayer = false;
+    int64_t storedActorId = actorRuntimeId;
+    if (actorRuntimeId != 0) {
+        auto  clientInstance = ll::service::getClientInstance();
+        auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
+        if (localPlayer && actorRuntimeId == static_cast<int64_t>(localPlayer->getRuntimeID().rawID)) {
+            isLocalPlayer = true;
+            storedActorId = 0;
+        }
+    }
+
+    constexpr size_t MaxPendingModDataPerTick = 8192;
+
+    std::scoped_lock lock(mModDataMutex);
+    if (mState.load(std::memory_order_acquire) != State::Recording) return false;
+
+    if (kind == PLAYBACK_CHANNEL_STATE) {
+        ModStateBaselineKey   baselineKey{std::string(name), isLocalPlayer, storedActorId};
+        ModStateBaselineValue baselineValue{version, std::vector<uint8_t>(payload.begin(), payload.end())};
+        mModStateBaselines.insert_or_assign(std::move(baselineKey), std::move(baselineValue));
+        if (!mHasOpenChunk) {
+            return true;
+        }
+    }
+
+    if (mPendingModRecords.size() >= MaxPendingModDataPerTick) return false;
+
+    PendingModRecord rec;
+    rec.channel        = ModChannelKey{std::string(name), kind, version};
+    rec.isLocalPlayer  = isLocalPlayer;
+    rec.actorRuntimeId = storedActorId;
+    rec.payload.assign(payload.begin(), payload.end());
+    mPendingModRecords.push_back(std::move(rec));
+    return true;
 }
 
 bool Recorder::writeEntityMovements() {
@@ -3661,7 +4120,13 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
             )) {
             auto                 remappedPacket = MinecraftPackets::createPacket(packetId);
             ReadOnlyBinaryStream input(stream.mBuffer, false);
-            if (!remappedPacket || !remappedPacket->read(input) || !input.ensureReadCompleted()) {
+            bool                 readOk = false;
+            if (remappedPacket) {
+                remappedPacket->setSerializationMode(packet.getSerializationMode());
+                readOk = static_cast<bool>(remappedPacket->read(input));
+            }
+            bool const completed = static_cast<bool>(input.ensureReadCompleted());
+            if (!remappedPacket || !readOk || !completed) {
                 getLogger().warn("Unable to decode {} for recorded-player ID remapping", packet.getName());
             } else {
                 if (remapRecordedPlayerReferences(
@@ -3700,7 +4165,7 @@ bool Recorder::finishCurrentChunk(bool close) {
     chunkMeta.duration          = mTicksInCurrentChunk;
     chunkMeta.forcePlaySnapshot = mCurrentChunkForcePlaySnapshot;
     mMetadata.chunks.insert_or_assign(chunkName, chunkMeta);
-    mMetadata.totalTicks = mWrittenTicks;
+    mMetadata.totalTicks = mWrittenTicks.load(std::memory_order_acquire);
 
     if (!mAsyncReplaySaver) {
         failRecording("Replay saver is not initialized while finishing a replay chunk");
@@ -3774,6 +4239,8 @@ void Recorder::abortRecording() {
         std::scoped_lock lock(mPendingPortableChunksMutex);
         mPendingPortableChunks.clear();
     }
+    clearMemorySounds();
+    clearModData();
 }
 
 } // namespace playback::record

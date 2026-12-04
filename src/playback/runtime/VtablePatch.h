@@ -1,0 +1,88 @@
+#pragma once
+
+#include "ll/api/memory/Memory.h"
+
+#include <Windows.h>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <type_traits>
+
+namespace playback::runtime {
+
+// Decodes an x64 MSVC or clang-cl virtual-call thunk to recover the slot index of a single-inheritance member function.
+template <class T>
+    requires std::is_member_function_pointer_v<T>
+[[nodiscard]] inline std::optional<size_t> resolveVtableIndex(T memberFn) noexcept {
+#if defined(_WIN32) && defined(_MSC_VER) && defined(_M_X64)
+    if constexpr (sizeof(T) == sizeof(ll::memory::FuncPtr)) {
+        auto const* code = reinterpret_cast<uint8_t const*>(ll::memory::toFuncPtr(memberFn));
+        if (!code) return std::nullopt;
+        // Follow optional E9 <rel32> jump thunks before decoding the x64 vcall stub.
+        for (int depth = 0; depth < 8 && code[0] == 0xE9; ++depth) {
+            int32_t rel{};
+            std::memcpy(&rel, code + 1, sizeof(rel));
+            code += 5 + static_cast<ptrdiff_t>(rel);
+        }
+        // Both MSVC (cl.exe) and clang-cl start with: mov rax, [rcx] (48 8B 01).
+        if (code[0] != 0x48 || code[1] != 0x8B || code[2] != 0x01) {
+            return std::nullopt;
+        }
+        auto const slotFromDisp = [](ptrdiff_t disp) noexcept -> std::optional<size_t> {
+            if (disp >= 0 && static_cast<size_t>(disp) % sizeof(void*) == 0) {
+                return static_cast<size_t>(disp) / sizeof(void*);
+            }
+            return std::nullopt;
+        };
+        // MSVC vcall thunk: jmp qword ptr [rax (+ disp)].
+        if (code[3] == 0xFF) {
+            if (code[4] == 0x20) return size_t{0};
+            if (code[4] == 0x60) return slotFromDisp(static_cast<int8_t>(code[5]));
+            if (code[4] == 0xA0) {
+                int32_t disp{};
+                std::memcpy(&disp, code + 5, sizeof(disp));
+                return slotFromDisp(disp);
+            }
+            return std::nullopt;
+        }
+        // clang-cl vcall thunk: mov rax, [rax (+ disp)] (48 8B 00/40/80) followed by [48] FF E0 (jmp rax).
+        if (code[3] == 0x48 && code[4] == 0x8B) {
+            ptrdiff_t disp = 0;
+            size_t    next = 0;
+            if (code[5] == 0x00) {
+                next = 6;
+            } else if (code[5] == 0x40) {
+                disp = static_cast<int8_t>(code[6]);
+                next = 7;
+            } else if (code[5] == 0x80) {
+                int32_t disp32{};
+                std::memcpy(&disp32, code + 6, sizeof(disp32));
+                disp = disp32;
+                next = 10;
+            } else {
+                return std::nullopt;
+            }
+            bool const isJmpRax = (code[next] == 0x48 && code[next + 1] == 0xFF && code[next + 2] == 0xE0)
+                               || (code[next] == 0xFF && code[next + 1] == 0xE0);
+            if (isJmpRax) return slotFromDisp(disp);
+        }
+    }
+#endif
+    return std::nullopt;
+}
+
+// Pausing every thread can catch one holding the heap lock, so the slot is swapped in place.
+inline void setVtableSlot(void** vtable, size_t index, void* function) noexcept {
+    static std::mutex mutex;
+    std::lock_guard   lock(mutex);
+    auto* const       slot = &vtable[index];
+    DWORD             protection{};
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &protection)) return;
+    std::atomic_ref(*slot).store(function, std::memory_order_release);
+    VirtualProtect(slot, sizeof(void*), protection, &protection);
+}
+
+} // namespace playback::runtime

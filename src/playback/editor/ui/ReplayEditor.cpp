@@ -8,6 +8,8 @@
 #include "playback/editor/ui/ErrorDialog.h"
 #include "playback/editor/ui/components/HistoryLabel.h"
 #include "playback/editor/ui/components/Widgets.h"
+#include "playback/packet/PacketLifecycle.h"
+#include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
@@ -44,6 +46,27 @@ bool readBool(nlohmann::ordered_json const& object, char const* key, bool fallba
     return value != object.end() && value->is_boolean() ? value->get<bool>() : fallback;
 }
 
+void applyIgnoredCustomPacketsPreference(nlohmann::ordered_json const& config) {
+    auto& packets = Playback::getInstance().getConfig().replay.ignoredCustomPackets;
+    packets.clear();
+    auto const ignored = config.find("ignoredCustomPackets");
+    if (ignored != config.end() && ignored->is_array()) {
+        for (auto const& item : *ignored) {
+            if (item.is_string()) packets.push_back(item.get<std::string>());
+        }
+    }
+    packet::setIgnoredCustomPackets(packets);
+}
+
+void applyRecordingIndicatorPreference(nlohmann::ordered_json const& config) {
+    auto const position = config.find("recordingIndicatorPosition");
+    if (position != config.end() && position->is_string()) {
+        screen::setRecordingIndicatorPosition(
+            configuration::recordingIndicatorPositionFromName(position->get<std::string>())
+        );
+    }
+}
+
 struct HudPreferenceKey {
     visuals::HudElement element;
     char const*         key;
@@ -56,10 +79,42 @@ constexpr std::array<HudPreferenceKey, visuals::HudElementCount> kHudPreferenceK
      {visuals::HudElement::Scoreboard, "scoreboard"},
      {visuals::HudElement::ActionBar, "actionBar"},
      {visuals::HudElement::Hotbar, "hotbar"},
+     {visuals::HudElement::PlayerNameTags, "playerNameTags"},
+     {visuals::HudElement::MobNameTags, "mobNameTags"},
      }
 };
 
 } // namespace
+
+void loadIgnoredCustomPacketsPreference() {
+    std::ifstream input(kLayoutPreferencesPath);
+    if (!input) {
+        Playback::getInstance().getConfig().replay.ignoredCustomPackets.clear();
+        packet::setIgnoredCustomPackets({});
+        return;
+    }
+    auto const config = nlohmann::ordered_json::parse(input, nullptr, false);
+    if (!config.is_object()) {
+        Playback::getInstance().getConfig().replay.ignoredCustomPackets.clear();
+        packet::setIgnoredCustomPackets({});
+        return;
+    }
+    applyIgnoredCustomPacketsPreference(config);
+    applyRecordingIndicatorPreference(config);
+}
+
+void saveRecordingIndicatorPreference(configuration::RecordingIndicatorPosition position) {
+    nlohmann::ordered_json config = nlohmann::ordered_json::object();
+    if (std::ifstream input(kLayoutPreferencesPath); input) {
+        auto parsed = nlohmann::ordered_json::parse(input, nullptr, false);
+        if (parsed.is_object()) config = std::move(parsed);
+    }
+    config["recordingIndicatorPosition"] = configuration::recordingIndicatorPositionName(position);
+    std::ofstream output(kLayoutPreferencesPath, std::ios::trunc);
+    if (output) {
+        output << config.dump(2);
+    }
+}
 
 ReplayEditor& ReplayEditor::getInstance() {
     static ReplayEditor instance;
@@ -209,6 +264,8 @@ void ReplayEditor::loadLayoutPreferences() {
     mTimelinePanel.setViewPreferences(0.18f, 1.0f, 0.0f);
     mTimelineViewPreferences.clear();
     mActiveReplayPath.clear();
+    Playback::getInstance().getConfig().replay.ignoredCustomPackets.clear();
+    packet::setIgnoredCustomPackets({});
 
     std::ifstream input(kLayoutPreferencesPath);
     if (input) {
@@ -251,6 +308,8 @@ void ReplayEditor::loadLayoutPreferences() {
             auto& replayConfig = Playback::getInstance().getConfig().replay;
             replayConfig.disableServerResourcePacks =
                 readBool(config, "disableServerResourcePacks", replayConfig.disableServerResourcePacks);
+            applyIgnoredCustomPacketsPreference(config);
+            applyRecordingIndicatorPreference(config);
 
             auto const hud = config.find("hud");
             if (hud != config.end() && hud->is_object()) {
@@ -330,6 +389,9 @@ void ReplayEditor::saveLayoutPreferences() const {
         {"shortcutKeyframeLensVersion", 2                                                                    },
         {"trackListWidthRatio",         mTimelinePanel.trackListWidthRatio()                                 },
         {"disableServerResourcePacks",  Playback::getInstance().getConfig().replay.disableServerResourcePacks},
+        {"ignoredCustomPackets",        Playback::getInstance().getConfig().replay.ignoredCustomPackets      },
+        {"recordingIndicatorPosition",
+         std::string(configuration::recordingIndicatorPositionName(screen::recordingIndicatorPosition()))    },
         {"hud",                         std::move(hud)                                                       },
         {"previewAudio",                std::move(previewAudio)                                              },
         {"timelineViews",               std::move(timelineViews)                                             }
@@ -436,7 +498,9 @@ void ReplayEditor::setExportRange(int inTick, int outTick) {
 void ReplayEditor::markExportPoint(bool isIn) {
     int const totalTicks = std::max(0, state().totalTicks);
     if (totalTicks <= 0) return;
-    int const tick  = std::clamp(state().currentTick, 0, totalTicks);
+    auto const ctx  = frameContext();
+    int const  tick = std::clamp(mTimelinePanel.displayTick(ctx), 0, totalTicks);
+    mTimelinePanel.flushDebouncedSeek(ctx);
     int       start = exportStartTick() < 0 ? 0 : std::clamp(exportStartTick(), 0, totalTicks);
     int       end   = exportEndTick() < 0 ? totalTicks : std::clamp(exportEndTick(), 0, totalTicks);
     if (isIn) {
@@ -478,39 +542,57 @@ void ReplayEditor::redo(std::size_t steps) {
 
 bool ReplayEditor::deleteSelection() { return mTimelinePanel.deleteSelection(frameContext()); }
 
-bool ReplayEditor::addKeyframeAtPlayhead() { return mTimelinePanel.addKeyframeAtPlayhead(frameContext()); }
+bool ReplayEditor::addKeyframeAtPlayhead() {
+    auto const ctx = frameContext();
+    mTimelinePanel.flushDebouncedSeek(ctx);
+    return mTimelinePanel.addKeyframeAtPlayhead(ctx);
+}
 
 bool ReplayEditor::selectAllKeyframes() { return mTimelinePanel.selectAllKeyframes(frameContext()); }
 
 bool ReplayEditor::copySelection() { return mTimelinePanel.copySelection(frameContext()); }
 
-bool ReplayEditor::pasteAtPlayhead() { return mTimelinePanel.pasteAtPlayhead(frameContext()); }
+bool ReplayEditor::pasteAtPlayhead() {
+    auto const ctx = frameContext();
+    mTimelinePanel.flushDebouncedSeek(ctx);
+    return mTimelinePanel.pasteAtPlayhead(ctx);
+}
 
-bool ReplayEditor::addMarkerAtPlayhead() { return mTimelinePanel.addMarkerAtPlayhead(frameContext()); }
+bool ReplayEditor::addMarkerAtPlayhead() {
+    auto const ctx = frameContext();
+    mTimelinePanel.flushDebouncedSeek(ctx);
+    return mTimelinePanel.addMarkerAtPlayhead(ctx);
+}
 
 bool ReplayEditor::canSplitClipAtPlayhead() { return mTimelinePanel.canSplitClipAtPlayhead(frameContext()); }
 
-bool ReplayEditor::splitClipAtPlayhead() { return mTimelinePanel.splitClipAtPlayhead(frameContext()); }
+bool ReplayEditor::splitClipAtPlayhead() {
+    auto const ctx = frameContext();
+    mTimelinePanel.flushDebouncedSeek(ctx);
+    return mTimelinePanel.splitClipAtPlayhead(ctx);
+}
 
 bool ReplayEditor::canTrimClipAtPlayhead(bool trimIn) {
     return mTimelinePanel.canTrimClipAtPlayhead(frameContext(), trimIn);
 }
 
-bool ReplayEditor::trimClipAtPlayhead(bool trimIn) { return mTimelinePanel.trimClipAtPlayhead(frameContext(), trimIn); }
+bool ReplayEditor::trimClipAtPlayhead(bool trimIn) {
+    auto const ctx = frameContext();
+    mTimelinePanel.flushDebouncedSeek(ctx);
+    return mTimelinePanel.trimClipAtPlayhead(ctx, trimIn);
+}
 
 bool ReplayEditor::toggleSelectedClipExport() {
     auto const project = state().project;
     if (!project) return false;
+    auto const ctx  = frameContext();
+    int const  tick = mTimelinePanel.displayTick(ctx);
+    mTimelinePanel.flushDebouncedSeek(ctx);
     static std::vector<int> const emptyTransitions;
     auto const&                   transitions =
         state().cameraTimeline ? state().cameraTimeline->dimensionTransitionTicks() : emptyTransitions;
-    auto const hit = state::editing::ClipOps::resolveExportToggleClip(
-        *project,
-        mSelection,
-        state().currentTick,
-        state().totalTicks,
-        transitions
-    );
+    auto const hit =
+        state::editing::ClipOps::resolveExportToggleClip(*project, mSelection, tick, state().totalTicks, transitions);
     if (!hit || hit.camera->locked) return false;
     playback::state::EditorAction action{playback::state::EditorActionType::SetClipExportEnabled};
     action.id    = hit.clip->id;
@@ -535,6 +617,11 @@ bool ReplayEditor::selectCameraByIndex(std::size_t index) {
 void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction const& submit) {
     bool const exportActive = exporting::isExportActive(state.exportStatus.state);
     if (!state.editorVisible && !exportActive) {
+        mFrameState = &state;
+        mSubmit     = &submit;
+        mTimelinePanel.flushDebouncedSeek(frameContext());
+        mFrameState                 = nullptr;
+        mSubmit                     = nullptr;
         mThirdPersonOrbitModeActive = false;
         mToast.clear();
         if (!mActiveReplayPath.empty()) {
@@ -896,6 +983,7 @@ void ReplayEditor::handleKeyboardShortcuts() {
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::TogglePlayback)) {
+        mTimelinePanel.flushDebouncedSeek(frameContext());
         submitAction({playback::state::EditorActionType::TogglePause});
         return;
     }

@@ -1,9 +1,15 @@
 ﻿#include "ReplaySession.h"
 
+#include "playback/CompatApi.h"
 #include "playback/Playback.h"
 #include "playback/action/Action.h"
+#include "playback/audio/MemorySoundAttenuation.h"
+#include "playback/audio/MemorySoundHooks.h"
+#include "playback/audio/PreviewAudio.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
-#include "playback/integration/OptiPistonBridge.h"
+#include "playback/integration/CompatClock.h"
+#include "playback/integration/ModDataRegistry.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -15,6 +21,7 @@
 #include "playback/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/visuals/ReplayHudHooks.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplaySubjectHideHooks.h"
 
 #include "ll/api/service/Bedrock.h"
@@ -31,8 +38,10 @@
 #include "mc/client/particle/ParticleEngine.h"
 #include "mc/client/particlesystem/particle/ParticleSystemEngine.h"
 #include "mc/client/player/LocalPlayer.h"
+#include "mc/client/renderer/chunks/RenderChunkCoordinator.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/client/renderer/game/LevelRendererPlayer.h"
+#include "mc/client/sound/SoundEngine.h"
 #include "mc/deps/core/file/Path.h"
 #include "mc/deps/core/file/PathView.h"
 #include "mc/deps/core/resource/ResourceLocation.h"
@@ -48,6 +57,7 @@
 #include "mc/deps/vanilla_components/PlayerBobComponent.h"
 #include "mc/entity/components/ActorHeadRotationComponent.h"
 #include "mc/entity/components/ActorRotationComponent.h"
+#include "mc/entity/components/ActorWalkAnimationComponent.h"
 #include "mc/entity/components/DynamicRenderOffsetComponent.h"
 #include "mc/entity/components/FallFlyTicksComponent.h"
 #include "mc/entity/components/ItemInUseComponent.h"
@@ -59,7 +69,6 @@
 #include "mc/entity/components/RenderPositionComponent.h"
 #include "mc/entity/components/RenderRotationComponent.h"
 #include "mc/entity/components/WalkDistComponent.h"
-#include "mc/entity/systems/HardcodedAnimationSystem.h"
 #include "mc/network/IPacketHandlerDispatcher.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/PacketSender.h"
@@ -96,6 +105,7 @@
 #include "mc/network/packet/RemoveObjectivePacket.h"
 #include "mc/network/packet/ResourcePackStackPacket.h"
 #include "mc/network/packet/ResourcePacksInfoPacket.h"
+#include "mc/network/packet/SetActorLinkPacket.h"
 #include "mc/network/packet/SetDisplayObjectivePacket.h"
 #include "mc/network/packet/SetTimePacket.h"
 #include "mc/network/packet/StartGamePacket.h"
@@ -175,7 +185,6 @@
 #include "mc/world/level/storage/LevelData.h"
 #include "mc/world/phys/HitResult.h"
 #include "mc/world/phys/HitResultType.h"
-
 
 
 #include "snappy.h"
@@ -377,6 +386,11 @@ void lockReplayWorldRules(GameRules& gameRules) {
     );
 }
 
+void resetReplayWalkAnimation(
+    Actor&                                  actor,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
+);
+
 void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 const& rotation, float headYaw) {
     // Pin the pose directly so the vanilla movement system cannot re-apply the previous one.
     actor.mBuiltInComponents->mStateVectorComponent->mPos       = position;
@@ -396,6 +410,8 @@ void cancelNativeMovementInterpolation(Actor& actor, Vec3 const& position, Vec2 
         dynamicOffset->mInterpolationSpeed = 0.0f;
         dynamicOffset->mCurrentPosDelta    = Vec3{};
     }
+
+    resetReplayWalkAnimation(actor);
 
     auto const interpolator = context.tryGetComponent<MovementInterpolatorComponent>();
     if (!interpolator) return;
@@ -531,6 +547,109 @@ void tickReplayItemUse(Actor& actor) {
 // Tick of the last real step written into each player's PlayerBobComponent. A tick with no movement decays it.
 std::unordered_map<int64_t, int> gReplayHandBobTick;
 
+// Per-actor limb-swing state advanced once per replay tick so native client ticks cannot zero mWalkAnimSpeed
+// between replay ticks (especially during slow motion, pause, or before movement packets apply).
+struct ReplayWalkAnimationState {
+    float speedOld{0.0f};
+    float speedNew{0.0f};
+    float pos{0.0f};
+    int   lastTick{-1};
+};
+std::unordered_map<int64_t, ReplayWalkAnimationState> gReplayWalkAnimState;
+
+void resetReplayWalkAnimation(Actor& actor, std::optional<visuals::EntityRenderKey> renderKey) {
+    gReplayWalkAnimState.erase(actor.getOrCreateUniqueID().rawID);
+    if (auto* walk = actor.mBuiltInComponents->mWalkAnimationComponent.get()) {
+        walk->mWalkAnimSpeedO   = 0.0f;
+        walk->mWalkAnimSpeed    = 0.0f;
+        walk->mWalkAnimPos      = 0.0f;
+        walk->mMovementThisTick = 0.0f;
+    }
+    if (renderKey) {
+        visuals::removeReplayEntityWalkAnimation(*renderKey);
+    }
+}
+
+void advanceReplayWalkAnimation(
+    Actor&                                  actor,
+    float                                   horizontalDistance,
+    bool                                    riding,
+    int                                     tick,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
+) {
+    auto&       state       = gReplayWalkAnimState[actor.getOrCreateUniqueID().rawID];
+    float const prevSpeed   = state.speedNew;
+    float const prevPos     = state.pos;
+    float const targetSpeed = riding ? 0.0f : std::min(horizontalDistance * 4.0f, 1.0f);
+    state.speedOld          = state.speedNew;
+    state.speedNew         += (targetSpeed - state.speedNew) * 0.4f;
+    state.pos              += state.speedNew;
+    state.lastTick          = tick;
+
+    if (auto* walk = actor.mBuiltInComponents->mWalkAnimationComponent.get()) {
+        walk->mWalkAnimSpeedO = state.speedOld;
+        walk->mWalkAnimSpeed  = state.speedNew;
+        walk->mWalkAnimPos    = state.pos;
+    }
+    if (renderKey) {
+        visuals::queueReplayEntityWalkAnimation(*renderKey, prevSpeed, state.speedNew, prevPos, state.pos);
+    }
+}
+
+void decayIdleReplayWalkAnimation(
+    Level&       level,
+    Actor const* replayPlayer,
+    auto const&  recordedEntityIds,
+    auto const&  entityRenderKeys,
+    int          tick
+) {
+    for (auto it = gReplayWalkAnimState.begin(); it != gReplayWalkAnimState.end();) {
+        auto& state = it->second;
+        if (state.lastTick == tick) {
+            ++it;
+            continue;
+        }
+        ActorUniqueID const id{it->first};
+        if (!recordedEntityIds.contains(id)) {
+            it = gReplayWalkAnimState.erase(it);
+            continue;
+        }
+        auto* actor = level.fetchEntity(id, false);
+        if (!actor || actor == replayPlayer) {
+            ++it;
+            continue;
+        }
+        float const prevSpeed = state.speedNew;
+        float const prevPos   = state.pos;
+        state.speedOld        = state.speedNew;
+        state.speedNew       += (0.0f - state.speedNew) * 0.4f;
+        state.pos            += state.speedNew;
+        state.lastTick        = tick;
+
+        bool const settled = state.speedNew < 1e-4f && state.speedOld < 1e-4f;
+        if (settled) {
+            state.speedOld = 0.0f;
+            state.speedNew = 0.0f;
+        }
+        if (auto* walk = actor->mBuiltInComponents->mWalkAnimationComponent.get()) {
+            walk->mWalkAnimSpeedO = state.speedOld;
+            walk->mWalkAnimSpeed  = state.speedNew;
+            walk->mWalkAnimPos    = state.pos;
+        }
+        if (auto distance = actor->getEntityContext().tryGetComponent<WalkDistComponent>()) {
+            distance->mPrevious = distance->mCurrent;
+        }
+        if (auto const keyIt = entityRenderKeys.find(id); keyIt != entityRenderKeys.end()) {
+            visuals::queueReplayEntityWalkAnimation(keyIt->second, prevSpeed, state.speedNew, prevPos, state.pos);
+        }
+        if (settled) {
+            it = gReplayWalkAnimState.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 // A remote player's inventory is never sent to clients; only the held item and its hotbar slot are (MobEquipment).
 // The slots seen so far are kept per runtime id so a followed player's hotbar can be shown.
 struct ReplayHotbar {
@@ -574,12 +693,14 @@ void updateReplayGlidingTicks(Player& player, bool snapToFull) {
 }
 
 void applyReplayEntityMovement(
-    Actor&                           actor,
-    Vec3 const&                      position,
-    visuals::EntityRenderPose const& previousPose,
-    Vec2 const&                      rotation,
-    float                            headYaw,
-    int                              tick
+    Actor&                                  actor,
+    Vec3 const&                             position,
+    visuals::EntityRenderPose const&        previousPose,
+    Vec2 const&                             rotation,
+    float                                   headYaw,
+    bool                                    onGround,
+    int                                     tick,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
 ) {
     Vec3 const previousPosition{
         previousPose.position.x,
@@ -594,29 +715,28 @@ void applyReplayEntityMovement(
         position.y - previousPosition.y,
         position.z - previousPosition.z,
     };
-    if (actor.isRiding()) {
-        if (actor.isPlayer()) {
-            if (auto distance = actor.getEntityContext().tryGetComponent<WalkDistComponent>()) {
-                distance->mPrevious = distance->mCurrent;
-            }
-            updateReplayHandBob(actor, 0.0f);
-            gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
+
+    auto& entityContext = actor.getEntityContext();
+    if (onGround) {
+        if (!entityContext.hasComponent<OnGroundFlagComponent>()) {
+            entityContext.getRegistry().emplace<OnGroundFlagComponent>(entityContext.mEntity);
         }
     } else {
-        if (auto walk = actor.mBuiltInComponents->mWalkAnimationComponent.get()) {
-            HardcodedAnimationSystem::computeMovementThisTick(state, *walk);
+        entityContext.removeComponent<OnGroundFlagComponent>();
+    }
+
+    float const horizontal = std::hypot(state.mPosDelta->x, state.mPosDelta->z);
+    bool const  riding     = actor.isRiding();
+    if (auto distance = entityContext.tryGetComponent<WalkDistComponent>()) {
+        distance->mPrevious = distance->mCurrent;
+        if (!riding) {
+            distance->mCurrent += horizontal * WalkDistancePerBlock;
         }
-        // The native system needs a move request the replayed player never has; query.walk_distance drives the hand
-        // bob.
-        if (actor.isPlayer()) {
-            float const horizontal = std::hypot(state.mPosDelta->x, state.mPosDelta->z);
-            if (auto distance = actor.getEntityContext().tryGetComponent<WalkDistComponent>()) {
-                distance->mPrevious  = distance->mCurrent;
-                distance->mCurrent  += horizontal * WalkDistancePerBlock;
-            }
-            updateReplayHandBob(actor, horizontal);
-            gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
-        }
+    }
+    advanceReplayWalkAnimation(actor, horizontal, riding, tick, renderKey);
+    if (actor.isPlayer()) {
+        updateReplayHandBob(actor, riding ? 0.0f : horizontal);
+        gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
     }
     actor.mBuiltInComponents->mActorRotationComponent->mRot     = rotation;
     actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rotation;
@@ -634,14 +754,15 @@ void applyReplayEntityMovement(
 }
 
 void applyReplayRidingMovement(
-    Actor&      actor,
-    Vec3 const& position,
-    Vec2 const& rotation,
-    float       headYaw,
-    float       bodyYaw,
-    bool        onGround,
-    bool        snapMovement,
-    int         tick
+    Actor&                                  actor,
+    Vec3 const&                             position,
+    Vec2 const&                             rotation,
+    float                                   headYaw,
+    float                                   bodyYaw,
+    bool                                    onGround,
+    bool                                    snapMovement,
+    int                                     tick,
+    std::optional<visuals::EntityRenderKey> renderKey = std::nullopt
 ) {
     actor.mBuiltInComponents->mActorRotationComponent->mRot     = rotation;
     actor.mBuiltInComponents->mActorRotationComponent->mRotPrev = rotation;
@@ -667,12 +788,20 @@ void applyReplayRidingMovement(
         interpolator->mHeadYawSteps  = 0;
     }
 
+    if (auto distance = entityContext.tryGetComponent<WalkDistComponent>()) {
+        distance->mPrevious = distance->mCurrent;
+    }
+    if (snapMovement) {
+        resetReplayWalkAnimation(actor, renderKey);
+    } else if (gReplayWalkAnimState.contains(actor.getOrCreateUniqueID().rawID)) {
+        advanceReplayWalkAnimation(actor, 0.0f, true, tick, renderKey);
+    } else if (auto* walk = actor.mBuiltInComponents->mWalkAnimationComponent.get()) {
+        walk->mWalkAnimSpeedO = 0.0f;
+        walk->mWalkAnimSpeed  = 0.0f;
+    }
     if (actor.isPlayer()) {
         updateReplayHandBob(actor, 0.0f);
         gReplayHandBobTick[actor.getOrCreateUniqueID().rawID] = tick;
-        if (auto distance = entityContext.tryGetComponent<WalkDistComponent>()) {
-            distance->mPrevious = distance->mCurrent;
-        }
     }
 
     if (snapMovement) {
@@ -795,6 +924,99 @@ keyframe::CameraRenderState thirdPersonFollowPose(Player& observer, keyframe::Ca
     state.y = eye.y + backY * distance;
     state.z = eye.z + backZ * distance;
     return state;
+}
+
+// Parks a free-camera observer just outside the recorded player's view-dithering radius, falling back to other
+// unobstructed directions when a wall or portal frame blocks the space directly behind them.
+keyframe::CameraRenderState freeCameraSubjectPose(Player& observer, keyframe::CameraRenderState state) {
+    constexpr float Distance         = 4.0f;
+    constexpr float WallMargin       = 0.2f;
+    constexpr float MinClearDistance = 2.0f;
+    constexpr float DegToRadians     = 0.017453292519943295f;
+    constexpr float RadToDegrees     = 57.29577951308232f;
+
+    Vec3 const  eye{state.x, state.y, state.z};
+    auto const  primary     = thirdPersonFollowPose(observer, state);
+    float const pDx         = primary.x - eye.x;
+    float const pDy         = primary.y - eye.y;
+    float const pDz         = primary.z - eye.z;
+    float const primaryDist = std::sqrt(pDx * pDx + pDy * pDy + pDz * pDz);
+    if (primaryDist >= MinClearDistance) return primary;
+
+    auto const probe = [&](float dirX, float dirY, float dirZ) {
+        float const len = std::sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
+        float const nx  = len > 0.0f ? dirX / len : 0.0f;
+        float const ny  = len > 0.0f ? dirY / len : 1.0f;
+        float const nz  = len > 0.0f ? dirZ / len : 0.0f;
+        Vec3 const  target{eye.x + nx * Distance, eye.y + ny * Distance, eye.z + nz * Distance};
+        float       clippedDist = Distance;
+        auto const  hit         = observer.getDimensionBlockSource().clip(
+            eye,
+            target,
+            false,
+            ShapeType::CollisionForCamera,
+            static_cast<int>(Distance) + 1,
+            false,
+            false,
+            nullptr,
+            [](BlockSource const&, Block const&, bool) { return true; },
+            false
+        );
+        if (hit.mType == HitResultType::Tile) {
+            float const hx = hit.mPos.x - eye.x;
+            float const hy = hit.mPos.y - eye.y;
+            float const hz = hit.mPos.z - eye.z;
+            clippedDist    = std::clamp(std::sqrt(hx * hx + hy * hy + hz * hz) - WallMargin, 0.0f, Distance);
+        }
+        Vec3 const clippedPos{eye.x + nx * clippedDist, eye.y + ny * clippedDist, eye.z + nz * clippedDist};
+        return std::pair{clippedPos, clippedDist};
+    };
+
+    float const yaw    = state.yaw * DegToRadians;
+    float const hBackX = std::sin(yaw);
+    float const hBackZ = -std::cos(yaw);
+
+    std::array<std::array<float, 3>, 5> const fallbacks{
+        {
+         {hBackX * 0.8660254f, 0.5f, hBackZ * 0.8660254f},
+         {-hBackX, 0.0f, -hBackZ},
+         {-hBackZ, 0.0f, hBackX},
+         {hBackZ, 0.0f, -hBackX},
+         {0.0f, 1.0f, 0.0f},
+         }
+    };
+
+    Vec3  bestPos   = {primary.x, primary.y, primary.z};
+    float bestDist  = primaryDist;
+    bool  isPrimary = true;
+
+    for (auto const& dir : fallbacks) {
+        auto const [pos, dist] = probe(dir[0], dir[1], dir[2]);
+        if (dist > bestDist) {
+            bestPos   = pos;
+            bestDist  = dist;
+            isPrimary = false;
+            if (bestDist >= MinClearDistance) break;
+        }
+    }
+
+    auto result = state;
+    result.x    = bestPos.x;
+    result.y    = bestPos.y;
+    result.z    = bestPos.z;
+    if (!isPrimary) {
+        float const dx    = eye.x - bestPos.x;
+        float const dy    = eye.y - bestPos.y;
+        float const dz    = eye.z - bestPos.z;
+        float const horiz = std::hypot(dx, dz);
+        if (horiz > 1e-4f) {
+            result.yaw   = std::atan2(-dx, dz) * RadToDegrees;
+            result.pitch = std::clamp(std::atan2(-dy, horiz) * RadToDegrees, -89.0f, 89.0f);
+        } else {
+            result.pitch = dy < 0.0f ? 89.0f : -89.0f;
+        }
+    }
+    return result;
 }
 
 void forceFirstPersonCamera() {
@@ -1006,22 +1228,27 @@ bool ReplaySession::start(std::filesystem::path filePath) {
         prepareRecordedItemRegistry(configurationPackets);
         auto const& context = mSnapshotContexts.front();
 
-        mRecordedDoDaylightCycle = true;
-        mRecordedDoWeatherCycle  = true;
-        mRecordedRainLevel       = 0.0f;
-        mRecordedLightningLevel  = 0.0f;
+        mStartGameDaylightLocked        = false;
+        mInitialRecordedDoDaylightCycle = true;
+        mRecordedDoDaylightCycle        = true;
+        mRecordedDoWeatherCycle         = true;
+        mRecordedRainLevel              = 0.0f;
+        mRecordedLightningLevel         = 0.0f;
         if (mReplayStartGame) {
             auto const&         recordedSettings = *mReplayStartGame->mSettings;
             DaylightCycle const recordedCycle    = recordedSettings.mDaylightCycle;
-            if (recordedCycle == DaylightCycle::AlwaysDay || recordedCycle == DaylightCycle::LockTime) {
-                mRecordedDoDaylightCycle = false;
+            mStartGameDaylightLocked =
+                recordedCycle == DaylightCycle::AlwaysDay || recordedCycle == DaylightCycle::LockTime;
+            if (mStartGameDaylightLocked) {
+                mInitialRecordedDoDaylightCycle = false;
             } else {
-                mRecordedDoDaylightCycle = recordedSettings.mGameRules->getBool(
+                mInitialRecordedDoDaylightCycle = recordedSettings.mGameRules->getBool(
                     GameRuleId{static_cast<int>(GameRules::GameRulesIndex::DoDaylightCycle)},
                     true
                 );
             }
-            mRecordedDoWeatherCycle = recordedSettings.mGameRules->getBool(
+            mRecordedDoDaylightCycle = mInitialRecordedDoDaylightCycle;
+            mRecordedDoWeatherCycle  = recordedSettings.mGameRules->getBool(
                 GameRuleId{static_cast<int>(GameRules::GameRulesIndex::DoWeatherCycle)},
                 true
             );
@@ -1084,7 +1311,10 @@ bool ReplaySession::start(std::filesystem::path filePath) {
 
         mCleanupState = CleanupState::None;
         mActive       = true;
-        integration::pushReplayClock(mCurrentTick, true);
+        mChunkModChannels.clear();
+        integration::ModDataRegistry::instance().beginReplaySession();
+        integration::setCompatReplayClock(mCurrentTick, true);
+        publishCompatSnapshot();
         screenModel->startLocalServerAsync(mReplayLevelId, "Playback Replay", settings);
         getLogger().debug("Starting replay from {} in {}", mReplayFilePath, mReplayLevelId);
         return true;
@@ -1105,11 +1335,16 @@ void ReplaySession::clearReplayData() {
     mReplayDimensionProfile.store({}, std::memory_order_release);
     mStopRequested.store(false, std::memory_order_release);
     mRequestedSeekTick.store(-1, std::memory_order_release);
-    integration::clearReplayClock();
-    mActive       = false;
-    mIsPaused     = false;
-    mWorldReady   = false;
-    mReplayFailed = false;
+    integration::clearCompatReplayClock();
+    mActive.store(false, std::memory_order_release);
+    integration::clearCompatSessionSnapshot();
+    mChunkModChannels.clear();
+    integration::ModDataRegistry::instance().endReplaySession();
+    mAllowedServerSubTicks.store(0, std::memory_order_release);
+    mIsPaused                    = false;
+    mWorldReady                  = false;
+    mReplayFailed                = false;
+    mSkippedCustomPacketWarnings = 0;
     mInjectingPacket.store(nullptr, std::memory_order_release);
     mScreenPreview.reset();
     mRecordedScreens.clear();
@@ -1128,7 +1363,10 @@ void ReplaySession::clearReplayData() {
     mReplayDimension.store(nullptr, std::memory_order_release);
     mInitialSnapshotApplied = false;
     mChunkInjectionPending  = false;
+    mDimensionEntryChunks   = false;
     clearSeekChunkDeferral();
+    mDeferredSeekEntityMoves.clear();
+    mSeekBulkCatchUpDirty = false;
     mChunkCenterLogKey.clear();
     mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
     mIsProcessingSnapshot    = false;
@@ -1161,19 +1399,23 @@ void ReplaySession::clearReplayData() {
     mLastObserverServerSyncChunk.reset();
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mReplayTime.reset();
-    mRecordedDoDaylightCycle = true;
-    mRecordedDoWeatherCycle  = true;
+    mRecordedDoDaylightCycle        = true;
+    mInitialRecordedDoDaylightCycle = true;
+    mStartGameDaylightLocked        = false;
+    mRecordedDoWeatherCycle         = true;
     mRecordedRainLevel       = 0.0f;
     mRecordedLightningLevel  = 0.0f;
     mTimeOfDayOverride.reset();
-    mWeatherOverride           = visuals::ReplayWeatherMode::Recorded;
-    mLastAppliedWeatherMode    = visuals::ReplayWeatherMode::Recorded;
+    mWeatherOverride              = visuals::ReplayWeatherMode::Recorded;
+    mLastAppliedWeatherMode       = visuals::ReplayWeatherMode::Recorded;
+    mLastAppliedRecordedRainLevel = -1.0f;
     mWeatherRendererNeedsPrime = false;
     mLastPrimedWeatherPos.reset();
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
     visuals::setReplayWorldEnvActive(false);
     mPendingReplayDimension.reset();
+    mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();
     if (mDimensionTransitionRequest) {
         mDimensionTransitionRequest->status.store(DimensionTransitionStatus::Cancelled, std::memory_order_release);
@@ -1205,12 +1447,16 @@ void ReplaySession::clearReplayData() {
     mSnapshotContexts.clear();
     mDimensionTransitionTicks.clear();
     mChunkPackets.clear();
+    mChunkPacketMetaCache.clear();
+    mMemorySoundCache.clear();
+    mMemorySoundSlot = 0;
     mInlineLevelChunkPacketIndices.clear();
     mInlineSubChunkPacketIndices.clear();
     {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
         mRetainedReplayChunks.clear();
     }
     mPendingLevelChunkIndices.clear();
@@ -1226,12 +1472,19 @@ void ReplaySession::clearReplayData() {
     mDirectLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mPendingSnapshotLocalPlayer.reset();
     mPendingSnapshotGamePackets.clear();
     mAppliedConfigurationPackets.clear();
+    mAppliedSnapshotConfigReaderIndex.reset();
+    mSnapshotConfigDirty              = true;
+    mSkipCurrentSnapshotConfigPackets = false;
+    mFlushingSnapshotGamePackets      = false;
     mRecordedEntityIds.clear();
+    mRecordedPlayerIds.clear();
     mRecordedLocalPlayerId.reset();
     gReplayHandBobTick.clear();
+    gReplayWalkAnimState.clear();
     gReplayHotbars.clear();
     clearReplayPlayers(true);
     visuals::setReplaySubject(std::nullopt);
@@ -1333,6 +1586,7 @@ bool ReplaySession::setPaused(bool paused) {
             syncObserverServerPosition(position, rotation);
         }
     }
+    publishCompatSnapshot();
     return true;
 }
 
@@ -1404,6 +1658,7 @@ void ReplaySession::applyFollowView() {
         visuals::setReplaySubjectThirdPerson(third);
         mFollowHeldPose.reset();
     }
+    if (isActive()) publishCompatSnapshot();
 }
 
 void ReplaySession::setFollowRecordedPlayer(bool follow) {
@@ -1417,6 +1672,7 @@ void ReplaySession::setFollowRecordedPlayer(bool follow) {
         setShotSubject(std::nullopt);
     }
     applyFollowView();
+    if (isActive()) publishCompatSnapshot();
     getLogger().debug("Observer {} the recorded player", follow ? "follows" : "stopped following");
 }
 
@@ -1425,6 +1681,7 @@ void ReplaySession::setFollowThirdPerson(bool thirdPerson) {
     if (mFollowThirdPerson.exchange(thirdPerson, std::memory_order_acq_rel) == thirdPerson) return;
     if (thirdPerson) resetThirdPersonOrbit();
     applyFollowView();
+    if (isActive()) publishCompatSnapshot();
     getLogger().debug("Follow view switched to {} person", thirdPerson ? "third" : "first");
 }
 
@@ -1660,7 +1917,18 @@ void ReplaySession::parkObserverAfterFollow() {
     if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler) return;
     mFollowExitParkPending = false;
     if (auto const pose = mFollowHeldPose ? mFollowHeldPose : sampleSubjectFollowState()) {
-        parkObserverAtPose(*pose);
+        auto landed = *pose;
+        if (!editor::input::isGameInputCaptured()) {
+            if (auto const subject = sampleSubjectFollowState()) {
+                float const dx = landed.x - subject->x;
+                float const dy = landed.y - subject->y;
+                float const dz = landed.z - subject->z;
+                if (dx * dx + dy * dy + dz * dz < 1.0f) {
+                    landed = freeCameraSubjectPose(*mReplayPlayer, *subject);
+                }
+            }
+        }
+        parkObserverAtPose(landed);
         return;
     }
     // No pose to park at (a seek is streaming in): pin the server to where following left the client.
@@ -1763,7 +2031,7 @@ void ReplaySession::clearReplayPlayers(bool clearChoice) {
 }
 
 void ReplaySession::refreshReplayPlayerRoster() {
-    if (!mReplayPlayer || mPendingReplayDimension || mPendingSnapshotApply || mChunkInjectionPending) return;
+    if (!mReplayPlayer || mPendingReplayDimension || mPendingSnapshotApply || chunkInjectionHoldsReplay()) return;
 
     auto&      level     = mReplayPlayer->getLevel();
     auto const dimension = mReplayPlayer->getDimensionId();
@@ -2224,6 +2492,8 @@ void ReplaySession::syncFollowedPlayerHud() {
 }
 
 void ReplaySession::rebindReplaySubject() {
+    CompatSnapshotGuard compatScope{*this};
+
     auto const loseSubject = [this](std::string const& missing) {
         visuals::setReplaySubject(std::nullopt);
         restoreObserverSkin();
@@ -2377,7 +2647,7 @@ void ReplaySession::updateReplaySubjectPosture(bool snap) {
 
 // A snapshot wipes every player, and the chosen one may spawn a tick later or be absent from that snapshot.
 void ReplaySession::refreshReplaySubjectBinding() {
-    if (!mReplayPlayer || mPendingReplayDimension || mPendingSnapshotApply || mChunkInjectionPending) return;
+    if (!mReplayPlayer || mPendingReplayDimension || mPendingSnapshotApply || chunkInjectionHoldsReplay()) return;
     if (visuals::hasReplaySubject()) {
         mReplaySubjectGapChoice.clear();
         return;
@@ -2400,17 +2670,17 @@ bool ReplaySession::updateSubjectFollow() {
 
     auto const sampled = sampleSubjectFollowState();
     if (!sampled) return following;
-    auto const& state    = *sampled;
-    auto const  position = Vec3{state.x, state.y, state.z};
-    bool const  oneShot  = std::exchange(mTeleportToSubjectPending, false);
+    auto const& state   = *sampled;
+    bool const  oneShot = std::exchange(mTeleportToSubjectPending, false);
     if (oneShot && !following) {
-        parkObserverAtPose(state);
+        auto const landed = freeCameraSubjectPose(*mReplayPlayer, state);
+        parkObserverAtPose(landed);
         getLogger().debug(
             "Observer teleported to the recorded player at tick {} ({:.2f}, {:.2f}, {:.2f})",
             mCurrentTick,
-            position.x,
-            position.y,
-            position.z
+            landed.x,
+            landed.y,
+            landed.z
         );
         return false;
     }
@@ -2540,22 +2810,27 @@ void ReplaySession::setWeatherOverride(visuals::ReplayWeatherMode mode) noexcept
 void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
     if (!mActive) return;
 
-    int const recordedWhole = mReplayTime.value_or(0);
-    int const effectiveInt  = mTimeOfDayOverride ? static_cast<int>(std::floor(*mTimeOfDayOverride)) : recordedWhole;
-
     if (mReplayPlayer && (mReplayTime || mTimeOfDayOverride)) {
+        int const effectiveInt =
+            mTimeOfDayOverride ? static_cast<int>(std::floor(*mTimeOfDayOverride)) : *mReplayTime;
         auto& level = mReplayPlayer->getLevel();
         if (level.getTime() != effectiveInt) level.setTime(effectiveInt);
     }
 
-    float partial = 0.0f;
-    if (partialTickOverride.has_value()) {
-        partial = *partialTickOverride;
-    } else if (!mIsPaused && mSeekTargetTick < 0 && mRecordedDoDaylightCycle) {
-        if (auto const sample = getEntityRenderSampleTime()) partial = sample->partialTick();
+    if (mReplayTime) {
+        bool const daylightRunning =
+            mRecordedDoDaylightCycle
+            && (partialTickOverride.has_value() ? (mSeekTargetTick < 0) : (!mIsPaused && mSeekTargetTick < 0));
+        float partial = 0.0f;
+        if (daylightRunning) {
+            if (partialTickOverride.has_value()) {
+                partial = *partialTickOverride;
+            } else if (auto const sample = getEntityRenderSampleTime()) {
+                partial = sample->partialTick();
+            }
+        }
+        visuals::setReplayWorldTimeState(*mReplayTime, daylightRunning, partial);
     }
-
-    visuals::setReplayWorldTimeState(recordedWhole, mRecordedDoDaylightCycle, partial);
     visuals::setReplayWorldTimeOverride(mTimeOfDayOverride);
     visuals::setReplayWeatherOverride(mWeatherOverride);
 
@@ -2582,21 +2857,26 @@ void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverr
             case visuals::ReplayWeatherMode::Recorded:
                 break;
             }
-            bool const modeChanged        = (mWeatherOverride != mLastAppliedWeatherMode);
-            mLastAppliedWeatherMode       = mWeatherOverride;
-            auto& weather                 = dimension.getWeather();
-            weather.mRainLevel            = targetRain;
-            weather.mOldRainLevel         = targetRain;
-            weather.mTargetRainLevel      = targetRain;
-            weather.mLightningLevel       = targetLightning;
-            weather.mOldLightningLevel    = targetLightning;
-            weather.mTargetLightningLevel = targetLightning;
+            bool const modeChanged         = (mWeatherOverride != mLastAppliedWeatherMode);
+            bool const recordedRainChanged = (mRecordedRainLevel != mLastAppliedRecordedRainLevel);
+            mLastAppliedWeatherMode        = mWeatherOverride;
+            auto& weather                  = dimension.getWeather();
+            weather.mRainLevel             = targetRain;
+            weather.mOldRainLevel          = targetRain;
+            weather.mTargetRainLevel       = targetRain;
+            weather.mLightningLevel        = targetLightning;
+            weather.mOldLightningLevel     = targetLightning;
+            weather.mTargetLightningLevel  = targetLightning;
             if (mWeatherOverride == visuals::ReplayWeatherMode::Clear) {
-                weather.mFogLevel = 0.0f;
+                weather.mFogLevel             = 0.0f;
+                mLastAppliedRecordedRainLevel = -1.0f;
             } else if (mWeatherOverride != visuals::ReplayWeatherMode::Recorded) {
-                weather.mFogLevel = 1.0f;
-            } else if (modeChanged) {
-                weather.mFogLevel = mRecordedRainLevel;
+                weather.mFogLevel             = 1.0f;
+                mLastAppliedRecordedRainLevel = -1.0f;
+            } else if (modeChanged || recordedRainChanged) {
+                weather.mFogLevel             = mRecordedRainLevel;
+                mLastAppliedRecordedRainLevel = mRecordedRainLevel;
+                if (mRecordedRainLevel > 0.0f) mWeatherRendererNeedsPrime = true;
             }
         }
     }
@@ -2604,9 +2884,10 @@ void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverr
 
 void ReplaySession::primePausedWeatherRenderer() {
     if (!mActive || !mWorldReady || mPendingReplayDimension) return;
-    bool const needsPrecipitation = mWeatherOverride == visuals::ReplayWeatherMode::Rain
-                                 || mWeatherOverride == visuals::ReplayWeatherMode::Snow
-                                 || mWeatherOverride == visuals::ReplayWeatherMode::Thunder;
+    bool const needsPrecipitation =
+        mWeatherOverride == visuals::ReplayWeatherMode::Rain || mWeatherOverride == visuals::ReplayWeatherMode::Snow
+        || mWeatherOverride == visuals::ReplayWeatherMode::Thunder
+        || (mWeatherOverride == visuals::ReplayWeatherMode::Recorded && mRecordedRainLevel > 0.0f);
     if (!needsPrecipitation) {
         mWeatherRendererNeedsPrime = false;
         mLastPrimedWeatherPos.reset();
@@ -2659,6 +2940,7 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
     auto*      syncSequenceCounter = &mObserverServerSyncSequence;
     Vec3 const serverPosition{feetPosition.x, feetPosition.y - kServerEyeHeight, feetPosition.z};
     mObserverServerPositionDirty = false;
+    allowServerSubTicks(2);
     ll::thread::ServerThreadExecutor::getDefault().execute([playerUuid,
                                                             replayLevelId,
                                                             serverPosition,
@@ -2686,6 +2968,7 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
 
 void ReplaySession::updateObserverPreview() {
     if (!mReplayPlayer || !mReplayWorldJoined) return;
+    CompatSnapshotGuard compatScope{*this};
     updatePreviewShot();
     if (updateSubjectFollow()) {
         mPendingObserverPark.reset();
@@ -2888,6 +3171,8 @@ bool ReplaySession::beginExportTimeline(int startTick) {
     mResumeAfterFreezeSeek    = false;
     mPreviewPlayheadTick      = startTick;
 
+    if (!mDeferredSeekEntityMoves.empty()) (void)flushDeferredSeekEntityMoves();
+    restoreAfterSeekBulkCatchUp(false);
     mRequestedSeekTick.store(startTick, std::memory_order_release);
     mSeekTargetTick            = -1;
     mExportSeekRequested       = true;
@@ -2898,6 +3183,7 @@ bool ReplaySession::beginExportTimeline(int startTick) {
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
+    publishCompatSnapshot();
     getLogger().debug("Export timeline initialization queued (startTick={}, currentTick={})", startTick, mCurrentTick);
     return true;
 }
@@ -2908,6 +3194,8 @@ bool ReplaySession::beginExportCutSeek(int targetTick, bool forceSnapshot) {
     targetTick               = std::clamp(targetTick, 0, getTotalTicks());
     mIsPaused                = true;
     mPlaybackTickAccumulator = 0.0f;
+    if (!mDeferredSeekEntityMoves.empty()) (void)flushDeferredSeekEntityMoves();
+    restoreAfterSeekBulkCatchUp(false);
     mRequestedSeekTick.store(targetTick, std::memory_order_release);
     mSeekTargetTick            = -1;
     mExportSeekRequested       = true;
@@ -2918,6 +3206,7 @@ bool ReplaySession::beginExportCutSeek(int targetTick, bool forceSnapshot) {
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
+    publishCompatSnapshot();
     getLogger().debug(
         "Export cut seek queued (targetTick={}, currentTick={}, forceSnapshot={})",
         targetTick,
@@ -3032,11 +3321,14 @@ bool ReplaySession::finishExportTimelineInitialization() {
     mExportForceSnapshotOnSeek = false;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Continuous;
     syncScreenPreviewAfterSeek();
+    publishCompatSnapshot();
     return true;
 }
 
 void ReplaySession::endExportTimeline() {
     bool const wasActive = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive;
+    if (!mDeferredSeekEntityMoves.empty()) (void)flushDeferredSeekEntityMoves();
+    restoreAfterSeekBulkCatchUp(false);
     mRequestedSeekTick.store(-1, std::memory_order_release);
     mSeekTargetTick            = -1;
     mExportSeekRequested       = false;
@@ -3057,9 +3349,70 @@ void ReplaySession::endExportTimeline() {
             syncObserverServerPosition(position, rotation);
         }
     }
+    if (isActive()) publishCompatSnapshot();
 }
 
 int ReplaySession::getTotalTicks() const { return std::max(0, mMeta.totalTicks); }
+
+double ReplaySession::getCompatReplayTimeSeconds() const noexcept {
+    if (!mActive.load(std::memory_order_acquire)) return 0.0;
+    if (auto const sample = getCameraRenderSampleTime()) {
+        return static_cast<double>(sample->value()) / 20.0;
+    }
+    return static_cast<double>(std::max(0, getCurrentTick())) / 20.0;
+}
+
+int64_t ReplaySession::getRecordedPlayerRuntimeId() const noexcept {
+    if (!mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
+        || !mReplayPlayer || !mRecordedLocalPlayerId) {
+        return 0;
+    }
+    if (auto* actor = mReplayPlayer->getLevel().fetchEntity(*mRecordedLocalPlayerId, false)) {
+        return static_cast<int64_t>(actor->getRuntimeID().rawID);
+    }
+    return 0;
+}
+
+int64_t ReplaySession::getFollowedActorRuntimeId() const noexcept {
+    if (!mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
+        || !isFollowViewActive() || !mReplayPlayer) {
+        return 0;
+    }
+    auto const id = resolveReplaySubjectId(replaySubjectChoice());
+    if (!id) return 0;
+    if (auto* actor = mReplayPlayer->getLevel().fetchEntity(*id, false)) {
+        return static_cast<int64_t>(actor->getRuntimeID().rawID);
+    }
+    return 0;
+}
+
+void ReplaySession::publishCompatSnapshot() const {
+    bool const active = isActive();
+    if (!active) {
+        integration::clearCompatSessionSnapshot();
+        return;
+    }
+
+    bool const firstPersonFollow = isFirstPersonFollowView();
+    bool const thirdPersonFollow = isThirdPersonFollowView();
+
+    integration::CompatSessionSnapshot snapshot{};
+    snapshot.replayActive             = true;
+    snapshot.previewing               = isPreviewing();
+    snapshot.paused                   = isPaused();
+    snapshot.catchingUp               = isInSeekBulkCatchUp();
+    snapshot.firstPersonFollow        = firstPersonFollow;
+    snapshot.thirdPersonFollow        = thirdPersonFollow;
+    snapshot.firstPersonModHudVisible = visuals::shouldShowFirstPersonModHud();
+    snapshot.wholeHudHidden           = visuals::isWholeHudHiddenNow();
+    snapshot.currentTick              = static_cast<int32_t>(getCurrentTick());
+    snapshot.totalTicks               = static_cast<int32_t>(getTotalTicks());
+    snapshot.playbackSpeed            = static_cast<double>(effectivePlaybackSpeed());
+    snapshot.replayTimeSeconds        = getCompatReplayTimeSeconds();
+    snapshot.recordedPlayerRuntimeId  = static_cast<uint64_t>(getRecordedPlayerRuntimeId());
+    snapshot.followedActorRuntimeId   = static_cast<uint64_t>(getFollowedActorRuntimeId());
+    integration::publishCompatSessionSnapshot(snapshot);
+}
 
 float ReplaySession::effectivePlaybackSpeed() const noexcept {
     float const base = mPlaybackSpeed > 0.0f ? mPlaybackSpeed : 1.0f;
@@ -3068,6 +3421,7 @@ float ReplaySession::effectivePlaybackSpeed() const noexcept {
 
 void ReplaySession::setClipSpeedScale(float scale) noexcept {
     mClipSpeedScale = std::isfinite(scale) ? std::clamp(scale, 0.01f, 32.0f) : 1.0f;
+    if (isActive()) publishCompatSnapshot();
 }
 
 void ReplaySession::adjustPlaybackSpeed(int direction) {
@@ -3088,6 +3442,7 @@ void ReplaySession::adjustPlaybackSpeed(int direction) {
     ));
     mPlaybackSpeed           = PlaybackSpeeds[nextIndex];
     mPlaybackTickAccumulator = 0.0f;
+    publishCompatSnapshot();
     getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
 }
 
@@ -3102,12 +3457,17 @@ void ReplaySession::setPlaybackSpeed(float speed) {
     if (std::abs(PlaybackSpeeds[nearest] - mPlaybackSpeed) < 0.0001f) return;
     mPlaybackSpeed           = PlaybackSpeeds[nearest];
     mPlaybackTickAccumulator = 0.0f;
+    publishCompatSnapshot();
     getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
 }
 
 std::span<float const> ReplaySession::playbackSpeeds() noexcept { return PlaybackSpeeds; }
 
 void ReplaySession::finishSeek() {
+    if (!mDeferredSeekEntityMoves.empty() && !flushDeferredSeekEntityMoves()) {
+        mReplayFailed = true;
+    }
+    restoreAfterSeekBulkCatchUp(true);
     // Export seeks never tick the level during catch-up, so they always drop the particles it piled up.
     if (mExportSeekRequested) mSeekParticlesStale = true;
     mSeekTargetTick         = -1;
@@ -3133,6 +3493,252 @@ void ReplaySession::finishSeek() {
         mFrozenPreviewPartial.store(0.0f, std::memory_order_release);
     }
     syncScreenPreviewAfterSeek();
+    syncFollowedPlayerHud();
+    publishCompatSnapshot();
+}
+
+bool ReplaySession::isInSeekBulkCatchUp() const noexcept {
+    return mSeekTargetTick >= 0 && !mExportSeekRequested && !mIsProcessingSnapshot && !mApplyingChunkSnapshot
+        && !mChunkInjectionPending && mCurrentTick < mSeekTargetTick - SeekParticleWindowTicks;
+}
+
+bool ReplaySession::applyDeferredSeekEntityMove(ActorUniqueID id, DeferredSeekEntityMove const& move) {
+    if (!mRecordedEntityIds.contains(id) || !mReplayPlayer) return true;
+    auto* actor = mReplayPlayer->getLevel().fetchEntity(id, false);
+    if (!actor) return true;
+    if (move.requirePlayer && !actor->isPlayer()) return true;
+    if (move.requireNonPlayer && actor->isPlayer()) return true;
+    bool const observerIsFree = !mIsPaused;
+    if (observerIsFree && actor == mReplayPlayer) return true;
+
+    bool const snapMovement = mSeekTargetTick >= 0 && mSnapMovementDuringSeek;
+    auto const previousPose = replayRenderPose(*actor);
+    auto const renderKey    = replayEntityRenderKey(actor->getLevel(), id);
+    auto const currentPose  = visuals::EntityRenderPose{
+        replayRenderPosition(move.position),
+        move.rotation.x,
+        move.rotation.y,
+        move.headYaw,
+        move.bodyYaw,
+    };
+
+    if (actor->isRiding()) {
+        if (renderKey) {
+            mEntityRenderKeys.insert_or_assign(id, *renderKey);
+            visuals::queueReplayEntityPose(*renderKey, previousPose, currentPose);
+        }
+        applyReplayRidingMovement(
+            *actor,
+            move.position,
+            move.rotation,
+            move.headYaw,
+            move.bodyYaw,
+            move.onGround,
+            snapMovement,
+            mCurrentTick,
+            renderKey
+        );
+        return true;
+    }
+
+    std::shared_ptr<Packet> packet;
+    if (actor->isPlayer()) {
+        packet = MinecraftPackets::createPacket(MinecraftPacketIds::MovePlayer);
+        if (packet) {
+            auto& movePacket          = static_cast<MovePlayerPacket&>(*packet);
+            movePacket.mPlayerID      = actor->getRuntimeID();
+            movePacket.mPos           = move.position;
+            movePacket.mRot           = move.rotation;
+            movePacket.mYHeadRot      = move.headYaw;
+            movePacket.mResetPosition = PlayerPositionModeComponent::PositionMode::Teleport;
+            movePacket.mOnGround      = move.onGround;
+        }
+    } else {
+        packet = MinecraftPackets::createPacket(MinecraftPacketIds::MoveAbsoluteActor);
+        if (packet) {
+            auto& moveData      = *static_cast<MoveActorAbsolutePacket&>(*packet).mMoveData;
+            moveData.mRuntimeId = actor->getRuntimeID();
+            moveData.mPos       = move.position;
+            if (move.hasRawBytes) {
+                moveData.mHeader->mRaw = static_cast<uchar>(move.rawHeader | 2);
+                moveData.mRotX         = static_cast<schar>(move.rawRotX);
+                moveData.mRotY         = static_cast<schar>(move.rawRotY);
+                moveData.mRotYHead     = static_cast<schar>(move.rawHeadRotY);
+                moveData.mRotYBody     = static_cast<schar>(move.rawBodyRotY);
+            } else {
+                auto quantizeRotation = [](float degrees) {
+                    return static_cast<schar>(std::floor(degrees * 256.0f / 360.0f));
+                };
+                moveData.mHeader->mRaw = static_cast<uchar>((move.onGround ? 1 : 0) | 2);
+                moveData.mRotX         = quantizeRotation(move.rotation.x);
+                moveData.mRotY         = quantizeRotation(move.rotation.y);
+                moveData.mRotYHead     = quantizeRotation(move.headYaw);
+                moveData.mRotYBody     = quantizeRotation(move.bodyYaw);
+            }
+        }
+    }
+
+    if (!packet || !mNetworkHandler || !packet->mHandler) {
+        mReplayFailed = true;
+        return false;
+    }
+    {
+        mInjectingPacket.store(packet.get(), std::memory_order_release);
+        InjectionReset reset{mInjectingPacket};
+        packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
+    }
+
+    if (renderKey) {
+        mEntityRenderKeys.insert_or_assign(id, *renderKey);
+        visuals::queueReplayEntityPose(*renderKey, previousPose, currentPose);
+    }
+    pinReplayEntityHeadRotation(*actor, move.headYaw, move.bodyYaw);
+    if (snapMovement) {
+        cancelNativeMovementInterpolation(*actor, move.position, move.rotation, move.headYaw);
+        if (renderKey) visuals::removeReplayEntityWalkAnimation(*renderKey);
+    } else {
+        applyReplayEntityMovement(
+            *actor,
+            move.position,
+            previousPose,
+            move.rotation,
+            move.headYaw,
+            move.onGround,
+            mCurrentTick,
+            renderKey
+        );
+    }
+    return true;
+}
+
+bool ReplaySession::flushDeferredSeekEntityMove(ActorUniqueID id) {
+    auto const it = mDeferredSeekEntityMoves.find(id);
+    if (it == mDeferredSeekEntityMoves.end()) return true;
+    DeferredSeekEntityMove const move = it->second;
+    mDeferredSeekEntityMoves.erase(it);
+    return applyDeferredSeekEntityMove(id, move);
+}
+
+bool ReplaySession::flushDeferredSeekEntityMoves() {
+    if (mDeferredSeekEntityMoves.empty()) return true;
+    auto pending = std::move(mDeferredSeekEntityMoves);
+    mDeferredSeekEntityMoves.clear();
+    if (!mReplayPlayer) return true;
+
+    auto&                                                         level = mReplayPlayer->getLevel();
+    std::vector<std::pair<ActorUniqueID, DeferredSeekEntityMove>> ridingMoves;
+    for (auto const& [id, move] : pending) {
+        auto* actor = level.fetchEntity(id, false);
+        if (!actor) continue;
+        if (actor->isRiding()) {
+            ridingMoves.emplace_back(id, move);
+            continue;
+        }
+        if (!applyDeferredSeekEntityMove(id, move)) return false;
+    }
+    for (auto const& [id, move] : ridingMoves) {
+        if (!applyDeferredSeekEntityMove(id, move)) return false;
+    }
+    return true;
+}
+
+void ReplaySession::restoreAfterSeekBulkCatchUp(bool syncRosterAndObserver) {
+    if (!std::exchange(mSeekBulkCatchUpDirty, false)) return;
+    integration::setCompatReplayClock(mCurrentTick, true);
+    enforceReplayWorldTime();
+    if (mReplayPlayer) {
+        auto& level = mReplayPlayer->getLevel();
+        for (auto const& id : mRecordedPlayerIds) {
+            auto* actor = level.fetchEntity(id, false);
+            if (!actor || actor == mReplayPlayer || !actor->isPlayer()) continue;
+            auto& player = static_cast<Player&>(*actor);
+            if (player.getStatusFlag(ActorFlags::Gliding)) {
+                updateReplayGlidingTicks(player, true);
+            }
+        }
+    }
+    if (syncRosterAndObserver) {
+        refreshReplayPlayerRoster();
+        refreshReplaySubjectBinding();
+        syncSeekObserver();
+    }
+    updateReplaySubjectPosture(false);
+}
+
+bool ReplaySession::tryRedirectSeekInPlace(bool duringChunkInjection) {
+    if (mExportSeekRequested || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || mSeekTargetTick < 0
+        || mPendingSnapshotApply || mPendingReplayDimension || mReaders.empty() || !mReplayPlayer) {
+        return false;
+    }
+
+    int pendingRaw = mRequestedSeekTick.load(std::memory_order_acquire);
+    if (pendingRaw < 0) return false;
+
+    int const clampedPlayhead = std::clamp(pendingRaw, 0, getTotalTicks());
+    int const newTargetTick   = previewWorldTargetTick(clampedPlayhead);
+    if (newTargetTick < mCurrentTick) return false;
+
+    size_t selectedReader = mReaders.size() - 1;
+    int    chunkStart     = 0;
+    size_t chunkIndex     = 0;
+    for (auto const& [_, chunkMeta] : mMeta.chunks) {
+        int const chunkEnd = chunkStart + std::max(0, chunkMeta.duration);
+        if (newTargetTick < chunkEnd || chunkIndex + 1 == mReaders.size()) {
+            selectedReader = chunkIndex;
+            break;
+        }
+        chunkStart = chunkEnd;
+        ++chunkIndex;
+    }
+    if (selectedReader >= mSnapshotContexts.size()) return false;
+
+    bool const changesDimension =
+        mReplayPlayer->getDimensionId() != DimensionType{mSnapshotContexts[selectedReader].dimensionId};
+    if (changesDimension) return false;
+
+    if (selectedReader != mReaderIndex) {
+        size_t const firstReader = std::min(selectedReader, mReaderIndex);
+        size_t const lastReader  = std::max(selectedReader, mReaderIndex);
+        size_t       readerIndex = 0;
+        for (auto const& [_, chunkMeta] : mMeta.chunks) {
+            if (readerIndex > firstReader && readerIndex <= lastReader && chunkMeta.forcePlaySnapshot) {
+                return false;
+            }
+            ++readerIndex;
+        }
+    }
+
+    if (mScreenPreview || hasPoppableReplayScreenOpen() || mScreenCloseWaitTicks > 0) {
+        auto const* landing    = recordedScreenOpenAt(newTargetTick);
+        bool const  sameScreen = mScreenPreview && landing && mScreenPreview->shows(*landing);
+        if (!sameScreen) return false;
+        mScreenCloseWaitTicks = 0;
+        mWaitingForScreenClose.store(false, std::memory_order_release);
+    }
+
+    if (!mRequestedSeekTick
+             .compare_exchange_strong(pendingRaw, -1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return false;
+    }
+
+    mResumeAfterFreezeSeek = false;
+    mPreviewPlayheadTick   = clampedPlayhead;
+    mSeekTargetTick        = newTargetTick;
+    if (mCurrentTick < mSeekTargetTick - SeekParticleWindowTicks) {
+        mSeekWindowEntered = false;
+        if (mSeekParticlesCleared) {
+            mSeekParticlesCleared = false;
+            mSeekParticlesStale   = true;
+        }
+    }
+    if (!duringChunkInjection) syncSeekObserver();
+    getLogger().debug(
+        "Redirected active replay seek in place to tick {} (currentTick={}, duringChunkInjection={})",
+        newTargetTick,
+        mCurrentTick,
+        duringChunkInjection
+    );
+    return true;
 }
 
 // Per-action snapping misses entities that never moved during catch-up, so settle every recorded one here.
@@ -3162,6 +3768,17 @@ void ReplaySession::beginSeek(int targetTick) {
     targetTick = std::clamp(targetTick, 0, getTotalTicks());
     if (mReaders.empty()) return;
     if (!refreshReplayPlayer()) throw std::runtime_error("Replay player is unavailable while seeking");
+
+    if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick < 0
+        && !mChunkInjectionPending && !mPendingSnapshotApply && !mPendingReplayDimension && !mSeekChunksDeferred
+        && !hasPendingReplayReaderBoundary() && targetTick == mCurrentTick) {
+        bool const resumeAfterSeek = std::exchange(mResumeAfterFreezeSeek, false);
+        mIsPaused                  = !resumeAfterSeek;
+        mPlaybackTickAccumulator   = 0.0f;
+        if (mIsPaused) mFrozenPreviewPartial.store(0.0f, std::memory_order_release);
+        publishCompatSnapshot();
+        return;
+    }
 
     mEntityRenderKeys.clear();
     visuals::clearReplayEntityPoses();
@@ -3228,6 +3845,7 @@ void ReplaySession::beginSeek(int targetTick) {
             targetTick
         );
         rebindReplaySubject();
+        publishCompatSnapshot();
         return;
     }
 
@@ -3250,15 +3868,18 @@ void ReplaySession::beginSeek(int targetTick) {
     mSeekParticlesStale = true;
     mReaderIndex        = selectedReader;
     mCurrentTick        = selectedStart;
-    integration::pushReplayClock(mCurrentTick, true);
+    integration::setCompatReplayClock(mCurrentTick, true);
     applySnapshot(*mReaders[mReaderIndex], followRecordedPlayer);
+    publishCompatSnapshot();
     getLogger()
         .debug("Seeking replay to tick {} from snapshot {} at tick {}", targetTick, selectedReader, selectedStart);
 }
 
 void ReplaySession::tick() {
     if (!mActive) return;
+    ++mSessionTickSerial;
     try {
+        CompatSnapshotGuard compatScope{*this};
         if (!mReplayWorldJoined || !mNetworkHandler || !refreshReplayPlayer()) return;
         // The level stays live on every early return; only a settled pause or slow-motion gap freezes it.
         struct LevelFreezeScope {
@@ -3297,12 +3918,39 @@ void ReplaySession::tick() {
             onWorldReady();
             return;
         }
-        if (mChunkInjectionPending) {
-            if (!tryFinishChunkInjection()) {
-                if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
-                return;
+        // An interactive seek holds the frame frozen until it lands, so its chunks drain under the seek's frame budget
+        // instead of the per-tick playback budget. Both injections below share one deadline.
+        std::optional<std::chrono::steady_clock::time_point> seekFrameDeadline;
+        auto const injectionDeadline = [&]() -> std::optional<std::chrono::steady_clock::time_point> {
+            if (mExportSeekRequested || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive
+                || mSeekTargetTick < 0) {
+                return std::nullopt;
             }
-            if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
+            if (!seekFrameDeadline) seekFrameDeadline = std::chrono::steady_clock::now() + SeekFrameBudget;
+            return seekFrameDeadline;
+        };
+        if (mChunkInjectionPending) {
+            if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive
+                && mSeekTargetTick >= 0 && mRequestedSeekTick.load(std::memory_order_acquire) >= 0) {
+                (void)tryRedirectSeekInPlace(true);
+            }
+            bool const snapshotEntitiesFinishing =
+                mApplyingChunkSnapshot || mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterPlayerList;
+            if (!tryFinishChunkInjection(injectionDeadline())) {
+                if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
+                // A timeline batch keeps loading under the per-tick budget while playback goes on.
+                if (chunkInjectionHoldsReplay()) return;
+            } else {
+                if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
+                // Yielding the tick that dispatches snapshot entities lets the client rebuild players/actors before
+                // catch-up.
+                if (snapshotEntitiesFinishing) return;
+            }
+        }
+
+        if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick >= 0
+            && mRequestedSeekTick.load(std::memory_order_acquire) >= 0) {
+            (void)tryRedirectSeekInPlace(false);
         }
 
         auto const pendingRequestedSeek = mRequestedSeekTick.load(std::memory_order_acquire);
@@ -3314,7 +3962,7 @@ void ReplaySession::tick() {
             }
             bool const stopAtEnd = mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick < 0;
             (void)advanceReplayReader(stopAtEnd);
-            if (mChunkInjectionPending || mPendingSnapshotApply || mPendingReplayDimension) return;
+            if (chunkInjectionHoldsReplay() || mPendingSnapshotApply || mPendingReplayDimension) return;
         }
 
         if (pendingRequestedSeek >= 0
@@ -3370,7 +4018,9 @@ void ReplaySession::tick() {
             }
         }
 
-        int const requestedSeek = mRequestedSeekTick.exchange(-1, std::memory_order_acq_rel);
+        // A seek may reload a snapshot, which needs the streaming batch to land first; the gate above waits for it.
+        int const requestedSeek =
+            mChunkInjectionPending ? -1 : mRequestedSeekTick.exchange(-1, std::memory_order_acq_rel);
         if (requestedSeek >= 0) {
             mResumeAfterFreezeSeek = false;
             if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) {
@@ -3387,19 +4037,35 @@ void ReplaySession::tick() {
             flushSeekChunks();
             if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
         }
-        // Yielding the tick that finishes a snapshot lets the client rebuild its players before catch-up resumes.
-        if (mChunkInjectionPending) return;
+        // Start snapshot chunk injection on the same tick; if snapshot entities finish here, yield 1 tick so the
+        // client can rebuild newly spawned players/actors before catch-up resumes. A streaming batch already had its
+        // budget for this tick above.
+        if (chunkInjectionHoldsReplay()) {
+            bool const snapshotEntitiesFinishing =
+                mApplyingChunkSnapshot || mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterPlayerList;
+            if (!tryFinishChunkInjection(injectionDeadline())) {
+                if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
+                return;
+            }
+            if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
+            if (snapshotEntitiesFinishing) return;
+        }
 
         refreshReplayPlayerRoster();
         refreshReplaySubjectBinding();
         refreshReplayEntityList();
 
         if (mSeekTargetTick >= 0) {
+            if (!mChunkInjectionPending) syncSeekObserver();
             auto const catchUpStart     = std::chrono::steady_clock::now();
             auto const budget           = mExportSeekRequested ? SeekCatchUpBudget : SeekFrameBudget;
             auto const deadline         = catchUpStart + budget;
             bool       advancedThisCall = false;
             while (mCurrentTick < mSeekTargetTick) {
+                if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive
+                    && mRequestedSeekTick.load(std::memory_order_acquire) >= 0) {
+                    if (!tryRedirectSeekInPlace(false) || mCurrentTick >= mSeekTargetTick) break;
+                }
                 // Draining here instead of returning keeps the rest of this client tick usable for replay.
                 if (mChunkInjectionPending) {
                     auto const injectDeadline =
@@ -3430,9 +4096,16 @@ void ReplaySession::tick() {
                         continue;
                     }
                 }
-                refreshReplayPlayerRoster();
-                refreshReplaySubjectBinding();
-                syncSeekObserver();
+                bool const bulkCatchUp = isInSeekBulkCatchUp();
+                if (!bulkCatchUp) {
+                    if (!mDeferredSeekEntityMoves.empty() && !flushDeferredSeekEntityMoves()) {
+                        throw std::runtime_error("Unable to apply deferred replay entity movements");
+                    }
+                    restoreAfterSeekBulkCatchUp(false);
+                    refreshReplayPlayerRoster();
+                    refreshReplaySubjectBinding();
+                    syncSeekObserver();
+                }
                 // A tick resumed after its entity's chunks landed already ticked the level the first time through.
                 bool const resumingTick = std::exchange(mSeekTickResuming, false);
                 // Export seeks keep the clear at the landing frame so their first frames stay unchanged.
@@ -3461,6 +4134,10 @@ void ReplaySession::tick() {
                     getLogger().warn("Replay ended at tick {} while seeking to tick {}", mCurrentTick, mSeekTargetTick);
                     flushSeekChunks();
                     if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
+                    if (mChunkInjectionPending) {
+                        mSeekTargetTick = mCurrentTick;
+                        return;
+                    }
                     finishSeek();
                     return;
                 }
@@ -3470,9 +4147,10 @@ void ReplaySession::tick() {
             }
 
             if (mCurrentTick >= mSeekTargetTick) {
-                getLogger().debug("Replay seek completed at tick {}", mCurrentTick);
                 flushSeekChunks();
                 if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
+                if (mChunkInjectionPending) return;
+                getLogger().debug("Replay seek completed at tick {}", mCurrentTick);
                 finishSeek();
                 // The next level tick runs before the next replay tick, so a paused landing is frozen from here.
                 levelFreeze.freeze = mIsPaused && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive;
@@ -3504,7 +4182,8 @@ void ReplaySession::tick() {
             }
         }
         if (mIsPaused) {
-            levelFreeze.freeze = !exportActive;
+            // Like every other wait for chunks, a streaming batch keeps the level live until it lands.
+            levelFreeze.freeze = !exportActive && !mChunkInjectionPending;
             holdItemUseBetweenTicks();
             return;
         }
@@ -3516,7 +4195,7 @@ void ReplaySession::tick() {
         bool const hasFreeze        = !exportActive && keyframe::hasActiveFreezeTrack(freezeTrack);
         if (!hasFreeze) {
             if (ticksToAdvance == 0) holdItemUseBetweenTicks();
-            for (int tick = 0; tick < ticksToAdvance && !mChunkInjectionPending && !mPendingSnapshotApply
+            for (int tick = 0; tick < ticksToAdvance && !chunkInjectionHoldsReplay() && !mPendingSnapshotApply
                                && !mPendingReplayDimension && !hasPendingReplayReaderBoundary();
                  ++tick) {
                 int const before = mCurrentTick;
@@ -3534,7 +4213,7 @@ void ReplaySession::tick() {
         } else {
             bool      worldAdvanced = false;
             int const totalTicks    = getTotalTicks();
-            for (int tick = 0; tick < ticksToAdvance && !mChunkInjectionPending && !mPendingSnapshotApply
+            for (int tick = 0; tick < ticksToAdvance && !chunkInjectionHoldsReplay() && !mPendingSnapshotApply
                                && !mPendingReplayDimension && !hasPendingReplayReaderBoundary();
                  ++tick) {
                 if (mPreviewPlayheadTick >= totalTicks
@@ -3563,6 +4242,8 @@ void ReplaySession::tick() {
                     }
                     continue;
                 }
+                // The jump may reload a snapshot, so it waits for the streaming batch to land.
+                if (mChunkInjectionPending) break;
                 mPreviewPlayheadTick   = nextPlayhead;
                 mResumeAfterFreezeSeek = true;
                 beginSeek(nextWorldTick);
@@ -3590,6 +4271,7 @@ void ReplaySession::updateControlPlane() {
     if (!mActive || !mReplayWorldJoined || !mPendingReplayDimension) return;
 
     try {
+        CompatSnapshotGuard compatScope{*this};
         auto request = mDimensionTransitionRequest;
         if (!request) throw std::runtime_error("Replay dimension transition lost its server request");
 
@@ -3603,12 +4285,15 @@ void ReplaySession::updateControlPlane() {
                 )) {
                 mPendingSnapshotApply.reset();
                 mPendingReplayDimension.reset();
+                mDimensionTransitionPending.store(false, std::memory_order_release);
                 mDimensionTransitionRequest.reset();
                 mDimensionTransitionStartedAt      = {};
                 mDimensionTransitionSettledUpdates = 0;
                 mSeekTargetTick                    = -1;
                 mExportSeekRequested               = false;
                 mSnapMovementDuringSeek            = false;
+                mDeferredSeekEntityMoves.clear();
+                mSeekBulkCatchUpDirty = false;
                 if (!mChunkInjectionPending) resetDimensionScopedReplayState();
                 (void)refreshReplayPlayer();
                 return;
@@ -3652,6 +4337,9 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mSnapshotContexts.clear();
     mDimensionTransitionTicks.clear();
     mChunkPackets.clear();
+    mChunkPacketMetaCache.clear();
+    mMemorySoundCache.clear();
+    mMemorySoundSlot = 0;
     mInlineLevelChunkPacketIndices.clear();
     mInlineSubChunkPacketIndices.clear();
 
@@ -3713,6 +4401,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mPlaybackTickAccumulator   = 0.0f;
     mReplayTime.reset();
     mPendingReplayDimension.reset();
+    mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();
     mDimensionTransitionRequest.reset();
     mDimensionTransitionSettledUpdates = 0;
@@ -3720,17 +4409,22 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mCompletedDimensionGeneration      = 0;
     mDimensionTransitionStartedAt      = {};
     mRequestedSeekTick.store(-1, std::memory_order_relaxed);
-    mReplayWorldJoined = false;
-    mWorldReady        = false;
-    mReplayFailed      = false;
-    mIsPaused          = true;
+    mReplayWorldJoined.store(false, std::memory_order_release);
+    mAllowedServerSubTicks.store(0, std::memory_order_release);
+    mWorldReady                  = false;
+    mReplayFailed                = false;
+    mSkippedCustomPacketWarnings = 0;
+    mIsPaused                    = true;
     mStopRequested.store(false, std::memory_order_relaxed);
     mInjectingPacket.store(nullptr, std::memory_order_release);
     mChunkCompletionObserved.store(false, std::memory_order_release);
     mReplayDimension.store(nullptr, std::memory_order_release);
     mInitialSnapshotApplied = false;
     mChunkInjectionPending  = false;
+    mDimensionEntryChunks   = false;
     clearSeekChunkDeferral();
+    mDeferredSeekEntityMoves.clear();
+    mSeekBulkCatchUpDirty    = false;
     mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
     mChunkInjectionTicks     = 0;
     mChunkInjectionIdleTicks = 0;
@@ -3742,6 +4436,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
         mRetainedReplayChunks.clear();
     }
     mSnapshotChunks.clear();
@@ -3757,12 +4452,19 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mPendingSnapshotLocalPlayer.reset();
     mPendingSnapshotGamePackets.clear();
     mAppliedConfigurationPackets.clear();
+    mAppliedSnapshotConfigReaderIndex.reset();
+    mSnapshotConfigDirty              = true;
+    mSkipCurrentSnapshotConfigPackets = false;
+    mFlushingSnapshotGamePackets      = false;
     mRecordedEntityIds.clear();
+    mRecordedPlayerIds.clear();
     mRecordedLocalPlayerId.reset();
     gReplayHandBobTick.clear();
+    gReplayWalkAnimState.clear();
     gReplayHotbars.clear();
     clearReplayPlayers(true);
     visuals::setReplaySubject(std::nullopt);
@@ -4311,6 +5013,7 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     clearSeekChunkDeferral();
     mPendingSnapshotLocalPlayer.reset();
     mPendingSnapshotGamePackets.clear();
+    mRecordedDoDaylightCycle = mInitialRecordedDoDaylightCycle;
     if (!clearRecordedEntities()) {
         mReplayFailed = true;
         return;
@@ -4324,10 +5027,12 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
     }
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mCenterChunkPositions.clear();
     mRemainingSubChunkPacketsByColumn.clear();
     mChunkInjectionTicks     = 0;
@@ -4356,12 +5061,22 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     mDirectSubChunkPackets   = 0;
     mDirectSubChunkEntries   = 0;
 
+    mSkipCurrentSnapshotConfigPackets = !mSnapshotConfigDirty && !mExportForceSnapshotOnSeek
+                                     && mAppliedSnapshotConfigReaderIndex
+                                     && *mAppliedSnapshotConfigReaderIndex == mReaderIndex;
+    mChunkModChannels.clear();
+    integration::ModDataRegistry::instance().resetReplayChannels();
     reader.handleSnapshot(*this);
+    mSkipCurrentSnapshotConfigPackets = false;
     reader.resetToStart();
     if (mReplayFailed) {
+        mAppliedSnapshotConfigReaderIndex.reset();
+        mSnapshotConfigDirty   = true;
         mApplyingChunkSnapshot = false;
         return;
     }
+    mAppliedSnapshotConfigReaderIndex = mReaderIndex;
+    mSnapshotConfigDirty              = false;
     if (!mPendingSnapshotLocalPlayer) {
         getLogger().error("Replay snapshot {} is missing its CreateLocalPlayer action", mReaderIndex);
         mReplayFailed          = true;
@@ -4418,12 +5133,13 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     );
 
     mChunkInjectionPending = true;
+    std::optional<size_t> const inFlightLimit = levelChunksInFlightLimit();
     getLogger().debug(
-        "Starting distance-prioritized replay chunk streaming with {} columns, {} SubChunk packets, and at most {} "
-        "LevelChunks in flight (plan {:.3f} ms)",
+        "Starting distance-prioritized replay chunk streaming with {} columns, {} SubChunk packets, and a LevelChunk "
+        "in-flight limit of {} (plan {:.3f} ms)",
         mPendingLevelChunkIndices.size(),
         mPendingSubChunkPackets.size(),
-        MAX_LEVEL_CHUNKS_IN_FLIGHT,
+        inFlightLimit ? std::to_string(*inFlightLimit) : std::string("unlimited"),
         mChunkPlanPreparationMs
     );
 }
@@ -4447,6 +5163,7 @@ bool ReplaySession::ensureReplayDimension(
             mDimensionTransitionRequest.reset();
         }
         mPendingReplayDimension.reset();
+        mDimensionTransitionPending.store(false, std::memory_order_release);
         mDimensionTransitionSettledUpdates = 0;
         mDimensionTransitionStartedAt      = {};
     }
@@ -4489,6 +5206,7 @@ bool ReplaySession::ensureReplayDimension(
     mReplayDimension.store(nullptr, std::memory_order_release);
 
     mPendingReplayDimension            = target;
+    mDimensionTransitionPending.store(true, std::memory_order_release);
     mDimensionTransitionRequest        = request;
     mDimensionTransitionSettledUpdates = 0;
     mDimensionTransitionStartedAt      = std::chrono::steady_clock::now();
@@ -4713,11 +5431,13 @@ void ReplaySession::completeReplayDimensionTransition() {
     );
     mReplayDimension.store(&mReplayPlayer->getDimension(), std::memory_order_release);
     mPendingReplayDimension.reset();
+    mDimensionTransitionPending.store(false, std::memory_order_release);
     mDimensionTransitionRequest.reset();
     mDimensionTransitionSettledUpdates = 0;
     mDimensionTransitionStartedAt      = {};
     mCompletedDimensionGeneration      = completedGeneration;
     resetDimensionScopedReplayState();
+    mDimensionEntryChunks    = true;
     mChunkIsolationDimension = mReplayPlayer->getDimensionId();
     // The observer keeps its old coordinates in the new dimension; bring it to the recorded player once that is known.
     if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) mTeleportToSubjectPending = true;
@@ -4725,7 +5445,13 @@ void ReplaySession::completeReplayDimensionTransition() {
 
 void ReplaySession::resetDimensionScopedReplayState() {
     clearSeekChunkDeferral();
-    mChunkInjectionPending      = false;
+    mDeferredSeekEntityMoves.clear();
+    mSeekBulkCatchUpDirty = false;
+    mAppliedSnapshotConfigReaderIndex.reset();
+    mSnapshotConfigDirty              = true;
+    mSkipCurrentSnapshotConfigPackets = false;
+    mFlushingSnapshotGamePackets      = false;
+    mChunkInjectionPending            = false;
     mChunkInjectionPlanPrepared = false;
     mApplyingChunkSnapshot      = false;
     mCenterChunksReady          = false;
@@ -4733,6 +5459,7 @@ void ReplaySession::resetDimensionScopedReplayState() {
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mRemainingSubChunkPacketsByColumn.clear();
     mPendingSnapshotLocalPlayer.reset();
     mSnapshotChunks.clear();
@@ -4747,7 +5474,9 @@ void ReplaySession::resetDimensionScopedReplayState() {
     mDirectLevelChunkIndices.clear();
     mCenterChunkPositions.clear();
     mRecordedEntityIds.clear();
+    mRecordedPlayerIds.clear();
     gReplayHandBobTick.clear();
+    gReplayWalkAnimState.clear();
     gReplayHotbars.clear();
     clearReplayPlayers(false);
     mRecordedLocalPlayerId.reset();
@@ -4758,6 +5487,7 @@ void ReplaySession::resetDimensionScopedReplayState() {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
         mRetainedReplayChunks.clear();
     }
 }
@@ -4833,6 +5563,60 @@ ReplaySession::followedPlayerChunkCenter(DimensionType const& snapshotDimension)
     return FollowedChunkCenter{choice, position.x, position.z};
 }
 
+ReplaySession::ChunkPacketMeta const* ReplaySession::getOrDecodeChunkPacketMeta(int index, bool levelChunk) {
+    if (index < 0 || static_cast<size_t>(index) >= mChunkPackets.size()) return nullptr;
+    size_t const idx = static_cast<size_t>(index);
+    if (mChunkPacketMetaCache.size() < mChunkPackets.size()) {
+        mChunkPacketMetaCache.resize(mChunkPackets.size());
+    }
+    auto& meta = mChunkPacketMetaCache[idx];
+    if (meta.initialized) {
+        return meta.isLevelChunk == levelChunk ? &meta : nullptr;
+    }
+
+    auto packet = MinecraftPackets::createPacket(
+        levelChunk ? MinecraftPacketIds::FullChunkData : MinecraftPacketIds::SubChunkPacket
+    );
+    if (!packet || !packet->mHandler) return nullptr;
+
+    ReadOnlyBinaryStream stream(mChunkPackets[idx], false);
+    if (!packet->read(stream) || !stream.ensureReadCompleted()) return nullptr;
+
+    ChunkPacketMeta decoded;
+    decoded.initialized  = true;
+    decoded.isLevelChunk = levelChunk;
+    if (levelChunk) {
+        auto const& chunk                     = static_cast<LevelChunkPacket const&>(*packet);
+        decoded.cacheEnabled                  = static_cast<bool>(chunk.mCacheEnabled);
+        decoded.clientNeedsToRequestSubchunks = static_cast<bool>(chunk.mClientNeedsToRequestSubchunks);
+        decoded.dimensionId                   = static_cast<DimensionType const&>(chunk.mDimensionId);
+        decoded.pos                           = *chunk.mPos;
+    } else {
+        auto const& subChunk         = static_cast<SubChunkPacket const&>(*packet);
+        decoded.cacheEnabled         = static_cast<bool>(subChunk.mCacheEnabled);
+        decoded.dimensionId          = static_cast<DimensionType const&>(subChunk.mDimensionType);
+        auto const& entries          = *subChunk.mSubChunkData;
+        decoded.totalSubChunkEntries = entries.size();
+        auto const& center           = *subChunk.mCenterPos;
+        decoded.subChunkEntries.reserve(entries.size());
+        for (auto const& entry : entries) {
+            auto const& offset     = *entry.mSubChunkPosOffset;
+            auto const  result     = static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult);
+            bool const  successful = isSuccessfulSubChunkResult(result);
+            decoded.subChunkEntries.push_back(
+                SubChunkEntryMeta{
+                    ChunkPos{center.x + static_cast<int>(offset.mX), center.z + static_cast<int>(offset.mZ)},
+                    center.y + static_cast<int>(offset.mY),
+                    successful,
+            }
+            );
+        }
+    }
+
+    meta = std::move(decoded);
+    return &meta;
+}
+
 bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
     struct PrioritizedLevelChunk {
         ChunkPos pos;
@@ -4842,6 +5626,8 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
     struct PrioritizedSubChunk {
         PendingSubChunkPacket packet;
         int64_t               distanceSquared;
+        size_t                playableCount{};
+        bool                  needsFiltering{};
     };
 
     auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
@@ -4880,24 +5666,16 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
     requestModeLevelChunks.reserve(mPendingLevelChunkIndices.size());
 
     for (int index : mPendingLevelChunkIndices) {
-        auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::FullChunkData);
-        if (!packet) {
-            getLogger().error("Unable to create a LevelChunk packet while preparing replay streaming");
-            return false;
-        }
-
-        ReadOnlyBinaryStream stream(mChunkPackets[static_cast<size_t>(index)], false);
-        if (!packet->read(stream) || !stream.ensureReadCompleted() || !packet->mHandler) {
+        auto const* meta = getOrDecodeChunkPacketMeta(index, true);
+        if (!meta) {
             getLogger().error("Unable to decode replay LevelChunk packet {} while preparing streaming", index);
             return false;
         }
-
-        auto const& levelChunk = static_cast<LevelChunkPacket const&>(*packet);
-        if (static_cast<bool>(levelChunk.mCacheEnabled)) {
+        if (meta->cacheEnabled) {
             ++skippedBlobCachePackets;
             continue;
         }
-        auto const packetDimension = static_cast<DimensionType const&>(levelChunk.mDimensionId);
+        auto const packetDimension = meta->dimensionId;
         if (packetDimension != replayDimension->getDimensionId()) {
             ++skippedDimensionPackets;
             noteSkippedReplayChunk(
@@ -4909,13 +5687,13 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             continue;
         }
 
-        ChunkPos const pos = *levelChunk.mPos;
+        ChunkPos const pos = meta->pos;
         if (!levelChunkPositions.emplace(pos).second) {
             auto const duplicate = std::find_if(levelChunks.begin(), levelChunks.end(), [&pos](auto const& existing) {
                 return existing.pos == pos;
             });
             if (duplicate != levelChunks.end()) duplicate->index = index;
-            if (static_cast<bool>(levelChunk.mClientNeedsToRequestSubchunks)) {
+            if (meta->clientNeedsToRequestSubchunks) {
                 requestModeLevelChunks.emplace(pos);
             } else {
                 requestModeLevelChunks.erase(pos);
@@ -4923,7 +5701,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             targetColumns[pos].levelChunkIndex = index;
             continue;
         }
-        if (static_cast<bool>(levelChunk.mClientNeedsToRequestSubchunks)) {
+        if (meta->clientNeedsToRequestSubchunks) {
             requestModeLevelChunks.emplace(pos);
         }
         targetColumns[pos].levelChunkIndex = index;
@@ -4955,24 +5733,16 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
     subChunks.reserve(mPendingSubChunkIndices.size());
     mRemainingSubChunkPacketsByColumn.clear();
     for (int index : mPendingSubChunkIndices) {
-        auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
-        if (!packet) {
-            getLogger().error("Unable to create a SubChunk packet while preparing replay streaming");
-            return false;
-        }
-
-        ReadOnlyBinaryStream stream(mChunkPackets[static_cast<size_t>(index)], false);
-        if (!packet->read(stream) || !stream.ensureReadCompleted() || !packet->mHandler) {
+        auto const* meta = getOrDecodeChunkPacketMeta(index, false);
+        if (!meta) {
             getLogger().error("Unable to decode replay SubChunk packet {} while preparing streaming", index);
             return false;
         }
-
-        auto const& subChunk = static_cast<SubChunkPacket const&>(*packet);
-        if (static_cast<bool>(subChunk.mCacheEnabled)) {
+        if (meta->cacheEnabled) {
             ++skippedBlobCachePackets;
             continue;
         }
-        auto const packetDimension = static_cast<DimensionType const&>(subChunk.mDimensionType);
+        auto const packetDimension = meta->dimensionId;
         if (packetDimension != replayDimension->getDimensionId()) {
             ++skippedDimensionPackets;
             noteSkippedReplayChunk(
@@ -4984,31 +5754,26 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             continue;
         }
 
-        auto const& entries = *subChunk.mSubChunkData;
-        if (entries.empty()) {
+        if (meta->totalSubChunkEntries == 0) {
             getLogger().error("Replay SubChunk packet {} contains no successful entries", index);
             return false;
         }
-        if (entries.size() > MAX_SUB_CHUNK_ENTRIES_PER_PACKET) {
+        if (meta->totalSubChunkEntries > MAX_SUB_CHUNK_ENTRIES_PER_PACKET) {
             getLogger().error(
                 "Replay SubChunk packet {} has {} entries, exceeding the per-packet limit {}",
                 index,
-                entries.size(),
+                meta->totalSubChunkEntries,
                 MAX_SUB_CHUNK_ENTRIES_PER_PACKET
             );
             return false;
         }
 
         PendingSubChunkPacket pending;
-        pending.index                                          = index;
-        auto const&                                     center = *subChunk.mCenterPos;
-        std::vector<SubChunkPacket::SubChunkPacketData> playableEntries;
-        playableEntries.reserve(entries.size());
-        for (auto const& entry : entries) {
-            auto const result = static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult);
-            if (!isSuccessfulSubChunkResult(result)) continue;
-            auto const&    offset = *entry.mSubChunkPosOffset;
-            ChunkPos const target{center.x + static_cast<int>(offset.mX), center.z + static_cast<int>(offset.mZ)};
+        pending.index        = index;
+        size_t playableCount = 0;
+        for (auto const& entry : meta->subChunkEntries) {
+            if (!entry.successful) continue;
+            ChunkPos const target = entry.column;
             if (!levelChunkPositions.contains(target) && !mSnapshotChunks.contains(target)) {
                 if (mApplyingChunkSnapshot) {
                     getLogger().error(
@@ -5026,26 +5791,20 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
                 }
             }
 
-            playableEntries.emplace_back(entry);
-            subChunkIndicesByColumn[target].emplace(center.y + static_cast<int>(offset.mY));
+            ++playableCount;
+            subChunkIndicesByColumn[target].emplace(entry.subChunk);
             if (std::find(pending.targets.begin(), pending.targets.end(), target) == pending.targets.end()) {
                 pending.targets.emplace_back(target);
             }
         }
         if (pending.targets.empty()) continue;
-        if (playableEntries.size() != entries.size()) {
-            auto filteredPacket           = subChunk;
-            *filteredPacket.mSubChunkData = std::move(playableEntries);
-            PlaybackBuffer filteredPayload;
-            filteredPacket.write(filteredPayload);
-            pending.payload = std::move(filteredPayload.mBuffer);
-        }
-        int64_t priority = std::numeric_limits<int64_t>::max();
+        bool const needsFiltering = playableCount != meta->totalSubChunkEntries;
+        int64_t    priority       = std::numeric_limits<int64_t>::max();
         for (auto const& target : pending.targets) {
             targetColumns[target].subChunkIndices.emplace_back(index);
             priority = std::min(priority, distanceSquared(target));
         }
-        subChunks.push_back(PrioritizedSubChunk{std::move(pending), priority});
+        subChunks.push_back(PrioritizedSubChunk{std::move(pending), priority, playableCount, needsFiltering});
     }
 
     for (auto& [_, identity] : targetColumns) {
@@ -5156,6 +5915,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
         return left.distanceSquared < right.distanceSquared;
     });
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mPendingSubChunkPackets.reserve(subChunks.size());
     for (auto& subChunk : subChunks) {
         bool const reusable =
@@ -5164,12 +5924,49 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             });
         if (reusable) continue;
 
+        if (subChunk.needsFiltering) {
+            auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
+            if (!packet) {
+                getLogger().error("Unable to create a SubChunk packet while preparing replay streaming");
+                return false;
+            }
+            ReadOnlyBinaryStream stream(mChunkPackets[static_cast<size_t>(subChunk.packet.index)], false);
+            if (!packet->read(stream) || !stream.ensureReadCompleted() || !packet->mHandler) {
+                getLogger().error(
+                    "Unable to decode replay SubChunk packet {} while preparing streaming",
+                    subChunk.packet.index
+                );
+                return false;
+            }
+            auto&                                           decoded = static_cast<SubChunkPacket&>(*packet);
+            auto const&                                     entries = *decoded.mSubChunkData;
+            auto const&                                     center  = *decoded.mCenterPos;
+            std::vector<SubChunkPacket::SubChunkPacketData> playableEntries;
+            playableEntries.reserve(subChunk.playableCount);
+            for (auto const& entry : entries) {
+                auto const result = static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult);
+                if (!isSuccessfulSubChunkResult(result)) continue;
+                auto const&    offset = *entry.mSubChunkPosOffset;
+                ChunkPos const target{center.x + static_cast<int>(offset.mX), center.z + static_cast<int>(offset.mZ)};
+                if (std::find(subChunk.packet.targets.begin(), subChunk.packet.targets.end(), target)
+                    == subChunk.packet.targets.end()) {
+                    continue;
+                }
+                playableEntries.emplace_back(entry);
+            }
+            *decoded.mSubChunkData = std::move(playableEntries);
+            PlaybackBuffer filteredPayload;
+            decoded.write(filteredPayload);
+            subChunk.packet.payload = std::move(filteredPayload.mBuffer);
+        }
+
         for (auto const& target : subChunk.packet.targets) {
             if (queuedLevelChunkPositions.contains(target)) subChunk.packet.dependencies.emplace_back(target);
             ++mRemainingSubChunkPacketsByColumn[target];
         }
         mPendingSubChunkPackets.emplace_back(std::move(subChunk.packet));
     }
+    prepareSubChunkReadiness();
     mPendingSubChunkIndices.clear();
 
     if (skippedBlobCachePackets != 0) {
@@ -5224,6 +6021,54 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
     return true;
 }
 
+void ReplaySession::completeSnapshotChunkInjection() {
+    for (auto const& [pos, _] : mPendingSnapshotColumns) {
+        mDirtySnapshotColumns.erase(pos);
+    }
+    mAppliedSnapshotColumns = std::move(mPendingSnapshotColumns);
+    mPendingSnapshotColumns.clear();
+    mReusableSnapshotColumns.clear();
+    mDirectSnapshotColumns.clear();
+    mDirectSubChunkColumns.clear();
+    mDirectLevelChunkIndices.clear();
+    mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
+    mChunkInjectionPending   = false;
+}
+
+bool ReplaySession::ensureChunkInjectionPlan() {
+    if (mChunkInjectionPlanPrepared) return true;
+    auto* player = mReplayPlayer;
+    if (!player) {
+        getLogger().error("Unable to finish replay chunk injection: replay player is unavailable");
+        mReplayFailed = true;
+        return false;
+    }
+    auto const&  rotation       = player->getRotation();
+    auto const&  playerPosition = player->getPosition();
+    auto const   position       = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive && mExportCameraViewpoint
+                                    ? *mExportCameraViewpoint
+                                    : ReplayCameraViewpoint{playerPosition.x, playerPosition.y, playerPosition.z};
+    PlaybackView view{position.x, position.y, position.z, rotation.y, rotation.x};
+    mChunkInjectionStartedAt = std::chrono::steady_clock::now();
+    if (!prepareChunkInjectionPlan(view)) {
+        getLogger().error("Unable to prepare the replay chunk injection plan");
+        mReplayFailed = true;
+        return false;
+    }
+    mChunkPlanPreparationMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mChunkInjectionStartedAt).count();
+    return true;
+}
+
+// A timeline batch streams in while playback advances; anything that may reload the world or must show finished
+// terrain waits for it.
+bool ReplaySession::chunkInjectionHoldsReplay() const {
+    if (!mChunkInjectionPending) return false;
+    return !mTimelineChunksStreaming || mSeekTargetTick >= 0 || mRequestedSeekTick.load(std::memory_order_acquire) >= 0
+        || mExportSeekRequested || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive
+        || (hasPendingReplayReaderBoundary() && nextReaderForcesSnapshot());
+}
+
 bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_clock::time_point> catchUpDeadline) {
     if (!mChunkInjectionPending) return true;
     if (mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterPlayerList) {
@@ -5242,48 +6087,28 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
         if (!mPendingSnapshotGamePackets.empty()) {
             return false;
         }
+        if (seeking) {
+            completeSnapshotChunkInjection();
+            return true;
+        }
         mSnapshotGamePacketPhase = SnapshotGamePacketPhase::WaitingAfterEntities;
         return false;
     }
     if (mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterEntities) {
-        mAppliedSnapshotColumns = std::move(mPendingSnapshotColumns);
-        mDirtySnapshotColumns.clear();
-        mReusableSnapshotColumns.clear();
-        mDirectSnapshotColumns.clear();
-        mDirectSubChunkColumns.clear();
-        mDirectLevelChunkIndices.clear();
-        mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
-        mChunkInjectionPending   = false;
+        completeSnapshotChunkInjection();
         return true;
     }
-    if (!mChunkInjectionPlanPrepared) {
-        auto* player = mReplayPlayer;
-        if (!player) {
-            getLogger().error("Unable to finish replay chunk injection: replay player is unavailable");
-            mReplayFailed = true;
-            return false;
-        }
-        auto const&  rotation       = player->getRotation();
-        auto const&  playerPosition = player->getPosition();
-        auto const   position = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive && mExportCameraViewpoint
-                                  ? *mExportCameraViewpoint
-                                  : ReplayCameraViewpoint{playerPosition.x, playerPosition.y, playerPosition.z};
-        PlaybackView view{position.x, position.y, position.z, rotation.y, rotation.x};
-        mChunkInjectionStartedAt = std::chrono::steady_clock::now();
-        if (!prepareChunkInjectionPlan(view)) {
-            getLogger().error("Unable to prepare the replay chunk injection plan");
-            mReplayFailed = true;
-            return false;
-        }
-        mChunkPlanPreparationMs =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mChunkInjectionStartedAt)
-                .count();
-    }
+    if (!ensureChunkInjectionPlan()) return false;
 
     bool const   completionProgress = mChunkCompletionObserved.exchange(false, std::memory_order_acq_rel);
     size_t const levelCursorBefore  = mPendingLevelChunkCursor;
     size_t const subCursorBefore    = mPendingSubChunkCursor;
-    auto const   injectionStarted   = std::chrono::steady_clock::now();
+    bool const   newTick            = mChunkInjectionTicks == 0 || mChunkInjectionCountedSerial != mSessionTickSerial;
+    if (newTick) {
+        ++mChunkInjectionTicks;
+        mChunkInjectionCountedSerial = mSessionTickSerial;
+    }
+    auto const injectionStarted = std::chrono::steady_clock::now();
     // A seek shares one deadline across its whole catch-up; normal playback keeps the per-tick frame budget.
     auto const perTickBudget           = mCenterChunksReady ? OuterChunkInjectionBudget : CenterChunkInjectionBudget;
     auto const deadline                = catchUpDeadline ? *catchUpDeadline : injectionStarted + perTickBudget;
@@ -5291,13 +6116,9 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
     if (!injectReadySubChunkPackets(injectedSubChunkPackets, deadline) || !injectPendingLevelChunks(deadline)) {
         return false;
     }
-    // Each SubChunk pass can unblock later ones, so keep going while a pass still injects something.
-    for (;;) {
-        size_t const before = injectedSubChunkPackets;
-        if (!injectReadySubChunkPackets(injectedSubChunkPackets, deadline)) {
-            return false;
-        }
-        if (injectedSubChunkPackets == before) break;
+    // LevelChunks injected just above can complete synchronously and unblock SubChunk packets.
+    if (!injectReadySubChunkPackets(injectedSubChunkPackets, deadline)) {
+        return false;
     }
     updateCenterChunkReadiness();
     mChunkInjectionDurationsMs.emplace_back(
@@ -5319,9 +6140,9 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
     bool const madeProgress = completionProgress || mPendingLevelChunkCursor != levelCursorBefore
                            || mPendingSubChunkCursor != subCursorBefore;
     if (madeProgress) mChunkInjectionIdleTicks = 0;
-    else ++mChunkInjectionIdleTicks;
+    else if (newTick) ++mChunkInjectionIdleTicks;
 
-    if (mChunkInjectionTicks == 1 || mChunkInjectionTicks % 20 == 0) {
+    if (newTick && (mChunkInjectionTicks == 1 || mChunkInjectionTicks % 20 == 0)) {
         getLogger().debug(
             "Streaming replay chunks: LevelChunk {}/{} queued, {} completed, {} in flight; SubChunk {}/{} injected",
             mPendingLevelChunkCursor,
@@ -5334,21 +6155,29 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
     }
     if (mChunkInjectionIdleTicks >= CHUNK_INJECTION_STALL_TIMEOUT_TICKS) {
         getLogger().error(
-            "Replay chunk streaming made no progress for {} ticks ({} LevelChunks in flight, SubChunk {}/{})",
+            "Replay chunk streaming made no progress for {} ticks ({} LevelChunks in flight, SubChunk {}/{}, {} "
+            "waiting for native subchunk processing)",
             mChunkInjectionIdleTicks,
             inFlight,
             mPendingSubChunkCursor,
-            mPendingSubChunkPackets.size()
+            mPendingSubChunkPackets.size(),
+            mBusySubChunkPackets
         );
         mReplayFailed = true;
     }
     return false;
 }
 
+std::optional<size_t> ReplaySession::levelChunksInFlightLimit() const {
+    if (mSeekTargetTick >= 0 && !mExportSeekRequested) {
+        return std::nullopt;
+    }
+    return MAX_LEVEL_CHUNKS_IN_FLIGHT;
+}
+
 bool ReplaySession::injectPendingLevelChunks(std::chrono::steady_clock::time_point deadline) {
-    size_t       processed = 0;
-    size_t const inFlightLimit =
-        mSeekTargetTick >= 0 && !mExportSeekRequested ? SEEK_LEVEL_CHUNKS_IN_FLIGHT : MAX_LEVEL_CHUNKS_IN_FLIGHT;
+    size_t                      processed     = 0;
+    std::optional<size_t> const inFlightLimit = levelChunksInFlightLimit();
     while (mPendingLevelChunkCursor < mPendingLevelChunkIndices.size()) {
         if (processed != 0 && std::chrono::steady_clock::now() >= deadline) {
             break;
@@ -5356,9 +6185,9 @@ bool ReplaySession::injectPendingLevelChunks(std::chrono::steady_clock::time_poi
 
         int const  index  = mPendingLevelChunkIndices[mPendingLevelChunkCursor];
         bool const direct = mDirectLevelChunkIndices.contains(index);
-        if (!direct) {
+        if (!direct && inFlightLimit) {
             std::scoped_lock lock(mPendingLevelChunksMutex);
-            if (mPendingLevelChunks.size() >= inFlightLimit) {
+            if (mPendingLevelChunks.size() >= *inFlightLimit) {
                 break;
             }
         }
@@ -5394,56 +6223,128 @@ bool ReplaySession::injectReadySubChunkPackets(
     size_t&                               injectedPackets,
     std::chrono::steady_clock::time_point deadline
 ) {
-    // Injection completes columns synchronously, so re-read rather than snapshotting the set once up front.
-    auto dependenciesMet = [this](std::vector<ChunkPos> const& dependencies) {
-        if (dependencies.empty()) return true;
-        std::scoped_lock lock(mPendingLevelChunksMutex);
-        return std::all_of(dependencies.begin(), dependencies.end(), [this](ChunkPos const& pos) {
-            return mCompletedLevelChunkPositions.contains(pos);
-        });
-    };
-
-    for (auto& pending : mPendingSubChunkPackets) {
-        if (pending.injected) continue;
-        if (std::chrono::steady_clock::now() >= deadline) break;
-        if (!dependenciesMet(pending.dependencies)) {
-            continue;
+    std::vector<ChunkPos> completed;
+    for (;;) {
+        {
+            std::scoped_lock lock(mPendingLevelChunksMutex);
+            completed.swap(mNewlyCompletedLevelChunkPositions);
         }
-        bool const direct = std::all_of(pending.targets.begin(), pending.targets.end(), [this](ChunkPos const& pos) {
-            return mDirectSubChunkColumns.contains(pos) || mDirectSnapshotColumns.contains(pos)
-                || mReusableSnapshotColumns.contains(pos);
-        });
-        std::string_view payload = pending.payload.empty()
-                                     ? std::string_view{mChunkPackets[static_cast<size_t>(pending.index)]}
-                                     : std::string_view{pending.payload};
-        bool             applied =
-            direct ? applySubChunkDirect(payload) : injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
-        if (direct && !applied) {
-            getLogger().debug("Direct replay SubChunk update unavailable; using native loading");
-            for (auto const& target : pending.targets) {
-                mDirectSubChunkColumns.erase(target);
-                mDirectSnapshotColumns.erase(target);
+        for (auto const& pos : completed) {
+            auto waiting = mSubChunkPacketsAwaitingColumn.find(pos);
+            if (waiting == mSubChunkPacketsAwaitingColumn.end()) continue;
+            for (size_t const index : waiting->second) {
+                if (--mUnmetSubChunkDependencies[index] == 0) mReadySubChunkPackets.push(index);
             }
-            applied = injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
+            mSubChunkPacketsAwaitingColumn.erase(waiting);
         }
-        if (!applied) {
-            getLogger()
-                .error("Unable to {} replay SubChunk packet {}", direct ? "apply directly" : "inject", pending.index);
-            mReplayFailed = true;
-            return false;
-        }
+        completed.clear();
+        if (mReadySubChunkPackets.empty()) return true;
 
-        pending.injected = true;
-        ++mPendingSubChunkCursor;
-        ++injectedPackets;
+        // Packets whose subchunks are still being processed natively wait for a later injection pass. Later packets
+        // for the same columns wait with them so the updates keep their recorded order.
+        std::vector<size_t>          busy;
+        std::unordered_set<ChunkPos> busyColumns;
+        auto const                   requeueBusy = [&] {
+            for (size_t const index : busy) mReadySubChunkPackets.push(index);
+            mBusySubChunkPackets = busy.size();
+        };
+        // Injection completes columns synchronously, so new completions are collected again once these are drained.
+        while (!mReadySubChunkPackets.empty()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                requeueBusy();
+                return true;
+            }
+            size_t const index = mReadySubChunkPackets.top();
+            mReadySubChunkPackets.pop();
+            auto&      pending  = mPendingSubChunkPackets[index];
+            bool const waitsFor = std::any_of(pending.targets.begin(), pending.targets.end(), [&](ChunkPos const& pos) {
+                return busyColumns.contains(pos);
+            });
+            auto const result =
+                waitsFor ? SubChunkApplyResult::TargetBusy : injectReadySubChunkPacket(pending, injectedPackets);
+            if (result == SubChunkApplyResult::Failed) {
+                requeueBusy();
+                return false;
+            }
+            if (result == SubChunkApplyResult::TargetBusy) {
+                busy.emplace_back(index);
+                busyColumns.insert(pending.targets.begin(), pending.targets.end());
+            }
+        }
+        if (!busy.empty()) {
+            requeueBusy();
+            return true;
+        }
+        mBusySubChunkPackets = 0;
+    }
+}
+
+void ReplaySession::prepareSubChunkReadiness() {
+    clearSubChunkReadiness();
+    mUnmetSubChunkDependencies.assign(mPendingSubChunkPackets.size(), 0);
+    std::scoped_lock lock(mPendingLevelChunksMutex);
+    // Completions after this point are reported through mNewlyCompletedLevelChunkPositions.
+    mNewlyCompletedLevelChunkPositions.clear();
+    for (size_t index = 0; index < mPendingSubChunkPackets.size(); ++index) {
+        for (auto const& dependency : mPendingSubChunkPackets[index].dependencies) {
+            if (mCompletedLevelChunkPositions.contains(dependency)) continue;
+            ++mUnmetSubChunkDependencies[index];
+            mSubChunkPacketsAwaitingColumn[dependency].emplace_back(index);
+        }
+        if (mUnmetSubChunkDependencies[index] == 0) mReadySubChunkPackets.push(index);
+    }
+}
+
+void ReplaySession::clearSubChunkReadiness() {
+    mReadySubChunkPackets = {};
+    mSubChunkPacketsAwaitingColumn.clear();
+    mUnmetSubChunkDependencies.clear();
+}
+
+ReplaySession::SubChunkApplyResult
+ReplaySession::injectReadySubChunkPacket(PendingSubChunkPacket& pending, size_t& injectedPackets) {
+    bool const       direct  = std::all_of(pending.targets.begin(), pending.targets.end(), [this](ChunkPos const& pos) {
+        return mDirectSubChunkColumns.contains(pos) || mDirectSnapshotColumns.contains(pos)
+            || mReusableSnapshotColumns.contains(pos);
+    });
+    std::string_view payload = pending.payload.empty()
+                                 ? std::string_view{mChunkPackets[static_cast<size_t>(pending.index)]}
+                                 : std::string_view{pending.payload};
+    bool             applied = false;
+    if (direct) {
+        auto const result = applySubChunkDirect(payload);
+        if (result == SubChunkApplyResult::TargetBusy) return result;
+        applied = result == SubChunkApplyResult::Applied;
+    } else {
+        applied = injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
+    }
+    // Native SubChunk handling only accepts subchunks waiting for a response, so it cannot disturb a subchunk that
+    // is still being processed.
+    if (direct && !applied) {
+        getLogger().debug("Direct replay SubChunk update unavailable; using native loading");
         for (auto const& target : pending.targets) {
-            auto remaining = mRemainingSubChunkPacketsByColumn.find(target);
-            if (remaining != mRemainingSubChunkPacketsByColumn.end() && remaining->second != 0) {
-                --remaining->second;
-            }
+            mDirectSubChunkColumns.erase(target);
+            mDirectSnapshotColumns.erase(target);
+        }
+        applied = injectChunkPacket(payload, MinecraftPacketIds::SubChunkPacket);
+    }
+    if (!applied) {
+        getLogger()
+            .error("Unable to {} replay SubChunk packet {}", direct ? "apply directly" : "inject", pending.index);
+        mReplayFailed = true;
+        return SubChunkApplyResult::Failed;
+    }
+
+    pending.injected = true;
+    ++mPendingSubChunkCursor;
+    ++injectedPackets;
+    for (auto const& target : pending.targets) {
+        auto remaining = mRemainingSubChunkPacketsByColumn.find(target);
+        if (remaining != mRemainingSubChunkPacketsByColumn.end() && remaining->second != 0) {
+            --remaining->second;
         }
     }
-    return true;
+    return SubChunkApplyResult::Applied;
 }
 
 void ReplaySession::updateCenterChunkReadiness() {
@@ -5483,6 +6384,9 @@ bool ReplaySession::finishChunkInjection() {
     // Apply only the last packet per column, after all native work has finished.
     for (int index : mPendingLevelChunkIndices) {
         if (mDirectLevelChunkIndices.contains(index)) continue;
+        if (auto const* meta = getOrDecodeChunkPacketMeta(index, true); meta && !meta->clientNeedsToRequestSubchunks) {
+            continue;
+        }
         auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::FullChunkData);
         if (!packet) {
             mReplayFailed = true;
@@ -5504,6 +6408,7 @@ bool ReplaySession::finishChunkInjection() {
     }
     updateCenterChunkReadiness();
     bool const applyingSnapshot = mApplyingChunkSnapshot;
+    mDimensionEntryChunks       = false;
 
     size_t completedLevelChunks;
     size_t retainedReplayChunks;
@@ -5586,6 +6491,7 @@ bool ReplaySession::finishChunkInjection() {
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mSeekFlushedBatch = false;
     mCenterChunkPositions.clear();
     mRemainingSubChunkPacketsByColumn.clear();
@@ -5593,6 +6499,7 @@ bool ReplaySession::finishChunkInjection() {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
         mCompletedLevelChunkPositions.clear();
+        mNewlyCompletedLevelChunkPositions.clear();
     }
     mPendingLevelChunkCursor    = 0;
     mPendingSubChunkCursor      = 0;
@@ -5623,12 +6530,40 @@ bool ReplaySession::finishChunkInjection() {
         mDirectSubChunkPackets   = 0;
         mDirectSubChunkEntries   = 0;
         mChunkInjectionPending   = false;
-        // Block updates held behind a merged seek batch go on top of the data that just landed.
+        if (std::exchange(mTimelineChunksStreaming, false)) {
+            queueHeldBlockPacketsForRelease();
+            mSeekLatestLevelChunks.clear();
+            mSeekLatestBlockLevelChunks.clear();
+            mSeekLatestSubChunks.clear();
+            mSeekHeldBlockPackets.clear();
+        }
+        // Block updates held behind a merged seek or streaming batch go on top of the data that just landed.
         if (!mSeekReleasedPackets.empty() && !releaseSeekPackets()) {
             mReplayFailed = true;
             return false;
         }
         return true;
+    }
+
+    // Preserve the 1-tick PlayerList -> remote AddPlayer skin timing when remote players are queued;
+    // when an interactive seek has no remote AddPlayer packets left, drain non-player snapshot packets now.
+    bool const seeking = mSeekTargetTick >= 0 && !mExportSeekRequested;
+    bool const hasPendingRemotePlayers =
+        std::any_of(mPendingSnapshotGamePackets.begin(), mPendingSnapshotGamePackets.end(), [](auto const& entry) {
+            return entry.first == MinecraftPacketIds::AddPlayer;
+        });
+    if (seeking && !hasPendingRemotePlayers) {
+        if (!mPendingSnapshotGamePackets.empty()) {
+            auto const deadline = std::chrono::steady_clock::now() + SeekEntityPacketBudget;
+            if (!flushPendingSnapshotGamePackets(false, std::numeric_limits<size_t>::max(), deadline)) {
+                mReplayFailed = true;
+                return false;
+            }
+        }
+        if (mPendingSnapshotGamePackets.empty()) {
+            completeSnapshotChunkInjection();
+            return true;
+        }
     }
 
     return false;
@@ -5637,6 +6572,14 @@ bool ReplaySession::finishChunkInjection() {
 void ReplaySession::handleNextTick() {
     if (mIsProcessingSnapshot) {
         throw std::runtime_error("Can't go to next tick while processing snapshot");
+    }
+    if (isInSeekBulkCatchUp()) {
+        mCurrentTick += 1;
+        if (mReplayTime && mRecordedDoDaylightCycle) {
+            ++*mReplayTime;
+        }
+        mSeekBulkCatchUpDirty = true;
+        return;
     }
     // A tick a player did not move still has to settle that player's map bob; the last step would otherwise stick.
     if (mReplayPlayer) {
@@ -5650,6 +6593,7 @@ void ReplaySession::handleNextTick() {
             updateReplayHandBob(*actor, 0.0f);
             bobTick = mCurrentTick;
         }
+        decayIdleReplayWalkAnimation(level, mReplayPlayer, mRecordedEntityIds, mEntityRenderKeys, mCurrentTick);
         level.forEachPlayer([&](Player& player) {
             if (&player == mReplayPlayer) return true;
             if (!mRecordedEntityIds.contains(player.getOrCreateUniqueID())) return true;
@@ -5664,7 +6608,7 @@ void ReplaySession::handleNextTick() {
         );
     }
     mCurrentTick += 1;
-    integration::pushReplayClock(mCurrentTick, false);
+    integration::setCompatReplayClock(mCurrentTick, false);
     if (mReplayTime && mRecordedDoDaylightCycle) {
         ++*mReplayTime;
     }
@@ -5682,8 +6626,8 @@ void ReplaySession::handleSnapshotContext(PlaybackSnapshotContext const& context
 }
 
 void ReplaySession::handleCreateLocalPlayer(PlaybackBuffer& data) {
-    auto const  remaining = data.getWritePointer() - data.mReadPointer;
-    std::string payload(data.mView.data() + data.mReadPointer, remaining);
+    auto const       remaining = data.getWritePointer() - data.mReadPointer;
+    std::string_view payload(data.mView.data() + data.mReadPointer, remaining);
     data.mReadPointer += remaining;
 
     if (mIsProcessingSnapshot) {
@@ -5692,7 +6636,7 @@ void ReplaySession::handleCreateLocalPlayer(PlaybackBuffer& data) {
             mReplayFailed = true;
             return;
         }
-        mPendingSnapshotLocalPlayer = std::move(payload);
+        mPendingSnapshotLocalPlayer = std::string(payload);
         return;
     }
 
@@ -5741,6 +6685,7 @@ void ReplaySession::compactPendingChunkInjectionQueue() {
         mPendingSubChunkIndices = std::move(remainingSubChunkIndices);
     }
     mPendingSubChunkPackets.clear();
+    clearSubChunkReadiness();
     mPendingSubChunkCursor      = 0;
     mChunkInjectionPlanPrepared = false;
 }
@@ -5762,6 +6707,11 @@ bool ReplaySession::advanceReplayReader(bool stopAtEnd) {
         applySnapshot(*mReaders[mReaderIndex], false);
     } else {
         mReaders[mReaderIndex]->resetToStart();
+        mChunkModChannels.clear();
+        for (auto& entry : mReaders[mReaderIndex]->readSnapshotModChannelDict()) {
+            uint16_t const id = entry.channelId;
+            mChunkModChannels.insert_or_assign(id, std::move(entry));
+        }
     }
     if (mReplayFailed) throw std::runtime_error("Unable to apply a replay action");
     return true;
@@ -5798,12 +6748,14 @@ bool ReplaySession::advanceReplayTick(bool stopAtEnd) {
         if (mReplayFailed) throw std::runtime_error("Unable to apply a replay action");
     }
     if (mActive && mReplayPlayer) {
-        auto& level = mReplayPlayer->getLevel();
-        mHeldItemUse.clear();
-        for (auto const& id : mRecordedEntityIds) {
+        auto&      level       = mReplayPlayer->getLevel();
+        bool const bulkCatchUp = isInSeekBulkCatchUp();
+        if (!mHeldItemUse.empty()) mHeldItemUse.clear();
+        for (auto const& id : mRecordedPlayerIds) {
             auto* actor = level.fetchEntity(id, false);
             if (!actor || !actor->isPlayer()) continue;
             tickReplayItemUse(*actor);
+            if (bulkCatchUp) continue;
             if (auto inUse = actor->getEntityContext().tryGetComponent<ItemInUseComponent>()) {
                 int const duration = inUse->mDuration;
                 mHeldItemUse[id]   = {static_cast<void const*>(inUse->mItem.get().get()), duration};
@@ -5824,7 +6776,7 @@ void ReplaySession::syncLevelSimPause(bool freeze) {
 void ReplaySession::holdItemUseBetweenTicks() {
     if (!mReplayPlayer) return;
     auto& level = mReplayPlayer->getLevel();
-    for (auto const& id : mRecordedEntityIds) {
+    for (auto const& id : mRecordedPlayerIds) {
         auto* actor = level.fetchEntity(id, false);
         if (!actor || !actor->isPlayer()) continue;
         auto inUse = actor->getEntityContext().tryGetComponent<ItemInUseComponent>();
@@ -5855,9 +6807,11 @@ void ReplaySession::handleLevelChunkCached(int index) {
         mChunkInjectionIdleTicks = 0;
         mCenterChunksReady       = false;
         mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
+        mTimelineChunksStreaming = canStreamTimelineChunks();
     } else {
         compactPendingChunkInjectionQueue();
     }
+    if (mTimelineChunksStreaming) trackStreamingChunk(index, true);
     mPendingLevelChunkIndices.emplace_back(index);
     mChunkInjectionPending      = true;
     mChunkInjectionPlanPrepared = false;
@@ -5874,9 +6828,11 @@ void ReplaySession::handleSubChunkCached(int index) {
         mChunkInjectionIdleTicks = 0;
         mCenterChunksReady       = false;
         mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
+        mTimelineChunksStreaming = canStreamTimelineChunks();
     } else {
         compactPendingChunkInjectionQueue();
     }
+    if (mTimelineChunksStreaming) trackStreamingChunk(index, false);
     mPendingSubChunkIndices.emplace_back(index);
     mChunkInjectionPending      = true;
     mChunkInjectionPlanPrepared = false;
@@ -5904,43 +6860,29 @@ bool ReplaySession::deferSeekChunk(int index, bool levelChunk) {
     auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
     if (!replayDimension) return false;
 
-    auto packet = MinecraftPackets::createPacket(
-        levelChunk ? MinecraftPacketIds::FullChunkData : MinecraftPacketIds::SubChunkPacket
-    );
-    if (!packet) return false;
-    ReadOnlyBinaryStream stream(mChunkPackets[static_cast<size_t>(index)], false);
+    auto const* meta = getOrDecodeChunkPacketMeta(index, levelChunk);
     // The normal path reports packets that do not decode.
-    if (!packet->read(stream) || !stream.ensureReadCompleted() || !packet->mHandler) return false;
+    if (!meta) return false;
 
     auto const sequence = ++mSeekDeferredSequence;
     if (levelChunk) {
-        auto const& chunk   = static_cast<LevelChunkPacket const&>(*packet);
-        bool const  skipped = static_cast<bool>(chunk.mCacheEnabled)
-                          || static_cast<DimensionType const&>(chunk.mDimensionId) != replayDimension->getDimensionId();
-        ChunkPos const pos = *chunk.mPos;
+        bool const     skipped = meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId();
+        ChunkPos const pos     = meta->pos;
         mSeekDeferredLevelChunkPackets.push_back(SeekDeferredLevelChunk{index, sequence, pos, skipped});
         if (!skipped) {
             mSeekLatestLevelChunks.insert_or_assign(pos, sequence);
-            if (!static_cast<bool>(chunk.mClientNeedsToRequestSubchunks)) {
+            if (!meta->clientNeedsToRequestSubchunks) {
                 mSeekLatestBlockLevelChunks.insert_or_assign(pos, sequence);
             }
         }
     } else {
-        auto const& subChunk = static_cast<SubChunkPacket const&>(*packet);
-        bool const  skipped =
-            static_cast<bool>(subChunk.mCacheEnabled)
-            || static_cast<DimensionType const&>(subChunk.mDimensionType) != replayDimension->getDimensionId();
+        bool const           skipped = meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId();
         SeekDeferredSubChunk deferred{index, sequence, skipped, {}};
         if (!skipped) {
-            auto const& center = *subChunk.mCenterPos;
-            for (auto const& entry : *subChunk.mSubChunkData) {
-                auto const&    offset = *entry.mSubChunkPosOffset;
-                ChunkPos const column{center.x + static_cast<int>(offset.mX), center.z + static_cast<int>(offset.mZ)};
-                int const      y          = center.y + static_cast<int>(offset.mY);
-                auto const     result     = static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult);
-                bool const     successful = isSuccessfulSubChunkResult(result);
-                deferred.entries.push_back(SeekDeferredSubChunkEntry{column, y, successful});
-                if (successful) mSeekLatestSubChunks[column].insert_or_assign(y, sequence);
+            deferred.entries.reserve(meta->subChunkEntries.size());
+            for (auto const& entry : meta->subChunkEntries) {
+                deferred.entries.push_back(SeekDeferredSubChunkEntry{entry.column, entry.subChunk, entry.successful});
+                if (entry.successful) mSeekLatestSubChunks[entry.column].insert_or_assign(entry.subChunk, sequence);
             }
         }
         mSeekDeferredSubChunkPackets.push_back(std::move(deferred));
@@ -5994,6 +6936,74 @@ bool ReplaySession::holdSeekBlockPacket(Packet const& packet, std::string_view p
         SeekHeldBlockPacket{packet.getId(), std::string(payload), column, y, ++mSeekDeferredSequence}
     );
     return true;
+}
+
+bool ReplaySession::canStreamTimelineChunks() const {
+    return !mIsProcessingSnapshot && !mApplyingChunkSnapshot && mSeekTargetTick < 0 && !mExportSeekRequested
+        && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && !mPendingReplayDimension
+        && !mDimensionEntryChunks;
+}
+
+// Records the places a streaming batch rewrites, the same way a seek records the chunks it holds back.
+void ReplaySession::trackStreamingChunk(int index, bool levelChunk) {
+    auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
+    if (!replayDimension) return;
+    auto const* meta = getOrDecodeChunkPacketMeta(index, levelChunk);
+    if (!meta || meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId()) return;
+
+    auto const sequence = ++mSeekDeferredSequence;
+    if (levelChunk) {
+        mSeekLatestLevelChunks.insert_or_assign(meta->pos, sequence);
+        if (!meta->clientNeedsToRequestSubchunks) mSeekLatestBlockLevelChunks.insert_or_assign(meta->pos, sequence);
+        return;
+    }
+    for (auto const& entry : meta->subChunkEntries) {
+        if (entry.successful) mSeekLatestSubChunks[entry.column].insert_or_assign(entry.subChunk, sequence);
+    }
+}
+
+// The recording sends a column before the entities in it. A column still queued in the streaming batch goes to the
+// client ahead of the entity, as it did when recorded, instead of stopping playback until the batch lands.
+bool ReplaySession::injectStreamingLevelChunk(ChunkPos const& column) {
+    if (!mSeekLatestLevelChunks.contains(column)) return true;
+    if (!ensureChunkInjectionPlan()) return false;
+
+    auto const queuedBegin = mPendingLevelChunkIndices.begin() + static_cast<std::ptrdiff_t>(mPendingLevelChunkCursor);
+    auto const queued      = std::find_if(queuedBegin, mPendingLevelChunkIndices.end(), [&](int index) {
+        auto const* meta = getOrDecodeChunkPacketMeta(index, true);
+        return meta && meta->pos == column;
+    });
+    if (queued == mPendingLevelChunkIndices.end()) return true;
+    std::rotate(queuedBegin, queued, queued + 1);
+
+    int const index  = mPendingLevelChunkIndices[mPendingLevelChunkCursor];
+    bool      direct = mDirectLevelChunkIndices.contains(index);
+    if (direct && !applyRequestModeLevelChunkDirect(mChunkPackets[static_cast<size_t>(index)])) {
+        getLogger().debug("Direct replay LevelChunk update unavailable; using native loading");
+        mDirectLevelChunkIndices.erase(index);
+        direct = false;
+    }
+    if (!direct && !injectChunkPacket(mChunkPackets[static_cast<size_t>(index)], MinecraftPacketIds::FullChunkData)) {
+        getLogger().error("Unable to inject replay LevelChunk at ({}, {}) ahead of its entity", column.x, column.z);
+        mReplayFailed = true;
+        return false;
+    }
+    ++mPendingLevelChunkCursor;
+    return true;
+}
+
+// Held updates already covered by later data for their place are dropped; the rest apply in recorded order.
+void ReplaySession::queueHeldBlockPacketsForRelease() {
+    for (auto& held : mSeekHeldBlockPackets) {
+        auto const blockLevelChunk = mSeekLatestBlockLevelChunks.find(held.column);
+        if (blockLevelChunk != mSeekLatestBlockLevelChunks.end() && blockLevelChunk->second > held.sequence) continue;
+        auto const subChunks = mSeekLatestSubChunks.find(held.column);
+        if (subChunks != mSeekLatestSubChunks.end()) {
+            auto const latest = subChunks->second.find(held.subChunk);
+            if (latest != subChunks->second.end() && latest->second > held.sequence) continue;
+        }
+        mSeekReleasedPackets.push_back(SeekReleasedPacket{held.id, std::move(held.payload), false});
+    }
 }
 
 void ReplaySession::flushSeekChunks() {
@@ -6078,13 +7088,7 @@ void ReplaySession::flushSeekChunks() {
         subIndices.push_back(cacheInlineChunkPacket(MinecraftPacketIds::SubChunkPacket, std::move(filtered.mBuffer)));
     }
 
-    for (auto& held : mSeekHeldBlockPackets) {
-        if (blockLevelChunkAfter(held.column, held.sequence)
-            || subChunkAfter(held.column, held.subChunk, held.sequence)) {
-            continue;
-        }
-        mSeekReleasedPackets.push_back(SeekReleasedPacket{held.id, std::move(held.payload), false});
-    }
+    queueHeldBlockPacketsForRelease();
 
     mSeekChunksDeferred = false;
     mSeekDeferredLevelChunkPackets.clear();
@@ -6139,6 +7143,7 @@ void ReplaySession::clearSeekChunkDeferral() {
     mSeekTickResuming    = false;
     mSeekWindowEntered   = false;
     mSeekFlushedBatch    = false;
+    mTimelineChunksStreaming = false;
 }
 
 int ReplaySession::cacheInlineChunkPacket(MinecraftPacketIds packetId, std::string payload) {
@@ -6164,11 +7169,15 @@ void ReplaySession::handleConfigurationPacket(PlaybackBuffer& data) {
         throw std::runtime_error("Configuration packet appeared outside a replay snapshot");
     }
 
-    auto const  packetIdValue = data.getVarInt().value();
-    auto const  packetId      = static_cast<MinecraftPacketIds>(packetIdValue);
-    auto const  remaining     = data.getWritePointer() - data.mReadPointer;
-    std::string payload(data.mView.data() + data.mReadPointer, remaining);
+    auto const       packetIdValue = data.getVarInt().value();
+    auto const       packetId      = static_cast<MinecraftPacketIds>(packetIdValue);
+    auto const       remaining     = data.getWritePointer() - data.mReadPointer;
+    std::string_view payload(data.mView.data() + data.mReadPointer, remaining);
     data.mReadPointer += remaining;
+
+    if (mSkipCurrentSnapshotConfigPackets) {
+        return;
+    }
 
     // A newer recorder may classify as configuration a packet this build still treats as timeline; skip it.
     auto const semantics = describePacketLifecycle(packetId);
@@ -6190,7 +7199,7 @@ void ReplaySession::handleConfigurationPacket(PlaybackBuffer& data) {
     }
 
     if (semantics.lifecycle == PacketLifecycle::PreWorldHandshake) {
-        mAppliedConfigurationPackets.insert_or_assign(packetIdValue, std::move(payload));
+        mAppliedConfigurationPackets.insert_or_assign(packetIdValue, std::string(payload));
         return;
     }
 
@@ -6199,29 +7208,42 @@ void ReplaySession::handleConfigurationPacket(PlaybackBuffer& data) {
         mReplayFailed = true;
         return;
     }
-    mAppliedConfigurationPackets.insert_or_assign(packetIdValue, std::move(payload));
+    mAppliedConfigurationPackets.insert_or_assign(packetIdValue, std::string(payload));
 }
 
 void ReplaySession::handleGamePacket(PlaybackBuffer& data) {
 
-    auto        packetId  = static_cast<MinecraftPacketIds>(data.getVarInt().value());
-    auto const  remaining = data.getWritePointer() - data.mReadPointer;
-    std::string payload(data.mView.data() + data.mReadPointer, remaining);
+    auto const       packetId  = static_cast<MinecraftPacketIds>(data.getVarInt().value());
+    auto const       remaining = data.getWritePointer() - data.mReadPointer;
+    std::string_view payload(data.mView.data() + data.mReadPointer, remaining);
     data.mReadPointer += remaining;
 
     if (packetId == MinecraftPacketIds::FullChunkData || packetId == MinecraftPacketIds::SubChunkPacket) {
-        int const index = cacheInlineChunkPacket(packetId, std::move(payload));
+        int const index = cacheInlineChunkPacket(packetId, std::string(payload));
         if (packetId == MinecraftPacketIds::FullChunkData) handleLevelChunkCached(index);
         else handleSubChunkCached(index);
         return;
     }
 
     if (mIsProcessingSnapshot) {
-        if (packetId == MinecraftPacketIds::DimensionDataPacket || packetId == MinecraftPacketIds::SetTime) {
+        bool applyImmediately = packetId == MinecraftPacketIds::DimensionDataPacket
+                             || packetId == MinecraftPacketIds::SetTime
+                             || packetId == MinecraftPacketIds::GameRulesChanged;
+        if (!applyImmediately && packetId == MinecraftPacketIds::LevelEvent) {
+            ReadOnlyBinaryStream peek(payload, false);
+            if (auto const eventId = peek.getVarInt()) {
+                auto const event = static_cast<SharedTypes::Legacy::LevelEvent>(*eventId);
+                applyImmediately = event == SharedTypes::Legacy::LevelEvent::StartRaining
+                                || event == SharedTypes::Legacy::LevelEvent::StopRaining
+                                || event == SharedTypes::Legacy::LevelEvent::StartThunderstorm
+                                || event == SharedTypes::Legacy::LevelEvent::StopThunderstorm;
+            }
+        }
+        if (applyImmediately) {
             if (!applyGamePacket(packetId, payload)) mReplayFailed = true;
             return;
         }
-        mPendingSnapshotGamePackets.emplace_back(packetId, std::move(payload));
+        mPendingSnapshotGamePackets.emplace_back(packetId, std::string(payload));
         return;
     }
     if (!applyGamePacket(packetId, payload)) mReplayFailed = true;
@@ -6254,6 +7276,14 @@ void ReplaySession::handleLocalViewSamples(PlaybackBuffer& data) {
     constexpr int MaxSamples = 1024;
     auto const    count      = data.getVarInt().value();
     if (count < 0 || count > MaxSamples) throw std::runtime_error("Local view sample count is out of range");
+    if (isInSeekBulkCatchUp()) {
+        for (int index = 0; index < count; ++index) {
+            (void)data.getFloat().value();
+            (void)data.getFloat().value();
+            (void)data.getFloat().value();
+        }
+        return;
+    }
     std::vector<visuals::LocalViewSample> samples;
     samples.reserve(static_cast<size_t>(count));
     for (int index = 0; index < count; ++index) {
@@ -6272,6 +7302,210 @@ void ReplaySession::handleLocalViewSamples(PlaybackBuffer& data) {
     visuals::queueReplayLocalViewSamples(*renderKey, std::move(samples));
 }
 
+void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
+    constexpr uint64 MaxMemorySoundNameLength = 65536;
+
+    uint64_t const    contentHash          = data.getUnsignedInt64().value();
+    std::string const soundName            = data.getString(MaxMemorySoundNameLength).value();
+    bool const        is3D                 = data.getBool().value();
+    float const       minDistance          = data.getFloat().value();
+    float const       maxDistance          = data.getFloat().value();
+    float const       volume               = data.getFloat().value();
+    float const       pitch                = data.getFloat().value();
+    bool const        useLegacyMaxDistance = data.getBool().value();
+    bool const        isTTS                = data.getBool().value();
+    (void)soundName;
+
+    bool const pausedNonExport = isPaused() && mExportTimelinePhase != ReplayExportTimelinePhase::Continuous;
+    if (isSeekPending() || mIsProcessingSnapshot || pausedNonExport || audio::preview::shouldDropNewSounds()) {
+        return;
+    }
+
+    float      effectiveVolume             = volume;
+    bool const isFirstPersonRecorderFollow = isFirstPersonFollowView() && visuals::isReplaySubjectRecorder();
+    if (!isFirstPersonRecorderFollow && !is3D) {
+        std::optional<Vec3> recorderPos;
+        if (auto const sampleTime = getCameraRenderSampleTime()) {
+            if (auto const anchor = sampleEntityAnchor(*sampleTime, "")) {
+                recorderPos = Vec3{anchor->x, anchor->y, anchor->z};
+            }
+        }
+        if (!recorderPos && mReplayPlayer && mRecordedLocalPlayerId) {
+            if (auto* recordedActor = mReplayPlayer->getLevel().fetchEntity(*mRecordedLocalPlayerId, false)) {
+                recorderPos = recordedActor->getPosition();
+            }
+        }
+        std::optional<Vec3> cameraPos;
+        if (auto const cam = editor::graphics::currentRendererCameraState()) {
+            cameraPos = Vec3{cam->x, cam->y, cam->z};
+        } else if (mReplayPlayer) {
+            cameraPos = mReplayPlayer->getPosition();
+        }
+        float distanceToRecorder = -1.0f;
+        if (recorderPos && cameraPos) {
+            float const dx     = cameraPos->x - recorderPos->x;
+            float const dy     = cameraPos->y - recorderPos->y;
+            float const dz     = cameraPos->z - recorderPos->z;
+            distanceToRecorder = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        effectiveVolume = audio::computeMemorySoundVolume(
+            volume,
+            isFirstPersonRecorderFollow,
+            is3D,
+            minDistance,
+            maxDistance,
+            distanceToRecorder
+        );
+        if (effectiveVolume < 0.005f) return;
+    }
+
+    auto it = mMemorySoundCache.find(contentHash);
+    if (it == mMemorySoundCache.end()) {
+        std::shared_ptr<std::string> loaded;
+        if (!mReplayFilePath.empty()) {
+            auto const archivePath = mReplayFilePath.string();
+            int        errorCode   = 0;
+            if (auto* rawArchive = zip_open(archivePath.c_str(), ZIP_RDONLY, &errorCode)) {
+                std::unique_ptr<zip_t, decltype(&zip_close)> archive(rawArchive, &zip_close);
+                auto const entryName = std::format("sounds/{:016x}.bin", contentHash);
+                if (auto dataBytes = readArchiveEntry(archive.get(), entryName); dataBytes && !dataBytes->empty()) {
+                    loaded = std::make_shared<std::string>(std::move(*dataBytes));
+                }
+            }
+        }
+        it = mMemorySoundCache.emplace(contentHash, std::move(loaded)).first;
+    }
+
+    auto const& clip = it->second;
+    if (!clip || clip->empty()) return;
+
+    auto client = ll::service::getClientInstance();
+    if (!client) return;
+    auto const soundEngine = client->getSoundEngine().get();
+    if (!soundEngine) return;
+
+    uint8_t const slot  = mMemorySoundSlot;
+    mMemorySoundSlot    = static_cast<uint8_t>((mMemorySoundSlot + 1) & 7);
+    auto const    alias = std::format("playback_mem/{:016x}#{}", contentHash, slot);
+
+    audio::MemorySoundReplayScope const replayScope;
+    (void)audio::playMemorySound(
+        *soundEngine,
+        Core::Path(alias),
+        clip->data(),
+        static_cast<uint64>(clip->size()),
+        is3D,
+        minDistance,
+        maxDistance,
+        effectiveVolume,
+        pitch,
+        useLegacyMaxDistance,
+        isTTS
+    );
+}
+
+void ReplaySession::handleModChannelDict(PlaybackBuffer& data) {
+    uint64_t const writePos = data.getWritePointer();
+    if (data.mReadPointer > writePos || writePos > data.mView.size()) {
+        data.mReadPointer = writePos;
+        return;
+    }
+    std::span<uint8_t const> const slice{
+        reinterpret_cast<uint8_t const*>(data.mView.data() + data.mReadPointer),
+        static_cast<size_t>(writePos - data.mReadPointer)
+    };
+    size_t offset     = 0;
+    auto   entries    = integration::readModChannelDict(slice, offset);
+    data.mReadPointer = writePos;
+    if (!entries || offset != slice.size()) {
+        getLogger().debug("Ignoring malformed ModChannelDict action ({} bytes)", slice.size());
+        return;
+    }
+    for (auto& entry : *entries) {
+        uint16_t const id = entry.channelId;
+        mChunkModChannels.insert_or_assign(id, std::move(entry));
+    }
+}
+
+void ReplaySession::handleModStateBaseline(PlaybackBuffer& data) {
+    uint64_t const writePos = data.getWritePointer();
+    if (data.mReadPointer > writePos || writePos > data.mView.size()) {
+        data.mReadPointer = writePos;
+        return;
+    }
+    std::span<uint8_t const> const slice{
+        reinterpret_cast<uint8_t const*>(data.mView.data() + data.mReadPointer),
+        static_cast<size_t>(writePos - data.mReadPointer)
+    };
+    size_t offset     = 0;
+    auto   entries    = integration::readModStateBaseline(slice, offset);
+    data.mReadPointer = writePos;
+    if (!entries || offset != slice.size()) {
+        getLogger().debug("Ignoring malformed ModStateBaseline action ({} bytes)", slice.size());
+        return;
+    }
+
+    uint32_t const flags = PLAYBACK_RECORD_BASELINE | (isInSeekBulkCatchUp() ? PLAYBACK_RECORD_CATCH_UP : 0u);
+    int64_t const  liveRecordedPlayerId = getRecordedPlayerRuntimeId();
+    int64_t const  localActorId =
+        liveRecordedPlayerId != 0 ? liveRecordedPlayerId : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
+    auto& registry = integration::ModDataRegistry::instance();
+    for (auto const& entry : *entries) {
+        auto const it = mChunkModChannels.find(entry.channelId);
+        if (it == mChunkModChannels.end()) continue;
+        auto const&   channel = it->second;
+        int64_t const actorId = entry.isLocalPlayer ? localActorId : entry.actorRuntimeId;
+        registry.deliverModRecord(
+            channel.name,
+            channel.kind,
+            channel.version,
+            static_cast<int64_t>(mCurrentTick),
+            actorId,
+            flags,
+            entry.payload
+        );
+    }
+}
+
+void ReplaySession::handleModData(PlaybackBuffer& data) {
+    uint64_t const writePos = data.getWritePointer();
+    if (data.mReadPointer > writePos || writePos > data.mView.size()) {
+        data.mReadPointer = writePos;
+        return;
+    }
+    std::span<uint8_t const> const slice{
+        reinterpret_cast<uint8_t const*>(data.mView.data() + data.mReadPointer),
+        static_cast<size_t>(writePos - data.mReadPointer)
+    };
+    size_t offset     = 0;
+    auto   entry      = integration::readModData(slice, offset);
+    data.mReadPointer = writePos;
+    if (!entry || offset != slice.size()) {
+        getLogger().debug("Ignoring malformed ModData action ({} bytes)", slice.size());
+        return;
+    }
+
+    auto const it = mChunkModChannels.find(entry->channelId);
+    if (it == mChunkModChannels.end()) return;
+    auto const& channel = it->second;
+    int64_t     actorId = entry->actorRuntimeId;
+    if (entry->isLocalPlayer) {
+        int64_t const liveRecordedPlayerId = getRecordedPlayerRuntimeId();
+        actorId = liveRecordedPlayerId != 0 ? liveRecordedPlayerId
+                                            : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
+    }
+    uint32_t const flags = isInSeekBulkCatchUp() ? PLAYBACK_RECORD_CATCH_UP : PLAYBACK_RECORD_NONE;
+    integration::ModDataRegistry::instance().deliverModRecord(
+        channel.name,
+        channel.kind,
+        channel.version,
+        static_cast<int64_t>(mCurrentTick),
+        actorId,
+        flags,
+        entry->payload
+    );
+}
+
 
 void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
 
@@ -6287,11 +7521,30 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
     };
 
     bool const observerIsFree = !mIsPaused;
+    bool const bulkCatchUp    = isInSeekBulkCatchUp();
 
     auto const markerOrCount = data.getVarInt().value();
     if (markerOrCount == 0) {
         auto const count = data.getVarInt().value();
         if (count < 0) throw std::runtime_error("Entity movement count cannot be negative");
+
+        if (bulkCatchUp) {
+            for (int index = 0; index < count; ++index) {
+                ActorUniqueID const id{data.getVarInt64().value()};
+                Vec3 const          position{data.getFloat().value(), data.getFloat().value(), data.getFloat().value()};
+                Vec2 const          rotation{data.getFloat().value(), data.getFloat().value()};
+                float const         headYaw  = data.getFloat().value();
+                float const         bodyYaw  = data.getFloat().value();
+                bool const          onGround = data.getBool().value();
+                if (!mRecordedEntityIds.contains(id) || !mReplayPlayer) continue;
+                mDeferredSeekEntityMoves.insert_or_assign(
+                    id,
+                    DeferredSeekEntityMove{position, rotation, headYaw, bodyYaw, onGround, false, false, false}
+                );
+                mSeekBulkCatchUpDirty = true;
+            }
+            return;
+        }
 
         bool const snapMovement = mSeekTargetTick >= 0 && mSnapMovementDuringSeek;
         for (int index = 0; index < count; ++index) {
@@ -6334,7 +7587,8 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                     bodyYaw,
                     onGround,
                     snapMovement,
-                    mCurrentTick
+                    mCurrentTick,
+                    renderKey
                 );
                 continue;
             }
@@ -6372,14 +7626,87 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
             if (!dispatchMovementPacket(packet)) return;
 
             pinReplayEntityHeadRotation(*actor, headYaw, bodyYaw);
-            if (snapMovement) cancelNativeMovementInterpolation(*actor, position, rotation, headYaw);
-            else applyReplayEntityMovement(*actor, position, previousPose, rotation, headYaw, mCurrentTick);
+            if (snapMovement) {
+                cancelNativeMovementInterpolation(*actor, position, rotation, headYaw);
+                if (renderKey) visuals::removeReplayEntityWalkAnimation(*renderKey);
+            } else {
+                applyReplayEntityMovement(
+                    *actor,
+                    position,
+                    previousPose,
+                    rotation,
+                    headYaw,
+                    onGround,
+                    mCurrentTick,
+                    renderKey
+                );
+            }
         }
         return;
     }
 
     auto const count = markerOrCount;
     if (count < 0) throw std::runtime_error("Entity movement count cannot be negative");
+
+    if (bulkCatchUp) {
+        for (int index = 0; index < count; ++index) {
+            ActorUniqueID const id{data.getVarInt64().value()};
+            bool const          isPlayer = data.getBool().value();
+            auto const          x        = data.getFloat().value();
+            auto const          y        = data.getFloat().value();
+            auto const          z        = data.getFloat().value();
+            Vec3 const          targetPosition{x, y, z};
+            if (isPlayer) {
+                auto const pitch    = data.getFloat().value();
+                auto const yaw      = data.getFloat().value();
+                auto const headYaw  = data.getFloat().value();
+                bool const onGround = data.getBool().value();
+                if (!mRecordedEntityIds.contains(id) || !mReplayPlayer) continue;
+                mDeferredSeekEntityMoves.insert_or_assign(
+                    id,
+                    DeferredSeekEntityMove{
+                        targetPosition,
+                        Vec2{pitch, yaw},
+                        headYaw,
+                        yaw,
+                        onGround,
+                        false,
+                        true,
+                        false
+                }
+                );
+                mSeekBulkCatchUpDirty = true;
+            } else {
+                auto const header   = data.getByte().value();
+                auto const rotX     = data.getByte().value();
+                auto const rotY     = data.getByte().value();
+                auto const headRotY = data.getByte().value();
+                auto const bodyRotY = data.getByte().value();
+                bool const onGround = (header & 1) != 0;
+                if (!mRecordedEntityIds.contains(id) || !mReplayPlayer) continue;
+                mDeferredSeekEntityMoves.insert_or_assign(
+                    id,
+                    DeferredSeekEntityMove{
+                        targetPosition,
+                        Vec2{decodeRotationByte(rotX), decodeRotationByte(rotY)},
+                        decodeRotationByte(headRotY),
+                        decodeRotationByte(bodyRotY),
+                        onGround,
+                        true,
+                        false,
+                        true,
+                        header,
+                        rotX,
+                        rotY,
+                        headRotY,
+                        bodyRotY
+                }
+                );
+                mSeekBulkCatchUpDirty = true;
+            }
+        }
+        return;
+    }
 
     bool const snapMovement = mSeekTargetTick >= 0 && mSnapMovementDuringSeek;
     for (int index = 0; index < count; ++index) {
@@ -6488,7 +7815,8 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                 currentPose.bodyYaw,
                 onGround,
                 snapMovement,
-                mCurrentTick
+                mCurrentTick,
+                renderKey
             );
             continue;
         }
@@ -6501,16 +7829,21 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
         if (actor) {
             Vec2 const rotation{currentPose.pitch, currentPose.yaw};
             pinReplayEntityHeadRotation(*actor, currentPose.headYaw, currentPose.bodyYaw);
-            if (snapMovement) cancelNativeMovementInterpolation(*actor, targetPosition, rotation, currentPose.headYaw);
-            else
+            if (snapMovement) {
+                cancelNativeMovementInterpolation(*actor, targetPosition, rotation, currentPose.headYaw);
+                if (renderKey) visuals::removeReplayEntityWalkAnimation(*renderKey);
+            } else {
                 applyReplayEntityMovement(
                     *actor,
                     targetPosition,
                     previousPose,
                     rotation,
                     currentPose.headYaw,
-                    mCurrentTick
+                    onGround,
+                    mCurrentTick,
+                    renderKey
                 );
+            }
         }
     }
 }
@@ -6819,27 +8152,96 @@ void ReplaySession::syncScreenPreviewAfterSeek() {
     else popReplayScreen();
 }
 
+void ReplaySession::warnSkippedCustomPacket(std::string_view reason) {
+    if (mSkippedCustomPacketWarnings >= MaxSkippedCustomPacketWarnings) return;
+    ++mSkippedCustomPacketWarnings;
+    if (mSkippedCustomPacketWarnings == MaxSkippedCustomPacketWarnings) {
+        getLogger().warn(
+            "Skipping replay custom runtime packet ({}); further occurrences in this session will be suppressed",
+            reason
+        );
+    } else {
+        getLogger().warn("Skipping replay custom runtime packet ({})", reason);
+    }
+}
+
+static bool isTransientLevelEventId(int eventId) noexcept {
+    // Only skip known transient sound/particle/FX ranges; preserve weather (3001-3004),
+    // pause/sim-time (3005-3007), block cracking (3600-3602), music (1900-1903), sleeping (9800-9801), etc.
+    return (eventId >= 1000 && eventId <= 1067) || (eventId >= 2000 && eventId <= 2040)
+        || (eventId >= 3500 && eventId <= 3515) || (eventId >= 3603 && eventId <= 3616)
+        || (eventId >= 9810 && eventId <= 9816) || eventId >= 16384;
+}
+
 bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_view payload, bool recordedLocalPlayer) {
     if (isContainerScreenOpener(packetId) || packetId == MinecraftPacketIds::ContainerClose
         || packetId == MinecraftPacketIds::ShowModalForm || packetId == MinecraftPacketIds::ClientboundCloseScreen) {
         return trackScreenPacket(packetId, payload);
     }
     // An older recording may still carry packets the recorder now ignores.
-    if (describePacketLifecycle(packetId).lifecycle == PacketLifecycle::Ignore) return true;
+    auto const semantics = describePacketLifecycle(packetId);
+    if (semantics.lifecycle == PacketLifecycle::Ignore) return true;
+    if (!mIsProcessingSnapshot && !mFlushingSnapshotGamePackets && semantics.isConfiguration()) {
+        mSnapshotConfigDirty = true;
+        mAppliedConfigurationPackets.erase(static_cast<int32_t>(packetId));
+    }
+    // Registration handshakes belong only to the live peer connection and must not mutate PacketPeers during replay.
+    if (packetId == MinecraftPacketIds::LeviLaminaRuntimePacket
+        && (playback::packet::isLeviLaminaRegisterPacket(payload)
+            || playback::packet::isIgnoredCustomPacket(payload))) {
+        return true;
+    }
     // The client registry is built once; the recorded table already went in at login in place of the local one.
     if (packetId == MinecraftPacketIds::ItemRegistryPacket
         && mRecordedItemRegistryApplied.load(std::memory_order_acquire)) {
         return true;
     }
+    if (isInSeekBulkCatchUp()) {
+        switch (packetId) {
+        case MinecraftPacketIds::LevelSoundEvent:
+        case MinecraftPacketIds::LevelSoundEventV2Deprecated:
+        case MinecraftPacketIds::LevelSoundEventV1Deprecated:
+        case MinecraftPacketIds::PlaySound:
+        case MinecraftPacketIds::SpawnParticleEffect:
+        case MinecraftPacketIds::HurtArmor:
+        case MinecraftPacketIds::PlayerArmorDamage:
+        case MinecraftPacketIds::CameraShake:
+        case MinecraftPacketIds::OnScreenTextureAnimation:
+        case MinecraftPacketIds::ToastRequest:
+        case MinecraftPacketIds::MotionPredictionHints:
+        case MinecraftPacketIds::SetActorMotion:
+            return true;
+        case MinecraftPacketIds::LevelEvent:
+        case MinecraftPacketIds::LevelEventGeneric: {
+            ReadOnlyBinaryStream peek(payload, false);
+            if (auto const eventId = peek.getVarInt(); eventId && isTransientLevelEventId(*eventId)) {
+                return true;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
 
     auto packet = MinecraftPackets::createPacket(packetId);
     if (!packet || !mNetworkHandler || !packet->mHandler) {
+        if (packetId == MinecraftPacketIds::LeviLaminaRuntimePacket) {
+            warnSkippedCustomPacket("unable to create or bind handler");
+            return true;
+        }
         getLogger().error("Unable to create or bind replay game packet {}", static_cast<int>(packetId));
         return false;
     }
 
     ReadOnlyBinaryStream stream(payload, false);
-    if (!packet->read(stream) || !stream.ensureReadCompleted()) {
+    bool const           readOk    = static_cast<bool>(packet->read(stream));
+    bool const           completed = readOk && static_cast<bool>(stream.ensureReadCompleted());
+    if (!readOk || !completed) {
+        if (packetId == MinecraftPacketIds::LeviLaminaRuntimePacket) {
+            warnSkippedCustomPacket("unable to read or deserialize payload");
+            return true;
+        }
         getLogger().error("Unable to read or deserialize replay game packet {}", static_cast<int>(packetId));
         return false;
     }
@@ -6854,7 +8256,14 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         bool        hasTimeOrWeatherRule = false;
         for (auto const& rule : rules) {
             if (equalsIgnoreCase(rule.getName(), "dodaylightcycle")) {
-                if (rule.getType() == GameRule::Type::Bool) mRecordedDoDaylightCycle = rule.getBool();
+                if (rule.getType() == GameRule::Type::Bool) {
+                    bool const nextValue = rule.getBool();
+                    // Earlier recordings emitted raw dodaylightcycle=true in snapshots for Always Day worlds.
+                    if (!(nextValue && mStartGameDaylightLocked
+                          && (mIsProcessingSnapshot || (mChunkInjectionPending && !mTimelineChunksStreaming)))) {
+                        mRecordedDoDaylightCycle = nextValue;
+                    }
+                }
                 hasTimeOrWeatherRule = true;
             } else if (equalsIgnoreCase(rule.getName(), "doweathercycle")) {
                 if (rule.getType() == GameRule::Type::Bool) mRecordedDoWeatherCycle = rule.getBool();
@@ -6879,12 +8288,11 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
 
     bool weatherEventChanged = false;
     if (packetId == MinecraftPacketIds::LevelEvent) {
-        auto const eventId = static_cast<SharedTypes::Legacy::LevelEvent>(
-            static_cast<int>(static_cast<LevelEventPacket const&>(*packet).mEventId)
-        );
+        auto const& levelEvent = static_cast<LevelEventPacket const&>(*packet);
+        auto const  eventId    = static_cast<SharedTypes::Legacy::LevelEvent>(static_cast<int>(levelEvent.mEventId));
         switch (eventId) {
         case SharedTypes::Legacy::LevelEvent::StartRaining:
-            mRecordedRainLevel  = 1.0f;
+            mRecordedRainLevel  = std::clamp(static_cast<float>(levelEvent.mData) / 65535.0f, 0.0f, 1.0f);
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StopRaining:
@@ -6892,7 +8300,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StartThunderstorm:
-            mRecordedLightningLevel = 1.0f;
+            mRecordedLightningLevel = std::clamp(static_cast<float>(levelEvent.mData) / 65535.0f, 0.0f, 1.0f);
             weatherEventChanged     = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StopThunderstorm:
@@ -7090,6 +8498,16 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             }
         }
     }
+    if (mTimelineChunksStreaming && !mIsProcessingSnapshot) {
+        if (holdSeekBlockPacket(*packet, payload)) return true;
+        if (addsEntity) {
+            ChunkPos const column{
+                static_cast<int>(std::floor(entityPosition.x)) >> 4,
+                static_cast<int>(std::floor(entityPosition.z)) >> 4
+            };
+            if (!injectStreamingLevelChunk(column)) return false;
+        }
+    }
 
     // Must also run while chunks are streaming: a seek keeps applying block updates between batches.
     if (!mIsProcessingSnapshot) invalidateSnapshotColumns(*packet);
@@ -7120,6 +8538,27 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         }
     }
 
+    if (!mDeferredSeekEntityMoves.empty()) {
+        if (packetId == MinecraftPacketIds::SetActorLink) {
+            auto const& link = *static_cast<SetActorLinkPacket const&>(*packet).mLink;
+            if (!flushDeferredSeekEntityMove(*link.A) || !flushDeferredSeekEntityMove(*link.B)) {
+                return false;
+            }
+        } else if (packetId == MinecraftPacketIds::AddActor) {
+            for (auto const& link : *static_cast<AddActorPacket const&>(*packet).mLinks) {
+                if (!flushDeferredSeekEntityMove(*link.A) || !flushDeferredSeekEntityMove(*link.B)) {
+                    return false;
+                }
+            }
+        } else if (packetId == MinecraftPacketIds::AddPlayer) {
+            for (auto const& link : *static_cast<AddPlayerPacket const&>(*packet).mLinks) {
+                if (!flushDeferredSeekEntityMove(*link.A) || !flushDeferredSeekEntityMove(*link.B)) {
+                    return false;
+                }
+            }
+        }
+    }
+
     mInjectingPacket.store(packet.get(), std::memory_order_release);
     InjectionReset reset{mInjectingPacket};
 
@@ -7135,7 +8574,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         enforceReplayWorldTime();
     }
 
-    if (mReplayPlayer) {
+    if (mReplayPlayer && (packetId == MinecraftPacketIds::PlayerSkin || packetId == MinecraftPacketIds::PlayerList)) {
         std::string const subject = [&]() -> std::string {
             std::string const choice = replaySubjectChoice();
             if (!choice.empty()) return choice;
@@ -7184,7 +8623,11 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         }
     }
 
-    if (addsEntity) mRecordedEntityIds.emplace(entityId);
+    if (addsEntity) {
+        mRecordedEntityIds.emplace(entityId);
+        mDeferredSeekEntityMoves.erase(entityId);
+        if (packetId == MinecraftPacketIds::AddPlayer) mRecordedPlayerIds.emplace(entityId);
+    }
 
     if ((packetId == MinecraftPacketIds::AddActor || packetId == MinecraftPacketIds::AddItemActor
          || packetId == MinecraftPacketIds::AddPainting)
@@ -7242,6 +8685,8 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     case MinecraftPacketIds::RemoveActor: {
         auto const id = *static_cast<RemoveActorPacket const&>(*packet).mEntityId;
         mRecordedEntityIds.erase(id);
+        mRecordedPlayerIds.erase(id);
+        mDeferredSeekEntityMoves.erase(id);
         std::optional<visuals::EntityRenderKey> removedKey;
         if (auto const renderKey = mEntityRenderKeys.find(id); renderKey != mEntityRenderKeys.end()) {
             removedKey = renderKey->second;
@@ -7249,6 +8694,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             mEntityRenderKeys.erase(renderKey);
         }
         gReplayHandBobTick.erase(id.rawID);
+        gReplayWalkAnimState.erase(id.rawID);
         markReplayPlayerAbsent(id);
         if (removedKey && visuals::isReplaySubject(*removedKey)) visuals::setReplaySubject(std::nullopt);
         rebindReplaySubject();
@@ -7342,6 +8788,13 @@ bool ReplaySession::flushPendingSnapshotGamePackets(
     size_t                                       maxPackets,
     std::chrono::steady_clock::time_point const& deadline
 ) {
+    struct SnapshotFlushGuard {
+        bool& active;
+        bool  previous;
+        explicit SnapshotFlushGuard(bool& flag) : active(flag), previous(flag) { active = true; }
+        ~SnapshotFlushGuard() { active = previous; }
+    } flushGuard{mFlushingSnapshotGamePackets};
+
     auto pending = std::move(mPendingSnapshotGamePackets);
     mPendingSnapshotGamePackets.clear();
 
@@ -7380,9 +8833,13 @@ bool ReplaySession::clearRecordedEntities() {
     visuals::setReplaySubject(std::nullopt);
     clearReplayPlayers(false);
     gReplayHandBobTick.clear();
+    gReplayWalkAnimState.clear();
     gReplayHotbars.clear();
     mEntityRenderKeys.clear();
     visuals::clearReplayEntityPoses();
+    mRecordedPlayerIds.clear();
+    mDeferredSeekEntityMoves.clear();
+    mSeekBulkCatchUpDirty = false;
     if (mRecordedEntityIds.empty()) return true;
     if (!mNetworkHandler) return false;
 
@@ -7416,7 +8873,9 @@ bool ReplaySession::applyRequestModeLevelChunkDirect(std::string_view payload) {
     mDirectSubChunkColumns.emplace(*levelChunk.mPos);
     {
         std::scoped_lock lock(mPendingLevelChunksMutex);
-        mCompletedLevelChunkPositions.emplace(*levelChunk.mPos);
+        if (mCompletedLevelChunkPositions.emplace(*levelChunk.mPos).second) {
+            mNewlyCompletedLevelChunkPositions.emplace_back(*levelChunk.mPos);
+        }
     }
     mChunkCompletionObserved.store(true, std::memory_order_release);
     ++mDirectLevelChunks;
@@ -7457,47 +8916,154 @@ bool ReplaySession::applyRequestModeLevelChunkData(LevelChunkPacket const& level
     return true;
 }
 
-bool ReplaySession::applySubChunkDirect(std::string_view payload) {
-    if (!mNetworkHandler) return false;
-    if (!refreshReplayPlayer()) return false;
+ReplaySession::SubChunkApplyResult ReplaySession::applySubChunkDirect(std::string_view payload) {
+    if (!mNetworkHandler) return SubChunkApplyResult::Failed;
+    if (!refreshReplayPlayer()) return SubChunkApplyResult::Failed;
     auto*       localPlayer     = static_cast<LocalPlayer*>(mReplayPlayer);
     auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
-    if (!replayDimension) return false;
+    if (!replayDimension) return SubChunkApplyResult::Failed;
 
     auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
-    if (!packet) return false;
+    if (!packet) return SubChunkApplyResult::Failed;
 
     ReadOnlyBinaryStream stream(payload, false);
-    if (!packet->read(stream) || !stream.ensureReadCompleted()) return false;
+    if (!packet->read(stream) || !stream.ensureReadCompleted()) return SubChunkApplyResult::Failed;
 
     auto const& subChunk = static_cast<SubChunkPacket const&>(*packet);
     if (static_cast<bool>(subChunk.mCacheEnabled)
         || static_cast<DimensionType const&>(subChunk.mDimensionType) != replayDimension->getDimensionId()) {
-        return false;
+        return SubChunkApplyResult::Failed;
+    }
+
+    auto&       chunkSource = replayDimension->getChunkSource();
+    auto const& center      = *subChunk.mCenterPos;
+    auto const  subChunkPos = [&center](SubChunkPacket::SubChunkPacketData const& entry) {
+        auto const& offset = *entry.mSubChunkPosOffset;
+        return SubChunkPos{
+            center.x + static_cast<int>(offset.mX),
+            center.y + static_cast<int>(offset.mY),
+            center.z + static_cast<int>(offset.mZ),
+        };
+    };
+    auto const loadedSubChunk = [](std::shared_ptr<LevelChunk> const& chunk, short absY) -> SubChunk* {
+        return chunk && !chunk->mIsEmptyClientChunk
+                    && chunk->mLoadState->load(std::memory_order_acquire) == ChunkState::Loaded
+                 ? chunk->getSubChunk(absY)
+                 : nullptr;
+    };
+    // Handling a subchunk again while an earlier response for it is still processed makes that processing discard its
+    // result and wait for a new response, which a replay never sends.
+    for (auto const& entry : *subChunk.mSubChunkData) {
+        if (!isSuccessfulSubChunkResult(static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult))) {
+            continue;
+        }
+        auto const      scPos = subChunkPos(entry);
+        SubChunk const* sc =
+            loadedSubChunk(chunkSource.getExistingChunk(ChunkPos{scPos.x, scPos.z}), static_cast<short>(scPos.y));
+        if (!sc) continue;
+        switch (static_cast<SubChunk::SubChunkState>(sc->mSubChunkState)) {
+        case SubChunk::SubChunkState::ReceivedResponseFromServer:
+        case SubChunk::SubChunkState::ProcessingSubChunk:
+        case SubChunk::SubChunkState::WaitingForCacheResponse:
+        case SubChunk::SubChunkState::ProcessedSubChunk:
+            return SubChunkApplyResult::TargetBusy;
+        default:
+            break;
+        }
     }
 
     size_t appliedEntries = 0;
     try {
+        auto&                                    region = replayDimension->getBlockSourceFromMainChunkSource();
+        static HashedString const                airName{"minecraft:air"};
+        auto const                               airRef   = Block::tryGetFromRegistry(airName);
+        Block const*                             airBlock = airRef ? &*airRef : nullptr;
+        std::vector<std::pair<std::shared_ptr<LevelChunk>, SubChunkPos>> dirtyAirSubChunks;
+        std::unordered_set<ChunkPos>                                     dirtyChunkPos;
+        std::vector<std::shared_ptr<LevelChunk>>                         dirtyChunks;
+        dirtyAirSubChunks.reserve(subChunk.mSubChunkData->size());
+
         localPlayer->getLevel().notifySubChunkRequestManager(subChunk);
         for (auto const& entry : *subChunk.mSubChunkData) {
-            if (!isSuccessfulSubChunkResult(static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult))) {
+            auto const result = static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult);
+            if (!isSuccessfulSubChunkResult(result)) {
                 continue;
             }
+
+            SubChunkPos const scPos = subChunkPos(entry);
+            ChunkPos const    chunkPos{scPos.x, scPos.z};
+            short const       absY  = static_cast<short>(scPos.y);
+            auto              chunk = chunkSource.getExistingChunk(chunkPos);
+            SubChunk*         sc    = loadedSubChunk(chunk, absY);
+            if (chunk && sc && result == SubChunkPacket::SubChunkRequestResult::SuccessAllAir
+                && entry.mSerializedSubChunk->empty() && airBlock) {
+                chunk->clearBlockEntitiesInSubChunk(static_cast<schar>(absY), nullptr, &region);
+                if (!sc->isUniform(*airBlock) || !sc->isReadPtrEmpty(SubChunk::BlockLayer::Extra)) {
+                    sc->reset(airBlock, true, false);
+                    sc->mSubChunkState = SubChunk::SubChunkState::RequestFinished;
+                    sc->mDirtyTicksCounter->touch();
+                    sc->mRenderChunkTrackingVersionNumber =
+                        static_cast<uchar>(static_cast<uchar>(sc->mRenderChunkTrackingVersionNumber) + 1);
+                    if (dirtyChunkPos.emplace(chunkPos).second) {
+                        dirtyChunks.emplace_back(chunk);
+                    }
+                    dirtyAirSubChunks.emplace_back(std::move(chunk), scPos);
+                }
+                ++appliedEntries;
+                continue;
+            }
+
+            if (chunk && sc) {
+                chunk->clearBlockEntitiesInSubChunk(static_cast<schar>(absY), nullptr, &region);
+                if (result == SubChunkPacket::SubChunkRequestResult::SuccessAllAir && airBlock) {
+                    sc->reset(airBlock, true, false);
+                }
+                auto const state = static_cast<SubChunk::SubChunkState>(sc->mSubChunkState);
+                if (state == SubChunk::SubChunkState::Normal || state == SubChunk::SubChunkState::RequestFinished) {
+                    sc->mSubChunkState = SubChunk::SubChunkState::NeedsRequest;
+                }
+                if (dirtyChunkPos.emplace(chunkPos).second) {
+                    dirtyChunks.emplace_back(std::move(chunk));
+                }
+            }
+
             mNetworkHandler
                 ->_handleSubChunkData(mNetworkHandler->mServerGuid.get(), subChunk, entry, localPlayer, true);
             ++appliedEntries;
         }
+
+        for (auto const& chunk : dirtyChunks) {
+            chunk->recomputeHeightMap(false);
+        }
+        auto&                                  level = localPlayer->getLevel();
+        StackRefResult<RenderChunkCoordinator> coordinator{};
+        if (!dirtyAirSubChunks.empty()) {
+            if (auto client = ll::service::getClientInstance()) {
+                if (auto* renderer = client->getLevelRenderer()) {
+                    coordinator = renderer->getRenderChunkCoordinator(replayDimension->getDimensionId());
+                }
+            }
+        }
+        for (auto const& [chunk, scPos] : dirtyAirSubChunks) {
+            level.onSubChunkLoaded(chunkSource, *chunk, static_cast<short>(scPos.y), true);
+            BlockPos const minPos{scPos.x * 16, scPos.y * 16, scPos.z * 16};
+            BlockPos const maxPos{minPos.x + 15, minPos.y + 15, minPos.z + 15};
+            region.fireAreaChanged(minPos, maxPos);
+            if (coordinator) {
+                coordinator->_setDirty(minPos, maxPos, true, true, false);
+            }
+        }
     } catch (std::exception const& exception) {
         getLogger().error("Unable to apply replay SubChunk data directly: {}", exception.what());
-        return false;
+        return SubChunkApplyResult::Failed;
     } catch (...) {
         getLogger().error("Unable to apply replay SubChunk data directly");
-        return false;
+        return SubChunkApplyResult::Failed;
     }
 
     ++mDirectSubChunkPackets;
     mDirectSubChunkEntries += appliedEntries;
-    return true;
+    return SubChunkApplyResult::Applied;
 }
 
 bool ReplaySession::injectChunkPacket(std::string_view payload, MinecraftPacketIds packetId) {
@@ -7617,6 +9183,30 @@ bool ReplaySession::isReplayWorldLevelId(std::string_view levelId) const {
     return profile && levelId == profile->levelId;
 }
 
+void ReplaySession::allowServerSubTicks(int count) noexcept {
+    if (count <= 0) return;
+    int current = mAllowedServerSubTicks.load(std::memory_order_acquire);
+    while (current < count
+           && !mAllowedServerSubTicks
+                   .compare_exchange_weak(current, count, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+}
+
+bool ReplaySession::shouldSuppressServerSubTick(Level& level) noexcept {
+    if (!isIsolatingReplayWorld() || !hasJoinedReplayWorld() || isDimensionTransitionPending()
+        || isReplayWorldCleanupPending() || !isReplayWorldLevelId(level.getLevelId())) {
+        return false;
+    }
+
+    int allowed = mAllowedServerSubTicks.load(std::memory_order_acquire);
+    while (allowed > 0) {
+        if (mAllowedServerSubTicks
+                .compare_exchange_weak(allowed, allowed - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void ReplaySession::configureReplayDimension(DimensionArguments& arguments) const {
     auto profile = mReplayDimensionProfile.load(std::memory_order_acquire);
     if (!profile || arguments.mDerived->mLevel.getLevelId() != profile->levelId) return;
@@ -7671,7 +9261,8 @@ void ReplaySession::onLevelJoined(Player& player) {
         return;
     }
 
-    mReplayWorldJoined = true;
+    allowServerSubTicks(4);
+    mReplayWorldJoined.store(true, std::memory_order_release);
     mReplayPlayer      = &player;
     if (!refreshReplayPlayer()) {
         getLogger().error("Replay player is unavailable immediately after joining the replay world");
@@ -7866,7 +9457,7 @@ void ReplaySession::onLevelChunkHandled(ChunkPos const& pos, Dimension const& di
         if (it == mPendingLevelChunks.end()) return;
 
         mPendingLevelChunks.erase(it);
-        mCompletedLevelChunkPositions.emplace(pos);
+        if (mCompletedLevelChunkPositions.emplace(pos).second) mNewlyCompletedLevelChunkPositions.emplace_back(pos);
         if (retainable) mRetainedReplayChunks.insert_or_assign(pos, chunk);
         else mRetainedReplayChunks.erase(pos);
         mChunkCompletionObserved.store(true, std::memory_order_release);

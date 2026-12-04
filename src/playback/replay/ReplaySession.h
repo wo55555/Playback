@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "playback/integration/ModDataCodec.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/record/Recorder.h"
 #include "playback/state/editing/models/MathTypes.h"
@@ -18,9 +19,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <span>
 #include <string>
 #include <string_view>
@@ -79,9 +82,8 @@ struct ReplayCameraViewpoint {
 
 class ReplaySession {
 private:
-    static constexpr size_t MAX_LEVEL_CHUNKS_IN_FLIGHT = 64;
-    // A seek waits on its batch, so it keeps more columns loading at once than normal playback.
-    static constexpr size_t SEEK_LEVEL_CHUNKS_IN_FLIGHT         = 128;
+    // Interactive seeks wait on their batch, so they inject every column without this limit.
+    static constexpr size_t MAX_LEVEL_CHUNKS_IN_FLIGHT          = 64;
     static constexpr size_t MAX_SUB_CHUNK_ENTRIES_PER_PACKET    = 1536;
     static constexpr size_t SNAPSHOT_GAME_PACKETS_PER_TICK      = 16;
     static constexpr int    CHUNK_INJECTION_STALL_TIMEOUT_TICKS = 20 * 30;
@@ -90,7 +92,7 @@ private:
     static constexpr auto   DIMENSION_ACK_FALLBACK_DELAY        = std::chrono::seconds{1};
     static constexpr auto   DIMENSION_TRANSITION_TIMEOUT        = std::chrono::seconds{30};
 
-    enum class CleanupState { None, WaitingForExit, ReadyToDelete, DeleteIssued };
+    enum class CleanupState : uint8_t { None, WaitingForExit, ReadyToDelete, DeleteIssued };
     enum class SnapshotGamePacketPhase { StreamingChunks, WaitingAfterPlayerList, WaitingAfterEntities };
     enum class DimensionTransitionStatus { Pending, Dispatching, Succeeded, Failed, Cancelled };
 
@@ -99,6 +101,8 @@ private:
         std::atomic<bool>                      acknowledgmentFallbackQueued{false};
         uint64_t                               generation{};
     };
+
+    enum class SubChunkApplyResult { Applied, TargetBusy, Failed };
 
     struct PendingSubChunkPacket {
         int                   index = -1;
@@ -139,6 +143,9 @@ private:
     size_t mReaderIndex             = 0;
     int    mChunkInjectionTicks     = 0;
     int    mChunkInjectionIdleTicks = 0;
+    // Lets chunk injection count each session tick once, even when catch-up drains it several times in one tick.
+    uint64_t mSessionTickSerial           = 0;
+    uint64_t mChunkInjectionCountedSerial = 0;
     size_t mPendingLevelChunkCursor = 0;
     size_t mPendingSubChunkCursor   = 0;
     size_t mInjectedLevelChunks     = 0;
@@ -149,11 +156,16 @@ private:
     size_t mDirectSubChunkPackets   = 0;
     size_t mDirectSubChunkEntries   = 0;
 
-    bool                          mActive            = false;
-    bool                          mIsPaused          = false;
-    bool                          mReplayWorldJoined = false;
-    bool                          mWorldReady        = false;
-    bool                          mReplayFailed      = false;
+    size_t mBusySubChunkPackets = 0;
+
+    std::atomic<bool>             mActive{false};
+    bool                          mIsPaused = false;
+    std::atomic<bool>             mReplayWorldJoined{false};
+    bool                          mWorldReady   = false;
+    bool                          mReplayFailed = false;
+    std::atomic<int>              mAllowedServerSubTicks{0};
+    static constexpr size_t       MaxSkippedCustomPacketWarnings = 8;
+    size_t                        mSkippedCustomPacketWarnings   = 0;
     std::atomic<Packet const*>    mInjectingPacket{nullptr};
     std::atomic<bool>             mChunkCompletionObserved{false};
     std::atomic<Dimension const*> mReplayDimension{nullptr};
@@ -213,6 +225,29 @@ private:
     bool mSeekTickInterrupted{};
     bool mSeekWindowEntered{};
     bool mSeekTickResuming{};
+    // Set while the pending batch is a timeline batch that playback keeps advancing through. Its columns go into the
+    // seek maps above, so block updates for them wait for the batch the same way a seek holds them.
+    bool mTimelineChunksStreaming{};
+    // The first batch after a recorded dimension change still holds playback until it lands.
+    bool mDimensionEntryChunks{};
+
+    struct DeferredSeekEntityMove {
+        ::Vec3  position{};
+        ::Vec2  rotation{};
+        float   headYaw{};
+        float   bodyYaw{};
+        bool    onGround{};
+        bool    hasRawBytes{};
+        bool    requirePlayer{};
+        bool    requireNonPlayer{};
+        uint8_t rawHeader{};
+        uint8_t rawRotX{};
+        uint8_t rawRotY{};
+        uint8_t rawHeadRotY{};
+        uint8_t rawBodyRotY{};
+    };
+    std::unordered_map<ActorUniqueID, DeferredSeekEntityMove> mDeferredSeekEntityMoves;
+    bool                                                      mSeekBulkCatchUpDirty{};
 
     std::atomic<bool>                    mStopRequested{false};
     std::atomic<int>                     mRequestedSeekTick{-1};
@@ -270,15 +305,19 @@ private:
     std::atomic<uint64_t>                       mObserverServerSyncSequence{0};
     std::optional<int>                          mReplayTime;
     bool                                        mRecordedDoDaylightCycle{true};
+    bool                                        mInitialRecordedDoDaylightCycle{true};
+    bool                                        mStartGameDaylightLocked{false};
     bool                                        mRecordedDoWeatherCycle{true};
     float                                       mRecordedRainLevel{0.0f};
     float                                       mRecordedLightningLevel{0.0f};
     std::optional<double>                       mTimeOfDayOverride;
     visuals::ReplayWeatherMode                  mWeatherOverride{visuals::ReplayWeatherMode::Recorded};
     visuals::ReplayWeatherMode                  mLastAppliedWeatherMode{visuals::ReplayWeatherMode::Recorded};
+    float                                       mLastAppliedRecordedRainLevel{-1.0f};
     bool                                        mWeatherRendererNeedsPrime{false};
     std::optional<::Vec3>                       mLastPrimedWeatherPos;
     std::optional<DimensionType>                mPendingReplayDimension;
+    std::atomic<bool>                           mDimensionTransitionPending{false};
     std::optional<PendingSnapshotApply>         mPendingSnapshotApply;
     std::shared_ptr<DimensionTransitionRequest> mDimensionTransitionRequest;
     int                                         mDimensionTransitionSettledUpdates = 0;
@@ -290,7 +329,7 @@ private:
     std::vector<double>                   mChunkInjectionDurationsMs;
     double                                mChunkPlanPreparationMs{};
 
-    CleanupState mCleanupState              = CleanupState::None;
+    std::atomic<CleanupState> mCleanupState{CleanupState::None};
     int          mCleanupWaitTicks          = 0;
     bool         mOrphanReplayWorldsScanned = false;
 
@@ -304,11 +343,30 @@ private:
     std::vector<PlaybackSnapshotContext>                        mSnapshotContexts;
     std::vector<int>                                            mDimensionTransitionTicks;
     std::vector<std::string>                                    mChunkPackets;
+    struct SubChunkEntryMeta {
+        ChunkPos column;
+        int      subChunk{};
+        bool     successful{};
+    };
+    struct ChunkPacketMeta {
+        bool                           initialized{};
+        bool                           isLevelChunk{};
+        bool                           cacheEnabled{};
+        bool                           clientNeedsToRequestSubchunks{};
+        DimensionType                  dimensionId{};
+        ChunkPos                       pos;
+        size_t                         totalSubChunkEntries{};
+        std::vector<SubChunkEntryMeta> subChunkEntries;
+    };
+    std::vector<ChunkPacketMeta>                                mChunkPacketMetaCache;
     std::unordered_map<size_t, std::vector<int>>                mInlineLevelChunkPacketIndices;
     std::unordered_map<size_t, std::vector<int>>                mInlineSubChunkPacketIndices;
     std::mutex                                                  mPendingLevelChunksMutex;
     std::unordered_multiset<ChunkPos>                           mPendingLevelChunks;
     std::unordered_set<ChunkPos>                                mCompletedLevelChunkPositions;
+    // Guarded by mPendingLevelChunksMutex; positions newly added to mCompletedLevelChunkPositions, not yet applied to
+    // the SubChunk readiness below.
+    std::vector<ChunkPos>                                       mNewlyCompletedLevelChunkPositions;
     std::vector<int>                                            mPendingLevelChunkIndices;
     std::unordered_set<ChunkPos>                                mSnapshotChunks;
     std::unordered_set<ChunkPos>                                mApplyingSnapshotChunks;
@@ -322,11 +380,22 @@ private:
     std::unordered_set<int>                                     mDirectLevelChunkIndices;
     std::vector<int>                                            mPendingSubChunkIndices;
     std::vector<PendingSubChunkPacket>                          mPendingSubChunkPackets;
+    // Indices into mPendingSubChunkPackets: those with every dependency completed, and those still waiting per column.
+    std::priority_queue<size_t, std::vector<size_t>, std::greater<>> mReadySubChunkPackets;
+    std::unordered_map<ChunkPos, std::vector<size_t>>                mSubChunkPacketsAwaitingColumn;
+    std::vector<size_t>                                              mUnmetSubChunkDependencies;
     std::optional<std::string>                                  mPendingSnapshotLocalPlayer;
     std::vector<std::pair<MinecraftPacketIds, std::string>>     mPendingSnapshotGamePackets;
     std::unordered_map<int32_t, std::string>                    mAppliedConfigurationPackets;
     std::unordered_set<int32_t>                                 mUnknownConfigurationPackets;
+    std::optional<size_t>                                       mAppliedSnapshotConfigReaderIndex;
+    bool                                                        mSnapshotConfigDirty{true};
+    bool                                                        mSkipCurrentSnapshotConfigPackets{};
+    bool                                                        mFlushingSnapshotGamePackets{};
+    std::unordered_map<uint64_t, std::shared_ptr<std::string>>  mMemorySoundCache;
+    uint8_t                                                     mMemorySoundSlot{0};
     std::unordered_set<ActorUniqueID>                           mRecordedEntityIds;
+    std::unordered_set<ActorUniqueID>                           mRecordedPlayerIds;
     std::optional<ActorUniqueID>                                mRecordedLocalPlayerId;
     struct ReplayPlayerRecord {
         ActorUniqueID id;
@@ -423,6 +492,8 @@ private:
     // Observer hotbar saved while another player's HUD is shown, so the recorder's slots can be put back.
     std::unique_ptr<FollowedHudMirror> mFollowedHudMirror;
 
+    std::unordered_map<uint16_t, integration::ModChannelDictEntry> mChunkModChannels;
+
 public:
     bool mIsProcessingSnapshot = false;
 
@@ -453,17 +524,32 @@ private:
     // Live actor of the camera's current non-recorder subject, only when that actor is in this snapshot's dimension.
     [[nodiscard]] std::optional<FollowedChunkCenter> followedPlayerChunkCenter(DimensionType const& snapshotDimension);
 
+    [[nodiscard]] ChunkPacketMeta const* getOrDecodeChunkPacketMeta(int index, bool levelChunk);
+
     [[nodiscard]] bool prepareChunkInjectionPlan(PlaybackView const& view);
+
+    [[nodiscard]] bool ensureChunkInjectionPlan();
 
     [[nodiscard]] bool
     tryFinishChunkInjection(std::optional<std::chrono::steady_clock::time_point> catchUpDeadline = std::nullopt);
 
     [[nodiscard]] bool finishChunkInjection();
 
+    void completeSnapshotChunkInjection();
+
+    [[nodiscard]] std::optional<size_t> levelChunksInFlightLimit() const;
+
     [[nodiscard]] bool injectPendingLevelChunks(std::chrono::steady_clock::time_point deadline);
 
     [[nodiscard]] bool
     injectReadySubChunkPackets(size_t& injectedPackets, std::chrono::steady_clock::time_point deadline);
+
+    [[nodiscard]] SubChunkApplyResult
+    injectReadySubChunkPacket(PendingSubChunkPacket& pending, size_t& injectedPackets);
+
+    void prepareSubChunkReadiness();
+
+    void clearSubChunkReadiness();
 
     void updateCenterChunkReadiness();
 
@@ -472,10 +558,12 @@ private:
     [[nodiscard]] bool applyRequestModeLevelChunkDirect(std::string_view payload);
     [[nodiscard]] bool applyRequestModeLevelChunkData(LevelChunkPacket const& packet);
 
-    [[nodiscard]] bool applySubChunkDirect(std::string_view payload);
+    [[nodiscard]] SubChunkApplyResult applySubChunkDirect(std::string_view payload);
 
     [[nodiscard]] bool
     applyGamePacket(MinecraftPacketIds packetId, std::string_view payload, bool recordedLocalPlayer = false);
+
+    void warnSkippedCustomPacket(std::string_view reason);
 
     // Tracks the recorded screen state; true when the packet was consumed (open/close), false to apply it normally.
     [[nodiscard]] bool trackScreenPacket(MinecraftPacketIds packetId, std::string_view payload);
@@ -525,6 +613,14 @@ private:
 
     [[nodiscard]] bool holdSeekBlockPacket(Packet const& packet, std::string_view payload);
 
+    [[nodiscard]] bool canStreamTimelineChunks() const;
+
+    void trackStreamingChunk(int index, bool levelChunk);
+
+    [[nodiscard]] bool injectStreamingLevelChunk(ChunkPos const& column);
+
+    void queueHeldBlockPacketsForRelease();
+
     void flushSeekChunks();
 
     [[nodiscard]] bool releaseSeekPackets();
@@ -573,6 +669,18 @@ private:
 
     void beginSeek(int targetTick);
 
+    [[nodiscard]] bool isInSeekBulkCatchUp() const noexcept;
+
+    [[nodiscard]] bool applyDeferredSeekEntityMove(ActorUniqueID id, DeferredSeekEntityMove const& move);
+
+    [[nodiscard]] bool flushDeferredSeekEntityMove(ActorUniqueID id);
+
+    [[nodiscard]] bool flushDeferredSeekEntityMoves();
+
+    void restoreAfterSeekBulkCatchUp(bool syncRosterAndObserver);
+
+    [[nodiscard]] bool tryRedirectSeekInPlace(bool duringChunkInjection);
+
     void finishSeek();
 
     void settleAfterSeek();
@@ -612,6 +720,7 @@ private:
     void refreshReplayEntityList();
     // Reads the followed actor's flags once per replay tick. snap drops the smoothed eye offset immediately.
     void updateReplaySubjectPosture(bool snap);
+    void allowServerSubTicks(int count = 2) noexcept;
 
 public:
     bool start(std::filesystem::path filePath);
@@ -625,7 +734,7 @@ public:
 
     void updateControlPlane();
 
-    [[nodiscard]] bool isActive() const { return mActive; }
+    [[nodiscard]] bool isActive() const noexcept { return mActive.load(std::memory_order_acquire); }
     [[nodiscard]] bool isReadyForExport() const {
         return mActive && mReplayWorldJoined && mWorldReady && !mReplayFailed && mReplayPlayer && mNetworkHandler
             && !mPendingReplayDimension && !mApplyingChunkSnapshot && !mChunkInjectionPending;
@@ -640,13 +749,19 @@ public:
     // Lets a paused preview reapply its camera when a seek lands on the tick it already shows.
     [[nodiscard]] uint64_t seekFinishCount() const noexcept { return mSeekFinishCount.load(std::memory_order_acquire); }
 
-    [[nodiscard]] bool hasJoinedReplayWorld() const { return mReplayWorldJoined; }
+    [[nodiscard]] bool hasJoinedReplayWorld() const noexcept {
+        return mReplayWorldJoined.load(std::memory_order_acquire);
+    }
 
-    // True once the snapshot and chunks are in and no transition is pending; gates the editor UI.
+    // True once the snapshot and chunks are in and no transition is pending; gates the editor UI. Timeline chunks that
+    // stream in while playback goes on leave it ready.
     [[nodiscard]] bool isReplayWorldReady() const {
         return mActive && mReplayWorldJoined && mWorldReady && !mReplayFailed && !mPendingReplayDimension
-            && !mApplyingChunkSnapshot && !mChunkInjectionPending;
+            && !mApplyingChunkSnapshot && !chunkInjectionHoldsReplay();
     }
+
+    // True while the pending chunk batch stops replay ticks: snapshots, seeks, exports and dimension entries.
+    [[nodiscard]] bool chunkInjectionHoldsReplay() const;
 
     [[nodiscard]] Player* getReplayPlayer() const noexcept { return mReplayPlayer; }
 
@@ -706,6 +821,18 @@ public:
         }
         return mPreviewShotMode.load(std::memory_order_acquire) == PreviewShotMode::Person
             && mShotThirdPerson.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool isPreviewing() const noexcept {
+        return mPreviewShotMode.load(std::memory_order_acquire) != PreviewShotMode::None;
+    }
+
+    [[nodiscard]] bool isFirstPersonFollowView() const noexcept {
+        return isFollowViewActive() && !isFollowViewThirdPerson();
+    }
+
+    [[nodiscard]] bool isThirdPersonFollowView() const noexcept {
+        return isFollowViewActive() && isFollowViewThirdPerson();
     }
 
     struct ThirdPersonOrbitSnapshot {
@@ -798,7 +925,9 @@ public:
 
     void setPreviewFreezeTrack(state::editing::model::FreezeTrack const& track);
 
-    [[nodiscard]] bool isDimensionTransitionPending() const { return mPendingReplayDimension.has_value(); }
+    [[nodiscard]] bool isDimensionTransitionPending() const noexcept {
+        return mDimensionTransitionPending.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool isWaitingForScreenClose() const noexcept {
         return mWaitingForScreenClose.load(std::memory_order_acquire);
     }
@@ -809,6 +938,11 @@ public:
     void                                                   resumePreviewClockFromFrozenPartial() noexcept;
 
     [[nodiscard]] int getTotalTicks() const;
+
+    [[nodiscard]] double  getCompatReplayTimeSeconds() const noexcept;
+    [[nodiscard]] int64_t getRecordedPlayerRuntimeId() const noexcept;
+    [[nodiscard]] int64_t getFollowedActorRuntimeId() const noexcept;
+    void                  publishCompatSnapshot() const;
 
     [[nodiscard]] std::vector<int> const& getDimensionTransitionTicks() const noexcept {
         return mDimensionTransitionTicks;
@@ -847,7 +981,7 @@ public:
         return packet && mInjectingPacket.load(std::memory_order_acquire) == packet;
     }
 
-    [[nodiscard]] bool isIsolatingReplayWorld() const { return mActive; }
+    [[nodiscard]] bool isIsolatingReplayWorld() const noexcept { return mActive.load(std::memory_order_acquire); }
 
     [[nodiscard]] bool hasRecordedBlockRegistryApplied() const { return mRecordedBlockRegistryApplied; }
 
@@ -871,7 +1005,9 @@ public:
 
     [[nodiscard]] bool shouldSuppressNativeChunk(ChunkPos const& pos, DimensionType packetDimension) const;
 
-    [[nodiscard]] bool isReplayWorldCleanupPending() const { return mCleanupState != CleanupState::None; }
+    [[nodiscard]] bool isReplayWorldCleanupPending() const noexcept {
+        return mCleanupState.load(std::memory_order_acquire) != CleanupState::None;
+    }
 
     [[nodiscard]] static bool isReplayLevel(Level const& level);
 
@@ -879,6 +1015,8 @@ public:
 
     // Whether a level id is the replay world's. Unlike isReplayLevel it may be asked from the server thread.
     [[nodiscard]] bool isReplayWorldLevelId(std::string_view levelId) const;
+
+    [[nodiscard]] bool shouldSuppressServerSubTick(Level& level) noexcept;
 
     void setMinecraftScreenModel(std::shared_ptr<MinecraftScreenModel> const& screenModel);
 
@@ -919,8 +1057,19 @@ public:
     void handleMoveEntities(PlaybackBuffer& data);
     void handleLocalCameraOffset(PlaybackBuffer& data);
     void handleLocalViewSamples(PlaybackBuffer& data);
+    void handleMemorySound(PlaybackBuffer& data);
+    void handleModChannelDict(PlaybackBuffer& data);
+    void handleModStateBaseline(PlaybackBuffer& data);
+    void handleModData(PlaybackBuffer& data);
 
 private:
+    struct CompatSnapshotGuard {
+        ReplaySession const& session;
+        ~CompatSnapshotGuard() {
+            if (session.isActive()) session.publishCompatSnapshot();
+        }
+    };
+
     ReplaySession();
     ~ReplaySession();
 

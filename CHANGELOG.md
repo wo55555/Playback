@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3-mc26.20] - 2026-12-04
+
+### Added
+
+- Synced third-party mod HUD overlays with first-person replay follow and export visibility, showing them when following a non-spectator player in first person with the hotbar enabled and hiding them in free camera, camera paths, third-person follow, and HUD-hidden exports.
+- Recorded and replayed in-memory mod sound effects (such as custom weapon and voice clips) during both live playback and offline video export, embedding deduplicated audio data inside the replay file so replays play with full audio even without the originating mod installed.
+- Added a versioned, zero-dependency C ABI compatibility header and exported API table so third-party mods can query Playback's live, recording, replay, export, camera, HUD, and clock state lock-free at runtime without linking against Playback, and record or replay custom mod state and event data natively inside replay files with automatic chunk-boundary state baselines and late-join catch-up.
+- Attenuated non-spatial in-memory mod sound effects by distance to the recorded player when viewing from a free camera, camera path, or third-person view.
+- Added a configurable `ignoredCustomPackets` list in `mods/playback/editor-layout.json` to skip recording and replaying selected third-party custom runtime packets by packet name, `name@version`, or hex runtime ID.
+- Added a persistent recording indicator position setting (`top_right`, `top_left`, or `hidden`) accessible from the Replay Browser settings menu, the Editor settings page, `mods/playback/editor-layout.json`, and `/record indicator`.
+- Added configurable Player Name Tags and Mob Name Tags toggles in the editor Preview panel (persisted in `mods/playback/editor-layout.json`) to show or hide entity name tags during both replay preview and export independently of the export Hide HUD option.
+
+### Changed
+
+- Suspended background world simulation on the local replay world's integrated server after joining while preserving login, dimension changes, observer chunk tracking, and clean world exit.
+- Significantly sped up backward and timeline seeking, including seeks that cross a dimension change, while coalescing rapid arrow-key jumps, timeline ruler scrubbing, and export range bar drags to avoid redundant world reloads and playback hitches.
+
+### Removed
+
+- Removed the built-in OptiPiston bridge and its inspector settings card; external mods now consume replay clock, partial tick, and seek generation directly through the compatibility state query.
+
+### Fixed
+
+- Worlds recorded with Always Day or a locked daylight cycle now stay frozen at their recorded time of day during replay instead of advancing.
+- Add-on entity animations targeting the recorded player and custom actor properties across multiple entity types now play back accurately during replay.
+- First-person add-on item and hand animations, held attachables, and movement-driven entity animations now play accurately across first-person, third-person, and free-camera replay views.
+- Mob walking limb swing, walk-distance queries, airborne and on-ground animations, and stationary mob animations now play back accurately across normal playback, slow motion, pause, and timeline seeks.
+- Placed or broken blocks, buildings, and block entities now reliably revert when seeking backward on the timeline, including blocks built in previously empty air subchunks.
+- Replay preview no longer pauses briefly whenever the recorded player enters new chunks, and the first-person view no longer jumps forward after those pauses.
+- Replays now accurately preserve the live weather state at recording start as well as weather intensity and fog changes during playback and timeline seeks, including when weather was changed in the world before starting a recording.
+- Free-camera positioning after cross-dimension seeks, teleporting to the recorded player, or leaving first-person follow now places the camera clear of the recorded player instead of inside their head, preventing proximity-dithered player model artifacts from covering the viewport.
+- Camera track previews and rolled exports no longer jump one block forward or shift entities relative to terrain when playback starts.
+
 ## [0.4.2-mc26.20] - 2026-11-27
 
 ### Added
@@ -405,7 +438,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   > **This is the first public test release. Replay files and behavior may change before `1.0.0`.**
   > **Playback currently targets Windows x64 and the LeviLamina `26.10.*` client runtime.**
 
-[Unreleased]: https://github.com/wo55555/Playback/compare/v0.4.2-mc26.20...HEAD
+[Unreleased]: https://github.com/wo55555/Playback/compare/v0.4.3-mc26.20...HEAD
+[0.4.3-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.2-mc26.20...v0.4.3-mc26.20
 [0.4.2-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.1-mc26.20...v0.4.2-mc26.20
 [0.4.1-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.0-mc26.20...v0.4.1-mc26.20
 [0.4.0-mc26.20]: https://github.com/wo55555/Playback/compare/v0.3.3-mc26.20...v0.4.0-mc26.20

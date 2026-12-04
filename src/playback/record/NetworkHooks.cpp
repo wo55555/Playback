@@ -1,10 +1,13 @@
 ﻿#include "Recorder.h"
 
 #include "playback/Playback.h"
+#include "playback/packet/PacketLifecycle.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/replay/ReplaySession.h"
+#include "playback/runtime/VtablePatch.h"
 
 #include "ll/api/memory/Hook.h"
+#include "ll/api/memory/Memory.h"
 #include "ll/api/service/Bedrock.h"
 #include "ll/api/service/TargetedBedrock.h"
 
@@ -46,13 +49,15 @@
 #include "mc/world/level/dimension/end/TheEndDimension.h"
 
 
-#include <Windows.h>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace playback::record {
@@ -434,10 +439,10 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 // The renderer smooths the FOV per frame (option FOV times the sprint/potion modifier); the final value is what replays
-// need.
+// need. Highest priority runs outer to mod FOV hooks so the stored value captures their final adjustments.
 LL_TYPE_INSTANCE_HOOK(
     PlaybackRenderedFovHook,
-    ll::memory::HookPriority::Lowest,
+    ll::memory::HookPriority::Highest,
     LevelRendererPlayer,
     &LevelRendererPlayer::getFov,
     float,
@@ -531,12 +536,25 @@ namespace {
 using PacketDispatchFn =
     void (*)(IPacketHandlerDispatcher const*, NetworkIdentifier const&, NetEventCallback&, std::shared_ptr<Packet>&);
 
-constexpr size_t PacketDispatchSlot = 1;
+std::optional<size_t> packetDispatchSlot() {
+    static std::optional<size_t> const slot = []() -> std::optional<size_t> {
+        auto const index = runtime::resolveVtableIndex(&IPacketHandlerDispatcher::handle);
+        if (!index) {
+            getLogger().error(
+                "Unable to resolve IPacketHandlerDispatcher::handle vtable slot; packet dispatch hook disabled"
+            );
+            return std::nullopt;
+        }
+        return index;
+    }();
+    return slot;
+}
 
 // Entries are never erased, so a dispatch already past its lookup can still call its original.
 struct PacketDispatchers {
     std::shared_mutex                            mutex;
     std::unordered_map<void**, PacketDispatchFn> originals;
+    std::unordered_set<void**>                   activeWrapped;
 };
 
 PacketDispatchers& packetDispatchers() {
@@ -546,15 +564,6 @@ PacketDispatchers& packetDispatchers() {
 
 void** dispatcherVtable(IPacketHandlerDispatcher const* dispatcher) {
     return *reinterpret_cast<void** const*>(dispatcher);
-}
-
-// Pausing every thread can catch one holding the heap lock, so the slot is swapped in place.
-void setDispatchSlot(void** vtable, void* function) {
-    auto* const slot = &vtable[PacketDispatchSlot];
-    DWORD       protection{};
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &protection)) return;
-    std::atomic_ref(*slot).store(function, std::memory_order_release);
-    VirtualProtect(slot, sizeof(void*), protection, &protection);
 }
 
 struct ReadPacket {
@@ -590,7 +599,23 @@ void dispatchPacket(
         original(dispatcher, source, callback, packet);
         return;
     }
+    auto ensureCustomPayload = [&] {
+        if (packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket && payload.empty()) {
+            PlaybackBuffer buffer;
+            packet->write(buffer);
+            payload = std::move(buffer.mBuffer);
+        }
+    };
     if (auto& replaySession = ReplaySession::getInstance(); replaySession.isIsolatingReplayWorld()) {
+        // Post-join integrated-server custom runtime packets are dropped so loaded mods cannot alter the replay world,
+        // while keeping LeviLamina's own registration handshake intact.
+        if (packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket
+            && !replaySession.isInjectingPacket(packet.get()) && replaySession.hasJoinedReplayWorld()) {
+            ensureCustomPayload();
+            if (!playback::packet::isLeviLaminaRegisterPacket(payload)) {
+                return;
+            }
+        }
         // The server's own table carries the data-driven item versions and components (icons) that a table rebuilt
         // from the client registry loses. The client builds its registry from the first table only, so during replay
         // the local world's table is swapped for the recorded one.
@@ -608,7 +633,12 @@ void dispatchPacket(
     }
     auto const received = packet;
     auto&      recorder = Recorder::getInstance();
-    recorder.recordReceivedPacket(*received, payload);
+    ensureCustomPayload();
+    if (received->getId() != MinecraftPacketIds::LeviLaminaRuntimePacket
+        || (!playback::packet::isLeviLaminaRegisterPacket(payload)
+            && !playback::packet::isIgnoredCustomPacket(payload))) {
+        recorder.recordReceivedPacket(*received, payload);
+    }
     original(dispatcher, source, callback, packet);
     recorder.recordHandledPacket(*received);
 }
@@ -617,30 +647,37 @@ void dispatchPacket(
 // precedes that packet's dispatch on the same thread.
 void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
     if (!dispatcher) return;
+    auto const slotIndex = packetDispatchSlot();
+    if (!slotIndex) return;
     auto** const vtable = dispatcherVtable(dispatcher);
     auto* const  detour = reinterpret_cast<void*>(&dispatchPacket);
-    if (std::atomic_ref(vtable[PacketDispatchSlot]).load(std::memory_order_acquire) == detour) return;
+    if (std::atomic_ref(vtable[*slotIndex]).load(std::memory_order_acquire) == detour) return;
     auto&            dispatchers = packetDispatchers();
     std::unique_lock lock(dispatchers.mutex);
-    if (vtable[PacketDispatchSlot] == detour) return;
-    dispatchers.originals[vtable] = reinterpret_cast<PacketDispatchFn>(vtable[PacketDispatchSlot]);
-    setDispatchSlot(vtable, detour);
+    if (vtable[*slotIndex] == detour || dispatchers.activeWrapped.contains(vtable)) return;
+    dispatchers.originals.try_emplace(vtable, reinterpret_cast<PacketDispatchFn>(vtable[*slotIndex]));
+    dispatchers.activeWrapped.insert(vtable);
+    runtime::setVtableSlot(vtable, *slotIndex, detour);
 }
 
 void unwrapDispatchers() {
+    auto const slotIndex = packetDispatchSlot();
+    if (!slotIndex) return;
     auto&            dispatchers = packetDispatchers();
     std::unique_lock lock(dispatchers.mutex);
     // A slot another mod has since taken keeps its chain.
     for (auto const& [vtable, original] : dispatchers.originals) {
-        if (vtable[PacketDispatchSlot] == reinterpret_cast<void*>(&dispatchPacket)) {
-            setDispatchSlot(vtable, reinterpret_cast<void*>(original));
+        if (vtable[*slotIndex] == reinterpret_cast<void*>(&dispatchPacket)) {
+            runtime::setVtableSlot(vtable, *slotIndex, reinterpret_cast<void*>(original));
+            dispatchers.activeWrapped.erase(vtable);
         }
     }
 }
 
+// Highest priority runs outer to mod packet-read hooks so custom runtime packets get wrapped cleanly.
 LL_TYPE_INSTANCE_HOOK(
     PlaybackPacketReadHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::Highest,
     Packet,
     &Packet::readNoHeader,
     Bedrock::Result<void>,
@@ -654,6 +691,9 @@ LL_TYPE_INSTANCE_HOOK(
     if (result) {
         gReadPacket.packet = this;
         gReadPacket.bytes.assign(stream.mView.data() + begin, stream.mReadPointer - begin);
+    } else {
+        gReadPacket.packet = nullptr;
+        gReadPacket.bytes.clear();
     }
     return result;
 }

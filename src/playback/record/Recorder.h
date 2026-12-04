@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -286,10 +287,10 @@ private:
     std::atomic_bool                                      mDimensionTransitionPending = false;
     std::atomic<int>                                      mDimensionTransitionTargetId{0};
 
-    int mChunkIndex           = 0;
-    int mTicksInCurrentChunk  = 0;
-    int mWrittenTicks         = 0;
-    int mThumbnailRequestTick = 0;
+    int              mChunkIndex           = 0;
+    int              mTicksInCurrentChunk  = 0;
+    std::atomic<int> mWrittenTicks{0};
+    int              mThumbnailRequestTick = 0;
 
     bool mHasOpenChunk                  = false;
     bool mOpenChunkHasData              = false;
@@ -305,6 +306,57 @@ private:
 
     // Snapshot and chunk flush workers; created on first use, client thread only.
     std::unique_ptr<ll::thread::ThreadPoolExecutor> mWorkerPool;
+
+    std::mutex                                      mPendingMemorySoundsMutex;
+    std::vector<AsyncReplaySaver::MemorySoundEvent> mPendingMemorySounds;
+    std::unordered_set<uint64_t>                    mSavedMemorySounds;
+
+    struct ModChannelKey {
+        std::string name;
+        uint32_t    kind{};
+        uint32_t    version{};
+
+        bool operator==(ModChannelKey const&) const = default;
+    };
+    struct ModChannelKeyHash {
+        [[nodiscard]] size_t operator()(ModChannelKey const& key) const noexcept {
+            size_t h = std::hash<std::string>{}(key.name);
+            h ^= std::hash<uint32_t>{}(key.kind) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= std::hash<uint32_t>{}(key.version) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct ModStateBaselineKey {
+        std::string channelName;
+        bool        isLocalPlayer{};
+        int64_t     actorRuntimeId{};
+
+        bool operator==(ModStateBaselineKey const&) const = default;
+    };
+    struct ModStateBaselineKeyHash {
+        [[nodiscard]] size_t operator()(ModStateBaselineKey const& key) const noexcept {
+            size_t h = std::hash<std::string>{}(key.channelName);
+            h ^= std::hash<bool>{}(key.isLocalPlayer) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= std::hash<int64_t>{}(key.actorRuntimeId) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct ModStateBaselineValue {
+        uint32_t             version{};
+        std::vector<uint8_t> payload;
+    };
+    struct PendingModRecord {
+        ModChannelKey        channel;
+        bool                 isLocalPlayer{};
+        int64_t              actorRuntimeId{};
+        std::vector<uint8_t> payload;
+    };
+
+    std::mutex                                                                              mModDataMutex;
+    std::unordered_map<ModStateBaselineKey, ModStateBaselineValue, ModStateBaselineKeyHash> mModStateBaselines;
+    std::unordered_map<ModChannelKey, uint16_t, ModChannelKeyHash>                          mChunkModChannelIds;
+    uint16_t                                                                                mNextChunkModChannelId{1};
+    std::vector<PendingModRecord>                                                           mPendingModRecords;
 
     // Zips the finished recording off the client thread; embedded resource packs make this take tens of seconds.
     // Declared last so it is joined before the rest of the recorder is destroyed.
@@ -375,6 +427,14 @@ private:
     [[nodiscard]] bool writeTickBoundary();
 
     [[nodiscard]] bool flushGamePackets();
+
+    [[nodiscard]] bool flushMemorySounds();
+
+    void clearMemorySounds();
+
+    [[nodiscard]] bool flushModData();
+
+    void clearModData();
 
     [[nodiscard]] bool writeEntityMovements();
     [[nodiscard]] bool writeLocalCameraOffset();
@@ -457,10 +517,14 @@ public:
         if (mState.load() != State::Recording || !mThumbnailCaptureProvider.load(std::memory_order_acquire)) {
             return false;
         }
-        return !mThumbnailCaptureRequested || mWrittenTicks < mThumbnailRequestTick + THUMBNAIL_SETTLE_TICKS;
+        return !mThumbnailCaptureRequested
+            || mWrittenTicks.load(std::memory_order_acquire) < mThumbnailRequestTick + THUMBNAIL_SETTLE_TICKS;
     }
-    // Client thread only; stops advancing while paused.
-    [[nodiscard]] int recordedTicks() const { return mWrittenTicks; }
+    // Stops advancing while paused.
+    [[nodiscard]] int     recordedTicks() const { return mWrittenTicks.load(std::memory_order_acquire); }
+    [[nodiscard]] int64_t getCurrentTick() const noexcept {
+        return static_cast<int64_t>(mWrittenTicks.load(std::memory_order_acquire));
+    }
 
     void start();
     void pause();
@@ -495,6 +559,27 @@ public:
 
     // A payload is the packet as received; it is kept instead of writing the decoded packet back out.
     void recordGamePacket(Packet const& packet, std::string_view payload = {});
+
+    void recordMemorySound(
+        std::string_view soundName,
+        char const*      data,
+        size_t           dataSize,
+        bool             is3D,
+        float            minDistance,
+        float            maxDistance,
+        float            volume,
+        float            pitch,
+        bool             useLegacyMaxDistance,
+        bool             isTTS
+    );
+
+    bool recordModData(
+        std::string_view         name,
+        uint32_t                 kind,
+        uint32_t                 version,
+        int64_t                  actorRuntimeId,
+        std::span<uint8_t const> payload
+    );
 
     void recordCompletedChunk(ChunkPos const& pos, Dimension const& dimension);
 

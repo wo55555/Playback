@@ -2,6 +2,7 @@
 
 #include "playback/Playback.h"
 #include "playback/configuration/Config.h"
+#include "playback/editor/ui/ReplayEditor.h"
 #include "playback/record/Recorder.h"
 #include "playback/screen/RecordControlsHooks.h"
 
@@ -66,28 +67,61 @@ void registerRecordCommand(configuration::CommandConfigStruct& config) {
     );
 
     auto reportIndicator = [](CommandOutput& output) {
-        output.success(
-            screen::isRecordingIndicatorEnabled() ? "playback.command.record.indicatorShown"_tr()
-                                                  : "playback.command.record.indicatorHidden"_tr()
-        );
+        switch (screen::recordingIndicatorPosition()) {
+        case configuration::RecordingIndicatorPosition::TopLeft:
+            output.success("playback.command.record.indicatorTopLeft"_tr());
+            break;
+        case configuration::RecordingIndicatorPosition::Hidden:
+            output.success("playback.command.record.indicatorHidden"_tr());
+            break;
+        case configuration::RecordingIndicatorPosition::TopRight:
+        default:
+            output.success("playback.command.record.indicatorTopRight"_tr());
+            break;
+        }
     };
-    recordCommand.overload().text("indicator").execute([reportIndicator](CommandOrigin const&, CommandOutput& output) {
-        screen::setRecordingIndicatorEnabled(!screen::isRecordingIndicatorEnabled());
+    auto applyIndicator = [reportIndicator](configuration::RecordingIndicatorPosition position, CommandOutput& output) {
+        screen::setRecordingIndicatorPosition(position);
+        editor::ui::saveRecordingIndicatorPreference(position);
         reportIndicator(output);
+    };
+    recordCommand.overload().text("indicator").execute([applyIndicator](CommandOrigin const&, CommandOutput& output) {
+        using Pos      = configuration::RecordingIndicatorPosition;
+        auto const cur = screen::recordingIndicatorPosition();
+        auto const next = cur == Pos::TopRight ? Pos::TopLeft : (cur == Pos::TopLeft ? Pos::Hidden : Pos::TopRight);
+        applyIndicator(next, output);
     });
+    recordCommand.overload()
+        .text("indicator")
+        .text("top_right")
+        .execute([applyIndicator](CommandOrigin const&, CommandOutput& output) {
+            applyIndicator(configuration::RecordingIndicatorPosition::TopRight, output);
+        });
+    recordCommand.overload()
+        .text("indicator")
+        .text("top_left")
+        .execute([applyIndicator](CommandOrigin const&, CommandOutput& output) {
+            applyIndicator(configuration::RecordingIndicatorPosition::TopLeft, output);
+        });
+    recordCommand.overload()
+        .text("indicator")
+        .text("hidden")
+        .execute([applyIndicator](CommandOrigin const&, CommandOutput& output) {
+            applyIndicator(configuration::RecordingIndicatorPosition::Hidden, output);
+        });
     recordCommand.overload()
         .text("indicator")
         .text("on")
         .execute([reportIndicator](CommandOrigin const&, CommandOutput& output) {
             screen::setRecordingIndicatorEnabled(true);
+            editor::ui::saveRecordingIndicatorPreference(screen::recordingIndicatorPosition());
             reportIndicator(output);
         });
     recordCommand.overload()
         .text("indicator")
         .text("off")
-        .execute([reportIndicator](CommandOrigin const&, CommandOutput& output) {
-            screen::setRecordingIndicatorEnabled(false);
-            reportIndicator(output);
+        .execute([applyIndicator](CommandOrigin const&, CommandOutput& output) {
+            applyIndicator(configuration::RecordingIndicatorPosition::Hidden, output);
         });
 }
 

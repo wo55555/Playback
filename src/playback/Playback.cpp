@@ -6,10 +6,12 @@
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioPreview.h"
+#include "playback/audio/MemorySoundHooks.h"
 #include "playback/configuration/Config.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
+#include "playback/editor/ui/ReplayEditor.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
@@ -93,6 +95,10 @@ void Playback::registerActions() {
     registry.registerAction(std::make_unique<action::ActionMoveEntities>());
     registry.registerAction(std::make_unique<action::ActionLocalCameraOffset>());
     registry.registerAction(std::make_unique<action::ActionLocalViewSamples>());
+    registry.registerAction(std::make_unique<action::ActionMemorySound>());
+    registry.registerAction(std::make_unique<action::ActionModChannelDict>());
+    registry.registerAction(std::make_unique<action::ActionModStateBaseline>());
+    registry.registerAction(std::make_unique<action::ActionModData>());
 }
 
 bool Playback::hook() {
@@ -126,6 +132,9 @@ bool Playback::hook() {
     audio::external::setFfmpegSearchDirectory(getSelf().getModDir());
     if (audio::hooks::install()) {
         (void)audio::exportcap::install();
+    }
+    if (!audio::hookMemorySounds(true)) {
+        getSelf().getLogger().warn("Unable to install memory sound hook; in-memory audio clips will not be recorded");
     }
     screen::hookRecordControls(true);
     visuals::hookReplayHudVisibility(true);
@@ -236,6 +245,7 @@ bool Playback::unhook() {
 
     audio::external::shutdownPreview();
     audio::external::shutdownAudioCache();
+    (void)audio::hookMemorySounds(false);
     audio::exportcap::uninstall();
     audio::hooks::uninstall();
     if (!editor::graphics::hookSeekFreeze(false)) {
@@ -293,6 +303,7 @@ void configurationLog() {
 
 bool Playback::load() {
     configurationLog();
+    editor::ui::loadIgnoredCustomPacketsPreference();
 
     const auto& logger = getSelf().getLogger();
 

@@ -116,9 +116,9 @@ target("playback")
     if is_mode("debug") then
         add_defines("DEBUG")
     end
-    add_headerfiles("src/**.h")
+    add_headerfiles("include/**.h", "src/**.h")
     add_files("src/**.cpp")
-    add_includedirs("src")
+    add_includedirs("include", "src")
     set_symbols("debug")
     on_load(function (target)
         target:add("rules", "@levibuildscript/modpacker", {
@@ -190,7 +190,7 @@ target("editor-unit-tests")
     set_kind("binary")
     set_languages("c++20")
     add_cxflags("/utf-8")
-    add_includedirs("tests/stubs", "src")
+    add_includedirs("tests/stubs", "src", "include")
     on_load(function (target)
         import("core.project.project")
         local ll_pkg = project.required_package("levilamina")
@@ -203,8 +203,11 @@ target("editor-unit-tests")
         end
     end)
     add_files(
+        "tests/editor/CompatP2Tests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/TimeOfDayTests.cpp",
+        "src/playback/integration/ModDataCodec.cpp",
+        "src/playback/integration/ModDataRegistry.cpp",
         "src/playback/keyframe/CameraKeyframeChange.cpp",
         "src/playback/keyframe/CameraKeyframeHandler.cpp",
         "src/playback/keyframe/CameraTimelineEvaluator.cpp",
