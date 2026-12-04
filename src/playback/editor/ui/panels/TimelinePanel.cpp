@@ -62,7 +62,8 @@ PlayheadBadgeMetrics computePlayheadBadge(
     float                rulerTop,
     float                headerHeight,
     TimelineScale const& scale,
-    int                  displayTick
+    int                  displayTick,
+    bool                 markerHere
 ) {
     float const          uiScale = metrics::scale();
     PlayheadBadgeMetrics out;
@@ -70,7 +71,10 @@ PlayheadBadgeMetrics computePlayheadBadge(
     out.text      = formatTick(displayTick);
     out.fontSize  = std::max(10.5f, std::round(metrics::font() * 0.76f));
     out.textSize  = ImGui::GetFont()->CalcTextSizeA(out.fontSize, FLT_MAX, 0.0f, out.text.c_str());
-    out.badgeW    = out.textSize.x + 9.0f * uiScale;
+    // A marker at the playhead sits under the badge, so the badge shows a small flag for it before the time.
+    out.markerW   = markerHere ? std::round(6.0f * uiScale) : 0.0f;
+    out.markerGap = markerHere ? std::round(3.0f * uiScale) : 0.0f;
+    out.badgeW    = out.textSize.x + out.markerW + out.markerGap + 9.0f * uiScale;
     out.badgeH    = std::max(14.5f, headerHeight - 6.0f * uiScale);
     out.badgeX    = std::clamp(out.playheadX - out.badgeW * 0.5f, canvasLeft, canvasRight - out.badgeW);
     out.badgeY    = rulerTop + 1.5f * uiScale;
@@ -453,7 +457,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
     Layout      layout;
     layout.fullMin        = fullMin;
     layout.fullMax        = {fullMin.x + available.x, fullMin.y + available.y};
-    layout.titleBottom    = fullMin.y + metrics::toolbarRow();
+    layout.toolbarFit     = timeline_toolbar::fit(available.x, toolbarWidths(ctx));
+    layout.titleBottom    = fullMin.y + metrics::controlRow() * static_cast<float>(layout.toolbarFit.rows);
     layout.sceneTabBottom = layout.titleBottom + metrics::sceneTabRow();
     layout.rulerTop       = layout.sceneTabBottom;
     layout.headerHeight   = metrics::ruler();
@@ -776,7 +781,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
         layout.rulerTop,
         layout.headerHeight,
         scale,
-        pass.displayTick
+        pass.displayTick,
+        hasMarkerAt(ctx.state.project, pass.displayTick)
     );
     drawList->AddLine({badge.playheadX, layout.bodyTop}, {badge.playheadX, layout.bodyBottom}, theme::kPlayhead, 1.5f);
     {
@@ -788,10 +794,25 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
             theme::kPlayhead,
             rounding
         );
+        float const contentX =
+            badge.badgeX + (badge.badgeW - badge.textSize.x - badge.markerW - badge.markerGap) * 0.5f;
+        if (badge.markerW > 0.0f) {
+            // The same tag shape as the marker pins, in the label colour so it reads on the orange badge.
+            float const flagH    = std::round(badge.textSize.y * 0.75f);
+            float const flagTop  = std::round(badge.badgeY + (badge.badgeH - flagH) * 0.5f);
+            float const shoulder = flagTop + flagH - std::round(badge.markerW * 0.5f);
+            drawList->AddRectFilled({contentX, flagTop}, {contentX + badge.markerW, shoulder}, theme::kPlayheadLabel);
+            drawList->AddTriangleFilled(
+                {contentX, shoulder},
+                {contentX + badge.markerW, shoulder},
+                {contentX + badge.markerW * 0.5f, flagTop + flagH},
+                theme::kPlayheadLabel
+            );
+        }
         drawList->AddText(
             font,
             badge.fontSize,
-            {badge.badgeX + (badge.badgeW - badge.textSize.x) * 0.5f,
+            {contentX + badge.markerW + badge.markerGap,
              std::floor(badge.badgeY + (badge.badgeH - badge.textSize.y) * 0.5f + 0.5f)},
             theme::kPlayheadLabel,
             badge.text.c_str()

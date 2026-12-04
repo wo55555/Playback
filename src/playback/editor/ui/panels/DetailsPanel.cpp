@@ -1,4 +1,4 @@
-﻿#include "DetailsPanel.h"
+#include "DetailsPanel.h"
 #include "DetailsPanelInternal.h"
 
 #include "playback/core/i18n/I18n.h"
@@ -8,12 +8,9 @@
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportPlanCompiler.h"
-#include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
-#include "playback/keyframe/WeatherTimelineEvaluator.h"
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/EditorLayoutStore.h"
 #include "playback/state/editing/ClipOps.h"
-#include "playback/utils/ShellUtils.h"
 
 #include "imgui.h"
 
@@ -147,21 +144,6 @@ void drawSeekHeaderSlot(PanelContext const& ctx, int tick) {
     }
 }
 
-void drawWrappedHint(std::string const& text) {
-    ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("%s", text.c_str());
-    ImGui::PopTextWrapPos();
-}
-
-void drawNoticeLine(std::string const& text, ImU32 color, char const* icon) {
-    ImGui::PushTextWrapPos(0.0f);
-    if (icon && *icon != '\0') {
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%s  %s", icon, text.c_str());
-    } else {
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(color), "%s", text.c_str());
-    }
-    ImGui::PopTextWrapPos();
-}
 
 void drawLockedHint() {
     ImGui::PushTextWrapPos(0.0f);
@@ -263,6 +245,9 @@ void DetailsPanel::draw(PanelContext const& ctx) {
         }
     }
 
+    for (auto const& entity : ctx.state.replayEntities) {
+        if (!entity.label.empty()) mSeenEntities.insert_or_assign(entity.choice, std::pair{entity.label, entity.mob});
+    }
     ImVec2 const origin = ImGui::GetCursorScreenPos();
     ImVec2 const avail  = ImGui::GetContentRegionAvail();
     float const  railW  = metrics::rail();
@@ -278,6 +263,9 @@ void DetailsPanel::draw(PanelContext const& ctx) {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {6.0f * scale, 4.0f * scale});
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kFrameRounding * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    float const scrollbarSize = std::round(theme::kInspectorScrollbar * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, scrollbarSize);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, scrollbarSize * 0.5f);
     ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonSubtleBorder);
     ImGui::BeginChild(
         "##InspectorBody",
@@ -312,18 +300,23 @@ void DetailsPanel::draw(PanelContext const& ctx) {
         if (mPage != InspectorPage::Selection) {
             resetSelectionDrafts();
         }
-        if (mPage != InspectorPage::Preview) {
+        if (mPage != InspectorPage::World) {
             mDaytimeOverrideDragging = false;
         }
         switch (mPage) {
         case InspectorPage::Selection:
             drawSelectionPage(ctx);
             break;
-        case InspectorPage::Export:
-            drawExportPage(ctx);
+        case InspectorPage::World:
+            drawWorldPage(ctx);
             break;
-        case InspectorPage::Preview:
-            drawPreviewPage(ctx);
+        case InspectorPage::Export:
+            mExportPage.draw(ctx);
+            if (mExportPage.takeWorldPageRequest()) {
+                mPage                 = InspectorPage::World;
+                mWorldEnvironmentOpen = true;
+                mScrollToEnvironment  = 30;
+            }
             break;
         case InspectorPage::Settings:
             drawSettingsPage(ctx);
@@ -332,7 +325,7 @@ void DetailsPanel::draw(PanelContext const& ctx) {
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
-    ImGui::PopStyleVar(5);
+    ImGui::PopStyleVar(7);
 }
 
 void DetailsPanel::drawRail(float width, float height) {
@@ -350,8 +343,8 @@ void DetailsPanel::drawRail(float width, float height) {
     };
     std::array const entries{
         Entry{InspectorPage::Selection, ICON_PANEL_LEFT, "playback.refactorEditor.inspector.selection"_tr(), true},
+        Entry{InspectorPage::World,     ICON_WORLD,      "playback.refactorEditor.inspector.world"_tr(),     true},
         Entry{InspectorPage::Export,    ICON_EXPORT,     "playback.refactorEditor.inspector.export"_tr(),    true},
-        Entry{InspectorPage::Preview,   ICON_EYE,        "playback.refactorEditor.inspector.preview"_tr(),   true},
         Entry{InspectorPage::Settings,  ICON_SETTINGS,   "playback.refactorEditor.inspector.settings"_tr(),  true},
     };
 
@@ -426,7 +419,6 @@ void DetailsPanel::drawOverview(PanelContext const& ctx) {
 
     std::string const                totalText = formatTick(project->totalTicks);
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor = theme::kAccent;
     headerOpts.badgeText   = totalText;
     headerOpts.badgeColor  = theme::kAccent;
     property::beginInspector(
@@ -495,353 +487,8 @@ void DetailsPanel::drawOverview(PanelContext const& ctx) {
     property::endDangerFooter();
 }
 
-void DetailsPanel::drawExportPage(PanelContext const& ctx) {
-    auto const& state        = ctx.state;
-    auto const& status       = state.exportStatus;
-    bool const  exportActive = exporting::isExportActive(status.state);
-
-    property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor = theme::kAccent;
-    property::beginInspector(
-        "playback.refactorEditor.inspector.export"_tr(),
-        state.capabilities.ffmpegVideoExport ? "playback.refactorEditor.export.mp4"_tr()
-                                             : "playback.refactorEditor.export.pngSequence"_tr(),
-        headerOpts
-    );
-
-    if (property::beginCard("##card-export-output", "playback.refactorEditor.export.output"_tr().c_str())) {
-        // Mirrors what the export dialog will start with: its frame rate, I/O range (-1 means unset), and compiled
-        // duration.
-        int const totalTicks = std::max(0, state.totalTicks);
-        int const exportIn   = ctx.commands.exportStartTick();
-        int const exportOut  = ctx.commands.exportEndTick();
-        int const rangeStart = std::clamp(exportIn, 0, totalTicks);
-        int const rangeEnd   = exportOut < 0 ? totalTicks : std::clamp(exportOut, 0, totalTicks);
-        int const fps        = std::max(1, ctx.commands.exportFps());
-        property::textRow(
-            "playback.refactorEditor.export.frameRate"_tr().c_str(),
-            (std::to_string(fps) + " FPS").c_str()
-        );
-        ImGui::TextDisabled("%s", "playback.refactorEditor.export.timeline"_tr().c_str());
-        int const clampedRangeEnd = std::max(rangeStart, rangeEnd);
-        {
-            float const scale  = metrics::scale();
-            float const gap    = 4.0f * scale;
-            float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-            float const halfW  = (availW - gap) * 0.5f;
-            ImGui::BeginDisabled(totalTicks <= 0 || state.currentTick == rangeStart);
-            if (property::choiceChip(
-                    ("playback.refactorEditor.export.startRangeChip"_tr(formatTick(rangeStart)) + "##export-jump-in")
-                        .c_str(),
-                    totalTicks > 0 && state.currentTick == rangeStart,
-                    std::floor(halfW),
-                    theme::kTextDim
-                )) {
-                ctx.commands.seekTo(rangeStart);
-            }
-            widgets::itemTooltip("playback.refactorEditor.timeline.jumpToInPoint"_tr().c_str());
-            ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, gap);
-            ImGui::BeginDisabled(totalTicks <= 0 || state.currentTick == clampedRangeEnd);
-            if (property::choiceChip(
-                    ("playback.refactorEditor.export.endRangeChip"_tr(formatTick(clampedRangeEnd))
-                     + "##export-jump-out")
-                        .c_str(),
-                    totalTicks > 0 && state.currentTick == clampedRangeEnd,
-                    -1.0f,
-                    theme::kTextDim
-                )) {
-                ctx.commands.seekTo(clampedRangeEnd);
-            }
-            widgets::itemTooltip("playback.refactorEditor.timeline.jumpToOutPoint"_tr().c_str());
-            ImGui::EndDisabled();
-        }
-
-        exporting::ExportSettings previewSettings;
-        previewSettings.outputDirectory = ".";
-        previewSettings.outputName      = "preview";
-        bool const hasCustomRange       = exportIn >= 0 && exportOut > exportIn && exportOut <= totalTicks;
-        previewSettings.startTick       = hasCustomRange ? exportIn : 0;
-        previewSettings.endTick         = hasCustomRange ? exportOut : totalTicks;
-        previewSettings.frameRate       = {fps, 1};
-        previewSettings.resolutionX     = 1920;
-        previewSettings.resolutionY     = 1080;
-        previewSettings.ssaa            = 1;
-        bool const hasSceneRange = exportIn >= 0 && exportOut > exportIn && (exportIn > 0 || exportOut < totalTicks);
-        previewSettings.rangeMode =
-            hasSceneRange ? exporting::ExportRangeMode::SequenceInOut : exporting::ExportRangeMode::EnabledClips;
-        std::string durationText = "-";
-        if (auto const compiled = exporting::ExportPlanCompiler::compile(previewSettings, *state.project)) {
-            uint64_t const frameCount      = compiled.plan->frameCount;
-            double const   durationSeconds = static_cast<double>(frameCount) / static_cast<double>(fps);
-            durationText = "playback.refactorEditor.export.durationValue"_tr(durationSeconds, frameCount);
-        }
-        property::textRow("playback.refactorEditor.details.outputDuration"_tr().c_str(), durationText.c_str());
-        if (!state.capabilities.ffmpegVideoExport) {
-            ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextDisabled("%s  %s", ICON_INFO, "playback.refactorEditor.export.ffmpegUnavailable"_tr().c_str());
-            ImGui::PopTextWrapPos();
-        }
-        property::separator();
-        if (property::actionButton(
-                "playback.refactorEditor.inspector.openExportDialog"_tr().c_str(),
-                state.capabilities.videoExport && !exportActive && state.totalTicks > 0,
-                property::ButtonVariant::Primary,
-                ICON_EXPORT
-            )) {
-            ctx.commands.openExportDialog();
-        }
-        property::endCard();
-    }
-
-    if (property::beginCard("##card-export-status", "playback.refactorEditor.inspector.exportStatus"_tr().c_str())) {
-        if (status.state == exporting::ExportState::Idle) {
-            ImGui::TextDisabled("%s", "playback.refactorEditor.export.state.idle"_tr().c_str());
-        } else {
-            if (status.totalFrames > 0) {
-                auto const completed =
-                    std::min(status.totalFrames, std::max(status.submittedFrames, status.writtenFrames));
-                float const fraction = static_cast<float>(completed) / static_cast<float>(status.totalFrames);
-                ImGui::ProgressBar(fraction, {-1.0f, ImGui::GetFontSize() + 6.0f * metrics::scale()});
-            }
-            if (!status.message.empty()) {
-                ImGui::PushTextWrapPos(0.0f);
-                ImGui::TextUnformatted(status.message.c_str());
-                ImGui::PopTextWrapPos();
-            }
-            if (property::actionButton(
-                    "playback.refactorEditor.export.cancel"_tr().c_str(),
-                    exportActive,
-                    property::ButtonVariant::Danger,
-                    ICON_CLOSE
-                )) {
-                ctx.submitAction({EditorActionType::CancelExport});
-            }
-            if (status.state == exporting::ExportState::Completed && !status.outputPath.empty()
-                && property::actionButton(
-                    "playback.refactorEditor.export.showInFolder"_tr().c_str(),
-                    true,
-                    property::ButtonVariant::Secondary,
-                    ICON_FOLDER_OPEN
-                )) {
-                playback::utils::revealInExplorer(status.outputPath);
-            }
-        }
-        property::endCard();
-    }
-}
-
-void DetailsPanel::drawPreviewPage(PanelContext const& ctx) {
-    property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor = theme::kTextDim;
-    property::beginInspector(
-        "playback.refactorEditor.inspector.preview"_tr(),
-        "playback.refactorEditor.inspector.previewSubtitle"_tr(),
-        headerOpts
-    );
-
-    // An export renders what these say, so they stay put while one is running.
-    ImGui::BeginDisabled(exporting::isExportActive(ctx.state.exportStatus.state));
-
-    if (property::beginCard("##card-preview-hud", "playback.refactorEditor.inspector.hud"_tr().c_str())) {
-        struct Toggle {
-            visuals::HudElement element;
-            std::string         label;
-        };
-        std::array const toggles{
-            Toggle{visuals::HudElement::Chat,       "playback.refactorEditor.inspector.hudChat"_tr()      },
-            Toggle{visuals::HudElement::BossBar,    "playback.refactorEditor.inspector.hudBossBar"_tr()   },
-            Toggle{visuals::HudElement::Title,      "playback.refactorEditor.inspector.hudTitle"_tr()     },
-            Toggle{visuals::HudElement::Scoreboard, "playback.refactorEditor.inspector.hudScoreboard"_tr()},
-            Toggle{visuals::HudElement::ActionBar,  "playback.refactorEditor.inspector.hudActionBar"_tr() },
-            Toggle{visuals::HudElement::Hotbar,     "playback.refactorEditor.inspector.hudHotbar"_tr()    },
-        };
-        float const scale = metrics::scale();
-        int const   cols  = ImGui::GetContentRegionAvail().x >= 180.0f * scale ? 2 : 1;
-        if (cols == 2) {
-            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {4.0f * scale, 2.0f * scale});
-            if (ImGui::BeginTable("##hud-grid", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) {
-                for (auto const& toggle : toggles) {
-                    ImGui::TableNextColumn();
-                    bool shown = ctx.commands.isHudElementShown(toggle.element);
-                    ImGui::PushID(static_cast<int>(toggle.element));
-                    if (ImGui::Checkbox((toggle.label + "##set-hud").c_str(), &shown))
-                        ctx.commands.setHudElementShown(toggle.element, shown);
-                    ImGui::PopID();
-                    if (toggle.element == visuals::HudElement::Hotbar)
-                        widgets::itemTooltip("playback.refactorEditor.inspector.hudHotbarHint"_tr().c_str());
-                }
-                ImGui::EndTable();
-            }
-            ImGui::PopStyleVar();
-        } else {
-            for (auto const& toggle : toggles) {
-                bool shown = ctx.commands.isHudElementShown(toggle.element);
-                ImGui::PushID(static_cast<int>(toggle.element));
-                if (ImGui::Checkbox((toggle.label + "##set-hud").c_str(), &shown))
-                    ctx.commands.setHudElementShown(toggle.element, shown);
-                ImGui::PopID();
-                if (toggle.element == visuals::HudElement::Hotbar)
-                    widgets::itemTooltip("playback.refactorEditor.inspector.hudHotbarHint"_tr().c_str());
-            }
-        }
-        drawWrappedHint("playback.refactorEditor.inspector.hudHint"_tr());
-        property::endCard();
-    }
-
-    if (property::beginCard("##card-preview-nametags", "playback.refactorEditor.inspector.nameTags"_tr().c_str())) {
-        struct Toggle {
-            visuals::HudElement element;
-            std::string         label;
-        };
-        std::array const toggles{
-            Toggle{visuals::HudElement::PlayerNameTags, "playback.refactorEditor.inspector.nameTagsPlayers"_tr()},
-            Toggle{visuals::HudElement::MobNameTags,    "playback.refactorEditor.inspector.nameTagsMobs"_tr()   },
-        };
-        float const scale = metrics::scale();
-        int const   cols  = ImGui::GetContentRegionAvail().x >= 180.0f * scale ? 2 : 1;
-        if (cols == 2) {
-            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {4.0f * scale, 2.0f * scale});
-            if (ImGui::BeginTable(
-                    "##nametags-grid",
-                    2,
-                    ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX
-                )) {
-                for (auto const& toggle : toggles) {
-                    ImGui::TableNextColumn();
-                    bool shown = ctx.commands.isHudElementShown(toggle.element);
-                    ImGui::PushID(static_cast<int>(toggle.element));
-                    if (ImGui::Checkbox((toggle.label + "##set-nametag").c_str(), &shown))
-                        ctx.commands.setHudElementShown(toggle.element, shown);
-                    ImGui::PopID();
-                }
-                ImGui::EndTable();
-            }
-            ImGui::PopStyleVar();
-        } else {
-            for (auto const& toggle : toggles) {
-                bool shown = ctx.commands.isHudElementShown(toggle.element);
-                ImGui::PushID(static_cast<int>(toggle.element));
-                if (ImGui::Checkbox((toggle.label + "##set-nametag").c_str(), &shown))
-                    ctx.commands.setHudElementShown(toggle.element, shown);
-                ImGui::PopID();
-            }
-        }
-        drawWrappedHint("playback.refactorEditor.inspector.nameTagsHint"_tr());
-        property::endCard();
-    }
-
-    if (property::beginCard("##card-preview-audio", "playback.refactorEditor.inspector.previewAudio"_tr().c_str())) {
-        bool muted = ctx.commands.isPreviewAudioMuted();
-        if (ImGui::Checkbox(("playback.refactorEditor.inspector.previewMute"_tr() + "##set-mute").c_str(), &muted))
-            ctx.commands.setPreviewAudioMuted(muted);
-
-        ImGui::BeginDisabled(muted);
-        ImGui::TextUnformatted("playback.refactorEditor.inspector.previewVolume"_tr().c_str());
-        float percent = ctx.commands.previewAudioVolume() * 100.0f;
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::SliderFloat("##set-preview-volume", &percent, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
-            ctx.commands.setPreviewAudioVolume(percent / 100.0f, false);
-        if (ImGui::IsItemDeactivatedAfterEdit()) ctx.commands.setPreviewAudioVolume(percent / 100.0f, true);
-        ImGui::EndDisabled();
-
-        bool silent = ctx.commands.isPreviewSilentWhilePaused();
-        if (ImGui::Checkbox(
-                ("playback.refactorEditor.inspector.previewSilentPaused"_tr() + "##set-silent-paused").c_str(),
-                &silent
-            ))
-            ctx.commands.setPreviewSilentWhilePaused(silent);
-        widgets::itemTooltip("playback.refactorEditor.inspector.previewSilentPausedHint"_tr().c_str());
-        drawWrappedHint("playback.refactorEditor.inspector.previewAudioHint"_tr());
-        property::endCard();
-    }
-
-    if (property::beginCard("##card-preview-world-env", "playback.refactorEditor.worldEnv.section"_tr().c_str())) {
-        auto const project        = ctx.state.project;
-        bool       daytimeEnabled = project->daytimeOverrideEnabled;
-        if (ImGui::Checkbox(
-                ("playback.refactorEditor.worldEnv.daytimeOverride"_tr() + "##world-daytime-override").c_str(),
-                &daytimeEnabled
-            )) {
-            EditorAction action{EditorActionType::SetDaytimeOverride};
-            action.value = daytimeEnabled;
-            action.tick  = state::editing::model::clampTimeOfDayTicks(project->daytimeOverrideTicks);
-            ctx.submitAction(std::move(action));
-        }
-        if (keyframe::hasActiveTimeOfDayTrack(*project)) {
-            drawWrappedHint("playback.refactorEditor.worldEnv.daytimeTrackActiveHint"_tr());
-        }
-        if (project->daytimeOverrideEnabled) {
-            int const displayedDaytime =
-                mDaytimeOverrideDragging ? mDaytimeOverrideDragValue : project->daytimeOverrideTicks;
-            auto const submitDaytime = [&](int nextTicks) {
-                int const clamped = state::editing::model::clampTimeOfDayTicks(nextTicks);
-                if (clamped != project->daytimeOverrideTicks) {
-                    EditorAction action{EditorActionType::SetDaytimeOverride};
-                    action.value = true;
-                    action.tick  = clamped;
-                    ctx.submitAction(std::move(action));
-                }
-            };
-            int daytimeInput = displayedDaytime;
-            ImGui::SetNextItemWidth(-1.0f);
-            if (ImGui::SliderInt(
-                    "##world-daytime-ticks",
-                    &daytimeInput,
-                    state::editing::model::MinTimeOfDayTicks,
-                    state::editing::model::DayCycleTicks,
-                    "%d"
-                )) {
-                if (ImGui::IsItemActive()) {
-                    mDaytimeOverrideDragging  = true;
-                    mDaytimeOverrideDragValue = state::editing::model::clampTimeOfDayTicks(daytimeInput);
-                }
-            }
-            if (ImGui::IsItemDeactivatedAfterEdit()) {
-                mDaytimeOverrideDragging = false;
-                submitDaytime(daytimeInput);
-            } else if (!ImGui::IsItemActive() && mDaytimeOverrideDragging) {
-                mDaytimeOverrideDragging = false;
-            }
-            property::textRow(
-                "playback.refactorEditor.timeOfDay.clockLabel"_tr().c_str(),
-                formatMinecraftClock(displayedDaytime).c_str()
-            );
-            drawTimeOfDayPresetChips("world-daytime-presets", displayedDaytime, submitDaytime, theme::kTextDim);
-        } else {
-            mDaytimeOverrideDragging = false;
-        }
-        drawWrappedHint("playback.refactorEditor.worldEnv.daytimeOverrideHint"_tr());
-
-        property::separator();
-        ImGui::TextDisabled("%s", "playback.refactorEditor.worldEnv.weatherLabel"_tr().c_str());
-        if (keyframe::hasActiveWeatherTrack(*project)) {
-            drawWrappedHint("playback.refactorEditor.worldEnv.weatherTrackActiveHint"_tr());
-        }
-        drawWeatherModeChips(
-            "world-weather-mode",
-            project->weatherOverride,
-            [&](state::editing::model::WeatherOverride mode) {
-                if (project->weatherOverride != mode) {
-                    EditorAction action{EditorActionType::SetWeatherOverride};
-                    action.kind = static_cast<int>(mode);
-                    ctx.submitAction(std::move(action));
-                }
-            },
-            theme::kTextDim
-        );
-        drawWrappedHint("playback.refactorEditor.worldEnv.weatherHint"_tr());
-        property::endCard();
-    } else {
-        mDaytimeOverrideDragging = false;
-    }
-
-    ImGui::EndDisabled();
-}
-
 void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor = theme::kTextDim;
     property::beginInspector(
         "playback.refactorEditor.inspector.settings"_tr(),
         "playback.refactorEditor.inspector.settingsSubtitle"_tr(),
@@ -1004,18 +651,9 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
     }
 
     if (property::beginCard("##card-settings-view", "playback.refactorEditor.inspector.viewSettings"_tr().c_str())) {
-        bool infoOverlay = ctx.commands.isInfoOverlayVisible();
-        if (ImGui::Checkbox(("playback.refactorEditor.viewport.infoOverlay"_tr() + "##set-info").c_str(), &infoOverlay))
-            ctx.commands.setInfoOverlayVisible(infoOverlay);
-        bool autoPreview = ctx.commands.isAutoPreviewEnabled();
-        if (ImGui::Checkbox(("playback.refactorEditor.viewport.autoPreview"_tr() + "##set-auto").c_str(), &autoPreview))
-            ctx.commands.setAutoPreviewEnabled(autoPreview);
         bool cameraPath = ctx.commands.isCameraPathVisible();
         if (ImGui::Checkbox(("playback.refactorEditor.menu.cameraPath"_tr() + "##set-path").c_str(), &cameraPath))
             ctx.commands.toggleCameraPath();
-        bool snap = ctx.commands.isSnapEnabled();
-        if (ImGui::Checkbox(("playback.refactorEditor.timeline.snap"_tr() + "##set-snap").c_str(), &snap))
-            ctx.commands.setSnapEnabled(snap);
         property::endCard();
     }
 
@@ -1064,27 +702,6 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
         property::endCard();
     }
 
-    if (property::beginCard("##card-settings-aspect", "playback.refactorEditor.viewport.aspectTooltip"_tr().c_str())) {
-        float const scale   = metrics::scale();
-        float const current = ctx.commands.videoAspectRatio();
-        float const gap     = 4.0f * scale;
-        float const availW  = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-        int const   cols    = availW >= 200.0f * scale ? 3 : 2;
-        float const cellW   = std::max(1.0f, (availW - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
-        int         index   = 0;
-        for (auto const& preset : widgets::kAspectPresets) {
-            int const col = index % cols;
-            if (col > 0) ImGui::SameLine(0.0f, gap);
-            float const w = (col == cols - 1) ? -1.0f : std::floor(cellW);
-            ImGui::PushID(index);
-            if (property::choiceChip(preset.label, std::abs(current - preset.ratio) < 0.01f, w, theme::kTextDim)) {
-                ctx.commands.setVideoAspectRatio(preset.ratio);
-            }
-            ImGui::PopID();
-            ++index;
-        }
-        property::endCard();
-    }
 
     if (property::beginCard(
             "##card-settings-resource-packs",

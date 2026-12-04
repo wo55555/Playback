@@ -1279,14 +1279,36 @@ void EditorController::publishState(bool hudVisible) {
         state.replayPlayers.push_back({player.uuid, player.name, player.recorder, player.present});
     }
     auto const replayEntities = session.replayEntities();
+    auto const sampleTime     = session.getEntityRenderSampleTime();
     state.replayEntities.reserve(replayEntities.size());
     state.viewportEntities.reserve(replayEntities.size());
     for (auto const& entity : replayEntities) {
         if (!entity.player)
             state.replayEntities.push_back({entity.choice, entity.label, entity.distance, entity.mob, entity.filter});
-        state.viewportEntities.push_back(
-            {entity.choice, entity.label, entity.x, entity.y, entity.z, entity.height, entity.recorder}
-        );
+        float vx = entity.x;
+        float vy = entity.y;
+        float vz = entity.z;
+        if (sampleTime) {
+            if (auto const eye = session.sampleEntityAnchor(*sampleTime, entity.choice)) {
+                float const eyeHeight = entity.player ? std::min(1.62f, entity.height) : entity.height * 0.85f;
+                vx                    = eye->x;
+                vy                    = eye->y - eyeHeight;
+                vz                    = eye->z;
+            }
+        }
+        state.viewportEntities.push_back({
+            entity.choice,
+            entity.label,
+            vx,
+            vy,
+            vz,
+            entity.height,
+            entity.distance,
+            entity.recorder,
+            entity.player,
+            entity.mob,
+            entity.filter,
+        });
     }
     state.playbackSpeed = session.getPlaybackSpeed();
     state.currentTick             = std::max(0, session.getCurrentTick());

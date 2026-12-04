@@ -455,7 +455,6 @@ bool DetailsPanel::drawClip(PanelContext const& ctx) {
     std::string const lockBadge =
         (camera->locked || clip->locked) ? "playback.refactorEditor.details.locked"_tr() : std::string{};
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kAccent;
     headerOpts.badgeText       = lockBadge;
     headerOpts.badgeColor      = theme::kWarning;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(2);
@@ -689,7 +688,6 @@ bool DetailsPanel::drawClipCuts(PanelContext const& ctx) {
     }
     std::string const                badge = std::to_string(selection.clipCutCount());
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor = theme::kWarning;
     headerOpts.badgeText   = badge;
     headerOpts.badgeColor  = theme::kWarning;
     property::beginInspector(title, subtitle, headerOpts);
@@ -765,7 +763,6 @@ bool DetailsPanel::drawCamera(PanelContext const& ctx) {
     );
     std::string const lockBadge = camera->locked ? "playback.refactorEditor.details.locked"_tr() : std::string{};
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kAccent;
     headerOpts.badgeText       = lockBadge;
     headerOpts.badgeColor      = theme::kWarning;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(2);
@@ -1141,50 +1138,40 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
     std::string const subtitle = "playback.refactorEditor.details.trackCount"_tr(tracks);
     std::string const cutBadge =
         cutCount > 0 ? "playback.refactorEditor.details.clipCutsSelected"_tr(cutCount) : std::string{};
-    ImU32 accentColor = theme::kAccent;
-    if (!mixedMode && sharedMode) {
-        if (*sharedMode == static_cast<int>(state::editing::model::CameraKeyframeMode::FirstPerson)) {
-            accentColor = theme::kKeyframeFirstPerson;
-        } else if (*sharedMode == static_cast<int>(state::editing::model::CameraKeyframeMode::ThirdPerson)) {
-            accentColor = theme::kKeyframeThirdPerson;
-        } else {
-            accentColor = theme::kKeyframe;
-        }
-    }
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor = accentColor;
     headerOpts.badgeText   = cutBadge;
     headerOpts.badgeColor  = theme::kWarning;
     property::beginInspector(title, subtitle, headerOpts);
 
-    std::vector<std::pair<std::string, ImU32>> distPills;
-    if (freeCount > 0) {
-        distPills.emplace_back(
-            lensModeChipLabel(state::editing::model::CameraKeyframeMode::Interpolated) + " "
-                + std::to_string(freeCount),
-            theme::kKeyframe
-        );
+    if (mixedMode) {
+        std::vector<std::pair<std::string, ImU32>> distPills;
+        if (freeCount > 0) {
+            distPills.emplace_back(
+                lensModeChipLabel(state::editing::model::CameraKeyframeMode::Interpolated) + " "
+                    + std::to_string(freeCount),
+                theme::kKeyframe
+            );
+        }
+        if (firstPersonCount > 0) {
+            distPills.emplace_back(
+                lensModeChipLabel(state::editing::model::CameraKeyframeMode::FirstPerson) + " "
+                    + std::to_string(firstPersonCount),
+                theme::kKeyframeFirstPerson
+            );
+        }
+        if (thirdPersonCount > 0) {
+            distPills.emplace_back(
+                lensModeChipLabel(state::editing::model::CameraKeyframeMode::ThirdPerson) + " "
+                    + std::to_string(thirdPersonCount),
+                theme::kKeyframeThirdPerson
+            );
+        }
+        drawInlineStatusPills(distPills);
     }
-    if (firstPersonCount > 0) {
-        distPills.emplace_back(
-            lensModeChipLabel(state::editing::model::CameraKeyframeMode::FirstPerson) + " "
-                + std::to_string(firstPersonCount),
-            theme::kKeyframeFirstPerson
-        );
-    }
-    if (thirdPersonCount > 0) {
-        distPills.emplace_back(
-            lensModeChipLabel(state::editing::model::CameraKeyframeMode::ThirdPerson) + " "
-                + std::to_string(thirdPersonCount),
-            theme::kKeyframeThirdPerson
-        );
-    }
-    drawInlineStatusPills(distPills);
 
     std::string const     scopeAll = "playback.refactorEditor.details.scopeAll"_tr(selection.keyframeCount());
     property::CardOptions lensCardOpts{};
-    lensCardOpts.badgeText  = scopeAll.c_str();
-    lensCardOpts.badgeColor = theme::kAccent;
+    lensCardOpts.badgeText = scopeAll.c_str();
     if (property::beginCard(
             "##card-batch-lens",
             "playback.refactorEditor.details.cardBatchLens"_tr().c_str(),
@@ -1227,8 +1214,7 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
         std::string const scopeRatio =
             "playback.refactorEditor.details.scopeRatio"_tr(evaluatorCount, selection.keyframeCount());
         property::CardOptions curveCardOpts{};
-        curveCardOpts.badgeText  = scopeRatio.c_str();
-        curveCardOpts.badgeColor = theme::kAccent;
+        curveCardOpts.badgeText = scopeRatio.c_str();
         if (property::beginCard(
                 "##card-batch-curve",
                 "playback.refactorEditor.details.cardBatchCurve"_tr().c_str(),
@@ -1295,8 +1281,7 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
     if (anyInterpolated) {
         std::string const     scopeFree = "playback.refactorEditor.details.scopeFreeOnly"_tr(freeCount);
         property::CardOptions lookAtCardOpts{};
-        lookAtCardOpts.badgeText  = scopeFree.c_str();
-        lookAtCardOpts.badgeColor = theme::kKeyframe;
+        lookAtCardOpts.badgeText = scopeFree.c_str();
         if (property::beginCard(
                 "##card-batch-lookat",
                 "playback.refactorEditor.details.cardLookAt"_tr().c_str(),
@@ -1343,8 +1328,7 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
     if (anyThirdPerson) {
         std::string const     scope3P = "playback.refactorEditor.details.scopeThirdPersonOnly"_tr(thirdPersonCount);
         property::CardOptions thirdPersonCardOpts{};
-        thirdPersonCardOpts.badgeText  = scope3P.c_str();
-        thirdPersonCardOpts.badgeColor = theme::kKeyframeThirdPerson;
+        thirdPersonCardOpts.badgeText = scope3P.c_str();
         if (property::beginCard(
                 "##card-batch-3p",
                 "playback.refactorEditor.details.cardBatchThirdPerson"_tr().c_str(),
@@ -1382,9 +1366,7 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
             ctx.submitAction(std::move(action));
             ctx.selection.clear();
         }
-        ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", "playback.refactorEditor.details.multiKeyframeHint"_tr().c_str());
-        ImGui::PopTextWrapPos();
+        drawWrappedHint("playback.refactorEditor.details.multiKeyframeHint"_tr());
     }
     property::endDangerFooter();
     return true;
@@ -1505,7 +1487,6 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
     std::string const badgeText = keyframeShortModeLabel(key->second) + " · " + formatTick(originalTick) + " (#"
                                 + std::to_string(originalTick) + ")";
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = modeAccent;
     headerOpts.badgeText       = badgeText;
     headerOpts.badgeColor      = modeAccent;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(1);
@@ -1657,8 +1638,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
         std::string const lookAtBadge =
             key->second.lookAtEnabled ? "playback.refactorEditor.details.lookAtOverrideBadge"_tr() : std::string{};
         property::CardOptions transformOpts{};
-        transformOpts.badgeText  = lookAtBadge.empty() ? nullptr : lookAtBadge.c_str();
-        transformOpts.badgeColor = theme::kWarning;
+        transformOpts.badgeText = lookAtBadge.empty() ? nullptr : lookAtBadge.c_str();
         if (property::beginCard(
                 "##card-kf-transform",
                 "playback.refactorEditor.details.cardTransform"_tr().c_str(),
@@ -2048,7 +2028,6 @@ bool DetailsPanel::drawMarker(PanelContext const& ctx) {
     std::string const subtitle  = formatTick(marker->tick) + " (#" + std::to_string(marker->tick) + ")";
     std::string const badgeText = "playback.refactorEditor.details.marker"_tr();
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kWarning;
     headerOpts.badgeText       = badgeText;
     headerOpts.badgeColor      = theme::kWarning;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(1);

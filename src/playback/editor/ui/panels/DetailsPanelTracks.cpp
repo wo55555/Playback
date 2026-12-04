@@ -269,7 +269,6 @@ bool DetailsPanel::drawSpeedKeyframe(PanelContext const& ctx) {
     std::snprintf(speedBadge, sizeof(speedBadge), "%.2fx", static_cast<double>(displayedSpeed));
     std::string const                subtitle = formatTick(originalTick) + " (#" + std::to_string(originalTick) + ")";
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kSpeedFast;
     headerOpts.badgeText       = speedBadge;
     headerOpts.badgeColor      = speedAccentColor(displayedSpeed);
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(1);
@@ -505,7 +504,6 @@ bool DetailsPanel::drawSpeedTrack(PanelContext const& ctx) {
     }
     std::string const lockBadge = track.locked ? "playback.refactorEditor.details.locked"_tr() : std::string{};
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kSpeedFast;
     headerOpts.badgeText       = lockBadge;
     headerOpts.badgeColor      = theme::kWarning;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(2);
@@ -619,7 +617,6 @@ bool DetailsPanel::drawFreezeKeyframe(PanelContext const& ctx) {
     std::string const                stateText = key->second.frozen ? "playback.refactorEditor.freeze.frozenState"_tr()
                                                                     : "playback.refactorEditor.freeze.unfrozenState"_tr();
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kFreezeAccent;
     headerOpts.badgeText       = stateText;
     headerOpts.badgeColor      = key->second.frozen ? theme::kFreezeAccent : theme::kSuccess;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(1);
@@ -769,7 +766,6 @@ bool DetailsPanel::drawFreezeTrack(PanelContext const& ctx) {
         std::to_string(track.keysByTick.size()) + " " + "playback.refactorEditor.details.keyframesLabel"_tr();
     std::string const lockBadge = track.locked ? "playback.refactorEditor.details.locked"_tr() : std::string{};
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kFreezeAccent;
     headerOpts.badgeText       = lockBadge;
     headerOpts.badgeColor      = theme::kWarning;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(2);
@@ -887,7 +883,6 @@ bool DetailsPanel::drawTimelapseKeyframe(PanelContext const& ctx) {
     std::string const                subtitle  = formatTick(originalTick) + " (#" + std::to_string(originalTick) + ")";
     std::string const                badgeText = formatTick(key->second.outputTicks);
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kTimelapseAccent;
     headerOpts.badgeText       = badgeText;
     headerOpts.badgeColor      = theme::kTimelapseAccent;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(1);
@@ -1086,7 +1081,6 @@ bool DetailsPanel::drawTimelapseTrack(PanelContext const& ctx) {
         + "playback.refactorEditor.timelapse.validSegments"_tr() + " " + std::to_string(validCount);
     std::string const lockBadge = track.locked ? "playback.refactorEditor.details.locked"_tr() : std::string{};
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kTimelapseAccent;
     headerOpts.badgeText       = lockBadge;
     headerOpts.badgeColor      = theme::kWarning;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(2);
@@ -1214,15 +1208,13 @@ bool DetailsPanel::drawTimeOfDayKeyframes(PanelContext const& ctx) {
         std::to_string(validTicks.size()) + " " + "playback.refactorEditor.details.keyframesLabel"_tr();
     std::string const                countBadge = std::to_string(validTicks.size());
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor = theme::kTimeOfDayAccent;
     headerOpts.badgeText   = countBadge;
     headerOpts.badgeColor  = theme::kTimeOfDayAccent;
     property::beginInspector("playback.refactorEditor.timeOfDay.keyframesTitle"_tr(), subtitle, headerOpts);
 
     std::string const     scopeText = "playback.refactorEditor.details.scopeAll"_tr(validTicks.size());
     property::CardOptions curveOpts{};
-    curveOpts.badgeText  = scopeText.c_str();
-    curveOpts.badgeColor = theme::kTimeOfDayAccent;
+    curveOpts.badgeText = scopeText.c_str();
     if (property::beginCard(
             "##card-tod-batch-curve",
             "playback.refactorEditor.details.cardBatchCurve"_tr().c_str(),
@@ -1331,7 +1323,6 @@ bool DetailsPanel::drawTimeOfDayKeyframe(PanelContext const& ctx) {
     std::string const subtitle           = formatTick(originalTick) + " (#" + std::to_string(originalTick) + ")";
     std::string const clockText          = formatMinecraftClock(displayedTimeOfDay);
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kTimeOfDayAccent;
     headerOpts.badgeText       = clockText;
     headerOpts.badgeColor      = theme::kTimeOfDayAccent;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(1);
@@ -1555,7 +1546,6 @@ bool DetailsPanel::drawTimeOfDayTrack(PanelContext const& ctx) {
         std::to_string(track.keysByTick.size()) + " " + "playback.refactorEditor.details.keyframesLabel"_tr();
     std::string const lockBadge = track.locked ? "playback.refactorEditor.details.locked"_tr() : std::string{};
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kTimeOfDayAccent;
     headerOpts.badgeText       = lockBadge;
     headerOpts.badgeColor      = theme::kWarning;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(2);
@@ -1677,15 +1667,13 @@ bool DetailsPanel::drawWeatherKeyframes(PanelContext const& ctx) {
         std::to_string(validTicks.size()) + " " + "playback.refactorEditor.details.keyframesLabel"_tr();
     std::string const                countBadge = std::to_string(validTicks.size());
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor = theme::kAccent;
     headerOpts.badgeText   = countBadge;
     headerOpts.badgeColor  = theme::kAccent;
     property::beginInspector("playback.refactorEditor.weather.keyframesTitle"_tr(), subtitle, headerOpts);
 
     std::string const     scopeText = "playback.refactorEditor.details.scopeAll"_tr(validTicks.size());
     property::CardOptions cardOpts{};
-    cardOpts.badgeText  = scopeText.c_str();
-    cardOpts.badgeColor = theme::kAccent;
+    cardOpts.badgeText = scopeText.c_str();
     if (property::beginCard(
             "##card-weather-batch",
             "playback.refactorEditor.details.cardParameters"_tr().c_str(),
@@ -1743,7 +1731,6 @@ bool DetailsPanel::drawWeatherKeyframe(PanelContext const& ctx) {
     std::string const                subtitle = formatTick(originalTick) + " (#" + std::to_string(originalTick) + ")";
     std::string const                modeText = weatherModeLabel(key->second.weather);
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kAccent;
     headerOpts.badgeText       = modeText;
     headerOpts.badgeColor      = theme::kAccent;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(1);
@@ -1834,7 +1821,6 @@ bool DetailsPanel::drawWeatherTrack(PanelContext const& ctx) {
         std::to_string(track.keysByTick.size()) + " " + "playback.refactorEditor.details.keyframesLabel"_tr();
     std::string const lockBadge = track.locked ? "playback.refactorEditor.details.locked"_tr() : std::string{};
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kAccent;
     headerOpts.badgeText       = lockBadge;
     headerOpts.badgeColor      = theme::kWarning;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(2);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DetailsPanel.h"
+#include "InspectorCards.h"
 
 #include "playback/core/i18n/I18n.h"
 #include "playback/editor/ui/EditorTheme.h"
@@ -39,10 +40,6 @@ bool vectorInput2(char const* id, float (&values)[2], std::array<char const*, 2>
 
 void drawSeekHeaderSlot(PanelContext const& ctx, int tick);
 
-void drawWrappedHint(std::string const& text);
-
-void drawNoticeLine(std::string const& text, ImU32 color, char const* icon = nullptr);
-
 void drawLockedHint();
 
 template <typename DrawInputFn>
@@ -71,13 +68,14 @@ void drawPresetChips(
     FormatLabelFn&&    formatLabel,
     IsActiveFn&&       isActive,
     AccentFn&&         accentFor,
-    OnSelectFn&&       onSelect
+    OnSelectFn&&       onSelect,
+    bool               wrapRows = false
 ) {
     if (presets.empty()) return;
     float const  scale    = metrics::scale();
     size_t const count    = presets.size();
     float const  spacing  = 3.0f * scale;
-    float const  availW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    float        availW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     float const  totalGap = spacing * static_cast<float>(count - 1);
     float const  chipH    = std::round(ImGui::GetFontSize() + 8.0f * scale);
 
@@ -94,17 +92,47 @@ void drawPresetChips(
     float const extra   = std::max(0.0f, usableW - sumTextW) / static_cast<float>(count);
     float const shrink  = (sumTextW > usableW && sumTextW > 1.0f) ? (usableW / sumTextW) : 1.0f;
 
+    // Wrapped rows keep each label at its natural width plus padding and stretch every row to the inner edge.
+    std::vector<float> widths(count);
+    std::vector<bool>  rowStart(count);
+    if (wrapRows) {
+        float const padX  = 8.0f * scale;
+        float const inner = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
+        float const rowR  = std::min(ImGui::GetCursorScreenPos().x + availW, inner);
+        availW            = std::max(1.0f, rowR - ImGui::GetCursorScreenPos().x);
+        size_t first      = 0;
+        while (first < count) {
+            size_t last = first;
+            float  used = textWidths[first] + padX * 2.0f;
+            while (last + 1 < count && used + spacing + textWidths[last + 1] + padX * 2.0f <= availW) {
+                ++last;
+                used += spacing + textWidths[last] + padX * 2.0f;
+            }
+            float const rowExtra = std::max(0.0f, availW - used) / static_cast<float>(last - first + 1);
+            float       x        = rowR - availW;
+            for (size_t i = first; i <= last; ++i) {
+                float const right = i == last ? rowR : std::round(x + textWidths[i] + padX * 2.0f + rowExtra);
+                widths[i]         = std::max(1.0f, right - x);
+                x                 = right + spacing;
+            }
+            rowStart[first] = true;
+            first           = last + 1;
+        }
+    }
+
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing, spacing});
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kButtonRounding * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0.0f, 0.0f});
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
     for (size_t i = 0; i < count; ++i) {
-        if (i > 0) ImGui::SameLine();
+        if (i > 0 && !(wrapRows && rowStart[i])) ImGui::SameLine();
         auto const& preset       = presets[i];
         bool const  active       = isActive(preset);
         ImU32 const presetAccent = accentFor(preset);
         float const targetW      = textWidths[i] * shrink + extra;
-        float const w = (i == count - 1) ? std::max(1.0f, ImGui::GetContentRegionAvail().x) : std::round(targetW);
+        float const w            = wrapRows         ? widths[i]
+                                 : (i == count - 1) ? std::max(1.0f, ImGui::GetContentRegionAvail().x)
+                                                    : std::round(targetW);
         if (active) {
             ImGui::PushStyleColor(ImGuiCol_Button, theme::withAlpha(presetAccent, 0x44));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::withAlpha(presetAccent, 0x5c));
@@ -162,7 +190,8 @@ void drawWeatherModeChips(
     char const*                                           idPrefix,
     std::optional<state::editing::model::WeatherOverride> activeMode,
     SubmitWeatherFn&&                                     onSelect,
-    ImU32                                                 accent = theme::kAccent
+    ImU32                                                 accent  = theme::kAccent,
+    int                                                   columns = 0
 ) {
     using Mode = state::editing::model::WeatherOverride;
     static constexpr std::array kWeatherModes{
@@ -176,7 +205,7 @@ void drawWeatherModeChips(
     float const scale  = metrics::scale();
     float const gap    = 4.0f * scale;
     float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    int const   cols   = availW >= 200.0f * scale ? 3 : 2;
+    int const   cols   = columns > 0 ? columns : (availW >= 200.0f * scale ? 3 : 2);
     float const cellW  = std::max(1.0f, (availW - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols));
     ImGui::PushID(idPrefix);
     for (int i = 0; i < static_cast<int>(kWeatherModes.size()); ++i) {

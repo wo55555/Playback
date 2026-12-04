@@ -19,6 +19,7 @@
 #include "playback/editor/ui/menus/EditorMenuBar.h"
 #include "playback/editor/ui/modes/ModeManager.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -57,6 +58,8 @@ public:
     [[nodiscard]] bool isCameraPathVisible() const override { return mCameraPathVisible; }
     bool               deleteSelection() override;
     bool               addKeyframeAtPlayhead() override;
+    bool                       addCameraKeyframeAtPlayhead() override;
+    [[nodiscard]] std::string  addCameraKeyframeBlockedReason() override;
     bool               selectAllKeyframes() override;
     bool               copySelection() override;
     bool               pasteAtPlayhead() override;
@@ -70,21 +73,26 @@ public:
     void                       setTimelineTool(TimelineTool tool) override { mTimelinePanel.setTool(tool); }
     bool                       selectCameraByIndex(std::size_t index);
 
-    [[nodiscard]] bool  isInfoOverlayVisible() const override { return mViewportPanel.isInfoOverlayVisible(); }
-    void                      setInfoOverlayVisible(bool visible) override;
-    [[nodiscard]] bool  isAutoPreviewEnabled() const override { return mViewportPanel.isAutoPreviewEnabled(); }
-    void                      setAutoPreviewEnabled(bool enabled) override;
-    [[nodiscard]] bool  isSnapEnabled() const override { return mTimelinePanel.isSnapEnabled(); }
-    void                      setSnapEnabled(bool enabled) override;
+    [[nodiscard]] bool             isInfoOverlayVisible() const override { return mViewportPanel.isInfoOverlayVisible(); }
+    void                           setInfoOverlayVisible(bool visible) override;
+    [[nodiscard]] bool             isAutoPreviewEnabled() const override { return mViewportPanel.isAutoPreviewEnabled(); }
+    void                           setAutoPreviewEnabled(bool enabled) override;
+    [[nodiscard]] guides::GuideSet compositionGuides() const override { return mViewportPanel.compositionGuides(); }
+    void                           setCompositionGuides(guides::GuideSet set) override;
+    [[nodiscard]] bool             isSnapEnabled() const override { return mTimelinePanel.isSnapEnabled(); }
+    void                           setSnapEnabled(bool enabled) override;
     [[nodiscard]] float videoAspectRatio() const override { return mVideoAspectRatio; }
     void                setVideoAspectRatio(float ratio) override;
     void                openExportDialog() override;
     void                      openExportSingleClip(std::string const& clipId) override;
     void                      openExportScene(std::string const& sceneId) override;
-    [[nodiscard]] int         exportStartTick() const override;
-    [[nodiscard]] int         exportEndTick() const override;
-    [[nodiscard]] int         exportFps() const override { return mMenuBar.exportFps(); }
-    void                      setExportRange(int inTick, int outTick) override;
+    [[nodiscard]] int                               exportStartTick() const override;
+    [[nodiscard]] int                               exportEndTick() const override;
+    [[nodiscard]] int                               exportFps() const override { return mDetailsPanel.exportPage().fps(); }
+    [[nodiscard]] exporting::ExportReadiness const& exportReadiness() const override {
+        return mDetailsPanel.exportPage().readiness();
+    }
+    void                                            setExportRange(int inTick, int outTick) override;
     void                      markExportPoint(bool isIn) override;
     void                      clearExportRange() override;
     [[nodiscard]] UiScaleTier uiScaleTier() const override { return mUiScaleTier; }
@@ -121,6 +129,15 @@ public:
     void focusTimelapseKeyframe(int tick) override;
     void focusTimeOfDayKeyframe(int tick) override;
     void focusWeatherKeyframe(int tick) override;
+    [[nodiscard]] std::optional<std::array<int, 3>> pickBlock(
+        state::editing::model::Vec3 const& origin,
+        state::editing::model::Vec3 const& direction,
+        float                              maxDistance
+    ) const override;
+
+    using BlockPickerFn = std::function<
+        std::optional<std::array<int, 3>>(state::editing::model::Vec3 const&, state::editing::model::Vec3 const&, float)>;
+    void setBlockPicker(BlockPickerFn fn) { mBlockPicker = std::move(fn); }
 
     void                      setGameTexture(ImTextureID texture) { mViewportPanel.setGameTexture(texture); }
     [[nodiscard]] ImTextureID gameTexture() const { return mViewportPanel.gameTexture(); }
@@ -135,6 +152,8 @@ public:
     [[nodiscard]] bool thirdPersonOrbitModeActive() const { return mThirdPersonOrbitModeActive; }
 
 private:
+    // Presets the inspector export page and shows it; false when an export cannot start now.
+    bool prepareExportPage();
     ReplayEditor() = default;
 
     [[nodiscard]] PanelContext frameContext();
@@ -176,6 +195,7 @@ private:
     std::optional<ports::InputMode> mSimulatedInputMode{};
     bool                            mInspectorDrawerOpen{false};
     bool                            mCompactTimelineExpanded{false};
+    BlockPickerFn                   mBlockPicker;
 
     struct TimelineViewPreferences {
         float zoomScale{1.0f};

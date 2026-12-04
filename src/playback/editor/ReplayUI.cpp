@@ -39,6 +39,7 @@ bool hookReplayUI(bool enable) {
         record::Recorder::getInstance().setThumbnailCaptureProvider(nullptr);
         if (gController) gController->setRendererAvailable(false);
         ui::ReplayEditor::getInstance().shutdown();
+        ui::ReplayEditor::getInstance().setBlockPicker({});
         editor::graphics::overlayRenderer().setContext(nullptr);
         if (gController) gController->reset();
         if (gContext) gContext->reset();
@@ -58,6 +59,13 @@ bool hookReplayUI(bool enable) {
         editor::graphics::setReplayUIActive(true);
 
         ui::ReplayEditor::getInstance().initialize();
+        ui::ReplayEditor::getInstance().setBlockPicker(
+            [](state::editing::model::Vec3 const& origin,
+               state::editing::model::Vec3 const& direction,
+               float                              maxDistance) {
+                return replay::ReplaySession::getInstance().pickBlock(origin, direction, maxDistance);
+            }
+        );
 
         // Install early because the renderer-init callback is not guaranteed during enable().
         if (!hookReplayUIRendererInit(true)) {
@@ -105,6 +113,7 @@ bool hookReplayUI(bool enable) {
     }
 
     ui::ReplayEditor::getInstance().shutdown();
+    ui::ReplayEditor::getInstance().setBlockPicker({});
     editor::graphics::overlayRenderer().setContext(nullptr);
     if (gController) gController->reset();
     if (gContext) gContext->reset();

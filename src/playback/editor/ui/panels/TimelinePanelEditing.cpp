@@ -481,154 +481,56 @@ bool TimelinePanel::addKeyframeAtPlayhead(PanelContext const& ctx) {
     return true;
 }
 
-// Resolves a target track so the shortcut works without a prior selection.
-std::string TimelinePanel::resolveKeyframeTargetCamera(PanelContext const& ctx) const {
-    if (!ctx.state.project) return {};
-    return state::editing::ClipOps::resolveKeyframeTargetCamera(*ctx.state.project, ctx.selection);
-}
-
-bool TimelinePanel::canAddKeyframeAtPlayhead(PanelContext const& ctx) const {
-    if (exporting::isExportActive(ctx.state.exportStatus.state)) return false;
-    auto const project = ctx.state.project;
-    if (!project) return false;
+bool TimelinePanel::addCameraKeyframeAtPlayhead(PanelContext const& ctx) {
+    if (!addCameraKeyframeBlockedReason(ctx).empty()) return false;
     int const tick = std::clamp(
         mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
         0,
         std::max(0, ctx.state.totalTicks)
     );
-    if (ctx.selection.isSpeedTrackSelected() || ctx.selection.selectedSpeedKeyframe().has_value()) {
-        return !project->speedTrack.locked && !project->speedTrack.keysByTick.contains(tick);
+    auto         target = state::editing::ClipOps::resolveCameraKeyframeTarget(*ctx.state.project, ctx.selection, tick);
+    EditorAction action{EditorActionType::AddCameraKeyframe};
+    action.id   = target.cameraId;
+    action.tick = tick;
+    if (ctx.commands.shortcutKeyframeLensMode() == ShortcutKeyframeLensMode::FreeCamera) {
+        action.value = true;
+        action.kind  = static_cast<int>(state::editing::model::CameraKeyframeMode::Interpolated);
     }
-    if (ctx.selection.isFreezeTrackSelected() || ctx.selection.selectedFreezeKeyframe().has_value()) {
-        return !project->freezeTrack.locked && !project->freezeTrack.keysByTick.contains(tick);
-    }
-    if (ctx.selection.isTimelapseTrackSelected() || ctx.selection.selectedTimelapseKeyframe().has_value()) {
-        return !project->timelapseTrack.locked && !project->timelapseTrack.keysByTick.contains(tick);
-    }
-    if (ctx.selection.isTimeOfDayTrackSelected() || !ctx.selection.selectedTimeOfDayKeyframes().empty()) {
-        return !project->timeOfDayTrack.locked && !project->timeOfDayTrack.keysByTick.contains(tick);
-    }
-    if (ctx.selection.isWeatherTrackSelected() || !ctx.selection.selectedWeatherKeyframes().empty()) {
-        return !project->weatherTrack.locked && !project->weatherTrack.keysByTick.contains(tick);
-    }
-    return !resolveKeyframeTargetCamera(ctx).empty();
+    ctx.submitAction(std::move(action));
+    queueCameraKeyframeSelection(std::move(target.cameraId), tick);
+    ctx.commands.showSelectionInspector();
+    return true;
 }
 
-bool TimelinePanel::canDeleteSelection(PanelContext const& ctx) const {
-    if (exporting::isExportActive(ctx.state.exportStatus.state) || !ctx.selection.hasSelection()) return false;
+std::string TimelinePanel::addCameraKeyframeBlockedReason(PanelContext const& ctx) const {
+    if (exporting::isExportActive(ctx.state.exportStatus.state)) {
+        return "playback.refactorEditor.timeline.whyExporting"_tr();
+    }
     auto const project = ctx.state.project;
-    if (!project) return false;
+    if (!project) return "playback.refactorEditor.timeline.whyNoProject"_tr();
+    int const tick = std::clamp(
+        mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
+        0,
+        std::max(0, ctx.state.totalTicks)
+    );
+    using state::editing::ClipOps::CameraKeyframeBlock;
+    switch (state::editing::ClipOps::resolveCameraKeyframeTarget(*project, ctx.selection, tick).block) {
+    case CameraKeyframeBlock::None:
+        return {};
+    case CameraKeyframeBlock::SelectedCameraLocked:
+        return "playback.refactorEditor.timeline.whyTrackLocked"_tr();
+    case CameraKeyframeBlock::KeyframeExists:
+        return "playback.refactorEditor.timeline.whyKeyframeExists"_tr();
+    case CameraKeyframeBlock::NoCamera:
+        break;
+    }
+    return "playback.refactorEditor.timeline.whyNoKeyframeCamera"_tr();
+}
 
-    auto const hasDeletableCameraKeyframe = [&]() {
-        for (auto const& key : ctx.selection.keyframes()) {
-            auto const cam = std::ranges::find(project->cameras, key.trackId, &state::editing::model::CameraEntity::id);
-            if (cam == project->cameras.end() || cam->locked) continue;
-            if (cam->keysByTick.contains(key.tick)) return true;
-        }
-        return false;
-    };
-
-    auto const hasHealableClipCut = [&]() {
-        if (project->totalTicks <= 0) return false;
-        for (auto const& cut : ctx.selection.clipCuts()) {
-            auto const cam =
-                std::ranges::find(project->cameras, cut.cameraId, &state::editing::model::CameraEntity::id);
-            if (cam == project->cameras.end() || cam->locked) continue;
-            if (cut.isGap()) {
-                int const gIn  = std::clamp(cut.startTick, 0, project->totalTicks);
-                int const gOut = std::clamp(cut.endTick, 0, project->totalTicks);
-                if (gOut <= gIn) continue;
-                bool const overlaps =
-                    std::ranges::any_of(cam->clips, [&](auto const& c) { return c.inTick < gOut && c.outTick > gIn; });
-                if (!overlaps) return true;
-            } else if (cut.isSeam()) {
-                std::optional<size_t> leftIdx;
-                std::optional<size_t> rightIdx;
-                for (size_t i = 0; i < cam->clips.size(); ++i) {
-                    auto const& c = cam->clips[i];
-                    if (c.inTick >= c.outTick) continue;
-                    if (c.outTick == cut.startTick) leftIdx = i;
-                    if (c.inTick == cut.startTick) rightIdx = i;
-                }
-                if (leftIdx && rightIdx && *leftIdx != *rightIdx && !cam->clips[*leftIdx].locked
-                    && !cam->clips[*rightIdx].locked) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    };
-
-    if (ctx.selection.clipCutCount() > 0) {
-        return hasHealableClipCut() || (ctx.selection.keyframeCount() > 0 && hasDeletableCameraKeyframe());
-    }
-    if (ctx.selection.keyframeCount() > 1) {
-        return hasDeletableCameraKeyframe();
-    }
-    if (auto const* selectedMarker = ctx.selection.getAs<state::editing::model::SelectedMarker>()) {
-        return std::ranges::any_of(project->markers, [&](auto const& marker) {
-            return marker.id == selectedMarker->markerId;
-        });
-    }
-    if (auto const* selectedClip = ctx.selection.getAs<state::editing::model::SelectedClip>()) {
-        auto const hit = state::editing::ClipOps::findClipWithCamera(*project, selectedClip->clipId);
-        return hit && !hit.camera->locked && !hit.clip->locked;
-    }
-    if (auto const* selectedCamera = ctx.selection.getAs<state::editing::model::SelectedCamera>()) {
-        if (project->cameras.size() <= 1) return false;
-        auto const cam =
-            std::ranges::find(project->cameras, selectedCamera->cameraId, &state::editing::model::CameraEntity::id);
-        return cam != project->cameras.end() && !cam->locked;
-    }
-    if (auto const* selectedKeyframe = ctx.selection.getAs<state::editing::model::SelectedKeyframe>()) {
-        auto const cam =
-            std::ranges::find(project->cameras, selectedKeyframe->trackId, &state::editing::model::CameraEntity::id);
-        int const tick = std::clamp(selectedKeyframe->tick, 0, std::max(0, ctx.state.totalTicks));
-        return cam != project->cameras.end() && !cam->locked && cam->keysByTick.contains(tick);
-    }
-    if (ctx.selection.isSpeedTrackSelected()) {
-        return project->speedTrack.isVisible() && !project->speedTrack.locked;
-    }
-    if (auto const speedTick = ctx.selection.selectedSpeedKeyframe()) {
-        return !project->speedTrack.locked && project->speedTrack.keysByTick.contains(*speedTick);
-    }
-    if (ctx.selection.isFreezeTrackSelected()) {
-        return project->freezeTrack.isVisible() && !project->freezeTrack.locked;
-    }
-    if (auto const freezeTick = ctx.selection.selectedFreezeKeyframe()) {
-        return !project->freezeTrack.locked && project->freezeTrack.keysByTick.contains(*freezeTick);
-    }
-    if (ctx.selection.isTimelapseTrackSelected()) {
-        return project->timelapseTrack.isVisible() && !project->timelapseTrack.locked;
-    }
-    if (auto const timelapseTick = ctx.selection.selectedTimelapseKeyframe()) {
-        return !project->timelapseTrack.locked && project->timelapseTrack.keysByTick.contains(*timelapseTick);
-    }
-    if (ctx.selection.isTimeOfDayTrackSelected()) {
-        return project->timeOfDayTrack.isVisible() && !project->timeOfDayTrack.locked;
-    }
-    if (auto const todTicks = ctx.selection.selectedTimeOfDayKeyframes(); !todTicks.empty()) {
-        return !project->timeOfDayTrack.locked && std::ranges::any_of(todTicks, [&](int tick) {
-            return project->timeOfDayTrack.keysByTick.contains(tick);
-        });
-    }
-    if (ctx.selection.isWeatherTrackSelected()) {
-        return project->weatherTrack.isVisible() && !project->weatherTrack.locked;
-    }
-    if (auto const weatherTicks = ctx.selection.selectedWeatherKeyframes(); !weatherTicks.empty()) {
-        return !project->weatherTrack.locked && std::ranges::any_of(weatherTicks, [&](int tick) {
-            return project->weatherTrack.keysByTick.contains(tick);
-        });
-    }
-    if (auto const audioClip = ctx.selection.selectedAudioClip()) {
-        auto const* track = state::editing::ClipOps::findAudioTrack(*project, audioClip->trackId);
-        return track && !track->locked && state::editing::ClipOps::findAudioClip(*track, audioClip->clipId) != nullptr;
-    }
-    if (auto const audioTrackId = ctx.selection.selectedAudioTrackId()) {
-        auto const* track = state::editing::ClipOps::findAudioTrack(*project, *audioTrackId);
-        return track && !track->locked;
-    }
-    return false;
+// Resolves a target track so the shortcut works without a prior selection.
+std::string TimelinePanel::resolveKeyframeTargetCamera(PanelContext const& ctx) const {
+    if (!ctx.state.project) return {};
+    return state::editing::ClipOps::resolveKeyframeTargetCamera(*ctx.state.project, ctx.selection);
 }
 
 bool TimelinePanel::deleteSelection(PanelContext const& ctx) {

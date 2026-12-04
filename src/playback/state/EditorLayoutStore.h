@@ -22,6 +22,9 @@ struct EditorLayoutPreferences {
     bool                                           cameraPathVisible{true};
     bool                                           infoOverlayVisible{true};
     bool                                           autoPreviewEnabled{true};
+    bool                                           compositionGuidesThirds{false};
+    bool                                           compositionGuidesCentre{false};
+    bool                                           compositionGuidesSafe{false};
     bool                                           snapEnabled{true};
     std::string                                    uiScaleTierName{"auto"};
     core::ui::LayoutPreference                     layoutPreference{core::ui::LayoutPreference::Auto};

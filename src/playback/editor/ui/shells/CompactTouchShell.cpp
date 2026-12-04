@@ -394,12 +394,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         bool const canExport = ctx.state.capabilities.videoExport && ctx.state.totalTicks > 0
                             && !exporting::isExportActive(ctx.state.exportStatus.state);
 
+        bool const exportActiveChip = drawerOpen && editor.mDetailsPanel.page() == InspectorPage::Export;
         ImGui::SetCursorPos({rightStartX, btnY});
         if (touchActionButton(
                 "##compact-export",
                 exportLabel.c_str(),
                 {exportW, btnH},
-                false,
+                exportActiveChip,
                 canExport,
                 scale,
                 ICON_EXPORT
@@ -783,13 +784,19 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImVec4 drawerBg = ImGui::ColorConvertU32ToFloat4(theme::kBgPanel);
         drawerBg.w      = 0.92f;
         ImGui::PushStyleColor(ImGuiCol_WindowBg, drawerBg);
-        ImGui::SetNextWindowPos({safe.minX + safe.width - drawerWidth, drawerTop});
+        float const drawerX = safe.minX + safe.width - drawerWidth;
+        ImGui::SetNextWindowPos({drawerX, drawerTop});
         ImGui::SetNextWindowSize({drawerWidth, drawerH});
         ImGui::Begin(
             "##CompactDetailsDrawer",
             nullptr,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove
                 | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | inputBlock
+        );
+        editor.mDetailsPanel.exportPage().setPreviewArea(
+            {safe.minX, safe.minY + topBarHeight},
+            {safe.minX + safe.width, safe.minY + topBarHeight + viewportHeight},
+            drawerX
         );
         editor.mDetailsPanel.draw(ctx);
         ImGui::End();

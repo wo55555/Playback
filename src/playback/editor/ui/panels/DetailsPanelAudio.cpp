@@ -146,7 +146,6 @@ bool DetailsPanel::drawAudioTrack(PanelContext const& ctx) {
                                                    ? "playback.refactorEditor.details.locked"_tr()
                                                    : (track->muted ? "playback.refactorEditor.audio.muted"_tr() : std::string{});
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kAudioAccent;
     headerOpts.badgeText       = badgeText;
     headerOpts.badgeColor      = track->locked ? theme::kWarning : theme::kAudioAccent;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(2);
@@ -383,7 +382,6 @@ bool DetailsPanel::drawAudioClip(PanelContext const& ctx) {
                                     ? "playback.refactorEditor.details.locked"_tr()
                                     : (clip->muted ? "playback.refactorEditor.audio.muted"_tr() : std::string{});
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.accentColor     = theme::kAudioAccent;
     headerOpts.badgeText       = badgeText;
     headerOpts.badgeColor      = track->locked ? theme::kWarning : theme::kAudioAccent;
     headerOpts.rightSlotWidth  = property::inspectorHeaderIconSlotWidth(1);

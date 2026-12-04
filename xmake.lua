@@ -343,6 +343,7 @@ local playback_core_files = {
     "src/playback/exporting/ExportPresets.cpp",
     "src/playback/exporting/ExportSummary.cpp",
     "src/playback/exporting/UserExportPresets.cpp",
+    "src/playback/editor/ui/panels/StatusBarText.cpp",
 }
 
 local function add_core_header_deps(target, project)
@@ -522,12 +523,18 @@ target("editor-unit-tests")
         "tests/core/CorePlatformHostTests.cpp",
         "tests/core/CoreProfileTests.cpp",
         "tests/editor/CompatP2Tests.cpp",
+        "tests/editor/CompositionGuideTests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
+        "tests/editor/EntityMenuTests.cpp",
         "tests/editor/ExportEncoderTests.cpp",
+        "tests/editor/ExportPageModelTests.cpp",
         "tests/editor/ExportPauseTests.cpp",
         "tests/editor/ExportPresetTests.cpp",
         "tests/editor/SceneVisibilityTests.cpp",
+        "tests/editor/StatusBarTextTests.cpp",
+        "tests/editor/TextWrapTests.cpp",
         "tests/editor/TimeOfDayTests.cpp",
+        "tests/editor/TimelineToolbarLayoutTests.cpp",
         "tests/editor/TransparentExportTests.cpp"
     )
     if is_plat("windows") then

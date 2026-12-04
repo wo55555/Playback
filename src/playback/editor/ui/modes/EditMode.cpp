@@ -6,6 +6,9 @@ namespace playback::editor::ui {
 
 void EditMode::draw(PanelContext const& ctx) {
     auto& editor = ReplayEditor::getInstance();
+    // The status bar shows the export readiness on every page, so it is kept current here.
+    if (!exporting::isExportActive(ctx.state.exportStatus.state))
+        editor.mDetailsPanel.exportPage().updateReadiness(ctx);
     if (ctx.tokens.layoutProfile == core::ui::LayoutProfile::CompactTouch) {
         mCompactTouchShell.draw(editor, ctx);
     } else {

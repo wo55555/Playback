@@ -6,6 +6,7 @@
 
 #include "imgui.h"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -32,8 +33,14 @@ struct PlayheadBadgeMetrics {
     float       badgeH{};
     float       fontSize{};
     ImVec2      textSize{};
+    float       markerW{};
+    float       markerGap{};
     std::string text;
 };
+
+[[nodiscard]] inline bool hasMarkerAt(auto const& project, int tick) {
+    return project && std::ranges::any_of(project->markers, [tick](auto const& marker) { return marker.tick == tick; });
+}
 
 [[nodiscard]] PlayheadBadgeMetrics computePlayheadBadge(
     float                canvasLeft,
@@ -41,7 +48,8 @@ struct PlayheadBadgeMetrics {
     float                rulerTop,
     float                headerHeight,
     TimelineScale const& scale,
-    int                  displayTick
+    int                  displayTick,
+    bool                 markerHere
 );
 
 [[nodiscard]] bool contains(ImVec2 const& minimum, ImVec2 const& maximum, ImVec2 const& point);

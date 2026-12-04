@@ -116,6 +116,11 @@ nlohmann::ordered_json buildLayoutPreferencesJson(EditorLayoutPreferences const&
         {"volume",            audio::preview::volume()             },
         {"silentWhilePaused", audio::preview::isSilentWhilePaused()}
     };
+    nlohmann::ordered_json compositionGuides{
+        {"thirds", prefs.compositionGuidesThirds},
+        {"centre", prefs.compositionGuidesCentre},
+        {"safe",   prefs.compositionGuidesSafe  }
+    };
 
     return nlohmann::ordered_json{
         {"detailsWidthRatio",           prefs.detailsWidthRatio                                                      },
@@ -124,6 +129,7 @@ nlohmann::ordered_json buildLayoutPreferencesJson(EditorLayoutPreferences const&
         {"showCameraPath",              prefs.cameraPathVisible                                                      },
         {"infoOverlay",                 prefs.infoOverlayVisible                                                     },
         {"autoPreview",                 prefs.autoPreviewEnabled                                                     },
+        {"compositionGuides",           std::move(compositionGuides)                                                 },
         {"snap",                        prefs.snapEnabled                                                            },
         {"uiScale",                     prefs.uiScaleTierName                                                        },
         {"layoutPreference",            std::string(core::ui::layoutPreferenceName(prefs.layoutPreference))          },
@@ -197,6 +203,12 @@ EditorLayoutPreferences loadEditorLayoutPreferences() {
     prefs.infoOverlayVisible = readBool(config, "infoOverlay", prefs.infoOverlayVisible);
     prefs.autoPreviewEnabled = readBool(config, "autoPreview", prefs.autoPreviewEnabled);
     prefs.snapEnabled        = readBool(config, "snap", prefs.snapEnabled);
+    auto const guides        = config.find("compositionGuides");
+    if (guides != config.end() && guides->is_object()) {
+        prefs.compositionGuidesThirds = readBool(*guides, "thirds", false);
+        prefs.compositionGuidesCentre = readBool(*guides, "centre", false);
+        prefs.compositionGuidesSafe   = readBool(*guides, "safe", false);
+    }
 
     auto const uiScale = config.find("uiScale");
     if (uiScale != config.end() && uiScale->is_string()) {

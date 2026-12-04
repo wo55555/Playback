@@ -68,7 +68,11 @@ struct ViewportEntityView {
     float       y{};
     float       z{};
     float       height{};
+    float       distance{};
     bool        recorder{};
+    bool        player{};
+    bool        mob{};
+    uint8_t     filter{};
 };
 
 struct EditorState {

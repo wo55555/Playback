@@ -11,12 +11,6 @@
 
 namespace playback::editor::ui {
 
-struct PickedEntitySummary {
-    std::string choice;
-    std::string label;
-    bool        recorder{};
-};
-
 class ViewportPanel {
 public:
     void               draw(PanelContext const& ctx, bool maximized = false);
@@ -32,14 +26,18 @@ public:
     void               setInfoOverlayVisible(bool visible) { mInfoOverlayVisible = visible; }
     [[nodiscard]] bool isAutoPreviewEnabled() const { return mAutoPreview; }
     void               setAutoPreviewEnabled(bool enabled) { mAutoPreview = enabled; }
+    [[nodiscard]] guides::GuideSet compositionGuides() const { return mGuides; }
+    void                           setCompositionGuides(guides::GuideSet set) { mGuides = set; }
 
 private:
     void drawToolbar(PanelContext const& ctx);
+    void drawCompositionGuides(ImDrawList* drawList) const;
     void drawInfoOverlay(PanelContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const;
     void drawFloatingTransport(PanelContext const& ctx, ImVec2 const& sceneMin, ImVec2 const& sceneMax);
     // Nearest entity whose projected box covers the mouse in the last rendered view.
-    [[nodiscard]] std::optional<PickedEntitySummary>
+    [[nodiscard]] std::optional<state::ViewportEntityView>
          pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const;
+    void pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse);
     void drawEntityPickMenu(PanelContext const& ctx);
 
     ImTextureID       mGameTexture{};
@@ -49,8 +47,12 @@ private:
     CameraPathOverlay mCameraPath;
     bool              mInfoOverlayVisible{true};
     bool              mAutoPreview{true};
+    guides::GuideSet  mGuides{};
     // Entity under the cursor when the viewport was right-clicked; the menu acts on it.
-    std::optional<PickedEntitySummary> mPickedEntity;
+    std::optional<state::ViewportEntityView> mPickedEntity;
+    // Empty-space menu: the block under the cursor, else the rendered camera position, as command-ready text.
+    std::string mPickedCoords;
+    bool        mPickedCoordsIsBlock{};
 };
 
 } // namespace playback::editor::ui

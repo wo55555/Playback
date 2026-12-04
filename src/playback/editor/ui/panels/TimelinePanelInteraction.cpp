@@ -1,6 +1,7 @@
 #include "TimelinePanel.h"
 #include "TimelinePanelInternal.h"
 
+#include "playback/core/i18n/I18n.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/TimelineScale.h"
 #include "playback/editor/ui/components/Widgets.h"
@@ -21,6 +22,7 @@
 
 namespace playback::editor::ui {
 using namespace playback::state;
+using namespace playback::i18n::literals;
 using namespace timeline_detail;
 
 void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
@@ -1032,9 +1034,15 @@ void TimelinePanel::updatePlayheadAndBoxSelect(DrawPass& pass) {
         }
     }
     if (allowInput && mBoxPending) {
-        if (mBoxSelecting) {
+        // A box started on a clip that can't move stays hidden until it has some height.
+        if (mBoxSelecting && (mBoxClickClipId.empty() || std::abs(boxMax.y - boxMin.y) >= 4.0f * metrics::scale())) {
             drawList->AddRectFilled(boxMin, boxMax, theme::withAlpha(theme::kAccent, 0x30));
             drawList->AddRect(boxMin, boxMax, theme::withAlpha(theme::kAccent, 0xc0));
+        }
+        // Dragging a clip that already fills the room it can move in starts a box instead; say why it stays put.
+        if (mBoxSelecting && !mBoxClickClipId.empty() && boxHits.empty() && cutBoxHits.empty()
+            && timeOfDayBoxHits.empty() && weatherBoxHits.empty()) {
+            ImGui::SetTooltip("%s", "playback.refactorEditor.timeline.whyClipCannotMove"_tr().c_str());
         }
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             if (mBoxSelecting) {
@@ -1093,7 +1101,8 @@ void TimelinePanel::updatePlayheadAndBoxSelect(DrawPass& pass) {
                     selectTimeOfDayHits(std::move(timeOfDayBoxHits));
                 } else if (!weatherBoxHits.empty()) {
                     selectWeatherHits(std::move(weatherBoxHits));
-                } else {
+                } else if (mBoxClickClipId.empty()) {
+                    // An empty box started on a clip keeps that clip selected.
                     ctx.selection.clear();
                 }
             } else if (mPenPendingAdd && mPenPendingTimeOfDay && mPenPendingTick >= 0) {

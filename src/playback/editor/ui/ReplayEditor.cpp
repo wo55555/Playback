@@ -89,6 +89,11 @@ void ReplayEditor::setAutoPreviewEnabled(bool enabled) {
     saveLayoutPreferences();
 }
 
+void ReplayEditor::setCompositionGuides(guides::GuideSet set) {
+    mViewportPanel.setCompositionGuides(set);
+    saveLayoutPreferences();
+}
+
 void ReplayEditor::setSnapEnabled(bool enabled) {
     mTimelinePanel.setSnapEnabled(enabled);
     saveLayoutPreferences();
@@ -211,6 +216,11 @@ void ReplayEditor::loadLayoutPreferences() {
     mCompactTimelineExpanded  = prefs.compactTimelineExpanded;
     mViewportPanel.setInfoOverlayVisible(prefs.infoOverlayVisible);
     mViewportPanel.setAutoPreviewEnabled(prefs.autoPreviewEnabled);
+    mViewportPanel.setCompositionGuides({
+        .thirds = prefs.compositionGuidesThirds,
+        .centre = prefs.compositionGuidesCentre,
+        .safe   = prefs.compositionGuidesSafe,
+    });
     mTimelinePanel.setSnapEnabled(prefs.snapEnabled);
     mTimelinePanel.setViewPreferences(prefs.trackListWidthRatio, 1.0f, 0.0f);
     mTimelineViewPreferences.clear();
@@ -235,6 +245,10 @@ void ReplayEditor::saveLayoutPreferences() const {
     prefs.cameraPathVisible              = mCameraPathVisible;
     prefs.infoOverlayVisible             = mViewportPanel.isInfoOverlayVisible();
     prefs.autoPreviewEnabled             = mViewportPanel.isAutoPreviewEnabled();
+    auto const guides                    = mViewportPanel.compositionGuides();
+    prefs.compositionGuidesThirds        = guides.thirds;
+    prefs.compositionGuidesCentre        = guides.centre;
+    prefs.compositionGuidesSafe          = guides.safe;
     prefs.snapEnabled                    = mTimelinePanel.isSnapEnabled();
     prefs.uiScaleTierName                = std::string(uiScaleTierName(mUiScaleTier));
     prefs.layoutPreference               = mLayoutPreference;
@@ -292,51 +306,36 @@ void ReplayEditor::submitAction(playback::state::EditorAction action) const {
     if (mSubmit) (*mSubmit)(std::move(action));
 }
 
-void ReplayEditor::openExportDialog() {
+bool ReplayEditor::prepareExportPage() {
     auto const& currentState = state();
     if (!currentState.capabilities.videoExport || currentState.totalTicks <= 0
         || exporting::isExportActive(currentState.exportStatus.state)) {
-        return;
+        return false;
     }
-    mMenuBar.openExportDialog(
+    mDetailsPanel.exportPage().prepare(
         currentState.totalTicks,
         currentState.capabilities.ffmpegVideoExport,
         exportStartTick(),
         exportEndTick()
     );
+    mDetailsPanel.setPage(InspectorPage::Export);
+    if (currentUiTokens().isCompact()) mInspectorDrawerOpen = true;
+    return true;
 }
 
+void ReplayEditor::openExportDialog() { prepareExportPage(); }
+
 void ReplayEditor::openExportSingleClip(std::string const& clipId) {
-    auto const& currentState = state();
-    if (!currentState.capabilities.videoExport || currentState.totalTicks <= 0
-        || exporting::isExportActive(currentState.exportStatus.state)) {
-        return;
-    }
-    mMenuBar.openExportSingleClip(
-        clipId,
-        currentState.totalTicks,
-        currentState.capabilities.ffmpegVideoExport,
-        exportStartTick(),
-        exportEndTick()
-    );
+    if (prepareExportPage()) mDetailsPanel.exportPage().presetSingleClip(clipId);
 }
 
 void ReplayEditor::openExportScene(std::string const& sceneId) {
-    auto const& currentState = state();
-    if (!currentState.capabilities.videoExport || currentState.totalTicks <= 0
-        || exporting::isExportActive(currentState.exportStatus.state)) {
-        return;
-    }
-    std::string const activeSceneId = currentState.project ? currentState.project->activeSceneId : std::string{};
-    size_t const      sceneCount    = currentState.project ? currentState.project->scenes.size() : size_t{0};
-    mMenuBar.openExportScene(
+    if (!prepareExportPage()) return;
+    auto const& project = state().project;
+    mDetailsPanel.exportPage().presetScene(
         sceneId,
-        activeSceneId,
-        sceneCount,
-        currentState.totalTicks,
-        currentState.capabilities.ffmpegVideoExport,
-        exportStartTick(),
-        exportEndTick()
+        project ? project->activeSceneId : std::string{},
+        project ? project->scenes.size() : std::size_t{0}
     );
 }
 
@@ -413,6 +412,47 @@ bool ReplayEditor::addKeyframeAtPlayhead() {
     return mTimelinePanel.addKeyframeAtPlayhead(ctx);
 }
 
+bool ReplayEditor::addCameraKeyframeAtPlayhead() {
+    if (!addCameraKeyframeBlockedReason().empty()) return false;
+    auto const ctx  = frameContext();
+    int const  tick = std::clamp(mTimelinePanel.displayTick(ctx), 0, std::max(0, state().totalTicks));
+    mTimelinePanel.flushDebouncedSeek(ctx);
+    auto target = state::editing::ClipOps::resolveCameraKeyframeTarget(*state().project, mSelection, tick);
+    playback::state::EditorAction action{playback::state::EditorActionType::AddCameraKeyframe};
+    action.id   = target.cameraId;
+    action.tick = tick;
+    if (mShortcutKeyframeLensMode == ShortcutKeyframeLensMode::FreeCamera) {
+        action.value = true;
+        action.kind  = static_cast<int>(state::editing::model::CameraKeyframeMode::Interpolated);
+    }
+    submitAction(std::move(action));
+    mTimelinePanel.queueCameraKeyframeSelection(std::move(target.cameraId), tick);
+    showSelectionInspector();
+    return true;
+}
+
+std::string ReplayEditor::addCameraKeyframeBlockedReason() {
+    if (exporting::isExportActive(state().exportStatus.state)) {
+        return "playback.refactorEditor.timeline.whyExporting"_tr();
+    }
+    auto const project = state().project;
+    if (!project) return "playback.refactorEditor.timeline.whyNoProject"_tr();
+    auto const ctx  = frameContext();
+    int const  tick = std::clamp(mTimelinePanel.displayTick(ctx), 0, std::max(0, state().totalTicks));
+    using state::editing::ClipOps::CameraKeyframeBlock;
+    switch (state::editing::ClipOps::resolveCameraKeyframeTarget(*project, mSelection, tick).block) {
+    case CameraKeyframeBlock::None:
+        return {};
+    case CameraKeyframeBlock::SelectedCameraLocked:
+        return "playback.refactorEditor.timeline.whyTrackLocked"_tr();
+    case CameraKeyframeBlock::KeyframeExists:
+        return "playback.refactorEditor.timeline.whyKeyframeExists"_tr();
+    case CameraKeyframeBlock::NoCamera:
+        break;
+    }
+    return "playback.refactorEditor.timeline.whyNoKeyframeCamera"_tr();
+}
+
 bool ReplayEditor::selectAllKeyframes() { return mTimelinePanel.selectAllKeyframes(frameContext()); }
 
 bool ReplayEditor::copySelection() { return mTimelinePanel.copySelection(frameContext()); }
@@ -479,6 +519,14 @@ bool ReplayEditor::selectCameraByIndex(std::size_t index) {
     return true;
 }
 
+std::optional<std::array<int, 3>> ReplayEditor::pickBlock(
+    state::editing::model::Vec3 const& origin,
+    state::editing::model::Vec3 const& direction,
+    float                              maxDistance
+) const {
+    return mBlockPicker ? mBlockPicker(origin, direction, maxDistance) : std::nullopt;
+}
+
 void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction const& submit) {
     bool const exportActive = exporting::isExportActive(state.exportStatus.state);
     if (!state.editorVisible && !exportActive) {
@@ -526,6 +574,7 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     bool const escapeConsumedByUi = !exportActive
                                  && (mViewportMaximized || ImGui::GetIO().WantTextInput
                                      || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId));
+    if (!exportActive && state.editorVisible) widgets::closeTopPopupOnEscape();
 
     if (state.historyEvent.seq != mLastHistoryEventSeq) {
         mLastHistoryEventSeq = state.historyEvent.seq;
@@ -548,8 +597,15 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
 
     auto const ctx = frameContext();
     mTimelinePanel.applyPendingSelection(ctx);
-    if (mModeManager.current() == EditorMode::Render) mRenderMode.draw(ctx);
-    else mEditMode.draw(ctx);
+    if (mModeManager.current() == EditorMode::Render) {
+        mRenderMode.draw(ctx);
+    } else {
+        mEditMode.draw(ctx);
+        if (mDetailsPanel.exportPage().takeWorldPageRequest()) {
+            mDetailsPanel.setPage(InspectorPage::World);
+            if (currentUiTokens().isCompact()) mInspectorDrawerOpen = true;
+        }
+    }
 
     if (exportActive || !state.editorVisible) {
         mToast.clear();
