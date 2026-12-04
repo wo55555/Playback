@@ -13,6 +13,8 @@
   <p>
     <a href="docs/getting-started.zh-CN.md">开始使用</a>
     ·
+    <a href="#模组兼容与-sdk">模组 SDK</a>
+    ·
     <a href="https://github.com/wo55555/Playback/releases">发行版本</a>
     ·
     <a href="CHANGELOG.md">更新日志</a>
@@ -92,10 +94,11 @@ Playback 将客户端可见的 Minecraft 基岩版游戏过程录制为便携回
 - **实验性视频导出** — 将指定 tick 区间渲染为带 AAC、Opus 或 FLAC 音频的 H.264 MP4，或带附属 WAV 的 PNG 序列。音频可关闭，可选择单声道或立体声，并可配置帧率、分辨率、SSAA、预热帧和每帧额外渲染次数。
 - **D3D11 与 D3D12 采集** — 支持两种原生渲染后端；D3D12 支持 1x/2x/4x SSAA，D3D11 使用 1x。
 - **双语界面** — 为命令、原生回放界面和资源包主菜单按钮提供英文及简体中文本地化。
+- **第三方模组 SDK** — 提供带版本控制且零依赖的 V1 C ABI 与配套纯头文件 C++20 [playback-sdk](https://github.com/wo55555/playback-sdk)，帮助客户端模组无缝适配 HUD、相机、时间轴时钟以及纯客户端自定义状态与事件的录制回放。
 
 ## 本版更新
 
-`v0.4.3` 为 MC 26.10、MC 26.20、MC 26.40、MC 26.51 和 MC 26.60 引入了带版本控制且零依赖的 V1 C ABI 兼容头文件与导出函数表，允许第三方模组无锁查询 Playback 的录制、回放、导出、相机、HUD 与时钟状态，并在回放文件中原生录制与回放自定义模组状态和事件数据（取代原有内置 OptiPiston 桥接）。本版本还新增了内存加载的第三方模组音效录制与离线视频导出（支持自由相机与第三人称距离衰减）、第一人称回放/导出时的第三方模组 HUD 显隐同步、可配置的自定义数据包忽略列表 `ignoredCustomPackets`、持久化录制指示器位置设置（`top_right`、`top_left` 或 `hidden`），以及独立的玩家与生物名称标签显示开关。
+`v0.4.3` 为 MC 26.10、MC 26.20、MC 26.40、MC 26.51 和 MC 26.60 引入了带版本控制且零依赖的 V1 C ABI 兼容头文件与导出函数表（配套独立开源的 [playback-sdk](https://github.com/wo55555/playback-sdk)），允许第三方模组无锁查询 Playback 的录制、回放、导出、相机、HUD 与时钟状态，并在回放文件中原生录制与回放自定义模组状态和事件数据（取代原有内置 OptiPiston 桥接）。本版本还新增了内存加载的第三方模组音效录制与离线视频导出（支持自由相机与第三人称距离衰减）、第一人称回放/导出时的第三方模组 HUD 显隐同步、可配置的自定义数据包忽略列表 `ignoredCustomPackets`、持久化录制指示器位置设置（`top_right`、`top_left` 或 `hidden`），以及独立的玩家与生物名称标签显示开关。
 
 本版本在回放期间暂停本地回放世界集成服务端的后台模拟，显著加快了向后及跨维度时间线跳转速度并合并连续拖动操作。同时修复了“终为白日”与锁定昼夜循环世界的时间流逝、附加包实体动画与第一/第三人称附着物动画、生物行走与滞空动画、向后跳转时的方块与空子区块还原、进入新区块时的预览停顿、录制起始实时天气与雾效同步、自由相机定位避免穿入录制玩家头部，以及相机轨道预览与滚转导出时的单格跳变问题。`26.60` 发行线现要求 LeviLamina `>=26.60.10 <26.61.0`。使用实验性渲染路径前请先阅读下方限制。
 
@@ -126,6 +129,22 @@ Playback 为 `0.4.3` 维护五条独立预发布线。请仅安装与 Minecraft 
 
 > [!TIP]
 > Playback 为纯客户端模组，支持在本地世界和多人服务器中录制游戏过程。
+
+## 模组兼容与 SDK
+
+自 `v0.4.3` 起，Playback 导出了稳定、零依赖的 V1 C ABI（`playback_acquire_api(1)`），并配套提供基于 MIT 协议的纯头文件 C++20 SDK：**[wo55555/playback-sdk](https://github.com/wo55555/playback-sdk)**（`v1.0.0-alpha.1`）。第三方 LeviLamina 客户端模组无需链接 Playback 即可集成；当玩家未安装 Playback 时，所有 SDK 调用都会自动安全退化为空操作。
+
+- **运行时策略门控（无需注册通道）** — 无锁查询录制、回放、预览、导出、跳转追赶、HUD 显隐、输入/相机让权以及当前观察实体（`shouldRenderModHud()`、`shouldPlayEffects()`、`allowsPlayerInput()`、`allowsCameraControl()`、`viewActorId()`）。
+- **时间轴时钟与会话生命周期** — 使用 `TimelineClock` 替代真实墙钟驱动动画、弹簧物理与粒子发射器，确保慢放、暂停、跳转和离线导出下依然平滑，并通过 `observeSession()` 响应回放、跳转和导出切换事件。
+- **纯客户端自定义状态与事件** — 使用声明式 `Schema<T>`、`LocalVar<T>` / `ActorVar<T>` / `GlobalVar<T>`、`Effect<T>` 与子 tick 帧间插值（或直接使用 `StateChannel<T>` / `EventChannel<T>`）将纯客户端数据原生写入回放归档；同时提供跨线程快照桥接 `RenderMirror<T>` 与离线单元测试桩 `FakePlayback`。
+
+### 快速接入
+
+- **单头文件引入**：直接将 [`dist/playback_sdk.hpp`](https://github.com/wo55555/playback-sdk/blob/main/dist/playback_sdk.hpp) 复制到模组源码目录（或从 [playback-sdk Releases](https://github.com/wo55555/playback-sdk/releases/tag/v1.0.0-alpha.1) 下载）。
+- **xmake 包依赖**：添加 `add_repositories("playback-sdk https://github.com/wo55555/playback-sdk")` 与 `add_requires("playback-sdk 1.0.0-alpha.1")`。
+- **可选依赖声明**：在模组的 `manifest.json` 中声明 `"optionalDependencies": [{ "name": "playback" }]`，保证安装了 Playback 时它先于你的模组加载。
+- **C / FFI 调用**：使用 [`include/playback/sdk/abi.h`](https://github.com/wo55555/playback-sdk/blob/main/include/playback/sdk/abi.h)（与本仓库中的 `include/playback/CompatApi.h` 完全一致）。
+- **文档入口**：[专题学习中心](https://github.com/wo55555/playback-sdk/blob/main/docs/guides/README.zh-CN.md) · [分步教程](https://github.com/wo55555/playback-sdk/blob/main/docs/tutorial.zh-CN.md) · [集成指南](https://github.com/wo55555/playback-sdk/blob/main/docs/integration.zh-CN.md) · [C ABI 参考](https://github.com/wo55555/playback-sdk/blob/main/docs/abi.zh-CN.md)
 
 ## 从源码构建
 
