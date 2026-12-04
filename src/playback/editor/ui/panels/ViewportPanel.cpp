@@ -107,13 +107,12 @@ LookAtSelectionInfo collectSelectedFreeKeyframes(PanelContext const& ctx, std::s
 // A preview toolbar control at the shared control height: icon and/or label, an optional caret for dropdowns, and a
 // lit state for toggles. A control with neither label nor caret is a square icon button.
 struct ToolbarControl {
-    char const*                        id{};
-    char const*                        icon{};
-    std::optional<widgets::VectorIcon> vectorIcon;
-    char const*                        label{};
-    char const*                        tooltip{};
-    bool                               caret{};
-    bool                               active{};
+    char const* id{};
+    char const* icon{};
+    char const* label{};
+    char const* tooltip{};
+    bool        caret{};
+    bool        active{};
     // Toggle buttons with a label lead with a status dot instead of an icon.
     bool  dot{};
     bool  framed{true};
@@ -141,7 +140,7 @@ float controlWidth(ToolbarControl const& control) {
         parts += controlDot();
         ++count;
     }
-    if (control.icon || control.vectorIcon) {
+    if (control.icon) {
         parts += metrics::icon();
         ++count;
     }
@@ -223,13 +222,9 @@ bool toolbarControl(ToolbarControl const& control) {
         );
         x += d + gap;
     }
-    if (control.icon || control.vectorIcon) {
+    if (control.icon) {
         ImVec2 const centre{x + metrics::icon() * 0.5f, centreY};
-        if (control.vectorIcon) {
-            widgets::drawVectorIcon(drawList, centre, metrics::iconButton(), iconColour, *control.vectorIcon);
-        } else {
-            widgets::drawIconAtCentre(drawList, control.icon, centre, iconColour);
-        }
+        widgets::drawIconAtCentre(drawList, control.icon, centre, iconColour);
         x += metrics::icon() + gap;
     }
     if (control.label) {
@@ -632,12 +627,6 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     std::string const guidesTooltip =
         "playback.refactorEditor.viewport.guides"_tr() + "\n" + "playback.refactorEditor.viewport.guidesTooltip"_tr();
     std::string const infoTooltip = "playback.refactorEditor.viewport.infoOverlayTooltip"_tr();
-    bool const        maximized   = ctx.commands.isViewportMaximized();
-    std::string const fullTooltip = maximized
-                                      ? "playback.refactorEditor.viewport.exitFullscreen"_tr()
-                                      : "playback.refactorEditor.viewport.fullscreen"_tr(
-                                            input::KeyMap::displayString(input::EditorKeybind::ToggleViewportMaximized)
-                                        );
 
     ToolbarControl cameraControl{
         .id      = "##viewport-camera",
@@ -675,19 +664,13 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         .active  = mInfoOverlayVisible,
         .framed  = false,
     };
-    ToolbarControl const fullControl{
-        .id         = "##viewport-fullscreen",
-        .vectorIcon = maximized ? widgets::VectorIcon::Restore : widgets::VectorIcon::Maximize,
-        .tooltip    = fullTooltip.c_str(),
-        .framed     = false,
-    };
 
     // Groups: view and camera | preview toggles | frame aids, with a divider centred in each group gap.
     float const separator  = groupGap * 2.0f + 1.0f;
     auto const  totalWidth = [&] {
         return pad * 2.0f + controlWidth(cameraControl) + innerGap + controlWidth(aspectControl) + separator
              + controlWidth(autoControl) + separator + controlWidth(guidesControl) + innerGap
-             + controlWidth(infoControl) + innerGap + controlWidth(fullControl);
+             + controlWidth(infoControl);
     };
     // Too narrow: the auto preview toggle goes icon-only first, then the camera name is shortened.
     if (totalWidth() > width) {
@@ -855,8 +838,6 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     }
     next();
     if (toolbarControl(infoControl)) ctx.commands.setInfoOverlayVisible(!mInfoOverlayVisible);
-    next();
-    if (toolbarControl(fullControl)) ctx.commands.toggleViewportMaximized();
 
     ImGui::EndChild();
     ImGui::PopStyleVar();

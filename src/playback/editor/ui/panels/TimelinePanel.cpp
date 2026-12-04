@@ -994,67 +994,6 @@ std::string TimelinePanel::resolveKeyframeTargetCamera(PanelContext const& ctx) 
     return state::editing::ClipOps::resolveKeyframeTargetCamera(*ctx.state.project, ctx.selection);
 }
 
-bool TimelinePanel::canAddKeyframeAtPlayhead(PanelContext const& ctx) const {
-    if (exporting::isExportActive(ctx.state.exportStatus.state)) return false;
-    auto const project = ctx.state.project;
-    if (!project) return false;
-    int const tick = std::clamp(
-        mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
-        0,
-        std::max(0, ctx.state.totalTicks)
-    );
-    if (ctx.selection.isSpeedTrackSelected() || ctx.selection.selectedSpeedKeyframe().has_value()) {
-        return !project->speedTrack.locked && !project->speedTrack.keysByTick.contains(tick);
-    }
-    if (ctx.selection.isFreezeTrackSelected() || ctx.selection.selectedFreezeKeyframe().has_value()) {
-        return !project->freezeTrack.locked && !project->freezeTrack.keysByTick.contains(tick);
-    }
-    if (ctx.selection.isTimelapseTrackSelected() || ctx.selection.selectedTimelapseKeyframe().has_value()) {
-        return !project->timelapseTrack.locked && !project->timelapseTrack.keysByTick.contains(tick);
-    }
-    if (ctx.selection.isTimeOfDayTrackSelected() || !ctx.selection.selectedTimeOfDayKeyframes().empty()) {
-        return !project->timeOfDayTrack.locked && !project->timeOfDayTrack.keysByTick.contains(tick);
-    }
-    if (ctx.selection.isWeatherTrackSelected() || !ctx.selection.selectedWeatherKeyframes().empty()) {
-        return !project->weatherTrack.locked && !project->weatherTrack.keysByTick.contains(tick);
-    }
-    return !resolveKeyframeTargetCamera(ctx).empty();
-}
-
-std::string TimelinePanel::addKeyframeDisabledReason(PanelContext const& ctx) const {
-    if (exporting::isExportActive(ctx.state.exportStatus.state)) {
-        return "playback.refactorEditor.timeline.whyExporting"_tr();
-    }
-    auto const project = ctx.state.project;
-    if (!project) return "playback.refactorEditor.timeline.whyNoProject"_tr();
-    int const tick = std::clamp(
-        mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
-        0,
-        std::max(0, ctx.state.totalTicks)
-    );
-    // Same track order as canAddKeyframeAtPlayhead.
-    auto const trackReason = [&](auto const& track) {
-        return track.locked ? "playback.refactorEditor.timeline.whyTrackLocked"_tr()
-                            : "playback.refactorEditor.timeline.whyKeyframeExists"_tr();
-    };
-    if (ctx.selection.isSpeedTrackSelected() || ctx.selection.selectedSpeedKeyframe().has_value()) {
-        return trackReason(project->speedTrack);
-    }
-    if (ctx.selection.isFreezeTrackSelected() || ctx.selection.selectedFreezeKeyframe().has_value()) {
-        return trackReason(project->freezeTrack);
-    }
-    if (ctx.selection.isTimelapseTrackSelected() || ctx.selection.selectedTimelapseKeyframe().has_value()) {
-        return trackReason(project->timelapseTrack);
-    }
-    if (ctx.selection.isTimeOfDayTrackSelected() || !ctx.selection.selectedTimeOfDayKeyframes().empty()) {
-        return trackReason(project->timeOfDayTrack);
-    }
-    if (ctx.selection.isWeatherTrackSelected() || !ctx.selection.selectedWeatherKeyframes().empty()) {
-        return trackReason(project->weatherTrack);
-    }
-    return "playback.refactorEditor.timeline.whyNoKeyframeCamera"_tr();
-}
-
 namespace {
 
 std::vector<state::editing::model::KeyframeRef> selectedKeyframeRefs(PanelContext const& ctx) {
@@ -1065,123 +1004,6 @@ std::vector<state::editing::model::KeyframeRef> selectedKeyframeRefs(PanelContex
 }
 
 } // namespace
-
-bool TimelinePanel::canDeleteSelection(PanelContext const& ctx) const {
-    if (exporting::isExportActive(ctx.state.exportStatus.state) || !ctx.selection.hasSelection()) return false;
-    auto const project = ctx.state.project;
-    if (!project) return false;
-
-    auto const hasDeletableCameraKeyframe = [&]() {
-        for (auto const& key : ctx.selection.keyframes()) {
-            auto const cam = std::ranges::find(project->cameras, key.trackId, &state::editing::model::CameraEntity::id);
-            if (cam == project->cameras.end() || cam->locked) continue;
-            if (cam->keysByTick.contains(key.tick)) return true;
-        }
-        return false;
-    };
-
-    auto const hasHealableClipCut = [&]() {
-        if (project->totalTicks <= 0) return false;
-        for (auto const& cut : ctx.selection.clipCuts()) {
-            auto const cam =
-                std::ranges::find(project->cameras, cut.cameraId, &state::editing::model::CameraEntity::id);
-            if (cam == project->cameras.end() || cam->locked) continue;
-            if (cut.isGap()) {
-                int const gIn  = std::clamp(cut.startTick, 0, project->totalTicks);
-                int const gOut = std::clamp(cut.endTick, 0, project->totalTicks);
-                if (gOut <= gIn) continue;
-                bool const overlaps =
-                    std::ranges::any_of(cam->clips, [&](auto const& c) { return c.inTick < gOut && c.outTick > gIn; });
-                if (!overlaps) return true;
-            } else if (cut.isSeam()) {
-                std::optional<size_t> leftIdx;
-                std::optional<size_t> rightIdx;
-                for (size_t i = 0; i < cam->clips.size(); ++i) {
-                    auto const& c = cam->clips[i];
-                    if (c.inTick >= c.outTick) continue;
-                    if (c.outTick == cut.startTick) leftIdx = i;
-                    if (c.inTick == cut.startTick) rightIdx = i;
-                }
-                if (leftIdx && rightIdx && *leftIdx != *rightIdx && !cam->clips[*leftIdx].locked
-                    && !cam->clips[*rightIdx].locked) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    };
-
-    if (ctx.selection.clipCutCount() > 0) {
-        return hasHealableClipCut() || (ctx.selection.keyframeCount() > 0 && hasDeletableCameraKeyframe());
-    }
-    if (ctx.selection.keyframeCount() > 1) {
-        return hasDeletableCameraKeyframe();
-    }
-    if (auto const* selectedMarker = ctx.selection.getAs<state::editing::model::SelectedMarker>()) {
-        return std::ranges::any_of(project->markers, [&](auto const& marker) {
-            return marker.id == selectedMarker->markerId;
-        });
-    }
-    if (auto const* selectedClip = ctx.selection.getAs<state::editing::model::SelectedClip>()) {
-        auto const hit = state::editing::ClipOps::findClipWithCamera(*project, selectedClip->clipId);
-        return hit && !hit.camera->locked && !hit.clip->locked;
-    }
-    if (auto const* selectedCamera = ctx.selection.getAs<state::editing::model::SelectedCamera>()) {
-        if (project->cameras.size() <= 1) return false;
-        auto const cam =
-            std::ranges::find(project->cameras, selectedCamera->cameraId, &state::editing::model::CameraEntity::id);
-        return cam != project->cameras.end() && !cam->locked;
-    }
-    if (auto const* selectedKeyframe = ctx.selection.getAs<state::editing::model::SelectedKeyframe>()) {
-        auto const cam =
-            std::ranges::find(project->cameras, selectedKeyframe->trackId, &state::editing::model::CameraEntity::id);
-        int const tick = std::clamp(selectedKeyframe->tick, 0, std::max(0, ctx.state.totalTicks));
-        return cam != project->cameras.end() && !cam->locked && cam->keysByTick.contains(tick);
-    }
-    if (ctx.selection.isSpeedTrackSelected()) {
-        return project->speedTrack.isVisible() && !project->speedTrack.locked;
-    }
-    if (auto const speedTick = ctx.selection.selectedSpeedKeyframe()) {
-        return !project->speedTrack.locked && project->speedTrack.keysByTick.contains(*speedTick);
-    }
-    if (ctx.selection.isFreezeTrackSelected()) {
-        return project->freezeTrack.isVisible() && !project->freezeTrack.locked;
-    }
-    if (auto const freezeTick = ctx.selection.selectedFreezeKeyframe()) {
-        return !project->freezeTrack.locked && project->freezeTrack.keysByTick.contains(*freezeTick);
-    }
-    if (ctx.selection.isTimelapseTrackSelected()) {
-        return project->timelapseTrack.isVisible() && !project->timelapseTrack.locked;
-    }
-    if (auto const timelapseTick = ctx.selection.selectedTimelapseKeyframe()) {
-        return !project->timelapseTrack.locked && project->timelapseTrack.keysByTick.contains(*timelapseTick);
-    }
-    if (ctx.selection.isTimeOfDayTrackSelected()) {
-        return project->timeOfDayTrack.isVisible() && !project->timeOfDayTrack.locked;
-    }
-    if (auto const todTicks = ctx.selection.selectedTimeOfDayKeyframes(); !todTicks.empty()) {
-        return !project->timeOfDayTrack.locked && std::ranges::any_of(todTicks, [&](int tick) {
-            return project->timeOfDayTrack.keysByTick.contains(tick);
-        });
-    }
-    if (ctx.selection.isWeatherTrackSelected()) {
-        return project->weatherTrack.isVisible() && !project->weatherTrack.locked;
-    }
-    if (auto const weatherTicks = ctx.selection.selectedWeatherKeyframes(); !weatherTicks.empty()) {
-        return !project->weatherTrack.locked && std::ranges::any_of(weatherTicks, [&](int tick) {
-            return project->weatherTrack.keysByTick.contains(tick);
-        });
-    }
-    if (auto const audioClip = ctx.selection.selectedAudioClip()) {
-        auto const* track = state::editing::ClipOps::findAudioTrack(*project, audioClip->trackId);
-        return track && !track->locked && state::editing::ClipOps::findAudioClip(*track, audioClip->clipId) != nullptr;
-    }
-    if (auto const audioTrackId = ctx.selection.selectedAudioTrackId()) {
-        auto const* track = state::editing::ClipOps::findAudioTrack(*project, *audioTrackId);
-        return track && !track->locked;
-    }
-    return false;
-}
 
 bool TimelinePanel::deleteSelection(PanelContext const& ctx) {
     auto const project = ctx.state.project;
@@ -1956,11 +1778,6 @@ std::string tooltipWithReason(std::string tooltip, bool enabled, std::string con
     return tooltip + "\n" + reason;
 }
 
-float toolbarButtonWidth(char const* label) {
-    if (!label) return metrics::control();
-    return toolbarPadX() * 2.0f + metrics::icon() + metrics::iconTextGap() + ImGui::CalcTextSize(label).x;
-}
-
 float toolbarCaretWidth() { return std::round(metrics::icon() * 0.5f); }
 
 float toolbarChipWidth(char const* label, bool caret) {
@@ -2043,37 +1860,16 @@ ToolbarItem toolbarItem(char const* id, float width, bool enabled, bool active, 
     return item;
 }
 
-// Icon-only when `label` is null, otherwise icon and text; disabled buttons stay in place at 40%.
-bool toolbarButton(
-    char const*        id,
-    ToolbarIcon const& icon,
-    char const*        label,
-    char const*        tooltip,
-    bool               enabled,
-    bool               active = false
-) {
-    ToolbarItem const item      = toolbarItem(id, toolbarButtonWidth(label), enabled, active, false);
+// Icon-only toolbar button; disabled buttons stay in place at 40%.
+bool toolbarButton(char const* id, ToolbarIcon const& icon, char const* tooltip, bool enabled, bool active = false) {
+    ToolbarItem const item      = toolbarItem(id, metrics::control(), enabled, active, false);
     bool const        lit       = item.hovered || active;
     ImU32             iconColor = lit ? theme::kIconHighlight : theme::kIconInactive;
-    ImU32             textColor = lit ? theme::kIconHighlight : theme::kText;
-    if (!enabled) {
-        iconColor = theme::withAlpha(theme::kIconInactive, kToolbarDisabledAlpha);
-        textColor = theme::withAlpha(theme::kText, kToolbarDisabledAlpha);
-    }
+    if (!enabled) iconColor = theme::withAlpha(theme::kIconInactive, kToolbarDisabledAlpha);
 
     auto*       drawList = ImGui::GetWindowDrawList();
     float const centreY  = (item.min.y + item.max.y) * 0.5f;
-    if (label) {
-        float const iconX = item.min.x + toolbarPadX() + metrics::icon() * 0.5f;
-        drawToolbarIcon(drawList, icon, {iconX, centreY}, iconColor);
-        drawList->AddText(
-            {iconX + metrics::icon() * 0.5f + metrics::iconTextGap(), widgets::textYForCentre(centreY, label)},
-            textColor,
-            label
-        );
-    } else {
-        drawToolbarIcon(drawList, icon, {(item.min.x + item.max.x) * 0.5f, centreY}, iconColor);
-    }
+    drawToolbarIcon(drawList, icon, {(item.min.x + item.max.x) * 0.5f, centreY}, iconColor);
     widgets::itemTooltip(tooltip);
     return item.clicked;
 }
@@ -2119,7 +1915,7 @@ float TimelinePanel::drawTimecodeReadout(PanelContext const& ctx, float height, 
     return x + curW + totalW;
 }
 
-void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, float startX, float ioStartX) {
+void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, float startX) {
     auto const& state = ctx.state;
     float const unit  = metrics::control();
     float const rowY  = std::max(0.0f, std::round((height - unit) * 0.5f));
@@ -2131,11 +1927,6 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
     int const  currentTick    = std::clamp(mPendingSeekTick >= 0 ? mPendingSeekTick : state.currentTick, 0, total);
     bool const canStepBack    = total > 0 && currentTick > 0;
     bool const canStepForward = total > 0 && currentTick < total;
-    int const  exportIn       = ctx.commands.exportStartTick();
-    int const  exportOut      = ctx.commands.exportEndTick();
-    bool const hasIn          = total > 0 && exportIn > 0 && (exportOut < 0 || exportIn < exportOut);
-    bool const hasOut = total > 0 && exportOut >= 0 && exportOut < total && (exportIn < 0 || exportOut > exportIn);
-    bool const ranged = hasIn || hasOut;
 
     std::string const emptyReason = "playback.refactorEditor.timeline.whyNoRecording"_tr();
     std::string const backReason  = total <= 0 ? emptyReason : "playback.refactorEditor.timeline.whyAtStart"_tr();
@@ -2146,7 +1937,6 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
     if (toolbarButton(
             "transport-start",
             {nullptr, VectorIcon::SkipStart},
-            nullptr,
             tooltipWithReason("playback.refactorEditor.timeline.skipToStart"_tr(), canStepBack, backReason).c_str(),
             canStepBack
         ))
@@ -2155,7 +1945,6 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
     if (toolbarButton(
             "transport-prev",
             {nullptr, VectorIcon::StepBack},
-            nullptr,
             tooltipWithReason("playback.refactorEditor.timeline.previousTick"_tr(), canStepBack, backReason).c_str(),
             canStepBack
         ))
@@ -2164,7 +1953,6 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
     if (toolbarButton(
             "transport-play",
             {nullptr, state.paused ? VectorIcon::Play : VectorIcon::Pause},
-            nullptr,
             tooltipWithReason(
                 state.paused ? "playback.refactorEditor.timeline.play"_tr()
                              : "playback.refactorEditor.timeline.pause"_tr(),
@@ -2181,7 +1969,6 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
     if (toolbarButton(
             "transport-next",
             {nullptr, VectorIcon::StepForward},
-            nullptr,
             tooltipWithReason("playback.refactorEditor.timeline.nextTick"_tr(), canStepForward, aheadReason).c_str(),
             canStepForward
         ))
@@ -2190,7 +1977,6 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
     if (toolbarButton(
             "transport-end",
             {nullptr, VectorIcon::SkipEnd},
-            nullptr,
             tooltipWithReason("playback.refactorEditor.timeline.skipToEnd"_tr(), canStepForward, aheadReason).c_str(),
             canStepForward
         ))
@@ -2221,6 +2007,35 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
         widgets::endAnchoredPopup();
     }
 
+    bool const        maximized   = ctx.commands.isViewportMaximized();
+    std::string const fullTooltip = maximized
+                                      ? "playback.refactorEditor.viewport.exitFullscreen"_tr()
+                                      : "playback.refactorEditor.viewport.fullscreen"_tr(
+                                            input::KeyMap::displayString(input::EditorKeybind::ToggleViewportMaximized)
+                                        );
+    ImGui::SameLine(0.0f, metrics::gutter());
+    if (toolbarButton(
+            "transport-maximize",
+            {nullptr, maximized ? VectorIcon::Restore : VectorIcon::Maximize},
+            fullTooltip.c_str(),
+            true,
+            maximized
+        )) {
+        ctx.commands.toggleViewportMaximized();
+    }
+}
+
+void TimelinePanel::drawExportRangeGroup(PanelContext const& ctx, float rowY, float startX) {
+    auto const& state     = ctx.state;
+    float const gap       = kToolbarButtonGap;
+    int const   total     = std::max(0, state.totalTicks);
+    int const   exportIn  = ctx.commands.exportStartTick();
+    int const   exportOut = ctx.commands.exportEndTick();
+    bool const  hasIn     = total > 0 && exportIn > 0 && (exportOut < 0 || exportIn < exportOut);
+    bool const  hasOut    = total > 0 && exportOut >= 0 && exportOut < total && (exportIn < 0 || exportOut > exportIn);
+    bool const  ranged    = hasIn || hasOut;
+    std::string const emptyReason = "playback.refactorEditor.timeline.whyNoRecording"_tr();
+
     std::string inTooltip = "playback.refactorEditor.timeline.setInPoint"_tr() + " ("
                           + input::KeyMap::displayString(input::EditorKeybind::MarkExportIn) + ")";
     if (hasIn) {
@@ -2237,8 +2052,9 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
     outTooltip += "\n" + "playback.refactorEditor.timeline.ioButtonHint"_tr();
     outTooltip  = tooltipWithReason(std::move(outTooltip), total > 0, emptyReason);
 
-    ImGui::SetCursorPos({ioStartX, rowY});
-    if (toolbarButton("transport-mark-in", {nullptr, VectorIcon::MarkIn}, nullptr, inTooltip.c_str(), total > 0)) {
+    using widgets::VectorIcon;
+    ImGui::SetCursorPos({startX, rowY});
+    if (toolbarButton("transport-mark-in", {nullptr, VectorIcon::MarkIn}, inTooltip.c_str(), total > 0)) {
         if (ImGui::GetIO().KeyShift) {
             seekTo(ctx, state::editing::TimelineNavigation::resolveExportPointTick(total, exportIn, exportOut, false));
         } else {
@@ -2247,7 +2063,7 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
     }
     if (total > 0 && ImGui::IsItemClicked(ImGuiMouseButton_Right)) widgets::openAnchoredPopup("##transport-io-menu");
     ImGui::SameLine(0.0f, gap);
-    if (toolbarButton("transport-mark-out", {nullptr, VectorIcon::MarkOut}, nullptr, outTooltip.c_str(), total > 0)) {
+    if (toolbarButton("transport-mark-out", {nullptr, VectorIcon::MarkOut}, outTooltip.c_str(), total > 0)) {
         if (ImGui::GetIO().KeyShift) {
             seekTo(ctx, state::editing::TimelineNavigation::resolveExportPointTick(total, exportIn, exportOut, true));
         } else {
@@ -2308,23 +2124,17 @@ timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(PanelContext const& c
     float const gap  = kToolbarButtonGap;
     char        speedLabel[24]{};
     std::snprintf(speedLabel, sizeof(speedLabel), "%.2fx", ctx.state.playbackSpeed);
-    char widestZoomLabel[16]{};
-    std::snprintf(widestZoomLabel, sizeof(widestZoomLabel), "%d%%", static_cast<int>(kMaxZoomScale * 100.0f));
     // The total is the widest time the readout shows, so the layout does not shift as the playhead moves.
     std::string const totalTime = formatTick(ctx.state.totalTicks);
 
     timeline_toolbar::GroupWidths w;
-    w.timecode     = metrics::gutter() + 2.0f * metrics::scale() + ImGui::CalcTextSize(totalTime.c_str()).x;
-    w.total        = ImGui::CalcTextSize(("  /  " + totalTime).c_str()).x;
-    w.play         = unit * 5.0f + gap * 4.0f + metrics::gutter() + toolbarChipWidth(speedLabel, true);
-    w.inOut        = unit * 2.0f + gap;
-    w.history      = unit * 2.0f + gap;
-    w.editLabelled = toolbarButtonWidth("playback.refactorEditor.timeline.splitLabel"_tr().c_str())
-                   + toolbarButtonWidth("playback.refactorEditor.timeline.keyframeLabel"_tr().c_str())
-                   + toolbarButtonWidth("playback.refactorEditor.timeline.markerLabel"_tr().c_str())
-                   + toolbarButtonWidth("playback.refactorEditor.timeline.deleteLabel"_tr().c_str()) + gap * 3.0f;
-    w.editIcons = unit * 4.0f + gap * 3.0f;
-    w.utility   = unit + gap + toolbarChipWidth(widestZoomLabel, false);
+    w.timecode = metrics::gutter() + 2.0f * metrics::scale() + ImGui::CalcTextSize(totalTime.c_str()).x;
+    w.total    = ImGui::CalcTextSize(("  /  " + totalTime).c_str()).x;
+    w.play =
+        unit * 5.0f + gap * 4.0f + metrics::gutter() + toolbarChipWidth(speedLabel, true) + metrics::gutter() + unit;
+    w.inOut     = unit * 2.0f + gap;
+    w.history   = unit * 2.0f + gap;
+    w.snap      = unit;
     w.separator = metrics::gutter() * 2.0f + 1.0f;
     w.edge      = metrics::gutter();
     return w;
@@ -2352,34 +2162,21 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
     float const rowY         = std::max(0.0f, std::round((rowH - unit) * 0.5f));
     float const gap          = kToolbarButtonGap;
     float const divGap       = metrics::gutter();
-
-    char zoomLabel[16]{};
-    std::snprintf(zoomLabel, sizeof(zoomLabel), "%d%%", static_cast<int>(std::round(mZoomScale * 100.0f)));
-    std::string const splitLabel    = "playback.refactorEditor.timeline.splitLabel"_tr();
-    std::string const keyframeLabel = "playback.refactorEditor.timeline.keyframeLabel"_tr();
-    std::string const markerLabel   = "playback.refactorEditor.timeline.markerLabel"_tr();
-    std::string const deleteLabel   = "playback.refactorEditor.timeline.deleteLabel"_tr();
-
-    auto const  w      = toolbarWidths(ctx);
-    float const leftW  = timeline_toolbar::leftWidth(w, fit.showTotal);
-    float const rightW = timeline_toolbar::rightWidth(w, fit.editLabels);
-    float const editW  = fit.editLabels ? w.editLabelled : w.editIcons;
-    // Wrapped, the right half sits right-aligned on the second row; otherwise it keeps at least a divider of room.
-    float const rightX    = wrapped ? std::max(0.0f, width - rightW) : std::max(leftW + w.separator, width - rightW);
-    float const rightRowY = wrapped ? rowH : 0.0f;
-    bool const  packed    = !wrapped && rightX - leftW < metrics::gutter() * 4.0f;
+    auto const  w            = toolbarWidths(ctx);
 
     auto*      childDrawList = ImGui::GetWindowDrawList();
     auto const separator     = [&](float x, float rowTop) {
         widgets::toolbarDivider(childDrawList, layout.fullMin.x + std::round(x), layout.fullMin.y + rowTop, rowH);
     };
     float const timeRight = drawTimecodeReadout(ctx, rowH, displayTick, fit.showTotal);
-    float const playX     = timeRight + w.separator;
-    float const ioX       = playX + w.play + w.separator;
-    separator(timeRight + divGap, 0.0f);
-    separator(playX + w.play + divGap, 0.0f);
-    drawTransportGroup(ctx, rowH, playX, ioX);
-    if (packed) separator((leftW + rightX) * 0.5f, 0.0f);
+    float const playX     = std::round(fit.playX);
+    drawTransportGroup(ctx, rowH, playX);
+    if (fit.leftDivider) separator((timeRight + playX) * 0.5f, 0.0f);
+
+    float const rightX    = std::round(fit.rightX);
+    float const rightRowY = wrapped ? rowH : 0.0f;
+    if (fit.rightDivider) separator((playX + w.play + rightX) * 0.5f, 0.0f);
+    drawExportRangeGroup(ctx, rightRowY + rowY, rightX);
 
     std::string const exportingReason = "playback.refactorEditor.timeline.whyExporting"_tr();
     bool const        canUndo         = ctx.state.canUndo && !exportActive;
@@ -2401,132 +2198,29 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
         exportActive ? exportingReason : "playback.refactorEditor.timeline.whyNothingToRedo"_tr()
     );
 
-    ImGui::SetCursorPos({rightX, rightRowY + rowY});
-    if (toolbarButton("timeline-undo", {ICON_UNDO}, nullptr, undoTooltip.c_str(), canUndo)) {
+    float const historyX = rightX + w.inOut + w.separator;
+    separator(rightX + w.inOut + divGap, rightRowY);
+    ImGui::SetCursorPos({historyX, rightRowY + rowY});
+    if (toolbarButton("timeline-undo", {ICON_UNDO}, undoTooltip.c_str(), canUndo)) {
         ctx.commands.undo();
     }
     ImGui::SameLine(0.0f, gap);
-    if (toolbarButton("timeline-redo", {ICON_REDO}, nullptr, redoTooltip.c_str(), canRedo)) {
+    if (toolbarButton("timeline-redo", {ICON_REDO}, redoTooltip.c_str(), canRedo)) {
         ctx.commands.redo();
     }
 
-    float const editX = rightX + w.history + w.separator;
-    separator(rightX + w.history + divGap, rightRowY);
-
-    auto const project      = ctx.state.project;
-    int const  playheadTick = std::clamp(
-        mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
-        0,
-        std::max(0, ctx.state.totalTicks)
-    );
-    bool const markerExists = project && std::ranges::any_of(project->markers, [playheadTick](auto const& marker) {
-                                  return marker.tick == playheadTick;
-                              });
-    std::string const noProjectReason = "playback.refactorEditor.timeline.whyNoProject"_tr();
-    auto const        editText = [&](std::string const& label) { return fit.editLabels ? label.c_str() : nullptr; };
-
-    bool const canSplit = !exportActive && canSplitClipAtPlayhead(ctx);
-    ImGui::SetCursorPos({editX, rightRowY + rowY});
-    if (toolbarButton(
-            "timeline-split-clip",
-            {ICON_SPLIT},
-            editText(splitLabel),
-            tooltipWithReason(
-                "playback.refactorEditor.timeline.splitClip"_tr(),
-                canSplit,
-                exportActive ? exportingReason
-                : !project   ? noProjectReason
-                             : "playback.refactorEditor.timeline.whyNoClipToSplit"_tr()
-            )
-                .c_str(),
-            canSplit
-        )) {
-        (void)splitClipAtPlayhead(ctx);
-    }
-    ImGui::SameLine(0.0f, gap);
-    bool const canKey = canAddKeyframeAtPlayhead(ctx);
-    if (toolbarButton(
-            "timeline-add-keyframe",
-            {ICON_ADD_KEYFRAME},
-            editText(keyframeLabel),
-            tooltipWithReason(
-                "playback.refactorEditor.timeline.addKeyframe"_tr(),
-                canKey,
-                canKey ? std::string{} : addKeyframeDisabledReason(ctx)
-            )
-                .c_str(),
-            canKey
-        )) {
-        (void)addKeyframeAtPlayhead(ctx);
-    }
-    ImGui::SameLine(0.0f, gap);
-    bool const canMark = !exportActive && project != nullptr && !markerExists;
-    if (toolbarButton(
-            "timeline-add-marker",
-            {ICON_ADD_MARKER},
-            editText(markerLabel),
-            tooltipWithReason(
-                "playback.refactorEditor.timeline.addMarker"_tr(),
-                canMark,
-                exportActive ? exportingReason
-                : !project   ? noProjectReason
-                             : "playback.refactorEditor.timeline.whyMarkerExists"_tr()
-            )
-                .c_str(),
-            canMark
-        )) {
-        (void)addMarkerAtPlayhead(ctx);
-    }
-    ImGui::SameLine(0.0f, gap);
-    bool const canDelete = canDeleteSelection(ctx);
-    if (toolbarButton(
-            "timeline-delete",
-            {ICON_TRASH},
-            editText(deleteLabel),
-            tooltipWithReason(
-                "playback.refactorEditor.timeline.deleteSelection"_tr(),
-                canDelete,
-                exportActive                    ? exportingReason
-                : !ctx.selection.hasSelection() ? "playback.refactorEditor.timeline.whyNothingSelected"_tr()
-                                                : "playback.refactorEditor.timeline.whySelectionLocked"_tr()
-            )
-                .c_str(),
-            canDelete
-        )) {
-        (void)deleteSelection(ctx);
-    }
-
-    float const utilX = editX + editW + w.separator;
-    separator(editX + editW + divGap, rightRowY);
-
-    ImGui::SetCursorPos({utilX, rightRowY + rowY});
+    float const snapX = historyX + w.history + w.separator;
+    separator(historyX + w.history + divGap, rightRowY);
+    ImGui::SetCursorPos({snapX, rightRowY + rowY});
     if (toolbarButton(
             "timeline-snap",
             {nullptr, widgets::VectorIcon::SnapMagnet},
-            nullptr,
             "playback.refactorEditor.timeline.snapTooltip"_tr().c_str(),
             true,
             mSnapEnabled
         )) {
         ctx.commands.setSnapEnabled(!mSnapEnabled);
     }
-    // The zoom readout doubles as the reset: clicking it fits the whole recording again.
-    ImGui::SameLine(0.0f, gap);
-    bool const zoomed = mZoomScale > kMinZoomScale + 0.001f || mScrollX > 0.5f;
-    if (toolbarChip(
-            "timeline-zoom-reset",
-            zoomLabel,
-            w.utility - unit - gap,
-            tooltipWithReason(
-                "playback.refactorEditor.timeline.zoomReset"_tr(),
-                zoomed,
-                "playback.refactorEditor.timeline.whyZoomAtFit"_tr()
-            )
-                .c_str(),
-            zoomed,
-            false
-        ))
-        resetZoom();
     ImGui::EndChild();
     ImGui::PopStyleVar();
 }
@@ -2557,9 +2251,7 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
 
     float const addSize  = std::max(18.0f * uiScale, height - 4.0f * uiScale);
     float const addPad   = metrics::gutter() * 0.5f;
-    float const helpSize = addSize;
-    float const helpPad  = metrics::gutter() * 0.75f;
-    float const maxTabsW = std::max(40.0f, width - addSize - addPad * 2.0f - helpSize - helpPad * 2.0f);
+    float const maxTabsW = std::max(40.0f, width - addSize - addPad * 2.0f - metrics::gutter() * 0.75f);
     float const tabsW    = std::min(totalTabsW, maxTabsW);
 
     ImGui::SetCursorScreenPos({layout.fullMin.x, top});
@@ -2696,9 +2388,7 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
     widgets::itemTooltip("playback.refactorEditor.timeline.addScene"_tr().c_str());
 
     float const addEndX      = layout.fullMin.x + tabsW + addPad + addSize + addPad;
-    float const helpX        = layout.fullMax.x - helpPad - helpSize;
-    float const helpY        = top + (height - helpSize) * 0.5f;
-    float const summaryRight = helpX - 6.0f * uiScale;
+    float const summaryRight = layout.fullMax.x - metrics::gutter() * 0.75f;
     float const remainW      = summaryRight - addEndX;
     if (remainW >= 140.0f * uiScale) {
         static std::vector<int> const emptyTransitions;
@@ -2759,29 +2449,6 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
             0.0f,
             &clipRect
         );
-    }
-
-    if (helpX >= addEndX) {
-        ImVec2 const helpPos{helpX, helpY};
-        ImGui::SetCursorScreenPos(helpPos);
-        ImGui::InvisibleButton("##timeline-help", {helpSize, helpSize});
-        bool const helpHovered = allowInput && ImGui::IsItemHovered();
-        if (helpHovered) {
-            drawList->AddRectFilled(
-                helpPos,
-                {helpPos.x + helpSize, helpPos.y + helpSize},
-                theme::withAlpha(theme::kButtonHover, 0xa0),
-                3.0f * uiScale
-            );
-        }
-        drawCompactIconAtCentre(
-            drawList,
-            ICON_HELP,
-            {helpPos.x + helpSize * 0.5f, helpPos.y + helpSize * 0.5f},
-            std::round(metrics::font() * 0.90f),
-            helpHovered ? theme::kIconHighlight : theme::kTextDim
-        );
-        widgets::itemTooltip("playback.refactorEditor.timeline.transportHelp"_tr().c_str());
     }
 }
 

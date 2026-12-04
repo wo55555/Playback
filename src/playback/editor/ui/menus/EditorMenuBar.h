@@ -15,7 +15,7 @@ public:
 
 private:
     void drawMenus(PanelContext const& ctx);
-    void drawExportGroup(PanelContext const& ctx);
+    void drawSaveIndicator(PanelContext const& ctx);
     void drawShortcutDialog();
 
     bool mShortcutDialogOpen{false};

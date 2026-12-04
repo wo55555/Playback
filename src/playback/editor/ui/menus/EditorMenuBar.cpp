@@ -5,8 +5,6 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/HistoryLabel.h"
 #include "playback/editor/ui/components/Widgets.h"
-#include "playback/editor/ui/iconfont.h"
-#include "playback/editor/ui/panels/StatusBarText.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
@@ -430,38 +428,24 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
             widgets::endMenu();
         }
 
-        drawExportGroup(ctx);
+        drawSaveIndicator(ctx);
         ImGui::EndMenuBar();
     }
 }
 
-// Pinned to the bar's right end: the save state, then the primary button that opens the 导出 page. The button is
-// disabled only while the page can't open (no export support, an empty replay, an export already running); a
-// setting that blocks the export itself is fixed on the page.
-void EditorMenuBar::drawExportGroup(PanelContext const& ctx) {
-    auto const& state        = ctx.state;
-    bool const  exportActive = exporting::isExportActive(state.exportStatus.state);
-    bool const  canOpen      = state.capabilities.videoExport && state.totalTicks > 0 && !exportActive;
+// Pinned to the bar's right end: the save state indicator.
+void EditorMenuBar::drawSaveIndicator(PanelContext const& ctx) {
+    auto const& state = ctx.state;
 
     float const       scale     = metrics::scale();
-    float const       padX      = 12.0f * scale;
     float const       groupGap  = 12.0f * scale;
-    std::string const icon      = ICON_EXPORT;
-    std::string const label     = "playback.refactorEditor.menu.export"_tr();
     std::string const saveLabel = state.persistence.dirty ? "playback.refactorEditor.menu.unsaved"_tr()
                                                           : "playback.refactorEditor.menu.saved"_tr();
-    float const       iconW     = ImGui::CalcTextSize(icon.c_str()).x;
-    float const       labelW    = ImGui::CalcTextSize(label.c_str()).x;
-    float const       buttonW   = padX * 2.0f + iconW + metrics::iconTextGap() + labelW;
-    // The bar is the whole window; the button keeps half the frame padding clear above and below.
-    float const barHeight = ImGui::GetWindowHeight();
-    float const buttonH =
-        std::min(metrics::control(), barHeight - 2.0f * std::round(ImGui::GetStyle().FramePadding.y * 0.5f));
+    float const       barHeight = ImGui::GetWindowHeight();
     float const       dotD      = std::round(6.0f * scale);
     float const       saveW     = dotD + metrics::iconTextGap() + ImGui::CalcTextSize(saveLabel.c_str()).x;
     float const       barRight  = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
-    float const       buttonX   = barRight - buttonW;
-    float const       saveX     = buttonX - groupGap - saveW;
+    float const       saveX     = barRight - saveW;
     ImVec2 const      cursor    = ImGui::GetCursorScreenPos();
     // Nothing is drawn over the menus when the bar is too narrow.
     if (saveX < cursor.x + groupGap) return;
@@ -500,42 +484,6 @@ void EditorMenuBar::drawExportGroup(PanelContext const& ctx) {
         }
         ImGui::SetTooltip("%s", text.c_str());
     }
-
-    ImGui::SetCursorScreenPos({buttonX, barTop + (barHeight - buttonH) * 0.5f});
-    ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * scale);
-    ImGui::PushStyleColor(ImGuiCol_Button, theme::kButtonPrimary);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kAccentHover);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kAccent);
-    ImGui::PushStyleColor(ImGuiCol_Text, theme::kIconHighlight);
-    ImGui::BeginDisabled(!canOpen);
-    ImVec2 const buttonMin = ImGui::GetCursorScreenPos();
-    if (ImGui::Button("##menu-export-button", {buttonW, buttonH})) ctx.commands.openExportDialog();
-    auto* const drawList = ImGui::GetWindowDrawList();
-    ImU32 const textCol  = ImGui::GetColorU32(ImGuiCol_Text);
-    float const textY    = buttonMin.y + (buttonH - ImGui::GetTextLineHeight()) * 0.5f;
-    drawList->AddText({buttonMin.x + padX, textY}, textCol, icon.c_str());
-    drawList->AddText({buttonMin.x + padX + iconW + metrics::iconTextGap(), textY}, textCol, label.c_str());
-    ImGui::EndDisabled();
-    ImGui::PopStyleColor(4);
-    ImGui::PopStyleVar(2);
-
-    std::string tooltip;
-    if (!canOpen) {
-        tooltip = exportActive ? "playback.refactorEditor.menu.exportBusy"_tr()
-                               : "playback.refactorEditor.status.exportUnavailable"_tr();
-    } else {
-        tooltip = "playback.refactorEditor.menu.exportTooltip"_tr(
-            input::KeyMap::displayString(input::EditorKeybind::OpenExport)
-        );
-        auto const& readiness = ctx.commands.exportReadiness();
-        if (!readiness.ready && readiness.issueLangKey) {
-            tooltip +=
-                "\n"
-                + std::string(ll::i18n::getInstance().get(ui::status_bar::fullLangKey(readiness.issueLangKey), {}));
-        }
-    }
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tooltip.c_str());
 }
 
 void EditorMenuBar::drawShortcutDialog() {

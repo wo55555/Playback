@@ -25,7 +25,7 @@ void EditMode::draw(PanelContext const& ctx) {
     float const kTimelineBodyMinHeight =
         metrics::sceneTabRow() + metrics::ruler() + metrics::cameraRow() * 1.5f + metrics::rangeBar();
 
-    // The status bar and the menu bar show the export readiness on every page, so it is kept current here.
+    // The status bar shows the export readiness on every page, so it is kept current here.
     if (!exporting::isExportActive(ctx.state.exportStatus.state))
         editor.mDetailsPanel.exportPage().updateReadiness(ctx);
 
