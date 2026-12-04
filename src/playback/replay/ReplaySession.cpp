@@ -1034,10 +1034,11 @@ void clearReplayParticles() {
     auto* renderer = client->getLevelRenderer();
     if (!renderer) return;
 
-    if (auto particles = renderer->mParticleEngine.get()) particles->clear();
+    auto particleEngine = renderer->mParticleEngine.get();
+    if (particleEngine) particleEngine->clear();
     if (auto systems = renderer->mParticleSystemEngine.get()) systems->clear();
     // The legacy engine caches one emitter per particle type and only respawns unset ones, so drop the now stale cache.
-    if (auto particles = renderer->mParticleEngine.get()) particles->onDimensionChanged();
+    if (particleEngine) particleEngine->onDimensionChanged();
 }
 
 // The forced level ticks of a seek never tick the particle systems, which age by wall-clock time between their own
@@ -1417,6 +1418,7 @@ void ReplaySession::clearReplayData() {
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     mPendingReplayDimension.reset();
     mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();
@@ -1513,6 +1515,7 @@ void ReplaySession::finishWorldCleanup() {
     mReplayLevelId.clear();
     mOrphanReplayWorldsScanned = false;
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
 }
 
 bool ReplaySession::requestReloadCurrentReplay(int restoreTick) {
@@ -1917,13 +1920,20 @@ std::optional<std::array<int, 3>> ReplaySession::pickBlock(
 ) const {
     if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return std::nullopt;
     if (!std::isfinite(maxDistance) || maxDistance <= 0.0f) return std::nullopt;
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) return std::nullopt;
+    if (!std::isfinite(direction.x) || !std::isfinite(direction.y) || !std::isfinite(direction.z)) return std::nullopt;
+    float const lenSq = direction.x * direction.x + direction.y * direction.y + direction.z * direction.z;
+    if (!std::isfinite(lenSq)) return std::nullopt;
+    float const len = std::sqrt(lenSq);
+    if (len <= 1e-5f) return std::nullopt;
+    state::editing::model::Vec3 const dir{direction.x / len, direction.y / len, direction.z / len};
     // Short segments, like the camera clip: one long ray can end in unloaded chunks before reaching nearby terrain.
     constexpr float Segment = 16.0f;
     auto&           region  = mReplayPlayer->getDimensionBlockSource();
     for (float from = 0.0f; from < maxDistance; from += Segment) {
         float const  to = std::min(maxDistance, from + Segment);
-        ::Vec3 const start{origin.x + direction.x * from, origin.y + direction.y * from, origin.z + direction.z * from};
-        ::Vec3 const end{origin.x + direction.x * to, origin.y + direction.y * to, origin.z + direction.z * to};
+        ::Vec3 const start{origin.x + dir.x * from, origin.y + dir.y * from, origin.z + dir.z * from};
+        ::Vec3 const end{origin.x + dir.x * to, origin.y + dir.y * to, origin.z + dir.z * to};
         auto const   hit = region.clip(
             start,
             end,
@@ -9339,6 +9349,7 @@ void ReplaySession::onLevelStartJoin() {
 
 void ReplaySession::onLevelExit() {
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     if (mReplayLevelId.empty()) return;
     if (mCleanupState == CleanupState::None) {
         if (!mActive || !mReplayWorldJoined) return;
@@ -9356,6 +9367,7 @@ void ReplaySession::onLevelExit() {
 
 void ReplaySession::onLevelJoinCancelled() {
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     mPendingRestoreTickAfterReload.reset();
     if (mReplayLevelId.empty() || mReplayWorldJoined) return;
     if (mCleanupState == CleanupState::None) {

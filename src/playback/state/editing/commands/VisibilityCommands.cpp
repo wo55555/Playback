@@ -21,13 +21,14 @@ void SetEntityHidden::execute(model::EditorStateExt& state) {
     mBefore.reset();
     if (mKeys.empty()) return;
 
-    ClipOps::syncActiveSceneFromWorking(state);
-    auto before  = state;
-    bool changed = false;
-    for (auto const& key : mKeys) changed |= state.visibility.setHidden(key, mHidden);
+    auto visibility = state.visibility;
+    bool changed    = false;
+    for (auto const& key : mKeys) changed |= visibility.setHidden(key, mHidden);
     if (!changed) return;
 
-    mBefore = std::move(before);
+    ClipOps::syncActiveSceneFromWorking(state);
+    mBefore          = state;
+    state.visibility = std::move(visibility);
     ClipOps::syncActiveSceneFromWorking(state);
 }
 

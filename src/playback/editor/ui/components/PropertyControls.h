@@ -30,7 +30,6 @@ struct ActionButtonSpec {
 };
 
 struct InspectorHeaderOptions {
-    ImU32                 accentColor{theme::kAccent};
     std::string_view      badgeText{};
     ImU32                 badgeColor{theme::kAccent};
     float                 rightSlotWidth{0.0f};

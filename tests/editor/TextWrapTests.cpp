@@ -74,6 +74,28 @@ void testSpacesAndNewlines() {
     CHECK((wrapped("", 10.0f) == std::vector<std::string>{""}));
 }
 
+void testTruncatedUtf8TailsBounded() {
+    auto const measure = [](std::string_view s) { return static_cast<float>(s.size()); };
+    for (std::string_view const sample : {
+             std::string_view{"\xC3"},
+             std::string_view{"a\xC3"},
+             std::string_view{"\xE4\xB8"},
+             std::string_view{"ab\xE4\xB8"},
+             std::string_view{"\xF0\x9F\x98"},
+             std::string_view{"abc\xF0\x9F\x98"},
+             std::string_view{"\xEF\xBC\x88\xE4\xB8"},
+         }) {
+        for (float const width : {0.5f, 2.0f, 16.0f}) {
+            auto const lines = wrap(sample, width, measure);
+            CHECK(!lines.empty());
+            for (auto const line : lines) {
+                CHECK(line.begin <= line.end);
+                CHECK(line.end <= sample.size());
+            }
+        }
+    }
+}
+
 } // namespace
 
 void runTextWrapTests() {
@@ -82,6 +104,7 @@ void runTextWrapTests() {
     testClosingPunctuationStaysUp();
     testOverlongWordSplits();
     testSpacesAndNewlines();
+    testTruncatedUtf8TailsBounded();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " TextWrap test(s) failed\n";
         std::exit(EXIT_FAILURE);

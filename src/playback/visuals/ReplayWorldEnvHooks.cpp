@@ -687,6 +687,8 @@ void setReplayWorldEnvActive(bool active) noexcept {
         gWeatherMode.store(static_cast<uint8_t>(ReplayWeatherMode::Recorded), std::memory_order_release);
         gSolidSky.store(false, std::memory_order_release);
         gSolidSkyApplied.store(false, std::memory_order_release);
+        gSolidSkyReason.store(static_cast<uint8_t>(ReplaySkyInactiveReason::None), std::memory_order_release);
+        gSolidSkyBlocker.store(static_cast<uint8_t>(ReplaySkyInactiveReason::None), std::memory_order_release);
         return;
     }
     gActive.store(true, std::memory_order_release);

@@ -173,6 +173,8 @@ void EditorController::reset() {
     mBrowserSnapshot = std::make_shared<ReplayBrowserSnapshot>();
     mProject         = {};
     mPreviewCameraId.reset();
+    mPreviewFreeView = false;
+    mPreExportTick.reset();
     replay::ReplaySession::getInstance().setPreviewFreezeTrack({});
     mEntityVisibility.clear();
     audio::preview::setClipMuted(false);
@@ -1608,6 +1610,7 @@ void EditorController::tick(bool hudVisible) {
                 } else {
                     mResumePlaybackAfterSeek = false;
                     mPreExportTick.reset();
+                    mPreviewFreeView         = false;
                     mActiveReplayPath        = replayPreferenceKey(replay->path);
                     mBrowserVisible          = false;
                     mBrowserError.clear();
@@ -1764,6 +1767,7 @@ void EditorController::tick(bool hudVisible) {
             mCommandStack.markSaved();
             mLastHistoryEvent = {};
             mPreviewCameraId.reset();
+            mPreviewFreeView = false;
             publishCameraTimeline();
             break;
         }

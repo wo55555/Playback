@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added an Export page to the editor inspector with built-in and saved export presets, a file size estimate that adjusts to earlier exports, a time estimate once an export has been timed, and default file names made from the world name, date and scene.
 - Export now writes MP4, MKV, MOV, WebM, GIF or PNG sequences with H.264, H.265, AV1, VP9 or ProRes, using NVIDIA, AMD, Intel or Media Foundation hardware encoders when the installed GPU driver supports them. Choices that cannot be used on this machine or with the chosen format stay visible but grayed out with the reason.
 - World page: a Sky option (Vanilla / Solid color) replaces the sky, sun, moon, stars and clouds with one key color in preview and export, with green, blue, magenta, black and white presets and a custom color. Vanilla renderer, Overworld only.
-- Transparent background export: PNG sequence, ProRes 4444 and VP9 WebM keep the sky transparent on the vanilla renderer. The export draws the solid sky itself and keys it out before SSAA downsampling, so sky edges get partial alpha without a key-colored fringe. The Export page's Background card turns it on, says why it is unavailable (renderer, dimension or liquid, or format), and shows the current sky and key color with a link to the World page.
+- Transparent background export: PNG sequence, ProRes 4444 and VP9 WebM keep the sky transparent on the vanilla renderer. The export draws the solid sky itself and keys it out at supersampled resolution before downscaling, so sky edges get partial alpha without a key-colored fringe. The Export page's Background card turns it on, says why it is unavailable (unsupported renderer, non-Overworld dimension, camera underwater, or incompatible format), and shows the current sky and key color with a link to the World page.
+- Preview composition guides: toggle rule of thirds, center cross, and safe frame overlays from the preview toolbar.
+- Preview viewport right-click menu on entities and blocks to hide entities, follow them, move the camera nearby, locate them in the World page, or copy block coordinates, alongside quick follow and move-camera buttons on World entity rows.
 
 ### Changed
 
@@ -22,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Moved the Player Name Tags and Mob Name Tags toggles from the Preview panel to the new World panel.
 - Export settings moved from the export dialog to the inspector's Export page, which the Export button, `Ctrl+E` and the clip and scene export actions now open with the matching range. The export progress screen shows frames, elapsed and remaining time on one line with pause and cancel buttons.
 - PNG sequence exports without a transparent background are written as 24-bit RGB, which makes the files smaller.
+- Regrouped the preview toolbar controls, pinned the Export button in the top bar, and added a three-part editor status bar with a save status indicator and tooltip.
+- Redesigned the timeline toolbar so controls wrap cleanly in narrow windows and disabled buttons show tooltips explaining why they are unavailable.
 
 ### Fixed
 

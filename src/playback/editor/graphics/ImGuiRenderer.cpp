@@ -1383,6 +1383,10 @@ bool ImGuiRenderer::saveReplayThumbnail(std::filesystem::path const& output) {
 bool ImGuiRenderer::openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t> alphaKey) {
     if (capacity == 0 || downsample == 0) return false;
     std::scoped_lock lock(mImpl->captureMutex);
+    mImpl->exportCaptureReopenCapacity = 0;
+    mImpl->exportCaptureCapacity       = 0;
+    mImpl->exportCaptureDownsample     = 1;
+    mImpl->exportCaptureAlphaKey.reset();
     if (mImpl->captureSession) {
         mImpl->frameTap.cancel(*mImpl->captureSession);
         mImpl->frameTap.close(*mImpl->captureSession);

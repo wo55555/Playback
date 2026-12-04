@@ -62,7 +62,8 @@ placeBesideEntity(CameraRenderState const& eye, float back = 3.0f, float up = 1.
     float const                       yawRad = (std::isfinite(eye.yaw) ? eye.yaw : 0.0f) * kDegToRad;
     state::editing::model::Vec3 const forward{-std::sin(yawRad), 0.0f, std::cos(yawRad)};
     state::editing::model::Vec3 const position{eye.x - forward.x * back, eye.y + up, eye.z - forward.z * back};
-    return cameraAimedAt(position, {eye.x, eye.y, eye.z}, CameraRenderState{0, 0, 0, eye.yaw, 0.0f, 0.0f, 70.0f});
+    float const fov = (std::isfinite(eye.fov) && eye.fov > 1.0f && eye.fov < 179.0f) ? eye.fov : 70.0f;
+    return cameraAimedAt(position, {eye.x, eye.y, eye.z}, CameraRenderState{0, 0, 0, eye.yaw, 0.0f, 0.0f, fov});
 }
 
 struct CustomThirdPersonPoseResult {

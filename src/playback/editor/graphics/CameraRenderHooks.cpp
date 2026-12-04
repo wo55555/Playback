@@ -736,12 +736,13 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera const& camera) noexcept {
-    auto const position   = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
-    auto const projection = camera.getProjectionMatrix();
-    auto       direction  = normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
+    auto const position    = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
+    auto const projection  = camera.getProjectionMatrix();
+    bool const perspective = isPerspective(projection);
+    auto       direction   = normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
     if (!finite(direction) || dot(direction, direction) <= 0.5f) {
-        // The observer camera can leave its target on its position; the camera's own matrices still hold the facing.
-        if (isPerspective(projection)) {
+        // mCameraForward can be unset or degenerate; fall back to the camera matrices.
+        if (perspective && !camera.viewMatrixStack->stack->empty()) {
             auto const viewProjection = ::glm::dmat4{projection} * ::glm::dmat4{camera.viewMatrixStack->top()._m.get()};
             if (auto const forward = ui::entity_menu::unprojectDirection(viewProjection, 0.0, 0.0)) {
                 direction = ::glm::vec3{forward->x, forward->y, forward->z};
@@ -749,7 +750,7 @@ void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera co
         }
     }
     if (!finite(position) || !finite(direction) || dot(direction, direction) <= 0.5f) return;
-    auto const  projectedFov = ui::entity_menu::fovYFromProjection(projection);
+    auto const  projectedFov = perspective ? ui::entity_menu::fovYFromProjection(projection) : std::nullopt;
     float const fov =
         projectedFov
             ? *projectedFov

@@ -390,12 +390,13 @@ SetSceneSky::SetSceneSky(model::SkyMode mode, int color) : mMode(mode), mColor(c
 void SetSceneSky::execute(model::EditorStateExt& state) {
     mBefore.reset();
     if (mMode != model::SkyMode::Vanilla && mMode != model::SkyMode::Solid) return;
+    if (mMode == model::SkyMode::Vanilla && state.skyMode == model::SkyMode::Vanilla) return;
     if (state.skyMode == mMode && state.skyColor == mColor) return;
 
     ClipOps::syncActiveSceneFromWorking(state);
-    mBefore        = state;
-    state.skyMode  = mMode;
-    state.skyColor = mColor;
+    mBefore       = state;
+    state.skyMode = mMode;
+    if (mMode == model::SkyMode::Solid) state.skyColor = mColor;
     ClipOps::syncActiveSceneFromWorking(state);
 }
 

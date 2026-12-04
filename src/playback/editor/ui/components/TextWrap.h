@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,10 @@ struct Line {
     return 1;
 }
 
+[[nodiscard]] inline std::size_t boundedCodePointLength(std::string_view text, std::size_t pos) {
+    return std::min(text.size() - pos, codePointLength(text[pos]));
+}
+
 // Letters, digits and + - _ form one unbreakable run, such as "Ctrl+".
 [[nodiscard]] inline bool isWordChar(char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-'
@@ -29,7 +34,7 @@ struct Line {
 
 [[nodiscard]] inline bool isOneOf(std::string_view codePoint, std::string_view list) {
     for (std::size_t i = 0; i < list.size();) {
-        std::size_t const n = codePointLength(list[i]);
+        std::size_t const n = boundedCodePointLength(list, i);
         if (list.substr(i, n) == codePoint) return true;
         i += n;
     }
@@ -52,16 +57,16 @@ struct Line {
 
 // End of the unbreakable piece starting at i: opening marks, then a word run or one character, then closing marks.
 [[nodiscard]] inline std::size_t atomEnd(std::string_view text, std::size_t i) {
-    auto const  codePoint = [&](std::size_t at) { return text.substr(at, codePointLength(text[at])); };
+    auto const  codePoint = [&](std::size_t at) { return text.substr(at, boundedCodePointLength(text, at)); };
     std::size_t j         = i;
-    while (j < text.size() && isOpening(codePoint(j))) j += codePointLength(text[j]);
+    while (j < text.size() && isOpening(codePoint(j))) j += boundedCodePointLength(text, j);
     if (j < text.size() && isWordChar(text[j])) {
         while (j < text.size() && isWordChar(text[j])) ++j;
     } else if (j < text.size() && text[j] != ' ' && text[j] != '\n') {
-        j += codePointLength(text[j]);
+        j += boundedCodePointLength(text, j);
     }
-    while (j < text.size() && isClosing(codePoint(j))) j += codePointLength(text[j]);
-    return j == i ? i + codePointLength(text[i]) : j;
+    while (j < text.size() && isClosing(codePoint(j))) j += boundedCodePointLength(text, j);
+    return j == i ? i + boundedCodePointLength(text, i) : j;
 }
 
 // Greedy wrap to width. Breaks fall between pieces; spaces at a break are dropped, and a piece wider than a whole
@@ -104,7 +109,7 @@ template <class Measure>
         if (!lineEmpty && lineWidth + w > width) breakAt(i);
         if (lineEmpty && w > width) {
             for (std::size_t k = i; k < end;) {
-                std::size_t const n  = codePointLength(text[k]);
+                std::size_t const n  = boundedCodePointLength(text, k);
                 float const       cw = measure(text.substr(k, n));
                 if (!lineEmpty && lineWidth + cw > width) breakAt(k);
                 lineWidth += cw;

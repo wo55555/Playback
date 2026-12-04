@@ -15,7 +15,9 @@
 #include "mc/deps/core/math/Color.h"
 #include "mc/deps/core/math/Vec2.h"
 #include "mc/deps/core/math/Vec3.h"
+#include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
 #include "mc/deps/minecraft_renderer/objects/NameTagRenderObject.h"
+#include "mc/entity/components/ActorUniqueIDComponent.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/ActorCategory.h"
 #include "mc/world/actor/ActorType.h"
@@ -195,7 +197,8 @@ LL_TYPE_STATIC_HOOK(
     void*                  context
 ) {
     auto* const result = origin(renderer, out, context);
-    if (!gFiltersActors.load(std::memory_order_acquire) || result == nullptr || result->begin == result->end) {
+    if (!gFiltersActors.load(std::memory_order_acquire) || !isReplayHudContextActive() || renderer == nullptr
+        || result == nullptr || result->begin == result->end) {
         return result;
     }
     auto const position = shadowPositionFn();
@@ -333,6 +336,7 @@ void hookReplayEntityVisibility(bool enable) {
         }
         return;
     }
+    clearEntityVisibility();
     if (particleSystems) particleSystems = !ParticleSystemRenderHook::unhook();
     if (customParticles) customParticles = !CustomParticleRenderHook::unhook();
     if (particleLayer) particleLayer = !ParticleLayerRenderHook::unhook();
@@ -343,7 +347,6 @@ void hookReplayEntityVisibility(bool enable) {
     if (camera) camera = !EntityVisibilityRenderCameraHook::unhook();
     if (posRot) posRot = !EntityVisibilityRenderPosRotHook::unhook();
     if (basic) basic = !EntityVisibilityRenderBasicHook::unhook();
-    clearEntityVisibility();
 }
 
 void setEntityVisibility(EntityVisibilitySnapshot snapshot) {
@@ -374,7 +377,11 @@ bool isReplayEntityFilteredOut(Actor const& actor) noexcept {
     if (actor.isLocalPlayer()) return false;
 
     auto const& s = state->snapshot;
-    if (!s.hiddenUniqueIds.empty() && s.hiddenUniqueIds.contains(actor.getOrCreateUniqueID().rawID)) return true;
+    if (!s.hiddenUniqueIds.empty()) {
+        if (auto const uniqueId = actor.getEntityContext().tryGetComponent<ActorUniqueIDComponent>()) {
+            if (s.hiddenUniqueIds.contains(uniqueId->mActorUniqueID->rawID)) return true;
+        }
+    }
     return isCategoryHidden(s, actor);
 }
 
