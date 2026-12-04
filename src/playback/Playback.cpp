@@ -2,6 +2,7 @@
 
 #include "playback/app/PlaybackApp.h"
 #include "playback/platform/PlatformFactory.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 
 #include "ll/api/mod/RegisterHelper.h"
 
@@ -30,9 +31,17 @@ std::set<ll::event::ListenerPtr>& Playback::getEventListeners() { return impl->m
 
 void Playback::setupCommands() { impl->mApp->setupCommands(); }
 
-bool Playback::hook() { return impl->mApp->hook(); }
+bool Playback::hook() {
+    if (!impl->mApp->hook()) return false;
+    visuals::hookReplayEntityVisibility(true);
+    return true;
+}
 
-bool Playback::unhook() { return impl->mApp->unhook(); }
+bool Playback::unhook() {
+    if (!impl->mApp->unhook()) return false;
+    visuals::hookReplayEntityVisibility(false);
+    return true;
+}
 
 bool Playback::refreshMode() { return impl->mApp->refreshMode(); }
 
@@ -44,9 +53,17 @@ bool Playback::isReplayMode() const { return impl->mApp->isReplayMode(); }
 
 bool Playback::load() { return impl->mApp->load(); }
 
-bool Playback::enable() { return impl->mApp->enable(); }
+bool Playback::enable() {
+    if (!impl->mApp->enable()) return false;
+    visuals::hookReplayEntityVisibility(true);
+    return true;
+}
 
-bool Playback::disable() { return impl->mApp->disable(); }
+bool Playback::disable() {
+    if (!impl->mApp->disable()) return false;
+    visuals::hookReplayEntityVisibility(false);
+    return true;
+}
 
 } // namespace playback
 

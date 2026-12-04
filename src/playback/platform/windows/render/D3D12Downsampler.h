@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 struct ID3D12Device;
 struct ID3D12GraphicsCommandList;
@@ -27,7 +28,8 @@ public:
         ID3D12Resource*            destination,
         uint32_t                   destinationWidth,
         uint32_t                   destinationHeight,
-        uint32_t                   factor
+        uint32_t                   factor,
+        std::optional<uint32_t>    alphaKey = std::nullopt
     );
 
 private:

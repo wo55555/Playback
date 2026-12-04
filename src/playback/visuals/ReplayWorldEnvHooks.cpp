@@ -4,6 +4,9 @@
 #include "ReplayWorldEnvState.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/HookGroup.h"
+#include "playback/game/sym/GameSymbols.h"
+#include "playback/game/sym/SignatureResolve.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 
 #include "ll/api/memory/Hook.h"
@@ -13,6 +16,7 @@
 #include "mc/common/SubClientId.h"
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/minecraft_renderer/objects/SkyRenderObject.h"
+#include "mc/deps/minecraft_renderer/objects/ViewRenderData.h"
 #include "mc/deps/minecraft_renderer/objects/ViewRenderObject.h"
 #include "mc/deps/minecraft_renderer/objects/WeatherRenderObject.h"
 #include "mc/world/level/BlockPos.h"
@@ -28,6 +32,8 @@
 
 #include <algorithm>
 #include <concepts>
+#include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -436,6 +442,220 @@ void applyReplayViewWeather(::ViewRenderObject& view, ReplayWeatherMode mode) {
     }
 }
 
+template <typename StorageT>
+[[nodiscard]] bool isEndDimensionViewData(StorageT const& viewData) noexcept {
+    if constexpr (requires { static_cast<bool>(viewData->mIsEndDimension); }) {
+        return static_cast<bool>(viewData->mIsEndDimension);
+    } else if constexpr (requires { static_cast<bool>(viewData.mIsEndDimension); }) {
+        return static_cast<bool>(viewData.mIsEndDimension);
+    } else {
+        return false;
+    }
+}
+
+template <typename StorageT>
+[[nodiscard]] bool isCameraUnderLiquidViewData(StorageT const& viewData) noexcept {
+    if constexpr (requires { static_cast<bool>(viewData->mCameraUnderLiquid); }) {
+        return static_cast<bool>(viewData->mCameraUnderLiquid);
+    } else if constexpr (requires { static_cast<bool>(viewData.mCameraUnderLiquid); }) {
+        return static_cast<bool>(viewData.mCameraUnderLiquid);
+    } else {
+        return false;
+    }
+}
+
+template <typename StorageT>
+void suppressSolidSkyViewData(StorageT& viewData) noexcept {
+    if constexpr (requires { viewData->mSunriseColor->a = 0.0f; }) {
+        viewData->mSunriseColor->a = 0.0f;
+    } else if constexpr (requires { viewData->mSunriseColor.a = 0.0f; }) {
+        viewData->mSunriseColor.a = 0.0f;
+    } else if constexpr (requires { viewData.mSunriseColor->a = 0.0f; }) {
+        viewData.mSunriseColor->a = 0.0f;
+    } else if constexpr (requires { viewData.mSunriseColor.a = 0.0f; }) {
+        viewData.mSunriseColor.a = 0.0f;
+    }
+
+    if constexpr (requires { viewData->mDrawClouds = false; }) {
+        viewData->mDrawClouds = false;
+    } else if constexpr (requires { viewData.mDrawClouds = false; }) {
+        viewData.mDrawClouds = false;
+    }
+}
+
+template <typename StorageT>
+void suppressSolidSkyStarBrightness(StorageT& skyState) noexcept {
+    if constexpr (requires { skyState->mStarBrightness = 0.0f; }) {
+        skyState->mStarBrightness = 0.0f;
+    } else if constexpr (requires { skyState.mStarBrightness = 0.0f; }) {
+        skyState.mStarBrightness = 0.0f;
+    }
+}
+
+void applySolidSky(::ViewRenderObject& view, ::Dimension const* dim, bool active) noexcept {
+    auto reason = ReplaySkyInactiveReason::None;
+    bool apply  = active && isReplaySolidSkyEnabled();
+    if (active && !isReplaySolidSkyRendererSupported()) {
+        reason = ReplaySkyInactiveReason::Renderer;
+    } else if (active
+               && (dim == nullptr || dim->getDimensionId() != DimensionType{0}
+                   || isEndDimensionViewData(view.mViewData))) {
+        reason = ReplaySkyInactiveReason::Dimension;
+    } else if (active && isCameraUnderLiquidViewData(view.mViewData)) {
+        reason = ReplaySkyInactiveReason::UnderLiquid;
+    }
+    if (reason != ReplaySkyInactiveReason::None) apply = false;
+    // Recorded even while the solid sky is off, so an export can tell beforehand whether it would apply.
+    recordReplaySolidSkyEvaluation(apply, reason);
+    if (!apply) return;
+
+    suppressSolidSkyViewData(view.mViewData);
+    suppressSolidSkyStarBrightness(view.mSkyState);
+}
+
+template <typename T>
+inline constexpr bool kIsVoidFnPtr = false;
+
+template <typename C, typename... Args>
+inline constexpr bool kIsVoidFnPtr<void (C::*)(Args...)> = true;
+
+template <typename C, typename... Args>
+inline constexpr bool kIsVoidFnPtr<void (C::*)(Args...) const> = true;
+
+template <typename... Args>
+inline constexpr bool kIsVoidFnPtr<void (*)(Args...)> = true;
+
+template <typename CamT, typename FnPtr, typename Tag>
+struct SolidSkySkipHook;
+
+template <typename CamT, typename Tag, typename... Args>
+struct SolidSkySkipHook<CamT, void (CamT::*)(Args...), Tag>
+: game::MemberHookBase<
+      SolidSkySkipHook<CamT, void (CamT::*)(Args...), Tag>,
+      CamT,
+      ll::memory::HookPriority::Normal,
+      void(Args...)> {
+    static auto identifier() { return Tag::fnPtr(); }
+
+    void detour(Args... args) {
+        if (isReplaySolidSkyApplied()) return;
+        this->origin(std::forward<Args>(args)...);
+    }
+};
+
+template <typename CamT, typename Tag, typename... Args>
+struct SolidSkySkipHook<CamT, void (CamT::*)(Args...) const, Tag>
+: game::MemberHookBase<
+      SolidSkySkipHook<CamT, void (CamT::*)(Args...) const, Tag>,
+      CamT,
+      ll::memory::HookPriority::Normal,
+      void(Args...) const> {
+    static auto identifier() { return Tag::fnPtr(); }
+
+    void detour(Args... args) const {
+        if (isReplaySolidSkyApplied()) return;
+        this->origin(std::forward<Args>(args)...);
+    }
+};
+
+template <typename CamT, typename Tag, typename... Args>
+struct SolidSkySkipHook<CamT, void (*)(Args...), Tag>
+: game::StaticHookBase<
+      SolidSkySkipHook<CamT, void (*)(Args...), Tag>,
+      ll::memory::HookPriority::Normal,
+      void(Args...)> {
+    static auto identifier() { return Tag::fnPtr(); }
+
+    static void detour(Args... args) {
+        if (isReplaySolidSkyApplied()) return;
+        SolidSkySkipHook::origin(std::forward<Args>(args)...);
+    }
+};
+
+template <typename CamT>
+struct RenderSkyTag {
+    static auto fnPtr() { return &CamT::renderSky; }
+};
+
+template <typename CamT>
+struct RenderSunAndMoonTag {
+    static auto fnPtr() { return &CamT::renderSunAndMoon; }
+};
+
+template <typename CamT>
+struct RenderStarsTag {
+    static auto fnPtr() { return &CamT::renderStars; }
+};
+
+template <typename CamT>
+struct RenderCloudsTag {
+    static auto fnPtr() { return &CamT::renderClouds; }
+};
+
+template <typename CamT>
+inline constexpr bool kHasVoidRenderSky = requires { &CamT::renderSky; } && kIsVoidFnPtr<decltype(&CamT::renderSky)>;
+
+template <typename CamT>
+inline constexpr bool kHasVoidRenderSunAndMoon =
+    requires { &CamT::renderSunAndMoon; } && kIsVoidFnPtr<decltype(&CamT::renderSunAndMoon)>;
+
+template <typename CamT>
+inline constexpr bool kHasVoidRenderStars =
+    requires { &CamT::renderStars; } && kIsVoidFnPtr<decltype(&CamT::renderStars)>;
+
+template <typename CamT>
+inline constexpr bool kHasVoidRenderClouds =
+    requires { &CamT::renderClouds; } && kIsVoidFnPtr<decltype(&CamT::renderClouds)>;
+
+// The scene pass clears to a color copied out during frame extraction; uncovered sky pixels show it.
+template <typename Tag = void>
+struct ReplaySceneClearPassHook
+: game::StaticHookBase<
+      ReplaySceneClearPassHook<Tag>,
+      ll::memory::HookPriority::Normal,
+      void*(void*, void*, uint32_t*, std::string const*, void*, void*, void*, void*)> {
+    static uintptr_t identifier() { return game::sig::resolveSignature(game::sig::keys::SceneClearPass); }
+
+    static void* detour(
+        void*              graph,
+        void*              viewRect,
+        uint32_t*          clearColor,
+        std::string const* name,
+        void*              arg4,
+        void*              arg5,
+        void*              arg6,
+        void*              arg7
+    ) {
+        if (clearColor != nullptr && name != nullptr && isReplaySolidSkyApplied()
+            && *name == "[ClearColorDepth][Scene]") {
+            clearColor[0] = solidSkyClearRgba();
+        }
+        return ReplaySceneClearPassHook::origin(graph, viewRect, clearColor, name, arg4, arg5, arg6, arg7);
+    }
+};
+
+template <typename CamT = ::LevelRendererCamera>
+[[nodiscard]] bool appendSolidSkyHookSlots(std::vector<game::HookSlot>& slots) {
+    if constexpr (kHasVoidRenderSky<CamT> && kHasVoidRenderSunAndMoon<CamT> && kHasVoidRenderStars<CamT>
+                  && kHasVoidRenderClouds<CamT>
+                  && profiles::kActiveProfile.hasSignature(game::sig::keys::SceneClearPass)) {
+        using RenderSkyHook = SolidSkySkipHook<CamT, decltype(&CamT::renderSky), RenderSkyTag<CamT>>;
+        using RenderSunAndMoonHook =
+            SolidSkySkipHook<CamT, decltype(&CamT::renderSunAndMoon), RenderSunAndMoonTag<CamT>>;
+        using RenderStarsHook  = SolidSkySkipHook<CamT, decltype(&CamT::renderStars), RenderStarsTag<CamT>>;
+        using RenderCloudsHook = SolidSkySkipHook<CamT, decltype(&CamT::renderClouds), RenderCloudsTag<CamT>>;
+        slots.push_back(game::makeHookSlot<RenderSkyHook>("LevelRendererCamera::renderSky"));
+        slots.push_back(game::makeHookSlot<RenderSunAndMoonHook>("LevelRendererCamera::renderSunAndMoon"));
+        slots.push_back(game::makeHookSlot<RenderStarsHook>("LevelRendererCamera::renderStars"));
+        slots.push_back(game::makeHookSlot<RenderCloudsHook>("LevelRendererCamera::renderClouds"));
+        slots.push_back(game::makeHookSlot<ReplaySceneClearPassHook<>>("scene clear pass"));
+        return true;
+    } else {
+        (void)slots;
+        return false;
+    }
+}
+
 // Adjusts extracted view weather densities, occlusion texture, and sky fog level for the active override mode.
 // On Win64, forward the hidden return-slot pointer directly to avoid invoking ViewRenderObject(ViewRenderObject&&),
 // which is MCNAPI (unexported) in 26.60+.
@@ -461,8 +681,11 @@ LL_TYPE_INSTANCE_HOOK(
         }
     }
     auto* view = origin(renderObject, screenContext, clientSubId);
-    if (view != nullptr && active && mode != ReplayWeatherMode::Recorded) {
-        applyReplayViewWeather(*view, mode);
+    if (view != nullptr) {
+        if (active && mode != ReplayWeatherMode::Recorded) {
+            applyReplayViewWeather(*view, mode);
+        }
+        applySolidSky(*view, this->mDimension, active);
     }
     return view;
 }
@@ -490,6 +713,7 @@ LL_TYPE_INSTANCE_HOOK(
     if (active && mode != ReplayWeatherMode::Recorded) {
         applyReplayViewWeather(view, mode);
     }
+    applySolidSky(view, this->mDimension, active);
     return view;
 }
 #endif
@@ -537,11 +761,28 @@ bool hookReplayWorldEnv(bool enable) {
         return game::HookGroup{std::move(slots)};
     }();
 
+    static bool            solidSkySlotsAvailable = false;
+    static game::HookGroup solidSkyHooks          = [&] {
+        std::vector<game::HookSlot> slots;
+        solidSkySlotsAvailable = appendSolidSkyHookSlots(slots);
+        return game::HookGroup{std::move(slots)};
+    }();
+
     if (enable) {
-        if (hooks.allInstalled()) return true;
-        return hooks.install("Replay world env");
+        if (!hooks.allInstalled() && !hooks.install("Replay world env")) {
+            return false;
+        }
+        if (solidSkySlotsAvailable) {
+            bool const solidSkyOk = solidSkyHooks.allInstalled() || solidSkyHooks.install("Replay solid sky");
+            setReplaySolidSkyHooksReady(solidSkyOk);
+        } else {
+            setReplaySolidSkyHooksReady(false);
+        }
+        return true;
     }
 
+    solidSkyHooks.uninstall();
+    setReplaySolidSkyHooksReady(false);
     hooks.uninstall();
     setReplayWorldEnvActive(false);
     return true;

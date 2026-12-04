@@ -1,6 +1,7 @@
 #include "ReplaySessionInternal.h"
 
 #include "playback/action/Action.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/Services.h"
 #include "playback/integration/CompatClock.h"
@@ -11,6 +12,7 @@
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -180,8 +182,15 @@ void clearReplayParticles() {
     auto* renderer = client->getLevelRenderer();
     if (!renderer) return;
 
-    if (auto particles = renderer->mParticleEngine.get()) particles->clear();
+    auto particleEngine = renderer->mParticleEngine.get();
+    if (particleEngine) particleEngine->clear();
     if (auto systems = renderer->mParticleSystemEngine.get()) systems->clear();
+    // The legacy engine caches one emitter per particle type and only respawns unset ones, so drop the now stale cache.
+    if (particleEngine) {
+        if constexpr (requires(decltype(*particleEngine) p) { p.onDimensionChanged(); }) {
+            particleEngine->onDimensionChanged();
+        }
+    }
 }
 
 // The forced level ticks of a seek never tick the particle systems, which age by wall-clock time between their own
@@ -440,6 +449,7 @@ void ReplaySession::clearReplayData() {
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     mPendingReplayDimension.reset();
     mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();
@@ -543,6 +553,7 @@ void ReplaySession::finishWorldCleanup() {
     mReplayLevelId.clear();
     mOrphanReplayWorldsScanned = false;
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
 }
 
 bool ReplaySession::requestReloadCurrentReplay(int restoreTick) {
@@ -939,9 +950,15 @@ void ReplaySession::setExportCameraViewpoint(std::optional<ReplayCameraViewpoint
 
 std::optional<ReplayCameraViewpoint> ReplaySession::currentCameraViewpoint() const noexcept {
     if (!isReadyForExport()) return std::nullopt;
-    auto const            position = mReplayPlayer->getPosition();
-    auto const            rotation = mReplayPlayer->getRotation();
-    ReplayCameraViewpoint viewpoint{position.x, position.y, position.z, rotation.x, rotation.y, 0.0f, 70.0f};
+    auto const position = mReplayPlayer->getPosition();
+    auto const rotation = mReplayPlayer->getRotation();
+    float      fov      = 70.0f;
+    if (auto const rendererCamera = editor::graphics::currentRendererCameraState();
+        rendererCamera && std::isfinite(rendererCamera->fov) && rendererCamera->fov > 1.0f
+        && rendererCamera->fov < 179.0f) {
+        fov = rendererCamera->fov;
+    }
+    ReplayCameraViewpoint viewpoint{position.x, position.y, position.z, rotation.x, rotation.y, 0.0f, fov};
     if (!std::isfinite(viewpoint.x) || !std::isfinite(viewpoint.y) || !std::isfinite(viewpoint.z)
         || !std::isfinite(viewpoint.pitch) || !std::isfinite(viewpoint.yaw)) {
         return std::nullopt;

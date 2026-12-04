@@ -1184,4 +1184,19 @@ void lockReplayWorldGameRules(GameRules& gameRules) {
     }
 }
 
+bool isSolidSkyRendererSupported(ClientInstance const& client) {
+    auto& options = const_cast<ClientInstance&>(client).getOptions();
+    return [&]<class OptsT>(OptsT& opts) -> bool {
+        bool deferred = false;
+        if constexpr (requires { static_cast<bool>(opts.getDeferred()); }) {
+            deferred = static_cast<bool>(opts.getDeferred());
+        }
+        bool rayTracing = false;
+        if constexpr (requires { static_cast<bool>(opts.getRayTracing()); }) {
+            rayTracing = static_cast<bool>(opts.getRayTracing());
+        }
+        return !deferred && !rayTracing;
+    }(options);
+}
+
 } // namespace playback::game::compat

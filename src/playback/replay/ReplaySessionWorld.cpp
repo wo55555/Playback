@@ -7,6 +7,7 @@
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 
 #include "ll/api/thread/ServerThreadExecutor.h"
 
@@ -928,6 +929,7 @@ void ReplaySession::onLevelStartJoin() {
 
 void ReplaySession::onLevelExit() {
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     if (mReplayLevelId.empty()) return;
     if (mCleanupState == CleanupState::None) {
         if (!mActive || !mReplayWorldJoined) return;
@@ -945,6 +947,7 @@ void ReplaySession::onLevelExit() {
 
 void ReplaySession::onLevelJoinCancelled() {
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     mPendingRestoreTickAfterReload.reset();
     if (mReplayLevelId.empty() || mReplayWorldJoined) return;
     if (mCleanupState == CleanupState::None) {

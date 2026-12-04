@@ -17,6 +17,13 @@ void                            pinWeatherLevels(Weather& weather, ReplayWeather
 [[nodiscard]] bool         isInTickRain() noexcept;
 [[nodiscard]] Biome const* rainFallbackBiome() noexcept;
 
+void                   setReplaySolidSkyHooksReady(bool ready) noexcept;
+[[nodiscard]] bool     areReplaySolidSkyHooksReady() noexcept;
+[[nodiscard]] bool     isReplaySolidSkyEnabled() noexcept;
+[[nodiscard]] bool     isReplaySolidSkyApplied() noexcept;
+[[nodiscard]] uint32_t solidSkyClearRgba() noexcept;
+void                   recordReplaySolidSkyEvaluation(bool applied, ReplaySkyInactiveReason reason) noexcept;
+
 struct RainBiomeScope {
     bool         prevInTickRain;
     Biome const* prevFallback;

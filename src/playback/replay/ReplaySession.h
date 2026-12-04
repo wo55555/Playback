@@ -16,6 +16,7 @@
 #include "mc/world/level/ChunkPos.h"
 
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -891,6 +892,13 @@ public:
     [[nodiscard]] state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const;
 
+    // Block under a ray from `origin` along `direction`, up to `maxDistance` blocks, by its outline shape.
+    [[nodiscard]] std::optional<std::array<int, 3>> pickBlock(
+        state::editing::model::Vec3 const& origin,
+        state::editing::model::Vec3 const& direction,
+        float                              maxDistance
+    ) const;
+
     struct ReplayPlayerInfo {
         std::string uuid;
         std::string name;
@@ -924,6 +932,7 @@ public:
         bool        player{};
         bool        recorder{};
         bool        mob{};
+        uint8_t     filter{};      // visuals::EntityFilterCategory
         float       x{}, y{}, z{}; // feet
         float       height{};      // collision box height
         float       distance{};    // distance to the observer
@@ -935,6 +944,9 @@ public:
 
     // Display label of a choice: the player's name, the entity's label, or the choice itself.
     [[nodiscard]] std::string replaySubjectLabel(std::string const& choice) const;
+
+    // ActorUniqueID::rawID a choice names, or nullopt while the player is not known yet.
+    [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawId(std::string const& choice) const;
 
     [[nodiscard]] bool isFollowingRecordedPlayer() const noexcept {
         return mFollowRecordedPlayer.load(std::memory_order_acquire);

@@ -180,10 +180,11 @@ bool writeRgbaPng(
     uint32_t                     width,
     uint32_t                     height,
     uint8_t const*               rgba,
-    uint32_t                     rowPitch
+    uint32_t                     rowPitch,
+    bool                         keepAlpha
 ) {
     if (width == 0 || height == 0 || !rgba || rowPitch < static_cast<uint64_t>(width) * 4) return false;
-    return platform::common::encodeRgbaPngToFile(output, width, height, rgba, rowPitch);
+    return platform::common::encodeRgbaPngToFile(output, width, height, rgba, rowPitch, keepAlpha);
 }
 
 bool writeReplayThumbnailPng(

@@ -40,12 +40,14 @@ private:
     std::unique_ptr<Impl> mImpl;
 };
 
+// keepAlpha false writes 24-bit RGB without the alpha channel.
 [[nodiscard]] bool writeRgbaPng(
     std::filesystem::path const& output,
     uint32_t                     width,
     uint32_t                     height,
     uint8_t const*               rgba,
-    uint32_t                     rowPitch
+    uint32_t                     rowPitch,
+    bool                         keepAlpha = true
 );
 
 [[nodiscard]] bool writeReplayThumbnailPng(

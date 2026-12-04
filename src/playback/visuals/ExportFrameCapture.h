@@ -12,7 +12,8 @@ class IExportFrameCapture {
 public:
     virtual ~IExportFrameCapture() = default;
 
-    [[nodiscard]] virtual bool openExportCapture(uint32_t capacity, uint32_t downsample) = 0;
+    [[nodiscard]] virtual bool
+    openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t> alphaKey = std::nullopt) = 0;
     virtual void               closeExportCapture()                                      = 0;
     [[nodiscard]] virtual bool armExportCapture(FrameTicket const& ticket)               = 0;
     [[nodiscard]] virtual std::optional<CapturedFrame> collectExportFrame(

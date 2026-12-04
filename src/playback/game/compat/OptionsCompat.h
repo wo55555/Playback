@@ -18,5 +18,6 @@ void unwrapOptionsHideHud();
 
 [[nodiscard]] EcoModeOptionState queryEcoModeOption(ClientInstance& client);
 [[nodiscard]] bool               setEcoModeOption(ClientInstance& client, bool enabled);
+[[nodiscard]] bool               isSolidSkyRendererSupported(ClientInstance const& client);
 
 } // namespace playback::game::compat

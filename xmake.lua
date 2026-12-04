@@ -528,6 +528,10 @@ target("editor-unit-tests")
         "tests/editor/TimeOfDayTests.cpp",
         "tests/editor/TransparentExportTests.cpp"
     )
+    if is_plat("windows") then
+        add_files("tests/editor/DownsampleShaderTests.cpp")
+        add_syslinks("d3d11", "d3dcompiler")
+    end
     on_load(function (target)
         import("core.base.json")
         import("core.project.config")

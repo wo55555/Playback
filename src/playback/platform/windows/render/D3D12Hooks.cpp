@@ -26,7 +26,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -69,11 +72,27 @@ public:
     }
 };
 
+// A failure here repeats every frame, so each distinct message is logged once until a different one comes along.
+void logDetourFailure(std::string_view message) noexcept {
+    try {
+        static std::mutex  mutex;
+        static std::string last;
+        std::scoped_lock   lock(mutex);
+        if (last == message) return;
+        last = message;
+        ports::logError("Replay editor frame failed: {}", message);
+    } catch (...) {}
+}
+
 template <class Callback>
 void runDetourInstrumentation(Callback&& callback) noexcept {
     try {
         std::forward<Callback>(callback)();
-    } catch (...) {}
+    } catch (std::exception const& error) {
+        logDetourFailure(error.what());
+    } catch (...) {
+        logDetourFailure("unknown exception");
+    }
 }
 
 

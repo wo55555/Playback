@@ -137,6 +137,7 @@ void D3D11FrameTapBackend::poll(ID3D11DeviceContext* context) {
         frame.height         = slot->sourceDesc.Height;
         frame.rowPitch       = frame.width * 4;
         frame.pixelFormat    = pixelFormat(slot->sourceDesc.Format);
+        frame.alphaKeyed     = false;
         auto const byteCount = static_cast<uint64_t>(frame.rowPitch) * frame.height;
         if (byteCount > std::numeric_limits<size_t>::max()) {
             context->Unmap(slot->staging.Get(), 0);

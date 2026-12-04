@@ -1026,6 +1026,9 @@ void runExportEncoderTests();
 void runExportPauseTests();
 void runExportPresetTests();
 void runTransparentExportTests();
+#if defined(_WIN32)
+void runDownsampleShaderTests();
+#endif
 
 int main() {
     runCoreByteBufferTests();
@@ -1053,6 +1056,9 @@ int main() {
     runExportPauseTests();
     runExportPresetTests();
     runTransparentExportTests();
+#if defined(_WIN32)
+    runDownsampleShaderTests();
+#endif
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " test(s) failed\n";
         return EXIT_FAILURE;

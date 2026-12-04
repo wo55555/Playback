@@ -85,6 +85,26 @@ namespace {
     return true;
 }
 
+[[nodiscard]] std::vector<uint8_t> packRgbaToRgb(
+    uint32_t       width,
+    uint32_t       height,
+    uint8_t const* rgba,
+    int            strideBytes
+) {
+    size_t const         rowBytes = static_cast<size_t>(width) * 3;
+    std::vector<uint8_t> rgb(rowBytes * static_cast<size_t>(height));
+    for (uint32_t y = 0; y < height; ++y) {
+        auto const* src = rgba + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
+        auto*       dst = rgb.data() + static_cast<size_t>(y) * rowBytes;
+        for (uint32_t x = 0; x < width; ++x, src += 4, dst += 3) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+    }
+    return rgb;
+}
+
 [[nodiscard]] std::pair<uint32_t, uint32_t> computeScaledDimensions(
     uint32_t width,
     uint32_t height,
@@ -128,11 +148,23 @@ bool encodeRgbaPngToMemory(
     uint32_t              height,
     uint8_t const*        rgba,
     uint32_t              rowPitch,
-    std::vector<uint8_t>& pngOut
+    std::vector<uint8_t>& pngOut,
+    bool                  keepAlpha
 ) {
     pngOut.clear();
     int strideBytes = 0;
     if (!validateRgbaEncodeArgs(width, height, rgba, rowPitch, strideBytes)) return false;
+
+    std::vector<uint8_t> rgbBuffer;
+    void const*          pixelData   = rgba;
+    int                  channels    = 4;
+    int                  pixelStride = strideBytes;
+    if (!keepAlpha) {
+        rgbBuffer   = packRgbaToRgb(width, height, rgba, strideBytes);
+        pixelData   = rgbBuffer.data();
+        channels    = 3;
+        pixelStride = static_cast<int>(width * 3);
+    }
 
     struct MemoryWriteContext {
         std::vector<uint8_t>* buffer{};
@@ -156,9 +188,9 @@ bool encodeRgbaPngToMemory(
         &ctx,
         static_cast<int>(width),
         static_cast<int>(height),
-        4,
-        rgba,
-        strideBytes
+        channels,
+        pixelData,
+        pixelStride
     );
     if (encoded == 0 || !ctx.ok || pngOut.empty()) {
         pngOut.clear();
@@ -172,10 +204,22 @@ bool encodeRgbaPngToFile(
     uint32_t                     width,
     uint32_t                     height,
     uint8_t const*               rgba,
-    uint32_t                     rowPitch
+    uint32_t                     rowPitch,
+    bool                         keepAlpha
 ) {
     int strideBytes = 0;
     if (output.empty() || !validateRgbaEncodeArgs(width, height, rgba, rowPitch, strideBytes)) return false;
+
+    std::vector<uint8_t> rgbBuffer;
+    void const*          pixelData   = rgba;
+    int                  channels    = 4;
+    int                  pixelStride = strideBytes;
+    if (!keepAlpha) {
+        rgbBuffer   = packRgbaToRgb(width, height, rgba, strideBytes);
+        pixelData   = rgbBuffer.data();
+        channels    = 3;
+        pixelStride = static_cast<int>(width * 3);
+    }
 
     std::ofstream file(output, std::ios::binary | std::ios::trunc);
     if (!file.is_open()) return false;
@@ -202,9 +246,9 @@ bool encodeRgbaPngToFile(
         &ctx,
         static_cast<int>(width),
         static_cast<int>(height),
-        4,
-        rgba,
-        strideBytes
+        channels,
+        pixelData,
+        pixelStride
     );
     if (encoded == 0 || !ctx.ok) return false;
 

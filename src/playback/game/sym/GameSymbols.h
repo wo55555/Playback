@@ -22,11 +22,6 @@ inline constexpr std::string_view GameRulesSetGameRule                   = "mc.g
 
 } // namespace keys
 
-// Symbols whose callsites have a sanctioned non-symbol fallback and need not be bound in every TargetProfile.
-inline constexpr std::array<std::string_view, 1> kOptionalKeys{
-    keys::HasFinishedLoading,
-};
-
 struct VerifiedGameImage {
     uintptr_t base{0};
     size_t    size{0};
@@ -83,6 +78,10 @@ inline constexpr std::string_view RenderChunkClearMeshData         = "mc.render_
 inline constexpr std::string_view RenderChunkPromoteSortedGeometry = "mc.render_chunk.promote_sorted_geometry";
 inline constexpr std::string_view RenderChunkGetInstancedAtShared  = "mc.render_chunk.get_instanced_at_shared";
 inline constexpr std::string_view SubChunkReset                    = "mc.sub_chunk.reset";
+inline constexpr std::string_view ActorBatchAdd                    = "mc.actor_render.batch_add";
+inline constexpr std::string_view EntityShadowExtract              = "mc.actor_shadow.extract";
+inline constexpr std::string_view EntityShadowPosition             = "mc.actor_shadow.position";
+inline constexpr std::string_view SceneClearPass                   = "mc.renderer.scene_clear_pass";
 
 } // namespace keys
 
@@ -90,3 +89,22 @@ inline constexpr std::string_view SubChunkReset                    = "mc.sub_chu
 [[nodiscard]] std::string_view signaturePattern(std::string_view key) noexcept;
 
 } // namespace playback::game::sig
+
+namespace playback::game::sym {
+
+// Symbols and byte signatures whose callsites have a sanctioned fallback or clean degradation
+// and need not be bound in every TargetProfile.
+using sig::keys::ActorBatchAdd;
+using sig::keys::EntityShadowExtract;
+using sig::keys::EntityShadowPosition;
+using sig::keys::SceneClearPass;
+
+inline constexpr std::array<std::string_view, 5> kOptionalKeys{
+    keys::HasFinishedLoading,
+    ActorBatchAdd,
+    EntityShadowExtract,
+    EntityShadowPosition,
+    SceneClearPass,
+};
+
+} // namespace playback::game::sym

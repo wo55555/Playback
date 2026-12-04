@@ -290,9 +290,11 @@ namespace {
 
 class NullExportFrameCapture final : public IExportFrameCapture {
 public:
-    [[nodiscard]] bool openExportCapture(uint32_t capacity, uint32_t downsample) override {
+    [[nodiscard]] bool
+    openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t> alphaKey) override {
         (void)capacity;
         (void)downsample;
+        (void)alphaKey;
         return false;
     }
     void               closeExportCapture() override {}

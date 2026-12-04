@@ -8,6 +8,7 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/runtime/ClientTickHooks.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplaySubjectHideHooks.h"
@@ -660,6 +661,44 @@ state::editing::model::Vec3 ReplaySession::clipCameraRay(
     return {anchor.x + dx * scale, anchor.y + dy * scale, anchor.z + dz * scale};
 }
 
+std::optional<std::array<int, 3>> ReplaySession::pickBlock(
+    state::editing::model::Vec3 const& origin,
+    state::editing::model::Vec3 const& direction,
+    float                              maxDistance
+) const {
+    if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return std::nullopt;
+    if (!std::isfinite(maxDistance) || maxDistance <= 0.0f) return std::nullopt;
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) return std::nullopt;
+    if (!std::isfinite(direction.x) || !std::isfinite(direction.y) || !std::isfinite(direction.z)) return std::nullopt;
+    float const lenSq = direction.x * direction.x + direction.y * direction.y + direction.z * direction.z;
+    if (!std::isfinite(lenSq)) return std::nullopt;
+    float const len = std::sqrt(lenSq);
+    if (len <= 1e-5f) return std::nullopt;
+    state::editing::model::Vec3 const dir{direction.x / len, direction.y / len, direction.z / len};
+    // Short segments, like the camera clip: one long ray can end in unloaded chunks before reaching nearby terrain.
+    constexpr float Segment = 16.0f;
+    auto&           region  = mReplayPlayer->getDimensionBlockSource();
+    for (float from = 0.0f; from < maxDistance; from += Segment) {
+        float const  to = std::min(maxDistance, from + Segment);
+        ::Vec3 const start{origin.x + dir.x * from, origin.y + dir.y * from, origin.z + dir.z * from};
+        ::Vec3 const end{origin.x + dir.x * to, origin.y + dir.y * to, origin.z + dir.z * to};
+        auto const   hit = region.clip(
+            start,
+            end,
+            false,
+            ShapeType::Outline,
+            static_cast<int>(Segment) + 1,
+            false,
+            false,
+            nullptr,
+            [](BlockSource const&, Block const&, bool) { return true; },
+            false
+        );
+        if (hit.mType == HitResultType::Tile) return std::array<int, 3>{hit.mBlock.x, hit.mBlock.y, hit.mBlock.z};
+    }
+    return std::nullopt;
+}
+
 void ReplaySession::parkObserverAfterFollow() {
     if (!mFollowExitParkPending) return;
     // An export drives the observer and syncs it when it ends; a dimension change teleports it on both sides.
@@ -906,6 +945,12 @@ std::optional<ActorUniqueID> ReplaySession::resolveReplaySubjectId(std::string c
     return it->second.id;
 }
 
+std::optional<int64_t> ReplaySession::resolveReplaySubjectRawId(std::string const& choice) const {
+    auto const id = resolveReplaySubjectId(choice);
+    if (!id) return std::nullopt;
+    return id->rawID;
+}
+
 void ReplaySession::refreshReplayEntityList() {
     std::vector<ReplayEntityInfo>                 entities;
     std::unordered_map<int64_t, EntityAnchorMeta> anchors;
@@ -983,6 +1028,7 @@ void ReplaySession::refreshReplayEntityList() {
             ReplayEntityInfo info;
             info.player   = player;
             info.mob      = isMob;
+            info.filter   = static_cast<uint8_t>(visuals::replayEntityFilterCategory(*actor));
             info.recorder = isRecorder;
             if (isRecorder) {
                 // the empty choice

@@ -18,7 +18,8 @@ struct DecodedRgbaImage {
     uint32_t              height,
     uint8_t const*        rgba,
     uint32_t              rowPitch,
-    std::vector<uint8_t>& pngOut
+    std::vector<uint8_t>& pngOut,
+    bool                  keepAlpha = true
 );
 
 [[nodiscard]] bool encodeRgbaPngToFile(
@@ -26,7 +27,8 @@ struct DecodedRgbaImage {
     uint32_t                     width,
     uint32_t                     height,
     uint8_t const*               rgba,
-    uint32_t                     rowPitch
+    uint32_t                     rowPitch,
+    bool                         keepAlpha = true
 );
 
 [[nodiscard]] bool decodePngToRgba(
