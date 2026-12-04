@@ -65,6 +65,18 @@ void truncateUtf8(std::string& text, std::size_t maxBytes) {
     return std::string(name) + " (" + std::to_string(index) + ")";
 }
 
+[[nodiscard]] std::string outputBaseName(std::string_view name) {
+    std::string base = sanitizeFileName(name);
+    if (base.size() >= 4) {
+        std::string_view const tail(base.data() + base.size() - 4, 4);
+        if (tail[0] == '.' && asciiUpper(tail[1]) == 'M' && asciiUpper(tail[2]) == 'P' && asciiUpper(tail[3]) == '4') {
+            base.resize(base.size() - 4);
+            return sanitizeFileName(base);
+        }
+    }
+    return base;
+}
+
 } // namespace
 
 std::filesystem::path utf8Path(std::string_view text) {
@@ -117,25 +129,27 @@ buildDefaultExportName(std::string_view worldName, std::chrono::year_month_day d
 
 std::string uniqueOutputName(std::filesystem::path const& dir, std::string_view name, ExportContainer container) {
     std::string const extension = containerExtension(container);
-    auto              taken     = [&](std::string const& candidate) {
+    auto              taken     = [&](std::string const& candidate, std::error_code& ec) {
         for (std::string const& file : {candidate + extension, candidate + ".audio.wav", candidate + ".wav"}) {
-            std::error_code ec;
-            if (std::filesystem::exists(dir / utf8Path(file), ec) || ec) return true;
+            bool const exists = std::filesystem::exists(dir / utf8Path(file), ec);
+            if (ec) return false;
+            if (exists) return true;
         }
         return false;
     };
-    std::string base(name);
-    if (!taken(base)) return base;
+    std::string     base(name);
+    std::error_code ec;
+    if (!taken(base, ec) || ec) return base;
     for (int index = 2; index < 10'000; ++index) {
         auto candidate = withSuffix(base, index);
-        if (!taken(candidate)) return candidate;
+        if (!taken(candidate, ec)) return ec ? base : candidate;
     }
     return withSuffix(base, 10'000);
 }
 
 std::string audioCaptureFileName(ExportSettings const& settings) {
     bool const muxed = settings.format == ExportFormat::Mp4Video && containerMuxesAudio(settings.container);
-    return settings.outputName + (muxed ? ".audio.tmp.wav" : ".audio.wav");
+    return outputBaseName(settings.outputName) + (muxed ? ".audio.tmp.wav" : ".audio.wav");
 }
 
 } // namespace playback::exporting

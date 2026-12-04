@@ -10,9 +10,7 @@ namespace {
 
 std::mutex gStoreMutex;
 
-} // namespace
-
-ExportPresetStore& userExportPresets() {
+ExportPresetStore& unlockedUserExportPresets() {
     static ExportPresetStore store = [] {
         ExportPresetStore loaded(ExportPresetStore::defaultPath(), [](std::string const& message) {
             Playback::getInstance().getSelf().getLogger().warn("{}", message);
@@ -23,20 +21,30 @@ ExportPresetStore& userExportPresets() {
     return store;
 }
 
+} // namespace
+
+LockedUserExportPresets lockUserExportPresets() {
+    std::unique_lock lock(gStoreMutex);
+    return LockedUserExportPresets(unlockedUserExportPresets(), std::move(lock));
+}
+
+ExportStats userExportStats() {
+    auto locked = lockUserExportPresets();
+    return locked->stats();
+}
+
 void recordExportThroughput(uint64_t workPixels, double wallSeconds) {
     if (workPixels == 0 || !(wallSeconds > 0.0)) return;
-    std::scoped_lock lock(gStoreMutex);
-    auto&            store = userExportPresets();
-    store.recordThroughput(static_cast<double>(workPixels) / wallSeconds);
-    (void)store.save();
+    auto locked = lockUserExportPresets();
+    locked->recordThroughput(static_cast<double>(workPixels) / wallSeconds);
+    (void)locked->save();
 }
 
 void recordExportSize(std::string const& key, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes) {
     if (actualVideoBytes == 0 || estimatedMidpointBytes == 0) return;
-    std::scoped_lock lock(gStoreMutex);
-    auto&            store = userExportPresets();
-    store.recordSize(key, actualVideoBytes, estimatedMidpointBytes);
-    (void)store.save();
+    auto locked = lockUserExportPresets();
+    locked->recordSize(key, actualVideoBytes, estimatedMidpointBytes);
+    (void)locked->save();
 }
 
 } // namespace playback::exporting

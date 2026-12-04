@@ -171,6 +171,7 @@ bool ReplayExportDriver::start(
     mPhase     = Phase::Rendering;
     mStartedAt = std::chrono::steady_clock::now();
     mPauseClock.reset(mStartedAt);
+    mStartedEncoderName  = resolvedEncoder(mPlan->settings);
     auto const& planned  = mPlan->settings;
     std::string audioLog = "false";
     if (planned.audio) {
@@ -230,7 +231,7 @@ void ReplayExportDriver::tick() try {
                     recordExportSize(
                         sizeCorrectionKey(mPlan->settings),
                         videoBytes,
-                        estimateVideoMidpointBytes(mPlan->settings, mPlan->frameCount, resolvedEncoder(mPlan->settings))
+                        estimateVideoMidpointBytes(mPlan->settings, mPlan->frameCount, mStartedEncoderName)
                     );
                 }
             }
@@ -250,7 +251,6 @@ void ReplayExportDriver::tick() try {
                 bool const muxesAudio =
                     mPlan->settings.format == ExportFormat::Mp4Video && containerMuxesAudio(mPlan->settings.container);
                 std::filesystem::path finalAudioWav;
-                bool                  cleanupTempMixWav = false;
                 bool                  muxFailed         = false;
                 if (hasExternalAudio) {
                     std::filesystem::path const mixedPath =
@@ -263,8 +263,7 @@ void ReplayExportDriver::tick() try {
                             hasGameAudio ? sidecar : std::filesystem::path{},
                             mixedPath
                         )) {
-                        finalAudioWav     = mixedPath;
-                        cleanupTempMixWav = muxesAudio;
+                        finalAudioWav = mixedPath;
                         if (hasGameAudio && mixedPath != sidecar) {
                             std::error_code removeEc;
                             std::filesystem::remove(sidecar, removeEc);
@@ -286,14 +285,6 @@ void ReplayExportDriver::tick() try {
                             mPlan->settings.audioBitrateKbps
                         );
                         muxFailed = !muxed;
-                        if (muxed && hasGameAudio && finalAudioWav != sidecar) {
-                            std::error_code removeEc;
-                            std::filesystem::remove(sidecar, removeEc);
-                        }
-                        if (muxed && cleanupTempMixWav) {
-                            std::error_code removeEc;
-                            std::filesystem::remove(finalAudioWav, removeEc);
-                        }
                     } else {
                         getLogger().info("Export audio written to {}", finalAudioWav);
                     }
@@ -424,6 +415,8 @@ void ReplayExportDriver::cancel() try {
     closeCapture(true);
     mCoordinator.cancel();
     restoreReplayState();
+    discardMuxedAudioCapture();
+    mStartedEncoderName.clear();
     if (!preserveFailure) {
         mPhase = Phase::Cancelling;
     } else {
@@ -451,6 +444,7 @@ void ReplayExportDriver::reset() {
     setExportActivityActive(false);
     mPlan.reset();
     mExportAudioTracks.clear();
+    mStartedEncoderName.clear();
     mReadyFrames.clear();
     mNextFrameIndex  = 0;
     mAtFrameBoundary = true;

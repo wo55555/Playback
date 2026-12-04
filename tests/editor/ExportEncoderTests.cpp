@@ -498,7 +498,33 @@ void testValidationBeforeDetection() {
     lossyHardware.quality    = ExportQuality::Lossless;
     CHECK((validate(lossyHardware) == std::vector<I>{I::QualityUnsupported}));
     lossyHardware.encoder = ExportEncoderBackend::Auto;
-    CHECK(validate(lossyHardware).empty());
+    CHECK((validate(lossyHardware) == std::vector<I>{I::QualityUnsupported}));
+
+    ExportSettings av1Mf;
+    av1Mf.videoCodec = ExportVideoCodec::Av1;
+    av1Mf.encoder    = ExportEncoderBackend::MediaFoundation;
+    CHECK((validate(av1Mf) == std::vector<I>{I::EncoderUnavailable}));
+
+    ExportSettings vp9Nvenc;
+    vp9Nvenc.container  = ExportContainer::WebM;
+    vp9Nvenc.videoCodec = ExportVideoCodec::Vp9;
+    vp9Nvenc.audioCodec = AudioCodec::Opus;
+    vp9Nvenc.encoder    = ExportEncoderBackend::Nvenc;
+    CHECK((validate(vp9Nvenc) == std::vector<I>{I::EncoderUnavailable}));
+
+    ExportSettings alphaNvenc;
+    alphaNvenc.container             = ExportContainer::Mov;
+    alphaNvenc.videoCodec            = ExportVideoCodec::ProRes;
+    alphaNvenc.encoder               = ExportEncoderBackend::Nvenc;
+    alphaNvenc.transparentBackground = true;
+    CHECK((validate(alphaNvenc) == std::vector<I>{I::EncoderUnavailable}));
+
+    ExportSettings proresLossless;
+    proresLossless.container  = ExportContainer::Mov;
+    proresLossless.videoCodec = ExportVideoCodec::ProRes;
+    proresLossless.encoder    = ExportEncoderBackend::Auto;
+    proresLossless.quality    = ExportQuality::Lossless;
+    CHECK((validate(proresLossless) == std::vector<I>{I::QualityUnsupported}));
 
     ExportSettings incompatible;
     incompatible.videoCodec            = ExportVideoCodec::Vp9;

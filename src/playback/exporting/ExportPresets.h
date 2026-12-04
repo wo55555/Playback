@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace playback::exporting {
@@ -111,8 +113,34 @@ private:
     uint64_t                  mNextId{1};
 };
 
-// The game's store at defaultPath(), loaded on first use and logging through the mod logger.
-[[nodiscard]] ExportPresetStore& userExportPresets();
+class LockedUserExportPresets {
+public:
+    LockedUserExportPresets(ExportPresetStore& store, std::unique_lock<std::mutex> lock)
+    : mStore(&store),
+      mLock(std::move(lock)) {}
+
+    [[nodiscard]] ExportPresetStore&       operator*() noexcept { return *mStore; }
+    [[nodiscard]] ExportPresetStore const& operator*() const noexcept { return *mStore; }
+    [[nodiscard]] ExportPresetStore*       operator->() noexcept { return mStore; }
+    [[nodiscard]] ExportPresetStore const* operator->() const noexcept { return mStore; }
+
+private:
+    ExportPresetStore*           mStore;
+    std::unique_lock<std::mutex> mLock;
+};
+
+// Locks and returns the game's store at defaultPath(), loaded on first use and logging through the mod logger.
+[[nodiscard]] LockedUserExportPresets lockUserExportPresets();
+
+// Runs `fn(ExportPresetStore&)` while holding the store lock. Keep `fn` short and non-reentrant.
+template <class Fn>
+decltype(auto) withUserExportPresets(Fn&& fn) {
+    auto locked = lockUserExportPresets();
+    return std::forward<Fn>(fn)(*locked);
+}
+
+// Snapshot of the measured export throughput and size corrections, safe to read without holding the store lock.
+[[nodiscard]] ExportStats userExportStats();
 // Records and saves the throughput of a finished export; workPixels comes from exportWorkPixels().
 void recordExportThroughput(uint64_t workPixels, double wallSeconds);
 // Records and saves how far the video size estimate was off; the midpoint comes from estimateVideoMidpointBytes().

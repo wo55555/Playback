@@ -870,19 +870,20 @@ void ExportPage::openPresetDialog(PresetDialog dialog, std::string targetId, std
 }
 
 void ExportPage::savePresetStore() {
-    auto& store = ex::userExportPresets();
-    bool  saved = false;
-    try {
-        saved = store.save();
-    } catch (std::exception const&) {
-        saved = false;
-    }
-    mPresetStoreError =
-        saved ? std::string{} : "playback.refactorEditor.export.presetSaveFailed"_tr(pathUtf8(store.path()));
+    bool                  saved = false;
+    std::filesystem::path path;
+    ex::withUserExportPresets([&](ex::ExportPresetStore& store) {
+        path = store.path();
+        try {
+            saved = store.save();
+        } catch (std::exception const&) {
+            saved = false;
+        }
+    });
+    mPresetStoreError = saved ? std::string{} : "playback.refactorEditor.export.presetSaveFailed"_tr(pathUtf8(path));
 }
 
 void ExportPage::drawPresetsCard() {
-    auto&               store  = ex::userExportPresets();
     float const         scale  = metrics::scale();
     std::string const   title  = "playback.refactorEditor.export.cardPresets"_tr();
     std::string const   action = "playback.refactorEditor.export.presetSaveAs"_tr();
@@ -892,11 +893,10 @@ void ExportPage::drawPresetsCard() {
     bool       saveClicked = false;
     bool const open        = beginCollapsibleCard(spec, mPresetsOpen, &saveClicked);
     if (saveClicked) {
-        openPresetDialog(
-            PresetDialog::Save,
-            {},
-            store.uniqueName("playback.refactorEditor.export.presetDefaultName"_tr())
-        );
+        std::string const defaultName = "playback.refactorEditor.export.presetDefaultName"_tr();
+        std::string const unique =
+            ex::withUserExportPresets([&](auto const& store) { return store.uniqueName(defaultName); });
+        openPresetDialog(PresetDialog::Save, {}, unique);
     }
     if (!open) return;
 
@@ -946,7 +946,7 @@ void ExportPage::drawPresetsCard() {
 
     // The user's presets: a row each, with a ⋯ menu.
     ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetMine"_tr().c_str());
-    auto const& presets = store.presets();
+    auto const presets = ex::withUserExportPresets([](auto const& store) { return store.presets(); });
     if (presets.empty()) drawWrappedHint("playback.refactorEditor.export.presetMineEmpty"_tr());
     std::optional<ex::ExportPreset> picked;
     float const                     rowH    = controlHeight();
@@ -1002,7 +1002,6 @@ void ExportPage::drawPresetsCard() {
 }
 
 void ExportPage::drawPresetPopups() {
-    auto&             store         = ex::userExportPresets();
     float const       scale         = metrics::scale();
     std::string const renameLabel   = "playback.refactorEditor.export.presetRename"_tr();
     std::string const overwriteText = "playback.refactorEditor.export.presetOverwrite"_tr();
@@ -1022,19 +1021,30 @@ void ExportPage::drawPresetPopups() {
     mPresetMenuVisible = false;
     if (widgets::beginAnchoredPopup("##preset-menu", menuW)) {
         mPresetMenuVisible = true;
-        if (auto const* target = store.find(mPresetTargetId); !target) {
+        auto const targetName = ex::withUserExportPresets([&](auto const& store) -> std::optional<std::string> {
+            auto const* target = store.find(mPresetTargetId);
+            return target ? std::optional<std::string>(target->name) : std::nullopt;
+        });
+        if (!targetName) {
             ImGui::CloseCurrentPopup();
         } else {
-            std::string const name = target->name;
-            if (ImGui::Selectable(renameLabel.c_str())) openPresetDialog(PresetDialog::Rename, mPresetTargetId, name);
-            if (ImGui::Selectable(overwriteText.c_str())
-                && store.overwrite(mPresetTargetId, ex::capturePreset(mState.settings, name))) {
-                ex::rebaselinePreset(mState, mPresetTargetId);
-                savePresetStore();
+            if (ImGui::Selectable(renameLabel.c_str())) {
+                openPresetDialog(PresetDialog::Rename, mPresetTargetId, *targetName);
+            }
+            if (ImGui::Selectable(overwriteText.c_str())) {
+                bool const overwritten = ex::withUserExportPresets([&](ex::ExportPresetStore& store) {
+                    return store.overwrite(mPresetTargetId, ex::capturePreset(mState.settings, *targetName));
+                });
+                if (overwritten) {
+                    ex::rebaselinePreset(mState, mPresetTargetId);
+                    savePresetStore();
+                }
             }
             ImGui::Separator();
             ImGui::PushStyleColor(ImGuiCol_Text, theme::kError);
-            if (ImGui::Selectable(deleteLabel.c_str())) openPresetDialog(PresetDialog::Delete, mPresetTargetId, name);
+            if (ImGui::Selectable(deleteLabel.c_str())) {
+                openPresetDialog(PresetDialog::Delete, mPresetTargetId, *targetName);
+            }
             ImGui::PopStyleColor();
         }
         widgets::endAnchoredPopup();
@@ -1061,19 +1071,25 @@ void ExportPage::drawPresetPopups() {
         return;
     }
 
-    auto const* target = mPresetDialog == PresetDialog::Save ? nullptr : store.find(mPresetTargetId);
-    bool        close  = mPresetDialog != PresetDialog::Save && !target;
+    std::optional<std::string> targetName;
+    if (mPresetDialog != PresetDialog::Save) {
+        targetName = ex::withUserExportPresets([&](auto const& store) -> std::optional<std::string> {
+            auto const* target = store.find(mPresetTargetId);
+            return target ? std::optional<std::string>(target->name) : std::nullopt;
+        });
+    }
+    bool close = mPresetDialog != PresetDialog::Save && !targetName;
     if (!close && mPresetDialog == PresetDialog::Delete) {
         ImGui::TextUnformatted("playback.refactorEditor.export.presetDeleteTitle"_tr().c_str());
         ImGui::Dummy({0.0f, 4.0f * scale});
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetDeleteConfirm"_tr(target->name).c_str());
+        ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetDeleteConfirm"_tr(*targetName).c_str());
         ImGui::PopTextWrapPos();
         ImGui::Dummy({0.0f, 8.0f * scale});
         int const choice = dialogButtons(cancelLabel, deleteLabel, true, nullptr, true);
         if (choice == 1) {
             std::string const id = mPresetTargetId;
-            store.remove(id);
+            ex::withUserExportPresets([&](ex::ExportPresetStore& store) { store.remove(id); });
             if (mState.preset && mState.preset->id == id) mState.preset.reset();
             savePresetStore();
         }
@@ -1096,8 +1112,10 @@ void ExportPage::drawPresetPopups() {
         );
         std::string const name  = ex::trimmedPresetName(mPresetNameBuffer.data());
         bool const        valid = !name.empty();
-        if (valid && !(target && target->name == name)) {
-            if (std::string const unique = store.uniqueName(name); unique != name) {
+        if (valid && !(targetName && *targetName == name)) {
+            std::string const unique =
+                ex::withUserExportPresets([&](auto const& store) { return store.uniqueName(name); });
+            if (unique != name) {
                 ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetNameTaken"_tr(unique).c_str());
                 ImGui::PopTextWrapPos();
@@ -1114,10 +1132,12 @@ void ExportPage::drawPresetPopups() {
         if (entered && valid) choice = 1;
         if (choice == 1) {
             if (saving) {
-                std::string const id = store.add(ex::capturePreset(mState.settings, name)).id;
+                std::string const id = ex::withUserExportPresets([&](ex::ExportPresetStore& store) {
+                    return store.add(ex::capturePreset(mState.settings, name)).id;
+                });
                 ex::rebaselinePreset(mState, id);
             } else {
-                store.rename(mPresetTargetId, name);
+                ex::withUserExportPresets([&](ex::ExportPresetStore& store) { store.rename(mPresetTargetId, name); });
             }
             savePresetStore();
         }
@@ -1888,12 +1908,13 @@ void ExportPage::drawFooter(PanelContext const& ctx) {
         // The estimate depends on the encoder, so it waits for detection.
         drawWrappedHint("playback.refactorEditor.export.encoderDetecting"_tr());
     } else if (mTimelineValid && mFrameCount > 0) {
+        auto const        stats       = ex::userExportStats();
         std::string const encoderName = ex::resolvedEncoderName(s, mCaps);
         std::string       line        = "playback.refactorEditor.export.estimateApprox"_tr(
-            ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &ex::userExportPresets().stats()))
+            ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats))
         );
         line += "playback.refactorEditor.export.estimateBasis"_tr();
-        if (auto const seconds = ex::estimateDurationSeconds(s, mFrameCount, ex::userExportPresets().stats())) {
+        if (auto const seconds = ex::estimateDurationSeconds(s, mFrameCount, stats)) {
             line += " · " + "playback.refactorEditor.export.estimateTime"_tr(shortDuration(*seconds));
         } else {
             line += " · " + "playback.refactorEditor.export.estimateTimeAfterStart"_tr();

@@ -471,7 +471,14 @@ void testNaming() {
     capture.outputName = "scene";
     capture.container  = ExportContainer::WebM;
     CHECK(audioCaptureFileName(capture) == "scene.audio.tmp.wav");
-    capture.container = ExportContainer::PngSequence;
+    capture.outputName = "../bad/name:1?.mp4";
+    CHECK(audioCaptureFileName(capture) == "..badname1.audio.tmp.wav");
+    capture.outputName = "  ...  ";
+    CHECK(audioCaptureFileName(capture) == "replay-export.audio.tmp.wav");
+    capture.outputName = "CON";
+    CHECK(audioCaptureFileName(capture) == "_CON.audio.tmp.wav");
+    capture.outputName = "scene";
+    capture.container  = ExportContainer::PngSequence;
     capture.format    = ExportFormat::PngSequence;
     CHECK(audioCaptureFileName(capture) == "scene.audio.wav");
     capture.container = ExportContainer::Gif;

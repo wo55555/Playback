@@ -6,7 +6,9 @@
 #include <windows.h>
 
 #include <array>
+#include <atomic>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -38,16 +40,22 @@ constexpr std::array AllBackends{
     ExportEncoderBackend::MediaFoundation,
 };
 
-// Heap-allocated and never freed so the detached detection thread cannot outlive it at shutdown.
+// Heap-allocated coordinator; each worker owns a shared_ptr<DetectionState> so shutdown never causes UAF.
 struct DetectionState {
-    std::once_flag                     started;
+    std::atomic<bool>                  stopRequested{false};
     std::mutex                         mutex;
     std::optional<EncoderCapabilities> result;
 };
 
-DetectionState& detectionState() {
-    static auto* state = new DetectionState();
-    return *state;
+struct DetectionCoordinator {
+    std::mutex                      mutex;
+    std::shared_ptr<DetectionState> state;
+    bool                            started{false};
+};
+
+DetectionCoordinator& detectionCoordinator() {
+    static auto* coordinator = new DetectionCoordinator();
+    return *coordinator;
 }
 
 auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
@@ -94,7 +102,8 @@ auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
     return runFfmpeg(arguments, logPath, TestTimeoutMs) == 0u;
 }
 
-[[nodiscard]] std::optional<EncoderCapabilities> runDetection() {
+[[nodiscard]] std::optional<EncoderCapabilities> runDetection(DetectionState const& state) {
+    if (state.stopRequested.load(std::memory_order_acquire)) return std::nullopt;
     auto const logPath = detectionLogPath();
     if (logPath.empty()) return std::nullopt;
     std::error_code ec;
@@ -103,10 +112,18 @@ auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
         return std::nullopt;
     }
     auto const listed = parseEncoderList(readAll(logPath));
+    if (listed.empty()) {
+        std::filesystem::remove(logPath, ec);
+        return std::nullopt;
+    }
 
     EncoderCapabilities caps;
     for (auto const codec : AllCodecs) {
         for (auto const backend : AllBackends) {
+            if (state.stopRequested.load(std::memory_order_acquire)) {
+                std::filesystem::remove(logPath, ec);
+                return std::nullopt;
+            }
             std::string const name = encoderNameFor(codec, backend);
             if (name.empty() || !listed.contains(name)) continue;
             // Hardware encoders are listed whenever they were compiled in, so only a real encode proves a device.
@@ -114,40 +131,68 @@ auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
         }
     }
     std::filesystem::remove(logPath, ec);
+    if (state.stopRequested.load(std::memory_order_acquire)) return std::nullopt;
     return caps;
 }
 
 } // namespace
 
 void startEncoderDetection() {
-    auto& state = detectionState();
-    std::call_once(state.started, [&state] {
-        std::thread([&state] {
-            std::optional<EncoderCapabilities> detected;
-            try {
-                detected = runDetection();
-            } catch (...) {
-                detected.reset();
-            }
-            // Nothing is cached on failure, so validation stays permissive and the writer assumes software.
-            if (!detected) {
-                getLogger().warn("Export encoder detection failed; assuming the bundled software encoders");
-                return;
-            }
-            std::string summary;
-            for (auto const& name : detected->encoders) summary += (summary.empty() ? "" : ", ") + name;
-            getLogger().info("Export encoders available: {}", summary.empty() ? "none" : summary);
-            std::lock_guard lock(state.mutex);
-            state.result = std::move(detected);
-        }).detach();
-    });
+    std::shared_ptr<DetectionState> state;
+    {
+        auto&           coord = detectionCoordinator();
+        std::lock_guard lock(coord.mutex);
+        if (coord.started) return;
+        coord.started = true;
+        coord.state   = std::make_shared<DetectionState>();
+        state         = coord.state;
+    }
+    // Resolve the ffmpeg path while the mod instance is alive so the worker never initializes it during shutdown.
+    (void)ffmpegExecutable();
+    std::thread([state = std::move(state)] {
+        std::optional<EncoderCapabilities> detected;
+        try {
+            detected = runDetection(*state);
+        } catch (...) {
+            detected.reset();
+        }
+        if (state->stopRequested.load(std::memory_order_acquire)) return;
+        // Nothing is cached on failure, so validation stays permissive and the writer assumes software.
+        if (!detected) {
+            getLogger().warn("Export encoder detection failed; assuming the bundled software encoders");
+            return;
+        }
+        std::string summary;
+        for (auto const& name : detected->encoders) summary += (summary.empty() ? "" : ", ") + name;
+        if (state->stopRequested.load(std::memory_order_acquire)) return;
+        getLogger().info("Export encoders available: {}", summary.empty() ? "none" : summary);
+        std::lock_guard lock(state->mutex);
+        state->result = std::move(detected);
+    }).detach();
+}
+
+void stopEncoderDetection() {
+    std::shared_ptr<DetectionState> state;
+    {
+        auto&           coord = detectionCoordinator();
+        std::lock_guard lock(coord.mutex);
+        state         = std::move(coord.state);
+        coord.started = false;
+    }
+    if (state) state->stopRequested.store(true, std::memory_order_release);
 }
 
 std::optional<EncoderCapabilities> detectedEncoderCapabilities() {
     startEncoderDetection();
-    auto&           state = detectionState();
-    std::lock_guard lock(state.mutex);
-    return state.result;
+    std::shared_ptr<DetectionState> state;
+    {
+        auto&           coord = detectionCoordinator();
+        std::lock_guard lock(coord.mutex);
+        state = coord.state;
+    }
+    if (!state) return std::nullopt;
+    std::lock_guard lock(state->mutex);
+    return state->result;
 }
 
 EncoderCapabilities encoderCapabilitiesOrSoftware() {

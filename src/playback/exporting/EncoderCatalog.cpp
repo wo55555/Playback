@@ -649,9 +649,40 @@ validate(ExportSettings const& settings, EncoderCapabilities const& caps, bool h
 
 std::vector<ExportEncoderIssue> validate(ExportSettings const& settings, bool hasExternalAudioTracks) {
     auto issues = validateLayout(settings, hasExternalAudioTracks);
-    if (writtenInProcess(settings) || settings.encoder == ExportEncoderBackend::Auto) return issues;
-    std::string_view const encoder = encoderNameFor(settings.videoCodec, settings.encoder);
-    if (!encoder.empty()) checkQuality(settings, encoder, issues);
+    if (writtenInProcess(settings)) return issues;
+    bool const alpha = settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec);
+    if (settings.encoder != ExportEncoderBackend::Auto) {
+        if (alpha && settings.encoder != ExportEncoderBackend::Software) {
+            issues.push_back(ExportEncoderIssue::EncoderUnavailable);
+            return issues;
+        }
+        std::string_view const encoder = encoderNameFor(settings.videoCodec, settings.encoder);
+        if (encoder.empty()) {
+            issues.push_back(ExportEncoderIssue::EncoderUnavailable);
+            return issues;
+        }
+        checkQuality(settings, encoder, issues);
+        return issues;
+    }
+
+    bool anyCandidate       = false;
+    bool anySupportsQuality = false;
+    for (auto const candidate : AutoOrder) {
+        if (alpha && candidate != ExportEncoderBackend::Software) continue;
+        std::string_view const encoder = encoderNameFor(settings.videoCodec, candidate);
+        if (encoder.empty()) continue;
+        anyCandidate         = true;
+        auto const qualities = supportedQualities(settings.videoCodec, encoder);
+        if (qualities.empty() || std::find(qualities.begin(), qualities.end(), settings.quality) != qualities.end()) {
+            anySupportsQuality = true;
+            break;
+        }
+    }
+    if (!anyCandidate) {
+        issues.push_back(ExportEncoderIssue::EncoderUnavailable);
+    } else if (!anySupportsQuality) {
+        issues.push_back(ExportEncoderIssue::QualityUnsupported);
+    }
     return issues;
 }
 

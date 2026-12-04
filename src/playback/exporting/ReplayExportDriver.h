@@ -82,6 +82,7 @@ private:
     std::unique_ptr<OfflineRenderBoundary>         mRenderBoundary;
     std::optional<CompiledExportPlan>              mPlan;
     std::vector<state::editing::model::AudioTrack> mExportAudioTracks;
+    std::string                                    mStartedEncoderName;
     std::deque<visuals::CapturedFrame>             mReadyFrames;
     std::optional<bool>                    mPreviousPaused;
     uint64_t                               mNextFrameIndex{};

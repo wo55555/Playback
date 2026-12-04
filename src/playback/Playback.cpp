@@ -12,6 +12,7 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/editor/ui/ReplayEditor.h"
+#include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
@@ -245,6 +246,7 @@ bool Playback::unhook() {
         return false;
     }
 
+    exporting::stopEncoderDetection();
     audio::external::shutdownPreview();
     audio::external::shutdownAudioCache();
     (void)audio::hookMemorySounds(false);
