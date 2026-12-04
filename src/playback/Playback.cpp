@@ -1,6 +1,7 @@
 ﻿#include "Playback.h"
 
 #include "playback/app/PlaybackApp.h"
+#include "playback/exporting/EncoderDetection.h"
 #include "playback/platform/PlatformFactory.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 
@@ -38,6 +39,7 @@ bool Playback::hook() {
 }
 
 bool Playback::unhook() {
+    exporting::stopEncoderDetection();
     if (!impl->mApp->unhook()) return false;
     visuals::hookReplayEntityVisibility(false);
     return true;
@@ -60,6 +62,7 @@ bool Playback::enable() {
 }
 
 bool Playback::disable() {
+    exporting::stopEncoderDetection();
     if (!impl->mApp->disable()) return false;
     visuals::hookReplayEntityVisibility(false);
     return true;

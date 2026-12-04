@@ -83,4 +83,10 @@ namespace detail {
 #endif
 }
 
+// Returns the cached ffmpeg executable path (modDir/tools/ffmpeg.exe, modDir/ffmpeg.exe, or PATH), or empty if absent.
+[[nodiscard]] inline std::filesystem::path const& cachedFfmpegExecutable() {
+    static std::filesystem::path const path = locateFfmpeg().value_or(std::filesystem::path{});
+    return path;
+}
+
 } // namespace playback::utils

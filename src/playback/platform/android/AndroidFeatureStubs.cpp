@@ -7,8 +7,10 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/input/KeyMap.h"
 #include "playback/exporting/EcoModeJournal.h"
+#include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
+#include "playback/utils/FfmpegProcess.h"
 #include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 
@@ -209,20 +211,62 @@ std::vector<std::filesystem::path> findInterruptedEcoModeJournals() noexcept { r
 
 void discardEcoModeJournals(std::vector<std::filesystem::path> const& journals) noexcept { (void)journals; }
 
+// --- EncoderDetection.h ---
+
+void startEncoderDetection() {}
+
+void stopEncoderDetection() {}
+
+std::optional<EncoderCapabilities> detectedEncoderCapabilities() { return std::nullopt; }
+
+EncoderCapabilities encoderCapabilitiesOrSoftware() {
+    EncoderCapabilities caps;
+    for (auto const codec : {
+             ExportVideoCodec::H264,
+             ExportVideoCodec::H265,
+             ExportVideoCodec::Av1,
+             ExportVideoCodec::Vp9,
+             ExportVideoCodec::ProRes,
+             ExportVideoCodec::Gif,
+             ExportVideoCodec::Png,
+         }) {
+        if (char const* name = encoderNameFor(codec, ExportEncoderBackend::Software); name && *name != '\0') {
+            caps.encoders.insert(name);
+        }
+    }
+    return caps;
+}
+
 } // namespace playback::exporting
+
+namespace playback::utils {
+
+// --- FfmpegProcess.h ---
+
+std::optional<uint32_t>
+runFfmpeg(std::wstring const& arguments, std::filesystem::path const& logPath, uint32_t timeoutMs) {
+    (void)arguments;
+    (void)logPath;
+    (void)timeoutMs;
+    return std::nullopt;
+}
+
+} // namespace playback::utils
 
 namespace playback::audio::exportmux {
 
 // --- ExportAudioMuxer.h ---
 
-bool muxIntoMp4(
+bool muxAudioIntoVideo(
     std::filesystem::path const& videoPath,
     std::filesystem::path const& sidecarWav,
+    exporting::ExportContainer   container,
     exporting::AudioCodec        codec,
     uint32_t                     bitrateKbps
 ) {
     (void)videoPath;
     (void)sidecarWav;
+    (void)container;
     (void)codec;
     (void)bitrateKbps;
     return false;

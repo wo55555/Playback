@@ -1,5 +1,7 @@
 ﻿#include "FfmpegVideoWriter.h"
 
+#include "EncoderCatalog.h"
+#include "EncoderDetection.h"
 #include "FrameWriterUtils.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/ports/PlatformHost.h"
@@ -55,9 +57,14 @@ private:
     HANDLE mHandle{};
 };
 
-[[nodiscard]] std::filesystem::path const& ffmpegPath() {
-    static std::filesystem::path const path = utils::locateFfmpeg().value_or(std::filesystem::path{});
-    return path;
+// Falls back to the software encoder when the requested one is not usable, so an export still produces a file.
+[[nodiscard]] std::string chooseEncoder(ExportSettings const& settings) {
+    bool const alpha   = settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec);
+    auto       encoder = resolveEncoder(settings.videoCodec, settings.encoder, encoderCapabilitiesOrSoftware(), alpha);
+    if (!encoder.empty()) return encoder;
+    encoder = encoderNameFor(settings.videoCodec, ExportEncoderBackend::Software);
+    ports::logWarn("Export encoder for the chosen backend is unavailable; falling back to {}", encoder);
+    return encoder;
 }
 
 [[nodiscard]] std::string windowsErrorMessage(char const* prefix, DWORD error) {
@@ -125,6 +132,7 @@ struct FfmpegVideoWriter::Impl {
     uint32_t                frameHeight{};
     uint32_t                targetWidth{};
     uint32_t                targetHeight{};
+    bool                    requireAlpha{};
     uint32_t                sourceWidth{};
     uint32_t                sourceHeight{};
     ExportError             error{ExportError::None};
@@ -230,11 +238,9 @@ struct FfmpegVideoWriter::Impl {
         command += std::to_wstring(frameWidth) + L"x" + std::to_wstring(frameHeight);
         command += L" -framerate ";
         command += std::to_wstring(frameRateNumerator) + L"/" + std::to_wstring(frameRateDenominator);
-        std::string const preset = x264Preset(encodeSpeed);
-        command += L" -i pipe:0 -an -c:v libx264 -preset " + std::wstring(preset.begin(), preset.end());
-        command += L" -crf " + std::to_wstring(videoCrf);
-        command += L" -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -pix_fmt yuv420p -movflags +faststart ";
-        command += utils::quoteWindowsArg(temporary.wstring());
+        command += L" -i pipe:0 -an";
+        for (auto const& arg : encodeArgs) command += L" " + utils::quoteWindowsArg(std::wstring(arg.begin(), arg.end()));
+        command += L" " + utils::quoteWindowsArg(temporary.wstring());
         std::vector<wchar_t> commandLine(command.begin(), command.end());
         commandLine.push_back(L'\0');
 
@@ -390,6 +396,18 @@ struct FfmpegVideoWriter::Impl {
                     setFailureLocked(
                         ExportError::InvalidFrame,
                         "The captured frame could not be normalized to the export resolution"
+                    );
+                }
+                break;
+            }
+            if (requireAlpha && !item.frame.alphaKeyed) {
+                std::scoped_lock lock(mutex);
+                visuals::framePixelBufferPool().release(std::move(item.frame.pixels));
+                if (state != FrameWriterState::Cancelling) {
+                    setFailureLocked(
+                        ExportError::InvalidFrame,
+                        "Transparent background was requested but the captured frame has no alpha; the export was "
+                        "stopped"
                     );
                 }
                 break;
@@ -565,13 +583,14 @@ struct FfmpegVideoWriter::Impl {
         output               = plan.outputPath;
         temporary            = temporaryVideoPath(output);
         log                  = ffmpegLogPath(temporary);
-        executable           = ffmpegPath();
+        executable           = utils::cachedFfmpegExecutable();
         frameRateNumerator   = plan.settings.frameRate.numerator;
         frameRateDenominator = plan.settings.frameRate.denominator;
-        encodeSpeed          = plan.settings.encodeSpeed;
-        videoCrf             = plan.settings.videoCrf.value_or(18u);
+        encodeArgs           = buildVideoEncodeArgs(plan.settings, chooseEncoder(plan.settings));
         targetWidth          = plan.settings.resolutionX;
         targetHeight         = plan.settings.resolutionY;
+        requireAlpha =
+            plan.settings.transparentBackground && supportsAlpha(plan.settings.container, plan.settings.videoCodec);
         state                = FrameWriterState::Idle;
         submitted = written = nextFrameIndex = 0;
         frameWidth = frameHeight = 0;
@@ -586,17 +605,16 @@ struct FfmpegVideoWriter::Impl {
         recycleQueuesLocked();
     }
 
-    int64_t          frameRateNumerator{60};
-    int64_t          frameRateDenominator{1};
-    VideoEncodeSpeed encodeSpeed{VideoEncodeSpeed::Quality};
-    uint32_t         videoCrf{18};
+    int64_t                  frameRateNumerator{60};
+    int64_t                  frameRateDenominator{1};
+    std::vector<std::string> encodeArgs;
 };
 
 FfmpegVideoWriter::FfmpegVideoWriter(uint32_t capacity) : mImpl(std::make_unique<Impl>(capacity)) {}
 
 FfmpegVideoWriter::~FfmpegVideoWriter() = default;
 
-bool FfmpegVideoWriter::isAvailable() { return !ffmpegPath().empty(); }
+bool FfmpegVideoWriter::isAvailable() { return !utils::cachedFfmpegExecutable().empty(); }
 
 bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
     mImpl->requestCancel();
