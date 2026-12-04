@@ -13,6 +13,8 @@
   <p>
     <a href="docs/getting-started.md">Get started</a>
     ·
+    <a href="#mod-compatibility-and-sdk">Mod SDK</a>
+    ·
     <a href="https://github.com/wo55555/Playback/releases">Releases</a>
     ·
     <a href="CHANGELOG.md">Changelog</a>
@@ -92,10 +94,11 @@ See the [installation and usage guide](docs/getting-started.md) for screenshots,
 - **Experimental video export** — Renders a selected tick range to H.264 MP4 with AAC, Opus, or FLAC audio, or to PNG sequences with a sidecar WAV. Audio is optional, in mono or stereo, with configurable frame rate, resolution, SSAA, warm-up frames, and extra renders per frame.
 - **D3D11 and D3D12 capture** — Supports the native renderer on both backends; D3D12 supports 1x/2x/4x SSAA and D3D11 uses 1x.
 - **Bilingual UI** — Localizes commands, the native replay UI, and the resource-pack main-menu button in English and Simplified Chinese.
+- **Third-party mod SDK** — Exposes a versioned, zero-dependency V1 C ABI and the companion header-only C++20 [playback-sdk](https://github.com/wo55555/playback-sdk) so client mods can adapt HUDs, cameras, clocks, and custom client-only state or events to replay and export.
 
 ## Latest Changes
 
-`v0.4.3` introduces a versioned, zero-dependency V1 C ABI compatibility header and exported API table across MC 26.10, MC 26.20, MC 26.40, MC 26.51, and MC 26.60, letting third-party mods query Playback state lock-free and record or replay custom mod state and event data natively inside replay archives (replacing the built-in OptiPiston bridge). This release also adds in-memory mod sound effect recording and offline video export with free-camera and third-person distance attenuation, first-person mod HUD overlay visibility synchronization, a configurable `ignoredCustomPackets` list, a persistent recording indicator position setting (`top_right`, `top_left`, or `hidden`), and independent Player and Mob Name Tags toggles.
+`v0.4.3` introduces a versioned, zero-dependency V1 C ABI compatibility header and exported API table (paired with the standalone [playback-sdk](https://github.com/wo55555/playback-sdk)) across MC 26.10, MC 26.20, MC 26.40, MC 26.51, and MC 26.60, letting third-party mods query Playback state lock-free and record or replay custom mod state and event data natively inside replay archives (replacing the built-in OptiPiston bridge). This release also adds in-memory mod sound effect recording and offline video export with free-camera and third-person distance attenuation, first-person mod HUD overlay visibility synchronization, a configurable `ignoredCustomPackets` list, a persistent recording indicator position setting (`top_right`, `top_left`, or `hidden`), and independent Player and Mob Name Tags toggles.
 
 Playback also suspends background world simulation on the local replay world's integrated server and significantly speeds up backward and cross-dimension timeline seeks while coalescing rapid scrubbing. Fixes resolve Always Day and locked daylight-cycle worlds, add-on entity and first-person/third-person attachable animations, mob walking and airborne animations, backward-seek block and empty-subchunk reversion, chunk-entry preview pauses, live weather and fog synchronization, free-camera positioning clear of the recorded player, and camera-track / rolled-export one-block jumps. The `26.60` line now requires LeviLamina `>=26.60.10 <26.61.0`. See the limitations below before using experimental renderer paths.
 
@@ -126,6 +129,22 @@ All release lines target Minecraft Bedrock for Windows x64 and are distributed a
 
 > [!TIP]
 > Playback is a client-only mod that can record sessions in both local worlds and multiplayer servers.
+
+## Mod Compatibility and SDK
+
+Starting in `v0.4.3`, Playback exports a stable, zero-dependency V1 C ABI (`playback_acquire_api(1)`) and provides the companion MIT-licensed, header-only C++20 SDK at **[wo55555/playback-sdk](https://github.com/wo55555/playback-sdk)** (`v1.0.0-alpha.1`). Third-party LeviLamina client mods can integrate without linking against Playback—when Playback is not installed, all SDK calls degrade cleanly to safe no-ops.
+
+- **Runtime policy gating (no channels needed)** — Query recording, replay, preview, export, seek catch-up, HUD visibility, input/camera control, and the currently viewed actor lock-free (`shouldRenderModHud()`, `shouldPlayEffects()`, `allowsPlayerInput()`, `allowsCameraControl()`, `viewActorId()`).
+- **Timeline clock and session lifecycle** — Drive procedural animations, springs, and particle emitters with `TimelineClock` instead of wall-clock time so slow motion, pause, seek, and offline export stay smooth, and react to replay/seek/export transitions via `observeSession()`.
+- **Custom client-only state and events** — Persist client-only state and one-shot effects directly in replay archives using declarative `Schema<T>`, `LocalVar<T>` / `ActorVar<T>` / `GlobalVar<T>`, `Effect<T>`, and sub-tick interpolation (or `StateChannel<T>` / `EventChannel<T>` directly), plus `RenderMirror<T>` for render-thread snapshots and `FakePlayback` for offline unit tests.
+
+### Quick Integration
+
+- **Single header:** Copy [`dist/playback_sdk.hpp`](https://github.com/wo55555/playback-sdk/blob/main/dist/playback_sdk.hpp) into your mod source tree (or download it from [playback-sdk Releases](https://github.com/wo55555/playback-sdk/releases/tag/v1.0.0-alpha.1)).
+- **xmake package:** Add `add_repositories("playback-sdk https://github.com/wo55555/playback-sdk")` and `add_requires("playback-sdk 1.0.0-alpha.1")`.
+- **Optional dependency:** Declare `"optionalDependencies": [{ "name": "playback" }]` in your mod's `manifest.json` so Playback loads before your mod when present.
+- **C / FFI:** Use [`include/playback/sdk/abi.h`](https://github.com/wo55555/playback-sdk/blob/main/include/playback/sdk/abi.h) (identical to `include/playback/CompatApi.h` in this repository).
+- **Documentation:** [Topic Guides](https://github.com/wo55555/playback-sdk/blob/main/docs/guides/README.md) · [Step-by-Step Tutorial](https://github.com/wo55555/playback-sdk/blob/main/docs/tutorial.md) · [Integration Guide](https://github.com/wo55555/playback-sdk/blob/main/docs/integration.md) · [C ABI Reference](https://github.com/wo55555/playback-sdk/blob/main/docs/abi.md)
 
 ## Build From Source
 
