@@ -61,11 +61,35 @@ FORBIDDEN_EXPORTING_RENDER_INCLUDES = re.compile(
 )
 FORBIDDEN_LL_SERVICE_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/service/')
 FORBIDDEN_LL_SERVICE_USAGE = re.compile(r'\bll::service::')
+FORBIDDEN_RAW_SIG_LITERAL = re.compile(r'"\s*_sig\b')
 LL_VERSION_CONSTRAINT_RE = re.compile(r'^\d+\.\d+\.\*$')
+
+
+def parse_lua_file_list(var_name: str, tag: str) -> tuple[list[str], list[str]]:
+    xmake_path = ROOT / "xmake.lua"
+    if not xmake_path.is_file():
+        return [], [f"[{tag}] xmake.lua is missing"]
+
+    cleaned = strip_lua_comments(xmake_path.read_text(encoding="utf-8"))
+    match = re.search(rf'\blocal\s+{re.escape(var_name)}\s*=\s*\{{([^}}]*)\}}', cleaned, re.DOTALL)
+    if not match:
+        return [], [f"[{tag}] could not find {var_name} block in xmake.lua"]
+
+    files = re.findall(r'["\']([^"\']+)["\']', match.group(1))
+    return files, []
+
+
+def _scan_core_purity_file(file_path: pathlib.Path, rel: str, errors: list[str]) -> None:
+    cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+    for lineno, line in enumerate(cleaned.splitlines(), 1):
+        if FORBIDDEN_CORE_INCLUDES.search(line):
+            errors.append(f"[core-purity] {rel}:{lineno}: forbidden include: {line.strip()}")
 
 
 def check_core_purity() -> list[str]:
     errors: list[str] = []
+    checked_paths: set[str] = set()
+
     for rel_dir in ("src/playback/core", "src/playback/ports", "src/playback/profiles", "src/playback/keyframe"):
         base = ROOT / rel_dir
         if not base.exists():
@@ -73,10 +97,27 @@ def check_core_purity() -> list[str]:
         for file_path in sorted(base.rglob("*")):
             if file_path.suffix not in (".h", ".hpp", ".cpp"):
                 continue
-            for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
-                if FORBIDDEN_CORE_INCLUDES.search(line):
-                    rel = file_path.relative_to(ROOT).as_posix()
-                    errors.append(f"[core-purity] {rel}:{lineno}: forbidden include: {line.strip()}")
+            rel = file_path.relative_to(ROOT).as_posix()
+            checked_paths.add(rel)
+            _scan_core_purity_file(file_path, rel, errors)
+
+    core_files, parse_errors = parse_lua_file_list("playback_core_files", "core-purity")
+    errors.extend(parse_errors)
+    for rel_path in core_files:
+        file_path = ROOT / rel_path
+        if not file_path.is_file():
+            errors.append(f"[core-purity] xmake.lua lists missing file: '{rel_path}'")
+            continue
+        if rel_path not in checked_paths:
+            checked_paths.add(rel_path)
+            _scan_core_purity_file(file_path, rel_path, errors)
+        if file_path.suffix == ".cpp":
+            sibling_h = file_path.with_suffix(".h")
+            sibling_rel = sibling_h.relative_to(ROOT).as_posix()
+            if sibling_h.is_file() and sibling_rel not in checked_paths:
+                checked_paths.add(sibling_rel)
+                _scan_core_purity_file(sibling_h, sibling_rel, errors)
+
     return errors
 
 
@@ -504,11 +545,35 @@ def check_compat_api_header() -> list[str]:
     return errors
 
 
+def check_no_raw_signatures() -> list[str]:
+    errors: list[str] = []
+    src_root = ROOT / "src" / "playback"
+    if not src_root.exists():
+        return errors
+    excluded_file = "src/playback/game/sym/SignatureResolve.h"
+    for file_path in sorted(src_root.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        if rel.startswith("src/playback/profiles/") or rel == excluded_file:
+            continue
+        cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if FORBIDDEN_RAW_SIG_LITERAL.search(line):
+                errors.append(
+                    f"[raw-signature] {rel}:{lineno}: raw \"\"_sig literal is forbidden; "
+                    "bind signatures in GameSymbols.h (sig::keys) + profiles/targets/*.h "
+                    f"and resolve via SignatureResolve.h: {line.strip()}"
+                )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
     errors.extend(check_no_legacy_compat_macros())
     errors.extend(check_no_game_variants())
+    errors.extend(check_no_raw_signatures())
     errors.extend(check_compat_api_header())
     errors.extend(check_host_port_discipline())
     errors.extend(check_game_service_discipline())

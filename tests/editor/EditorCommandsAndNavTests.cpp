@@ -1021,6 +1021,11 @@ void runCorePlatformHostTests();
 void runCoreProfileTests();
 void runTimeOfDayTests();
 void runCompatP2Tests();
+void runSceneVisibilityTests();
+void runExportEncoderTests();
+void runExportPauseTests();
+void runExportPresetTests();
+void runTransparentExportTests();
 
 int main() {
     runCoreByteBufferTests();
@@ -1043,6 +1048,11 @@ int main() {
     testClipOpsResolveExportToggleClip();
     runTimeOfDayTests();
     runCompatP2Tests();
+    runSceneVisibilityTests();
+    runExportEncoderTests();
+    runExportPauseTests();
+    runExportPresetTests();
+    runTransparentExportTests();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " test(s) failed\n";
         return EXIT_FAILURE;

@@ -569,7 +569,7 @@ struct FfmpegVideoWriter::Impl {
         frameRateNumerator   = plan.settings.frameRate.numerator;
         frameRateDenominator = plan.settings.frameRate.denominator;
         encodeSpeed          = plan.settings.encodeSpeed;
-        videoCrf             = plan.settings.videoCrf;
+        videoCrf             = plan.settings.videoCrf.value_or(18u);
         targetWidth          = plan.settings.resolutionX;
         targetHeight         = plan.settings.resolutionY;
         state                = FrameWriterState::Idle;

@@ -534,6 +534,7 @@ CameraTimelineEvaluator::sampleTrack(CameraEntity const& camera, visuals::Replay
 }
 
 CameraShot CameraTimelineEvaluator::shotAt(int64_t tick) const {
+    if (mFreeView) return {};
     auto const curSegment = dimensionSegmentForTick(static_cast<long double>(tick));
     for (auto const& camera : mProject.cameras) {
         if (!cameraCoversTick(camera, tick)) continue;
@@ -551,7 +552,7 @@ CameraShot CameraTimelineEvaluator::shotAt(int64_t tick) const {
 }
 
 std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sample(visuals::ReplaySampleTime const& time) const {
-    if (!time.isValid()) return std::nullopt;
+    if (mFreeView || !time.isValid()) return std::nullopt;
     auto const tick       = time.floorTick();
     auto const curSegment = dimensionSegmentForTick(time.value());
 

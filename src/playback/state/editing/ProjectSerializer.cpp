@@ -567,6 +567,53 @@ char const* weatherOverrideToString(WeatherOverride weather) noexcept {
     }
 }
 
+SkyMode skyModeFrom(json const& node, char const* key) {
+    auto const value = node.find(key);
+    if (value == node.end() || !value->is_string()) return SkyMode::Vanilla;
+    return value->get<std::string>() == "solid" ? SkyMode::Solid : SkyMode::Vanilla;
+}
+
+int skyColorFrom(json const& node, char const* key) {
+    auto const value = node.find(key);
+    if (value == node.end() || !value->is_number_integer()) return DefaultSkyColor;
+    return static_cast<int>(value->get<int64_t>() & 0xFFFFFF);
+}
+
+json toJson(SceneVisibility const& visibility) {
+    return {
+        {"hiddenEntities",    visibility.hiddenEntities   },
+        {"hidePlayers",       visibility.hidePlayers      },
+        {"hideSpectators",    visibility.hideSpectators   },
+        {"hideHostileMobs",   visibility.hideHostileMobs  },
+        {"hidePassiveMobs",   visibility.hidePassiveMobs  },
+        {"hideItemDrops",     visibility.hideItemDrops    },
+        {"hideXpOrbs",        visibility.hideXpOrbs       },
+        {"hideProjectiles",   visibility.hideProjectiles  },
+        {"hideOtherEntities", visibility.hideOtherEntities},
+        {"hideParticles",     visibility.hideParticles    },
+    };
+}
+
+SceneVisibility sceneVisibilityFrom(json const& node) {
+    SceneVisibility visibility;
+    if (auto const* hidden = arrayAt(node, "hiddenEntities")) {
+        for (auto const& entry : *hidden) {
+            if (entry.is_string()) visibility.hiddenEntities.push_back(entry.get<std::string>());
+        }
+    }
+    visibility.normalize();
+    visibility.hidePlayers       = boolOr(node, "hidePlayers", false);
+    visibility.hideSpectators    = boolOr(node, "hideSpectators", false);
+    visibility.hideHostileMobs   = boolOr(node, "hideHostileMobs", false);
+    visibility.hidePassiveMobs   = boolOr(node, "hidePassiveMobs", false);
+    visibility.hideItemDrops     = boolOr(node, "hideItemDrops", false);
+    visibility.hideXpOrbs        = boolOr(node, "hideXpOrbs", false);
+    visibility.hideProjectiles   = boolOr(node, "hideProjectiles", false);
+    visibility.hideOtherEntities = boolOr(node, "hideOtherEntities", false);
+    visibility.hideParticles     = boolOr(node, "hideParticles", false);
+    return visibility;
+}
+
 WeatherOverride weatherOverrideFrom(json const& node, char const* key) {
     auto const value = node.find(key);
     if (value == node.end()) return WeatherOverride::Recorded;
@@ -663,6 +710,11 @@ json toJson(Scene const& scene) {
     result["daytimeOverrideEnabled"] = scene.daytimeOverrideEnabled;
     result["daytimeOverrideTicks"]   = clampTimeOfDayTicks(scene.daytimeOverrideTicks);
     result["weatherOverride"]        = weatherOverrideToString(scene.weatherOverride);
+    result["skyMode"]                = scene.skyMode == SkyMode::Solid ? "solid" : "vanilla";
+    result["skyColor"]               = scene.skyColor & 0xFFFFFF;
+    if (!scene.visibility.isDefault()) {
+        result["visibility"] = toJson(scene.visibility);
+    }
     if (!scene.audioTracks.empty()) {
         auto audioTracks = json::array();
         for (auto const& track : scene.audioTracks) audioTracks.push_back(toJson(track));
@@ -713,6 +765,11 @@ Scene sceneFrom(json const& node) {
     scene.daytimeOverrideEnabled = boolOr(node, "daytimeOverrideEnabled", false);
     scene.daytimeOverrideTicks   = clampTimeOfDayTicks(intOr(node, "daytimeOverrideTicks", 6000));
     scene.weatherOverride        = weatherOverrideFrom(node, "weatherOverride");
+    scene.skyMode                = skyModeFrom(node, "skyMode");
+    scene.skyColor               = skyColorFrom(node, "skyColor");
+    if (auto const* visibility = objectAt(node, "visibility")) {
+        scene.visibility = sceneVisibilityFrom(*visibility);
+    }
     scene.audioTracks = audioTracksFrom(node);
     return scene;
 }
@@ -766,6 +823,9 @@ std::string serializeProject(model::EditorStateExt const& project) {
                 synced.daytimeOverrideEnabled = project.daytimeOverrideEnabled;
                 synced.daytimeOverrideTicks   = project.daytimeOverrideTicks;
                 synced.weatherOverride        = project.weatherOverride;
+                synced.skyMode                = project.skyMode;
+                synced.skyColor               = project.skyColor;
+                synced.visibility             = project.visibility;
                 synced.audioTracks    = project.audioTracks;
                 synced.exportInTick   = project.exportInTick;
                 synced.exportOutTick  = project.exportOutTick;
@@ -789,6 +849,9 @@ std::string serializeProject(model::EditorStateExt const& project) {
         fallback.daytimeOverrideEnabled = project.daytimeOverrideEnabled;
         fallback.daytimeOverrideTicks   = project.daytimeOverrideTicks;
         fallback.weatherOverride        = project.weatherOverride;
+        fallback.skyMode                = project.skyMode;
+        fallback.skyColor               = project.skyColor;
+        fallback.visibility             = project.visibility;
         fallback.audioTracks    = project.audioTracks;
         fallback.exportInTick   = project.exportInTick;
         fallback.exportOutTick = project.exportOutTick;
@@ -891,6 +954,9 @@ bool deserializeProject(std::string const& payload, model::EditorStateExt& proje
         loaded.daytimeOverrideEnabled = it->daytimeOverrideEnabled;
         loaded.daytimeOverrideTicks   = it->daytimeOverrideTicks;
         loaded.weatherOverride        = it->weatherOverride;
+        loaded.skyMode                = it->skyMode;
+        loaded.skyColor               = it->skyColor;
+        loaded.visibility             = it->visibility;
         loaded.audioTracks    = it->audioTracks;
         loaded.exportInTick   = it->exportInTick;
         loaded.exportOutTick = it->exportOutTick;

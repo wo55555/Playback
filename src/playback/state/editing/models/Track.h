@@ -93,6 +93,10 @@ inline constexpr int MaxTimeOfDayTicks = 240000;
 
 enum class WeatherOverride : uint8_t { Recorded = 0, Clear = 1, Overcast = 2, Rain = 3, Snow = 4, Thunder = 5 };
 
+enum class SkyMode : uint8_t { Vanilla = 0, Solid = 1 };
+
+inline constexpr int DefaultSkyColor = 0x00FF00;
+
 struct TimeOfDayKeyframe {
     int                     timeOfDay{6000};
     CameraInterpolationType interpolationType{CameraInterpolationType::Linear};

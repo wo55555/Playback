@@ -385,4 +385,22 @@ void SetSceneWeatherOverride::execute(model::EditorStateExt& state) {
 void        SetSceneWeatherOverride::undo(model::EditorStateExt& state) { restore(mBefore, state); }
 std::string SetSceneWeatherOverride::label() const { return "playback.refactorEditor.history.setSceneWeatherOverride"; }
 
+SetSceneSky::SetSceneSky(model::SkyMode mode, int color) : mMode(mode), mColor(color & 0xFFFFFF) {}
+
+void SetSceneSky::execute(model::EditorStateExt& state) {
+    mBefore.reset();
+    if (mMode != model::SkyMode::Vanilla && mMode != model::SkyMode::Solid) return;
+    if (mMode == model::SkyMode::Vanilla && state.skyMode == model::SkyMode::Vanilla) return;
+    if (state.skyMode == mMode && state.skyColor == mColor) return;
+
+    ClipOps::syncActiveSceneFromWorking(state);
+    mBefore       = state;
+    state.skyMode = mMode;
+    if (mMode == model::SkyMode::Solid) state.skyColor = mColor;
+    ClipOps::syncActiveSceneFromWorking(state);
+}
+
+void        SetSceneSky::undo(model::EditorStateExt& state) { restore(mBefore, state); }
+std::string SetSceneSky::label() const { return "playback.refactorEditor.history.setSceneSky"; }
+
 } // namespace playback::state::editing::command

@@ -246,7 +246,7 @@ ExportPlanCompiler::compile(ExportSettings const& settings, state::editing::mode
     if (settings.extraRenders > MaxExportExtraRenders) {
         return failure(ExportError::InvalidSettings, "The export extra render count is too large");
     }
-    if (settings.videoCrf > MaxExportCrf || settings.encodeSpeed > VideoEncodeSpeed::Fastest) {
+    if (settings.videoCrf.value_or(18u) > MaxExportCrf || settings.encodeSpeed > VideoEncodeSpeed::Fastest) {
         return failure(ExportError::InvalidSettings, "The video encoder quality or speed setting is invalid");
     }
     bool const keyframeTimelapse = keyframe::hasActiveTimelapseTrack(project);

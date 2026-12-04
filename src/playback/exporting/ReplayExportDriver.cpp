@@ -158,7 +158,7 @@ bool ReplayExportDriver::start(
         mPlan->settings.warmupFrames,
         mPlan->settings.extraRenders,
         x264Preset(mPlan->settings.encodeSpeed),
-        mPlan->settings.videoCrf,
+        mPlan->settings.videoCrf.value_or(18u),
         mPlan->settings.hideHud,
         mPlan->settings.audio,
         mPlan->settings.audioStereo ? 2 : 1,
