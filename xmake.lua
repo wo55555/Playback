@@ -523,6 +523,7 @@ target("editor-unit-tests")
         "tests/core/CorePlatformHostTests.cpp",
         "tests/core/CoreProfileTests.cpp",
         "tests/editor/CompatP2Tests.cpp",
+        "tests/editor/CompactTouchLayoutTests.cpp",
         "tests/editor/CompositionGuideTests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
         "tests/editor/EntityMenuTests.cpp",

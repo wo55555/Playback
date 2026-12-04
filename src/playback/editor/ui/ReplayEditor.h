@@ -122,6 +122,7 @@ public:
     void setShortcutKeyframeLensMode(ShortcutKeyframeLensMode mode) override;
     void adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) override;
     void resetThirdPersonOrbit() override;
+    void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) override;
     void showSelectionInspector() override;
     void focusCameraKeyframe(std::string const& cameraId, int tick) override;
     void focusSpeedKeyframe(int tick) override;

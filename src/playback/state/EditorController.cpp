@@ -1749,6 +1749,15 @@ void EditorController::tick(bool hudVisible) {
         case EditorActionType::AdjustThirdPersonOrbit:
             session.adjustThirdPersonOrbit(action.orbitDeltaYaw, action.orbitDeltaPitch, action.orbitDeltaDistance);
             break;
+        case EditorActionType::AdjustFreeCamera:
+            session.adjustFreeCamera(
+                action.freeCamForward,
+                action.freeCamRight,
+                action.freeCamUp,
+                action.freeCamDeltaYaw,
+                action.freeCamDeltaPitch
+            );
+            break;
         case EditorActionType::ResetThirdPersonOrbit:
             session.resetThirdPersonOrbit();
             break;

@@ -248,13 +248,27 @@ void DetailsPanel::draw(PanelContext const& ctx) {
     for (auto const& entity : ctx.state.replayEntities) {
         if (!entity.label.empty()) mSeenEntities.insert_or_assign(entity.choice, std::pair{entity.label, entity.mob});
     }
-    ImVec2 const origin = ImGui::GetCursorScreenPos();
-    ImVec2 const avail  = ImGui::GetContentRegionAvail();
-    float const  railW  = metrics::rail();
-    float const  scale  = metrics::scale();
-    drawRail(railW, avail.y);
+    ImVec2 const origin  = ImGui::GetCursorScreenPos();
+    ImVec2 const avail   = ImGui::GetContentRegionAvail();
+    float const  scale   = metrics::scale();
+    bool const   compact = ctx.tokens.isCompact();
+    float        bodyX   = origin.x;
+    float        bodyY   = origin.y;
+    float        bodyW   = avail.x;
+    float        bodyH   = avail.y;
+    if (compact) {
+        float const headerH = std::max(metrics::controlRow(), ctx.tokens.minHitSizePx) + 4.0f * scale;
+        drawCompactHeader(ctx, avail.x, headerH);
+        bodyY = origin.y + headerH;
+        bodyH = std::max(1.0f, avail.y - headerH);
+    } else {
+        float const railW = metrics::rail();
+        drawRail(railW, avail.y);
+        bodyX = origin.x + railW;
+        bodyW = std::max(1.0f, avail.x - railW);
+    }
 
-    ImGui::SetCursorScreenPos({origin.x + railW, origin.y});
+    ImGui::SetCursorScreenPos({bodyX, bodyY});
     ImGui::PushStyleVar(
         ImGuiStyleVar_WindowPadding,
         {theme::kInspectorPaddingX * scale, theme::kInspectorPaddingY * scale}
@@ -269,7 +283,7 @@ void DetailsPanel::draw(PanelContext const& ctx) {
     ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonSubtleBorder);
     ImGui::BeginChild(
         "##InspectorBody",
-        {std::max(1.0f, avail.x - railW), avail.y},
+        {std::max(1.0f, bodyW), bodyH},
         ImGuiChildFlags_AlwaysUseWindowPadding
     );
     std::string selectionKey;
@@ -369,6 +383,160 @@ void DetailsPanel::drawRail(float width, float height) {
         }
         y += button + gap;
     }
+}
+
+void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float height) {
+    ImVec2 const origin   = ImGui::GetCursorScreenPos();
+    auto*        drawList = ImGui::GetWindowDrawList();
+    float const  scale    = metrics::scale();
+    drawList->AddRectFilled(origin, {origin.x + width, origin.y + height}, theme::kRailBg);
+    drawList->AddLine({origin.x, origin.y + height}, {origin.x + width, origin.y + height}, theme::kBorder);
+
+    struct Entry {
+        InspectorPage page;
+        char const*   icon;
+        std::string   label;
+        std::string   tooltip;
+    };
+    std::array const entries{
+        Entry{
+            InspectorPage::Selection,
+            ICON_PANEL_LEFT,
+            "playback.refactorEditor.compactShell.tabSelection"_tr(),
+            "playback.refactorEditor.inspector.selection"_tr(),
+        },
+        Entry{
+            InspectorPage::World,
+            ICON_WORLD,
+            "playback.refactorEditor.compactShell.tabWorld"_tr(),
+            "playback.refactorEditor.inspector.world"_tr(),
+        },
+        Entry{
+            InspectorPage::Export,
+            ICON_EXPORT,
+            "playback.refactorEditor.compactShell.tabExport"_tr(),
+            "playback.refactorEditor.inspector.export"_tr(),
+        },
+        Entry{
+            InspectorPage::Settings,
+            ICON_SETTINGS,
+            "playback.refactorEditor.compactShell.tabSettings"_tr(),
+            "playback.refactorEditor.inspector.settings"_tr(),
+        },
+    };
+
+    float const pad        = 4.0f * scale;
+    float const closeW     = std::min(width * 0.25f, std::max(metrics::iconButton(), ctx.tokens.minHitSizePx));
+    float const tabsAvailW = std::max(1.0f, width - closeW - pad);
+    float const tabW       = tabsAvailW / static_cast<float>(entries.size());
+    bool const  showLabels = width >= 340.0f * scale;
+    float const rounding   = theme::kFrameRounding * scale;
+    float const barH       = std::max(2.0f, 2.5f * scale);
+    float const barInsetX  = 8.0f * scale;
+    float const labelGap   = 4.0f * scale;
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        auto const&  entry = entries[i];
+        ImVec2 const tabMin{origin.x + pad * 0.5f + tabW * static_cast<float>(i), origin.y};
+        ImVec2 const tabMax{tabMin.x + tabW, origin.y + height};
+        bool const   active = mPage == entry.page;
+
+        ImGui::SetCursorScreenPos(tabMin);
+        ImGui::PushID(static_cast<int>(entry.page));
+        if (ImGui::InvisibleButton("##compact-tab", {tabW, height})) mPage = entry.page;
+        bool const hovered = ImGui::IsItemHovered();
+        if (hovered) widgets::itemTooltip(entry.tooltip.c_str());
+        ImGui::PopID();
+
+        if (active) {
+            drawList->AddRectFilled(
+                {tabMin.x + 2.0f * scale, tabMin.y + 3.0f * scale},
+                {tabMax.x - 2.0f * scale, tabMax.y - 3.0f * scale},
+                theme::withAlpha(theme::kAccent, 0x26),
+                rounding
+            );
+            float const barLeft  = std::min(tabMax.x - 2.0f * scale, tabMin.x + barInsetX);
+            float const barRight = std::max(barLeft, tabMax.x - barInsetX);
+            drawList->AddRectFilled(
+                {barLeft, tabMax.y - barH},
+                {barRight, tabMax.y},
+                theme::kAccent,
+                barH * 0.5f
+            );
+        } else if (hovered) {
+            drawList->AddRectFilled(
+                {tabMin.x + 2.0f * scale, tabMin.y + 3.0f * scale},
+                {tabMax.x - 2.0f * scale, tabMax.y - 3.0f * scale},
+                theme::withAlpha(theme::kText, 0x12),
+                rounding
+            );
+        }
+
+        ImU32 const  textCol  = (active || hovered) ? theme::kText : theme::kTextDim;
+        ImVec2 const iconSize = ImGui::CalcTextSize(entry.icon);
+        drawList->PushClipRect({tabMin.x + 2.0f * scale, tabMin.y}, {tabMax.x - 2.0f * scale, tabMax.y}, true);
+        if (showLabels && !entry.label.empty()) {
+            ImVec2 const labelSize = ImGui::CalcTextSize(entry.label.c_str());
+            float const  totalW    = iconSize.x + labelGap + labelSize.x;
+            if (totalW <= tabW - 8.0f * scale) {
+                float const startX = std::round(tabMin.x + (tabW - totalW) * 0.5f);
+                drawList->AddText(
+                    {startX, std::round(tabMin.y + (height - iconSize.y) * 0.5f)},
+                    textCol,
+                    entry.icon
+                );
+                drawList->AddText(
+                    {startX + iconSize.x + labelGap, std::round(tabMin.y + (height - labelSize.y) * 0.5f)},
+                    textCol,
+                    entry.label.c_str()
+                );
+            } else {
+                drawList->AddText(
+                    {std::round(tabMin.x + (tabW - iconSize.x) * 0.5f),
+                     std::round(tabMin.y + (height - iconSize.y) * 0.5f)},
+                    textCol,
+                    entry.icon
+                );
+            }
+        } else {
+            drawList->AddText(
+                {std::round(tabMin.x + (tabW - iconSize.x) * 0.5f),
+                 std::round(tabMin.y + (height - iconSize.y) * 0.5f)},
+                textCol,
+                entry.icon
+            );
+        }
+        drawList->PopClipRect();
+    }
+
+    ImVec2 const closeMin{origin.x + width - closeW, origin.y};
+    ImVec2 const closeMax{origin.x + width, origin.y + height};
+    drawList->AddLine(
+        {closeMin.x, origin.y + 6.0f * scale},
+        {closeMin.x, origin.y + height - 6.0f * scale},
+        theme::kBorder
+    );
+    ImGui::SetCursorScreenPos(closeMin);
+    if (ImGui::InvisibleButton("##compact-drawer-close", {closeW, height})) {
+        ctx.commands.setInspectorDrawerOpen(false);
+    }
+    bool const closeHovered = ImGui::IsItemHovered();
+    bool const closeActive  = ImGui::IsItemActive();
+    if (closeHovered || closeActive) {
+        drawList->AddRectFilled(
+            {closeMin.x + 3.0f * scale, closeMin.y + 3.0f * scale},
+            {closeMax.x - 3.0f * scale, closeMax.y - 3.0f * scale},
+            theme::withAlpha(theme::kText, closeActive ? 0x24 : 0x16),
+            rounding
+        );
+    }
+    ImVec2 const closeIconSize = ImGui::CalcTextSize(ICON_CLOSE);
+    drawList->AddText(
+        {std::round(closeMin.x + (closeW - closeIconSize.x) * 0.5f),
+         std::round(closeMin.y + (height - closeIconSize.y) * 0.5f)},
+        closeHovered ? theme::kText : theme::kTextDim,
+        ICON_CLOSE
+    );
 }
 
 void DetailsPanel::drawSelectionPage(PanelContext const& ctx) {

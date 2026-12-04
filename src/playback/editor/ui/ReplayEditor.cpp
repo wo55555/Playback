@@ -167,10 +167,20 @@ void ReplayEditor::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, floa
 
 void ReplayEditor::resetThirdPersonOrbit() { submitAction({playback::state::EditorActionType::ResetThirdPersonOrbit}); }
 
-void ReplayEditor::showSelectionInspector() {
-    mDetailsPanel.setPage(InspectorPage::Selection);
-    if (currentUiTokens().isCompact()) mInspectorDrawerOpen = true;
+void ReplayEditor::adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) {
+    submitAction(
+        playback::state::EditorAction{
+            .type              = playback::state::EditorActionType::AdjustFreeCamera,
+            .freeCamForward    = forward,
+            .freeCamRight      = right,
+            .freeCamUp         = up,
+            .freeCamDeltaYaw   = deltaYaw,
+            .freeCamDeltaPitch = deltaPitch,
+        }
+    );
 }
+
+void ReplayEditor::showSelectionInspector() { mDetailsPanel.setPage(InspectorPage::Selection); }
 
 void ReplayEditor::focusCameraKeyframe(std::string const& cameraId, int tick) {
     mTimelinePanel.queueCameraKeyframeSelection(cameraId, tick);

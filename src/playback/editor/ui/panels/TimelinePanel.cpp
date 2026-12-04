@@ -457,8 +457,13 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
     Layout      layout;
     layout.fullMin        = fullMin;
     layout.fullMax        = {fullMin.x + available.x, fullMin.y + available.y};
-    layout.toolbarFit     = timeline_toolbar::fit(available.x, toolbarWidths(ctx));
-    layout.titleBottom    = fullMin.y + metrics::controlRow() * static_cast<float>(layout.toolbarFit.rows);
+    if (ctx.tokens.isCompact()) {
+        layout.toolbarFit  = {};
+        layout.titleBottom = fullMin.y + metrics::controlRow();
+    } else {
+        layout.toolbarFit  = timeline_toolbar::fit(available.x, toolbarWidths(ctx));
+        layout.titleBottom = fullMin.y + metrics::controlRow() * static_cast<float>(layout.toolbarFit.rows);
+    }
     layout.sceneTabBottom = layout.titleBottom + metrics::sceneTabRow();
     layout.rulerTop       = layout.sceneTabBottom;
     layout.headerHeight   = metrics::ruler();

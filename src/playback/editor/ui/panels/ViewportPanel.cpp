@@ -522,6 +522,23 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
             ctx.commands.adjustThirdPersonOrbit(0.0f, 0.0f, (1.0f - ctx.gesture.pinchScaleDelta) * 5.0f);
         }
     }
+    bool const touchFreeCamLookActive = ctx.tokens.isTouch() && ctx.state.editorVisible
+                                     && !ctx.state.followingRecordedPlayer
+                                     && !exporting::isExportActive(ctx.state.exportStatus.state);
+    if (touchFreeCamLookActive && ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)
+        && !ctx.gesture.pinchActive && !ctx.gesture.twoFingerPanActive) {
+        ImVec2 const delta = ImGui::GetIO().MouseDelta;
+        if (delta.x != 0.0f || delta.y != 0.0f) {
+            constexpr float kTouchLookDegreesPerPixel = 0.28f;
+            ctx.commands.adjustFreeCamera(
+                0.0f,
+                0.0f,
+                0.0f,
+                delta.x * kTouchLookDegreesPerPixel,
+                delta.y * kTouchLookDegreesPerPixel
+            );
+        }
+    }
     // Left click hands the mouse to the game (or orbits in 3P follow mode); a right click without a drag or a touch
     // long-press picks whatever entity or block is under the pointer.
     bool const rightClickNoDrag = ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)
@@ -549,9 +566,11 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
 void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     auto const&  state    = ctx.state;
     auto const   project  = state.project;
+    bool const   compact  = ctx.tokens.isCompact();
     float const  scale    = metrics::scale();
     float const  control  = metrics::control();
-    float const  height   = control + std::round(8.0f * scale);
+    float const  height   = compact ? (std::max(control, 34.0f * scale) + std::round(6.0f * scale))
+                                    : (control + std::round(8.0f * scale));
     float const  controlY = std::round((height - control) * 0.5f);
     ImVec2 const origin   = ImGui::GetCursorScreenPos();
     float const  width    = ImGui::GetContentRegionAvail().x;
@@ -560,10 +579,15 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     drawList->AddLine({origin.x, origin.y + height}, {origin.x + width, origin.y + height}, theme::kBorder);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
-    ImGui::BeginChild("##ViewportToolbar", {width, height}, false, ImGuiWindowFlags_NoScrollbar);
-    float const pad      = metrics::gutter();
-    float const innerGap = std::round(4.0f * scale);
-    float const groupGap = std::round(8.0f * scale);
+    ImGui::BeginChild(
+        "##ViewportToolbar",
+        {width, height},
+        false,
+        ImGuiWindowFlags_NoScrollbar | (compact ? ImGuiWindowFlags_NoScrollWithMouse : ImGuiWindowFlags_None)
+    );
+    float const pad      = compact ? std::round(6.0f * scale) : metrics::gutter();
+    float const innerGap = std::round((compact ? 3.0f : 4.0f) * scale);
+    float const groupGap = std::round((compact ? 5.0f : 8.0f) * scale);
     ImGui::SetCursorPos({pad, controlY});
 
     auto const* selectedCamera   = project ? state::editing::ClipOps::selectedCamera(*project, ctx.selection) : nullptr;
@@ -663,13 +687,27 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         .active  = mInfoOverlayVisible,
         .framed  = false,
     };
+    std::string const    cameraPathTooltip = "playback.refactorEditor.menu.cameraPath"_tr();
+    ToolbarControl const cameraPathControl{
+        .id      = "##viewport-camera-path",
+        .icon    = ICON_KEYFRAME,
+        .tooltip = cameraPathTooltip.c_str(),
+        .active  = ctx.commands.isCameraPathVisible(),
+    };
 
     // Groups: view and camera | preview toggles | frame aids, with a divider centred in each group gap.
-    float const separator  = groupGap * 2.0f + 1.0f;
-    auto const  totalWidth = [&] {
-        return pad * 2.0f + controlWidth(cameraControl) + innerGap + controlWidth(aspectControl) + separator
-             + controlWidth(autoControl) + separator + controlWidth(guidesControl) + innerGap
-             + controlWidth(infoControl);
+    float const separator = groupGap * 2.0f + 1.0f;
+    if (compact && width < 520.0f * scale) {
+        autoControl.label = nullptr;
+        autoControl.dot   = false;
+        autoControl.icon  = ICON_REFRESH;
+    }
+    auto const totalWidth = [&] {
+        float w = pad * 2.0f + controlWidth(cameraControl) + innerGap + controlWidth(aspectControl) + separator
+                + controlWidth(autoControl) + separator
+                + controlWidth(compact ? cameraPathControl : guidesControl) + innerGap
+                + controlWidth(infoControl);
+        return w;
     };
     // Too narrow: the auto preview toggle goes icon-only first, then the camera name is shortened.
     if (totalWidth() > width) {
@@ -678,8 +716,12 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         autoControl.icon  = ICON_REFRESH;
     }
     if (float const overflow = totalWidth() - width; overflow > 0.0f) {
-        float const text            = ImGui::CalcTextSize(cameraLabel.c_str()).x;
-        cameraControl.maxLabelWidth = std::max(ImGui::GetFontSize() * 2.0f, text - overflow);
+        float const text = ImGui::CalcTextSize(cameraLabel.c_str()).x;
+        if (compact && text - overflow < ImGui::GetFontSize() * 2.0f) {
+            cameraControl.label = nullptr;
+        } else {
+            cameraControl.maxLabelWidth = std::max(ImGui::GetFontSize() * 2.0f, text - overflow);
+        }
     }
     auto const divider = [&] {
         ImGui::SameLine(0.0f, separator);
@@ -823,19 +865,24 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     if (toolbarControl(autoControl)) ctx.commands.setAutoPreviewEnabled(!mAutoPreview);
 
     divider();
-    if (toolbarControl(guidesControl)) widgets::openAnchoredPopup("##viewport-guides-menu");
-    if (widgets::beginAnchoredPopup("##viewport-guides-menu")) {
-        // Several guides can be on at once, so ticking one keeps the menu open.
-        ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
-        guides::GuideSet set = mGuides;
-        ImGui::MenuItem("playback.refactorEditor.viewport.guideThirds"_tr().c_str(), nullptr, &set.thirds);
-        ImGui::MenuItem("playback.refactorEditor.viewport.guideCentre"_tr().c_str(), nullptr, &set.centre);
-        ImGui::MenuItem("playback.refactorEditor.viewport.guideSafe"_tr().c_str(), nullptr, &set.safe);
-        ImGui::PopItemFlag();
-        if (!(set == mGuides)) ctx.commands.setCompositionGuides(set);
-        widgets::endAnchoredPopup();
+    if (compact) {
+        if (toolbarControl(cameraPathControl)) ctx.commands.toggleCameraPath();
+        next();
+    } else {
+        if (toolbarControl(guidesControl)) widgets::openAnchoredPopup("##viewport-guides-menu");
+        if (widgets::beginAnchoredPopup("##viewport-guides-menu")) {
+            // Several guides can be on at once, so ticking one keeps the menu open.
+            ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+            guides::GuideSet set = mGuides;
+            ImGui::MenuItem("playback.refactorEditor.viewport.guideThirds"_tr().c_str(), nullptr, &set.thirds);
+            ImGui::MenuItem("playback.refactorEditor.viewport.guideCentre"_tr().c_str(), nullptr, &set.centre);
+            ImGui::MenuItem("playback.refactorEditor.viewport.guideSafe"_tr().c_str(), nullptr, &set.safe);
+            ImGui::PopItemFlag();
+            if (!(set == mGuides)) ctx.commands.setCompositionGuides(set);
+            widgets::endAnchoredPopup();
+        }
+        next();
     }
-    next();
     if (toolbarControl(infoControl)) ctx.commands.setInfoOverlayVisible(!mInfoOverlayVisible);
 
     ImGui::EndChild();

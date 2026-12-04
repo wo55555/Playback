@@ -875,6 +875,7 @@ public:
 
     void resetThirdPersonOrbit();
     void adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance);
+    void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch);
     [[nodiscard]] ThirdPersonOrbitSnapshot thirdPersonOrbitSnapshot() const;
 
     // Pins `subject` (empty is the recorder) as the replay subject for a person camera track; nullopt hands the

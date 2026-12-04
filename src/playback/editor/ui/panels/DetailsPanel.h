@@ -28,6 +28,7 @@ public:
 
 private:
     void drawRail(float width, float height);
+    void drawCompactHeader(PanelContext const& ctx, float width, float height);
     void drawSelectionPage(PanelContext const& ctx);
     void drawWorldPage(PanelContext const& ctx);
     void drawWorldEntitiesCard(PanelContext const& ctx);

@@ -504,7 +504,16 @@ void TimelinePanel::drawExportRangeGroup(PanelContext const& ctx, float rowY, fl
 timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(PanelContext const& ctx) const {
     float const unit = metrics::control();
     float const gap  = kToolbarButtonGap;
-    char        speedLabel[24]{};
+    if (ctx.tokens.isCompact()) {
+        timeline_toolbar::GroupWidths w;
+        w.inOut     = unit * 2.0f + gap;
+        w.history   = unit * 2.0f + gap;
+        w.snap      = unit;
+        w.separator = metrics::gutter() * 2.0f + 1.0f;
+        w.edge      = metrics::gutter();
+        return w;
+    }
+    char speedLabel[24]{};
     std::snprintf(speedLabel, sizeof(speedLabel), "%.2fx", ctx.state.playbackSpeed);
     // The total is the widest time the readout shows, so the layout does not shift as the playhead moves.
     std::string const totalTime = formatTick(ctx.state.totalTicks);
@@ -523,6 +532,7 @@ timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(PanelContext const& c
 }
 
 float TimelinePanel::toolbarHeight(PanelContext const& ctx, float width) const {
+    if (ctx.tokens.isCompact()) return metrics::controlRow();
     return metrics::controlRow() * static_cast<float>(timeline_toolbar::fit(width, toolbarWidths(ctx)).rows);
 }
 
@@ -537,19 +547,92 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGui::BeginChild("##TimelineTitle", {width, height}, false, ImGuiWindowFlags_NoScrollbar);
     bool const  exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
-    auto const  fit          = layout.toolbarFit;
-    bool const  wrapped      = fit.rows > 1;
     float const rowH         = metrics::controlRow();
     float const unit         = metrics::control();
     float const rowY         = std::max(0.0f, std::round((rowH - unit) * 0.5f));
     float const gap          = kToolbarButtonGap;
     float const divGap       = metrics::gutter();
-    auto const  w            = toolbarWidths(ctx);
 
     auto*      childDrawList = ImGui::GetWindowDrawList();
     auto const separator     = [&](float x, float rowTop) {
         widgets::toolbarDivider(childDrawList, layout.fullMin.x + std::round(x), layout.fullMin.y + rowTop, rowH);
     };
+
+    if (ctx.tokens.isCompact()) {
+        // CompactTouchShell owns the persistent bottom transport bar and timecode readout; keep this row dedicated
+        // to single-row editing actions so tracks keep maximum vertical space on small screens.
+        bool const        hasProject      = ctx.state.project != nullptr;
+        std::string const exportingReason = "playback.refactorEditor.timeline.whyExporting"_tr();
+        std::string const addKeyBlocked   = ctx.commands.addCameraKeyframeBlockedReason();
+        bool const        canAddKey       = hasProject && !exportActive && addKeyBlocked.empty();
+        bool const        canSplit        = hasProject && !exportActive && ctx.commands.canSplitClipAtPlayhead();
+        bool const        canAddMarker    = hasProject && !exportActive;
+        bool const        canDelete       = hasProject && !exportActive && ctx.selection.hasSelection();
+        float const       compactGap      = std::max(gap, std::round(4.0f * metrics::scale()));
+        float const       sepW            = divGap * 2.0f + 1.0f;
+
+        std::string const addKeyTooltip = tooltipWithReason(
+            "playback.refactorEditor.viewport.menuAddKeyframeHere"_tr(),
+            canAddKey,
+            exportActive ? exportingReason : addKeyBlocked
+        );
+        std::string const splitTooltip  = "playback.refactorEditor.timeline.splitClip"_tr();
+        std::string const markerTooltip = "playback.refactorEditor.timeline.addMarkerHere"_tr();
+
+        float cursorX = divGap;
+        ImGui::SetCursorPos({cursorX, rowY});
+        if (toolbarButton("timeline-compact-add-key", {ICON_ADD_KEYFRAME}, addKeyTooltip.c_str(), canAddKey)) {
+            (void)ctx.commands.addCameraKeyframeAtPlayhead();
+        }
+        cursorX += unit + compactGap;
+        ImGui::SetCursorPos({cursorX, rowY});
+        if (toolbarButton("timeline-compact-split", {ICON_SPLIT}, splitTooltip.c_str(), canSplit)) {
+            (void)ctx.commands.splitClipAtPlayhead();
+        }
+        cursorX += unit + compactGap;
+        ImGui::SetCursorPos({cursorX, rowY});
+        if (toolbarButton("timeline-compact-marker", {ICON_ADD_MARKER}, markerTooltip.c_str(), canAddMarker)) {
+            (void)ctx.commands.addMarkerAtPlayhead();
+        }
+        cursorX += unit + compactGap;
+        ImGui::SetCursorPos({cursorX, rowY});
+        if (toolbarButton("timeline-compact-delete", {ICON_DELETE}, "", canDelete)) {
+            (void)ctx.commands.deleteSelection();
+        }
+        cursorX += unit;
+
+        separator(cursorX + divGap, 0.0f);
+        cursorX += sepW;
+        drawExportRangeGroup(ctx, rowY, cursorX);
+        cursorX += unit * 2.0f + gap;
+
+        separator(cursorX + divGap, 0.0f);
+        cursorX += sepW;
+        ImGui::SetCursorPos({cursorX, rowY});
+        if (toolbarButton(
+                "timeline-snap",
+                {nullptr, widgets::VectorIcon::SnapMagnet},
+                "playback.refactorEditor.timeline.snapTooltip"_tr().c_str(),
+                true,
+                mSnapEnabled
+            )) {
+            ctx.commands.setSnapEnabled(!mSnapEnabled);
+        }
+        cursorX += unit + compactGap;
+        ImGui::SetCursorPos({cursorX, rowY});
+        if (toolbarButton("timeline-compact-zoom-fit", {ICON_RESET}, "", true)) {
+            mZoomScale = kMinZoomScale;
+            mScrollX   = 0.0f;
+        }
+
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        return;
+    }
+
+    auto const fit     = layout.toolbarFit;
+    bool const wrapped = fit.rows > 1;
+    auto const w       = toolbarWidths(ctx);
     float const timeRight = drawTimecodeReadout(ctx, rowH, displayTick, fit.showTotal);
     float const playX     = std::round(fit.playX);
     drawTransportGroup(ctx, rowH, playX);

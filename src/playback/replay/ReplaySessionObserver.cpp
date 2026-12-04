@@ -1,5 +1,6 @@
 #include "ReplaySessionInternal.h"
 
+#include "playback/core/ui/TouchJoystickModel.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
@@ -476,6 +477,20 @@ void ReplaySession::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, flo
         float const scaledDelta    = deltaDistance * std::clamp(mThirdPersonOrbit.distance * 0.25f, 0.35f, 3.0f);
         mThirdPersonOrbit.distance = std::clamp(mThirdPersonOrbit.distance + scaledDelta, 1.0f, 32.0f);
     }
+}
+
+void ReplaySession::adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) {
+    if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler || mPendingReplayDimension
+        || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || isFollowViewActive()) {
+        return;
+    }
+    if (forward == 0.0f && right == 0.0f && up == 0.0f && deltaYaw == 0.0f && deltaPitch == 0.0f) {
+        return;
+    }
+    Vec3 const pos  = mReplayPlayer->getPosition();
+    Vec2 const rot  = mReplayPlayer->getRotation();
+    auto const next = core::ui::applyFreeCameraStep({pos.x, pos.y, pos.z, rot.y, rot.x}, forward, right, up, deltaYaw, deltaPitch);
+    moveObserverTo(Vec3{next.x, next.y, next.z}, Vec2{next.pitchDeg, next.yawDeg});
 }
 
 ReplaySession::ThirdPersonOrbitSnapshot ReplaySession::thirdPersonOrbitSnapshot() const {
