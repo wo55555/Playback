@@ -1,11 +1,13 @@
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioPreview.h"
+#if !defined(PLAYBACK_ANDROID_PRELOADER)
 #include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayMouseHook.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/input/KeyMap.h"
+#endif
 #include "playback/exporting/EcoModeJournal.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
@@ -13,6 +15,8 @@
 #include "playback/utils/FfmpegProcess.h"
 #include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
+
+#if !defined(PLAYBACK_ANDROID_PRELOADER)
 
 namespace playback::editor::graphics {
 
@@ -152,6 +156,8 @@ std::string KeyMap::displayString(EditorKeybind binding) {
 }
 
 } // namespace playback::editor::input
+
+#endif // !defined(PLAYBACK_ANDROID_PRELOADER)
 
 namespace playback::exporting {
 

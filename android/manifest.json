@@ -1,0 +1,7 @@
+{
+  "name": "Playback",
+  "entry": "libplayback_android.so",
+  "version": "0.4.3",
+  "type": "preload-native",
+  "author": "Playback"
+}

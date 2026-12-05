@@ -1,0 +1,718 @@
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+
+#include "playback/audio/ExternalAudioMixer.h"
+#include "playback/audio/PreviewAudio.h"
+#include "playback/configuration/Config.h"
+#include "playback/core/i18n/I18n.h"
+#include "playback/core/util/PathUtf8.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/editor/input/EditorInput.h"
+#include "playback/editor/ui/ReplayEditor.h"
+#include "playback/editor/ui/iconfont.h"
+#include "playback/io/ReplayLibrary.h"
+#include "playback/packet/PacketLifecycle.h"
+#include "playback/platform/android/AndroidPlatformHost.h"
+#include "playback/platform/android/input/AndroidInputBridge.h"
+#include "playback/platform/android/renderer/AndroidEglOverlay.h"
+#include "playback/platform/android/runtime/AndroidEditorSession.h"
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#include "playback/platform/android/runtime/AndroidReplayStore.h"
+#include "playback/ports/PlatformHost.h"
+#include "playback/profiles/TargetProfile.h"
+#include "playback/screen/RecordControlsHooks.h"
+#include "playback/screen/RecordDialogs.h"
+#include "playback/screen/select_replay/SelectReplayScreen.h"
+#include "playback/state/EditorLayoutStore.h"
+#include "playback/visuals/ClientCameraCapture.h"
+#include "playback/visuals/ReplayHudVisibility.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
+
+#include "imgui.h"
+
+#include <pl/Mod.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace playback::editor::graphics {
+
+bool hookCameraRender(bool enable) {
+    (void)enable;
+    return false;
+}
+
+bool isCameraRenderInstalled() { return false; }
+
+std::optional<keyframe::CameraRenderState> currentRendererCameraState() {
+    auto const pose = platform::android::AndroidGameRuntime::instance().readLivePose();
+    if (!pose.valid) {
+        return std::nullopt;
+    }
+    return keyframe::CameraRenderState{
+        pose.x,
+        pose.y,
+        pose.z,
+        pose.yaw,
+        pose.pitch,
+        0.0f,
+        pose.fov > 1.0f ? pose.fov : 70.0f,
+    };
+}
+
+std::optional<RenderCameraProjection> currentRenderCameraProjection() { return std::nullopt; }
+
+void useSubmittedCameraProjection(bgfx::Frame const* frame) { (void)frame; }
+
+} // namespace playback::editor::graphics
+
+namespace playback::visuals {
+
+std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept {
+    auto const pose = platform::android::AndroidGameRuntime::instance().readLivePose();
+    if (!pose.valid) {
+        return std::nullopt;
+    }
+    return keyframe::CameraRenderState{
+        pose.x,
+        pose.y,
+        pose.z,
+        pose.yaw,
+        pose.pitch,
+        0.0f,
+        pose.fov > 1.0f ? pose.fov : 70.0f,
+    };
+}
+
+namespace {
+
+std::array<std::atomic<bool>, HudElementCount> gHudElementsShown{
+    std::atomic<bool>{true},
+    std::atomic<bool>{true},
+    std::atomic<bool>{true},
+    std::atomic<bool>{true},
+    std::atomic<bool>{true},
+    std::atomic<bool>{true},
+    std::atomic<bool>{true},
+    std::atomic<bool>{true},
+};
+std::atomic<bool>              gHudHiddenForExport{false};
+std::atomic<bool>              gHudContextActive{false};
+std::atomic<ReplayWeatherMode> gWeatherOverride{ReplayWeatherMode::Recorded};
+
+[[nodiscard]] constexpr size_t hudElementIndex(HudElement element) noexcept {
+    return static_cast<size_t>(element);
+}
+
+} // namespace
+
+void hookReplayHudVisibility(bool enable) { (void)enable; }
+
+void setHudElementShown(HudElement element, bool shown) {
+    size_t const idx = hudElementIndex(element);
+    if (idx < gHudElementsShown.size()) {
+        gHudElementsShown[idx].store(shown, std::memory_order_release);
+    }
+}
+
+bool isHudElementShown(HudElement element) {
+    size_t const idx = hudElementIndex(element);
+    if (idx < gHudElementsShown.size()) {
+        return gHudElementsShown[idx].load(std::memory_order_acquire);
+    }
+    return true;
+}
+
+void setHudHiddenForExport(bool hidden) { gHudHiddenForExport.store(hidden, std::memory_order_release); }
+
+bool isWholeHudHiddenNow() { return gHudHiddenForExport.load(std::memory_order_acquire); }
+
+bool isReplayHudContextActive() { return gHudContextActive.load(std::memory_order_acquire); }
+
+bool isHudElementHiddenNow(HudElement element) {
+    return isWholeHudHiddenNow() || (isReplayHudContextActive() && !isHudElementShown(element));
+}
+
+bool isNameTagHiddenNow(bool isPlayer) noexcept {
+    if (!gHudContextActive.load(std::memory_order_acquire)) {
+        return false;
+    }
+    auto const element = isPlayer ? HudElement::PlayerNameTags : HudElement::MobNameTags;
+    return !gHudElementsShown[hudElementIndex(element)].load(std::memory_order_acquire);
+}
+
+bool hookReplayWorldEnv(bool enable) {
+    (void)enable;
+    return false;
+}
+
+void setReplayWorldEnvActive(bool active) noexcept { (void)active; }
+
+void setReplayWorldTimeState(int recordedTimeTicks, bool daylightCycleRunning, float partialTick) noexcept {
+    (void)recordedTimeTicks;
+    (void)daylightCycleRunning;
+    (void)partialTick;
+}
+
+void setReplayWorldTimeOverride(std::optional<double> overrideTimeTicks) noexcept { (void)overrideTimeTicks; }
+
+void setReplayWeatherOverride(ReplayWeatherMode mode) noexcept {
+    gWeatherOverride.store(mode, std::memory_order_release);
+}
+
+ReplayWeatherMode getReplayWeatherOverride() noexcept { return gWeatherOverride.load(std::memory_order_acquire); }
+
+void setReplaySolidSky(bool enabled, uint32_t color) noexcept {
+    (void)enabled;
+    (void)color;
+}
+
+bool isReplaySolidSkyRendererSupported() noexcept { return false; }
+
+ReplaySkyStatus getReplaySkyStatus() noexcept {
+    return ReplaySkyStatus{
+        .solid  = false,
+        .color  = 0x00FF00,
+        .active = false,
+        .reason = ReplaySkyInactiveReason::Renderer,
+    };
+}
+
+ReplaySkyInactiveReason getReplaySolidSkyBlocker() noexcept { return ReplaySkyInactiveReason::Renderer; }
+
+} // namespace playback::visuals
+
+namespace playback::screen {
+
+namespace {
+
+std::atomic<RecordDialog> gActiveRecordDialog{RecordDialog::None};
+std::atomic<configuration::RecordingIndicatorPosition> gIndicatorPos{
+    configuration::RecordingIndicatorPosition::TopRight
+};
+std::atomic<configuration::RecordingIndicatorPosition> gLastVisibleIndicatorPos{
+    configuration::RecordingIndicatorPosition::TopRight
+};
+
+} // namespace
+
+void openRecordDialog(RecordDialog dialog) { gActiveRecordDialog.store(dialog, std::memory_order_release); }
+
+bool isRecordDialogVisible() { return gActiveRecordDialog.load(std::memory_order_acquire) != RecordDialog::None; }
+
+void drawRecordDialogs() {
+    if (gActiveRecordDialog.load(std::memory_order_acquire) == RecordDialog::None) {
+        return;
+    }
+    // Android recording currently saves directly on stop without a blocking modal.
+    gActiveRecordDialog.store(RecordDialog::None, std::memory_order_release);
+}
+
+void tickRecordDialogs() {}
+
+void hookRecordControls(bool enable) { (void)enable; }
+
+void setRecordingIndicatorPosition(configuration::RecordingIndicatorPosition position) {
+    gIndicatorPos.store(position, std::memory_order_release);
+    if (position != configuration::RecordingIndicatorPosition::Hidden) {
+        gLastVisibleIndicatorPos.store(position, std::memory_order_release);
+    }
+}
+
+configuration::RecordingIndicatorPosition recordingIndicatorPosition() {
+    return gIndicatorPos.load(std::memory_order_acquire);
+}
+
+void setRecordingIndicatorEnabled(bool enabled) {
+    if (enabled) {
+        gIndicatorPos.store(gLastVisibleIndicatorPos.load(std::memory_order_acquire), std::memory_order_release);
+    } else {
+        gIndicatorPos.store(configuration::RecordingIndicatorPosition::Hidden, std::memory_order_release);
+    }
+}
+
+bool isRecordingIndicatorEnabled() {
+    return recordingIndicatorPosition() != configuration::RecordingIndicatorPosition::Hidden;
+}
+
+} // namespace playback::screen
+
+namespace playback::audio::preview {
+
+namespace {
+
+std::atomic<bool>  gMuted{false};
+std::atomic<bool>  gClipMuted{false};
+std::atomic<float> gVolume{1.0f};
+std::atomic<bool>  gSilentWhilePaused{true};
+
+} // namespace
+
+void setMuted(bool muted) { gMuted.store(muted, std::memory_order_release); }
+
+bool isMuted() { return gMuted.load(std::memory_order_acquire); }
+
+void setClipMuted(bool muted) { gClipMuted.store(muted, std::memory_order_release); }
+
+void setVolume(float volume) {
+    float const clamped = std::isfinite(volume) ? std::clamp(volume, 0.0f, 1.0f) : 1.0f;
+    gVolume.store(clamped, std::memory_order_release);
+}
+
+float volume() { return gVolume.load(std::memory_order_acquire); }
+
+void setSilentWhilePaused(bool silent) { gSilentWhilePaused.store(silent, std::memory_order_release); }
+
+bool isSilentWhilePaused() { return gSilentWhilePaused.load(std::memory_order_acquire); }
+
+void update(bool replayActive, bool replayPaused, bool replaySeeking, bool exporting) {
+    (void)replayActive;
+    (void)replayPaused;
+    (void)replaySeeking;
+    (void)exporting;
+}
+
+bool shouldDropNewSounds() { return false; }
+
+void reset() {
+    gMuted.store(false, std::memory_order_release);
+    gClipMuted.store(false, std::memory_order_release);
+    gVolume.store(1.0f, std::memory_order_release);
+    gSilentWhilePaused.store(true, std::memory_order_release);
+}
+
+} // namespace playback::audio::preview
+
+namespace playback::audio::external {
+
+double effectiveAudioClipDurationSeconds(
+    state::editing::model::AudioClip const& clip,
+    DecodedAudioAsset const*                asset
+) noexcept {
+    double const requested = std::isfinite(clip.durationSeconds) ? std::max(0.0, clip.durationSeconds) : 0.0;
+    if (!asset || asset->state != AudioLoadState::Ready) {
+        return requested;
+    }
+    double const trimStart = std::isfinite(clip.trimStartSeconds) ? std::max(0.0, clip.trimStartSeconds) : 0.0;
+    double const remaining = std::max(0.0, asset->durationSeconds - trimStart);
+    if (requested > 0.0) {
+        return std::min(requested, remaining);
+    }
+    return remaining;
+}
+
+bool hasPlayableExternalAudio(std::vector<state::editing::model::AudioTrack> const& tracks) noexcept {
+    for (auto const& track : tracks) {
+        if (!track.enabled || track.muted || !std::isfinite(track.volume) || track.volume <= 0.0f) {
+            continue;
+        }
+        for (auto const& clip : track.clips) {
+            if (!clip.muted && std::isfinite(clip.volume) && clip.volume > 0.0f && !clip.filePath.empty()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace playback::audio::external
+
+namespace playback::packet {
+
+namespace {
+
+std::mutex               gIgnoredPacketsMutex;
+std::vector<std::string> gIgnoredPacketSpecs;
+
+} // namespace
+
+void setIgnoredCustomPackets(std::vector<std::string> const& specs) {
+    std::lock_guard lock(gIgnoredPacketsMutex);
+    gIgnoredPacketSpecs = specs;
+}
+
+bool isIgnoredCustomPacket(std::string_view payload) noexcept {
+    if (payload.empty()) {
+        return false;
+    }
+    try {
+        std::lock_guard lock(gIgnoredPacketsMutex);
+        for (auto const& spec : gIgnoredPacketSpecs) {
+            if (!spec.empty() && payload == spec) {
+                return true;
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+} // namespace playback::packet
+
+namespace playback::io {
+
+std::string ReplayLibrary::readThumbnailPng(std::filesystem::path const& path) {
+    return platform::android::AndroidReplayStore::readThumbnailPng(path);
+}
+
+} // namespace playback::io
+
+namespace playback::platform::android {
+
+namespace {
+
+void setHudContextActiveFromState(state::EditorState const& state) noexcept {
+    bool const active = state.editorVisible || exporting::isExportActive(state.exportStatus.state);
+    visuals::gHudContextActive.store(active, std::memory_order_release);
+}
+
+void drawFloatingGlassPill(int surfaceW, int surfaceH, float dpiScale, bool recording, int recordedTicks) {
+    (void)surfaceH;
+    float const scale   = std::max(1.0f, dpiScale);
+    float const padX    = 10.0f * scale;
+    float const padY    = 6.0f * scale;
+    float const btnPadX = 10.0f * scale;
+    float const btnPadY = 6.0f * scale;
+    float const itemGap = 6.0f * scale;
+
+    std::string recLabel;
+    if (recording) {
+        int const totalSec = std::max(0, recordedTicks / 20);
+        int const mins     = totalSec / 60;
+        int const secs     = totalSec % 60;
+        char      buf[48]{};
+        std::snprintf(buf, sizeof(buf), "%s %02d:%02d", ICON_VIDEO, mins, secs);
+        recLabel = buf;
+    } else {
+        recLabel = std::string(ICON_VIDEO) + " REC";
+    }
+
+    float const posX = static_cast<float>(surfaceW) - 14.0f * scale;
+    float const posY = 14.0f * scale;
+    ImGui::SetNextWindowPos(ImVec2(posX, posY), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(btnPadX, btnPadY));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(itemGap, itemGap));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 22.0f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 16.0f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleColor(
+        ImGuiCol_WindowBg,
+        recording ? IM_COL32(58, 18, 24, 218) : IM_COL32(18, 22, 30, 208)
+    );
+    ImGui::PushStyleColor(
+        ImGuiCol_Border,
+        recording ? IM_COL32(244, 88, 96, 190) : IM_COL32(255, 255, 255, 64)
+    );
+    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 255, 255, 16));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255, 255, 255, 34));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(255, 255, 255, 56));
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(240, 244, 250, 255));
+
+    constexpr ImGuiWindowFlags kPillFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
+                                          | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
+                                          | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse
+                                          | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
+                                          | ImGuiWindowFlags_AlwaysAutoResize;
+
+    if (ImGui::Begin("##playback_android_pill", nullptr, kPillFlags)) {
+        auto& session = AndroidEditorSession::instance();
+
+        std::string const replaysLabel = std::string(ICON_FOLDER_OPEN) + " Replays";
+        if (ImGui::Button(replaysLabel.c_str())) {
+            session.openBrowser();
+        }
+        ImGui::SameLine();
+
+        std::string const editorLabel = std::string(ICON_PLAY) + " Editor";
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(52, 130, 246, 175));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(72, 148, 255, 210));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(42, 114, 224, 235));
+        if (ImGui::Button(editorLabel.c_str())) {
+            session.openLiveEditor();
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::SameLine();
+
+        ImGui::PushStyleColor(
+            ImGuiCol_Button,
+            recording ? IM_COL32(220, 56, 68, 225) : IM_COL32(190, 52, 62, 145)
+        );
+        ImGui::PushStyleColor(
+            ImGuiCol_ButtonHovered,
+            recording ? IM_COL32(238, 72, 84, 240) : IM_COL32(214, 64, 76, 190)
+        );
+        ImGui::PushStyleColor(
+            ImGuiCol_ButtonActive,
+            recording ? IM_COL32(192, 42, 54, 245) : IM_COL32(172, 42, 52, 220)
+        );
+        if (ImGui::Button(recLabel.c_str())) {
+            if (recording) {
+                (void)session.stopRecordingAndSave();
+            } else {
+                (void)session.startRecording();
+            }
+        }
+        ImGui::PopStyleColor(3);
+
+        ImVec2 const winPos  = ImGui::GetWindowPos();
+        ImVec2 const winSize = ImGui::GetWindowSize();
+        AndroidInputBridge::instance().setHudPillRect(
+            winPos.x,
+            winPos.y,
+            winPos.x + winSize.x,
+            winPos.y + winSize.y,
+            true
+        );
+    } else {
+        AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
+    }
+    ImGui::End();
+
+    ImGui::PopStyleColor(6);
+    ImGui::PopStyleVar(6);
+}
+
+} // namespace
+
+class PlaybackAndroidMod {
+public:
+    static PlaybackAndroidMod& instance() {
+        static PlaybackAndroidMod mod;
+        return mod;
+    }
+
+    bool load(pl::mod::ModContext& ctx) {
+        mModId  = ctx.id();
+        mModDir = ctx.modRootPath();
+        mHost   = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
+        ports::setPlatformHost(mHost.get());
+
+        state::loadIgnoredCustomPacketsPreference();
+        state::loadRecordingIndicatorPreference();
+
+        auto const langDir = mModDir / "lang";
+        if (auto res = i18n::loadDirectory(langDir, mHost->config().locale); !res.ok) {
+            mHost->log(ports::LogLevel::Warn, "Android i18n load warning: " + res.error);
+        } else {
+            ports::logInfo(
+                "Loaded Android i18n: locales={}, entries={}, active={}",
+                res.loadedLocales,
+                res.loadedEntries,
+                i18n::Catalog::instance().activeLocale()
+            );
+        }
+
+        return true;
+    }
+
+    bool enable(pl::mod::ModContext& ctx) {
+        if (!mHost) {
+            if (!load(ctx)) {
+                return false;
+            }
+        } else if (ports::tryPlatformHost() != mHost.get()) {
+            ports::setPlatformHost(mHost.get());
+        }
+
+        mEnabled.store(true, std::memory_order_release);
+
+        bool const runtimeOk = AndroidGameRuntime::instance().initialize();
+        AndroidInputBridge::instance().install();
+        bool const eglHooked = AndroidEglOverlay::instance().installHook();
+
+        AndroidGameBridge bridge{};
+        bridge.readLivePose = []() {
+            auto const            pose = AndroidGameRuntime::instance().readLivePose();
+            AndroidGameBridge::LivePose out{};
+            out.x     = pose.x;
+            out.y     = pose.y;
+            out.z     = pose.z;
+            out.yaw   = pose.yaw;
+            out.pitch = pose.pitch;
+            out.fov   = pose.fov;
+            out.valid = pose.valid;
+            return out;
+        };
+        bridge.applyCameraPose = [](float x, float y, float z, float yaw, float pitch, float fov) {
+            AndroidGameRuntime::instance().setCameraOverride(true, x, y, z, yaw, pitch, fov);
+        };
+        bridge.setThirdPerson  = [](bool thirdPerson) { AndroidGameRuntime::instance().setThirdPerson(thirdPerson); };
+        bridge.setSimPaused    = [](bool paused) { AndroidGameRuntime::instance().setSimPaused(paused); };
+        bridge.setSimTimeScale = [](float speed) { AndroidGameRuntime::instance().setSimTimeScale(speed); };
+        bridge.setHudHidden    = [](bool hidden) { visuals::setHudHiddenForExport(hidden); };
+        bridge.queryWorldEntities = []() { return AndroidGameRuntime::instance().queryWorldEntities(); };
+        bridge.isInWorld          = []() { return AndroidGameRuntime::instance().isInWorld(); };
+        bridge.currentGameVersion = []() {
+            auto line = AndroidGameRuntime::instance().currentMajorLine();
+            if (!line.empty()) {
+                return line;
+            }
+            return std::string(profiles::activeTargetProfile().mcVersion);
+        };
+        bridge.currentTopScreen = []() { return AndroidGameRuntime::instance().currentTopScreen(); };
+        bridge.captureFrameRgba = [](std::vector<uint8_t>& outRgba, int& outW, int& outH) {
+            return AndroidEglOverlay::instance().captureNextFrameRgba(outRgba, outW, outH, 2000, true);
+        };
+        bridge.currentProtocolVersion = []() { return profiles::activeTargetProfile().mcCode; };
+
+        AndroidEditorSession::instance().initialize(std::move(bridge));
+        AndroidGameRuntime::instance().setTickCallback([](int tickDelta, uint32_t packetsDelta) {
+            AndroidEditorSession::instance().onGameTick(tickDelta, packetsDelta);
+        });
+
+        mLastRenderFrame = std::chrono::steady_clock::now();
+        mHadCameraActive.store(false, std::memory_order_release);
+
+        AndroidEglOverlay::instance().setFrameRenderCallback([this](int surfaceW, int surfaceH, float dpiScale) {
+            onRenderFrame(surfaceW, surfaceH, dpiScale);
+        });
+
+        auto const st          = AndroidGameRuntime::instance().status();
+        auto const snap        = AndroidEditorSession::instance().snapshotState();
+        size_t const replayCount = snap.browser.snapshot ? snap.browser.snapshot->replays.size() : 0u;
+        ports::logInfo(
+            "PLAYBACK_ANDROID_READY mod_dir={} anchors_resolved={} update_hooked={} level_tick_hooked={} "
+            "packet_hooked={} egl_hooked={} input_installed={} major_line={} build_id={} anchor_ms={:.2f} replays={}",
+            core::util::pathToUtf8(mModDir),
+            st.anchorsResolved ? "true" : "false",
+            st.updateHooked ? "true" : "false",
+            st.levelTickHooked ? "true" : "false",
+            st.packetHooked ? "true" : "false",
+            eglHooked ? "true" : "false",
+            AndroidInputBridge::instance().isInstalled() ? "true" : "false",
+            st.majorLine.empty() ? "unknown" : st.majorLine,
+            st.buildIdHex.empty() ? "unknown" : st.buildIdHex,
+            st.anchorResolveMs,
+            replayCount
+        );
+        return runtimeOk || eglHooked;
+    }
+
+    bool disable(pl::mod::ModContext& ctx) {
+        (void)ctx;
+        mEnabled.store(false, std::memory_order_release);
+
+        AndroidEglOverlay::instance().setFrameRenderCallback({});
+        AndroidGameRuntime::instance().setTickCallback({});
+        AndroidEditorSession::instance().closeEditor();
+        AndroidEditorSession::instance().closeBrowser();
+        AndroidGameRuntime::instance().clearCameraOverride();
+
+        AndroidEglOverlay::instance().uninstallHook();
+        AndroidInputBridge::instance().uninstall();
+        AndroidGameRuntime::instance().shutdown();
+
+        if (mHost) {
+            (void)mHost->saveConfig();
+        }
+        return true;
+    }
+
+    bool unload(pl::mod::ModContext& ctx) {
+        (void)disable(ctx);
+        if (mHost && ports::tryPlatformHost() == mHost.get()) {
+            ports::setPlatformHost(nullptr);
+        }
+        mHost.reset();
+        return true;
+    }
+
+private:
+    void onRenderFrame(int surfaceW, int surfaceH, float dpiScale) {
+        auto const now = std::chrono::steady_clock::now();
+        float const dt = std::clamp(std::chrono::duration<float>(now - mLastRenderFrame).count(), 0.0f, 0.25f);
+        mLastRenderFrame = now;
+
+        auto& session = AndroidEditorSession::instance();
+        session.tickFrame(dt);
+
+        auto const state = session.snapshotState();
+        setHudContextActiveFromState(state);
+
+        bool const exportingNow = exporting::isExportActive(state.exportStatus.state);
+        bool const cameraNow    = state.editorVisible || exportingNow;
+        if (!cameraNow && mHadCameraActive.exchange(false, std::memory_order_acq_rel)) {
+            AndroidGameRuntime::instance().clearCameraOverride();
+        } else if (cameraNow) {
+            mHadCameraActive.store(true, std::memory_order_release);
+        }
+
+        bool const browserOpen  = state.browser.visible;
+        bool const editorOpen   = state.editorVisible;
+        bool const recordDialog = screen::isRecordDialogVisible();
+        bool const uiActive     = browserOpen || editorOpen || recordDialog;
+
+        editor::input::setUiVisible(uiActive);
+        AndroidInputBridge::instance().setOverlayConsumeAll(uiActive);
+
+        auto submit = [&session](state::EditorAction action) { session.submitAction(std::move(action)); };
+
+        if (browserOpen) {
+            AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
+            AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
+            screen::select_replay::SelectReplayScreen::getInstance().draw(state.browser, submit);
+        } else if (editorOpen) {
+            AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
+            auto& editorUi = editor::ui::ReplayEditor::getInstance();
+            editorUi.draw(state, submit);
+            auto const videoRect = editorUi.viewportVideoRect();
+            if (videoRect.GetWidth() > 0.0f && videoRect.GetHeight() > 0.0f) {
+                AndroidInputBridge::instance().setViewportLookRect(
+                    videoRect.min.x,
+                    videoRect.min.y,
+                    videoRect.max.x,
+                    videoRect.max.y
+                );
+            } else {
+                AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        } else {
+            AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
+            if (!recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)) {
+                drawFloatingGlassPill(
+                    surfaceW,
+                    surfaceH,
+                    dpiScale,
+                    session.isRecording(),
+                    session.recordedTicks()
+                );
+            } else {
+                AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
+            }
+        }
+
+        screen::drawRecordDialogs();
+    }
+
+    std::string                           mModId;
+    std::filesystem::path                 mModDir;
+    std::unique_ptr<AndroidPlatformHost>  mHost;
+    std::atomic<bool>                     mEnabled{false};
+    std::atomic<bool>                     mStudioPillEnabled{true};
+    std::atomic<bool>                     mHadCameraActive{false};
+    std::chrono::steady_clock::time_point mLastRenderFrame{};
+};
+
+} // namespace playback::platform::android
+
+PL_REGISTER_MOD(
+    playback::platform::android::PlaybackAndroidMod,
+    playback::platform::android::PlaybackAndroidMod::instance()
+)
+
+#endif

@@ -82,11 +82,32 @@ findSegmentAt(TimelapseTrack const& track, long double replayTick) noexcept {
         }
     }
     if (!hasDigit) return std::nullopt;
-    double     value = 0.0;
-    auto const res   = std::from_chars(token.data(), token.data() + token.size(), value, std::chars_format::fixed);
+    double value = 0.0;
+#if defined(_MSC_VER)
+    auto const res = std::from_chars(token.data(), token.data() + token.size(), value, std::chars_format::fixed);
     if (res.ec != std::errc{} || res.ptr != token.data() + token.size() || !std::isfinite(value) || value < 0.0) {
         return std::nullopt;
     }
+#else
+    double fracScale = 0.1;
+    bool   inFrac    = false;
+    for (char c : token) {
+        if (c == '.') {
+            inFrac = true;
+            continue;
+        }
+        int const digit = c - '0';
+        if (!inFrac) {
+            value = value * 10.0 + static_cast<double>(digit);
+        } else {
+            value += static_cast<double>(digit) * fracScale;
+            fracScale *= 0.1;
+        }
+    }
+    if (!std::isfinite(value) || value < 0.0) {
+        return std::nullopt;
+    }
+#endif
     return value;
 }
 

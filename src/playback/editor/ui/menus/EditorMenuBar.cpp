@@ -462,7 +462,11 @@ void EditorMenuBar::drawSaveIndicator(PanelContext const& ctx) {
         } else if (!state.persistence.dirty && state.persistence.savedAt != std::chrono::system_clock::time_point{}) {
             std::time_t const savedTime = std::chrono::system_clock::to_time_t(state.persistence.savedAt);
             std::tm           local{};
+#if defined(_WIN32)
             localtime_s(&local, &savedTime);
+#else
+            localtime_r(&savedTime, &local);
+#endif
             char clock[16]{};
             std::strftime(clock, sizeof(clock), "%H:%M:%S", &local);
             text += "\n" + "playback.refactorEditor.menu.lastSaved"_tr(std::string(clock));

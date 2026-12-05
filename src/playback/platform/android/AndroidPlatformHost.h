@@ -2,15 +2,25 @@
 
 #include "playback/ports/PlatformHost.h"
 
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+namespace pl::log {
+class Logger;
+} // namespace pl::log
+#else
 namespace playback {
 class Playback;
 } // namespace playback
+#endif
 
 namespace playback::platform::android {
 
 class AndroidPlatformHost final : public ports::IPlatformHost {
 public:
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+    explicit AndroidPlatformHost(std::filesystem::path modDir, pl::log::Logger* logger = nullptr);
+#else
     explicit AndroidPlatformHost(Playback& owner) noexcept;
+#endif
     ~AndroidPlatformHost() override = default;
 
     [[nodiscard]] std::filesystem::path modDir() const override;
@@ -33,8 +43,23 @@ public:
     void onActivityPause();
     void onActivityResume();
 
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+    bool loadConfig();
+    bool saveConfig() const;
+#endif
+
 private:
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+    void ensureDirectories() const;
+
+    std::filesystem::path mModDir;
+    std::filesystem::path mDataDir;
+    std::filesystem::path mConfigDir;
+    configuration::Config mConfig;
+    pl::log::Logger*      mLogger{nullptr};
+#else
     Playback& mOwner;
+#endif
 };
 
 } // namespace playback::platform::android

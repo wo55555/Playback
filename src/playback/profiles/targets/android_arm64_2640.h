@@ -1,0 +1,63 @@
+#pragma once
+
+#define PLAYBACK_PROFILE_ANDROID_ARM64_2640_INCLUDED 1
+
+#include "playback/profiles/ProfileBase.h"
+
+#include <array>
+
+namespace playback::profiles::detail {
+
+// Verified Android ARM64 field offsets and vtable slots for libminecraftpe.so 26.4x (1.26.40.5 / 1.26.45.1).
+inline constexpr std::array<FieldBinding, 24> kFields{
+    {
+     {"android.ci.m_minecraft_game", 0x178u},
+     {"android.ci.m_minecraft", 0x180u},
+     {"android.ci.m_level_renderer", 0x190u},
+     {"android.ci.m_camera_entity", 0x2e0u},
+     {"android.ci.m_camera_target_entity", 0x308u},
+     {"android.ci.m_options", 0xc80u},
+     {"android.mc.m_sim_timer", 0xd0u},
+     {"android.mc.timer_inlined", 0u},
+     {"android.actor.m_state_vector", 0x208u},
+     {"android.actor.m_rotation", 0x218u},
+     {"android.lr.m_level_renderer_player", 0x420u},
+     {"android.lrc.m_camera_pos", 0x61cu},
+     {"android.lrc.m_camera_forward", 0x628u},
+     {"android.slot.ci_update", 25u},
+     {"android.slot.ci_get_local_player", 32u},
+     {"android.slot.ci_get_level", 168u},
+     {"android.slot.ci_get_options", 174u},
+     {"android.slot.ci_get_level_renderer", 187u},
+     {"android.slot.level_tick", 120u},
+     {"android.slot.options_set_perspective", 119u},
+     {"android.slot.options_get_perspective", 120u},
+     {"android.slot.nec_move_player", 47u},
+     {"android.slot.nec_level_chunk", 91u},
+     {"android.slot.scenestack_top_screen", 40u},
+     }
+};
+
+constexpr TargetProfile makeProfile() noexcept {
+    auto profile = makeAndroidArm64ProfileBase("android-arm64-26.40", "26.40", 2640);
+
+    profile.fingerprint.expectedBuildLabel = "android-arm64-26.4x";
+    profile.fingerprint.elfBuildIdHex      = {};
+
+    profile.quirks.bgfxFrameLayoutTrusted        = true;
+    profile.quirks.inBlockOverlayInlined         = true;
+    profile.quirks.useRenderClockAdvanceTimeHook = true;
+    profile.quirks.useVtablePacketReadCapture    = true;
+    profile.quirks.weatherShouldSnowExported     = false;
+    profile.quirks.actorRenderEffectsExported    = false;
+    profile.quirks.useDimensionChunkLoadedHook   = true;
+
+    profile.symbols    = {};
+    profile.fields     = kFields;
+    profile.signatures = {};
+    return profile;
+}
+
+inline constexpr TargetProfile kTargetProfile = makeProfile();
+
+} // namespace playback::profiles::detail

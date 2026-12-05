@@ -1,7 +1,7 @@
 #include "SelectReplayScreen.h"
 
-#include "playback/Playback.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/MessageDialog.h"
 #include "playback/editor/ui/iconfont.h"
@@ -204,7 +204,11 @@ std::string formatModifiedTime(std::filesystem::file_time_type const& time) {
     );
     std::time_t const t = std::chrono::system_clock::to_time_t(sysTime);
     std::tm           tm{};
+#if defined(_WIN32)
     localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
     std::array<char, 64> buf{};
     std::strftime(buf.data(), buf.size(), "%Y-%m-%d %H:%M", &tm);
     return buf.data();
@@ -1051,9 +1055,9 @@ void SelectReplayScreen::drawNavigation() {
             submit({playback::state::EditorActionType::RefreshReplayBrowser});
         }
         ImGui::Separator();
-        bool disabled = Playback::getInstance().getConfig().replay.disableServerResourcePacks;
+        bool disabled = ports::platformHost().config().replay.disableServerResourcePacks;
         if (ImGui::Checkbox(disablePacksLabel.c_str(), &disabled)) {
-            Playback::getInstance().getConfig().replay.disableServerResourcePacks = disabled;
+            ports::platformHost().config().replay.disableServerResourcePacks = disabled;
             playback::state::EditorAction action{playback::state::EditorActionType::SetDisableServerResourcePacks};
             action.value = disabled;
             submit(std::move(action));

@@ -1,0 +1,3753 @@
+#include "playback/platform/android/runtime/AndroidGameAnchors.h"
+
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#else
+#include <fstream>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace playback::platform::android {
+
+namespace {
+
+#ifdef PLAYBACK_OFFLINE_ELF_LOADER
+
+using Elf64_Addr   = uint64_t;
+using Elf64_Off    = uint64_t;
+using Elf64_Half   = uint16_t;
+using Elf64_Word   = uint32_t;
+using Elf64_Sword  = int32_t;
+using Elf64_Xword  = uint64_t;
+using Elf64_Sxword = int64_t;
+
+struct Elf64_Ehdr {
+    unsigned char e_ident[16];
+    Elf64_Half    e_type;
+    Elf64_Half    e_machine;
+    Elf64_Word    e_version;
+    Elf64_Addr    e_entry;
+    Elf64_Off     e_phoff;
+    Elf64_Off     e_shoff;
+    Elf64_Word    e_flags;
+    Elf64_Half    e_ehsize;
+    Elf64_Half    e_phentsize;
+    Elf64_Half    e_phnum;
+    Elf64_Half    e_shentsize;
+    Elf64_Half    e_shnum;
+    Elf64_Half    e_shstrndx;
+};
+
+struct Elf64_Phdr {
+    Elf64_Word  p_type;
+    Elf64_Word  p_flags;
+    Elf64_Off   p_offset;
+    Elf64_Addr  p_vaddr;
+    Elf64_Addr  p_paddr;
+    Elf64_Xword p_filesz;
+    Elf64_Xword p_memsz;
+    Elf64_Xword p_align;
+};
+
+struct Elf64_Dyn {
+    Elf64_Sxword d_tag;
+    union {
+        Elf64_Xword d_val;
+        Elf64_Addr  d_ptr;
+    } d_un;
+};
+
+struct Elf64_Rela {
+    Elf64_Addr   r_offset;
+    Elf64_Xword  r_info;
+    Elf64_Sxword r_addend;
+};
+
+struct Elf64_Sym {
+    Elf64_Word    st_name;
+    unsigned char st_info;
+    unsigned char st_other;
+    Elf64_Half    st_shndx;
+    Elf64_Addr    st_value;
+    Elf64_Xword   st_size;
+};
+
+static_assert(sizeof(Elf64_Ehdr) == 64);
+static_assert(sizeof(Elf64_Phdr) == 56);
+static_assert(sizeof(Elf64_Dyn) == 16);
+static_assert(sizeof(Elf64_Rela) == 24);
+static_assert(sizeof(Elf64_Sym) == 24);
+
+constexpr uint32_t PT_LOAD         = 1u;
+constexpr uint32_t PT_DYNAMIC      = 2u;
+constexpr uint32_t PT_NOTE         = 4u;
+constexpr uint32_t PT_GNU_EH_FRAME = 0x6474e550u;
+constexpr uint32_t PT_GNU_RELRO    = 0x6474e552u;
+
+constexpr uint32_t PF_X = 1u;
+constexpr uint32_t PF_W = 2u;
+constexpr uint32_t PF_R = 4u;
+
+constexpr int64_t DT_NULL           = 0;
+constexpr int64_t DT_PLTRELSZ       = 2;
+constexpr int64_t DT_STRTAB         = 5;
+constexpr int64_t DT_SYMTAB         = 6;
+constexpr int64_t DT_RELA           = 7;
+constexpr int64_t DT_RELASZ         = 8;
+constexpr int64_t DT_RELAENT        = 9;
+constexpr int64_t DT_STRSZ          = 10;
+constexpr int64_t DT_SYMENT         = 11;
+constexpr int64_t DT_JMPREL         = 23;
+constexpr int64_t DT_RELRSZ         = 35;
+constexpr int64_t DT_RELR           = 36;
+constexpr int64_t DT_RELRENT        = 37;
+constexpr int64_t DT_ANDROID_RELA   = 0x60000011;
+constexpr int64_t DT_ANDROID_RELASZ = 0x60000012;
+
+constexpr uint32_t R_AARCH64_ABS64     = 257u;
+constexpr uint32_t R_AARCH64_GLOB_DAT  = 1025u;
+constexpr uint32_t R_AARCH64_JUMP_SLOT = 1026u;
+constexpr uint32_t R_AARCH64_RELATIVE  = 1027u;
+
+constexpr uint16_t SHN_UNDEF     = 0u;
+constexpr uint16_t SHN_ABS       = 0xfff1u;
+constexpr uint8_t  STT_FUNC      = 2u;
+constexpr uint8_t  STT_GNU_IFUNC = 10u;
+
+#endif // PLAYBACK_OFFLINE_ELF_LOADER
+
+// -----------------------------------------------------------------------------
+// Pure bit-level ARM64 instruction decoders
+// -----------------------------------------------------------------------------
+
+constexpr uint32_t kInsnRet      = 0xD65F03C0u;
+constexpr uint32_t kInsnFmovS8S0 = 0x1E204008u;
+constexpr uint32_t kInsnMovW0_1  = 0x52800020u;
+constexpr uint32_t kInsnCmpX0_0  = 0xF100001Fu;
+constexpr uint32_t kInsnCsetW0Ne = 0x1A9F07E0u;
+
+inline int64_t signExt(uint32_t val, int bits) noexcept {
+    uint64_t const sign = 1ULL << (bits - 1);
+    return static_cast<int64_t>((static_cast<uint64_t>(val) ^ sign) - sign);
+}
+
+struct BranchTarget {
+    bool      isBl   = false;
+    uintptr_t target = 0;
+};
+
+[[nodiscard]] std::optional<BranchTarget> decBBl(uint32_t w, uintptr_t pc) noexcept {
+    uint32_t const op = w & 0xFC000000u;
+    if (op == 0x14000000u || op == 0x94000000u) {
+        int64_t const disp = signExt(w & 0x03FFFFFFu, 26) * 4;
+        return BranchTarget{op == 0x94000000u, static_cast<uintptr_t>(static_cast<int64_t>(pc) + disp)};
+    }
+    return std::nullopt;
+}
+
+struct RegBranch {
+    bool    isBlr = false;
+    uint8_t rn    = 0;
+};
+
+[[nodiscard]] std::optional<RegBranch> decBrBlr(uint32_t w) noexcept {
+    if ((w & 0xFFFFFC1Fu) == 0xD61F0000u) {
+        return RegBranch{false, static_cast<uint8_t>((w >> 5) & 0x1Fu)};
+    }
+    if ((w & 0xFFFFFC1Fu) == 0xD63F0000u) {
+        return RegBranch{true, static_cast<uint8_t>((w >> 5) & 0x1Fu)};
+    }
+    return std::nullopt;
+}
+
+struct MemOp {
+    uint8_t rt  = 0;
+    uint8_t rn  = 0;
+    int32_t off = 0;
+};
+
+[[nodiscard]] std::optional<MemOp> decLdrXUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xF9400000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 8u),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decStrXUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xF9000000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 8u),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decLdrbUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0x39400000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>((w >> 10) & 0xFFFu),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decStrbUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0x39000000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>((w >> 10) & 0xFFFu),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decLdrSUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xBD400000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 4u),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decStrSUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xBD000000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 4u),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decLdrDUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xFD400000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 8u),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decStrDUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xFD000000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 8u),
+        };
+    }
+    return std::nullopt;
+}
+
+struct LdpSOp {
+    uint8_t rt1 = 0;
+    uint8_t rt2 = 0;
+    uint8_t rn  = 0;
+    int32_t off = 0;
+};
+
+[[nodiscard]] std::optional<LdpSOp> decLdpS(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0x2D400000u) {
+        return LdpSOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 10) & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(signExt((w >> 15) & 0x7Fu, 7) * 4),
+        };
+    }
+    return std::nullopt;
+}
+
+struct RegPair {
+    uint8_t dst = 0;
+    uint8_t src = 0;
+};
+
+[[nodiscard]] std::optional<RegPair> decMovXReg(uint32_t w) noexcept {
+    if ((w & 0xFFE0FFE0u) == 0xAA0003E0u) {
+        return RegPair{static_cast<uint8_t>(w & 0x1Fu), static_cast<uint8_t>((w >> 16) & 0x1Fu)};
+    }
+    return std::nullopt;
+}
+
+struct MovzImm {
+    uint8_t  rd    = 0;
+    uint16_t imm16 = 0;
+};
+
+[[nodiscard]] std::optional<MovzImm> decMovzW(uint32_t w) noexcept {
+    if ((w & 0xFFE00000u) == 0x52800000u) {
+        return MovzImm{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint16_t>((w >> 5) & 0xFFFFu),
+        };
+    }
+    return std::nullopt;
+}
+
+struct AdrpOp {
+    uint8_t   rd   = 0;
+    uintptr_t page = 0;
+};
+
+[[nodiscard]] std::optional<AdrpOp> decAdrp(uint32_t w, uintptr_t pc) noexcept {
+    if ((w & 0x9F000000u) == 0x90000000u) {
+        uint32_t const immlo = (w >> 29) & 0x3u;
+        uint32_t const immhi = (w >> 5) & 0x7FFFFu;
+        int64_t const  imm21 = signExt((immhi << 2) | immlo, 21);
+        uintptr_t const page = static_cast<uintptr_t>(
+            static_cast<int64_t>(pc & ~uintptr_t{0xFFFu}) + (imm21 << 12)
+        );
+        return AdrpOp{static_cast<uint8_t>(w & 0x1Fu), page};
+    }
+    return std::nullopt;
+}
+
+struct AddImmOp {
+    uint8_t rd  = 0;
+    uint8_t rn  = 0;
+    int32_t imm = 0;
+};
+
+[[nodiscard]] std::optional<AddImmOp> decAddXUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0x91000000u) {
+        return AddImmOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>((w >> 10) & 0xFFFu),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<uint8_t> isFmovS1_0(uint32_t w) noexcept {
+    if ((w & 0xFFFFFFE0u) == 0x1E2E1000u) {
+        return static_cast<uint8_t>(w & 0x1Fu);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] bool isFdivS(uint32_t w) noexcept {
+    return (w & 0xFFE0FC00u) == 0x1E201800u;
+}
+
+[[nodiscard]] std::optional<RegPair> isEorWImm1(uint32_t w) noexcept {
+    if ((w & 0xFFFFFC00u) == 0x52000000u) {
+        return RegPair{static_cast<uint8_t>(w & 0x1Fu), static_cast<uint8_t>((w >> 5) & 0x1Fu)};
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] bool isTbzW1Bit0(uint32_t w) noexcept {
+    return (w & 0xFFF8001Fu) == 0x36000001u;
+}
+
+[[nodiscard]] bool isMovz70f(uint32_t w) noexcept {
+    return (w & 0xFFFFFFE0u) == 0x52A85180u;
+}
+
+// -----------------------------------------------------------------------------
+// ELF64 Runtime Image Representation + Indexes
+// -----------------------------------------------------------------------------
+
+struct AddrRange {
+    uintptr_t start = 0;
+    uintptr_t end   = 0;
+};
+
+struct VtableCandidate {
+    uintptr_t              zts      = 0;
+    uintptr_t              zti      = 0;
+    int64_t                offToTop = 0;
+    uintptr_t              vtable   = 0;
+    std::vector<uintptr_t> slots;
+};
+
+struct BranchCallerHit {
+    uintptr_t pc   = 0;
+    bool      isBl = false;
+};
+
+struct RuntimeImage {
+    bool                   found       = false;
+    std::string            path;
+    std::string            buildIdHex;
+    uintptr_t              loadBias    = 0;
+    size_t                 imageSize   = 0;
+    AddrRange              rxMain{};
+    AddrRange              textRange{};
+    AddrRange              ehHdrRange{};
+    AddrRange              relroRange{};
+    AddrRange              dynstrRange{};
+    uintptr_t              dynsymAddr  = 0;
+    AddrRange              jmprelRange{};
+    uintptr_t              cxaPureVirtual    = 0;
+    uintptr_t              cxaDeletedVirtual = 0;
+    std::vector<AddrRange> roRanges;
+    std::vector<AddrRange> rwRanges;
+    std::vector<AddrRange> allExecRanges;
+
+    std::vector<uintptr_t>                ehStarts;
+    std::vector<std::pair<uint64_t, uint32_t>> relroSorted;
+
+    void parseEhFrameHdr() {
+        if (ehHdrRange.start == 0 || ehHdrRange.end <= ehHdrRange.start + 4u) return;
+        auto const* base = reinterpret_cast<uint8_t const*>(ehHdrRange.start);
+        auto const* end  = reinterpret_cast<uint8_t const*>(ehHdrRange.end);
+        uint8_t const ver = base[0];
+        if (ver != 1u) return;
+        uint8_t const ehPtrEnc = base[1];
+        uint8_t const fdeCntEnc = base[2];
+        uint8_t const tableEnc = base[3];
+        if (fdeCntEnc == 0xFFu || tableEnc == 0xFFu) return;
+
+        auto const* p = base + 4u;
+
+        auto readSleb = [&](int64_t& out) -> bool {
+            uint64_t res = 0;
+            unsigned sh  = 0;
+            uint8_t  b   = 0;
+            do {
+                if (p >= end || sh >= 64u) return false;
+                b = *p++;
+                res |= static_cast<uint64_t>(b & 0x7Fu) << sh;
+                sh += 7u;
+            } while ((b & 0x80u) != 0);
+            if (sh < 64u && (b & 0x40u) != 0) res |= (~0ULL << sh);
+            out = static_cast<int64_t>(res);
+            return true;
+        };
+
+        auto readUleb = [&](uint64_t& out) -> bool {
+            uint64_t res = 0;
+            unsigned sh  = 0;
+            uint8_t  b   = 0;
+            do {
+                if (p >= end || sh >= 64u) return false;
+                b = *p++;
+                res |= static_cast<uint64_t>(b & 0x7Fu) << sh;
+                sh += 7u;
+            } while ((b & 0x80u) != 0);
+            out = res;
+            return true;
+        };
+
+        auto readEnc = [&](uint8_t enc, uint64_t& val) -> bool {
+            if (enc == 0xFFu) return false;
+            uintptr_t const curVa = reinterpret_cast<uintptr_t>(p);
+            uint8_t const   fmt   = enc & 0x0Fu;
+            uint8_t const   app   = enc & 0x70u;
+            int64_t         sval  = 0;
+            uint64_t        uval  = 0;
+            bool            isSigned = false;
+
+            switch (fmt) {
+            case 0x01u: {
+                if (!readUleb(uval)) return false;
+                break;
+            }
+            case 0x02u: {
+                if (p + 2 > end) return false;
+                uint16_t v = 0;
+                std::memcpy(&v, p, 2);
+                p += 2;
+                uval = v;
+                break;
+            }
+            case 0x03u: {
+                if (p + 4 > end) return false;
+                uint32_t v = 0;
+                std::memcpy(&v, p, 4);
+                p += 4;
+                uval = v;
+                break;
+            }
+            case 0x04u: {
+                if (p + 8 > end) return false;
+                std::memcpy(&uval, p, 8);
+                p += 8;
+                break;
+            }
+            case 0x09u: {
+                isSigned = true;
+                if (!readSleb(sval)) return false;
+                break;
+            }
+            case 0x0Au: {
+                isSigned = true;
+                if (p + 2 > end) return false;
+                int16_t v = 0;
+                std::memcpy(&v, p, 2);
+                p += 2;
+                sval = v;
+                break;
+            }
+            case 0x0Bu: {
+                isSigned = true;
+                if (p + 4 > end) return false;
+                int32_t v = 0;
+                std::memcpy(&v, p, 4);
+                p += 4;
+                sval = v;
+                break;
+            }
+            case 0x0Cu: {
+                isSigned = true;
+                if (p + 8 > end) return false;
+                std::memcpy(&sval, p, 8);
+                p += 8;
+                break;
+            }
+            default:
+                return false;
+            }
+
+            int64_t const relVal = isSigned ? sval : static_cast<int64_t>(uval);
+            if (app == 0x00u) {
+                val = isSigned ? static_cast<uint64_t>(sval) : uval;
+            } else if (app == 0x10u) {
+                val = static_cast<uint64_t>(static_cast<int64_t>(curVa) + relVal);
+            } else if (app == 0x30u) {
+                val = static_cast<uint64_t>(static_cast<int64_t>(ehHdrRange.start) + relVal);
+            } else {
+                return false;
+            }
+            return true;
+        };
+
+        uint64_t dummyPtr = 0;
+        if (ehPtrEnc != 0xFFu && !readEnc(ehPtrEnc, dummyPtr)) return;
+        uint64_t fdeCount = 0;
+        if (!readEnc(fdeCntEnc, fdeCount)) return;
+        if (fdeCount > 2000000u) return;
+
+        // Fast path for DW_EH_PE_datarel | DW_EH_PE_sdata4 (0x3Bu)
+        if (tableEnc == 0x3Bu) {
+            struct Entry {
+                int32_t initLoc;
+                int32_t fdeOff;
+            };
+            size_t const avail = static_cast<size_t>(end - p) / sizeof(Entry);
+            size_t const n     = std::min<size_t>(static_cast<size_t>(fdeCount), avail);
+            ehStarts.reserve(n);
+            auto const* entries = reinterpret_cast<Entry const*>(p);
+            for (size_t i = 0; i < n; ++i) {
+                uintptr_t const loc = static_cast<uintptr_t>(
+                    static_cast<int64_t>(ehHdrRange.start) + static_cast<int64_t>(entries[i].initLoc)
+                );
+                if (loc >= rxMain.start && loc < rxMain.end) {
+                    ehStarts.push_back(loc);
+                }
+            }
+        } else {
+            ehStarts.reserve(static_cast<size_t>(fdeCount));
+            for (uint64_t i = 0; i < fdeCount; ++i) {
+                uint64_t loc = 0;
+                uint64_t fde = 0;
+                if (!readEnc(tableEnc, loc) || !readEnc(tableEnc, fde)) break;
+                if (loc >= rxMain.start && loc < rxMain.end) {
+                    ehStarts.push_back(static_cast<uintptr_t>(loc));
+                }
+            }
+        }
+        std::sort(ehStarts.begin(), ehStarts.end());
+        ehStarts.erase(std::unique(ehStarts.begin(), ehStarts.end()), ehStarts.end());
+    }
+
+    void buildRelroIndex() {
+        if (relroRange.start == 0 || relroRange.end <= relroRange.start + 8u) return;
+        size_t const count = static_cast<size_t>((relroRange.end - relroRange.start) / 8u);
+        auto const*  words = reinterpret_cast<uint64_t const*>(relroRange.start);
+        relroSorted.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t const v = words[i];
+            if (v != 0) {
+                relroSorted.emplace_back(v, static_cast<uint32_t>(i));
+            }
+        }
+        std::sort(relroSorted.begin(), relroSorted.end(), [](auto const& a, auto const& b) {
+            return a.first < b.first;
+        });
+    }
+
+    [[nodiscard]] bool isText(uintptr_t va) const noexcept {
+        return va >= textRange.start && va < textRange.end && (va & 3u) == 0u;
+    }
+
+    [[nodiscard]] bool isRodata(uintptr_t va) const noexcept {
+        for (auto const& r : roRanges) {
+            if (va >= r.start && va < r.end) return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool isInAllExec(uintptr_t va) const noexcept {
+        for (auto const& r : allExecRanges) {
+            if (va >= r.start && va < r.end) return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool isPureVirtual(uintptr_t va) const noexcept {
+        if (va == 0 || (va & 3u) != 0u) return false;
+        if ((cxaPureVirtual != 0 && va == cxaPureVirtual) || (cxaDeletedVirtual != 0 && va == cxaDeletedVirtual)) {
+            return true;
+        }
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+        if ((va >> 48) == 0 && va >= 0x1000000u && !(va >= rxMain.start && va < rxMain.end)
+            && !(va >= relroRange.start && va < relroRange.end) && !isRodata(va)) {
+            Dl_info dli{};
+            if (::dladdr(reinterpret_cast<void const*>(va), &dli) != 0 && dli.dli_sname != nullptr) {
+                std::string_view const nm(dli.dli_sname);
+                if (nm.find("pure_virtual") != std::string_view::npos
+                    || nm.find("deleted_virtual") != std::string_view::npos) {
+                    return true;
+                }
+            }
+        }
+#endif
+        return false;
+    }
+
+    [[nodiscard]] bool isVtableSlotStrict(uintptr_t va) const noexcept {
+        if (va == 0 || (va & 3u) != 0u) return false;
+        if (isText(va)) return true;
+        return isPureVirtual(va);
+    }
+
+    [[nodiscard]] uint64_t readRelroU64(uintptr_t va) const noexcept {
+        uint64_t val = 0;
+        std::memcpy(&val, reinterpret_cast<void const*>(va), sizeof(val));
+        return val;
+    }
+
+    [[nodiscard]] int64_t readRelroI64(uintptr_t va) const noexcept {
+        int64_t val = 0;
+        std::memcpy(&val, reinterpret_cast<void const*>(va), sizeof(val));
+        return val;
+    }
+
+    [[nodiscard]] std::pair<uintptr_t, uintptr_t> funcBounds(uintptr_t pc) const noexcept {
+        if (ehStarts.empty()) {
+            return {pc, pc + 0x400u};
+        }
+        auto it = std::upper_bound(ehStarts.begin(), ehStarts.end(), pc);
+        if (it == ehStarts.begin()) {
+            return {pc, pc + 0x400u};
+        }
+        uintptr_t const start = *std::prev(it);
+        uintptr_t       end   = (it != ehStarts.end()) ? *it : (start + 0x1000u);
+        if (end > textRange.end) end = textRange.end;
+        if (end <= start) end = std::min(start + 0x400u, textRange.end);
+        if (end - start > 0x20000u) end = start + 0x20000u;
+        return {start, end};
+    }
+
+    [[nodiscard]] std::pair<uint32_t const*, size_t> getInsns(uintptr_t startVa, size_t maxCount) const noexcept {
+        if (!isText(startVa)) return {nullptr, 0};
+        size_t const avail = static_cast<size_t>((textRange.end - startVa) / 4u);
+        size_t const cnt   = std::min(maxCount, avail);
+        return {reinterpret_cast<uint32_t const*>(startVa), cnt};
+    }
+
+    [[nodiscard]] std::tuple<size_t, uint32_t const*, size_t>
+    getFuncInsns(uintptr_t fnVa, size_t maxInsns = 2048) const noexcept {
+        auto const [st, en] = funcBounds(fnVa);
+        if (fnVa < textRange.start || fnVa >= textRange.end || en <= fnVa) {
+            return {0, nullptr, 0};
+        }
+        size_t const cnt           = std::min(maxInsns, std::max<size_t>(1u, static_cast<size_t>((en - fnVa) / 4u)));
+        auto const [ptr, actual]   = getInsns(fnVa, cnt);
+        return {static_cast<size_t>(en - st), ptr, actual};
+    }
+
+    [[nodiscard]] std::vector<uintptr_t> findRelroRefs(uintptr_t targetVa) const {
+        std::vector<uintptr_t> refs;
+        auto const             lo = std::lower_bound(
+            relroSorted.begin(),
+            relroSorted.end(),
+            targetVa,
+            [](auto const& entry, uintptr_t val) { return entry.first < val; }
+        );
+        for (auto it = lo; it != relroSorted.end() && it->first == targetVa; ++it) {
+            refs.push_back(relroRange.start + static_cast<uintptr_t>(it->second) * 8u);
+        }
+        std::sort(refs.begin(), refs.end());
+        return refs;
+    }
+
+    [[nodiscard]] std::vector<uintptr_t> findRodataCstrExact(std::string_view s) const {
+        std::vector<uintptr_t> res;
+        if (s.empty()) return res;
+        for (auto const& r : roRanges) {
+            auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
+            size_t const len  = static_cast<size_t>(r.end - r.start);
+            if (len < s.size() + 1u) continue;
+
+            if (std::memcmp(base, s.data(), s.size()) == 0 && base[s.size()] == 0) {
+                res.push_back(r.start);
+            }
+
+            size_t pos = 0;
+            while (pos + s.size() + 2u <= len) {
+                void const* hit = std::memchr(base + pos, static_cast<unsigned char>(s[0]), len - pos - s.size());
+                if (!hit) break;
+                size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                if (idx > 0 && base[idx - 1] == 0 && base[idx + s.size()] == 0
+                    && std::memcmp(base + idx, s.data(), s.size()) == 0) {
+                    res.push_back(r.start + idx);
+                }
+                pos = idx + 1u;
+            }
+        }
+        return res;
+    }
+
+    [[nodiscard]] std::vector<uintptr_t> findRodataCstrTail(std::string_view s) const {
+        std::vector<uintptr_t> res;
+        if (s.empty()) return res;
+        for (auto const& r : roRanges) {
+            auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
+            size_t const len  = static_cast<size_t>(r.end - r.start);
+            if (len < s.size() + 1u) continue;
+
+            size_t pos = 0;
+            while (pos + s.size() + 1u <= len) {
+                void const* hit = std::memchr(base + pos, static_cast<unsigned char>(s[0]), len - pos - s.size());
+                if (!hit) break;
+                size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                if (base[idx + s.size()] == 0 && std::memcmp(base + idx, s.data(), s.size()) == 0) {
+                    res.push_back(r.start + idx);
+                }
+                pos = idx + 1u;
+            }
+        }
+        return res;
+    }
+
+    [[nodiscard]] std::vector<std::pair<uintptr_t, std::string>>
+    findRodataCstrSubstr(std::string_view sub, size_t limit = 32) const {
+        std::vector<std::pair<uintptr_t, std::string>> hits;
+        if (sub.empty()) return hits;
+        for (auto const& r : roRanges) {
+            if (hits.size() >= limit) break;
+            auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
+            size_t const len  = static_cast<size_t>(r.end - r.start);
+            if (len < sub.size() + 1u) continue;
+
+            size_t pos = 0;
+            while (pos + sub.size() <= len && hits.size() < limit) {
+                void const* hit = std::memchr(base + pos, static_cast<unsigned char>(sub[0]), len - pos - sub.size() + 1u);
+                if (!hit) break;
+                size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                if (std::memcmp(base + idx, sub.data(), sub.size()) == 0) {
+                    size_t const sStart = (idx > 240u) ? (idx - 240u) : 0u;
+                    size_t       s      = idx;
+                    while (s > sStart && base[s - 1u] != 0) --s;
+                    if (s > 0 && base[s - 1u] != 0) {
+                        pos = idx + 1u;
+                        continue;
+                    }
+                    size_t const eMax = std::min(len, idx + 240u);
+                    size_t       e    = idx + sub.size();
+                    while (e < eMax && base[e] != 0) ++e;
+                    if (e < eMax && base[e] == 0) {
+                        bool printable = true;
+                        for (size_t k = s; k < e; ++k) {
+                            if (base[k] < 0x20u || base[k] > 0x7Eu) {
+                                printable = false;
+                                break;
+                            }
+                        }
+                        if (printable) {
+                            hits.emplace_back(
+                                r.start + s,
+                                std::string(reinterpret_cast<char const*>(base + s), e - s)
+                            );
+                        }
+                        pos = e + 1u;
+                        continue;
+                    }
+                }
+                pos = idx + 1u;
+            }
+        }
+        return hits;
+    }
+
+    [[nodiscard]] std::optional<std::string> readRodataCstr(uintptr_t va, size_t maxLen = 160) const {
+        for (auto const& r : roRanges) {
+            if (va >= r.start && va < r.end) {
+                auto const*  p     = reinterpret_cast<char const*>(va);
+                size_t const avail = std::min<size_t>(maxLen, static_cast<size_t>(r.end - va));
+                size_t       n     = 0;
+                while (n < avail && p[n] != '\0') ++n;
+                return std::string(p, n);
+            }
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::vector<int32_t> extractBlrVoffs(uintptr_t fnVa, size_t maxInsns = 64) const {
+        std::vector<int32_t> voffs;
+        auto const [sz, insns, cnt] = getFuncInsns(fnVa, maxInsns);
+        (void)sz;
+        if (!insns || cnt == 0) return voffs;
+        for (size_t k = 1u; k < cnt; ++k) {
+            auto const br = decBrBlr(insns[k]);
+            if (!br || !br->isBlr) continue;
+            size_t const jMin = (k > 5u) ? (k - 5u) : 0u;
+            for (size_t j = k; j-- > jMin;) {
+                if (auto const dl = decLdrXUimm(insns[j]); dl && dl->rt == br->rn) {
+                    if (dl->off > 0 && (dl->off % 8) == 0) {
+                        voffs.push_back(dl->off);
+                    }
+                    break;
+                }
+            }
+        }
+        return voffs;
+    }
+
+    // Single-pass batch ADRP+ADD xref scanner across .text
+    [[nodiscard]] std::unordered_map<uintptr_t, std::vector<uintptr_t>>
+    findAdrpAddXrefsBatch(std::vector<uintptr_t> const& targetVas, size_t window = 16) const {
+        std::unordered_map<uintptr_t, std::vector<uintptr_t>> results;
+        if (targetVas.empty() || textRange.start >= textRange.end) return results;
+
+        std::unordered_map<uintptr_t, std::vector<std::pair<uint32_t, uintptr_t>>> byPage;
+        uint64_t                                                                    pageBloom = 0;
+        for (uintptr_t va : targetVas) {
+            if (va == 0) continue;
+            results.try_emplace(va);
+            uintptr_t const page = va & ~uintptr_t{0xFFFu};
+            uint32_t const  off  = static_cast<uint32_t>(va & 0xFFFu);
+            auto&           vec  = byPage[page];
+            bool            dup  = false;
+            for (auto const& p : vec) {
+                if (p.second == va) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                vec.emplace_back(off, va);
+            }
+            uint64_t const h = (static_cast<uint64_t>(page >> 12) * 0x9E3779B97F4A7C15ULL) >> 58;
+            pageBloom |= (1ULL << h);
+        }
+        if (byPage.empty()) return results;
+
+        auto const*  insns = reinterpret_cast<uint32_t const*>(textRange.start);
+        size_t const n     = static_cast<size_t>((textRange.end - textRange.start) / 4u);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t const w = insns[i];
+            if ((w & 0x9F000000u) != 0x90000000u) continue;
+            uintptr_t const pc   = textRange.start + i * 4u;
+            auto const      adrp = decAdrp(w, pc);
+            if (!adrp) continue;
+            uint64_t const h = (static_cast<uint64_t>(adrp->page >> 12) * 0x9E3779B97F4A7C15ULL) >> 58;
+            if ((pageBloom & (1ULL << h)) == 0) continue;
+            auto pageIt = byPage.find(adrp->page);
+            if (pageIt == byPage.end()) continue;
+
+            auto const&  wants = pageIt->second;
+            size_t const endJ  = std::min(i + 1u + window, n);
+            for (size_t j = i + 1u; j < endJ; ++j) {
+                uint32_t const w2 = insns[j];
+                if ((w2 & 0xFFC00000u) == 0x91000000u && ((w2 >> 5) & 0x1Fu) == adrp->rd) {
+                    uint32_t const imm12 = (w2 >> 10) & 0xFFFu;
+                    for (auto const& [wantOff, fullVa] : wants) {
+                        if (wantOff == imm12) {
+                            results[fullVa].push_back(pc);
+                        }
+                    }
+                    break;
+                }
+                if ((w2 & 0x9F000000u) == 0x90000000u && (w2 & 0x1Fu) == adrp->rd) {
+                    break;
+                }
+            }
+        }
+        return results;
+    }
+
+    // Single-pass batch B and BL caller scanner across .text
+    [[nodiscard]] std::unordered_map<uintptr_t, std::vector<BranchCallerHit>>
+    findBranchCallersBatch(std::vector<uintptr_t> const& targetVas) const {
+        std::unordered_map<uintptr_t, std::vector<BranchCallerHit>> results;
+        if (targetVas.empty() || textRange.start >= textRange.end) return results;
+
+        uint64_t bloom = 0;
+        for (uintptr_t va : targetVas) {
+            if (!isText(va)) continue;
+            results.try_emplace(va);
+            uint64_t const h = (static_cast<uint64_t>(va >> 2) * 0x9E3779B97F4A7C15ULL) >> 58;
+            bloom |= (1ULL << h);
+        }
+        if (results.empty()) return results;
+
+        auto const*  insns = reinterpret_cast<uint32_t const*>(textRange.start);
+        size_t const n     = static_cast<size_t>((textRange.end - textRange.start) / 4u);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t const w  = insns[i];
+            uint32_t const op = w & 0xFC000000u;
+            if (op != 0x14000000u && op != 0x94000000u) continue;
+            int64_t const   imm26 = signExt(w & 0x03FFFFFFu, 26);
+            uintptr_t const pc    = textRange.start + i * 4u;
+            uintptr_t const dest  = static_cast<uintptr_t>(static_cast<int64_t>(pc) + (imm26 << 2));
+            uint64_t const  h     = (static_cast<uint64_t>(dest >> 2) * 0x9E3779B97F4A7C15ULL) >> 58;
+            if ((bloom & (1ULL << h)) == 0) continue;
+            auto it = results.find(dest);
+            if (it != results.end()) {
+                it->second.push_back(BranchCallerHit{pc, op == 0x94000000u});
+            }
+        }
+        return results;
+    }
+
+    // Resolves primary Itanium RTTI vtable (offset_to_top == 0) using strict slot validation.
+    [[nodiscard]] std::vector<VtableCandidate> resolvePrimaryVtable(std::string_view ztsName) const {
+        std::vector<VtableCandidate> result;
+        std::set<uintptr_t>          seenVt;
+        auto                         ztsHits = findRodataCstrExact(ztsName);
+        if (ztsHits.empty()) {
+            ztsHits = findRodataCstrTail(ztsName);
+        }
+
+        for (uintptr_t ztsVa : ztsHits) {
+            for (uintptr_t ref : findRelroRefs(ztsVa)) {
+                if (ref < relroRange.start + 8u) continue;
+                uintptr_t const ztiVa = ref - 8u;
+                uint64_t const  vptr  = readRelroU64(ztiVa);
+                if (vptr == 0 || isText(static_cast<uintptr_t>(vptr)) || isRodata(static_cast<uintptr_t>(vptr))) {
+                    continue;
+                }
+                for (uintptr_t r2 : findRelroRefs(ztiVa)) {
+                    if (r2 < relroRange.start + 8u || r2 + 16u > relroRange.end) continue;
+                    int64_t const   offToTop = readRelroI64(r2 - 8u);
+                    uintptr_t const firstFn  = static_cast<uintptr_t>(readRelroU64(r2 + 8u));
+                    if (offToTop == 0 && isVtableSlotStrict(firstFn)) {
+                        uintptr_t const vtVa = r2 + 8u;
+                        if (!seenVt.insert(vtVa).second) continue;
+                        VtableCandidate cand;
+                        cand.zts      = ztsVa;
+                        cand.zti      = ztiVa;
+                        cand.offToTop = offToTop;
+                        cand.vtable   = vtVa;
+                        uintptr_t cur = vtVa;
+                        while (cur + 8u <= relroRange.end && cand.slots.size() < 2048u) {
+                            uintptr_t const fn = static_cast<uintptr_t>(readRelroU64(cur));
+                            if (!isVtableSlotStrict(fn)) break;
+                            cand.slots.push_back(fn);
+                            cur += 8u;
+                        }
+                        result.push_back(std::move(cand));
+                    }
+                }
+            }
+        }
+        std::sort(result.begin(), result.end(), [](VtableCandidate const& a, VtableCandidate const& b) {
+            return a.vtable < b.vtable;
+        });
+        return result;
+    }
+
+    // Resolves the first matching ZTS candidate among alternates.
+    [[nodiscard]] std::pair<std::string, std::optional<VtableCandidate>>
+    resolvePrimaryFromAlternates(std::initializer_list<char const*> ztsCandidates) const {
+        for (char const* zts : ztsCandidates) {
+            auto cands = resolvePrimaryVtable(zts);
+            if (cands.size() == 1u) {
+                return {std::string(zts), std::move(cands[0])};
+            }
+        }
+        return {{}, std::nullopt};
+    }
+};
+
+void addRangeExcluding(std::vector<AddrRange>& out, uintptr_t start, uintptr_t end, AddrRange excl) {
+    if (start >= end) return;
+    if (excl.start == 0 || excl.end <= start || excl.start >= end) {
+        out.push_back({start, end});
+        return;
+    }
+    if (excl.start > start) out.push_back({start, excl.start});
+    if (excl.end < end) out.push_back({excl.end, end});
+}
+
+[[nodiscard]] std::string formatHexBytes(uint8_t const* data, size_t count) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string           out;
+    out.reserve(count * 2u);
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t const b = data[i];
+        out.push_back(kHex[(b >> 4) & 0xFu]);
+        out.push_back(kHex[b & 0xFu]);
+    }
+    return out;
+}
+
+[[nodiscard]] std::string parseGnuBuildIdFromNoteBytes(uint8_t const* noteBase, size_t noteSize) {
+    size_t cur = 0;
+    while (cur + 12u <= noteSize) {
+        uint32_t namesz = 0;
+        uint32_t descsz = 0;
+        uint32_t ntype  = 0;
+        std::memcpy(&namesz, noteBase + cur + 0u, 4);
+        std::memcpy(&descsz, noteBase + cur + 4u, 4);
+        std::memcpy(&ntype, noteBase + cur + 8u, 4);
+        size_t const nameStart = cur + 12u;
+        size_t const namePad   = (static_cast<size_t>(namesz) + 3u) & ~size_t{3u};
+        size_t const descStart = nameStart + namePad;
+        size_t const descEnd   = descStart + static_cast<size_t>(descsz);
+        if (descStart < nameStart || descEnd < descStart || descEnd > noteSize) break;
+        if (ntype == 3u && namesz >= 3u && std::memcmp(noteBase + nameStart, "GNU", 3u) == 0) {
+            return formatHexBytes(noteBase + descStart, static_cast<size_t>(descsz));
+        }
+        size_t const descPad = (static_cast<size_t>(descsz) + 3u) & ~size_t{3u};
+        size_t const nextCur = descStart + descPad;
+        if (nextCur <= cur) break;
+        cur = nextCur;
+    }
+    return {};
+}
+
+// -----------------------------------------------------------------------------
+// ELF Loading: Live Android (dl_iterate_phdr) vs Offline File Loader
+// -----------------------------------------------------------------------------
+
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+
+std::string_view baseName(char const* path) noexcept {
+    if (!path) return {};
+    std::string_view sv(path);
+    auto const       pos = sv.find_last_of('/');
+    return (pos == std::string_view::npos) ? sv : sv.substr(pos + 1);
+}
+
+int phdrCallback(struct dl_phdr_info* info, size_t, void* data) {
+    auto* img = static_cast<RuntimeImage*>(data);
+    if (!info || !info->dlpi_name || !info->dlpi_phdr) return 0;
+
+    if (baseName(info->dlpi_name) != "libminecraftpe.so") {
+        return 0;
+    }
+
+    uintptr_t const bias = static_cast<uintptr_t>(info->dlpi_addr);
+    img->found           = true;
+    img->path            = info->dlpi_name;
+    img->loadBias        = bias;
+
+    std::vector<AddrRange> mappedLoads;
+    std::vector<AddrRange> rOnlyLoads;
+    std::vector<AddrRange> rxLoads;
+    std::vector<AddrRange> rwLoads;
+    std::vector<AddrRange> noteRanges;
+    uintptr_t              dynAddr     = 0;
+    size_t                 dynSize     = 0;
+    uint64_t               minVaddr    = UINT64_MAX;
+    uint64_t               maxVaddrEnd = 0;
+
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        auto const&     ph = info->dlpi_phdr[i];
+        uintptr_t const st = bias + static_cast<uintptr_t>(ph.p_vaddr);
+        uintptr_t const en = st + static_cast<uintptr_t>(ph.p_memsz);
+        if (ph.p_type == PT_LOAD && ph.p_memsz > 0) {
+            uint64_t const lo = static_cast<uint64_t>(ph.p_vaddr) & ~uint64_t{0xFFFu};
+            uint64_t const hi = (static_cast<uint64_t>(ph.p_vaddr) + static_cast<uint64_t>(ph.p_memsz) + 0xFFFu)
+                              & ~uint64_t{0xFFFu};
+            if (lo < minVaddr) minVaddr = lo;
+            if (hi > maxVaddrEnd) maxVaddrEnd = hi;
+            mappedLoads.push_back({st, en});
+
+            bool const r = (ph.p_flags & PF_R) != 0;
+            bool const w = (ph.p_flags & PF_W) != 0;
+            bool const x = (ph.p_flags & PF_X) != 0;
+            if (x) img->allExecRanges.push_back({st, en});
+            if (r && x && !w) {
+                rxLoads.push_back({st, en});
+            } else if (r && !w && !x) {
+                rOnlyLoads.push_back({st, en});
+            } else if (r && w) {
+                rwLoads.push_back({st, en});
+            }
+        } else if (ph.p_type == PT_GNU_EH_FRAME && ph.p_memsz > 0) {
+            img->ehHdrRange = {st, en};
+        } else if (ph.p_type == PT_GNU_RELRO && ph.p_memsz > 0) {
+            img->relroRange = {st, en};
+        } else if (ph.p_type == PT_DYNAMIC && ph.p_memsz > 0) {
+            dynAddr = st;
+            dynSize = static_cast<size_t>(ph.p_memsz);
+        } else if (ph.p_type == PT_NOTE && ph.p_memsz > 0) {
+            noteRanges.push_back({st, en});
+        }
+    }
+
+    if (minVaddr != UINT64_MAX && maxVaddrEnd > minVaddr) {
+        img->imageSize = static_cast<size_t>(maxVaddrEnd - minVaddr);
+    }
+
+    for (auto const& nr : noteRanges) {
+        bool inMapped = false;
+        for (auto const& ml : mappedLoads) {
+            if (nr.start >= ml.start && nr.end <= ml.end) {
+                inMapped = true;
+                break;
+            }
+        }
+        if (!inMapped) continue;
+        std::string bid = parseGnuBuildIdFromNoteBytes(
+            reinterpret_cast<uint8_t const*>(nr.start),
+            static_cast<size_t>(nr.end - nr.start)
+        );
+        if (!bid.empty()) {
+            img->buildIdHex = std::move(bid);
+            break;
+        }
+    }
+
+    if (dynAddr != 0 && dynSize >= sizeof(ElfW(Dyn))) {
+        uintptr_t    strtabRaw = 0;
+        size_t       strsz     = 0;
+        uintptr_t    symtabRaw = 0;
+        uintptr_t    jmprelRaw = 0;
+        size_t       pltrelsz  = 0;
+        auto const*  dyn       = reinterpret_cast<ElfW(Dyn) const*>(dynAddr);
+        size_t const nDyn      = dynSize / sizeof(ElfW(Dyn));
+        for (size_t i = 0; i < nDyn; ++i) {
+            if (dyn[i].d_tag == DT_NULL) break;
+            if (dyn[i].d_tag == DT_STRTAB) strtabRaw = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+            if (dyn[i].d_tag == DT_STRSZ) strsz = static_cast<size_t>(dyn[i].d_un.d_val);
+            if (dyn[i].d_tag == DT_SYMTAB) symtabRaw = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+            if (dyn[i].d_tag == DT_JMPREL) jmprelRaw = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+            if (dyn[i].d_tag == DT_PLTRELSZ) pltrelsz = static_cast<size_t>(dyn[i].d_un.d_val);
+        }
+        if (strtabRaw != 0 && strsz > 0) {
+            uintptr_t strAddr = strtabRaw;
+            if (strAddr < bias) strAddr = bias + strtabRaw;
+            img->dynstrRange = {strAddr, strAddr + strsz};
+        }
+        if (symtabRaw != 0) {
+            uintptr_t symAddr = symtabRaw;
+            if (symAddr < bias) symAddr = bias + symtabRaw;
+            img->dynsymAddr = symAddr;
+        }
+        if (jmprelRaw != 0 && pltrelsz > 0) {
+            uintptr_t jmpAddr = jmprelRaw;
+            if (jmpAddr < bias) jmpAddr = bias + jmprelRaw;
+            img->jmprelRange = {jmpAddr, jmpAddr + pltrelsz};
+        }
+    }
+
+    for (auto const& seg : rxLoads) {
+        if ((seg.end - seg.start) > (img->rxMain.end - img->rxMain.start)) {
+            img->rxMain = seg;
+        }
+    }
+
+    img->rwRanges = rwLoads;
+
+    if (img->relroRange.start == 0) {
+        for (auto const& seg : rwLoads) {
+            if ((seg.end - seg.start) > (img->relroRange.end - img->relroRange.start)) {
+                img->relroRange = seg;
+            }
+        }
+    }
+
+    for (auto const& seg : rOnlyLoads) {
+        addRangeExcluding(img->roRanges, seg.start, seg.end, img->dynstrRange);
+    }
+    if (img->ehHdrRange.start > img->rxMain.start && img->ehHdrRange.start < img->rxMain.end) {
+        addRangeExcluding(img->roRanges, img->rxMain.start, img->ehHdrRange.start, img->dynstrRange);
+    }
+
+    auto resolveExtSym = [](char const* name) -> uintptr_t {
+        if (void* sym = ::dlsym(RTLD_DEFAULT, name)) {
+            return reinterpret_cast<uintptr_t>(sym);
+        }
+        for (char const* lib : {"libc++_shared.so", "libminecraftpe.so"}) {
+            if (void* h = ::dlopen(lib, RTLD_NOLOAD | RTLD_NOW)) {
+                void* sym = ::dlsym(h, name);
+                ::dlclose(h);
+                if (sym) return reinterpret_cast<uintptr_t>(sym);
+            }
+        }
+        return 0;
+    };
+    img->cxaPureVirtual    = resolveExtSym("__cxa_pure_virtual");
+    img->cxaDeletedVirtual = resolveExtSym("__cxa_deleted_virtual");
+
+    return 0;
+}
+
+#else // PLAYBACK_OFFLINE_ELF_LOADER
+
+struct MappedElfImage {
+    std::vector<uint8_t> storage;
+    uint8_t*             ptr  = nullptr;
+    size_t               size = 0;
+
+    bool allocateAligned(size_t spanSize) {
+        storage.assign(spanSize + 65536u, 0u);
+        uintptr_t const raw  = reinterpret_cast<uintptr_t>(storage.data());
+        uintptr_t const aln  = (raw + 65535u) & ~uintptr_t{65535u};
+        ptr                  = reinterpret_cast<uint8_t*>(aln);
+        size                 = spanSize;
+        return ptr != nullptr;
+    }
+};
+
+bool readSleb128(uint8_t const*& p, uint8_t const* end, int64_t& outVal) noexcept {
+    uint64_t result = 0;
+    unsigned shift  = 0;
+    uint8_t  byte   = 0;
+    do {
+        if (p >= end || shift >= 64u) return false;
+        byte = *p++;
+        result |= static_cast<uint64_t>(byte & 0x7Fu) << shift;
+        shift += 7u;
+    } while ((byte & 0x80u) != 0);
+    if (shift < 64u && (byte & 0x40u) != 0) {
+        result |= (~0ULL << shift);
+    }
+    outVal = static_cast<int64_t>(result);
+    return true;
+}
+
+bool loadOfflineElf64(
+    std::string const& elfPath,
+    MappedElfImage&    mapped,
+    RuntimeImage&      img,
+    std::string&       errOut
+) {
+    std::ifstream f(elfPath, std::ios::binary | std::ios::ate);
+    if (!f) {
+        errOut = "failed to open ELF file: " + elfPath;
+        return false;
+    }
+    std::streamoff const fileSizeOff = f.tellg();
+    if (fileSizeOff < static_cast<std::streamoff>(sizeof(Elf64_Ehdr))) {
+        errOut = "ELF file too small: " + elfPath;
+        return false;
+    }
+    uint64_t const fileSize = static_cast<uint64_t>(fileSizeOff);
+    f.seekg(0, std::ios::beg);
+
+    Elf64_Ehdr ehdr{};
+    f.read(reinterpret_cast<char*>(&ehdr), sizeof(ehdr));
+    if (!f) {
+        errOut = "failed to read ELF header";
+        return false;
+    }
+    if (ehdr.e_ident[0] != 0x7Fu || ehdr.e_ident[1] != 'E' || ehdr.e_ident[2] != 'L' || ehdr.e_ident[3] != 'F') {
+        errOut = "invalid ELF magic";
+        return false;
+    }
+    if (ehdr.e_ident[4] != 2u || ehdr.e_ident[5] != 1u) {
+        errOut = "not little-endian ELF64";
+        return false;
+    }
+    if (ehdr.e_machine != 183u) {
+        errOut = "not ARM64 (EM_AARCH64) ELF";
+        return false;
+    }
+    if (ehdr.e_phnum == 0 || ehdr.e_phentsize != sizeof(Elf64_Phdr)) {
+        errOut = "invalid ELF program header table";
+        return false;
+    }
+    uint64_t const phTableSize = static_cast<uint64_t>(ehdr.e_phnum) * sizeof(Elf64_Phdr);
+    if (ehdr.e_phoff > fileSize || phTableSize > fileSize - ehdr.e_phoff) {
+        errOut = "program headers out of file bounds";
+        return false;
+    }
+
+    std::vector<Elf64_Phdr> phdrs(ehdr.e_phnum);
+    f.seekg(static_cast<std::streamoff>(ehdr.e_phoff), std::ios::beg);
+    f.read(reinterpret_cast<char*>(phdrs.data()), static_cast<std::streamsize>(phTableSize));
+    if (!f) {
+        errOut = "failed to read program headers";
+        return false;
+    }
+
+    uint64_t minVaddr    = UINT64_MAX;
+    uint64_t maxVaddrEnd = 0;
+    for (auto const& ph : phdrs) {
+        if (ph.p_type == PT_LOAD && ph.p_memsz > 0) {
+            uint64_t const lo = ph.p_vaddr & ~uint64_t{0xFFFu};
+            uint64_t const hi = (ph.p_vaddr + ph.p_memsz + 0xFFFu) & ~uint64_t{0xFFFu};
+            if (lo < minVaddr) minVaddr = lo;
+            if (hi > maxVaddrEnd) maxVaddrEnd = hi;
+        }
+    }
+    if (minVaddr == UINT64_MAX || maxVaddrEnd <= minVaddr) {
+        errOut = "no loadable PT_LOAD segments";
+        return false;
+    }
+
+    uint64_t const spanSizeU64 = maxVaddrEnd - minVaddr;
+    if (spanSizeU64 > (2ULL << 30)) {
+        errOut = "ELF virtual memory span exceeds 2 GiB";
+        return false;
+    }
+    size_t const spanSize = static_cast<size_t>(spanSizeU64);
+    if (!mapped.allocateAligned(spanSize)) {
+        errOut = "failed to allocate memory buffer for ELF image";
+        return false;
+    }
+
+    for (auto const& ph : phdrs) {
+        if (ph.p_type != PT_LOAD || ph.p_filesz == 0) continue;
+        if (ph.p_offset > fileSize || ph.p_filesz > fileSize - ph.p_offset) {
+            errOut = "PT_LOAD segment out of file bounds";
+            return false;
+        }
+        uint64_t const relOff = ph.p_vaddr - minVaddr;
+        if (relOff > spanSizeU64 || ph.p_filesz > spanSizeU64 - relOff) {
+            errOut = "PT_LOAD segment out of mapped span";
+            return false;
+        }
+        f.seekg(static_cast<std::streamoff>(ph.p_offset), std::ios::beg);
+        f.read(reinterpret_cast<char*>(mapped.ptr + relOff), static_cast<std::streamsize>(ph.p_filesz));
+        if (!f) {
+            errOut = "failed to read PT_LOAD segment bytes";
+            return false;
+        }
+    }
+
+    uintptr_t const bias = reinterpret_cast<uintptr_t>(mapped.ptr) - static_cast<uintptr_t>(minVaddr);
+
+    auto vaddrToPtr = [&](uint64_t vaddr, size_t nBytes) noexcept -> uint8_t* {
+        if (vaddr < minVaddr) return nullptr;
+        uint64_t const rel = vaddr - minVaddr;
+        if (rel > spanSizeU64 || nBytes > spanSizeU64 - rel) return nullptr;
+        return mapped.ptr + rel;
+    };
+
+    img.found     = true;
+    img.path      = elfPath;
+    img.loadBias  = bias;
+    img.imageSize = spanSize;
+
+    std::vector<AddrRange> rOnlyLoads;
+    std::vector<AddrRange> rxLoads;
+    std::vector<AddrRange> rwLoads;
+    uint64_t               dynVaddr = 0;
+    size_t                 dynSize  = 0;
+
+    for (auto const& ph : phdrs) {
+        uintptr_t const st = bias + static_cast<uintptr_t>(ph.p_vaddr);
+        uintptr_t const en = st + static_cast<uintptr_t>(ph.p_memsz);
+        if (ph.p_type == PT_LOAD && ph.p_memsz > 0) {
+            bool const r = (ph.p_flags & PF_R) != 0;
+            bool const w = (ph.p_flags & PF_W) != 0;
+            bool const x = (ph.p_flags & PF_X) != 0;
+            if (x) img.allExecRanges.push_back({st, en});
+            if (r && x && !w) {
+                rxLoads.push_back({st, en});
+            } else if (r && !w && !x) {
+                rOnlyLoads.push_back({st, en});
+            } else if (r && w) {
+                rwLoads.push_back({st, en});
+            }
+        } else if (ph.p_type == PT_GNU_EH_FRAME && ph.p_memsz > 0) {
+            img.ehHdrRange = {st, en};
+        } else if (ph.p_type == PT_GNU_RELRO && ph.p_memsz > 0) {
+            img.relroRange = {st, en};
+        } else if (ph.p_type == PT_DYNAMIC && ph.p_memsz > 0) {
+            dynVaddr = ph.p_vaddr;
+            dynSize  = static_cast<size_t>(ph.p_memsz);
+        } else if (ph.p_type == PT_NOTE && ph.p_filesz >= 12u && img.buildIdHex.empty()) {
+            uint8_t const* notePtr = vaddrToPtr(ph.p_vaddr, static_cast<size_t>(ph.p_filesz));
+            if (notePtr != nullptr) {
+                img.buildIdHex = parseGnuBuildIdFromNoteBytes(notePtr, static_cast<size_t>(ph.p_filesz));
+            } else if (ph.p_offset <= fileSize && ph.p_filesz <= fileSize - ph.p_offset && ph.p_filesz <= 65536u) {
+                std::vector<uint8_t> noteBuf(static_cast<size_t>(ph.p_filesz));
+                f.seekg(static_cast<std::streamoff>(ph.p_offset), std::ios::beg);
+                f.read(reinterpret_cast<char*>(noteBuf.data()), static_cast<std::streamsize>(ph.p_filesz));
+                if (f) {
+                    img.buildIdHex = parseGnuBuildIdFromNoteBytes(noteBuf.data(), noteBuf.size());
+                }
+            }
+        }
+    }
+
+    uint64_t strtabVaddr      = 0;
+    size_t   strsz            = 0;
+    uint64_t symtabVaddr      = 0;
+    size_t   syment           = sizeof(Elf64_Sym);
+    uint64_t relaVaddr        = 0;
+    size_t   relasz           = 0;
+    size_t   relaent          = sizeof(Elf64_Rela);
+    uint64_t jmprelVaddr      = 0;
+    size_t   pltrelsz         = 0;
+    uint64_t relrVaddr        = 0;
+    size_t   relrsz           = 0;
+    size_t   relrent          = sizeof(uint64_t);
+    uint64_t androidRelaVaddr = 0;
+    size_t   androidRelasz    = 0;
+
+    if (dynVaddr != 0 && dynSize >= sizeof(Elf64_Dyn)) {
+        if (auto const* dynPtr = vaddrToPtr(dynVaddr, dynSize)) {
+            size_t const nDyn = dynSize / sizeof(Elf64_Dyn);
+            for (size_t i = 0; i < nDyn; ++i) {
+                Elf64_Dyn d{};
+                std::memcpy(&d, dynPtr + i * sizeof(Elf64_Dyn), sizeof(d));
+                if (d.d_tag == DT_NULL) break;
+                switch (d.d_tag) {
+                case DT_STRTAB: strtabVaddr = d.d_un.d_ptr; break;
+                case DT_STRSZ: strsz = static_cast<size_t>(d.d_un.d_val); break;
+                case DT_SYMTAB: symtabVaddr = d.d_un.d_ptr; break;
+                case DT_SYMENT:
+                    if (d.d_un.d_val >= sizeof(Elf64_Sym)) syment = static_cast<size_t>(d.d_un.d_val);
+                    break;
+                case DT_RELA: relaVaddr = d.d_un.d_ptr; break;
+                case DT_RELASZ: relasz = static_cast<size_t>(d.d_un.d_val); break;
+                case DT_RELAENT:
+                    if (d.d_un.d_val >= sizeof(Elf64_Rela)) relaent = static_cast<size_t>(d.d_un.d_val);
+                    break;
+                case DT_JMPREL: jmprelVaddr = d.d_un.d_ptr; break;
+                case DT_PLTRELSZ: pltrelsz = static_cast<size_t>(d.d_un.d_val); break;
+                case DT_RELR: relrVaddr = d.d_un.d_ptr; break;
+                case DT_RELRSZ: relrsz = static_cast<size_t>(d.d_un.d_val); break;
+                case DT_RELRENT:
+                    if (d.d_un.d_val >= sizeof(uint64_t)) relrent = static_cast<size_t>(d.d_un.d_val);
+                    break;
+                case DT_ANDROID_RELA: androidRelaVaddr = d.d_un.d_ptr; break;
+                case DT_ANDROID_RELASZ: androidRelasz = static_cast<size_t>(d.d_un.d_val); break;
+                default: break;
+                }
+            }
+        }
+    }
+
+    if (strtabVaddr != 0 && strsz > 0) {
+        if (auto const* strPtr = vaddrToPtr(strtabVaddr, strsz)) {
+            uintptr_t const strAddr = reinterpret_cast<uintptr_t>(strPtr);
+            img.dynstrRange         = {strAddr, strAddr + strsz};
+        }
+    }
+    if (symtabVaddr != 0) {
+        if (auto const* symPtr = vaddrToPtr(symtabVaddr, syment)) {
+            img.dynsymAddr = reinterpret_cast<uintptr_t>(symPtr);
+        }
+    }
+    if (jmprelVaddr != 0 && pltrelsz > 0) {
+        if (auto const* jmpPtr = vaddrToPtr(jmprelVaddr, pltrelsz)) {
+            uintptr_t const jmpAddr = reinterpret_cast<uintptr_t>(jmpPtr);
+            img.jmprelRange         = {jmpAddr, jmpAddr + pltrelsz};
+        }
+    }
+
+    for (auto const& seg : rxLoads) {
+        if ((seg.end - seg.start) > (img.rxMain.end - img.rxMain.start)) {
+            img.rxMain = seg;
+        }
+    }
+    img.rwRanges = rwLoads;
+    if (img.relroRange.start == 0) {
+        for (auto const& seg : rwLoads) {
+            if ((seg.end - seg.start) > (img.relroRange.end - img.relroRange.start)) {
+                img.relroRange = seg;
+            }
+        }
+    }
+    for (auto const& seg : rOnlyLoads) {
+        addRangeExcluding(img.roRanges, seg.start, seg.end, img.dynstrRange);
+    }
+    if (img.ehHdrRange.start > img.rxMain.start && img.ehHdrRange.start < img.rxMain.end) {
+        addRangeExcluding(img.roRanges, img.rxMain.start, img.ehHdrRange.start, img.dynstrRange);
+    }
+
+    // Synthetic external address ranges outside the mapped ELF span:
+    // - extExec: pure virtual stubs and external function jump slots
+    // - extData: external type_info vptrs (non-executable)
+    uintptr_t const bufEnd      = reinterpret_cast<uintptr_t>(mapped.ptr) + mapped.size;
+    uintptr_t const extExecBase = (bufEnd + 0x100000ULL) & ~uintptr_t{0xFFFFu};
+    uintptr_t const extExecEnd  = extExecBase + 0x10000000ULL;
+    uintptr_t const extDataBase = extExecEnd + 0x100000ULL;
+
+    img.cxaPureVirtual    = extExecBase + 0x10u;
+    img.cxaDeletedVirtual = extExecBase + 0x20u;
+    img.allExecRanges.push_back({extExecBase, extExecEnd});
+
+    auto applyRela = [&](uint64_t rOffset, uint64_t rInfo, int64_t rAddend) {
+        uint8_t* dst = vaddrToPtr(rOffset, sizeof(uint64_t));
+        if (!dst) return;
+
+        uint32_t const rType  = static_cast<uint32_t>(rInfo & 0xFFFFFFFFULL);
+        uint32_t const symIdx = static_cast<uint32_t>(rInfo >> 32);
+
+        if (rType == R_AARCH64_RELATIVE) {
+            uint64_t const val = static_cast<uint64_t>(static_cast<int64_t>(bias) + rAddend);
+            std::memcpy(dst, &val, sizeof(val));
+            return;
+        }
+
+        if (rType == R_AARCH64_ABS64 || rType == R_AARCH64_GLOB_DAT || rType == R_AARCH64_JUMP_SLOT) {
+            uint64_t resolved = 0;
+            if (symtabVaddr != 0) {
+                uint64_t const symOff = static_cast<uint64_t>(symIdx) * static_cast<uint64_t>(syment);
+                if (auto const* symPtr = vaddrToPtr(symtabVaddr + symOff, sizeof(Elf64_Sym))) {
+                    Elf64_Sym sym{};
+                    std::memcpy(&sym, symPtr, sizeof(sym));
+
+                    std::string_view symName;
+                    if (img.dynstrRange.start != 0 && img.dynstrRange.start + sym.st_name < img.dynstrRange.end) {
+                        auto const*  p     = reinterpret_cast<char const*>(img.dynstrRange.start + sym.st_name);
+                        size_t const avail = static_cast<size_t>(img.dynstrRange.end - (img.dynstrRange.start + sym.st_name));
+                        size_t       len   = 0;
+                        while (len < avail && p[len] != '\0') ++len;
+                        symName = std::string_view(p, len);
+                    }
+
+                    if (symName == "__cxa_pure_virtual") {
+                        resolved = static_cast<uint64_t>(static_cast<int64_t>(img.cxaPureVirtual) + rAddend);
+                    } else if (symName == "__cxa_deleted_virtual") {
+                        resolved = static_cast<uint64_t>(static_cast<int64_t>(img.cxaDeletedVirtual) + rAddend);
+                    } else if (sym.st_shndx != SHN_UNDEF) {
+                        uint64_t const symBase =
+                            (sym.st_shndx == SHN_ABS) ? sym.st_value : (static_cast<uint64_t>(bias) + sym.st_value);
+                        resolved = static_cast<uint64_t>(static_cast<int64_t>(symBase) + rAddend);
+                    } else {
+                        uint8_t const symType = static_cast<uint8_t>(sym.st_info & 0xFu);
+                        if (rType == R_AARCH64_JUMP_SLOT || symType == STT_FUNC || symType == STT_GNU_IFUNC) {
+                            uintptr_t const slotVa = extExecBase + 0x100u + static_cast<uintptr_t>(symIdx & 0xFFFFFFu) * 0x10u;
+                            resolved = static_cast<uint64_t>(static_cast<int64_t>(slotVa) + rAddend);
+                        } else {
+                            uintptr_t const slotVa = extDataBase + 0x100u + static_cast<uintptr_t>(symIdx) * 0x100u;
+                            resolved = static_cast<uint64_t>(static_cast<int64_t>(slotVa) + rAddend);
+                        }
+                    }
+                }
+            }
+            std::memcpy(dst, &resolved, sizeof(resolved));
+        }
+    };
+
+    if (relaVaddr != 0 && relasz > 0) {
+        if (auto const* relaBytes = vaddrToPtr(relaVaddr, relasz)) {
+            size_t const nRel = relasz / relaent;
+            for (size_t i = 0; i < nRel; ++i) {
+                Elf64_Rela r{};
+                std::memcpy(&r, relaBytes + i * relaent, sizeof(r));
+                applyRela(r.r_offset, r.r_info, r.r_addend);
+            }
+        }
+    }
+
+    if (jmprelVaddr != 0 && pltrelsz > 0) {
+        if (auto const* jmpBytes = vaddrToPtr(jmprelVaddr, pltrelsz)) {
+            size_t const nRel = pltrelsz / sizeof(Elf64_Rela);
+            for (size_t i = 0; i < nRel; ++i) {
+                Elf64_Rela r{};
+                std::memcpy(&r, jmpBytes + i * sizeof(Elf64_Rela), sizeof(r));
+                applyRela(r.r_offset, r.r_info, r.r_addend);
+            }
+        }
+    }
+
+    if (relrVaddr != 0 && relrsz > 0) {
+        if (auto const* relrBytes = vaddrToPtr(relrVaddr, relrsz)) {
+            size_t const nRelr = relrsz / relrent;
+            uint64_t     where = 0;
+            for (size_t i = 0; i < nRelr; ++i) {
+                uint64_t entry = 0;
+                std::memcpy(&entry, relrBytes + i * relrent, sizeof(entry));
+                if ((entry & 1ULL) == 0ULL) {
+                    where = entry;
+                    if (uint8_t* dst = vaddrToPtr(where, sizeof(uint64_t))) {
+                        uint64_t val = 0;
+                        std::memcpy(&val, dst, sizeof(val));
+                        val += static_cast<uint64_t>(bias);
+                        std::memcpy(dst, &val, sizeof(val));
+                    }
+                    where += sizeof(uint64_t);
+                } else {
+                    uint64_t const bitmap = entry >> 1;
+                    for (size_t bit = 0; bit < 63u; ++bit) {
+                        if ((bitmap & (1ULL << bit)) != 0ULL) {
+                            if (uint8_t* dst = vaddrToPtr(where + bit * sizeof(uint64_t), sizeof(uint64_t))) {
+                                uint64_t val = 0;
+                                std::memcpy(&val, dst, sizeof(val));
+                                val += static_cast<uint64_t>(bias);
+                                std::memcpy(dst, &val, sizeof(val));
+                            }
+                        }
+                    }
+                    where += 63u * sizeof(uint64_t);
+                }
+            }
+        }
+    }
+
+    if (androidRelaVaddr != 0 && androidRelasz > 4u) {
+        if (auto const* p = vaddrToPtr(androidRelaVaddr, androidRelasz)) {
+            auto const* end = p + androidRelasz;
+            if (std::memcmp(p, "APS2", 4u) == 0) {
+                p += 4u;
+                int64_t numRelocs = 0;
+                int64_t rOffset   = 0;
+                if (readSleb128(p, end, numRelocs) && readSleb128(p, end, rOffset)) {
+                    int64_t rInfo   = 0;
+                    int64_t rAddend = 0;
+                    while (numRelocs > 0 && p < end) {
+                        int64_t groupSize  = 0;
+                        int64_t groupFlags = 0;
+                        if (!readSleb128(p, end, groupSize) || !readSleb128(p, end, groupFlags)) break;
+                        int64_t groupOffsetDelta = 0;
+                        if ((groupFlags & 2) != 0) {
+                            if (!readSleb128(p, end, groupOffsetDelta)) break;
+                        }
+                        if ((groupFlags & 1) != 0) {
+                            if (!readSleb128(p, end, rInfo)) break;
+                        }
+                        if ((groupFlags & 8) != 0) {
+                            if ((groupFlags & 4) != 0) {
+                                int64_t delta = 0;
+                                if (!readSleb128(p, end, delta)) break;
+                                rAddend += delta;
+                            }
+                        } else {
+                            rAddend = 0;
+                        }
+                        for (int64_t i = 0; i < groupSize; ++i) {
+                            if ((groupFlags & 2) != 0) {
+                                rOffset += groupOffsetDelta;
+                            } else {
+                                int64_t delta = 0;
+                                if (!readSleb128(p, end, delta)) break;
+                                rOffset += delta;
+                            }
+                            if ((groupFlags & 1) == 0) {
+                                if (!readSleb128(p, end, rInfo)) break;
+                            }
+                            if ((groupFlags & 8) != 0 && (groupFlags & 4) == 0) {
+                                int64_t delta = 0;
+                                if (!readSleb128(p, end, delta)) break;
+                                rAddend += delta;
+                            }
+                            applyRela(static_cast<uint64_t>(rOffset), static_cast<uint64_t>(rInfo), rAddend);
+                        }
+                        numRelocs -= groupSize;
+                    }
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+#endif // PLAYBACK_OFFLINE_ELF_LOADER
+
+[[nodiscard]] std::string detectMajorLine(AndroidGameAnchors const& a) {
+    // Structural classification using decoded offsets and RTTI vtable slot counts
+    if (a.mcSimTimerOff >= 0xE0 || a.actorStateVectorOff >= 0x228 || a.necSlotCount >= 260 || a.lpSlotCount >= 247) {
+        return "26.6x";
+    }
+    if (a.mcSimTimerOff == 0xD8 || (a.levelSlotCount == 413 && a.necSlotCount == 256)) {
+        return "26.5x";
+    }
+    if (a.mcSimTimerOff == 0xD0 || a.ciOptionsOff == 0xC80 || a.levelSlotCount == 412) {
+        return "26.4x";
+    }
+    if (a.ciOptionsOff == 0xB98 || (a.levelSlotCount == 410 && a.necSlotCount == 254)) {
+        return "26.3x";
+    }
+    if (a.ciOptionsOff == 0xB68 || (a.levelSlotCount == 409 && a.necSlotCount == 251)) {
+        return "26.2x";
+    }
+    if (a.ciOptionsOff == 0xB38 || (a.levelSlotCount == 408 && a.necSlotCount == 249)) {
+        return "26.1x";
+    }
+
+    // Build-ID fallback for stripped/unexpected layouts
+    struct BuildIdLine {
+        char const* buildId;
+        char const* line;
+    };
+    static constexpr std::array<BuildIdLine, 13> kKnownBuildIds = {{
+        {"cccca5f512a0a69180ed81dff2670da26a82270a", "26.1x"},
+        {"f07e2092cb79a8d008764bd7ecc1a70dbd3c53a1", "26.1x"},
+        {"f34ca70640599fb4e638e664911eb40e97511978", "26.2x"},
+        {"f63cd9d5270c274bb9422f050a3677ccdeb8b8b5", "26.2x"},
+        {"2dd6f453b4cfadea91a35e498a1055601a22850a", "26.3x"},
+        {"2e318db12824cadb2618754ab7c82fa96fb30659", "26.3x"},
+        {"5893edc8d56c93cbdb50e0f9436320236b78c89d", "26.4x"},
+        {"868e275cb295e9a275bb29d2258edc2f7dc48761", "26.4x"},
+        {"afa62bd3385161f1facfe36aad58ac63998f46d2", "26.5x"},
+        {"56de9eed077631e03a31f4f58eb2f0e00071d335", "26.5x"},
+        {"eb291b883dfdfaff70c4999c2eabd61885ae3e15", "26.6x"},
+        {"c60fa32908019eecae39ebfe7bac5755dc35cde2", "26.6x"},
+        {"e96ddd68541814923c35460f8b99f27a66c51232", "26.6x"},
+    }};
+    for (auto const& entry : kKnownBuildIds) {
+        if (a.buildIdHex == entry.buildId) {
+            return entry.line;
+        }
+    }
+    return "unknown";
+}
+
+[[nodiscard]] std::string jsonEscape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (char ch : s) {
+        switch (ch) {
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] std::string formatRvaHex(uintptr_t va, uintptr_t bias) {
+    if (va == 0 || va < bias) return "null";
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "\"0x%llx\"", static_cast<unsigned long long>(va - bias));
+    return std::string(buf);
+}
+
+[[nodiscard]] std::string formatSignedHex(int32_t val) {
+    if (val < 0) return "null";
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "\"0x%x\"", static_cast<unsigned int>(val));
+    return std::string(buf);
+}
+
+// -----------------------------------------------------------------------------
+// Anchor Resolution Pipeline
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] AndroidGameAnchors resolveFromRuntimeImage(RuntimeImage& img) {
+    auto const         t0 = std::chrono::steady_clock::now();
+    AndroidGameAnchors out;
+
+    if (!img.found) {
+        out.errors.push_back("libminecraftpe.so not loaded");
+        return out;
+    }
+
+    img.parseEhFrameHdr();
+    if (!img.ehStarts.empty() && img.ehStarts.front() >= img.rxMain.start && img.ehStarts.front() < img.rxMain.end) {
+        img.textRange.start = img.ehStarts.front();
+        img.textRange.end   = img.rxMain.end;
+    } else {
+        img.textRange = img.rxMain;
+    }
+    img.buildRelroIndex();
+
+    out.mcpeFound  = true;
+    out.mcpePath   = img.path;
+    out.buildIdHex = img.buildIdHex;
+    out.loadBias   = img.loadBias;
+    out.imageSize  = img.imageSize;
+    out.textStart  = img.textRange.start;
+    out.textEnd    = img.textRange.end;
+
+    auto addErr = [&out](std::string msg) { out.errors.push_back(std::move(msg)); };
+
+    // -------------------------------------------------------------------------
+    // 1. Primary RTTI Vtables
+    // -------------------------------------------------------------------------
+    std::unordered_map<std::string, VtableCandidate> vtables;
+
+    auto resolveRequired = [&](std::string const& key, std::initializer_list<char const*> names, bool required) {
+        auto [matched, cand] = img.resolvePrimaryFromAlternates(names);
+        if (cand) {
+            vtables.emplace(key, std::move(*cand));
+            return matched;
+        }
+        if (required) {
+            addErr("RTTI " + key + ": primary vtable not found");
+        } else {
+            out.notes.push_back("RTTI " + key + ": absent in this build");
+        }
+        return std::string{};
+    };
+
+    resolveRequired("ClientInstance", {"14ClientInstance"}, true);
+    resolveRequired("MinecraftGame", {"13MinecraftGame"}, true);
+    resolveRequired("Minecraft", {"9Minecraft"}, true);
+    resolveRequired("Level", {"5Level"}, true);
+    out.clientLevelRttiClass = resolveRequired("ClientLevel", {"11ClientLevel", "16MultiPlayerLevel"}, true);
+    resolveRequired("Dimension", {"9Dimension"}, true);
+    resolveRequired("LocalPlayer", {"11LocalPlayer"}, true);
+    resolveRequired("Player", {"6Player"}, true);
+    resolveRequired("Actor", {"5Actor"}, true);
+    resolveRequired("SceneStack", {"10SceneStack"}, true);
+    out.optionsRttiClass = resolveRequired("Options", {"14OptionRegistry", "7Options"}, true);
+    resolveRequired("LevelRenderer", {"13LevelRenderer"}, true);
+    resolveRequired("LevelRendererPlayer", {"19LevelRendererPlayer"}, true);
+    resolveRequired("LevelRendererCamera", {"19LevelRendererCamera"}, false);
+    resolveRequired("LoopbackPacketSender", {"20LoopbackPacketSender"}, true);
+    resolveRequired("ReadOnlyBinaryStream", {"20ReadOnlyBinaryStream"}, true);
+    resolveRequired("BinaryStream", {"12BinaryStream"}, true);
+    resolveRequired("NetEventCallback", {"16NetEventCallback"}, true);
+    out.clientNetworkHandlerRttiClass = resolveRequired(
+        "ClientNetworkHandler",
+        {"26LegacyClientNetworkHandler", "22ClientNetworkHandler", "19ClientPacketHandler"},
+        true
+    );
+    resolveRequired("SoundSystemFMOD", {"15SoundSystemFMOD"}, true);
+    resolveRequired("Packet", {"6Packet"}, false);
+    resolveRequired("GuiData", {"7GuiData"}, false);
+
+    // Concrete packets & dispatchers
+    resolveRequired("MovePlayerPacket", {"16MovePlayerPacket"}, true);
+    resolveRequired("StartGamePacket", {"15StartGamePacket"}, true);
+    resolveRequired("LevelChunkPacket", {"16LevelChunkPacket"}, true);
+    resolveRequired("SetTimePacket", {"13SetTimePacket"}, true);
+    resolveRequired("AddActorPacket", {"14AddActorPacket"}, false);
+    resolveRequired("AddPlayerPacket", {"15AddPlayerPacket"}, false);
+    resolveRequired("PlayerAuthInputPacket", {"21PlayerAuthInputPacket"}, false);
+
+    resolveRequired("Dispatcher_MovePlayerPacket", {"31PacketHandlerDispatcherInstanceI16MovePlayerPacketLb0EE"}, true);
+    resolveRequired("Dispatcher_StartGamePacket", {"31PacketHandlerDispatcherInstanceI15StartGamePacketLb0EE"}, true);
+    resolveRequired(
+        "Dispatcher_LevelChunkPacket",
+        {"31PacketHandlerDispatcherInstanceI16LevelChunkPacketLb1EE", "31PacketHandlerDispatcherInstanceI16LevelChunkPacketLb0EE"},
+        true
+    );
+    resolveRequired("Dispatcher_SetTimePacket", {"31PacketHandlerDispatcherInstanceI13SetTimePacketLb0EE"}, true);
+    resolveRequired("Dispatcher_AddActorPacket", {"31PacketHandlerDispatcherInstanceI14AddActorPacketLb0EE"}, true);
+    resolveRequired("Dispatcher_AddPlayerPacket", {"31PacketHandlerDispatcherInstanceI15AddPlayerPacketLb0EE"}, true);
+    resolveRequired(
+        "Dispatcher_PlayerAuthInputPacket",
+        {"31PacketHandlerDispatcherInstanceI21PlayerAuthInputPacketLb0EE"},
+        false
+    );
+
+    auto assignVt = [&](char const* key, uintptr_t& vtField, int* countField = nullptr) {
+        auto it = vtables.find(key);
+        if (it != vtables.end()) {
+            vtField = it->second.vtable;
+            if (countField) *countField = static_cast<int>(it->second.slots.size());
+        }
+    };
+
+    assignVt("ClientInstance", out.vtableClientInstance, &out.ciSlotCount);
+    assignVt("MinecraftGame", out.vtableMinecraftGame, &out.mgSlotCount);
+    assignVt("Minecraft", out.vtableMinecraft, &out.mcSlotCount);
+    assignVt("Level", out.vtableLevel, &out.levelSlotCount);
+    assignVt("ClientLevel", out.vtableMultiPlayerLevel, &out.clientLevelSlotCount);
+    assignVt("Dimension", out.vtableDimension, &out.dimensionSlotCount);
+    assignVt("LocalPlayer", out.vtableLocalPlayer, &out.lpSlotCount);
+    assignVt("Player", out.vtablePlayer, &out.playerSlotCount);
+    assignVt("Actor", out.vtableActor, &out.actorSlotCount);
+    assignVt("SceneStack", out.vtableSceneStack, &out.sceneStackSlotCount);
+    assignVt("Options", out.vtableOptions, &out.optionsSlotCount);
+    assignVt("LevelRenderer", out.vtableLevelRenderer, &out.lrSlotCount);
+    assignVt("LevelRendererPlayer", out.vtableLevelRendererPlayer, &out.lrpSlotCount);
+    assignVt("LevelRendererCamera", out.vtableLevelRendererCamera, &out.lrcSlotCount);
+    assignVt("LoopbackPacketSender", out.vtableLoopbackPacketSender, &out.lpsSlotCount);
+    assignVt("ReadOnlyBinaryStream", out.vtableReadOnlyBinaryStream);
+    assignVt("BinaryStream", out.vtableBinaryStream);
+    assignVt("NetEventCallback", out.vtableNetEventCallback, &out.necSlotCount);
+    assignVt("ClientNetworkHandler", out.vtableClientNetworkHandler, &out.cnhSlotCount);
+    assignVt("SoundSystemFMOD", out.vtableSoundSystemFMOD, &out.ssfSlotCount);
+    assignVt("Packet", out.vtablePacket);
+    assignVt("GuiData", out.vtableGuiData);
+
+    static std::vector<uintptr_t> const kEmptySlots;
+    auto getSlots = [&](char const* key) -> std::vector<uintptr_t> const& {
+        auto it = vtables.find(key);
+        return (it != vtables.end()) ? it->second.slots : kEmptySlots;
+    };
+
+    auto const& ciSlots   = getSlots("ClientInstance");
+    auto const& mcSlots   = getSlots("Minecraft");
+    auto const& lvSlots   = getSlots("Level");
+    auto const& clvSlots  = getSlots("ClientLevel");
+    auto const& acSlots   = getSlots("Actor");
+    auto const& plSlots   = getSlots("Player");
+    auto const& lpSlots   = getSlots("LocalPlayer");
+    auto const& optSlots  = getSlots("Options");
+    auto const& lrpSlots  = getSlots("LevelRendererPlayer");
+    auto const& lrcSlots  = getSlots("LevelRendererCamera");
+    auto const& lpsSlots  = getSlots("LoopbackPacketSender");
+    auto const& cnhSlots  = getSlots("ClientNetworkHandler");
+
+    auto buildFnMap = [&](std::vector<uintptr_t> const& slots) {
+        std::unordered_map<uintptr_t, int> m;
+        m.reserve(slots.size());
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (img.isText(slots[i])) {
+                m.try_emplace(slots[i], static_cast<int>(i));
+            }
+        }
+        return m;
+    };
+
+    auto const ciMap  = buildFnMap(ciSlots);
+    auto const lvMap  = buildFnMap(lvSlots);
+    auto const lrpMap = buildFnMap(lrpSlots);
+    auto const lrcMap = buildFnMap(lrcSlots);
+
+    // -------------------------------------------------------------------------
+    // 2. Collect Lambda RTTIs & Batch ADRP+ADD Xref Scan (1 pass over .text)
+    // -------------------------------------------------------------------------
+    auto collectLambdaVtables = [&](std::string_view sub) {
+        std::vector<uintptr_t> vts;
+        for (auto const& [va, ztsStr] : img.findRodataCstrSubstr(sub, 16u)) {
+            (void)va;
+            for (auto const& cand : img.resolvePrimaryVtable(ztsStr)) {
+                vts.push_back(cand.vtable);
+            }
+        }
+        return vts;
+    };
+
+    auto collectLambdaSlot6 = [&](std::string_view sub) {
+        std::vector<uintptr_t> fns;
+        for (auto const& [va, ztsStr] : img.findRodataCstrSubstr(sub, 16u)) {
+            (void)va;
+            for (auto const& cand : img.resolvePrimaryVtable(ztsStr)) {
+                if (cand.slots.size() > 6u && img.isText(cand.slots[6])) {
+                    fns.push_back(cand.slots[6]);
+                }
+            }
+        }
+        return fns;
+    };
+
+    auto const lvIlgdLamVts    = collectLambdaVtables("ZN5Level15isLeaveGameDone");
+    auto const lpLamSlot6Fns   = collectLambdaSlot6("FP11LocalPlayerv");
+    auto const gevLamSlot6Fns  = collectLambdaSlot6("ZN13MinecraftGame23onGameEventNotification");
+
+    auto const hitsPtr         = img.findRodataCstrExact("textures/ui/pointer");
+    auto const hitsReqLeave    = img.findRodataCstrExact("virtual void ClientInstance::requestLeaveGame(bool, bool)");
+    auto const hitsReqLeaveAsy = img.findRodataCstrExact("requestLeaveGameAsync");
+    auto const hitsPauseScreen = img.findRodataCstrExact("pause_screen");
+    auto const hitsLvTick      = img.findRodataCstrExact("virtual void Level::tick()");
+
+    std::vector<uintptr_t> hitsIgpsRender;
+    hitsIgpsRender = img.findRodataCstrExact("virtual void InGamePlayScreen::_renderLevel(ScreenContext &, const FrameRenderObject &)");
+    if (hitsIgpsRender.empty()) {
+        for (auto const& [va, txt] : img.findRodataCstrSubstr("InGamePlayScreen::_renderLevel(", 5u)) {
+            (void)txt;
+            hitsIgpsRender.push_back(va);
+        }
+    }
+
+    std::vector<uintptr_t> hitsPreRenderUpdate;
+    for (auto const& [va, txt] : img.findRodataCstrSubstr("virtual void LevelRendererPlayer::preRenderUpdate(", 5u)) {
+        (void)txt;
+        hitsPreRenderUpdate.push_back(va);
+    }
+    std::vector<uintptr_t> hitsLrcRender;
+    for (auto const& [va, txt] : img.findRodataCstrSubstr("virtual void LevelRendererCamera::render(", 5u)) {
+        (void)txt;
+        hitsLrcRender.push_back(va);
+    }
+
+    // Also include RELRO profiler-scope indirections for Level::tick, preRenderUpdate, and LRC::render
+    auto collectScopeStructTargets = [&](std::vector<uintptr_t> const& strVas) {
+        std::vector<uintptr_t> extra;
+        for (uintptr_t va : strVas) {
+            for (uintptr_t rr : img.findRelroRefs(va)) {
+                extra.push_back(rr);
+                if (rr >= 8u) extra.push_back(rr - 8u);
+                if (rr >= 16u) extra.push_back(rr - 16u);
+            }
+        }
+        return extra;
+    };
+
+    auto const extraLvTickScope = collectScopeStructTargets(hitsLvTick);
+    auto const extraIgpsScope   = collectScopeStructTargets(hitsIgpsRender);
+    auto const extraPreScope    = collectScopeStructTargets(hitsPreRenderUpdate);
+    auto const extraRenScope    = collectScopeStructTargets(hitsLrcRender);
+
+    // Emplace helpers for MinecraftPackets::createPacket
+    static constexpr std::array<char const*, 4> kEmplaceZts = {
+        "NSt6__ndk120__shared_ptr_emplaceI16MovePlayerPacketNS_9allocatorIS1_EEEE",
+        "NSt6__ndk120__shared_ptr_emplaceI15StartGamePacketNS_9allocatorIS1_EEEE",
+        "NSt6__ndk120__shared_ptr_emplaceI13SetTimePacketNS_9allocatorIS1_EEEE",
+        "NSt6__ndk120__shared_ptr_emplaceI16LevelChunkPacketNS_9allocatorIS1_EEEE",
+    };
+    std::vector<uintptr_t> emplaceVts;
+    for (char const* ez : kEmplaceZts) {
+        auto cands = img.resolvePrimaryVtable(ez);
+        if (cands.size() == 1u) {
+            emplaceVts.push_back(cands[0].vtable);
+        }
+    }
+
+    std::vector<uintptr_t> allXrefTargets;
+    auto appendVec = [&allXrefTargets](std::vector<uintptr_t> const& v) {
+        allXrefTargets.insert(allXrefTargets.end(), v.begin(), v.end());
+    };
+    appendVec(lvIlgdLamVts);
+    appendVec(hitsPtr);
+    appendVec(hitsReqLeave);
+    appendVec(hitsReqLeaveAsy);
+    appendVec(hitsPauseScreen);
+    appendVec(hitsLvTick);
+    appendVec(extraLvTickScope);
+    appendVec(hitsIgpsRender);
+    appendVec(extraIgpsScope);
+    appendVec(hitsPreRenderUpdate);
+    appendVec(extraPreScope);
+    appendVec(hitsLrcRender);
+    appendVec(extraRenScope);
+    appendVec(emplaceVts);
+    if (out.vtableGuiData != 0) allXrefTargets.push_back(out.vtableGuiData);
+
+    auto const xrefMap = img.findAdrpAddXrefsBatch(allXrefTargets, 16u);
+
+    auto collectXrefs = [&xrefMap](std::vector<uintptr_t> const& vas) {
+        std::vector<uintptr_t> pcs;
+        for (uintptr_t va : vas) {
+            auto it = xrefMap.find(va);
+            if (it != xrefMap.end()) {
+                pcs.insert(pcs.end(), it->second.begin(), it->second.end());
+            }
+        }
+        return pcs;
+    };
+
+    auto slotsFromXrefs = [&](std::vector<uintptr_t> const& pcs, std::unordered_map<uintptr_t, int> const& fnToSlot) {
+        std::set<int> slots;
+        for (uintptr_t pc : pcs) {
+            uintptr_t const fst = img.funcBounds(pc).first;
+            auto            it  = fnToSlot.find(fst);
+            if (it != fnToSlot.end()) slots.insert(it->second);
+        }
+        return std::vector<int>(slots.begin(), slots.end());
+    };
+
+    auto xrefsViaStrOrScope = [&](std::vector<uintptr_t> const& strVas, std::vector<uintptr_t> const& scopeVas) {
+        auto pcs = collectXrefs(strVas);
+        if (pcs.empty()) {
+            pcs = collectXrefs(scopeVas);
+        }
+        return pcs;
+    };
+
+    // -------------------------------------------------------------------------
+    // 3. Batch B/BL Caller Scan (1 pass over .text)
+    // -------------------------------------------------------------------------
+    // Collect candidate targets for:
+    // - LevelRendererPlayer::getFov
+    // - GuiData ctors
+    // - MinecraftPackets::createPacket emplace helpers
+    // - Level::tick structural fallback candidates
+    std::vector<uintptr_t> lrTextSlots;
+    for (uintptr_t fn : lrpSlots) {
+        if (img.isText(fn)) lrTextSlots.push_back(fn);
+    }
+    std::sort(lrTextSlots.begin(), lrTextSlots.end());
+    uintptr_t const lrMed = lrTextSlots.empty() ? 0 : lrTextSlots[lrTextSlots.size() / 2u];
+    uintptr_t const lrLo  = (lrMed > 0x80000u) ? (lrMed - 0x80000u) : 0u;
+    uintptr_t const lrHi  = (lrMed > 0) ? (lrMed + 0x80000u) : 0u;
+
+    uintptr_t lrpFovVa = 0;
+    if (lrLo > 0 && lrHi > lrLo && lrLo >= img.textRange.start && lrHi <= img.textRange.end) {
+        std::set<uintptr_t> fovFns;
+        auto const*         insns = reinterpret_cast<uint32_t const*>(lrLo);
+        size_t const        n     = static_cast<size_t>((lrHi - lrLo) / 4u);
+        for (size_t i = 0; i < n; ++i) {
+            if (isMovz70f(insns[i])) {
+                fovFns.insert(img.funcBounds(lrLo + i * 4u).first);
+            }
+        }
+        std::vector<uintptr_t> fovCands;
+        for (uintptr_t f : fovFns) {
+            auto const [sz, fins, cnt] = img.getFuncInsns(f, 24u);
+            (void)sz;
+            size_t const checkN = std::min<size_t>(16u, cnt);
+            for (size_t j = 0; j < checkN; ++j) {
+                if (isTbzW1Bit0(fins[j])) {
+                    fovCands.push_back(f);
+                    break;
+                }
+            }
+        }
+        if (fovCands.size() == 1u) {
+            lrpFovVa        = fovCands[0];
+            out.lrpGetFovVa = lrpFovVa;
+        } else {
+            addErr("LevelRendererPlayer::getFov: expected 1 candidate, got " + std::to_string(fovCands.size()));
+        }
+    }
+
+    std::set<uintptr_t> guiDataCtorFns;
+    if (out.vtableGuiData != 0) {
+        auto it = xrefMap.find(out.vtableGuiData);
+        if (it != xrefMap.end()) {
+            for (uintptr_t pc : it->second) {
+                guiDataCtorFns.insert(img.funcBounds(pc).first);
+            }
+        }
+    }
+
+    std::vector<std::set<uintptr_t>> emplaceHelperSets(emplaceVts.size());
+    for (size_t ei = 0; ei < emplaceVts.size(); ++ei) {
+        auto it = xrefMap.find(emplaceVts[ei]);
+        if (it != xrefMap.end()) {
+            for (uintptr_t pc : it->second) {
+                emplaceHelperSets[ei].insert(img.funcBounds(pc).first);
+            }
+        }
+    }
+
+    // Level::tick structural candidates (computed early so we can check callers in the same batch scan)
+    struct LvTickCand {
+        int       slot   = -1;
+        uintptr_t fn     = 0;
+        size_t    size   = 0;
+        size_t    blrCnt = 0;
+    };
+    std::vector<LvTickCand> lvTickStructCands;
+    if (lvSlots.size() > 150u) {
+        size_t const maxSlot = std::min<size_t>(150u, lvSlots.size());
+        for (size_t i = 95u; i < maxSlot; ++i) {
+            uintptr_t const fn = lvSlots[i];
+            if (!img.isText(fn)) continue;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 256u);
+            if (sz >= 0x200u && sz <= 0x600u) {
+                size_t blrCnt = 0;
+                for (size_t j = 0; j < cnt; ++j) {
+                    auto const br = decBrBlr(insns[j]);
+                    if (br && br->isBlr) ++blrCnt;
+                }
+                if (blrCnt >= 5u) {
+                    lvTickStructCands.push_back(LvTickCand{static_cast<int>(i), fn, sz, blrCnt});
+                }
+            }
+        }
+    }
+
+    std::vector<uintptr_t> branchTargets;
+    if (lrpFovVa != 0) branchTargets.push_back(lrpFovVa);
+    for (uintptr_t f : guiDataCtorFns) branchTargets.push_back(f);
+    for (auto const& s : emplaceHelperSets) {
+        for (uintptr_t f : s) branchTargets.push_back(f);
+    }
+    for (auto const& c : lvTickStructCands) branchTargets.push_back(c.fn);
+
+    auto const branchCallerMap = img.findBranchCallersBatch(branchTargets);
+
+    // -------------------------------------------------------------------------
+    // 4. Core Engine & Lifecycle Anchors
+    // -------------------------------------------------------------------------
+
+    // A1) Minecraft::setSimTimeScale / setSimTimePause / getSimPaused / Timer
+    {
+        std::vector<std::pair<int, uintptr_t>> scaleCands;
+        for (size_t idx = 0; idx < mcSlots.size(); ++idx) {
+            uintptr_t const fn = mcSlots[idx];
+            if (!img.isText(fn)) continue;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 40u);
+            (void)sz;
+            for (size_t j = 0; j < cnt; ++j) {
+                auto const rd = isFmovS1_0(insns[j]);
+                if (rd && *rd == 1) {
+                    scaleCands.emplace_back(static_cast<int>(idx), fn);
+                    break;
+                }
+            }
+        }
+        if (scaleCands.size() != 1u || scaleCands[0].first <= 0
+            || static_cast<size_t>(scaleCands[0].first + 1) >= mcSlots.size()) {
+            addErr("Minecraft::setSimTimeScale: expected 1 valid candidate, got " + std::to_string(scaleCands.size()));
+        } else {
+            int const       sScale  = scaleCands[0].first;
+            uintptr_t const fnScale = scaleCands[0].second;
+            out.mcSetSimTimeScaleSlot = sScale;
+            out.mcSetSimTimeScaleVa   = fnScale;
+            out.mcSetSimTimePauseSlot = sScale - 1;
+            out.mcSetSimTimePauseVa   = mcSlots[static_cast<size_t>(sScale - 1)];
+            out.mcGetSimPausedSlot    = sScale + 1;
+            out.mcGetSimPausedVa      = mcSlots[static_cast<size_t>(sScale + 1)];
+
+            auto const [szScale, insnsScale, cntScale] = img.getFuncInsns(fnScale, 40u);
+            int     simTimerReg = -1;
+            int32_t simTimerOff = -1;
+            for (size_t j = 0; j < cntScale; ++j) {
+                auto const dl = decLdrXUimm(insnsScale[j]);
+                if (dl && dl->rn == 0) {
+                    simTimerReg = dl->rt;
+                    simTimerOff = dl->off;
+                    break;
+                }
+            }
+            if (simTimerOff >= 0) {
+                out.mcSimTimerOff = simTimerOff;
+            } else {
+                addErr("Minecraft::mSimTimer: not found in setSimTimeScale");
+            }
+
+            std::vector<uintptr_t> blTargets;
+            std::vector<uintptr_t> bExtTargets;
+            for (size_t j = 0; j < cntScale; ++j) {
+                auto const br = decBBl(insnsScale[j], fnScale + j * 4u);
+                if (!br) continue;
+                if (br->isBl) {
+                    blTargets.push_back(br->target);
+                } else if (!(br->target >= fnScale && br->target < fnScale + szScale)) {
+                    bExtTargets.push_back(br->target);
+                }
+            }
+
+            if (blTargets.size() == 1u && bExtTargets.size() == 1u) {
+                out.timerInlined        = false;
+                out.timerGetTimeScaleVa = blTargets[0];
+                out.timerSetTimeScaleVa = bExtTargets[0];
+
+                int32_t getOff = -1;
+                auto const [gIns, gCnt] = img.getInsns(out.timerGetTimeScaleVa, 4u);
+                if (gCnt >= 2u && gIns[1] == kInsnRet) {
+                    if (auto const dl = decLdrSUimm(gIns[0]); dl && dl->rt == 0 && dl->rn == 0) {
+                        getOff = dl->off;
+                    }
+                }
+                int32_t setOff = -1;
+                auto const [sSz, sIns, sCnt] = img.getFuncInsns(out.timerSetTimeScaleVa, 20u);
+                (void)sSz;
+                for (size_t j = 0; j < sCnt; ++j) {
+                    if (auto const ds = decStrSUimm(sIns[j]); ds && ds->rn == 0) {
+                        setOff = ds->off;
+                    }
+                }
+                if (getOff >= 0 && getOff == setOff) {
+                    out.timerTimeScaleOff = getOff;
+                } else {
+                    addErr("Timer::mTimeScale mismatch between getTimeScale and setTimeScale");
+                }
+            } else if (blTargets.empty() && bExtTargets.empty() && simTimerReg >= 0) {
+                out.timerInlined = true;
+                std::set<int32_t> ldrOffs;
+                std::set<int32_t> strOffs;
+                for (size_t j = 0; j < cntScale; ++j) {
+                    if (auto const dl = decLdrSUimm(insnsScale[j]); dl && dl->rn == simTimerReg) {
+                        ldrOffs.insert(dl->off);
+                    }
+                    if (auto const ds = decStrSUimm(insnsScale[j]); ds && ds->rn == simTimerReg) {
+                        strOffs.insert(ds->off);
+                    }
+                }
+                std::vector<int32_t> both;
+                for (int32_t off : ldrOffs) {
+                    if (strOffs.count(off) != 0) both.push_back(off);
+                }
+                if (both.size() == 1u) {
+                    out.timerTimeScaleOff = both[0];
+                } else {
+                    addErr("Timer::mTimeScale (inlined): expected 1 shared offset");
+                }
+            } else {
+                addErr("Timer::getTimeScale: unexpected branch layout in setSimTimeScale");
+            }
+
+            // Timer::mTicksPerSecond via setSimTimePause
+            auto const [pSz, pIns, pCnt] = img.getFuncInsns(out.mcSetSimTimePauseVa, 80u);
+            (void)pSz;
+            std::vector<uintptr_t> pauseBls;
+            for (size_t j = 0; j < pCnt; ++j) {
+                auto const br = decBBl(pIns[j], out.mcSetSimTimePauseVa + j * 4u);
+                if (br && br->isBl) pauseBls.push_back(br->target);
+            }
+            uint32_t const* scanPtr = pIns;
+            size_t          scanCnt = pCnt;
+            if (!out.timerInlined && pauseBls.size() >= 2u) {
+                auto const [tSz, tIns, tCnt] = img.getFuncInsns(pauseBls[1], 40u);
+                (void)tSz;
+                if (tIns && tCnt > 0) {
+                    scanPtr = tIns;
+                    scanCnt = tCnt;
+                }
+            }
+            for (size_t j = 0; j < scanCnt; ++j) {
+                auto const dl = decLdrSUimm(scanPtr[j]);
+                if (!dl) continue;
+                size_t const kEnd = std::min(scanCnt, j + 6u);
+                bool         hasFdiv = false;
+                for (size_t k = j + 1u; k < kEnd; ++k) {
+                    if (isFdivS(scanPtr[k])) {
+                        hasFdiv = true;
+                        break;
+                    }
+                }
+                if (hasFdiv) {
+                    out.timerTicksPerSecondOff = dl->off;
+                    break;
+                }
+            }
+        }
+    }
+
+    // A2) ClientInstance::requestLeaveGame & requestLeaveGameAsync
+    {
+        auto const rlSlots = slotsFromXrefs(collectXrefs(hitsReqLeave), ciMap);
+        if (rlSlots.size() == 1u) {
+            out.ciRequestLeaveGameSlot = rlSlots[0];
+            out.ciRequestLeaveGameVa   = ciSlots[static_cast<size_t>(rlSlots[0])];
+        } else {
+            addErr("CI::requestLeaveGame: expected 1 slot, got " + std::to_string(rlSlots.size()));
+        }
+
+        auto const rlaSlots = slotsFromXrefs(collectXrefs(hitsReqLeaveAsy), ciMap);
+        if (rlaSlots.size() == 1u) {
+            out.ciRequestLeaveGameAsyncSlot = rlaSlots[0];
+            out.ciRequestLeaveGameAsyncVa   = ciSlots[static_cast<size_t>(rlaSlots[0])];
+        } else {
+            addErr("CI::requestLeaveGameAsync: expected 1 slot, got " + std::to_string(rlaSlots.size()));
+        }
+    }
+
+    // A3) Level::isLeaveGameDone -> CI::isLeaveGameDone + CI::mMinecraft_off
+    {
+        auto const lvIlgdSlots = slotsFromXrefs(collectXrefs(lvIlgdLamVts), lvMap);
+        if (lvIlgdSlots.size() == 1u) {
+            out.levelIsLeaveGameDoneSlot = lvIlgdSlots[0];
+            int32_t const lvIlgdVoff     = lvIlgdSlots[0] * 8;
+
+            auto dispatchesLevelIlgd = [&](auto& self, uintptr_t fnVa, int depth) -> bool {
+                auto const [sz, insns, cnt] = img.getFuncInsns(fnVa, 24u);
+                if (!insns || sz > 0x50u) return false;
+                bool                   hasVcall = false;
+                bool                   hasRet1  = false;
+                std::vector<uintptr_t> tailB;
+                for (size_t j = 0; j < cnt; ++j) {
+                    uint32_t const w = insns[j];
+                    if (auto const dl = decLdrXUimm(w); dl && dl->off == lvIlgdVoff && j + 1u < cnt) {
+                        auto const br = decBrBlr(insns[j + 1u]);
+                        if (br && !br->isBlr && br->rn == dl->rt) hasVcall = true;
+                    }
+                    if (w == kInsnMovW0_1 && j + 1u < cnt && insns[j + 1u] == kInsnRet) {
+                        hasRet1 = true;
+                    }
+                    if (auto const brDir = decBBl(w, fnVa + j * 4u);
+                        brDir && !brDir->isBl && !(brDir->target >= fnVa && brDir->target < fnVa + sz)) {
+                        tailB.push_back(brDir->target);
+                    }
+                }
+                if (hasVcall && hasRet1) return true;
+                if (depth > 0 && hasRet1) {
+                    for (uintptr_t t : tailB) {
+                        if (img.isText(t) && self(self, t, depth - 1)) return true;
+                    }
+                }
+                return false;
+            };
+
+            struct IlgdCand {
+                int       slot  = -1;
+                uintptr_t fn    = 0;
+                int32_t   mcOff = -1;
+            };
+            std::vector<IlgdCand> cands;
+            for (size_t idx = 0; idx < ciSlots.size(); ++idx) {
+                uintptr_t const fn = ciSlots[idx];
+                if (!img.isText(fn)) continue;
+                auto const [sz, insns, cnt] = img.getFuncInsns(fn, 24u);
+                if (!insns || cnt < 2u) continue;
+                auto const d0 = decLdrXUimm(insns[0]);
+                if (!d0 || d0->rn != 0) continue;
+                if (sz == 8u && d0->rt == 0) {
+                    auto const br = decBBl(insns[1], fn + 4u);
+                    if (br && !br->isBl && dispatchesLevelIlgd(dispatchesLevelIlgd, br->target, 1)) {
+                        cands.push_back({static_cast<int>(idx), fn, d0->off});
+                    }
+                } else if (sz <= 0x50u && dispatchesLevelIlgd(dispatchesLevelIlgd, fn, 0)) {
+                    cands.push_back({static_cast<int>(idx), fn, d0->off});
+                }
+            }
+            if (cands.size() == 1u) {
+                out.ciIsLeaveGameDoneSlot = cands[0].slot;
+                out.ciIsLeaveGameDoneVa   = cands[0].fn;
+                out.ciMinecraftOff        = cands[0].mcOff;
+            } else {
+                addErr("CI::isLeaveGameDone: expected 1 candidate, got " + std::to_string(cands.size()));
+            }
+        } else {
+            addErr("Level::isLeaveGameDone: expected 1 slot, got " + std::to_string(lvIlgdSlots.size()));
+        }
+    }
+
+    // A4) ClientInstance::update & Minecraft::update
+    {
+        auto const updSlots = slotsFromXrefs(collectXrefs(hitsPtr), ciMap);
+        if (updSlots.size() == 1u) {
+            out.ciUpdateSlot = updSlots[0];
+            out.ciUpdateVa   = ciSlots[static_cast<size_t>(updSlots[0])];
+
+            if (out.ciMinecraftOff >= 0 && !mcSlots.empty()) {
+                uintptr_t mcMin = UINTPTR_MAX;
+                uintptr_t mcMax = 0;
+                for (uintptr_t fn : mcSlots) {
+                    if (img.isText(fn)) {
+                        if (fn < mcMin) mcMin = fn;
+                        if (fn > mcMax) mcMax = fn;
+                    }
+                }
+                if (mcMin <= mcMax) {
+                    uintptr_t const mcLo = (mcMin > 0x20000u) ? (mcMin - 0x20000u) : 0u;
+                    uintptr_t const mcHi = mcMax + 0x20000u;
+                    auto const [uSz, uIns, uCnt] = img.getFuncInsns(out.ciUpdateVa, 2048u);
+                    (void)uSz;
+                    std::set<uintptr_t> mcUpdCands;
+                    for (size_t j = 0; j < uCnt; ++j) {
+                        auto const br = decBBl(uIns[j], out.ciUpdateVa + j * 4u);
+                        if (!br || !br->isBl || br->target < mcLo || br->target > mcHi) continue;
+                        size_t const kStart = (j >= 4u) ? (j - 4u) : 0u;
+                        bool         loadsMc = false;
+                        for (size_t k = kStart; k < j; ++k) {
+                            auto const dl = decLdrXUimm(uIns[k]);
+                            if (dl && dl->rt == 0 && dl->off == out.ciMinecraftOff) {
+                                loadsMc = true;
+                                break;
+                            }
+                        }
+                        if (loadsMc) {
+                            auto const [tst, ten] = img.funcBounds(br->target);
+                            if (ten > tst && (ten - tst) >= 0x400u) {
+                                mcUpdCands.insert(br->target);
+                            }
+                        }
+                    }
+                    if (mcUpdCands.size() == 1u) {
+                        out.mcUpdateVa = *mcUpdCands.begin();
+                    } else {
+                        addErr("Minecraft::update: expected 1 candidate, got " + std::to_string(mcUpdCands.size()));
+                    }
+                }
+            }
+        } else {
+            addErr("CI::update: expected 1 slot, got " + std::to_string(updSlots.size()));
+        }
+    }
+
+    // A5) ClientInstance::getLocalPlayer (via FP11LocalPlayerv lambda operator())
+    {
+        std::set<int> glpSlots;
+        for (uintptr_t fn6 : lpLamSlot6Fns) {
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn6, 128u);
+            if (!insns || sz > 0x200u) continue;
+            for (size_t j = 0; j + 1u < cnt; ++j) {
+                auto const dl = decLdrXUimm(insns[j]);
+                if (!dl || dl->off < 0x80 || (dl->off % 8) != 0) continue;
+                auto const br = decBrBlr(insns[j + 1u]);
+                if (br && br->isBlr && br->rn == dl->rt) {
+                    int const slot = dl->off / 8;
+                    if (slot < static_cast<int>(ciSlots.size())) {
+                        glpSlots.insert(slot);
+                    }
+                }
+            }
+        }
+        if (glpSlots.size() == 1u) {
+            out.ciGetLocalPlayerSlot = *glpSlots.begin();
+            out.ciGetLocalPlayerVa   = ciSlots[static_cast<size_t>(out.ciGetLocalPlayerSlot)];
+        } else {
+            addErr("CI::getLocalPlayer: expected 1 slot, got " + std::to_string(glpSlots.size()));
+        }
+    }
+
+    // A6) ClientInstance::mMinecraftGame_off & getMinecraftGame
+    {
+        std::unordered_map<int32_t, int> fwdCounts;
+        for (uintptr_t fn : ciSlots) {
+            if (!img.isText(fn)) continue;
+            auto const [ins4, cnt4] = img.getInsns(fn, 4u);
+            if (cnt4 != 4u) continue;
+            auto const d0 = decLdrXUimm(ins4[0]);
+            auto const d1 = decLdrXUimm(ins4[1]);
+            auto const d2 = decLdrXUimm(ins4[2]);
+            auto const b3 = decBrBlr(ins4[3]);
+            if (d0 && d0->rt == 0 && d0->rn == 0 && d1 && d1->rn == 0 && d1->off == 0
+                && d2 && b3 && !b3->isBlr && b3->rn == d2->rt) {
+                fwdCounts[d0->off] += 1;
+            }
+        }
+        int32_t bestOff   = -1;
+        int     bestCount = 0;
+        for (auto const& [off, cnt] : fwdCounts) {
+            if (cnt > bestCount) {
+                bestCount = cnt;
+                bestOff   = off;
+            }
+        }
+        if (bestOff >= 0 && bestCount >= 10) {
+            out.ciMinecraftGameOff = bestOff;
+            for (size_t idx = 0; idx < ciSlots.size(); ++idx) {
+                uintptr_t const fn = ciSlots[idx];
+                if (!img.isText(fn)) continue;
+                auto const [ins2, cnt2] = img.getInsns(fn, 2u);
+                if (cnt2 == 2u && ins2[1] == kInsnRet) {
+                    auto const d0 = decLdrXUimm(ins2[0]);
+                    if (d0 && d0->rt == 0 && d0->rn == 0 && d0->off == bestOff) {
+                        out.ciGetMinecraftGameSlot = static_cast<int>(idx);
+                        out.ciGetMinecraftGameVa   = fn;
+                        break;
+                    }
+                }
+            }
+            if (out.ciGetMinecraftGameSlot < 0) {
+                addErr("CI::getMinecraftGame: no 2-insn getter for mMinecraftGame_off");
+            }
+        } else {
+            addErr("CI::mMinecraftGame_off: insufficient forwarders");
+        }
+    }
+
+    // A7) ClientInstance::getLevel (forwarder pair or inlined via hasLevel)
+    if (out.ciMinecraftOff >= 0) {
+        struct FwdPair {
+            int       s0  = -1;
+            int       s1  = -1;
+            uintptr_t fn0 = 0;
+            uintptr_t fn1 = 0;
+            uintptr_t tgt = 0;
+        };
+        std::vector<FwdPair> fwdPairs;
+        for (size_t idx = 0; idx + 1u < ciSlots.size(); ++idx) {
+            uintptr_t const fn0 = ciSlots[idx];
+            uintptr_t const fn1 = ciSlots[idx + 1u];
+            if (!img.isText(fn0) || !img.isText(fn1)) continue;
+            auto const [sz0, ins0, cnt0] = img.getFuncInsns(fn0, 4u);
+            auto const [sz1, ins1, cnt1] = img.getFuncInsns(fn1, 4u);
+            if (sz0 == 8u && sz1 == 8u && cnt0 >= 2u && cnt1 >= 2u) {
+                auto const d0 = decLdrXUimm(ins0[0]);
+                auto const b0 = decBBl(ins0[1], fn0 + 4u);
+                auto const d1 = decLdrXUimm(ins1[0]);
+                auto const b1 = decBBl(ins1[1], fn1 + 4u);
+                if (d0 && d0->rt == 0 && d0->rn == 0 && d0->off == out.ciMinecraftOff
+                    && d1 && d1->rt == 0 && d1->rn == 0 && d1->off == out.ciMinecraftOff
+                    && b0 && !b0->isBl && b1 && !b1->isBl && b0->target == b1->target) {
+                    fwdPairs.push_back({static_cast<int>(idx), static_cast<int>(idx + 1u), fn0, fn1, b0->target});
+                }
+            }
+        }
+        if (fwdPairs.size() == 1u) {
+            out.ciGetLevelSlot      = fwdPairs[0].s0;
+            out.ciGetLevelConstSlot = fwdPairs[0].s1;
+            out.ciGetLevelVa        = fwdPairs[0].fn0;
+            out.ciGetLevelConstVa   = fwdPairs[0].fn1;
+            out.mcGetLevelVa        = fwdPairs[0].tgt;
+        } else {
+            std::set<std::pair<int, int32_t>> inlinedCands;
+            for (size_t idx = 0; idx < ciSlots.size(); ++idx) {
+                uintptr_t const fn = ciSlots[idx];
+                if (!img.isText(fn)) continue;
+                auto const [sz, insns, cnt] = img.getFuncInsns(fn, 12u);
+                if (!insns || sz > 0x30u) continue;
+                bool hasCmp0  = false;
+                bool hasCset1 = false;
+                for (size_t j = 0; j < cnt; ++j) {
+                    if (insns[j] == kInsnCmpX0_0) hasCmp0 = true;
+                    if (insns[j] == kInsnCsetW0Ne) hasCset1 = true;
+                }
+                if (!hasCmp0 || !hasCset1) continue;
+                for (size_t j = 0; j + 1u < cnt; ++j) {
+                    auto const dl = decLdrXUimm(insns[j]);
+                    if (!dl || dl->off < 0x400 || (dl->off % 8) != 0) continue;
+                    auto const br = decBrBlr(insns[j + 1u]);
+                    if (!br || !br->isBlr || br->rn != dl->rt) continue;
+                    int const tgtSlot = dl->off / 8;
+                    if (tgtSlot >= 0 && static_cast<size_t>(tgtSlot) < ciSlots.size() && img.isText(ciSlots[tgtSlot])) {
+                        auto const [tins, tcnt] = img.getInsns(ciSlots[tgtSlot], 2u);
+                        if (tcnt == 2u) {
+                            auto const td0 = decLdrXUimm(tins[0]);
+                            auto const td1 = decLdrXUimm(tins[1]);
+                            if (td0 && td0->rn == 0 && td0->off == out.ciMinecraftOff
+                                && td1 && td1->rn == td0->rt) {
+                                inlinedCands.emplace(tgtSlot, td1->off);
+                            }
+                        }
+                    }
+                }
+            }
+            if (inlinedCands.size() == 1u) {
+                auto const [sGl, lvOff] = *inlinedCands.begin();
+                out.ciGetLevelSlot = sGl;
+                out.ciGetLevelVa   = ciSlots[static_cast<size_t>(sGl)];
+                out.mcLevelOff     = lvOff;
+            } else {
+                addErr("CI::getLevel: expected 1 forwarder or inlined getter");
+            }
+        }
+    }
+
+    // A8) ClientInstance::getGuiData (best-effort when GuiData RTTI is present)
+    if (!guiDataCtorFns.empty()) {
+        int32_t guiOff = -1;
+        for (uintptr_t f : guiDataCtorFns) {
+            auto it = branchCallerMap.find(f);
+            if (it == branchCallerMap.end()) continue;
+            for (auto const& hit : it->second) {
+                if (!hit.isBl) continue;
+                uintptr_t const fst = img.funcBounds(hit.pc).first;
+                if (ciMap.find(fst) == ciMap.end()) continue;
+                auto const [after, aCnt] = img.getInsns(hit.pc + 4u, 4u);
+                for (size_t j = 0; j < aCnt; ++j) {
+                    auto const ds = decStrXUimm(after[j]);
+                    if (ds && ds->off >= 0x100) {
+                        guiOff = ds->off;
+                        break;
+                    }
+                }
+                if (guiOff >= 0) break;
+            }
+            if (guiOff >= 0) break;
+        }
+        if (guiOff >= 0) {
+            out.ciGuiDataOff = guiOff;
+            for (size_t idx = 0; idx < ciSlots.size(); ++idx) {
+                uintptr_t const fn = ciSlots[idx];
+                if (!img.isText(fn)) continue;
+                auto const [sz, insns, cnt] = img.getFuncInsns(fn, 28u);
+                if (!insns || sz > 0x80u) continue;
+                size_t const checkN = std::min<size_t>(8u, cnt);
+                for (size_t j = 0; j < checkN; ++j) {
+                    auto const dl = decLdrXUimm(insns[j]);
+                    if (dl && dl->rn == 0 && dl->off == guiOff) {
+                        out.ciGetGuiDataSlot = static_cast<int>(idx);
+                        out.ciGetGuiDataVa   = fn;
+                        break;
+                    }
+                }
+                if (out.ciGetGuiDataSlot >= 0) break;
+            }
+        }
+    }
+
+    // A9) ClientInstance::setCameraEntity / getCameraEntity / setCameraTargetEntity / getCameraTargetEntity
+    {
+        struct CamEntCand {
+            int     idx    = -1;
+            int32_t offCam = -1;
+            int32_t offTgt = -1;
+        };
+        std::vector<CamEntCand> cands;
+        for (size_t idx = 0; idx + 3u < ciSlots.size(); ++idx) {
+            uintptr_t const f0 = ciSlots[idx];
+            uintptr_t const f1 = ciSlots[idx + 1u];
+            uintptr_t const f2 = ciSlots[idx + 2u];
+            uintptr_t const f3 = ciSlots[idx + 3u];
+            if (!img.isText(f0) || !img.isText(f1) || !img.isText(f2) || !img.isText(f3)) continue;
+            auto const [i0, c0] = img.getInsns(f0, 2u);
+            auto const [i1, c1] = img.getInsns(f1, 2u);
+            auto const [i2, c2] = img.getInsns(f2, 2u);
+            auto const [i3, c3] = img.getInsns(f3, 2u);
+            if (c0 != 2u || c1 != 2u || c2 != 2u || c3 != 2u) continue;
+            if (i0[1] != kInsnRet || i1[1] != kInsnRet || i2[1] != kInsnRet || i3[1] != kInsnRet) continue;
+            auto const s0 = decStrXUimm(i0[0]);
+            auto const g0 = decLdrXUimm(i1[0]);
+            auto const s1 = decStrXUimm(i2[0]);
+            auto const g1 = decLdrXUimm(i3[0]);
+            if (s0 && g0 && s1 && g1
+                && s0->rt == 1 && s0->rn == 0 && g0->rt == 0 && g0->rn == 0 && g0->off == s0->off
+                && s1->rt == 1 && s1->rn == 0 && g1->rt == 0 && g1->rn == 0 && g1->off == s1->off
+                && s1->off > s0->off && (s1->off - s0->off) <= 0x40) {
+                cands.push_back({static_cast<int>(idx), s0->off, s1->off});
+            }
+        }
+        if (cands.size() == 1u) {
+            int const idx = cands[0].idx;
+            out.ciSetCameraEntitySlot       = idx;
+            out.ciSetCameraEntityVa         = ciSlots[static_cast<size_t>(idx)];
+            out.ciGetCameraEntitySlot       = idx + 1;
+            out.ciGetCameraEntityVa         = ciSlots[static_cast<size_t>(idx + 1)];
+            out.ciCameraEntityOff           = cands[0].offCam;
+            out.ciSetCameraTargetEntitySlot = idx + 2;
+            out.ciSetCameraTargetEntityVa   = ciSlots[static_cast<size_t>(idx + 2)];
+            out.ciGetCameraTargetEntitySlot = idx + 3;
+            out.ciGetCameraTargetEntityVa   = ciSlots[static_cast<size_t>(idx + 3)];
+            out.ciCameraTargetEntityOff     = cands[0].offTgt;
+        } else {
+            addErr("CI::getCameraEntity: expected 1 adjacent setter/getter pair, got " + std::to_string(cands.size()));
+        }
+    }
+
+    // A10) ClientInstance::getLevelRenderer & ClientInstance::getOptions & LevelRenderer::renderLevel
+    uintptr_t igpsRenderLevelVa = 0;
+    {
+        std::set<uintptr_t> igpsFns;
+        for (uintptr_t pc : xrefsViaStrOrScope(hitsIgpsRender, extraIgpsScope)) {
+            igpsFns.insert(img.funcBounds(pc).first);
+        }
+        if (igpsFns.size() == 1u) {
+            igpsRenderLevelVa = *igpsFns.begin();
+        }
+    }
+
+    {
+        struct GlrCand {
+            int       slot          = -1;
+            uintptr_t fn            = 0;
+            int32_t   lrOff         = -1;
+            uintptr_t lrGetLrpVa    = 0;
+            int32_t   inlinedLrpOff = -1;
+        };
+        std::vector<GlrCand> glrCands;
+        for (size_t idx = 0; idx + 1u < ciSlots.size(); ++idx) {
+            uintptr_t const fn0 = ciSlots[idx];
+            uintptr_t const fn1 = ciSlots[idx + 1u];
+            if (!img.isText(fn0) || !img.isText(fn1)) continue;
+            auto const [ins2, cnt2] = img.getInsns(fn0, 2u);
+            if (cnt2 != 2u || ins2[1] != kInsnRet) continue;
+            auto const d0 = decLdrXUimm(ins2[0]);
+            if (!d0 || d0->rt != 0 || d0->rn != 0) continue;
+
+            auto const [szNext, insNext, cntNext] = img.getFuncInsns(fn1, 10u);
+            if (!insNext) continue;
+            bool usesOff = false;
+            size_t const checkN = std::min<size_t>(6u, cntNext);
+            for (size_t j = 0; j < checkN; ++j) {
+                if (auto const dl = decLdrXUimm(insNext[j]); dl && dl->rn == 0 && dl->off == d0->off) {
+                    usesOff = true;
+                    break;
+                }
+            }
+            if (!usesOff) continue;
+
+            bool      callsLr       = false;
+            uintptr_t lrGetLrpVa    = 0;
+            int32_t   inlinedLrpOff = -1;
+            if (lrLo > 0 && lrHi > lrLo) {
+                for (size_t j = 0; j < cntNext; ++j) {
+                    auto const br = decBBl(insNext[j], fn1 + j * 4u);
+                    if (br && br->target >= lrLo && br->target <= lrHi) {
+                        callsLr = true;
+                        if (br->isBl && lrGetLrpVa == 0) {
+                            lrGetLrpVa = br->target;
+                        }
+                    }
+                }
+            }
+            if (!callsLr && szNext == 0x10u && cntNext == 4u && insNext[3] == kInsnRet) {
+                auto const n0 = decLdrXUimm(insNext[0]);
+                auto const n1 = decLdrXUimm(insNext[1]);
+                auto const n2 = decLdrXUimm(insNext[2]);
+                if (n0 && n1 && n2 && n0->rn == 0 && n0->off == d0->off
+                    && n1->rn == n0->rt && n1->off >= 0x200 && n2->rt == 0 && n2->rn == n1->rt) {
+                    callsLr       = true;
+                    inlinedLrpOff = n1->off;
+                }
+            }
+            if (callsLr) {
+                glrCands.push_back({static_cast<int>(idx), fn0, d0->off, lrGetLrpVa, inlinedLrpOff});
+            }
+        }
+        if (glrCands.size() == 1u) {
+            auto const& c            = glrCands[0];
+            out.ciGetLevelRendererSlot = c.slot;
+            out.ciGetLevelRendererVa   = c.fn;
+            out.ciLevelRendererOff     = c.lrOff;
+            if (c.lrGetLrpVa != 0) {
+                auto const [gIns, gCnt] = img.getInsns(c.lrGetLrpVa, 2u);
+                if (gCnt == 2u && gIns[1] == kInsnRet) {
+                    auto const dl = decLdrXUimm(gIns[0]);
+                    if (dl && dl->rt == 0 && dl->rn == 0) {
+                        out.lrGetLevelRendererPlayerVa = c.lrGetLrpVa;
+                        out.lrLevelRendererPlayerOff   = dl->off;
+                    }
+                }
+            } else if (c.inlinedLrpOff >= 0) {
+                out.lrLevelRendererPlayerOff = c.inlinedLrpOff;
+            }
+        } else {
+            addErr("CI::getLevelRenderer: expected 1 candidate, got " + std::to_string(glrCands.size()));
+        }
+    }
+
+    // CI::getOptions
+    {
+        struct OptCand {
+            int       s0  = -1;
+            int       s1  = -1;
+            uintptr_t fn0 = 0;
+            uintptr_t fn1 = 0;
+            int32_t   off = -1;
+        };
+        std::vector<OptCand> optCands;
+        for (size_t idx = 0; idx + 4u < ciSlots.size(); ++idx) {
+            uintptr_t const fn0 = ciSlots[idx];
+            uintptr_t const fn1 = ciSlots[idx + 1u];
+            if (!img.isText(fn0) || !img.isText(fn1)) continue;
+            auto const [i0, c0] = img.getInsns(fn0, 2u);
+            auto const [i1, c1] = img.getInsns(fn1, 2u);
+            if (c0 != 2u || c1 != 2u || i0[1] != kInsnRet || i1[1] != kInsnRet) continue;
+            auto const d0 = decLdrXUimm(i0[0]);
+            auto const d1 = decLdrXUimm(i1[0]);
+            if (!d0 || !d1 || d0->rt != 0 || d0->rn != 0 || d1->rt != 0 || d1->rn != 0 || d0->off != d1->off) {
+                continue;
+            }
+            int32_t const off = d0->off;
+            bool          hasSharedPtr = false;
+            for (size_t delta : {2u, 3u, 4u}) {
+                uintptr_t const fnSp = ciSlots[idx + delta];
+                if (!img.isText(fnSp)) continue;
+                auto const [spSz, spIns, spCnt] = img.getFuncInsns(fnSp, 14u);
+                (void)spSz;
+                bool hasLo = false;
+                bool hasHi = false;
+                for (size_t j = 0; j < spCnt; ++j) {
+                    auto const dl = decLdrXUimm(spIns[j]);
+                    if (dl && dl->rn == 0) {
+                        if (dl->off == off) hasLo = true;
+                        if (dl->off == off + 8) hasHi = true;
+                    }
+                }
+                if (hasLo && hasHi) {
+                    hasSharedPtr = true;
+                    break;
+                }
+            }
+            if (hasSharedPtr) {
+                optCands.push_back({static_cast<int>(idx), static_cast<int>(idx + 1u), fn0, fn1, off});
+            }
+        }
+        if (optCands.size() == 1u) {
+            out.ciGetOptionsSlot      = optCands[0].s0;
+            out.ciGetOptionsConstSlot = optCands[0].s1;
+            out.ciGetOptionsVa        = optCands[0].fn0;
+            out.ciGetOptionsConstVa   = optCands[0].fn1;
+            out.ciOptionsOff          = optCands[0].off;
+        } else {
+            addErr("CI::getOptions: expected 1 paired shared_ptr getter, got " + std::to_string(optCands.size()));
+        }
+    }
+
+    // A11) ClientInstance::isInGame, isShowingMenu, SceneStack::getTopScreenName (via "pause_screen")
+    {
+        std::set<std::pair<int, uintptr_t>> psShort;
+        std::set<std::pair<int, uintptr_t>> psLong;
+        for (uintptr_t pc : collectXrefs(hitsPauseScreen)) {
+            auto const [fst, fen] = img.funcBounds(pc);
+            auto it               = ciMap.find(fst);
+            if (it != ciMap.end()) {
+                if (fen > fst && (fen - fst) <= 0x20u) {
+                    psShort.emplace(it->second, fst);
+                } else {
+                    psLong.emplace(it->second, fst);
+                }
+            }
+        }
+        int32_t ciSsVoff    = -1;
+        int32_t ssTopVoff   = -1;
+        int32_t ssEmptyVoff = -1;
+        if (psLong.size() == 1u) {
+            auto const voffs = img.extractBlrVoffs(psLong.begin()->second, 64u);
+            if (voffs.size() >= 2u) {
+                ciSsVoff  = voffs[0];
+                ssTopVoff = voffs[1];
+            }
+        }
+        if (psShort.size() == 1u) {
+            auto const [ins4, cnt4] = img.getInsns(psShort.begin()->second, 4u);
+            if (cnt4 == 4u) {
+                auto const br = decBBl(ins4[3], psShort.begin()->second + 12u);
+                if (br && !br->isBl) {
+                    auto const hvoffs = img.extractBlrVoffs(br->target, 64u);
+                    if (hvoffs.size() >= 2u) {
+                        ssEmptyVoff = hvoffs[1];
+                    }
+                }
+            }
+        }
+        if (ssTopVoff > 0) {
+            int const ssSlot = ssTopVoff / 8;
+            out.sceneStackGetTopScreenNameSlot = ssSlot;
+            auto const& ssSlots                = getSlots("SceneStack");
+            if (ssSlot < static_cast<int>(ssSlots.size())) {
+                out.sceneStackGetTopScreenNameVa = ssSlots[static_cast<size_t>(ssSlot)];
+            }
+        }
+        if (ciSsVoff > 0 && ssEmptyVoff > 0) {
+            struct IgCand {
+                int       slot     = -1;
+                uintptr_t fn       = 0;
+                int       menuSlot = -1;
+            };
+            std::vector<IgCand> igCands;
+            for (size_t idx = 0; idx < ciSlots.size(); ++idx) {
+                uintptr_t const fn = ciSlots[idx];
+                if (!img.isText(fn)) continue;
+                auto const [sz, insns, cnt] = img.getFuncInsns(fn, 140u);
+                if (!insns || sz < 0x80u || sz > 0x280u) continue;
+                auto const voffs = img.extractBlrVoffs(fn, 96u);
+                if (voffs.size() < 3u || voffs[0] != ciSsVoff || voffs[1] != ssEmptyVoff) continue;
+                size_t const scanN = std::min<size_t>(96u, cnt);
+                for (size_t j = 0; j < scanN; ++j) {
+                    auto const dl = decLdrXUimm(insns[j]);
+                    if (!dl || dl->off <= 0 || (dl->off % 8) != 0) continue;
+                    size_t const kEnd = std::min(scanN - 1u, j + 4u);
+                    bool         found = false;
+                    for (size_t k = j + 1u; k < kEnd; ++k) {
+                        auto const br = decBrBlr(insns[k]);
+                        if (br && br->isBlr && br->rn == dl->rt) {
+                            auto const eor = isEorWImm1(insns[k + 1u]);
+                            if (eor && eor->src == 0) {
+                                igCands.push_back({static_cast<int>(idx), fn, dl->off / 8});
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (found) break;
+                }
+            }
+            if (igCands.size() == 1u) {
+                out.ciIsInGameSlot      = igCands[0].slot;
+                out.ciIsInGameVa        = igCands[0].fn;
+                out.ciIsShowingMenuSlot = igCands[0].menuSlot;
+                if (igCands[0].menuSlot >= 0 && static_cast<size_t>(igCands[0].menuSlot) < ciSlots.size()) {
+                    out.ciIsShowingMenuVa = ciSlots[static_cast<size_t>(igCands[0].menuSlot)];
+                }
+            } else {
+                addErr("CI::isInGame: expected 1 candidate, got " + std::to_string(igCands.size()));
+            }
+        } else {
+            addErr("CI::isInGame: pause_screen anchors incomplete");
+        }
+    }
+
+    // A12) ClientInstance::onGameEventNotification
+    {
+        int       gevSlot = -1;
+        uintptr_t gevVa   = 0;
+        for (uintptr_t fn6 : gevLamSlot6Fns) {
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn6, 16u);
+            (void)sz;
+            if (!insns) continue;
+            for (size_t j = 0; j + 1u < cnt; ++j) {
+                auto const dl = decLdrXUimm(insns[j]);
+                if (!dl || dl->off <= 0 || (dl->off % 8) != 0) continue;
+                auto const br = decBrBlr(insns[j + 1u]);
+                if (br && br->rn == dl->rt) {
+                    int const s = dl->off / 8;
+                    if (s >= 0 && static_cast<size_t>(s) < ciSlots.size()) {
+                        gevSlot = s;
+                        gevVa   = ciSlots[static_cast<size_t>(s)];
+                        break;
+                    }
+                }
+            }
+            if (gevSlot >= 0) break;
+        }
+        if (gevSlot >= 0) {
+            out.ciOnGameEventNotificationSlot = gevSlot;
+            out.ciOnGameEventNotificationVa   = gevVa;
+        } else {
+            addErr("CI::onGameEventNotification: could not resolve from lambda");
+        }
+    }
+
+    // A13) Level::tick & ClientLevel/MultiPlayerLevel::tick
+    {
+        auto lvTickSlots = slotsFromXrefs(xrefsViaStrOrScope(hitsLvTick, extraLvTickScope), lvMap);
+        if (lvTickSlots.empty() && !lvTickStructCands.empty()) {
+            if (lvTickStructCands.size() == 1u) {
+                lvTickSlots.push_back(lvTickStructCands[0].slot);
+            } else {
+                // Disambiguate when multiple Level slots match broad size/blr bounds:
+                // true Level::tick has >= 8 virtual calls (BLR) and direct subclass callers in .text.
+                for (auto const& c : lvTickStructCands) {
+                    auto   it         = branchCallerMap.find(c.fn);
+                    size_t callerCnt  = (it != branchCallerMap.end()) ? it->second.size() : 0u;
+                    if (c.blrCnt >= 8u && callerCnt >= 1u) {
+                        lvTickSlots.push_back(c.slot);
+                    }
+                }
+                if (lvTickSlots.empty()) {
+                    for (auto const& c : lvTickStructCands) {
+                        if (c.blrCnt >= 8u) lvTickSlots.push_back(c.slot);
+                    }
+                }
+            }
+        }
+        if (lvTickSlots.size() == 1u) {
+            int const sLt    = lvTickSlots[0];
+            out.levelTickSlot = sLt;
+            out.levelTickVa   = lvSlots[static_cast<size_t>(sLt)];
+            if (static_cast<size_t>(sLt) < clvSlots.size()) {
+                out.clientLevelTickVa = clvSlots[static_cast<size_t>(sLt)];
+            }
+        } else {
+            addErr("Level::tick: expected 1 Level slot, got " + std::to_string(lvTickSlots.size()));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Camera & Actor Anchors
+    // -------------------------------------------------------------------------
+
+    // B1) Actor::getPosition & mStateVectorComponent_off
+    {
+        std::vector<std::tuple<int, uintptr_t, int32_t>> svcCands;
+        for (size_t idx = 0; idx < acSlots.size(); ++idx) {
+            uintptr_t const fn = acSlots[idx];
+            if (!img.isText(fn)) continue;
+            auto const [ins4, cnt4] = img.getInsns(fn, 4u);
+            if (cnt4 == 4u && ins4[3] == kInsnRet) {
+                auto const d0 = decLdrXUimm(ins4[0]);
+                auto const d1 = decLdpS(ins4[1]);
+                auto const d2 = decLdrSUimm(ins4[2]);
+                if (d0 && d0->rn == 0 && d1 && d1->rt1 == 0 && d1->rt2 == 1 && d1->rn == d0->rt && d1->off == 0
+                    && d2 && d2->rt == 2 && d2->rn == d0->rt && d2->off == 8) {
+                    svcCands.emplace_back(static_cast<int>(idx), fn, d0->off);
+                }
+            }
+        }
+        if (svcCands.size() == 1u) {
+            out.actorGetPositionSlot = std::get<0>(svcCands[0]);
+            out.actorGetPositionVa   = std::get<1>(svcCands[0]);
+            out.actorStateVectorOff  = std::get<2>(svcCands[0]);
+        } else {
+            addErr("Actor::getPosition: expected 1 candidate, got " + std::to_string(svcCands.size()));
+        }
+    }
+
+    // B2) Actor::getYawLeaf, Actor::getInterpolatedRotation, mActorRotationComponent_off
+    {
+        std::vector<std::tuple<int, uintptr_t, int32_t>> rotCands;
+        for (size_t idx = 0; idx < acSlots.size(); ++idx) {
+            uintptr_t const fn = acSlots[idx];
+            if (!img.isText(fn)) continue;
+            auto const [ins3, cnt3] = img.getInsns(fn, 3u);
+            if (cnt3 == 3u && ins3[2] == kInsnRet) {
+                auto const d0 = decLdrXUimm(ins3[0]);
+                auto const d1 = decLdrSUimm(ins3[1]);
+                if (d0 && d0->rn == 0 && d1 && d1->rt == 0 && d1->rn == d0->rt && d1->off == 4) {
+                    rotCands.emplace_back(static_cast<int>(idx), fn, d0->off);
+                }
+            }
+        }
+        if (rotCands.size() == 1u) {
+            int32_t const rotOff   = std::get<2>(rotCands[0]);
+            out.actorGetYawLeafSlot = std::get<0>(rotCands[0]);
+            out.actorGetYawLeafVa   = std::get<1>(rotCands[0]);
+            out.actorRotationOff    = rotOff;
+
+            std::vector<std::pair<int, uintptr_t>> girCands;
+            for (size_t idx = 0; idx < acSlots.size(); ++idx) {
+                uintptr_t const fn = acSlots[idx];
+                if (!img.isText(fn)) continue;
+                auto const [sz, insns, cnt] = img.getFuncInsns(fn, 36u);
+                if (!insns || sz < 0x20u || sz > 0x90u) continue;
+                int  rotReg  = -1;
+                bool savesS0 = false;
+                bool has4    = false;
+                bool hasC    = false;
+                for (size_t j = 0; j < cnt; ++j) {
+                    uint32_t const w = insns[j];
+                    if (w == kInsnFmovS8S0) savesS0 = true;
+                    if (auto const dl = decLdrXUimm(w); dl && dl->rn == 0 && dl->off == rotOff) {
+                        rotReg = dl->rt;
+                    } else if (rotReg >= 0) {
+                        if (auto const ds = decLdrSUimm(w); ds && ds->rn == rotReg) {
+                            if (ds->off == 4) has4 = true;
+                            if (ds->off == 0xC) hasC = true;
+                        }
+                    }
+                }
+                if (rotReg >= 0 && savesS0 && has4 && hasC) {
+                    girCands.emplace_back(static_cast<int>(idx), fn);
+                }
+            }
+            if (girCands.size() == 1u) {
+                out.actorGetInterpolatedRotationSlot = girCands[0].first;
+                out.actorGetInterpolatedRotationVa   = girCands[0].second;
+            } else {
+                addErr("Actor::getInterpolatedRotation: expected 1 candidate, got " + std::to_string(girCands.size()));
+            }
+        } else {
+            addErr("Actor::mActorRotationComponent: expected 1 candidate, got " + std::to_string(rotCands.size()));
+        }
+    }
+
+    // B3) Actor::lerpMotion & Actor::teleportTo
+    if (out.actorStateVectorOff >= 0) {
+        std::vector<std::pair<int, uintptr_t>> lmCands;
+        for (size_t idx = 0; idx < acSlots.size(); ++idx) {
+            uintptr_t const fn = acSlots[idx];
+            if (!img.isText(fn)) continue;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 8u);
+            if (!insns || sz > 0x20u || cnt < 5u || insns[cnt - 1u] != kInsnRet) continue;
+            auto const d0 = decLdrXUimm(insns[0]);
+            if (d0 && d0->rn == 0 && d0->off == out.actorStateVectorOff) {
+                for (size_t j = 1u; j < cnt; ++j) {
+                    auto const ds = decStrXUimm(insns[j]);
+                    if (ds && ds->rn == d0->rt && ds->off == 0x18) {
+                        lmCands.emplace_back(static_cast<int>(idx), fn);
+                        break;
+                    }
+                }
+            }
+        }
+        if (lmCands.size() == 1u) {
+            int const lmSlot       = lmCands[0].first;
+            out.actorLerpMotionSlot = lmSlot;
+            out.actorLerpMotionVa   = lmCands[0].second;
+            int const tpSlot        = lmSlot - 1;
+            if (tpSlot >= 0 && static_cast<size_t>(tpSlot) < plSlots.size()
+                && static_cast<size_t>(tpSlot) < lpSlots.size()) {
+                if (acSlots[tpSlot] != plSlots[tpSlot] && plSlots[tpSlot] != lpSlots[tpSlot]) {
+                    out.actorTeleportToSlot   = tpSlot;
+                    out.actorTeleportToVa     = acSlots[static_cast<size_t>(tpSlot)];
+                    out.playerTeleportToVa    = plSlots[static_cast<size_t>(tpSlot)];
+                    out.localPlayerTeleportToVa = lpSlots[static_cast<size_t>(tpSlot)];
+                }
+            }
+        } else {
+            addErr("Actor::lerpMotion: expected 1 candidate, got " + std::to_string(lmCands.size()));
+        }
+    }
+
+    // B4) LevelRendererPlayer::setupCamera (caller of getFov in renderer cluster)
+    if (lrpFovVa != 0 && lrLo > 0 && lrHi > lrLo) {
+        auto it = branchCallerMap.find(lrpFovVa);
+        if (it != branchCallerMap.end()) {
+            std::set<uintptr_t> scCands;
+            for (auto const& hit : it->second) {
+                if (!hit.isBl) continue;
+                uintptr_t const fst = img.funcBounds(hit.pc).first;
+                if (fst >= lrLo && fst <= lrHi) {
+                    scCands.insert(fst);
+                }
+            }
+            if (!scCands.empty()) {
+                out.lrpSetupCameraVa = *scCands.rbegin();
+            }
+        }
+    }
+
+    // B5) LevelRendererPlayer::preRenderUpdate & LevelRendererCamera::render
+    {
+        auto const preHits = slotsFromXrefs(xrefsViaStrOrScope(hitsPreRenderUpdate, extraPreScope), lrpMap);
+        if (preHits.size() == 1u) {
+            out.lrpPreRenderUpdateSlot = preHits[0];
+            out.lrpPreRenderUpdateVa   = lrpSlots[static_cast<size_t>(preHits[0])];
+        }
+        auto const renHits = slotsFromXrefs(xrefsViaStrOrScope(hitsLrcRender, extraRenScope), lrcMap);
+        if (renHits.size() == 1u) {
+            out.lrcRenderSlot = renHits[0];
+            out.lrcRenderVa   = lrcSlots[static_cast<size_t>(renHits[0])];
+        }
+
+        // Structural fallback when profiler scope strings are absent or LRC RTTI is missing
+        if (out.lrcRenderSlot < 0 && !lrpSlots.empty()) {
+            std::vector<std::pair<int, uintptr_t>> bigCands;
+            if (!lrcSlots.empty()) {
+                for (size_t i = 0; i < lrcSlots.size() && i < lrpSlots.size(); ++i) {
+                    uintptr_t const f = lrcSlots[i];
+                    if (f == lrpSlots[i] && img.isText(f)) {
+                        auto const [st, en] = img.funcBounds(f);
+                        if (en > st && (en - st) >= 0x3000u) {
+                            bigCands.emplace_back(static_cast<int>(i), f);
+                        }
+                    }
+                }
+            } else {
+                for (size_t i = 2u; i < lrpSlots.size(); ++i) {
+                    uintptr_t const f = lrpSlots[i];
+                    if (img.isText(f)) {
+                        auto const [st, en] = img.funcBounds(f);
+                        if (en > st && (en - st) >= 0x3000u) {
+                            bigCands.emplace_back(static_cast<int>(i), f);
+                        }
+                    }
+                }
+            }
+            if (bigCands.size() == 1u) {
+                out.lrcRenderSlot = bigCands[0].first;
+                out.lrcRenderVa   = bigCands[0].second;
+            } else if (out.lrpPreRenderUpdateSlot >= 0
+                       && static_cast<size_t>(out.lrpPreRenderUpdateSlot + 1) < lrpSlots.size()) {
+                int const sRen = out.lrpPreRenderUpdateSlot + 1;
+                if (img.isText(lrpSlots[static_cast<size_t>(sRen)])) {
+                    out.lrcRenderSlot = sRen;
+                    out.lrcRenderVa   = lrpSlots[static_cast<size_t>(sRen)];
+                }
+            }
+        }
+        if (out.lrpPreRenderUpdateSlot < 0 && out.lrcRenderSlot >= 1) {
+            int const sPre = out.lrcRenderSlot - 1;
+            if (static_cast<size_t>(sPre) < lrpSlots.size() && img.isText(lrpSlots[static_cast<size_t>(sPre)])) {
+                if (lrcSlots.empty() || static_cast<size_t>(sPre) >= lrcSlots.size() || lrpSlots[sPre] != lrcSlots[sPre]) {
+                    out.lrpPreRenderUpdateSlot = sPre;
+                    out.lrpPreRenderUpdateVa   = lrpSlots[static_cast<size_t>(sPre)];
+                }
+            }
+        }
+        if (out.lrpPreRenderUpdateSlot < 0) addErr("LevelRendererPlayer::preRenderUpdate not resolved");
+        if (out.lrcRenderSlot < 0) addErr("LevelRendererCamera::render not resolved");
+    }
+
+    // B6) LevelRendererCamera::mCameraPos & mCameraForward (bit-level ARM64 decoding)
+    {
+        struct CamPosCand {
+            int       slot = -1;
+            uintptr_t fn   = 0;
+            int32_t   off  = -1;
+        };
+        std::vector<CamPosCand> cands;
+        for (size_t idx = 0; idx < lrpSlots.size(); ++idx) {
+            uintptr_t const fn = lrpSlots[idx];
+            if (!img.isText(fn)) continue;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 24u);
+            if (!insns || sz < 0x34u || sz > 0x68u) continue;
+            bool    hasLdrD0   = false;
+            bool    hasLdrS1   = false;
+            int32_t camPosOff  = -1;
+            bool    hasStrD0   = false;
+            bool    hasStrS1   = false;
+            for (size_t j = 0; j < cnt; ++j) {
+                uint32_t const w = insns[j];
+                if (auto const dd = decLdrDUimm(w); dd && dd->rt == 0 && dd->rn == 19 && dd->off == 8) {
+                    hasLdrD0 = true;
+                } else if (auto const ds = decLdrSUimm(w); ds && ds->rt == 1 && ds->rn == 19 && ds->off == 0x10) {
+                    hasLdrS1 = true;
+                } else if (auto const ad = decAddXUimm(w); ad && ad->rd == 8 && ad->rn == 20 && ad->imm > 0) {
+                    camPosOff = ad->imm;
+                } else if (auto const sd = decStrDUimm(w); sd && sd->rt == 0 && sd->rn == 8 && sd->off == 0) {
+                    hasStrD0 = true;
+                } else if (camPosOff >= 0) {
+                    if (auto const ss = decStrSUimm(w); ss && ss->rt == 1 && ss->rn == 20 && ss->off == camPosOff + 8) {
+                        hasStrS1 = true;
+                    }
+                }
+            }
+            if (hasLdrD0 && hasLdrS1 && camPosOff >= 0 && hasStrD0 && hasStrS1) {
+                cands.push_back({static_cast<int>(idx), fn, camPosOff});
+            }
+        }
+        if (cands.size() == 1u) {
+            out.lrcCameraPosUpdaterSlot = cands[0].slot;
+            out.lrcCameraPosUpdaterVa   = cands[0].fn;
+            out.lrcCameraPosOff         = cands[0].off;
+            out.lrcCameraForwardOff     = cands[0].off + 0xC;
+        } else {
+            addErr("LevelRendererCamera::mCameraPos: expected 1 candidate, got " + std::to_string(cands.size()));
+        }
+    }
+
+    // B7) LevelRenderer::renderLevel
+    if (igpsRenderLevelVa != 0 && lrLo > 0 && lrHi > lrLo) {
+        auto const [igSz, igIns, igCnt] = img.getFuncInsns(igpsRenderLevelVa, 1024u);
+        (void)igSz;
+        size_t    bestSz = 0;
+        uintptr_t bestVa = 0;
+        for (size_t j = 0; j < igCnt; ++j) {
+            auto const br = decBBl(igIns[j], igpsRenderLevelVa + j * 4u);
+            if (br && br->isBl && br->target >= lrLo && br->target <= lrHi) {
+                auto const [tst, ten] = img.funcBounds(br->target);
+                size_t const fsz      = (ten > tst) ? static_cast<size_t>(ten - tst) : 0u;
+                if (fsz > bestSz) {
+                    bestSz = fsz;
+                    bestVa = br->target;
+                }
+            }
+        }
+        out.lrRenderLevelVa = bestVa;
+    }
+
+    // B8) Options / OptionRegistry::getPlayerViewPerspective & setPlayerViewPerspective
+    {
+        std::vector<std::pair<int, uintptr_t>> perspCands;
+        for (size_t idx = 0; idx < optSlots.size(); ++idx) {
+            uintptr_t const fn = optSlots[idx];
+            if (!img.isText(fn)) continue;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 16u);
+            if (!insns || sz > 0x60u) continue;
+            for (size_t j = 0; j < cnt; ++j) {
+                auto const mv = decMovzW(insns[j]);
+                if (mv && mv->rd == 1 && mv->imm16 == 3u) {
+                    perspCands.emplace_back(static_cast<int>(idx), fn);
+                    break;
+                }
+            }
+        }
+        if (perspCands.size() == 1u && perspCands[0].first > 0) {
+            int const sGet                          = perspCands[0].first;
+            out.optionsGetPlayerViewPerspectiveSlot = sGet;
+            out.optionsGetPlayerViewPerspectiveVa   = perspCands[0].second;
+            out.optionsSetPlayerViewPerspectiveSlot = sGet - 1;
+            out.optionsSetPlayerViewPerspectiveVa   = optSlots[static_cast<size_t>(sGet - 1)];
+        } else {
+            addErr("Options::PlayerViewPerspective: expected 1 candidate, got " + std::to_string(perspCands.size()));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Network & Packet Anchors
+    // -------------------------------------------------------------------------
+
+    // C1) LoopbackPacketSender::send & sendToServer
+    if (lpsSlots.size() >= 10u) {
+        std::vector<std::pair<int, uintptr_t>> stsCands;
+        for (size_t idx = 0; idx < lpsSlots.size(); ++idx) {
+            uintptr_t const fn = lpsSlots[idx];
+            if (!img.isText(fn)) continue;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 24u);
+            (void)sz;
+            if (!insns) continue;
+            size_t const scanN  = std::min<size_t>(16u, cnt);
+            bool         hasLd  = false;
+            bool         hasSt  = false;
+            for (size_t j = 0; j < scanN; ++j) {
+                if (auto const dl = decLdrbUimm(insns[j]); dl && dl->rn == 0) hasLd = true;
+                if (auto const ds = decStrbUimm(insns[j]); ds && ds->rn == 1 && ds->off == 0x10) hasSt = true;
+            }
+            if (hasLd && hasSt) {
+                stsCands.emplace_back(static_cast<int>(idx), fn);
+            }
+        }
+        int initSlot = -1;
+        for (size_t idx = 0; idx < std::min<size_t>(6u, lpsSlots.size()); ++idx) {
+            uintptr_t const fn = lpsSlots[idx];
+            if (!img.isText(fn)) continue;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 6u);
+            if (sz == 0x10u && cnt == 4u && insns[2] == kInsnCsetW0Ne && insns[3] == kInsnRet) {
+                initSlot = static_cast<int>(idx);
+                break;
+            }
+        }
+        out.loopbackIsInitializedSlot = initSlot;
+        int const sendSlot            = (initSlot >= 0) ? (initSlot + 1) : 3;
+        if (static_cast<size_t>(sendSlot) < lpsSlots.size()) {
+            out.loopbackSendSlot = sendSlot;
+            out.loopbackSendVa   = lpsSlots[static_cast<size_t>(sendSlot)];
+        }
+        if (stsCands.size() == 1u) {
+            out.loopbackSendToServerSlot = stsCands[0].first;
+            out.loopbackSendToServerVa   = stsCands[0].second;
+        } else {
+            addErr("LoopbackPacketSender::sendToServer: expected 1 candidate, got " + std::to_string(stsCands.size()));
+        }
+    } else {
+        addErr("LoopbackPacketSender vtable missing or too short");
+    }
+
+    // C2) Packet vtable layout verified via SetTimePacket & MovePlayerPacket
+    {
+        auto const& stSlots = getSlots("SetTimePacket");
+        if (stSlots.size() >= 8u && getSlots("MovePlayerPacket").size() >= 8u) {
+            out.packetGetIdSlot   = 2;
+            out.packetGetNameSlot = 3;
+
+            size_t const maxWriteIdx = std::min<size_t>(12u, stSlots.size());
+            for (size_t idx = 4u; idx < maxWriteIdx; ++idx) {
+                if (!img.isText(stSlots[idx])) continue;
+                auto const [ins4, cnt4] = img.getInsns(stSlots[idx], 4u);
+                if (cnt4 != 4u) continue;
+                auto const d0 = decLdrXUimm(ins4[0]);
+                auto const d2 = decLdrXUimm(ins4[2]);
+                auto const b3 = decBrBlr(ins4[3]);
+                if (d0 && d0->rn == 0 && d0->off == 0 && d2 && (d2->off % 8) == 0
+                    && b3 && !b3->isBlr && b3->rn == d2->rt) {
+                    out.packetWriteSlot         = static_cast<int>(idx);
+                    out.packetWriteWithModeSlot = d2->off / 8;
+                    break;
+                }
+            }
+            if (out.packetWriteSlot < 0 || out.packetWriteWithModeSlot < 0) {
+                addErr("Packet::write / writeWithSerializationMode slot not found");
+            }
+
+            size_t const maxReadIdx = std::min<size_t>(14u, stSlots.size());
+            for (size_t idx = 5u; idx < maxReadIdx; ++idx) {
+                if (static_cast<int>(idx) == out.packetWriteSlot
+                    || static_cast<int>(idx) == out.packetWriteWithModeSlot) {
+                    continue;
+                }
+                if (!img.isText(stSlots[idx])) continue;
+                auto const [sz, fins, cnt] = img.getFuncInsns(stSlots[idx], 24u);
+                (void)sz;
+                if (!fins) continue;
+                bool savesX8 = false;
+                for (size_t j = 0; j < std::min<size_t>(16u, cnt); ++j) {
+                    auto const mv = decMovXReg(fins[j]);
+                    if (mv && mv->src == 8) {
+                        savesX8 = true;
+                        break;
+                    }
+                }
+                if (!savesX8) continue;
+                size_t const scanN = std::min<size_t>(20u, cnt);
+                for (size_t j = 0; j + 1u < scanN; ++j) {
+                    auto const dl = decLdrXUimm(fins[j]);
+                    if (dl && dl->off >= 0x50 && (dl->off % 8) == 0) {
+                        auto const br = decBrBlr(fins[j + 1u]);
+                        if (br && br->isBlr && br->rn == dl->rt) {
+                            out.packetReadSlot     = static_cast<int>(idx);
+                            out.packetReadImplSlot = dl->off / 8;
+                            break;
+                        }
+                    }
+                }
+                if (out.packetReadSlot >= 0) break;
+            }
+        } else {
+            addErr("Packet vtable layout: reference Packet RTTI missing");
+        }
+    }
+
+    // C3) MinecraftPackets::createPacket (common caller of __shared_ptr_emplace<*Packet> ctors)
+    {
+        std::unordered_map<uintptr_t, int> callerVotes;
+        for (auto const& helperSet : emplaceHelperSets) {
+            std::set<uintptr_t> parents;
+            for (uintptr_t hf : helperSet) {
+                auto it = branchCallerMap.find(hf);
+                if (it == branchCallerMap.end()) continue;
+                for (auto const& hit : it->second) {
+                    parents.insert(img.funcBounds(hit.pc).first);
+                }
+            }
+            for (uintptr_t pf : parents) {
+                callerVotes[pf] += 1;
+            }
+        }
+        uintptr_t bestCp    = 0;
+        int       bestVotes = 0;
+        for (auto const& [pf, votes] : callerVotes) {
+            if (votes > bestVotes || (votes == bestVotes && (bestCp == 0 || pf < bestCp))) {
+                bestVotes = votes;
+                bestCp    = pf;
+            }
+        }
+        if (bestCp != 0 && bestVotes >= 3) {
+            out.mcPacketsCreatePacketVa = bestCp;
+        } else {
+            addErr("MinecraftPackets::createPacket: insufficient ctor caller consensus");
+        }
+    }
+
+    // C4) PacketHandlerDispatcherInstance<T>::handle -> NetEventCallback::handle slots + CNH RVAs
+    {
+        auto resolveDispatcherNecSlot = [&](char const* dispKey, int& outSlot, uintptr_t* outCnhVa, bool required) {
+            auto const& dsl = getSlots(dispKey);
+            if (dsl.size() < 3u || !img.isText(dsl[2])) {
+                if (required) addErr(std::string(dispKey) + ": missing dispatcher slot 2");
+                return;
+            }
+            uintptr_t const fnH = dsl[2];
+            auto const [sz, fins, cnt] = img.getFuncInsns(fnH, 32u);
+            (void)sz;
+            if (!fins) return;
+            int necSlot = -1;
+            for (size_t j = 0; j < cnt; ++j) {
+                auto const dl = decLdrXUimm(fins[j]);
+                if (!dl || dl->off <= 0 || (dl->off % 8) != 0) continue;
+                int const slot = dl->off / 8;
+                size_t const kEnd = std::min(cnt, j + 5u);
+                for (size_t k = j + 1u; k < kEnd; ++k) {
+                    auto const br = decBrBlr(fins[k]);
+                    if (br && br->rn == dl->rt) {
+                        if (!br->isBlr || slot >= 20) {
+                            necSlot = slot;
+                            break;
+                        }
+                    }
+                }
+                if (necSlot >= 0) break;
+            }
+            if (necSlot >= 0) {
+                outSlot = necSlot;
+                if (outCnhVa && static_cast<size_t>(necSlot) < cnhSlots.size()) {
+                    *outCnhVa = cnhSlots[static_cast<size_t>(necSlot)];
+                }
+            } else if (required) {
+                addErr(std::string(dispKey) + ": could not decode NetEventCallback slot");
+            }
+        };
+
+        resolveDispatcherNecSlot("Dispatcher_MovePlayerPacket", out.necMovePlayerSlot, &out.cnhHandleMovePlayerVa, true);
+        resolveDispatcherNecSlot("Dispatcher_StartGamePacket", out.necStartGameSlot, &out.cnhHandleStartGameVa, true);
+        resolveDispatcherNecSlot("Dispatcher_LevelChunkPacket", out.necLevelChunkSlot, &out.cnhHandleLevelChunkVa, true);
+        resolveDispatcherNecSlot("Dispatcher_SetTimePacket", out.necSetTimeSlot, &out.cnhHandleSetTimeVa, true);
+        resolveDispatcherNecSlot("Dispatcher_AddActorPacket", out.necAddActorSlot, &out.cnhHandleAddActorVa, true);
+        resolveDispatcherNecSlot("Dispatcher_AddPlayerPacket", out.necAddPlayerSlot, &out.cnhHandleAddPlayerVa, true);
+        resolveDispatcherNecSlot("Dispatcher_PlayerAuthInputPacket", out.necPlayerAuthInputSlot, nullptr, false);
+    }
+
+    // B3b) Extract Actor::setPos / Actor::setRot / getPosPrev / getPosDelta from CNH::handle(MovePlayerPacket)
+    if (out.cnhHandleMovePlayerVa != 0 && out.actorStateVectorOff >= 0 && out.actorRotationOff >= 0 && !acSlots.empty()) {
+        uintptr_t acMin = UINTPTR_MAX;
+        uintptr_t acMax = 0;
+        for (uintptr_t fn : acSlots) {
+            if (img.isText(fn)) {
+                if (fn < acMin) acMin = fn;
+                if (fn > acMax) acMax = fn;
+            }
+        }
+        if (acMin <= acMax) {
+            uintptr_t const acLo = (acMin > 0x60000u) ? (acMin - 0x60000u) : 0u;
+            uintptr_t const acHi = acMax + 0x60000u;
+            auto const [mSz, mIns, mCnt] = img.getFuncInsns(out.cnhHandleMovePlayerVa, 400u);
+            (void)mSz;
+            std::vector<uintptr_t> seenBls;
+            for (size_t j = 0; j < mCnt; ++j) {
+                auto const br = decBBl(mIns[j], out.cnhHandleMovePlayerVa + j * 4u);
+                if (br && br->isBl && br->target >= acLo && br->target <= acHi) {
+                    if (std::find(seenBls.begin(), seenBls.end(), br->target) == seenBls.end()) {
+                        seenBls.push_back(br->target);
+                    }
+                }
+            }
+            for (uintptr_t tgt : seenBls) {
+                auto const [tsz, tins, tcnt] = img.getFuncInsns(tgt, 8u);
+                if (!tins || tsz > 0x18u || tcnt < 2u) continue;
+                auto const d0 = decLdrXUimm(tins[0]);
+                if (d0 && d0->rn == 0 && d0->off == out.actorRotationOff && out.actorSetRotVa == 0) {
+                    out.actorSetRotVa = tgt;
+                } else if (d0 && d0->rn == 0 && d0->off == out.actorStateVectorOff && tcnt == 3u && tins[2] == kInsnRet) {
+                    auto const da = decAddXUimm(tins[1]);
+                    if (da && da->imm == 0xC && out.actorGetPosPrevVa == 0) {
+                        out.actorGetPosPrevVa = tgt;
+                    } else if (da && da->imm == 0x18 && out.actorGetPosDeltaVa == 0) {
+                        out.actorGetPosDeltaVa = tgt;
+                    }
+                } else if (tsz == 8u && tcnt >= 2u && out.actorSetPosVa == 0) {
+                    auto const da = decAddXUimm(tins[0]);
+                    auto const b2 = decBBl(tins[1], tgt + 4u);
+                    if (da && da->rd == 0 && da->rn == 0 && da->imm == 8 && b2 && !b2->isBl) {
+                        out.actorSetPosVa     = tgt;
+                        out.actorSetPosImplVa = b2->target;
+                    }
+                }
+            }
+        }
+    }
+
+    out.majorLine = detectMajorLine(out);
+
+    auto const t1 = std::chrono::steady_clock::now();
+    out.resolveMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return out;
+}
+
+} // namespace
+
+bool AndroidGameAnchors::hasCoreCameraHooks() const noexcept {
+    return mcpeFound && vtableClientInstance != 0 && vtableLevel != 0 && vtableLocalPlayer != 0 && vtableActor != 0
+        && vtableLevelRenderer != 0 && vtableLevelRendererPlayer != 0 && vtableOptions != 0 && ciUpdateSlot >= 0
+        && ciGetLocalPlayerSlot >= 0 && ciGetLevelSlot >= 0 && ciGetOptionsSlot >= 0 && ciGetLevelRendererSlot >= 0
+        && ciSetCameraEntitySlot >= 0 && ciGetCameraEntitySlot >= 0 && ciIsInGameSlot >= 0 && levelTickSlot >= 0
+        && mcSetSimTimePauseSlot >= 0 && mcSetSimTimeScaleSlot >= 0 && mcSimTimerOff >= 0 && timerTimeScaleOff >= 0
+        && actorGetPositionSlot >= 0 && actorStateVectorOff >= 0 && actorGetInterpolatedRotationSlot >= 0
+        && actorRotationOff >= 0 && actorTeleportToSlot >= 0 && actorLerpMotionSlot >= 0
+        && lrLevelRendererPlayerOff >= 0 && lrcCameraPosOff >= 0 && lrcCameraForwardOff >= 0
+        && optionsSetPlayerViewPerspectiveSlot >= 0 && optionsGetPlayerViewPerspectiveSlot >= 0
+        && lrpPreRenderUpdateSlot >= 0 && lrcRenderSlot >= 0;
+}
+
+bool AndroidGameAnchors::hasPacketHooks() const noexcept {
+    return mcpeFound && vtableLoopbackPacketSender != 0 && vtableClientNetworkHandler != 0
+        && vtableReadOnlyBinaryStream != 0 && vtableBinaryStream != 0 && loopbackSendSlot >= 0
+        && loopbackSendToServerSlot >= 0 && packetGetIdSlot >= 0 && packetGetNameSlot >= 0
+        && packetWriteWithModeSlot >= 0 && packetWriteSlot >= 0 && necMovePlayerSlot >= 0 && necLevelChunkSlot >= 0
+        && necSetTimeSlot >= 0 && necStartGameSlot >= 0 && necAddActorSlot >= 0 && necAddPlayerSlot >= 0
+        && mcPacketsCreatePacketVa != 0;
+}
+
+std::string AndroidGameAnchors::toJson() const {
+    std::ostringstream os;
+    os << "{\n";
+    os << "  \"mcpeFound\": " << (mcpeFound ? "true" : "false") << ",\n";
+    os << "  \"mcpePath\": \"" << jsonEscape(mcpePath) << "\",\n";
+    os << "  \"buildIdHex\": \"" << jsonEscape(buildIdHex) << "\",\n";
+    os << "  \"majorLine\": \"" << jsonEscape(majorLine) << "\",\n";
+    os << "  \"imageSize\": " << imageSize << ",\n";
+    os << "  \"resolveMs\": " << resolveMs << ",\n";
+    os << "  \"hasCoreCameraHooks\": " << (hasCoreCameraHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasPacketHooks\": " << (hasPacketHooks() ? "true" : "false") << ",\n";
+    os << "  \"vtables\": {\n";
+    os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
+    os << "    \"MinecraftGame\": " << formatRvaHex(vtableMinecraftGame, loadBias) << ",\n";
+    os << "    \"Minecraft\": " << formatRvaHex(vtableMinecraft, loadBias) << ",\n";
+    os << "    \"Level\": " << formatRvaHex(vtableLevel, loadBias) << ",\n";
+    os << "    \"MultiPlayerLevel\": " << formatRvaHex(vtableMultiPlayerLevel, loadBias) << ",\n";
+    os << "    \"Dimension\": " << formatRvaHex(vtableDimension, loadBias) << ",\n";
+    os << "    \"LocalPlayer\": " << formatRvaHex(vtableLocalPlayer, loadBias) << ",\n";
+    os << "    \"Player\": " << formatRvaHex(vtablePlayer, loadBias) << ",\n";
+    os << "    \"Actor\": " << formatRvaHex(vtableActor, loadBias) << ",\n";
+    os << "    \"SceneStack\": " << formatRvaHex(vtableSceneStack, loadBias) << ",\n";
+    os << "    \"Options\": " << formatRvaHex(vtableOptions, loadBias) << ",\n";
+    os << "    \"LevelRenderer\": " << formatRvaHex(vtableLevelRenderer, loadBias) << ",\n";
+    os << "    \"LevelRendererPlayer\": " << formatRvaHex(vtableLevelRendererPlayer, loadBias) << ",\n";
+    os << "    \"LevelRendererCamera\": " << formatRvaHex(vtableLevelRendererCamera, loadBias) << ",\n";
+    os << "    \"LoopbackPacketSender\": " << formatRvaHex(vtableLoopbackPacketSender, loadBias) << ",\n";
+    os << "    \"ReadOnlyBinaryStream\": " << formatRvaHex(vtableReadOnlyBinaryStream, loadBias) << ",\n";
+    os << "    \"BinaryStream\": " << formatRvaHex(vtableBinaryStream, loadBias) << ",\n";
+    os << "    \"NetEventCallback\": " << formatRvaHex(vtableNetEventCallback, loadBias) << ",\n";
+    os << "    \"ClientNetworkHandler\": " << formatRvaHex(vtableClientNetworkHandler, loadBias) << ",\n";
+    os << "    \"SoundSystemFMOD\": " << formatRvaHex(vtableSoundSystemFMOD, loadBias) << "\n";
+    os << "  },\n";
+    os << "  \"slots\": {\n";
+    os << "    \"ciUpdate\": " << ciUpdateSlot << ",\n";
+    os << "    \"ciGetLocalPlayer\": " << ciGetLocalPlayerSlot << ",\n";
+    os << "    \"ciGetMinecraftGame\": " << ciGetMinecraftGameSlot << ",\n";
+    os << "    \"ciGetLevel\": " << ciGetLevelSlot << ",\n";
+    os << "    \"ciGetOptions\": " << ciGetOptionsSlot << ",\n";
+    os << "    \"ciGetLevelRenderer\": " << ciGetLevelRendererSlot << ",\n";
+    os << "    \"ciSetCameraEntity\": " << ciSetCameraEntitySlot << ",\n";
+    os << "    \"ciGetCameraEntity\": " << ciGetCameraEntitySlot << ",\n";
+    os << "    \"ciIsInGame\": " << ciIsInGameSlot << ",\n";
+    os << "    \"ciIsShowingMenu\": " << ciIsShowingMenuSlot << ",\n";
+    os << "    \"ciRequestLeaveGame\": " << ciRequestLeaveGameSlot << ",\n";
+    os << "    \"mcSetSimTimePause\": " << mcSetSimTimePauseSlot << ",\n";
+    os << "    \"mcSetSimTimeScale\": " << mcSetSimTimeScaleSlot << ",\n";
+    os << "    \"mcGetSimPaused\": " << mcGetSimPausedSlot << ",\n";
+    os << "    \"levelTick\": " << levelTickSlot << ",\n";
+    os << "    \"sceneStackGetTopScreenName\": " << sceneStackGetTopScreenNameSlot << ",\n";
+    os << "    \"actorGetPosition\": " << actorGetPositionSlot << ",\n";
+    os << "    \"actorGetInterpolatedRotation\": " << actorGetInterpolatedRotationSlot << ",\n";
+    os << "    \"actorTeleportTo\": " << actorTeleportToSlot << ",\n";
+    os << "    \"actorLerpMotion\": " << actorLerpMotionSlot << ",\n";
+    os << "    \"lrpPreRenderUpdate\": " << lrpPreRenderUpdateSlot << ",\n";
+    os << "    \"lrcRender\": " << lrcRenderSlot << ",\n";
+    os << "    \"optionsSetPlayerViewPerspective\": " << optionsSetPlayerViewPerspectiveSlot << ",\n";
+    os << "    \"optionsGetPlayerViewPerspective\": " << optionsGetPlayerViewPerspectiveSlot << ",\n";
+    os << "    \"loopbackSend\": " << loopbackSendSlot << ",\n";
+    os << "    \"loopbackSendToServer\": " << loopbackSendToServerSlot << ",\n";
+    os << "    \"packetGetId\": " << packetGetIdSlot << ",\n";
+    os << "    \"packetGetName\": " << packetGetNameSlot << ",\n";
+    os << "    \"packetWriteWithMode\": " << packetWriteWithModeSlot << ",\n";
+    os << "    \"packetWrite\": " << packetWriteSlot << ",\n";
+    os << "    \"packetRead\": " << packetReadSlot << ",\n";
+    os << "    \"packetReadImpl\": " << packetReadImplSlot << ",\n";
+    os << "    \"necMovePlayer\": " << necMovePlayerSlot << ",\n";
+    os << "    \"necLevelChunk\": " << necLevelChunkSlot << ",\n";
+    os << "    \"necSetTime\": " << necSetTimeSlot << ",\n";
+    os << "    \"necStartGame\": " << necStartGameSlot << ",\n";
+    os << "    \"necAddActor\": " << necAddActorSlot << ",\n";
+    os << "    \"necAddPlayer\": " << necAddPlayerSlot << "\n";
+    os << "  },\n";
+    os << "  \"offsets\": {\n";
+    os << "    \"ciMinecraftOff\": " << formatSignedHex(ciMinecraftOff) << ",\n";
+    os << "    \"ciMinecraftGameOff\": " << formatSignedHex(ciMinecraftGameOff) << ",\n";
+    os << "    \"ciOptionsOff\": " << formatSignedHex(ciOptionsOff) << ",\n";
+    os << "    \"ciLevelRendererOff\": " << formatSignedHex(ciLevelRendererOff) << ",\n";
+    os << "    \"ciCameraEntityOff\": " << formatSignedHex(ciCameraEntityOff) << ",\n";
+    os << "    \"mcSimTimerOff\": " << formatSignedHex(mcSimTimerOff) << ",\n";
+    os << "    \"timerInlined\": " << (timerInlined ? "true" : "false") << ",\n";
+    os << "    \"timerTimeScaleOff\": " << formatSignedHex(timerTimeScaleOff) << ",\n";
+    os << "    \"timerTicksPerSecondOff\": " << formatSignedHex(timerTicksPerSecondOff) << ",\n";
+    os << "    \"actorStateVectorOff\": " << formatSignedHex(actorStateVectorOff) << ",\n";
+    os << "    \"actorRotationOff\": " << formatSignedHex(actorRotationOff) << ",\n";
+    os << "    \"lrLevelRendererPlayerOff\": " << formatSignedHex(lrLevelRendererPlayerOff) << ",\n";
+    os << "    \"lrcCameraPosOff\": " << formatSignedHex(lrcCameraPosOff) << ",\n";
+    os << "    \"lrcCameraForwardOff\": " << formatSignedHex(lrcCameraForwardOff) << "\n";
+    os << "  },\n";
+    os << "  \"rvas\": {\n";
+    os << "    \"mcPacketsCreatePacket\": " << formatRvaHex(mcPacketsCreatePacketVa, loadBias) << "\n";
+    os << "  },\n";
+    os << "  \"errors\": [";
+    for (size_t i = 0; i < errors.size(); ++i) {
+        if (i > 0) os << ", ";
+        os << "\"" << jsonEscape(errors[i]) << "\"";
+    }
+    os << "]\n";
+    os << "}";
+    return os.str();
+}
+
+std::string AndroidGameAnchors::summaryString() const {
+    char buf[512];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "mcpe=%s line=%s build=%s ms=%.1f coreCam=%d pkt=%d errs=%zu "
+        "[CI=%d Lv=%d LP=%d Opt=%s] [tick=%d glr=%d lrcPos=0x%x simTimer=0x%x(inl=%d) nec(mp=%d,lcp=%d)]",
+        mcpeFound ? "1" : "0",
+        majorLine.c_str(),
+        buildIdHex.empty() ? "none" : buildIdHex.substr(0, std::min<size_t>(12u, buildIdHex.size())).c_str(),
+        resolveMs,
+        hasCoreCameraHooks() ? 1 : 0,
+        hasPacketHooks() ? 1 : 0,
+        errors.size(),
+        ciSlotCount,
+        levelSlotCount,
+        lpSlotCount,
+        optionsRttiClass.c_str(),
+        levelTickSlot,
+        ciGetLevelRendererSlot,
+        static_cast<unsigned int>(std::max(0, lrcCameraPosOff)),
+        static_cast<unsigned int>(std::max(0, mcSimTimerOff)),
+        timerInlined ? 1 : 0,
+        necMovePlayerSlot,
+        necLevelChunkSlot
+    );
+    return std::string(buf);
+}
+
+AndroidGameAnchors resolveAndroidGameAnchors() {
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+    RuntimeImage img;
+    ::dl_iterate_phdr(phdrCallback, &img);
+    return resolveFromRuntimeImage(img);
+#else
+    AndroidGameAnchors out;
+    out.errors.push_back("resolveAndroidGameAnchors() requires Android runtime; use resolveAndroidGameAnchorsFromFile()");
+    return out;
+#endif
+}
+
+AndroidGameAnchors const& cachedAndroidGameAnchors() {
+    static std::once_flag     once;
+    static AndroidGameAnchors cached;
+    std::call_once(once, []() { cached = resolveAndroidGameAnchors(); });
+    return cached;
+}
+
+#ifdef PLAYBACK_OFFLINE_ELF_LOADER
+AndroidGameAnchors resolveAndroidGameAnchorsFromFile(std::string const& elfPath) {
+    MappedElfImage mapped;
+    RuntimeImage   img;
+    std::string    err;
+    if (!loadOfflineElf64(elfPath, mapped, img, err)) {
+        AndroidGameAnchors out;
+        out.mcpePath = elfPath;
+        out.errors.push_back(std::move(err));
+        return out;
+    }
+    return resolveFromRuntimeImage(img);
+}
+#endif
+
+} // namespace playback::platform::android

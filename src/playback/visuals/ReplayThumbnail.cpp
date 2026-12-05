@@ -52,7 +52,8 @@ struct ReplayThumbnailLoader::Impl {
     uint64_t                                     generation{};
     uint64_t                                     frame{};
     bool                                         frameOpen{};
-    std::jthread                                 worker;
+    bool                                         stopRequested{};
+    std::thread                                  worker;
 
     Impl() { cache.reserve(MaxDecodedThumbnails); }
 
@@ -62,13 +63,13 @@ struct ReplayThumbnailLoader::Impl {
 
     bool hasCacheSpace() { return cache.size() < MaxDecodedThumbnails || replaceable() != cache.end(); }
 
-    void run(std::stop_token stop) {
+    void run() {
         std::unique_lock lock(mutex);
-        while (!stop.stop_requested()) {
+        while (!stopRequested) {
             changed.wait(lock, [&] {
-                return stop.stop_requested() || (!frameOpen && !queued.empty() && hasCacheSpace());
+                return stopRequested || (!frameOpen && !queued.empty() && hasCacheSpace());
             });
-            if (stop.stop_requested()) break;
+            if (stopRequested) break;
             active = std::move(queued.front());
             queued.pop_front();
             lock.unlock();
@@ -85,10 +86,10 @@ struct ReplayThumbnailLoader::Impl {
             lock.lock();
             // Finish visibility collection before accepting a result from an earlier frame.
             changed.wait(lock, [&] {
-                return stop.stop_requested() || active->generation != generation || active->cancelled
+                return stopRequested || active->generation != generation || active->cancelled
                     || (!frameOpen && hasCacheSpace());
             });
-            if (!stop.stop_requested() && active->generation == generation && !active->cancelled
+            if (!stopRequested && active->generation == generation && !active->cancelled
                 && active->frame == frame) {
                 if (cache.size() == MaxDecodedThumbnails) cache.erase(replaceable());
                 bool const consumed = pixels == failure;
@@ -108,7 +109,8 @@ void ReplayThumbnailLoader::beginFrame() {
     ++mImpl->frame;
     mImpl->frameOpen = true;
     if (!mImpl->worker.joinable()) {
-        mImpl->worker = std::jthread([impl = mImpl.get()](std::stop_token stop) { impl->run(stop); });
+        mImpl->stopRequested = false;
+        mImpl->worker        = std::thread([impl = mImpl.get()] { impl->run(); });
     }
 }
 
@@ -139,7 +141,7 @@ void ReplayThumbnailLoader::reset() {
 void ReplayThumbnailLoader::stop() {
     {
         std::lock_guard lock(mImpl->mutex);
-        mImpl->worker.request_stop();
+        mImpl->stopRequested = true;
     }
     mImpl->changed.notify_all();
     if (mImpl->worker.joinable()) mImpl->worker.join();

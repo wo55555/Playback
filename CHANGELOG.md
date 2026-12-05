@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preview composition guides: toggle rule of thirds, center cross, and safe frame overlays from the preview toolbar.
 - Preview viewport right-click menu on entities and blocks to hide entities, follow them, move the camera nearby, locate them in the World page, or copy block coordinates, alongside quick follow and move-camera buttons on World entity rows.
 - Added a touch-first compact mobile workspace shell with a safe-area-aware adaptive top bar, a draggable three-detent timeline sheet with a collapsed mini-scrubber, a virtual free-camera joystick and third-person orbit pad with touch look dragging, a floating quick-action rail, and a slide-over inspector drawer with horizontal page tabs.
+- Added an experimental universal Android ARM64 preload build supporting Minecraft 1.26.1x through 1.26.6x with a floating glass overlay pill, touch-driven Replay Browser and compact editor, `.playback` archive management, runtime world-tick and camera hooks, and PNG sequence export.
 
 ### Changed
 
