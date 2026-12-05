@@ -15,6 +15,7 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/replay/ReplayReloadState.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
@@ -30,6 +31,7 @@
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/gui/SceneType.h"
 #include "mc/client/gui/screens/interfaces/ISceneStack.h"
 #include "mc/client/gui/screens/models/MinecraftScreenModel.h"
 #include "mc/client/model/GeometryGroup.h"
@@ -1530,20 +1532,28 @@ void ReplaySession::finishWorldCleanup() {
     visuals::setReplayWorldEnvActive(false);
 }
 
+void ReplaySession::clearPendingReloadState() noexcept {
+    mPendingReload.reset();
+    mPendingRestoreTickAfterReload.reset();
+}
+
 bool ReplaySession::requestReloadCurrentReplay(int restoreTick) {
     if (!mActive || mReplayFilePath.empty()) return false;
-    mPendingReloadReplayPath       = mReplayFilePath;
-    mPendingRestoreTickAfterReload = std::clamp(restoreTick, 0, getTotalTicks());
+    auto      reloadPath  = mReplayFilePath;
+    int const clampedTick = std::clamp(restoreTick, 0, getTotalTicks());
+    stop();
+    mPendingReload                 = PendingReloadState{std::move(reloadPath)};
+    mPendingRestoreTickAfterReload = clampedTick;
     getLogger().debug(
         "Requesting in-place reload of replay {} (restoreTick={})",
-        mPendingReloadReplayPath,
+        mPendingReload->replayPath,
         *mPendingRestoreTickAfterReload
     );
-    stop();
     return true;
 }
 
 void ReplaySession::stop() {
+    clearPendingReloadState();
     if (mReplayLevelId.empty()) {
         finishWorldCleanup();
         return;
@@ -9337,6 +9347,9 @@ void ReplaySession::onLevelStartJoin() {
     if (mActive && mReplayWorldJoined) {
         stop();
         return;
+    } else if (!mActive && mPendingReload) {
+        getLogger().info("Cancelling pending replay reload because another world join started");
+        clearPendingReloadState();
     }
     clearNetworkContext();
 }
@@ -9375,6 +9388,78 @@ void ReplaySession::onLevelJoinCancelled() {
     mCleanupWaitTicks = 0;
 }
 
+bool ReplaySession::tryStartPendingReload(ClientInstance& client) {
+    if (!mPendingReload || mActive || !mReplayLevelId.empty()) {
+        return false;
+    }
+
+    auto const now = std::chrono::steady_clock::now();
+    bool const showingBlockingScreen =
+        client.isShowingLoadingScreen() || client.isShowingProgressScreen() || client.isShowingWorldProgressScreen();
+    if (showingBlockingScreen) {
+        mPendingReload->readySince.reset();
+    } else if (!mPendingReload->readySince) {
+        mPendingReload->readySince = now;
+    }
+
+    auto const   sceneStackHolder = client.getCurrentSceneStack();
+    ISceneStack* sceneStack       = sceneStackHolder.get();
+    auto const   topScene         = client.getTopSceneType();
+    bool const   onStartMenu =
+        (static_cast<uint32_t>(topScene) & static_cast<uint32_t>(ui::SceneType::StartMenuScene)) != 0;
+    bool const startMenuOnStack  = sceneStack && sceneStack->isOnSceneStack(ui::SceneType::StartMenuScene);
+    int const  scheduledPopCount = sceneStack ? sceneStack->getScheduledPopCount() : 0;
+    bool const popRateLimited =
+        mPendingReload->lastPopAt
+        && ((now - *mPendingReload->lastPopAt) < std::chrono::milliseconds(kPendingReloadPopCooldownMs));
+    int64_t const elapsedMs =
+        (!showingBlockingScreen && mPendingReload->readySince)
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(now - *mPendingReload->readySince).count()
+            : 0;
+
+    PendingReloadInputs const inputs{
+        .showingBlockingScreen = showingBlockingScreen,
+        .onStartMenu           = onStartMenu,
+        .startMenuOnStack      = startMenuOnStack,
+        .scheduledPopCount     = scheduledPopCount,
+        .screenModelReady      = !mScreenModel.expired(),
+        .popRateLimited        = popRateLimited,
+        .elapsedMs             = elapsedMs,
+    };
+
+    switch (evaluatePendingReload(inputs)) {
+    case PendingReloadAction::PopToStartMenu:
+        mPendingReload->lastPopAt = now;
+        getLogger().info(
+            "Returning to start menu to complete replay reload (topScene=0x{:x})",
+            static_cast<uint32_t>(topScene)
+        );
+        sceneStack->popScreensBackTo(ui::SceneType::StartMenuScene);
+        return false;
+    case PendingReloadAction::StartReplay: {
+        auto reloadPath = std::move(mPendingReload->replayPath);
+        mPendingReload.reset();
+        if (!start(std::move(reloadPath))) {
+            mPendingRestoreTickAfterReload.reset();
+        }
+        return true;
+    }
+    case PendingReloadAction::AbortTimeout:
+        getLogger().error(
+            "Aborting pending replay reload after timeout (topScene=0x{:x}, startMenuOnStack={}, "
+            "screenModelExpired={})",
+            static_cast<uint32_t>(topScene),
+            startMenuOnStack,
+            mScreenModel.expired()
+        );
+        clearPendingReloadState();
+        return false;
+    case PendingReloadAction::Wait:
+        return false;
+    }
+    return false;
+}
+
 void ReplaySession::tryFinalizeWorldCleanup() {
     auto client = ll::service::getClientInstance();
     if (!client || !client->isLeaveGameDone() || client->hasLevel() || client->isWorldActive()) return;
@@ -9386,19 +9471,8 @@ void ReplaySession::tryFinalizeWorldCleanup() {
     auto  basePathBuffer = cache.getBasePath();
     auto  worldsPath     = std::filesystem::path(basePathBuffer.get());
 
-    auto tryStartPendingReload = [this] {
-        if (mPendingReloadReplayPath.empty() || mActive || !mReplayLevelId.empty() || mScreenModel.expired()) {
-            return false;
-        }
-        auto reloadPath = std::exchange(mPendingReloadReplayPath, {});
-        if (!start(std::move(reloadPath))) {
-            mPendingRestoreTickAfterReload.reset();
-        }
-        return true;
-    };
-
     if (mCleanupState == CleanupState::None) {
-        if (tryStartPendingReload()) return;
+        if (tryStartPendingReload(*client) || hasPendingReload()) return;
         if (mActive || !mReplayLevelId.empty() || mOrphanReplayWorldsScanned) return;
 
         std::error_code ec;
@@ -9464,7 +9538,7 @@ void ReplaySession::tryFinalizeWorldCleanup() {
     if (!levelIsCached && !worldFilesExist) {
         getLogger().debug("Removed replay world {}", mReplayLevelId);
         finishWorldCleanup();
-        (void)tryStartPendingReload();
+        (void)tryStartPendingReload(*client);
         return;
     }
 
