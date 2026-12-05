@@ -37,6 +37,7 @@ template <typename SubmitVolumeFn>
 void drawAudioVolumeControl(
     char const*        idPrefix,
     bool               editable,
+    bool               antiDriftTouch,
     float              committedVolume,
     std::string const& targetId,
     std::string&       dragId,
@@ -52,24 +53,34 @@ void drawAudioVolumeControl(
     float const displayed = (dragging && dragId == targetId) ? dragValue : committed;
     float       volumePct = displayed * 100.0f;
 
-    ImGui::TextDisabled("%s", "playback.refactorEditor.audio.volume"_tr().c_str());
-    ImGui::SetNextItemWidth(-1.0f);
-    std::string const sliderId = std::string("##") + idPrefix + "-volume";
-    ImGui::SliderFloat(sliderId.c_str(), &volumePct, 0.0f, 200.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp);
+    std::string const sliderId    = std::string("##") + idPrefix + "-volume";
+    bool              volumeEnded = false;
+    bool const        volumeChanged = property::numericSliderRow(
+        sliderId.c_str(),
+        "playback.refactorEditor.audio.volume"_tr().c_str(),
+        &volumePct,
+        0.0f,
+        200.0f,
+        5.0f,
+        "%.0f%%",
+        100.0f,
+        antiDriftTouch,
+        &volumeEnded
+    );
     if (editable) {
-        if (ImGui::IsItemActive()) {
+        if (volumeChanged && !volumeEnded) {
             dragging  = true;
             dragId    = targetId;
             dragValue = state::editing::model::clampAudioVolume(volumePct / 100.0f);
         }
-        if (ImGui::IsItemDeactivatedAfterEdit()) {
+        if (volumeEnded) {
             float const finalVolume = state::editing::model::clampAudioVolume(volumePct / 100.0f);
             dragging                = false;
             dragId.clear();
             if (std::abs(finalVolume - committed) > 1e-4f) {
                 onCommit(finalVolume);
             }
-        } else if (!ImGui::IsItemActive() && dragging && dragId == targetId) {
+        } else if (!volumeChanged && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && dragging && dragId == targetId) {
             dragging = false;
             dragId.clear();
         }
@@ -243,6 +254,7 @@ bool DetailsPanel::drawAudioTrack(PanelContext const& ctx) {
         drawAudioVolumeControl(
             "audio-track",
             editable,
+            ctx.tokens.enableAntiDriftNumeric,
             track->volume,
             track->id,
             mAudioTrackVolumeDragId,
@@ -554,6 +566,7 @@ bool DetailsPanel::drawAudioClip(PanelContext const& ctx) {
         drawAudioVolumeControl(
             "audio-clip",
             editable,
+            ctx.tokens.enableAntiDriftNumeric,
             clip->volume,
             clip->id,
             mAudioClipVolumeDragId,

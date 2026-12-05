@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "playback/configuration/Config.h"
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/PanelContext.h"
 #include "playback/state/EditorAction.h"
@@ -195,8 +196,9 @@ private:
     ShortcutKeyframeLensMode mShortcutKeyframeLensMode{ShortcutKeyframeLensMode::MatchPreview};
     bool                     mThirdPersonOrbitModeActive{false};
     Rect                     mShellOverlayRect{};
-    core::ui::LayoutPreference      mLayoutPreference{core::ui::LayoutPreference::Auto};
-    std::optional<ports::InputMode> mSimulatedInputMode{};
+    core::ui::LayoutPreference             mLayoutPreference{core::ui::LayoutPreference::Auto};
+    std::optional<core::ui::LayoutClass>   mLastEditorLayoutClass{};
+    std::optional<ports::InputMode>        mSimulatedInputMode{};
     bool                            mInspectorDrawerOpen{false};
     bool                            mCompactTimelineExpanded{false};
     BlockPickerFn                   mBlockPicker;

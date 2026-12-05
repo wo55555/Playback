@@ -1540,7 +1540,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
     auto const       yawLabel   = "playback.refactorEditor.details.yaw"_tr();
     auto const       pitchLabel = "playback.refactorEditor.details.pitch"_tr();
     auto const       rollLabel  = "playback.refactorEditor.details.roll"_tr();
-    std::array const rotationLabels{yawLabel.c_str(), pitchLabel.c_str(), rollLabel.c_str()};
+    std::array const yawPitchLabels{yawLabel.c_str(), pitchLabel.c_str()};
 
     if (property::beginCard(
             "##card-kf-timing-lens",
@@ -1657,52 +1657,65 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 submit(std::move(action));
             }
 
-            float                     rotation[3] = {key->second.yaw, key->second.pitch, key->second.roll};
-            std::array<bool, 3> const disabledRotation{
-                key->second.lookAtEnabled,
-                key->second.lookAtEnabled,
-                false,
-            };
+            float yawPitch[2] = {key->second.yaw, key->second.pitch};
             ImGui::Dummy({0.0f, 2.0f * scale});
             ImGui::TextDisabled("%s", "playback.refactorEditor.details.rotation"_tr().c_str());
-            if (vectorInput("rotation", rotation, rotationLabels, nullptr, "%.2f", &disabledRotation)
-                && std::ranges::all_of(rotation, [](float value) { return std::isfinite(value); })) {
+            ImGui::BeginDisabled(key->second.lookAtEnabled);
+            if (vectorInput2("rotation-yp", yawPitch, yawPitchLabels, "%.2f")
+                && std::ranges::all_of(yawPitch, [](float value) { return std::isfinite(value); })) {
                 EditorAction action{EditorActionType::SetKeyframeRotation};
                 action.id       = camera->id;
                 action.tick     = originalTick;
-                action.position = {rotation[0], rotation[1], rotation[2]};
+                action.position = {yawPitch[0], yawPitch[1], key->second.roll};
+                submit(std::move(action));
+            }
+            ImGui::EndDisabled();
+
+            ImGui::Dummy({0.0f, 2.0f * scale});
+            float roll      = key->second.roll;
+            bool  rollEnded = false;
+            property::numericSliderRow(
+                "##roll",
+                rollLabel.c_str(),
+                &roll,
+                -180.0f,
+                180.0f,
+                1.0f,
+                "%.1f\xC2\xB0",
+                0.0f,
+                ctx.tokens.enableAntiDriftNumeric,
+                &rollEnded
+            );
+            if (rollEnded && std::isfinite(roll)) {
+                EditorAction action{EditorActionType::SetKeyframeRotation};
+                action.id       = camera->id;
+                action.tick     = originalTick;
+                action.position = {key->second.yaw, key->second.pitch, std::clamp(roll, -180.0f, 180.0f)};
                 submit(std::move(action));
             }
 
             ImGui::Dummy({0.0f, 2.0f * scale});
-            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {6.0f * scale, 4.0f * scale});
-            if (ImGui::BeginTable(
-                    "##keyframe-pose-properties",
-                    2,
-                    ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoPadOuterX
-                )) {
-                ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, labelWidth);
-                ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
-
-                float fov = key->second.fov;
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("%s", "playback.refactorEditor.details.fovLabel"_tr().c_str());
-                ImGui::TableNextColumn();
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputFloat("##fov", &fov, 0.0f, 0.0f, "%.2f°");
-                if (ImGui::IsItemDeactivatedAfterEdit() && std::isfinite(fov)) {
-                    EditorAction action{EditorActionType::SetKeyframeFov};
-                    action.id    = camera->id;
-                    action.tick  = originalTick;
-                    action.speed = std::clamp(fov, 1.0f, 179.0f);
-                    submit(std::move(action));
-                }
-
-                ImGui::EndTable();
+            float fov      = key->second.fov;
+            bool  fovEnded = false;
+            property::numericSliderRow(
+                "##fov",
+                "playback.refactorEditor.details.fovLabel"_tr().c_str(),
+                &fov,
+                1.0f,
+                179.0f,
+                1.0f,
+                "%.1f\xC2\xB0",
+                70.0f,
+                ctx.tokens.enableAntiDriftNumeric,
+                &fovEnded
+            );
+            if (fovEnded && std::isfinite(fov)) {
+                EditorAction action{EditorActionType::SetKeyframeFov};
+                action.id    = camera->id;
+                action.tick  = originalTick;
+                action.speed = std::clamp(fov, 1.0f, 179.0f);
+                submit(std::move(action));
             }
-            ImGui::PopStyleVar();
             ImGui::EndDisabled();
             property::endCard();
         }
@@ -1735,52 +1748,49 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
             ImGui::TextDisabled("%s", "playback.refactorEditor.details.lookAtRotationHint"_tr().c_str());
             ImGui::PopTextWrapPos();
 
-            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {6.0f * scale, 4.0f * scale});
-            if (ImGui::BeginTable(
-                    "##keyframe-lookat-properties",
-                    2,
-                    ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoPadOuterX
-                )) {
-                ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, labelWidth);
-                ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
-
-                float offsetY = (mLookAtOffsetDragging && mLookAtOffsetDragCameraId == camera->id
-                                 && mLookAtOffsetDragTick == originalTick)
-                                  ? mLookAtOffsetDragValue
-                                  : key->second.lookAtOffsetY;
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("%s", "playback.refactorEditor.details.lookAtOffsetY"_tr().c_str());
-                ImGui::TableNextColumn();
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::DragFloat("##keyframe-lookat-offsety", &offsetY, 0.05f, -32.0f, 32.0f, "%.2f");
-                if (ImGui::IsItemActive()) {
-                    mLookAtOffsetDragging     = true;
-                    mLookAtOffsetDragCameraId = camera->id;
-                    mLookAtOffsetDragTick     = originalTick;
-                    mLookAtOffsetDragValue    = std::isfinite(offsetY) ? std::clamp(offsetY, -32.0f, 32.0f) : 0.0f;
-                }
-                if (ImGui::IsItemDeactivatedAfterEdit() && std::isfinite(offsetY)) {
-                    float const clamped = std::clamp(offsetY, -32.0f, 32.0f);
-                    if (std::abs(clamped - key->second.lookAtOffsetY) > 1e-5f) {
-                        EditorAction action{EditorActionType::SetKeyframeLookAt};
-                        action.id          = camera->id;
-                        action.tick        = originalTick;
-                        action.value       = true;
-                        action.secondaryId = key->second.lookAtTarget;
-                        action.speed       = clamped;
-                        submit(std::move(action));
-                    }
-                }
-                if (!ImGui::IsItemActive()) {
-                    mLookAtOffsetDragging = false;
-                    mLookAtOffsetDragCameraId.clear();
-                    mLookAtOffsetDragTick = -1;
-                }
-                ImGui::EndTable();
+            float offsetY = (mLookAtOffsetDragging && mLookAtOffsetDragCameraId == camera->id
+                             && mLookAtOffsetDragTick == originalTick)
+                              ? mLookAtOffsetDragValue
+                              : key->second.lookAtOffsetY;
+            bool  offsetEnded   = false;
+            bool  offsetChanged = property::numericSliderRow(
+                "##keyframe-lookat-offsety",
+                "playback.refactorEditor.details.lookAtOffsetY"_tr().c_str(),
+                &offsetY,
+                -32.0f,
+                32.0f,
+                0.1f,
+                "%.2f",
+                0.0f,
+                ctx.tokens.enableAntiDriftNumeric,
+                &offsetEnded
+            );
+            if (offsetChanged && !offsetEnded && std::isfinite(offsetY)) {
+                mLookAtOffsetDragging     = true;
+                mLookAtOffsetDragCameraId = camera->id;
+                mLookAtOffsetDragTick     = originalTick;
+                mLookAtOffsetDragValue    = std::clamp(offsetY, -32.0f, 32.0f);
             }
-            ImGui::PopStyleVar();
+            if (offsetEnded && std::isfinite(offsetY)) {
+                float const clamped   = std::clamp(offsetY, -32.0f, 32.0f);
+                mLookAtOffsetDragging = false;
+                mLookAtOffsetDragCameraId.clear();
+                mLookAtOffsetDragTick = -1;
+                if (std::abs(clamped - key->second.lookAtOffsetY) > 1e-5f) {
+                    EditorAction action{EditorActionType::SetKeyframeLookAt};
+                    action.id          = camera->id;
+                    action.tick        = originalTick;
+                    action.value       = true;
+                    action.secondaryId = key->second.lookAtTarget;
+                    action.speed       = clamped;
+                    submit(std::move(action));
+                }
+            } else if (!offsetChanged && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && mLookAtOffsetDragging
+                       && mLookAtOffsetDragCameraId == camera->id && mLookAtOffsetDragTick == originalTick) {
+                mLookAtOffsetDragging = false;
+                mLookAtOffsetDragCameraId.clear();
+                mLookAtOffsetDragTick = -1;
+            }
 
             drawCompactSubjectPicker(
                 "keyframe-lookat",
@@ -1844,32 +1854,25 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 submitThirdPerson(std::move(updated));
             }
 
-            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {6.0f * scale, 4.0f * scale});
-            if (ImGui::BeginTable(
-                    "##keyframe-3p-distance-row",
-                    2,
-                    ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoPadOuterX
-                )) {
-                ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, labelWidth);
-                ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
-
-                float distance = key->second.thirdPersonDistance;
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("%s", "playback.refactorEditor.details.thirdPersonDistance"_tr().c_str());
-                ImGui::TableNextColumn();
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputFloat("##keyframe-3p-distance", &distance, 0.0f, 0.0f, "%.2f");
-                if (ImGui::IsItemDeactivatedAfterEdit() && std::isfinite(distance)) {
-                    auto updated                = key->second;
-                    updated.thirdPersonDistance = std::max(0.0f, distance);
-                    submitThirdPerson(std::move(updated));
-                }
-
-                ImGui::EndTable();
+            float distance      = key->second.thirdPersonDistance;
+            bool  distanceEnded = false;
+            property::numericSliderRow(
+                "##keyframe-3p-distance",
+                "playback.refactorEditor.details.thirdPersonDistance"_tr().c_str(),
+                &distance,
+                0.0f,
+                32.0f,
+                0.25f,
+                "%.2f",
+                4.0f,
+                ctx.tokens.enableAntiDriftNumeric,
+                &distanceEnded
+            );
+            if (distanceEnded && std::isfinite(distance)) {
+                auto updated                = key->second;
+                updated.thirdPersonDistance = std::max(0.0f, distance);
+                submitThirdPerson(std::move(updated));
             }
-            ImGui::PopStyleVar();
 
             ImGui::Dummy({0.0f, 2.0f * scale});
             float offset[3] = {
@@ -1886,48 +1889,57 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
             }
 
             ImGui::Dummy({0.0f, 2.0f * scale});
-            float rotation[3] = {
-                key->second.thirdPersonYaw,
-                key->second.thirdPersonPitch,
-                key->second.thirdPersonRoll,
-            };
+            float yawPitch3p[2] = {key->second.thirdPersonYaw, key->second.thirdPersonPitch};
             ImGui::TextDisabled("%s", "playback.refactorEditor.details.rotation"_tr().c_str());
-            if (vectorInput("3p-rotation", rotation, rotationLabels, nullptr, "%.2f")
-                && std::ranges::all_of(rotation, [](float value) { return std::isfinite(value); })) {
+            if (vectorInput2("3p-rotation-yp", yawPitch3p, yawPitchLabels, "%.2f")
+                && std::ranges::all_of(yawPitch3p, [](float value) { return std::isfinite(value); })) {
                 auto updated             = key->second;
-                updated.thirdPersonYaw   = rotation[0];
-                updated.thirdPersonPitch = rotation[1];
-                updated.thirdPersonRoll  = rotation[2];
+                updated.thirdPersonYaw   = yawPitch3p[0];
+                updated.thirdPersonPitch = yawPitch3p[1];
                 submitThirdPerson(std::move(updated));
             }
 
             ImGui::Dummy({0.0f, 2.0f * scale});
-            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {6.0f * scale, 4.0f * scale});
-            if (ImGui::BeginTable(
-                    "##keyframe-3p-fov-row",
-                    2,
-                    ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoPadOuterX
-                )) {
-                ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, labelWidth);
-                ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
-
-                float fov = key->second.thirdPersonFov;
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("%s", "playback.refactorEditor.details.fovLabel"_tr().c_str());
-                ImGui::TableNextColumn();
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::InputFloat("##keyframe-3p-fov", &fov, 0.0f, 0.0f, "%.2f°");
-                if (ImGui::IsItemDeactivatedAfterEdit() && std::isfinite(fov)) {
-                    auto updated           = key->second;
-                    updated.thirdPersonFov = std::clamp(fov, 1.0f, 179.0f);
-                    submitThirdPerson(std::move(updated));
-                }
-
-                ImGui::EndTable();
+            float roll3p      = key->second.thirdPersonRoll;
+            bool  roll3pEnded = false;
+            property::numericSliderRow(
+                "##keyframe-3p-roll",
+                rollLabel.c_str(),
+                &roll3p,
+                -180.0f,
+                180.0f,
+                1.0f,
+                "%.1f\xC2\xB0",
+                0.0f,
+                ctx.tokens.enableAntiDriftNumeric,
+                &roll3pEnded
+            );
+            if (roll3pEnded && std::isfinite(roll3p)) {
+                auto updated            = key->second;
+                updated.thirdPersonRoll = std::clamp(roll3p, -180.0f, 180.0f);
+                submitThirdPerson(std::move(updated));
             }
-            ImGui::PopStyleVar();
+
+            ImGui::Dummy({0.0f, 2.0f * scale});
+            float fov3p      = key->second.thirdPersonFov;
+            bool  fov3pEnded = false;
+            property::numericSliderRow(
+                "##keyframe-3p-fov",
+                "playback.refactorEditor.details.fovLabel"_tr().c_str(),
+                &fov3p,
+                1.0f,
+                179.0f,
+                1.0f,
+                "%.1f\xC2\xB0",
+                70.0f,
+                ctx.tokens.enableAntiDriftNumeric,
+                &fov3pEnded
+            );
+            if (fov3pEnded && std::isfinite(fov3p)) {
+                auto updated           = key->second;
+                updated.thirdPersonFov = std::clamp(fov3p, 1.0f, 179.0f);
+                submitThirdPerson(std::move(updated));
+            }
             ImGui::EndDisabled();
             property::endCard();
         }

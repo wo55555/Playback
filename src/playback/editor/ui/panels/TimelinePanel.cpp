@@ -309,6 +309,10 @@ int TimelinePanel::snapTick(int tick, int totalTicks) const {
 }
 
 void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
+    draw(ctx, allowInput, DisplayOptions{});
+}
+
+void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOptions const& options) {
     std::optional<PendingAudioPick::Result> pendingAudioPick;
     {
         std::lock_guard lock(mPendingAudioPick->mutex);
@@ -365,6 +369,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
         mDraggingAudioDraftTick    = -1;
         mDraggingAudioMoved        = false;
         mRangeDragMode             = 0;
+        mDraggingOverviewWindow    = false;
         mExportMarkerDrag          = 0;
         mExportDragInTick          = -1;
         mExportDragOutTick         = -1;
@@ -436,75 +441,116 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
         mClipDragCameraId.clear();
         mClipDragId.clear();
         mClipDragMoved     = false;
-        mExportMarkerDrag  = 0;
-        mExportDragInTick  = -1;
-        mExportDragOutTick = -1;
+        mExportMarkerDrag       = 0;
+        mExportDragInTick       = -1;
+        mExportDragOutTick      = -1;
+        mDraggingOverviewWindow = false;
     }
     mSnapGuideTick = -1;
     applyPendingSelection(ctx);
 
     mAnimator.beginFrame();
-    mTrackTree.setSearch(mTrackSearch);
+    mTrackTree.setSearch(options.compactSheetMode ? std::string_view{} : std::string_view{mTrackSearch});
     mTrackTree.rebuild(*project);
     int displayTick = mPendingSeekTick >= 0 ? mPendingSeekTick : state.currentTick;
     if (mRulerDragTick >= 0) displayTick = mRulerDragTick;
 
     ImVec2 const fullMin   = ImGui::GetCursorScreenPos();
     ImVec2 const available = ImGui::GetContentRegionAvail();
-    if (available.x < 220.0f || available.y < 140.0f) return;
+    float const  minHeight = options.compactSheetMode ? 100.0f : 140.0f;
+    if (available.x < 220.0f || available.y < minHeight) return;
 
     float const uiScale     = metrics::scale();
+    float const dp          = std::max(0.5f, ctx.tokens.dpiScale);
     bool const  touch       = ctx.tokens.isTouch();
+    bool const  medium      = ctx.tokens.layoutClass == core::ui::LayoutClass::Medium;
     float const touchMinHit = touch ? std::clamp(ctx.tokens.minHitSizePx, 36.0f * uiScale, 44.0f * uiScale) : 0.0f;
     float const touchRowH   = touch ? std::clamp(ctx.tokens.minHitSizePx * 0.78f, 30.0f * uiScale, 36.0f * uiScale) : 0.0f;
     float const touchBarH   = touch ? std::clamp(ctx.tokens.minHitSizePx * 0.58f, 22.0f * uiScale, 28.0f * uiScale) : 0.0f;
 
     Layout layout;
-    layout.fullMin = fullMin;
-    layout.fullMax = {fullMin.x + available.x, fullMin.y + available.y};
-    if (ctx.tokens.isCompact()) {
+    layout.fullMin          = fullMin;
+    layout.fullMax          = {fullMin.x + available.x, fullMin.y + available.y};
+    layout.compactSheetMode = options.compactSheetMode;
+    if (options.compactSheetMode) {
+        layout.toolbarFit  = {};
+        layout.titleBottom = fullMin.y;
+    } else if (ctx.tokens.isCompact()) {
         float const compactTitleH =
             touch ? std::max(metrics::controlRow(), std::round(touchMinHit) + 2.0f * uiScale) : metrics::controlRow();
         layout.toolbarFit  = {};
         layout.titleBottom = fullMin.y + compactTitleH;
     } else {
+        float const titleRowH =
+            (medium && !touch) ? std::max(metrics::control() + 2.0f * uiScale, metrics::controlRow() - 2.0f * uiScale)
+                               : metrics::controlRow();
         layout.toolbarFit  = timeline_toolbar::fit(available.x, toolbarWidths(ctx));
-        layout.titleBottom = fullMin.y + metrics::controlRow() * static_cast<float>(layout.toolbarFit.rows);
+        layout.titleBottom = fullMin.y + titleRowH * static_cast<float>(layout.toolbarFit.rows);
     }
-    float const sceneTabH = touch ? std::max(metrics::sceneTabRow(), std::round(touchRowH * 0.92f)) : metrics::sceneTabRow();
+    float const sceneTabH = options.compactSheetMode
+                              ? std::max(metrics::sceneTabRow(), std::round(32.0f * dp))
+                              : (touch ? std::max(metrics::sceneTabRow(), std::round(touchRowH * 0.92f))
+                                       : metrics::sceneTabRow());
     float const rangeBarH = touch ? std::max(metrics::rangeBar(), std::round(touchBarH)) : metrics::rangeBar();
     layout.sceneTabBottom = layout.titleBottom + sceneTabH;
-    layout.rulerTop       = layout.sceneTabBottom;
+    bool const showOverview =
+        options.showOverviewMinimap && !options.compactSheetMode && state.totalTicks > 0 && available.y >= 150.0f * uiScale;
+    layout.overviewTop    = layout.sceneTabBottom;
+    layout.overviewHeight = showOverview ? std::clamp(std::round(18.0f * uiScale), 16.0f, 28.0f) : 0.0f;
+    layout.rulerTop       = layout.overviewTop + layout.overviewHeight;
     layout.headerHeight   = touch ? std::max(metrics::ruler(), std::round(touchRowH)) : metrics::ruler();
     layout.bodyTop        = layout.rulerTop + layout.headerHeight;
     layout.camerasTop     = layout.bodyTop;
     layout.bodyBottom     = layout.fullMax.y - rangeBarH;
 
-    float const toolStripW =
-        touch ? std::max(metrics::rail(), std::round(touchMinHit) + 2.0f * uiScale) : metrics::rail();
-    layout.toolStripRight        = fullMin.x + toolStripW;
-    layout.listLeft              = layout.toolStripRight;
-    float const fontSize         = ImGui::GetFontSize();
-    float const minimumListWidth = touch
-                                     ? std::max({fontSize * 8.5f, 140.0f * uiScale, std::round(176.0f * uiScale)})
-                                     : std::max(fontSize * 8.5f, 140.0f * uiScale);
-    float const maxListWidth =
-        std::max(minimumListWidth, available.x - toolStripW - std::max(fontSize * 12.0f, 180.0f * uiScale));
-    layout.listWidth   = std::clamp(available.x * mTrackListWidthRatio, minimumListWidth, maxListWidth);
-    layout.canvasLeft  = layout.listLeft + layout.listWidth + metrics::splitter();
-    layout.canvasWidth = std::max(1.0f, layout.fullMax.x - layout.canvasLeft);
+    float const toolStripW = options.compactSheetMode
+                               ? 0.0f
+                               : (touch ? std::max(metrics::rail(), std::round(touchMinHit) + 2.0f * uiScale)
+                                        : metrics::rail());
+    layout.toolStripRight = fullMin.x + toolStripW;
+    layout.listLeft       = layout.toolStripRight;
+    float const fontSize  = ImGui::GetFontSize();
+    if (options.compactSheetMode) {
+        float const minSheetListW = std::round(108.0f * dp);
+        float const maxSheetListW = std::max(minSheetListW, std::min(std::round(150.0f * dp), available.x * 0.45f));
+        layout.listWidth          = std::clamp(std::round(available.x * 0.19f), minSheetListW, maxSheetListW);
+    } else {
+        float const minimumListWidth =
+            touch ? std::max({fontSize * 8.5f, 140.0f * uiScale, std::round(176.0f * uiScale)})
+                  : (medium ? std::max(fontSize * 7.5f, 124.0f * uiScale) : std::max(fontSize * 8.5f, 140.0f * uiScale));
+        float const maxListWidth =
+            std::max(minimumListWidth, available.x - toolStripW - std::max(fontSize * 12.0f, 180.0f * uiScale));
+        layout.listWidth = std::clamp(available.x * mTrackListWidthRatio, minimumListWidth, maxListWidth);
+    }
+    float const splitterW = options.compactSheetMode ? std::max(2.0f, std::round(2.0f * dp)) : metrics::splitter();
+    layout.canvasLeft     = layout.listLeft + layout.listWidth + splitterW;
+    layout.canvasWidth    = std::max(1.0f, layout.fullMax.x - layout.canvasLeft);
 
     auto* drawList = ImGui::GetWindowDrawList();
     drawList->AddRectFilled(fullMin, layout.fullMax, theme::kTimelineBg);
 
-    drawTitleRow(ctx, layout, displayTick);
+    if (!options.compactSheetMode) {
+        drawTitleRow(ctx, layout, displayTick);
+    }
     drawSceneTabs(ctx, layout, allowInput);
-    drawToolStrip(ctx, layout, allowInput);
+    if (!options.compactSheetMode) {
+        drawToolStrip(ctx, layout, allowInput);
+    }
 
     float const fitPixelsPerTick = layout.canvasWidth / static_cast<float>(std::max(1, state.totalTicks));
-    float const pixelsPerTick    = fitPixelsPerTick * mZoomScale;
-    float const maxScroll        = std::max(0.0f, state.totalTicks * pixelsPerTick - layout.canvasWidth);
+    float       pixelsPerTick    = fitPixelsPerTick * mZoomScale;
+    float       maxScroll        = std::max(0.0f, state.totalTicks * pixelsPerTick - layout.canvasWidth);
     mScrollX                     = std::clamp(mScrollX, 0.0f, maxScroll);
+
+    if (layout.overviewHeight > 0.0f) {
+        drawOverviewMinimap(ctx, layout, displayTick, allowInput);
+        if (mPendingSeekTick >= 0 && mRulerDragTick < 0) displayTick = mPendingSeekTick;
+        pixelsPerTick = fitPixelsPerTick * mZoomScale;
+        maxScroll     = std::max(0.0f, state.totalTicks * pixelsPerTick - layout.canvasWidth);
+        mScrollX      = std::clamp(mScrollX, 0.0f, maxScroll);
+    } else {
+        mDraggingOverviewWindow = false;
+    }
 
     TimelineScale const scale{layout.canvasLeft, layout.canvasWidth, pixelsPerTick, mScrollX, state.totalTicks};
 
@@ -517,19 +563,23 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
     // The band is the gap between the track list and the canvas; the child windows on either side would take its hover.
     ImVec2 const listSplitterMin{layout.listLeft + layout.listWidth, layout.rulerTop};
     ImVec2 const listSplitterMax{layout.canvasLeft, layout.bodyBottom};
-    ImGui::SetCursorScreenPos(listSplitterMin);
-    ImGui::InvisibleButton(
-        "##timeline-list-splitter",
-        {listSplitterMax.x - listSplitterMin.x, listSplitterMax.y - listSplitterMin.y}
-    );
-    bool const listSplitterHovered = ImGui::IsItemHovered();
-    bool const listSplitterActive  = ImGui::IsItemActive();
-    if (listSplitterHovered || listSplitterActive) {
-        ImGui::SetMouseCursor(listSplitterActive ? theme::kCursorGrabbing : theme::kCursorGrab);
-    }
-    if (allowInput && listSplitterActive && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-        float const listRight = ImGui::GetMousePos().x - metrics::splitter() * 0.5f;
-        mTrackListWidthRatio  = std::clamp((listRight - layout.listLeft) / available.x, 0.15f, 0.50f);
+    bool         listSplitterHovered = false;
+    bool         listSplitterActive  = false;
+    if (!options.compactSheetMode) {
+        ImGui::SetCursorScreenPos(listSplitterMin);
+        ImGui::InvisibleButton(
+            "##timeline-list-splitter",
+            {listSplitterMax.x - listSplitterMin.x, listSplitterMax.y - listSplitterMin.y}
+        );
+        listSplitterHovered = ImGui::IsItemHovered();
+        listSplitterActive  = ImGui::IsItemActive();
+        if (listSplitterHovered || listSplitterActive) {
+            ImGui::SetMouseCursor(listSplitterActive ? theme::kCursorGrabbing : theme::kCursorGrab);
+        }
+        if (allowInput && listSplitterActive && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+            float const listRight = ImGui::GetMousePos().x - metrics::splitter() * 0.5f;
+            mTrackListWidthRatio  = std::clamp((listRight - layout.listLeft) / available.x, 0.15f, 0.50f);
+        }
     }
 
     drawTrackHeaders(ctx, layout, allowInput);

@@ -93,4 +93,19 @@ bool choiceChip(char const* label, bool active, float width = -1.0f, ImU32 accen
 // its look at 40% opacity. Returns true when clicked; the caller flips the value.
 bool switchRow(char const* id, std::string_view label, bool value, bool enabled = true, float height = 0.0f);
 
+// Adaptive numeric slider row: compact 1-line slider for pointer input, or 2-line anti-drift stepper/slider + direct
+// numeric edit pill for touch input. Sets *activeEditEnded when an edit commits (release, stepper, reset, or entry).
+bool numericSliderRow(
+    char const* id,
+    char const* label,
+    float*      value,
+    float       minVal,
+    float       maxVal,
+    float       step,
+    char const* format,
+    float       defaultValue,
+    bool        antiDriftTouch,
+    bool*       activeEditEnded = nullptr
+);
+
 } // namespace playback::editor::ui::property

@@ -2,6 +2,7 @@
 
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
+#include "playback/editor/ui/iconfont.h"
 
 #include "imgui.h"
 
@@ -10,6 +11,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 namespace playback::editor::ui::property {
@@ -769,6 +771,454 @@ bool choiceChip(char const* label, bool active, float width, ImU32 accent) {
     ImGui::PopStyleColor(5);
     ImGui::PopStyleVar(3);
     return clicked;
+}
+
+namespace {
+
+ImGuiID sTouchDragId{0};
+float   sTouchDragStart{0.0f};
+float   sTouchDragValue{0.0f};
+bool    sTouchDragMoved{false};
+
+float sNumEditBuffer{0.0f};
+bool  sNumEditFocus{false};
+
+std::string formatSliderValue(float val, char const* fmt) {
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), fmt, static_cast<double>(val));
+    return std::string(buf);
+}
+
+bool drawStepperGlyphButton(char const* id, ImVec2 pos, float size, bool isPlus, bool enabled, float scale) {
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::BeginDisabled(!enabled);
+    bool const clicked = ImGui::InvisibleButton(id, {size, size});
+    bool const hovered = ImGui::IsItemHovered();
+    bool const held    = ImGui::IsItemActive();
+    ImGui::EndDisabled();
+
+    ImU32 fill   = theme::kButton;
+    ImU32 border = theme::kButtonBorder;
+    ImU32 glyph  = theme::kIconActive;
+    if (!enabled) {
+        fill   = theme::withAlpha(theme::kButtonSubtle, 0x70);
+        border = theme::withAlpha(theme::kButtonSubtleBorder, 0x60);
+        glyph  = theme::withAlpha(theme::kTextDim, 0x60);
+    } else if (held) {
+        fill   = theme::kButtonActive;
+        border = theme::kAccent;
+        glyph  = theme::kIconHighlight;
+    } else if (hovered) {
+        fill   = theme::kButtonHover;
+        border = theme::kButtonBorder;
+        glyph  = theme::kIconHighlight;
+    }
+
+    auto*        dl       = ImGui::GetWindowDrawList();
+    ImVec2 const maxPos   = {pos.x + size, pos.y + size};
+    float const  rounding = theme::kButtonRounding * scale;
+    dl->AddRectFilled(pos, maxPos, fill, rounding);
+    dl->AddRect(pos, maxPos, border, rounding, 0, 1.0f);
+
+    ImVec2 const center = {std::round(pos.x + size * 0.5f), std::round(pos.y + size * 0.5f)};
+    float const  arm    = std::round(std::min(size * 0.22f, 7.0f * scale));
+    float const  thick  = std::max(1.5f, 1.8f * scale);
+    dl->AddLine({center.x - arm, center.y}, {center.x + arm, center.y}, glyph, thick);
+    if (isPlus) {
+        dl->AddLine({center.x, center.y - arm}, {center.x, center.y + arm}, glyph, thick);
+    }
+    return enabled && clicked;
+}
+
+bool drawSubtleResetIcon(
+    char const* id,
+    ImVec2      pos,
+    float       size,
+    bool        enabled,
+    char const* tooltip,
+    float       scale
+) {
+    ImGui::SetCursorScreenPos(pos);
+    ImGui::BeginDisabled(!enabled);
+    bool const clicked = ImGui::InvisibleButton(id, {size, size});
+    bool const hovered = ImGui::IsItemHovered();
+    bool const held    = ImGui::IsItemActive();
+    ImGui::EndDisabled();
+    if (enabled && tooltip && *tooltip != '\0') widgets::itemTooltip(tooltip);
+
+    auto*        dl       = ImGui::GetWindowDrawList();
+    ImVec2 const maxPos   = {pos.x + size, pos.y + size};
+    float const  rounding = theme::kFrameRounding * scale;
+    if (enabled && (hovered || held)) {
+        dl->AddRectFilled(pos, maxPos, held ? theme::kButtonSubtleActive : theme::kButtonSubtleHover, rounding);
+        dl->AddRect(pos, maxPos, theme::kButtonSubtleBorder, rounding, 0, 1.0f);
+    }
+    ImU32 const iconCol = !enabled ? theme::withAlpha(theme::kTextDim, 0x48)
+                                   : (hovered || held ? theme::kText : theme::kTextDim);
+    widgets::drawIconAtCentre(dl, ICON_RESET, {pos.x + size * 0.5f, pos.y + size * 0.5f}, iconCol);
+    return enabled && clicked;
+}
+
+bool drawDirectNumericEditPopup(
+    float*      value,
+    float       minVal,
+    float       maxVal,
+    float       clampedDefault,
+    char const* fmt,
+    bool        antiDriftTouch,
+    float       scale,
+    bool&       ended
+) {
+    float const popupMinW = antiDriftTouch ? std::max(196.0f * scale, 180.0f) : 164.0f * scale;
+    if (!widgets::beginAnchoredPopup("##num-edit", popupMinW)) return false;
+
+    bool        changed = false;
+    float const btnH =
+        antiDriftTouch ? std::max(std::round(44.0f * scale), std::round(metrics::activeTokens().minHitSizePx))
+                       : std::round(theme::kControlHeight * scale);
+    float const padY = std::max(3.0f * scale, std::floor((btnH - ImGui::GetFontSize()) * 0.5f));
+    float const gap  = 6.0f * scale;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {8.0f * scale, padY});
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kFrameRounding * scale);
+    ImGui::SetNextItemWidth(std::max(120.0f * scale, popupMinW - 12.0f * scale));
+    if (sNumEditFocus) {
+        ImGui::SetKeyboardFocusHere();
+        sNumEditFocus = false;
+    }
+    bool const enterPressed = ImGui::InputFloat(
+        "##direct-val",
+        &sNumEditBuffer,
+        0.0f,
+        0.0f,
+        fmt,
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll
+    );
+    ImGui::PopStyleVar(2);
+
+    ImGui::Dummy({0.0f, 4.0f * scale});
+    float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    float const halfW  = std::floor((availW - gap) * 0.5f);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kButtonRounding * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+
+    ImGui::PushStyleColor(ImGuiCol_Button, theme::kButtonSubtle);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonSubtleHover);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonSubtleActive);
+    ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonSubtleBorder);
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kText);
+    bool const resetClicked = ImGui::Button(ICON_RESET "##num-reset", {halfW, btnH});
+    ImGui::PopStyleColor(5);
+
+    ImGui::SameLine(0.0f, gap);
+
+    ImGui::PushStyleColor(ImGuiCol_Button, theme::kButtonPrimary);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonPrimaryHover);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonPrimaryActive);
+    ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonPrimaryBorder);
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kIconHighlight);
+    bool const confirmClicked = ImGui::Button(ICON_CHECK "##num-ok", {std::max(1.0f, availW - halfW - gap), btnH});
+    ImGui::PopStyleColor(5);
+
+    ImGui::PopStyleVar(2);
+
+    if (resetClicked) {
+        if (std::abs(clampedDefault - *value) > 1e-6f) {
+            *value  = clampedDefault;
+            changed = true;
+            ended   = true;
+        }
+        ImGui::CloseCurrentPopup();
+    } else if (enterPressed || confirmClicked) {
+        if (std::isfinite(sNumEditBuffer)) {
+            float const clamped = std::clamp(sNumEditBuffer, minVal, maxVal);
+            if (std::abs(clamped - *value) > 1e-6f) {
+                *value  = clamped;
+                changed = true;
+                ended   = true;
+            }
+        }
+        ImGui::CloseCurrentPopup();
+    }
+
+    widgets::endAnchoredPopup();
+    return changed;
+}
+
+} // namespace
+
+bool numericSliderRow(
+    char const* id,
+    char const* label,
+    float*      value,
+    float       minVal,
+    float       maxVal,
+    float       step,
+    char const* format,
+    float       defaultValue,
+    bool        antiDriftTouch,
+    bool*       activeEditEnded
+) {
+    if (activeEditEnded) *activeEditEnded = false;
+    if (!value || !std::isfinite(minVal) || !std::isfinite(maxVal) || minVal > maxVal) return false;
+
+    float const       scale          = uiScale();
+    float const       clampedDefault = std::clamp(defaultValue, minVal, maxVal);
+    float const       safeStep       = (std::isfinite(step) && step > 0.0f)
+                                         ? step
+                                         : std::max(0.01f, (maxVal - minVal) * 0.01f);
+    char const* const fmt            = (format && *format != '\0') ? format : "%.2f";
+    float const       currentVal     = std::isfinite(*value) ? std::clamp(*value, minVal, maxVal) : clampedDefault;
+    float const       resetEps       = std::max(1e-4f, safeStep * 0.05f);
+    bool const        isModified     = std::abs(currentVal - clampedDefault) > resetEps;
+    std::string const resetTooltip   = formatSliderValue(clampedDefault, fmt);
+    char const* const safeLabel      = label ? label : "";
+
+    bool changed = false;
+    bool ended   = false;
+
+    ImGui::PushID(id && *id != '\0' ? id : safeLabel);
+
+    if (!antiDriftTouch) {
+        // Pointer mode: crisp compact 1-line 28dp slider with Ctrl+Click / double-click entry and reset icon.
+        float const  availW   = availContentWidth();
+        float const  rowH     = std::round(theme::kControlHeight * scale);
+        float const  gap      = 6.0f * scale;
+        float const  resetW   = isModified ? rowH : 0.0f;
+        float const  resetGap = isModified ? (4.0f * scale) : 0.0f;
+        float const  labelW   = std::min(std::max(metrics::labelColumn(), availW * 0.30f), availW * 0.42f);
+        float const  sliderW  = std::max(48.0f * scale, availW - labelW - gap - resetGap - resetW);
+        ImVec2 const rowStart = ImGui::GetCursorScreenPos();
+        auto*        dl       = ImGui::GetWindowDrawList();
+
+        if (*safeLabel != '\0') {
+            std::string const clipped = ellipsizeToWidth(safeLabel, std::max(1.0f, labelW - 2.0f * scale));
+            float const       textY   = widgets::textYForCentre(rowStart.y + rowH * 0.5f, clipped.c_str());
+            dl->AddText({rowStart.x, textY}, theme::kTextDim, clipped.c_str());
+        }
+
+        float const framePadY = std::max(2.0f * scale, std::floor((rowH - ImGui::GetFontSize()) * 0.5f));
+        ImGui::SetCursorScreenPos({rowStart.x + labelW + gap, rowStart.y});
+        ImGui::SetNextItemWidth(sliderW);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {6.0f * scale, framePadY});
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kFrameRounding * scale);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+        if (ImGui::SliderFloat("##slider", value, minVal, maxVal, fmt, ImGuiSliderFlags_AlwaysClamp)) {
+            if (std::isfinite(*value)) {
+                *value  = std::clamp(*value, minVal, maxVal);
+                changed = true;
+            }
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            ended = true;
+        }
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            sNumEditBuffer = std::clamp(*value, minVal, maxVal);
+            sNumEditFocus  = true;
+            widgets::openAnchoredPopup("##num-edit");
+        }
+        ImGui::PopStyleVar(3);
+
+        if (isModified) {
+            ImVec2 const resetPos{rowStart.x + labelW + gap + sliderW + resetGap, rowStart.y};
+            if (drawSubtleResetIcon("##reset", resetPos, rowH, true, resetTooltip.c_str(), scale)) {
+                *value  = clampedDefault;
+                changed = true;
+                ended   = true;
+            }
+        }
+
+        if (drawDirectNumericEditPopup(value, minVal, maxVal, clampedDefault, fmt, false, scale, ended)) {
+            changed = true;
+        }
+
+        ImGui::SetCursorScreenPos({rowStart.x, rowStart.y + rowH});
+        ImGui::Dummy({availW, 0.0f});
+    } else {
+        // Touch anti-drift mode: top label + tappable numeric pill + reset; bottom >=44dp [-] slider [+].
+        float const availW = availContentWidth();
+        float const gap    = 6.0f * scale;
+        float const touchH = std::max(std::round(44.0f * scale), std::round(metrics::activeTokens().minHitSizePx));
+        float const topH   = std::max(std::round(30.0f * scale), std::round(touchH * 0.78f));
+        float const rowGap = 4.0f * scale;
+
+        ImGuiID const trackId   = ImGui::GetID("##touch-track");
+        float const   shownVal  = (sTouchDragId == trackId) ? sTouchDragValue : currentVal;
+        std::string   valueText = formatSliderValue(shownVal, fmt);
+
+        ImVec2 const topOrigin = ImGui::GetCursorScreenPos();
+        auto*        dl        = ImGui::GetWindowDrawList();
+
+        float const resetSize  = topH;
+        float const pillPadX   = 10.0f * scale;
+        float const valueTextW = ImGui::CalcTextSize(valueText.c_str()).x;
+        float const pillW      = std::min(availW * 0.48f, std::max(64.0f * scale, valueTextW + pillPadX * 2.0f));
+        float const resetX     = topOrigin.x + availW - resetSize;
+        float const pillX      = resetX - gap - pillW;
+        float const maxLabelW  = std::max(1.0f, pillX - topOrigin.x - gap);
+
+        if (*safeLabel != '\0') {
+            std::string const clipped = ellipsizeToWidth(safeLabel, maxLabelW);
+            float const       textY   = widgets::textYForCentre(topOrigin.y + topH * 0.5f, clipped.c_str());
+            dl->AddText({topOrigin.x, textY}, theme::kText, clipped.c_str());
+        }
+
+        ImVec2 const pillMin{pillX, topOrigin.y};
+        ImVec2 const pillMax{pillX + pillW, topOrigin.y + topH};
+        ImGui::SetCursorScreenPos(pillMin);
+        if (ImGui::InvisibleButton("##value-pill", {pillW, topH})) {
+            sNumEditBuffer = std::clamp(shownVal, minVal, maxVal);
+            sNumEditFocus  = true;
+            widgets::openAnchoredPopup("##num-edit");
+        }
+        bool const pillHovered = ImGui::IsItemHovered();
+        bool const pillActive  = ImGui::IsItemActive();
+        float const pillRound  = topH * 0.5f;
+        dl->AddRectFilled(
+            pillMin,
+            pillMax,
+            pillActive ? theme::kButtonActive : (pillHovered ? theme::kButtonHover : theme::kInputBgActive),
+            pillRound
+        );
+        dl->AddRect(
+            pillMin,
+            pillMax,
+            (pillHovered || pillActive) ? theme::kAccent : theme::kButtonBorder,
+            pillRound,
+            0,
+            1.0f
+        );
+        float const pillTextX = std::round(pillMin.x + (pillW - valueTextW) * 0.5f);
+        float const pillTextY = widgets::textYForCentre(pillMin.y + topH * 0.5f, valueText.c_str());
+        dl->PushClipRect({pillMin.x + 4.0f * scale, pillMin.y}, {pillMax.x - 4.0f * scale, pillMax.y}, true);
+        dl->AddText({pillTextX, pillTextY}, theme::kIconHighlight, valueText.c_str());
+        dl->PopClipRect();
+
+        if (drawDirectNumericEditPopup(value, minVal, maxVal, clampedDefault, fmt, true, scale, ended)) {
+            changed = true;
+        }
+
+        if (drawSubtleResetIcon("##reset", {resetX, topOrigin.y}, resetSize, isModified, resetTooltip.c_str(), scale)) {
+            *value       = clampedDefault;
+            changed      = true;
+            ended        = true;
+            sTouchDragId = (sTouchDragId == trackId) ? 0 : sTouchDragId;
+        }
+
+        ImVec2 const bottomOrigin{topOrigin.x, topOrigin.y + topH + rowGap};
+        float const  stepW  = touchH;
+        float const  trackX = bottomOrigin.x + stepW + gap;
+        float const  trackW = std::max(48.0f * scale, availW - stepW * 2.0f - gap * 2.0f);
+        float const  incX   = trackX + trackW + gap;
+
+        bool const canDec = currentVal > minVal + 1e-6f;
+        if (drawStepperGlyphButton("##dec", bottomOrigin, stepW, false, canDec, scale)) {
+            float const nextVal = std::clamp(currentVal - safeStep, minVal, maxVal);
+            if (std::abs(nextVal - *value) > 1e-6f) {
+                *value  = nextVal;
+                changed = true;
+                ended   = true;
+            }
+        }
+
+        // Anti-drift slider track: updates only while pressed; commits cached value on lift-off without release jitter.
+        ImVec2 const trackMin{trackX, bottomOrigin.y};
+        ImVec2 const trackMax{trackX + trackW, bottomOrigin.y + touchH};
+        ImGui::SetCursorScreenPos(trackMin);
+        ImGui::InvisibleButton("##touch-track", {trackW, touchH});
+        bool const trackHovered     = ImGui::IsItemHovered();
+        bool const trackActivated   = ImGui::IsItemActivated();
+        bool const trackActive      = ImGui::IsItemActive();
+        bool const trackDeactivated = ImGui::IsItemDeactivated();
+
+        float const thumbR    = std::round(std::min(touchH * 0.23f, 10.0f * scale));
+        float const railLeft  = trackMin.x + thumbR + 2.0f * scale;
+        float const railRight = std::max(railLeft + 1.0f, trackMax.x - thumbR - 2.0f * scale);
+        float const railSpan  = std::max(1.0f, railRight - railLeft);
+        float const valueSpan = std::max(1e-6f, maxVal - minVal);
+
+        auto const sampleFromMouse = [&]() -> float {
+            float const t = std::clamp((ImGui::GetIO().MousePos.x - railLeft) / railSpan, 0.0f, 1.0f);
+            return std::clamp(minVal + t * valueSpan, minVal, maxVal);
+        };
+
+        if (trackActivated) {
+            float const nextVal = sampleFromMouse();
+            sTouchDragId        = trackId;
+            sTouchDragStart     = currentVal;
+            sTouchDragValue     = nextVal;
+            sTouchDragMoved     = std::abs(nextVal - currentVal) > 1e-6f;
+            if (sTouchDragMoved) {
+                *value  = nextVal;
+                changed = true;
+            }
+        } else if (trackActive && sTouchDragId == trackId && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            float const nextVal = sampleFromMouse();
+            if (std::abs(nextVal - sTouchDragValue) > 1e-6f) {
+                sTouchDragValue = nextVal;
+                sTouchDragMoved = true;
+            }
+            *value = sTouchDragValue;
+            if (sTouchDragMoved) changed = true;
+        } else if (trackDeactivated && sTouchDragId == trackId) {
+            if (sTouchDragMoved && std::abs(sTouchDragValue - sTouchDragStart) > 1e-6f) {
+                *value  = sTouchDragValue;
+                changed = true;
+                ended   = true;
+            }
+            sTouchDragId    = 0;
+            sTouchDragMoved = false;
+        }
+
+        float const displayVal =
+            (trackActive && sTouchDragId == trackId) ? sTouchDragValue : std::clamp(*value, minVal, maxVal);
+        float const norm   = std::clamp((displayVal - minVal) / valueSpan, 0.0f, 1.0f);
+        float const railH  = std::max(4.0f, std::round(6.0f * scale));
+        float const railY  = std::round(trackMin.y + (touchH - railH) * 0.5f);
+        float const thumbX = std::round(railLeft + norm * railSpan);
+        float const thumbY = std::round(trackMin.y + touchH * 0.5f);
+
+        dl->AddRectFilled({railLeft, railY}, {railRight, railY + railH}, theme::kInputBgActive, railH * 0.5f);
+        dl->AddRect({railLeft, railY}, {railRight, railY + railH}, theme::kButtonSubtleBorder, railH * 0.5f, 0, 1.0f);
+        if (thumbX > railLeft + 1.0f) {
+            dl->AddRectFilled({railLeft, railY}, {thumbX, railY + railH}, theme::kAccent, railH * 0.5f);
+        }
+        if (trackActive) {
+            dl->AddCircleFilled({thumbX, thumbY}, thumbR + 4.0f * scale, theme::withAlpha(theme::kAccent, 0x38), 20);
+        }
+        dl->AddCircleFilled(
+            {thumbX, thumbY},
+            thumbR,
+            (trackActive || trackHovered) ? theme::kIconHighlight : theme::kText,
+            20
+        );
+        dl->AddCircle(
+            {thumbX, thumbY},
+            thumbR,
+            trackActive ? theme::kAccent : theme::kButtonBorder,
+            20,
+            std::max(1.2f, 1.5f * scale)
+        );
+
+        bool const canInc = currentVal < maxVal - 1e-6f;
+        if (drawStepperGlyphButton("##inc", {incX, bottomOrigin.y}, stepW, true, canInc, scale)) {
+            float const nextVal = std::clamp(currentVal + safeStep, minVal, maxVal);
+            if (std::abs(nextVal - *value) > 1e-6f) {
+                *value  = nextVal;
+                changed = true;
+                ended   = true;
+            }
+        }
+
+        ImGui::SetCursorScreenPos({topOrigin.x, bottomOrigin.y + touchH});
+        ImGui::Dummy({availW, 0.0f});
+    }
+
+    ImGui::PopID();
+
+    if (activeEditEnded) *activeEditEnded = ended;
+    return changed;
 }
 
 } // namespace playback::editor::ui::property

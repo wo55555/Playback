@@ -237,12 +237,24 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
             ctx.commands.setPreviewAudioMuted(muted);
 
         ImGui::BeginDisabled(muted);
-        ImGui::TextUnformatted("playback.refactorEditor.inspector.previewVolume"_tr().c_str());
-        float percent = ctx.commands.previewAudioVolume() * 100.0f;
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::SliderFloat("##set-preview-volume", &percent, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp))
-            ctx.commands.setPreviewAudioVolume(percent / 100.0f, false);
-        if (ImGui::IsItemDeactivatedAfterEdit()) ctx.commands.setPreviewAudioVolume(percent / 100.0f, true);
+        float percent     = ctx.commands.previewAudioVolume() * 100.0f;
+        bool  volumeEnded = false;
+        if (property::numericSliderRow(
+                "##set-preview-volume",
+                "playback.refactorEditor.inspector.previewVolume"_tr().c_str(),
+                &percent,
+                0.0f,
+                100.0f,
+                5.0f,
+                "%.0f%%",
+                100.0f,
+                ctx.tokens.enableAntiDriftNumeric,
+                &volumeEnded
+            )) {
+            ctx.commands.setPreviewAudioVolume(percent / 100.0f, volumeEnded);
+        } else if (volumeEnded) {
+            ctx.commands.setPreviewAudioVolume(percent / 100.0f, true);
+        }
         ImGui::EndDisabled();
 
         bool silent = ctx.commands.isPreviewSilentWhilePaused();

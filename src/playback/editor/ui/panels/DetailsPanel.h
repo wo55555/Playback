@@ -19,16 +19,22 @@ enum class InspectorPage { Selection, World, Export, Settings };
 
 class DetailsPanel {
 public:
+    enum class ChromeMode : uint8_t { VerticalRail, CompactTabs, DrawerHeader };
+
     void draw(PanelContext const& ctx);
+    void draw(PanelContext const& ctx, ChromeMode chrome, bool* closeRequested = nullptr);
 
     [[nodiscard]] InspectorPage     page() const { return mPage; }
     void                            setPage(InspectorPage page) { mPage = page; }
+    [[nodiscard]] InspectorPage     activePage() const { return mPage; }
+    void                            setActivePage(InspectorPage page) { mPage = page; }
     [[nodiscard]] ExportPage&       exportPage() { return mExportPage; }
     [[nodiscard]] ExportPage const& exportPage() const { return mExportPage; }
 
 private:
     void drawRail(float width, float height);
-    void drawCompactHeader(PanelContext const& ctx, float width, float height);
+    void drawCompactHeader(PanelContext const& ctx, float width, float height, bool* closeRequested);
+    void drawDrawerHeader(PanelContext const& ctx, float width, float height, bool* closeRequested);
     void drawSelectionPage(PanelContext const& ctx);
     void drawWorldPage(PanelContext const& ctx);
     void drawWorldEntitiesCard(PanelContext const& ctx);

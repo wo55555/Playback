@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -207,6 +208,10 @@ void DetailsPanel::resetSelectionDrafts() {
 }
 
 void DetailsPanel::draw(PanelContext const& ctx) {
+    draw(ctx, ctx.tokens.isCompact() ? ChromeMode::CompactTabs : ChromeMode::VerticalRail, nullptr);
+}
+
+void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeRequested) {
     std::optional<PendingAudioPick::Result> pendingAudioPick;
     {
         std::lock_guard lock(mPendingAudioPick->mutex);
@@ -248,24 +253,40 @@ void DetailsPanel::draw(PanelContext const& ctx) {
     for (auto const& entity : ctx.state.replayEntities) {
         if (!entity.label.empty()) mSeenEntities.insert_or_assign(entity.choice, std::pair{entity.label, entity.mob});
     }
-    ImVec2 const origin  = ImGui::GetCursorScreenPos();
-    ImVec2 const avail   = ImGui::GetContentRegionAvail();
-    float const  scale   = metrics::scale();
-    bool const   compact = ctx.tokens.isCompact();
-    float        bodyX   = origin.x;
-    float        bodyY   = origin.y;
-    float        bodyW   = avail.x;
-    float        bodyH   = avail.y;
-    if (compact) {
-        float const headerH = std::max(metrics::controlRow(), ctx.tokens.minHitSizePx) + 4.0f * scale;
-        drawCompactHeader(ctx, avail.x, headerH);
+    ImVec2 const origin = ImGui::GetCursorScreenPos();
+    ImVec2 const avail  = ImGui::GetContentRegionAvail();
+    float const  scale  = metrics::scale();
+    float        bodyX  = origin.x;
+    float        bodyY  = origin.y;
+    float        bodyW  = avail.x;
+    float        bodyH  = avail.y;
+    switch (chrome) {
+    case ChromeMode::CompactTabs: {
+        float const touchMinH = std::max(std::round(44.0f * std::max(scale, ctx.tokens.dpiScale)), std::round(ctx.tokens.minHitSizePx));
+        float const headerH   = ctx.tokens.isTouch()
+                                  ? touchMinH
+                                  : std::max(metrics::controlRow(), std::round(36.0f * scale));
+        drawCompactHeader(ctx, avail.x, headerH, closeRequested);
         bodyY = origin.y + headerH;
         bodyH = std::max(1.0f, avail.y - headerH);
-    } else {
+        break;
+    }
+    case ChromeMode::DrawerHeader: {
+        float const touchMinH = std::max(std::round(44.0f * std::max(scale, ctx.tokens.dpiScale)), std::round(ctx.tokens.minHitSizePx));
+        float const headerH   = ctx.tokens.isTouch() ? touchMinH : std::round(36.0f * scale);
+        drawDrawerHeader(ctx, avail.x, headerH, closeRequested);
+        bodyY = origin.y + headerH;
+        bodyH = std::max(1.0f, avail.y - headerH);
+        break;
+    }
+    case ChromeMode::VerticalRail:
+    default: {
         float const railW = metrics::rail();
         drawRail(railW, avail.y);
         bodyX = origin.x + railW;
         bodyW = std::max(1.0f, avail.x - railW);
+        break;
+    }
     }
 
     ImGui::SetCursorScreenPos({bodyX, bodyY});
@@ -385,7 +406,7 @@ void DetailsPanel::drawRail(float width, float height) {
     }
 }
 
-void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float height) {
+void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float height, bool* closeRequested) {
     ImVec2 const origin   = ImGui::GetCursorScreenPos();
     auto*        drawList = ImGui::GetWindowDrawList();
     float const  scale    = metrics::scale();
@@ -425,19 +446,37 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
         },
     };
 
-    float const pad        = 4.0f * scale;
-    float const closeW     = std::min(width * 0.25f, std::max(metrics::iconButton(), ctx.tokens.minHitSizePx));
-    float const tabsAvailW = std::max(1.0f, width - closeW - pad);
+    float const pad        = 6.0f * scale;
+    float const closeW     = std::min(width * 0.24f, std::max(height, std::max(metrics::iconButton(), ctx.tokens.minHitSizePx)));
+    float const segLeft    = origin.x + pad;
+    float const segTop     = origin.y + 4.0f * scale;
+    float const segBottom  = origin.y + height - 4.0f * scale;
+    float const segRight   = std::max(segLeft + 4.0f, origin.x + width - closeW - pad);
+    float const tabsAvailW = std::max(1.0f, segRight - segLeft);
     float const tabW       = tabsAvailW / static_cast<float>(entries.size());
-    bool const  showLabels = width >= 340.0f * scale;
-    float const rounding   = theme::kFrameRounding * scale;
+    float const rounding   = theme::kButtonRounding * scale;
     float const barH       = std::max(2.0f, 2.5f * scale);
-    float const barInsetX  = 8.0f * scale;
-    float const labelGap   = 4.0f * scale;
+    float const barInsetX  = 10.0f * scale;
+    float const labelGap   = 5.0f * scale;
+
+    // Segmented trough behind the 4 inspector page tabs.
+    drawList->AddRectFilled({segLeft, segTop}, {segRight, segBottom}, theme::kInputBg, rounding);
+    drawList->AddRect({segLeft, segTop}, {segRight, segBottom}, theme::kBorder, rounding, 0, 1.0f);
+
+    bool showLabels = width >= 300.0f * scale;
+    if (showLabels) {
+        for (auto const& entry : entries) {
+            float const needW = metrics::iconGlyph() + labelGap + ImGui::CalcTextSize(entry.label.c_str()).x + 12.0f * scale;
+            if (needW > tabW) {
+                showLabels = false;
+                break;
+            }
+        }
+    }
 
     for (size_t i = 0; i < entries.size(); ++i) {
         auto const&  entry = entries[i];
-        ImVec2 const tabMin{origin.x + pad * 0.5f + tabW * static_cast<float>(i), origin.y};
+        ImVec2 const tabMin{segLeft + tabW * static_cast<float>(i), origin.y};
         ImVec2 const tabMax{tabMin.x + tabW, origin.y + height};
         bool const   active = mPage == entry.page;
 
@@ -448,62 +487,41 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
         if (hovered) widgets::itemTooltip(entry.tooltip.c_str());
         ImGui::PopID();
 
+        ImVec2 const pillMin{tabMin.x + 2.0f * scale, segTop + 2.0f * scale};
+        ImVec2 const pillMax{tabMax.x - 2.0f * scale, segBottom - 2.0f * scale};
+        float const  pillRound = std::max(2.0f, rounding - 2.0f * scale);
         if (active) {
+            drawList->AddRectFilled(pillMin, pillMax, theme::withAlpha(theme::kAccent, 0x2c), pillRound);
+            drawList->AddRect(pillMin, pillMax, theme::withAlpha(theme::kAccent, 0x84), pillRound, 0, 1.0f);
+            float const barLeft  = std::min(pillMax.x - 2.0f * scale, pillMin.x + barInsetX);
+            float const barRight = std::max(barLeft, pillMax.x - barInsetX);
             drawList->AddRectFilled(
-                {tabMin.x + 2.0f * scale, tabMin.y + 3.0f * scale},
-                {tabMax.x - 2.0f * scale, tabMax.y - 3.0f * scale},
-                theme::withAlpha(theme::kAccent, 0x26),
-                rounding
-            );
-            float const barLeft  = std::min(tabMax.x - 2.0f * scale, tabMin.x + barInsetX);
-            float const barRight = std::max(barLeft, tabMax.x - barInsetX);
-            drawList->AddRectFilled(
-                {barLeft, tabMax.y - barH},
-                {barRight, tabMax.y},
+                {barLeft, pillMax.y - barH},
+                {barRight, pillMax.y},
                 theme::kAccent,
                 barH * 0.5f
             );
         } else if (hovered) {
-            drawList->AddRectFilled(
-                {tabMin.x + 2.0f * scale, tabMin.y + 3.0f * scale},
-                {tabMax.x - 2.0f * scale, tabMax.y - 3.0f * scale},
-                theme::withAlpha(theme::kText, 0x12),
-                rounding
-            );
+            drawList->AddRectFilled(pillMin, pillMax, theme::withAlpha(theme::kText, 0x14), pillRound);
         }
 
-        ImU32 const  textCol  = (active || hovered) ? theme::kText : theme::kTextDim;
-        ImVec2 const iconSize = ImGui::CalcTextSize(entry.icon);
-        drawList->PushClipRect({tabMin.x + 2.0f * scale, tabMin.y}, {tabMax.x - 2.0f * scale, tabMax.y}, true);
+        ImU32 const textCol = active ? theme::kIconHighlight : (hovered ? theme::kText : theme::kTextDim);
+        float const centreY = origin.y + height * 0.5f;
+        drawList->PushClipRect({pillMin.x + 2.0f * scale, segTop}, {pillMax.x - 2.0f * scale, segBottom}, true);
         if (showLabels && !entry.label.empty()) {
-            ImVec2 const labelSize = ImGui::CalcTextSize(entry.label.c_str());
-            float const  totalW    = iconSize.x + labelGap + labelSize.x;
-            if (totalW <= tabW - 8.0f * scale) {
-                float const startX = std::round(tabMin.x + (tabW - totalW) * 0.5f);
-                drawList->AddText(
-                    {startX, std::round(tabMin.y + (height - iconSize.y) * 0.5f)},
-                    textCol,
-                    entry.icon
-                );
-                drawList->AddText(
-                    {startX + iconSize.x + labelGap, std::round(tabMin.y + (height - labelSize.y) * 0.5f)},
-                    textCol,
-                    entry.label.c_str()
-                );
-            } else {
-                drawList->AddText(
-                    {std::round(tabMin.x + (tabW - iconSize.x) * 0.5f),
-                     std::round(tabMin.y + (height - iconSize.y) * 0.5f)},
-                    textCol,
-                    entry.icon
-                );
-            }
+            float const iconW     = metrics::iconGlyph();
+            ImVec2 const labelSz  = ImGui::CalcTextSize(entry.label.c_str());
+            float const totalW    = iconW + labelGap + labelSz.x;
+            float const startX    = std::round(tabMin.x + (tabW - totalW) * 0.5f);
+            widgets::drawIconAtCentre(drawList, entry.icon, {startX + iconW * 0.5f, centreY}, active ? theme::kAccent : textCol);
+            float const labelY = widgets::textYForCentre(centreY, entry.label.c_str());
+            drawList->AddText({startX + iconW + labelGap, labelY}, textCol, entry.label.c_str());
         } else {
-            drawList->AddText(
-                {std::round(tabMin.x + (tabW - iconSize.x) * 0.5f),
-                 std::round(tabMin.y + (height - iconSize.y) * 0.5f)},
-                textCol,
-                entry.icon
+            widgets::drawIconAtCentre(
+                drawList,
+                entry.icon,
+                {tabMin.x + tabW * 0.5f, centreY},
+                active ? theme::kAccent : textCol
             );
         }
         drawList->PopClipRect();
@@ -518,24 +536,155 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
     );
     ImGui::SetCursorScreenPos(closeMin);
     if (ImGui::InvisibleButton("##compact-drawer-close", {closeW, height})) {
-        ctx.commands.setInspectorDrawerOpen(false);
+        if (closeRequested) *closeRequested = true;
+        else ctx.commands.setInspectorDrawerOpen(false);
     }
     bool const closeHovered = ImGui::IsItemHovered();
     bool const closeActive  = ImGui::IsItemActive();
+    if (closeHovered) widgets::itemTooltip("playback.refactorEditor.compactShell.close"_tr().c_str());
     if (closeHovered || closeActive) {
         drawList->AddRectFilled(
-            {closeMin.x + 3.0f * scale, closeMin.y + 3.0f * scale},
-            {closeMax.x - 3.0f * scale, closeMax.y - 3.0f * scale},
+            {closeMin.x + 4.0f * scale, closeMin.y + 4.0f * scale},
+            {closeMax.x - 4.0f * scale, closeMax.y - 4.0f * scale},
             theme::withAlpha(theme::kText, closeActive ? 0x24 : 0x16),
             rounding
         );
     }
-    ImVec2 const closeIconSize = ImGui::CalcTextSize(ICON_CLOSE);
+    widgets::drawIconAtCentre(
+        drawList,
+        ICON_CLOSE,
+        {closeMin.x + closeW * 0.5f, origin.y + height * 0.5f},
+        (closeHovered || closeActive) ? theme::kIconHighlight : theme::kTextDim
+    );
+}
+
+void DetailsPanel::drawDrawerHeader(PanelContext const& ctx, float width, float height, bool* closeRequested) {
+    ImVec2 const origin   = ImGui::GetCursorScreenPos();
+    auto*        drawList = ImGui::GetWindowDrawList();
+    float const  scale    = metrics::scale();
+
+    // Subtle frosted top header matching the rounded-left overlay drawer shell.
+    float const drawerRound = 10.0f * scale;
+    drawList->AddRectFilled(
+        origin,
+        {origin.x + width, origin.y + height},
+        IM_COL32(0x1f, 0x22, 0x29, 0xf2),
+        drawerRound,
+        ImDrawFlags_RoundCornersTopLeft
+    );
+    drawList->AddLine(
+        {origin.x, origin.y + height - 1.0f},
+        {origin.x + width, origin.y + height - 1.0f},
+        IM_COL32(0x3d, 0x43, 0x52, 0xff),
+        1.0f
+    );
+
+    char const* pageIcon = ICON_PANEL_LEFT;
+    std::string pageTitle;
+    switch (mPage) {
+    case InspectorPage::World:
+        pageIcon  = ICON_WORLD;
+        pageTitle = "playback.refactorEditor.inspector.world"_tr();
+        break;
+    case InspectorPage::Export:
+        pageIcon  = ICON_EXPORT;
+        pageTitle = "playback.refactorEditor.inspector.export"_tr();
+        break;
+    case InspectorPage::Settings:
+        pageIcon  = ICON_SETTINGS;
+        pageTitle = "playback.refactorEditor.inspector.settings"_tr();
+        break;
+    case InspectorPage::Selection:
+    default:
+        pageIcon  = ICON_PANEL_LEFT;
+        pageTitle = "playback.refactorEditor.inspector.selection"_tr();
+        break;
+    }
+
+    float const padX    = 12.0f * scale;
+    float const closeW  = std::min(width * 0.25f, std::max(height, ctx.tokens.isTouch() ? ctx.tokens.minHitSizePx : 32.0f * scale));
+    float const centreY = origin.y + height * 0.5f;
+    float const iconBox = metrics::iconGlyph();
+
+    widgets::drawIconAtCentre(drawList, pageIcon, {origin.x + padX + iconBox * 0.5f, centreY}, theme::kAccent);
+
+    float const  titleX    = origin.x + padX + iconBox + 7.0f * scale;
+    float const  titleMaxX = std::max(titleX + 1.0f, origin.x + width - closeW - 8.0f * scale);
+    ImVec2 const titleSize = ImGui::CalcTextSize(pageTitle.c_str());
+
+    std::string drawerPill;
+    if (i18n::Catalog::instance().hasKey("playback.refactorEditor.inspector.overlayDrawer")) {
+        drawerPill = "playback.refactorEditor.inspector.overlayDrawer"_tr();
+    } else {
+        std::string const locale = i18n::Catalog::instance().activeLocale();
+        drawerPill = locale.starts_with("zh") ? "\xE6\xB5\xAE\xE5\xB1\x82\xE6\x8A\xBD\xE5\xB1\x89" : "Overlay";
+    }
+
+    ImFont* const font     = ImGui::GetFont();
+    float const   pillFont = std::max(10.0f, std::round(ImGui::GetFontSize() * 0.80f));
+    ImVec2 const  pillText = font->CalcTextSizeA(
+        pillFont,
+        FLT_MAX,
+        0.0f,
+        drawerPill.data(),
+        drawerPill.data() + drawerPill.size()
+    );
+    float const pillPadX = 7.0f * scale;
+    float const pillPadY = 2.0f * scale;
+    float const pillW    = std::ceil(pillText.x + pillPadX * 2.0f);
+    float const pillH    = std::ceil(pillFont + pillPadY * 2.0f);
+    float const pillGap  = 8.0f * scale;
+    bool const  showPill = (titleX + titleSize.x + pillGap + pillW) <= titleMaxX;
+
+    drawList->PushClipRect({titleX, origin.y}, {showPill ? (titleMaxX - pillW - pillGap) : titleMaxX, origin.y + height}, true);
     drawList->AddText(
-        {std::round(closeMin.x + (closeW - closeIconSize.x) * 0.5f),
-         std::round(closeMin.y + (height - closeIconSize.y) * 0.5f)},
-        closeHovered ? theme::kText : theme::kTextDim,
-        ICON_CLOSE
+        {titleX, widgets::textYForCentre(centreY, pageTitle.c_str())},
+        theme::kIconHighlight,
+        pageTitle.c_str()
+    );
+    drawList->PopClipRect();
+
+    if (showPill) {
+        float const  pillX   = titleX + titleSize.x + pillGap;
+        float const  pillY   = std::round(centreY - pillH * 0.5f);
+        ImVec2 const pillMin = {pillX, pillY};
+        ImVec2 const pillMax = {pillX + pillW, pillY + pillH};
+        float const  pillR   = pillH * 0.5f;
+        drawList->AddRectFilled(pillMin, pillMax, theme::withAlpha(theme::kAccent, 0x22), pillR);
+        drawList->AddRect(pillMin, pillMax, theme::withAlpha(theme::kAccent, 0x64), pillR, 0, 1.0f);
+        drawList->AddText(
+            font,
+            pillFont,
+            {pillMin.x + pillPadX, pillMin.y + std::floor((pillH - pillText.y) * 0.5f)},
+            theme::kText,
+            drawerPill.data(),
+            drawerPill.data() + drawerPill.size()
+        );
+    }
+
+    ImVec2 const closeMin{origin.x + width - closeW, origin.y};
+    ImVec2 const closeMax{origin.x + width, origin.y + height};
+    ImGui::SetCursorScreenPos(closeMin);
+    if (ImGui::InvisibleButton("##drawer-header-close", {closeW, height})) {
+        if (closeRequested) *closeRequested = true;
+        else ctx.commands.setInspectorDrawerOpen(false);
+    }
+    bool const closeHovered = ImGui::IsItemHovered();
+    bool const closeActive  = ImGui::IsItemActive();
+    if (closeHovered) widgets::itemTooltip("playback.refactorEditor.compactShell.close"_tr().c_str());
+    if (closeHovered || closeActive) {
+        drawList->AddRectFilled(
+            {closeMin.x + 4.0f * scale, closeMin.y + 4.0f * scale},
+            {closeMax.x - 4.0f * scale, closeMax.y - 4.0f * scale},
+            theme::withAlpha(theme::kText, closeActive ? 0x26 : 0x16),
+            theme::kFrameRounding * scale
+        );
+    }
+    widgets::drawIconAtCentre(
+        drawList,
+        ICON_CLOSE,
+        {closeMin.x + closeW * 0.5f, centreY},
+        (closeHovered || closeActive) ? theme::kIconHighlight : theme::kTextDim
     );
 }
 
