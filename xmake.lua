@@ -269,6 +269,7 @@ target("editor-unit-tests")
         "tests/editor/ExportPresetTests.cpp",
         "tests/editor/ExportPageModelTests.cpp",
         "tests/editor/ExportPauseTests.cpp",
+        "tests/editor/ReplayReloadStateTests.cpp",
         "tests/editor/TimeOfDayTests.cpp",
         "src/playback/integration/ModDataCodec.cpp",
         "src/playback/integration/ModDataRegistry.cpp",
