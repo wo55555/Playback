@@ -29,6 +29,7 @@ public:
     void               setAutoPreviewEnabled(bool enabled) { mAutoPreview = enabled; }
     [[nodiscard]] guides::GuideSet compositionGuides() const { return mGuides; }
     void                           setCompositionGuides(guides::GuideSet set) { mGuides = set; }
+    [[nodiscard]] guides::GuideSet& guides() { return mGuides; }
 
 private:
     void drawToolbar(PanelContext const& ctx);

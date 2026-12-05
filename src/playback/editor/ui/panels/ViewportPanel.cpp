@@ -461,7 +461,8 @@ void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
 }
 
 void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
-    drawToolbar(ctx);
+    bool const compact = ctx.tokens.isCompact();
+    if (!compact) drawToolbar(ctx);
 
     bool const   overlayPassthrough = !mGameTexture && ports::platformHost().traits().usesOverlayViewport;
     ImVec2 const sceneSize          = ImGui::GetContentRegionAvail();
@@ -483,23 +484,25 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
 
     if (overlayPassthrough) {
         // Leave videoMin..videoMax transparent so the live 3D framebuffer passes straight through;
-        // mask only the surrounding letterbox/pillarbox regions.
+        // on Compact, tint surrounding strips gently so the live 3D world renders edge-to-edge full-bleed.
+        ImU32 const matteColour = compact ? IM_COL32(10, 12, 16, 72) : theme::kViewportBg;
         if (videoMin.y > sceneMin.y) {
-            drawList->AddRectFilled({sceneMin.x, sceneMin.y}, {sceneMax.x, videoMin.y}, theme::kViewportBg);
+            drawList->AddRectFilled({sceneMin.x, sceneMin.y}, {sceneMax.x, videoMin.y}, matteColour);
         }
         if (sceneMax.y > videoMax.y) {
-            drawList->AddRectFilled({sceneMin.x, videoMax.y}, {sceneMax.x, sceneMax.y}, theme::kViewportBg);
+            drawList->AddRectFilled({sceneMin.x, videoMax.y}, {sceneMax.x, sceneMax.y}, matteColour);
         }
         if (videoMin.x > sceneMin.x) {
-            drawList->AddRectFilled({sceneMin.x, videoMin.y}, {videoMin.x, videoMax.y}, theme::kViewportBg);
+            drawList->AddRectFilled({sceneMin.x, videoMin.y}, {videoMin.x, videoMax.y}, matteColour);
         }
         if (sceneMax.x > videoMax.x) {
-            drawList->AddRectFilled({videoMax.x, videoMin.y}, {sceneMax.x, videoMax.y}, theme::kViewportBg);
+            drawList->AddRectFilled({videoMax.x, videoMin.y}, {sceneMax.x, videoMax.y}, matteColour);
         }
     } else {
         drawList->AddRectFilled(sceneMin, sceneMax, theme::kViewportBg);
     }
 
+    bool const exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
     if (mGameTexture) {
         drawList->AddImage(ImTextureRef(mGameTexture), videoMin, videoMax);
     }
@@ -507,19 +510,44 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
         mCameraPath.draw(ctx, mVideoRect, drawList);
         // Guides live only on this window's draw list, which the export capture never sees; while an export runs they
         // are skipped as well so the preview matches the frames being written.
-        if (mGuides.any() && !exporting::isExportActive(ctx.state.exportStatus.state)) drawCompositionGuides(drawList);
+        if (mGuides.any() && !exportActive) drawCompositionGuides(drawList);
     } else {
         mCameraPath.clear();
     }
-    // Neutral 1px frame: the accent blue is reserved for selection state elsewhere in the editor.
-    drawList->AddRect(videoMin, videoMax, theme::kBorder);
+    if (compact && overlayPassthrough) {
+        if (!maximized && !exportActive && videoSize.x > 0.0f && videoSize.y > 0.0f) {
+            float const     leg    = std::min({16.0f * ctx.tokens.dpiScale, videoSize.x * 0.5f, videoSize.y * 0.5f});
+            float const     stroke = 1.5f * ctx.tokens.dpiScale;
+            constexpr ImU32 kBracketColour = IM_COL32(255, 255, 255, 165);
+            if (leg > 0.0f && stroke > 0.0f) {
+                ImVec2 const tl[3]{{videoMin.x, videoMin.y + leg}, videoMin, {videoMin.x + leg, videoMin.y}};
+                ImVec2 const tr[3]{
+                    {videoMax.x - leg, videoMin.y},
+                    {videoMax.x, videoMin.y},
+                    {videoMax.x, videoMin.y + leg}
+                };
+                ImVec2 const bl[3]{
+                    {videoMin.x, videoMax.y - leg},
+                    {videoMin.x, videoMax.y},
+                    {videoMin.x + leg, videoMax.y}
+                };
+                ImVec2 const br[3]{{videoMax.x - leg, videoMax.y}, videoMax, {videoMax.x, videoMax.y - leg}};
+                drawList->AddPolyline(tl, 3, kBracketColour, ImDrawFlags_None, stroke);
+                drawList->AddPolyline(tr, 3, kBracketColour, ImDrawFlags_None, stroke);
+                drawList->AddPolyline(bl, 3, kBracketColour, ImDrawFlags_None, stroke);
+                drawList->AddPolyline(br, 3, kBracketColour, ImDrawFlags_None, stroke);
+            }
+        }
+    } else {
+        // Neutral 1px frame: the accent blue is reserved for selection state elsewhere in the editor.
+        drawList->AddRect(videoMin, videoMax, theme::kBorder);
+    }
     ImGui::SetCursorScreenPos(videoMin);
     // The floating transport overlaps this hit box; without this it would keep the hover id.
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##viewport-video", videoSize);
     bool const thirdPersonOrbitActive = ctx.state.editorVisible && ctx.state.followingRecordedPlayer
-                                     && ctx.state.followThirdPerson
-                                     && !exporting::isExportActive(ctx.state.exportStatus.state);
+                                     && ctx.state.followThirdPerson && !exportActive;
     if (thirdPersonOrbitActive) {
         if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             ImVec2 const delta = ImGui::GetIO().MouseDelta;
@@ -545,8 +573,7 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
         }
     }
     bool const dragFreeCamLookActive = (ctx.tokens.isTouch() || (overlayPassthrough && !maximized))
-                                    && ctx.state.editorVisible && !ctx.state.followingRecordedPlayer
-                                    && !exporting::isExportActive(ctx.state.exportStatus.state);
+                                    && ctx.state.editorVisible && !ctx.state.followingRecordedPlayer && !exportActive;
     if (dragFreeCamLookActive && ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)
         && !ctx.gesture.pinchActive && !ctx.gesture.twoFingerPanActive) {
         ImVec2 const delta = ImGui::GetIO().MouseDelta;

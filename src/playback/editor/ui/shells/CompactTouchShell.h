@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/core/ui/CompactLayoutModel.h"
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/PanelContext.h"
 
 namespace playback::editor::ui {
@@ -12,11 +12,40 @@ public:
     void draw(ReplayEditor& editor, PanelContext const& ctx);
 
 private:
-    core::ui::TimelineSheetDetent mSheetDetent{core::ui::TimelineSheetDetent::Collapsed};
-    bool                          mDraggingSheet{false};
-    float                         mDragSheetRatio{-1.0f};
-    int                           mFlySpeedTier{1}; // 0: 0.5x, 1: 1.0x, 2: 2.0x
-    bool                          mScrubbingMiniBar{false};
+    bool mMultiTrackOpen{false};
+    bool mJogWheelOpen{false};
+    bool mJogNudgeMode{false};
+    bool mFocusCleanMode{false};
+    bool mPrevInspectorOpen{false};
+    bool mPrevTimelineExpanded{false};
+
+    int   mFlySpeedTier{1}; // 0: 0.5x, 1: 1.0x, 2: 2.0x
+    float mFixedStripZoom{1.0f};
+
+    // Fixed-center-playhead strip drag state.
+    bool  mScrubbingFixedStrip{false};
+    float mFixedStripDragStartX{0.0f};
+    int   mFixedStripDragStartTick{0};
+    bool  mFixedStripSnapped{false};
+
+    // Slim progress scrubber when SideSheet narrows the bottom dock.
+    bool mScrubbingMiniBar{false};
+
+    // Multi-track BottomSheet handle drag-to-close state.
+    bool  mDraggingMultiTrackHandle{false};
+    float mMultiTrackHandleStartY{0.0f};
+
+    // Right SideSheet left-edge grabber drag-to-close state.
+    bool  mDraggingSideSheetHandle{false};
+    float mSideSheetHandleStartX{0.0f};
+
+    // Edge Jog Wheel rotary scrub state.
+    bool   mDraggingJogWheel{false};
+    float  mJogPrevAngle{0.0f};
+    float  mJogAngleAccum{0.0f};
+    float  mJogVisualAngle{0.0f};
+    int    mJogLastStepDelta{0};
+    double mJogLastStepTimeSec{-10.0};
 };
 
 } // namespace playback::editor::ui
