@@ -1,5 +1,6 @@
 #include "RecorderInternal.h"
 
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/compat/SdkCompat.h"
@@ -101,6 +102,80 @@ namespace playback::record {
 using namespace playback::packet;
 
 namespace {
+
+#define PB_ASSERT_PACKET_ID(name)                                                                                     \
+    static_assert(                                                                                                    \
+        playback::core::protocol::PacketIds::name == static_cast<uint16_t>(MinecraftPacketIds::name),                 \
+        "PacketIds::" #name " drifted from MinecraftPacketIds::" #name                                                \
+    )
+
+PB_ASSERT_PACKET_ID(Disconnect);
+PB_ASSERT_PACKET_ID(ResourcePacksInfo);
+PB_ASSERT_PACKET_ID(ResourcePackStack);
+PB_ASSERT_PACKET_ID(SetTime);
+PB_ASSERT_PACKET_ID(StartGame);
+PB_ASSERT_PACKET_ID(AddPlayer);
+PB_ASSERT_PACKET_ID(AddActor);
+PB_ASSERT_PACKET_ID(RemoveActor);
+PB_ASSERT_PACKET_ID(AddItemActor);
+PB_ASSERT_PACKET_ID(ServerPlayerPostMovePosition);
+PB_ASSERT_PACKET_ID(MoveAbsoluteActor);
+PB_ASSERT_PACKET_ID(MovePlayer);
+PB_ASSERT_PACKET_ID(UpdateBlock);
+PB_ASSERT_PACKET_ID(LevelEvent);
+PB_ASSERT_PACKET_ID(SetActorData);
+PB_ASSERT_PACKET_ID(SetActorMotion);
+PB_ASSERT_PACKET_ID(CraftingData);
+PB_ASSERT_PACKET_ID(FullChunkData);
+PB_ASSERT_PACKET_ID(ChangeDimension);
+PB_ASSERT_PACKET_ID(SetPlayerGameType);
+PB_ASSERT_PACKET_ID(PlayerList);
+PB_ASSERT_PACKET_ID(ChunkRadiusUpdated);
+PB_ASSERT_PACKET_ID(GameRulesChanged);
+PB_ASSERT_PACKET_ID(ShowCredits);
+PB_ASSERT_PACKET_ID(AvailableCommands);
+PB_ASSERT_PACKET_ID(Transfer);
+PB_ASSERT_PACKET_ID(ShowStoreOffer);
+PB_ASSERT_PACKET_ID(PlayerSkin);
+PB_ASSERT_PACKET_ID(ServerSettingsResponse);
+PB_ASSERT_PACKET_ID(ShowProfile);
+PB_ASSERT_PACKET_ID(SetDefaultGameType);
+PB_ASSERT_PACKET_ID(UpdateBlockSynced);
+PB_ASSERT_PACKET_ID(MoveDeltaActor);
+PB_ASSERT_PACKET_ID(UpdateSoftEnum);
+PB_ASSERT_PACKET_ID(AvailableActorIDList);
+PB_ASSERT_PACKET_ID(NetworkChunkPublisherUpdate);
+PB_ASSERT_PACKET_ID(BiomeDefinitionList);
+PB_ASSERT_PACKET_ID(LevelSoundEvent);
+PB_ASSERT_PACKET_ID(CreativeContent);
+PB_ASSERT_PACKET_ID(CodeBuilderPacket);
+PB_ASSERT_PACKET_ID(CorrectPlayerMovePredictionPacket);
+PB_ASSERT_PACKET_ID(ItemRegistryPacket);
+PB_ASSERT_PACKET_ID(SyncActorProperty);
+PB_ASSERT_PACKET_ID(NpcDialoguePacket);
+PB_ASSERT_PACKET_ID(UpdateSubChunkBlocks);
+PB_ASSERT_PACKET_ID(SubChunkPacket);
+PB_ASSERT_PACKET_ID(SubChunkRequestPacket);
+PB_ASSERT_PACKET_ID(DimensionDataPacket);
+PB_ASSERT_PACKET_ID(FeatureRegistryPacket);
+PB_ASSERT_PACKET_ID(PlayerClientInputPermissions);
+PB_ASSERT_PACKET_ID(CameraPresets);
+PB_ASSERT_PACKET_ID(CameraInstruction);
+PB_ASSERT_PACKET_ID(CompressedBiomeDefinitionListDeprecated);
+PB_ASSERT_PACKET_ID(TrimData);
+PB_ASSERT_PACKET_ID(OpenSign);
+PB_ASSERT_PACKET_ID(CameraAimAssist);
+PB_ASSERT_PACKET_ID(CameraAimAssistPresets);
+PB_ASSERT_PACKET_ID(ClientCameraAimAssist);
+PB_ASSERT_PACKET_ID(PlayerVideoCapturePacket);
+PB_ASSERT_PACKET_ID(ClientboundControlSchemeSetPacket);
+PB_ASSERT_PACKET_ID(ClientboundDataDrivenUIShowScreen);
+PB_ASSERT_PACKET_ID(ClientboundDataDrivenUICloseScreen);
+PB_ASSERT_PACKET_ID(VoxelShapesPacket);
+PB_ASSERT_PACKET_ID(CameraSpline);
+PB_ASSERT_PACKET_ID(CameraAimAssistActorPriority);
+
+#undef PB_ASSERT_PACKET_ID
 
 bool isSuccessfulSubChunkResult(SubChunkPacket::SubChunkRequestResult result) {
     return result == SubChunkPacket::SubChunkRequestResult::Success

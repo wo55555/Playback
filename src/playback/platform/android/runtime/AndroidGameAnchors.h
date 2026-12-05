@@ -26,6 +26,7 @@ struct AndroidGameAnchors {
     uintptr_t   vtableMinecraftGame      = 0;
     uintptr_t   vtableMinecraft          = 0;
     uintptr_t   vtableLevel              = 0;
+    uintptr_t   vtableServerLevel        = 0;
     uintptr_t   vtableMultiPlayerLevel   = 0;
     std::string clientLevelRttiClass;
     uintptr_t   vtableDimension          = 0;
@@ -53,6 +54,7 @@ struct AndroidGameAnchors {
     int mgSlotCount          = 0;
     int mcSlotCount          = 0;
     int levelSlotCount       = 0;
+    int serverLevelSlotCount = 0;
     int clientLevelSlotCount = 0;
     int dimensionSlotCount   = 0;
     int lpSlotCount          = 0;
@@ -132,9 +134,11 @@ struct AndroidGameAnchors {
     int32_t   timerTimeScaleOff      = -1;
     int32_t   timerTicksPerSecondOff = -1;
 
-    int       levelTickSlot     = -1;
-    uintptr_t levelTickVa       = 0;
-    uintptr_t clientLevelTickVa = 0;
+    int       levelTickSlot           = -1;
+    uintptr_t levelTickVa             = 0;
+    int       serverLevelSubTickSlot  = -1;
+    uintptr_t serverLevelSubTickVa    = 0;
+    uintptr_t clientLevelTickVa       = 0;
 
     int       sceneStackGetTopScreenNameSlot = -1;
     uintptr_t sceneStackGetTopScreenNameVa   = 0;
@@ -223,6 +227,8 @@ struct AndroidGameAnchors {
     uintptr_t loopbackSendVa            = 0;
     int       loopbackSendToServerSlot  = -1;
     uintptr_t loopbackSendToServerVa    = 0;
+    int       loopbackSendToClientSlot  = -1;
+    uintptr_t loopbackSendToClientVa    = 0;
 
     int     packetGetIdSlot           = -1;
     int     packetGetNameSlot         = -1;
@@ -258,6 +264,7 @@ struct AndroidGameAnchors {
 
     [[nodiscard]] bool        hasCoreCameraHooks() const noexcept;
     [[nodiscard]] bool        hasPacketHooks() const noexcept;
+    [[nodiscard]] bool        hasPacketReplayHooks() const noexcept;
     [[nodiscard]] bool        hasWorldLaunchHooks() const noexcept;
     [[nodiscard]] std::string toJson() const;
     [[nodiscard]] std::string summaryString() const;

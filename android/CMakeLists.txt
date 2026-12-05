@@ -146,14 +146,18 @@ target_compile_options(imgui PRIVATE
 
 # Core domain static library (matches xmake.lua playback_core_files)
 set(PLAYBACK_CORE_SOURCES
+    "${PLAYBACK_ROOT}/src/playback/core/format/ChunkCacheCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/ModDataCodec.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackChunkCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackMeta.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/format/SnappyCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/i18n/I18n.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/GestureRecognizer.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/InputModeTracker.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/SettingsSchema.cpp"
     "${PLAYBACK_ROOT}/src/playback/integration/ModDataRegistry.cpp"
     "${PLAYBACK_ROOT}/src/playback/io/ReplayLibrary.cpp"
+    "${PLAYBACK_ROOT}/src/playback/packet/PacketLifecycle.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/PlatformHost.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/ZipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/profiles/ActiveProfile.cpp"

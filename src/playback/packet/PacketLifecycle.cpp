@@ -1,8 +1,7 @@
 ﻿#include "PacketLifecycle.h"
 
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/packet/CustomPacketFilter.h"
-
-#include "mc/network/MinecraftPacketIds.h"
 
 #include <cstdint>
 #include <mutex>
@@ -26,68 +25,70 @@ IgnoredCustomPacketState& ignoredCustomPacketState() {
 
 } // namespace
 
-PacketLifecycleSemantics describePacketLifecycle(MinecraftPacketIds packetId) {
+PacketLifecycleSemantics describePacketLifecycle(uint16_t packetId) noexcept {
+    using namespace playback::core::protocol::PacketIds;
+
     switch (packetId) {
-    case MinecraftPacketIds::MoveAbsoluteActor:
-    case MinecraftPacketIds::MoveDeltaActor:
-    case MinecraftPacketIds::MovePlayer:
-    case MinecraftPacketIds::NetworkChunkPublisherUpdate:
-    case MinecraftPacketIds::ChunkRadiusUpdated:
+    case MoveAbsoluteActor:
+    case MoveDeltaActor:
+    case MovePlayer:
+    case NetworkChunkPublisherUpdate:
+    case ChunkRadiusUpdated:
     // The recording player's own movement authority: in a replay the local player is the free camera, which an input
     // lock (/inputpermission, cutscene add-ons), camera command, or game-mode override would freeze or break.
-    case MinecraftPacketIds::PlayerClientInputPermissions:
-    case MinecraftPacketIds::CorrectPlayerMovePredictionPacket:
-    case MinecraftPacketIds::ServerPlayerPostMovePosition:
-    case MinecraftPacketIds::CameraInstruction:
-    case MinecraftPacketIds::CameraAimAssist:
-    case MinecraftPacketIds::ClientCameraAimAssist:
-    case MinecraftPacketIds::ClientboundControlSchemeSetPacket:
-    case MinecraftPacketIds::SetPlayerGameType:
-    case MinecraftPacketIds::SetDefaultGameType:
-    case MinecraftPacketIds::PlayerVideoCapturePacket:
+    case PlayerClientInputPermissions:
+    case CorrectPlayerMovePredictionPacket:
+    case ServerPlayerPostMovePosition:
+    case CameraInstruction:
+    case CameraAimAssist:
+    case ClientCameraAimAssist:
+    case ClientboundControlSchemeSetPacket:
+    case SetPlayerGameType:
+    case SetDefaultGameType:
+    case PlayerVideoCapturePacket:
     // Session transitions and screens the server opens for the recording player to answer. A replay can neither answer
     // nor close them, and an open one keeps the input from the free camera. Forms are previewed instead, with the close
     // the recorder adds.
-    case MinecraftPacketIds::Disconnect:
-    case MinecraftPacketIds::Transfer:
-    case MinecraftPacketIds::ShowCredits:
-    case MinecraftPacketIds::CodeBuilderPacket:
-    case MinecraftPacketIds::ServerSettingsResponse:
-    case MinecraftPacketIds::ClientboundDataDrivenUIShowScreen:
-    case MinecraftPacketIds::ClientboundDataDrivenUICloseScreen:
-    case MinecraftPacketIds::NpcDialoguePacket:
-    case MinecraftPacketIds::OpenSign:
-    case MinecraftPacketIds::ShowStoreOffer:
-    case MinecraftPacketIds::ShowProfile:
+    case Disconnect:
+    case Transfer:
+    case ShowCredits:
+    case CodeBuilderPacket:
+    case ServerSettingsResponse:
+    case ClientboundDataDrivenUIShowScreen:
+    case ClientboundDataDrivenUICloseScreen:
+    case NpcDialoguePacket:
+    case OpenSign:
+    case ShowStoreOffer:
+    case ShowProfile:
         return {PacketLifecycle::Ignore};
 
-    case MinecraftPacketIds::ResourcePacksInfo:
+    case ResourcePacksInfo:
         return {PacketLifecycle::PreWorldHandshake, false, true};
-    case MinecraftPacketIds::ResourcePackStack:
+    case ResourcePackStack:
     // Recorded for mBlockProperties; the local world keeps its own StartGame, so this is stored and never replayed.
-    case MinecraftPacketIds::StartGame:
+    case StartGame:
         return {PacketLifecycle::PreWorldHandshake};
 
-    case MinecraftPacketIds::AvailableCommands:
-        return {PacketLifecycle::SnapshotLatest, true, false, MinecraftPacketIds::UpdateSoftEnum};
-    case MinecraftPacketIds::AvailableActorIDList:
-    case MinecraftPacketIds::BiomeDefinitionList:
-    case MinecraftPacketIds::CreativeContent:
-    case MinecraftPacketIds::ItemRegistryPacket:
-    case MinecraftPacketIds::DimensionDataPacket:
-    case MinecraftPacketIds::FeatureRegistryPacket:
-    case MinecraftPacketIds::CameraPresets:
-    case MinecraftPacketIds::CompressedBiomeDefinitionListDeprecated:
-    case MinecraftPacketIds::TrimData:
-    case MinecraftPacketIds::VoxelShapesPacket:
-    case MinecraftPacketIds::CameraSpline:
-    case MinecraftPacketIds::CameraAimAssistActorPriority:
+    case AvailableCommands:
+        return {PacketLifecycle::SnapshotLatest, true, false, UpdateSoftEnum};
+    case AvailableActorIDList:
+    case BiomeDefinitionList:
+    case CreativeContent:
+    case ItemRegistryPacket:
+    case DimensionDataPacket:
+    case FeatureRegistryPacket:
+    case CameraPresets:
+    case CompressedBiomeDefinitionListDeprecated:
+    case TrimData:
+    case VoxelShapesPacket:
+    case CameraSpline:
+    case CameraAimAssistActorPriority:
         return {PacketLifecycle::SnapshotLatest};
 
-    case MinecraftPacketIds::SyncActorProperty:
-    case MinecraftPacketIds::CraftingData:
-    case MinecraftPacketIds::UpdateSoftEnum:
-    case MinecraftPacketIds::CameraAimAssistPresets:
+    case SyncActorProperty:
+    case CraftingData:
+    case UpdateSoftEnum:
+    case CameraAimAssistPresets:
         return {PacketLifecycle::SnapshotSequence};
 
     default:

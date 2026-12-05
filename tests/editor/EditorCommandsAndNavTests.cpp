@@ -1047,6 +1047,7 @@ void runCoreByteBufferTests();
 void runCoreI18nAndPathTests();
 void runCorePlatformHostTests();
 void runCoreProfileTests();
+void runPlaybackProtocolCodecTests();
 void runTimeOfDayTests();
 void runCompatP2Tests();
 void runCompositionGuideTests();
@@ -1081,6 +1082,7 @@ int main() {
     runCoreI18nAndPathTests();
     runCorePlatformHostTests();
     runCoreProfileTests();
+    runPlaybackProtocolCodecTests();
     testTimelineNavigationSmartEdges();
     testTimelineNavigationExportPointJump();
     testAddKeyframeOverwriteAndUndo();

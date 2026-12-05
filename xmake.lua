@@ -298,14 +298,18 @@ local function apply_matrix_defines(target, active_target)
 end
 
 local playback_core_files = {
+    "src/playback/core/format/ChunkCacheCodec.cpp",
     "src/playback/core/format/ModDataCodec.cpp",
+    "src/playback/core/format/PlaybackChunkCodec.cpp",
     "src/playback/core/format/PlaybackMeta.cpp",
+    "src/playback/core/format/SnappyCodec.cpp",
     "src/playback/core/i18n/I18n.cpp",
     "src/playback/core/ui/GestureRecognizer.cpp",
     "src/playback/core/ui/InputModeTracker.cpp",
     "src/playback/core/ui/SettingsSchema.cpp",
     "src/playback/integration/ModDataRegistry.cpp",
     "src/playback/io/ReplayLibrary.cpp",
+    "src/playback/packet/PacketLifecycle.cpp",
     "src/playback/ports/PlatformHost.cpp",
     "src/playback/ports/ZipArchive.cpp",
     "src/playback/profiles/ActiveProfile.cpp",
@@ -525,6 +529,7 @@ target("editor-unit-tests")
         "tests/core/CoreI18nAndPathTests.cpp",
         "tests/core/CorePlatformHostTests.cpp",
         "tests/core/CoreProfileTests.cpp",
+        "tests/core/PlaybackProtocolCodecTests.cpp",
         "tests/editor/CompatP2Tests.cpp",
         "tests/editor/CompactTouchLayoutTests.cpp",
         "tests/editor/CompositionGuideTests.cpp",

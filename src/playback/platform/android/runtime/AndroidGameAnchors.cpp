@@ -1905,6 +1905,7 @@ bool loadOfflineElf64(
     resolveRequired("MinecraftGame", {"13MinecraftGame"}, true);
     resolveRequired("Minecraft", {"9Minecraft"}, true);
     resolveRequired("Level", {"5Level"}, true);
+    resolveRequired("ServerLevel", {"11ServerLevel"}, true);
     out.clientLevelRttiClass = resolveRequired("ClientLevel", {"11ClientLevel", "16MultiPlayerLevel"}, true);
     resolveRequired("Dimension", {"9Dimension"}, true);
     resolveRequired("LocalPlayer", {"11LocalPlayer"}, true);
@@ -1969,6 +1970,7 @@ bool loadOfflineElf64(
     assignVt("MinecraftGame", out.vtableMinecraftGame, &out.mgSlotCount);
     assignVt("Minecraft", out.vtableMinecraft, &out.mcSlotCount);
     assignVt("Level", out.vtableLevel, &out.levelSlotCount);
+    assignVt("ServerLevel", out.vtableServerLevel, &out.serverLevelSlotCount);
     assignVt("ClientLevel", out.vtableMultiPlayerLevel, &out.clientLevelSlotCount);
     assignVt("Dimension", out.vtableDimension, &out.dimensionSlotCount);
     assignVt("LocalPlayer", out.vtableLocalPlayer, &out.lpSlotCount);
@@ -2002,6 +2004,7 @@ bool loadOfflineElf64(
     auto const& mgSlots   = getSlots("MinecraftGame");
     auto const& mcSlots   = getSlots("Minecraft");
     auto const& lvSlots   = getSlots("Level");
+    auto const& slvSlots  = getSlots("ServerLevel");
     auto const& clvSlots  = getSlots("ClientLevel");
     auto const& acSlots   = getSlots("Actor");
     auto const& plSlots   = getSlots("Player");
@@ -3114,6 +3117,37 @@ bool loadOfflineElf64(
             if (static_cast<size_t>(sLt) < clvSlots.size()) {
                 out.clientLevelTickVa = clvSlots[static_cast<size_t>(sLt)];
             }
+
+            // ServerLevel::_subTick: decode Level::tick virtual BLR offset (typically slot == serverLevelSlotCount - 2)
+            if (!slvSlots.empty()) {
+                auto const blrVoffs    = img.extractBlrVoffs(out.levelTickVa, 256u);
+                int        subTickSlot = -1;
+                for (int32_t off : blrVoffs) {
+                    int const slot = off / 8;
+                    if (slot == out.serverLevelSlotCount - 2 && static_cast<size_t>(slot) < slvSlots.size()
+                        && img.isText(slvSlots[static_cast<size_t>(slot)])) {
+                        subTickSlot = slot;
+                        break;
+                    }
+                }
+                if (subTickSlot < 0) {
+                    for (int32_t off : blrVoffs) {
+                        int const slot = off / 8;
+                        if (slot >= 0 && static_cast<size_t>(slot) < slvSlots.size()
+                            && static_cast<size_t>(slot) < lvSlots.size()
+                            && slvSlots[static_cast<size_t>(slot)] != lvSlots[static_cast<size_t>(slot)]
+                            && img.isText(slvSlots[static_cast<size_t>(slot)])) {
+                            subTickSlot = slot;
+                        }
+                    }
+                }
+                if (subTickSlot >= 0) {
+                    out.serverLevelSubTickSlot = subTickSlot;
+                    out.serverLevelSubTickVa   = slvSlots[static_cast<size_t>(subTickSlot)];
+                } else {
+                    addErr("ServerLevel::_subTick: could not resolve from Level::tick");
+                }
+            }
         } else {
             addErr("Level::tick: expected 1 Level slot, got " + std::to_string(lvTickSlots.size()));
         }
@@ -3463,6 +3497,14 @@ bool loadOfflineElf64(
         if (stsCands.size() == 1u) {
             out.loopbackSendToServerSlot = stsCands[0].first;
             out.loopbackSendToServerVa   = stsCands[0].second;
+            int const stcSlot            = out.loopbackSendToServerSlot + 2;
+            if (stcSlot >= 0 && static_cast<size_t>(stcSlot) < lpsSlots.size()
+                && img.isText(lpsSlots[static_cast<size_t>(stcSlot)])) {
+                out.loopbackSendToClientSlot = stcSlot;
+                out.loopbackSendToClientVa   = lpsSlots[static_cast<size_t>(stcSlot)];
+            } else {
+                addErr("LoopbackPacketSender::sendToClient: invalid slot");
+            }
         } else {
             addErr("LoopbackPacketSender::sendToServer: expected 1 candidate, got " + std::to_string(stsCands.size()));
         }
@@ -4185,6 +4227,12 @@ bool AndroidGameAnchors::hasPacketHooks() const noexcept {
         && mcPacketsCreatePacketVa != 0;
 }
 
+bool AndroidGameAnchors::hasPacketReplayHooks() const noexcept {
+    return mcpeFound && mcPacketsCreatePacketVa != 0 && vtableClientNetworkHandler != 0 && vtableBinaryStream != 0
+        && vtableReadOnlyBinaryStream != 0 && packetGetIdSlot >= 0 && packetWriteSlot >= 0 && packetReadSlot >= 0
+        && packetHandlerOff >= 0 && serverLevelSubTickVa != 0;
+}
+
 bool AndroidGameAnchors::hasWorldLaunchHooks() const noexcept {
     return mcpeFound && mscTickVa != 0 && mscScreenModelOff >= 0 && msmStartLocalServerAsyncVa != 0
         && levelSettingsDefaultCtorVa != 0 && levelSettingsDtorVa != 0 && ciRequestLeaveGameAsyncVa != 0
@@ -4203,12 +4251,14 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"resolveMs\": " << resolveMs << ",\n";
     os << "  \"hasCoreCameraHooks\": " << (hasCoreCameraHooks() ? "true" : "false") << ",\n";
     os << "  \"hasPacketHooks\": " << (hasPacketHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasPacketReplayHooks\": " << (hasPacketReplayHooks() ? "true" : "false") << ",\n";
     os << "  \"hasWorldLaunchHooks\": " << (hasWorldLaunchHooks() ? "true" : "false") << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
     os << "    \"MinecraftGame\": " << formatRvaHex(vtableMinecraftGame, loadBias) << ",\n";
     os << "    \"Minecraft\": " << formatRvaHex(vtableMinecraft, loadBias) << ",\n";
     os << "    \"Level\": " << formatRvaHex(vtableLevel, loadBias) << ",\n";
+    os << "    \"ServerLevel\": " << formatRvaHex(vtableServerLevel, loadBias) << ",\n";
     os << "    \"MultiPlayerLevel\": " << formatRvaHex(vtableMultiPlayerLevel, loadBias) << ",\n";
     os << "    \"Dimension\": " << formatRvaHex(vtableDimension, loadBias) << ",\n";
     os << "    \"LocalPlayer\": " << formatRvaHex(vtableLocalPlayer, loadBias) << ",\n";
@@ -4247,6 +4297,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mcSetSimTimeScale\": " << mcSetSimTimeScaleSlot << ",\n";
     os << "    \"mcGetSimPaused\": " << mcGetSimPausedSlot << ",\n";
     os << "    \"levelTick\": " << levelTickSlot << ",\n";
+    os << "    \"serverLevelSubTick\": " << serverLevelSubTickSlot << ",\n";
     os << "    \"sceneStackGetTopScreenName\": " << sceneStackGetTopScreenNameSlot << ",\n";
     os << "    \"actorGetPosition\": " << actorGetPositionSlot << ",\n";
     os << "    \"actorGetInterpolatedRotation\": " << actorGetInterpolatedRotationSlot << ",\n";
@@ -4258,6 +4309,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"optionsGetPlayerViewPerspective\": " << optionsGetPlayerViewPerspectiveSlot << ",\n";
     os << "    \"loopbackSend\": " << loopbackSendSlot << ",\n";
     os << "    \"loopbackSendToServer\": " << loopbackSendToServerSlot << ",\n";
+    os << "    \"loopbackSendToClient\": " << loopbackSendToClientSlot << ",\n";
     os << "    \"packetGetId\": " << packetGetIdSlot << ",\n";
     os << "    \"packetGetName\": " << packetGetNameSlot << ",\n";
     os << "    \"packetWriteWithMode\": " << packetWriteWithModeSlot << ",\n";
@@ -4306,6 +4358,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"packetHandlerOff\": " << formatSignedHex(packetHandlerOff) << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
+    os << "    \"serverLevelSubTick\": " << formatRvaHex(serverLevelSubTickVa, loadBias) << ",\n";
+    os << "    \"loopbackSendToClient\": " << formatRvaHex(loopbackSendToClientVa, loadBias) << ",\n";
     os << "    \"mcPacketsCreatePacket\": " << formatRvaHex(mcPacketsCreatePacketVa, loadBias) << ",\n";
     os << "    \"mscTick\": " << formatRvaHex(mscTickVa, loadBias) << ",\n";
     os << "    \"smscTick\": " << formatRvaHex(smscTickVa, loadBias) << ",\n";
