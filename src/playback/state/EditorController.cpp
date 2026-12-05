@@ -1,7 +1,9 @@
 ﻿#include "EditorController.h"
 
-#include "playback/audio/ExternalAudioPreview.h"
-#include "playback/audio/PreviewAudio.h"
+#include "playback/core/i18n/I18n.h"
+#include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/ReplayTypes.h"
+#include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/io/ReplayLibrary.h"
@@ -13,19 +15,14 @@
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
+#include "playback/ports/IReplaySession.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
-#include "playback/state/EditorLayoutStore.h"
 #include "playback/state/editing/CameraBindingOps.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/ProjectStore.h"
 #include "playback/state/editing/commands/CameraCommands.h"
 #include "playback/state/editing/commands/CommandFactory.h"
-#include "playback/visuals/ClientCameraCapture.h"
-#include "playback/visuals/FrameTap.h"
-#include "playback/visuals/ReplayWorldEnvHooks.h"
 
-#include "playback/core/i18n/I18n.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -90,7 +87,7 @@ resolveExportJobProject(state::editing::model::EditorStateExt const& project, Qu
     return result;
 }
 
-void applyCurrentThirdPersonOrbit(state::editing::model::CameraKeyframe& key, replay::ReplaySession const& session) {
+void applyCurrentThirdPersonOrbit(state::editing::model::CameraKeyframe& key, ports::IReplaySession const& session) {
     auto const orbit              = session.thirdPersonOrbitSnapshot();
     key.mode                      = state::editing::model::CameraKeyframeMode::ThirdPerson;
     key.subject                   = session.userReplaySubjectChoice();
@@ -107,27 +104,33 @@ void applyCurrentThirdPersonOrbit(state::editing::model::CameraKeyframe& key, re
 
 } // namespace
 
-EditorController::EditorController(EditorContext& context)
+EditorController::EditorController(EditorContext& context, ports::IReplaySession& session)
 : mContext(context),
-  mBrowserSnapshot(std::make_shared<ReplayBrowserSnapshot>()),
-  mExportDriver(
-      std::make_unique<exporting::ReplayExportDriver>(mExportCoordinator, replay::ReplaySession::getInstance())
-  ) {}
+  mSession(session),
+  mBrowserSnapshot(std::make_shared<ReplayBrowserSnapshot>()) {}
 
 EditorController::~EditorController() = default;
 
-void EditorController::setRendererAvailable(bool available) {
-    if (mExportDriver) mExportDriver->setRendererAvailable(available);
+void EditorController::setRendererAvailable(bool available) { mSession.setExportRendererAvailable(available); }
+
+void EditorController::openBrowser() { mContext.submit({EditorActionType::OpenReplayBrowser}); }
+
+void EditorController::closeBrowser() { mContext.submit({EditorActionType::CloseReplayBrowser}); }
+
+void EditorController::toggleBrowser() {
+    mContext.submit(
+        {mContext.snapshot().browser.visible ? EditorActionType::CloseReplayBrowser
+                                             : EditorActionType::OpenReplayBrowser}
+    );
 }
 
 void EditorController::publishCameraTimeline() {
-    auto& session = replay::ReplaySession::getInstance();
-    session.setPreviewFreezeTrack(mProject.freezeTrack);
+    mSession.setPreviewFreezeTrack(mProject.freezeTrack);
     if (mProject.cameras.empty()) {
         keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview);
         return;
     }
-    auto  dimensionTransitionTicks = session.getDimensionTransitionTicks();
+    auto dimensionTransitionTicks = mSession.getDimensionTransitionTicks();
     // No subject sampler: the replay session follows legacy person tracks natively, like the user's follow.
     // Entity pose sampler and ray clipper still power custom third-person and Free Look-At tracks.
     auto evaluator = std::make_shared<keyframe::CameraTimelineEvaluator>(
@@ -136,13 +139,13 @@ void EditorController::publishCameraTimeline() {
         false,
         std::move(dimensionTransitionTicks),
         keyframe::SubjectViewSampler{},
-        [&session](visuals::ReplaySampleTime const& time, std::string const& subject)
+        [&session = mSession](core::replay::ReplaySampleTime const& time, std::string const& subject)
             -> std::optional<keyframe::CameraRenderState> {
             // Entity pose history spans [appliedTick - 1, appliedTick], matching ScopedReplayEntityPose.
             auto const entityTime = session.getEntityRenderSampleTime().value_or(time);
             return session.sampleEntityAnchor(entityTime, subject);
         },
-        [&session](state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) {
+        [&session = mSession](state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) {
             return session.clipCameraRay(anchor, target);
         }
     );
@@ -151,11 +154,11 @@ void EditorController::publishCameraTimeline() {
 }
 
 std::optional<state::editing::model::CameraKeyframe> EditorController::captureCameraKeyframe() const {
-    auto const captured = visuals::captureClientCamera();
+    auto const captured = mSession.captureClientCamera();
     if (!captured) return std::nullopt;
     auto const&                           state = *captured;
     state::editing::model::CameraKeyframe key;
-    key.position = {state.x, state.y, state.z};
+    key.position = {static_cast<float>(state.x), static_cast<float>(state.y), static_cast<float>(state.z)};
     key.yaw      = state.yaw;
     key.pitch    = state.pitch;
     key.roll     = state.roll;
@@ -166,8 +169,7 @@ std::optional<state::editing::model::CameraKeyframe> EditorController::captureCa
 void EditorController::reset() {
     flushProjectOnClose();
     clearExportBatch();
-    if (mExportDriver) mExportDriver->reset();
-    else mExportCoordinator.reset();
+    mSession.resetExport();
     mBrowserVisible   = false;
     mBrowserOperation = ReplayBrowserOperation::None;
     mBrowserError.clear();
@@ -176,10 +178,10 @@ void EditorController::reset() {
     mPreviewCameraId.reset();
     mPreviewFreeView = false;
     mPreExportTick.reset();
-    replay::ReplaySession::getInstance().setPreviewFreezeTrack({});
-    mEntityVisibility.clear();
-    audio::preview::setClipMuted(false);
-    audio::external::stopPreview();
+    mSession.setPreviewFreezeTrack({});
+    mSession.clearEntityVisibility();
+    mSession.setPreviewClipMuted(false);
+    mSession.stopExternalAudioPreview();
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview);
     mCommandStack.clear();
     mCommandStack.markSaved();
@@ -195,18 +197,18 @@ void EditorController::reset() {
 
 void EditorController::tickExportBeforeClientUpdate() {
     mExportTickedBeforeClientUpdate = false;
-    if (!mExportDriver || !mExportDriver->isActive()) return;
-    mExportDriver->tick();
+    if (!mSession.isExportActive()) return;
+    mSession.tickExportBeforeClientUpdate();
     advanceExportBatchIfNeeded();
     mExportTickedBeforeClientUpdate = true;
 }
 
 void EditorController::tickExportDuringGraphics() {
-    if (!mExportDriver || !mExportDriver->isActive()) return;
+    if (!mSession.isExportActive()) return;
     // Advancing runs inside the graphics hook, which the driver itself can re-enter.
     if (mExportTickReentered) return;
     mExportTickReentered = true;
-    mExportDriver->tick();
+    mSession.tickExportDuringGraphics();
     advanceExportBatchIfNeeded();
     mExportTickReentered = false;
 }
@@ -288,7 +290,7 @@ bool EditorController::saveProject(std::filesystem::path const& path) {
 
 void EditorController::autosaveIfDue() {
     if (mProjectFile.empty() || !isProjectDirty()) return;
-    if (mExportDriver && mExportDriver->isActive()) return;
+    if (mSession.isExportActive()) return;
 
     auto const now = std::chrono::steady_clock::now();
     if (now - mLastAutosave < kAutosaveInterval) return;
@@ -355,7 +357,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             );
             break;
         }
-        auto& session = replay::ReplaySession::getInstance();
+        auto& session = mSession;
         int const                                    clampedTick = std::clamp(action.tick, 0, mProject.totalTicks);
         state::editing::model::CameraEntity const*   targetCam   = nullptr;
         state::editing::model::CameraKeyframe const* existingKey = nullptr;
@@ -445,10 +447,10 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             break;
         }
 
-        auto const sampleTime = [&]() -> visuals::ReplaySampleTime {
+        auto const sampleTime = [&]() -> core::replay::ReplaySampleTime {
             if (auto const live = session.getEntityRenderSampleTime()) return *live;
             if (auto const live = session.getCameraRenderSampleTime()) return *live;
-            return visuals::ReplaySampleTime{std::max(0, action.tick), 1};
+            return core::replay::ReplaySampleTime{std::max(0, action.tick), 1};
         }();
 
         if (!requestedMode && prevKey && prevKey->mode == state::editing::model::CameraKeyframeMode::ThirdPerson
@@ -470,10 +472,14 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             key.thirdPersonFov            = prevKey->thirdPersonFov;
             key.thirdPersonOffset         = prevKey->thirdPersonOffset;
 
-            auto const freeCam    = visuals::captureClientCamera();
+            auto const freeCam    = session.captureClientCamera();
             auto const subjectEye = session.sampleEntityAnchor(sampleTime, key.subject);
             if (freeCam) {
-                key.position = {freeCam->x, freeCam->y, freeCam->z};
+                key.position = {
+                    static_cast<float>(freeCam->x),
+                    static_cast<float>(freeCam->y),
+                    static_cast<float>(freeCam->z),
+                };
                 key.yaw      = freeCam->yaw;
                 key.pitch    = freeCam->pitch;
                 key.roll     = freeCam->roll;
@@ -481,7 +487,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             }
             if (freeCam && subjectEye) {
                 auto const params = keyframe::captureCustomThirdPersonFromFreeCamera(
-                    *freeCam,
+                    freeCam->toRenderState(),
                     *subjectEye,
                     key.thirdPersonFollowRotation
                 );
@@ -546,7 +552,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 action.id,
                 action.tick,
                 static_cast<state::editing::model::CameraKeyframeMode>(action.kind),
-                replay::ReplaySession::getInstance().userReplaySubjectChoice()
+                mSession.userReplaySubjectChoice()
             ),
             mProject
         );
@@ -625,7 +631,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             CommandFactory::createSetKeyframesMode(
                 action.keyframeRefs,
                 static_cast<state::editing::model::CameraKeyframeMode>(action.kind),
-                replay::ReplaySession::getInstance().userReplaySubjectChoice()
+                mSession.userReplaySubjectChoice()
             ),
             mProject
         );
@@ -693,13 +699,12 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                         && settings.thirdPersonOffset.y == existing.thirdPersonOffset.y
                         && settings.thirdPersonOffset.z == existing.thirdPersonOffset.z;
                     if (action.value || onlyFollowRotationToggled) {
-                        auto&      session    = replay::ReplaySession::getInstance();
-                        auto const sampleTime = session.getEntityRenderSampleTime().value_or(
-                            session.getCameraRenderSampleTime().value_or(
-                                visuals::ReplaySampleTime{std::max(0, action.tick), 1}
+                        auto const sampleTime = mSession.getEntityRenderSampleTime().value_or(
+                            mSession.getCameraRenderSampleTime().value_or(
+                                core::replay::ReplaySampleTime{std::max(0, action.tick), 1}
                             )
                         );
-                        if (auto const subjectEye = session.sampleEntityAnchor(sampleTime, existing.subject)) {
+                        if (auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, existing.subject)) {
                             auto const converted = keyframe::convertThirdPersonFollowRotation(
                                 *subjectEye,
                                 existing.thirdPersonOffset,
@@ -754,12 +759,16 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         if (camIt == mProject.cameras.end()) break;
         auto const keyIt = camIt->keysByTick.find(std::clamp(action.tick, 0, mProject.totalTicks));
         if (keyIt == camIt->keysByTick.end()) break;
-        auto const freeCam = visuals::captureClientCamera();
+        auto const freeCam = mSession.captureClientCamera();
 
         auto updated = keyIt->second;
         if (updated.mode == state::editing::model::CameraKeyframeMode::Interpolated) {
             if (!freeCam) break;
-            updated.position = {freeCam->x, freeCam->y, freeCam->z};
+            updated.position = {
+                static_cast<float>(freeCam->x),
+                static_cast<float>(freeCam->y),
+                static_cast<float>(freeCam->z),
+            };
             updated.yaw      = freeCam->yaw;
             updated.pitch    = freeCam->pitch;
             if (std::abs(freeCam->roll) > 1e-3f) updated.roll = freeCam->roll;
@@ -770,17 +779,20 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             );
         } else if (updated.mode == state::editing::model::CameraKeyframeMode::ThirdPerson
                    && updated.thirdPersonCustom) {
-            auto& session = replay::ReplaySession::getInstance();
-            if (session.isFollowingRecordedPlayer() && session.isFollowThirdPerson()
+            if (mSession.isFollowingRecordedPlayer() && mSession.isFollowThirdPerson()
                 && !updated.thirdPersonFollowRotation) {
-                auto const orbit            = session.thirdPersonOrbitSnapshot();
+                auto const orbit            = mSession.thirdPersonOrbitSnapshot();
                 updated.thirdPersonOffset   = {orbit.offset.x, orbit.offset.y, orbit.offset.z};
                 updated.thirdPersonDistance = orbit.distance;
                 updated.thirdPersonYaw      = orbit.yaw;
                 updated.thirdPersonPitch    = orbit.pitch;
                 updated.thirdPersonFov      = orbit.fov;
                 if (freeCam) {
-                    updated.position = {freeCam->x, freeCam->y, freeCam->z};
+                    updated.position = {
+                        static_cast<float>(freeCam->x),
+                        static_cast<float>(freeCam->y),
+                        static_cast<float>(freeCam->z),
+                    };
                     updated.yaw      = freeCam->yaw;
                     updated.pitch    = freeCam->pitch;
                     updated.fov      = freeCam->fov;
@@ -790,12 +802,14 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                     mProject
                 );
             } else if (freeCam) {
-                auto const sampleTime = session.getEntityRenderSampleTime().value_or(
-                    session.getCameraRenderSampleTime().value_or(visuals::ReplaySampleTime{std::max(0, action.tick), 1})
+                auto const sampleTime = mSession.getEntityRenderSampleTime().value_or(
+                    mSession.getCameraRenderSampleTime().value_or(
+                        core::replay::ReplaySampleTime{std::max(0, action.tick), 1}
+                    )
                 );
-                if (auto const subjectEye = session.sampleEntityAnchor(sampleTime, updated.subject)) {
+                if (auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, updated.subject)) {
                     auto const params = keyframe::captureCustomThirdPersonFromFreeCamera(
-                        *freeCam,
+                        freeCam->toRenderState(),
                         *subjectEye,
                         updated.thirdPersonFollowRotation
                     );
@@ -1169,7 +1183,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetPreviewCamera:
-        replay::ReplaySession::getInstance().setFollowRecordedPlayer(false);
+        mSession.setFollowRecordedPlayer(false);
         mPreviewCameraId.reset();
         mPreviewFreeView = false;
         if (std::ranges::any_of(mProject.cameras, [&](auto const& camera) {
@@ -1179,7 +1193,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         }
         break;
     case EditorActionType::ClearPreviewCamera:
-        replay::ReplaySession::getInstance().setFollowRecordedPlayer(false);
+        mSession.setFollowRecordedPlayer(false);
         mPreviewCameraId.reset();
         mPreviewFreeView = false;
         break;
@@ -1188,15 +1202,16 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         if (camera == mProject.cameras.end()) break;
         auto const key = camera->keysByTick.find(action.tick);
         if (key == camera->keysByTick.end()) break;
-        auto& session = replay::ReplaySession::getInstance();
-        session.setFollowRecordedPlayer(false);
+        mSession.setFollowRecordedPlayer(false);
         mPreviewCameraId.reset();
         auto const& pose       = key->second;
-        auto const  sampleTime = session.getEntityRenderSampleTime().value_or(
-            session.getCameraRenderSampleTime().value_or(visuals::ReplaySampleTime{std::max(0, action.tick), 1})
+        auto const  sampleTime = mSession.getEntityRenderSampleTime().value_or(
+            mSession.getCameraRenderSampleTime().value_or(
+                core::replay::ReplaySampleTime{std::max(0, action.tick), 1}
+            )
         );
         if (pose.mode == state::editing::model::CameraKeyframeMode::ThirdPerson && pose.thirdPersonCustom) {
-            if (auto const subjectEye = session.sampleEntityAnchor(sampleTime, pose.subject)) {
+            if (auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, pose.subject)) {
                 auto result = keyframe::computeCustomThirdPersonPose(
                     *subjectEye,
                     pose.thirdPersonOffset,
@@ -1209,12 +1224,12 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 );
                 if (pose.thirdPersonCollideBlocks && pose.thirdPersonDistance > 0.0f) {
                     auto const clipped =
-                        session.clipCameraRay(result.anchor, {result.camera.x, result.camera.y, result.camera.z});
+                        mSession.clipCameraRay(result.anchor, {result.camera.x, result.camera.y, result.camera.z});
                     result.camera.x = clipped.x;
                     result.camera.y = clipped.y;
                     result.camera.z = clipped.z;
                 }
-                session.requestParkObserver(result.camera);
+                mSession.requestParkObserver(result.camera);
             }
             break;
         }
@@ -1228,7 +1243,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             pose.fov,
         };
         if (pose.mode == state::editing::model::CameraKeyframeMode::Interpolated && pose.lookAtEnabled) {
-            if (auto const subjectEye = session.sampleEntityAnchor(sampleTime, pose.lookAtTarget)) {
+            if (auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, pose.lookAtTarget)) {
                 if (auto const aim = keyframe::aimAngles(
                         pose.position,
                         {subjectEye->x, subjectEye->y + pose.lookAtOffsetY, subjectEye->z}
@@ -1238,7 +1253,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 }
             }
         }
-        session.requestParkObserver(target);
+        mSession.requestParkObserver(target);
         break;
     }
     default:
@@ -1257,29 +1272,27 @@ void EditorController::applyEditorAction(EditorAction const& action) {
 }
 
 void EditorController::publishState(bool hudVisible) {
-    auto& session = replay::ReplaySession::getInstance();
-
-    bool const sessionActive = session.isActive();
+    bool const sessionActive = mSession.isActive();
 
     EditorState state;
-    state.replayVisible = sessionActive && session.hasJoinedReplayWorld();
+    state.replayVisible = sessionActive && mSession.hasJoinedReplayWorld();
     // Gate only on the loading/progress screen clearing and let chunks stream in natively.
     if (!sessionActive) mEditorReadyLatched = false;
     else if (hudVisible) mEditorReadyLatched = true;
     state.editorVisible           = mEditorReadyLatched;
     state.hudVisible              = hudVisible;
-    state.paused                  = session.isPaused();
-    state.seekPending             = session.isSeekPending();
-    state.followingRecordedPlayer = session.isFollowingRecordedPlayer();
-    state.followThirdPerson       = session.isFollowThirdPerson();
-    state.replaySubjectChoice     = session.userReplaySubjectChoice();
-    auto const replayPlayers      = session.replayPlayers();
+    state.paused                  = mSession.isPaused();
+    state.seekPending             = mSession.isSeekPending();
+    state.followingRecordedPlayer = mSession.isFollowingRecordedPlayer();
+    state.followThirdPerson       = mSession.isFollowThirdPerson();
+    state.replaySubjectChoice     = mSession.userReplaySubjectChoice();
+    auto const replayPlayers      = mSession.replayPlayers();
     state.replayPlayers.reserve(replayPlayers.size());
     for (auto const& player : replayPlayers) {
         state.replayPlayers.push_back({player.uuid, player.name, player.recorder, player.present});
     }
-    auto const replayEntities = session.replayEntities();
-    auto const sampleTime     = session.getEntityRenderSampleTime();
+    auto const replayEntities = mSession.replayEntities();
+    auto const sampleTime     = mSession.getEntityRenderSampleTime();
     state.replayEntities.reserve(replayEntities.size());
     state.viewportEntities.reserve(replayEntities.size());
     for (auto const& entity : replayEntities) {
@@ -1289,7 +1302,7 @@ void EditorController::publishState(bool hudVisible) {
         float vy = entity.y;
         float vz = entity.z;
         if (sampleTime) {
-            if (auto const eye = session.sampleEntityAnchor(*sampleTime, entity.choice)) {
+            if (auto const eye = mSession.sampleEntityAnchor(*sampleTime, entity.choice)) {
                 float const eyeHeight = entity.player ? std::min(1.62f, entity.height) : entity.height * 0.85f;
                 vx                    = eye->x;
                 vy                    = eye->y - eyeHeight;
@@ -1310,67 +1323,71 @@ void EditorController::publishState(bool hudVisible) {
             entity.filter,
         });
     }
-    state.playbackSpeed = session.getPlaybackSpeed();
-    state.currentTick             = std::max(0, session.getCurrentTick());
-    state.totalTicks              = std::max(0, session.getTotalTicks());
+    state.playbackSpeed = mSession.getPlaybackSpeed();
+    state.currentTick   = std::max(0, mSession.getCurrentTick());
+    state.totalTicks    = std::max(0, mSession.getTotalTicks());
     if (state.editorVisible != mEditorVisibleLogged) {
         mEditorVisibleLogged = state.editorVisible;
         ports::logDebug(
             "Replay editor {} (joined={}, worldReady={}, hud={}, totalTicks={})",
             state.editorVisible ? "shown" : "hidden",
-            session.hasJoinedReplayWorld(),
-            session.isReplayWorldReady(),
+            mSession.hasJoinedReplayWorld(),
+            mSession.isReplayWorldReady(),
             hudVisible,
             state.totalTicks
         );
     }
-    if (!sessionActive && !session.hasPendingReload()) {
+    if (!sessionActive && !mSession.hasPendingReload()) {
         flushProjectOnClose();
         mActiveReplayPath.clear();
-        mEntityVisibility.clear();
-    } else if (sessionActive && mActiveReplayPath.empty() && !session.getReplayFilePath().empty()) {
-        mActiveReplayPath = replayPreferenceKey(session.getReplayFilePath());
+        mSession.clearEntityVisibility();
+    } else if (sessionActive && mActiveReplayPath.empty()) {
+        auto const replayFilePath = mSession.getReplayFilePath();
+        if (!replayFilePath.empty()) {
+            mActiveReplayPath = replayPreferenceKey(replayFilePath);
+        }
     }
     ensureProject(state.totalTicks, mActiveReplayPath);
     mProject.currentTick                        = state.currentTick;
     mProject.playing                            = !state.paused;
     mProject.playbackSpeed                      = state.playbackSpeed;
-    state.replayHasServerResourcePacks          = session.replayHasServerResourcePacks();
-    state.loadedWithServerResourcePacksDisabled = session.loadedWithServerResourcePacksDisabled();
+    state.replayHasServerResourcePacks          = mSession.replayHasServerResourcePacks();
+    state.loadedWithServerResourcePacksDisabled = mSession.loadedWithServerResourcePacksDisabled();
     state.disableServerResourcePacks            = ports::platformHost().config().replay.disableServerResourcePacks;
     if (sessionActive) {
-        state.recordedGameVersion = session.recordedGameVersion();
-        state.compatibilityReport = session.compatibilityReport();
+        state.recordedGameVersion = mSession.recordedGameVersion();
+        state.compatibilityReport = mSession.compatibilityReport();
     }
-    if (!exporting::isExportActive(mExportCoordinator.status().state)) {
-        visuals::setReplaySolidSky(
-            sessionActive && session.hasJoinedReplayWorld()
+    auto const currentExportStatus = mSession.exportStatus();
+    if (!exporting::isExportActive(currentExportStatus.state)) {
+        mSession.setSolidSky(
+            sessionActive && mSession.hasJoinedReplayWorld()
                 && mProject.skyMode == state::editing::model::SkyMode::Solid,
             static_cast<uint32_t>(mProject.skyColor)
         );
     }
-    if (sessionActive && session.hasJoinedReplayWorld()
-        && !exporting::isExportActive(mExportCoordinator.status().state)) {
-        double const sampleTick = session.getEntityRenderSampleTime()
-                                    ? static_cast<double>(session.getEntityRenderSampleTime()->value())
-                                    : static_cast<double>(state.currentTick);
-        session.setTimeOfDayOverride(keyframe::resolveEffectiveTimeOfDay(mProject, sampleTick));
-        session.setWeatherOverride(
-            static_cast<visuals::ReplayWeatherMode>(
+    if (sessionActive && mSession.hasJoinedReplayWorld()
+        && !exporting::isExportActive(currentExportStatus.state)) {
+        auto const   entitySampleTime = mSession.getEntityRenderSampleTime();
+        double const sampleTick =
+            entitySampleTime ? static_cast<double>(entitySampleTime->value()) : static_cast<double>(state.currentTick);
+        mSession.setTimeOfDayOverride(keyframe::resolveEffectiveTimeOfDay(mProject, sampleTick));
+        mSession.setWeatherOverride(
+            static_cast<core::replay::ReplayWeatherMode>(
                 static_cast<uint8_t>(keyframe::resolveEffectiveWeather(mProject, sampleTick))
             )
         );
-        session.enforceReplayWorldTime();
-        size_t subjectGeneration = replayPlayers.size();
+        mSession.enforceReplayWorldTime();
+        uint64_t subjectGeneration = replayPlayers.size();
         for (auto const& player : replayPlayers) {
-            subjectGeneration = subjectGeneration * 31 + std::hash<std::string>{}(player.uuid);
-            subjectGeneration = subjectGeneration * 31 + (player.present ? 1 : 0) + (player.recorder ? 2 : 0);
+            subjectGeneration = subjectGeneration * 31 + static_cast<uint64_t>(std::hash<std::string>{}(player.uuid));
+            subjectGeneration = subjectGeneration * 31 + (player.present ? 1u : 0u) + (player.recorder ? 2u : 0u);
         }
-        subjectGeneration = subjectGeneration * 31 + (session.resolveReplaySubjectRawId({}) ? 1 : 0);
-        mEntityVisibility.apply(session, mProject.visibility, subjectGeneration);
+        subjectGeneration = subjectGeneration * 31 + (mSession.resolveReplaySubjectRawId({}) ? 1u : 0u);
+        mSession.applyEntityVisibility(mProject.visibility, subjectGeneration);
     } else {
         // Exports apply their own scene's visibility, and a reload may renumber actors: resolve again afterwards.
-        mEntityVisibility.invalidate();
+        mSession.invalidateEntityVisibility();
     }
     state.project                    = std::make_shared<state::editing::model::EditorStateExt>(mProject);
     state.cameraTimeline             = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview);
@@ -1398,11 +1415,10 @@ void EditorController::publishState(bool hudVisible) {
     }
     state.capabilities.cameraEditing = state.editorVisible;
     state.capabilities.videoEditing  = state.editorVisible;
-    state.capabilities.videoExport   = state.editorVisible && mExportDriver && mExportDriver->isAvailable();
+    state.capabilities.videoExport   = state.editorVisible && mSession.isExportAvailable();
     state.capabilities.ffmpegVideoExport =
-        state.capabilities.videoExport
-        && exporting::ExportCoordinator::isFormatAvailable(exporting::ExportFormat::Mp4Video);
-    state.exportStatus = mExportCoordinator.status();
+        state.capabilities.videoExport && mSession.isExportFormatAvailable(exporting::ExportFormat::Mp4Video);
+    state.exportStatus = currentExportStatus;
     if (!mPendingExportBatch.empty() && state.exportStatus.state == exporting::ExportState::Completed) {
         state.exportStatus.state = exporting::ExportState::Preparing;
     }
@@ -1457,20 +1473,20 @@ void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool 
     clearExportBatch();
     mPreExportTick.reset();
     mResumePlaybackAfterSeek = false;
-    if (!mExportDriver || jobs.empty()) return;
+    if (jobs.empty()) return;
 
     state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
 
     for (auto const& job : jobs) {
         auto jobProject = resolveExportJobProject(mProject, job);
         if (!jobProject) {
-            mExportCoordinator.fail(exporting::ExportError::InvalidTimeline, "The selected scene no longer exists");
+            mSession.failExport(exporting::ExportError::InvalidTimeline, "The selected scene no longer exists");
             publishState(hudVisible);
             return;
         }
         auto compiled = exporting::ExportPlanCompiler::compile(job.settings, *jobProject);
         if (!compiled) {
-            mExportCoordinator.fail(compiled.error, std::move(compiled.message));
+            mSession.failExport(compiled.error, std::move(compiled.message));
             publishState(hudVisible);
             return;
         }
@@ -1481,12 +1497,12 @@ void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool 
     mExportBatchLabel = jobs.front().label;
     for (size_t i = 1; i < jobs.size(); ++i) mPendingExportBatch.push_back(std::move(jobs[i]));
 
-    int const  preExportTick  = std::max(0, replay::ReplaySession::getInstance().getCurrentTick());
+    int const  preExportTick  = std::max(0, mSession.getCurrentTick());
     auto       firstProject   = resolveExportJobProject(mProject, jobs.front());
     auto const cameraFallback = (jobs.front().sceneId.empty() || jobs.front().sceneId == mProject.activeSceneId)
                                   ? mPreviewCameraId
                                   : std::nullopt;
-    if (!firstProject || !mExportDriver->start(std::move(jobs.front().settings), *firstProject, cameraFallback)) {
+    if (!firstProject || !mSession.startExport(std::move(jobs.front().settings), *firstProject, cameraFallback)) {
         clearExportBatch();
         mPreExportTick.reset();
         return;
@@ -1496,8 +1512,8 @@ void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool 
 }
 
 void EditorController::advanceExportBatchIfNeeded() {
-    if (mPendingExportBatch.empty() || !mExportDriver || mExportDriver->isActive()) return;
-    auto const status = mExportCoordinator.status();
+    if (mPendingExportBatch.empty() || mSession.isExportActive()) return;
+    auto const status = mSession.exportStatus();
     if (exporting::isExportActive(status.state)) return;
     if (status.state != exporting::ExportState::Completed) {
         clearExportBatch();
@@ -1512,13 +1528,13 @@ void EditorController::advanceExportBatchIfNeeded() {
     auto jobProject = resolveExportJobProject(mProject, nextJob);
     if (!jobProject) {
         clearExportBatch();
-        mExportCoordinator.fail(exporting::ExportError::InvalidTimeline, "The selected scene no longer exists");
+        mSession.failExport(exporting::ExportError::InvalidTimeline, "The selected scene no longer exists");
         return;
     }
     auto const cameraFallback =
         (nextJob.sceneId.empty() || nextJob.sceneId == mProject.activeSceneId) ? mPreviewCameraId : std::nullopt;
-    mExportDriver->reset();
-    if (!mExportDriver->start(std::move(nextJob.settings), *jobProject, cameraFallback)) {
+    mSession.resetExport();
+    if (!mSession.startExport(std::move(nextJob.settings), *jobProject, cameraFallback)) {
         clearExportBatch();
     }
 }
@@ -1526,17 +1542,17 @@ void EditorController::advanceExportBatchIfNeeded() {
 void EditorController::tick(bool hudVisible) {
     using namespace playback::i18n::literals;
 
-    auto& session = replay::ReplaySession::getInstance();
+    auto& session = mSession;
 
     for (auto const& action : mContext.takeActions()) {
-        if (mExportDriver && mExportDriver->isActive() && action.type != EditorActionType::CancelExport
+        if (session.isExportActive() && action.type != EditorActionType::CancelExport
             && action.type != EditorActionType::PauseExport && action.type != EditorActionType::ResumeExport
             && action.type != EditorActionType::StopReplay) {
             continue;
         }
         if (action.type == EditorActionType::SetDisableServerResourcePacks) {
             ports::platformHost().config().replay.disableServerResourcePacks = action.value;
-            saveEditorLayoutPreferences();
+            session.saveLayoutPreferences();
             continue;
         }
         if (action.type == EditorActionType::ReloadReplayAtCurrentTick) {
@@ -1582,7 +1598,7 @@ void EditorController::tick(bool hudVisible) {
             mResumePlaybackAfterSeek = false;
             mPreExportTick.reset();
             clearExportBatch();
-            if (mExportDriver) mExportDriver->cancel();
+            session.cancelExport();
             session.requestStop();
             break;
         case EditorActionType::StartExport: {
@@ -1602,13 +1618,13 @@ void EditorController::tick(bool hudVisible) {
         }
         case EditorActionType::CancelExport:
             clearExportBatch();
-            if (mExportDriver) mExportDriver->cancel();
+            session.cancelExport();
             break;
         case EditorActionType::PauseExport:
-            if (mExportDriver) (void)mExportDriver->pause();
+            (void)session.pauseExport();
             break;
         case EditorActionType::ResumeExport:
-            if (mExportDriver) (void)mExportDriver->resume();
+            (void)session.resumeExport();
             break;
         case EditorActionType::OpenReplayBrowser:
             if (!session.isActive()) {
@@ -1709,7 +1725,7 @@ void EditorController::tick(bool hudVisible) {
         case EditorActionType::TeleportToEntity: {
             auto const sampleTime =
                 session.getEntityRenderSampleTime().value_or(session.getCameraRenderSampleTime().value_or(
-                    visuals::ReplaySampleTime{std::max(0, session.getCurrentTick()), 1}
+                    core::replay::ReplaySampleTime{std::max(0, session.getCurrentTick()), 1}
                 ));
             auto eye = session.sampleEntityAnchor(sampleTime, action.id);
             if (!eye) {
@@ -1771,7 +1787,7 @@ void EditorController::tick(bool hudVisible) {
                     }
                 }
             }
-            if (!legal && replay::ReplaySession::parseEntityChoice(action.id).has_value()) {
+            if (!legal && core::replay::parseEntityChoice(action.id).has_value()) {
                 for (auto const& entity : session.replayEntities()) {
                     if (entity.choice == action.id) {
                         legal = true;
@@ -1816,13 +1832,12 @@ void EditorController::tick(bool hudVisible) {
         }
     }
 
-    if (mExportDriver && !mExportTickedBeforeClientUpdate) mExportDriver->tick();
+    if (!mExportTickedBeforeClientUpdate) session.tickExport();
     mExportTickedBeforeClientUpdate = false;
     advanceExportBatchIfNeeded();
     if (!session.isActive()) {
         mPreExportTick.reset();
-    } else if (mPreExportTick.has_value() && (!mExportDriver || !mExportDriver->isActive())
-               && mPendingExportBatch.empty()) {
+    } else if (mPreExportTick.has_value() && !session.isExportActive() && mPendingExportBatch.empty()) {
         int const restoreTick = *mPreExportTick;
         mPreExportTick.reset();
         if (session.getCurrentTick() != restoreTick || session.getAppliedReplayTick() != restoreTick) {
@@ -1831,14 +1846,14 @@ void EditorController::tick(bool hudVisible) {
         }
     }
     autosaveIfDue();
-    if (!session.isActive() || (mExportDriver && mExportDriver->isActive())) {
+    if (!session.isActive() || session.isExportActive()) {
         mResumePlaybackAfterSeek = false;
     } else if (mResumePlaybackAfterSeek && !session.isSeekPending()) {
         mResumePlaybackAfterSeek = false;
         (void)session.setPaused(false);
     }
     publishState(hudVisible);
-    if (session.isActive() && (!mExportDriver || !mExportDriver->isActive())) {
+    if (session.isActive() && !session.isExportActive()) {
         int const         currentTick = std::max(0, session.getCurrentTick());
         long double const replayTick =
             static_cast<long double>(currentTick) + static_cast<long double>(session.previewPartialTick());
@@ -1846,21 +1861,21 @@ void EditorController::tick(bool hudVisible) {
         session.setClipSpeedScale(static_cast<float>(keyframe::effectiveSpeedAt(mProject, replayTick)));
         auto const freezeEval    = keyframe::evaluateFreezeAt(mProject.freezeTrack, replayTick);
         auto const timelapseEval = keyframe::evaluateTimelapseAt(mProject.timelapseTrack, replayTick);
-        audio::preview::setClipMuted(freezeEval.worldFrozen || timelapseEval.active);
-        audio::external::updatePreview(
+        session.setPreviewClipMuted(freezeEval.worldFrozen || timelapseEval.active);
+        session.updateExternalAudioPreview(
             mProject,
             replayTick,
             !session.isPaused(),
             session.isSeekPending(),
-            mExportDriver && mExportDriver->isActive(),
-            audio::preview::volume(),
-            audio::preview::isMuted()
+            session.isExportActive(),
+            session.previewAudioVolume(),
+            session.isPreviewAudioMuted()
         );
     } else {
         session.setPreviewFreezeTrack({});
         session.setClipSpeedScale(1.0f);
-        audio::preview::setClipMuted(false);
-        audio::external::stopPreview();
+        session.setPreviewClipMuted(false);
+        session.stopExternalAudioPreview();
     }
 }
 

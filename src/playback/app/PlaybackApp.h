@@ -13,6 +13,10 @@
 
 class Level;
 
+namespace playback::ports {
+class IReplaySession;
+} // namespace playback::ports
+
 namespace playback::state {
 class EditorContext;
 class EditorController;
@@ -58,6 +62,7 @@ private:
     configuration::Config                    mConfig;
     platform::PlatformBundle                 mPlatformBundle;
     std::unique_ptr<state::EditorContext>    mEditorContext;
+    std::unique_ptr<ports::IReplaySession>   mReplaySessionAdapter;
     std::unique_ptr<state::EditorController> mEditorController;
     std::set<ll::event::ListenerPtr>         mEventListeners;
     std::atomic<PlaybackMode>                mMode{PlaybackMode::Unknown};

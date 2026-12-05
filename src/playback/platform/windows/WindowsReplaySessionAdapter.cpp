@@ -1,0 +1,358 @@
+#include "playback/platform/windows/WindowsReplaySessionAdapter.h"
+
+#include "playback/audio/ExternalAudioPreview.h"
+#include "playback/audio/PreviewAudio.h"
+#include "playback/exporting/ReplayExportDriver.h"
+#include "playback/replay/ReplaySession.h"
+#include "playback/state/EditorLayoutStore.h"
+#include "playback/visuals/ClientCameraCapture.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
+
+#include <utility>
+
+namespace playback::platform::windows {
+
+WindowsReplaySessionAdapter::WindowsReplaySessionAdapter()
+: mExportDriver(
+      std::make_unique<exporting::ReplayExportDriver>(mExportCoordinator, replay::ReplaySession::getInstance())
+  ) {}
+
+WindowsReplaySessionAdapter::~WindowsReplaySessionAdapter() = default;
+
+bool WindowsReplaySessionAdapter::start(std::filesystem::path const& filePath) {
+    return replay::ReplaySession::getInstance().start(filePath);
+}
+
+void WindowsReplaySessionAdapter::requestStop() { replay::ReplaySession::getInstance().requestStop(); }
+
+bool WindowsReplaySessionAdapter::requestReloadCurrentReplay(int restoreTick) {
+    return replay::ReplaySession::getInstance().requestReloadCurrentReplay(restoreTick);
+}
+
+bool WindowsReplaySessionAdapter::isActive() const noexcept { return replay::ReplaySession::getInstance().isActive(); }
+
+bool WindowsReplaySessionAdapter::hasJoinedReplayWorld() const noexcept {
+    return replay::ReplaySession::getInstance().hasJoinedReplayWorld();
+}
+
+bool WindowsReplaySessionAdapter::isReplayWorldReady() const {
+    return replay::ReplaySession::getInstance().isReplayWorldReady();
+}
+
+bool WindowsReplaySessionAdapter::hasPendingReload() const noexcept {
+    return replay::ReplaySession::getInstance().hasPendingReload();
+}
+
+std::filesystem::path WindowsReplaySessionAdapter::getReplayFilePath() const {
+    return replay::ReplaySession::getInstance().getReplayFilePath();
+}
+
+bool WindowsReplaySessionAdapter::replayHasServerResourcePacks() const noexcept {
+    return replay::ReplaySession::getInstance().replayHasServerResourcePacks();
+}
+
+bool WindowsReplaySessionAdapter::loadedWithServerResourcePacksDisabled() const noexcept {
+    return replay::ReplaySession::getInstance().loadedWithServerResourcePacksDisabled();
+}
+
+std::string WindowsReplaySessionAdapter::recordedGameVersion() const {
+    return replay::ReplaySession::getInstance().recordedGameVersion();
+}
+
+core::format::ReplayCompatibilityReport WindowsReplaySessionAdapter::compatibilityReport() const {
+    return replay::ReplaySession::getInstance().compatibilityReport();
+}
+
+bool WindowsReplaySessionAdapter::isPaused() const { return replay::ReplaySession::getInstance().isPaused(); }
+
+bool WindowsReplaySessionAdapter::setPaused(bool paused) {
+    return replay::ReplaySession::getInstance().setPaused(paused);
+}
+
+int WindowsReplaySessionAdapter::getCurrentTick() const {
+    return replay::ReplaySession::getInstance().getCurrentTick();
+}
+
+int WindowsReplaySessionAdapter::getAppliedReplayTick() const {
+    return replay::ReplaySession::getInstance().getAppliedReplayTick();
+}
+
+int WindowsReplaySessionAdapter::getTotalTicks() const {
+    return replay::ReplaySession::getInstance().getTotalTicks();
+}
+
+float WindowsReplaySessionAdapter::previewPartialTick() const noexcept {
+    return replay::ReplaySession::getInstance().previewPartialTick();
+}
+
+bool WindowsReplaySessionAdapter::isSeekPending() const noexcept {
+    return replay::ReplaySession::getInstance().isSeekPending();
+}
+
+void WindowsReplaySessionAdapter::requestSeek(int tick) { replay::ReplaySession::getInstance().requestSeek(tick); }
+
+float WindowsReplaySessionAdapter::getPlaybackSpeed() const {
+    return replay::ReplaySession::getInstance().getPlaybackSpeed();
+}
+
+void WindowsReplaySessionAdapter::adjustPlaybackSpeed(int direction) {
+    replay::ReplaySession::getInstance().adjustPlaybackSpeed(direction);
+}
+
+void WindowsReplaySessionAdapter::setPlaybackSpeed(float speed) {
+    replay::ReplaySession::getInstance().setPlaybackSpeed(speed);
+}
+
+void WindowsReplaySessionAdapter::setClipSpeedScale(float scale) noexcept {
+    replay::ReplaySession::getInstance().setClipSpeedScale(scale);
+}
+
+std::vector<int> WindowsReplaySessionAdapter::getDimensionTransitionTicks() const {
+    return replay::ReplaySession::getInstance().getDimensionTransitionTicks();
+}
+
+void WindowsReplaySessionAdapter::setPreviewFreezeTrack(state::editing::model::FreezeTrack const& track) {
+    replay::ReplaySession::getInstance().setPreviewFreezeTrack(track);
+}
+
+std::optional<core::replay::ReplaySampleTime> WindowsReplaySessionAdapter::getEntityRenderSampleTime() const noexcept {
+    return replay::ReplaySession::getInstance().getEntityRenderSampleTime();
+}
+
+std::optional<core::replay::ReplaySampleTime> WindowsReplaySessionAdapter::getCameraRenderSampleTime() const noexcept {
+    return replay::ReplaySession::getInstance().getCameraRenderSampleTime();
+}
+
+std::optional<keyframe::CameraRenderState> WindowsReplaySessionAdapter::sampleEntityAnchor(
+    core::replay::ReplaySampleTime const& time,
+    std::string const&                    choice
+) const {
+    return replay::ReplaySession::getInstance().sampleEntityAnchor(time, choice);
+}
+
+state::editing::model::Vec3 WindowsReplaySessionAdapter::clipCameraRay(
+    state::editing::model::Vec3 const& anchor,
+    state::editing::model::Vec3 const& target
+) const {
+    return replay::ReplaySession::getInstance().clipCameraRay(anchor, target);
+}
+
+std::optional<ports::CapturedCameraPose> WindowsReplaySessionAdapter::captureClientCamera() const {
+    auto const captured = visuals::captureClientCamera();
+    if (!captured) return std::nullopt;
+    ports::CapturedCameraPose pose;
+    pose.x     = captured->x;
+    pose.y     = captured->y;
+    pose.z     = captured->z;
+    pose.yaw   = captured->yaw;
+    pose.pitch = captured->pitch;
+    pose.roll  = captured->roll;
+    pose.fov   = captured->fov;
+    return pose;
+}
+
+ports::OrbitCameraSnapshot WindowsReplaySessionAdapter::thirdPersonOrbitSnapshot() const {
+    auto const                 orbit = replay::ReplaySession::getInstance().thirdPersonOrbitSnapshot();
+    ports::OrbitCameraSnapshot snapshot;
+    snapshot.offset   = orbit.offset;
+    snapshot.distance = orbit.distance;
+    snapshot.yaw      = orbit.yaw;
+    snapshot.pitch    = orbit.pitch;
+    snapshot.fov      = orbit.fov;
+    return snapshot;
+}
+
+std::string WindowsReplaySessionAdapter::userReplaySubjectChoice() const {
+    return replay::ReplaySession::getInstance().userReplaySubjectChoice();
+}
+
+void WindowsReplaySessionAdapter::setReplaySubjectChoice(std::string choice) {
+    replay::ReplaySession::getInstance().setReplaySubjectChoice(std::move(choice));
+}
+
+std::optional<int64_t> WindowsReplaySessionAdapter::resolveReplaySubjectRawId(std::string const& choice) const {
+    return replay::ReplaySession::getInstance().resolveReplaySubjectRawId(choice);
+}
+
+bool WindowsReplaySessionAdapter::isFollowingRecordedPlayer() const noexcept {
+    return replay::ReplaySession::getInstance().isFollowingRecordedPlayer();
+}
+
+void WindowsReplaySessionAdapter::setFollowRecordedPlayer(bool follow) {
+    replay::ReplaySession::getInstance().setFollowRecordedPlayer(follow);
+}
+
+bool WindowsReplaySessionAdapter::isFollowThirdPerson() const noexcept {
+    return replay::ReplaySession::getInstance().isFollowThirdPerson();
+}
+
+void WindowsReplaySessionAdapter::setFollowThirdPerson(bool thirdPerson) {
+    replay::ReplaySession::getInstance().setFollowThirdPerson(thirdPerson);
+}
+
+void WindowsReplaySessionAdapter::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) {
+    replay::ReplaySession::getInstance().adjustThirdPersonOrbit(deltaYaw, deltaPitch, deltaDistance);
+}
+
+void WindowsReplaySessionAdapter::adjustFreeCamera(
+    float forward,
+    float right,
+    float up,
+    float deltaYaw,
+    float deltaPitch
+) {
+    replay::ReplaySession::getInstance().adjustFreeCamera(forward, right, up, deltaYaw, deltaPitch);
+}
+
+void WindowsReplaySessionAdapter::resetThirdPersonOrbit() {
+    replay::ReplaySession::getInstance().resetThirdPersonOrbit();
+}
+
+void WindowsReplaySessionAdapter::requestParkObserver(keyframe::CameraRenderState const& pose) {
+    replay::ReplaySession::getInstance().requestParkObserver(pose);
+}
+
+void WindowsReplaySessionAdapter::requestTeleportToRecordedPlayer() {
+    replay::ReplaySession::getInstance().requestTeleportToRecordedPlayer();
+}
+
+std::vector<ports::ReplayPlayerInfo> WindowsReplaySessionAdapter::replayPlayers() const {
+    auto                          source = replay::ReplaySession::getInstance().replayPlayers();
+    std::vector<ports::ReplayPlayerInfo> result;
+    result.reserve(source.size());
+    for (auto& entry : source) {
+        ports::ReplayPlayerInfo info;
+        info.uuid     = std::move(entry.uuid);
+        info.name     = std::move(entry.name);
+        info.recorder = entry.recorder;
+        info.present  = entry.present;
+        result.push_back(std::move(info));
+    }
+    return result;
+}
+
+std::vector<ports::ReplayEntityInfo> WindowsReplaySessionAdapter::replayEntities() const {
+    auto                          source = replay::ReplaySession::getInstance().replayEntities();
+    std::vector<ports::ReplayEntityInfo> result;
+    result.reserve(source.size());
+    for (auto& entry : source) {
+        ports::ReplayEntityInfo info;
+        info.choice   = std::move(entry.choice);
+        info.label    = std::move(entry.label);
+        info.filter   = entry.filter;
+        info.x        = entry.x;
+        info.y        = entry.y;
+        info.z        = entry.z;
+        info.height   = entry.height;
+        info.distance = entry.distance;
+        info.recorder = entry.recorder;
+        info.player   = entry.player;
+        info.mob      = entry.mob;
+        result.push_back(std::move(info));
+    }
+    return result;
+}
+
+void WindowsReplaySessionAdapter::setTimeOfDayOverride(std::optional<double> ticks) noexcept {
+    replay::ReplaySession::getInstance().setTimeOfDayOverride(ticks);
+}
+
+void WindowsReplaySessionAdapter::setWeatherOverride(core::replay::ReplayWeatherMode mode) noexcept {
+    replay::ReplaySession::getInstance().setWeatherOverride(mode);
+}
+
+void WindowsReplaySessionAdapter::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
+    replay::ReplaySession::getInstance().enforceReplayWorldTime(partialTickOverride);
+}
+
+void WindowsReplaySessionAdapter::setSolidSky(bool enabled, uint32_t color) noexcept {
+    visuals::setReplaySolidSky(enabled, color);
+}
+
+void WindowsReplaySessionAdapter::applyEntityVisibility(
+    state::editing::model::SceneVisibility const& visibility,
+    uint64_t                                      subjectGeneration
+) {
+    mEntityVisibility.apply(
+        replay::ReplaySession::getInstance(),
+        visibility,
+        static_cast<size_t>(subjectGeneration)
+    );
+}
+
+void WindowsReplaySessionAdapter::clearEntityVisibility() { mEntityVisibility.clear(); }
+
+void WindowsReplaySessionAdapter::invalidateEntityVisibility() noexcept { mEntityVisibility.invalidate(); }
+
+bool WindowsReplaySessionAdapter::isExportAvailable() const {
+    return mExportDriver && mExportDriver->isAvailable();
+}
+
+bool WindowsReplaySessionAdapter::isExportFormatAvailable(exporting::ExportFormat format) const {
+    return exporting::ExportCoordinator::isFormatAvailable(format);
+}
+
+bool WindowsReplaySessionAdapter::isExportActive() const { return mExportDriver && mExportDriver->isActive(); }
+
+exporting::ExportStatus WindowsReplaySessionAdapter::exportStatus() const { return mExportCoordinator.status(); }
+
+void WindowsReplaySessionAdapter::setExportRendererAvailable(bool available) {
+    if (mExportDriver) mExportDriver->setRendererAvailable(available);
+}
+
+bool WindowsReplaySessionAdapter::startExport(
+    exporting::ExportSettings                    settings,
+    state::editing::model::EditorStateExt const& project,
+    std::optional<std::string>                   cameraFallback
+) {
+    return mExportDriver && mExportDriver->start(std::move(settings), project, std::move(cameraFallback));
+}
+
+void WindowsReplaySessionAdapter::failExport(exporting::ExportError error, std::string message) {
+    mExportCoordinator.fail(error, std::move(message));
+}
+
+void WindowsReplaySessionAdapter::cancelExport() {
+    if (mExportDriver) mExportDriver->cancel();
+}
+
+bool WindowsReplaySessionAdapter::pauseExport() { return mExportDriver && mExportDriver->pause(); }
+
+bool WindowsReplaySessionAdapter::resumeExport() { return mExportDriver && mExportDriver->resume(); }
+
+void WindowsReplaySessionAdapter::resetExport() {
+    if (mExportDriver) mExportDriver->reset();
+    else mExportCoordinator.reset();
+}
+
+void WindowsReplaySessionAdapter::tickExportBeforeClientUpdate() { tickExport(); }
+
+void WindowsReplaySessionAdapter::tickExportDuringGraphics() { tickExport(); }
+
+void WindowsReplaySessionAdapter::tickExport() {
+    if (mExportDriver) mExportDriver->tick();
+}
+
+void WindowsReplaySessionAdapter::setPreviewClipMuted(bool muted) noexcept { audio::preview::setClipMuted(muted); }
+
+float WindowsReplaySessionAdapter::previewAudioVolume() const noexcept { return audio::preview::volume(); }
+
+bool WindowsReplaySessionAdapter::isPreviewAudioMuted() const noexcept { return audio::preview::isMuted(); }
+
+void WindowsReplaySessionAdapter::updateExternalAudioPreview(
+    state::editing::model::EditorStateExt const& project,
+    long double                                  replayTick,
+    bool                                         playing,
+    bool                                         seeking,
+    bool                                         exporting,
+    float                                        masterVolume,
+    bool                                         masterMuted
+) {
+    audio::external::updatePreview(project, replayTick, playing, seeking, exporting, masterVolume, masterMuted);
+}
+
+void WindowsReplaySessionAdapter::stopExternalAudioPreview() { audio::external::stopPreview(); }
+
+void WindowsReplaySessionAdapter::saveLayoutPreferences() { state::saveEditorLayoutPreferences(); }
+
+} // namespace playback::platform::windows

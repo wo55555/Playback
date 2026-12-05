@@ -1,8 +1,10 @@
 #pragma once
 
+#include "playback/ports/IReplaySession.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
+#include <functional>
 #include <memory>
 
 namespace playback {
@@ -12,8 +14,9 @@ class Playback;
 namespace playback::platform {
 
 struct PlatformBundle {
-    std::unique_ptr<ports::IPlatformHost> host;
-    std::unique_ptr<ports::IZipArchive>   zipArchive;
+    std::unique_ptr<ports::IPlatformHost>                   host;
+    std::unique_ptr<ports::IZipArchive>                     zipArchive;
+    std::function<std::unique_ptr<ports::IReplaySession>()> createReplaySession;
 };
 
 [[nodiscard]] PlatformBundle createPlatformBundle(Playback& owner);

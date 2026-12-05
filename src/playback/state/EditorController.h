@@ -1,12 +1,8 @@
 ﻿#pragma once
 
-#include "playback/exporting/ExportCoordinator.h"
-#include "playback/exporting/ReplayExportDriver.h"
-#include "playback/replay/EntityVisibilitySync.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/editing/commands/CommandStack.h"
 #include "playback/state/editing/models/SelectionModel.h"
-
 
 #include <chrono>
 #include <cstdint>
@@ -17,15 +13,22 @@
 #include <string>
 #include <string_view>
 
+namespace playback::ports {
+class IReplaySession;
+}
+
 namespace playback::state {
 
 class EditorController {
 public:
-    explicit EditorController(EditorContext& context);
+    explicit EditorController(EditorContext& context, ports::IReplaySession& session);
     ~EditorController();
 
     void setRendererAvailable(bool available);
     void reset();
+    void openBrowser();
+    void closeBrowser();
+    void toggleBrowser();
     void tickExportBeforeClientUpdate();
     void tickExportDuringGraphics();
     void tick(bool hudVisible);
@@ -57,24 +60,22 @@ private:
 
     [[nodiscard]] ReplayBrowserEntry const* findBrowserEntry(std::string_view replayId) const;
 
-    EditorContext&                                 mContext;
-    bool                                           mBrowserVisible{};
-    std::uint64_t                                  mBrowserRevision{};
-    ReplayBrowserOperation                         mBrowserOperation{ReplayBrowserOperation::None};
-    std::string                                    mBrowserError;
-    std::shared_ptr<ReplayBrowserSnapshot const>   mBrowserSnapshot;
-    state::editing::model::EditorStateExt          mProject;
-    state::editing::command::CommandStack          mCommandStack;
-    exporting::ExportCoordinator                   mExportCoordinator;
-    std::unique_ptr<exporting::ReplayExportDriver> mExportDriver;
-    std::string                                    mActiveReplayPath;
-    std::optional<std::string>                     mPreviewCameraId;
+    EditorContext&                               mContext;
+    ports::IReplaySession&                       mSession;
+    bool                                         mBrowserVisible{};
+    std::uint64_t                                mBrowserRevision{};
+    ReplayBrowserOperation                       mBrowserOperation{ReplayBrowserOperation::None};
+    std::string                                  mBrowserError;
+    std::shared_ptr<ReplayBrowserSnapshot const> mBrowserSnapshot;
+    state::editing::model::EditorStateExt        mProject;
+    state::editing::command::CommandStack        mCommandStack;
+    std::string                                  mActiveReplayPath;
+    std::optional<std::string>                   mPreviewCameraId;
     // View-only: the preview shows the free camera even inside a clip, until a camera is chosen or playback starts.
-    bool                                           mPreviewFreeView{false};
-    replay::EntityVisibilitySync                   mEntityVisibility;
-    int                                            mProjectTotalTicks{-1};
-    bool                                           mExportTickedBeforeClientUpdate{};
-    bool                                           mExportTickReentered{};
+    bool                                         mPreviewFreeView{false};
+    int                                          mProjectTotalTicks{-1};
+    bool                                         mExportTickedBeforeClientUpdate{};
+    bool                                         mExportTickReentered{};
 
     std::filesystem::path                 mProjectFile;
     std::string                           mProjectError;

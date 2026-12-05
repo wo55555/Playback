@@ -18,6 +18,7 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/ports/IReplaySession.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
@@ -121,9 +122,11 @@ PlaybackApp::~PlaybackApp() {
     // intentionally preserves the exit-safety guarantee when mActiveRuntime is still true.
     if (mActiveRuntime) {
         (void)mEditorController.release();
+        (void)mReplaySessionAdapter.release();
         (void)mEditorContext.release();
     } else {
         mEditorController.reset();
+        mReplaySessionAdapter.reset();
         mEditorContext.reset();
     }
 
@@ -379,8 +382,11 @@ void PlaybackApp::attachEditorRuntime() {
     if (!mEditorContext) {
         mEditorContext = std::make_unique<state::EditorContext>();
     }
-    if (!mEditorController) {
-        mEditorController = std::make_unique<state::EditorController>(*mEditorContext);
+    if (!mReplaySessionAdapter && mPlatformBundle.createReplaySession) {
+        mReplaySessionAdapter = mPlatformBundle.createReplaySession();
+    }
+    if (!mEditorController && mReplaySessionAdapter) {
+        mEditorController = std::make_unique<state::EditorController>(*mEditorContext, *mReplaySessionAdapter);
     }
     editor::bindEditorApp(mEditorContext.get(), mEditorController.get());
     mActiveRuntime = true;
@@ -388,8 +394,9 @@ void PlaybackApp::attachEditorRuntime() {
 
 void PlaybackApp::detachEditorRuntime() {
     editor::bindEditorApp(nullptr, nullptr);
-    // Destroy controller before context because EditorController holds a reference to EditorContext.
+    // Destroy controller before session adapter and context because EditorController holds references to both.
     mEditorController.reset();
+    mReplaySessionAdapter.reset();
     mEditorContext.reset();
 }
 

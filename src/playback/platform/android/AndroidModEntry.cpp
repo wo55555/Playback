@@ -9,19 +9,22 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/ReplayEditor.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/io/ReplayLibrary.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
 #include "playback/platform/android/AndroidZipArchive.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
-#include "playback/platform/android/runtime/AndroidEditorSession.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#include "playback/platform/android/runtime/AndroidReplaySessionAdapter.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/screen/RecordDialogs.h"
 #include "playback/screen/select_replay/SelectReplayScreen.h"
+#include "playback/state/EditorContext.h"
+#include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -392,13 +395,15 @@ struct PillLayoutState {
 };
 
 void drawFloatingGlassPill(
-    int              surfaceW,
-    int              surfaceH,
-    float            dpiScale,
-    bool             recording,
-    int              recordedTicks,
-    bool             inWorld,
-    PillLayoutState& pill
+    int                          surfaceW,
+    int                          surfaceH,
+    float                        dpiScale,
+    bool                         recording,
+    int                          recordedTicks,
+    bool                         inWorld,
+    PillLayoutState&             pill,
+    AndroidReplaySessionAdapter& session,
+    state::EditorController&     controller
 ) {
     if (surfaceW <= 0 || surfaceH <= 0) {
         AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
@@ -479,8 +484,6 @@ void drawFloatingGlassPill(
                                           | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_AlwaysAutoResize;
 
     if (ImGui::Begin("##playback_android_pill", nullptr, kPillFlags)) {
-        auto& session = AndroidEditorSession::instance();
-
         if (pill.collapsed) {
             static bool   sChipDragging = false;
             static ImVec2 sChipDragOrigin{};
@@ -518,7 +521,7 @@ void drawFloatingGlassPill(
                     if (inWorld) {
                         pill.collapsed = false;
                     } else {
-                        session.openBrowser();
+                        controller.openBrowser();
                     }
                 }
                 sChipDragging = false;
@@ -535,7 +538,7 @@ void drawFloatingGlassPill(
             std::string const replaysLabel =
                 std::string(ICON_FOLDER_OPEN) + " " + localizedHudLabel("android.hud.replays", "Replays");
             if (ImGui::Button(replaysLabel.c_str())) {
-                session.openBrowser();
+                controller.openBrowser();
             }
             ImGui::SameLine();
 
@@ -546,7 +549,8 @@ void drawFloatingGlassPill(
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(72, 148, 255, 210));
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(42, 114, 224, 235));
                 if (ImGui::Button(editorLabel.c_str())) {
-                    session.openLiveEditor();
+                    controller.closeBrowser();
+                    session.enterLiveSession();
                 }
                 ImGui::PopStyleColor(3);
                 ImGui::SameLine();
@@ -778,9 +782,15 @@ public:
             AndroidGameRuntime::instance().deleteWorldAsync(std::move(levelId), std::move(worldsRoot));
         };
 
-        AndroidEditorSession::instance().initialize(std::move(bridge));
-        AndroidGameRuntime::instance().setTickCallback([](int tickDelta, uint32_t packetsDelta) {
-            AndroidEditorSession::instance().onGameTick(tickDelta, packetsDelta);
+        mEditorContext  = std::make_unique<state::EditorContext>();
+        mSessionAdapter = std::make_unique<AndroidReplaySessionAdapter>();
+        mSessionAdapter->initialize(std::move(bridge));
+        mEditorController = std::make_unique<state::EditorController>(*mEditorContext, *mSessionAdapter);
+
+        AndroidGameRuntime::instance().setTickCallback([this](int tickDelta, uint32_t packetsDelta) {
+            if (mSessionAdapter) {
+                mSessionAdapter->onGameTick(tickDelta, packetsDelta);
+            }
         });
 
         mLastRenderFrame = std::chrono::steady_clock::now();
@@ -791,9 +801,8 @@ public:
             onRenderFrame(surfaceW, surfaceH, dpiScale);
         });
 
-        auto const st          = AndroidGameRuntime::instance().status();
-        auto const snap        = AndroidEditorSession::instance().snapshotState();
-        size_t const replayCount = snap.browser.snapshot ? snap.browser.snapshot->replays.size() : 0u;
+        auto const   st          = AndroidGameRuntime::instance().status();
+        size_t const replayCount = io::ReplayLibrary::loadReplays().size();
         ports::logInfo(
             "PLAYBACK_ANDROID_READY mod_dir={} anchors_resolved={} update_hooked={} level_tick_hooked={} "
             "packet_hooked={} msc_tick_hooked={} world_launch_ready={} egl_hooked={} input_installed={} "
@@ -821,14 +830,26 @@ public:
 
         AndroidEglOverlay::instance().setFrameRenderCallback({});
         AndroidGameRuntime::instance().setTickCallback({});
-        AndroidEditorSession::instance().closeEditor();
-        AndroidEditorSession::instance().closeBrowser();
+        if (mSessionAdapter) {
+            mSessionAdapter->requestStop();
+        }
+        if (mEditorController) {
+            mEditorController->reset();
+        }
         AndroidGameRuntime::instance().clearCameraOverride();
 
         AndroidEglOverlay::instance().uninstallHook();
         AndroidInputBridge::instance().uninstall();
         AndroidGameRuntime::instance().shutdown();
         AndroidGameRuntime::instance().waitForActiveDetours(1000);
+
+        // Destroy controller before session adapter so CameraTimelineRegistry never holds a dangling session ref.
+        mEditorController.reset();
+        if (mEditorContext) {
+            mEditorContext->reset();
+            mEditorContext.reset();
+        }
+        mSessionAdapter.reset();
 
         if (mHost) {
             (void)mHost->saveConfig();
@@ -849,39 +870,46 @@ public:
 
 private:
     void onRenderFrame(int surfaceW, int surfaceH, float dpiScale) {
-        auto const now = std::chrono::steady_clock::now();
-        float const dt = std::clamp(std::chrono::duration<float>(now - mLastRenderFrame).count(), 0.0f, 0.25f);
+        auto const  now = std::chrono::steady_clock::now();
+        float const dt  = std::clamp(std::chrono::duration<float>(now - mLastRenderFrame).count(), 0.0f, 0.25f);
         mLastRenderFrame = now;
 
-        auto& session = AndroidEditorSession::instance();
-        session.tickFrame(dt);
+        if (!mSessionAdapter || !mEditorController || !mEditorContext) {
+            return;
+        }
 
-        auto const state = session.snapshotState();
+        mSessionAdapter->tickFrame(dt);
+
+        bool const hudVisible =
+            !mSessionAdapter->isReplayWorldTransitioning() && mSessionAdapter->isReplayWorldReady();
+        mEditorController->tick(hudVisible);
+
+        auto const state = mEditorContext->snapshot();
         setHudContextActiveFromState(state);
 
-        bool const exportingNow = exporting::isExportActive(state.exportStatus.state);
-        bool const cameraNow    = state.editorVisible || exportingNow;
+        bool const transitioning = mSessionAdapter->isReplayWorldTransitioning();
+        bool const exportingNow  = exporting::isExportActive(state.exportStatus.state);
+        bool const cameraNow     = (!transitioning && state.editorVisible) || exportingNow;
         if (!cameraNow && mHadCameraActive.exchange(false, std::memory_order_acq_rel)) {
             AndroidGameRuntime::instance().clearCameraOverride();
         } else if (cameraNow) {
             mHadCameraActive.store(true, std::memory_order_release);
         }
 
-        bool const transitioning = session.isReplayWorldTransitioning();
-        bool const browserOpen   = !transitioning && state.browser.visible;
-        bool const editorOpen    = !transitioning && state.editorVisible;
-        bool const recordDialog  = !transitioning && screen::isRecordDialogVisible();
-        bool const uiActive      = browserOpen || editorOpen || recordDialog;
+        bool const browserOpen  = !transitioning && state.browser.visible;
+        bool const editorOpen   = !transitioning && state.editorVisible;
+        bool const recordDialog = !transitioning && screen::isRecordDialogVisible();
+        bool const uiActive     = browserOpen || editorOpen || recordDialog;
 
         editor::input::setUiVisible(uiActive);
         AndroidInputBridge::instance().setOverlayConsumeAll(uiActive);
 
-        auto submit = [&session](state::EditorAction action) { session.submitAction(std::move(action)); };
+        auto submit = [this](state::EditorAction action) { mEditorContext->submit(std::move(action)); };
 
         if (transitioning) {
             AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
             AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
-            drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, session.replayWorldStatusBanner());
+            drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, mSessionAdapter->replayWorldStatusBanner());
         } else if (browserOpen) {
             AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
             AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
@@ -908,10 +936,12 @@ private:
                     surfaceW,
                     surfaceH,
                     dpiScale,
-                    session.isRecording(),
-                    session.recordedTicks(),
+                    mSessionAdapter->isRecording(),
+                    mSessionAdapter->recordedTicks(),
                     AndroidGameRuntime::instance().isInWorld(),
-                    mStudioPill
+                    mStudioPill,
+                    *mSessionAdapter,
+                    *mEditorController
                 );
             } else {
                 AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
@@ -921,15 +951,18 @@ private:
         screen::drawRecordDialogs();
     }
 
-    std::string                           mModId;
-    std::filesystem::path                 mModDir;
-    std::unique_ptr<AndroidPlatformHost>  mHost;
-    std::unique_ptr<AndroidZipArchive>    mZipArchive;
-    std::atomic<bool>                     mEnabled{false};
-    std::atomic<bool>                     mStudioPillEnabled{true};
-    PillLayoutState                       mStudioPill{};
-    std::atomic<bool>                     mHadCameraActive{false};
-    std::chrono::steady_clock::time_point mLastRenderFrame{};
+    std::string                                  mModId;
+    std::filesystem::path                        mModDir;
+    std::unique_ptr<AndroidPlatformHost>         mHost;
+    std::unique_ptr<AndroidZipArchive>           mZipArchive;
+    std::unique_ptr<state::EditorContext>        mEditorContext;
+    std::unique_ptr<AndroidReplaySessionAdapter> mSessionAdapter;
+    std::unique_ptr<state::EditorController>     mEditorController;
+    std::atomic<bool>                            mEnabled{false};
+    std::atomic<bool>                            mStudioPillEnabled{true};
+    PillLayoutState                              mStudioPill{};
+    std::atomic<bool>                            mHadCameraActive{false};
+    std::chrono::steady_clock::time_point        mLastRenderFrame{};
 };
 
 } // namespace playback::platform::android
