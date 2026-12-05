@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace playback::core::format {
 
@@ -88,6 +89,12 @@ bool decodeLocalCameraOffsetPayload(
     float&           outY,
     float&           outZ,
     float&           outFov,
+    bool&            outHasView,
+    float&           outViewX,
+    float&           outViewY,
+    float&           outViewZ,
+    float&           outViewYaw,
+    float&           outViewPitch,
     std::string*     error
 ) {
     ByteBuffer buf(payload);
@@ -99,6 +106,13 @@ bool decodeLocalCameraOffsetPayload(
         setError(error, "PlaybackChunkReader: truncated LocalCameraOffset action");
         return false;
     }
+
+    bool  hasView   = false;
+    float viewX     = 0.0f;
+    float viewY     = 0.0f;
+    float viewZ     = 0.0f;
+    float viewYaw   = 0.0f;
+    float viewPitch = 0.0f;
 
     // Support both the 4-float payload (16 bytes) and the extended payload with optional detached view pose (37 bytes).
     if (buf.mReadPointer != buf.view().size()) {
@@ -116,12 +130,148 @@ bool decodeLocalCameraOffsetPayload(
             setError(error, "PlaybackChunkReader: LocalCameraOffset action was not fully read");
             return false;
         }
+        hasView   = hasViewRes.value();
+        viewX     = vxRes.value();
+        viewY     = vyRes.value();
+        viewZ     = vzRes.value();
+        viewYaw   = vyawRes.value();
+        viewPitch = vpitchRes.value();
     }
 
-    outX   = xRes.value();
-    outY   = yRes.value();
-    outZ   = zRes.value();
-    outFov = fovRes.value();
+    outX         = xRes.value();
+    outY         = yRes.value();
+    outZ         = zRes.value();
+    outFov       = fovRes.value();
+    outHasView   = hasView;
+    outViewX     = viewX;
+    outViewY     = viewY;
+    outViewZ     = viewZ;
+    outViewYaw   = viewYaw;
+    outViewPitch = viewPitch;
+    return true;
+}
+
+float decodeRotationByte(uint8_t value) noexcept {
+    return static_cast<float>(static_cast<int8_t>(value)) * (360.0f / 256.0f);
+}
+
+bool decodeMoveEntitiesPayload(
+    std::string_view               payload,
+    std::vector<EntityMoveSample>& outSamples,
+    std::string*                   error
+) {
+    outSamples.clear();
+    ByteBuffer buf(payload);
+    auto const markerRes = buf.getVarInt();
+    if (!markerRes) {
+        setError(error, "PlaybackChunkReader: MoveEntities: " + markerRes.error());
+        return false;
+    }
+
+    int32_t const markerOrCount = markerRes.value();
+    if (markerOrCount == 0) {
+        auto const countRes = buf.getVarInt();
+        if (!countRes) {
+            setError(error, "PlaybackChunkReader: MoveEntities count: " + countRes.error());
+            return false;
+        }
+        int32_t const count = countRes.value();
+        if (count < 0) {
+            setError(error, "PlaybackChunkReader: MoveEntities count cannot be negative");
+            return false;
+        }
+        outSamples.reserve(static_cast<std::size_t>(count));
+        for (int32_t index = 0; index < count; ++index) {
+            auto const idRes       = buf.getVarInt64();
+            auto const xRes        = buf.getFloat();
+            auto const yRes        = buf.getFloat();
+            auto const zRes        = buf.getFloat();
+            auto const pitchRes    = buf.getFloat();
+            auto const yawRes      = buf.getFloat();
+            auto const headYawRes  = buf.getFloat();
+            auto const bodyYawRes  = buf.getFloat();
+            auto const onGroundRes = buf.getBool();
+            if (!idRes || !xRes || !yRes || !zRes || !pitchRes || !yawRes || !headYawRes || !bodyYawRes
+                || !onGroundRes) {
+                setError(error, "PlaybackChunkReader: truncated v2 MoveEntities entry");
+                return false;
+            }
+            outSamples.push_back(EntityMoveSample{
+                .actorUniqueId = idRes.value(),
+                .x             = xRes.value(),
+                .y             = yRes.value(),
+                .z             = zRes.value(),
+                .pitch         = pitchRes.value(),
+                .yaw           = yawRes.value(),
+                .headYaw       = headYawRes.value(),
+                .bodyYaw       = bodyYawRes.value(),
+                .onGround      = onGroundRes.value(),
+                .isPlayer      = false,
+            });
+        }
+    } else {
+        int32_t const count = markerOrCount;
+        if (count < 0) {
+            setError(error, "PlaybackChunkReader: MoveEntities count cannot be negative");
+            return false;
+        }
+        outSamples.reserve(static_cast<std::size_t>(count));
+        for (int32_t index = 0; index < count; ++index) {
+            auto const idRes       = buf.getVarInt64();
+            auto const isPlayerRes = buf.getBool();
+            auto const xRes        = buf.getFloat();
+            auto const yRes        = buf.getFloat();
+            auto const zRes        = buf.getFloat();
+            if (!idRes || !isPlayerRes || !xRes || !yRes || !zRes) {
+                setError(error, "PlaybackChunkReader: truncated v1 MoveEntities header");
+                return false;
+            }
+
+            EntityMoveSample sample{};
+            sample.actorUniqueId = idRes.value();
+            sample.isPlayer      = isPlayerRes.value();
+            sample.x             = xRes.value();
+            sample.y             = yRes.value();
+            sample.z             = zRes.value();
+
+            if (sample.isPlayer) {
+                auto const pitchRes    = buf.getFloat();
+                auto const yawRes      = buf.getFloat();
+                auto const headYawRes  = buf.getFloat();
+                auto const onGroundRes = buf.getBool();
+                if (!pitchRes || !yawRes || !headYawRes || !onGroundRes) {
+                    setError(error, "PlaybackChunkReader: truncated v1 MoveEntities player entry");
+                    return false;
+                }
+                sample.pitch    = pitchRes.value();
+                sample.yaw      = yawRes.value();
+                sample.headYaw  = headYawRes.value();
+                sample.bodyYaw  = yawRes.value();
+                sample.onGround = onGroundRes.value();
+            } else {
+                auto const headerRes   = buf.getByte();
+                auto const rotXRes     = buf.getByte();
+                auto const rotYRes     = buf.getByte();
+                auto const headRotYRes = buf.getByte();
+                auto const bodyRotYRes = buf.getByte();
+                if (!headerRes || !rotXRes || !rotYRes || !headRotYRes || !bodyRotYRes) {
+                    setError(error, "PlaybackChunkReader: truncated v1 MoveEntities actor entry");
+                    return false;
+                }
+                sample.pitch    = decodeRotationByte(rotXRes.value());
+                sample.yaw      = decodeRotationByte(rotYRes.value());
+                sample.headYaw  = decodeRotationByte(headRotYRes.value());
+                sample.bodyYaw  = decodeRotationByte(bodyRotYRes.value());
+                sample.onGround = (headerRes.value() & 1u) != 0;
+            }
+            outSamples.push_back(sample);
+        }
+    }
+
+    if (buf.mReadPointer != buf.view().size()) {
+        setError(error, "PlaybackChunkReader: MoveEntities action was not fully read");
+        return false;
+    }
     return true;
 }
 
@@ -611,15 +761,43 @@ bool PlaybackChunkReader::dispatchFrame(
         sink.onGamePacket(packetId, packetPayload);
         return true;
     }
+    case action::ActionId::MoveEntities: {
+        std::vector<EntityMoveSample> samples;
+        if (!decodeMoveEntitiesPayload(payload, samples, error)) {
+            return false;
+        }
+        sink.onMoveEntities(samples);
+        return true;
+    }
     case action::ActionId::LocalCameraOffset: {
-        float x   = 0.0f;
-        float y   = 0.0f;
-        float z   = 0.0f;
-        float fov = 0.0f;
-        if (!decodeLocalCameraOffsetPayload(payload, x, y, z, fov, error)) {
+        float x         = 0.0f;
+        float y         = 0.0f;
+        float z         = 0.0f;
+        float fov       = 0.0f;
+        bool  hasView   = false;
+        float viewX     = 0.0f;
+        float viewY     = 0.0f;
+        float viewZ     = 0.0f;
+        float viewYaw   = 0.0f;
+        float viewPitch = 0.0f;
+        if (!decodeLocalCameraOffsetPayload(
+                payload,
+                x,
+                y,
+                z,
+                fov,
+                hasView,
+                viewX,
+                viewY,
+                viewZ,
+                viewYaw,
+                viewPitch,
+                error
+            )) {
             return false;
         }
         sink.onLocalCameraOffset(x, y, z, fov);
+        sink.onLocalCameraPose(x, y, z, fov, hasView, viewX, viewY, viewZ, viewYaw, viewPitch);
         return true;
     }
     default:

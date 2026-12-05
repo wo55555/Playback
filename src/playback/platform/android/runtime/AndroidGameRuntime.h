@@ -3,6 +3,7 @@
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/state/EditorState.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -11,6 +12,9 @@
 #include <mutex>
 #include <queue>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace playback::platform::android {
@@ -31,6 +35,8 @@ struct AndroidRuntimeStatus {
     bool        levelTickHooked{false};
     bool        packetHooked{false};
     bool        mscTickHooked{false};
+    bool        serverSubTickHooked{false};
+    bool        createPacketHooked{false};
     bool        hasClient{false};
     bool        hasScreenModel{false};
     bool        worldLaunchReady{false};
@@ -47,7 +53,27 @@ struct AndroidRuntimeStatus {
 // Manages live Android ARM64 runtime hooks against libminecraftpe.so using resolved anchors.
 class AndroidGameRuntime {
 public:
-    using TickCallback = std::function<void(int tickDelta, uint32_t packetsDelta)>;
+    using TickCallback         = std::function<void(int tickDelta, uint32_t packetsDelta)>;
+    using PacketRecordCallback = std::function<void(uint16_t packetId, std::string payload)>;
+
+    // Matches libc++ std::shared_ptr<void> layout (16 bytes) with a non-trivial destructor
+    // so AAPCS64 returns via x8 without mutating reference counts in packet creation detours.
+    struct RawSharedPtr {
+        void* ptr{nullptr};
+        void* cntrl{nullptr};
+
+        RawSharedPtr() noexcept                              = default;
+        RawSharedPtr(RawSharedPtr const&) noexcept           = default;
+        RawSharedPtr(RawSharedPtr&&) noexcept                = default;
+        RawSharedPtr& operator=(RawSharedPtr const&) noexcept = default;
+        RawSharedPtr& operator=(RawSharedPtr&&) noexcept      = default;
+        ~RawSharedPtr() noexcept {}
+    };
+    static_assert(sizeof(RawSharedPtr) == 16, "RawSharedPtr must be 16 bytes");
+    static_assert(
+        !std::is_trivially_destructible_v<RawSharedPtr>,
+        "RawSharedPtr must be non-trivially destructible for AAPCS64 x8 sret"
+    );
 
     static AndroidGameRuntime& instance();
 
@@ -61,6 +87,9 @@ public:
     void waitForActiveDetours(int timeoutMs = 500) const noexcept;
 
     void setTickCallback(TickCallback cb);
+    void setPacketRecordCallback(PacketRecordCallback cb);
+    void setRecordingPacketsActive(bool active);
+    void setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick);
 
     [[nodiscard]] AndroidRuntimeStatus       status() const;
     [[nodiscard]] AndroidGameAnchors const&  anchors() const noexcept;
@@ -68,10 +97,19 @@ public:
     [[nodiscard]] bool                       canLaunchReplayWorld() const noexcept;
     [[nodiscard]] bool                       isInServer() const noexcept;
     [[nodiscard]] bool                       isLeaveGameDone() const noexcept;
+    [[nodiscard]] bool                       isPacketCaptureReady() const noexcept;
+    [[nodiscard]] bool                       isPacketReplayReady() const noexcept;
+    [[nodiscard]] uint64_t                   subChunkRequestCount() const noexcept {
+        return mSubChunkRequestCount.load(std::memory_order_acquire);
+    }
     [[nodiscard]] std::filesystem::path      worldsRootPath() const;
     [[nodiscard]] AndroidLivePose            readLivePose() const noexcept;
     [[nodiscard]] std::string                currentTopScreen() const;
     [[nodiscard]] std::string                currentMajorLine() const;
+
+    void enqueueGameThreadCallback(std::function<void()> fn);
+    bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload);
+    bool injectPacket(uint16_t packetId, std::string_view payload);
 
     void launchReplayWorldAsync(
         std::string                                     levelId,
@@ -94,16 +132,22 @@ public:
 
     [[nodiscard]] std::vector<state::ViewportEntityView> queryWorldEntities() const;
 
-    bool     onClientInstanceUpdate(void* ci, bool a, bool b);
-    void     onLevelTick(void* level);
-    void     onLoopbackSend(void* sender, void* packet);
-    uint32_t onMinecraftScreenControllerTick(void* controller);
+    bool         onClientInstanceUpdate(void* ci, bool a, bool b);
+    void         onLevelTick(void* level);
+    void         onServerLevelSubTick(void* serverLevel);
+    void         onLoopbackSend(void* sender, void* packet);
+    uint32_t     onMinecraftScreenControllerTick(void* controller);
+    RawSharedPtr onCreatePacket(int packetId);
+    void         onProxyHandle(void const* dispatcher, void const* netId, void* callback, RawSharedPtr* pktSp);
 
 private:
     AndroidGameRuntime();
     ~AndroidGameRuntime();
 
     struct HookOwner;
+    struct ProxyRegistry;
+
+    static constexpr size_t kNetworkIdentifierBytes = 0xb0;
 
     struct CameraOverrideState {
         bool  active{false};
@@ -115,12 +159,15 @@ private:
         float fov{70.0f};
     };
 
-    void enqueueGameTask(std::function<void(void* ci)> fn);
-    void drainGameTasks(void* ci);
-    void pollTopScreenName(void* ci);
-    void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
+    void        enqueueGameTask(std::function<void(void* ci)> fn);
+    void        drainGameTasks(void* ci);
+    void        pollTopScreenName(void* ci);
+    void        captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
+    void const* getOrCreateProxyDispatcher(void const* origHandler);
+    void        clearCapturedNetworkState();
 
-    std::unique_ptr<HookOwner> mHookOwner;
+    std::unique_ptr<HookOwner>     mHookOwner;
+    std::unique_ptr<ProxyRegistry> mProxyRegistry;
 
     mutable std::mutex mLifecycleMutex;
     bool               mInitialized{false};
@@ -128,28 +175,46 @@ private:
     AndroidGameAnchors mDetourAnchors{};
     int32_t            mCiSceneStackOff{-1};
 
-    std::atomic<bool>     mStopping{false};
-    std::atomic<int>      mActiveDetours{0};
-    std::atomic<bool>     mUpdateHooked{false};
-    std::atomic<bool>     mLevelTickHooked{false};
-    std::atomic<bool>     mPacketHooked{false};
-    std::atomic<bool>     mMscTickHooked{false};
-    std::atomic<bool>     mHasWorldLaunchHooks{false};
-    std::atomic<bool>     mInWorld{false};
-    std::atomic<bool>     mInServer{false};
-    std::atomic<bool>     mIsLeaveGameDone{true};
-    std::atomic<bool>     mWorldsPathCaptured{false};
-    std::atomic<void*>    mClientInstance{nullptr};
-    std::atomic<void*>    mScreenModel{nullptr};
-    std::atomic<void*>    mOrigUpdate{nullptr};
-    std::atomic<void*>    mOrigLevelTick{nullptr};
-    std::atomic<void*>    mOrigLoopbackSend{nullptr};
-    std::atomic<void*>    mOrigMscTick{nullptr};
-    std::atomic<void*>    mMcDeleteFn{nullptr};
-    std::atomic<uint64_t> mUpdateTicks{0};
-    std::atomic<uint64_t> mLevelTicks{0};
-    std::atomic<uint64_t> mObservedPackets{0};
-    std::atomic<uint32_t> mPacketsSinceTick{0};
+    std::atomic<bool>            mStopping{false};
+    std::atomic<int>             mActiveDetours{0};
+    std::atomic<bool>            mUpdateHooked{false};
+    std::atomic<bool>            mLevelTickHooked{false};
+    std::atomic<bool>            mPacketHooked{false};
+    std::atomic<bool>            mMscTickHooked{false};
+    std::atomic<bool>            mServerSubTickHooked{false};
+    std::atomic<bool>            mCreatePacketHooked{false};
+    std::atomic<bool>            mHasWorldLaunchHooks{false};
+    std::atomic<bool>            mHasPacketReplayHooks{false};
+    std::atomic<bool>            mInWorld{false};
+    std::atomic<bool>            mInServer{false};
+    std::atomic<bool>            mIsLeaveGameDone{true};
+    std::atomic<bool>            mWorldsPathCaptured{false};
+    std::atomic<bool>            mRecordingPacketsActive{false};
+    std::atomic<bool>            mReplayIsolationActive{false};
+    std::atomic<bool>            mReplayWorldJoined{false};
+    std::atomic<bool>            mSuppressServerSubTick{false};
+    std::atomic<bool>            mHasServerNetId{false};
+    std::atomic<void*>           mClientInstance{nullptr};
+    std::atomic<void*>           mScreenModel{nullptr};
+    std::atomic<void*>           mClientNetworkHandler{nullptr};
+    std::atomic<void*>           mInjectingPacket{nullptr};
+    std::atomic<void*>           mOrigUpdate{nullptr};
+    std::atomic<void*>           mOrigLevelTick{nullptr};
+    std::atomic<void*>           mOrigServerLevelSubTick{nullptr};
+    std::atomic<void*>           mOrigLoopbackSend{nullptr};
+    std::atomic<void*>           mOrigMscTick{nullptr};
+    std::atomic<void*>           mOrigCreatePacket{nullptr};
+    std::atomic<void*>           mMcDeleteFn{nullptr};
+    std::atomic<std::thread::id> mGameThreadId{};
+    std::atomic<uint64_t>        mUpdateTicks{0};
+    std::atomic<uint64_t>        mLevelTicks{0};
+    std::atomic<uint64_t>        mObservedPackets{0};
+    std::atomic<uint32_t>        mPacketsSinceTick{0};
+    std::atomic<uint64_t>        mInjectReadFailCount{0};
+    std::atomic<uint64_t>        mSubChunkRequestCount{0};
+    std::atomic<uint64_t>        mDroppedLocalFullChunkCount{0};
+    std::atomic<bool>            mLoggedFirstInjectFullChunk{false};
+    std::atomic<bool>            mLoggedFirstInjectSubChunk{false};
 
     mutable std::mutex mPoseMutex;
     AndroidLivePose    mLivePose{};
@@ -158,17 +223,23 @@ private:
     std::atomic<bool>   mCameraOverrideActive{false};
     CameraOverrideState mCameraOverride{};
 
-    mutable std::mutex    mScreenMutex;
-    std::string           mTopScreen;
+    mutable std::mutex mScreenMutex;
+    std::string        mTopScreen;
 
     mutable std::mutex    mWorldsPathMutex;
     std::filesystem::path mWorldsBasePath;
 
-    std::mutex                        mTaskMutex;
+    mutable std::mutex                           mNetCaptureMutex;
+    std::array<uint8_t, kNetworkIdentifierBytes> mCapturedServerNetId{};
+
+    std::mutex                                mTaskMutex;
     std::queue<std::function<void(void* ci)>> mGameTasks;
 
     std::mutex   mTickCallbackMutex;
     TickCallback mTickCallback;
+
+    std::mutex           mPacketRecordCallbackMutex;
+    PacketRecordCallback mPacketRecordCallback;
 };
 
 } // namespace playback::platform::android

@@ -215,6 +215,8 @@ target_compile_options(imgui PRIVATE
 set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/format/ChunkCacheCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/ModDataCodec.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackArchiveReader.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackArchiveWriter.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackChunkCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackMeta.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/i18n/I18n.cpp"

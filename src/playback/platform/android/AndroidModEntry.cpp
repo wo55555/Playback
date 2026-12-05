@@ -748,6 +748,25 @@ public:
         bridge.deleteWorldAsync      = [](std::string levelId, std::filesystem::path worldsRoot) {
             AndroidGameRuntime::instance().deleteWorldAsync(std::move(levelId), std::move(worldsRoot));
         };
+        bridge.zipArchive              = mZipArchive.get();
+        bridge.setPacketRecordCallback = [](std::function<void(uint16_t, std::string)> cb) {
+            AndroidGameRuntime::instance().setPacketRecordCallback(std::move(cb));
+        };
+        bridge.setRecordingPacketsActive = [](bool active) {
+            AndroidGameRuntime::instance().setRecordingPacketsActive(active);
+        };
+        bridge.setReplayIsolation = [](bool active, bool worldJoined, bool suppressServerSubTick) {
+            AndroidGameRuntime::instance().setReplayIsolation(active, worldJoined, suppressServerSubTick);
+        };
+        bridge.isPacketCaptureReady = []() { return AndroidGameRuntime::instance().isPacketCaptureReady(); };
+        bridge.isPacketReplayReady  = []() { return AndroidGameRuntime::instance().isPacketReplayReady(); };
+        bridge.enqueueGameThreadCallback = [](std::function<void()> fn) {
+            AndroidGameRuntime::instance().enqueueGameThreadCallback(std::move(fn));
+        };
+        bridge.injectPacketOnGameThread = [](uint16_t packetId, std::string_view payload) {
+            return AndroidGameRuntime::instance().injectPacketOnGameThread(packetId, payload);
+        };
+        bridge.subChunkRequestCount = []() { return AndroidGameRuntime::instance().subChunkRequestCount(); };
 
         mEditorContext  = std::make_unique<state::EditorContext>();
         mSessionAdapter = std::make_unique<AndroidReplaySessionAdapter>();
@@ -772,7 +791,8 @@ public:
         size_t const replayCount = io::ReplayLibrary::loadReplays().size();
         ports::logInfo(
             "PLAYBACK_ANDROID_READY mod_dir={} anchors_resolved={} update_hooked={} level_tick_hooked={} "
-            "packet_hooked={} msc_tick_hooked={} world_launch_ready={} egl_hooked={} input_installed={} "
+            "packet_hooked={} msc_tick_hooked={} server_subtick_hooked={} create_packet_hooked={} "
+            "world_launch_ready={} egl_hooked={} input_installed={} "
             "major_line={} build_id={} anchor_ms={:.2f} replays={}",
             core::util::pathToUtf8(mModDir),
             st.anchorsResolved ? "true" : "false",
@@ -780,6 +800,8 @@ public:
             st.levelTickHooked ? "true" : "false",
             st.packetHooked ? "true" : "false",
             st.mscTickHooked ? "true" : "false",
+            st.serverSubTickHooked ? "true" : "false",
+            st.createPacketHooked ? "true" : "false",
             st.worldLaunchReady ? "true" : "false",
             eglHooked ? "true" : "false",
             AndroidInputBridge::instance().isInstalled() ? "true" : "false",
@@ -797,6 +819,9 @@ public:
 
         AndroidEglOverlay::instance().setFrameRenderCallback({});
         AndroidGameRuntime::instance().setTickCallback({});
+        AndroidGameRuntime::instance().setPacketRecordCallback({});
+        AndroidGameRuntime::instance().setRecordingPacketsActive(false);
+        AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
         if (mSessionAdapter) {
             mSessionAdapter->requestStop();
         }

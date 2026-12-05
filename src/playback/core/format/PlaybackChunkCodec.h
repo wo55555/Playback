@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -59,6 +60,21 @@ struct SerializedPacket {
     std::string payload;
 
     bool operator==(SerializedPacket const&) const = default;
+};
+
+struct EntityMoveSample {
+    int64_t actorUniqueId{};
+    float   x{};
+    float   y{};
+    float   z{};
+    float   pitch{};
+    float   yaw{};
+    float   headYaw{};
+    float   bodyYaw{};
+    bool    onGround{false};
+    bool    isPlayer{false};
+
+    bool operator==(EntityMoveSample const&) const = default;
 };
 
 void writeSnapshotContext(ByteBuffer& out, PlaybackSnapshotContext const& context);
@@ -126,7 +142,20 @@ struct IPlaybackActionSink {
     virtual void onSubChunkCached(int32_t /*cacheIndex*/) {}
     virtual void onConfigurationPacket(uint16_t /*packetId*/, std::string_view /*payload*/) {}
     virtual void onGamePacket(uint16_t /*packetId*/, std::string_view /*payload*/) {}
+    virtual void onMoveEntities(std::span<EntityMoveSample const> /*samples*/) {}
     virtual void onLocalCameraOffset(float /*x*/, float /*y*/, float /*z*/, float /*fov*/) {}
+    virtual void onLocalCameraPose(
+        float /*offsetX*/,
+        float /*offsetY*/,
+        float /*offsetZ*/,
+        float /*fov*/,
+        bool /*hasView*/,
+        float /*viewX*/,
+        float /*viewY*/,
+        float /*viewZ*/,
+        float /*viewYaw*/,
+        float /*viewPitch*/
+    ) {}
     virtual void onNextTick() {}
     virtual void onUnknownAction(uint8_t /*actionId*/, std::string_view /*payload*/) {}
 };

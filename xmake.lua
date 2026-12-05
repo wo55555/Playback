@@ -301,6 +301,8 @@ end
 local playback_core_files = {
     "src/playback/core/format/ChunkCacheCodec.cpp",
     "src/playback/core/format/ModDataCodec.cpp",
+    "src/playback/core/format/PlaybackArchiveReader.cpp",
+    "src/playback/core/format/PlaybackArchiveWriter.cpp",
     "src/playback/core/format/PlaybackChunkCodec.cpp",
     "src/playback/core/format/PlaybackMeta.cpp",
     "src/playback/core/i18n/I18n.cpp",

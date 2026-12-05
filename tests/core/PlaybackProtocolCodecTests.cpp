@@ -1,15 +1,21 @@
 #include "playback/core/format/ChunkCacheCodec.h"
+#include "playback/core/format/PlaybackArchiveReader.h"
+#include "playback/core/format/PlaybackArchiveWriter.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/platform/common/LibzipArchive.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -416,12 +422,466 @@ void testPacketLifecycleAndIds() {
     PC_CHECK(!shouldDropClientToServerPacketDuringReplay(PacketIds::FullChunkData));
 }
 
+struct TempArchivePathGuard {
+    std::filesystem::path path;
+
+    explicit TempArchivePathGuard(std::string_view stem) {
+        auto const stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path             = std::filesystem::temp_directory_path()
+             / (std::string(stem) + "_" + std::to_string(stamp) + ".playback");
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    ~TempArchivePathGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    }
+
+    TempArchivePathGuard(TempArchivePathGuard const&)            = delete;
+    TempArchivePathGuard& operator=(TempArchivePathGuard const&) = delete;
+};
+
+void testMoveEntitiesV2Decode() {
+    using namespace playback::action;
+    using namespace playback::core::format;
+
+    struct MoveEntitiesTestSink final : public IPlaybackActionSink {
+        std::vector<EntityMoveSample> entityMoves;
+        int                           nextTicks = 0;
+
+        void onMoveEntities(std::span<EntityMoveSample const> samples) override {
+            entityMoves.insert(entityMoves.end(), samples.begin(), samples.end());
+        }
+        void onNextTick() override { ++nextTicks; }
+    };
+
+    PlaybackSnapshotContext ctx{};
+    ctx.dimensionId   = 0;
+    ctx.dimensionName = "overworld";
+
+    PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(ctx);
+    writer.endSnapshot();
+
+    writer.startAction(ActionId::MoveEntities);
+    writer.stream().writeVarInt(0); // v2 marker
+    writer.stream().writeVarInt(2); // entry count
+
+    // Entry 0
+    writer.stream().writeVarInt64(1001);
+    writer.stream().writeFloat(12.5f);
+    writer.stream().writeFloat(64.25f);
+    writer.stream().writeFloat(-8.75f);
+    writer.stream().writeFloat(-15.0f);
+    writer.stream().writeFloat(90.5f);
+    writer.stream().writeFloat(92.0f);
+    writer.stream().writeFloat(88.5f);
+    writer.stream().writeBool(true);
+
+    // Entry 1
+    writer.stream().writeVarInt64(-2002);
+    writer.stream().writeFloat(-1.0f);
+    writer.stream().writeFloat(128.0f);
+    writer.stream().writeFloat(256.5f);
+    writer.stream().writeFloat(45.0f);
+    writer.stream().writeFloat(-180.0f);
+    writer.stream().writeFloat(-175.0f);
+    writer.stream().writeFloat(-170.0f);
+    writer.stream().writeBool(false);
+
+    writer.finishAction(ActionId::MoveEntities);
+    writer.writeNextTick();
+
+    std::string const chunkBytes = writer.popBuffer();
+
+    PlaybackChunkReader reader;
+    std::string         err;
+    PC_CHECK(reader.open(chunkBytes, &err));
+
+    MoveEntitiesTestSink snapSink;
+    PC_CHECK(reader.readSnapshot(snapSink, &err));
+
+    MoveEntitiesTestSink tickSink;
+    bool                 reachedEnd = false;
+    PC_CHECK(reader.readUntilNextTick(tickSink, reachedEnd, &err));
+    PC_CHECK(!reachedEnd);
+    PC_CHECK(tickSink.nextTicks == 1);
+    PC_CHECK(tickSink.entityMoves.size() == 2);
+
+    if (tickSink.entityMoves.size() == 2) {
+        auto const& m0 = tickSink.entityMoves[0];
+        PC_CHECK(m0.actorUniqueId == 1001);
+        PC_CHECK(std::abs(m0.x - 12.5f) < 1e-6f);
+        PC_CHECK(std::abs(m0.y - 64.25f) < 1e-6f);
+        PC_CHECK(std::abs(m0.z - (-8.75f)) < 1e-6f);
+        PC_CHECK(std::abs(m0.pitch - (-15.0f)) < 1e-6f);
+        PC_CHECK(std::abs(m0.yaw - 90.5f) < 1e-6f);
+        PC_CHECK(std::abs(m0.headYaw - 92.0f) < 1e-6f);
+        PC_CHECK(std::abs(m0.bodyYaw - 88.5f) < 1e-6f);
+        PC_CHECK(m0.onGround);
+        PC_CHECK(!m0.isPlayer);
+
+        auto const& m1 = tickSink.entityMoves[1];
+        PC_CHECK(m1.actorUniqueId == -2002);
+        PC_CHECK(std::abs(m1.x - (-1.0f)) < 1e-6f);
+        PC_CHECK(std::abs(m1.y - 128.0f) < 1e-6f);
+        PC_CHECK(std::abs(m1.z - 256.5f) < 1e-6f);
+        PC_CHECK(std::abs(m1.pitch - 45.0f) < 1e-6f);
+        PC_CHECK(std::abs(m1.yaw - (-180.0f)) < 1e-6f);
+        PC_CHECK(std::abs(m1.headYaw - (-175.0f)) < 1e-6f);
+        PC_CHECK(std::abs(m1.bodyYaw - (-170.0f)) < 1e-6f);
+        PC_CHECK(!m1.onGround);
+        PC_CHECK(!m1.isPlayer);
+    }
+
+    // Truncated v2 MoveEntities payload must fail cleanly.
+    PlaybackChunkWriter badWriter;
+    badWriter.writeHeader();
+    badWriter.startSnapshot();
+    badWriter.writeSnapshotContext(ctx);
+    badWriter.endSnapshot();
+    badWriter.startAction(ActionId::MoveEntities);
+    badWriter.stream().writeVarInt(0);
+    badWriter.stream().writeVarInt(1);
+    badWriter.stream().writeVarInt64(99);
+    badWriter.stream().writeFloat(1.0f); // truncated before y..onGround
+    badWriter.finishAction(ActionId::MoveEntities);
+    badWriter.writeNextTick();
+
+    PlaybackChunkReader badReader;
+    PC_CHECK(badReader.open(badWriter.popBuffer(), &err));
+    MoveEntitiesTestSink badSnapSink;
+    PC_CHECK(badReader.readSnapshot(badSnapSink, &err));
+    MoveEntitiesTestSink badTickSink;
+    PC_CHECK(!badReader.readUntilNextTick(badTickSink, reachedEnd, &err));
+}
+
+void testArchiveWriterReaderRoundTrip() {
+    using namespace playback::core::format;
+    using namespace playback::core::protocol;
+
+    TempArchivePathGuard tempArchive("pb_roundtrip_test");
+
+    PlaybackSnapshotContext initialCtx{};
+    initialCtx.dimensionId        = 0;
+    initialCtx.dimensionMinHeight = -64;
+    initialCtx.dimensionMaxHeight = 320;
+    initialCtx.x                  = 10.0f;
+    initialCtx.y                  = 70.0f;
+    initialCtx.z                  = -20.0f;
+    initialCtx.yaw                = 45.0f;
+    initialCtx.pitch              = 10.0f;
+    initialCtx.cameraOffsetY      = 1.5f;
+    initialCtx.fov                = 75.0f;
+    initialCtx.hasView            = true;
+    initialCtx.viewX              = 10.0f;
+    initialCtx.viewY              = 70.0f;
+    initialCtx.viewZ              = -20.0f;
+    initialCtx.viewYaw            = 45.0f;
+    initialCtx.viewPitch          = 10.0f;
+    initialCtx.dimensionName      = "overworld";
+
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "Unit Test Archive",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 800,
+            .ticksPerChunk   = 5,
+        },
+        initialCtx
+    );
+    PC_CHECK(writer.isActive());
+
+    // Configuration packets: SnapshotLatest overwrite, supersede check, and SnapshotSequence.
+    writer.recordPacket(PacketIds::ItemRegistryPacket, "item_registry_v1");
+    writer.recordPacket(PacketIds::ItemRegistryPacket, "item_registry_v2");
+    writer.recordPacket(PacketIds::UpdateSoftEnum, "soft_enum_old");
+    writer.recordPacket(PacketIds::AvailableCommands, "available_commands_new");
+    writer.recordPacket(PacketIds::CraftingData, "crafting_seq_1");
+    writer.recordPacket(PacketIds::CraftingData, "crafting_seq_2");
+
+    // Duplicated FullChunkData (58) and SubChunkPacket (174) should deduplicate via XXH3.
+    writer.recordPacket(PacketIds::FullChunkData, "level_chunk_alpha");
+    writer.recordPacket(PacketIds::FullChunkData, "level_chunk_alpha");
+    writer.recordPacket(PacketIds::FullChunkData, "level_chunk_beta");
+    writer.recordPacket(PacketIds::SubChunkPacket, "sub_chunk_one");
+    writer.recordPacket(PacketIds::SubChunkPacket, "sub_chunk_one");
+    writer.recordPacket(PacketIds::SubChunkPacket, "sub_chunk_two");
+    PC_CHECK(writer.levelChunkCacheCount() == 2);
+    PC_CHECK(writer.subChunkCacheCount() == 2);
+
+    writer.recordCreateLocalPlayer("local_player_payload");
+
+    // 12 ticks at ticksPerChunk=5 -> chunk_0.bin (5), chunk_1.bin (5), chunk_2.bin (2).
+    for (int tick = 0; tick < 12; ++tick) {
+        writer.recordPacket(PacketIds::UpdateBlock, "block_tick_" + std::to_string(tick));
+        if (tick % 3 == 0) {
+            writer.recordPacket(PacketIds::SetActorData, "actor_tick_" + std::to_string(tick));
+        }
+        writer.updatePlayerPose(
+            10.0f + static_cast<float>(tick),
+            70.0f,
+            -20.0f,
+            45.0f + static_cast<float>(tick),
+            10.0f,
+            75.0f + static_cast<float>(tick) * 0.5f,
+            0.1f * static_cast<float>(tick),
+            1.5f,
+            -0.25f
+        );
+        writer.recordTick();
+    }
+    PC_CHECK(writer.totalTicks() == 12);
+
+    playback::platform::common::LibzipArchive zip;
+    std::string                               err;
+    PC_CHECK(writer.finishAndSave(zip, tempArchive.path, &err));
+    PC_CHECK(!writer.isActive());
+
+    // Confirm chunk_0..2 exist and chunk_3 does not.
+    PC_CHECK(zip.readEntry(tempArchive.path, "chunk_0.bin", 1024 * 1024, &err).has_value());
+    PC_CHECK(zip.readEntry(tempArchive.path, "chunk_1.bin", 1024 * 1024, &err).has_value());
+    PC_CHECK(zip.readEntry(tempArchive.path, "chunk_2.bin", 1024 * 1024, &err).has_value());
+    PC_CHECK(!zip.readEntry(tempArchive.path, "chunk_3.bin", 1024 * 1024, nullptr).has_value());
+
+    PlaybackArchiveReader reader;
+    PC_CHECK(reader.open(zip, tempArchive.path, &err));
+    PC_CHECK(reader.isOpen());
+    PC_CHECK(reader.totalTicks() == 12);
+    PC_CHECK(reader.meta().chunks.size() == 3);
+    PC_CHECK(reader.meta().chunks.at("chunk_0.bin").duration == 5);
+    PC_CHECK(reader.meta().chunks.at("chunk_1.bin").duration == 5);
+    PC_CHECK(reader.meta().chunks.at("chunk_2.bin").duration == 2);
+
+    // Load chunk 0 snapshot and verify config + cached chunks + local player.
+    std::vector<ReplayPacketEvent> snapPackets;
+    PlaybackSnapshotContext        snapCtx{};
+    PC_CHECK(reader.loadChunkSnapshot(0, snapPackets, &snapCtx, &err));
+    PC_CHECK(snapCtx.dimensionName == "overworld");
+
+    bool                     hasItemRegV2   = false;
+    bool                     hasItemRegV1   = false;
+    bool                     hasSoftEnum    = false;
+    bool                     hasAvailCmds   = false;
+    bool                     hasLocalPlayer = false;
+    std::vector<std::string> craftingPayloads;
+    std::vector<std::string> levelChunkPayloads;
+    std::vector<std::string> subChunkPayloads;
+
+    for (auto const& pkt : snapPackets) {
+        PC_CHECK(pkt.isSnapshot);
+        if (pkt.isLocalPlayer) {
+            hasLocalPlayer = (pkt.payload == "local_player_payload");
+        } else if (pkt.packetId == PacketIds::ItemRegistryPacket) {
+            if (pkt.payload == "item_registry_v2") hasItemRegV2 = true;
+            if (pkt.payload == "item_registry_v1") hasItemRegV1 = true;
+        } else if (pkt.packetId == PacketIds::UpdateSoftEnum) {
+            hasSoftEnum = true;
+        } else if (pkt.packetId == PacketIds::AvailableCommands) {
+            if (pkt.payload == "available_commands_new") hasAvailCmds = true;
+        } else if (pkt.packetId == PacketIds::CraftingData) {
+            craftingPayloads.push_back(pkt.payload);
+        } else if (pkt.packetId == PacketIds::FullChunkData) {
+            levelChunkPayloads.push_back(pkt.payload);
+        } else if (pkt.packetId == PacketIds::SubChunkPacket) {
+            subChunkPayloads.push_back(pkt.payload);
+        }
+    }
+
+    PC_CHECK(hasItemRegV2);
+    PC_CHECK(!hasItemRegV1);
+    PC_CHECK(!hasSoftEnum);
+    PC_CHECK(hasAvailCmds);
+    PC_CHECK(craftingPayloads == (std::vector<std::string>{"crafting_seq_1", "crafting_seq_2"}));
+    PC_CHECK(levelChunkPayloads == (std::vector<std::string>{"level_chunk_alpha", "level_chunk_beta"}));
+    PC_CHECK(subChunkPayloads == (std::vector<std::string>{"sub_chunk_one", "sub_chunk_two"}));
+    PC_CHECK(hasLocalPlayer);
+
+    // Step across chunk boundaries 0 -> 1 -> 2 for all 12 ticks.
+    for (int expectedTick = 0; expectedTick < 12; ++expectedTick) {
+        ReplayTickBatch batch;
+        bool            reachedEnd = false;
+        PC_CHECK(reader.readNextTick(batch, reachedEnd, &err));
+        PC_CHECK(!reachedEnd);
+        PC_CHECK(batch.tickIndex == expectedTick);
+        PC_CHECK(!batch.packets.empty());
+        PC_CHECK(batch.packets[0].packetId == PacketIds::UpdateBlock);
+        PC_CHECK(batch.packets[0].payload == "block_tick_" + std::to_string(expectedTick));
+        PC_CHECK(batch.localCamera.has_value());
+        if (batch.localCamera.has_value()) {
+            PC_CHECK(std::abs(batch.localCamera->viewX - (10.0f + static_cast<float>(expectedTick))) < 1e-5f);
+            PC_CHECK(std::abs(batch.localCamera->fov - (75.0f + static_cast<float>(expectedTick) * 0.5f)) < 1e-5f);
+        }
+    }
+
+    {
+        ReplayTickBatch eofBatch;
+        bool            reachedEnd = false;
+        PC_CHECK(reader.readNextTick(eofBatch, reachedEnd, &err));
+        PC_CHECK(reachedEnd);
+    }
+
+    // Forward seek into chunk 1 (tick 7).
+    {
+        std::vector<ReplayPacketEvent> seekPackets;
+        PlaybackSnapshotContext        seekCtx{};
+        PC_CHECK(reader.seekToTick(7, seekPackets, &seekCtx, &err));
+        PC_CHECK(reader.currentTick() == 7);
+        bool sawTick5Catchup = false;
+        bool sawTick6Catchup = false;
+        for (auto const& pkt : seekPackets) {
+            if (!pkt.isSnapshot && pkt.packetId == PacketIds::UpdateBlock) {
+                if (pkt.payload == "block_tick_5") sawTick5Catchup = true;
+                if (pkt.payload == "block_tick_6") sawTick6Catchup = true;
+            }
+        }
+        PC_CHECK(sawTick5Catchup);
+        PC_CHECK(sawTick6Catchup);
+
+        ReplayTickBatch nextBatch;
+        bool            reachedEnd = false;
+        PC_CHECK(reader.readNextTick(nextBatch, reachedEnd, &err));
+        PC_CHECK(!reachedEnd);
+        PC_CHECK(nextBatch.tickIndex == 7);
+        PC_CHECK(!nextBatch.packets.empty() && nextBatch.packets[0].payload == "block_tick_7");
+    }
+
+    // Backward seek into chunk 0 (tick 2).
+    {
+        std::vector<ReplayPacketEvent> seekPackets;
+        PlaybackSnapshotContext        seekCtx{};
+        PC_CHECK(reader.seekToTick(2, seekPackets, &seekCtx, &err));
+        PC_CHECK(reader.currentTick() == 2);
+        bool sawTick0Catchup = false;
+        bool sawTick1Catchup = false;
+        for (auto const& pkt : seekPackets) {
+            if (!pkt.isSnapshot && pkt.packetId == PacketIds::UpdateBlock) {
+                if (pkt.payload == "block_tick_0") sawTick0Catchup = true;
+                if (pkt.payload == "block_tick_1") sawTick1Catchup = true;
+            }
+        }
+        PC_CHECK(sawTick0Catchup);
+        PC_CHECK(sawTick1Catchup);
+
+        ReplayTickBatch nextBatch;
+        bool            reachedEnd = false;
+        PC_CHECK(reader.readNextTick(nextBatch, reachedEnd, &err));
+        PC_CHECK(!reachedEnd);
+        PC_CHECK(nextBatch.tickIndex == 2);
+        PC_CHECK(!nextBatch.packets.empty() && nextBatch.packets[0].payload == "block_tick_2");
+    }
+
+    reader.close();
+    PC_CHECK(!reader.isOpen());
+}
+
+void testRealSamplePlaybackSmoke() {
+    using namespace playback::core::format;
+    using namespace playback::core::protocol;
+
+    std::filesystem::path const samplePath("E:\\LeviInstances\\work\\pb-stage-b-mobile-ui\\sample_2620.playback");
+    if (!std::filesystem::exists(samplePath)) {
+        std::cout << "[PlaybackProtocolCodecTests] Skipping real sample smoke test (missing: "
+                  << samplePath.string() << ")\n";
+        return;
+    }
+
+    playback::platform::common::LibzipArchive zip;
+    PlaybackArchiveReader                     reader;
+    std::string                               err;
+    PC_CHECK(reader.open(zip, samplePath, &err));
+    PC_CHECK(reader.isOpen());
+    PC_CHECK(reader.totalTicks() == 169);
+
+    std::vector<ReplayPacketEvent> snapPackets;
+    PlaybackSnapshotContext        snapCtx{};
+    bool const                     snapOk = reader.loadChunkSnapshot(0, snapPackets, &snapCtx, &err);
+    if (!snapOk) {
+        std::cerr << "[PlaybackProtocolCodecTests] sample_2620 loadChunkSnapshot err: " << err << '\n';
+    }
+    PC_CHECK(snapOk);
+    PC_CHECK(!snapPackets.empty());
+
+    std::size_t snapLevelChunks = 0;
+    std::size_t snapSubChunks   = 0;
+    std::size_t snapOther       = 0;
+    for (auto const& pkt : snapPackets) {
+        if (pkt.packetId == PacketIds::FullChunkData) {
+            ++snapLevelChunks;
+        } else if (pkt.packetId == PacketIds::SubChunkPacket) {
+            ++snapSubChunks;
+        } else {
+            ++snapOther;
+        }
+    }
+    PC_CHECK(snapLevelChunks + snapSubChunks > 0);
+    PC_CHECK(snapOther > 0);
+
+    int         ticksRead       = 0;
+    std::size_t moveSamples     = 0;
+    std::size_t timelinePackets = 0;
+    std::size_t cameraSamples   = 0;
+    while (true) {
+        ReplayTickBatch batch;
+        bool            reachedEnd = false;
+        bool const      tickOk     = reader.readNextTick(batch, reachedEnd, &err);
+        if (!tickOk) {
+            std::cerr << "[PlaybackProtocolCodecTests] sample_2620 readNextTick err at tick " << ticksRead
+                      << ": " << err << '\n';
+            PC_CHECK(tickOk);
+            break;
+        }
+        if (reachedEnd) {
+            break;
+        }
+        ++ticksRead;
+        moveSamples += batch.entityMoves.size();
+        timelinePackets += batch.packets.size();
+        if (batch.localCamera.has_value()) {
+            ++cameraSamples;
+        }
+    }
+    PC_CHECK(ticksRead == 169);
+    PC_CHECK(moveSamples > 0);
+
+    std::vector<ReplayPacketEvent> seekPackets;
+    PlaybackSnapshotContext        seekCtx{};
+    bool const                     seekOk = reader.seekToTick(80, seekPackets, &seekCtx, &err);
+    if (!seekOk) {
+        std::cerr << "[PlaybackProtocolCodecTests] sample_2620 seekToTick(80) err: " << err << '\n';
+    }
+    PC_CHECK(seekOk);
+    PC_CHECK(reader.currentTick() == 80);
+    PC_CHECK(!seekPackets.empty());
+
+    ReplayTickBatch tick80;
+    bool            reachedEnd = false;
+    PC_CHECK(reader.readNextTick(tick80, reachedEnd, &err));
+    PC_CHECK(!reachedEnd);
+    PC_CHECK(tick80.tickIndex == 80);
+
+    std::cout << "[PlaybackProtocolCodecTests] sample_2620.playback: snapPackets=" << snapPackets.size()
+              << " (levelChunks=" << snapLevelChunks << ", subChunks=" << snapSubChunks
+              << ", other=" << snapOther << "), ticks=" << ticksRead
+              << ", moveEntitiesSamples=" << moveSamples << ", timelinePackets=" << timelinePackets
+              << ", cameraSamples=" << cameraSamples << ", seek80Packets=" << seekPackets.size() << '\n';
+}
+
 } // namespace
 
 void runPlaybackProtocolCodecTests() {
     testChunkCacheCodecRoundTripAndErrors();
     testPlaybackChunkCodecRoundTripAndErrors();
     testPacketLifecycleAndIds();
+    testMoveEntitiesV2Decode();
+    testArchiveWriterReaderRoundTrip();
+    testRealSamplePlaybackSmoke();
     if (gProtocolCodecFailureCount != 0) {
         std::cerr << gProtocolCodecFailureCount << " PlaybackProtocolCodecTests failure(s)\n";
         std::exit(EXIT_FAILURE);

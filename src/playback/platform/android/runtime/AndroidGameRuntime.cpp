@@ -1,6 +1,8 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/core/util/PathUtf8.h"
+#include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
 
 #if defined(__ANDROID__)
@@ -14,10 +16,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <shared_mutex>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace playback::platform::android {
@@ -33,17 +39,28 @@ using MgBoolFn                   = bool (*)(void* mg);
 using MgPtrFn                    = void* (*)(void* mg);
 using MscTickFn                  = uint32_t (*)(void* controller);
 using LevelTickFn                = void (*)(void* level);
+using ServerLevelSubTickFn       = void (*)(void* serverLevel);
 using LoopbackSendFn             = void (*)(void* sender, void* packet);
 using OptionsSetViewPerspFn      = void (*)(void* options, int perspective);
 using McSetSimTimePauseFn        = void (*)(void* mc, bool paused);
 using McSetSimTimeScaleFn        = void (*)(void* mc, float scale);
 using DeleteVoidFn               = void (*)(void* ptr);
+using CreatePacketFn             = AndroidGameRuntime::RawSharedPtr (*)(int packetId);
+using PacketGetIdFn              = int (*)(void const* pkt);
+using PacketWriteFn              = void (*)(void const* pkt, void* binaryStream);
+using DispatcherHandleFn         = void (*)(
+    void const*                       dispatcher,
+    void const*                       netId,
+    void*                             callback,
+    AndroidGameRuntime::RawSharedPtr* pktSp
+);
 
-constexpr size_t kMaxQueuedGameTasks = 128;
-constexpr float  kMinSimTimeScale    = 0.05f;
-constexpr float  kMaxSimTimeScale    = 8.0f;
-constexpr float  kMinPitchDegrees    = -89.9f;
-constexpr float  kMaxPitchDegrees    = 89.9f;
+constexpr size_t kMaxQueuedGameTasks        = 2048;
+constexpr size_t kMaxSerializedPacketBytes  = 32u * 1024u * 1024u;
+constexpr float  kMinSimTimeScale           = 0.05f;
+constexpr float  kMaxSimTimeScale           = 8.0f;
+constexpr float  kMinPitchDegrees           = -89.9f;
+constexpr float  kMaxPitchDegrees           = 89.9f;
 
 struct Vec3Data {
     float x{0.0f};
@@ -76,6 +93,83 @@ struct alignas(8) McLibcxxString {
     ~McLibcxxString() noexcept {}
 };
 static_assert(sizeof(McLibcxxString) == 24, "McLibcxxString must match libc++ std::string size");
+
+// Matches Bedrock::Result<void> (0x48 bytes, non-trivial dtor for AAPCS64 x8 sret).
+// Success iff (bytes[0x40] & 1) != 0.
+struct alignas(8) RawResult {
+    uint8_t bytes[0x48]{};
+
+    RawResult() noexcept                            = default;
+    RawResult(RawResult const&) noexcept            = default;
+    RawResult(RawResult&&) noexcept                 = default;
+    RawResult& operator=(RawResult const&) noexcept = default;
+    RawResult& operator=(RawResult&&) noexcept      = default;
+    ~RawResult() noexcept {}
+};
+static_assert(sizeof(RawResult) == 0x48, "RawResult must be 0x48 bytes");
+static_assert(
+    !std::is_trivially_destructible_v<RawResult>,
+    "RawResult must be non-trivially destructible for AAPCS64 x8 sret"
+);
+
+using PacketReadFn = RawResult (*)(void* pkt, void* robs);
+
+// Matches Minecraft ReadOnlyBinaryStream layout (0x40 bytes) on Android ARM64 libc++.
+struct McReadOnlyBinaryStream {
+    uintptr_t        vptr{0};
+    McLibcxxString   mOwnedBuffer{};
+    std::string_view mView{};
+    size_t           mReadPointer{0};
+    bool             mHasOverflowed{false};
+};
+static_assert(sizeof(McReadOnlyBinaryStream) == 0x40, "McReadOnlyBinaryStream size mismatch");
+static_assert(offsetof(McReadOnlyBinaryStream, mView) == 0x20, "McReadOnlyBinaryStream::mView offset mismatch");
+static_assert(
+    offsetof(McReadOnlyBinaryStream, mReadPointer) == 0x30,
+    "McReadOnlyBinaryStream::mReadPointer offset mismatch"
+);
+static_assert(
+    offsetof(McReadOnlyBinaryStream, mHasOverflowed) == 0x38,
+    "McReadOnlyBinaryStream::mHasOverflowed offset mismatch"
+);
+
+// Matches Minecraft BinaryStream layout (0x48 bytes) on Android ARM64 libc++.
+struct McBinaryStream {
+    uintptr_t        vptr{0};
+    McLibcxxString   mOwnedBuffer{};
+    std::string_view mView{};
+    size_t           mReadPointer{0};
+    bool             mHasOverflowed{false};
+    McLibcxxString*  mBuffer{nullptr};
+};
+static_assert(sizeof(McBinaryStream) == 0x48, "McBinaryStream size mismatch");
+static_assert(offsetof(McBinaryStream, mView) == 0x20, "McBinaryStream::mView offset mismatch");
+static_assert(offsetof(McBinaryStream, mReadPointer) == 0x30, "McBinaryStream::mReadPointer offset mismatch");
+static_assert(offsetof(McBinaryStream, mHasOverflowed) == 0x38, "McBinaryStream::mHasOverflowed offset mismatch");
+static_assert(offsetof(McBinaryStream, mBuffer) == 0x40, "McBinaryStream::mBuffer offset mismatch");
+static_assert(
+    sizeof(std::shared_ptr<void>) == sizeof(AndroidGameRuntime::RawSharedPtr),
+    "RawSharedPtr must match std::shared_ptr<void> size"
+);
+
+struct ProxyDispatcher {
+    void const* const* vtable{nullptr};
+    void const*        origHandler{nullptr};
+    DispatcherHandleFn origHandleFn{nullptr};
+    int32_t            handlerOff{-1};
+};
+
+struct ScopedAtomicPtr {
+    std::atomic<void*>& target;
+
+    ScopedAtomicPtr(std::atomic<void*>& t, void* v) noexcept : target(t) {
+        target.store(v, std::memory_order_release);
+    }
+    ~ScopedAtomicPtr() noexcept { target.store(nullptr, std::memory_order_release); }
+
+    ScopedAtomicPtr(ScopedAtomicPtr const&)            = delete;
+    ScopedAtomicPtr& operator=(ScopedAtomicPtr const&) = delete;
+};
 
 using SceneStackGetTopScreenNameFn = McLibcxxString (*)(void* sceneStack);
 
@@ -240,6 +334,123 @@ inline void writeField(void* base, int32_t offset, T const& val) noexcept {
     return out;
 }
 
+[[nodiscard]] std::string extractAndFreeMcPacketBuffer(McLibcxxString& raw, void* deleteFnPtr) {
+    if ((raw.words[0] & 1ULL) == 0ULL) {
+        size_t const len = std::min<size_t>(static_cast<size_t>((raw.words[0] & 0xFFULL) >> 1u), 22u);
+        auto const*  buf = reinterpret_cast<char const*>(raw.words) + 1;
+        std::string  out(buf, len);
+        raw.words[0] = 0;
+        raw.words[1] = 0;
+        raw.words[2] = 0;
+        return out;
+    }
+
+    size_t const len     = static_cast<size_t>(raw.words[1]);
+    uintptr_t    rawAddr = static_cast<uintptr_t>(raw.words[2]);
+    std::string  out;
+    if (isSaneAddr(rawAddr)) {
+        auto const*  ptr     = reinterpret_cast<char const*>(rawAddr);
+        size_t const safeLen = std::min<size_t>(len, kMaxSerializedPacketBytes);
+        out.assign(ptr, safeLen);
+        if (deleteFnPtr != nullptr) {
+            reinterpret_cast<DeleteVoidFn>(deleteFnPtr)(reinterpret_cast<void*>(rawAddr));
+        }
+    }
+    raw.words[0] = 0;
+    raw.words[1] = 0;
+    raw.words[2] = 0;
+    return out;
+}
+
+// Mirrors libc++ std::__shared_weak_count::__release_shared() directly so both object
+// destruction (vtable[2]) and control-block deallocation (vtable[3]) run in libminecraftpe.so.
+void releaseMcSharedPtr(AndroidGameRuntime::RawSharedPtr& sp) noexcept {
+    void* cntrl = sp.cntrl;
+    sp.ptr      = nullptr;
+    sp.cntrl    = nullptr;
+    if (!isSanePtr(cntrl)) {
+        return;
+    }
+
+    auto* sharedOwners = reinterpret_cast<int64_t*>(static_cast<uint8_t*>(cntrl) + 8);
+    if (__atomic_sub_fetch(sharedOwners, int64_t{1}, __ATOMIC_ACQ_REL) == int64_t{-1}) {
+        uintptr_t const vt = readField<uintptr_t>(cntrl, 0);
+        if (!isSaneAddr(vt)) {
+            return;
+        }
+        auto const*      vtable           = reinterpret_cast<uintptr_t const*>(stripTag(vt));
+        uintptr_t const  onZeroShared     = vtable[2];
+        uintptr_t const  onZeroSharedWeak = vtable[3];
+        using ControlBlockVoidFn          = void (*)(void*);
+
+        if (isSaneAddr(onZeroShared)) {
+            reinterpret_cast<ControlBlockVoidFn>(stripTag(onZeroShared))(cntrl);
+        }
+        auto* weakOwners = reinterpret_cast<int64_t*>(static_cast<uint8_t*>(cntrl) + 16);
+        if (__atomic_load_n(weakOwners, __ATOMIC_ACQUIRE) == int64_t{0}
+            || __atomic_sub_fetch(weakOwners, int64_t{1}, __ATOMIC_ACQ_REL) == int64_t{-1}) {
+            if (isSaneAddr(onZeroSharedWeak)) {
+                reinterpret_cast<ControlBlockVoidFn>(stripTag(onZeroSharedWeak))(cntrl);
+            }
+        }
+    }
+}
+
+struct ScopedMcSharedPtr {
+    AndroidGameRuntime::RawSharedPtr sp{};
+
+    explicit ScopedMcSharedPtr(AndroidGameRuntime::RawSharedPtr raw) noexcept : sp(raw) {}
+    ~ScopedMcSharedPtr() noexcept { releaseMcSharedPtr(sp); }
+
+    ScopedMcSharedPtr(ScopedMcSharedPtr const&)            = delete;
+    ScopedMcSharedPtr& operator=(ScopedMcSharedPtr const&) = delete;
+};
+
+[[nodiscard]] int getPacketId(void const* pkt, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(pkt) || a.packetGetIdSlot < 0) {
+        return -1;
+    }
+    uintptr_t const pktVt = readField<uintptr_t>(pkt, 0);
+    if (!isSaneAddr(pktVt)) {
+        return -1;
+    }
+    uintptr_t const getIdFnVa =
+        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(pktVt)), a.packetGetIdSlot * 8);
+    if (!isCodePtrInImage(getIdFnVa, a)) {
+        return -1;
+    }
+    return reinterpret_cast<PacketGetIdFn>(stripTag(getIdFnVa))(pkt);
+}
+
+[[nodiscard]] std::string serializePacket(
+    void const*               pkt,
+    AndroidGameAnchors const& a,
+    void*                     deleteFnPtr
+) {
+    if (!isSanePtr(pkt) || a.packetWriteSlot < 0 || !isSaneAddr(a.vtableBinaryStream)) {
+        return {};
+    }
+    uintptr_t const pktVt = readField<uintptr_t>(pkt, 0);
+    if (!isSaneAddr(pktVt)) {
+        return {};
+    }
+    uintptr_t const writeFnVa =
+        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(pktVt)), a.packetWriteSlot * 8);
+    if (!isCodePtrInImage(writeFnVa, a)) {
+        return {};
+    }
+
+    McBinaryStream bs{};
+    bs.vptr           = stripTag(a.vtableBinaryStream);
+    bs.mView          = {};
+    bs.mReadPointer   = 0;
+    bs.mHasOverflowed = false;
+    bs.mBuffer        = &bs.mOwnedBuffer;
+
+    reinterpret_cast<PacketWriteFn>(stripTag(writeFnVa))(pkt, &bs);
+    return extractAndFreeMcPacketBuffer(bs.mOwnedBuffer, deleteFnPtr);
+}
+
 [[nodiscard]] void* getMinecraftGamePtr(void* ci, AndroidGameAnchors const& a) noexcept {
     if (!isSanePtr(ci)) {
         return nullptr;
@@ -302,6 +513,10 @@ void levelTickDetour(void* level) {
     AndroidGameRuntime::instance().onLevelTick(level);
 }
 
+void serverLevelSubTickDetour(void* serverLevel) {
+    AndroidGameRuntime::instance().onServerLevelSubTick(serverLevel);
+}
+
 void loopbackSendDetour(void* sender, void* packet) {
     AndroidGameRuntime::instance().onLoopbackSend(sender, packet);
 }
@@ -309,6 +524,28 @@ void loopbackSendDetour(void* sender, void* packet) {
 uint32_t minecraftScreenControllerTickDetour(void* controller) {
     return AndroidGameRuntime::instance().onMinecraftScreenControllerTick(controller);
 }
+
+AndroidGameRuntime::RawSharedPtr createPacketDetour(int packetId) {
+    return AndroidGameRuntime::instance().onCreatePacket(packetId);
+}
+
+void proxyDispatcherDtor(void*) noexcept {}
+
+void proxyDispatcherHandle(
+    void const*                       dispatcher,
+    void const*                       netId,
+    void*                             callback,
+    AndroidGameRuntime::RawSharedPtr* pktSp
+) {
+    AndroidGameRuntime::instance().onProxyHandle(dispatcher, netId, callback, pktSp);
+}
+
+alignas(8) void const* const kProxyDispatcherVtable[4] = {
+    reinterpret_cast<void const*>(&proxyDispatcherDtor),
+    reinterpret_cast<void const*>(&proxyDispatcherDtor),
+    reinterpret_cast<void const*>(&proxyDispatcherHandle),
+    nullptr,
+};
 
 } // namespace
 
@@ -318,7 +555,18 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle levelTickHook;
     pl::memory::HookHandle packetHook;
     pl::memory::HookHandle mscTickHook;
+    pl::memory::HookHandle serverSubTickHook;
+    pl::memory::HookHandle createPacketHook;
 #endif
+};
+
+// Permanent storage for per-dispatcher proxy wrappers.
+// Elements live in a deque and are never removed on shutdown so any already-created
+// in-flight Packet can still safely restore and forward to its original handler.
+struct AndroidGameRuntime::ProxyRegistry {
+    std::shared_mutex                                  mutex;
+    std::deque<ProxyDispatcher>                        storage;
+    std::unordered_map<void const*, ProxyDispatcher*>  byOriginal;
 };
 
 AndroidGameRuntime& AndroidGameRuntime::instance() {
@@ -326,7 +574,8 @@ AndroidGameRuntime& AndroidGameRuntime::instance() {
     return runtime;
 }
 
-AndroidGameRuntime::AndroidGameRuntime() : mHookOwner(std::make_unique<HookOwner>()) {}
+AndroidGameRuntime::AndroidGameRuntime()
+    : mHookOwner(std::make_unique<HookOwner>()), mProxyRegistry(std::make_unique<ProxyRegistry>()) {}
 
 AndroidGameRuntime::~AndroidGameRuntime() { shutdown(); }
 
@@ -426,7 +675,47 @@ bool AndroidGameRuntime::initialize() {
         ports::logWarn("AndroidGameRuntime: MinecraftScreenController::tick anchor unresolved; mscTick hook skipped");
     }
 
+    if (isCodePtrInImage(mDetourAnchors.serverLevelSubTickVa, mDetourAnchors)) {
+        pl::memory::FuncPtr    orig = nullptr;
+        pl::memory::HookHandle handle(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.serverLevelSubTickVa)),
+            reinterpret_cast<pl::memory::FuncPtr>(&serverLevelSubTickDetour),
+            &orig,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && orig != nullptr) {
+            mOrigServerLevelSubTick.store(orig, std::memory_order_release);
+            mHookOwner->serverSubTickHook = std::move(handle);
+            mServerSubTickHooked.store(true, std::memory_order_release);
+        } else {
+            ports::logWarn("AndroidGameRuntime: failed to hook ServerLevel::_subTick");
+        }
+    } else {
+        ports::logWarn("AndroidGameRuntime: ServerLevel::_subTick anchor unresolved; serverSubTick hook skipped");
+    }
+
+    if (isCodePtrInImage(mDetourAnchors.mcPacketsCreatePacketVa, mDetourAnchors)
+        && mDetourAnchors.packetHandlerOff >= 0 && mDetourAnchors.dispatcherHandleSlot == 2) {
+        pl::memory::FuncPtr    orig = nullptr;
+        pl::memory::HookHandle handle(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mcPacketsCreatePacketVa)),
+            reinterpret_cast<pl::memory::FuncPtr>(&createPacketDetour),
+            &orig,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && orig != nullptr) {
+            mOrigCreatePacket.store(orig, std::memory_order_release);
+            mHookOwner->createPacketHook = std::move(handle);
+            mCreatePacketHooked.store(true, std::memory_order_release);
+        } else {
+            ports::logWarn("AndroidGameRuntime: failed to hook MinecraftPackets::createPacket");
+        }
+    } else {
+        ports::logWarn("AndroidGameRuntime: MinecraftPackets::createPacket anchor unresolved; createPacket hook skipped");
+    }
+
     mHasWorldLaunchHooks.store(mAnchors.hasWorldLaunchHooks(), std::memory_order_release);
+    mHasPacketReplayHooks.store(mAnchors.hasPacketReplayHooks(), std::memory_order_release);
 #else
     ports::logWarn("AndroidGameRuntime: preloader hook backend unavailable in this build");
 #endif
@@ -436,12 +725,18 @@ bool AndroidGameRuntime::initialize() {
 
 void AndroidGameRuntime::shutdown() {
     mStopping.store(true, std::memory_order_release);
+    mRecordingPacketsActive.store(false, std::memory_order_release);
+    mReplayIsolationActive.store(false, std::memory_order_release);
+    mReplayWorldJoined.store(false, std::memory_order_release);
+    mSuppressServerSubTick.store(false, std::memory_order_release);
     clearCameraOverride();
 
     {
         std::lock_guard lock(mLifecycleMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
+            mHookOwner->createPacketHook.reset();
+            mHookOwner->serverSubTickHook.reset();
             mHookOwner->mscTickHook.reset();
             mHookOwner->packetHook.reset();
             mHookOwner->levelTickHook.reset();
@@ -452,7 +747,10 @@ void AndroidGameRuntime::shutdown() {
         mLevelTickHooked.store(false, std::memory_order_release);
         mPacketHooked.store(false, std::memory_order_release);
         mMscTickHooked.store(false, std::memory_order_release);
+        mServerSubTickHooked.store(false, std::memory_order_release);
+        mCreatePacketHooked.store(false, std::memory_order_release);
         mHasWorldLaunchHooks.store(false, std::memory_order_release);
+        mHasPacketReplayHooks.store(false, std::memory_order_release);
     }
 
     // Drain active detours after unhooking and before clearing anchors or callbacks.
@@ -470,13 +768,24 @@ void AndroidGameRuntime::shutdown() {
     }
 
     {
+        std::lock_guard plock(mPacketRecordCallbackMutex);
+        mPacketRecordCallback = {};
+    }
+
+    clearCapturedNetworkState();
+
+    {
         std::lock_guard lock(mLifecycleMutex);
         if (mStopping.load(std::memory_order_acquire)) {
             mOrigUpdate.store(nullptr, std::memory_order_release);
             mOrigLevelTick.store(nullptr, std::memory_order_release);
+            mOrigServerLevelSubTick.store(nullptr, std::memory_order_release);
             mOrigLoopbackSend.store(nullptr, std::memory_order_release);
             mOrigMscTick.store(nullptr, std::memory_order_release);
+            mOrigCreatePacket.store(nullptr, std::memory_order_release);
             mMcDeleteFn.store(nullptr, std::memory_order_release);
+            mInjectingPacket.store(nullptr, std::memory_order_release);
+            mGameThreadId.store(std::thread::id{}, std::memory_order_release);
             mInWorld.store(false, std::memory_order_release);
             mInServer.store(false, std::memory_order_release);
             mIsLeaveGameDone.store(true, std::memory_order_release);
@@ -484,6 +793,7 @@ void AndroidGameRuntime::shutdown() {
             mClientInstance.store(nullptr, std::memory_order_release);
             mScreenModel.store(nullptr, std::memory_order_release);
             mPacketsSinceTick.store(0u, std::memory_order_release);
+            mInjectReadFailCount.store(0u, std::memory_order_release);
             mCiSceneStackOff = -1;
             mAnchors         = AndroidGameAnchors{};
             mDetourAnchors   = AndroidGameAnchors{};
@@ -521,6 +831,38 @@ void AndroidGameRuntime::setTickCallback(TickCallback cb) {
     mTickCallback = std::move(cb);
 }
 
+void AndroidGameRuntime::setPacketRecordCallback(PacketRecordCallback cb) {
+    std::lock_guard lock(mPacketRecordCallbackMutex);
+    mPacketRecordCallback = std::move(cb);
+}
+
+void AndroidGameRuntime::setRecordingPacketsActive(bool active) {
+    mRecordingPacketsActive.store(active, std::memory_order_release);
+}
+
+void AndroidGameRuntime::setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick) {
+    bool const wasActive = mReplayIsolationActive.load(std::memory_order_acquire);
+    if (!active) {
+        mReplayIsolationActive.store(false, std::memory_order_release);
+        mReplayWorldJoined.store(false, std::memory_order_release);
+        mSuppressServerSubTick.store(false, std::memory_order_release);
+        mSubChunkRequestCount.store(0u, std::memory_order_release);
+        mDroppedLocalFullChunkCount.store(0u, std::memory_order_release);
+        mLoggedFirstInjectFullChunk.store(false, std::memory_order_release);
+        mLoggedFirstInjectSubChunk.store(false, std::memory_order_release);
+        return;
+    }
+    if (!wasActive) {
+        mSubChunkRequestCount.store(0u, std::memory_order_release);
+        mDroppedLocalFullChunkCount.store(0u, std::memory_order_release);
+        mLoggedFirstInjectFullChunk.store(false, std::memory_order_release);
+        mLoggedFirstInjectSubChunk.store(false, std::memory_order_release);
+    }
+    mReplayWorldJoined.store(worldJoined, std::memory_order_release);
+    mSuppressServerSubTick.store(suppressServerSubTick, std::memory_order_release);
+    mReplayIsolationActive.store(true, std::memory_order_release);
+}
+
 AndroidRuntimeStatus AndroidGameRuntime::status() const {
     AndroidRuntimeStatus out;
     {
@@ -530,18 +872,20 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
         out.buildIdHex      = mAnchors.buildIdHex;
         out.anchorResolveMs = mAnchors.resolveMs;
     }
-    out.updateHooked     = mUpdateHooked.load(std::memory_order_acquire);
-    out.levelTickHooked  = mLevelTickHooked.load(std::memory_order_acquire);
-    out.packetHooked     = mPacketHooked.load(std::memory_order_acquire);
-    out.mscTickHooked    = mMscTickHooked.load(std::memory_order_acquire);
-    out.hasClient        = isSanePtr(mClientInstance.load(std::memory_order_acquire));
-    out.hasScreenModel   = isSanePtr(mScreenModel.load(std::memory_order_acquire));
-    out.worldLaunchReady = canLaunchReplayWorld();
-    out.inWorld          = mInWorld.load(std::memory_order_acquire);
-    out.topScreen        = currentTopScreen();
-    out.updateTicks      = mUpdateTicks.load(std::memory_order_relaxed);
-    out.levelTicks       = mLevelTicks.load(std::memory_order_relaxed);
-    out.observedPackets  = mObservedPackets.load(std::memory_order_relaxed);
+    out.updateHooked        = mUpdateHooked.load(std::memory_order_acquire);
+    out.levelTickHooked     = mLevelTickHooked.load(std::memory_order_acquire);
+    out.packetHooked        = mPacketHooked.load(std::memory_order_acquire);
+    out.mscTickHooked       = mMscTickHooked.load(std::memory_order_acquire);
+    out.serverSubTickHooked = mServerSubTickHooked.load(std::memory_order_acquire);
+    out.createPacketHooked  = mCreatePacketHooked.load(std::memory_order_acquire);
+    out.hasClient           = isSanePtr(mClientInstance.load(std::memory_order_acquire));
+    out.hasScreenModel      = isSanePtr(mScreenModel.load(std::memory_order_acquire));
+    out.worldLaunchReady    = canLaunchReplayWorld();
+    out.inWorld             = mInWorld.load(std::memory_order_acquire);
+    out.topScreen           = currentTopScreen();
+    out.updateTicks         = mUpdateTicks.load(std::memory_order_relaxed);
+    out.levelTicks          = mLevelTicks.load(std::memory_order_relaxed);
+    out.observedPackets     = mObservedPackets.load(std::memory_order_relaxed);
     return out;
 }
 
@@ -559,6 +903,170 @@ bool AndroidGameRuntime::isInServer() const noexcept { return mInServer.load(std
 
 bool AndroidGameRuntime::isLeaveGameDone() const noexcept {
     return mIsLeaveGameDone.load(std::memory_order_acquire);
+}
+
+bool AndroidGameRuntime::isPacketCaptureReady() const noexcept {
+    return mHasPacketReplayHooks.load(std::memory_order_acquire)
+        && mCreatePacketHooked.load(std::memory_order_acquire);
+}
+
+bool AndroidGameRuntime::isPacketReplayReady() const noexcept {
+    return isPacketCaptureReady()
+        && isSanePtr(mClientNetworkHandler.load(std::memory_order_acquire))
+        && mHasServerNetId.load(std::memory_order_acquire);
+}
+
+void AndroidGameRuntime::enqueueGameThreadCallback(std::function<void()> fn) {
+    if (!fn) {
+        return;
+    }
+    enqueueGameTask([cb = std::move(fn)](void*) mutable {
+        if (cb) {
+            cb();
+        }
+    });
+}
+
+bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string_view payload) {
+    if (mStopping.load(std::memory_order_acquire) || !isPacketReplayReady()) {
+        return false;
+    }
+
+    auto origCreatePacket = reinterpret_cast<CreatePacketFn>(mOrigCreatePacket.load(std::memory_order_acquire));
+    if (!origCreatePacket) {
+        return false;
+    }
+
+    void*                                        clientNetHandler = nullptr;
+    std::array<uint8_t, kNetworkIdentifierBytes> netIdBuf{};
+    {
+        std::lock_guard lock(mNetCaptureMutex);
+        if (!mHasServerNetId.load(std::memory_order_acquire)) {
+            return false;
+        }
+        clientNetHandler = mClientNetworkHandler.load(std::memory_order_acquire);
+        if (!isSanePtr(clientNetHandler)) {
+            return false;
+        }
+        netIdBuf = mCapturedServerNetId;
+    }
+
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (a.packetHandlerOff < 0 || a.packetReadSlot < 0 || a.dispatcherHandleSlot < 0
+        || !isSaneAddr(a.vtableReadOnlyBinaryStream)) {
+        return false;
+    }
+
+    ScopedMcSharedPtr pktGuard(origCreatePacket(static_cast<int>(packetId)));
+    void*             pkt = pktGuard.sp.ptr;
+    if (!isSanePtr(pkt)) {
+        return false;
+    }
+
+    void const* origHandler = readField<void const*>(pkt, a.packetHandlerOff);
+    if (!isSanePtr(origHandler)) {
+        return false;
+    }
+    if (readField<void const*>(origHandler, 0) == static_cast<void const*>(kProxyDispatcherVtable)) {
+        auto const* proxy = static_cast<ProxyDispatcher const*>(origHandler);
+        origHandler       = proxy->origHandler;
+        writeField<void const*>(pkt, a.packetHandlerOff, origHandler);
+        if (!isSanePtr(origHandler)) {
+            return false;
+        }
+    }
+
+    uintptr_t const pktVt = readField<uintptr_t>(pkt, 0);
+    if (!isSaneAddr(pktVt)) {
+        return false;
+    }
+    uintptr_t const readFnVa =
+        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(pktVt)), a.packetReadSlot * 8);
+    if (!isCodePtrInImage(readFnVa, a)) {
+        return false;
+    }
+
+    uintptr_t const handlerVt = readField<uintptr_t>(origHandler, 0);
+    if (!isSaneAddr(handlerVt)) {
+        return false;
+    }
+    uintptr_t const handleFnVa =
+        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(handlerVt)), a.dispatcherHandleSlot * 8);
+    if (!isCodePtrInImage(handleFnVa, a)) {
+        return false;
+    }
+
+    McReadOnlyBinaryStream robs{};
+    robs.vptr           = stripTag(a.vtableReadOnlyBinaryStream);
+    robs.mView          = payload.empty() ? std::string_view("", 0) : payload;
+    robs.mReadPointer   = 0;
+    robs.mHasOverflowed = false;
+
+    RawResult const res    = reinterpret_cast<PacketReadFn>(stripTag(readFnVa))(pkt, &robs);
+    bool const      readOk = ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed;
+    if (packetId == core::protocol::PacketIds::FullChunkData
+        && !mLoggedFirstInjectFullChunk.exchange(true, std::memory_order_acq_rel)) {
+        if (auto* host = ports::tryPlatformHost()) {
+            host->log(
+                ports::LogLevel::Info,
+                "AndroidGameRuntime: first inject FullChunkData id=" + std::to_string(packetId)
+                    + " payload=" + std::to_string(payload.size()) + " readOk=" + (readOk ? "true" : "false")
+                    + " readPtr=" + std::to_string(robs.mReadPointer)
+                    + " overflow=" + (robs.mHasOverflowed ? "true" : "false")
+            );
+        }
+    } else if (packetId == core::protocol::PacketIds::SubChunkPacket
+               && !mLoggedFirstInjectSubChunk.exchange(true, std::memory_order_acq_rel)) {
+        if (auto* host = ports::tryPlatformHost()) {
+            host->log(
+                ports::LogLevel::Info,
+                "AndroidGameRuntime: first inject SubChunkPacket id=" + std::to_string(packetId)
+                    + " payload=" + std::to_string(payload.size()) + " readOk=" + (readOk ? "true" : "false")
+                    + " readPtr=" + std::to_string(robs.mReadPointer)
+                    + " overflow=" + (robs.mHasOverflowed ? "true" : "false")
+            );
+        }
+    }
+    if (!readOk) {
+        uint64_t const failCount = mInjectReadFailCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (failCount <= 8u || (failCount % 100u) == 0u) {
+            if (auto* host = ports::tryPlatformHost()) {
+                host->log(
+                    ports::LogLevel::Warn,
+                    "AndroidGameRuntime: injectPacket read failed id=" + std::to_string(packetId)
+                        + " bytes=" + std::to_string(payload.size())
+                        + " overflow=" + (robs.mHasOverflowed ? "true" : "false")
+                        + " count=" + std::to_string(failCount)
+                );
+            }
+        }
+        return false;
+    }
+
+    ScopedAtomicPtr injectingGuard(mInjectingPacket, pkt);
+    reinterpret_cast<DispatcherHandleFn>(stripTag(handleFnVa))(
+        origHandler,
+        netIdBuf.data(),
+        clientNetHandler,
+        &pktGuard.sp
+    );
+    return true;
+}
+
+bool AndroidGameRuntime::injectPacket(uint16_t packetId, std::string_view payload) {
+    if (mStopping.load(std::memory_order_acquire) || !isPacketReplayReady()) {
+        return false;
+    }
+    if (std::this_thread::get_id() == mGameThreadId.load(std::memory_order_acquire)) {
+        return injectPacketOnGameThread(packetId, payload);
+    }
+    if (!mUpdateHooked.load(std::memory_order_acquire)) {
+        return false;
+    }
+    enqueueGameTask([this, packetId, copy = std::string(payload)](void*) {
+        (void)injectPacketOnGameThread(packetId, copy);
+    });
+    return true;
 }
 
 std::filesystem::path AndroidGameRuntime::worldsRootPath() const {
@@ -707,6 +1215,7 @@ void AndroidGameRuntime::launchReplayWorldAsync(
 }
 
 void AndroidGameRuntime::requestLeaveGameAsync() {
+    clearCapturedNetworkState();
     if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
         return;
     }
@@ -1030,6 +1539,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     if (isSanePtr(ci)) {
         mClientInstance.store(ci, std::memory_order_release);
     }
+    mGameThreadId.store(std::this_thread::get_id(), std::memory_order_release);
 
     auto orig = reinterpret_cast<CiUpdateFn>(mOrigUpdate.load(std::memory_order_acquire));
     bool ret  = orig ? orig(ci, a, b) : false;
@@ -1043,6 +1553,9 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
 
     AndroidGameAnchors const& anchors = mDetourAnchors;
 
+    bool const prevInWorld  = mInWorld.load(std::memory_order_relaxed);
+    bool const prevInServer = mInServer.load(std::memory_order_relaxed);
+
     bool inGame = false;
     if (isCodePtrInImage(anchors.ciIsInGameVa, anchors)) {
         inGame = reinterpret_cast<CiBoolFn>(stripTag(anchors.ciIsInGameVa))(ci);
@@ -1051,8 +1564,13 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
     mInWorld.store(inGame, std::memory_order_release);
 
-    void* mg = getMinecraftGamePtr(ci, anchors);
-    mInServer.store(isAnyServerActive(mg, anchors), std::memory_order_release);
+    void*      mg       = getMinecraftGamePtr(ci, anchors);
+    bool const inServer = isAnyServerActive(mg, anchors);
+    mInServer.store(inServer, std::memory_order_release);
+
+    if ((prevInWorld || prevInServer) && !inGame && !inServer) {
+        clearCapturedNetworkState();
+    }
 
     if (isCodePtrInImage(anchors.ciIsLeaveGameDoneVa, anchors)) {
         bool const leaveDone = reinterpret_cast<CiBoolFn>(stripTag(anchors.ciIsLeaveGameDoneVa))(ci);
@@ -1154,12 +1672,50 @@ void AndroidGameRuntime::onLevelTick(void* level) {
     }
 }
 
+void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire)
+        && mReplayIsolationActive.load(std::memory_order_acquire)
+        && mSuppressServerSubTick.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    auto orig = reinterpret_cast<ServerLevelSubTickFn>(mOrigServerLevelSubTick.load(std::memory_order_acquire));
+    if (orig) {
+        orig(serverLevel);
+    }
+}
+
 void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
-    if (!mStopping.load(std::memory_order_relaxed)) {
+    if (!mStopping.load(std::memory_order_acquire)) {
         mObservedPackets.fetch_add(1u, std::memory_order_relaxed);
         mPacketsSinceTick.fetch_add(1u, std::memory_order_relaxed);
+
+        if (mReplayIsolationActive.load(std::memory_order_acquire) && isSanePtr(packet)) {
+            int const rawPacketId = getPacketId(packet, mDetourAnchors);
+            if (rawPacketId >= 0 && rawPacketId <= 0xFFFF) {
+                auto const packetId = static_cast<uint16_t>(rawPacketId);
+                if (packetId == core::protocol::PacketIds::SubChunkRequestPacket) {
+                    uint64_t const n = mSubChunkRequestCount.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                    if (n <= 5u || (n % 25u) == 0u) {
+                        if (auto* host = ports::tryPlatformHost()) {
+                            host->log(
+                                ports::LogLevel::Info,
+                                "AndroidGameRuntime: intercepted SubChunkRequestPacket #" + std::to_string(n)
+                                    + " during replay"
+                            );
+                        }
+                    }
+                    return;
+                }
+                if (core::protocol::shouldDropClientToServerPacketDuringReplay(packetId)) {
+                    return;
+                }
+            }
+        }
     }
 
     auto orig = reinterpret_cast<LoopbackSendFn>(mOrigLoopbackSend.load(std::memory_order_acquire));
@@ -1183,6 +1739,189 @@ uint32_t AndroidGameRuntime::onMinecraftScreenControllerTick(void* controller) {
 
     auto orig = reinterpret_cast<MscTickFn>(mOrigMscTick.load(std::memory_order_acquire));
     return orig ? orig(controller) : 0u;
+}
+
+void const* AndroidGameRuntime::getOrCreateProxyDispatcher(void const* origHandler) {
+    if (!mProxyRegistry || !isSanePtr(origHandler)) {
+        return nullptr;
+    }
+
+    {
+        std::shared_lock readLock(mProxyRegistry->mutex);
+        auto const       it = mProxyRegistry->byOriginal.find(origHandler);
+        if (it != mProxyRegistry->byOriginal.end()) {
+            return it->second;
+        }
+    }
+
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (a.packetHandlerOff < 0 || a.dispatcherHandleSlot < 0) {
+        return nullptr;
+    }
+    uintptr_t const vt = readField<uintptr_t>(origHandler, 0);
+    if (!isSaneAddr(vt)) {
+        return nullptr;
+    }
+    uintptr_t const handleFnVa =
+        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(vt)), a.dispatcherHandleSlot * 8);
+    if (!isCodePtrInImage(handleFnVa, a)) {
+        return nullptr;
+    }
+
+    std::unique_lock writeLock(mProxyRegistry->mutex);
+    auto const       it = mProxyRegistry->byOriginal.find(origHandler);
+    if (it != mProxyRegistry->byOriginal.end()) {
+        return it->second;
+    }
+
+    ProxyDispatcher& created = mProxyRegistry->storage.emplace_back(ProxyDispatcher{
+        kProxyDispatcherVtable,
+        origHandler,
+        reinterpret_cast<DispatcherHandleFn>(stripTag(handleFnVa)),
+        a.packetHandlerOff,
+    });
+    mProxyRegistry->byOriginal.emplace(origHandler, &created);
+    return &created;
+}
+
+void AndroidGameRuntime::clearCapturedNetworkState() {
+    std::lock_guard lock(mNetCaptureMutex);
+    mHasServerNetId.store(false, std::memory_order_release);
+    mClientNetworkHandler.store(nullptr, std::memory_order_release);
+    mCapturedServerNetId.fill(0);
+}
+
+AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::onCreatePacket(int packetId) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    auto orig = reinterpret_cast<CreatePacketFn>(mOrigCreatePacket.load(std::memory_order_acquire));
+    if (!orig) {
+        return {};
+    }
+
+    RawSharedPtr sp = orig(packetId);
+    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(sp.ptr)) {
+        return sp;
+    }
+
+    int32_t const handlerOff = mDetourAnchors.packetHandlerOff;
+    if (handlerOff < 0) {
+        return sp;
+    }
+
+    void const* origHandler = readField<void const*>(sp.ptr, handlerOff);
+    if (!isSanePtr(origHandler)) {
+        return sp;
+    }
+    if (readField<void const*>(origHandler, 0) == static_cast<void const*>(kProxyDispatcherVtable)) {
+        return sp;
+    }
+
+    void const* proxy = getOrCreateProxyDispatcher(origHandler);
+    if (proxy != nullptr) {
+        writeField<void const*>(sp.ptr, handlerOff, proxy);
+    }
+    return sp;
+}
+
+void AndroidGameRuntime::onProxyHandle(
+    void const*   dispatcher,
+    void const*   netId,
+    void*         callback,
+    RawSharedPtr* pktSp
+) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!isSanePtr(dispatcher)) {
+        return;
+    }
+    auto const* self = static_cast<ProxyDispatcher const*>(dispatcher);
+    void*       pkt  = (isSanePtr(pktSp) && isSanePtr(pktSp->ptr)) ? pktSp->ptr : nullptr;
+
+    // Always restore the original handler first so downstream code observes the real singleton.
+    if (pkt != nullptr && self->handlerOff >= 0) {
+        writeField<void const*>(pkt, self->handlerOff, self->origHandler);
+    }
+
+    auto forward = [&]() {
+        if (self->origHandleFn != nullptr) {
+            self->origHandleFn(self->origHandler, netId, callback, pktSp);
+        }
+    };
+
+    if (mStopping.load(std::memory_order_acquire) || pkt == nullptr || !isSanePtr(callback)) {
+        forward();
+        return;
+    }
+
+    AndroidGameAnchors const& a               = mDetourAnchors;
+    uintptr_t const           cbVtable        = readField<uintptr_t>(callback, 0);
+    bool const                isClientHandler = (a.vtableClientNetworkHandler != 0)
+        && (stripTag(cbVtable) == stripTag(a.vtableClientNetworkHandler));
+    if (!isClientHandler) {
+        forward();
+        return;
+    }
+
+    if (isSanePtr(netId)
+        && (mClientNetworkHandler.load(std::memory_order_acquire) != callback
+            || !mHasServerNetId.load(std::memory_order_acquire))) {
+        std::lock_guard lock(mNetCaptureMutex);
+        std::memcpy(mCapturedServerNetId.data(), netId, kNetworkIdentifierBytes);
+        mClientNetworkHandler.store(callback, std::memory_order_release);
+        mHasServerNetId.store(true, std::memory_order_release);
+    }
+
+    bool const isInjected = (pkt == mInjectingPacket.load(std::memory_order_acquire));
+    bool const isolating  = mReplayIsolationActive.load(std::memory_order_acquire);
+    bool const recording  = mRecordingPacketsActive.load(std::memory_order_acquire);
+
+    if (!isInjected && (isolating || recording)) {
+        int const rawPacketId = getPacketId(pkt, a);
+        if (rawPacketId >= 0 && rawPacketId <= 0xFFFF) {
+            auto const packetId = static_cast<uint16_t>(rawPacketId);
+
+            if (isolating) {
+                if (packetId == core::protocol::PacketIds::MovePlayer) {
+                    if (mReplayWorldJoined.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                } else if (core::protocol::shouldDropNativeServerPacketDuringReplay(packetId)) {
+                    if (packetId == core::protocol::PacketIds::FullChunkData) {
+                        uint64_t const n =
+                            mDroppedLocalFullChunkCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                        if (n <= 3u) {
+                            if (auto* host = ports::tryPlatformHost()) {
+                                host->log(
+                                    ports::LogLevel::Info,
+                                    "AndroidGameRuntime: dropped local server FullChunkData #" + std::to_string(n)
+                                        + " during replay"
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+
+            if (recording) {
+                auto const semantics = packet::describePacketLifecycle(packetId);
+                if (semantics.lifecycle != packet::PacketLifecycle::Ignore) {
+                    PacketRecordCallback cb;
+                    {
+                        std::lock_guard lock(mPacketRecordCallbackMutex);
+                        cb = mPacketRecordCallback;
+                    }
+                    if (cb) {
+                        std::string payload = serializePacket(pkt, a, mMcDeleteFn.load(std::memory_order_acquire));
+                        cb(packetId, std::move(payload));
+                    }
+                }
+            }
+        }
+    }
+
+    forward();
 }
 
 } // namespace playback::platform::android

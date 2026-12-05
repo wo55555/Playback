@@ -1,11 +1,16 @@
 #pragma once
 
+#include "playback/core/format/PlaybackArchiveReader.h"
+#include "playback/core/format/PlaybackArchiveWriter.h"
 #include "playback/platform/android/runtime/AndroidReplayStore.h"
 #include "playback/ports/IReplaySession.h"
+#include "playback/ports/ZipArchive.h"
 #include "playback/state/EditorState.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -13,6 +18,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace playback::platform::android {
@@ -48,6 +56,15 @@ struct AndroidGameBridge {
                                                                                     launchReplayWorldAsync;
     std::function<void()>                                                           requestLeaveGameAsync;
     std::function<void(std::string levelId, std::filesystem::path worldsRoot)>      deleteWorldAsync;
+    ports::IZipArchive*                                                             zipArchive{nullptr};
+    std::function<void(std::function<void(uint16_t, std::string)>)>                 setPacketRecordCallback;
+    std::function<void(bool)>                                                       setRecordingPacketsActive;
+    std::function<void(bool active, bool worldJoined, bool suppressServerSubTick)>  setReplayIsolation;
+    std::function<bool()>                                                           isPacketCaptureReady;
+    std::function<bool()>                                                           isPacketReplayReady;
+    std::function<void(std::function<void()>)>                                      enqueueGameThreadCallback;
+    std::function<bool(uint16_t, std::string_view)>                                 injectPacketOnGameThread;
+    std::function<uint64_t()>                                                       subChunkRequestCount;
 };
 
 // Android implementation of ports::IReplaySession consumed by shared state::EditorController.
@@ -144,12 +161,64 @@ private:
         DeletingWorld,
     };
 
+    struct PassiveWorldCache {
+        static constexpr size_t kMaxConfigPackets = 512;
+        static constexpr size_t kMaxFullChunks    = 2048;
+        static constexpr size_t kMaxSubChunks     = 2048;
+        static constexpr size_t kMaxTotalBytes    = 24u * 1024u * 1024u;
+
+        std::vector<core::format::SerializedPacket>  configPackets;
+        std::unordered_map<uint16_t, size_t>         configPacketIndices;
+        std::deque<std::pair<uint64_t, std::string>> fullChunks;
+        std::unordered_set<uint64_t>                 fullChunkHashes;
+        size_t                                       fullChunkBytes{0};
+        std::deque<std::pair<uint64_t, std::string>> subChunks;
+        std::unordered_set<uint64_t>                 subChunkHashes;
+        size_t                                       subChunkBytes{0};
+        std::optional<std::string>                   latestSetTimePayload;
+
+        void clear() {
+            configPackets.clear();
+            configPacketIndices.clear();
+            fullChunks.clear();
+            fullChunkHashes.clear();
+            fullChunkBytes = 0;
+            subChunks.clear();
+            subChunkHashes.clear();
+            subChunkBytes = 0;
+            latestSetTimePayload.reset();
+        }
+
+        [[nodiscard]] bool empty() const noexcept {
+            return configPackets.empty() && fullChunks.empty() && subChunks.empty()
+                && !latestSetTimePayload.has_value();
+        }
+
+        [[nodiscard]] size_t totalChunkBytes() const noexcept { return fullChunkBytes + subChunkBytes; }
+    };
+
+    struct QueuedReplayPacket {
+        uint16_t    packetId{0};
+        std::string payload;
+        bool        isInitialSnapshot{false};
+    };
+
     [[nodiscard]] std::filesystem::path replaysDir() const;
     [[nodiscard]] std::string           runtimeGameVersionLocked() const;
     [[nodiscard]] int                   runtimeProtocolVersionLocked() const;
+    void                                onObservedPacket(uint16_t packetId, std::string payload);
+    void                                clearPassiveWorldCache();
     void                                clearReplayDataLocked();
+    void                                resetSubChunkWaveStateLocked(uint64_t currentReqCount);
     void                                seedFreeCameraFromReplayLocked();
     void                                sweepOrphanWorldsIfIdle(AndroidGameBridge const& bridge);
+    void                                applyArchiveSnapshotContextLocked(core::format::PlaybackSnapshotContext const& ctx);
+    void                                applyArchiveTickPoseLocked(core::format::ReplayTickBatch const& batch);
+    void                                enqueueFilteredReplayPacketsLocked(
+        std::vector<core::format::ReplayPacketEvent> const& events,
+        bool                                                isInitialSnapshot,
+        bool                                                prioritizeChunks
+    );
 
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleReplayPoseLocked(double tick, std::string_view subject) const;
@@ -172,6 +241,7 @@ private:
     std::atomic<int>   mCurrentTickAtomic{0};
     std::atomic<float> mPreviewPartialTick{0.0f};
     std::atomic<float> mClipSpeedScale{1.0f};
+    std::atomic<bool>  mSeekPending{false};
 
     std::atomic<bool> mFollowingRecordedPlayer{false};
     std::atomic<bool> mFollowThirdPerson{false};
@@ -203,6 +273,39 @@ private:
     std::string                        mRecordedWorldName;
     std::string                        mRecordedGameVersion;
     int                                mRecordedProtocolVersion{0};
+
+    // Guarded exclusively by mRecordMutex (never nested with mMutex).
+    mutable std::mutex                   mRecordMutex;
+    PassiveWorldCache                    mPassiveCache;
+    std::atomic<bool>                    mPassiveCacheNonEmpty{false};
+    core::format::PlaybackArchiveWriter  mArchiveWriter;
+    bool                                 mArchiveWriterActive{false};
+    std::string                          mArchiveRecordingDisplayName;
+    std::atomic<bool>                    mPacketCaptureEnabled{false};
+
+    // Real .playback archive replay state (guarded by mMutex).
+    bool                                               mUseRealPacketReplay{false};
+    std::atomic<bool>                                  mUseRealPacketReplayAtomic{false};
+    std::unique_ptr<core::format::PlaybackArchiveReader> mArchiveReader;
+    std::deque<QueuedReplayPacket>                     mPendingInjectQueue;
+    std::vector<std::string>                           mSnapshotSubChunks;
+    std::deque<std::string>                            mPendingSubChunkQueue;
+    uint64_t                                           mLastSeenSubChunkReqCount{0};
+    int                                                mSubChunkWavesDispatched{0};
+    float                                              mSubChunkWaveCooldownSec{0.0f};
+    bool                                               mSnapshotLevelChunksDone{false};
+    float                                              mFallbackSubChunkTimerSec{0.0f};
+    bool                                               mInitialSnapshotQueued{false};
+    bool                                               mInitialSnapshotDoneLogged{false};
+    size_t                                             mInitialSnapshotRemaining{0};
+    std::atomic<int>                                   mInjectBatchesInFlight{0};
+    std::atomic<uint64_t>                              mInjectedOkCount{0};
+    std::atomic<uint64_t>                              mInjectedFailCount{0};
+    bool                                               mHasArchiveInitialCamera{false};
+    keyframe::CameraRenderState                        mArchiveInitialCamera{};
+    bool                                               mHasArchivePose{false};
+    keyframe::CameraRenderState                        mLatestArchivePose{};
+    std::unordered_map<int64_t, keyframe::CameraRenderState> mArchiveEntityPoses;
 
     bool        mOrphanSweepDone{false};
     std::string mLaunchedReplayWorldId;

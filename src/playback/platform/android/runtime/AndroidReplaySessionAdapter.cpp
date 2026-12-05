@@ -1,17 +1,22 @@
 #include "playback/platform/android/runtime/AndroidReplaySessionAdapter.h"
 
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/ui/TouchJoystickModel.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/runtime/AndroidReplayWorld.h"
 #include "playback/platform/common/StbImageCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/EditorLayoutStore.h"
 #include "playback/utils/PathUtils.h"
 
+#include <xxhash.h>
+
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -120,6 +125,81 @@ interpolateSamples(std::vector<AndroidRecordedSample> const& samples, double tic
     return std::nullopt;
 }
 
+constexpr size_t kMaxInjectPerFrame    = 96;
+constexpr int    kMaxInjectInFlight    = 2;
+constexpr int    kMaxTickStepsPerFrame = 16;
+
+[[nodiscard]] bool shouldInjectReplayPacket(uint16_t id, bool isSnapshot) noexcept {
+    using namespace core::protocol::PacketIds;
+    switch (id) {
+    case Disconnect:
+    case ResourcePacksInfo:
+    case ResourcePackStack:
+    case StartGame:
+    case ChangeDimension:
+    case ShowCredits:
+    case Transfer:
+    case ShowStoreOffer:
+    case ServerSettingsResponse:
+    case ShowProfile:
+    case CorrectPlayerMovePredictionPacket:
+    case ClientboundDataDrivenUIShowScreen:
+    case ClientboundDataDrivenUICloseScreen:
+        return false;
+    case MovePlayer:
+        return !isSnapshot;
+    default:
+        return true;
+    }
+}
+
+[[nodiscard]] bool isChunkPacketId(uint16_t id) noexcept {
+    using namespace core::protocol::PacketIds;
+    return id == FullChunkData || id == SubChunkPacket;
+}
+
+[[nodiscard]] std::filesystem::path
+makeUniquePlaybackPath(std::filesystem::path const& dir, std::string const& baseName) {
+    std::string const safeBase = baseName.empty() ? makeRecordingName() : baseName;
+    std::error_code   ec;
+    auto              candidate = dir / core::util::utf8ToPath(safeBase + ".playback");
+    if (!std::filesystem::exists(candidate, ec)) {
+        return candidate;
+    }
+    for (int suffix = 2; suffix < 1000; ++suffix) {
+        candidate = dir / core::util::utf8ToPath(safeBase + " (" + std::to_string(suffix) + ").playback");
+        ec.clear();
+        if (!std::filesystem::exists(candidate, ec)) {
+            return candidate;
+        }
+    }
+    return dir / core::util::utf8ToPath(safeBase + ".playback");
+}
+
+void computeSafeSpawnAndInitialCamera(
+    core::format::PlaybackSnapshotContext const& ctx,
+    int32_t&                                     outSpawnX,
+    int32_t&                                     outSpawnY,
+    int32_t&                                     outSpawnZ,
+    keyframe::CameraRenderState&                 outCamera
+) noexcept {
+    bool const finiteCoords = std::isfinite(ctx.x) && std::isfinite(ctx.y) && std::isfinite(ctx.z);
+    bool const nonZero =
+        finiteCoords && (std::abs(ctx.x) > 1e-3f || std::abs(ctx.y) > 1e-3f || std::abs(ctx.z) > 1e-3f);
+    float const baseX = nonZero ? ctx.x : 0.0f;
+    float const baseY = nonZero ? std::clamp(ctx.y, -58.0f, 300.0f) : 80.0f;
+    float const baseZ = nonZero ? ctx.z : 0.0f;
+
+    outSpawnX = static_cast<int32_t>(std::llround(baseX));
+    outSpawnY = static_cast<int32_t>(std::llround(baseY));
+    outSpawnZ = static_cast<int32_t>(std::llround(baseZ));
+
+    float const yaw   = std::isfinite(ctx.yaw) ? ctx.yaw : 0.0f;
+    float const pitch = std::clamp(std::isfinite(ctx.pitch) ? ctx.pitch : 0.0f, -89.9f, 89.9f);
+    float const fov   = (std::isfinite(ctx.fov) && ctx.fov > 10.0f) ? ctx.fov : 70.0f;
+    outCamera         = keyframe::CameraRenderState{baseX, baseY + 1.62f, baseZ, yaw, pitch, 0.0f, fov};
+}
+
 } // namespace
 
 AndroidReplaySessionAdapter::AndroidReplaySessionAdapter()
@@ -138,7 +218,171 @@ void AndroidReplaySessionAdapter::initialize(AndroidGameBridge bridge) {
         mOrphanSweepDone = false;
         bridgeCopy       = mBridge;
     }
+
+    if (bridgeCopy.setPacketRecordCallback) {
+        auto alive = mAlive;
+        bridgeCopy.setPacketRecordCallback([this, alive = std::move(alive)](uint16_t packetId, std::string payload) {
+            if (!alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            onObservedPacket(packetId, std::move(payload));
+        });
+    }
+
+    bool const captureReady = bridgeCopy.isPacketCaptureReady && bridgeCopy.isPacketCaptureReady();
+    bool const inWorld      = bridgeCopy.isInWorld && bridgeCopy.isInWorld();
+    bool const inServer     = bridgeCopy.isInServer && bridgeCopy.isInServer();
+    if (captureReady && (inWorld || inServer) && bridgeCopy.setRecordingPacketsActive) {
+        bridgeCopy.setRecordingPacketsActive(true);
+        mPacketCaptureEnabled.store(true, std::memory_order_release);
+    }
+
     sweepOrphanWorldsIfIdle(bridgeCopy);
+}
+
+void AndroidReplaySessionAdapter::clearPassiveWorldCache() {
+    if (!mPassiveCacheNonEmpty.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard lock(mRecordMutex);
+    mPassiveCache.clear();
+    mPassiveCacheNonEmpty.store(false, std::memory_order_release);
+}
+
+void AndroidReplaySessionAdapter::onObservedPacket(uint16_t packetId, std::string payload) {
+    bool const recording = mRecording.load(std::memory_order_acquire);
+    if (!recording) {
+        if (isActive()) {
+            return;
+        }
+        bool const isFullChunk = (packetId == core::protocol::PacketIds::FullChunkData);
+        bool const isSubChunk  = (packetId == core::protocol::PacketIds::SubChunkPacket);
+        bool const isSetTime   = (packetId == core::protocol::PacketIds::SetTime);
+        auto const semantics   = packet::describePacketLifecycle(packetId);
+        bool const isConfig    = semantics.isConfiguration();
+        if (!isFullChunk && !isSubChunk && !isSetTime && !isConfig) {
+            return;
+        }
+
+        std::lock_guard lock(mRecordMutex);
+        if (mArchiveWriterActive || isActive()) {
+            return;
+        }
+
+        if (isSetTime) {
+            mPassiveCache.latestSetTimePayload = std::move(payload);
+            mPassiveCacheNonEmpty.store(true, std::memory_order_release);
+            return;
+        }
+
+        if (isConfig) {
+            if (semantics.startsConfigurationEpoch) {
+                mPassiveCache.clear();
+            }
+            if (semantics.supersedes) {
+                uint16_t const supersededId = *semantics.supersedes;
+                std::erase_if(mPassiveCache.configPackets, [supersededId](core::format::SerializedPacket const& entry) {
+                    return entry.packetId == supersededId;
+                });
+                mPassiveCache.configPacketIndices.clear();
+                for (size_t idx = 0; idx < mPassiveCache.configPackets.size(); ++idx) {
+                    mPassiveCache.configPacketIndices.insert_or_assign(mPassiveCache.configPackets[idx].packetId, idx);
+                }
+            }
+
+            if (auto const existing = mPassiveCache.configPacketIndices.find(packetId);
+                existing != mPassiveCache.configPacketIndices.end()) {
+                auto& cached = mPassiveCache.configPackets[existing->second];
+                if (cached.payload != payload) {
+                    if (semantics.keepsSequence()) {
+                        if (mPassiveCache.configPackets.size() < PassiveWorldCache::kMaxConfigPackets) {
+                            mPassiveCache.configPacketIndices.insert_or_assign(
+                                packetId,
+                                mPassiveCache.configPackets.size()
+                            );
+                            mPassiveCache.configPackets.push_back(
+                                core::format::SerializedPacket{packetId, std::move(payload)}
+                            );
+                        }
+                    } else {
+                        cached.payload = std::move(payload);
+                    }
+                }
+            } else if (mPassiveCache.configPackets.size() < PassiveWorldCache::kMaxConfigPackets) {
+                mPassiveCache.configPacketIndices.emplace(packetId, mPassiveCache.configPackets.size());
+                mPassiveCache.configPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
+            }
+            mPassiveCacheNonEmpty.store(!mPassiveCache.empty(), std::memory_order_release);
+            return;
+        }
+
+        if (payload.size() > PassiveWorldCache::kMaxTotalBytes) {
+            return;
+        }
+        uint64_t const hash = XXH3_64bits(payload.data(), payload.size());
+        if (isFullChunk) {
+            if (mPassiveCache.fullChunkHashes.contains(hash)) {
+                return;
+            }
+            while (mPassiveCache.fullChunks.size() >= PassiveWorldCache::kMaxFullChunks
+                   || (!mPassiveCache.fullChunks.empty()
+                       && mPassiveCache.totalChunkBytes() + payload.size() > PassiveWorldCache::kMaxTotalBytes)) {
+                auto const& oldest = mPassiveCache.fullChunks.front();
+                mPassiveCache.fullChunkHashes.erase(oldest.first);
+                mPassiveCache.fullChunkBytes -= oldest.second.size();
+                mPassiveCache.fullChunks.pop_front();
+            }
+            while (!mPassiveCache.subChunks.empty()
+                   && mPassiveCache.totalChunkBytes() + payload.size() > PassiveWorldCache::kMaxTotalBytes) {
+                auto const& oldest = mPassiveCache.subChunks.front();
+                mPassiveCache.subChunkHashes.erase(oldest.first);
+                mPassiveCache.subChunkBytes -= oldest.second.size();
+                mPassiveCache.subChunks.pop_front();
+            }
+            mPassiveCache.fullChunkBytes += payload.size();
+            mPassiveCache.fullChunkHashes.insert(hash);
+            mPassiveCache.fullChunks.emplace_back(hash, std::move(payload));
+            mPassiveCacheNonEmpty.store(true, std::memory_order_release);
+            return;
+        }
+
+        if (isSubChunk) {
+            if (mPassiveCache.subChunkHashes.contains(hash)) {
+                return;
+            }
+            while (mPassiveCache.subChunks.size() >= PassiveWorldCache::kMaxSubChunks
+                   || (!mPassiveCache.subChunks.empty()
+                       && mPassiveCache.totalChunkBytes() + payload.size() > PassiveWorldCache::kMaxTotalBytes)) {
+                auto const& oldest = mPassiveCache.subChunks.front();
+                mPassiveCache.subChunkHashes.erase(oldest.first);
+                mPassiveCache.subChunkBytes -= oldest.second.size();
+                mPassiveCache.subChunks.pop_front();
+            }
+            while (!mPassiveCache.fullChunks.empty()
+                   && mPassiveCache.totalChunkBytes() + payload.size() > PassiveWorldCache::kMaxTotalBytes) {
+                auto const& oldest = mPassiveCache.fullChunks.front();
+                mPassiveCache.fullChunkHashes.erase(oldest.first);
+                mPassiveCache.fullChunkBytes -= oldest.second.size();
+                mPassiveCache.fullChunks.pop_front();
+            }
+            mPassiveCache.subChunkBytes += payload.size();
+            mPassiveCache.subChunkHashes.insert(hash);
+            mPassiveCache.subChunks.emplace_back(hash, std::move(payload));
+            mPassiveCacheNonEmpty.store(true, std::memory_order_release);
+        }
+        return;
+    }
+
+    if (mRecordingPaused.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::lock_guard lock(mRecordMutex);
+    if (!mArchiveWriterActive) {
+        return;
+    }
+    mArchiveWriter.recordPacket(packetId, std::move(payload));
+    mRecordedPacketCount.store(static_cast<uint64_t>(mArchiveWriter.recordedPacketCount()), std::memory_order_release);
 }
 
 std::filesystem::path AndroidReplaySessionAdapter::replaysDir() const { return utils::PathUtils::getReplaysDir(); }
@@ -170,14 +414,47 @@ void AndroidReplaySessionAdapter::clearReplayDataLocked() {
     mCurrentTickAtomic.store(0, std::memory_order_release);
     mPreviewPartialTick.store(0.0f, std::memory_order_release);
     mClipSpeedScale.store(1.0f, std::memory_order_release);
+    mSeekPending.store(false, std::memory_order_release);
     mFollowingRecordedPlayer.store(false, std::memory_order_release);
     mFollowThirdPerson.store(false, std::memory_order_release);
     mReplaySubjectChoice.clear();
     mHasAppliedCameraPose = false;
+
+    mUseRealPacketReplay = false;
+    mUseRealPacketReplayAtomic.store(false, std::memory_order_release);
+    if (mArchiveReader) {
+        mArchiveReader->close();
+        mArchiveReader.reset();
+    }
+    mPendingInjectQueue.clear();
+    mInitialSnapshotQueued     = false;
+    mInitialSnapshotDoneLogged = false;
+    mInitialSnapshotRemaining  = 0;
+    resetSubChunkWaveStateLocked(0);
+    mHasArchiveInitialCamera   = false;
+    mHasArchivePose            = false;
+    mArchiveEntityPoses.clear();
+}
+
+void AndroidReplaySessionAdapter::resetSubChunkWaveStateLocked(uint64_t currentReqCount) {
+    mSnapshotSubChunks.clear();
+    mPendingSubChunkQueue.clear();
+    mLastSeenSubChunkReqCount = currentReqCount;
+    mSubChunkWavesDispatched   = 0;
+    mSubChunkWaveCooldownSec  = 0.0f;
+    mSnapshotLevelChunksDone  = false;
+    mFallbackSubChunkTimerSec = 0.0f;
 }
 
 void AndroidReplaySessionAdapter::seedFreeCameraFromReplayLocked() {
-    if (mActiveReplay && !mActiveReplay->samples.empty()) {
+    if (mUseRealPacketReplay && mHasArchiveInitialCamera) {
+        mFreeX     = mArchiveInitialCamera.x;
+        mFreeY     = mArchiveInitialCamera.y;
+        mFreeZ     = mArchiveInitialCamera.z;
+        mFreeYaw   = mArchiveInitialCamera.yaw;
+        mFreePitch = std::clamp(mArchiveInitialCamera.pitch, -89.9f, 89.9f);
+        mFreeFov   = mArchiveInitialCamera.fov > 10.0f ? mArchiveInitialCamera.fov : 70.0f;
+    } else if (mActiveReplay && !mActiveReplay->samples.empty()) {
         auto const& s = mActiveReplay->samples.front();
         mFreeX        = s.x;
         mFreeY        = s.y;
@@ -195,6 +472,105 @@ void AndroidReplaySessionAdapter::seedFreeCameraFromReplayLocked() {
     }
     mLastAppliedCameraPose = {mFreeX, mFreeY, mFreeZ, mFreeYaw, mFreePitch, 0.0f, mFreeFov};
     mHasAppliedCameraPose  = true;
+}
+
+void AndroidReplaySessionAdapter::applyArchiveSnapshotContextLocked(core::format::PlaybackSnapshotContext const& ctx) {
+    bool const hasView = ctx.hasView && std::isfinite(ctx.viewX) && std::isfinite(ctx.viewY) && std::isfinite(ctx.viewZ);
+    bool const hasPos  = std::isfinite(ctx.x) && std::isfinite(ctx.y) && std::isfinite(ctx.z);
+    if (!hasView && !hasPos) {
+        return;
+    }
+    float const x     = hasView ? ctx.viewX : ctx.x;
+    float const y     = hasView ? ctx.viewY : (ctx.y + 1.62f);
+    float const z     = hasView ? ctx.viewZ : ctx.z;
+    float const yaw   = hasView ? (std::isfinite(ctx.viewYaw) ? ctx.viewYaw : 0.0f)
+                                : (std::isfinite(ctx.yaw) ? ctx.yaw : 0.0f);
+    float const pitch = std::clamp(
+        hasView ? (std::isfinite(ctx.viewPitch) ? ctx.viewPitch : 0.0f) : (std::isfinite(ctx.pitch) ? ctx.pitch : 0.0f),
+        -89.9f,
+        89.9f
+    );
+    float const fov    = (std::isfinite(ctx.fov) && ctx.fov > 10.0f) ? ctx.fov : 70.0f;
+    mLatestArchivePose = keyframe::CameraRenderState{x, y, z, yaw, pitch, 0.0f, fov};
+    mHasArchivePose    = true;
+}
+
+void AndroidReplaySessionAdapter::applyArchiveTickPoseLocked(core::format::ReplayTickBatch const& batch) {
+    if (batch.localCamera.has_value()) {
+        auto const& cam = *batch.localCamera;
+        if (cam.hasView && std::isfinite(cam.viewX) && std::isfinite(cam.viewY) && std::isfinite(cam.viewZ)) {
+            float const fov    = (std::isfinite(cam.fov) && cam.fov > 10.0f) ? cam.fov : 70.0f;
+            mLatestArchivePose = keyframe::CameraRenderState{
+                cam.viewX,
+                cam.viewY,
+                cam.viewZ,
+                std::isfinite(cam.viewYaw) ? cam.viewYaw : 0.0f,
+                std::clamp(std::isfinite(cam.viewPitch) ? cam.viewPitch : 0.0f, -89.9f, 89.9f),
+                0.0f,
+                fov,
+            };
+            mHasArchivePose = true;
+        }
+    }
+    for (auto const& move : batch.entityMoves) {
+        if (!std::isfinite(move.x) || !std::isfinite(move.y) || !std::isfinite(move.z)) {
+            continue;
+        }
+        float const eyeHeight = move.isPlayer ? 1.62f : 1.5f;
+        mArchiveEntityPoses.insert_or_assign(
+            move.actorUniqueId,
+            keyframe::CameraRenderState{
+                move.x,
+                move.y + eyeHeight,
+                move.z,
+                std::isfinite(move.yaw) ? move.yaw : 0.0f,
+                std::clamp(std::isfinite(move.pitch) ? move.pitch : 0.0f, -89.9f, 89.9f),
+                0.0f,
+                70.0f,
+            }
+        );
+    }
+}
+
+void AndroidReplaySessionAdapter::enqueueFilteredReplayPacketsLocked(
+    std::vector<core::format::ReplayPacketEvent> const& events,
+    bool                                                isInitialSnapshot,
+    bool                                                prioritizeChunks
+) {
+    auto enqueueOne = [&](core::format::ReplayPacketEvent const& evt) {
+        if (!shouldInjectReplayPacket(evt.packetId, evt.isSnapshot)) {
+            return;
+        }
+        if (prioritizeChunks && evt.packetId == core::protocol::PacketIds::SubChunkPacket) {
+            mSnapshotSubChunks.push_back(evt.payload);
+            return;
+        }
+        mPendingInjectQueue.push_back(QueuedReplayPacket{
+            .packetId          = evt.packetId,
+            .payload           = evt.payload,
+            .isInitialSnapshot = isInitialSnapshot,
+        });
+        if (isInitialSnapshot) {
+            ++mInitialSnapshotRemaining;
+        }
+    };
+
+    if (prioritizeChunks) {
+        for (auto const& evt : events) {
+            if (isChunkPacketId(evt.packetId)) {
+                enqueueOne(evt);
+            }
+        }
+        for (auto const& evt : events) {
+            if (!isChunkPacketId(evt.packetId)) {
+                enqueueOne(evt);
+            }
+        }
+    } else {
+        for (auto const& evt : events) {
+            enqueueOne(evt);
+        }
+    }
 }
 
 void AndroidReplaySessionAdapter::sweepOrphanWorldsIfIdle(AndroidGameBridge const& bridge) {
@@ -227,6 +603,21 @@ void AndroidReplaySessionAdapter::sweepOrphanWorldsIfIdle(AndroidGameBridge cons
 
 std::optional<keyframe::CameraRenderState>
 AndroidReplaySessionAdapter::sampleReplayPoseLocked(double tick, std::string_view subject) const {
+    if (mUseRealPacketReplay) {
+        if (subject.empty()) {
+            if (mHasArchivePose) {
+                return mLatestArchivePose;
+            }
+        } else {
+            int64_t actorId = 0;
+            auto const [ptr, ec] = std::from_chars(subject.data(), subject.data() + subject.size(), actorId);
+            if (ec == std::errc{} && ptr == subject.data() + subject.size()) {
+                if (auto const it = mArchiveEntityPoses.find(actorId); it != mArchiveEntityPoses.end()) {
+                    return it->second;
+                }
+            }
+        }
+    }
     if (!mActiveReplay) {
         return std::nullopt;
     }
@@ -318,9 +709,13 @@ void AndroidReplaySessionAdapter::exitLiveSession() { requestStop(); }
 
 bool AndroidReplaySessionAdapter::startRecording() {
     AndroidGameBridge bridgeCopy;
+    std::string       fallbackGameVer;
+    int               fallbackProtoVer = 0;
     {
         std::lock_guard lock(mMutex);
-        bridgeCopy = mBridge;
+        bridgeCopy       = mBridge;
+        fallbackGameVer  = runtimeGameVersionLocked();
+        fallbackProtoVer = runtimeProtocolVersionLocked();
     }
 
     AndroidGameBridge::LivePose            livePose;
@@ -328,46 +723,132 @@ bool AndroidReplaySessionAdapter::startRecording() {
     if (bridgeCopy.readLivePose) livePose = bridgeCopy.readLivePose();
     if (bridgeCopy.queryWorldEntities) liveEntities = bridgeCopy.queryWorldEntities();
 
-    std::lock_guard lock(mMutex);
-    mRecordedSamples.clear();
-    mRecordedEntities.clear();
-    mRecordedTicks.store(0, std::memory_order_release);
-    mRecordedPacketCount.store(0, std::memory_order_release);
-    mRecordedWorldName       = "Minecraft World";
-    mRecordedGameVersion     = runtimeGameVersionLocked();
-    mRecordedProtocolVersion = runtimeProtocolVersionLocked();
+    std::string const displayName = makeRecordingName();
+    std::string       gameVer     = ports::platformHost().currentGameVersion();
+    if (gameVer.empty()) {
+        gameVer = std::move(fallbackGameVer);
+    }
+    int protoVer = ports::platformHost().currentProtocolVersion();
+    if (protoVer <= 0) {
+        protoVer = fallbackProtoVer;
+    }
 
-    AndroidRecordedSample s0;
-    s0.tick  = 0;
-    s0.x     = livePose.valid ? livePose.x : 0.0f;
-    s0.y     = livePose.valid ? livePose.y : 72.0f;
-    s0.z     = livePose.valid ? livePose.z : 0.0f;
-    s0.yaw   = livePose.valid ? livePose.yaw : 0.0f;
-    s0.pitch = livePose.valid ? livePose.pitch : 0.0f;
-    s0.fov   = livePose.valid ? livePose.fov : 70.0f;
-    mRecordedSamples.push_back(s0);
+    {
+        std::lock_guard lock(mMutex);
+        mRecordedSamples.clear();
+        mRecordedEntities.clear();
+        mRecordedTicks.store(0, std::memory_order_release);
+        mRecordedPacketCount.store(0, std::memory_order_release);
+        mRecordedWorldName       = "Minecraft World";
+        mRecordedGameVersion     = gameVer;
+        mRecordedProtocolVersion = protoVer;
 
-    AndroidRecordedEntity recorder;
-    recorder.id         = "";
-    recorder.name       = "Recorder";
-    recorder.x          = s0.x;
-    recorder.y          = s0.y - 1.62f;
-    recorder.z          = s0.z;
-    recorder.isPlayer   = true;
-    recorder.isRecorder = true;
-    mRecordedEntities.push_back(std::move(recorder));
+        AndroidRecordedSample s0;
+        s0.tick  = 0;
+        s0.x     = livePose.valid ? livePose.x : 0.0f;
+        s0.y     = livePose.valid ? livePose.y : 72.0f;
+        s0.z     = livePose.valid ? livePose.z : 0.0f;
+        s0.yaw   = livePose.valid ? livePose.yaw : 0.0f;
+        s0.pitch = livePose.valid ? livePose.pitch : 0.0f;
+        s0.fov   = livePose.valid ? livePose.fov : 70.0f;
+        mRecordedSamples.push_back(s0);
 
-    for (auto const& ent : liveEntities) {
-        if (ent.recorder) continue;
-        AndroidRecordedEntity re;
-        re.id         = ent.choice;
-        re.name       = ent.label;
-        re.x          = ent.x;
-        re.y          = ent.y;
-        re.z          = ent.z;
-        re.isPlayer   = ent.player;
-        re.isRecorder = false;
-        mRecordedEntities.push_back(std::move(re));
+        AndroidRecordedEntity recorder;
+        recorder.id         = "";
+        recorder.name       = "Recorder";
+        recorder.x          = s0.x;
+        recorder.y          = s0.y - 1.62f;
+        recorder.z          = s0.z;
+        recorder.isPlayer   = true;
+        recorder.isRecorder = true;
+        mRecordedEntities.push_back(std::move(recorder));
+
+        for (auto const& ent : liveEntities) {
+            if (ent.recorder) continue;
+            AndroidRecordedEntity re;
+            re.id         = ent.choice;
+            re.name       = ent.label;
+            re.x          = ent.x;
+            re.y          = ent.y;
+            re.z          = ent.z;
+            re.isPlayer   = ent.player;
+            re.isRecorder = false;
+            mRecordedEntities.push_back(std::move(re));
+        }
+    }
+
+    bool const canArchiveRecord =
+        (bridgeCopy.zipArchive != nullptr) && bridgeCopy.isPacketCaptureReady && bridgeCopy.isPacketCaptureReady();
+    if (canArchiveRecord) {
+        core::format::PlaybackArchiveWriteOptions opts;
+        opts.displayName     = displayName;
+        opts.gameVersion     = gameVer;
+        opts.protocolVersion = static_cast<uint32_t>(std::max(0, protoVer));
+
+        core::format::PlaybackSnapshotContext initialCtx{};
+        initialCtx.dimensionId        = 0;
+        initialCtx.dimensionMinHeight = -64;
+        initialCtx.dimensionMaxHeight = 320;
+        initialCtx.dimensionName      = "Overworld";
+        initialCtx.x                  = livePose.valid ? livePose.x : 0.0f;
+        initialCtx.y                  = livePose.valid ? livePose.y : 72.0f;
+        initialCtx.z                  = livePose.valid ? livePose.z : 0.0f;
+        initialCtx.yaw                = livePose.valid ? livePose.yaw : 0.0f;
+        initialCtx.pitch              = livePose.valid ? livePose.pitch : 0.0f;
+        initialCtx.fov                = (livePose.valid && livePose.fov > 1.0f) ? livePose.fov : 70.0f;
+        initialCtx.hasView            = livePose.valid;
+        initialCtx.viewX              = initialCtx.x;
+        initialCtx.viewY              = initialCtx.y;
+        initialCtx.viewZ              = initialCtx.z;
+        initialCtx.viewYaw            = initialCtx.yaw;
+        initialCtx.viewPitch          = initialCtx.pitch;
+
+        size_t seededConfigs = 0;
+        size_t seededFull    = 0;
+        size_t seededSub     = 0;
+        {
+            std::lock_guard recordLock(mRecordMutex);
+            mArchiveWriter.begin(std::move(opts), initialCtx);
+            seededConfigs = mPassiveCache.configPackets.size();
+            seededFull    = mPassiveCache.fullChunks.size();
+            seededSub     = mPassiveCache.subChunks.size();
+            for (auto const& cfg : mPassiveCache.configPackets) {
+                mArchiveWriter.recordPacket(cfg.packetId, cfg.payload);
+            }
+            if (mPassiveCache.latestSetTimePayload.has_value()) {
+                mArchiveWriter.recordPacket(core::protocol::PacketIds::SetTime, *mPassiveCache.latestSetTimePayload);
+            }
+            for (auto const& entry : mPassiveCache.fullChunks) {
+                mArchiveWriter.recordPacket(core::protocol::PacketIds::FullChunkData, entry.second);
+            }
+            for (auto const& entry : mPassiveCache.subChunks) {
+                mArchiveWriter.recordPacket(core::protocol::PacketIds::SubChunkPacket, entry.second);
+            }
+            mArchiveRecordingDisplayName = displayName;
+            mArchiveWriterActive         = true;
+            mRecordedPacketCount.store(
+                static_cast<uint64_t>(mArchiveWriter.recordedPacketCount()),
+                std::memory_order_release
+            );
+        }
+
+        if (bridgeCopy.setRecordingPacketsActive) {
+            bridgeCopy.setRecordingPacketsActive(true);
+            mPacketCaptureEnabled.store(true, std::memory_order_release);
+        }
+
+        ports::logInfo(
+            "AndroidReplaySessionAdapter: started .playback recording name={} seeded_configs={} seeded_full={} "
+            "seeded_sub={}",
+            displayName,
+            seededConfigs,
+            seededFull,
+            seededSub
+        );
+    } else {
+        std::lock_guard recordLock(mRecordMutex);
+        mArchiveWriterActive = false;
+        mArchiveRecordingDisplayName.clear();
     }
 
     mRecordingPaused.store(false, std::memory_order_release);
@@ -385,18 +866,62 @@ bool AndroidReplaySessionAdapter::toggleRecordingPause() {
 bool AndroidReplaySessionAdapter::stopRecordingAndSave() {
     if (!mRecording.load(std::memory_order_acquire)) return false;
 
-    std::function<bool(std::vector<uint8_t>&, int&, int&)> captureFn;
+    AndroidGameBridge bridgeCopy;
     {
         std::lock_guard lock(mMutex);
-        captureFn = mBridge.captureFrameRgba;
+        bridgeCopy = mBridge;
+    }
+
+    mRecording.store(false, std::memory_order_release);
+    mRecordingPaused.store(false, std::memory_order_release);
+
+    {
+        std::lock_guard recordLock(mRecordMutex);
+        if (mArchiveWriterActive) {
+            mArchiveWriterActive = false;
+            if (bridgeCopy.zipArchive != nullptr) {
+                std::filesystem::path const outDir = replaysDir();
+                std::error_code             ec;
+                std::filesystem::create_directories(outDir, ec);
+                std::filesystem::path const outputPath = makeUniquePlaybackPath(outDir, mArchiveRecordingDisplayName);
+
+                std::string saveErr;
+                bool const  saved = mArchiveWriter.finishAndSave(*bridgeCopy.zipArchive, outputPath, &saveErr);
+                int const   ticks = mArchiveWriter.totalTicks();
+                auto const  pkts  = static_cast<unsigned long long>(mArchiveWriter.recordedPacketCount());
+                size_t const levelChunks = mArchiveWriter.levelChunkCacheCount();
+                size_t const subChunks   = mArchiveWriter.subChunkCacheCount();
+                mArchiveRecordingDisplayName.clear();
+
+                if (!saved) {
+                    ports::logError(
+                        "AndroidReplaySessionAdapter: failed to save .playback path={}: {}",
+                        core::util::pathToUtf8(outputPath),
+                        saveErr.empty() ? "unknown error" : saveErr
+                    );
+                    return false;
+                }
+                ports::logInfo(
+                    "AndroidReplaySessionAdapter: saved .playback path={} ticks={} packets={} levelChunks={} "
+                    "subChunks={}",
+                    core::util::pathToUtf8(outputPath),
+                    ticks,
+                    pkts,
+                    levelChunks,
+                    subChunks
+                );
+                return true;
+            }
+            mArchiveRecordingDisplayName.clear();
+        }
     }
 
     std::vector<uint8_t> thumbnailPng;
-    if (captureFn) {
+    if (bridgeCopy.captureFrameRgba) {
         std::vector<uint8_t> rgba;
         int                  w = 0;
         int                  h = 0;
-        if (captureFn(rgba, w, h) && w > 0 && h > 0
+        if (bridgeCopy.captureFrameRgba(rgba, w, h) && w > 0 && h > 0
             && rgba.size() >= static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
             (void)common::encodeRgbaPngToMemory(
                 static_cast<uint32_t>(w),
@@ -412,9 +937,6 @@ bool AndroidReplaySessionAdapter::stopRecordingAndSave() {
     AndroidReplayData data;
     {
         std::lock_guard lock(mMutex);
-        mRecording.store(false, std::memory_order_release);
-        mRecordingPaused.store(false, std::memory_order_release);
-
         data.entry.replayName      = makeRecordingName();
         data.entry.worldName       = mRecordedWorldName;
         data.entry.gameVersion     = mRecordedGameVersion;
@@ -452,7 +974,25 @@ uint64_t AndroidReplaySessionAdapter::recordedPacketCount() const noexcept {
 }
 
 void AndroidReplaySessionAdapter::onGameTick(int tickDelta, uint32_t packetsThisTick) {
-    if (!mRecording.load(std::memory_order_acquire) || mRecordingPaused.load(std::memory_order_acquire)) {
+    if (!mRecording.load(std::memory_order_acquire)) {
+        if (!isActive() && mPassiveCacheNonEmpty.load(std::memory_order_acquire)) {
+            std::function<bool()> inWorldFn;
+            std::function<bool()> inServerFn;
+            {
+                std::lock_guard lock(mMutex);
+                inWorldFn  = mBridge.isInWorld;
+                inServerFn = mBridge.isInServer;
+            }
+            bool const inWorld  = inWorldFn ? inWorldFn() : false;
+            bool const inServer = inServerFn ? inServerFn() : false;
+            if (!inWorld && !inServer) {
+                clearPassiveWorldCache();
+            }
+        }
+        return;
+    }
+
+    if (mRecordingPaused.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -475,6 +1015,25 @@ void AndroidReplaySessionAdapter::onGameTick(int tickDelta, uint32_t packetsThis
 
     std::vector<state::ViewportEntityView> polledEntities;
     if (entitiesFn) polledEntities = entitiesFn();
+
+    {
+        std::lock_guard recordLock(mRecordMutex);
+        if (mArchiveWriterActive && mRecording.load(std::memory_order_acquire)
+            && !mRecordingPaused.load(std::memory_order_acquire)) {
+            if (pose.valid) {
+                float const fov = pose.fov > 1.0f ? pose.fov : 70.0f;
+                mArchiveWriter.updatePlayerPose(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, fov);
+            }
+            int const archiveTicks = std::clamp(tickDelta, 1, 8);
+            for (int i = 0; i < archiveTicks; ++i) {
+                mArchiveWriter.recordTick();
+            }
+            mRecordedPacketCount.store(
+                static_cast<uint64_t>(mArchiveWriter.recordedPacketCount()),
+                std::memory_order_release
+            );
+        }
+    }
 
     std::lock_guard lock(mMutex);
     if (!mRecording.load(std::memory_order_acquire)) return;
@@ -567,15 +1126,91 @@ bool AndroidReplaySessionAdapter::start(std::filesystem::path const& filePath) {
         static_cast<bool>(bridgeSnap.launchReplayWorldAsync) && static_cast<bool>(bridgeSnap.worldsRootPath);
     bool const canLaunchNow = !bridgeSnap.canLaunchReplayWorld || bridgeSnap.canLaunchReplayWorld();
 
-    AndroidReplayData loaded;
-    std::string       err;
-    if (!AndroidReplayStore::loadReplay(filePath, loaded, err, gameVer, protoVer)) {
-        ports::logWarn("AndroidReplaySessionAdapter: failed to load replay {}: {}", core::util::pathToUtf8(filePath), err);
-        return false;
+    bool                                               useRealPacketReplay = false;
+    std::unique_ptr<core::format::PlaybackArchiveReader> candidateReader;
+    AndroidReplayData                                  loaded;
+    int32_t                                            archiveSpawnX = 0;
+    int32_t                                            archiveSpawnY = 80;
+    int32_t                                            archiveSpawnZ = 0;
+    keyframe::CameraRenderState                        archiveInitialCam{0.0f, 81.62f, 0.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+
+    bool const canOpenArchive =
+        (bridgeSnap.zipArchive != nullptr) && bridgeSnap.isPacketCaptureReady && bridgeSnap.isPacketCaptureReady();
+    if (canOpenArchive) {
+        auto        reader = std::make_unique<core::format::PlaybackArchiveReader>();
+        std::string openErr;
+        if (reader->open(*bridgeSnap.zipArchive, filePath, &openErr) && reader->isOpen()) {
+            useRealPacketReplay = true;
+            auto const& meta    = reader->meta();
+            auto const& ctx     = reader->initialContext();
+            computeSafeSpawnAndInitialCamera(ctx, archiveSpawnX, archiveSpawnY, archiveSpawnZ, archiveInitialCam);
+
+            loaded.entry.replayId        = meta.replayUuid;
+            loaded.entry.replayName      = meta.name.empty() ? core::util::pathToUtf8(filePath.stem()) : meta.name;
+            loaded.entry.worldName       = meta.worldName.empty() ? loaded.entry.replayName : meta.worldName;
+            loaded.entry.gameVersion     = meta.gameVersion.empty() ? gameVer : meta.gameVersion;
+            loaded.entry.protocolVersion = meta.protocolVersion;
+            loaded.entry.totalTicks      = std::max(1, reader->totalTicks());
+            loaded.entry.durationTicks   = loaded.entry.totalTicks;
+            loaded.entry.canOpen         = true;
+            loaded.entry.compatibilityMode =
+                (protoVer > 0 && meta.protocolVersion > 0)
+                    ? core::format::classifyReplayCompatibility(1, 1, meta.protocolVersion, protoVer)
+                    : core::format::ReplayCompatibilityMode::SameProtocol;
+
+            AndroidRecordedSample s0;
+            s0.tick  = 0;
+            s0.x     = archiveInitialCam.x;
+            s0.y     = archiveInitialCam.y;
+            s0.z     = archiveInitialCam.z;
+            s0.yaw   = archiveInitialCam.yaw;
+            s0.pitch = archiveInitialCam.pitch;
+            s0.fov   = archiveInitialCam.fov;
+            loaded.samples.push_back(s0);
+
+            AndroidRecordedEntity recorder;
+            recorder.id         = "";
+            recorder.name       = "Recorder";
+            recorder.x          = static_cast<float>(archiveSpawnX);
+            recorder.y          = static_cast<float>(archiveSpawnY);
+            recorder.z          = static_cast<float>(archiveSpawnZ);
+            recorder.isPlayer   = true;
+            recorder.isRecorder = true;
+            loaded.entities.push_back(std::move(recorder));
+
+            candidateReader = std::move(reader);
+        } else {
+            ports::logInfo(
+                "AndroidReplaySessionAdapter: archive reader fallback for {}: {}",
+                core::util::pathToUtf8(filePath),
+                openErr.empty() ? "not a packet archive" : openErr
+            );
+        }
+    }
+
+    if (!useRealPacketReplay) {
+        std::string err;
+        if (!AndroidReplayStore::loadReplay(filePath, loaded, err, gameVer, protoVer)) {
+            ports::logWarn(
+                "AndroidReplaySessionAdapter: failed to load replay {}: {}",
+                core::util::pathToUtf8(filePath),
+                err
+            );
+            return false;
+        }
+    }
+
+    if (useRealPacketReplay) {
+        if (bridgeSnap.setRecordingPacketsActive) {
+            bridgeSnap.setRecordingPacketsActive(false);
+            mPacketCaptureEnabled.store(false, std::memory_order_release);
+        }
+        clearPassiveWorldCache();
     }
 
     bool        pendingLeaveExistingWorld = false;
     bool        pendingLaunchWorld        = false;
+    bool        shouldArmReplayIsolation  = false;
     std::string pendingLaunchWorldId;
     std::string pendingLaunchLevelName;
 
@@ -584,7 +1219,8 @@ bool AndroidReplaySessionAdapter::start(std::filesystem::path const& filePath) {
         *mActiveReplay    = std::move(loaded);
         mActiveReplayPath = filePath;
         mLiveSession      = false;
-        mTotalTicks       = std::max(0, mActiveReplay->entry.totalTicks);
+        mTotalTicks       = useRealPacketReplay ? std::max(1, candidateReader->totalTicks())
+                                                : std::max(0, mActiveReplay->entry.totalTicks);
         mCurrentTick      = 0;
         mTickAccumulator  = 0.0f;
         mPlaybackSpeed    = 1.0f;
@@ -592,16 +1228,43 @@ bool AndroidReplaySessionAdapter::start(std::filesystem::path const& filePath) {
         mCurrentTickAtomic.store(0, std::memory_order_release);
         mPreviewPartialTick.store(0.0f, std::memory_order_release);
         mClipSpeedScale.store(1.0f, std::memory_order_release);
+        mSeekPending.store(false, std::memory_order_release);
         mFollowingRecordedPlayer.store(false, std::memory_order_release);
         mFollowThirdPerson.store(false, std::memory_order_release);
         mReplaySubjectChoice.clear();
+
+        mUseRealPacketReplay = useRealPacketReplay;
+        mUseRealPacketReplayAtomic.store(useRealPacketReplay, std::memory_order_release);
+        mArchiveReader = std::move(candidateReader);
+        mPendingInjectQueue.clear();
+        mInitialSnapshotQueued     = false;
+        mInitialSnapshotDoneLogged = false;
+        mInitialSnapshotRemaining  = 0;
+        resetSubChunkWaveStateLocked(0);
+        mInjectedOkCount.store(0, std::memory_order_release);
+        mInjectedFailCount.store(0, std::memory_order_release);
+        mArchiveEntityPoses.clear();
+        if (useRealPacketReplay) {
+            mHasArchiveInitialCamera = true;
+            mArchiveInitialCamera    = archiveInitialCam;
+            mHasArchivePose          = true;
+            mLatestArchivePose       = archiveInitialCam;
+        } else {
+            mHasArchiveInitialCamera = false;
+            mHasArchivePose          = false;
+        }
+
         seedFreeCameraFromReplayLocked();
 
         if (hasWorldBridge && canLaunchNow && !currentWorldsRoot.empty()) {
             AndroidReplayWorldSpec spec;
             spec.levelName        = "Playback Replay";
-            spec.useVoidGenerator = false;
-            if (!mActiveReplay->samples.empty()) {
+            spec.useVoidGenerator = useRealPacketReplay;
+            if (useRealPacketReplay) {
+                spec.spawnX = archiveSpawnX;
+                spec.spawnY = archiveSpawnY;
+                spec.spawnZ = archiveSpawnZ;
+            } else if (!mActiveReplay->samples.empty()) {
                 auto const& s0 = mActiveReplay->samples.front();
                 spec.spawnX    = static_cast<int32_t>(std::llround(s0.x));
                 spec.spawnY    = std::clamp(static_cast<int32_t>(std::llround(s0.y)), 4, 240);
@@ -636,15 +1299,16 @@ bool AndroidReplaySessionAdapter::start(std::filesystem::path const& filePath) {
                 pendingLeaveExistingWorld = currentInWorld;
             } else {
                 mWorldPhase.store(ReplayWorldPhase::LaunchingWorld, std::memory_order_release);
-                mWorldPhaseElapsedSec  = 0.0f;
-                mLaunchSettleSec       = 0.0f;
-                mLaunchCallInFlight    = true;
-                mLaunchResultReady     = false;
-                mLaunchResultOk        = false;
+                mWorldPhaseElapsedSec    = 0.0f;
+                mLaunchSettleSec         = 0.0f;
+                mLaunchCallInFlight      = true;
+                mLaunchResultReady       = false;
+                mLaunchResultOk          = false;
                 mLaunchResultError.clear();
-                pendingLaunchWorldId   = newWorldId;
-                pendingLaunchLevelName = spec.levelName;
-                pendingLaunchWorld     = true;
+                pendingLaunchWorldId     = newWorldId;
+                pendingLaunchLevelName   = spec.levelName;
+                pendingLaunchWorld       = true;
+                shouldArmReplayIsolation = useRealPacketReplay;
             }
         } else if (currentInWorld) {
             mWorldPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
@@ -656,6 +1320,9 @@ bool AndroidReplaySessionAdapter::start(std::filesystem::path const& filePath) {
         }
     }
 
+    if (shouldArmReplayIsolation && bridgeSnap.setReplayIsolation) {
+        bridgeSnap.setReplayIsolation(true, false, false);
+    }
     if (pendingLeaveExistingWorld && bridgeSnap.requestLeaveGameAsync) {
         bridgeSnap.requestLeaveGameAsync();
     }
@@ -691,6 +1358,22 @@ void AndroidReplaySessionAdapter::requestStop() {
         mPaused    = true;
         mFollowingRecordedPlayer.store(false, std::memory_order_release);
         mFollowThirdPerson.store(false, std::memory_order_release);
+        mSeekPending.store(false, std::memory_order_release);
+
+        mPendingInjectQueue.clear();
+        mInitialSnapshotQueued     = false;
+        mInitialSnapshotDoneLogged = false;
+        mInitialSnapshotRemaining  = 0;
+        resetSubChunkWaveStateLocked(0);
+        mUseRealPacketReplay       = false;
+        mUseRealPacketReplayAtomic.store(false, std::memory_order_release);
+        if (mArchiveReader) {
+            mArchiveReader->close();
+            mArchiveReader.reset();
+        }
+        mHasArchiveInitialCamera = false;
+        mHasArchivePose          = false;
+        mArchiveEntityPoses.clear();
 
         ReplayWorldPhase const phase = mWorldPhase.load(std::memory_order_acquire);
         if ((phase == ReplayWorldPhase::InReplayWorld || phase == ReplayWorldPhase::LaunchingWorld
@@ -712,6 +1395,10 @@ void AndroidReplaySessionAdapter::requestStop() {
         }
     }
 
+    if (bridgeCopy.setReplayIsolation) {
+        bridgeCopy.setReplayIsolation(false, false, false);
+    }
+
     bool const inWorld = bridgeCopy.isInWorld ? bridgeCopy.isInWorld() : false;
     if (inWorld) {
         if (bridgeCopy.setSimPaused) bridgeCopy.setSimPaused(false);
@@ -727,15 +1414,56 @@ void AndroidReplaySessionAdapter::requestStop() {
 bool AndroidReplaySessionAdapter::requestReloadCurrentReplay(int restoreTick) {
     std::filesystem::path targetPath;
     std::string           gameVer;
-    int                   protoVer = 0;
+    int                   protoVer            = 0;
+    bool                  useRealPacketReplay = false;
+    ports::IZipArchive*   zipArchive          = nullptr;
     {
         std::lock_guard lock(mMutex);
         if (!mHasActiveReplay.load(std::memory_order_acquire) || mActiveReplayPath.empty()) {
             return false;
         }
-        targetPath = mActiveReplayPath;
-        gameVer    = runtimeGameVersionLocked();
-        protoVer   = runtimeProtocolVersionLocked();
+        targetPath          = mActiveReplayPath;
+        gameVer             = runtimeGameVersionLocked();
+        protoVer            = runtimeProtocolVersionLocked();
+        useRealPacketReplay = mUseRealPacketReplay;
+        zipArchive          = mBridge.zipArchive;
+    }
+
+    if (useRealPacketReplay && zipArchive != nullptr) {
+        auto        reloadedReader = std::make_unique<core::format::PlaybackArchiveReader>();
+        std::string openErr;
+        if (!reloadedReader->open(*zipArchive, targetPath, &openErr) || !reloadedReader->isOpen()) {
+            ports::logWarn(
+                "AndroidReplaySessionAdapter: archive reload failed for {}: {}",
+                core::util::pathToUtf8(targetPath),
+                openErr
+            );
+            return false;
+        }
+
+        std::lock_guard lock(mMutex);
+        mArchiveReader = std::move(reloadedReader);
+        mTotalTicks    = std::max(1, mArchiveReader->totalTicks());
+        int const clampedTick = std::clamp(restoreTick, 0, mTotalTicks);
+        mPendingInjectQueue.clear();
+        mInitialSnapshotRemaining = 0;
+        resetSubChunkWaveStateLocked(mBridge.subChunkRequestCount ? mBridge.subChunkRequestCount() : 0u);
+
+        std::vector<core::format::ReplayPacketEvent> catchupPkts;
+        core::format::PlaybackSnapshotContext        ctx{};
+        std::string                                  seekErr;
+        if (mArchiveReader->seekToTick(clampedTick, catchupPkts, &ctx, &seekErr)) {
+            applyArchiveSnapshotContextLocked(ctx);
+            enqueueFilteredReplayPacketsLocked(catchupPkts, false, true);
+        } else {
+            ports::logWarn("AndroidReplaySessionAdapter: reload seek failed: {}", seekErr);
+        }
+
+        mCurrentTick     = clampedTick;
+        mTickAccumulator = 0.0f;
+        mCurrentTickAtomic.store(mCurrentTick, std::memory_order_release);
+        mPreviewPartialTick.store(0.0f, std::memory_order_release);
+        return true;
     }
 
     AndroidReplayData reloaded;
@@ -825,11 +1553,42 @@ float AndroidReplaySessionAdapter::previewPartialTick() const noexcept {
     return mPreviewPartialTick.load(std::memory_order_acquire);
 }
 
-bool AndroidReplaySessionAdapter::isSeekPending() const noexcept { return false; }
+bool AndroidReplaySessionAdapter::isSeekPending() const noexcept {
+    return mSeekPending.load(std::memory_order_acquire);
+}
 
 void AndroidReplaySessionAdapter::requestSeek(int tick) {
     std::lock_guard lock(mMutex);
-    mCurrentTick     = std::clamp(tick, 0, std::max(0, mTotalTicks));
+    int const       clampedTick = std::clamp(tick, 0, std::max(0, mTotalTicks));
+    if (mUseRealPacketReplay && mArchiveReader && mArchiveReader->isOpen()) {
+        mSeekPending.store(true, std::memory_order_release);
+        mPendingInjectQueue.clear();
+        mInitialSnapshotRemaining = 0;
+        resetSubChunkWaveStateLocked(mBridge.subChunkRequestCount ? mBridge.subChunkRequestCount() : 0u);
+
+        std::vector<core::format::ReplayPacketEvent> catchupPkts;
+        core::format::PlaybackSnapshotContext        ctx{};
+        std::string                                  seekErr;
+        if (mArchiveReader->seekToTick(clampedTick, catchupPkts, &ctx, &seekErr)) {
+            applyArchiveSnapshotContextLocked(ctx);
+            enqueueFilteredReplayPacketsLocked(catchupPkts, false, true);
+        } else {
+            ports::logWarn(
+                "AndroidReplaySessionAdapter: seekToTick({}) failed: {}",
+                clampedTick,
+                seekErr.empty() ? "unknown error" : seekErr
+            );
+        }
+
+        mCurrentTick     = clampedTick;
+        mTickAccumulator = 0.0f;
+        mCurrentTickAtomic.store(mCurrentTick, std::memory_order_release);
+        mPreviewPartialTick.store(0.0f, std::memory_order_release);
+        mSeekPending.store(false, std::memory_order_release);
+        return;
+    }
+
+    mCurrentTick     = clampedTick;
     mTickAccumulator = 0.0f;
     mCurrentTickAtomic.store(mCurrentTick, std::memory_order_release);
     mPreviewPartialTick.store(0.0f, std::memory_order_release);
@@ -1142,17 +1901,26 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
         sweepOrphanWorldsIfIdle(bridgeCopy);
     }
 
-    bool const                  inWorld    = bridgeCopy.isInWorld ? bridgeCopy.isInWorld() : false;
-    bool const                  inServer   = bridgeCopy.isInServer ? bridgeCopy.isInServer() : false;
-    bool const                  leaveDone  = bridgeCopy.isLeaveGameDone ? bridgeCopy.isLeaveGameDone() : true;
+    bool const                  inWorld          = bridgeCopy.isInWorld ? bridgeCopy.isInWorld() : false;
+    bool const                  inServer         = bridgeCopy.isInServer ? bridgeCopy.isInServer() : false;
+    bool const                  leaveDone        = bridgeCopy.isLeaveGameDone ? bridgeCopy.isLeaveGameDone() : true;
+    uint64_t const              subChunkReqCount =
+        bridgeCopy.subChunkRequestCount ? bridgeCopy.subChunkRequestCount() : 0u;
     std::filesystem::path const worldsRoot =
         bridgeCopy.worldsRootPath ? bridgeCopy.worldsRootPath() : std::filesystem::path{};
 
     std::vector<std::string> worldIdsToDelete;
-    bool                     shouldRequestLeave = false;
-    bool                     shouldLaunchWorld  = false;
+    bool                     shouldRequestLeave            = false;
+    bool                     shouldLaunchWorld             = false;
+    bool                     shouldArmReplayIsolation      = false;
+    bool                     shouldJoinReplayIsolation     = false;
+    bool                     shouldClearReplayIsolation    = false;
+    bool                     shouldUpdatePacketCapture     = false;
+    bool                     desiredPacketCaptureActive    = false;
+    bool                     shouldClearPassiveCache       = false;
     std::string              launchWorldId;
     std::string              launchLevelName;
+    std::vector<std::pair<uint16_t, std::string>> injectBatch;
 
     bool                        readyForCamera  = false;
     bool                        pausedSnapshot  = true;
@@ -1167,6 +1935,9 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
     float                       orbitDistSnap  = 4.0f;
     float                       orbitYawSnap   = 0.0f;
     float                       orbitPitchSnap = 15.0f;
+
+    bool const captureReady = bridgeCopy.isPacketCaptureReady && bridgeCopy.isPacketCaptureReady();
+    bool const replayReady  = bridgeCopy.isPacketReplayReady && bridgeCopy.isPacketReplayReady();
 
     {
         std::lock_guard lock(mMutex);
@@ -1184,16 +1955,17 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
                         mPendingDeleteWorldId.clear();
                     }
                     mWorldPhase.store(ReplayWorldPhase::LaunchingWorld, std::memory_order_release);
-                    mWorldPhaseElapsedSec = 0.0f;
-                    mLeaveSettleSec       = 0.0f;
-                    mLaunchSettleSec      = 0.0f;
-                    mLaunchCallInFlight   = true;
-                    mLaunchResultReady    = false;
-                    mLaunchResultOk       = false;
+                    mWorldPhaseElapsedSec    = 0.0f;
+                    mLeaveSettleSec          = 0.0f;
+                    mLaunchSettleSec         = 0.0f;
+                    mLaunchCallInFlight      = true;
+                    mLaunchResultReady       = false;
+                    mLaunchResultOk          = false;
                     mLaunchResultError.clear();
-                    shouldLaunchWorld = true;
-                    launchWorldId     = mLaunchedReplayWorldId;
-                    launchLevelName   = mPendingLaunchLevelName;
+                    shouldLaunchWorld        = true;
+                    shouldArmReplayIsolation = mUseRealPacketReplay;
+                    launchWorldId            = mLaunchedReplayWorldId;
+                    launchLevelName          = mPendingLaunchLevelName;
                 }
             } else {
                 mLeaveSettleSec = 0.0f;
@@ -1212,6 +1984,9 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
                     mPendingDeleteWorldId.clear();
                 }
                 mPendingLaunchLevelName.clear();
+                if (mUseRealPacketReplay) {
+                    shouldClearReplayIsolation = true;
+                }
                 clearReplayDataLocked();
                 mWorldPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
                 mWorldPhaseElapsedSec = 0.0f;
@@ -1236,6 +2011,9 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
                 mLaunchCallInFlight      = false;
                 mLaunchResultReady       = false;
                 mLaunchResultError.clear();
+                if (mUseRealPacketReplay) {
+                    shouldClearReplayIsolation = true;
+                }
                 clearReplayDataLocked();
                 mWorldPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
                 mWorldPhaseElapsedSec = 0.0f;
@@ -1257,6 +2035,40 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
                     mLaunchSettleSec      = 0.0f;
                     mPaused               = true;
                     seedFreeCameraFromReplayLocked();
+
+                    if (mUseRealPacketReplay && mArchiveReader && mArchiveReader->isOpen()) {
+                        shouldJoinReplayIsolation = true;
+                        std::vector<core::format::ReplayPacketEvent> snapshotPkts;
+                        core::format::PlaybackSnapshotContext        snapCtx{};
+                        std::string                                  snapErr;
+                        mPendingInjectQueue.clear();
+                        mInitialSnapshotRemaining  = 0;
+                        mInitialSnapshotQueued     = false;
+                        mInitialSnapshotDoneLogged = false;
+                        resetSubChunkWaveStateLocked(subChunkReqCount);
+                        mInjectedOkCount.store(0, std::memory_order_release);
+                        mInjectedFailCount.store(0, std::memory_order_release);
+                        if (mArchiveReader->loadChunkSnapshot(0, snapshotPkts, &snapCtx, &snapErr)) {
+                            applyArchiveSnapshotContextLocked(snapCtx);
+                            enqueueFilteredReplayPacketsLocked(snapshotPkts, true, true);
+                            mInitialSnapshotQueued = true;
+                            ports::logInfo(
+                                "AndroidReplaySessionAdapter: queued phase1 snapshot packets count={} "
+                                "deferred_subchunks={} (filtered from {})",
+                                mPendingInjectQueue.size(),
+                                mSnapshotSubChunks.size(),
+                                snapshotPkts.size()
+                            );
+                        } else {
+                            mInitialSnapshotQueued     = true;
+                            mInitialSnapshotDoneLogged = true;
+                            mSnapshotLevelChunksDone   = true;
+                            ports::logWarn(
+                                "AndroidReplaySessionAdapter: failed to load chunk 0 snapshot: {}",
+                                snapErr.empty() ? "unknown error" : snapErr
+                            );
+                        }
+                    }
                 }
             } else {
                 mLaunchSettleSec = 0.0f;
@@ -1270,6 +2082,9 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
                 mLaunchCallInFlight = false;
                 mLaunchResultReady  = false;
                 mLaunchResultError.clear();
+                if (mUseRealPacketReplay) {
+                    shouldClearReplayIsolation = true;
+                }
                 ports::logWarn(
                     "AndroidReplaySessionAdapter: timed out launching replay world id={} inWorld={} inServer={}",
                     failedId,
@@ -1300,10 +2115,21 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
                     "AndroidReplaySessionAdapter: left replay world externally id={}",
                     mLaunchedReplayWorldId
                 );
+                if (mUseRealPacketReplay) {
+                    shouldClearReplayIsolation = true;
+                }
                 mPendingLaunchLevelName.clear();
                 if (!mLaunchedReplayWorldId.empty()) {
                     mPendingDeleteWorldId = std::move(mLaunchedReplayWorldId);
                     mLaunchedReplayWorldId.clear();
+                    mPendingInjectQueue.clear();
+                    resetSubChunkWaveStateLocked(0);
+                    mUseRealPacketReplay = false;
+                    mUseRealPacketReplayAtomic.store(false, std::memory_order_release);
+                    if (mArchiveReader) {
+                        mArchiveReader->close();
+                        mArchiveReader.reset();
+                    }
                     mWorldPhase.store(ReplayWorldPhase::DeletingWorld, std::memory_order_release);
                     mWorldPhaseElapsedSec = 0.0f;
                     mLeaveGraceSec        = 0.0f;
@@ -1378,21 +2204,161 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
         }
         }
 
+        // Maintain passive world cache capture whenever in a normal non-replay world.
+        ReplayWorldPhase const currentPhase = mWorldPhase.load(std::memory_order_acquire);
+        bool const             inReplayLifecycle =
+            (currentPhase != ReplayWorldPhase::Idle)
+            || (mHasActiveReplay.load(std::memory_order_acquire) && !mLiveSession);
+        bool const recordingNow = mRecording.load(std::memory_order_acquire);
+        if (inReplayLifecycle) {
+            if (mPacketCaptureEnabled.load(std::memory_order_acquire)) {
+                shouldUpdatePacketCapture  = true;
+                desiredPacketCaptureActive = false;
+            }
+            if (mPassiveCacheNonEmpty.load(std::memory_order_acquire)) {
+                shouldClearPassiveCache = true;
+            }
+        } else {
+            bool const wantCapture = captureReady && (inWorld || inServer || recordingNow);
+            if (wantCapture != mPacketCaptureEnabled.load(std::memory_order_acquire)) {
+                shouldUpdatePacketCapture  = true;
+                desiredPacketCaptureActive = wantCapture;
+            }
+            if (!recordingNow && !inWorld && !inServer && mPassiveCacheNonEmpty.load(std::memory_order_acquire)) {
+                shouldClearPassiveCache = true;
+            }
+        }
+
+        // Phase 1 completion: all LevelChunk and non-SubChunk snapshot packets drained.
+        if (mUseRealPacketReplay && currentPhase == ReplayWorldPhase::InReplayWorld && mInitialSnapshotQueued
+            && !mSnapshotLevelChunksDone && mPendingInjectQueue.empty()
+            && mInjectBatchesInFlight.load(std::memory_order_acquire) == 0) {
+            mSnapshotLevelChunksDone   = true;
+            mInitialSnapshotDoneLogged = true;
+            mSubChunkWaveCooldownSec   = 0.12f;
+            ports::logInfo(
+                "AndroidReplaySessionAdapter: phase1 levelChunks/snapshot done ok={} fail={} (holding {} subChunk "
+                "packets)",
+                static_cast<unsigned long long>(mInjectedOkCount.load(std::memory_order_acquire)),
+                static_cast<unsigned long long>(mInjectedFailCount.load(std::memory_order_acquire)),
+                mSnapshotSubChunks.size()
+            );
+        }
+
+        // Phase 2: dispatch deferred SubChunkPacket waves after the client requests subchunks.
+        if (mUseRealPacketReplay && currentPhase == ReplayWorldPhase::InReplayWorld && replayReady
+            && mSnapshotLevelChunksDone && !mSnapshotSubChunks.empty()) {
+            if (subChunkReqCount < mLastSeenSubChunkReqCount) {
+                mLastSeenSubChunkReqCount = subChunkReqCount;
+            }
+            mSubChunkWaveCooldownSec = std::max(0.0f, mSubChunkWaveCooldownSec - dt);
+            mFallbackSubChunkTimerSec += dt;
+            bool const waveByRequest =
+                (subChunkReqCount > mLastSeenSubChunkReqCount) && (mSubChunkWaveCooldownSec <= 0.0f);
+            bool const waveByFallback = (mSubChunkWavesDispatched == 0) && (mFallbackSubChunkTimerSec >= 0.8f);
+            if (mPendingSubChunkQueue.empty() && mInjectBatchesInFlight.load(std::memory_order_acquire) == 0
+                && mSubChunkWavesDispatched < 12 && (waveByRequest || waveByFallback)) {
+                mLastSeenSubChunkReqCount = subChunkReqCount;
+                ++mSubChunkWavesDispatched;
+                mSubChunkWaveCooldownSec = 0.25f;
+                for (auto const& payload : mSnapshotSubChunks) {
+                    mPendingSubChunkQueue.push_back(payload);
+                }
+                ports::logInfo(
+                    "AndroidReplaySessionAdapter: dispatching subChunk wave #{} (reqCount={}, packets={})",
+                    mSubChunkWavesDispatched,
+                    static_cast<unsigned long long>(subChunkReqCount),
+                    mSnapshotSubChunks.size()
+                );
+            }
+        }
+
         // Advance replay playback clock when joined & unpaused.
         readyForCamera = hasJoinedReplayWorld();
-        if (readyForCamera && !mPaused && mTotalTicks > 0) {
+        bool const initialSnapshotDrained =
+            !mUseRealPacketReplay || (mInitialSnapshotQueued && mInitialSnapshotRemaining == 0);
+        if (readyForCamera && !mPaused && mTotalTicks > 0 && initialSnapshotDrained
+            && !mSeekPending.load(std::memory_order_acquire)) {
             float const clipScale = mClipSpeedScale.load(std::memory_order_acquire);
             float const effSpeed  = std::clamp(mPlaybackSpeed * clipScale, 0.01f, 32.0f);
             mTickAccumulator += dt * 20.0f * effSpeed;
-            while (mTickAccumulator >= 1.0f) {
+
+            int stepsThisFrame = 0;
+            while (mTickAccumulator >= 1.0f && stepsThisFrame < kMaxTickStepsPerFrame) {
                 mTickAccumulator -= 1.0f;
-                ++mCurrentTick;
-                if (mCurrentTick > mTotalTicks) {
-                    mCurrentTick = 0;
+                ++stepsThisFrame;
+
+                if (mUseRealPacketReplay && mArchiveReader && mArchiveReader->isOpen()) {
+                    core::format::ReplayTickBatch tickBatch;
+                    bool                          reachedEnd = false;
+                    std::string                   readErr;
+                    if (!mArchiveReader->readNextTick(tickBatch, reachedEnd, &readErr)) {
+                        ports::logWarn(
+                            "AndroidReplaySessionAdapter: readNextTick failed at tick {}: {}",
+                            mCurrentTick,
+                            readErr.empty() ? "unknown error" : readErr
+                        );
+                        mPaused          = true;
+                        mTickAccumulator = 0.0f;
+                        break;
+                    }
+                    if (reachedEnd || mCurrentTick + 1 > mTotalTicks) {
+                        std::vector<core::format::ReplayPacketEvent> loopPkts;
+                        core::format::PlaybackSnapshotContext        loopCtx{};
+                        std::string                                  loopErr;
+                        mPendingInjectQueue.clear();
+                        resetSubChunkWaveStateLocked(subChunkReqCount);
+                        if (mArchiveReader->seekToTick(0, loopPkts, &loopCtx, &loopErr)) {
+                            applyArchiveSnapshotContextLocked(loopCtx);
+                            enqueueFilteredReplayPacketsLocked(loopPkts, false, true);
+                        }
+                        mCurrentTick     = 0;
+                        mTickAccumulator = 0.0f;
+                        break;
+                    }
+                    ++mCurrentTick;
+                    applyArchiveTickPoseLocked(tickBatch);
+                    enqueueFilteredReplayPacketsLocked(tickBatch.packets, false, false);
+                } else {
+                    ++mCurrentTick;
+                    if (mCurrentTick > mTotalTicks) {
+                        mCurrentTick = 0;
+                    }
                 }
+            }
+            if (stepsThisFrame >= kMaxTickStepsPerFrame && mTickAccumulator > 1.0f) {
+                mTickAccumulator = std::fmod(mTickAccumulator, 1.0f);
             }
             mCurrentTickAtomic.store(mCurrentTick, std::memory_order_release);
             mPreviewPartialTick.store(std::clamp(mTickAccumulator, 0.0f, 0.999f), std::memory_order_release);
+        }
+
+        // Drain Phase 1 packets first, then deferred SubChunkPacket waves for paced game-thread injection.
+        if (mUseRealPacketReplay && currentPhase == ReplayWorldPhase::InReplayWorld && replayReady
+            && mInjectBatchesInFlight.load(std::memory_order_acquire) < kMaxInjectInFlight) {
+            if (!mPendingInjectQueue.empty()) {
+                size_t const count = std::min(kMaxInjectPerFrame, mPendingInjectQueue.size());
+                injectBatch.reserve(count);
+                for (size_t i = 0; i < count; ++i) {
+                    auto item = std::move(mPendingInjectQueue.front());
+                    mPendingInjectQueue.pop_front();
+                    if (item.isInitialSnapshot && mInitialSnapshotRemaining > 0) {
+                        --mInitialSnapshotRemaining;
+                    }
+                    injectBatch.emplace_back(item.packetId, std::move(item.payload));
+                }
+            } else if (!mPendingSubChunkQueue.empty()) {
+                constexpr size_t kMaxSubChunkInjectPerFrame = 32;
+                size_t const     count = std::min(kMaxSubChunkInjectPerFrame, mPendingSubChunkQueue.size());
+                injectBatch.reserve(count);
+                for (size_t i = 0; i < count; ++i) {
+                    injectBatch.emplace_back(
+                        core::protocol::PacketIds::SubChunkPacket,
+                        std::move(mPendingSubChunkQueue.front())
+                    );
+                    mPendingSubChunkQueue.pop_front();
+                }
+            }
         }
 
         pausedSnapshot  = mPaused;
@@ -1409,7 +2375,48 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
         orbitPitchSnap  = mOrbitPitch;
     }
 
-    // Perform world lifecycle bridge operations outside mMutex.
+    // Perform packet capture, replay isolation, injection, and world lifecycle operations outside mMutex.
+    if (shouldUpdatePacketCapture && bridgeCopy.setRecordingPacketsActive) {
+        bridgeCopy.setRecordingPacketsActive(desiredPacketCaptureActive);
+        mPacketCaptureEnabled.store(desiredPacketCaptureActive, std::memory_order_release);
+    }
+    if (shouldClearPassiveCache) {
+        clearPassiveWorldCache();
+    }
+    if (shouldClearReplayIsolation && bridgeCopy.setReplayIsolation) {
+        bridgeCopy.setReplayIsolation(false, false, false);
+    }
+    if (shouldArmReplayIsolation && bridgeCopy.setReplayIsolation) {
+        bridgeCopy.setReplayIsolation(true, false, false);
+    }
+    if (shouldJoinReplayIsolation && bridgeCopy.setReplayIsolation) {
+        bridgeCopy.setReplayIsolation(true, true, true);
+    }
+    if (!injectBatch.empty() && bridgeCopy.enqueueGameThreadCallback && bridgeCopy.injectPacketOnGameThread) {
+        auto alive    = mAlive;
+        auto injectFn = bridgeCopy.injectPacketOnGameThread;
+        mInjectBatchesInFlight.fetch_add(1, std::memory_order_acq_rel);
+        bridgeCopy.enqueueGameThreadCallback(
+            [this,
+             alive    = std::move(alive),
+             injectFn = std::move(injectFn),
+             batch    = std::move(injectBatch)]() mutable {
+                if (alive->load(std::memory_order_acquire)) {
+                    for (auto const& [pktId, payload] : batch) {
+                        if (!mUseRealPacketReplayAtomic.load(std::memory_order_acquire)) {
+                            break;
+                        }
+                        if (injectFn(pktId, payload)) {
+                            mInjectedOkCount.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            mInjectedFailCount.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    mInjectBatchesInFlight.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            }
+        );
+    }
     if (!worldsRoot.empty()) {
         for (auto const& worldId : worldIdsToDelete) {
             if (bridgeCopy.deleteWorldAsync) {
@@ -1517,8 +2524,16 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
     keyframe::setLastPreviewPose(cameraToApply);
     keyframe::setPreviewCameraApplied(previewTimelineDriven);
 
-    if (bridgeCopy.setSimPaused) bridgeCopy.setSimPaused(pausedSnapshot);
-    if (bridgeCopy.setSimTimeScale) bridgeCopy.setSimTimeScale(speedSnapshot);
+    // During real packet replay, ServerLevel::_subTick is suppressed and the replay timeline clock
+    // handles pause/speed. Keep ClientLevel running at 1.0x so free camera, native Spectator
+    // controls, and chunk meshing remain interactive while paused.
+    bool const interactivePacketReplay = mUseRealPacketReplayAtomic.load(std::memory_order_acquire);
+    if (bridgeCopy.setSimPaused) {
+        bridgeCopy.setSimPaused(interactivePacketReplay ? false : pausedSnapshot);
+    }
+    if (bridgeCopy.setSimTimeScale) {
+        bridgeCopy.setSimTimeScale(interactivePacketReplay ? 1.0f : speedSnapshot);
+    }
     if (bridgeCopy.setThirdPerson) bridgeCopy.setThirdPerson(thirdPersonFlag);
     if (bridgeCopy.applyCameraPose) {
         bridgeCopy.applyCameraPose(
