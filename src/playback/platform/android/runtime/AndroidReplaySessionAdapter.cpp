@@ -860,6 +860,16 @@ bool AndroidReplaySessionAdapter::toggleRecordingPause() {
     if (!mRecording.load(std::memory_order_acquire)) return false;
     bool const next = !mRecordingPaused.load(std::memory_order_acquire);
     mRecordingPaused.store(next, std::memory_order_release);
+
+    std::function<void(bool)> setCaptureFn;
+    {
+        std::lock_guard lock(mMutex);
+        setCaptureFn = mBridge.setRecordingPacketsActive;
+    }
+    if (setCaptureFn) {
+        setCaptureFn(!next);
+        mPacketCaptureEnabled.store(!next, std::memory_order_release);
+    }
     return true;
 }
 
@@ -956,6 +966,47 @@ bool AndroidReplaySessionAdapter::stopRecordingAndSave() {
     }
 
     ports::logInfo("Saved Android replay to {}", core::util::pathToUtf8(savedPath));
+    return true;
+}
+
+bool AndroidReplaySessionAdapter::discardRecording() {
+    int const ticks = mRecordedTicks.load(std::memory_order_acquire);
+    if (!mRecording.exchange(false, std::memory_order_acq_rel)) {
+        return false;
+    }
+
+    AndroidGameBridge bridgeCopy;
+    {
+        std::lock_guard lock(mMutex);
+        bridgeCopy = mBridge;
+    }
+
+    mRecordingPaused.store(false, std::memory_order_release);
+    if (bridgeCopy.setRecordingPacketsActive) {
+        bridgeCopy.setRecordingPacketsActive(false);
+        mPacketCaptureEnabled.store(false, std::memory_order_release);
+    }
+
+    {
+        std::lock_guard recordLock(mRecordMutex);
+        mArchiveWriterActive = false;
+        mArchiveRecordingDisplayName.clear();
+        mArchiveWriter = core::format::PlaybackArchiveWriter{};
+    }
+
+    {
+        std::lock_guard lock(mMutex);
+        mRecordedSamples.clear();
+        mRecordedEntities.clear();
+        mRecordedWorldName.clear();
+        mRecordedGameVersion.clear();
+        mRecordedProtocolVersion = 0;
+    }
+
+    mRecordedTicks.store(0, std::memory_order_release);
+    mRecordedPacketCount.store(0, std::memory_order_release);
+
+    ports::logInfo("AndroidReplaySessionAdapter: discarded recording (ticks={})", ticks);
     return true;
 }
 
@@ -2223,7 +2274,8 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
                 shouldClearPassiveCache = true;
             }
         } else {
-            bool const wantCapture = captureReady && (inWorld || inServer || recordingNow);
+            bool const pausedNow   = recordingNow && mRecordingPaused.load(std::memory_order_acquire);
+            bool const wantCapture = captureReady && !pausedNow && (inWorld || inServer || recordingNow);
             if (wantCapture != mPacketCaptureEnabled.load(std::memory_order_acquire)) {
                 shouldUpdatePacketCapture  = true;
                 desiredPacketCaptureActive = wantCapture;

@@ -47,6 +47,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -347,6 +348,20 @@ void setHudContextActiveFromState(state::EditorState const& state) noexcept {
         return fallback;
     }
     return text;
+}
+
+[[nodiscard]] std::string formatRecordedDuration(int ticks) {
+    int const totalSec = std::max(0, ticks / 20);
+    int const hours    = totalSec / 3600;
+    int const mins     = (totalSec / 60) % 60;
+    int const secs     = totalSec % 60;
+    char      buf[32]{};
+    if (hours > 0) {
+        std::snprintf(buf, sizeof(buf), "%d:%02d:%02d", hours, mins, secs);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%02d:%02d", mins, secs);
+    }
+    return buf;
 }
 
 struct PillLayoutState {
@@ -774,6 +789,84 @@ public:
         mSessionAdapter->initialize(std::move(bridge));
         mEditorController = std::make_unique<state::EditorController>(*mEditorContext, *mSessionAdapter);
 
+        std::error_code packEc;
+        bool const      packPresent = std::filesystem::is_regular_file(
+            mModDir / "resources" / "minecraft_resource_packs" / "playback-ui" / "manifest.json",
+            packEc
+        );
+        mNativeUiPackPresent.store(packPresent, std::memory_order_release);
+
+        NativeUiCallbacks uiCallbacks{};
+        uiCallbacks.onOpenReplays = [this]() {
+            if (mEditorContext) {
+                state::EditorAction action{};
+                action.type = state::EditorActionType::OpenReplayBrowser;
+                mEditorContext->submit(std::move(action));
+            }
+        };
+        uiCallbacks.onRecordToggle = [this]() {
+            if (!mSessionAdapter) {
+                return;
+            }
+            if (!mSessionAdapter->isRecording()) {
+                (void)mSessionAdapter->startRecording();
+            } else {
+                (void)mSessionAdapter->toggleRecordingPause();
+            }
+        };
+        uiCallbacks.onRecordFinish = [this]() {
+            if (mSessionAdapter && mSessionAdapter->isRecording()) {
+                (void)mSessionAdapter->stopRecordingAndSave();
+            }
+        };
+        uiCallbacks.onRecordCancel = [this]() {
+            if (mSessionAdapter && mSessionAdapter->isRecording()) {
+                (void)mSessionAdapter->discardRecording();
+            }
+        };
+        uiCallbacks.querySnapshot = [this]() -> NativeUiSnapshot {
+            NativeUiSnapshot snap{};
+            bool const       exportingNow = mExportingActive.load(std::memory_order_acquire);
+            bool const       hideRecordUi = !mSessionAdapter || mSessionAdapter->isActive()
+                                   || mSessionAdapter->isReplayWorldTransitioning() || exportingNow;
+            if (hideRecordUi) {
+                snap.recordState = NativeRecordUiState::Hidden;
+            } else if (!mSessionAdapter->isRecording()) {
+                snap.recordState = NativeRecordUiState::Idle;
+            } else if (mSessionAdapter->isRecordingPaused()) {
+                snap.recordState = NativeRecordUiState::Paused;
+            } else {
+                snap.recordState = NativeRecordUiState::Recording;
+            }
+
+            switch (screen::recordingIndicatorPosition()) {
+            case configuration::RecordingIndicatorPosition::Hidden:
+                snap.indicatorPos = NativeIndicatorPos::Hidden;
+                break;
+            case configuration::RecordingIndicatorPosition::TopLeft:
+                snap.indicatorPos = NativeIndicatorPos::TopLeft;
+                break;
+            case configuration::RecordingIndicatorPosition::TopRight:
+            default:
+                snap.indicatorPos = NativeIndicatorPos::TopRight;
+                break;
+            }
+
+            snap.recordedTicks = mSessionAdapter ? mSessionAdapter->recordedTicks() : 0;
+            snap.statusText    = (snap.recordState == NativeRecordUiState::Paused)
+                                   ? localizedHudLabel("playback.recordControls.paused", "Paused")
+                                   : localizedHudLabel("playback.recordControls.recording", "Recording");
+            snap.timeText      = formatRecordedDuration(snap.recordedTicks);
+            snap.wholeHudHidden   = exportingNow || visuals::isWholeHudHiddenNow();
+            snap.chatHidden       = visuals::isHudElementHiddenNow(visuals::HudElement::Chat);
+            snap.bossBarHidden    = visuals::isHudElementHiddenNow(visuals::HudElement::BossBar);
+            snap.titleHidden      = visuals::isHudElementHiddenNow(visuals::HudElement::Title);
+            snap.scoreboardHidden = visuals::isHudElementHiddenNow(visuals::HudElement::Scoreboard);
+            snap.actionBarHidden  = visuals::isHudElementHiddenNow(visuals::HudElement::ActionBar);
+            return snap;
+        };
+        AndroidGameRuntime::instance().setNativeUiCallbacks(std::move(uiCallbacks));
+
         AndroidGameRuntime::instance().setTickCallback([this](int tickDelta, uint32_t packetsDelta) {
             if (mSessionAdapter) {
                 mSessionAdapter->onGameTick(tickDelta, packetsDelta);
@@ -793,7 +886,7 @@ public:
         ports::logInfo(
             "PLAYBACK_ANDROID_READY mod_dir={} anchors_resolved={} update_hooked={} level_tick_hooked={} "
             "packet_hooked={} msc_tick_hooked={} server_subtick_hooked={} create_packet_hooked={} "
-            "world_launch_ready={} egl_hooked={} input_installed={} "
+            "world_launch_ready={} egl_hooked={} input_installed={} native_ui_hooked={} native_ui_pack={} "
             "major_line={} build_id={} anchor_ms={:.2f} replays={}",
             core::util::pathToUtf8(mModDir),
             st.anchorsResolved ? "true" : "false",
@@ -806,6 +899,8 @@ public:
             st.worldLaunchReady ? "true" : "false",
             eglHooked ? "true" : "false",
             AndroidInputBridge::instance().isInstalled() ? "true" : "false",
+            st.nativeUiHooked ? "true" : "false",
+            packPresent ? "true" : "false",
             st.majorLine.empty() ? "unknown" : st.majorLine,
             st.buildIdHex.empty() ? "unknown" : st.buildIdHex,
             st.anchorResolveMs,
@@ -817,10 +912,13 @@ public:
     bool disable(pl::mod::ModContext& ctx) {
         (void)ctx;
         mEnabled.store(false, std::memory_order_release);
+        mNativeUiPackPresent.store(false, std::memory_order_release);
+        mExportingActive.store(false, std::memory_order_release);
 
         AndroidEglOverlay::instance().setFrameRenderCallback({});
         AndroidGameRuntime::instance().setTickCallback({});
         AndroidGameRuntime::instance().setPacketRecordCallback({});
+        AndroidGameRuntime::instance().setNativeUiCallbacks({});
         AndroidGameRuntime::instance().setRecordingPacketsActive(false);
         AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
         if (mSessionAdapter) {
@@ -883,6 +981,7 @@ private:
 
         bool const transitioning = mSessionAdapter->isReplayWorldTransitioning();
         bool const exportingNow  = exporting::isExportActive(state.exportStatus.state);
+        mExportingActive.store(exportingNow, std::memory_order_release);
         bool const cameraNow     = (!transitioning && state.editorVisible) || exportingNow;
         if (!cameraNow && mHadCameraActive.exchange(false, std::memory_order_acq_rel)) {
             AndroidGameRuntime::instance().clearCameraOverride();
@@ -950,7 +1049,9 @@ private:
             }
         } else {
             AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
-            if (!recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)) {
+            bool const nativeUiActive =
+                mNativeUiPackPresent.load(std::memory_order_acquire) && AndroidGameRuntime::instance().isNativeUiHooked();
+            if (!nativeUiActive && !recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)) {
                 drawFloatingGlassPill(
                     surfaceW,
                     surfaceH,
@@ -979,6 +1080,8 @@ private:
     std::unique_ptr<state::EditorController>     mEditorController;
     std::atomic<bool>                            mEnabled{false};
     std::atomic<bool>                            mStudioPillEnabled{true};
+    std::atomic<bool>                            mNativeUiPackPresent{false};
+    std::atomic<bool>                            mExportingActive{false};
     PillLayoutState                              mStudioPill{};
     std::atomic<bool>                            mHadCameraActive{false};
     std::chrono::steady_clock::time_point        mLastRenderFrame{};

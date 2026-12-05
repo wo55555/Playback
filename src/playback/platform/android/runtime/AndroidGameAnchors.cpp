@@ -428,6 +428,48 @@ struct AddImmOp {
     return (w & 0xFFFFFFE0u) == 0x52A85180u;
 }
 
+[[nodiscard]] std::optional<MemOp> decLdrWUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xB9400000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 4u),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decStrWUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xB9000000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 4u),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] bool isAndW0x30(uint32_t w) noexcept {
+    return (w & 0xFFC00000u) == 0x12000000u && ((w >> 16) & 0x3Fu) == 28u && ((w >> 10) & 0x3Fu) == 1u;
+}
+
+[[nodiscard]] bool isOrrWReg(uint32_t w) noexcept {
+    return (w & 0xFFE0FC00u) == 0x2A000000u && ((w >> 5) & 0x1Fu) != 31u;
+}
+
+[[nodiscard]] bool isEorWReg(uint32_t w) noexcept {
+    return (w & 0xFF200000u) == 0x4A000000u;
+}
+
+[[nodiscard]] bool isUaddlv(uint32_t w) noexcept {
+    return (w & 0xBF3FFC00u) == 0x2E303800u;
+}
+
+[[nodiscard]] bool isTbzW2Bit0(uint32_t w) noexcept {
+    return (w & 0xFFF8001Fu) == 0x36000002u;
+}
+
 // -----------------------------------------------------------------------------
 // ELF64 Runtime Image Representation + Indexes
 // -----------------------------------------------------------------------------
@@ -741,6 +783,61 @@ struct RuntimeImage {
             va = br->target;
         }
         return va;
+    }
+
+    [[nodiscard]] bool isReadableAddr(uintptr_t va, size_t len) const noexcept {
+        if (va == 0 || len == 0) return false;
+        uintptr_t const clean = va & 0x00FFFFFFFFFFFFFFULL;
+        if (clean > UINTPTR_MAX - len) return false;
+        uintptr_t const end     = clean + len;
+        auto              inRange = [clean, end](AddrRange const& r) noexcept {
+            return r.start != 0 && clean >= r.start && end <= r.end;
+        };
+        if (inRange(relroRange) || inRange(rxMain)) return true;
+        for (auto const& r : rwRanges) {
+            if (inRange(r)) return true;
+        }
+        for (auto const& r : roRanges) {
+            if (inRange(r)) return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] uintptr_t resolveCallTarget(uintptr_t targetVa) const noexcept {
+        for (int hop = 0; hop < 2 && isText(targetVa) && !isPltStub(targetVa); ++hop) {
+            auto const [ins, cnt] = getInsns(targetVa, 1u);
+            if (cnt != 1u) break;
+            auto const br = decBBl(ins[0], targetVa);
+            if (!br || br->isBl || !isText(br->target)) break;
+            targetVa = br->target;
+        }
+        if (isText(targetVa)) {
+            auto const [ins, cnt] = getInsns(targetVa, 5u);
+            size_t const idx      = (cnt >= 1u && ins[0] == 0xD503245Fu) ? 1u : 0u;
+            if (cnt >= idx + 3u) {
+                auto const ad       = decAdrp(ins[idx], targetVa + idx * 4u);
+                auto const ld       = decLdrXUimm(ins[idx + 1u]);
+                bool       hasBrX17 = false;
+                for (size_t k = idx + 2u; k < cnt; ++k) {
+                    auto const br = decBrBlr(ins[k]);
+                    if (br && !br->isBlr && br->rn == 17u) {
+                        hasBrX17 = true;
+                        break;
+                    }
+                }
+                if (ad && ad->rd == 16u && ld && ld->rn == 16u && ld->rt == 17u && hasBrX17) {
+                    uintptr_t const gotVa = ad->page + static_cast<uintptr_t>(ld->off);
+                    if (loadBias != 0 && isReadableAddr(gotVa, sizeof(uintptr_t))) {
+                        uintptr_t const resolved =
+                            static_cast<uintptr_t>(readRelroU64(gotVa)) & 0x00FFFFFFFFFFFFFFULL;
+                        if (resolved != 0) {
+                            return resolved;
+                        }
+                    }
+                }
+            }
+        }
+        return targetVa & 0x00FFFFFFFFFFFFFFULL;
     }
 
     [[nodiscard]] std::pair<uintptr_t, uintptr_t> funcBounds(uintptr_t pc) const noexcept {
@@ -1945,6 +2042,9 @@ bool loadOfflineElf64(
     resolveRequired("GuiData", {"7GuiData"}, false);
     resolveRequired("MinecraftScreenController", {"25MinecraftScreenController"}, true);
     resolveRequired("StartMenuScreenController", {"25StartMenuScreenController"}, true);
+    resolveRequired("ScreenController", {"16ScreenController"}, false);
+    resolveRequired("PauseScreenController", {"21PauseScreenController"}, false);
+    resolveRequired("HudScreenController", {"19HudScreenController"}, false);
     resolveRequired("MinecraftScreenModel", {"20MinecraftScreenModel"}, true);
     resolveRequired("LevelListCache", {"14LevelListCache"}, true);
 
@@ -2006,6 +2106,18 @@ bool loadOfflineElf64(
     assignVt("GuiData", out.vtableGuiData);
     assignVt("MinecraftScreenController", out.vtableMinecraftScreenController, &out.mscSlotCount);
     assignVt("StartMenuScreenController", out.vtableStartMenuScreenController, &out.smscSlotCount);
+    if (auto it = vtables.find("ScreenController"); it != vtables.end()) {
+        out.vtableScreenController = it->second.vtable;
+        out.scSlotCount            = it->second.slots.size();
+    }
+    if (auto it = vtables.find("PauseScreenController"); it != vtables.end()) {
+        out.vtablePauseScreenController = it->second.vtable;
+        out.pscSlotCount                = it->second.slots.size();
+    }
+    if (auto it = vtables.find("HudScreenController"); it != vtables.end()) {
+        out.vtableHudScreenController = it->second.vtable;
+        out.hscSlotCount              = it->second.slots.size();
+    }
     assignVt("MinecraftScreenModel", out.vtableMinecraftScreenModel, &out.msmSlotCount);
     assignVt("LevelListCache", out.vtableLevelListCache, &out.llcSlotCount);
 
@@ -2029,9 +2141,14 @@ bool loadOfflineElf64(
     auto const& lrcSlots  = getSlots("LevelRendererCamera");
     auto const& lpsSlots  = getSlots("LoopbackPacketSender");
     auto const& cnhSlots  = getSlots("ClientNetworkHandler");
+    auto const& scSlots   = getSlots("ScreenController");
     auto const& mscSlots  = getSlots("MinecraftScreenController");
     auto const& smscSlots = getSlots("StartMenuScreenController");
+    auto const& pscSlots  = getSlots("PauseScreenController");
+    auto const& hscSlots  = getSlots("HudScreenController");
+    auto const& msmSlots  = getSlots("MinecraftScreenModel");
     auto const& llcSlots  = getSlots("LevelListCache");
+    (void)pscSlots;
 
     auto buildFnMap = [&](std::vector<uintptr_t> const& slots) {
         std::unordered_map<uintptr_t, int> m;
@@ -4343,6 +4460,274 @@ bool loadOfflineElf64(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // 8. Native Bedrock JSON UI Anchors (optional)
+    // -------------------------------------------------------------------------
+    if (!scSlots.empty() && !mscSlots.empty() && !hscSlots.empty()) {
+        auto hasSelfVirtualCallAt = [&](uintptr_t fn, int32_t expectedVoff, bool& hasBlr, bool& hasAnd0x30,
+                                        bool& hasBl, bool& hasOrr) {
+            hasBlr           = false;
+            hasAnd0x30       = false;
+            hasBl            = false;
+            hasOrr           = false;
+            bool hasSlotLoad = false;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 512u);
+            (void)sz;
+            if (!insns) return false;
+            for (size_t j = 0; j < cnt; ++j) {
+                uint32_t const w = insns[j];
+                if (auto const dl = decLdrXUimm(w); dl && dl->off == expectedVoff) {
+                    hasSlotLoad = true;
+                }
+                if (auto const br = decBrBlr(w); br && br->isBlr) {
+                    hasBlr = true;
+                }
+                if (auto const br = decBBl(w, fn + j * 4u); br && br->isBl) {
+                    hasBl = true;
+                }
+                if (isAndW0x30(w)) hasAnd0x30 = true;
+                if (isOrrWReg(w)) hasOrr = true;
+            }
+            return hasSlotLoad && hasBlr;
+        };
+
+        auto hasTailCallTo = [&](uintptr_t fn, uintptr_t baseFn) -> bool {
+            if (!img.isText(fn) || img.isPltStub(fn)) return false;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 4096u);
+            if (!insns) return false;
+            uintptr_t const resolvedBase = img.resolveVeneer(baseFn);
+            for (size_t j = 0; j < cnt; ++j) {
+                auto const br = decBBl(insns[j], fn + j * 4u);
+                if (!br || br->isBl) continue;
+                if (br->target >= fn && br->target < fn + sz) continue;
+                if (br->target == baseFn || img.resolveVeneer(br->target) == resolvedBase) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        int bind4NoUaddlvSlot  = -1;
+        int bind4NoUaddlvCount = 0;
+
+        for (size_t i = 0; i < scSlots.size(); ++i) {
+            uintptr_t const fn = scSlots[i];
+            if (!img.isText(fn) || img.isPltStub(fn)) continue;
+            size_t const  sz   = img.funcSize(fn);
+            int32_t const voff = static_cast<int32_t>(i * 8u);
+
+            bool hasBlr     = false;
+            bool hasAnd0x30 = false;
+            bool hasBl      = false;
+            bool hasOrr     = false;
+            bool const selfCall = hasSelfVirtualCallAt(fn, voff, hasBlr, hasAnd0x30, hasBl, hasOrr);
+
+            if (out.scHandleEventSlot < 0 && selfCall && hasAnd0x30 && hasBl && i < mscSlots.size()
+                && mscSlots[i] == fn) {
+                out.scHandleEventSlot = static_cast<int>(i);
+                out.scHandleEventVa   = fn;
+            }
+
+            if (out.scTickSlot < 0 && selfCall && hasOrr && sz >= 0x40u && sz <= 0xc0u && i < mscSlots.size()
+                && mscSlots[i] != fn && i < hscSlots.size() && hscSlots[i] != fn && img.isText(hscSlots[i])) {
+                out.scTickSlot = static_cast<int>(i);
+                out.hscTickVa  = hscSlots[i];
+            }
+
+            if (out.scBind4Slot < 0 && sz >= 0x100u && sz < 0x250u && i < mscSlots.size() && i < hscSlots.size()
+                && hasTailCallTo(hscSlots[i], mscSlots[i]) && hasTailCallTo(mscSlots[i], fn)) {
+                auto const [bSz, bIns, bCnt] = img.getFuncInsns(fn, 512u);
+                (void)bSz;
+                bool hasEorW   = false;
+                bool hasUaddlv = false;
+                for (size_t j = 0; j < bCnt; ++j) {
+                    if (isEorWReg(bIns[j])) hasEorW = true;
+                    if (isUaddlv(bIns[j])) hasUaddlv = true;
+                }
+                if (!hasEorW) {
+                    if (hasUaddlv) {
+                        out.scBind4Slot = static_cast<int>(i);
+                        out.scBind4Va   = fn;
+                    } else {
+                        bind4NoUaddlvSlot = static_cast<int>(i);
+                        ++bind4NoUaddlvCount;
+                    }
+                }
+            }
+        }
+
+        if (out.scBind4Slot < 0 && bind4NoUaddlvCount == 1 && bind4NoUaddlvSlot >= 0) {
+            out.scBind4Slot = bind4NoUaddlvSlot;
+            out.scBind4Va   = scSlots[static_cast<size_t>(bind4NoUaddlvSlot)];
+        }
+    }
+
+    if (out.scBind4Slot >= 0 && static_cast<size_t>(out.scBind4Slot) < mscSlots.size()
+        && static_cast<size_t>(out.scBind4Slot) < hscSlots.size()) {
+        std::unordered_map<uintptr_t, size_t> blCounts;
+        auto collectBls = [&](uintptr_t caller) {
+            if (!img.isText(caller) || img.isPltStub(caller)) return;
+            auto const [sz, insns, cnt] = img.getFuncInsns(caller, 4096u);
+            (void)sz;
+            if (!insns) return;
+            for (size_t j = 0; j < cnt; ++j) {
+                auto const br = decBBl(insns[j], caller + j * 4u);
+                if (br && br->isBl) {
+                    uintptr_t const tgt = img.resolveVeneer(br->target);
+                    ++blCounts[tgt];
+                }
+            }
+        };
+        collectBls(mscSlots[static_cast<size_t>(out.scBind4Slot)]);
+        collectBls(hscSlots[static_cast<size_t>(out.scBind4Slot)]);
+
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+        auto resolveJsonSym = [](char const* name) -> uintptr_t {
+            if (void* h = ::dlopen("libminecraftpe.so", RTLD_NOLOAD | RTLD_NOW)) {
+                void* sym = ::dlsym(h, name);
+                ::dlclose(h);
+                if (sym) return reinterpret_cast<uintptr_t>(sym) & 0x00FFFFFFFFFFFFFFULL;
+            }
+            if (void* sym = ::dlsym(RTLD_DEFAULT, name)) {
+                return reinterpret_cast<uintptr_t>(sym) & 0x00FFFFFFFFFFFFFFULL;
+            }
+            return 0;
+        };
+#else
+        auto resolveJsonSym = [&](char const* name) -> uintptr_t {
+            if (img.dynsymAddr == 0 || img.dynstrRange.start == 0 || img.jmprelRange.start == 0) return 0;
+            std::string_view const target(name);
+            for (uintptr_t p = img.jmprelRange.start; p + sizeof(Elf64_Rela) <= img.jmprelRange.end;
+                 p += sizeof(Elf64_Rela)) {
+                Elf64_Rela r{};
+                std::memcpy(&r, reinterpret_cast<void const*>(p), sizeof(r));
+                uint32_t const symIdx = static_cast<uint32_t>(r.r_info >> 32);
+                Elf64_Sym      sym{};
+                std::memcpy(
+                    &sym,
+                    reinterpret_cast<void const*>(img.dynsymAddr + static_cast<size_t>(symIdx) * sizeof(Elf64_Sym)),
+                    sizeof(sym)
+                );
+                uintptr_t const strOff = img.dynstrRange.start + sym.st_name;
+                if (strOff >= img.dynstrRange.end) continue;
+                auto const*  s     = reinterpret_cast<char const*>(strOff);
+                size_t const avail = static_cast<size_t>(img.dynstrRange.end - strOff);
+                if (avail > target.size() && std::memcmp(s, target.data(), target.size()) == 0
+                    && s[target.size()] == '\0') {
+                    if (sym.st_shndx != SHN_UNDEF) {
+                        uintptr_t const base = (sym.st_shndx == SHN_ABS) ? 0u : img.loadBias;
+                        return (base + static_cast<uintptr_t>(sym.st_value)) & 0x00FFFFFFFFFFFFFFULL;
+                    }
+                    uintptr_t const gotVa = img.loadBias + static_cast<uintptr_t>(r.r_offset);
+                    if (img.isReadableAddr(gotVa, sizeof(uintptr_t))) {
+                        return static_cast<uintptr_t>(img.readRelroU64(gotVa)) & 0x00FFFFFFFFFFFFFFULL;
+                    }
+                }
+            }
+            return 0;
+        };
+#endif
+
+        uintptr_t const isBoolVa   = resolveJsonSym("_ZNK4Json5Value6isBoolEv");
+        uintptr_t const ctorBoolVa = resolveJsonSym("_ZN4Json5ValueC1Eb");
+        uintptr_t const isStrVa    = resolveJsonSym("_ZNK4Json5Value8isStringEv");
+        uintptr_t const asStrVa    = resolveJsonSym(
+            "_ZNK4Json5Value8asStringERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE"
+        );
+
+        size_t bestBoolCount = 0;
+        size_t bestStrCount  = 0;
+
+        for (auto const& [fn, callCount] : blCounts) {
+            if (!img.isText(fn) || img.isPltStub(fn)) continue;
+            size_t const fnSz = img.funcSize(fn);
+            if (fnSz < 0x80u || fnSz > 0x350u) continue;
+
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 512u);
+            (void)sz;
+            if (!insns) continue;
+
+            bool hasChangeVersionTouch = false;
+            bool hasAdd8               = false;
+            for (size_t j = 0; j < cnt; ++j) {
+                uint32_t const w = insns[j];
+                if (auto const dl = decLdrWUimm(w); dl && dl->rn != 31u && dl->off == 0x18) {
+                    hasChangeVersionTouch = true;
+                }
+                if (auto const ds = decStrWUimm(w); ds && ds->rn != 31u && ds->off == 0x18) {
+                    hasChangeVersionTouch = true;
+                }
+                if (auto const da = decAddXUimm(w); da && da->rn != 31u && da->rd != 31u && da->imm == 8) {
+                    hasAdd8 = true;
+                }
+            }
+            if (!hasChangeVersionTouch || !hasAdd8) continue;
+
+            bool callsIsBool   = false;
+            bool callsCtorBool = false;
+            bool callsIsStr    = false;
+            bool callsAsStr    = false;
+
+            for (size_t j = 0; j < cnt; ++j) {
+                auto const br = decBBl(insns[j], fn + j * 4u);
+                if (!br) continue;
+                if (!br->isBl && br->target >= fn && br->target < fn + fnSz) continue;
+                uintptr_t const resolved = img.resolveCallTarget(br->target);
+                if (isBoolVa != 0 && resolved == isBoolVa) callsIsBool = true;
+                if (ctorBoolVa != 0 && resolved == ctorBoolVa) callsCtorBool = true;
+                if (isStrVa != 0 && resolved == isStrVa) callsIsStr = true;
+                if (asStrVa != 0 && resolved == asStrVa) callsAsStr = true;
+            }
+
+            if (callsIsBool && callsCtorBool && callCount > bestBoolCount) {
+                bestBoolCount            = callCount;
+                out.uiPropertyBagSetBoolVa = fn;
+            }
+            if (callsIsStr && callsAsStr && callCount >= 3u && callCount > bestStrCount) {
+                bestStrCount               = callCount;
+                out.uiPropertyBagSetStringVa = fn;
+            }
+        }
+    }
+
+    if (msmSlots.size() >= 8u) {
+        for (size_t i = 4u; i + 3u < msmSlots.size(); ++i) {
+            uintptr_t const fn = msmSlots[i];
+            if (!img.isText(fn) || img.isPltStub(fn) || img.funcSize(fn) < 0x200u) continue;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 24u);
+            (void)sz;
+            if (!insns) continue;
+            bool hasTbzW2 = false;
+            for (size_t j = 0; j < cnt; ++j) {
+                if (isTbzW2Bit0(insns[j])) {
+                    hasTbzW2 = true;
+                    break;
+                }
+            }
+            if (!hasTbzW2) continue;
+
+            bool threeShortGetters = true;
+            for (size_t k = 1u; k <= 3u; ++k) {
+                uintptr_t const gfn = msmSlots[i + k];
+                size_t const    gsz = img.funcSize(gfn);
+                if (!img.isText(gfn) || img.isPltStub(gfn) || gsz == 0u || gsz > 0x18u) {
+                    threeShortGetters = false;
+                    break;
+                }
+                auto const [gins, gcnt] = img.getInsns(gfn, 1u);
+                if (gcnt != 1u || gins[0] != 0xF9401000u) {
+                    threeShortGetters = false;
+                    break;
+                }
+            }
+            if (threeShortGetters) {
+                out.msmLeaveScreenSlot = static_cast<int>(i);
+                out.msmLeaveScreenVa   = fn;
+                break;
+            }
+        }
+    }
+
     out.majorLine = detectMajorLine(out);
 
     auto const t1 = std::chrono::steady_clock::now();
@@ -4426,6 +4811,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"SoundSystemFMOD\": " << formatRvaHex(vtableSoundSystemFMOD, loadBias) << ",\n";
     os << "    \"MinecraftScreenController\": " << formatRvaHex(vtableMinecraftScreenController, loadBias) << ",\n";
     os << "    \"StartMenuScreenController\": " << formatRvaHex(vtableStartMenuScreenController, loadBias) << ",\n";
+    os << "    \"ScreenController\": " << formatRvaHex(vtableScreenController, loadBias) << ",\n";
+    os << "    \"PauseScreenController\": " << formatRvaHex(vtablePauseScreenController, loadBias) << ",\n";
+    os << "    \"HudScreenController\": " << formatRvaHex(vtableHudScreenController, loadBias) << ",\n";
     os << "    \"MinecraftScreenModel\": " << formatRvaHex(vtableMinecraftScreenModel, loadBias) << ",\n";
     os << "    \"MinecraftGameServerStartup\": " << formatRvaHex(vtableMinecraftGameServerStartup, loadBias) << ",\n";
     os << "    \"LevelListCache\": " << formatRvaHex(vtableLevelListCache, loadBias) << "\n";
@@ -4479,6 +4867,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"necAddPlayer\": " << necAddPlayerSlot << ",\n";
     os << "    \"mscTick\": " << mscTickSlot << ",\n";
     os << "    \"smscTick\": " << smscTickSlot << ",\n";
+    os << "    \"scTick\": " << scTickSlot << ",\n";
+    os << "    \"scHandleEvent\": " << scHandleEventSlot << ",\n";
+    os << "    \"scBind4\": " << scBind4Slot << ",\n";
+    os << "    \"msmLeaveScreen\": " << msmLeaveScreenSlot << ",\n";
     os << "    \"mgGetLevelListCache\": " << mgGetLevelListCacheSlot << ",\n";
     os << "    \"mgGetServerInstance\": " << mgGetServerInstanceSlot << ",\n";
     os << "    \"mgIsInServer\": " << mgIsInServerSlot << ",\n";
@@ -4527,7 +4919,13 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"optionsGetHideHud\": " << formatRvaHex(optionsGetHideHudVa, loadBias) << ",\n";
     os << "    \"optionsSetHideHud\": " << formatRvaHex(optionsSetHideHudVa, loadBias) << ",\n";
     os << "    \"lpLocalPlayerTurn\": " << formatRvaHex(lpLocalPlayerTurnVa, loadBias) << ",\n";
-    os << "    \"lpApplyTurnDelta\": " << formatRvaHex(lpApplyTurnDeltaVa, loadBias) << "\n";
+    os << "    \"lpApplyTurnDelta\": " << formatRvaHex(lpApplyTurnDeltaVa, loadBias) << ",\n";
+    os << "    \"scHandleEvent\": " << formatRvaHex(scHandleEventVa, loadBias) << ",\n";
+    os << "    \"scBind4\": " << formatRvaHex(scBind4Va, loadBias) << ",\n";
+    os << "    \"hscTick\": " << formatRvaHex(hscTickVa, loadBias) << ",\n";
+    os << "    \"uiPropertyBagSetBool\": " << formatRvaHex(uiPropertyBagSetBoolVa, loadBias) << ",\n";
+    os << "    \"uiPropertyBagSetString\": " << formatRvaHex(uiPropertyBagSetStringVa, loadBias) << ",\n";
+    os << "    \"msmLeaveScreen\": " << formatRvaHex(msmLeaveScreenVa, loadBias) << "\n";
     os << "  },\n";
     os << "  \"errors\": [";
     for (size_t i = 0; i < errors.size(); ++i) {

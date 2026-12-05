@@ -367,6 +367,7 @@ set(PLAYBACK_STAGE_DIR "${PLAYBACK_STAGE_ROOT}/Playback")
 set(PLAYBACK_LEVIPACK_OUTPUT "${CMAKE_BINARY_DIR}/playback-android-${PLAYBACK_MOD_VERSION}-arm64-v8a.levipack")
 
 file(GLOB PLAYBACK_LANG_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/src/lang/*.json")
+file(GLOB_RECURSE PLAYBACK_RESOURCE_PACK_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/resources/*")
 
 add_custom_command(
     OUTPUT "${PLAYBACK_LEVIPACK_OUTPUT}"
@@ -375,9 +376,11 @@ add_custom_command(
         "${CMAKE_CURRENT_LIST_DIR}/manifest.json"
         "${PLAYBACK_ROOT}/assets/fonts/lucide.ttf"
         ${PLAYBACK_LANG_FILES}
+        ${PLAYBACK_RESOURCE_PACK_FILES}
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "${PLAYBACK_STAGE_ROOT}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${PLAYBACK_STAGE_DIR}/fonts"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${PLAYBACK_STAGE_DIR}/lang"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${PLAYBACK_STAGE_DIR}/resources/minecraft_resource_packs/playback-ui"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_LIST_DIR}/manifest.json"
         "${PLAYBACK_STAGE_DIR}/manifest.json"
@@ -390,6 +393,9 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         ${PLAYBACK_LANG_FILES}
         "${PLAYBACK_STAGE_DIR}/lang/"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${PLAYBACK_ROOT}/resources"
+        "${PLAYBACK_STAGE_DIR}/resources/minecraft_resource_packs/playback-ui"
     COMMAND "${CMAKE_COMMAND}" -E chdir "${PLAYBACK_STAGE_ROOT}"
         "${CMAKE_COMMAND}" -E tar cf "${PLAYBACK_LEVIPACK_OUTPUT}" --format=zip Playback
     COMMENT "Packaging ${PLAYBACK_LEVIPACK_OUTPUT}"

@@ -38,6 +38,17 @@ using CiGetLocalPlayerFn         = void* (*)(void* ci);
 using MgBoolFn                   = bool (*)(void* mg);
 using MgPtrFn                    = void* (*)(void* mg);
 using MscTickFn                  = uint32_t (*)(void* controller);
+using ScHandleEventFn            = uint32_t (*)(void* ctrl, void* screenEvent);
+using ScBind4Fn                  = bool (*)(
+    void*       ctrl,
+    void const* bindingName,
+    uint32_t    bindingHash,
+    void const* bindingNameOverride,
+    void*       bag
+);
+using MsmLeaveScreenFn           = void (*)(void* model, std::string const* screenName, bool isTop);
+using UiPropertyBagSetBoolFn     = void (*)(void* bag, char const* name, size_t len, bool const* val);
+using UiPropertyBagSetStringFn   = void (*)(void* bag, char const* name, size_t len, std::string const* val);
 using LevelTickFn                = void (*)(void* level);
 using ServerLevelSubTickFn       = void (*)(void* serverLevel);
 using LoopbackSendFn             = void (*)(void* sender, void* packet);
@@ -547,8 +558,37 @@ AndroidGameRuntime::RawSharedPtr createPacketDetour(int packetId) {
     return AndroidGameRuntime::instance().onCreatePacket(packetId);
 }
 
+constexpr uint32_t fnv1a32(std::string_view s) noexcept {
+    uint32_t hash = 0x811c9dc5u;
+    for (char const ch : s) {
+        hash ^= static_cast<uint8_t>(ch);
+        hash *= 0x01000193u;
+    }
+    return hash;
+}
+
 bool optionsGetHideHudDetour(void* self) {
     return AndroidGameRuntime::instance().onOptionsGetHideHud(self);
+}
+
+uint32_t screenControllerHandleEventDetour(void* ctrl, void* screenEvent) {
+    return AndroidGameRuntime::instance().onScreenControllerHandleEvent(ctrl, screenEvent);
+}
+
+bool screenControllerBind4Detour(
+    void*       ctrl,
+    void const* bindingName,
+    uint32_t    bindingHash,
+    void const* bindingNameOverride,
+    void*       bag
+) {
+    return AndroidGameRuntime::instance().onScreenControllerBind4(
+        ctrl, bindingName, bindingHash, bindingNameOverride, bag
+    );
+}
+
+uint32_t hudScreenControllerTickDetour(void* ctrl) {
+    return AndroidGameRuntime::instance().onHudScreenControllerTick(ctrl);
 }
 
 void proxyDispatcherDtor(void*) noexcept {}
@@ -580,6 +620,9 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle serverSubTickHook;
     pl::memory::HookHandle createPacketHook;
     pl::memory::HookHandle optionsGetHideHudHook;
+    pl::memory::HookHandle scHandleEventHook;
+    pl::memory::HookHandle scBind4Hook;
+    pl::memory::HookHandle hscTickHook;
 #endif
 };
 
@@ -756,6 +799,80 @@ bool AndroidGameRuntime::initialize() {
         ports::logWarn("AndroidGameRuntime: OptionRegistry::getHideHud anchor unresolved; forceHideHud hook skipped");
     }
 
+    if (isCodePtrInImage(mDetourAnchors.scHandleEventVa, mDetourAnchors)) {
+        pl::memory::FuncPtr    orig = nullptr;
+        pl::memory::HookHandle handle(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.scHandleEventVa)),
+            reinterpret_cast<pl::memory::FuncPtr>(&screenControllerHandleEventDetour),
+            &orig,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && orig != nullptr) {
+            mOrigScHandleEvent.store(orig, std::memory_order_release);
+            mHookOwner->scHandleEventHook = std::move(handle);
+            mScHandleEventHooked.store(true, std::memory_order_release);
+        } else {
+            ports::logWarn("AndroidGameRuntime: failed to hook ScreenController::handleEvent");
+        }
+    } else {
+        ports::logWarn("AndroidGameRuntime: ScreenController::handleEvent anchor unresolved; native UI event hook skipped");
+    }
+
+    if (isCodePtrInImage(mDetourAnchors.scBind4Va, mDetourAnchors)) {
+        pl::memory::FuncPtr    orig = nullptr;
+        pl::memory::HookHandle handle(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.scBind4Va)),
+            reinterpret_cast<pl::memory::FuncPtr>(&screenControllerBind4Detour),
+            &orig,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && orig != nullptr) {
+            mOrigScBind4.store(orig, std::memory_order_release);
+            mHookOwner->scBind4Hook = std::move(handle);
+            mScBindHooked.store(true, std::memory_order_release);
+        } else {
+            ports::logWarn("AndroidGameRuntime: failed to hook ScreenController::bind");
+        }
+    } else {
+        ports::logWarn("AndroidGameRuntime: ScreenController::bind anchor unresolved; native UI bind hook skipped");
+    }
+
+    if (isCodePtrInImage(mDetourAnchors.hscTickVa, mDetourAnchors)) {
+        pl::memory::FuncPtr    orig = nullptr;
+        pl::memory::HookHandle handle(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.hscTickVa)),
+            reinterpret_cast<pl::memory::FuncPtr>(&hudScreenControllerTickDetour),
+            &orig,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && orig != nullptr) {
+            mOrigHscTick.store(orig, std::memory_order_release);
+            mHookOwner->hscTickHook = std::move(handle);
+            mHscTickHooked.store(true, std::memory_order_release);
+        } else {
+            ports::logWarn("AndroidGameRuntime: failed to hook HudScreenController::tick");
+        }
+    } else {
+        ports::logWarn("AndroidGameRuntime: HudScreenController::tick anchor unresolved; native HUD tick hook skipped");
+    }
+
+    bool const setBoolReady     = isCodePtrInImage(mDetourAnchors.uiPropertyBagSetBoolVa, mDetourAnchors);
+    bool const setStrReady      = isCodePtrInImage(mDetourAnchors.uiPropertyBagSetStringVa, mDetourAnchors);
+    bool const leaveScreenReady = isCodePtrInImage(mDetourAnchors.msmLeaveScreenVa, mDetourAnchors);
+    bool const nativeUiReady    = mScHandleEventHooked.load(std::memory_order_acquire)
+        && mScBindHooked.load(std::memory_order_acquire) && setBoolReady && setStrReady;
+    mNativeUiHooked.store(nativeUiReady, std::memory_order_release);
+    ports::logInfo(
+        "AndroidGameRuntime: native UI hooks ev={} bind={} hsc_tick={} set_bool={} set_str={} leave_screen={} ready={}",
+        mScHandleEventHooked.load(std::memory_order_acquire) ? "true" : "false",
+        mScBindHooked.load(std::memory_order_acquire) ? "true" : "false",
+        mHscTickHooked.load(std::memory_order_acquire) ? "true" : "false",
+        setBoolReady ? "true" : "false",
+        setStrReady ? "true" : "false",
+        leaveScreenReady ? "true" : "false",
+        nativeUiReady ? "true" : "false"
+    );
+
     if (!isCodePtrInImage(mDetourAnchors.lpApplyTurnDeltaVa, mDetourAnchors)) {
         ports::logWarn("AndroidGameRuntime: LocalPlayer::applyTurnDelta anchor unresolved; using ActorRotationComponent fallback");
     }
@@ -782,6 +899,9 @@ void AndroidGameRuntime::shutdown() {
         std::lock_guard lock(mLifecycleMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
+            mHookOwner->hscTickHook.reset();
+            mHookOwner->scBind4Hook.reset();
+            mHookOwner->scHandleEventHook.reset();
             mHookOwner->optionsGetHideHudHook.reset();
             mHookOwner->createPacketHook.reset();
             mHookOwner->serverSubTickHook.reset();
@@ -798,6 +918,10 @@ void AndroidGameRuntime::shutdown() {
         mServerSubTickHooked.store(false, std::memory_order_release);
         mCreatePacketHooked.store(false, std::memory_order_release);
         mOptionsGetHideHudHooked.store(false, std::memory_order_release);
+        mScHandleEventHooked.store(false, std::memory_order_release);
+        mScBindHooked.store(false, std::memory_order_release);
+        mHscTickHooked.store(false, std::memory_order_release);
+        mNativeUiHooked.store(false, std::memory_order_release);
         mHasWorldLaunchHooks.store(false, std::memory_order_release);
         mHasPacketReplayHooks.store(false, std::memory_order_release);
     }
@@ -821,6 +945,11 @@ void AndroidGameRuntime::shutdown() {
         mPacketRecordCallback = {};
     }
 
+    {
+        std::lock_guard nlock(mNativeUiCallbacksMutex);
+        mNativeUiCallbacks = {};
+    }
+
     clearCapturedNetworkState();
 
     {
@@ -833,6 +962,9 @@ void AndroidGameRuntime::shutdown() {
             mOrigMscTick.store(nullptr, std::memory_order_release);
             mOrigCreatePacket.store(nullptr, std::memory_order_release);
             mOrigOptionsGetHideHud.store(nullptr, std::memory_order_release);
+            mOrigScHandleEvent.store(nullptr, std::memory_order_release);
+            mOrigScBind4.store(nullptr, std::memory_order_release);
+            mOrigHscTick.store(nullptr, std::memory_order_release);
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
             mGameThreadId.store(std::thread::id{}, std::memory_order_release);
@@ -844,6 +976,8 @@ void AndroidGameRuntime::shutdown() {
             mScreenModel.store(nullptr, std::memory_order_release);
             mPacketsSinceTick.store(0u, std::memory_order_release);
             mInjectReadFailCount.store(0u, std::memory_order_release);
+            mHasLastHudSig   = false;
+            mLastHudSig      = 0;
             mCiSceneStackOff = -1;
             mAnchors         = AndroidGameAnchors{};
             mDetourAnchors   = AndroidGameAnchors{};
@@ -929,6 +1063,10 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     out.serverSubTickHooked     = mServerSubTickHooked.load(std::memory_order_acquire);
     out.createPacketHooked      = mCreatePacketHooked.load(std::memory_order_acquire);
     out.optionsGetHideHudHooked = mOptionsGetHideHudHooked.load(std::memory_order_acquire);
+    out.scHandleEventHooked     = mScHandleEventHooked.load(std::memory_order_acquire);
+    out.scBindHooked            = mScBindHooked.load(std::memory_order_acquire);
+    out.hscTickHooked           = mHscTickHooked.load(std::memory_order_acquire);
+    out.nativeUiHooked          = mNativeUiHooked.load(std::memory_order_acquire);
     out.hasClient               = isSanePtr(mClientInstance.load(std::memory_order_acquire));
     out.hasScreenModel      = isSanePtr(mScreenModel.load(std::memory_order_acquire));
     out.worldLaunchReady    = canLaunchReplayWorld();
@@ -1408,6 +1546,15 @@ void AndroidGameRuntime::setForceHideHud(bool hide) noexcept {
 
 bool AndroidGameRuntime::isForceHideHud() const noexcept {
     return mForceHideHud.load(std::memory_order_acquire);
+}
+
+void AndroidGameRuntime::setNativeUiCallbacks(NativeUiCallbacks callbacks) {
+    std::lock_guard lock(mNativeUiCallbacksMutex);
+    mNativeUiCallbacks = std::move(callbacks);
+}
+
+bool AndroidGameRuntime::isNativeUiHooked() const noexcept {
+    return mNativeUiHooked.load(std::memory_order_acquire);
 }
 
 void AndroidGameRuntime::setThirdPerson(bool thirdPerson) {
@@ -1947,6 +2094,272 @@ bool AndroidGameRuntime::onOptionsGetHideHud(void* self) {
     }
     auto orig = reinterpret_cast<OptionsGetBoolFn>(mOrigOptionsGetHideHud.load(std::memory_order_acquire));
     return orig ? orig(self) : false;
+}
+
+void AndroidGameRuntime::leavePauseScreen(void* ctrl) noexcept {
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (!isCodePtrInImage(a.msmLeaveScreenVa, a) || a.mscScreenModelOff < 0 || !isSanePtr(ctrl)) {
+        return;
+    }
+    void* model = readField<void*>(ctrl, a.mscScreenModelOff);
+    if (!isSanePtr(model)) {
+        return;
+    }
+    static std::string const kEmptyString;
+    reinterpret_cast<MsmLeaveScreenFn>(stripTag(a.msmLeaveScreenVa))(model, &kEmptyString, false);
+}
+
+uint32_t AndroidGameRuntime::onScreenControllerHandleEvent(void* ctrl, void* screenEvent) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+    auto             orig = reinterpret_cast<ScHandleEventFn>(mOrigScHandleEvent.load(std::memory_order_acquire));
+
+    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(ctrl) && isSanePtr(screenEvent)) {
+        uint32_t const evType    = readField<uint32_t>(screenEvent, 0);
+        uint8_t const  isPressed = readField<uint8_t>(screenEvent, 0x28);
+        if (evType == 1u && isPressed != 0u) {
+            uint32_t const            btnHash = readField<uint32_t>(screenEvent, 0x08);
+            uintptr_t const           vt      = stripTag(readField<uintptr_t>(ctrl, 0));
+            AndroidGameAnchors const& a       = mDetourAnchors;
+
+            if (a.vtableStartMenuScreenController != 0 && vt == stripTag(a.vtableStartMenuScreenController)) {
+                if (btnHash == fnv1a32("button.playback_open_replays")) {
+                    std::function<void()> cb;
+                    {
+                        std::lock_guard lock(mNativeUiCallbacksMutex);
+                        cb = mNativeUiCallbacks.onOpenReplays;
+                    }
+                    if (cb) {
+                        cb();
+                    }
+                    return 0x28u;
+                }
+            } else if (a.vtablePauseScreenController != 0 && vt == stripTag(a.vtablePauseScreenController)) {
+                if (btnHash == fnv1a32("button.playback_record_toggle")) {
+                    std::function<NativeUiSnapshot()> queryFn;
+                    std::function<void()>             toggleCb;
+                    {
+                        std::lock_guard lock(mNativeUiCallbacksMutex);
+                        queryFn  = mNativeUiCallbacks.querySnapshot;
+                        toggleCb = mNativeUiCallbacks.onRecordToggle;
+                    }
+                    NativeUiSnapshot const snap = queryFn ? queryFn() : NativeUiSnapshot{};
+                    if (snap.recordState == NativeRecordUiState::Hidden) {
+                        return 0x20u;
+                    }
+                    if (toggleCb) {
+                        toggleCb();
+                    }
+                    leavePauseScreen(ctrl);
+                    return 0x10u;
+                }
+                if (btnHash == fnv1a32("button.playback_record_finish")) {
+                    std::function<void()> cb;
+                    {
+                        std::lock_guard lock(mNativeUiCallbacksMutex);
+                        cb = mNativeUiCallbacks.onRecordFinish;
+                    }
+                    if (cb) {
+                        cb();
+                    }
+                    leavePauseScreen(ctrl);
+                    return 0x10u;
+                }
+                if (btnHash == fnv1a32("button.playback_record_cancel")) {
+                    std::function<void()> cb;
+                    {
+                        std::lock_guard lock(mNativeUiCallbacksMutex);
+                        cb = mNativeUiCallbacks.onRecordCancel;
+                    }
+                    if (cb) {
+                        cb();
+                    }
+                    leavePauseScreen(ctrl);
+                    return 0x10u;
+                }
+            }
+        }
+    }
+
+    return orig ? orig(ctrl, screenEvent) : 0u;
+}
+
+bool AndroidGameRuntime::onScreenControllerBind4(
+    void*       ctrl,
+    void const* bindingName,
+    uint32_t    bindingHash,
+    void const* bindingNameOverride,
+    void*       bag
+) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+    auto             orig = reinterpret_cast<ScBind4Fn>(mOrigScBind4.load(std::memory_order_acquire));
+
+    enum class BindingTarget : uint8_t { None, PauseBool, HudBool, HudString };
+    BindingTarget targetKind = BindingTarget::None;
+
+    switch (bindingHash) {
+    case fnv1a32("#playback_record_controls_visible"):
+    case fnv1a32("#playback_record_active"):
+    case fnv1a32("#playback_record_idle"):
+    case fnv1a32("#playback_record_recording"):
+    case fnv1a32("#playback_record_paused"):
+        targetKind = BindingTarget::PauseBool;
+        break;
+    case fnv1a32("#playback_record_indicator_visible"):
+    case fnv1a32("#playback_record_indicator_top_right_visible"):
+    case fnv1a32("#playback_record_indicator_top_left_visible"):
+    case fnv1a32("#playback_record_is_recording"):
+    case fnv1a32("#playback_record_is_paused"):
+    case fnv1a32("#playback_hud_hidden"):
+    case fnv1a32("#playback_hud_chat_hidden"):
+    case fnv1a32("#playback_hud_boss_bar_hidden"):
+    case fnv1a32("#playback_hud_title_hidden"):
+    case fnv1a32("#playback_hud_scoreboard_hidden"):
+    case fnv1a32("#playback_hud_action_bar_hidden"):
+        targetKind = BindingTarget::HudBool;
+        break;
+    case fnv1a32("#playback_record_status_text"):
+    case fnv1a32("#playback_record_time_text"):
+        targetKind = BindingTarget::HudString;
+        break;
+    default:
+        return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+    }
+
+    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(ctrl) || !isSanePtr(bindingNameOverride)
+        || !isSanePtr(bag)) {
+        return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+    }
+
+    auto const* ov = reinterpret_cast<std::string const*>(bindingNameOverride);
+    if (ov->empty() || ov->size() > 256u) {
+        return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+    }
+
+    AndroidGameAnchors const& a  = mDetourAnchors;
+    uintptr_t const           vt = stripTag(readField<uintptr_t>(ctrl, 0));
+
+    if (targetKind == BindingTarget::PauseBool) {
+        if (a.vtablePauseScreenController != 0 && vt != stripTag(a.vtablePauseScreenController)) {
+            return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+        }
+    } else {
+        if (a.vtableHudScreenController != 0 && vt != stripTag(a.vtableHudScreenController)) {
+            return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+        }
+    }
+
+    bool const isStringBinding = (targetKind == BindingTarget::HudString);
+    if (isStringBinding ? !isCodePtrInImage(a.uiPropertyBagSetStringVa, a)
+                        : !isCodePtrInImage(a.uiPropertyBagSetBoolVa, a)) {
+        return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+    }
+
+    std::function<NativeUiSnapshot()> queryFn;
+    {
+        std::lock_guard lock(mNativeUiCallbacksMutex);
+        queryFn = mNativeUiCallbacks.querySnapshot;
+    }
+    NativeUiSnapshot const snap = queryFn ? queryFn() : NativeUiSnapshot{};
+
+    if (isStringBinding) {
+        std::string const& strVal =
+            (bindingHash == fnv1a32("#playback_record_status_text")) ? snap.statusText : snap.timeText;
+        reinterpret_cast<UiPropertyBagSetStringFn>(stripTag(a.uiPropertyBagSetStringVa))(
+            bag, ov->c_str(), ov->size(), &strVal
+        );
+        return true;
+    }
+
+    bool val = false;
+    switch (bindingHash) {
+    case fnv1a32("#playback_record_controls_visible"):
+        val = (snap.recordState != NativeRecordUiState::Hidden);
+        break;
+    case fnv1a32("#playback_record_active"):
+        val = (snap.recordState == NativeRecordUiState::Recording || snap.recordState == NativeRecordUiState::Paused);
+        break;
+    case fnv1a32("#playback_record_idle"):
+        val = (snap.recordState == NativeRecordUiState::Idle);
+        break;
+    case fnv1a32("#playback_record_recording"):
+    case fnv1a32("#playback_record_is_recording"):
+        val = (snap.recordState == NativeRecordUiState::Recording);
+        break;
+    case fnv1a32("#playback_record_paused"):
+    case fnv1a32("#playback_record_is_paused"):
+        val = (snap.recordState == NativeRecordUiState::Paused);
+        break;
+    case fnv1a32("#playback_record_indicator_visible"):
+        val = (snap.recordState == NativeRecordUiState::Recording || snap.recordState == NativeRecordUiState::Paused)
+           && snap.indicatorPos != NativeIndicatorPos::Hidden;
+        break;
+    case fnv1a32("#playback_record_indicator_top_right_visible"):
+        val = (snap.recordState == NativeRecordUiState::Recording || snap.recordState == NativeRecordUiState::Paused)
+           && snap.indicatorPos == NativeIndicatorPos::TopRight;
+        break;
+    case fnv1a32("#playback_record_indicator_top_left_visible"):
+        val = (snap.recordState == NativeRecordUiState::Recording || snap.recordState == NativeRecordUiState::Paused)
+           && snap.indicatorPos == NativeIndicatorPos::TopLeft;
+        break;
+    case fnv1a32("#playback_hud_hidden"):
+        val = snap.wholeHudHidden;
+        break;
+    case fnv1a32("#playback_hud_chat_hidden"):
+        val = snap.chatHidden;
+        break;
+    case fnv1a32("#playback_hud_boss_bar_hidden"):
+        val = snap.bossBarHidden;
+        break;
+    case fnv1a32("#playback_hud_title_hidden"):
+        val = snap.titleHidden;
+        break;
+    case fnv1a32("#playback_hud_scoreboard_hidden"):
+        val = snap.scoreboardHidden;
+        break;
+    case fnv1a32("#playback_hud_action_bar_hidden"):
+        val = snap.actionBarHidden;
+        break;
+    default:
+        break;
+    }
+
+    reinterpret_cast<UiPropertyBagSetBoolFn>(stripTag(a.uiPropertyBagSetBoolVa))(
+        bag, ov->c_str(), ov->size(), &val
+    );
+    return true;
+}
+
+uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+    auto             orig  = reinterpret_cast<MscTickFn>(mOrigHscTick.load(std::memory_order_acquire));
+    uint32_t         dirty = orig ? orig(ctrl) : 0u;
+
+    if (!mStopping.load(std::memory_order_acquire)) {
+        std::function<NativeUiSnapshot()> queryFn;
+        {
+            std::lock_guard lock(mNativeUiCallbacksMutex);
+            queryFn = mNativeUiCallbacks.querySnapshot;
+        }
+        if (queryFn) {
+            NativeUiSnapshot const snap = queryFn();
+            uint64_t const         sig  = static_cast<uint64_t>(static_cast<uint8_t>(snap.recordState))
+                | (static_cast<uint64_t>(static_cast<uint8_t>(snap.indicatorPos)) << 8)
+                | (static_cast<uint64_t>(snap.wholeHudHidden ? 1u : 0u) << 16)
+                | (static_cast<uint64_t>(snap.chatHidden ? 1u : 0u) << 17)
+                | (static_cast<uint64_t>(snap.bossBarHidden ? 1u : 0u) << 18)
+                | (static_cast<uint64_t>(snap.titleHidden ? 1u : 0u) << 19)
+                | (static_cast<uint64_t>(snap.scoreboardHidden ? 1u : 0u) << 20)
+                | (static_cast<uint64_t>(snap.actionBarHidden ? 1u : 0u) << 21)
+                | (static_cast<uint64_t>(static_cast<uint32_t>(snap.recordedTicks / 20)) << 32);
+            if (!mHasLastHudSig || sig != mLastHudSig) {
+                mLastHudSig    = sig;
+                mHasLastHudSig = true;
+                dirty |= 0x1u;
+            }
+        }
+    }
+
+    return dirty;
 }
 
 void const* AndroidGameRuntime::getOrCreateProxyDispatcher(void const* origHandler) {

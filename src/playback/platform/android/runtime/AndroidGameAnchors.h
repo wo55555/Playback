@@ -265,6 +265,25 @@ struct AndroidGameAnchors {
     uintptr_t cnhHandleAddPlayerVa   = 0;
     int       necPlayerAuthInputSlot = -1;
 
+    // Native Bedrock JSON UI anchors (optional)
+    uintptr_t vtableScreenController      = 0;
+    size_t    scSlotCount                 = 0;
+    uintptr_t vtablePauseScreenController = 0;
+    size_t    pscSlotCount                = 0;
+    uintptr_t vtableHudScreenController   = 0;
+    size_t    hscSlotCount                = 0;
+
+    int       scTickSlot                  = -1;
+    int       scHandleEventSlot           = -1;
+    int       scBind4Slot                 = -1;
+    uintptr_t scHandleEventVa             = 0;
+    uintptr_t scBind4Va                   = 0;
+    uintptr_t hscTickVa                   = 0;
+    uintptr_t uiPropertyBagSetBoolVa      = 0;
+    uintptr_t uiPropertyBagSetStringVa    = 0;
+    int       msmLeaveScreenSlot          = -1;
+    uintptr_t msmLeaveScreenVa            = 0;
+
     // Diagnostics
     std::vector<std::string> errors;
     std::vector<std::string> notes;

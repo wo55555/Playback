@@ -87,6 +87,7 @@ public:
     [[nodiscard]] bool     startRecording();
     [[nodiscard]] bool     toggleRecordingPause();
     [[nodiscard]] bool     stopRecordingAndSave();
+    [[nodiscard]] bool     discardRecording();
     [[nodiscard]] bool     isRecording() const noexcept;
     [[nodiscard]] bool     isRecordingPaused() const noexcept;
     [[nodiscard]] int      recordedTicks() const noexcept;

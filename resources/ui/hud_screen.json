@@ -128,10 +128,20 @@
   "playback_record_indicator@hud.playback_record_indicator_panel": {
     "anchor_from": "top_right",
     "anchor_to": "top_right",
-    "offset": [
+    "$playback_indicator_offset|default": [
       -4,
       4
     ],
+    "variables": [
+      {
+        "requires": "$pocket_screen",
+        "$playback_indicator_offset": [
+          -4,
+          24
+        ]
+      }
+    ],
+    "offset": "$playback_indicator_offset",
     "bindings": [
       {
         "binding_name": "#playback_record_indicator_top_right_visible",
@@ -142,10 +152,20 @@
   "playback_record_indicator_top_left@hud.playback_record_indicator_panel": {
     "anchor_from": "top_left",
     "anchor_to": "top_left",
-    "offset": [
+    "$playback_indicator_offset|default": [
       4,
       4
     ],
+    "variables": [
+      {
+        "requires": "$pocket_screen",
+        "$playback_indicator_offset": [
+          4,
+          24
+        ]
+      }
+    ],
+    "offset": "$playback_indicator_offset",
     "bindings": [
       {
         "binding_name": "#playback_record_indicator_top_left_visible",

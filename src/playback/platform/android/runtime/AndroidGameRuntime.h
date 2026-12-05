@@ -38,6 +38,10 @@ struct AndroidRuntimeStatus {
     bool        serverSubTickHooked{false};
     bool        createPacketHooked{false};
     bool        optionsGetHideHudHooked{false};
+    bool        scHandleEventHooked{false};
+    bool        scBindHooked{false};
+    bool        hscTickHooked{false};
+    bool        nativeUiHooked{false};
     bool        hasClient{false};
     bool        hasScreenModel{false};
     bool        worldLaunchReady{false};
@@ -49,6 +53,31 @@ struct AndroidRuntimeStatus {
     uint64_t    levelTicks{0};
     uint64_t    observedPackets{0};
     double      anchorResolveMs{0.0};
+};
+
+enum class NativeRecordUiState : uint8_t { Hidden, Idle, Recording, Paused };
+enum class NativeIndicatorPos : uint8_t { Hidden, TopRight, TopLeft };
+
+struct NativeUiSnapshot {
+    NativeRecordUiState recordState{NativeRecordUiState::Hidden};
+    NativeIndicatorPos  indicatorPos{NativeIndicatorPos::TopRight};
+    int                 recordedTicks{0};
+    std::string         statusText;
+    std::string         timeText;
+    bool                wholeHudHidden{false};
+    bool                chatHidden{false};
+    bool                bossBarHidden{false};
+    bool                titleHidden{false};
+    bool                scoreboardHidden{false};
+    bool                actionBarHidden{false};
+};
+
+struct NativeUiCallbacks {
+    std::function<void()>             onOpenReplays;
+    std::function<void()>             onRecordToggle;
+    std::function<void()>             onRecordFinish;
+    std::function<void()>             onRecordCancel;
+    std::function<NativeUiSnapshot()> querySnapshot;
 };
 
 // Manages live Android ARM64 runtime hooks against libminecraftpe.so using resolved anchors.
@@ -130,6 +159,9 @@ public:
     void               setForceHideHud(bool hide) noexcept;
     [[nodiscard]] bool isForceHideHud() const noexcept;
 
+    void               setNativeUiCallbacks(NativeUiCallbacks callbacks);
+    [[nodiscard]] bool isNativeUiHooked() const noexcept;
+
     void setThirdPerson(bool thirdPerson);
     void setSimPaused(bool paused);
     void setSimTimeScale(float scale);
@@ -144,6 +176,15 @@ public:
     RawSharedPtr onCreatePacket(int packetId);
     void         onProxyHandle(void const* dispatcher, void const* netId, void* callback, RawSharedPtr* pktSp);
     bool         onOptionsGetHideHud(void* self);
+    uint32_t     onScreenControllerHandleEvent(void* ctrl, void* screenEvent);
+    bool         onScreenControllerBind4(
+        void*       ctrl,
+        void const* bindingName,
+        uint32_t    bindingHash,
+        void const* bindingNameOverride,
+        void*       bag
+    );
+    uint32_t     onHudScreenControllerTick(void* ctrl);
 
 private:
     AndroidGameRuntime();
@@ -172,6 +213,7 @@ private:
     void        resetTurnTrackingState() noexcept;
     void const* getOrCreateProxyDispatcher(void const* origHandler);
     void        clearCapturedNetworkState();
+    void        leavePauseScreen(void* ctrl) noexcept;
 
     std::unique_ptr<HookOwner>     mHookOwner;
     std::unique_ptr<ProxyRegistry> mProxyRegistry;
@@ -191,6 +233,10 @@ private:
     std::atomic<bool>            mServerSubTickHooked{false};
     std::atomic<bool>            mCreatePacketHooked{false};
     std::atomic<bool>            mOptionsGetHideHudHooked{false};
+    std::atomic<bool>            mScHandleEventHooked{false};
+    std::atomic<bool>            mScBindHooked{false};
+    std::atomic<bool>            mHscTickHooked{false};
+    std::atomic<bool>            mNativeUiHooked{false};
     std::atomic<bool>            mForceHideHud{false};
     std::atomic<bool>            mHasWorldLaunchHooks{false};
     std::atomic<bool>            mHasPacketReplayHooks{false};
@@ -214,6 +260,9 @@ private:
     std::atomic<void*>           mOrigMscTick{nullptr};
     std::atomic<void*>           mOrigCreatePacket{nullptr};
     std::atomic<void*>           mOrigOptionsGetHideHud{nullptr};
+    std::atomic<void*>           mOrigScHandleEvent{nullptr};
+    std::atomic<void*>           mOrigScBind4{nullptr};
+    std::atomic<void*>           mOrigHscTick{nullptr};
     std::atomic<void*>           mMcDeleteFn{nullptr};
     std::atomic<std::thread::id> mGameThreadId{};
     std::atomic<uint64_t>        mUpdateTicks{0};
@@ -263,6 +312,11 @@ private:
 
     std::mutex           mPacketRecordCallbackMutex;
     PacketRecordCallback mPacketRecordCallback;
+
+    mutable std::mutex mNativeUiCallbacksMutex;
+    NativeUiCallbacks  mNativeUiCallbacks{};
+    bool               mHasLastHudSig{false};
+    uint64_t           mLastHudSig{0};
 };
 
 } // namespace playback::platform::android
