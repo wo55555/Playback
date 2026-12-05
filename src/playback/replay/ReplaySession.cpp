@@ -129,6 +129,7 @@
 #include "mc/resources/PackInstance.h"
 #include "mc/resources/ResourcePackManager.h"
 #include "mc/server/NetworkChunkPublisher.h"
+#include "mc/util/NameIdStore.h"
 #include "mc/util/VarIntDataInput.h"
 #include "mc/world/ContainerID.h"
 #include "mc/world/actor/Actor.h"
@@ -161,6 +162,7 @@
 #include "mc/world/level/BlockSourceListener.h"
 #include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/DimensionManager.h"
+#include "mc/world/level/GeneratorType.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/LevelSettings.h"
 #include "mc/world/level/Weather.h"
@@ -185,6 +187,8 @@
 #include "mc/world/level/chunk/SubChunk.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionArguments.h"
+#include "mc/world/level/dimension/DimensionDefinitionGroup.h"
+#include "mc/world/level/dimension/DimensionIdType.h"
 #include "mc/world/level/saveddata/maps/MapItemSavedData.h"
 #include "mc/world/level/storage/GameRule.h"
 #include "mc/world/level/storage/GameRuleId.h"
@@ -262,6 +266,13 @@ namespace {
 auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 constexpr std::string_view ReplayLevelIdPrefix        = "__playback_replay_world__";
+constexpr int32_t          kFirstCustomDimensionId    = 1000;
+
+[[nodiscard]] bool isValidRecordedHeightRange(int32_t minimum, int32_t maximum) noexcept {
+    auto const height = static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum);
+    return minimum >= std::numeric_limits<short>::min() && maximum <= std::numeric_limits<short>::max()
+        && minimum % 16 == 0 && maximum > minimum && height % 16 == 0;
+}
 constexpr auto             CenterChunkInjectionBudget = std::chrono::milliseconds(8);
 constexpr auto             OuterChunkInjectionBudget  = std::chrono::milliseconds(4);
 constexpr auto             SnapshotGamePacketBudget   = std::chrono::milliseconds(2);
@@ -1278,9 +1289,7 @@ bool ReplaySession::start(std::filesystem::path filePath) {
         for (auto const& snapshot : mSnapshotContexts) {
             auto const minimum = snapshot.dimensionMinHeight;
             auto const maximum = snapshot.dimensionMaxHeight;
-            auto const height  = static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum);
-            if (minimum < std::numeric_limits<short>::min() || maximum > std::numeric_limits<short>::max()
-                || minimum % 16 != 0 || maximum <= minimum || height % 16 != 0) {
+            if (!isValidRecordedHeightRange(minimum, maximum)) {
                 throw std::runtime_error(
                     std::format(
                         "Replay dimension {} has invalid recorded height range [{}, {})",
@@ -1310,6 +1319,24 @@ bool ReplaySession::start(std::filesystem::path filePath) {
                 );
             }
         }
+        mReplayDimensionDataPayloads.clear();
+        extractRecordedCustomDimensions(configurationPackets, *dimensionProfile, mReplayDimensionDataPayloads);
+        for (size_t i = 1; i < mReaders.size(); ++i) {
+            auto const chunkConfigPackets =
+                mReaders[i]->readConfigurationPackets(static_cast<int32_t>(MinecraftPacketIds::DimensionDataPacket));
+            extractRecordedCustomDimensions(chunkConfigPackets, *dimensionProfile, mReplayDimensionDataPayloads);
+        }
+        for (auto const& snapshot : mSnapshotContexts) {
+            if (snapshot.dimensionId < kFirstCustomDimensionId || snapshot.dimensionName.empty()) continue;
+            if (dimensionProfile->customDimensions.contains(snapshot.dimensionId)) continue;
+
+            ReplayDimensionProfile::RecordedCustomDimension fallback{};
+            fallback.dimensionId = snapshot.dimensionId;
+            fallback.name        = snapshot.dimensionName;
+            fallback.minY        = snapshot.dimensionMinHeight;
+            fallback.heightRange = snapshot.dimensionMaxHeight - snapshot.dimensionMinHeight;
+            dimensionProfile->customDimensions.emplace(snapshot.dimensionId, std::move(fallback));
+        }
         mReplayDimensionProfile.store(std::move(dimensionProfile), std::memory_order_release);
 
         mCleanupState = CleanupState::None;
@@ -1336,6 +1363,7 @@ void ReplaySession::clearReplayData() {
         mReplayItemRegistryPayload.clear();
     }
     mReplayDimensionProfile.store({}, std::memory_order_release);
+    mReplayDimensionDataPayloads.clear();
     mStopRequested.store(false, std::memory_order_release);
     mRequestedSeekTick.store(-1, std::memory_order_release);
     integration::clearCompatReplayClock();
@@ -4620,6 +4648,193 @@ void ReplaySession::prepareRecordedItemRegistry(std::vector<PlaybackSerializedGa
     getLogger().warn("Replay has no item registry; custom items in this recording stay unresolved");
 }
 
+void ReplaySession::extractRecordedCustomDimensions(
+    std::vector<PlaybackSerializedGamePacket> const& packets,
+    ReplayDimensionProfile&                          profile,
+    std::vector<RecordedDimensionDataPayload>&       outPayloads
+) {
+    for (auto const& packet : packets) {
+        if (packet.mPacketId != static_cast<int32_t>(MinecraftPacketIds::DimensionDataPacket)) continue;
+
+        auto pkt = MinecraftPackets::createPacket(MinecraftPacketIds::DimensionDataPacket);
+        if (!pkt) {
+            getLogger().warn("Unable to create DimensionDataPacket while inspecting recorded dimensions");
+            continue;
+        }
+        ReadOnlyBinaryStream stream(packet.mPayload, false);
+        if (!pkt->read(stream) || !stream.ensureReadCompleted()) {
+            getLogger().warn("Unable to decode recorded DimensionDataPacket");
+            continue;
+        }
+
+        if (std::ranges::none_of(outPayloads, [&](auto const& entry) { return entry.payload == packet.mPayload; })) {
+            outPayloads.push_back(RecordedDimensionDataPayload{packet.mPayload, false});
+        }
+
+        auto const& dimensionPacket = static_cast<DimensionDataPacket const&>(*pkt);
+        for (auto const& [name, def] : dimensionPacket.mDimensionDefinitionGroup->mDimensionDefinitions.get()) {
+            int32_t const dimId = def.mDimensionType->mValue;
+            if (dimId < kFirstCustomDimensionId || dimId >= std::numeric_limits<uint16_t>::max() || name.empty()) {
+                continue;
+            }
+
+            int64_t const maxY64           = static_cast<int64_t>(def.mMinY) + static_cast<int64_t>(def.mHeightRange);
+            bool const    packetRangeValid = def.mHeightRange > 0 && maxY64 <= std::numeric_limits<short>::max()
+                                       && isValidRecordedHeightRange(def.mMinY, static_cast<int32_t>(maxY64));
+
+            int32_t resolvedMinY        = def.mMinY;
+            int32_t resolvedHeightRange = def.mHeightRange;
+            if (auto const rangeIt = profile.heightRanges.find(dimId); rangeIt != profile.heightRanges.end()) {
+                resolvedMinY        = rangeIt->second.minimum;
+                resolvedHeightRange = rangeIt->second.maximum - rangeIt->second.minimum;
+            } else if (packetRangeValid) {
+                profile.heightRanges.emplace(
+                    dimId,
+                    RecordedDimensionHeightRange{def.mMinY, static_cast<int32_t>(maxY64)}
+                );
+            } else {
+                getLogger().warn(
+                    "Skipping recorded custom dimension '{}' (id={}) with invalid height range [minY={}, height={})",
+                    name,
+                    dimId,
+                    def.mMinY,
+                    def.mHeightRange
+                );
+                continue;
+            }
+
+            ReplayDimensionProfile::RecordedCustomDimension recorded{};
+            recorded.dimensionId = dimId;
+            recorded.name        = name;
+            recorded.minY        = resolvedMinY;
+            recorded.heightRange = resolvedHeightRange;
+            recorded.packId      = def.mPackId;
+            recorded.defaultBiome =
+                def.mDefaultBiome.get().empty() ? std::string{"minecraft:ocean"} : def.mDefaultBiome.get();
+            profile.customDimensions.insert_or_assign(dimId, std::move(recorded));
+            profile.names.insert_or_assign(dimId, name);
+        }
+    }
+}
+
+void ReplaySession::applyRecordedDimensionDataToClient() {
+    if (!mNetworkHandler) return;
+
+    constexpr auto packetId      = MinecraftPacketIds::DimensionDataPacket;
+    constexpr auto packetIdValue = static_cast<int32_t>(packetId);
+    for (auto& entry : mReplayDimensionDataPayloads) {
+        if (entry.applied) continue;
+        if (applyGamePacket(packetId, entry.payload)) {
+            entry.applied = true;
+            mAppliedConfigurationPackets.insert_or_assign(packetIdValue, entry.payload);
+        } else {
+            getLogger().warn("Unable to pre-apply recorded DimensionDataPacket to replay client");
+        }
+    }
+
+    if (!mReplayPlayer) return;
+    auto const profile = mReplayDimensionProfile.load(std::memory_order_acquire);
+    if (!profile) return;
+
+    auto& clientLevel = mReplayPlayer->getLevel();
+    for (auto const& [dimId, custom] : profile->customDimensions) {
+        registerCustomDimension(clientLevel, custom, "client");
+    }
+}
+
+void ReplaySession::registerCustomDimension(
+    Level&                                                 level,
+    ReplayDimensionProfile::RecordedCustomDimension const& custom,
+    std::string_view                                       side
+) {
+    if (custom.dimensionId < kFirstCustomDimensionId || custom.dimensionId >= std::numeric_limits<uint16_t>::max()
+        || custom.name.empty()) {
+        return;
+    }
+
+    auto&      dimMgr     = level.getDimensionManager();
+    auto const targetType = DimensionType{custom.dimensionId};
+    auto const dimIdType  = DimensionIdType{static_cast<uint16_t>(custom.dimensionId)};
+
+    auto const existingType = dimMgr.tryGetDimensionType(custom.name);
+    if (existingType && existingType->mValue != custom.dimensionId) {
+        getLogger().warn(
+            "Skipping custom dimension '{}' (id={}) on replay {}: already registered with id={}",
+            custom.name,
+            custom.dimensionId,
+            side,
+            existingType->mValue
+        );
+        return;
+    }
+
+    auto* nameIdStore = dimMgr.mDimensionNameIdStore.get().get();
+    if (nameIdStore) {
+        if (auto const nameIt = nameIdStore->mNameIdMap.mRight.find(custom.name);
+            nameIt != nameIdStore->mNameIdMap.mRight.end() && nameIt->second.mValue != dimIdType.mValue) {
+            getLogger().warn(
+                "Skipping custom dimension '{}' (id={}) on replay {}: name already mapped to id={}",
+                custom.name,
+                custom.dimensionId,
+                side,
+                nameIt->second.mValue
+            );
+            return;
+        }
+        if (auto const idIt = nameIdStore->mNameIdMap.mLeft.find(dimIdType);
+            idIt != nameIdStore->mNameIdMap.mLeft.end() && idIt->second != custom.name) {
+            getLogger().warn(
+                "Skipping custom dimension '{}' (id={}) on replay {}: id already mapped to '{}'",
+                custom.name,
+                custom.dimensionId,
+                side,
+                idIt->second
+            );
+            return;
+        }
+    }
+
+    bool const idInStore = nameIdStore && nameIdStore->mNameIdMap.contains(dimIdType);
+    if (existingType && existingType->mValue == custom.dimensionId && (!nameIdStore || idInStore)) {
+        return;
+    }
+
+    DimensionDefinitionGroup::DimensionDefinition def{};
+    def.mMinY          = custom.minY;
+    def.mHeightRange   = custom.heightRange;
+    def.mGeneratorType = GeneratorType::Void;
+    def.mDimensionType = targetType;
+    def.mPackId        = custom.packId;
+    def.mDefaultBiome  = custom.defaultBiome.empty() ? std::string{"minecraft:ocean"} : custom.defaultBiome;
+
+    if (!dimMgr._registerDimensionWithDimensionDefinitionGroup(custom.name, def)) {
+        getLogger().debug(
+            "Dimension definition for '{}' (id={}) was already present on replay {}",
+            custom.name,
+            custom.dimensionId,
+            side
+        );
+    }
+
+    if (nameIdStore && !nameIdStore->mNameIdMap.contains(custom.name) && !nameIdStore->mNameIdMap.contains(dimIdType)) {
+        nameIdStore->mNameIdMap.emplace(custom.name, dimIdType);
+        if (nameIdStore->mNextCustomId.mValue <= dimIdType.mValue && dimIdType.mValue < nameIdStore->mMaxId.mValue
+            && dimIdType.mValue < std::numeric_limits<uint16_t>::max()) {
+            nameIdStore->mNextCustomId = DimensionIdType{static_cast<uint16_t>(dimIdType.mValue + 1)};
+        }
+    }
+
+    dimMgr._registerCustomDimensionWithFactory(custom.name, targetType);
+    getLogger().info(
+        "Registered replay custom dimension '{}' (id={}, minY={}, height={}) on replay {}",
+        custom.name,
+        custom.dimensionId,
+        custom.minY,
+        custom.heightRange,
+        side
+    );
+}
+
 std::shared_ptr<ItemRegistryPacket const> ReplaySession::takeRecordedItemRegistry() {
     std::string payload;
     {
@@ -5258,9 +5473,18 @@ bool ReplaySession::ensureReplayDimension(
         sourceDimension.mValue,
         target.mValue
     );
+    auto const profile = mReplayDimensionProfile.load(std::memory_order_acquire);
+    if (target.mValue >= kFirstCustomDimensionId) {
+        applyRecordedDimensionDataToClient();
+    }
+
     std::string targetName;
-    if (auto const profile = mReplayDimensionProfile.load(std::memory_order_acquire)) {
-        if (auto const it = profile->names.find(target.mValue); it != profile->names.end()) targetName = it->second;
+    if (profile) {
+        if (auto const it = profile->customDimensions.find(target.mValue); it != profile->customDimensions.end()) {
+            targetName = it->second.name;
+        } else if (auto const nameIt = profile->names.find(target.mValue); nameIt != profile->names.end()) {
+            targetName = nameIt->second;
+        }
     }
 
     ll::thread::ServerThreadExecutor::getDefault().execute([request,
@@ -5271,6 +5495,7 @@ bool ReplaySession::ensureReplayDimension(
                                                             position,
                                                             rotation,
                                                             target,
+                                                            profile,
                                                             targetName = std::move(targetName)] {
         if (generationCounter->load(std::memory_order_acquire) != generation) return;
         auto expected = DimensionTransitionStatus::Pending;
@@ -5302,6 +5527,13 @@ bool ReplaySession::ensureReplayDimension(
                 return;
             }
 
+            if (target.mValue >= kFirstCustomDimensionId && profile) {
+                if (auto const it = profile->customDimensions.find(target.mValue);
+                    it != profile->customDimensions.end()) {
+                    registerCustomDimension(*level, it->second, "server");
+                }
+            }
+
             auto targetDimension = level->getOrCreateDimension(target).lock();
             // Custom dimension ids are absent from VanillaDimensions, so resolve them by name instead.
             if (!targetDimension && !targetName.empty()) {
@@ -5325,7 +5557,8 @@ bool ReplaySession::ensureReplayDimension(
             // Revisited dimensions need a fresh native LevelChunk publication.
             auto const& chunkPublisher = player->mChunkPublisherView.get();
             if (chunkPublisher) chunkPublisher->clearRegion();
-            player->teleport(position, target, rotation);
+            auto const teleportDimension = targetDimension->getDimensionId();
+            player->teleport(position, teleportDimension, rotation);
             if (generationCounter->load(std::memory_order_acquire) != generation) {
                 fail();
                 return;
