@@ -8,9 +8,8 @@
 namespace playback::profiles::detail {
 
 // Unexported game functions on Minecraft.Windows.exe 1.26.60.5.
-inline constexpr std::array<SymbolBinding, 4> kSymbols{
+inline constexpr std::array<SymbolBinding, 3> kSymbols{
     {
-     {game::sym::keys::NetworkItemStackDescriptorGetItemStack, ModuleId::Game, 0x1AECE70},
      {game::sym::keys::ContainerScreenIsStillValid, ModuleId::Game, 0x50098C0},
      {game::sym::keys::BgfxContextShutdownBegin, ModuleId::Game, 0xBC654A0},
      {game::sym::keys::GameRulesSetGameRule, ModuleId::Game, 0x70F1A0},
@@ -42,7 +41,8 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.quirks.actorRenderEffectsExported    = false;
     profile.quirks.useDimensionChunkLoadedHook   = true;
 
-    // 26.60.10 exports SoundSystemFMOD symbols directly, so no audioHooks RVA bindings are needed.
+    // 26.60.12+ exports SoundSystemFMOD and ItemStack::fromDescriptor directly, so no audioHooks or item-descriptor RVA
+    // bindings are needed.
     profile.symbols    = kSymbols;
     profile.signatures = kSignatures;
     return profile;

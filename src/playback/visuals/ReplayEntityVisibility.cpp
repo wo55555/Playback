@@ -4,22 +4,26 @@
 #include "ReplayHudVisibility.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/HookGroup.h"
-#include "playback/game/field/FieldAccess.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/game/sym/SignatureResolve.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 
 #include "mc/client/gui/Font.h"
+#include "mc/client/gui/screens/ScreenContext.h"
 #include "mc/client/particle/ParticleEngine.h"
 #include "mc/client/particlesystem/particle/ParticleSystemEngine.h"
 #include "mc/client/renderer/BaseActorRenderContext.h"
 #include "mc/client/renderer/Tessellator.h"
 #include "mc/client/renderer/actor/ActorRenderDispatcher.h"
+#include "mc/client/renderer/game/LevelRendererCamera.h"
+#include "mc/client/renderer/game/LevelRendererPlayer.h"
 #include "mc/deps/core/math/Color.h"
 #include "mc/deps/core/math/Vec2.h"
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
+#include "mc/deps/minecraft_renderer/objects/ActorShadowRenderObject.h"
+#include "mc/deps/minecraft_renderer/objects/ActorShadowRenderObjectCollection.h"
 #include "mc/deps/minecraft_renderer/objects/NameTagRenderObject.h"
 #include "mc/entity/components/ActorUniqueIDComponent.h"
 #include "mc/world/actor/Actor.h"
@@ -28,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -215,67 +220,56 @@ struct EntityVisibilityBatchAddHook
     }
 };
 
-struct ActorShadowEntry {
-    uint8_t flag;
-    ::Vec3  pos;
-    float   radius;
-};
-static_assert(sizeof(ActorShadowEntry) == 20);
-
-struct ActorShadowCollection {
-    void*             header[2];
-    ActorShadowEntry* begin;
-    ActorShadowEntry* end;
-    ActorShadowEntry* capacity;
-};
-
-using ShadowPositionFn = ::Vec3* (*)(::Vec3*, ::EntityContext const*);
-
-[[nodiscard]] ShadowPositionFn shadowPositionFn() {
-    static ShadowPositionFn const fn =
-        reinterpret_cast<ShadowPositionFn>(game::sig::resolveSignature(game::sig::keys::EntityShadowPosition));
-    return fn;
-}
+template <typename RendererT>
+concept HasSdkEntityShadowExtract =
+    requires(RendererT const& renderer, ::ScreenContext& screenContext, ::EntityContext const& entity, float alpha) {
+        { renderer._extractEntityShadows(screenContext) } -> std::same_as<::ActorShadowRenderObjectCollection>;
+        { RendererT::getActorShadowPosition(entity, alpha) } -> std::same_as<::Vec3>;
+        renderer.mActorRenderQueue.get();
+    };
 
 // Blob shadows are collected for every rendered actor in one pass, separate from the body render
 // hooks above. Each entry only carries the position the pass computed for its actor, so hidden
 // actors' entries are dropped by recomputing that same position.
-template <typename Tag = void>
+// On Win64, forward the hidden return-slot pointer directly to avoid invoking copy/move ctors on
+// ActorShadowRenderObjectCollection.
+template <typename RendererT = ::LevelRendererPlayer>
 struct EntityShadowExtractHook
-: game::StaticHookBase<
-      EntityShadowExtractHook<Tag>,
+: game::MemberHookBase<
+      EntityShadowExtractHook<RendererT>,
+      RendererT,
       ll::memory::HookPriority::Normal,
-      ActorShadowCollection*(void*, ActorShadowCollection*, void*)> {
-    static uintptr_t identifier() { return game::sig::resolveSignature(game::sig::keys::EntityShadowExtract); }
+      ::ActorShadowRenderObjectCollection*(::ActorShadowRenderObjectCollection*, ::ScreenContext&) const> {
+    static auto identifier() { return ll::memory::unchecked(&RendererT::_extractEntityShadows); }
 
-    static ActorShadowCollection* detour(void* renderer, ActorShadowCollection* out, void* context) {
-        auto* const result = EntityShadowExtractHook::origin(renderer, out, context);
-        if (!gFiltersActors.load(std::memory_order_acquire) || !isReplayHudContextActive() || renderer == nullptr
-            || result == nullptr || result->begin == result->end) {
+    ::ActorShadowRenderObjectCollection*
+    detour(::ActorShadowRenderObjectCollection* out, ::ScreenContext& screenContext) const {
+        auto* const result = this->origin(out, screenContext);
+        if (!gFiltersActors.load(std::memory_order_acquire) || !isReplayHudContextActive() || result == nullptr) {
             return result;
         }
-        auto const position = shadowPositionFn();
-        auto const offset   = game::field::offsetOf("renderer.shadow_actor_list");
-        if (position == nullptr || !offset.has_value()) return result;
+        auto& shadows = result->mEntityShadows.get();
+        if (shadows.empty()) return result;
 
-        auto const&         actors = game::field::atOffset<std::vector<::Actor*>>(
-            static_cast<void const*>(renderer),
-            *offset
-        );
+        float const         alpha = static_cast<float>(screenContext.a);
         std::vector<::Vec3> hidden;
-        for (auto* actor : actors) {
+        for (auto const& [actorPtr, _] : this->mActorRenderQueue.get()) {
+            auto* actor = actorPtr.get();
             if (actor == nullptr || !isFilteredOut(*actor)) continue;
-            ::Vec3 pos{};
-            position(&pos, &actor->getEntityContext());
-            hidden.push_back(pos);
+            auto const& ctx = actor->getEntityContext();
+            hidden.push_back(RendererT::getActorShadowPosition(ctx, alpha));
+            if (alpha != 0.0f) {
+                hidden.push_back(RendererT::getActorShadowPosition(ctx, 0.0f));
+            }
         }
         if (hidden.empty()) return result;
 
-        result->end = std::remove_if(result->begin, result->end, [&](ActorShadowEntry const& entry) {
+        auto const newEnd = std::remove_if(shadows.begin(), shadows.end(), [&](::ActorShadowRenderObject const& entry) {
             return std::ranges::any_of(hidden, [&](::Vec3 const& pos) {
-                return pos.x == entry.pos.x && pos.y == entry.pos.y && pos.z == entry.pos.z;
+                return pos.x == entry.mPos->x && pos.y == entry.mPos->y && pos.z == entry.mPos->z;
             });
         });
+        shadows.erase(newEnd, shadows.end());
         return result;
     }
 };
@@ -455,10 +449,12 @@ game::HookGroup buildEntityVisibilityHooks() {
     if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::ActorBatchAdd)) {
         slots.push_back(game::makeHookSlot<EntityVisibilityBatchAddHook<>>("actor render batch add"));
     }
-    if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::EntityShadowExtract)
-                  && profiles::kActiveProfile.hasSignature(game::sig::keys::EntityShadowPosition)
-                  && profiles::kActiveProfile.hasField("renderer.shadow_actor_list")) {
-        slots.push_back(game::makeHookSlot<EntityShadowExtractHook<>>("actor shadow extract"));
+    if constexpr (HasSdkEntityShadowExtract<::LevelRendererPlayer>) {
+        slots.push_back(
+            game::makeHookSlot<EntityShadowExtractHook<::LevelRendererPlayer>>(
+                "LevelRendererPlayer::_extractEntityShadows"
+            )
+        );
     }
     if constexpr (profiles::kActiveProfile.quirks.actorRenderEffectsExported && kHasRenderEffects<DispatcherT>) {
         slots.push_back(

@@ -1075,17 +1075,7 @@ SerializedSkinRef createTrustedDefaultSkin() {
 }
 
 ItemStack itemFromDescriptor(NetworkItemStackDescriptor const& descriptor, BlockPalette& palette) {
-    return [&]<class ItemStackT = ItemStack>() -> ItemStack {
-        if constexpr (profiles::kActiveProfile.hasSymbol(game::sym::keys::NetworkItemStackDescriptorGetItemStack)) {
-            static auto const getItemStack =
-                game::sym::resolveMember<ItemStack (NetworkItemStackDescriptor::*)(BlockPalette const&) const>(
-                    game::sym::keys::NetworkItemStackDescriptorGetItemStack
-                );
-            return getItemStack ? (descriptor.*getItemStack)(palette) : ItemStack{};
-        } else {
-            return ItemStackT::fromDescriptor(descriptor, palette, true);
-        }
-    }();
+    return ItemStack::fromDescriptor(descriptor, palette, true);
 }
 
 void forEachBlocksJsonResource(ClientInstance& client, std::function<void(std::string const&)> const& onContent) {

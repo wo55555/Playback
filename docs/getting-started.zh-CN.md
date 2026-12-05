@@ -12,9 +12,9 @@ Playback 是面向 Windows x64 的 LeviLamina 纯客户端模组。安装时必�
 | `26.20.*`              | [`v0.4.3-mc26.20`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.20) |
 | `26.40.*`              | [`v0.4.3-mc26.40`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.40) |
 | `26.51.*`              | [`v0.4.3-mc26.50`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.50) |
-| `>=26.60.10 <26.61.0`  | [`v0.4.3-mc26.60`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.60) |
+| `>=26.60.12 <26.61.0`  | [`v0.4.3-mc26.60`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.60) |
 
-上表五条发行线均为预发布版本，请仅安装与当前实例匹配的版本。`mc26.50` 对应 Minecraft 26.51；`mc26.60` 构建要求 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.10 <26.61.0`。26.40 的依赖范围为 `>=26.40.5 <26.50.0`。
+上表五条发行线均为预发布版本，请仅安装与当前实例匹配的版本。`mc26.50` 对应 Minecraft 26.51；`mc26.60` 构建要求 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.12 <26.61.0`。26.40 的依赖范围为 `>=26.40.5 <26.50.0`。
 
 > [!IMPORTANT]
 > 建议尽量使用未安装其他第三方模组的独立 LeviLamina 实例。目前暂不保证与其他模组广泛兼容。
@@ -78,7 +78,7 @@ lip install github.com/wo55555/Playback@0.4.3-mc26.40#client
 # Minecraft / LeviLamina 26.51
 lip install github.com/wo55555/Playback@0.4.3-mc26.50#client
 
-# Minecraft 1.26.60.5 / LeviLamina >=26.60.10 <26.61.0
+# Minecraft 1.26.60.5 / LeviLamina >=26.60.12 <26.61.0
 lip install github.com/wo55555/Playback@0.4.3-mc26.60#client
 ```
 

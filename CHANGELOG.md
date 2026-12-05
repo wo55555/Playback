@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PNG sequence exports without a transparent background are written as 24-bit RGB, which makes the files smaller.
 - Regrouped the preview toolbar controls and added a three-part editor status bar with a save status indicator and tooltip in the top bar.
 - Redesigned the timeline toolbar with playback controls centered beneath the preview, trimmed duplicate toolbar buttons, and added disabled-control tooltips explaining why actions are unavailable.
+- The `26.60` build now requires LeviLamina `>=26.60.12 <26.61.0` after switching item-descriptor conversion to the exported SDK symbol.
 
 ### Fixed
 

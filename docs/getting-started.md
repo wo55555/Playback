@@ -12,9 +12,9 @@ Playback is a client-only LeviLamina mod for Windows x64. Choose the release tha
 | `26.20.*`              | [`v0.4.3-mc26.20`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.20) |
 | `26.40.*`              | [`v0.4.3-mc26.40`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.40) |
 | `26.51.*`              | [`v0.4.3-mc26.50`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.50) |
-| `>=26.60.10 <26.61.0`  | [`v0.4.3-mc26.60`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.60) |
+| `>=26.60.12 <26.61.0`  | [`v0.4.3-mc26.60`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.60) |
 
-All five release lines above are prereleases; install only the version that matches your instance. The `mc26.50` release targets Minecraft 26.51. The `mc26.60` build requires Minecraft `1.26.60.5` and LeviLamina `>=26.60.10 <26.61.0`. The 26.40 dependency range is `>=26.40.5 <26.50.0`.
+All five release lines above are prereleases; install only the version that matches your instance. The `mc26.50` release targets Minecraft 26.51. The `mc26.60` build requires Minecraft `1.26.60.5` and LeviLamina `>=26.60.12 <26.61.0`. The 26.40 dependency range is `>=26.40.5 <26.50.0`.
 
 > [!IMPORTANT]
 > Use a clean LeviLamina instance without other third-party mods whenever possible. Broad mod compatibility is not currently guaranteed.
@@ -78,7 +78,7 @@ lip install github.com/wo55555/Playback@0.4.3-mc26.40#client
 # Minecraft / LeviLamina 26.51
 lip install github.com/wo55555/Playback@0.4.3-mc26.50#client
 
-# Minecraft 1.26.60.5 / LeviLamina >=26.60.10 <26.61.0
+# Minecraft 1.26.60.5 / LeviLamina >=26.60.12 <26.61.0
 lip install github.com/wo55555/Playback@0.4.3-mc26.60#client
 ```
 

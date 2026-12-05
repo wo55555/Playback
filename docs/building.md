@@ -20,7 +20,7 @@ Choose and check out the branch for the target runtime before configuring:
 | `develop`, `feat/26.20` | `26.20.*` | `0.4.3-mc26.20` |
 | `feat/26.40` | `>=26.40.5 <26.50.0` | `0.4.3-mc26.40` |
 | `feat/26.50` | `26.51.*` | `0.4.3-mc26.50` |
-| `feat/26.60` | Minecraft `1.26.60.5`, LeviLamina `>=26.60.10 <26.61.0` | `0.4.3-mc26.60` |
+| `feat/26.60` | Minecraft `1.26.60.5`, LeviLamina `>=26.60.12 <26.61.0` | `0.4.3-mc26.60` |
 
 All five release lines are prereleases. Setting `PLAYBACK_VERSION` changes only the packaged version identifier, not the source branch or SDK target. The `mc26.50` suffix deliberately targets game version 26.51; the 26.60 build supports only the exact game build shown above.
 
