@@ -42,6 +42,8 @@ using LevelTickFn                = void (*)(void* level);
 using ServerLevelSubTickFn       = void (*)(void* serverLevel);
 using LoopbackSendFn             = void (*)(void* sender, void* packet);
 using OptionsSetViewPerspFn      = void (*)(void* options, int perspective);
+using OptionsGetBoolFn           = bool (*)(void* options);
+using McBoolFn                   = bool (*)(void* mc);
 using McSetSimTimePauseFn        = void (*)(void* mc, bool paused);
 using McSetSimTimeScaleFn        = void (*)(void* mc, float scale);
 using DeleteVoidFn               = void (*)(void* ptr);
@@ -61,6 +63,14 @@ constexpr float  kMinSimTimeScale           = 0.05f;
 constexpr float  kMaxSimTimeScale           = 8.0f;
 constexpr float  kMinPitchDegrees           = -89.9f;
 constexpr float  kMaxPitchDegrees           = 89.9f;
+
+struct Vec2Data {
+    float x{0.0f};
+    float y{0.0f};
+};
+static_assert(sizeof(Vec2Data) == 8, "Vec2Data size mismatch");
+
+using LpApplyTurnDeltaFn = void (*)(void* lp, Vec2Data const* delta);
 
 struct Vec3Data {
     float x{0.0f};
@@ -203,6 +213,14 @@ struct DetourDepthGuard {
         return clean >= stripTag(anchors.textStart) && clean < stripTag(anchors.textEnd);
     }
     return true;
+}
+
+[[nodiscard]] inline float wrapDegrees(float deg) noexcept {
+    float wrapped = std::fmod(deg + 180.0f, 360.0f);
+    if (wrapped < 0.0f) {
+        wrapped += 360.0f;
+    }
+    return wrapped - 180.0f;
 }
 
 template <typename T>
@@ -529,6 +547,10 @@ AndroidGameRuntime::RawSharedPtr createPacketDetour(int packetId) {
     return AndroidGameRuntime::instance().onCreatePacket(packetId);
 }
 
+bool optionsGetHideHudDetour(void* self) {
+    return AndroidGameRuntime::instance().onOptionsGetHideHud(self);
+}
+
 void proxyDispatcherDtor(void*) noexcept {}
 
 void proxyDispatcherHandle(
@@ -557,6 +579,7 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle mscTickHook;
     pl::memory::HookHandle serverSubTickHook;
     pl::memory::HookHandle createPacketHook;
+    pl::memory::HookHandle optionsGetHideHudHook;
 #endif
 };
 
@@ -714,6 +737,29 @@ bool AndroidGameRuntime::initialize() {
         ports::logWarn("AndroidGameRuntime: MinecraftPackets::createPacket anchor unresolved; createPacket hook skipped");
     }
 
+    if (isCodePtrInImage(mDetourAnchors.optionsGetHideHudVa, mDetourAnchors)) {
+        pl::memory::FuncPtr    orig = nullptr;
+        pl::memory::HookHandle handle(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.optionsGetHideHudVa)),
+            reinterpret_cast<pl::memory::FuncPtr>(&optionsGetHideHudDetour),
+            &orig,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && orig != nullptr) {
+            mOrigOptionsGetHideHud.store(orig, std::memory_order_release);
+            mHookOwner->optionsGetHideHudHook = std::move(handle);
+            mOptionsGetHideHudHooked.store(true, std::memory_order_release);
+        } else {
+            ports::logWarn("AndroidGameRuntime: failed to hook OptionRegistry::getHideHud");
+        }
+    } else {
+        ports::logWarn("AndroidGameRuntime: OptionRegistry::getHideHud anchor unresolved; forceHideHud hook skipped");
+    }
+
+    if (!isCodePtrInImage(mDetourAnchors.lpApplyTurnDeltaVa, mDetourAnchors)) {
+        ports::logWarn("AndroidGameRuntime: LocalPlayer::applyTurnDelta anchor unresolved; using ActorRotationComponent fallback");
+    }
+
     mHasWorldLaunchHooks.store(mAnchors.hasWorldLaunchHooks(), std::memory_order_release);
     mHasPacketReplayHooks.store(mAnchors.hasPacketReplayHooks(), std::memory_order_release);
 #else
@@ -729,12 +775,14 @@ void AndroidGameRuntime::shutdown() {
     mReplayIsolationActive.store(false, std::memory_order_release);
     mReplayWorldJoined.store(false, std::memory_order_release);
     mSuppressServerSubTick.store(false, std::memory_order_release);
+    mForceHideHud.store(false, std::memory_order_release);
     clearCameraOverride();
 
     {
         std::lock_guard lock(mLifecycleMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
+            mHookOwner->optionsGetHideHudHook.reset();
             mHookOwner->createPacketHook.reset();
             mHookOwner->serverSubTickHook.reset();
             mHookOwner->mscTickHook.reset();
@@ -749,6 +797,7 @@ void AndroidGameRuntime::shutdown() {
         mMscTickHooked.store(false, std::memory_order_release);
         mServerSubTickHooked.store(false, std::memory_order_release);
         mCreatePacketHooked.store(false, std::memory_order_release);
+        mOptionsGetHideHudHooked.store(false, std::memory_order_release);
         mHasWorldLaunchHooks.store(false, std::memory_order_release);
         mHasPacketReplayHooks.store(false, std::memory_order_release);
     }
@@ -783,6 +832,7 @@ void AndroidGameRuntime::shutdown() {
             mOrigLoopbackSend.store(nullptr, std::memory_order_release);
             mOrigMscTick.store(nullptr, std::memory_order_release);
             mOrigCreatePacket.store(nullptr, std::memory_order_release);
+            mOrigOptionsGetHideHud.store(nullptr, std::memory_order_release);
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
             mGameThreadId.store(std::thread::id{}, std::memory_order_release);
@@ -876,9 +926,10 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     out.levelTickHooked     = mLevelTickHooked.load(std::memory_order_acquire);
     out.packetHooked        = mPacketHooked.load(std::memory_order_acquire);
     out.mscTickHooked       = mMscTickHooked.load(std::memory_order_acquire);
-    out.serverSubTickHooked = mServerSubTickHooked.load(std::memory_order_acquire);
-    out.createPacketHooked  = mCreatePacketHooked.load(std::memory_order_acquire);
-    out.hasClient           = isSanePtr(mClientInstance.load(std::memory_order_acquire));
+    out.serverSubTickHooked     = mServerSubTickHooked.load(std::memory_order_acquire);
+    out.createPacketHooked      = mCreatePacketHooked.load(std::memory_order_acquire);
+    out.optionsGetHideHudHooked = mOptionsGetHideHudHooked.load(std::memory_order_acquire);
+    out.hasClient               = isSanePtr(mClientInstance.load(std::memory_order_acquire));
     out.hasScreenModel      = isSanePtr(mScreenModel.load(std::memory_order_acquire));
     out.worldLaunchReady    = canLaunchReplayWorld();
     out.inWorld             = mInWorld.load(std::memory_order_acquire);
@@ -1346,8 +1397,17 @@ void AndroidGameRuntime::setCameraOverride(
 
 void AndroidGameRuntime::clearCameraOverride() {
     mCameraOverrideActive.store(false, std::memory_order_release);
+    mTurnResetSeq.fetch_add(1u, std::memory_order_acq_rel);
     std::lock_guard lock(mOverrideMutex);
     mCameraOverride.active = false;
+}
+
+void AndroidGameRuntime::setForceHideHud(bool hide) noexcept {
+    mForceHideHud.store(hide, std::memory_order_release);
+}
+
+bool AndroidGameRuntime::isForceHideHud() const noexcept {
+    return mForceHideHud.load(std::memory_order_acquire);
 }
 
 void AndroidGameRuntime::setThirdPerson(bool thirdPerson) {
@@ -1533,6 +1593,154 @@ void AndroidGameRuntime::captureWorldsBasePath(void* mg, AndroidGameAnchors cons
     mWorldsPathCaptured.store(true, std::memory_order_release);
 }
 
+void AndroidGameRuntime::resetTurnTrackingState() noexcept {
+    mTurnTickWatchActive        = false;
+    mTurnTrackValid             = false;
+    mTurnFramesWithoutLevelTick = 0;
+}
+
+void AndroidGameRuntime::applyCameraOverrideOnGameThread(
+    void*                     ci,
+    AndroidGameAnchors const& anchors,
+    bool                      beforeUpdate
+) noexcept {
+    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(ci)) {
+        resetTurnTrackingState();
+        return;
+    }
+
+    if (!mCameraOverrideActive.load(std::memory_order_acquire)) {
+        resetTurnTrackingState();
+        return;
+    }
+
+    CameraOverrideState ov{};
+    {
+        std::lock_guard lock(mOverrideMutex);
+        ov = mCameraOverride;
+    }
+    uint64_t const curResetSeq = mTurnResetSeq.load(std::memory_order_acquire);
+    if (!ov.active) {
+        resetTurnTrackingState();
+        return;
+    }
+
+    bool inGame = false;
+    if (isCodePtrInImage(anchors.ciIsInGameVa, anchors)) {
+        inGame = reinterpret_cast<CiBoolFn>(stripTag(anchors.ciIsInGameVa))(ci);
+    } else if (isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
+        inGame = isSanePtr(reinterpret_cast<CiGetLocalPlayerFn>(stripTag(anchors.ciGetLocalPlayerVa))(ci));
+    }
+    if (!inGame) {
+        resetTurnTrackingState();
+        return;
+    }
+
+    void* lp = nullptr;
+    if (isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
+        lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(anchors.ciGetLocalPlayerVa))(ci);
+    }
+    if (!isSanePtr(lp)) {
+        resetTurnTrackingState();
+        return;
+    }
+
+    void* svc     = (anchors.actorStateVectorOff >= 0) ? readField<void*>(lp, anchors.actorStateVectorOff) : nullptr;
+    void* rotComp = (anchors.actorRotationOff >= 0) ? readField<void*>(lp, anchors.actorRotationOff) : nullptr;
+
+    if (isSanePtr(svc)) {
+        StateVectorData sv{};
+        sv.pos      = Vec3Data{ov.x, ov.y, ov.z};
+        sv.posPrev  = sv.pos;
+        sv.posDelta = Vec3Data{0.0f, 0.0f, 0.0f};
+        writeField<StateVectorData>(svc, 0, sv);
+    }
+
+    if (!isSanePtr(rotComp)) {
+        return;
+    }
+
+    uint64_t const curLevelTick = mLevelTicks.load(std::memory_order_acquire);
+    if (beforeUpdate) {
+        if (!mTurnTickWatchActive) {
+            mTurnTickWatchActive        = true;
+            mTurnLastSeenLevelTick      = curLevelTick;
+            mTurnFramesWithoutLevelTick = 0;
+        } else if (curLevelTick == mTurnLastSeenLevelTick) {
+            ++mTurnFramesWithoutLevelTick;
+        } else {
+            mTurnLastSeenLevelTick      = curLevelTick;
+            mTurnFramesWithoutLevelTick = 0;
+        }
+    }
+
+    bool simPaused = (mTurnFramesWithoutLevelTick >= 6u);
+    if (!simPaused && anchors.ciMinecraftOff >= 0 && isCodePtrInImage(anchors.mcGetSimPausedVa, anchors)) {
+        void* mc = readField<void*>(ci, anchors.ciMinecraftOff);
+        if (isSanePtr(mc)) {
+            simPaused = reinterpret_cast<McBoolFn>(stripTag(anchors.mcGetSimPausedVa))(mc);
+        }
+    }
+
+    bool const hasApplyTurnDelta = isCodePtrInImage(anchors.lpApplyTurnDeltaVa, anchors);
+    if (!hasApplyTurnDelta || simPaused) {
+        ActorRotationData rot{};
+        rot.pitch     = ov.pitch;
+        rot.yaw       = ov.yaw;
+        rot.prevPitch = ov.pitch;
+        rot.prevYaw   = ov.yaw;
+        writeField<ActorRotationData>(rotComp, 0, rot);
+        mTurnTrackValid = false;
+        return;
+    }
+
+    if (!beforeUpdate) {
+        return;
+    }
+
+    ActorRotationData const curRot        = readField<ActorRotationData>(rotComp, 0);
+    bool const              resetOccurred = !mTurnTrackValid || (curResetSeq != mTurnTrackLastResetSeq);
+    bool                    useQueuedRef  = false;
+    if (!resetOccurred) {
+        if (curLevelTick == mTurnTrackLevelTick) {
+            // Same sim tick as the queued turn: only emit incremental target changes.
+            useQueuedRef = true;
+        } else if (curLevelTick > mTurnTrackLevelTick && (curLevelTick - mTurnTrackLevelTick) <= 2u) {
+            bool const rotMoved = std::fabs(wrapDegrees(curRot.yaw - mTurnTrackSentFromYaw)) > 0.01f
+                || std::fabs(curRot.pitch - mTurnTrackSentFromPitch) > 0.01f;
+            if (!rotMoved) {
+                useQueuedRef = true;
+            }
+        }
+    }
+
+    float const refYaw   = useQueuedRef ? mTurnTrackTargetYaw : curRot.yaw;
+    float const refPitch = useQueuedRef ? mTurnTrackTargetPitch : curRot.pitch;
+    float const dYaw     = wrapDegrees(ov.yaw - refYaw);
+    float const dPitch   = ov.pitch - refPitch;
+
+    if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
+        Vec2Data const delta{-dPitch, dYaw};
+        reinterpret_cast<LpApplyTurnDeltaFn>(stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
+
+        mTurnTrackValid         = true;
+        mTurnTrackLastResetSeq  = curResetSeq;
+        mTurnTrackLevelTick     = curLevelTick;
+        mTurnTrackSentFromYaw   = curRot.yaw;
+        mTurnTrackSentFromPitch = curRot.pitch;
+        mTurnTrackTargetYaw     = ov.yaw;
+        mTurnTrackTargetPitch   = ov.pitch;
+    } else if (resetOccurred) {
+        mTurnTrackValid         = true;
+        mTurnTrackLastResetSeq  = curResetSeq;
+        mTurnTrackLevelTick     = curLevelTick;
+        mTurnTrackSentFromYaw   = curRot.yaw;
+        mTurnTrackSentFromPitch = curRot.pitch;
+        mTurnTrackTargetYaw     = ov.yaw;
+        mTurnTrackTargetPitch   = ov.pitch;
+    }
+}
+
 bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
@@ -1540,6 +1748,11 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         mClientInstance.store(ci, std::memory_order_release);
     }
     mGameThreadId.store(std::this_thread::get_id(), std::memory_order_release);
+
+    AndroidGameAnchors const& anchors = mDetourAnchors;
+    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(ci)) {
+        applyCameraOverrideOnGameThread(ci, anchors, true);
+    }
 
     auto orig = reinterpret_cast<CiUpdateFn>(mOrigUpdate.load(std::memory_order_acquire));
     bool ret  = orig ? orig(ci, a, b) : false;
@@ -1550,8 +1763,6 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
 
     uint64_t const tick = mUpdateTicks.fetch_add(1u, std::memory_order_relaxed) + 1u;
     drainGameTasks(ci);
-
-    AndroidGameAnchors const& anchors = mDetourAnchors;
 
     bool const prevInWorld  = mInWorld.load(std::memory_order_relaxed);
     bool const prevInServer = mInServer.load(std::memory_order_relaxed);
@@ -1581,6 +1792,8 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         captureWorldsBasePath(mg, anchors);
     }
 
+    applyCameraOverrideOnGameThread(ci, anchors, false);
+
     void* lp = nullptr;
     if (inGame && isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
         lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(anchors.ciGetLocalPlayerVa))(ci);
@@ -1590,28 +1803,13 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         void* svc = (anchors.actorStateVectorOff >= 0) ? readField<void*>(lp, anchors.actorStateVectorOff) : nullptr;
         void* rotComp = (anchors.actorRotationOff >= 0) ? readField<void*>(lp, anchors.actorRotationOff) : nullptr;
 
-        CameraOverrideState ov{};
-        bool const          overrideRequested = mCameraOverrideActive.load(std::memory_order_acquire);
-        if (overrideRequested) {
+        float liveFov       = 70.0f;
+        bool  overrideActive = mCameraOverrideActive.load(std::memory_order_acquire);
+        if (overrideActive) {
             std::lock_guard lock(mOverrideMutex);
-            ov = mCameraOverride;
-        }
-
-        if (ov.active) {
-            if (isSanePtr(svc)) {
-                StateVectorData sv{};
-                sv.pos      = Vec3Data{ov.x, ov.y, ov.z};
-                sv.posPrev  = sv.pos;
-                sv.posDelta = Vec3Data{0.0f, 0.0f, 0.0f};
-                writeField<StateVectorData>(svc, 0, sv);
-            }
-            if (isSanePtr(rotComp)) {
-                ActorRotationData rot{};
-                rot.pitch     = ov.pitch;
-                rot.yaw       = ov.yaw;
-                rot.prevPitch = ov.pitch;
-                rot.prevYaw   = ov.yaw;
-                writeField<ActorRotationData>(rotComp, 0, rot);
+            overrideActive = mCameraOverride.active;
+            if (overrideActive) {
+                liveFov = mCameraOverride.fov;
             }
         }
 
@@ -1630,7 +1828,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
             pose.yaw                    = rot.yaw;
             hasPose                     = true;
         }
-        pose.fov   = ov.active ? ov.fov : 70.0f;
+        pose.fov   = overrideActive ? liveFov : 70.0f;
         pose.valid = hasPose;
 
         std::lock_guard poseLock(mPoseMutex);
@@ -1739,6 +1937,16 @@ uint32_t AndroidGameRuntime::onMinecraftScreenControllerTick(void* controller) {
 
     auto orig = reinterpret_cast<MscTickFn>(mOrigMscTick.load(std::memory_order_acquire));
     return orig ? orig(controller) : 0u;
+}
+
+bool AndroidGameRuntime::onOptionsGetHideHud(void* self) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (mForceHideHud.load(std::memory_order_acquire) && !mStopping.load(std::memory_order_acquire)) {
+        return true;
+    }
+    auto orig = reinterpret_cast<OptionsGetBoolFn>(mOrigOptionsGetHideHud.load(std::memory_order_acquire));
+    return orig ? orig(self) : false;
 }
 
 void const* AndroidGameRuntime::getOrCreateProxyDispatcher(void const* origHandler) {

@@ -5,24 +5,31 @@
 namespace playback::core::ui {
 
 struct UiTokens {
-    ports::InputMode inputMode{ports::InputMode::MouseKeyboard};
-    LayoutProfile    layoutProfile{LayoutProfile::Desktop};
-    bool             showCustomCursor{true};
-    bool             enableHoverTooltips{true};
-    bool             autoSoftKeyboard{false};
-    bool             showVirtualJoystick{false};
-    float            scale{1.0f};
-    float            dpiScale{1.0f};
-    float            minHitSizePx{26.0f};
-    float            rowHeightPx{24.0f};
-    float            keyframeHitRadiusPx{7.0f};
-    float            clipEdgeHandlePx{6.0f};
-    float            entityPickSlackPx{6.0f};
-    float            drawerWidthRatio{0.21f};
-    float            compactTimelineRatio{0.38f};
+    ports::InputMode      inputMode{ports::InputMode::MouseKeyboard};
+    ports::PrimaryPointer primaryPointer{ports::PrimaryPointer::Mouse};
+    bool                  hasKeyboard{true};
+    bool                  hasGamepad{false};
+    LayoutProfile         layoutProfile{LayoutProfile::Desktop};
+    bool                  showCustomCursor{true};
+    bool                  enableHoverTooltips{true};
+    bool                  autoSoftKeyboard{false};
+    bool                  showVirtualJoystick{false};
+    float                 scale{1.0f};
+    float                 dpiScale{1.0f};
+    float                 minHitSizePx{26.0f};
+    float                 rowHeightPx{24.0f};
+    float                 keyframeHitRadiusPx{7.0f};
+    float                 clipEdgeHandlePx{6.0f};
+    float                 entityPickSlackPx{6.0f};
+    float                 drawerWidthRatio{0.21f};
+    float                 compactTimelineRatio{0.38f};
 
     [[nodiscard]] constexpr bool isTouch() const noexcept {
-        return inputMode == ports::InputMode::Touch;
+        return primaryPointer == ports::PrimaryPointer::Touch;
+    }
+
+    [[nodiscard]] constexpr bool isMouse() const noexcept {
+        return primaryPointer == ports::PrimaryPointer::Mouse;
     }
 
     [[nodiscard]] constexpr bool isCompact() const noexcept {
@@ -32,17 +39,22 @@ struct UiTokens {
 
 [[nodiscard]] constexpr UiTokens buildUiTokens(DisplayMetrics const& dm, float uiScale = 1.0f) noexcept {
     LayoutProfile const profile = dm.resolveProfile();
-    bool const          touch   = (dm.activeInput == ports::InputMode::Touch);
+    auto const          caps    = dm.effectiveInputCapabilities();
+    bool const          touch   = (caps.primaryPointer == ports::PrimaryPointer::Touch);
+    bool const          mouse   = (caps.primaryPointer == ports::PrimaryPointer::Mouse);
     float const         dp      = dm.effectiveDpi();
     float const         scale   = (uiScale > 0.5f ? uiScale : 1.0f);
 
     UiTokens tokens{};
     tokens.inputMode           = dm.activeInput;
+    tokens.primaryPointer      = caps.primaryPointer;
+    tokens.hasKeyboard         = caps.hasKeyboard;
+    tokens.hasGamepad          = caps.hasGamepad;
     tokens.layoutProfile       = profile;
-    tokens.showCustomCursor    = (dm.activeInput == ports::InputMode::MouseKeyboard);
-    tokens.enableHoverTooltips = (dm.activeInput == ports::InputMode::MouseKeyboard);
-    tokens.autoSoftKeyboard    = touch;
-    tokens.showVirtualJoystick = touch || (profile == LayoutProfile::CompactTouch);
+    tokens.showCustomCursor    = mouse;
+    tokens.enableHoverTooltips = mouse;
+    tokens.autoSoftKeyboard    = touch && !caps.hasKeyboard;
+    tokens.showVirtualJoystick = false;
     tokens.scale               = scale;
     tokens.dpiScale            = dp;
     tokens.minHitSizePx        = touch ? (44.0f * dp) : (26.0f * scale);

@@ -67,13 +67,37 @@ enum class LayoutPreference : uint8_t { Auto, ForceDesktop, ForceCompactTouch };
 }
 
 struct DisplayMetrics {
-    float            framebufferWidth{1920.0f};
-    float            framebufferHeight{1080.0f};
-    float            dpiScale{1.0f};
-    float            userScale{1.0f};
-    SafeAreaInsets   safeArea{};
-    ports::InputMode activeInput{ports::InputMode::MouseKeyboard};
-    LayoutPreference preference{LayoutPreference::Auto};
+    float                    framebufferWidth{1920.0f};
+    float                    framebufferHeight{1080.0f};
+    float                    dpiScale{1.0f};
+    float                    userScale{1.0f};
+    SafeAreaInsets           safeArea{};
+    ports::InputMode         activeInput{ports::InputMode::MouseKeyboard};
+    ports::InputCapabilities inputCapabilities{};
+    bool                     hasInputCapabilities{false};
+    LayoutPreference         preference{LayoutPreference::Auto};
+
+    constexpr void setInputCapabilities(ports::InputCapabilities caps) noexcept {
+        inputCapabilities    = caps;
+        hasInputCapabilities = true;
+        activeInput = (caps.primaryPointer == ports::PrimaryPointer::Mouse) ? ports::InputMode::MouseKeyboard
+                                                                            : ports::InputMode::Touch;
+    }
+
+    [[nodiscard]] constexpr ports::InputCapabilities effectiveInputCapabilities() const noexcept {
+        if (hasInputCapabilities) {
+            return inputCapabilities;
+        }
+        switch (activeInput) {
+        case ports::InputMode::Touch:
+            return {ports::PrimaryPointer::Touch, false, false};
+        case ports::InputMode::Gamepad:
+            return {ports::PrimaryPointer::Touch, false, true};
+        case ports::InputMode::MouseKeyboard:
+        default:
+            return {ports::PrimaryPointer::Mouse, true, false};
+        }
+    }
 
     [[nodiscard]] constexpr float effectiveDpi() const noexcept {
         return dpiScale > 0.25f ? dpiScale : 1.0f;
@@ -94,7 +118,8 @@ struct DisplayMetrics {
         if (preference == LayoutPreference::ForceCompactTouch) {
             return LayoutProfile::CompactTouch;
         }
-        return (activeInput == ports::InputMode::MouseKeyboard && logicalWidthDp() >= 900.0f)
+        auto const caps = effectiveInputCapabilities();
+        return (caps.primaryPointer == ports::PrimaryPointer::Mouse && logicalWidthDp() >= 900.0f)
                  ? LayoutProfile::Desktop
                  : LayoutProfile::CompactTouch;
     }

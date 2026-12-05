@@ -398,6 +398,21 @@ struct AddImmOp {
     return (w & 0xFFE0FC00u) == 0x1E201800u;
 }
 
+[[nodiscard]] bool isFcmpSZero(uint32_t w) noexcept {
+    return (w & 0xFFFFFC0Fu) == 0x1E202008u;
+}
+
+[[nodiscard]] bool isFmulS(uint32_t w) noexcept {
+    return (w & 0xFFE0FC00u) == 0x1E200800u;
+}
+
+[[nodiscard]] std::optional<uint8_t> decMovWWzr(uint32_t w) noexcept {
+    if ((w & 0xFFFFFFE0u) == 0x2A1F03E0u) {
+        return static_cast<uint8_t>(w & 0x1Fu);
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] std::optional<RegPair> isEorWImm1(uint32_t w) noexcept {
     if ((w & 0xFFFFFC00u) == 0x52000000u) {
         return RegPair{static_cast<uint8_t>(w & 0x1Fu), static_cast<uint8_t>((w >> 5) & 0x1Fu)};
@@ -2070,6 +2085,7 @@ bool loadOfflineElf64(
     auto const hitsReqLeaveAsy = img.findRodataCstrExact("requestLeaveGameAsync");
     auto const hitsPauseScreen = img.findRodataCstrExact("pause_screen");
     auto const hitsLvTick      = img.findRodataCstrExact("virtual void Level::tick()");
+    auto const hitsHideHud     = img.findRodataCstrExact("options.hidehud");
 
     std::vector<uintptr_t> hitsIgpsRender;
     hitsIgpsRender = img.findRodataCstrExact("virtual void InGamePlayScreen::_renderLevel(ScreenContext &, const FrameRenderObject &)");
@@ -2134,6 +2150,7 @@ bool loadOfflineElf64(
     appendVec(hitsReqLeaveAsy);
     appendVec(hitsPauseScreen);
     appendVec(hitsLvTick);
+    appendVec(hitsHideHud);
     appendVec(extraLvTickScope);
     appendVec(hitsIgpsRender);
     appendVec(extraIgpsScope);
@@ -3454,6 +3471,137 @@ bool loadOfflineElf64(
         }
     }
 
+    // B9) Options / OptionRegistry::getHideHud & setHideHud (optional)
+    {
+        std::set<int32_t> foundHideHudIds;
+        for (uintptr_t xpc : collectXrefs(hitsHideHud)) {
+            auto const [sub, scnt] = img.getInsns(xpc, 48u);
+            if (!sub || scnt == 0) continue;
+            int32_t lastW1 = -1;
+            for (size_t j = 0; j < scnt; ++j) {
+                uint32_t const w = sub[j];
+                if (auto const mz = decMovzW(w); mz && mz->rd == 1 && mz->imm16 >= 0x10u) {
+                    lastW1 = static_cast<int32_t>(mz->imm16);
+                } else if (decMovWWzr(w) == 1) {
+                    lastW1 = -1;
+                }
+                if (auto const br = decBBl(w, xpc + j * 4u); br && br->isBl && lastW1 >= 0) {
+                    auto const [tst, ten] = img.funcBounds(br->target);
+                    if (ten > tst && (ten - tst) >= 0x40u) {
+                        foundHideHudIds.insert(lastW1);
+                        break;
+                    }
+                }
+            }
+        }
+        if (foundHideHudIds.size() == 1u) {
+            out.optIdHideHud = *foundHideHudIds.begin();
+            std::vector<std::pair<int, uintptr_t>> hideHudCands;
+            for (size_t idx = 0; idx < optSlots.size(); ++idx) {
+                uintptr_t const fn = optSlots[idx];
+                if (!img.isText(fn)) continue;
+                auto const [sz, insns, cnt] = img.getFuncInsns(fn, 16u);
+                if (!insns || sz > 0x90u) continue;
+                bool hasId  = false;
+                bool hasGet = false;
+                size_t const scanN = std::min<size_t>(16u, cnt);
+                for (size_t j = 0; j < scanN; ++j) {
+                    if (auto const mz = decMovzW(insns[j]);
+                        mz && mz->rd == 1 && mz->imm16 == static_cast<uint16_t>(out.optIdHideHud)) {
+                        hasId = true;
+                    }
+                    if (auto const dl = decLdrXUimm(insns[j]); dl && dl->off == 0x10) {
+                        hasGet = true;
+                    }
+                }
+                if (hasId && hasGet) {
+                    hideHudCands.emplace_back(static_cast<int>(idx), fn);
+                }
+            }
+            if (hideHudCands.size() == 1u) {
+                int const sGet            = hideHudCands[0].first;
+                out.optionsGetHideHudSlot = sGet;
+                out.optionsGetHideHudVa   = hideHudCands[0].second;
+                if (sGet > 0 && img.isText(optSlots[static_cast<size_t>(sGet - 1)])) {
+                    out.optionsSetHideHudSlot = sGet - 1;
+                    out.optionsSetHideHudVa   = optSlots[static_cast<size_t>(sGet - 1)];
+                }
+            } else {
+                out.notes.push_back(
+                    "Options::getHideHud: expected 1 candidate, got " + std::to_string(hideHudCands.size())
+                );
+            }
+        } else {
+            out.notes.push_back(
+                "Options::hidehud OptionID: expected 1 id, got " + std::to_string(foundHideHudIds.size())
+            );
+        }
+    }
+
+    // B10) LocalPlayer::localPlayerTurn & applyTurnDelta (optional)
+    {
+        uintptr_t lpLo = UINTPTR_MAX;
+        uintptr_t lpHi = 0;
+        for (size_t idx = 0; idx < lpSlots.size(); ++idx) {
+            uintptr_t const fn = lpSlots[idx];
+            if ((idx >= plSlots.size() || fn != plSlots[idx]) && img.isText(fn)) {
+                lpLo = std::min(lpLo, fn);
+                lpHi = std::max(lpHi, fn);
+            }
+        }
+
+        std::vector<std::pair<uintptr_t, uintptr_t>> turnCands;
+        if (lpLo <= lpHi && !img.ehStarts.empty()) {
+            uintptr_t const scanLo = (lpLo > 0x4000u) ? (lpLo - 0x4000u) : 0u;
+            uintptr_t const scanHi = lpHi + 0x4000u;
+            auto const      it0    = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), scanLo);
+            auto const      it1    = std::upper_bound(img.ehStarts.begin(), img.ehStarts.end(), scanHi);
+
+            for (auto it = it0; it != it1; ++it) {
+                uintptr_t const fst = *it;
+                uintptr_t const fen = (std::next(it) != img.ehStarts.end()) ? *std::next(it) : (fst + 0x200u);
+                if (fen <= fst) continue;
+                size_t const sz = static_cast<size_t>(fen - fst);
+                if (sz < 0x80u || sz > 0x340u) continue;
+                auto const [insns, cnt] = img.getInsns(fst, sz / 4u);
+                if (!insns || cnt == 0) continue;
+
+                bool      loadsX1    = false;
+                bool      hasFmov1   = false;
+                bool      hasFcmp0   = false;
+                bool      hasFdiv    = false;
+                int       fmulCnt    = 0;
+                uintptr_t lastBlInLp = 0;
+                for (size_t j = 0; j < cnt; ++j) {
+                    uint32_t const w = insns[j];
+                    if (j < 18u) {
+                        if (auto const dl = decLdrXUimm(w); dl && dl->rn == 1 && dl->off == 0) loadsX1 = true;
+                        if (auto const dp = decLdpS(w); dp && dp->rn == 1 && dp->off == 0) loadsX1 = true;
+                    }
+                    if (isFmovS1_0(w).has_value()) hasFmov1 = true;
+                    if (isFcmpSZero(w)) hasFcmp0 = true;
+                    if (isFdivS(w)) hasFdiv = true;
+                    if (isFmulS(w)) ++fmulCnt;
+                    if (auto const br = decBBl(w, fst + j * 4u);
+                        br && br->isBl && br->target >= scanLo && br->target <= scanHi) {
+                        lastBlInLp = br->target;
+                    }
+                }
+                if (loadsX1 && hasFmov1 && hasFcmp0 && hasFdiv && fmulCnt >= 2 && lastBlInLp != 0) {
+                    turnCands.emplace_back(fst, lastBlInLp);
+                }
+            }
+        }
+        if (turnCands.size() == 1u) {
+            out.lpLocalPlayerTurnVa = turnCands[0].first;
+            out.lpApplyTurnDeltaVa  = turnCands[0].second;
+        } else {
+            out.notes.push_back(
+                "LocalPlayer::localPlayerTurn: expected 1 candidate, got " + std::to_string(turnCands.size())
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
     // 6. Network & Packet Anchors
     // -------------------------------------------------------------------------
@@ -4253,6 +4401,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasPacketHooks\": " << (hasPacketHooks() ? "true" : "false") << ",\n";
     os << "  \"hasPacketReplayHooks\": " << (hasPacketReplayHooks() ? "true" : "false") << ",\n";
     os << "  \"hasWorldLaunchHooks\": " << (hasWorldLaunchHooks() ? "true" : "false") << ",\n";
+    os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
     os << "    \"MinecraftGame\": " << formatRvaHex(vtableMinecraftGame, loadBias) << ",\n";
@@ -4307,6 +4456,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"lrcRender\": " << lrcRenderSlot << ",\n";
     os << "    \"optionsSetPlayerViewPerspective\": " << optionsSetPlayerViewPerspectiveSlot << ",\n";
     os << "    \"optionsGetPlayerViewPerspective\": " << optionsGetPlayerViewPerspectiveSlot << ",\n";
+    os << "    \"optionsSetHideHud\": " << optionsSetHideHudSlot << ",\n";
+    os << "    \"optionsGetHideHud\": " << optionsGetHideHudSlot << ",\n";
     os << "    \"loopbackSend\": " << loopbackSendSlot << ",\n";
     os << "    \"loopbackSendToServer\": " << loopbackSendToServerSlot << ",\n";
     os << "    \"loopbackSendToClient\": " << loopbackSendToClientSlot << ",\n";
@@ -4372,7 +4523,11 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"igssIsInServer\": " << formatRvaHex(igssIsInServerVa, loadBias) << ",\n";
     os << "    \"mgGetLevelListCache\": " << formatRvaHex(mgGetLevelListCacheVa, loadBias) << ",\n";
     os << "    \"mgGetServerInstance\": " << formatRvaHex(mgGetServerInstanceVa, loadBias) << ",\n";
-    os << "    \"mgIsInServer\": " << formatRvaHex(mgIsInServerVa, loadBias) << "\n";
+    os << "    \"mgIsInServer\": " << formatRvaHex(mgIsInServerVa, loadBias) << ",\n";
+    os << "    \"optionsGetHideHud\": " << formatRvaHex(optionsGetHideHudVa, loadBias) << ",\n";
+    os << "    \"optionsSetHideHud\": " << formatRvaHex(optionsSetHideHudVa, loadBias) << ",\n";
+    os << "    \"lpLocalPlayerTurn\": " << formatRvaHex(lpLocalPlayerTurnVa, loadBias) << ",\n";
+    os << "    \"lpApplyTurnDelta\": " << formatRvaHex(lpApplyTurnDeltaVa, loadBias) << "\n";
     os << "  },\n";
     os << "  \"errors\": [";
     for (size_t i = 0; i < errors.size(); ++i) {

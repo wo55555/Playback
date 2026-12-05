@@ -368,7 +368,8 @@ HCURSOR uiCursorHandle(HWND window, int cursor) {
 bool applyUiCursor(HWND window) {
     bool const uiReleased =
         replayUiOwnsMouse() && gMouseOwner.load(std::memory_order_acquire) == MouseOwner::UiReleased;
-    bool const allowCursor = core::ui::globalInputModeTracker().activeMode() == ports::InputMode::MouseKeyboard;
+    bool const allowCursor =
+        core::ui::globalInputModeTracker().capabilities().primaryPointer == ports::PrimaryPointer::Mouse;
     if (uiReleased && !allowCursor) {
         SetCursor(nullptr);
         gCursorOverridden = true;
@@ -587,7 +588,8 @@ void handleMouseInput(ll::event::MouseInputEvent& event) {
     bool const blockGameInput = exportActive || gBlockGameMouseInput.load(std::memory_order_acquire);
     bool const popup          = gPopupOpen.load(std::memory_order_acquire);
     auto const owner          = gMouseOwner.load(std::memory_order_acquire);
-    bool const touchMode      = core::ui::globalInputModeTracker().activeMode() == ports::InputMode::Touch;
+    bool const touchMode =
+        core::ui::globalInputModeTracker().capabilities().primaryPointer == ports::PrimaryPointer::Touch;
 
     if (owner == MouseOwner::GameCaptured) {
         int const button = getImGuiMouseButton(action);
@@ -819,15 +821,15 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
     }
     ui::setCurrentGestureOutput(gesture);
 
-    auto const  activeMode = core::ui::globalInputModeTracker().activeMode();
-    float const uiScale    = ui::calculateReplayUIScale(ui::currentUiScaleTier(), displayHeight);
+    auto const  inputCaps = core::ui::globalInputModeTracker().capabilities();
+    float const uiScale   = ui::calculateReplayUIScale(ui::currentUiScaleTier(), displayHeight);
     core::ui::DisplayMetrics dm{};
     dm.framebufferWidth  = displayWidth;
     dm.framebufferHeight = displayHeight;
     dm.dpiScale          = dpiScale;
     dm.userScale         = uiScale;
-    dm.activeInput       = activeMode;
-    dm.preference        = ui::currentLayoutPreference();
+    dm.setInputCapabilities(inputCaps);
+    dm.preference = ui::currentLayoutPreference();
     auto const tokens = core::ui::buildUiTokens(dm, uiScale);
     ui::setCurrentDisplayMetrics(dm);
     ui::setCurrentUiTokens(tokens);
@@ -908,7 +910,8 @@ void endReplayMouseFrame(void* window) {
     installCursorProc(static_cast<HWND>(window));
     publishUiCursor(ImGui::GetMouseCursor());
 
-    bool const cursorVisible = core::ui::globalInputModeTracker().activeMode() == ports::InputMode::MouseKeyboard;
+    bool const cursorVisible =
+        core::ui::globalInputModeTracker().capabilities().primaryPointer == ports::PrimaryPointer::Mouse;
     if (gLastCursorVisible.exchange(cursorVisible, std::memory_order_acq_rel) != cursorVisible) {
         if (HWND const cursorWindow = gCursorWindow.load(std::memory_order_acquire)) {
             PostMessageW(cursorWindow, applyCursorMessage(), 0, 0);
@@ -962,7 +965,8 @@ void updateReplayMouseOwnership(ClientInstance& client) {
         gLeftMouseDown.store(false, std::memory_order_release);
     }
 
-    bool const touchMode = core::ui::globalInputModeTracker().activeMode() == ports::InputMode::Touch;
+    bool const touchMode =
+        core::ui::globalInputModeTracker().capabilities().primaryPointer == ports::PrimaryPointer::Touch;
     if (touchMode) {
         gCaptureRequested.store(false, std::memory_order_release);
     }

@@ -156,6 +156,8 @@ struct AndroidGameAnchors {
     uintptr_t actorTeleportToVa                = 0;
     uintptr_t playerTeleportToVa               = 0;
     uintptr_t localPlayerTeleportToVa          = 0;
+    uintptr_t lpLocalPlayerTurnVa              = 0;
+    uintptr_t lpApplyTurnDeltaVa               = 0;
     int       actorLerpMotionSlot              = -1;
     uintptr_t actorLerpMotionVa                = 0;
     uintptr_t actorSetPosVa                    = 0;
@@ -182,6 +184,11 @@ struct AndroidGameAnchors {
     uintptr_t optionsSetPlayerViewPerspectiveVa   = 0;
     int       optionsGetPlayerViewPerspectiveSlot = -1;
     uintptr_t optionsGetPlayerViewPerspectiveVa   = 0;
+    int32_t   optIdHideHud                        = -1;
+    int       optionsGetHideHudSlot               = -1;
+    uintptr_t optionsGetHideHudVa                 = 0;
+    int       optionsSetHideHudSlot               = -1;
+    uintptr_t optionsSetHideHudVa                 = 0;
 
     // Main-menu & ScreenModel anchors
     uintptr_t vtableMinecraftScreenController  = 0;

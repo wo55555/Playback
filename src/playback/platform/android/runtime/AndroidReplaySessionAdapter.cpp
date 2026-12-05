@@ -1885,6 +1885,10 @@ std::vector<ports::ReplayEntityInfo> AndroidReplaySessionAdapter::replayEntities
 
 void AndroidReplaySessionAdapter::saveLayoutPreferences() { state::saveEditorLayoutPreferences(); }
 
+void AndroidReplaySessionAdapter::setFullscreenNativeControl(bool enabled) noexcept {
+    mFullscreenNativeControl.store(enabled, std::memory_order_release);
+}
+
 void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
     float const dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, 0.25f) : 0.0f;
 
@@ -2516,7 +2520,44 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
         }
     }
 
-    {
+    // During real packet replay, ServerLevel::_subTick is suppressed and the replay timeline clock
+    // handles pause/speed. Keep ClientLevel running at 1.0x so free camera, native Spectator
+    // controls, and chunk meshing remain interactive while paused.
+    bool const interactivePacketReplay = mUseRealPacketReplayAtomic.load(std::memory_order_acquire);
+    bool const nativeFreeControl       = interactivePacketReplay
+                                      && mFullscreenNativeControl.load(std::memory_order_acquire)
+                                      && !followingSnap
+                                      && !previewTimelineDriven;
+    if (nativeFreeControl) {
+        if (bridgeCopy.clearCameraPose) {
+            bridgeCopy.clearCameraPose();
+        }
+        if (bridgeCopy.readLivePose) {
+            auto const livePose = bridgeCopy.readLivePose();
+            if (livePose.valid) {
+                float const clampedPitch = std::clamp(livePose.pitch, -89.9f, 89.9f);
+                float const safeFov      = (livePose.fov > 1.0f) ? livePose.fov : freeCamSnap.fov;
+                cameraToApply            = {
+                    livePose.x,
+                    livePose.y,
+                    livePose.z,
+                    livePose.yaw,
+                    clampedPitch,
+                    0.0f,
+                    safeFov,
+                };
+                std::lock_guard lock(mMutex);
+                mFreeX                 = livePose.x;
+                mFreeY                 = livePose.y;
+                mFreeZ                 = livePose.z;
+                mFreeYaw               = livePose.yaw;
+                mFreePitch             = clampedPitch;
+                mFreeFov               = safeFov;
+                mLastAppliedCameraPose = cameraToApply;
+                mHasAppliedCameraPose  = true;
+            }
+        }
+    } else {
         std::lock_guard lock(mMutex);
         mLastAppliedCameraPose = cameraToApply;
         mHasAppliedCameraPose  = true;
@@ -2524,10 +2565,6 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
     keyframe::setLastPreviewPose(cameraToApply);
     keyframe::setPreviewCameraApplied(previewTimelineDriven);
 
-    // During real packet replay, ServerLevel::_subTick is suppressed and the replay timeline clock
-    // handles pause/speed. Keep ClientLevel running at 1.0x so free camera, native Spectator
-    // controls, and chunk meshing remain interactive while paused.
-    bool const interactivePacketReplay = mUseRealPacketReplayAtomic.load(std::memory_order_acquire);
     if (bridgeCopy.setSimPaused) {
         bridgeCopy.setSimPaused(interactivePacketReplay ? false : pausedSnapshot);
     }
@@ -2535,7 +2572,7 @@ void AndroidReplaySessionAdapter::tickFrame(float dtSeconds) {
         bridgeCopy.setSimTimeScale(interactivePacketReplay ? 1.0f : speedSnapshot);
     }
     if (bridgeCopy.setThirdPerson) bridgeCopy.setThirdPerson(thirdPersonFlag);
-    if (bridgeCopy.applyCameraPose) {
+    if (!nativeFreeControl && bridgeCopy.applyCameraPose) {
         bridgeCopy.applyCameraPose(
             cameraToApply.x,
             cameraToApply.y,

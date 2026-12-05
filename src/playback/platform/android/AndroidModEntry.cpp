@@ -714,6 +714,7 @@ public:
         bridge.applyCameraPose = [](float x, float y, float z, float yaw, float pitch, float fov) {
             AndroidGameRuntime::instance().setCameraOverride(true, x, y, z, yaw, pitch, fov);
         };
+        bridge.clearCameraPose = []() { AndroidGameRuntime::instance().clearCameraOverride(); };
         bridge.setThirdPerson  = [](bool thirdPerson) { AndroidGameRuntime::instance().setThirdPerson(thirdPerson); };
         bridge.setSimPaused    = [](bool paused) { AndroidGameRuntime::instance().setSimPaused(paused); };
         bridge.setSimTimeScale = [](float speed) { AndroidGameRuntime::instance().setSimTimeScale(speed); };
@@ -829,6 +830,7 @@ public:
             mEditorController->reset();
         }
         AndroidGameRuntime::instance().clearCameraOverride();
+        AndroidGameRuntime::instance().setForceHideHud(false);
 
         AndroidEglOverlay::instance().uninstallHook();
         AndroidInputBridge::instance().uninstall();
@@ -893,8 +895,15 @@ private:
         bool const recordDialog = !transitioning && screen::isRecordDialogVisible();
         bool const uiActive     = browserOpen || editorOpen || recordDialog;
 
-        editor::input::setUiVisible(uiActive);
-        AndroidInputBridge::instance().setOverlayConsumeAll(uiActive);
+        auto&      editorUi         = editor::ui::ReplayEditor::getInstance();
+        bool const editorFullscreen = editorOpen && editorUi.isViewportMaximized();
+        mSessionAdapter->setFullscreenNativeControl(editorFullscreen);
+
+        bool const hideNativeHud = (editorOpen && !editorFullscreen) || exportingNow;
+        AndroidGameRuntime::instance().setForceHideHud(hideNativeHud);
+
+        editor::input::setUiVisible(uiActive && !editorFullscreen);
+        AndroidInputBridge::instance().setOverlayConsumeAll(uiActive && !editorFullscreen);
 
         auto submit = [this](state::EditorAction action) { mEditorContext->submit(std::move(action)); };
 
@@ -907,19 +916,37 @@ private:
             AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
             screen::select_replay::SelectReplayScreen::getInstance().draw(state.browser, submit);
         } else if (editorOpen) {
-            AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
-            auto& editorUi = editor::ui::ReplayEditor::getInstance();
-            editorUi.draw(state, submit);
-            auto const videoRect = editorUi.viewportVideoRect();
-            if (videoRect.GetWidth() > 0.0f && videoRect.GetHeight() > 0.0f) {
-                AndroidInputBridge::instance().setViewportLookRect(
-                    videoRect.min.x,
-                    videoRect.min.y,
-                    videoRect.max.x,
-                    videoRect.max.y
-                );
-            } else {
+            if (editorFullscreen) {
+                editorUi.draw(state, submit);
+                AndroidInputBridge::instance().setOverlayConsumeAll(false);
+                auto const fsBar = editorUi.viewportOverlayRect();
+                if (fsBar.GetWidth() > 0.0f && fsBar.GetHeight() > 0.0f) {
+                    AndroidInputBridge::instance().setHudPillRect(
+                        fsBar.min.x,
+                        fsBar.min.y,
+                        fsBar.max.x,
+                        fsBar.max.y,
+                        true
+                    );
+                } else {
+                    AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
+                }
                 AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
+            } else {
+                AndroidInputBridge::instance().setOverlayConsumeAll(true);
+                AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
+                editorUi.draw(state, submit);
+                auto const videoRect = editorUi.viewportVideoRect();
+                if (videoRect.GetWidth() > 0.0f && videoRect.GetHeight() > 0.0f) {
+                    AndroidInputBridge::instance().setViewportLookRect(
+                        videoRect.min.x,
+                        videoRect.min.y,
+                        videoRect.max.x,
+                        videoRect.max.y
+                    );
+                } else {
+                    AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
+                }
             }
         } else {
             AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);

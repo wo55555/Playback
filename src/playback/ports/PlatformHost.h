@@ -17,6 +17,16 @@ enum class LogLevel { Trace, Debug, Info, Warn, Error, Fatal };
 
 enum class InputMode { MouseKeyboard, Touch, Gamepad };
 
+enum class PrimaryPointer : uint8_t { Mouse, Touch };
+
+struct InputCapabilities {
+    PrimaryPointer primaryPointer{PrimaryPointer::Mouse};
+    bool           hasKeyboard{true};
+    bool           hasGamepad{false}; // reserved for future gamepad support
+
+    [[nodiscard]] constexpr bool operator==(InputCapabilities const&) const noexcept = default;
+};
+
 struct PlatformTraits {
     InputMode defaultInputMode{InputMode::MouseKeyboard};
     bool      hasDesktopWindow{true};

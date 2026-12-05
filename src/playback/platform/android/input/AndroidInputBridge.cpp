@@ -5,34 +5,47 @@
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/input/KeyMap.h"
+#include "playback/ports/PlatformHost.h"
 
 #include "imgui.h"
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+#include <dlfcn.h>
+#include <jni.h>
 #include <pl/Input.hpp>
+#include <pl/memory/Hook.hpp>
 #endif
 
 #include <algorithm>
-#include <chrono>
 #include <cfloat>
+#include <chrono>
+#include <initializer_list>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace playback::platform::android {
 
 namespace {
 
-constexpr size_t kMaxQueuedTouchEvents = 512;
-constexpr size_t kMaxQueuedKeyEvents   = 256;
-constexpr size_t kMaxQueuedMouseEvents = 128;
+constexpr size_t   kMaxQueuedTouchEvents    = 512;
+constexpr size_t   kMaxQueuedKeyEvents      = 256;
+constexpr size_t   kMaxQueuedMouseEvents    = 512;
+constexpr uint64_t kMouseDedupeWindowMs     = 50;
+constexpr float    kMouseTouchMatchRadiusSq = 4.0f; // 2 px squared
 
-// Android MotionEvent masked action codes.
+// Android MotionEvent masked action codes and mouse constants.
 constexpr int kActionDown        = 0;
 constexpr int kActionUp          = 1;
 constexpr int kActionMove        = 2;
 constexpr int kActionCancel      = 3;
 constexpr int kActionPointerDown = 5;
 constexpr int kActionPointerUp   = 6;
+constexpr int kActionScroll      = 8;
+constexpr int kSourceMouse       = 0x2002;
+constexpr int kToolTypeMouse     = 3;
+constexpr int kAxisVScroll       = 9;
+constexpr int kAxisHScroll       = 10;
 
 // Android KeyEvent keycodes mapped to ImGui keys.
 constexpr int kKeyCodeBack       = 4;
@@ -154,6 +167,50 @@ constexpr int kKeyCodeVolumeMute = 164;
     }
 }
 
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+using GameActivityMotionEventFromJavaFn = bool (*)(
+    JNIEnv* env,
+    jobject motionEvent,
+    void*   outEvent,
+    int32_t pointerCount,
+    int32_t historySize
+);
+
+void* resolveSymbol(char const* name, std::initializer_list<char const*> fallbackLibs) {
+    if (void* sym = ::dlsym(RTLD_DEFAULT, name)) {
+        return sym;
+    }
+    for (char const* libName : fallbackLibs) {
+        if (void* handle = ::dlopen(libName, RTLD_NOLOAD | RTLD_NOW)) {
+            void* sym = ::dlsym(handle, name);
+            ::dlclose(handle);
+            if (sym) return sym;
+        }
+    }
+    return nullptr;
+}
+
+bool gameActivityMotionEventFromJavaDetour(
+    JNIEnv* env,
+    jobject motionEvent,
+    void*   outEvent,
+    int32_t pointerCount,
+    int32_t historySize
+) {
+    return AndroidInputBridge::instance().onGameActivityMotionEventFromJava(
+        env, motionEvent, outEvent, pointerCount, historySize
+    );
+}
+#endif
+
+struct DetourDepthGuard {
+    std::atomic<int>& depth;
+    explicit DetourDepthGuard(std::atomic<int>& d) noexcept : depth(d) {
+        depth.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~DetourDepthGuard() { depth.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
 #if defined(PLAYBACK_ANDROID_PRELOADER)
 std::atomic<bool> gUiVisible{false};
 std::atomic<bool> gGameInputCaptured{false};
@@ -164,6 +221,27 @@ std::atomic<bool> gThirdPersonOrbitMode{false};
 #endif
 
 } // namespace
+
+struct AndroidInputBridge::HookOwner {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    pl::memory::HookHandle motionEventHook;
+    std::mutex             jniMutex;
+    std::atomic<bool>      jniReady{false};
+    std::atomic<bool>      jniFailed{false};
+    jmethodID              getSource{};
+    jmethodID              getActionMasked{};
+    jmethodID              getPointerCount{};
+    jmethodID              getToolType{};
+    jmethodID              getX{};
+    jmethodID              getY{};
+    jmethodID              getButtonState{};
+    jmethodID              getAxisValue{};
+#endif
+};
+
+AndroidInputBridge::AndroidInputBridge() : mHookOwner(std::make_unique<HookOwner>()) {}
+
+AndroidInputBridge::~AndroidInputBridge() { uninstall(); }
 
 AndroidInputBridge& AndroidInputBridge::instance() {
     static AndroidInputBridge instance;
@@ -194,6 +272,27 @@ void AndroidInputBridge::install() {
             return AndroidInputBridge::instance().handleMouseFromUiThread(ev.button, ev.isDown);
         });
     }
+
+    if (mHookOwner && !mHookOwner->motionEventHook.installed()) {
+        if (void* sym = resolveSymbol("GameActivityMotionEvent_fromJava", {"libminecraftpe.so"})) {
+            pl::memory::FuncPtr    orig = nullptr;
+            pl::memory::HookHandle handle(
+                sym,
+                reinterpret_cast<pl::memory::FuncPtr>(&gameActivityMotionEventFromJavaDetour),
+                &orig,
+                pl::memory::HookPriority::Normal
+            );
+            if (handle.installed() && orig != nullptr) {
+                mOrigMotionEventFromJava.store(orig, std::memory_order_release);
+                mHookOwner->motionEventHook = std::move(handle);
+                ports::logInfo("AndroidInputBridge: hooked GameActivityMotionEvent_fromJava at {}", sym);
+            } else {
+                ports::logWarn("AndroidInputBridge: failed to hook GameActivityMotionEvent_fromJava");
+            }
+        } else {
+            ports::logWarn("AndroidInputBridge: GameActivityMotionEvent_fromJava symbol not found; mouse hover/wheel fallback only");
+        }
+    }
 #endif
 }
 
@@ -202,7 +301,38 @@ void AndroidInputBridge::uninstall() {
     mOverlayConsumeAll.store(false, std::memory_order_release);
     mPillVisible.store(false, std::memory_order_release);
     mActivePillPointerId.store(-1, std::memory_order_release);
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (mHookOwner) {
+        mHookOwner->motionEventHook.reset();
+    }
+    waitForActiveDetours(2000);
+    mOrigMotionEventFromJava.store(nullptr, std::memory_order_release);
+#endif
+
+    mHasMousePos.store(false, std::memory_order_release);
+    mLastJavaMouseEventMs.store(0, std::memory_order_release);
+    mLastJavaMouseConsumed.store(false, std::memory_order_release);
+    mSawJavaMouseButtons.store(false, std::memory_order_release);
+    mLastJavaMouseButtonMs.store(0, std::memory_order_release);
+    mLastJavaMouseButtonMask.store(0, std::memory_order_release);
+    mLastFallbackMouseButtonMs.store(0, std::memory_order_release);
+    mLastFallbackMouseButtonMask.store(0, std::memory_order_release);
+    mActiveMousePillButtons.store(0, std::memory_order_release);
+    mOverlayMouseButtonMask.store(0, std::memory_order_release);
+
     clearQueuesAndPointers();
+}
+
+bool AndroidInputBridge::waitForActiveDetours(int timeoutMs) const noexcept {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (mActiveDetourDepth.load(std::memory_order_acquire) > 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
 }
 
 bool AndroidInputBridge::isInstalled() const noexcept {
@@ -263,10 +393,274 @@ bool AndroidInputBridge::hitTestPill(float x, float y) const noexcept {
     return x >= minX && x <= maxX && y >= minY && y <= maxY;
 }
 
+bool AndroidInputBridge::ensureMotionEventJni(void* envPtr) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (!mHookOwner) {
+        return false;
+    }
+    if (mHookOwner->jniReady.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (mHookOwner->jniFailed.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    JNIEnv* env = static_cast<JNIEnv*>(envPtr);
+    if (!env) {
+        return false;
+    }
+
+    std::lock_guard lock(mHookOwner->jniMutex);
+    if (mHookOwner->jniReady.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (mHookOwner->jniFailed.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    jclass motionEventCls = env->FindClass("android/view/MotionEvent");
+    if (!motionEventCls || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        if (motionEventCls) {
+            env->DeleteLocalRef(motionEventCls);
+        }
+        mHookOwner->jniFailed.store(true, std::memory_order_release);
+        return false;
+    }
+
+    jmethodID getSource       = env->GetMethodID(motionEventCls, "getSource", "()I");
+    jmethodID getActionMasked = env->GetMethodID(motionEventCls, "getActionMasked", "()I");
+    jmethodID getPointerCount = env->GetMethodID(motionEventCls, "getPointerCount", "()I");
+    jmethodID getToolType     = env->GetMethodID(motionEventCls, "getToolType", "(I)I");
+    jmethodID getX            = env->GetMethodID(motionEventCls, "getX", "()F");
+    jmethodID getY            = env->GetMethodID(motionEventCls, "getY", "()F");
+    jmethodID getButtonState  = env->GetMethodID(motionEventCls, "getButtonState", "()I");
+    jmethodID getAxisValue    = env->GetMethodID(motionEventCls, "getAxisValue", "(I)F");
+
+    bool const ok = !env->ExceptionCheck() && getSource && getActionMasked && getPointerCount
+                 && getToolType && getX && getY && getButtonState && getAxisValue;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(motionEventCls);
+
+    if (!ok) {
+        mHookOwner->jniFailed.store(true, std::memory_order_release);
+        return false;
+    }
+
+    mHookOwner->getSource       = getSource;
+    mHookOwner->getActionMasked = getActionMasked;
+    mHookOwner->getPointerCount = getPointerCount;
+    mHookOwner->getToolType     = getToolType;
+    mHookOwner->getX            = getX;
+    mHookOwner->getY            = getY;
+    mHookOwner->getButtonState  = getButtonState;
+    mHookOwner->getAxisValue    = getAxisValue;
+    mHookOwner->jniReady.store(true, std::memory_order_release);
+    return true;
+#else
+    (void)envPtr;
+    return false;
+#endif
+}
+
+void AndroidInputBridge::inspectJavaMouseMotionEvent(void* envPtr, void* motionEventPtr) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    JNIEnv* env         = static_cast<JNIEnv*>(envPtr);
+    jobject motionEvent = static_cast<jobject>(motionEventPtr);
+    if (!env || !motionEvent || env->ExceptionCheck() || !ensureMotionEventJni(envPtr)) {
+        return;
+    }
+
+    jint const source = env->CallIntMethod(motionEvent, mHookOwner->getSource);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return;
+    }
+    jint const pointerCount = env->CallIntMethod(motionEvent, mHookOwner->getPointerCount);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return;
+    }
+    jint toolType0 = 0;
+    if (pointerCount > 0) {
+        toolType0 = env->CallIntMethod(motionEvent, mHookOwner->getToolType, static_cast<jint>(0));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return;
+        }
+    }
+
+    bool const isMouse = ((source & kSourceMouse) == kSourceMouse)
+                      || (pointerCount > 0 && toolType0 == kToolTypeMouse);
+    if (!isMouse || pointerCount <= 0) {
+        return;
+    }
+
+    jint const   actionMasked = env->CallIntMethod(motionEvent, mHookOwner->getActionMasked);
+    jfloat const x            = env->CallFloatMethod(motionEvent, mHookOwner->getX);
+    jfloat const y            = env->CallFloatMethod(motionEvent, mHookOwner->getY);
+    jint const   buttonState  = env->CallIntMethod(motionEvent, mHookOwner->getButtonState);
+    jfloat       vScroll      = 0.0f;
+    jfloat       hScroll      = 0.0f;
+    if (actionMasked == kActionScroll) {
+        vScroll = env->CallFloatMethod(motionEvent, mHookOwner->getAxisValue, static_cast<jint>(kAxisVScroll));
+        hScroll = env->CallFloatMethod(motionEvent, mHookOwner->getAxisValue, static_cast<jint>(kAxisHScroll));
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return;
+    }
+
+    uint64_t const nowMs = monotonicNowMs();
+    mLastMouseX.store(x, std::memory_order_relaxed);
+    mLastMouseY.store(y, std::memory_order_relaxed);
+    mHasMousePos.store(true, std::memory_order_release);
+    mLastJavaMouseEventMs.store(nowMs, std::memory_order_release);
+
+    int const  buttonMask        = (actionMasked == kActionCancel) ? 0 : (static_cast<int>(buttonState) & 0x7);
+    int const  prevButtons       = mOverlayMouseButtonMask.load(std::memory_order_acquire);
+    int const  activePillButtons = mActiveMousePillButtons.load(std::memory_order_acquire);
+    bool const consumeAll        = mOverlayConsumeAll.load(std::memory_order_acquire);
+    bool const overPill          = hitTestPill(x, y);
+    bool const consume           = consumeAll || overPill || (activePillButtons != 0)
+                                || (prevButtons != 0 && buttonMask == 0);
+
+    mLastJavaMouseConsumed.store(consume, std::memory_order_release);
+    if (!consume) {
+        if (prevButtons != 0) {
+            std::lock_guard lock(mQueueMutex);
+            for (int btn = 0; btn < 3; ++btn) {
+                if ((prevButtons & (1 << btn)) != 0 && mMouseQueue.size() < kMaxQueuedMouseEvents) {
+                    QueuedMouse rel{};
+                    rel.hasButton = true;
+                    rel.button    = btn;
+                    rel.down      = false;
+                    rel.timeMs    = nowMs;
+                    mMouseQueue.push_back(rel);
+                }
+            }
+            mOverlayMouseButtonMask.store(0, std::memory_order_release);
+        }
+        mActiveMousePillButtons.store(0, std::memory_order_release);
+        return;
+    }
+
+    mActiveMousePillButtons.store(consumeAll ? 0 : buttonMask, std::memory_order_release);
+
+    mSawJavaMouseButtons.store(true, std::memory_order_release);
+    int const prevJavaBtns = mLastJavaMouseButtonMask.exchange(buttonMask, std::memory_order_acq_rel);
+    if (prevJavaBtns != buttonMask) {
+        mLastJavaMouseButtonMs.store(nowMs, std::memory_order_release);
+    }
+
+    int const      fallbackMask   = mLastFallbackMouseButtonMask.load(std::memory_order_acquire);
+    uint64_t const fallbackMs     = mLastFallbackMouseButtonMs.load(std::memory_order_acquire);
+    bool const     recentFallback = (nowMs >= fallbackMs) && ((nowMs - fallbackMs) <= kMouseDedupeWindowMs);
+
+    std::lock_guard lock(mQueueMutex);
+    if (!mMouseQueue.empty() && mMouseQueue.back().hasPos && !mMouseQueue.back().hasButton
+        && mMouseQueue.back().scrollX == 0.0f && mMouseQueue.back().scrollY == 0.0f) {
+        mMouseQueue.back().x      = x;
+        mMouseQueue.back().y      = y;
+        mMouseQueue.back().timeMs = nowMs;
+    } else if (mMouseQueue.size() < kMaxQueuedMouseEvents) {
+        QueuedMouse posEv{};
+        posEv.hasPos = true;
+        posEv.x      = x;
+        posEv.y      = y;
+        posEv.timeMs = nowMs;
+        mMouseQueue.push_back(posEv);
+    }
+
+    for (int btn = 0; btn < 3; ++btn) {
+        bool const wasDown = (prevButtons & (1 << btn)) != 0;
+        bool const isDown  = (buttonMask & (1 << btn)) != 0;
+        if (wasDown != isDown) {
+            bool const fallbackAlreadyEmitted =
+                recentFallback && (((fallbackMask >> btn) & 1) == (isDown ? 1 : 0));
+            if (!fallbackAlreadyEmitted && mMouseQueue.size() < kMaxQueuedMouseEvents) {
+                QueuedMouse btnEv{};
+                btnEv.hasPos    = true;
+                btnEv.x         = x;
+                btnEv.y         = y;
+                btnEv.hasButton = true;
+                btnEv.button    = btn;
+                btnEv.down      = isDown;
+                btnEv.timeMs    = nowMs;
+                mMouseQueue.push_back(btnEv);
+            }
+        }
+    }
+    mOverlayMouseButtonMask.store(buttonMask, std::memory_order_release);
+
+    if (actionMasked == kActionScroll && (hScroll != 0.0f || vScroll != 0.0f)
+        && mMouseQueue.size() < kMaxQueuedMouseEvents) {
+        QueuedMouse wheelEv{};
+        wheelEv.hasPos  = true;
+        wheelEv.x       = x;
+        wheelEv.y       = y;
+        wheelEv.scrollX = hScroll;
+        wheelEv.scrollY = vScroll;
+        wheelEv.timeMs  = nowMs;
+        mMouseQueue.push_back(wheelEv);
+    }
+#else
+    (void)envPtr;
+    (void)motionEventPtr;
+#endif
+}
+
+bool AndroidInputBridge::onGameActivityMotionEventFromJava(
+    void*   env,
+    void*   motionEvent,
+    void*   outEvent,
+    int32_t pointerCount,
+    int32_t historySize
+) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    DetourDepthGuard depthGuard(mActiveDetourDepth);
+    auto orig = reinterpret_cast<GameActivityMotionEventFromJavaFn>(
+        mOrigMotionEventFromJava.load(std::memory_order_acquire)
+    );
+    if (mInstalled.load(std::memory_order_acquire) && env != nullptr && motionEvent != nullptr) {
+        inspectJavaMouseMotionEvent(env, motionEvent);
+    }
+    return orig ? orig(static_cast<JNIEnv*>(env), static_cast<jobject>(motionEvent), outEvent, pointerCount, historySize)
+                : false;
+#else
+    (void)env;
+    (void)motionEvent;
+    (void)outEvent;
+    (void)pointerCount;
+    (void)historySize;
+    return false;
+#endif
+}
+
 bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, float x, float y) {
     if (!mInstalled.load(std::memory_order_acquire)) {
         return false;
     }
+
+    uint64_t const nowMs = monotonicNowMs();
+    if (mHasMousePos.load(std::memory_order_acquire)) {
+        uint64_t const lastMouseMs = mLastJavaMouseEventMs.load(std::memory_order_acquire);
+        if (nowMs >= lastMouseMs && (nowMs - lastMouseMs) <= kMouseDedupeWindowMs) {
+            float const dx = x - mLastMouseX.load(std::memory_order_relaxed);
+            float const dy = y - mLastMouseY.load(std::memory_order_relaxed);
+            if ((dx * dx + dy * dy) <= kMouseTouchMatchRadiusSq) {
+                return mOverlayConsumeAll.load(std::memory_order_acquire)
+                    || hitTestPill(x, y)
+                    || (mActiveMousePillButtons.load(std::memory_order_acquire) != 0)
+                    || mLastJavaMouseConsumed.load(std::memory_order_acquire);
+            }
+        }
+    }
+
     mTouchEventCount.fetch_add(1, std::memory_order_relaxed);
 
     bool consume = mOverlayConsumeAll.load(std::memory_order_acquire);
@@ -305,7 +699,6 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
         return false;
     }
 
-    uint64_t const nowMs = monotonicNowMs();
     std::lock_guard lock(mQueueMutex);
     if (mTouchQueue.size() < kMaxQueuedTouchEvents) {
         mTouchQueue.push_back(QueuedTouch{action, pointerId, x, y, nowMs});
@@ -344,21 +737,50 @@ bool AndroidInputBridge::handleMouseFromUiThread(int button, bool down) {
         return false;
     }
 
-    bool const overlayVisible = mOverlayConsumeAll.load(std::memory_order_acquire);
+    bool const  hasPos         = mHasMousePos.load(std::memory_order_acquire);
+    float const lastX          = mLastMouseX.load(std::memory_order_relaxed);
+    float const lastY          = mLastMouseY.load(std::memory_order_relaxed);
+    bool const  overlayVisible = mOverlayConsumeAll.load(std::memory_order_acquire);
+    bool const  pillActive     = (hasPos && hitTestPill(lastX, lastY))
+                              || (mActiveMousePillButtons.load(std::memory_order_acquire) != 0);
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-    bool const uiHandlesMouse = overlayVisible
+    bool const uiHandlesMouse = overlayVisible || pillActive
                              || (gUiVisible.load(std::memory_order_acquire)
                                  && !gGameInputCaptured.load(std::memory_order_acquire));
 #else
-    bool const uiHandlesMouse = overlayVisible;
+    bool const uiHandlesMouse = overlayVisible || pillActive;
 #endif
     if (!uiHandlesMouse) {
         return false;
     }
 
+    uint64_t const nowMs = monotonicNowMs();
+    if (button >= 0 && button < 3) {
+        uint64_t const lastJavaBtnMs = mLastJavaMouseButtonMs.load(std::memory_order_acquire);
+        int const      lastJavaBtns  = mLastJavaMouseButtonMask.load(std::memory_order_acquire);
+        bool const     bitMatches    = ((lastJavaBtns >> button) & 1) == (down ? 1 : 0);
+        if (mSawJavaMouseButtons.load(std::memory_order_acquire) && nowMs >= lastJavaBtnMs
+            && (nowMs - lastJavaBtnMs) <= kMouseDedupeWindowMs && bitMatches) {
+            return true;
+        }
+        int const prevMask = mLastFallbackMouseButtonMask.load(std::memory_order_acquire);
+        int const nextMask = down ? (prevMask | (1 << button)) : (prevMask & ~(1 << button));
+        mLastFallbackMouseButtonMask.store(nextMask, std::memory_order_release);
+        mLastFallbackMouseButtonMs.store(nowMs, std::memory_order_release);
+    }
+
+    QueuedMouse ev{};
+    ev.hasPos    = hasPos;
+    ev.x         = lastX;
+    ev.y         = lastY;
+    ev.hasButton = true;
+    ev.button    = button;
+    ev.down      = down;
+    ev.timeMs    = nowMs;
+
     std::lock_guard lock(mQueueMutex);
     if (mMouseQueue.size() < kMaxQueuedMouseEvents) {
-        mMouseQueue.push_back(QueuedMouse{button, down});
+        mMouseQueue.push_back(ev);
     }
     return true;
 }
@@ -381,6 +803,9 @@ void AndroidInputBridge::clearQueuesAndPointers() {
     mActivePointers.clear();
     mPrimaryPointerId.reset();
     mParkCursorNextFrame = false;
+    mHasDrainedMousePos  = false;
+    mLastDrainedMouseX   = 0.0f;
+    mLastDrainedMouseY   = 0.0f;
     mCtrlLeftDown        = false;
     mCtrlRightDown       = false;
     mShiftLeftDown       = false;
@@ -391,11 +816,26 @@ void AndroidInputBridge::clearQueuesAndPointers() {
 
 void AndroidInputBridge::releaseAllForPause() {
     mActivePillPointerId.store(-1, std::memory_order_release);
+    mActiveMousePillButtons.store(0, std::memory_order_release);
+    mLastFallbackMouseButtonMask.store(0, std::memory_order_release);
+    int const      heldButtons = mOverlayMouseButtonMask.exchange(0, std::memory_order_acq_rel);
+    uint64_t const nowMs       = monotonicNowMs();
+
     std::lock_guard lock(mQueueMutex);
     mTouchQueue.clear();
     mKeyQueue.clear();
     mMouseQueue.clear();
-    mTouchQueue.push_back(QueuedTouch{kActionCancel, 0, 0.0f, 0.0f, monotonicNowMs()});
+    for (int btn = 0; btn < 3; ++btn) {
+        if ((heldButtons & (1 << btn)) != 0) {
+            QueuedMouse rel{};
+            rel.hasButton = true;
+            rel.button    = btn;
+            rel.down      = false;
+            rel.timeMs    = nowMs;
+            mMouseQueue.push_back(rel);
+        }
+    }
+    mTouchQueue.push_back(QueuedTouch{kActionCancel, 0, 0.0f, 0.0f, nowMs});
 }
 
 void AndroidInputBridge::drainFrameToImGui(
@@ -425,12 +865,33 @@ void AndroidInputBridge::drainFrameToImGui(
     if (!keys.empty()) {
         tracker.onKeyboardKey(nowMs);
     }
-    if (!mice.empty()) {
-        tracker.onMouseButtonOrWheel(nowMs);
+    float const effectiveDpi = dpiScale > 0.25f ? dpiScale : 1.0f;
+    for (QueuedMouse const& ev : mice) {
+        if (ev.hasPos) {
+            if (mHasDrainedMousePos) {
+                float const     dxDp = (ev.x - mLastDrainedMouseX) / effectiveDpi;
+                float const     dyDp = (ev.y - mLastDrainedMouseY) / effectiveDpi;
+                constexpr float kDeadzoneSq = core::ui::kMouseMoveDeadzoneDp * core::ui::kMouseMoveDeadzoneDp;
+                if ((dxDp * dxDp + dyDp * dyDp) >= kDeadzoneSq) {
+                    tracker.onPointerMove(dxDp, dyDp, nowMs);
+                    mLastDrainedMouseX = ev.x;
+                    mLastDrainedMouseY = ev.y;
+                }
+            } else {
+                mLastDrainedMouseX  = ev.x;
+                mLastDrainedMouseY  = ev.y;
+                mHasDrainedMousePos = true;
+            }
+        }
+        if (ev.hasButton || ev.scrollX != 0.0f || ev.scrollY != 0.0f) {
+            tracker.onMouseButtonOrWheel(nowMs);
+        }
     }
 
-    if (mParkCursorNextFrame && mActivePointers.empty() && touches.empty()) {
-        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+    if (mParkCursorNextFrame && mActivePointers.empty() && touches.empty() && mice.empty()) {
+        if (tracker.capabilities().primaryPointer == ports::PrimaryPointer::Touch) {
+            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        }
         mParkCursorNextFrame = false;
     }
 
@@ -530,7 +991,16 @@ void AndroidInputBridge::drainFrameToImGui(
 
     for (QueuedMouse const& ev : mice) {
         io.AddMouseSourceEvent(ImGuiMouseSource_Mouse);
-        io.AddMouseButtonEvent(ev.button, ev.down);
+        if (ev.hasPos) {
+            io.AddMousePosEvent(ev.x, ev.y);
+        }
+        if (ev.hasButton) {
+            io.AddMouseButtonEvent(ev.button, ev.down);
+        }
+        if (ev.scrollX != 0.0f || ev.scrollY != 0.0f) {
+            io.AddMouseWheelEvent(ev.scrollX, ev.scrollY);
+        }
+        mParkCursorNextFrame = false;
     }
 }
 

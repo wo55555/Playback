@@ -25,21 +25,28 @@ public:
     void onMouseButtonOrWheel(uint64_t nowMs);
     void onKeyboardKey(uint64_t nowMs);
     void onGamepadInput(uint64_t nowMs);
+    void setHasKeyboard(bool hasKeyboard);
+    void setHasGamepad(bool hasGamepad);
     void syncEngineInputMode(ports::InputMode engineMode, uint64_t nowMs);
 
-    [[nodiscard]] ports::InputMode activeMode() const;
-    [[nodiscard]] ports::InputMode detectedMode() const;
+    [[nodiscard]] ports::InputCapabilities capabilities() const;
+    [[nodiscard]] ports::InputCapabilities detectedCapabilities() const;
+    [[nodiscard]] ports::InputMode         activeMode() const;
+    [[nodiscard]] ports::InputMode         detectedMode() const;
 
 private:
-    void applyLocalInputLocked(ports::InputMode targetMode, uint64_t nowMs) noexcept;
+    void applyPointerInputLocked(ports::PrimaryPointer targetPointer, uint64_t nowMs) noexcept;
+    [[nodiscard]] static ports::InputCapabilities simulatedCapabilitiesFor(ports::InputMode mode) noexcept;
 
     mutable std::mutex              mMutex;
-    ports::InputMode                mActiveMode{ports::InputMode::MouseKeyboard};
+    ports::PrimaryPointer           mPrimaryPointer{ports::PrimaryPointer::Mouse};
+    bool                            mHasKeyboard{true};
+    bool                            mHasGamepad{false};
     std::optional<ports::InputMode> mSimulated{};
-    uint64_t                        mLastSwitchMs{0};
-    uint64_t                        mLastLocalInputMs{0};
-    bool                            mHasSwitched{false};
-    bool                            mHasLocalInput{false};
+    uint64_t                        mLastPointerSwitchMs{0};
+    uint64_t                        mLastPointerInputMs{0};
+    bool                            mHasPointerSwitched{false};
+    bool                            mHasPointerInput{false};
 };
 
 [[nodiscard]] InputModeTracker& globalInputModeTracker() noexcept;

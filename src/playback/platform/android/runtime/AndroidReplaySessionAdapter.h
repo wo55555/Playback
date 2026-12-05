@@ -38,6 +38,7 @@ struct AndroidGameBridge {
 
     std::function<LivePose()>                                                       readLivePose;
     std::function<void(float x, float y, float z, float yaw, float pitch, float fov)> applyCameraPose;
+    std::function<void()>                                                           clearCameraPose;
     std::function<void(bool thirdPerson)>                                           setThirdPerson;
     std::function<void(bool paused)>                                                setSimPaused;
     std::function<void(float speed)>                                                setSimTimeScale;
@@ -93,6 +94,7 @@ public:
 
     void onGameTick(int tickDelta, uint32_t packetsThisTick);
     void tickFrame(float dtSeconds);
+    void setFullscreenNativeControl(bool enabled) noexcept;
 
     // Replay world transition status for overlay toast.
     [[nodiscard]] bool        isReplayWorldTransitioning() const noexcept;
@@ -230,6 +232,7 @@ private:
     std::filesystem::path                   mActiveReplayPath;
 
     std::atomic<bool>             mHasActiveReplay{false};
+    std::atomic<bool>             mFullscreenNativeControl{false};
     std::atomic<ReplayWorldPhase> mWorldPhase{ReplayWorldPhase::Idle};
     bool                          mLiveSession{false};
 

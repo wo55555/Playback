@@ -1,5 +1,8 @@
 #include "playback/core/ui/CompactLayoutModel.h"
+#include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/TouchJoystickModel.h"
+#include "playback/core/ui/UiTokens.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -200,6 +203,148 @@ void testFreeCameraStep() {
     CHECK(near(wrapDegrees180(-360.0f), 0.0f));
 }
 
+void testInputModeTrackerOrthogonalCapabilities() {
+    using playback::ports::InputCapabilities;
+    using playback::ports::InputMode;
+    using playback::ports::PrimaryPointer;
+
+    InputModeTracker tracker(InputMode::Touch);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, false}));
+    CHECK(tracker.activeMode() == InputMode::Touch);
+
+    // Hardware keyboard press keeps Touch as primaryPointer while enabling hasKeyboard.
+    tracker.onKeyboardKey(100);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, true, false}));
+    CHECK(tracker.activeMode() == InputMode::Touch);
+
+    // Pointer move below deadzone does not flip primaryPointer.
+    tracker.onPointerMove(2.0f, 2.0f, 200);
+    CHECK(tracker.capabilities().primaryPointer == PrimaryPointer::Touch);
+
+    // Touch reinforces current pointer; mouse move within debounce window is ignored.
+    tracker.onTouchEvent(200);
+    tracker.onPointerMove(4.0f, 0.0f, 300);
+    CHECK(tracker.capabilities().primaryPointer == PrimaryPointer::Touch);
+
+    // Mouse move >= deadzone after debounce flips primaryPointer to Mouse and keeps hasKeyboard.
+    tracker.onPointerMove(4.0f, 0.0f, 500);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Mouse, true, false}));
+    CHECK(tracker.activeMode() == InputMode::MouseKeyboard);
+
+    // Touch after debounce flips primaryPointer back to Touch while preserving hasKeyboard.
+    tracker.onTouchEvent(800);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, true, false}));
+    CHECK(tracker.activeMode() == InputMode::Touch);
+
+    // Gamepad and explicit setters mutate peripheral flags without altering primaryPointer.
+    tracker.onGamepadInput(900);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, true, true}));
+    tracker.setHasKeyboard(false);
+    tracker.setHasGamepad(false);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, false}));
+
+    // Engine sync respects orthogonal gamepad and pointer debounce.
+    tracker.syncEngineInputMode(InputMode::Gamepad, 950);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, true}));
+    tracker.syncEngineInputMode(InputMode::MouseKeyboard, 1100);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Mouse, false, true}));
+
+    // Simulated mode overrides capabilities() while preserving detectedCapabilities().
+    tracker.setSimulatedInputMode(InputMode::Touch);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, false}));
+    CHECK((tracker.detectedCapabilities() == InputCapabilities{PrimaryPointer::Mouse, false, true}));
+
+    tracker.setSimulatedInputMode(InputMode::Gamepad);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, true}));
+
+    tracker.setSimulatedInputMode(InputMode::MouseKeyboard);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Mouse, true, false}));
+
+    tracker.setSimulatedInputMode(std::nullopt);
+    CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Mouse, false, true}));
+}
+
+void testDisplayMetricsAndUiTokens() {
+    using playback::ports::InputCapabilities;
+    using playback::ports::InputMode;
+    using playback::ports::PrimaryPointer;
+
+    // Touch + no keyboard -> soft keyboard enabled, compact touch.
+    {
+        DisplayMetrics dm{};
+        dm.framebufferWidth  = 800.0f;
+        dm.framebufferHeight = 480.0f;
+        dm.dpiScale          = 1.0f;
+        dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Touch, false, false});
+        CHECK(dm.activeInput == InputMode::Touch);
+        CHECK(dm.resolveProfile() == LayoutProfile::CompactTouch);
+
+        auto const tokens = buildUiTokens(dm);
+        CHECK(tokens.isTouch());
+        CHECK(!tokens.isMouse());
+        CHECK(tokens.autoSoftKeyboard);
+        CHECK(!tokens.showCustomCursor);
+        CHECK(!tokens.enableHoverTooltips);
+        CHECK(!tokens.showVirtualJoystick);
+    }
+
+    // Touch + hardware keyboard on >= 900dp tablet -> still CompactTouch, autoSoftKeyboard disabled.
+    {
+        DisplayMetrics dm{};
+        dm.framebufferWidth  = 1280.0f;
+        dm.framebufferHeight = 800.0f;
+        dm.dpiScale          = 1.0f;
+        dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Touch, true, false});
+        CHECK(dm.resolveProfile() == LayoutProfile::CompactTouch);
+
+        auto const tokens = buildUiTokens(dm);
+        CHECK(tokens.isTouch());
+        CHECK(!tokens.isMouse());
+        CHECK(tokens.hasKeyboard);
+        CHECK(!tokens.autoSoftKeyboard);
+        CHECK(!tokens.showCustomCursor);
+        CHECK(!tokens.enableHoverTooltips);
+        CHECK(!tokens.showVirtualJoystick);
+    }
+
+    // Mouse + >= 900dp -> Desktop, mouse cursor & hover tooltips enabled.
+    {
+        DisplayMetrics dm{};
+        dm.framebufferWidth  = 1280.0f;
+        dm.framebufferHeight = 800.0f;
+        dm.dpiScale          = 1.0f;
+        dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Mouse, true, false});
+        CHECK(dm.activeInput == InputMode::MouseKeyboard);
+        CHECK(dm.resolveProfile() == LayoutProfile::Desktop);
+
+        auto const tokens = buildUiTokens(dm);
+        CHECK(tokens.isMouse());
+        CHECK(!tokens.isTouch());
+        CHECK(tokens.showCustomCursor);
+        CHECK(tokens.enableHoverTooltips);
+        CHECK(!tokens.autoSoftKeyboard);
+        CHECK(!tokens.showVirtualJoystick);
+    }
+
+    // Mouse + < 900dp phone -> CompactTouch with mouse cursor & hover tooltips enabled.
+    {
+        DisplayMetrics dm{};
+        dm.framebufferWidth  = 800.0f;
+        dm.framebufferHeight = 480.0f;
+        dm.dpiScale          = 1.0f;
+        dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Mouse, true, false});
+        CHECK(dm.resolveProfile() == LayoutProfile::CompactTouch);
+
+        auto const tokens = buildUiTokens(dm);
+        CHECK(tokens.isMouse());
+        CHECK(!tokens.isTouch());
+        CHECK(tokens.showCustomCursor);
+        CHECK(tokens.enableHoverTooltips);
+        CHECK(!tokens.autoSoftKeyboard);
+        CHECK(!tokens.showVirtualJoystick);
+    }
+}
+
 } // namespace
 
 void runCompactTouchLayoutTests() {
@@ -210,6 +355,8 @@ void runCompactTouchLayoutTests() {
     testMiniScrubberMapping();
     testVirtualJoystick();
     testFreeCameraStep();
+    testInputModeTrackerOrthogonalCapabilities();
+    testDisplayMetricsAndUiTokens();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " CompactTouchLayout test(s) failed\n";
         std::exit(EXIT_FAILURE);

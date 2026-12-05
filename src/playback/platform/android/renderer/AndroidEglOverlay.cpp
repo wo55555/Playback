@@ -728,19 +728,6 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     float const dpiScale = std::clamp(std::min(w / 960.0f, h / 540.0f), 1.0f, 2.25f);
     float const uiScale  = editor::ui::calculateReplayUIScale(editor::ui::currentUiScaleTier(), h);
 
-    core::ui::DisplayMetrics dm{};
-    dm.framebufferWidth  = w;
-    dm.framebufferHeight = h;
-    dm.dpiScale          = dpiScale;
-    dm.userScale         = uiScale;
-    dm.activeInput       = ports::InputMode::Touch;
-    dm.preference        = editor::ui::currentLayoutPreference();
-    dm.safeArea          = safeAreaInsets();
-    auto const tokens    = core::ui::buildUiTokens(dm, uiScale);
-    editor::ui::setCurrentDisplayMetrics(dm);
-    editor::ui::setCurrentUiTokens(tokens);
-    editor::ui::metrics::setActiveTokens(tokens);
-
     auto& io                   = ImGui::GetIO();
     io.DisplaySize             = ImVec2(w, h);
     io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
@@ -756,6 +743,19 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
 
     AndroidInputBridge::instance().drainFrameToImGui(io, w, h, dpiScale, monotonicNowMs());
 
+    core::ui::DisplayMetrics dm{};
+    dm.framebufferWidth  = w;
+    dm.framebufferHeight = h;
+    dm.dpiScale          = dpiScale;
+    dm.userScale         = uiScale;
+    dm.setInputCapabilities(core::ui::globalInputModeTracker().capabilities());
+    dm.preference        = editor::ui::currentLayoutPreference();
+    dm.safeArea          = safeAreaInsets();
+    auto const tokens    = core::ui::buildUiTokens(dm, uiScale);
+    editor::ui::setCurrentDisplayMetrics(dm);
+    editor::ui::setCurrentUiTokens(tokens);
+    editor::ui::metrics::setActiveTokens(tokens);
+
     mThumbnailUploadsThisFrame = 0;
     mThumbnailLoader.beginFrame();
     ImGui_ImplOpenGL3_NewFrame();
@@ -764,13 +764,14 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     cb(width, height, dpiScale);
 
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-    if (io.WantTextInput != mSoftKeyboardShown) {
-        if (io.WantTextInput) {
+    bool const wantSoftKeyboard = tokens.autoSoftKeyboard && io.WantTextInput;
+    if (wantSoftKeyboard != mSoftKeyboardShown) {
+        if (wantSoftKeyboard) {
             pl::input::showKeyboard();
         } else {
             pl::input::hideKeyboard();
         }
-        mSoftKeyboardShown = io.WantTextInput;
+        mSoftKeyboardShown = wantSoftKeyboard;
     }
 #endif
 

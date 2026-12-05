@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -27,8 +28,15 @@ struct QueuedKey {
 };
 
 struct QueuedMouse {
-    int  button{};
-    bool down{};
+    bool     hasPos{false};
+    float    x{};
+    float    y{};
+    bool     hasButton{false};
+    int      button{};
+    bool     down{};
+    float    scrollX{};
+    float    scrollY{};
+    uint64_t timeMs{};
 };
 
 struct ScreenRect {
@@ -67,13 +75,25 @@ public:
     void releaseAllForPause();
     void enqueueKey(int keyCode, uint32_t unicodeChar, bool down);
 
+    [[nodiscard]] bool onGameActivityMotionEventFromJava(
+        void*   env,
+        void*   motionEvent,
+        void*   outEvent,
+        int32_t pointerCount,
+        int32_t historySize
+    );
+
 private:
-    AndroidInputBridge() = default;
+    AndroidInputBridge();
+    ~AndroidInputBridge();
 
     bool handleTouchFromUiThread(int action, int pointerId, float x, float y);
     bool handleKeyFromUiThread(int keyCode, uint32_t unicodeChar, bool down);
     bool handleMouseFromUiThread(int button, bool down);
 
+    void               inspectJavaMouseMotionEvent(void* env, void* motionEvent);
+    [[nodiscard]] bool ensureMotionEventJni(void* env);
+    [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 2000) const noexcept;
     [[nodiscard]] bool hitTestPill(float x, float y) const noexcept;
     void               clearQueuesAndPointers();
 
@@ -92,6 +112,25 @@ private:
     std::atomic<int>      mActivePillPointerId{-1};
     std::atomic<uint64_t> mTouchEventCount{0};
     std::atomic<uint64_t> mKeyEventCount{0};
+    std::atomic<int>      mActiveDetourDepth{0};
+    std::atomic<void*>    mOrigMotionEventFromJava{nullptr};
+
+    struct HookOwner;
+    std::unique_ptr<HookOwner> mHookOwner;
+
+    // Cross-thread mouse position, button state, and deduplication state.
+    std::atomic<bool>     mHasMousePos{false};
+    std::atomic<float>    mLastMouseX{0.0f};
+    std::atomic<float>    mLastMouseY{0.0f};
+    std::atomic<uint64_t> mLastJavaMouseEventMs{0};
+    std::atomic<bool>     mLastJavaMouseConsumed{false};
+    std::atomic<bool>     mSawJavaMouseButtons{false};
+    std::atomic<uint64_t> mLastJavaMouseButtonMs{0};
+    std::atomic<int>      mLastJavaMouseButtonMask{0};
+    std::atomic<uint64_t> mLastFallbackMouseButtonMs{0};
+    std::atomic<int>      mLastFallbackMouseButtonMask{0};
+    std::atomic<int>      mActiveMousePillButtons{0};
+    std::atomic<int>      mOverlayMouseButtonMask{0};
 
     std::mutex               mQueueMutex;
     std::vector<QueuedTouch> mTouchQueue;
@@ -103,6 +142,9 @@ private:
     std::vector<int>            mActivePointers;
     std::optional<int>          mPrimaryPointerId;
     bool                        mParkCursorNextFrame{false};
+    bool                        mHasDrainedMousePos{false};
+    float                       mLastDrainedMouseX{0.0f};
+    float                       mLastDrainedMouseY{0.0f};
     bool                        mCtrlLeftDown{false};
     bool                        mCtrlRightDown{false};
     bool                        mShiftLeftDown{false};

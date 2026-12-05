@@ -37,6 +37,7 @@ struct AndroidRuntimeStatus {
     bool        mscTickHooked{false};
     bool        serverSubTickHooked{false};
     bool        createPacketHooked{false};
+    bool        optionsGetHideHudHooked{false};
     bool        hasClient{false};
     bool        hasScreenModel{false};
     bool        worldLaunchReady{false};
@@ -126,6 +127,9 @@ public:
     void setCameraOverride(bool active, float x, float y, float z, float yaw, float pitch, float fov);
     void clearCameraOverride();
 
+    void               setForceHideHud(bool hide) noexcept;
+    [[nodiscard]] bool isForceHideHud() const noexcept;
+
     void setThirdPerson(bool thirdPerson);
     void setSimPaused(bool paused);
     void setSimTimeScale(float scale);
@@ -139,6 +143,7 @@ public:
     uint32_t     onMinecraftScreenControllerTick(void* controller);
     RawSharedPtr onCreatePacket(int packetId);
     void         onProxyHandle(void const* dispatcher, void const* netId, void* callback, RawSharedPtr* pktSp);
+    bool         onOptionsGetHideHud(void* self);
 
 private:
     AndroidGameRuntime();
@@ -163,6 +168,8 @@ private:
     void        drainGameTasks(void* ci);
     void        pollTopScreenName(void* ci);
     void        captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
+    void        applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
+    void        resetTurnTrackingState() noexcept;
     void const* getOrCreateProxyDispatcher(void const* origHandler);
     void        clearCapturedNetworkState();
 
@@ -183,6 +190,8 @@ private:
     std::atomic<bool>            mMscTickHooked{false};
     std::atomic<bool>            mServerSubTickHooked{false};
     std::atomic<bool>            mCreatePacketHooked{false};
+    std::atomic<bool>            mOptionsGetHideHudHooked{false};
+    std::atomic<bool>            mForceHideHud{false};
     std::atomic<bool>            mHasWorldLaunchHooks{false};
     std::atomic<bool>            mHasPacketReplayHooks{false};
     std::atomic<bool>            mInWorld{false};
@@ -204,6 +213,7 @@ private:
     std::atomic<void*>           mOrigLoopbackSend{nullptr};
     std::atomic<void*>           mOrigMscTick{nullptr};
     std::atomic<void*>           mOrigCreatePacket{nullptr};
+    std::atomic<void*>           mOrigOptionsGetHideHud{nullptr};
     std::atomic<void*>           mMcDeleteFn{nullptr};
     std::atomic<std::thread::id> mGameThreadId{};
     std::atomic<uint64_t>        mUpdateTicks{0};
@@ -221,7 +231,20 @@ private:
 
     mutable std::mutex  mOverrideMutex;
     std::atomic<bool>   mCameraOverrideActive{false};
+    std::atomic<uint64_t> mTurnResetSeq{0};
     CameraOverrideState mCameraOverride{};
+
+    // Game-thread-only turn tracking state for LocalPlayer::applyTurnDelta cadence control.
+    bool     mTurnTickWatchActive{false};
+    bool     mTurnTrackValid{false};
+    uint64_t mTurnTrackLastResetSeq{0};
+    uint64_t mTurnTrackLevelTick{0};
+    uint64_t mTurnLastSeenLevelTick{0};
+    uint32_t mTurnFramesWithoutLevelTick{0};
+    float    mTurnTrackSentFromYaw{0.0f};
+    float    mTurnTrackSentFromPitch{0.0f};
+    float    mTurnTrackTargetYaw{0.0f};
+    float    mTurnTrackTargetPitch{0.0f};
 
     mutable std::mutex mScreenMutex;
     std::string        mTopScreen;

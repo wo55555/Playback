@@ -544,10 +544,10 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
             ctx.commands.adjustThirdPersonOrbit(0.0f, 0.0f, (1.0f - ctx.gesture.pinchScaleDelta) * 5.0f);
         }
     }
-    bool const touchFreeCamLookActive = ctx.tokens.isTouch() && ctx.state.editorVisible
-                                     && !ctx.state.followingRecordedPlayer
-                                     && !exporting::isExportActive(ctx.state.exportStatus.state);
-    if (touchFreeCamLookActive && ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)
+    bool const dragFreeCamLookActive = (ctx.tokens.isTouch() || (overlayPassthrough && !maximized))
+                                    && ctx.state.editorVisible && !ctx.state.followingRecordedPlayer
+                                    && !exporting::isExportActive(ctx.state.exportStatus.state);
+    if (dragFreeCamLookActive && ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)
         && !ctx.gesture.pinchActive && !ctx.gesture.twoFingerPanActive) {
         ImVec2 const delta = ImGui::GetIO().MouseDelta;
         if (delta.x != 0.0f || delta.y != 0.0f) {
