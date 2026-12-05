@@ -2,6 +2,11 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/recording/RecordingEngine.h"
+#include "playback/core/replay/PacketReplaySession.h"
+#include "playback/core/replay/ReplayCameraController.h"
+#include "playback/core/replay/ReplayClock.h"
+#include "playback/core/replay/ReplayPacketStreamer.h"
+#include "playback/core/replay/ReplayWorldLifecycle.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/platform/common/LibzipArchive.h"
@@ -9,6 +14,7 @@
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -36,6 +42,19 @@ public:
     std::filesystem::path                worldsRoot;
     playback::ports::LivePose            livePose{12.5f, 70.0f, -8.25f, 45.0f, -10.0f, 70.0f, true};
     bool                                 packetCaptureEnabled{false};
+    bool                                 cameraOverrideActive{false};
+    float                                camX{0.0f}, camY{0.0f}, camZ{0.0f};
+    bool                                 thirdPerson{false};
+    bool                                 simPaused{false};
+    float                                simTimeScale{1.0f};
+    bool                                 isolationActive{false};
+    bool                                 isolationJoined{false};
+    bool                                 suppressSubTick{false};
+    uint64_t                             subChunkReqCount{0};
+    int                                  launchCount{0};
+    int                                  leaveCount{0};
+    int                                  deleteCount{0};
+    std::vector<uint16_t>                injectedPacketIds;
     InboundPacketObserver                observer;
 
     [[nodiscard]] playback::ports::RuntimeCapabilities capabilities() const noexcept override { return caps; }
@@ -46,26 +65,50 @@ public:
     [[nodiscard]] playback::ports::LivePose            readLivePose() const override { return livePose; }
     [[nodiscard]] std::vector<playback::ports::WorldEntitySnapshot> queryWorldEntities() const override { return {}; }
 
-    void applyCameraOverride(float, float, float, float, float, float) override {}
-    void clearCameraOverride() override {}
-    void setThirdPerson(bool) override {}
-    void setSimulationPaused(bool) override {}
-    void setSimulationTimeScale(float) override {}
+    void applyCameraOverride(float x, float y, float z, float, float, float) override {
+        cameraOverrideActive = true;
+        camX                 = x;
+        camY                 = y;
+        camZ                 = z;
+    }
+    void clearCameraOverride() override { cameraOverrideActive = false; }
+    void setThirdPerson(bool tp) override { thirdPerson = tp; }
+    void setSimulationPaused(bool p) override { simPaused = p; }
+    void setSimulationTimeScale(float s) override { simTimeScale = s; }
     void setHudHidden(bool) override {}
 
     void launchWorldAsync(std::string, std::string, LaunchWorldCallback onResult) override {
+        ++launchCount;
+        inWorld   = true;
+        leaveDone = false;
         if (onResult) onResult(true, {});
     }
-    void requestLeaveWorldAsync() override { leaveDone = true; }
-    void deleteWorldAsync(std::string, std::filesystem::path) override {}
+    void requestLeaveWorldAsync() override {
+        ++leaveCount;
+        inWorld   = false;
+        leaveDone = true;
+    }
+    void deleteWorldAsync(std::string levelId, std::filesystem::path root) override {
+        ++deleteCount;
+        std::error_code ec;
+        std::filesystem::remove_all(root / levelId, ec);
+    }
 
     void setInboundPacketObserver(InboundPacketObserver cb) override { observer = std::move(cb); }
     void setPacketCaptureEnabled(bool active) override { packetCaptureEnabled = active; }
-    void setReplayIsolation(bool, bool, bool) override {}
+    void setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick) override {
+        isolationActive = active;
+        isolationJoined = worldJoined;
+        suppressSubTick = suppressServerSubTick;
+    }
     void enqueueGameThread(GameThreadTask task) override {
         if (task) task();
     }
-    [[nodiscard]] bool injectPacketOnGameThread(uint16_t, std::string_view) override { return true; }
+    [[nodiscard]] bool injectPacketOnGameThread(uint16_t packetId, std::string_view) override {
+        injectedPacketIds.push_back(packetId);
+        return true;
+    }
+    [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override { return subChunkReqCount; }
 
     void emitInboundPacket(uint16_t packetId, std::string payload) {
         if (observer) observer(packetId, std::move(payload));
@@ -286,12 +329,147 @@ void testPassiveWorldCacheAndRecordingEngine() {
     std::filesystem::remove_all(tempRoot, ec);
 }
 
+void testReplayClockAndCamera() {
+    using namespace playback::core::replay;
+
+    UNIFIED_CHECK(std::fabs(ReplayClock::snapPlaybackSpeed(1.05f) - 1.0f) < 0.001f);
+    UNIFIED_CHECK(std::fabs(ReplayClock::stepPlaybackSpeed(1.0f, 1) - 2.0f) < 0.001f);
+    UNIFIED_CHECK(std::fabs(ReplayClock::stepPlaybackSpeed(1.0f, -1) - 0.5f) < 0.001f);
+
+    ReplayClock clock;
+    clock.reset(10, false);
+    auto const adv1 = clock.advanceFrame(0.15f); // 3 ticks at 20 TPS
+    UNIFIED_CHECK(adv1.steps == 3 && !adv1.wrappedToStart);
+    UNIFIED_CHECK(clock.currentTick() == 3);
+
+    clock.setPaused(true);
+    auto const advPaused = clock.advanceFrame(0.5f);
+    UNIFIED_CHECK(advPaused.steps == 0 && clock.currentTick() == 3);
+
+    clock.setPaused(false);
+    // advanceFrame clamps dtSeconds to 0.25s (5 ticks at 1x) to guard against frame hitches.
+    auto const advMid  = clock.advanceFrame(0.25f); // 3 -> 8
+    auto const advWrap = clock.advanceFrame(0.25f); // 8 -> wraps past 10
+    UNIFIED_CHECK(advMid.steps == 5 && !advMid.wrappedToStart);
+    UNIFIED_CHECK(advWrap.wrappedToStart);
+    UNIFIED_CHECK(clock.currentTick() >= 0 && clock.currentTick() < 10);
+
+    ReplayCameraController cam;
+    cam.seedFreeCamera(10.0f, 75.0f, -5.0f, 0.0f, 0.0f, 70.0f);
+    cam.adjustFreeCamera(1.0f, 0.0f, 0.5f, 15.0f, -5.0f);
+    auto const freePose = cam.freeCamera();
+    UNIFIED_CHECK(freePose.y > 75.0f);
+    UNIFIED_CHECK(std::fabs(freePose.yaw - 15.0f) < 0.01f);
+
+    cam.adjustThirdPersonOrbit(30.0f, 10.0f, 2.0f);
+    auto const orb = cam.thirdPersonOrbitSnapshot();
+    UNIFIED_CHECK(std::fabs(orb.yaw - 30.0f) < 0.01f);
+    UNIFIED_CHECK(orb.distance > 4.0f);
+    cam.resetThirdPersonOrbit();
+    UNIFIED_CHECK(std::fabs(cam.thirdPersonOrbitSnapshot().yaw) < 0.01f);
+
+    // Editor overlay -> applies camera override; fullscreen native -> clears override
+    playback::ports::LivePose live{1.0f, 70.0f, 2.0f, 20.0f, 5.0f, 70.0f, true};
+    auto const outEditor = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, live);
+    UNIFIED_CHECK(outEditor.applyOverride && !outEditor.clearOverride);
+    cam.setFullscreenNativeControl(true);
+    auto const outNative = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, live);
+    UNIFIED_CHECK(!outNative.applyOverride && outNative.clearOverride);
+}
+
+void testReplayWorldLifecycleAndPacketSession() {
+    using namespace playback::core;
+    using namespace playback::core::recording;
+    using namespace playback::core::replay;
+
+    UNIFIED_CHECK(ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::FullChunkData));
+    UNIFIED_CHECK(ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::SubChunkPacket));
+    UNIFIED_CHECK(!ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::MovePlayer, /*isSnapshot=*/true));
+    UNIFIED_CHECK(ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::MovePlayer, /*isSnapshot=*/false));
+    UNIFIED_CHECK(!ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::StartGame));
+    UNIFIED_CHECK(!ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::Disconnect));
+
+    auto const tempRoot = std::filesystem::temp_directory_path() / "pb_u5_packet_session_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(tempRoot / "replays", ec);
+    std::filesystem::create_directories(tempRoot / "worlds", ec);
+
+    ScopedUnifiedHost host(tempRoot);
+    MockGameRuntime   runtime;
+    runtime.worldsRoot = tempRoot / "worlds";
+    runtime.inWorld    = true;
+
+    // 1. Record a real .playback archive with RecordingEngine
+    RecordingEngine recorder(runtime, tempRoot / "replays");
+    recorder.attachPacketObserver();
+    runtime.emitInboundPacket(protocol::PacketIds::StartGame, "sg_payload");
+    runtime.emitInboundPacket(protocol::PacketIds::FullChunkData, "chunk_0");
+    runtime.emitInboundPacket(protocol::PacketIds::SubChunkPacket, "subchunk_0");
+
+    std::string err;
+    UNIFIED_CHECK(recorder.startRecording(&err));
+    runtime.emitInboundPacket(protocol::PacketIds::SetTime, "set_time_1");
+    recorder.onGameTick(20, 1);
+    recorder.onGameTick(20, 0);
+    std::filesystem::path savedPath;
+    UNIFIED_CHECK(recorder.stopAndSave(&savedPath, &err));
+    recorder.detachPacketObserver();
+
+    // 2. Replay that archive end-to-end through PacketReplaySession
+    PacketReplaySession session(runtime);
+    UNIFIED_CHECK(session.start(savedPath));
+    UNIFIED_CHECK(session.isActive());
+    UNIFIED_CHECK(session.isReplayWorldTransitioning());
+    UNIFIED_CHECK(runtime.leaveCount == 1); // left existing world first
+
+    // Advance through LeavingExistingWorld settle (0.4s) -> LaunchingWorld -> settle (0.5s) -> InReplayWorld
+    for (int i = 0; i < 15 && !session.hasJoinedReplayWorld(); ++i) {
+        session.tickFrame(0.1f);
+    }
+    UNIFIED_CHECK(session.hasJoinedReplayWorld());
+    UNIFIED_CHECK(runtime.launchCount == 1);
+    UNIFIED_CHECK(runtime.isolationActive && runtime.isolationJoined && runtime.suppressSubTick);
+
+    // Phase 1 injects FullChunkData + SetTime; simulate SubChunkRequest delta to trigger Phase 2 SubChunkPacket wave
+    runtime.subChunkReqCount = 3;
+    for (int i = 0; i < 6; ++i) {
+        session.tickFrame(0.1f);
+    }
+    bool sawFullChunk = false;
+    bool sawSubChunk  = false;
+    for (uint16_t pid : runtime.injectedPacketIds) {
+        if (pid == protocol::PacketIds::FullChunkData) sawFullChunk = true;
+        if (pid == protocol::PacketIds::SubChunkPacket) sawSubChunk = true;
+    }
+    UNIFIED_CHECK(sawFullChunk);
+    UNIFIED_CHECK(sawSubChunk);
+    UNIFIED_CHECK(runtime.cameraOverrideActive);
+
+    // Seek + Stop + World cleanup
+    session.requestSeek(2);
+    UNIFIED_CHECK(session.getCurrentTick() == 2);
+    session.requestStop();
+    UNIFIED_CHECK(!session.hasJoinedReplayWorld());
+    for (int i = 0; i < 25; ++i) {
+        session.tickFrame(0.1f);
+    }
+    UNIFIED_CHECK(!session.isActive());
+    UNIFIED_CHECK(!session.isReplayWorldTransitioning());
+    UNIFIED_CHECK(runtime.deleteCount == 1);
+    UNIFIED_CHECK(findStaleReplayWorldIds(runtime.worldsRoot).empty());
+
+    std::filesystem::remove_all(tempRoot, ec);
+}
+
 } // namespace
 
 void runCoreUnifiedEngineTests() {
     testRecordingHudModel();
     testReplayWorldSpec();
     testPassiveWorldCacheAndRecordingEngine();
+    testReplayClockAndCamera();
+    testReplayWorldLifecycleAndPacketSession();
     if (gUnifiedFailureCount != 0) {
         std::cerr << gUnifiedFailureCount << " CoreUnifiedEngineTests failure(s)\n";
         std::exit(1);

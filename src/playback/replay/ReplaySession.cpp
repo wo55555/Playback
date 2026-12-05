@@ -1,6 +1,7 @@
 #include "ReplaySessionInternal.h"
 
 #include "playback/action/Action.h"
+#include "playback/core/replay/ReplayClock.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/Services.h"
@@ -760,20 +761,7 @@ void ReplaySession::setClipSpeedScale(float scale) noexcept {
 void ReplaySession::adjustPlaybackSpeed(int direction) {
     if (!mActive || direction == 0) return;
 
-    auto const& speeds       = core::replay::PlaybackSpeeds;
-    size_t      currentIndex = 0;
-    for (size_t index = 1; index < speeds.size(); ++index) {
-        if (std::abs(speeds[index] - mPlaybackSpeed) < std::abs(speeds[currentIndex] - mPlaybackSpeed)) {
-            currentIndex = index;
-        }
-    }
-
-    auto const nextIndex = static_cast<size_t>(std::clamp(
-        static_cast<int>(currentIndex) + (direction < 0 ? -1 : 1),
-        0,
-        static_cast<int>(speeds.size() - 1)
-    ));
-    mPlaybackSpeed           = speeds[nextIndex];
+    mPlaybackSpeed           = core::replay::ReplayClock::stepPlaybackSpeed(mPlaybackSpeed, direction);
     mPlaybackTickAccumulator = 0.0f;
     publishCompatSnapshot();
     getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
@@ -783,13 +771,9 @@ void ReplaySession::setPlaybackSpeed(float speed) {
     if (!mActive || !std::isfinite(speed)) return;
 
     // Snap to the same ladder the stepping shortcuts walk, so both entry points agree.
-    auto const& speeds  = core::replay::PlaybackSpeeds;
-    size_t      nearest = 0;
-    for (size_t index = 1; index < speeds.size(); ++index) {
-        if (std::abs(speeds[index] - speed) < std::abs(speeds[nearest] - speed)) nearest = index;
-    }
-    if (std::abs(speeds[nearest] - mPlaybackSpeed) < 0.0001f) return;
-    mPlaybackSpeed           = speeds[nearest];
+    float const snapped = core::replay::ReplayClock::snapPlaybackSpeed(speed);
+    if (std::abs(snapped - mPlaybackSpeed) < 0.0001f) return;
+    mPlaybackSpeed           = snapped;
     mPlaybackTickAccumulator = 0.0f;
     publishCompatSnapshot();
     getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);

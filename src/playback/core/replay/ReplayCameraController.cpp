@@ -1,0 +1,368 @@
+#include "playback/core/replay/ReplayCameraController.h"
+
+#include "playback/core/ui/TouchJoystickModel.h"
+#include "playback/keyframe/CameraFollowMath.h"
+#include "playback/keyframe/CameraTimelineEvaluator.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/state/editing/models/CameraKeyframe.h"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+namespace playback::core::replay {
+
+namespace {
+
+[[nodiscard]] float sanitizeFov(float fov, float fallback) noexcept {
+    if (std::isfinite(fov) && fov > 1.0f) {
+        return fov;
+    }
+    return (std::isfinite(fallback) && fallback > 1.0f) ? fallback : 70.0f;
+}
+
+[[nodiscard]] float sanitizePitch(float pitch, float fallback = 0.0f) noexcept {
+    float const safe = std::isfinite(pitch) ? pitch : fallback;
+    return std::clamp(safe, -89.9f, 89.9f);
+}
+
+} // namespace
+
+void ReplayCameraController::reset() noexcept {
+    mFreePose                = FreeCameraPose{};
+    mLastAppliedPose         = {};
+    mHasAppliedPose          = false;
+    mFullscreenNativeControl = false;
+    mFollowingRecordedPlayer = false;
+    mFollowThirdPerson       = false;
+    mSubjectChoice.clear();
+    mOrbitOffset         = {};
+    mOrbitDist           = 4.0f;
+    mOrbitYaw            = 0.0f;
+    mOrbitPitch          = 15.0f;
+    mWasApplyingOverride = false;
+    mAppliedThirdPerson.reset();
+}
+
+void ReplayCameraController::seedFreeCamera(
+    float x,
+    float y,
+    float z,
+    float yaw,
+    float pitch,
+    float fov
+) noexcept {
+    mFreePose.x      = std::isfinite(x) ? x : 0.0f;
+    mFreePose.y      = std::isfinite(y) ? y : 72.0f;
+    mFreePose.z      = std::isfinite(z) ? z : 0.0f;
+    mFreePose.yaw    = std::isfinite(yaw) ? yaw : 0.0f;
+    mFreePose.pitch  = sanitizePitch(pitch);
+    mFreePose.fov    = sanitizeFov(fov, 70.0f);
+    mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
+    mHasAppliedPose  = true;
+}
+
+ReplayCameraController::FreeCameraPose ReplayCameraController::freeCamera() const noexcept { return mFreePose; }
+
+void ReplayCameraController::setFullscreenNativeControl(bool enabled) noexcept { mFullscreenNativeControl = enabled; }
+
+bool ReplayCameraController::isFullscreenNativeControl() const noexcept { return mFullscreenNativeControl; }
+
+void ReplayCameraController::syncFreeCameraFromLivePose(ports::LivePose const& live) noexcept {
+    if (!live.valid) {
+        return;
+    }
+    mFreePose.x      = std::isfinite(live.x) ? live.x : mFreePose.x;
+    mFreePose.y      = std::isfinite(live.y) ? live.y : mFreePose.y;
+    mFreePose.z      = std::isfinite(live.z) ? live.z : mFreePose.z;
+    mFreePose.yaw    = std::isfinite(live.yaw) ? live.yaw : mFreePose.yaw;
+    mFreePose.pitch  = sanitizePitch(live.pitch, mFreePose.pitch);
+    mFreePose.fov    = sanitizeFov(live.fov, mFreePose.fov);
+    mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
+    mHasAppliedPose  = true;
+}
+
+std::string ReplayCameraController::userSubjectChoice() const { return mSubjectChoice; }
+
+void ReplayCameraController::setSubjectChoice(std::string choice) { mSubjectChoice = std::move(choice); }
+
+bool ReplayCameraController::isFollowingRecordedPlayer() const noexcept { return mFollowingRecordedPlayer; }
+
+void ReplayCameraController::setFollowRecordedPlayer(bool follow) noexcept { mFollowingRecordedPlayer = follow; }
+
+bool ReplayCameraController::isFollowThirdPerson() const noexcept { return mFollowThirdPerson; }
+
+void ReplayCameraController::setFollowThirdPerson(bool thirdPerson) noexcept { mFollowThirdPerson = thirdPerson; }
+
+ports::OrbitCameraSnapshot ReplayCameraController::thirdPersonOrbitSnapshot() const noexcept {
+    return ports::OrbitCameraSnapshot{
+        .offset   = mOrbitOffset,
+        .distance = mOrbitDist,
+        .yaw      = mOrbitYaw,
+        .pitch    = mOrbitPitch,
+        .fov      = mFreePose.fov,
+    };
+}
+
+void ReplayCameraController::adjustThirdPersonOrbit(
+    float deltaYaw,
+    float deltaPitch,
+    float deltaDistance
+) noexcept {
+    float const dYaw   = std::isfinite(deltaYaw) ? deltaYaw : 0.0f;
+    float const dPitch = std::isfinite(deltaPitch) ? deltaPitch : 0.0f;
+    float const dDist  = std::isfinite(deltaDistance) ? deltaDistance : 0.0f;
+    mOrbitYaw          = keyframe::wrapFollowDegrees(mOrbitYaw + dYaw);
+    mOrbitPitch        = std::clamp(mOrbitPitch + dPitch, -89.0f, 89.0f);
+    if (dDist != 0.0f) {
+        float const scaled = dDist * std::clamp(mOrbitDist * 0.25f, 0.35f, 3.0f);
+        mOrbitDist         = std::clamp(mOrbitDist + scaled, 1.0f, 32.0f);
+    }
+}
+
+void ReplayCameraController::resetThirdPersonOrbit() noexcept {
+    mOrbitYaw    = 0.0f;
+    mOrbitPitch  = 15.0f;
+    mOrbitDist   = 4.0f;
+    mOrbitOffset = {0.0f, 0.0f, 0.0f};
+}
+
+void ReplayCameraController::adjustFreeCamera(
+    float forward,
+    float right,
+    float up,
+    float deltaYaw,
+    float deltaPitch
+) noexcept {
+    if (mFollowingRecordedPlayer) {
+        return;
+    }
+    float const sanitizedPitch = sanitizePitch(mFreePose.pitch);
+    auto const  next           = core::ui::applyFreeCameraStep(
+        core::ui::FreeCameraPose{mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, sanitizedPitch},
+        forward,
+        right,
+        up,
+        deltaYaw,
+        deltaPitch
+    );
+    mFreePose.x      = next.x;
+    mFreePose.y      = next.y;
+    mFreePose.z      = next.z;
+    mFreePose.yaw    = next.yawDeg;
+    mFreePose.pitch  = sanitizePitch(next.pitchDeg);
+    mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
+    mHasAppliedPose  = true;
+}
+
+void ReplayCameraController::parkObserver(keyframe::CameraRenderState const& pose) noexcept {
+    mFreePose.x      = std::isfinite(pose.x) ? pose.x : mFreePose.x;
+    mFreePose.y      = std::isfinite(pose.y) ? pose.y : mFreePose.y;
+    mFreePose.z      = std::isfinite(pose.z) ? pose.z : mFreePose.z;
+    mFreePose.yaw    = std::isfinite(pose.yaw) ? pose.yaw : mFreePose.yaw;
+    mFreePose.pitch  = sanitizePitch(pose.pitch, mFreePose.pitch);
+    mFreePose.fov    = sanitizeFov(pose.fov, 70.0f);
+    mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, pose.roll, mFreePose.fov};
+    mHasAppliedPose  = true;
+}
+
+void ReplayCameraController::teleportToAnchor(keyframe::CameraRenderState const& anchor) noexcept {
+    mFollowingRecordedPlayer = false;
+    auto const placed        = keyframe::placeBesideEntity(anchor);
+    mFreePose.x              = placed.x;
+    mFreePose.y              = placed.y;
+    mFreePose.z              = placed.z;
+    mFreePose.yaw            = placed.yaw;
+    mFreePose.pitch          = sanitizePitch(placed.pitch);
+    mFreePose.fov            = sanitizeFov(placed.fov, 70.0f);
+    mLastAppliedPose         = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
+    mHasAppliedPose          = true;
+}
+
+ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
+    std::optional<keyframe::CameraRenderState> const& followedAnchor,
+    ports::LivePose const&                            livePose
+) const noexcept {
+    if (mFollowingRecordedPlayer && followedAnchor.has_value()) {
+        keyframe::CameraRenderState pose = *followedAnchor;
+        if (mFollowThirdPerson) {
+            pose = keyframe::computeCustomThirdPersonPose(
+                       *followedAnchor,
+                       mOrbitOffset,
+                       mOrbitDist,
+                       mOrbitYaw,
+                       mOrbitPitch,
+                       0.0f,
+                       followedAnchor->fov,
+                       false
+            )
+                       .camera;
+        }
+        return ports::CapturedCameraPose{pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.roll, pose.fov};
+    }
+
+    if (mFullscreenNativeControl && livePose.valid) {
+        return ports::CapturedCameraPose{
+            livePose.x,
+            livePose.y,
+            livePose.z,
+            livePose.yaw,
+            sanitizePitch(livePose.pitch, mFreePose.pitch),
+            0.0f,
+            sanitizeFov(livePose.fov, mFreePose.fov),
+        };
+    }
+
+    if (mHasAppliedPose) {
+        auto const& p = mLastAppliedPose;
+        return ports::CapturedCameraPose{p.x, p.y, p.z, p.yaw, p.pitch, p.roll, p.fov};
+    }
+
+    if (livePose.valid) {
+        return ports::CapturedCameraPose{
+            livePose.x,
+            livePose.y,
+            livePose.z,
+            livePose.yaw,
+            sanitizePitch(livePose.pitch, mFreePose.pitch),
+            0.0f,
+            sanitizeFov(livePose.fov, mFreePose.fov),
+        };
+    }
+
+    return ports::CapturedCameraPose{
+        mFreePose.x,
+        mFreePose.y,
+        mFreePose.z,
+        mFreePose.yaw,
+        mFreePose.pitch,
+        0.0f,
+        mFreePose.fov,
+    };
+}
+
+ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
+    bool                                                   sessionActive,
+    bool                                                   liveSession,
+    std::optional<ReplaySampleTime> const&                 camSampleTime,
+    std::optional<keyframe::CameraRenderState> const&      followedAnchor,
+    std::function<std::optional<keyframe::CameraRenderState>(
+        ReplaySampleTime const&,
+        std::string const&
+    )> const&                                              sampleEntityFn,
+    ports::LivePose const&                                 livePose
+) {
+    FrameCameraOutput out{};
+    if (!sessionActive) {
+        keyframe::setPreviewCameraApplied(false);
+        if (mWasApplyingOverride) {
+            out.clearOverride    = true;
+            mWasApplyingOverride = false;
+        }
+        mAppliedThirdPerson.reset();
+        return out;
+    }
+
+    bool                        thirdPersonFlag       = false;
+    bool                        previewTimelineDriven = false;
+    keyframe::CameraRenderState cameraToApply{
+        mFreePose.x,
+        mFreePose.y,
+        mFreePose.z,
+        mFreePose.yaw,
+        mFreePose.pitch,
+        0.0f,
+        mFreePose.fov,
+    };
+
+    if (mFollowingRecordedPlayer) {
+        thirdPersonFlag = mFollowThirdPerson;
+        if (followedAnchor.has_value()) {
+            if (mFollowThirdPerson) {
+                cameraToApply = keyframe::computeCustomThirdPersonPose(
+                                    *followedAnchor,
+                                    mOrbitOffset,
+                                    mOrbitDist,
+                                    mOrbitYaw,
+                                    mOrbitPitch,
+                                    0.0f,
+                                    followedAnchor->fov,
+                                    false
+                )
+                                    .camera;
+            } else {
+                cameraToApply = *followedAnchor;
+            }
+        }
+    } else if (camSampleTime.has_value()) {
+        if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
+            if (auto const shot = timeline->shotAt(camSampleTime->floorTick())) {
+                previewTimelineDriven = true;
+                if (shot.isEvaluatorDriven()) {
+                    if (auto const eval = timeline->sample(*camSampleTime)) {
+                        cameraToApply = eval->state;
+                    }
+                } else {
+                    thirdPersonFlag = (shot.mode == state::editing::model::CameraKeyframeMode::ThirdPerson);
+                    if (sampleEntityFn) {
+                        if (auto const eye = sampleEntityFn(*camSampleTime, shot.subject)) {
+                            if (thirdPersonFlag) {
+                                cameraToApply = keyframe::computeCustomThirdPersonPose(
+                                                    *eye,
+                                                    {0.0f, 0.0f, 0.0f},
+                                                    4.0f,
+                                                    eye->yaw,
+                                                    15.0f,
+                                                    0.0f,
+                                                    eye->fov,
+                                                    false
+                                )
+                                                    .camera;
+                            } else {
+                                cameraToApply = *eye;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bool const nativeFreeControl =
+        !liveSession && mFullscreenNativeControl && !mFollowingRecordedPlayer && !previewTimelineDriven;
+
+    if (nativeFreeControl) {
+        if (mWasApplyingOverride) {
+            out.clearOverride    = true;
+            mWasApplyingOverride = false;
+        }
+        if (livePose.valid) {
+            syncFreeCameraFromLivePose(livePose);
+            cameraToApply = mLastAppliedPose;
+        }
+    } else {
+        mLastAppliedPose     = cameraToApply;
+        mHasAppliedPose      = true;
+        out.applyOverride    = true;
+        out.x                = cameraToApply.x;
+        out.y                = cameraToApply.y;
+        out.z                = cameraToApply.z;
+        out.yaw              = cameraToApply.yaw;
+        out.pitch            = cameraToApply.pitch;
+        out.fov              = cameraToApply.fov;
+        mWasApplyingOverride = true;
+    }
+
+    keyframe::setLastPreviewPose(cameraToApply);
+    keyframe::setPreviewCameraApplied(previewTimelineDriven);
+
+    if (!mAppliedThirdPerson.has_value() || *mAppliedThirdPerson != thirdPersonFlag) {
+        out.setThirdPerson   = true;
+        out.thirdPersonValue = thirdPersonFlag;
+        mAppliedThirdPerson  = thirdPersonFlag;
+    }
+
+    return out;
+}
+
+} // namespace playback::core::replay
