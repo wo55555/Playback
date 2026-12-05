@@ -1,4 +1,4 @@
-#include "playback/platform/windows/WindowsZipArchive.h"
+#include "playback/platform/common/LibzipArchive.h"
 
 #include "playback/core/util/PathUtf8.h"
 
@@ -8,7 +8,7 @@
 #include <string>
 #include <system_error>
 
-namespace playback::platform::windows {
+namespace playback::platform::common {
 
 namespace {
 
@@ -39,7 +39,7 @@ void removeQuietly(std::filesystem::path const& path) noexcept {
 
 } // namespace
 
-std::optional<std::string> WindowsZipArchive::readEntry(
+std::optional<std::string> LibzipArchive::readEntry(
     std::filesystem::path const& archivePath,
     std::string_view             entryName,
     std::size_t                  maxBytes,
@@ -109,7 +109,7 @@ std::optional<std::string> WindowsZipArchive::readEntry(
     return data;
 }
 
-bool WindowsZipArchive::replaceEntry(
+bool LibzipArchive::replaceEntry(
     std::filesystem::path const& archivePath,
     std::string_view             entryName,
     std::string_view             content,
@@ -148,7 +148,7 @@ bool WindowsZipArchive::replaceEntry(
     return true;
 }
 
-bool WindowsZipArchive::writeArchive(
+bool LibzipArchive::writeArchive(
     std::filesystem::path const&             archivePath,
     std::vector<ports::ZipWriteEntry> const& entries,
     std::string&                             error
@@ -211,4 +211,4 @@ bool WindowsZipArchive::writeArchive(
     return true;
 }
 
-} // namespace playback::platform::windows
+} // namespace playback::platform::common

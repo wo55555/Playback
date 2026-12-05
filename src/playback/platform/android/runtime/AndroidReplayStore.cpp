@@ -9,13 +9,17 @@
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
+#include <uuid.h>
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
+#include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -80,16 +84,14 @@ constexpr size_t kMaxBlobBytes      = 128u * 1024u * 1024u;
     return oss.str();
 }
 
-[[nodiscard]] std::string makePseudoUuid() {
-    auto const ticks = static_cast<uint64_t>(
-        std::chrono::high_resolution_clock::now().time_since_epoch().count()
-    );
-    std::ostringstream oss;
-    oss << std::hex << std::setfill('0') << std::setw(8) << (ticks & 0xFFFFFFFFu) << '-'
-        << std::setw(4) << ((ticks >> 32) & 0xFFFFu) << "-4"
-        << std::setw(3) << ((ticks >> 48) & 0x0FFFu) << "-8000-"
-        << std::setw(12) << (ticks ^ 0x5a17c0de1234ull);
-    return oss.str();
+[[nodiscard]] std::string makeUuidV4() {
+    thread_local std::mt19937 generator([] {
+        std::random_device          device;
+        std::array<unsigned int, 4> seeds{device(), device(), device(), device()};
+        std::seed_seq               seq(seeds.begin(), seeds.end());
+        return std::mt19937(seq);
+    }());
+    return uuids::to_string(uuids::uuid_random_generator(generator)());
 }
 
 [[nodiscard]] state::ReplayBrowserEntry toBrowserEntry(
@@ -439,7 +441,7 @@ bool AndroidReplayStore::saveRecordedReplay(
     }
     normalized.entry.durationTicks = normalized.entry.totalTicks;
 
-    std::string const metaJson     = buildMetadataJson(normalized, makePseudoUuid());
+    std::string const metaJson     = buildMetadataJson(normalized, makeUuidV4());
     std::string const trackJson    = buildTrackJson(normalized.samples);
     std::string const entitiesJson = buildEntitiesJson(normalized.entities);
 

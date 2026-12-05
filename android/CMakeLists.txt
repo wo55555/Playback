@@ -64,6 +64,18 @@ if(PLAYBACK_OFFLINE_DEPS_DIR)
     if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/preloader-android")
         set(FETCHCONTENT_SOURCE_DIR_PRELOADER_ANDROID "${PLAYBACK_OFFLINE_DEPS_DIR}/preloader-android" CACHE PATH "" FORCE)
     endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/snappy")
+        set(FETCHCONTENT_SOURCE_DIR_SNAPPY "${PLAYBACK_OFFLINE_DEPS_DIR}/snappy" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/libzip-src")
+        set(FETCHCONTENT_SOURCE_DIR_LIBZIP "${PLAYBACK_OFFLINE_DEPS_DIR}/libzip-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/stduuid-src")
+        set(FETCHCONTENT_SOURCE_DIR_STDUUID "${PLAYBACK_OFFLINE_DEPS_DIR}/stduuid-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/xxhash-src")
+        set(FETCHCONTENT_SOURCE_DIR_XXHASH "${PLAYBACK_OFFLINE_DEPS_DIR}/xxhash-src" CACHE PATH "" FORCE)
+    endif()
 endif()
 
 include(FetchContent)
@@ -95,10 +107,65 @@ FetchContent_Declare(
     GIT_TAG 0.2.2
     GIT_SHALLOW TRUE
 )
+FetchContent_Declare(
+    snappy
+    URL https://github.com/google/snappy/archive/refs/tags/1.2.2.tar.gz
+)
+FetchContent_Declare(
+    libzip
+    URL https://github.com/nih-at/libzip/releases/download/v1.11.4/libzip-1.11.4.tar.gz
+)
+FetchContent_Declare(
+    stduuid
+    URL https://github.com/mariusbancila/stduuid/archive/refs/tags/v1.2.3.tar.gz
+)
+FetchContent_Declare(
+    xxhash
+    URL https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.3.tar.gz
+)
 
 set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 set(JSON_Install OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(nlohmann_json preloader_android)
+set(SNAPPY_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(SNAPPY_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+set(SNAPPY_FUZZING_BUILD OFF CACHE BOOL "" FORCE)
+set(SNAPPY_INSTALL OFF CACHE BOOL "" FORCE)
+set(SNAPPY_REQUIRE_AVX OFF CACHE BOOL "" FORCE)
+set(SNAPPY_REQUIRE_AVX2 OFF CACHE BOOL "" FORCE)
+set(BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(BUILD_REGRESS OFF CACHE BOOL "" FORCE)
+set(BUILD_OSSFUZZ OFF CACHE BOOL "" FORCE)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(BUILD_DOC OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(ENABLE_COMMONCRYPTO OFF CACHE BOOL "" FORCE)
+set(ENABLE_GNUTLS OFF CACHE BOOL "" FORCE)
+set(ENABLE_MBEDTLS OFF CACHE BOOL "" FORCE)
+set(ENABLE_OPENSSL OFF CACHE BOOL "" FORCE)
+set(ENABLE_WINDOWS_CRYPTO OFF CACHE BOOL "" FORCE)
+set(ENABLE_BZIP2 OFF CACHE BOOL "" FORCE)
+set(ENABLE_LZMA OFF CACHE BOOL "" FORCE)
+set(ENABLE_ZSTD OFF CACHE BOOL "" FORCE)
+set(ENABLE_FDOPEN OFF CACHE BOOL "" FORCE)
+set(LIBZIP_DO_INSTALL OFF CACHE BOOL "" FORCE)
+set(UUID_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(UUID_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(UUID_SYSTEM_GENERATOR OFF CACHE BOOL "" FORCE)
+set(UUID_TIME_GENERATOR OFF CACHE BOOL "" FORCE)
+set(UUID_USING_CXX20_SPAN OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(nlohmann_json preloader_android snappy libzip stduuid)
+set_target_properties(snappy PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(zip PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(zip PRIVATE -fvisibility=hidden)
+
+FetchContent_GetProperties(xxhash)
+if(NOT xxhash_POPULATED)
+    FetchContent_Populate(xxhash)
+endif()
+add_library(xxhash STATIC "${xxhash_SOURCE_DIR}/xxhash.c")
+set_target_properties(xxhash PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(xxhash PUBLIC "${xxhash_SOURCE_DIR}")
+target_compile_options(xxhash PRIVATE -fvisibility=hidden)
 
 set(PLAYBACK_ANDROID_COMMON_DEFINES
     PLAYBACK_TARGET_ID="android-arm64-26.60"
@@ -150,7 +217,6 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/format/ModDataCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackChunkCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackMeta.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/format/SnappyCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/i18n/I18n.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/GestureRecognizer.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/InputModeTracker.cpp"
@@ -158,6 +224,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/integration/ModDataRegistry.cpp"
     "${PLAYBACK_ROOT}/src/playback/io/ReplayLibrary.cpp"
     "${PLAYBACK_ROOT}/src/playback/packet/PacketLifecycle.cpp"
+    "${PLAYBACK_ROOT}/src/playback/platform/common/LibzipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/PlatformHost.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/ZipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/profiles/ActiveProfile.cpp"
@@ -209,7 +276,7 @@ target_include_directories(playback_core PUBLIC
     "${PLAYBACK_GLM_INCLUDE_DIR}"
 )
 target_compile_definitions(playback_core PUBLIC ${PLAYBACK_ANDROID_COMMON_DEFINES})
-target_link_libraries(playback_core PUBLIC nlohmann_json::nlohmann_json)
+target_link_libraries(playback_core PUBLIC nlohmann_json::nlohmann_json snappy zip stduuid xxhash)
 target_compile_options(playback_core PRIVATE
     -Wall
     -Wextra
@@ -229,7 +296,6 @@ list(REMOVE_ITEM PLAYBACK_EDITOR_UI_SOURCES
 set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidModEntry.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidPlatformHost.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidZipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidFeatureStubs.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/input/AndroidInputBridge.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidEglOverlay.cpp"

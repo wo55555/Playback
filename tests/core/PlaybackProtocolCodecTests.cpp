@@ -1,6 +1,5 @@
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/core/format/SnappyCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/packet/PacketLifecycle.h"
 
@@ -40,89 +39,6 @@ std::string makePseudoRandomBytes(size_t count, uint32_t seed) {
     return out;
 }
 
-void testSnappyCodecRoundTripAndErrors() {
-    using namespace playback::core::format;
-
-    // Empty payload.
-    {
-        std::string compressed;
-        std::string decompressed = "sentinel";
-        PC_CHECK(snappy::compress({}, compressed));
-        PC_CHECK(!compressed.empty());
-        PC_CHECK(snappy::decompress(asBytes(compressed), decompressed));
-        PC_CHECK(decompressed.empty());
-    }
-
-    // Small literals (< 4 bytes and multi-byte literal).
-    for (std::string_view sample : {std::string_view{"a"}, std::string_view{"xyz"}, std::string_view{"hello snappy!"}}) {
-        std::string compressed;
-        std::string decompressed;
-        PC_CHECK(snappy::compress(asBytes(sample), compressed));
-        PC_CHECK(snappy::decompress(asBytes(compressed), decompressed));
-        PC_CHECK(decompressed == sample);
-    }
-
-    // Repetitive RLE patterns exercising overlapping copy1 / copy2.
-    {
-        std::string rle1(1024, 'R');
-        std::string rle3;
-        for (int i = 0; i < 400; ++i) {
-            rle3.append("ABC");
-        }
-        for (std::string const& sample : {rle1, rle3}) {
-            std::string compressed;
-            std::string decompressed;
-            PC_CHECK(snappy::compress(asBytes(sample), compressed));
-            PC_CHECK(compressed.size() < sample.size() / 4);
-            PC_CHECK(snappy::decompress(asBytes(compressed), decompressed));
-            PC_CHECK(decompressed == sample);
-        }
-    }
-
-    // Large 128KB mixed literal + distant repetitive blocks (>64KB offset copy4 + copy2).
-    {
-        std::string const blockA = makePseudoRandomBytes(4096, 0x12345678u);
-        std::string const blockB = makePseudoRandomBytes(70000, 0x9ABCDEF0u);
-        std::string       large;
-        large.reserve(131072);
-        large.append(blockA);
-        large.append(blockB);
-        large.append(blockA);
-        large.append(std::string(32768, '\x5A'));
-        large.append(makePseudoRandomBytes(20480, 0x0F0F0F0Fu));
-        PC_CHECK(large.size() >= 128u * 1024u);
-
-        std::string compressed;
-        std::string decompressed;
-        PC_CHECK(snappy::compress(asBytes(large), compressed));
-        PC_CHECK(snappy::decompress(asBytes(compressed), decompressed));
-        PC_CHECK(decompressed == large);
-
-        // Reject when uncompressed size exceeds maxOutputBytes.
-        std::string capped;
-        PC_CHECK(!snappy::decompress(asBytes(compressed), capped, large.size() - 1));
-    }
-
-    // Malformed / truncated streams must be rejected cleanly.
-    {
-        std::string out;
-        // Empty input (missing varint header).
-        PC_CHECK(!snappy::decompress({}, out));
-        // Overlong varint (> 32-bit).
-        uint8_t const badVarint[] = {0x80, 0x80, 0x80, 0x80, 0x80};
-        PC_CHECK(!snappy::decompress(badVarint, out));
-        // Claims 10 uncompressed bytes, truncated after literal tag.
-        uint8_t const truncatedLit[] = {0x0A, 0x08, 'a', 'b'};
-        PC_CHECK(!snappy::decompress(truncatedLit, out));
-        // Copy1 with offset == 0.
-        uint8_t const zeroOffsetCopy[] = {0x08, 0x00, 'a', 0x01, 0x00};
-        PC_CHECK(!snappy::decompress(zeroOffsetCopy, out));
-        // Copy1 with offset larger than emitted bytes.
-        uint8_t const oobOffsetCopy[] = {0x08, 0x00, 'a', 0x01, 0x05};
-        PC_CHECK(!snappy::decompress(oobOffsetCopy, out));
-    }
-}
-
 void testChunkCacheCodecRoundTripAndErrors() {
     using namespace playback::core::format;
 
@@ -131,8 +47,37 @@ void testChunkCacheCodecRoundTripAndErrors() {
         std::string              compressed;
         std::vector<std::string> decoded = {"stale"};
         PC_CHECK(encodeChunkCache({}, compressed));
+        PC_CHECK(!compressed.empty());
         PC_CHECK(decodeChunkCache(asBytes(compressed), decoded));
         PC_CHECK(decoded.empty());
+    }
+
+    // Small single payloads (< 4 bytes and short literal).
+    for (std::string_view sample :
+         {std::string_view{"a"}, std::string_view{"xyz"}, std::string_view{"hello snappy!"}}) {
+        std::string              compressed;
+        std::vector<std::string> decoded;
+        PC_CHECK(encodeChunkCache({std::string(sample)}, compressed));
+        PC_CHECK(decodeChunkCache(asBytes(compressed), decoded));
+        PC_CHECK(decoded.size() == 1 && decoded[0] == sample);
+    }
+
+    // Repetitive RLE patterns exercising overlapping copy1 / copy2.
+    {
+        std::string rle1(4096, 'R');
+        std::string rle3;
+        for (int i = 0; i < 400; ++i) {
+            rle3.append("ABC");
+        }
+        std::vector<std::string> const inputs = {rle1, rle3};
+        size_t const                   rawSum = rle1.size() + rle3.size();
+
+        std::string              compressed;
+        std::vector<std::string> decoded;
+        PC_CHECK(encodeChunkCache(inputs, compressed));
+        PC_CHECK(compressed.size() < rawSum / 4);
+        PC_CHECK(decodeChunkCache(asBytes(compressed), decoded));
+        PC_CHECK(decoded == inputs);
     }
 
     // Multiple binary payloads including empty entry and full 0..255 byte range.
@@ -159,21 +104,64 @@ void testChunkCacheCodecRoundTripAndErrors() {
         PC_CHECK(!decodeChunkCache(asBytes(compressed), capped, 16));
     }
 
-    // Corrupted compressed stream & corrupted packed entry header.
+    // Large 128KB+ mixed literal + distant repetitive blocks (>64KB offset copy4 + copy2).
     {
+        std::string const blockA = makePseudoRandomBytes(4096, 0x12345678u);
+        std::string const blockB = makePseudoRandomBytes(70000, 0x9ABCDEF0u);
+        std::string       large;
+        large.reserve(131072);
+        large.append(blockA);
+        large.append(blockB);
+        large.append(blockA);
+        large.append(std::string(32768, '\x5A'));
+        large.append(makePseudoRandomBytes(20480, 0x0F0F0F0Fu));
+        PC_CHECK(large.size() >= 128u * 1024u);
+
+        std::vector<std::string> const inputs = {large, blockA, ""};
+        size_t const                   packedSize =
+            (4u + large.size()) + (4u + blockA.size()) + (4u + 0u);
+
+        std::string              compressed;
         std::vector<std::string> decoded;
-        uint8_t const            badSnappy[] = {0x10, 0x01, 0x01};
+        PC_CHECK(encodeChunkCache(inputs, compressed));
+        PC_CHECK(decodeChunkCache(asBytes(compressed), decoded));
+        PC_CHECK(decoded == inputs);
+
+        // Reject when uncompressed size exceeds maxUncompressedBytes by 1 byte.
+        std::vector<std::string> capped = {"stale"};
+        PC_CHECK(!decodeChunkCache(asBytes(compressed), capped, packedSize - 1));
+        PC_CHECK(capped.empty());
+    }
+
+    // Malformed / truncated snappy streams & corrupted packed entry headers must be rejected cleanly.
+    {
+        std::vector<std::string> decoded = {"stale"};
+        // Empty compressed buffer.
+        PC_CHECK(!decodeChunkCache({}, decoded));
+        PC_CHECK(decoded.empty());
+        // Overlong varint (> 32-bit).
+        uint8_t const badVarint[] = {0x80, 0x80, 0x80, 0x80, 0x80};
+        PC_CHECK(!decodeChunkCache(badVarint, decoded));
+        // Claims 10 uncompressed bytes, truncated after literal tag.
+        uint8_t const truncatedLit[] = {0x0A, 0x08, 'a', 'b'};
+        PC_CHECK(!decodeChunkCache(truncatedLit, decoded));
+        // Copy1 with offset == 0.
+        uint8_t const zeroOffsetCopy[] = {0x08, 0x00, 'a', 0x01, 0x00};
+        PC_CHECK(!decodeChunkCache(zeroOffsetCopy, decoded));
+        // Copy1 with offset larger than emitted bytes.
+        uint8_t const oobOffsetCopy[] = {0x08, 0x00, 'a', 0x01, 0x05};
+        PC_CHECK(!decodeChunkCache(oobOffsetCopy, decoded));
+        // Corrupted snappy stream.
+        uint8_t const badSnappy[] = {0x10, 0x01, 0x01};
         PC_CHECK(!decodeChunkCache(badSnappy, decoded));
 
         // Valid snappy encoding of 2 raw bytes (too short for a 4-byte length prefix).
-        std::string shortPacked;
-        PC_CHECK(snappy::compress(asBytes(std::string_view{"\x01\x00", 2}), shortPacked));
-        PC_CHECK(!decodeChunkCache(asBytes(shortPacked), decoded));
+        uint8_t const shortPackedSnappy[] = {0x02, 0x04, 0x01, 0x00};
+        PC_CHECK(!decodeChunkCache(shortPackedSnappy, decoded));
 
         // Valid snappy encoding of a length prefix claiming 99 bytes with only 1 byte following.
-        std::string truncatedEntry;
-        PC_CHECK(snappy::compress(asBytes(std::string_view{"\x63\x00\x00\x00\xAA", 5}), truncatedEntry));
-        PC_CHECK(!decodeChunkCache(asBytes(truncatedEntry), decoded));
+        uint8_t const truncatedEntrySnappy[] = {0x05, 0x10, 0x63, 0x00, 0x00, 0x00, 0xAA};
+        PC_CHECK(!decodeChunkCache(truncatedEntrySnappy, decoded));
     }
 }
 
@@ -431,7 +419,6 @@ void testPacketLifecycleAndIds() {
 } // namespace
 
 void runPlaybackProtocolCodecTests() {
-    testSnappyCodecRoundTripAndErrors();
     testChunkCacheCodecRoundTripAndErrors();
     testPlaybackChunkCodecRoundTripAndErrors();
     testPacketLifecycleAndIds();

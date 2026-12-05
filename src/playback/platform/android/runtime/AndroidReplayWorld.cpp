@@ -1,5 +1,7 @@
 #include "playback/platform/android/runtime/AndroidReplayWorld.h"
 
+#include <uuid.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -214,34 +216,14 @@ bool isReplayWorldId(std::string_view levelId) noexcept {
 }
 
 std::string createReplayWorldId() {
-    static constexpr char kHexDigits[] = "0123456789abcdef";
-
-    std::random_device device;
-    std::mt19937_64    rng(
-        (static_cast<uint64_t>(device()) << 32) | static_cast<uint64_t>(device())
-    );
-
-    std::array<uint8_t, 16> bytes{};
-    uint64_t const          hi = rng();
-    uint64_t const          lo = rng();
-    for (std::size_t i = 0; i < 8; ++i) {
-        bytes[i]     = static_cast<uint8_t>((hi >> (56 - i * 8)) & 0xFFu);
-        bytes[8 + i] = static_cast<uint8_t>((lo >> (56 - i * 8)) & 0xFFu);
-    }
-
-    // RFC 4122 version 4 UUID bits.
-    bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0Fu) | 0x40u);
-    bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3Fu) | 0x80u);
-
-    std::string id;
-    id.reserve(kReplayWorldIdPrefix.size() + 36);
-    id.append(kReplayWorldIdPrefix);
-    for (std::size_t i = 0; i < bytes.size(); ++i) {
-        if (i == 4 || i == 6 || i == 8 || i == 10) id.push_back('-');
-        id.push_back(kHexDigits[(bytes[i] >> 4) & 0x0Fu]);
-        id.push_back(kHexDigits[bytes[i] & 0x0Fu]);
-    }
-    return id;
+    thread_local std::mt19937 generator([] {
+        std::random_device          device;
+        std::array<unsigned int, 4> seeds{device(), device(), device(), device()};
+        std::seed_seq               seq(seeds.begin(), seeds.end());
+        return std::mt19937(seq);
+    }());
+    auto const id = uuids::uuid_random_generator(generator)();
+    return std::string(kReplayWorldIdPrefix) + uuids::to_string(id);
 }
 
 std::vector<uint8_t> buildReplayLevelDatBytes(AndroidReplayWorldSpec const& spec) {

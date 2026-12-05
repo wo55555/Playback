@@ -197,6 +197,7 @@ if pb_levilamina and pb_levilamina ~= "" then
     add_requires("openssl")
     add_requires("libzip")
     add_requires("stb 2025.03.14")
+    add_requires("snappy")
     if pb_os == "android" then
         add_requires("imgui v1.92.7", {configs = {opengl3 = true}})
     else
@@ -302,7 +303,6 @@ local playback_core_files = {
     "src/playback/core/format/ModDataCodec.cpp",
     "src/playback/core/format/PlaybackChunkCodec.cpp",
     "src/playback/core/format/PlaybackMeta.cpp",
-    "src/playback/core/format/SnappyCodec.cpp",
     "src/playback/core/i18n/I18n.cpp",
     "src/playback/core/ui/GestureRecognizer.cpp",
     "src/playback/core/ui/InputModeTracker.cpp",
@@ -310,6 +310,7 @@ local playback_core_files = {
     "src/playback/integration/ModDataRegistry.cpp",
     "src/playback/io/ReplayLibrary.cpp",
     "src/playback/packet/PacketLifecycle.cpp",
+    "src/playback/platform/common/LibzipArchive.cpp",
     "src/playback/ports/PlatformHost.cpp",
     "src/playback/ports/ZipArchive.cpp",
     "src/playback/profiles/ActiveProfile.cpp",
@@ -368,6 +369,7 @@ end
 target("playback_core")
     set_kind("static")
     apply_common_target_flags()
+    add_packages("snappy", "libzip", "stduuid", "xxhash", {public = true})
     add_includedirs("include", "src", {public = true})
     add_files(table.unpack(playback_core_files))
     on_load(function (target)
@@ -393,6 +395,7 @@ target("playback")
     add_packages("libzip")
     add_packages("stb")
     add_packages("imgui")
+    add_packages("snappy")
     if is_plat("windows") then
         add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "ole32", "shell32", "gdi32", "winmm")
     elseif is_plat("android") then
@@ -523,6 +526,7 @@ target("editor-unit-tests")
     set_kind("binary")
     apply_common_target_flags()
     add_deps("playback_core")
+    add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include")
     add_files(
         "tests/core/CoreByteBufferTests.cpp",

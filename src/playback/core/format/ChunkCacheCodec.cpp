@@ -1,6 +1,6 @@
 #include "playback/core/format/ChunkCacheCodec.h"
 
-#include "playback/core/format/SnappyCodec.h"
+#include <snappy.h>
 
 #include <limits>
 
@@ -32,10 +32,8 @@ bool encodeChunkCache(std::vector<std::string> const& payloads, std::string& out
         packed.append(payload);
     }
 
-    return snappy::compress(
-        std::span<uint8_t const>(reinterpret_cast<uint8_t const*>(packed.data()), packed.size()),
-        outCompressed
-    );
+    snappy::Compress(packed.data(), packed.size(), &outCompressed);
+    return true;
 }
 
 bool decodeChunkCache(
@@ -44,9 +42,19 @@ bool decodeChunkCache(
     size_t                    maxUncompressedBytes
 ) {
     outPayloads.clear();
+    if (compressed.empty()) {
+        return false;
+    }
+
+    auto const* compressedPtr   = reinterpret_cast<char const*>(compressed.data());
+    size_t      uncompressedLen = 0;
+    if (!snappy::GetUncompressedLength(compressedPtr, compressed.size(), &uncompressedLen)
+        || uncompressedLen > maxUncompressedBytes) {
+        return false;
+    }
 
     std::string raw;
-    if (!snappy::decompress(compressed, raw, maxUncompressedBytes)) {
+    if (!snappy::Uncompress(compressedPtr, compressed.size(), &raw) || raw.size() != uncompressedLen) {
         return false;
     }
 

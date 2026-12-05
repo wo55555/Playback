@@ -2,9 +2,9 @@
 
 #include "playback/ports/ZipArchive.h"
 
-namespace playback::platform::windows {
+namespace playback::platform::common {
 
-class WindowsZipArchive final : public ports::IZipArchive {
+class LibzipArchive final : public ports::IZipArchive {
 public:
     [[nodiscard]] std::optional<std::string> readEntry(
         std::filesystem::path const& archivePath,
@@ -27,4 +27,4 @@ public:
     ) const override;
 };
 
-} // namespace playback::platform::windows
+} // namespace playback::platform::common

@@ -12,7 +12,7 @@
 #include "playback/io/ReplayLibrary.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
-#include "playback/platform/android/AndroidZipArchive.h"
+#include "playback/platform/common/LibzipArchive.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
@@ -332,39 +332,6 @@ bool hasPlayableExternalAudio(std::vector<state::editing::model::AudioTrack> con
 
 } // namespace playback::audio::external
 
-namespace playback::packet {
-
-namespace {
-
-std::mutex               gIgnoredPacketsMutex;
-std::vector<std::string> gIgnoredPacketSpecs;
-
-} // namespace
-
-void setIgnoredCustomPackets(std::vector<std::string> const& specs) {
-    std::lock_guard lock(gIgnoredPacketsMutex);
-    gIgnoredPacketSpecs = specs;
-}
-
-bool isIgnoredCustomPacket(std::string_view payload) noexcept {
-    if (payload.empty()) {
-        return false;
-    }
-    try {
-        std::lock_guard lock(gIgnoredPacketsMutex);
-        for (auto const& spec : gIgnoredPacketSpecs) {
-            if (!spec.empty() && payload == spec) {
-                return true;
-            }
-        }
-    } catch (...) {
-        return false;
-    }
-    return false;
-}
-
-} // namespace playback::packet
-
 namespace playback::platform::android {
 
 namespace {
@@ -681,7 +648,7 @@ public:
         mModId      = ctx.id();
         mModDir     = ctx.modRootPath();
         mHost       = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
-        mZipArchive = std::make_unique<AndroidZipArchive>();
+        mZipArchive = std::make_unique<common::LibzipArchive>();
         ports::setPlatformHost(mHost.get());
         ports::setZipArchive(mZipArchive.get());
 
@@ -712,7 +679,7 @@ public:
             ports::setPlatformHost(mHost.get());
         }
         if (!mZipArchive) {
-            mZipArchive = std::make_unique<AndroidZipArchive>();
+            mZipArchive = std::make_unique<common::LibzipArchive>();
         }
         if (!ports::hasZipArchive()) {
             ports::setZipArchive(mZipArchive.get());
@@ -954,7 +921,7 @@ private:
     std::string                                  mModId;
     std::filesystem::path                        mModDir;
     std::unique_ptr<AndroidPlatformHost>         mHost;
-    std::unique_ptr<AndroidZipArchive>           mZipArchive;
+    std::unique_ptr<common::LibzipArchive>           mZipArchive;
     std::unique_ptr<state::EditorContext>        mEditorContext;
     std::unique_ptr<AndroidReplaySessionAdapter> mSessionAdapter;
     std::unique_ptr<state::EditorController>     mEditorController;
