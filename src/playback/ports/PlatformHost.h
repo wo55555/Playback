@@ -22,6 +22,11 @@ struct PlatformTraits {
     bool      hasDesktopWindow{true};
     bool      supportsExternalProcess{true};
     bool      caseSensitiveFs{false};
+    bool      supportsFilePicker{true};
+    bool      supportsRevealPath{true};
+    bool      supportsVideoEncoding{true};
+    bool      supportsExternalAudio{true};
+    bool      usesOverlayViewport{false};
 };
 
 struct FileFilter {

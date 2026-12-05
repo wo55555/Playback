@@ -11,9 +11,11 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <utility>
 
 namespace playback::platform::android {
@@ -70,19 +72,15 @@ static_assert(sizeof(McLibcxxString) == 24, "McLibcxxString must match libc++ st
 
 using SceneStackGetTopScreenNameFn = McLibcxxString (*)(void* sceneStack);
 
-class SpinLockGuard {
-public:
-    explicit SpinLockGuard(std::atomic_flag& flag) noexcept : mFlag(flag) {
-        while (mFlag.test_and_set(std::memory_order_acquire)) {
-        }
+struct DetourDepthGuard {
+    std::atomic<int>& depth;
+    explicit DetourDepthGuard(std::atomic<int>& d) noexcept : depth(d) {
+        depth.fetch_add(1, std::memory_order_acq_rel);
     }
-    ~SpinLockGuard() { mFlag.clear(std::memory_order_release); }
+    ~DetourDepthGuard() { depth.fetch_sub(1, std::memory_order_acq_rel); }
 
-    SpinLockGuard(SpinLockGuard const&)            = delete;
-    SpinLockGuard& operator=(SpinLockGuard const&) = delete;
-
-private:
-    std::atomic_flag& mFlag;
+    DetourDepthGuard(DetourDepthGuard const&)            = delete;
+    DetourDepthGuard& operator=(DetourDepthGuard const&) = delete;
 };
 
 [[nodiscard]] inline uintptr_t stripTag(uintptr_t p) noexcept {
@@ -109,15 +107,13 @@ private:
 template <typename T>
 [[nodiscard]] inline T readField(void const* base, int32_t offset) noexcept {
     T val{};
-    auto const addr = stripTag(reinterpret_cast<uintptr_t>(base));
-    std::memcpy(&val, reinterpret_cast<uint8_t const*>(addr) + offset, sizeof(T));
+    std::memcpy(&val, static_cast<uint8_t const*>(base) + offset, sizeof(T));
     return val;
 }
 
 template <typename T>
 inline void writeField(void* base, int32_t offset, T const& val) noexcept {
-    auto const addr = stripTag(reinterpret_cast<uintptr_t>(base));
-    std::memcpy(reinterpret_cast<uint8_t*>(addr) + offset, &val, sizeof(T));
+    std::memcpy(static_cast<uint8_t*>(base) + offset, &val, sizeof(T));
 }
 
 [[nodiscard]] void* resolveMinecraftDeleteFn() noexcept {
@@ -224,7 +220,7 @@ inline void writeField(void* base, int32_t offset, T const& val) noexcept {
     uintptr_t    rawAddr = static_cast<uintptr_t>(raw.words[2]);
     std::string  out;
     if (isSaneAddr(rawAddr)) {
-        auto const*  ptr     = reinterpret_cast<char const*>(stripTag(rawAddr));
+        auto const*  ptr     = reinterpret_cast<char const*>(rawAddr);
         size_t const safeLen = std::min<size_t>(len, 4096u);
         out.assign(ptr, safeLen);
         if (deleteFnPtr != nullptr) {
@@ -356,6 +352,23 @@ void AndroidGameRuntime::shutdown() {
     clearCameraOverride();
 
     {
+        std::lock_guard lock(mLifecycleMutex);
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        if (mHookOwner) {
+            mHookOwner->packetHook.reset();
+            mHookOwner->levelTickHook.reset();
+            mHookOwner->updateHook.reset();
+        }
+#endif
+        mUpdateHooked.store(false, std::memory_order_release);
+        mLevelTickHooked.store(false, std::memory_order_release);
+        mPacketHooked.store(false, std::memory_order_release);
+    }
+
+    // Drain active detours after unhooking and before clearing anchors or callbacks.
+    waitForActiveDetours();
+
+    {
         std::queue<std::function<void(void* ci)>> discarded;
         std::lock_guard                           tlock(mTaskMutex);
         discarded.swap(mGameTasks);
@@ -366,31 +379,41 @@ void AndroidGameRuntime::shutdown() {
         mTickCallback = {};
     }
 
-    std::lock_guard lock(mLifecycleMutex);
-#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-    if (mHookOwner) {
-        mHookOwner->packetHook.reset();
-        mHookOwner->levelTickHook.reset();
-        mHookOwner->updateHook.reset();
+    {
+        std::lock_guard lock(mLifecycleMutex);
+        if (mStopping.load(std::memory_order_acquire)) {
+            mOrigUpdate.store(nullptr, std::memory_order_release);
+            mOrigLevelTick.store(nullptr, std::memory_order_release);
+            mOrigLoopbackSend.store(nullptr, std::memory_order_release);
+            mMcDeleteFn.store(nullptr, std::memory_order_release);
+            mInWorld.store(false, std::memory_order_release);
+            mClientInstance.store(nullptr, std::memory_order_release);
+            mPacketsSinceTick.store(0u, std::memory_order_release);
+            mCiSceneStackOff = -1;
+            mAnchors         = AndroidGameAnchors{};
+            mDetourAnchors   = AndroidGameAnchors{};
+            mInitialized     = false;
+        }
     }
-#endif
-
-    mUpdateHooked.store(false, std::memory_order_release);
-    mLevelTickHooked.store(false, std::memory_order_release);
-    mPacketHooked.store(false, std::memory_order_release);
-    mInWorld.store(false, std::memory_order_release);
-    mClientInstance.store(nullptr, std::memory_order_release);
-    mPacketsSinceTick.store(0u, std::memory_order_release);
-    mCiSceneStackOff = -1;
-    mInitialized       = false;
 
     {
-        SpinLockGuard poseGuard(mPoseLock);
+        std::lock_guard poseLock(mPoseMutex);
         mLivePose = AndroidLivePose{};
     }
     {
         std::lock_guard slock(mScreenMutex);
         mTopScreen.clear();
+    }
+}
+
+void AndroidGameRuntime::waitForActiveDetours(int timeoutMs) const noexcept {
+    auto const clampedMs = timeoutMs > 0 ? timeoutMs : 0;
+    auto const deadline  = std::chrono::steady_clock::now() + std::chrono::milliseconds(clampedMs);
+    while (mActiveDetours.load(std::memory_order_acquire) > 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
 
@@ -425,7 +448,7 @@ AndroidGameAnchors const& AndroidGameRuntime::anchors() const noexcept { return 
 bool AndroidGameRuntime::isInWorld() const noexcept { return mInWorld.load(std::memory_order_acquire); }
 
 AndroidLivePose AndroidGameRuntime::readLivePose() const noexcept {
-    SpinLockGuard guard(mPoseLock);
+    std::lock_guard lock(mPoseMutex);
     return mLivePose;
 }
 
@@ -460,7 +483,7 @@ void AndroidGameRuntime::setCameraOverride(
     float const safeFov      = (std::isfinite(fov) && fov > 1.0f) ? fov : 70.0f;
 
     {
-        SpinLockGuard guard(mOverrideLock);
+        std::lock_guard lock(mOverrideMutex);
         mCameraOverride.active = true;
         mCameraOverride.x      = x;
         mCameraOverride.y      = y;
@@ -474,7 +497,7 @@ void AndroidGameRuntime::setCameraOverride(
 
 void AndroidGameRuntime::clearCameraOverride() {
     mCameraOverrideActive.store(false, std::memory_order_release);
-    SpinLockGuard guard(mOverrideLock);
+    std::lock_guard lock(mOverrideMutex);
     mCameraOverride.active = false;
 }
 
@@ -617,6 +640,8 @@ void AndroidGameRuntime::pollTopScreenName(void* ci) {
 }
 
 bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
     if (isSanePtr(ci)) {
         mClientInstance.store(ci, std::memory_order_release);
     }
@@ -653,7 +678,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         CameraOverrideState ov{};
         bool const          overrideRequested = mCameraOverrideActive.load(std::memory_order_acquire);
         if (overrideRequested) {
-            SpinLockGuard guard(mOverrideLock);
+            std::lock_guard lock(mOverrideMutex);
             ov = mCameraOverride;
         }
 
@@ -693,10 +718,10 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         pose.fov   = ov.active ? ov.fov : 70.0f;
         pose.valid = hasPose;
 
-        SpinLockGuard poseGuard(mPoseLock);
+        std::lock_guard poseLock(mPoseMutex);
         mLivePose = pose;
     } else {
-        SpinLockGuard poseGuard(mPoseLock);
+        std::lock_guard poseLock(mPoseMutex);
         mLivePose.valid = false;
     }
 
@@ -708,6 +733,8 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
 }
 
 void AndroidGameRuntime::onLevelTick(void* level) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
     auto orig = reinterpret_cast<LevelTickFn>(mOrigLevelTick.load(std::memory_order_acquire));
     if (orig) {
         orig(level);
@@ -731,6 +758,8 @@ void AndroidGameRuntime::onLevelTick(void* level) {
 }
 
 void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
     if (!mStopping.load(std::memory_order_relaxed)) {
         mObservedPackets.fetch_add(1u, std::memory_order_relaxed);
         mPacketsSinceTick.fetch_add(1u, std::memory_order_relaxed);

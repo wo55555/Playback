@@ -287,6 +287,11 @@ ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
         .hasDesktopWindow        = false,
         .supportsExternalProcess = false,
         .caseSensitiveFs         = true,
+        .supportsFilePicker      = false,
+        .supportsRevealPath      = false,
+        .supportsVideoEncoding   = false,
+        .supportsExternalAudio   = false,
+        .usesOverlayViewport     = true,
     };
 }
 
@@ -347,23 +352,38 @@ bool AndroidPlatformHost::revealPath(std::filesystem::path const& path) {
 ports::UiFontPaths AndroidPlatformHost::uiFontPaths() const {
     ports::UiFontPaths paths;
 
-    constexpr std::array<char const*, 5> kSystemCjkFonts{
+    auto const appendIfExists = [&](std::filesystem::path candidate) {
+        std::error_code ec;
+        if (!candidate.empty() && std::filesystem::exists(candidate, ec) && !ec) {
+            paths.cjkFonts.push_back(std::move(candidate));
+        }
+    };
+
+    auto const baseModDir  = modDir();
+    auto const modFontsDir = baseModDir / "fonts";
+    if (!baseModDir.empty()) {
+        appendIfExists(modFontsDir / "ui_cjk.ttf");
+        appendIfExists(modFontsDir / "ui_cjk.otf");
+    }
+
+    constexpr std::array<char const*, 10> kSystemCjkFonts{
         "/system/fonts/NotoSansCJK-Regular.ttc",
-        "/system/fonts/NotoSerifCJK-Regular.ttc",
-        "/system/fonts/RobotoStatic-Regular.ttf",
-        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/NotoSansCJK-VF.ttf",
+        "/system/fonts/NotoSansSC-Regular.ttf",
+        "/system/fonts/NotoSansSC-Regular.otf",
+        "/system/fonts/NotoSansHans-Regular.otf",
+        "/system/fonts/MiSans-Regular.ttf",
+        "/system/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+        "/system/fonts/OPPO-Sans-Regular.ttf",
         "/system/fonts/DroidSansFallback.ttf",
+        "/system/fonts/NotoSerifCJK-Regular.ttc",
     };
 
     for (char const* rawPath : kSystemCjkFonts) {
-        std::error_code       ec;
-        std::filesystem::path candidate(rawPath);
-        if (std::filesystem::exists(candidate, ec) && !ec) {
-            paths.cjkFonts.push_back(std::move(candidate));
-        }
+        appendIfExists(std::filesystem::path(rawPath));
     }
 
-    paths.iconFont = modDir() / "fonts" / "lucide.ttf";
+    paths.iconFont = modFontsDir / "lucide.ttf";
     return paths;
 }
 

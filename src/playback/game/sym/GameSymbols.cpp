@@ -12,9 +12,11 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -189,8 +191,25 @@ VerifiedGameImage resolveVerifiedGameImage() noexcept {
 } // namespace
 
 VerifiedGameImage verifiedGameImage() noexcept {
-    static VerifiedGameImage const image = resolveVerifiedGameImage();
-    return image;
+    static std::atomic<uintptr_t> cachedBase{0};
+    static std::atomic<size_t>    cachedSize{0};
+
+    if (auto const base = cachedBase.load(std::memory_order_acquire); base != 0) {
+        return {base, cachedSize.load(std::memory_order_relaxed)};
+    }
+
+    static std::mutex mutex;
+    std::lock_guard   lock(mutex);
+    if (auto const base = cachedBase.load(std::memory_order_relaxed); base != 0) {
+        return {base, cachedSize.load(std::memory_order_relaxed)};
+    }
+
+    auto const resolved = resolveVerifiedGameImage();
+    if (resolved.base != 0 && resolved.size != 0) {
+        cachedSize.store(resolved.size, std::memory_order_relaxed);
+        cachedBase.store(resolved.base, std::memory_order_release);
+    }
+    return resolved;
 }
 
 uintptr_t verifiedGameImageBase() noexcept { return verifiedGameImage().base; }

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import sys
@@ -231,10 +232,21 @@ def _resolve_profile_path(raw: str) -> pathlib.Path:
     return ROOT / p
 
 
-def check_all_builds() -> tuple[list[str], list[str]]:
+DEFAULT_BUILD_ROOT = pathlib.Path(r"E:\build")
+
+
+def resolve_build_root(cli_build_root: str | None = None) -> pathlib.Path:
+    raw = cli_build_root or os.environ.get("PLAYBACK_BUILD_ROOT")
+    if raw:
+        return pathlib.Path(raw)
+    return DEFAULT_BUILD_ROOT
+
+
+def check_all_builds(build_root: pathlib.Path | None = None) -> tuple[list[str], list[str]]:
     if not MATRIX_JSON_PATH.is_file():
         return [f"[check_symbols] missing {MATRIX_JSON_PATH}"], []
 
+    resolved_root = build_root if build_root is not None else resolve_build_root()
     matrix = json.loads(MATRIX_JSON_PATH.read_text(encoding="utf-8"))
 
     errors: list[str] = []
@@ -244,12 +256,14 @@ def check_all_builds() -> tuple[list[str], list[str]]:
     for target in matrix.get("targets", []):
         if target.get("tier") != "active":
             continue
+        if target.get("os") != "windows":
+            continue
         ver = target.get("mc_version")
         profile_rel = target.get("profile")
         if not ver or not profile_rel:
             errors.append(f"[check_symbols] active target '{target.get('id')}' missing mc_version or profile in targets/matrix.json")
             continue
-        build_dir = pathlib.Path(rf"E:\build\pb-arch-unified-{ver}")
+        build_dir = resolved_root / f"pb-arch-unified-{ver}"
         if not build_dir.exists():
             continue
         checked += 1
@@ -259,7 +273,7 @@ def check_all_builds() -> tuple[list[str], list[str]]:
             summaries.append(summary)
 
     if checked == 0 and not errors:
-        summaries.append("[check_symbols] no build directories found under E:\\build\\pb-arch-unified-*")
+        summaries.append(f"[check_symbols] no build directories found under {resolved_root / 'pb-arch-unified-*'}")
 
     return errors, summaries
 
@@ -282,9 +296,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Profile header path (relative to repo root or absolute) corresponding to --build-dir.",
     )
     parser.add_argument(
+        "--build-root",
+        type=str,
+        default=None,
+        help=(
+            "Windows build root directory containing pb-arch-unified-<mc_version> "
+            "(defaults to PLAYBACK_BUILD_ROOT env var or E:\\build)."
+        ),
+    )
+    parser.add_argument(
         "--all-builds",
         action="store_true",
-        help="Check E:\\build\\pb-arch-unified-<mc_version> for all active targets in targets/matrix.json when present.",
+        help="Check <build-root>\\pb-arch-unified-<mc_version> for all active targets in targets/matrix.json when present.",
     )
     args = parser.parse_args(argv)
 
@@ -311,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
             summaries.append(summary)
 
     if args.all_builds:
-        all_errors, all_summaries = check_all_builds()
+        all_errors, all_summaries = check_all_builds(resolve_build_root(args.build_root))
         errors.extend(all_errors)
         summaries.extend(all_summaries)
 

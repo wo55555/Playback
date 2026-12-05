@@ -1,6 +1,11 @@
 #pragma once
 
+#include "playback/core/ui/DisplayMetrics.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
+
+#if defined(__ANDROID__)
+#include <EGL/egl.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -31,8 +36,12 @@ public:
 
     void setFrameRenderCallback(FrameRenderCallback cb);
 
+    void                                   setSafeAreaInsets(float left, float top, float right, float bottom) noexcept;
+    [[nodiscard]] core::ui::SafeAreaInsets safeAreaInsets() const noexcept;
+
     bool installHook();
     void uninstallHook();
+    void shutdownImGui();
 
     [[nodiscard]] bool     isHooked() const noexcept;
     [[nodiscard]] uint64_t frameCount() const noexcept;
@@ -96,11 +105,19 @@ private:
     state::EditorContext* mEditorContext{nullptr};
 
     // EGL render-thread ImGui & GL state.
-    ImGuiContext*                         mImguiContext{nullptr};
-    void*                                 mBoundContext{nullptr};
-    bool                                  mGlBackendInitialized{false};
+    ImGuiContext* mImguiContext{nullptr};
+#if defined(__ANDROID__)
+    EGLContext mBoundEglContext{EGL_NO_CONTEXT};
+#else
+    void* mBoundEglContext{nullptr};
+#endif
+    bool                                  mImguiInitialized{false};
     bool                                  mSoftKeyboardShown{false};
     std::chrono::steady_clock::time_point mLastFrameTime{};
+
+    // Display cutout / gesture-bar safe-area insets.
+    mutable std::mutex       mSafeAreaMutex;
+    core::ui::SafeAreaInsets mSafeAreaInsets{};
 
     // Framebuffer capture synchronization.
     std::mutex              mCaptureRequestMutex;

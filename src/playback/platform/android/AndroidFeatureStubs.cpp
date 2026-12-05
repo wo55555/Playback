@@ -223,22 +223,13 @@ void startEncoderDetection() {}
 
 void stopEncoderDetection() {}
 
-std::optional<EncoderCapabilities> detectedEncoderCapabilities() { return std::nullopt; }
+std::optional<EncoderCapabilities> detectedEncoderCapabilities() { return encoderCapabilitiesOrSoftware(); }
 
 EncoderCapabilities encoderCapabilitiesOrSoftware() {
     EncoderCapabilities caps;
-    for (auto const codec : {
-             ExportVideoCodec::H264,
-             ExportVideoCodec::H265,
-             ExportVideoCodec::Av1,
-             ExportVideoCodec::Vp9,
-             ExportVideoCodec::ProRes,
-             ExportVideoCodec::Gif,
-             ExportVideoCodec::Png,
-         }) {
-        if (char const* name = encoderNameFor(codec, ExportEncoderBackend::Software); name && *name != '\0') {
-            caps.encoders.insert(name);
-        }
+    if (char const* name = encoderNameFor(ExportVideoCodec::Png, ExportEncoderBackend::Software);
+        name && *name != '\0') {
+        caps.encoders.insert(name);
     }
     return caps;
 }

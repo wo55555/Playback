@@ -54,6 +54,7 @@ public:
 
     bool initialize();
     void shutdown();
+    void waitForActiveDetours(int timeoutMs = 500) const noexcept;
 
     void setTickCallback(TickCallback cb);
 
@@ -106,6 +107,7 @@ private:
     int32_t            mCiSceneStackOff{-1};
 
     std::atomic<bool>     mStopping{false};
+    std::atomic<int>      mActiveDetours{0};
     std::atomic<bool>     mUpdateHooked{false};
     std::atomic<bool>     mLevelTickHooked{false};
     std::atomic<bool>     mPacketHooked{false};
@@ -120,12 +122,12 @@ private:
     std::atomic<uint64_t> mObservedPackets{0};
     std::atomic<uint32_t> mPacketsSinceTick{0};
 
-    mutable std::atomic_flag mPoseLock = ATOMIC_FLAG_INIT;
-    AndroidLivePose          mLivePose{};
+    mutable std::mutex mPoseMutex;
+    AndroidLivePose    mLivePose{};
 
-    mutable std::atomic_flag mOverrideLock = ATOMIC_FLAG_INIT;
-    std::atomic<bool>        mCameraOverrideActive{false};
-    CameraOverrideState      mCameraOverride{};
+    mutable std::mutex  mOverrideMutex;
+    std::atomic<bool>   mCameraOverrideActive{false};
+    CameraOverrideState mCameraOverride{};
 
     mutable std::mutex mScreenMutex;
     std::string        mTopScreen;

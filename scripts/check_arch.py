@@ -62,7 +62,37 @@ FORBIDDEN_EXPORTING_RENDER_INCLUDES = re.compile(
 FORBIDDEN_LL_SERVICE_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/service/')
 FORBIDDEN_LL_SERVICE_USAGE = re.compile(r'\bll::service::')
 FORBIDDEN_RAW_SIG_LITERAL = re.compile(r'"\s*_sig\b')
+FORBIDDEN_SHARED_PLATFORM_MACRO = re.compile(
+    r'\b(_WIN32|__ANDROID__|PLAYBACK_PLATFORM_ANDROID|PLAYBACK_ANDROID_PRELOADER)\b'
+)
 LL_VERSION_CONSTRAINT_RE = re.compile(r'^\d+\.\d+\.\*$')
+VALID_PACKAGING_MODES = {"levilamina", "preloader-universal"}
+
+
+def strip_cmake_comments(text: str) -> str:
+    pattern = re.compile(r'("(?:\\.|[^"\\])*"|#[^\n]*)')
+    return pattern.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", text)
+
+
+def parse_cmake_core_sources() -> tuple[list[str], list[str]]:
+    cmake_path = ROOT / "android" / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return [], ["[android-cmake-sync] android/CMakeLists.txt is missing"]
+
+    cleaned = strip_cmake_comments(cmake_path.read_text(encoding="utf-8"))
+    match = re.search(r'\bset\s*\(\s*PLAYBACK_CORE_SOURCES\b(.*?)\)', cleaned, re.DOTALL)
+    if not match:
+        return [], ["[android-cmake-sync] could not find PLAYBACK_CORE_SOURCES block in android/CMakeLists.txt"]
+
+    files: list[str] = []
+    for quoted, bare in re.findall(r'"([^"]+)"|(\S+)', match.group(1)):
+        token = (quoted or bare).strip()
+        if not token:
+            continue
+        if token.startswith("${PLAYBACK_ROOT}/"):
+            token = token[len("${PLAYBACK_ROOT}/"):]
+        files.append(token)
+    return files, []
 
 
 def parse_lua_file_list(var_name: str, tag: str) -> tuple[list[str], list[str]]:
@@ -182,20 +212,39 @@ def check_matrix_and_tooth() -> list[str]:
         if tid == default_pr:
             default_found = True
 
-        ll_ver = target.get("levilamina", "")
-        tooth_dep = target.get("tooth_ll_dep", "")
-        if not isinstance(ll_ver, str) or not LL_VERSION_CONSTRAINT_RE.match(ll_ver):
+        packaging = target.get("packaging")
+        if packaging not in VALID_PACKAGING_MODES:
             errors.append(
-                f"[matrix] target '{tid}' levilamina '{ll_ver}' must match ^\\d+\\.\\d+\\.\\*$ (latest release per fixed game version)"
+                f"[matrix] target '{tid}' packaging '{packaging}' must be one of {sorted(VALID_PACKAGING_MODES)}"
             )
-        if not isinstance(tooth_dep, str) or not LL_VERSION_CONSTRAINT_RE.match(tooth_dep):
-            errors.append(
-                f"[matrix] target '{tid}' tooth_ll_dep '{tooth_dep}' must match ^\\d+\\.\\d+\\.\\*$ (latest release per fixed game version)"
-            )
-        if ll_ver != tooth_dep:
-            errors.append(
-                f"[matrix] target '{tid}' levilamina '{ll_ver}' != tooth_ll_dep '{tooth_dep}'"
-            )
+        elif packaging == "levilamina":
+            ll_ver = target.get("levilamina", "")
+            tooth_dep = target.get("tooth_ll_dep", "")
+            if not isinstance(ll_ver, str) or not LL_VERSION_CONSTRAINT_RE.match(ll_ver):
+                errors.append(
+                    f"[matrix] target '{tid}' levilamina '{ll_ver}' must match ^\\d+\\.\\d+\\.\\*$ (latest release per fixed game version)"
+                )
+            if not isinstance(tooth_dep, str) or not LL_VERSION_CONSTRAINT_RE.match(tooth_dep):
+                errors.append(
+                    f"[matrix] target '{tid}' tooth_ll_dep '{tooth_dep}' must match ^\\d+\\.\\d+\\.\\*$ (latest release per fixed game version)"
+                )
+            if ll_ver != tooth_dep:
+                errors.append(
+                    f"[matrix] target '{tid}' levilamina '{ll_ver}' != tooth_ll_dep '{tooth_dep}'"
+                )
+        elif packaging == "preloader-universal":
+            if target.get("os") != "android":
+                errors.append(f"[matrix] target '{tid}' packaging 'preloader-universal' is only valid for android")
+            expected_asset = f"playback-android-{version}-arm64-v8a.levipack"
+            if target.get("asset_name") != expected_asset:
+                errors.append(
+                    f"[matrix] target '{tid}' asset_name '{target.get('asset_name')}' != '{expected_asset}'"
+                )
+            for forbidden_key in ("levilamina", "tooth_label", "tooth_ll_dep"):
+                if forbidden_key in target:
+                    errors.append(
+                        f"[matrix] target '{tid}' with packaging 'preloader-universal' must not define '{forbidden_key}'"
+                    )
 
         profile_rel = target.get("profile", "")
         if not profile_rel or not (ROOT / profile_rel).is_file():
@@ -207,10 +256,10 @@ def check_matrix_and_tooth() -> list[str]:
                 "all SDK adaptation belongs in unified sources and TargetProfile"
             )
 
-        if target.get("tier") == "active":
+        if target.get("tier") == "active" and packaging == "levilamina":
             label = target.get("tooth_label", "")
-            if "." in label:
-                errors.append(f"[matrix] tooth_label '{label}' for '{tid}' must not contain dots")
+            if not label or "." in label:
+                errors.append(f"[matrix] tooth_label '{label}' for '{tid}' must be non-empty and contain no dots")
             active_by_label[label] = target
 
     if not default_found:
@@ -568,6 +617,80 @@ def check_no_raw_signatures() -> list[str]:
     return errors
 
 
+def check_android_cmake_sync() -> list[str]:
+    errors: list[str] = []
+
+    xmake_core, xmake_errs = parse_lua_file_list("playback_core_files", "android-cmake-sync")
+    cmake_core, cmake_errs = parse_cmake_core_sources()
+    errors.extend(xmake_errs)
+    errors.extend(cmake_errs)
+
+    if not xmake_errs and not cmake_errs:
+        if len(xmake_core) != len(set(xmake_core)):
+            errors.append("[android-cmake-sync] duplicate entries in xmake.lua playback_core_files")
+        if len(cmake_core) != len(set(cmake_core)):
+            errors.append("[android-cmake-sync] duplicate entries in android/CMakeLists.txt PLAYBACK_CORE_SOURCES")
+
+        xmake_set = set(xmake_core)
+        cmake_set = set(cmake_core)
+        for missing in sorted(xmake_set - cmake_set):
+            errors.append(
+                f"[android-cmake-sync] xmake.lua playback_core_files entry missing from "
+                f"android/CMakeLists.txt PLAYBACK_CORE_SOURCES: '{missing}'"
+            )
+        for extra in sorted(cmake_set - xmake_set):
+            errors.append(
+                f"[android-cmake-sync] android/CMakeLists.txt PLAYBACK_CORE_SOURCES entry missing from "
+                f"xmake.lua playback_core_files: '{extra}'"
+            )
+
+    manifest_path = ROOT / "android" / "manifest.json"
+    matrix_path = ROOT / "targets" / "matrix.json"
+    if not manifest_path.is_file():
+        errors.append("[android-cmake-sync] android/manifest.json is missing")
+    elif matrix_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+        manifest_ver = manifest.get("version")
+        matrix_ver = matrix.get("version")
+        if not isinstance(manifest_ver, str) or not manifest_ver:
+            errors.append("[android-cmake-sync] android/manifest.json missing valid 'version'")
+        elif manifest_ver != matrix_ver:
+            errors.append(
+                f"[android-cmake-sync] android/manifest.json version '{manifest_ver}' "
+                f"does not match targets/matrix.json '{matrix_ver}'"
+            )
+
+    return errors
+
+
+def check_no_platform_macros_in_shared() -> list[str]:
+    errors: list[str] = []
+    shared_dirs = (
+        "src/playback/core",
+        "src/playback/ports",
+        "src/playback/profiles",
+        "src/playback/state",
+        "src/playback/keyframe",
+    )
+    for rel_dir in shared_dirs:
+        base = ROOT / rel_dir
+        if not base.exists():
+            continue
+        for file_path in sorted(base.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(cleaned.splitlines(), 1):
+                if FORBIDDEN_SHARED_PLATFORM_MACRO.search(line):
+                    errors.append(
+                        f"[shared-platform-macro] {rel}:{lineno}: platform macro forbidden in shared layer: "
+                        f"{line.strip()}"
+                    )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
@@ -584,6 +707,8 @@ def main() -> int:
     errors.extend(check_exporting_isolation())
     errors.extend(check_platform_isolation())
     errors.extend(check_windows_only_files())
+    errors.extend(check_no_platform_macros_in_shared())
+    errors.extend(check_android_cmake_sync())
     errors.extend(check_matrix_and_tooth())
     errors.extend(check_static_symbols())
 

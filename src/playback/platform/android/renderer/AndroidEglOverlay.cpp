@@ -6,14 +6,10 @@
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
-#include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/ReplayEditor.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/screen/RecordDialogs.h"
-#include "playback/screen/select_replay/SelectReplayScreen.h"
-#include "playback/state/EditorContext.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
 #include "imgui.h"
@@ -39,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -131,6 +128,15 @@ void flipRowsVerticalInPlace(uint8_t* rgba, int width, int height) {
     );
 }
 
+[[nodiscard]] bool isNotoCjkTtc(std::filesystem::path const& path) {
+    auto const ext = playback::core::util::pathToUtf8(path.extension());
+    if (ext != ".ttc" && ext != ".TTC") {
+        return false;
+    }
+    auto const filename = playback::core::util::pathToUtf8(path.filename());
+    return filename.find("Noto") != std::string::npos && filename.find("CJK") != std::string::npos;
+}
+
 void loadReplayUIFonts() {
     auto& io    = ImGui::GetIO();
     auto  fonts = playback::ports::platformHost().uiFontPaths();
@@ -161,28 +167,39 @@ void loadReplayUIFonts() {
         auto const pathUtf8 = playback::core::util::pathToUtf8(candidate);
         if (pathUtf8.empty() || pathUtf8 == loadedPath) continue;
 
-        if (!font) {
-            font = io.Fonts->AddFontFromFileTTF(
+        // Index 2 in Android's Noto CJK .ttc collections is zh-Hans (index 0 is Japanese).
+        int const preferredFontNo = isNotoCjkTtc(candidate) ? 2 : 0;
+        auto      tryAddCjk       = [&](bool merge, int fontNo) -> ImFont* {
+            ImFontConfig cjkCfg;
+            cjkCfg.MergeMode = merge;
+            cjkCfg.FontNo    = fontNo;
+            return io.Fonts->AddFontFromFileTTF(
                 pathUtf8.c_str(),
                 editor::ui::kBaseFontSize,
-                nullptr,
+                &cjkCfg,
                 io.Fonts->GetGlyphRangesChineseSimplifiedCommon()
             );
+        };
+
+        if (!font) {
+            font = tryAddCjk(false, preferredFontNo);
+            if (!font && preferredFontNo != 0) {
+                font = tryAddCjk(false, 0);
+            }
             if (font) {
                 loadedPath = pathUtf8;
                 mergedCjk  = true;
                 break;
             }
         } else {
-            ImFontConfig cjkCfg;
-            cjkCfg.MergeMode = true;
-            if (io.Fonts->AddFontFromFileTTF(
-                    pathUtf8.c_str(),
-                    editor::ui::kBaseFontSize,
-                    &cjkCfg,
-                    io.Fonts->GetGlyphRangesChineseSimplifiedCommon()
-                )) {
-                ports::logInfo("Merged Android CJK fallback font from {}", pathUtf8);
+            int     loadedFontNo = preferredFontNo;
+            ImFont* added        = tryAddCjk(true, preferredFontNo);
+            if (!added && preferredFontNo != 0) {
+                loadedFontNo = 0;
+                added        = tryAddCjk(true, 0);
+            }
+            if (added) {
+                ports::logInfo("Merged Android CJK fallback font from {} (FontNo={})", pathUtf8, loadedFontNo);
                 mergedCjk = true;
                 break;
             }
@@ -256,6 +273,22 @@ void AndroidEglOverlay::setFrameRenderCallback(FrameRenderCallback cb) {
     mFrameRenderCallback = std::move(cb);
 }
 
+void AndroidEglOverlay::setSafeAreaInsets(float left, float top, float right, float bottom) noexcept {
+    auto const sanitize = [](float v) noexcept { return (std::isfinite(v) && v > 0.0f) ? v : 0.0f; };
+    std::lock_guard lock(mSafeAreaMutex);
+    mSafeAreaInsets = core::ui::SafeAreaInsets{
+        sanitize(left),
+        sanitize(top),
+        sanitize(right),
+        sanitize(bottom),
+    };
+}
+
+core::ui::SafeAreaInsets AndroidEglOverlay::safeAreaInsets() const noexcept {
+    std::lock_guard lock(mSafeAreaMutex);
+    return mSafeAreaInsets;
+}
+
 bool AndroidEglOverlay::installHook() {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (mHooked.load(std::memory_order_acquire) && mHookOwner->eglHook.installed()) {
@@ -310,9 +343,51 @@ void AndroidEglOverlay::uninstallHook() {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     mHookOwner->eglHook.reset();
 #endif
-    (void)waitForActiveDetours(2000);
+    bool const drained = waitForActiveDetours(2000);
     mOrigEglSwapBuffers.store(nullptr, std::memory_order_release);
     mThumbnailLoader.stop();
+    if (drained) {
+        shutdownImGui();
+    } else {
+        ports::logWarn("AndroidEglOverlay: active EGL detours did not drain before uninstall; skipping ImGui teardown");
+    }
+}
+
+void AndroidEglOverlay::shutdownImGui() {
+#if defined(__ANDROID__)
+    EGLContext const currentCtx   = ::eglGetCurrentContext();
+    bool const       onBoundGlCtx = (mBoundEglContext != EGL_NO_CONTEXT && currentCtx == mBoundEglContext);
+#else
+    bool const onBoundGlCtx = false;
+#endif
+
+    clearThumbnailTextures(onBoundGlCtx);
+    mThumbnailLoader.reset();
+
+    if (mImguiContext) {
+        ImGui::SetCurrentContext(mImguiContext);
+        if (onBoundGlCtx) {
+            if (mImguiInitialized && ImGui::GetIO().BackendRendererUserData != nullptr) {
+                ImGui_ImplOpenGL3_Shutdown();
+            }
+            ImGui::DestroyContext(mImguiContext);
+        } else {
+            // Off-thread teardown (e.g. during disable()): skip raw GL delete calls on the wrong thread.
+            auto& io                   = ImGui::GetIO();
+            io.BackendRendererUserData = nullptr;
+            io.BackendRendererName     = nullptr;
+            ImGui::DestroyContext(mImguiContext);
+        }
+        mImguiContext = nullptr;
+    }
+
+    mImguiInitialized = false;
+#if defined(__ANDROID__)
+    mBoundEglContext = EGL_NO_CONTEXT;
+#else
+    mBoundEglContext = nullptr;
+#endif
+    mSoftKeyboardShown = false;
 }
 
 bool AndroidEglOverlay::isHooked() const noexcept { return mHooked.load(std::memory_order_acquire); }
@@ -444,7 +519,7 @@ bool AndroidEglOverlay::saveReplayThumbnail(std::filesystem::path const& output)
 
 void* AndroidEglOverlay::acquireReplayThumbnailTexture(std::filesystem::path const& path) {
 #if defined(__ANDROID__)
-    if (!mGlBackendInitialized || !mBoundContext || ::eglGetCurrentContext() != mBoundContext) {
+    if (!mImguiInitialized || mBoundEglContext == EGL_NO_CONTEXT || ::eglGetCurrentContext() != mBoundEglContext) {
         return nullptr;
     }
 
@@ -605,18 +680,22 @@ void AndroidEglOverlay::ensureImGuiInitialized() {
     }
 
 #if defined(__ANDROID__)
-    void* currentCtx = ::eglGetCurrentContext();
-    if (mBoundContext != currentCtx) {
+    EGLContext const currentCtx = ::eglGetCurrentContext();
+    if (currentCtx == EGL_NO_CONTEXT) {
+        return;
+    }
+    if (!mImguiInitialized || mBoundEglContext != currentCtx) {
         clearThumbnailTextures(false);
-        if (mGlBackendInitialized) {
+        mThumbnailLoader.reset();
+        if (mImguiInitialized && ImGui::GetIO().BackendRendererUserData != nullptr) {
             ImGui_ImplOpenGL3_Shutdown();
-            mGlBackendInitialized = false;
         }
-        if (currentCtx != EGL_NO_CONTEXT && ImGui_ImplOpenGL3_Init("#version 300 es")) {
-            mGlBackendInitialized = true;
-            mBoundContext         = currentCtx;
+        mImguiInitialized = false;
+        if (ImGui_ImplOpenGL3_Init("#version 300 es")) {
+            mImguiInitialized = true;
+            mBoundEglContext  = currentCtx;
         } else {
-            mBoundContext = nullptr;
+            mBoundEglContext = EGL_NO_CONTEXT;
         }
     }
 #endif
@@ -624,19 +703,17 @@ void AndroidEglOverlay::ensureImGuiInitialized() {
 
 void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
 #if defined(__ANDROID__)
-    FrameRenderCallback   cb;
-    state::EditorContext* editorCtx = nullptr;
+    FrameRenderCallback cb;
     {
         std::lock_guard lock(mCallbackMutex);
-        cb        = mFrameRenderCallback;
-        editorCtx = mEditorContext;
+        cb = mFrameRenderCallback;
     }
-    if (!cb && !editorCtx) {
+    if (!cb) {
         return;
     }
 
     ensureImGuiInitialized();
-    if (!mGlBackendInitialized) {
+    if (!mImguiInitialized) {
         return;
     }
 
@@ -652,7 +729,7 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     dm.userScale         = uiScale;
     dm.activeInput       = ports::InputMode::Touch;
     dm.preference        = editor::ui::currentLayoutPreference();
-    dm.safeArea          = {0.0f, 0.0f, 0.0f, 0.0f};
+    dm.safeArea          = safeAreaInsets();
     auto const tokens    = core::ui::buildUiTokens(dm, uiScale);
     editor::ui::setCurrentDisplayMetrics(dm);
     editor::ui::setCurrentUiTokens(tokens);
@@ -678,25 +755,7 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
 
-    if (cb) {
-        cb(width, height, dpiScale);
-    } else if (editorCtx) {
-        auto const state        = editorCtx->snapshot();
-        bool const browserOpen  = state.browser.visible;
-        bool const editorOpen   = state.editorVisible;
-        bool const recordDialog = playback::screen::isRecordDialogVisible();
-        bool const uiActive     = browserOpen || editorOpen || recordDialog;
-        editor::input::setUiVisible(uiActive);
-        AndroidInputBridge::instance().setOverlayConsumeAll(uiActive);
-
-        auto submit = [editorCtx](state::EditorAction action) { editorCtx->submit(std::move(action)); };
-        if (browserOpen) {
-            screen::select_replay::SelectReplayScreen::getInstance().draw(state.browser, submit);
-        } else if (editorOpen) {
-            editor::ui::ReplayEditor::getInstance().draw(state, submit);
-        }
-        playback::screen::drawRecordDialogs();
-    }
+    cb(width, height, dpiScale);
 
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     if (io.WantTextInput != mSoftKeyboardShown) {
@@ -756,6 +815,28 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
 
     EGLContext currentCtx = ::eglGetCurrentContext();
     if (currentCtx != EGL_NO_CONTEXT && w > 0 && h > 0) {
+        if (mImguiInitialized && currentCtx != mBoundEglContext) {
+            ports::logInfo("AndroidEglOverlay: EGLContext changed; reinitializing ImGui OpenGL3 backend");
+            clearThumbnailTextures(false);
+            mThumbnailLoader.reset();
+            if (mImguiContext) {
+                ImGui::SetCurrentContext(mImguiContext);
+                if (ImGui::GetIO().BackendRendererUserData != nullptr) {
+                    ImGui_ImplOpenGL3_Shutdown();
+                }
+                if (ImGui_ImplOpenGL3_Init("#version 300 es")) {
+                    mBoundEglContext  = currentCtx;
+                    mImguiInitialized = true;
+                } else {
+                    mBoundEglContext  = EGL_NO_CONTEXT;
+                    mImguiInitialized = false;
+                }
+            } else {
+                mBoundEglContext  = EGL_NO_CONTEXT;
+                mImguiInitialized = false;
+            }
+        }
+
         servicePendingThumbnail(w, h);
         serviceCaptureRequest(w, h, true);
         renderImGuiFrame(w, h);

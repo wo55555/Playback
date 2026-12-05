@@ -11,34 +11,56 @@ endif()
 
 set(PLAYBACK_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 
-set(PLAYBACK_OFFLINE_DEPS_DIR "E:/LeviInstances/work/bedd-android/build-mod/_deps" CACHE PATH
-    "Directory containing cached Android FetchContent source dependencies")
-set(PLAYBACK_IMGUI_DIR "E:/build/pb-android-deps/imgui" CACHE PATH
+set(PLAYBACK_OFFLINE_DEPS_DIR "$ENV{PLAYBACK_OFFLINE_DEPS_DIR}" CACHE PATH
+    "Optional directory containing cached Android FetchContent source dependencies")
+set(PLAYBACK_IMGUI_DIR "$ENV{PLAYBACK_IMGUI_DIR}" CACHE PATH
     "Path to Dear ImGui source directory")
-set(PLAYBACK_GLM_INCLUDE_DIR
-    "C:/Users/32204/AppData/Local/.xmake/packages/g/glm/1.0.1/0837f5285eec477891add461f07f461c/include"
-    CACHE PATH "Path to GLM include directory")
-set(PLAYBACK_STB_INCLUDE_DIR
-    "C:/Users/32204/AppData/Local/.xmake/packages/s/stb/2025.03.14/5add428b704648039c039d4d74bed865/include"
-    CACHE PATH "Path to stb include directory")
+set(PLAYBACK_GLM_INCLUDE_DIR "$ENV{PLAYBACK_GLM_INCLUDE_DIR}" CACHE PATH
+    "Path to GLM include directory")
+set(PLAYBACK_STB_INCLUDE_DIR "$ENV{PLAYBACK_STB_INCLUDE_DIR}" CACHE PATH
+    "Path to stb include directory")
 
-if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/nlohmann_json-src")
-    set(FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON "${PLAYBACK_OFFLINE_DEPS_DIR}/nlohmann_json-src" CACHE PATH "" FORCE)
-endif()
-if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/boost_pfr-src")
-    set(FETCHCONTENT_SOURCE_DIR_BOOST_PFR "${PLAYBACK_OFFLINE_DEPS_DIR}/boost_pfr-src" CACHE PATH "" FORCE)
-endif()
-if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/magic_enum-src")
-    set(FETCHCONTENT_SOURCE_DIR_MAGIC_ENUM "${PLAYBACK_OFFLINE_DEPS_DIR}/magic_enum-src" CACHE PATH "" FORCE)
-endif()
-if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/fmt-src")
-    set(FETCHCONTENT_SOURCE_DIR_FMT "${PLAYBACK_OFFLINE_DEPS_DIR}/fmt-src" CACHE PATH "" FORCE)
-endif()
-if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/lunasvg-src")
-    set(FETCHCONTENT_SOURCE_DIR_LUNASVG "${PLAYBACK_OFFLINE_DEPS_DIR}/lunasvg-src" CACHE PATH "" FORCE)
-endif()
-if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/preloader-android")
-    set(FETCHCONTENT_SOURCE_DIR_PRELOADER_ANDROID "${PLAYBACK_OFFLINE_DEPS_DIR}/preloader-android" CACHE PATH "" FORCE)
+foreach(_pb_env_var IN ITEMS
+    PLAYBACK_OFFLINE_DEPS_DIR
+    PLAYBACK_IMGUI_DIR
+    PLAYBACK_GLM_INCLUDE_DIR
+    PLAYBACK_STB_INCLUDE_DIR
+)
+    if(NOT ${_pb_env_var} AND DEFINED ENV{${_pb_env_var}} AND NOT "$ENV{${_pb_env_var}}" STREQUAL "")
+        set(${_pb_env_var} "$ENV{${_pb_env_var}}" CACHE PATH "" FORCE)
+    endif()
+endforeach()
+
+foreach(_pb_dep_var IN ITEMS PLAYBACK_IMGUI_DIR PLAYBACK_GLM_INCLUDE_DIR PLAYBACK_STB_INCLUDE_DIR)
+    if(NOT ${_pb_dep_var})
+        message(FATAL_ERROR
+            "${_pb_dep_var} is not set. Pass -D${_pb_dep_var}=<path> or set environment variable ${_pb_dep_var}.")
+    endif()
+    if(NOT EXISTS "${${_pb_dep_var}}")
+        message(FATAL_ERROR
+            "${_pb_dep_var} does not exist: '${${_pb_dep_var}}'. Pass -D${_pb_dep_var}=<path> or set environment variable ${_pb_dep_var}.")
+    endif()
+endforeach()
+
+if(PLAYBACK_OFFLINE_DEPS_DIR)
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/nlohmann_json-src")
+        set(FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON "${PLAYBACK_OFFLINE_DEPS_DIR}/nlohmann_json-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/boost_pfr-src")
+        set(FETCHCONTENT_SOURCE_DIR_BOOST_PFR "${PLAYBACK_OFFLINE_DEPS_DIR}/boost_pfr-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/magic_enum-src")
+        set(FETCHCONTENT_SOURCE_DIR_MAGIC_ENUM "${PLAYBACK_OFFLINE_DEPS_DIR}/magic_enum-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/fmt-src")
+        set(FETCHCONTENT_SOURCE_DIR_FMT "${PLAYBACK_OFFLINE_DEPS_DIR}/fmt-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/lunasvg-src")
+        set(FETCHCONTENT_SOURCE_DIR_LUNASVG "${PLAYBACK_OFFLINE_DEPS_DIR}/lunasvg-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/preloader-android")
+        set(FETCHCONTENT_SOURCE_DIR_PRELOADER_ANDROID "${PLAYBACK_OFFLINE_DEPS_DIR}/preloader-android" CACHE PATH "" FORCE)
+    endif()
 endif()
 
 include(FetchContent)
@@ -232,10 +254,19 @@ target_link_options(playback_android PRIVATE
     -Wl,--exclude-libs,ALL
 )
 
-# Stage mod_stage/Playback/ and package playback-android-0.4.3-arm64-v8a.levipack
+# Read mod version from android/manifest.json and package playback-android-<version>-arm64-v8a.levipack
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/manifest.json")
+file(READ "${CMAKE_CURRENT_LIST_DIR}/manifest.json" PLAYBACK_ANDROID_MANIFEST_JSON)
+string(JSON PLAYBACK_MOD_VERSION ERROR_VARIABLE PLAYBACK_MANIFEST_JSON_ERR
+    GET "${PLAYBACK_ANDROID_MANIFEST_JSON}" "version")
+if(PLAYBACK_MANIFEST_JSON_ERR OR NOT PLAYBACK_MOD_VERSION)
+    message(FATAL_ERROR
+        "Failed to read 'version' from ${CMAKE_CURRENT_LIST_DIR}/manifest.json: ${PLAYBACK_MANIFEST_JSON_ERR}")
+endif()
+
 set(PLAYBACK_STAGE_ROOT "${CMAKE_BINARY_DIR}/mod_stage")
 set(PLAYBACK_STAGE_DIR "${PLAYBACK_STAGE_ROOT}/Playback")
-set(PLAYBACK_LEVIPACK_OUTPUT "${CMAKE_BINARY_DIR}/playback-android-0.4.3-arm64-v8a.levipack")
+set(PLAYBACK_LEVIPACK_OUTPUT "${CMAKE_BINARY_DIR}/playback-android-${PLAYBACK_MOD_VERSION}-arm64-v8a.levipack")
 
 file(GLOB PLAYBACK_LANG_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/src/lang/*.json")
 
