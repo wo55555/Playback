@@ -905,8 +905,10 @@ void AndroidInputBridge::drainFrameToImGui(
         }
     }
 
-    if (mParkCursorNextFrame && mActivePointers.empty() && touches.empty() && mice.empty()) {
+    if (mParkCursorNextFrame && mActivePointers.empty() && !mPrimaryPointerId.has_value()
+        && touches.empty() && mice.empty()) {
         if (tracker.capabilities().primaryPointer == ports::PrimaryPointer::Touch) {
+            io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
             io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         }
         mParkCursorNextFrame = false;
@@ -962,6 +964,10 @@ void AndroidInputBridge::drainFrameToImGui(
             mActivePointers.clear();
             mGesture.onTouchCancel();
             if (mPrimaryPointerId.has_value()) {
+                io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+                if (ev.x != 0.0f || ev.y != 0.0f) {
+                    io.AddMousePosEvent(ev.x, ev.y);
+                }
                 io.AddMouseButtonEvent(0, false);
                 mPrimaryPointerId.reset();
             }

@@ -269,14 +269,15 @@ void testDisplayMetricsAndUiTokens() {
     using playback::ports::InputMode;
     using playback::ports::PrimaryPointer;
 
-    // Touch + no keyboard -> soft keyboard enabled, compact touch.
+    // Touch + no keyboard on compact phone (< 480dp height) -> soft keyboard & virtual joystick enabled, compact touch.
     {
         DisplayMetrics dm{};
         dm.framebufferWidth  = 800.0f;
-        dm.framebufferHeight = 480.0f;
+        dm.framebufferHeight = 450.0f;
         dm.dpiScale          = 1.0f;
         dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Touch, false, false});
         CHECK(dm.activeInput == InputMode::Touch);
+        CHECK(dm.resolveLayoutClass() == LayoutClass::Compact);
         CHECK(dm.resolveProfile() == LayoutProfile::CompactTouch);
 
         auto const tokens = buildUiTokens(dm);
@@ -285,17 +286,18 @@ void testDisplayMetricsAndUiTokens() {
         CHECK(tokens.autoSoftKeyboard);
         CHECK(!tokens.showCustomCursor);
         CHECK(!tokens.enableHoverTooltips);
-        CHECK(!tokens.showVirtualJoystick);
+        CHECK(tokens.showVirtualJoystick);
     }
 
-    // Touch + hardware keyboard on >= 900dp tablet -> still CompactTouch, autoSoftKeyboard disabled.
+    // Touch + hardware keyboard on 1280x800 tablet -> Expanded desktop shell with touch tokens, autoSoftKeyboard disabled.
     {
         DisplayMetrics dm{};
         dm.framebufferWidth  = 1280.0f;
         dm.framebufferHeight = 800.0f;
         dm.dpiScale          = 1.0f;
         dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Touch, true, false});
-        CHECK(dm.resolveProfile() == LayoutProfile::CompactTouch);
+        CHECK(dm.resolveLayoutClass() == LayoutClass::Expanded);
+        CHECK(dm.resolveProfile() == LayoutProfile::Desktop);
 
         auto const tokens = buildUiTokens(dm);
         CHECK(tokens.isTouch());
@@ -304,10 +306,10 @@ void testDisplayMetricsAndUiTokens() {
         CHECK(!tokens.autoSoftKeyboard);
         CHECK(!tokens.showCustomCursor);
         CHECK(!tokens.enableHoverTooltips);
-        CHECK(!tokens.showVirtualJoystick);
+        CHECK(tokens.showVirtualJoystick);
     }
 
-    // Mouse + >= 900dp -> Desktop, mouse cursor & hover tooltips enabled.
+    // Mouse + >= 960dp -> Desktop, mouse cursor & hover tooltips enabled.
     {
         DisplayMetrics dm{};
         dm.framebufferWidth  = 1280.0f;
@@ -315,6 +317,7 @@ void testDisplayMetricsAndUiTokens() {
         dm.dpiScale          = 1.0f;
         dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Mouse, true, false});
         CHECK(dm.activeInput == InputMode::MouseKeyboard);
+        CHECK(dm.resolveLayoutClass() == LayoutClass::Expanded);
         CHECK(dm.resolveProfile() == LayoutProfile::Desktop);
 
         auto const tokens = buildUiTokens(dm);
@@ -326,13 +329,33 @@ void testDisplayMetricsAndUiTokens() {
         CHECK(!tokens.showVirtualJoystick);
     }
 
-    // Mouse + < 900dp phone -> CompactTouch with mouse cursor & hover tooltips enabled.
+    // Mouse + 800x480 narrow window -> Medium Desktop shell with mouse cursor & hover tooltips enabled.
     {
         DisplayMetrics dm{};
         dm.framebufferWidth  = 800.0f;
         dm.framebufferHeight = 480.0f;
         dm.dpiScale          = 1.0f;
         dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Mouse, true, false});
+        CHECK(dm.resolveLayoutClass() == LayoutClass::Medium);
+        CHECK(dm.resolveProfile() == LayoutProfile::Desktop);
+
+        auto const tokens = buildUiTokens(dm);
+        CHECK(tokens.isMouse());
+        CHECK(!tokens.isTouch());
+        CHECK(tokens.showCustomCursor);
+        CHECK(tokens.enableHoverTooltips);
+        CHECK(!tokens.autoSoftKeyboard);
+        CHECK(!tokens.showVirtualJoystick);
+    }
+
+    // Mouse + tiny window (< 480dp height) -> CompactTouch with mouse cursor & hover tooltips enabled.
+    {
+        DisplayMetrics dm{};
+        dm.framebufferWidth  = 600.0f;
+        dm.framebufferHeight = 400.0f;
+        dm.dpiScale          = 1.0f;
+        dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Mouse, true, false});
+        CHECK(dm.resolveLayoutClass() == LayoutClass::Compact);
         CHECK(dm.resolveProfile() == LayoutProfile::CompactTouch);
 
         auto const tokens = buildUiTokens(dm);

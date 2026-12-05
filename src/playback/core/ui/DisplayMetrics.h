@@ -17,6 +17,22 @@ struct SafeAreaInsets {
 
 enum class LayoutProfile : uint8_t { Desktop, CompactTouch };
 
+enum class LayoutClass : uint8_t { Compact, Medium, Expanded, Studio };
+
+[[nodiscard]] constexpr std::string_view layoutClassName(LayoutClass layoutClass) noexcept {
+    switch (layoutClass) {
+    case LayoutClass::Compact:
+        return "compact";
+    case LayoutClass::Medium:
+        return "medium";
+    case LayoutClass::Studio:
+        return "studio";
+    case LayoutClass::Expanded:
+    default:
+        return "expanded";
+    }
+}
+
 enum class LayoutPreference : uint8_t { Auto, ForceDesktop, ForceCompactTouch };
 
 [[nodiscard]] constexpr std::string_view layoutPreferenceName(LayoutPreference pref) noexcept {
@@ -111,17 +127,29 @@ struct DisplayMetrics {
         return framebufferHeight / effectiveDpi();
     }
 
-    [[nodiscard]] constexpr LayoutProfile resolveProfile() const noexcept {
-        if (preference == LayoutPreference::ForceDesktop) {
-            return LayoutProfile::Desktop;
-        }
+    [[nodiscard]] constexpr LayoutClass resolveLayoutClass() const noexcept {
         if (preference == LayoutPreference::ForceCompactTouch) {
-            return LayoutProfile::CompactTouch;
+            return LayoutClass::Compact;
         }
-        auto const caps = effectiveInputCapabilities();
-        return (caps.primaryPointer == ports::PrimaryPointer::Mouse && logicalWidthDp() >= 900.0f)
-                 ? LayoutProfile::Desktop
-                 : LayoutProfile::CompactTouch;
+        float const w = logicalWidthDp();
+        float const h = logicalHeightDp();
+        if (preference == LayoutPreference::ForceDesktop) {
+            return (w >= 1440.0f && h >= 720.0f) ? LayoutClass::Studio : LayoutClass::Expanded;
+        }
+        if (h < 480.0f || w < 640.0f) {
+            return LayoutClass::Compact;
+        }
+        if (w < 960.0f) {
+            return LayoutClass::Medium;
+        }
+        if (w < 1440.0f || h < 720.0f) {
+            return LayoutClass::Expanded;
+        }
+        return LayoutClass::Studio;
+    }
+
+    [[nodiscard]] constexpr LayoutProfile resolveProfile() const noexcept {
+        return (resolveLayoutClass() == LayoutClass::Compact) ? LayoutProfile::CompactTouch : LayoutProfile::Desktop;
     }
 };
 

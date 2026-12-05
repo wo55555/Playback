@@ -28,6 +28,7 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
+#include <jni.h>
 #endif
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -85,6 +86,177 @@ void* resolveSymbol(char const* name, std::initializer_list<char const*> fallbac
         }
     }
     return nullptr;
+}
+
+struct JniLocalRef {
+    JNIEnv* env{nullptr};
+    jobject obj{nullptr};
+    JniLocalRef(JNIEnv* e, jobject o) noexcept : env(e), obj(o) {}
+    ~JniLocalRef() {
+        if (env && obj) {
+            env->DeleteLocalRef(obj);
+        }
+    }
+    JniLocalRef(JniLocalRef const&)            = delete;
+    JniLocalRef& operator=(JniLocalRef const&) = delete;
+};
+
+[[nodiscard]] float queryAndroidDisplayDensity() noexcept {
+    using GetCreatedJavaVMsFn = jint (*)(JavaVM**, jsize, jsize*);
+    auto getCreatedJavaVMs = reinterpret_cast<GetCreatedJavaVMsFn>(
+        resolveSymbol("JNI_GetCreatedJavaVMs", {"libnativehelper.so", "libart.so"})
+    );
+    if (!getCreatedJavaVMs) {
+        return 0.0f;
+    }
+
+    JavaVM* vmBuf[1]{};
+    jsize   vmCount = 0;
+    if (getCreatedJavaVMs(vmBuf, 1, &vmCount) != JNI_OK || vmCount <= 0 || !vmBuf[0]) {
+        return 0.0f;
+    }
+
+    JavaVM*    vm           = vmBuf[0];
+    JNIEnv*    env          = nullptr;
+    bool       attachedHere = false;
+    jint const envStatus    = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (envStatus == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+            return 0.0f;
+        }
+        attachedHere = true;
+    } else if (envStatus != JNI_OK || !env) {
+        return 0.0f;
+    }
+
+    struct DetachGuard {
+        JavaVM* vm{nullptr};
+        bool    attached{false};
+        ~DetachGuard() {
+            if (attached && vm) {
+                vm->DetachCurrentThread();
+            }
+        }
+    } detachGuard{vm, attachedHere};
+
+    auto clearException = [&]() noexcept {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return true;
+        }
+        return false;
+    };
+
+    if (clearException()) {
+        return 0.0f;
+    }
+
+    jobject resourcesObj = nullptr;
+
+    // Query Application/Context Resources.getDisplayMetrics().density via ActivityThread.
+    jclass activityThreadCls = env->FindClass("android/app/ActivityThread");
+    if (clearException()) {
+        if (activityThreadCls) env->DeleteLocalRef(activityThreadCls);
+        activityThreadCls = nullptr;
+    }
+    if (activityThreadCls) {
+        JniLocalRef atClsRef{env, activityThreadCls};
+        jmethodID const currentAppMid = env->GetStaticMethodID(
+            activityThreadCls,
+            "currentApplication",
+            "()Landroid/app/Application;"
+        );
+        if (!clearException() && currentAppMid) {
+            jobject appObj = env->CallStaticObjectMethod(activityThreadCls, currentAppMid);
+            if (clearException()) {
+                if (appObj) env->DeleteLocalRef(appObj);
+                appObj = nullptr;
+            }
+            if (appObj) {
+                JniLocalRef appRef{env, appObj};
+                jclass contextCls = env->FindClass("android/content/Context");
+                if (!clearException() && contextCls) {
+                    JniLocalRef ctxClsRef{env, contextCls};
+                    jmethodID const getResourcesMid = env->GetMethodID(
+                        contextCls,
+                        "getResources",
+                        "()Landroid/content/res/Resources;"
+                    );
+                    if (!clearException() && getResourcesMid) {
+                        resourcesObj = env->CallObjectMethod(appObj, getResourcesMid);
+                        if (clearException()) {
+                            if (resourcesObj) env->DeleteLocalRef(resourcesObj);
+                            resourcesObj = nullptr;
+                        }
+                    }
+                } else if (contextCls) {
+                    env->DeleteLocalRef(contextCls);
+                }
+            }
+        }
+    }
+
+    jclass resourcesCls = env->FindClass("android/content/res/Resources");
+    if (clearException() || !resourcesCls) {
+        if (resourcesCls) env->DeleteLocalRef(resourcesCls);
+        if (resourcesObj) env->DeleteLocalRef(resourcesObj);
+        return 0.0f;
+    }
+    JniLocalRef resClsRef{env, resourcesCls};
+
+    if (!resourcesObj) {
+        jmethodID const getSystemMid = env->GetStaticMethodID(
+            resourcesCls,
+            "getSystem",
+            "()Landroid/content/res/Resources;"
+        );
+        if (!clearException() && getSystemMid) {
+            resourcesObj = env->CallStaticObjectMethod(resourcesCls, getSystemMid);
+            if (clearException()) {
+                if (resourcesObj) env->DeleteLocalRef(resourcesObj);
+                resourcesObj = nullptr;
+            }
+        }
+    }
+    if (!resourcesObj) {
+        return 0.0f;
+    }
+    JniLocalRef resObjRef{env, resourcesObj};
+
+    jmethodID const getMetricsMid = env->GetMethodID(
+        resourcesCls,
+        "getDisplayMetrics",
+        "()Landroid/util/DisplayMetrics;"
+    );
+    if (clearException() || !getMetricsMid) {
+        return 0.0f;
+    }
+
+    jobject metricsObj = env->CallObjectMethod(resourcesObj, getMetricsMid);
+    if (clearException() || !metricsObj) {
+        if (metricsObj) env->DeleteLocalRef(metricsObj);
+        return 0.0f;
+    }
+    JniLocalRef metricsObjRef{env, metricsObj};
+
+    jclass metricsCls = env->FindClass("android/util/DisplayMetrics");
+    if (clearException() || !metricsCls) {
+        if (metricsCls) env->DeleteLocalRef(metricsCls);
+        return 0.0f;
+    }
+    JniLocalRef metricsClsRef{env, metricsCls};
+
+    jfieldID const densityFid = env->GetFieldID(metricsCls, "density", "F");
+    if (clearException() || !densityFid) {
+        return 0.0f;
+    }
+
+    jfloat const density = env->GetFloatField(metricsObj, densityFid);
+    if (clearException()) {
+        return 0.0f;
+    }
+
+    return (std::isfinite(density) && density > 0.0f) ? static_cast<float>(density) : 0.0f;
 }
 #endif
 
@@ -410,7 +582,16 @@ void AndroidEglOverlay::shutdownImGui() {
 #else
     mBoundEglContext = nullptr;
 #endif
-    mSoftKeyboardShown = false;
+    mSoftKeyboardShown     = false;
+    mHasBaseStyle          = false;
+    mHasAppliedStyleScale  = false;
+    mLastStyledDpiScale    = 0.0f;
+    mLastStyledUiScale     = 0.0f;
+    mLastStyledIsTouch     = true;
+    mCachedNativeDensity   = 0.0f;
+    mCachedDensityWidth    = 0;
+    mCachedDensityHeight   = 0;
+    mDensityRetryCountdown = 0;
 }
 
 bool AndroidEglOverlay::isHooked() const noexcept { return mHooked.load(std::memory_order_acquire); }
@@ -724,6 +905,9 @@ void AndroidEglOverlay::ensureImGuiInitialized() {
 
         loadReplayUIFonts();
         editor::ui::theme::apply();
+        mBaseStyle            = ImGui::GetStyle();
+        mHasBaseStyle         = true;
+        mHasAppliedStyleScale = false;
         editor::ui::ReplayEditor::getInstance().initialize();
         mLastFrameTime = std::chrono::steady_clock::now();
     } else {
@@ -752,6 +936,38 @@ void AndroidEglOverlay::ensureImGuiInitialized() {
 #endif
 }
 
+float AndroidEglOverlay::resolveDisplayDensity(int width, int height) noexcept {
+#if defined(__ANDROID__)
+    bool const dimensionsChanged = (width != mCachedDensityWidth || height != mCachedDensityHeight);
+    if (dimensionsChanged || (mCachedNativeDensity <= 0.0f && (mDensityRetryCountdown-- <= 0))) {
+        float const prevDensity = mCachedNativeDensity;
+        float const queried     = queryAndroidDisplayDensity();
+        mCachedDensityWidth     = width;
+        mCachedDensityHeight    = height;
+        if (queried > 0.0f) {
+            mCachedNativeDensity   = queried;
+            mDensityRetryCountdown = 0;
+            if (std::abs(prevDensity - queried) > 0.001f) {
+                ports::logInfo(
+                    "AndroidEglOverlay: resolved display density {:.2f} for {}x{}",
+                    queried,
+                    width,
+                    height
+                );
+            }
+        } else {
+            mCachedNativeDensity   = 0.0f;
+            mDensityRetryCountdown = 60;
+        }
+    }
+    return mCachedNativeDensity;
+#else
+    (void)width;
+    (void)height;
+    return 0.0f;
+#endif
+}
+
 void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
 #if defined(__ANDROID__)
     FrameRenderCallback cb;
@@ -768,10 +984,34 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
         return;
     }
 
-    float const w        = static_cast<float>(width);
-    float const h        = static_cast<float>(height);
-    float const dpiScale = std::clamp(std::min(w / 960.0f, h / 540.0f), 1.0f, 2.25f);
-    float const uiScale  = editor::ui::calculateReplayUIScale(editor::ui::currentUiScaleTier(), h);
+    float const w             = static_cast<float>(width);
+    float const h             = static_cast<float>(height);
+    float const nativeDensity = resolveDisplayDensity(width, height);
+    float const rawDpiScale   = (nativeDensity > 0.0f)
+                                  ? nativeDensity
+                                  : std::clamp(std::min(w / 800.0f, h / 380.0f), 1.0f, 3.5f);
+    float const dpiScale      = std::clamp(rawDpiScale, 1.0f, 4.5f);
+
+    float tierFactor = 1.0f;
+    switch (editor::ui::currentUiScaleTier()) {
+    case editor::ui::UiScaleTier::Small:
+        tierFactor = 0.85f;
+        break;
+    case editor::ui::UiScaleTier::Medium:
+        tierFactor = 1.0f;
+        break;
+    case editor::ui::UiScaleTier::Large:
+        tierFactor = 1.15f;
+        break;
+    case editor::ui::UiScaleTier::Huge:
+        tierFactor = 1.30f;
+        break;
+    case editor::ui::UiScaleTier::Auto:
+    default:
+        tierFactor = 1.0f;
+        break;
+    }
+    float const uiScale = std::clamp(dpiScale * tierFactor, 0.85f, 5.5f);
 
     auto& io                   = ImGui::GetIO();
     io.DisplaySize             = ImVec2(w, h);
@@ -781,10 +1021,6 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     float const dt = std::chrono::duration<float>(now - mLastFrameTime).count();
     mLastFrameTime = now;
     io.DeltaTime   = std::clamp(dt, 1.0f / 240.0f, 0.25f);
-
-    auto& style         = ImGui::GetStyle();
-    style.FontSizeBase  = editor::ui::kBaseFontSize;
-    style.FontScaleMain = uiScale;
 
     AndroidInputBridge::instance().drainFrameToImGui(io, w, h, dpiScale, monotonicNowMs());
 
@@ -800,6 +1036,34 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     editor::ui::setCurrentDisplayMetrics(dm);
     editor::ui::setCurrentUiTokens(tokens);
     editor::ui::metrics::setActiveTokens(tokens);
+
+    bool const isTouch = tokens.isTouch();
+    if (isTouch) {
+        io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
+    } else {
+        io.ConfigFlags &= ~ImGuiConfigFlags_IsTouchScreen;
+    }
+
+    auto& style = ImGui::GetStyle();
+    if (!mHasBaseStyle) {
+        mBaseStyle    = style;
+        mHasBaseStyle = true;
+    }
+    bool const styleNeedsUpdate = !mHasAppliedStyleScale
+                               || std::abs(mLastStyledDpiScale - dpiScale) > 0.001f
+                               || std::abs(mLastStyledUiScale - uiScale) > 0.001f
+                               || mLastStyledIsTouch != isTouch;
+    if (styleNeedsUpdate) {
+        style = mBaseStyle;
+        style.ScaleAllSizes(uiScale);
+        style.TouchExtraPadding = isTouch ? ImVec2(6.0f * dpiScale, 6.0f * dpiScale) : ImVec2(0.0f, 0.0f);
+        mLastStyledDpiScale     = dpiScale;
+        mLastStyledUiScale      = uiScale;
+        mLastStyledIsTouch      = isTouch;
+        mHasAppliedStyleScale   = true;
+    }
+    style.FontSizeBase  = editor::ui::kBaseFontSize;
+    style.FontScaleMain = uiScale;
 
     mThumbnailUploadsThisFrame = 0;
     mThumbnailLoader.beginFrame();

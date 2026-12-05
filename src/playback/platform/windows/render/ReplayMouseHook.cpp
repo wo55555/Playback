@@ -121,7 +121,7 @@ float queryWindowDpiScale(HWND window) noexcept {
     if (!window) return 1.0f;
     UINT const dpi = GetDpiForWindow(window);
     if (dpi == 0) return 1.0f;
-    return std::clamp(static_cast<float>(dpi) / 96.0f, 0.5f, 4.0f);
+    return std::clamp(static_cast<float>(dpi) / 96.0f, 1.0f, 4.0f);
 }
 
 void resetTouchAndKeyboardState() {
@@ -810,7 +810,7 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
         gFocusKnown.store(true, std::memory_order_release);
     }
 
-    HWND const  dpiWindow = focused ? foreground : gCursorWindow.load(std::memory_order_acquire);
+    HWND const  dpiWindow = (focused && foreground) ? foreground : gCursorWindow.load(std::memory_order_acquire);
     float const dpiScale  = queryWindowDpiScale(dpiWindow);
     gWindowDpiScale.store(dpiScale, std::memory_order_release);
 
@@ -835,6 +835,13 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
     ui::setCurrentUiTokens(tokens);
     ui::metrics::setActiveTokens(tokens);
 
+    if (tokens.isTouch()) {
+        io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
+    } else {
+        io.ConfigFlags &= ~ImGuiConfigFlags_IsTouchScreen;
+    }
+    ImGui::GetStyle().TouchExtraPadding =
+        tokens.isTouch() ? ImVec2(6.0f * dm.effectiveDpi(), 6.0f * dm.effectiveDpi()) : ImVec2(0.0f, 0.0f);
     io.AddMouseSourceEvent(tokens.isTouch() ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
 
     if (focused) {

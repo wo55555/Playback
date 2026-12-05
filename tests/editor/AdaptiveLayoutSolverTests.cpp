@@ -1,0 +1,582 @@
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
+#include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/ui/EditorCommandSpec.h"
+#include "playback/core/ui/TouchDisambiguator.h"
+#include "playback/core/ui/UiTokens.h"
+
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+
+namespace {
+
+using namespace playback::core::ui;
+
+int gFailureCount = 0;
+
+void check(bool condition, char const* expr, int line) {
+    if (condition) {
+        return;
+    }
+    std::cerr << "FAIL AdaptiveLayoutSolverTests line " << line << ": " << expr << '\n';
+    ++gFailureCount;
+}
+
+bool near(float a, float b, float eps = 1e-2f) { return std::fabs(a - b) <= eps; }
+
+#define CHECK(cond) check((cond), #cond, __LINE__)
+
+DisplayMetrics makeMetrics(
+    float                         width,
+    float                         height,
+    float                         dpiScale   = 1.0f,
+    playback::ports::InputMode    inputMode  = playback::ports::InputMode::MouseKeyboard,
+    LayoutPreference              preference = LayoutPreference::Auto,
+    SafeAreaInsets                safeArea   = {}
+) {
+    DisplayMetrics dm{};
+    dm.framebufferWidth  = width;
+    dm.framebufferHeight = height;
+    dm.dpiScale          = dpiScale;
+    dm.activeInput       = inputMode;
+    dm.preference        = preference;
+    dm.safeArea          = safeArea;
+    return dm;
+}
+
+void testLayoutClassAndProfileResolution() {
+    CHECK(layoutClassName(LayoutClass::Compact) == "compact");
+    CHECK(layoutClassName(LayoutClass::Medium) == "medium");
+    CHECK(layoutClassName(LayoutClass::Expanded) == "expanded");
+    CHECK(layoutClassName(LayoutClass::Studio) == "studio");
+
+    // Landscape phones (height < 480dp) -> Compact / CompactTouch.
+    auto const phoneHiDpi = makeMetrics(2780.0f, 1264.0f, 3.5f, playback::ports::InputMode::Touch);
+    CHECK(phoneHiDpi.resolveLayoutClass() == LayoutClass::Compact);
+    CHECK(phoneHiDpi.resolveProfile() == LayoutProfile::CompactTouch);
+
+    auto const phone720p = makeMetrics(1280.0f, 720.0f, 2.0f, playback::ports::InputMode::Touch);
+    CHECK(phone720p.resolveLayoutClass() == LayoutClass::Compact);
+    CHECK(phone720p.resolveProfile() == LayoutProfile::CompactTouch);
+
+    // Narrow PC windows (w < 640dp or h < 480dp) -> Compact / CompactTouch.
+    CHECK(makeMetrics(639.0f, 600.0f).resolveLayoutClass() == LayoutClass::Compact);
+    CHECK(makeMetrics(800.0f, 479.0f).resolveLayoutClass() == LayoutClass::Compact);
+
+    // Medium narrow desktop windows & tablets (640 <= w < 960, h >= 480) -> Medium / Desktop.
+    auto const mediumWin = makeMetrics(920.0f, 640.0f);
+    CHECK(mediumWin.resolveLayoutClass() == LayoutClass::Medium);
+    CHECK(mediumWin.resolveProfile() == LayoutProfile::Desktop);
+
+    auto const smallMedium = makeMetrics(760.0f, 560.0f);
+    CHECK(smallMedium.resolveLayoutClass() == LayoutClass::Medium);
+    CHECK(smallMedium.resolveProfile() == LayoutProfile::Desktop);
+
+    // Expanded (960 <= w < 1440 or h < 720) -> Expanded / Desktop.
+    CHECK(makeMetrics(960.0f, 660.0f).resolveLayoutClass() == LayoutClass::Expanded);
+    CHECK(makeMetrics(1920.0f, 1080.0f, 1.5f).resolveLayoutClass() == LayoutClass::Expanded);
+    CHECK(makeMetrics(1600.0f, 700.0f).resolveLayoutClass() == LayoutClass::Expanded);
+
+    // Studio (w >= 1440 && h >= 720) -> Studio / Desktop.
+    auto const studioWin = makeMetrics(1600.0f, 900.0f);
+    CHECK(studioWin.resolveLayoutClass() == LayoutClass::Studio);
+    CHECK(studioWin.resolveProfile() == LayoutProfile::Desktop);
+    CHECK(makeMetrics(1440.0f, 720.0f).resolveLayoutClass() == LayoutClass::Studio);
+
+    // Explicit LayoutPreference overrides.
+    auto const forcedCompact = makeMetrics(
+        1920.0f, 1080.0f, 1.0f, playback::ports::InputMode::MouseKeyboard, LayoutPreference::ForceCompactTouch
+    );
+    CHECK(forcedCompact.resolveLayoutClass() == LayoutClass::Compact);
+    CHECK(forcedCompact.resolveProfile() == LayoutProfile::CompactTouch);
+
+    auto const forcedDesktopSmall = makeMetrics(
+        600.0f, 400.0f, 1.0f, playback::ports::InputMode::Touch, LayoutPreference::ForceDesktop
+    );
+    CHECK(forcedDesktopSmall.resolveLayoutClass() == LayoutClass::Expanded);
+    CHECK(forcedDesktopSmall.resolveProfile() == LayoutProfile::Desktop);
+
+    auto const forcedDesktopLarge = makeMetrics(
+        1600.0f, 900.0f, 1.0f, playback::ports::InputMode::Touch, LayoutPreference::ForceDesktop
+    );
+    CHECK(forcedDesktopLarge.resolveLayoutClass() == LayoutClass::Studio);
+    CHECK(forcedDesktopLarge.resolveProfile() == LayoutProfile::Desktop);
+}
+
+void testAdaptiveUiTokens() {
+    using playback::ports::InputCapabilities;
+    using playback::ports::InputMode;
+    using playback::ports::PrimaryPointer;
+
+    // Compact touch phone.
+    {
+        auto const dm     = makeMetrics(2780.0f, 1264.0f, 3.5f, InputMode::Touch);
+        auto const tokens = buildUiTokens(dm, 1.0f);
+        CHECK(tokens.layoutClass == LayoutClass::Compact);
+        CHECK(tokens.layoutProfile == LayoutProfile::CompactTouch);
+        CHECK(tokens.showVirtualJoystick);
+        CHECK(tokens.enableAntiDriftNumeric);
+        CHECK(near(tokens.controlHeightPx, 44.0f * 3.5f));
+        CHECK(near(tokens.touchExtraPaddingPx, 6.0f * 3.5f));
+        CHECK(near(tokens.iconRailWidthPx, 44.0f * 3.5f));
+        CHECK(near(tokens.drawerWidthRatio, 0.38f));
+        CHECK(near(tokens.detailRailRatio, 0.30f));
+        CHECK(near(tokens.detailDrawerRatio, 0.46f));
+        CHECK(near(tokens.sideSheetRatio, 0.38f));
+        CHECK(near(tokens.multiTrackSheetRatio, 0.42f));
+    }
+
+    // Medium desktop window.
+    {
+        auto const dm     = makeMetrics(920.0f, 640.0f, 1.0f, InputMode::MouseKeyboard);
+        auto const tokens = buildUiTokens(dm, 1.25f);
+        CHECK(tokens.layoutClass == LayoutClass::Medium);
+        CHECK(tokens.layoutProfile == LayoutProfile::Desktop);
+        CHECK(!tokens.showVirtualJoystick);
+        CHECK(!tokens.enableAntiDriftNumeric);
+        CHECK(near(tokens.controlHeightPx, 28.0f * 1.25f));
+        CHECK(near(tokens.touchExtraPaddingPx, 0.0f));
+        CHECK(near(tokens.iconRailWidthPx, 44.0f * 1.25f));
+        CHECK(near(tokens.drawerWidthRatio, 0.34f));
+    }
+
+    // Studio desktop window.
+    {
+        auto const dm     = makeMetrics(1600.0f, 900.0f, 1.0f, InputMode::MouseKeyboard);
+        auto const tokens = buildUiTokens(dm, 1.0f);
+        CHECK(tokens.layoutClass == LayoutClass::Studio);
+        CHECK(near(tokens.drawerWidthRatio, 0.26f));
+        CHECK(!tokens.showVirtualJoystick);
+    }
+
+    // Gamepad disables virtual joystick automatically.
+    {
+        auto const dmGamepad = makeMetrics(1280.0f, 720.0f, 2.0f, InputMode::Gamepad);
+        CHECK(!buildUiTokens(dmGamepad).showVirtualJoystick);
+
+        DisplayMetrics dmCaps = makeMetrics(1280.0f, 720.0f, 2.0f, InputMode::Touch);
+        dmCaps.setInputCapabilities(InputCapabilities{PrimaryPointer::Touch, false, true});
+        CHECK(!buildUiTokens(dmCaps).showVirtualJoystick);
+    }
+}
+
+void testHysteresisDeadband() {
+    // No previous class falls back to stateless resolution.
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(960.0f, 660.0f), std::nullopt) == LayoutClass::Expanded);
+
+    // Compact <-> Medium around h=480dp and w=640dp.
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(800.0f, 495.0f), LayoutClass::Compact) == LayoutClass::Compact);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(800.0f, 505.0f), LayoutClass::Compact) == LayoutClass::Medium);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(655.0f, 600.0f), LayoutClass::Compact) == LayoutClass::Compact);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(665.0f, 600.0f), LayoutClass::Compact) == LayoutClass::Medium);
+
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(800.0f, 465.0f), LayoutClass::Medium) == LayoutClass::Medium);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(800.0f, 455.0f), LayoutClass::Medium) == LayoutClass::Compact);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(625.0f, 600.0f), LayoutClass::Medium) == LayoutClass::Medium);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(615.0f, 600.0f), LayoutClass::Medium) == LayoutClass::Compact);
+
+    // Medium <-> Expanded around w=960dp.
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(975.0f, 660.0f), LayoutClass::Medium) == LayoutClass::Medium);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(985.0f, 660.0f), LayoutClass::Medium) == LayoutClass::Expanded);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(945.0f, 660.0f), LayoutClass::Expanded) == LayoutClass::Expanded);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(935.0f, 660.0f), LayoutClass::Expanded) == LayoutClass::Medium);
+
+    // Expanded <-> Studio around w=1440dp and h=720dp.
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1455.0f, 735.0f), LayoutClass::Expanded) == LayoutClass::Expanded);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1465.0f, 745.0f), LayoutClass::Expanded) == LayoutClass::Studio);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1425.0f, 780.0f), LayoutClass::Studio) == LayoutClass::Studio);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1415.0f, 780.0f), LayoutClass::Studio) == LayoutClass::Expanded);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1600.0f, 705.0f), LayoutClass::Studio) == LayoutClass::Studio);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1600.0f, 695.0f), LayoutClass::Studio) == LayoutClass::Expanded);
+
+    // Explicit preference bypasses hysteresis.
+    auto const forced = makeMetrics(
+        970.0f, 660.0f, 1.0f, playback::ports::InputMode::MouseKeyboard, LayoutPreference::ForceCompactTouch
+    );
+    CHECK(resolveLayoutClassWithHysteresis(forced, LayoutClass::Expanded) == LayoutClass::Compact);
+}
+
+void testSafeRectAndAspectFraming() {
+    auto const normal = computeSafeRect(
+        makeMetrics(1920.0f, 1080.0f, 1.0f, playback::ports::InputMode::MouseKeyboard, LayoutPreference::Auto, {48.0f, 24.0f, 32.0f, 16.0f})
+    );
+    CHECK(near(normal.x, 48.0f));
+    CHECK(near(normal.y, 24.0f));
+    CHECK(near(normal.w, 1840.0f));
+    CHECK(near(normal.h, 1040.0f));
+
+    auto const overlap = computeSafeRect(
+        makeMetrics(800.0f, 600.0f, 1.0f, playback::ports::InputMode::MouseKeyboard, LayoutPreference::Auto, {500.0f, 400.0f, 500.0f, 400.0f})
+    );
+    CHECK(overlap.x >= 0.0f && overlap.y >= 0.0f);
+    CHECK(overlap.right() <= 800.0f && overlap.bottom() <= 600.0f);
+    CHECK(overlap.empty());
+
+    auto const invalid = computeSafeRect(makeMetrics(-100.0f, 0.0f));
+    CHECK(invalid.empty());
+
+    // Ultrawide phone 2780x1264 -> centered 16:9 pillarboxed guide.
+    RectF const phoneBounds{0.0f, 0.0f, 2780.0f, 1264.0f};
+    RectF const frame16x9 = computeCenteredAspectRect(phoneBounds, 16.0f / 9.0f);
+    CHECK(near(frame16x9.y, 0.0f));
+    CHECK(near(frame16x9.h, 1264.0f));
+    CHECK(near(frame16x9.w / frame16x9.h, 16.0f / 9.0f, 1e-3f));
+    CHECK(near(frame16x9.x, (2780.0f - frame16x9.w) * 0.5f));
+
+    // Taller 4:3 bounds -> centered 16:9 letterboxed guide.
+    RectF const tallBounds{10.0f, 20.0f, 800.0f, 600.0f};
+    RectF const letterboxed = computeCenteredAspectRect(tallBounds, 16.0f / 9.0f);
+    CHECK(near(letterboxed.x, 10.0f));
+    CHECK(near(letterboxed.w, 800.0f));
+    CHECK(near(letterboxed.h, 450.0f));
+    CHECK(near(letterboxed.y, 20.0f + (600.0f - 450.0f) * 0.5f));
+
+    CHECK(computeCenteredAspectRect(RectF{}, 16.0f / 9.0f).empty());
+    CHECK(computeCenteredAspectRect(phoneBounds, 0.0f).empty());
+    CHECK(computeCenteredAspectRect(phoneBounds, std::numeric_limits<float>::quiet_NaN()).empty());
+}
+
+void testListLayoutSolver() {
+    // Studio 1600x900 -> 3 columns, docked detail pane, non-overlapping.
+    {
+        auto const      dm = makeMetrics(1600.0f, 900.0f);
+        ListLayoutInput in{};
+        in.displayMetrics = dm;
+        in.tokens         = buildUiTokens(dm);
+        in.detailOpen     = false;
+
+        auto const sol = solveListLayout(in);
+        CHECK(sol.layoutClass == LayoutClass::Studio);
+        CHECK(!sol.fullBleed);
+        CHECK(!sol.compactTopBar);
+        CHECK(!sol.showExplicitCardOverflow);
+        CHECK(sol.detailPresentation == SurfacePresentation::DockedPane);
+        CHECK(near(sol.topBarRect.h, 48.0f));
+        CHECK(near(sol.detailRect.w, 440.0f));
+        CHECK(sol.gridRect.right() <= sol.detailRect.x);
+        CHECK(sol.gridColumns == 3);
+    }
+
+    // Medium 920x640 -> 2 columns full safe width, overlay drawer when open.
+    {
+        auto const      dm = makeMetrics(920.0f, 640.0f);
+        ListLayoutInput in{};
+        in.displayMetrics = dm;
+        in.tokens         = buildUiTokens(dm);
+        in.detailOpen     = false;
+
+        auto const closed = solveListLayout(in);
+        CHECK(closed.layoutClass == LayoutClass::Medium);
+        CHECK(closed.compactTopBar);
+        CHECK(!closed.fullBleed);
+        CHECK(closed.gridColumns == 2);
+        CHECK(near(closed.gridRect.w, closed.safeRect.w));
+        CHECK(closed.detailPresentation == SurfacePresentation::Hidden);
+        CHECK(closed.detailRect.empty());
+
+        in.detailOpen   = true;
+        auto const open = solveListLayout(in);
+        CHECK(open.detailPresentation == SurfacePresentation::OverlayDrawer);
+        CHECK(open.detailRect.w >= 300.0f && open.detailRect.w <= 420.0f);
+        CHECK(near(open.detailRect.right(), open.safeRect.right()));
+        CHECK(near(open.gridRect.w, open.safeRect.w));
+    }
+
+    // Compact landscape phone 2780x1264@3.5 -> full-bleed, 3 cols, explicit overflow, non-modal side sheet.
+    {
+        auto const dm = makeMetrics(
+            2780.0f, 1264.0f, 3.5f, playback::ports::InputMode::Touch, LayoutPreference::Auto, {48.0f, 0.0f, 48.0f, 0.0f}
+        );
+        ListLayoutInput in{};
+        in.displayMetrics = dm;
+        in.tokens         = buildUiTokens(dm);
+        in.detailOpen     = true;
+
+        auto const sol = solveListLayout(in);
+        CHECK(sol.layoutClass == LayoutClass::Compact);
+        CHECK(sol.fullBleed);
+        CHECK(sol.compactTopBar);
+        CHECK(sol.showExplicitCardOverflow);
+        CHECK(sol.gridColumns == 3);
+        CHECK(sol.topBarRect.h >= 44.0f * 3.5f - 0.1f);
+        CHECK(sol.detailPresentation == SurfacePresentation::SideSheet);
+        CHECK(near(sol.detailRect.w, sol.safeRect.w * 0.38f));
+        CHECK(near(sol.detailRect.right(), sol.safeRect.right()));
+    }
+
+    // Compact narrow (< 640dp safe width) -> 2 columns.
+    {
+        auto const      dm = makeMetrics(600.0f, 400.0f, 1.0f, playback::ports::InputMode::Touch);
+        ListLayoutInput in{};
+        in.displayMetrics = dm;
+        in.tokens         = buildUiTokens(dm);
+        in.detailOpen     = true;
+
+        auto const sol = solveListLayout(in);
+        CHECK(sol.layoutClass == LayoutClass::Compact);
+        CHECK(sol.gridColumns == 2);
+        CHECK(sol.detailPresentation == SurfacePresentation::SideSheet);
+        CHECK(sol.detailRect.w <= sol.safeRect.w * 0.44f + 0.1f);
+    }
+}
+
+void testEditorLayoutSolver() {
+    // Studio 1600x900: docked inspector + 44px rail + docked timeline + menu & status bars.
+    {
+        auto const        dm = makeMetrics(1600.0f, 900.0f);
+        EditorLayoutInput in{};
+        in.displayMetrics = dm;
+        in.tokens         = buildUiTokens(dm);
+        in.inspectorOpen  = true;
+
+        auto const sol = solveEditorLayout(in);
+        CHECK(sol.layoutClass == LayoutClass::Studio);
+        CHECK(sol.showMenuBar);
+        CHECK(sol.showStatusBar);
+        CHECK(sol.showInspectorRail);
+        CHECK(sol.showOverviewMinimap);
+        CHECK(!sol.useFixedCenterPlayhead);
+        CHECK(!sol.showVirtualCameraRig);
+        CHECK(sol.timelineTrackLimit == 0);
+        CHECK(sol.inspectorPresentation == SurfacePresentation::DockedPane);
+        CHECK(sol.timelinePresentation == SurfacePresentation::DockedPane);
+        CHECK(near(sol.viewportRect.w + sol.inspectorRect.w + sol.inspectorRailRect.w, sol.safeRect.w));
+        CHECK(near(sol.topChromeRect.h + sol.viewportRect.h + sol.timelineRect.h + sol.statusBarRect.h, sol.safeRect.h));
+
+        in.inspectorOpen   = false;
+        auto const noInsp  = solveEditorLayout(in);
+        CHECK(noInsp.inspectorPresentation == SurfacePresentation::Hidden);
+        CHECK(noInsp.inspectorRect.empty());
+        CHECK(near(noInsp.viewportRect.w + noInsp.inspectorRailRect.w, noInsp.safeRect.w));
+    }
+
+    // Medium 920x640: 44dp rail on far right, overlay inspector drawer, compact 2-track timeline.
+    {
+        auto const        dm = makeMetrics(920.0f, 640.0f);
+        EditorLayoutInput in{};
+        in.displayMetrics = dm;
+        in.tokens         = buildUiTokens(dm);
+        in.inspectorOpen  = true;
+
+        auto const open = solveEditorLayout(in);
+        CHECK(open.layoutClass == LayoutClass::Medium);
+        CHECK(open.showMenuBar);
+        CHECK(open.showStatusBar);
+        CHECK(open.showInspectorRail);
+        CHECK(open.showOverviewMinimap);
+        CHECK(!open.useFixedCenterPlayhead);
+        CHECK(!open.showVirtualCameraRig);
+        CHECK(open.timelineTrackLimit == 2);
+        CHECK(open.timelinePresentation == SurfacePresentation::DockedPane);
+        CHECK(open.timelineRect.h >= 164.9f && open.timelineRect.h <= 200.1f);
+        CHECK(near(open.inspectorRailRect.w, 44.0f));
+        CHECK(near(open.inspectorRailRect.right(), open.safeRect.right()));
+        CHECK(open.inspectorPresentation == SurfacePresentation::OverlayDrawer);
+        CHECK(near(open.inspectorRect.w, 310.0f));
+        CHECK(near(open.inspectorRect.right(), open.inspectorRailRect.x));
+        // Overlay drawer must not shrink the underlying viewport width.
+        CHECK(near(open.viewportRect.w, open.safeRect.w - open.inspectorRailRect.w));
+
+        in.inspectorOpen  = false;
+        auto const closed = solveEditorLayout(in);
+        CHECK(closed.inspectorPresentation == SurfacePresentation::Hidden);
+        CHECK(closed.inspectorRect.empty());
+        CHECK(near(closed.viewportRect.w, open.viewportRect.w));
+    }
+
+    // Compact 2780x1264@3.5: full-bleed viewport, 16:9 guide, FloatingPill / BottomSheet / SideSheet / FocusClean / JogWheel.
+    {
+        auto const dm = makeMetrics(
+            2780.0f, 1264.0f, 3.5f, playback::ports::InputMode::Touch, LayoutPreference::Auto, {48.0f, 0.0f, 48.0f, 0.0f}
+        );
+        EditorLayoutInput in{};
+        in.displayMetrics = dm;
+        in.tokens         = buildUiTokens(dm);
+        in.inspectorOpen  = false;
+        in.multiTrackOpen = false;
+        in.jogWheelOpen   = false;
+        in.focusCleanMode = false;
+
+        auto const pill = solveEditorLayout(in);
+        CHECK(pill.layoutClass == LayoutClass::Compact);
+        CHECK(!pill.showMenuBar);
+        CHECK(!pill.showStatusBar);
+        CHECK(!pill.showInspectorRail);
+        CHECK(pill.useFixedCenterPlayhead);
+        CHECK(pill.showVirtualCameraRig);
+        CHECK(near(pill.viewportRect.x, 0.0f) && near(pill.viewportRect.y, 0.0f));
+        CHECK(near(pill.viewportRect.w, 2780.0f) && near(pill.viewportRect.h, 1264.0f));
+        CHECK(near(pill.framing16x9Rect.w / pill.framing16x9Rect.h, 16.0f / 9.0f, 1e-3f));
+        CHECK(near(pill.topChromeRect.y, pill.safeRect.y));
+        CHECK(near(pill.topChromeRect.h, 44.0f * 3.5f));
+        CHECK(pill.inspectorPresentation == SurfacePresentation::Hidden);
+        CHECK(pill.timelinePresentation == SurfacePresentation::FloatingPill);
+        CHECK(near(pill.timelineRect.h, 64.0f * 3.5f));
+        CHECK(near(pill.contextStripRect.h, 36.0f * 3.5f));
+        CHECK(near(pill.contextStripRect.bottom(), pill.timelineRect.y));
+        CHECK(pill.jogWheelRect.empty());
+
+        // Inspector SideSheet (38% safeW) suppresses virtual camera rig.
+        EditorLayoutInput withInsp = in;
+        withInsp.inspectorOpen     = true;
+        auto const inspSol         = solveEditorLayout(withInsp);
+        CHECK(inspSol.inspectorPresentation == SurfacePresentation::SideSheet);
+        CHECK(near(inspSol.inspectorRect.w, inspSol.safeRect.w * 0.38f));
+        CHECK(near(inspSol.inspectorRect.right(), inspSol.safeRect.right()));
+        CHECK(!inspSol.showVirtualCameraRig);
+
+        // Multi-track BottomSheet (42% safeH, 3-track limit) suppresses virtual camera rig.
+        EditorLayoutInput withSheet = in;
+        withSheet.multiTrackOpen    = true;
+        auto const sheetSol         = solveEditorLayout(withSheet);
+        CHECK(sheetSol.timelinePresentation == SurfacePresentation::BottomSheet);
+        CHECK(sheetSol.timelineTrackLimit == 3);
+        CHECK(near(sheetSol.timelineRect.h, sheetSol.safeRect.h * 0.42f));
+        CHECK(!sheetSol.showVirtualCameraRig);
+
+        // Focus-clean mode hides timeline & virtual camera rig.
+        EditorLayoutInput cleanIn = in;
+        cleanIn.focusCleanMode    = true;
+        auto const cleanSol       = solveEditorLayout(cleanIn);
+        CHECK(cleanSol.timelinePresentation == SurfacePresentation::Hidden);
+        CHECK(cleanSol.timelineRect.empty());
+        CHECK(!cleanSol.showVirtualCameraRig);
+
+        // Jog wheel rect appears in bottom-right of safeRect when enabled.
+        EditorLayoutInput jogIn = in;
+        jogIn.jogWheelOpen      = true;
+        auto const jogSol       = solveEditorLayout(jogIn);
+        CHECK(!jogSol.jogWheelRect.empty());
+        CHECK(jogSol.jogWheelRect.right() <= jogSol.safeRect.right());
+        CHECK(jogSol.jogWheelRect.bottom() <= jogSol.safeRect.bottom());
+        CHECK(jogSol.jogWheelRect.x > jogSol.safeRect.x + jogSol.safeRect.w * 0.5f);
+    }
+}
+
+void testTouchDisambiguator() {
+    TouchDisambiguator td;
+    CHECK(td.state() == TouchDisambiguationState::Idle);
+
+    // Quick tap (< 8dp, up at 60ms).
+    CHECK(td.onDown(100.0f, 100.0f, 1000, true) == TouchDisambiguationEvent::None);
+    CHECK(td.state() == TouchDisambiguationState::Pending);
+    CHECK(td.onMove(104.0f, 103.0f, 1040, 1.0f) == TouchDisambiguationEvent::None);
+    CHECK(td.onUp(1060) == TouchDisambiguationEvent::Tap);
+    CHECK(td.state() == TouchDisambiguationState::Idle);
+
+    // Tap held past kHoldDragMs (140ms) but lifted before kLongPressMs (400ms) without exceeding slop -> still Tap.
+    CHECK(td.onDown(50.0f, 50.0f, 2000, true) == TouchDisambiguationEvent::None);
+    CHECK(td.update(2200) == TouchDisambiguationEvent::None);
+    CHECK(td.state() == TouchDisambiguationState::Pending);
+    CHECK(td.onUp(2250) == TouchDisambiguationEvent::Tap);
+    CHECK(td.state() == TouchDisambiguationState::Idle);
+
+    // Quick swipe in scrollable region (< 140ms, > 8dp) -> ScrollBegin / ScrollMove / Ended.
+    CHECK(td.onDown(100.0f, 100.0f, 3000, true) == TouchDisambiguationEvent::None);
+    CHECK(td.onMove(112.0f, 100.0f, 3050, 1.0f) == TouchDisambiguationEvent::ScrollBegin);
+    CHECK(td.state() == TouchDisambiguationState::Scrolling);
+    CHECK(td.onMove(130.0f, 102.0f, 3080, 1.0f) == TouchDisambiguationEvent::ScrollMove);
+    CHECK(near(td.deltaX(), 18.0f));
+    CHECK(near(td.totalDeltaX(), 30.0f));
+    CHECK(td.onUp(3100) == TouchDisambiguationEvent::Ended);
+    CHECK(td.state() == TouchDisambiguationState::Idle);
+
+    // Quick drag outside scrollable region -> HoldDragBegin immediately after slop.
+    CHECK(td.onDown(100.0f, 100.0f, 4000, false) == TouchDisambiguationEvent::None);
+    CHECK(td.onMove(115.0f, 100.0f, 4040, 1.0f) == TouchDisambiguationEvent::HoldDragBegin);
+    CHECK(td.state() == TouchDisambiguationState::HoldDragging);
+    CHECK(td.onMove(125.0f, 105.0f, 4070, 1.0f) == TouchDisambiguationEvent::HoldDragMove);
+    CHECK(td.onUp(4100) == TouchDisambiguationEvent::Ended);
+    CHECK(td.state() == TouchDisambiguationState::Idle);
+
+    // Hold >= 140ms in scrollable region, then move > 8dp -> HoldDragBegin instead of ScrollBegin.
+    CHECK(td.onDown(200.0f, 200.0f, 5000, true) == TouchDisambiguationEvent::None);
+    CHECK(td.update(5140) == TouchDisambiguationEvent::None);
+    CHECK(td.onMove(215.0f, 200.0f, 5180, 1.0f) == TouchDisambiguationEvent::HoldDragBegin);
+    CHECK(td.state() == TouchDisambiguationState::HoldDragging);
+    CHECK(td.onMove(230.0f, 200.0f, 5210, 1.0f) == TouchDisambiguationEvent::HoldDragMove);
+    CHECK(td.onUp(5250) == TouchDisambiguationEvent::Ended);
+
+    // Long press at 400ms within slop (high DPI = 3.0 -> 24px slop).
+    CHECK(td.onDown(300.0f, 300.0f, 6000, true) == TouchDisambiguationEvent::None);
+    CHECK(td.onMove(320.0f, 300.0f, 6100, 3.0f) == TouchDisambiguationEvent::None);
+    CHECK(td.update(6399) == TouchDisambiguationEvent::None);
+    CHECK(td.update(6400) == TouchDisambiguationEvent::LongPress);
+    CHECK(td.state() == TouchDisambiguationState::LongPressed);
+    CHECK(td.update(6500) == TouchDisambiguationEvent::None);
+    CHECK(td.onMove(360.0f, 300.0f, 6520, 3.0f) == TouchDisambiguationEvent::None);
+    CHECK(td.onUp(6600) == TouchDisambiguationEvent::Ended);
+    CHECK(td.state() == TouchDisambiguationState::Idle);
+
+    // Reset clears active state safely.
+    (void)td.onDown(10.0f, 10.0f, 7000, true);
+    td.reset();
+    CHECK(td.state() == TouchDisambiguationState::Idle);
+    CHECK(td.onUp(7050) == TouchDisambiguationEvent::None);
+}
+
+void testEditorCommandSpec() {
+    auto const globalCmds = contextStripCommands(ContextStripMode::Global);
+    CHECK(globalCmds.size() == 5);
+    CHECK(globalCmds[0] == EditorCommandId::AddKeyframe);
+    CHECK(globalCmds[1] == EditorCommandId::SplitClip);
+    CHECK(globalCmds[2] == EditorCommandId::AddMarker);
+    CHECK(globalCmds[3] == EditorCommandId::SpeedTool);
+    CHECK(globalCmds[4] == EditorCommandId::MoreMenu);
+
+    auto const kfCmds = contextStripCommands(ContextStripMode::KeyframeSelected);
+    CHECK(kfCmds.size() == 5);
+    CHECK(kfCmds[0] == EditorCommandId::UpdatePose);
+    CHECK(kfCmds[1] == EditorCommandId::CycleEasing);
+    CHECK(kfCmds[2] == EditorCommandId::LookAtTarget);
+    CHECK(kfCmds[3] == EditorCommandId::Duplicate);
+    CHECK(kfCmds[4] == EditorCommandId::Delete);
+
+    auto const clipCmds = contextStripCommands(ContextStripMode::ClipSelected);
+    CHECK(clipCmds.size() == 5);
+    CHECK(clipCmds[0] == EditorCommandId::SplitClip);
+    CHECK(clipCmds[1] == EditorCommandId::TrimIn);
+    CHECK(clipCmds[2] == EditorCommandId::TrimOut);
+    CHECK(clipCmds[3] == EditorCommandId::ToggleExport);
+    CHECK(clipCmds[4] == EditorCommandId::Delete);
+
+    CHECK(!contextStripModeName(ContextStripMode::Global).empty());
+    CHECK(!contextStripModeName(ContextStripMode::KeyframeSelected).empty());
+    CHECK(!contextStripModeName(ContextStripMode::ClipSelected).empty());
+    for (auto cmd : globalCmds) {
+        CHECK(!editorCommandName(cmd).empty());
+    }
+    for (auto cmd : kfCmds) {
+        CHECK(!editorCommandName(cmd).empty());
+    }
+    for (auto cmd : clipCmds) {
+        CHECK(!editorCommandName(cmd).empty());
+    }
+}
+
+} // namespace
+
+void runAdaptiveLayoutSolverTests() {
+    gFailureCount = 0;
+    testLayoutClassAndProfileResolution();
+    testAdaptiveUiTokens();
+    testHysteresisDeadband();
+    testSafeRectAndAspectFraming();
+    testListLayoutSolver();
+    testEditorLayoutSolver();
+    testTouchDisambiguator();
+    testEditorCommandSpec();
+    if (gFailureCount != 0) {
+        std::cerr << gFailureCount << " AdaptiveLayoutSolver test(s) failed\n";
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+namespace {
+
+struct AdaptiveLayoutSolverAutoRunner {
+    AdaptiveLayoutSolverAutoRunner() { runAdaptiveLayoutSolverTests(); }
+} gAdaptiveLayoutSolverAutoRunner;
+
+} // namespace

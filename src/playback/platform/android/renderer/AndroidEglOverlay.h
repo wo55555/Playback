@@ -3,6 +3,8 @@
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
 
+#include "imgui.h"
+
 #if defined(__ANDROID__)
 #include <EGL/egl.h>
 #endif
@@ -18,8 +20,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-
-struct ImGuiContext;
 
 namespace playback::platform::android {
 
@@ -90,6 +90,7 @@ private:
 
     void ensureImGuiInitialized();
     void renderImGuiFrame(int width, int height);
+    [[nodiscard]] float resolveDisplayDensity(int width, int height) noexcept;
     void serviceCaptureRequest(int width, int height, bool beforeUiStage);
     void servicePendingThumbnail(int width, int height);
     void evictOldestThumbnailIfNeeded();
@@ -120,6 +121,16 @@ private:
     bool                                  mImguiInitialized{false};
     bool                                  mSoftKeyboardShown{false};
     std::chrono::steady_clock::time_point mLastFrameTime{};
+    ImGuiStyle                            mBaseStyle{};
+    bool                                  mHasBaseStyle{false};
+    bool                                  mHasAppliedStyleScale{false};
+    float                                 mLastStyledDpiScale{0.0f};
+    float                                 mLastStyledUiScale{0.0f};
+    bool                                  mLastStyledIsTouch{true};
+    float                                 mCachedNativeDensity{0.0f};
+    int                                   mCachedDensityWidth{0};
+    int                                   mCachedDensityHeight{0};
+    int                                   mDensityRetryCountdown{0};
 
     // Display cutout / gesture-bar safe-area insets.
     mutable std::mutex       mSafeAreaMutex;
