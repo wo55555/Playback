@@ -2,6 +2,7 @@
 
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
@@ -89,34 +90,8 @@ struct PlaybackCameraSample {
     float viewPitch = 0.0f;
 };
 
-struct PlaybackChunkMeta {
-    int  duration          = 0;
-    bool forcePlaySnapshot = false;
-};
-
-struct PlaybackMeta {
-    static constexpr int SchemaVersion = 1;
-
-    int         schemaVersion{SchemaVersion};
-    std::string replayUuid;
-    std::string name = "Unnamed";
-    std::string worldName;
-    int         totalTicks = 0;
-    std::string gameVersion;
-    int         protocolVersion{0};
-    int         storageVersion{0};
-
-    utils::container::LinkedHashMap<std::string, PlaybackChunkMeta> chunks;
-
-    static PlaybackMeta       fromJson(std::string_view json);
-    [[nodiscard]] std::string toJson() const;
-
-    [[nodiscard]] static std::string                    currentGameVersion();
-    [[nodiscard]] static int                            currentProtocolVersion();
-    [[nodiscard]] core::format::ReplayVersionInfo       versionInfo() const;
-    [[nodiscard]] core::format::ReplayCompatibilityMode compatibilityWithRuntime() const;
-    [[nodiscard]] bool                                  isCompatibleWithRuntime() const;
-};
+using core::format::PlaybackChunkMeta;
+using core::format::PlaybackMeta;
 
 // Identity assigned to the synthetic recorded-local-player entity, shared with ReplaySession so
 // packet fields referencing the real local player's ActorUniqueID can be remapped consistently.

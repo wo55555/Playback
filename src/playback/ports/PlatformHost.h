@@ -75,6 +75,10 @@ public:
     [[nodiscard]] virtual UiFontPaths uiFontPaths() const = 0;
 
     virtual bool requestDeferredWindowClose(void* nativeWindow) = 0;
+
+    [[nodiscard]] virtual std::string currentGameVersion() const { return {}; }
+
+    [[nodiscard]] virtual int currentProtocolVersion() const { return 0; }
 };
 
 void setPlatformHost(IPlatformHost* host) noexcept;

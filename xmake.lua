@@ -299,12 +299,15 @@ end
 
 local playback_core_files = {
     "src/playback/core/format/ModDataCodec.cpp",
+    "src/playback/core/format/PlaybackMeta.cpp",
     "src/playback/core/i18n/I18n.cpp",
     "src/playback/core/ui/GestureRecognizer.cpp",
     "src/playback/core/ui/InputModeTracker.cpp",
     "src/playback/core/ui/SettingsSchema.cpp",
     "src/playback/integration/ModDataRegistry.cpp",
+    "src/playback/io/ReplayLibrary.cpp",
     "src/playback/ports/PlatformHost.cpp",
+    "src/playback/ports/ZipArchive.cpp",
     "src/playback/profiles/ActiveProfile.cpp",
     "src/playback/utils/PathUtils.cpp",
     "src/playback/keyframe/CameraKeyframeChange.cpp",

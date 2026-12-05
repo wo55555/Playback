@@ -2,6 +2,9 @@
 
 #include "playback/ports/PlatformHost.h"
 
+#include <mutex>
+#include <string>
+
 #if defined(PLAYBACK_ANDROID_PRELOADER)
 namespace pl::log {
 class Logger;
@@ -40,6 +43,10 @@ public:
     [[nodiscard]] ports::UiFontPaths uiFontPaths() const override;
     bool                             requestDeferredWindowClose(void* nativeWindow) override;
 
+    void                             setRuntimeVersionInfo(std::string gameVersion, int protocolVersion);
+    [[nodiscard]] std::string        currentGameVersion() const override;
+    [[nodiscard]] int                currentProtocolVersion() const override;
+
     void onActivityPause();
     void onActivityResume();
 
@@ -49,6 +56,10 @@ public:
 #endif
 
 private:
+    mutable std::mutex mVersionMutex;
+    std::string        mRuntimeGameVersion;
+    int                mRuntimeProtocolVersion{0};
+
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     void ensureDirectories() const;
 

@@ -147,12 +147,15 @@ target_compile_options(imgui PRIVATE
 # Core domain static library (matches xmake.lua playback_core_files)
 set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/format/ModDataCodec.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackMeta.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/i18n/I18n.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/GestureRecognizer.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/InputModeTracker.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/SettingsSchema.cpp"
     "${PLAYBACK_ROOT}/src/playback/integration/ModDataRegistry.cpp"
+    "${PLAYBACK_ROOT}/src/playback/io/ReplayLibrary.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/PlatformHost.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ports/ZipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/profiles/ActiveProfile.cpp"
     "${PLAYBACK_ROOT}/src/playback/utils/PathUtils.cpp"
     "${PLAYBACK_ROOT}/src/playback/keyframe/CameraKeyframeChange.cpp"
@@ -222,6 +225,7 @@ list(REMOVE_ITEM PLAYBACK_EDITOR_UI_SOURCES
 set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidModEntry.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidPlatformHost.cpp"
+    "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidZipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidFeatureStubs.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/input/AndroidInputBridge.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidEglOverlay.cpp"

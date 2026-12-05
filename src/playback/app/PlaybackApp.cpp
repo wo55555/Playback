@@ -19,6 +19,7 @@
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/record/Recorder.h"
@@ -80,14 +81,30 @@ void configureLogLevel(Playback& owner) {
 #endif
 }
 
+void registerPlatformPorts(platform::PlatformBundle const& bundle) {
+    if (bundle.host && ports::tryPlatformHost() != bundle.host.get()) {
+        ports::setPlatformHost(bundle.host.get());
+    }
+    if (bundle.zipArchive) {
+        ports::setZipArchive(bundle.zipArchive.get());
+    }
+}
+
+void unregisterPlatformPorts(platform::PlatformBundle const& bundle) {
+    if (bundle.zipArchive) {
+        ports::setZipArchive(nullptr);
+    }
+    if (bundle.host && ports::tryPlatformHost() == bundle.host.get()) {
+        ports::setPlatformHost(nullptr);
+    }
+}
+
 } // namespace
 
 PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundle)
 : mOwner(owner),
   mPlatformBundle(std::move(platformBundle)) {
-    if (mPlatformBundle.host) {
-        ports::setPlatformHost(mPlatformBundle.host.get());
-    }
+    registerPlatformPorts(mPlatformBundle);
 }
 
 PlaybackApp::~PlaybackApp() {
@@ -110,9 +127,7 @@ PlaybackApp::~PlaybackApp() {
         mEditorContext.reset();
     }
 
-    if (mPlatformBundle.host && ports::tryPlatformHost() == mPlatformBundle.host.get()) {
-        ports::setPlatformHost(nullptr);
-    }
+    unregisterPlatformPorts(mPlatformBundle);
 }
 
 configuration::Config& PlaybackApp::config() { return mConfig; }
@@ -419,9 +434,7 @@ bool PlaybackApp::load() {
 
 bool PlaybackApp::enable() {
     mShutDown = false;
-    if (mPlatformBundle.host && ports::tryPlatformHost() != mPlatformBundle.host.get()) {
-        ports::setPlatformHost(mPlatformBundle.host.get());
-    }
+    registerPlatformPorts(mPlatformBundle);
     ports::logDebug("Recording replays for Minecraft {}", record::PlaybackMeta::currentGameVersion());
     logStartupDiagnostics();
     if (!hook()) {
@@ -459,9 +472,7 @@ bool PlaybackApp::disable() {
     // Keep mPlatformBundle owned until ~PlaybackApp() so a subsequent disable() -> enable() cycle
     // can cleanly re-register the ports without recreating them.
     detachEditorRuntime();
-    if (mPlatformBundle.host && ports::tryPlatformHost() == mPlatformBundle.host.get()) {
-        ports::setPlatformHost(nullptr);
-    }
+    unregisterPlatformPorts(mPlatformBundle);
     mActiveRuntime = false;
     mShutDown      = true;
     return true;

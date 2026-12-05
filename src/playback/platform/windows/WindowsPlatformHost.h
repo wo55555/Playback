@@ -33,6 +33,9 @@ public:
     [[nodiscard]] ports::UiFontPaths   uiFontPaths() const override;
     bool                               requestDeferredWindowClose(void* nativeWindow) override;
 
+    [[nodiscard]] std::string currentGameVersion() const override;
+    [[nodiscard]] int         currentProtocolVersion() const override;
+
 private:
     struct PickerGuard {
         std::atomic<bool> active{false};

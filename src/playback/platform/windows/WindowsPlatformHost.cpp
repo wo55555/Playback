@@ -1,6 +1,9 @@
 #include "playback/platform/windows/WindowsPlatformHost.h"
 
 #include "playback/Playback.h"
+#include "playback/game/compat/SdkCompat.h"
+
+#include "ll/api/Versions.h"
 
 #include <Windows.h>
 #include <objbase.h>
@@ -278,6 +281,12 @@ bool WindowsPlatformHost::requestDeferredWindowClose(void* nativeWindow) {
     if (!nativeWindow) return false;
     auto* hwnd = static_cast<HWND>(nativeWindow);
     return IsWindow(hwnd) && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0;
+}
+
+std::string WindowsPlatformHost::currentGameVersion() const { return game::compat::currentGameVersionString(); }
+
+int WindowsPlatformHost::currentProtocolVersion() const {
+    return static_cast<int>(ll::getNetworkProtocolVersion());
 }
 
 } // namespace playback::platform::windows

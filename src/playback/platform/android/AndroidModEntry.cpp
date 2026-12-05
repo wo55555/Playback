@@ -9,15 +9,15 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/ReplayEditor.h"
 #include "playback/editor/ui/iconfont.h"
-#include "playback/io/ReplayLibrary.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
+#include "playback/platform/android/AndroidZipArchive.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/runtime/AndroidEditorSession.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
-#include "playback/platform/android/runtime/AndroidReplayStore.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/screen/RecordDialogs.h"
@@ -362,14 +362,6 @@ bool isIgnoredCustomPacket(std::string_view payload) noexcept {
 
 } // namespace playback::packet
 
-namespace playback::io {
-
-std::string ReplayLibrary::readThumbnailPng(std::filesystem::path const& path) {
-    return platform::android::AndroidReplayStore::readThumbnailPng(path);
-}
-
-} // namespace playback::io
-
 namespace playback::platform::android {
 
 namespace {
@@ -682,10 +674,12 @@ public:
     }
 
     bool load(pl::mod::ModContext& ctx) {
-        mModId  = ctx.id();
-        mModDir = ctx.modRootPath();
-        mHost   = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
+        mModId      = ctx.id();
+        mModDir     = ctx.modRootPath();
+        mHost       = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
+        mZipArchive = std::make_unique<AndroidZipArchive>();
         ports::setPlatformHost(mHost.get());
+        ports::setZipArchive(mZipArchive.get());
 
         state::loadIgnoredCustomPacketsPreference();
         state::loadRecordingIndicatorPreference();
@@ -713,10 +707,23 @@ public:
         } else if (ports::tryPlatformHost() != mHost.get()) {
             ports::setPlatformHost(mHost.get());
         }
+        if (!mZipArchive) {
+            mZipArchive = std::make_unique<AndroidZipArchive>();
+        }
+        if (!ports::hasZipArchive()) {
+            ports::setZipArchive(mZipArchive.get());
+        }
 
         mEnabled.store(true, std::memory_order_release);
 
         bool const runtimeOk = AndroidGameRuntime::instance().initialize();
+        {
+            auto gameVersion = AndroidGameRuntime::instance().currentMajorLine();
+            if (gameVersion.empty() || gameVersion == "unknown") {
+                gameVersion = std::string(profiles::activeTargetProfile().mcVersion);
+            }
+            mHost->setRuntimeVersionInfo(std::move(gameVersion), profiles::activeTargetProfile().mcCode);
+        }
         AndroidInputBridge::instance().install();
         bool const eglHooked = AndroidEglOverlay::instance().installHook();
 
@@ -834,6 +841,8 @@ public:
         if (mHost && ports::tryPlatformHost() == mHost.get()) {
             ports::setPlatformHost(nullptr);
         }
+        ports::setZipArchive(nullptr);
+        mZipArchive.reset();
         mHost.reset();
         return true;
     }
@@ -915,6 +924,7 @@ private:
     std::string                           mModId;
     std::filesystem::path                 mModDir;
     std::unique_ptr<AndroidPlatformHost>  mHost;
+    std::unique_ptr<AndroidZipArchive>    mZipArchive;
     std::atomic<bool>                     mEnabled{false};
     std::atomic<bool>                     mStudioPillEnabled{true};
     PillLayoutState                       mStudioPill{};

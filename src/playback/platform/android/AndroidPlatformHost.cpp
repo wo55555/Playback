@@ -1,5 +1,7 @@
 #include "playback/platform/android/AndroidPlatformHost.h"
 
+#include "playback/profiles/TargetProfile.h"
+
 #if defined(PLAYBACK_ANDROID_PRELOADER)
 #include "playback/core/util/PathUtf8.h"
 
@@ -390,6 +392,28 @@ ports::UiFontPaths AndroidPlatformHost::uiFontPaths() const {
 bool AndroidPlatformHost::requestDeferredWindowClose(void* nativeWindow) {
     (void)nativeWindow;
     return false;
+}
+
+void AndroidPlatformHost::setRuntimeVersionInfo(std::string gameVersion, int protocolVersion) {
+    std::lock_guard lock(mVersionMutex);
+    mRuntimeGameVersion     = std::move(gameVersion);
+    mRuntimeProtocolVersion = protocolVersion;
+}
+
+std::string AndroidPlatformHost::currentGameVersion() const {
+    std::lock_guard lock(mVersionMutex);
+    if (!mRuntimeGameVersion.empty()) {
+        return mRuntimeGameVersion;
+    }
+    return std::string(profiles::activeTargetProfile().mcVersion);
+}
+
+int AndroidPlatformHost::currentProtocolVersion() const {
+    std::lock_guard lock(mVersionMutex);
+    if (mRuntimeProtocolVersion > 0) {
+        return mRuntimeProtocolVersion;
+    }
+    return profiles::activeTargetProfile().mcCode;
 }
 
 void AndroidPlatformHost::onActivityPause() {
