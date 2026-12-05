@@ -11,6 +11,7 @@
 #include "playback/screen/RecordDialogs.h"
 
 #include "playback/core/i18n/I18n.h"
+#include "playback/core/ui/RecordingHudModel.h"
 #include "ll/api/memory/Hook.h"
 
 #include "mc/client/gui/DirtyFlag.h"
@@ -45,7 +46,20 @@ std::atomic<uint8_t> gLastVisibleIndicatorPosition{
 };
 int64_t gLastHudSignature = -1;
 
-enum class RecordUiState : int { Hidden, Idle, Recording, Paused };
+using core::ui::RecordUiState;
+
+[[nodiscard]] core::ui::RecordingIndicatorPosition
+toCoreIndicatorPosition(configuration::RecordingIndicatorPosition pos) noexcept {
+    switch (pos) {
+    case configuration::RecordingIndicatorPosition::Hidden:
+        return core::ui::RecordingIndicatorPosition::Hidden;
+    case configuration::RecordingIndicatorPosition::TopLeft:
+        return core::ui::RecordingIndicatorPosition::TopLeft;
+    case configuration::RecordingIndicatorPosition::TopRight:
+    default:
+        return core::ui::RecordingIndicatorPosition::TopRight;
+    }
+}
 
 // Replay preview, the editor and export all run inside the replay session, which may outlive the replay level.
 [[nodiscard]] bool replayContextActive() {
@@ -55,32 +69,29 @@ enum class RecordUiState : int { Hidden, Idle, Recording, Paused };
 }
 
 RecordUiState recordUiState() {
-    if (replayContextActive()) return RecordUiState::Hidden;
     auto const& recorder = record::Recorder::getInstance();
-    if (!recorder.isActive()) return RecordUiState::Idle;
-    return recorder.isPaused() ? RecordUiState::Paused : RecordUiState::Recording;
+    return core::ui::computeRecordUiState(replayContextActive(), recorder.isActive(), recorder.isPaused());
 }
 
 bool indicatorVisible() {
-    auto const state = recordUiState();
-    return recordingIndicatorPosition() != configuration::RecordingIndicatorPosition::Hidden
-        && (state == RecordUiState::Recording || state == RecordUiState::Paused)
-        && !record::Recorder::getInstance().isThumbnailPending();
+    return core::ui::isRecordingIndicatorVisible(
+        recordUiState(),
+        toCoreIndicatorPosition(recordingIndicatorPosition()),
+        record::Recorder::getInstance().isThumbnailPending()
+    );
 }
 
-int recordedSeconds() { return record::Recorder::getInstance().recordedTicks() / 20; }
-
 std::string formatRecordedTime() {
-    int const total = recordedSeconds();
-    int const hours = total / 3600;
-    if (hours > 0) return std::format("{}:{:02}:{:02}", hours, total / 60 % 60, total % 60);
-    return std::format("{:02}:{:02}", total / 60, total % 60);
+    return core::ui::formatRecordedDuration(record::Recorder::getInstance().recordedTicks());
 }
 
 int64_t hudSignature() {
-    if (!indicatorVisible()) return 0;
-    return int64_t{recordedSeconds()} * 16 + static_cast<int>(recordUiState()) * 4
-         + static_cast<int>(recordingIndicatorPosition());
+    return core::ui::computeRecordingHudSignature(
+        recordUiState(),
+        toCoreIndicatorPosition(recordingIndicatorPosition()),
+        record::Recorder::getInstance().recordedTicks(),
+        record::Recorder::getInstance().isThumbnailPending()
+    );
 }
 
 // Mirrors the vanilla "return to game" handler, which leaves the screen and then requests Exit.

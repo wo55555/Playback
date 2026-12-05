@@ -1,0 +1,90 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace playback::ports {
+
+struct LivePose {
+    float x{0.0f};
+    float y{70.0f};
+    float z{0.0f};
+    float yaw{0.0f};
+    float pitch{0.0f};
+    float fov{70.0f};
+    bool  valid{false};
+};
+
+struct WorldEntitySnapshot {
+    std::string choice;
+    std::string label;
+    uint8_t     filter{0};
+    float       x{0.0f};
+    float       y{0.0f};
+    float       z{0.0f};
+    float       height{1.8f};
+    float       distance{0.0f};
+    bool        recorder{false};
+    bool        player{false};
+    bool        mob{false};
+};
+
+struct RuntimeCapabilities {
+    bool packetCapture{false};
+    bool packetReplay{false};
+    bool worldLaunch{false};
+    bool nativeUi{false};
+};
+
+// Narrow runtime port decoupling shared recording and replay engines in playback_core
+// from platform-specific game engine hooks.
+class IGameRuntime {
+public:
+    using InboundPacketObserver = std::function<void(uint16_t packetId, std::string payload)>;
+    using LaunchWorldCallback   = std::function<void(bool ok, std::string error)>;
+    using GameThreadTask        = std::function<void()>;
+
+    virtual ~IGameRuntime() = default;
+
+    // Runtime capabilities
+    [[nodiscard]] virtual RuntimeCapabilities capabilities() const noexcept = 0;
+
+    // Live world and pose queries
+    [[nodiscard]] virtual bool                             isInWorld() const noexcept        = 0;
+    [[nodiscard]] virtual bool                             isInServer() const noexcept       = 0;
+    [[nodiscard]] virtual bool                             isLeaveWorldDone() const noexcept = 0;
+    [[nodiscard]] virtual std::filesystem::path            worldsRootPath() const            = 0;
+    [[nodiscard]] virtual LivePose                         readLivePose() const              = 0;
+    [[nodiscard]] virtual std::vector<WorldEntitySnapshot> queryWorldEntities() const        = 0;
+
+    // Camera, simulation and HUD controls
+    virtual void applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) = 0;
+    virtual void clearCameraOverride()                                                             = 0;
+    virtual void setThirdPerson(bool thirdPerson)                                                  = 0;
+    virtual void setSimulationPaused(bool paused)                                                  = 0;
+    virtual void setSimulationTimeScale(float speed)                                               = 0;
+    virtual void setHudHidden(bool hidden)                                                         = 0;
+
+    // Replay world lifecycle
+    virtual void launchWorldAsync(
+        std::string         levelId,
+        std::string         levelName,
+        LaunchWorldCallback onResult
+    )                                                                                    = 0;
+    virtual void requestLeaveWorldAsync()                                                = 0;
+    virtual void deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot) = 0;
+
+    // Packet capture and replay streaming
+    virtual void               setInboundPacketObserver(InboundPacketObserver observer)                      = 0;
+    virtual void               setPacketCaptureEnabled(bool active)                                          = 0;
+    virtual void               setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick) = 0;
+    virtual void               enqueueGameThread(GameThreadTask task)                                        = 0;
+    [[nodiscard]] virtual bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload)         = 0;
+    [[nodiscard]] virtual uint64_t subChunkRequestCount() const noexcept { return 0; }
+};
+
+} // namespace playback::ports

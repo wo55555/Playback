@@ -42,6 +42,7 @@ public:
         float camOffsetZ = 0.0f
     );
     void recordTick();
+    void setThumbnailPng(std::vector<uint8_t> pngBytes);
 
     [[nodiscard]] bool finishAndSave(
         ports::IZipArchive&          zip,
@@ -98,6 +99,7 @@ private:
     std::vector<int32_t>                   mActiveSubChunkIndices;
     std::unordered_set<int32_t>            mActiveSubChunkSet;
     std::vector<FinalizedChunk>            mFinalizedChunks;
+    std::vector<uint8_t>                   mThumbnailPng;
     int                                    mCurrentChunkTicks{0};
     int                                    mTotalTicks{0};
     std::size_t                            mRecordedPacketCount{0};

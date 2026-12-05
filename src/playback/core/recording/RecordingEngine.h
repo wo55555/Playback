@@ -1,0 +1,73 @@
+#pragma once
+
+#include "playback/core/format/PlaybackArchiveWriter.h"
+#include "playback/core/recording/PassiveWorldCache.h"
+#include "playback/ports/IGameRuntime.h"
+
+#include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace playback::core::recording {
+
+// Shared packet recording engine driven strictly through ports::IGameRuntime and platform ports.
+class RecordingEngine {
+public:
+    using ThumbnailPngCaptureFn = std::function<std::vector<uint8_t>()>;
+
+    explicit RecordingEngine(ports::IGameRuntime& runtime, std::filesystem::path replaysDirOverride = {});
+    ~RecordingEngine();
+
+    RecordingEngine(RecordingEngine const&)            = delete;
+    RecordingEngine& operator=(RecordingEngine const&) = delete;
+    RecordingEngine(RecordingEngine&&)                 = delete;
+    RecordingEngine& operator=(RecordingEngine&&)      = delete;
+
+    void setThumbnailCaptureCallback(ThumbnailPngCaptureFn fn);
+    void setReplaysDirectory(std::filesystem::path dir);
+
+    void attachPacketObserver();
+    void detachPacketObserver();
+
+    [[nodiscard]] bool startRecording(std::string* error = nullptr);
+    [[nodiscard]] bool togglePause();
+    [[nodiscard]] bool stopAndSave(std::filesystem::path* outSavedPath = nullptr, std::string* error = nullptr);
+    [[nodiscard]] bool discard();
+
+    void onObservedPacket(uint16_t packetId, std::string payload);
+    void onGameTick(int tickDelta, uint32_t packetsThisTick);
+    void syncPassiveCapture(bool inWorld, bool replayActive);
+
+    [[nodiscard]] bool                  isRecording() const noexcept;
+    [[nodiscard]] bool                  isPaused() const noexcept;
+    [[nodiscard]] int                   recordedTicks() const noexcept;
+    [[nodiscard]] uint64_t              recordedPacketCount() const noexcept;
+    [[nodiscard]] std::filesystem::path lastSavedPath() const;
+    [[nodiscard]] std::string           currentDisplayName() const;
+
+private:
+    ports::IGameRuntime&                  mRuntime;
+    std::shared_ptr<std::atomic<bool>>    mAlive;
+    mutable std::mutex                    mMutex;
+    std::filesystem::path                 mReplaysDirOverride;
+    ThumbnailPngCaptureFn                 mThumbnailCaptureFn;
+    PassiveWorldCache                     mPassiveCache;
+    core::format::PlaybackArchiveWriter   mArchiveWriter;
+    std::string                           mCurrentDisplayName;
+    std::filesystem::path                 mLastSavedPath;
+    std::atomic<bool>                     mRecording{false};
+    std::atomic<bool>                     mPaused{false};
+    std::atomic<bool>                     mSaving{false};
+    std::atomic<bool>                     mSuppressPassiveCapture{false};
+    std::atomic<bool>                     mPacketCaptureEnabled{false};
+    std::atomic<bool>                     mPassiveCacheNonEmpty{false};
+    std::atomic<int>                      mRecordedTicks{0};
+    std::atomic<uint64_t>                 mRecordedPacketCount{0};
+};
+
+} // namespace playback::core::recording

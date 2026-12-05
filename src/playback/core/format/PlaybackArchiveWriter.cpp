@@ -125,6 +125,7 @@ void PlaybackArchiveWriter::begin(
     mActiveSubChunkIndices.clear();
     mActiveSubChunkSet.clear();
     mFinalizedChunks.clear();
+    mThumbnailPng.clear();
     mCurrentChunkTicks   = 0;
     mTotalTicks          = 0;
     mRecordedPacketCount = 0;
@@ -267,6 +268,10 @@ void PlaybackArchiveWriter::recordTick() {
     }
 }
 
+void PlaybackArchiveWriter::setThumbnailPng(std::vector<uint8_t> pngBytes) {
+    mThumbnailPng = std::move(pngBytes);
+}
+
 bool PlaybackArchiveWriter::finishAndSave(
     ports::IZipArchive&          zip,
     std::filesystem::path const& outputPath,
@@ -309,6 +314,9 @@ bool PlaybackArchiveWriter::finishAndSave(
 
     std::string const metaJson = meta.toJson();
     entries.push_back(ports::ZipWriteEntry{"metadata.json", toByteVector(metaJson)});
+    if (!mThumbnailPng.empty()) {
+        entries.push_back(ports::ZipWriteEntry{"thumbnail.png", mThumbnailPng});
+    }
 
     std::string writeError;
     if (!zip.writeArchive(outputPath, entries, writeError)) {
