@@ -205,6 +205,7 @@ target("editor-unit-tests")
     add_files(
         "tests/editor/CompatP2Tests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
+        "tests/editor/ReplayReloadStateTests.cpp",
         "tests/editor/TimeOfDayTests.cpp",
         "src/playback/integration/ModDataCodec.cpp",
         "src/playback/integration/ModDataRegistry.cpp",
