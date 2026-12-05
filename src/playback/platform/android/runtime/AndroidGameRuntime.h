@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -29,7 +30,10 @@ struct AndroidRuntimeStatus {
     bool        updateHooked{false};
     bool        levelTickHooked{false};
     bool        packetHooked{false};
+    bool        mscTickHooked{false};
     bool        hasClient{false};
+    bool        hasScreenModel{false};
+    bool        worldLaunchReady{false};
     bool        inWorld{false};
     std::string majorLine;
     std::string buildIdHex;
@@ -61,9 +65,25 @@ public:
     [[nodiscard]] AndroidRuntimeStatus       status() const;
     [[nodiscard]] AndroidGameAnchors const&  anchors() const noexcept;
     [[nodiscard]] bool                       isInWorld() const noexcept;
+    [[nodiscard]] bool                       canLaunchReplayWorld() const noexcept;
+    [[nodiscard]] bool                       isInServer() const noexcept;
+    [[nodiscard]] bool                       isLeaveGameDone() const noexcept;
+    [[nodiscard]] std::filesystem::path      worldsRootPath() const;
     [[nodiscard]] AndroidLivePose            readLivePose() const noexcept;
     [[nodiscard]] std::string                currentTopScreen() const;
     [[nodiscard]] std::string                currentMajorLine() const;
+
+    void launchReplayWorldAsync(
+        std::string                                     levelId,
+        std::string                                     levelName,
+        std::function<void(bool ok, std::string error)> onResult
+    );
+    void requestLeaveGameAsync();
+    void deleteWorldAsync(
+        std::string                  levelId,
+        std::filesystem::path        worldsRoot,
+        std::function<void(bool ok)> onDone = {}
+    );
 
     void setCameraOverride(bool active, float x, float y, float z, float yaw, float pitch, float fov);
     void clearCameraOverride();
@@ -74,9 +94,10 @@ public:
 
     [[nodiscard]] std::vector<state::ViewportEntityView> queryWorldEntities() const;
 
-    bool onClientInstanceUpdate(void* ci, bool a, bool b);
-    void onLevelTick(void* level);
-    void onLoopbackSend(void* sender, void* packet);
+    bool     onClientInstanceUpdate(void* ci, bool a, bool b);
+    void     onLevelTick(void* level);
+    void     onLoopbackSend(void* sender, void* packet);
+    uint32_t onMinecraftScreenControllerTick(void* controller);
 
 private:
     AndroidGameRuntime();
@@ -97,6 +118,7 @@ private:
     void enqueueGameTask(std::function<void(void* ci)> fn);
     void drainGameTasks(void* ci);
     void pollTopScreenName(void* ci);
+    void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
 
     std::unique_ptr<HookOwner> mHookOwner;
 
@@ -111,11 +133,18 @@ private:
     std::atomic<bool>     mUpdateHooked{false};
     std::atomic<bool>     mLevelTickHooked{false};
     std::atomic<bool>     mPacketHooked{false};
+    std::atomic<bool>     mMscTickHooked{false};
+    std::atomic<bool>     mHasWorldLaunchHooks{false};
     std::atomic<bool>     mInWorld{false};
+    std::atomic<bool>     mInServer{false};
+    std::atomic<bool>     mIsLeaveGameDone{true};
+    std::atomic<bool>     mWorldsPathCaptured{false};
     std::atomic<void*>    mClientInstance{nullptr};
+    std::atomic<void*>    mScreenModel{nullptr};
     std::atomic<void*>    mOrigUpdate{nullptr};
     std::atomic<void*>    mOrigLevelTick{nullptr};
     std::atomic<void*>    mOrigLoopbackSend{nullptr};
+    std::atomic<void*>    mOrigMscTick{nullptr};
     std::atomic<void*>    mMcDeleteFn{nullptr};
     std::atomic<uint64_t> mUpdateTicks{0};
     std::atomic<uint64_t> mLevelTicks{0};
@@ -129,8 +158,11 @@ private:
     std::atomic<bool>   mCameraOverrideActive{false};
     CameraOverrideState mCameraOverride{};
 
-    mutable std::mutex mScreenMutex;
-    std::string        mTopScreen;
+    mutable std::mutex    mScreenMutex;
+    std::string           mTopScreen;
+
+    mutable std::mutex    mWorldsPathMutex;
+    std::filesystem::path mWorldsBasePath;
 
     std::mutex                        mTaskMutex;
     std::queue<std::function<void(void* ci)>> mGameTasks;

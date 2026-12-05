@@ -179,6 +179,44 @@ struct AndroidGameAnchors {
     int       optionsGetPlayerViewPerspectiveSlot = -1;
     uintptr_t optionsGetPlayerViewPerspectiveVa   = 0;
 
+    // Main-menu & ScreenModel anchors
+    uintptr_t vtableMinecraftScreenController  = 0;
+    uintptr_t vtableStartMenuScreenController  = 0;
+    uintptr_t vtableMinecraftScreenModel       = 0;
+    int       mscSlotCount                     = 0;
+    int       smscSlotCount                    = 0;
+    int       msmSlotCount                     = 0;
+    int       mscTickSlot                      = -1;
+    uintptr_t mscTickVa                        = 0;
+    int       smscTickSlot                     = -1;
+    uintptr_t smscTickVa                       = 0;
+    int32_t   mscScreenModelOff                = -1;
+    uintptr_t msmStartLocalServerAsyncVa       = 0;
+    uintptr_t levelSettingsDefaultCtorVa       = 0;
+    uintptr_t levelSettingsFromLevelDataCtorVa = 0;
+    uintptr_t levelSettingsDtorVa              = 0;
+
+    // IGameServerStartup, MinecraftGame & LevelListCache anchors
+    int32_t   mgGameServerStartupOff           = -1;
+    uintptr_t vtableMinecraftGameServerStartup = 0;
+    uintptr_t igssCanStartLocalServerVa        = 0;
+    uintptr_t igssStartLocalServerAsyncVa      = 0;
+    uintptr_t igssIsInServerVa                 = 0;
+    int       mgGetLevelListCacheSlot          = -1;
+    uintptr_t mgGetLevelListCacheVa            = 0;
+    int32_t   mgLevelListCacheOff              = -1;
+    int       mgGetServerInstanceSlot          = -1;
+    uintptr_t mgGetServerInstanceVa            = 0;
+    int32_t   mgServerInstanceOff              = -1;
+    int       mgIsInServerSlot                 = -1;
+    uintptr_t mgIsInServerVa                   = 0;
+    uintptr_t vtableLevelListCache             = 0;
+    int       llcSlotCount                     = 0;
+    int       llcDeleteLevelSlot               = -1;
+    int       llcRefreshLevelSlot              = -1;
+    int       llcHasLevelWithIdSlot            = -1;
+    int       llcGetBasePathSlot               = -1;
+
     // Network & packet anchors
     int       loopbackIsInitializedSlot = -1;
     int       loopbackSendSlot          = -1;
@@ -186,12 +224,17 @@ struct AndroidGameAnchors {
     int       loopbackSendToServerSlot  = -1;
     uintptr_t loopbackSendToServerVa    = 0;
 
-    int packetGetIdSlot         = -1;
-    int packetGetNameSlot       = -1;
-    int packetWriteWithModeSlot = -1;
-    int packetWriteSlot         = -1;
-    int packetReadSlot          = -1;
-    int packetReadImplSlot      = -1;
+    int     packetGetIdSlot           = -1;
+    int     packetGetNameSlot         = -1;
+    int     packetWriteWithModeSlot   = -1;
+    int     packetWriteWithCtxSlot    = -1;
+    int     packetWriteSlot           = -1;
+    int     packetReadWithCtxSlot     = -1;
+    int     packetReadWithCtxImplSlot = -1;
+    int     packetReadSlot            = -1;
+    int     packetReadImplSlot        = -1;
+    int32_t packetHandlerOff          = -1;
+    int     dispatcherHandleSlot      = 2;
 
     uintptr_t mcPacketsCreatePacketVa = 0;
 
@@ -215,6 +258,7 @@ struct AndroidGameAnchors {
 
     [[nodiscard]] bool        hasCoreCameraHooks() const noexcept;
     [[nodiscard]] bool        hasPacketHooks() const noexcept;
+    [[nodiscard]] bool        hasWorldLaunchHooks() const noexcept;
     [[nodiscard]] std::string toJson() const;
     [[nodiscard]] std::string summaryString() const;
 };

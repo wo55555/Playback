@@ -229,6 +229,7 @@ set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameAnchors.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntime.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidReplayStore.cpp"
+    "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidReplayWorld.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/common/StbImageCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/visuals/ReplayThumbnail.cpp"
     "${PLAYBACK_ROOT}/src/playback/utils/ShellUtils.cpp"

@@ -460,7 +460,7 @@ void drawFloatingGlassPill(
         );
     }
 
-    float const pulse = recording ? (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f)) : 0.0f;
+    float const pulse = (inWorld && recording) ? (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f)) : 0.0f;
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(btnPadX, btnPadY));
@@ -470,11 +470,11 @@ void drawFloatingGlassPill(
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
     ImGui::PushStyleColor(
         ImGuiCol_WindowBg,
-        recording ? IM_COL32(62, 18, 26, static_cast<int>(205 + 22 * pulse)) : IM_COL32(18, 22, 30, 206)
+        (inWorld && recording) ? IM_COL32(62, 18, 26, static_cast<int>(205 + 22 * pulse)) : IM_COL32(18, 22, 30, 206)
     );
     ImGui::PushStyleColor(
         ImGuiCol_Border,
-        recording ? IM_COL32(248, 92, 100, static_cast<int>(165 + 75 * pulse)) : IM_COL32(255, 255, 255, 68)
+        (inWorld && recording) ? IM_COL32(248, 92, 100, static_cast<int>(165 + 75 * pulse)) : IM_COL32(255, 255, 255, 68)
     );
     ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 255, 255, 16));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255, 255, 255, 34));
@@ -493,15 +493,16 @@ void drawFloatingGlassPill(
             static bool   sChipDragging = false;
             static ImVec2 sChipDragOrigin{};
 
-            std::string const chipLabel =
-                recording ? (recLabel + "##expand_pill") : (std::string(ICON_PLAY) + "##expand_pill");
-            if (recording) {
+            std::string const chipLabel = (inWorld && recording)
+                                            ? (recLabel + "##expand_pill")
+                                            : (std::string(inWorld ? ICON_PLAY : ICON_FOLDER_OPEN) + "##expand_pill");
+            if (inWorld && recording) {
                 ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(220, 56, 68, static_cast<int>(195 + 45 * pulse)));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(238, 72, 84, 240));
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(192, 42, 54, 245));
             }
             bool const chipClicked = ImGui::Button(chipLabel.c_str());
-            if (recording) {
+            if (inWorld && recording) {
                 ImGui::PopStyleColor(3);
             }
             if (ImGui::IsItemActivated()) {
@@ -522,7 +523,11 @@ void drawFloatingGlassPill(
             }
             if (chipClicked) {
                 if (!sChipDragging) {
-                    pill.collapsed = false;
+                    if (inWorld) {
+                        pill.collapsed = false;
+                    } else {
+                        session.openBrowser();
+                    }
                 }
                 sChipDragging = false;
             } else if (!ImGui::IsItemActive()) {
@@ -542,38 +547,40 @@ void drawFloatingGlassPill(
             }
             ImGui::SameLine();
 
-            std::string const editorLabel =
-                std::string(ICON_PLAY) + " " + localizedHudLabel("android.hud.editor", "Editor");
-            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(52, 130, 246, 175));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(72, 148, 255, 210));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(42, 114, 224, 235));
-            if (ImGui::Button(editorLabel.c_str())) {
-                session.openLiveEditor();
-            }
-            ImGui::PopStyleColor(3);
-            ImGui::SameLine();
-
-            ImGui::PushStyleColor(
-                ImGuiCol_Button,
-                recording ? IM_COL32(220, 56, 68, static_cast<int>(195 + 45 * pulse)) : IM_COL32(190, 52, 62, 145)
-            );
-            ImGui::PushStyleColor(
-                ImGuiCol_ButtonHovered,
-                recording ? IM_COL32(238, 72, 84, 240) : IM_COL32(214, 64, 76, 190)
-            );
-            ImGui::PushStyleColor(
-                ImGuiCol_ButtonActive,
-                recording ? IM_COL32(192, 42, 54, 245) : IM_COL32(172, 42, 52, 220)
-            );
-            if (ImGui::Button(recLabel.c_str())) {
-                if (recording) {
-                    (void)session.stopRecordingAndSave();
-                } else {
-                    (void)session.startRecording();
+            if (inWorld) {
+                std::string const editorLabel =
+                    std::string(ICON_PLAY) + " " + localizedHudLabel("android.hud.editor", "Editor");
+                ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(52, 130, 246, 175));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(72, 148, 255, 210));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(42, 114, 224, 235));
+                if (ImGui::Button(editorLabel.c_str())) {
+                    session.openLiveEditor();
                 }
+                ImGui::PopStyleColor(3);
+                ImGui::SameLine();
+
+                ImGui::PushStyleColor(
+                    ImGuiCol_Button,
+                    recording ? IM_COL32(220, 56, 68, static_cast<int>(195 + 45 * pulse)) : IM_COL32(190, 52, 62, 145)
+                );
+                ImGui::PushStyleColor(
+                    ImGuiCol_ButtonHovered,
+                    recording ? IM_COL32(238, 72, 84, 240) : IM_COL32(214, 64, 76, 190)
+                );
+                ImGui::PushStyleColor(
+                    ImGuiCol_ButtonActive,
+                    recording ? IM_COL32(192, 42, 54, 245) : IM_COL32(172, 42, 52, 220)
+                );
+                if (ImGui::Button(recLabel.c_str())) {
+                    if (recording) {
+                        (void)session.stopRecordingAndSave();
+                    } else {
+                        (void)session.startRecording();
+                    }
+                }
+                ImGui::PopStyleColor(3);
+                ImGui::SameLine();
             }
-            ImGui::PopStyleColor(3);
-            ImGui::SameLine();
 
             std::string const collapseLabel = std::string(ICON_CHEVRONS_LEFT) + "##collapse_pill";
             ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 255, 255, 12));
@@ -618,6 +625,51 @@ void drawFloatingGlassPill(
 
     ImGui::PopStyleColor(6);
     ImGui::PopStyleVar(6);
+}
+
+void drawReplayWorldTransitionToast(
+    int                surfaceW,
+    int                surfaceH,
+    float              dpiScale,
+    std::string const& banner
+) {
+    if (banner.empty() || surfaceW <= 0 || surfaceH <= 0) {
+        return;
+    }
+
+    float const scale = std::max(1.0f, dpiScale);
+    auto const  safe  = AndroidEglOverlay::instance().safeAreaInsets();
+
+    ImGui::SetNextWindowPos(
+        ImVec2(static_cast<float>(surfaceW) * 0.5f, safe.top + 14.0f * scale),
+        ImGuiCond_Always,
+        ImVec2(0.5f, 0.0f)
+    );
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * scale, 8.0f * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 18.0f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(18, 22, 30, 220));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(96, 165, 250, 140));
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(240, 244, 250, 255));
+
+    constexpr ImGuiWindowFlags kToastFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
+                                           | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
+                                           | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse
+                                           | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
+                                           | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs;
+
+    if (ImGui::Begin("##playback_replay_world_toast", nullptr, kToastFlags)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(96, 165, 250, 255));
+        ImGui::TextUnformatted(ICON_PLAY);
+        ImGui::PopStyleColor();
+        ImGui::SameLine(0.0f, 8.0f * scale);
+        ImGui::TextUnformatted(banner.c_str());
+    }
+    ImGui::End();
+
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar(3);
 }
 
 } // namespace
@@ -702,6 +754,22 @@ public:
             return AndroidEglOverlay::instance().captureNextFrameRgba(outRgba, outW, outH, 2000, true);
         };
         bridge.currentProtocolVersion = []() { return profiles::activeTargetProfile().mcCode; };
+        bridge.canLaunchReplayWorld   = []() { return AndroidGameRuntime::instance().canLaunchReplayWorld(); };
+        bridge.isInServer             = []() { return AndroidGameRuntime::instance().isInServer(); };
+        bridge.isLeaveGameDone        = []() { return AndroidGameRuntime::instance().isLeaveGameDone(); };
+        bridge.worldsRootPath         = []() { return AndroidGameRuntime::instance().worldsRootPath(); };
+        bridge.launchReplayWorldAsync =
+            [](std::string levelId, std::string levelName, std::function<void(bool, std::string)> onResult) {
+                AndroidGameRuntime::instance().launchReplayWorldAsync(
+                    std::move(levelId),
+                    std::move(levelName),
+                    std::move(onResult)
+                );
+            };
+        bridge.requestLeaveGameAsync = []() { AndroidGameRuntime::instance().requestLeaveGameAsync(); };
+        bridge.deleteWorldAsync      = [](std::string levelId, std::filesystem::path worldsRoot) {
+            AndroidGameRuntime::instance().deleteWorldAsync(std::move(levelId), std::move(worldsRoot));
+        };
 
         AndroidEditorSession::instance().initialize(std::move(bridge));
         AndroidGameRuntime::instance().setTickCallback([](int tickDelta, uint32_t packetsDelta) {
@@ -721,12 +789,15 @@ public:
         size_t const replayCount = snap.browser.snapshot ? snap.browser.snapshot->replays.size() : 0u;
         ports::logInfo(
             "PLAYBACK_ANDROID_READY mod_dir={} anchors_resolved={} update_hooked={} level_tick_hooked={} "
-            "packet_hooked={} egl_hooked={} input_installed={} major_line={} build_id={} anchor_ms={:.2f} replays={}",
+            "packet_hooked={} msc_tick_hooked={} world_launch_ready={} egl_hooked={} input_installed={} "
+            "major_line={} build_id={} anchor_ms={:.2f} replays={}",
             core::util::pathToUtf8(mModDir),
             st.anchorsResolved ? "true" : "false",
             st.updateHooked ? "true" : "false",
             st.levelTickHooked ? "true" : "false",
             st.packetHooked ? "true" : "false",
+            st.mscTickHooked ? "true" : "false",
+            st.worldLaunchReady ? "true" : "false",
             eglHooked ? "true" : "false",
             AndroidInputBridge::instance().isInstalled() ? "true" : "false",
             st.majorLine.empty() ? "unknown" : st.majorLine,
@@ -787,17 +858,22 @@ private:
             mHadCameraActive.store(true, std::memory_order_release);
         }
 
-        bool const browserOpen  = state.browser.visible;
-        bool const editorOpen   = state.editorVisible;
-        bool const recordDialog = screen::isRecordDialogVisible();
-        bool const uiActive     = browserOpen || editorOpen || recordDialog;
+        bool const transitioning = session.isReplayWorldTransitioning();
+        bool const browserOpen   = !transitioning && state.browser.visible;
+        bool const editorOpen    = !transitioning && state.editorVisible;
+        bool const recordDialog  = !transitioning && screen::isRecordDialogVisible();
+        bool const uiActive      = browserOpen || editorOpen || recordDialog;
 
         editor::input::setUiVisible(uiActive);
         AndroidInputBridge::instance().setOverlayConsumeAll(uiActive);
 
         auto submit = [&session](state::EditorAction action) { session.submitAction(std::move(action)); };
 
-        if (browserOpen) {
+        if (transitioning) {
+            AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
+            AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
+            drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, session.replayWorldStatusBanner());
+        } else if (browserOpen) {
             AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
             AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
             screen::select_replay::SelectReplayScreen::getInstance().draw(state.browser, submit);

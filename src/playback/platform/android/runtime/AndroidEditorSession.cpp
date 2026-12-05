@@ -8,6 +8,7 @@
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
+#include "playback/platform/android/runtime/AndroidReplayWorld.h"
 #include "playback/platform/common/StbImageCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
@@ -230,10 +231,14 @@ void AndroidEditorSession::toggleBrowser() {
 }
 
 void AndroidEditorSession::openLiveEditor() {
-    AndroidGameBridge::LivePose         livePose;
+    if (isReplayWorldTransitioning()) {
+        return;
+    }
+
+    AndroidGameBridge::LivePose            livePose;
     std::vector<state::ViewportEntityView> liveEntities;
-    std::string                         gameVer;
-    int                                 protoVer = 0;
+    std::string                            gameVer;
+    int                                    protoVer = 0;
 
     {
         std::lock_guard lock(mMutex);
@@ -307,38 +312,79 @@ void AndroidEditorSession::openLiveEditor() {
     }
 }
 
+void AndroidEditorSession::clearReplayEditorStateLocked() {
+    clearExportLocked(false);
+    flushProjectOnCloseLocked();
+
+    mHasActiveReplay         = false;
+    mActiveReplay            = std::make_shared<AndroidReplayData>();
+    mActiveReplayPath.clear();
+    mProject                 = {};
+    mCommandStack.clear();
+    mCommandStack.markSaved();
+    mProjectFile.clear();
+    mProjectError.clear();
+    mLastHistoryEvent        = {};
+    mPreviewCameraId.reset();
+    mPreviewFreeView         = false;
+    mFollowingRecordedPlayer = false;
+    mFollowThirdPerson       = false;
+    mReplaySubjectChoice.clear();
+    mReplayVisible           = false;
+    mEditorVisible           = false;
+    mPaused                  = true;
+    mCurrentTick             = 0;
+    mTotalTicks              = 0;
+    mTickAccumulator         = 0.0f;
+    mPublishedTimeline.reset();
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview);
+}
+
+bool AndroidEditorSession::isReplayWorldTransitioning() const noexcept {
+    ReplayWorldPhase const phase = mWorldPhase.load(std::memory_order_acquire);
+    return phase == ReplayWorldPhase::LeavingExistingWorld || phase == ReplayWorldPhase::LaunchingWorld
+        || phase == ReplayWorldPhase::LeavingReplayWorld;
+}
+
+std::string AndroidEditorSession::replayWorldStatusBanner() const {
+    switch (mWorldPhase.load(std::memory_order_acquire)) {
+    case ReplayWorldPhase::LeavingExistingWorld:
+    case ReplayWorldPhase::LaunchingWorld:
+        return "Opening replay world...";
+    case ReplayWorldPhase::LeavingReplayWorld:
+        return "Closing replay world...";
+    case ReplayWorldPhase::Idle:
+    case ReplayWorldPhase::ActiveInReplayWorld:
+    default:
+        return {};
+    }
+}
+
 void AndroidEditorSession::closeEditor() {
     AndroidGameBridge bridgeCopy;
-    bool              inWorld = false;
+    bool              inWorld            = false;
+    bool              shouldRequestLeave = false;
 
     {
         std::lock_guard lock(mMutex);
-        clearExportLocked(false);
-        flushProjectOnCloseLocked();
+        bridgeCopy = mBridge;
+        clearReplayEditorStateLocked();
 
-        bridgeCopy               = mBridge;
-        mHasActiveReplay         = false;
-        mActiveReplay            = std::make_shared<AndroidReplayData>();
-        mActiveReplayPath.clear();
-        mProject                 = {};
-        mCommandStack.clear();
-        mCommandStack.markSaved();
-        mProjectFile.clear();
-        mProjectError.clear();
-        mLastHistoryEvent        = {};
-        mPreviewCameraId.reset();
-        mPreviewFreeView         = false;
-        mFollowingRecordedPlayer = false;
-        mFollowThirdPerson       = false;
-        mReplaySubjectChoice.clear();
-        mReplayVisible           = false;
-        mEditorVisible           = false;
-        mPaused                  = true;
-        mCurrentTick             = 0;
-        mTotalTicks              = 0;
-        mTickAccumulator         = 0.0f;
-        mPublishedTimeline.reset();
-        keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview);
+        ReplayWorldPhase const phase = mWorldPhase.load(std::memory_order_acquire);
+        if ((phase == ReplayWorldPhase::ActiveInReplayWorld || phase == ReplayWorldPhase::LaunchingWorld
+             || phase == ReplayWorldPhase::LeavingExistingWorld)
+            && !mLaunchedReplayWorldId.empty()) {
+            mPendingDeleteWorldId = std::move(mLaunchedReplayWorldId);
+            mLaunchedReplayWorldId.clear();
+            mPendingLaunchLevelName.clear();
+            mWorldPhase.store(ReplayWorldPhase::LeavingReplayWorld, std::memory_order_release);
+            mWorldPhaseElapsedSec = 0.0f;
+            mLeaveGraceSec        = 0.0f;
+            mLaunchCallInFlight   = false;
+            mLaunchResultReady    = false;
+            mLaunchResultError.clear();
+            shouldRequestLeave    = true;
+        }
         rebuildStateLocked();
     }
 
@@ -350,6 +396,9 @@ void AndroidEditorSession::closeEditor() {
         if (bridgeCopy.setSimTimeScale) bridgeCopy.setSimTimeScale(1.0f);
         if (bridgeCopy.setHudHidden) bridgeCopy.setHudHidden(false);
         if (bridgeCopy.setThirdPerson) bridgeCopy.setThirdPerson(false);
+    }
+    if (shouldRequestLeave && bridgeCopy.requestLeaveGameAsync) {
+        bridgeCopy.requestLeaveGameAsync();
     }
 }
 
@@ -557,18 +606,240 @@ void AndroidEditorSession::onGameTick(int tickDelta, uint32_t packetsThisTick) {
 void AndroidEditorSession::tickFrame(float dtSeconds) {
     float const dt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, 0.25f) : 0.0f;
 
-    AndroidGameBridge                       bridgeCopy;
-    bool                                    handleExportStep = false;
-    exporting::ExportFramePlan              exportFramePlan{};
-    std::filesystem::path                   exportFramePath;
-    bool                                    exportHideHud = false;
-    keyframe::CameraRenderState             exportCameraPose{};
-    std::vector<state::ViewportEntityView>  liveEntities;
-    bool                                    inWorld = false;
+    AndroidGameBridge bridgeCopy;
+    bool              checkOrphanSweep = false;
+    {
+        std::lock_guard lock(mMutex);
+        bridgeCopy       = mBridge;
+        checkOrphanSweep = !mOrphanSweepDone && mWorldPhase.load(std::memory_order_acquire) == ReplayWorldPhase::Idle;
+    }
+
+    bool const                  inWorld    = bridgeCopy.isInWorld ? bridgeCopy.isInWorld() : false;
+    bool const                  inServer   = bridgeCopy.isInServer ? bridgeCopy.isInServer() : false;
+    bool const                  leaveDone  = bridgeCopy.isLeaveGameDone ? bridgeCopy.isLeaveGameDone() : true;
+    std::filesystem::path const worldsRoot = bridgeCopy.worldsRootPath ? bridgeCopy.worldsRootPath() : std::filesystem::path{};
+
+    if (checkOrphanSweep && !inWorld && !inServer && !worldsRoot.empty()) {
+        auto const staleIds = findStaleReplayWorldIds(worldsRoot);
+        for (auto const& staleId : staleIds) {
+            ports::logInfo("AndroidEditorSession: sweeping stale replay world id={}", staleId);
+            if (bridgeCopy.deleteWorldAsync) {
+                bridgeCopy.deleteWorldAsync(staleId, worldsRoot);
+            } else {
+                std::error_code ec;
+                std::filesystem::remove_all(worldsRoot / core::util::utf8ToPath(staleId), ec);
+            }
+        }
+        std::lock_guard lock(mMutex);
+        mOrphanSweepDone = true;
+    }
+
+    bool                                   handleExportStep = false;
+    exporting::ExportFramePlan             exportFramePlan{};
+    std::filesystem::path                  exportFramePath;
+    bool                                   exportHideHud = false;
+    keyframe::CameraRenderState            exportCameraPose{};
+    std::vector<state::ViewportEntityView> liveEntities;
+
+    std::vector<std::string> worldIdsToDelete;
+    bool                     shouldRequestLeave = false;
+    bool                     shouldLaunchWorld  = false;
+    std::string              launchWorldId;
+    std::string              launchLevelName;
 
     {
         std::lock_guard lock(mMutex);
-        bridgeCopy = mBridge;
+
+        switch (mWorldPhase.load(std::memory_order_acquire)) {
+        case ReplayWorldPhase::Idle:
+            break;
+        case ReplayWorldPhase::LeavingExistingWorld: {
+            mWorldPhaseElapsedSec += dt;
+            if (!inWorld && !inServer && leaveDone) {
+                mLeaveSettleSec += dt;
+                if (mLeaveSettleSec >= 0.4f) {
+                    if (!mPendingDeleteWorldId.empty()) {
+                        worldIdsToDelete.push_back(std::move(mPendingDeleteWorldId));
+                        mPendingDeleteWorldId.clear();
+                    }
+                    mWorldPhase.store(ReplayWorldPhase::LaunchingWorld, std::memory_order_release);
+                    mWorldPhaseElapsedSec = 0.0f;
+                    mLeaveSettleSec       = 0.0f;
+                    mLaunchSettleSec      = 0.0f;
+                    mLaunchCallInFlight   = true;
+                    mLaunchResultReady    = false;
+                    mLaunchResultOk       = false;
+                    mLaunchResultError.clear();
+                    shouldLaunchWorld = true;
+                    launchWorldId     = mLaunchedReplayWorldId;
+                    launchLevelName   = mPendingLaunchLevelName;
+                }
+            } else {
+                mLeaveSettleSec = 0.0f;
+            }
+            if (!shouldLaunchWorld && mWorldPhaseElapsedSec >= 30.0f) {
+                if (!mLaunchedReplayWorldId.empty()) {
+                    worldIdsToDelete.push_back(std::move(mLaunchedReplayWorldId));
+                    mLaunchedReplayWorldId.clear();
+                }
+                if (!mPendingDeleteWorldId.empty()) {
+                    if (!inWorld && !inServer) {
+                        worldIdsToDelete.push_back(std::move(mPendingDeleteWorldId));
+                    } else {
+                        mOrphanSweepDone = false;
+                    }
+                    mPendingDeleteWorldId.clear();
+                }
+                mPendingLaunchLevelName.clear();
+                clearReplayEditorStateLocked();
+                mBrowserVisible = true;
+                mBrowserError   = "Timed out leaving current world";
+                refreshBrowserLocked();
+                mWorldPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
+                mWorldPhaseElapsedSec = 0.0f;
+                mLeaveSettleSec       = 0.0f;
+                ports::logWarn("AndroidEditorSession: timed out leaving existing world");
+            }
+            break;
+        }
+        case ReplayWorldPhase::LaunchingWorld: {
+            mWorldPhaseElapsedSec += dt;
+            if (mLaunchResultReady && !mLaunchResultOk) {
+                if (!mLaunchedReplayWorldId.empty()) {
+                    if (!inWorld && !inServer) {
+                        worldIdsToDelete.push_back(std::move(mLaunchedReplayWorldId));
+                    } else {
+                        mOrphanSweepDone = false;
+                    }
+                    mLaunchedReplayWorldId.clear();
+                }
+                mPendingLaunchLevelName.clear();
+                std::string errMsg = std::move(mLaunchResultError);
+                mLaunchCallInFlight = false;
+                mLaunchResultReady  = false;
+                mLaunchResultError.clear();
+                clearReplayEditorStateLocked();
+                mBrowserVisible = true;
+                mBrowserError   = errMsg.empty() ? "Failed to launch replay world" : std::move(errMsg);
+                refreshBrowserLocked();
+                mWorldPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
+                mWorldPhaseElapsedSec = 0.0f;
+                mLaunchSettleSec      = 0.0f;
+                ports::logWarn("AndroidEditorSession: replay world launch failed: {}", mBrowserError);
+            } else if (inWorld) {
+                mLaunchSettleSec += dt;
+                if (mLaunchSettleSec >= 0.5f) {
+                    ports::logInfo(
+                        "AndroidEditorSession: entered replay world id={} elapsed={:.1f}s",
+                        mLaunchedReplayWorldId,
+                        mWorldPhaseElapsedSec
+                    );
+                    mWorldPhase.store(ReplayWorldPhase::ActiveInReplayWorld, std::memory_order_release);
+                    mWorldPhaseElapsedSec = 0.0f;
+                    mLaunchSettleSec      = 0.0f;
+                    mReplayVisible        = true;
+                    mEditorVisible        = true;
+                    mHudVisible           = true;
+                    mPaused               = true;
+                    seedFreeCameraFromReplayLocked();
+                    publishCameraTimelineLocked();
+                }
+            } else {
+                mLaunchSettleSec = 0.0f;
+            }
+
+            if (mWorldPhase.load(std::memory_order_acquire) == ReplayWorldPhase::LaunchingWorld
+                && mWorldPhaseElapsedSec >= 120.0f) {
+                std::string failedId = std::move(mLaunchedReplayWorldId);
+                mLaunchedReplayWorldId.clear();
+                mPendingLaunchLevelName.clear();
+                mLaunchCallInFlight = false;
+                mLaunchResultReady  = false;
+                mLaunchResultError.clear();
+                clearReplayEditorStateLocked();
+                mBrowserVisible = true;
+                mBrowserError   = "Timed out launching replay world";
+                refreshBrowserLocked();
+                ports::logWarn(
+                    "AndroidEditorSession: timed out launching replay world id={} inWorld={} inServer={}",
+                    failedId,
+                    inWorld,
+                    inServer
+                );
+                if ((inWorld || inServer) && !failedId.empty()) {
+                    mPendingDeleteWorldId = std::move(failedId);
+                    mWorldPhase.store(ReplayWorldPhase::LeavingReplayWorld, std::memory_order_release);
+                    mWorldPhaseElapsedSec = 0.0f;
+                    mLeaveGraceSec        = 0.0f;
+                    shouldRequestLeave    = true;
+                } else {
+                    if (!failedId.empty()) {
+                        worldIdsToDelete.push_back(std::move(failedId));
+                    }
+                    mWorldPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
+                    mWorldPhaseElapsedSec = 0.0f;
+                    mLaunchSettleSec      = 0.0f;
+                }
+            }
+            break;
+        }
+        case ReplayWorldPhase::ActiveInReplayWorld:
+            if (!inWorld && !inServer) {
+                ports::logInfo(
+                    "AndroidEditorSession: left replay world externally id={}",
+                    mLaunchedReplayWorldId
+                );
+                clearReplayEditorStateLocked();
+                mPendingLaunchLevelName.clear();
+                if (!mLaunchedReplayWorldId.empty()) {
+                    mPendingDeleteWorldId = std::move(mLaunchedReplayWorldId);
+                    mLaunchedReplayWorldId.clear();
+                    mWorldPhase.store(ReplayWorldPhase::LeavingReplayWorld, std::memory_order_release);
+                    mWorldPhaseElapsedSec = 0.0f;
+                    mLeaveGraceSec        = 0.0f;
+                } else {
+                    mWorldPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
+                    mWorldPhaseElapsedSec = 0.0f;
+                }
+            }
+            break;
+        case ReplayWorldPhase::LeavingReplayWorld: {
+            mWorldPhaseElapsedSec += dt;
+            bool const readyToDelete = (!inWorld && !inServer && leaveDone);
+            if (readyToDelete) {
+                mLeaveGraceSec += dt;
+            } else {
+                mLeaveGraceSec = 0.0f;
+            }
+            if (readyToDelete && mLeaveGraceSec >= 1.0f) {
+                if (!mPendingDeleteWorldId.empty()) {
+                    ports::logInfo(
+                        "AndroidEditorSession: scheduling cleanup of replay world id={}",
+                        mPendingDeleteWorldId
+                    );
+                    worldIdsToDelete.push_back(std::move(mPendingDeleteWorldId));
+                    mPendingDeleteWorldId.clear();
+                }
+                mWorldPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
+                mWorldPhaseElapsedSec = 0.0f;
+                mLeaveGraceSec        = 0.0f;
+            } else if (mWorldPhaseElapsedSec >= 30.0f) {
+                ports::logWarn(
+                    "AndroidEditorSession: leaving replay world timed out id={} inWorld={} inServer={} leaveDone={}; deferring cleanup to orphan sweep",
+                    mPendingDeleteWorldId,
+                    inWorld,
+                    inServer,
+                    leaveDone
+                );
+                mPendingDeleteWorldId.clear();
+                mOrphanSweepDone = false;
+                mWorldPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
+                mWorldPhaseElapsedSec = 0.0f;
+                mLeaveGraceSec        = 0.0f;
+            }
+            break;
+        }
+        }
 
         if (mExport.active && !mExport.paused) {
             if (auto const frameOpt = mExport.plan.frame(mExport.frameIndex)) {
@@ -629,9 +900,36 @@ void AndroidEditorSession::tickFrame(float dtSeconds) {
         }
     }
 
-    if (bridgeCopy.isInWorld) {
-        inWorld = bridgeCopy.isInWorld();
+    if (!worldsRoot.empty()) {
+        for (auto const& worldId : worldIdsToDelete) {
+            if (bridgeCopy.deleteWorldAsync) {
+                bridgeCopy.deleteWorldAsync(worldId, worldsRoot);
+            } else {
+                std::error_code ec;
+                std::filesystem::remove_all(worldsRoot / core::util::utf8ToPath(worldId), ec);
+            }
+        }
     }
+    if (shouldRequestLeave && bridgeCopy.requestLeaveGameAsync) {
+        bridgeCopy.requestLeaveGameAsync();
+    }
+    if (shouldLaunchWorld && bridgeCopy.launchReplayWorldAsync && !launchWorldId.empty()) {
+        bridgeCopy.launchReplayWorldAsync(
+            launchWorldId,
+            launchLevelName,
+            [this, launchWorldId](bool ok, std::string error) {
+                std::lock_guard lock(mMutex);
+                if (mWorldPhase.load(std::memory_order_acquire) == ReplayWorldPhase::LaunchingWorld
+                    && mLaunchedReplayWorldId == launchWorldId) {
+                    mLaunchCallInFlight = false;
+                    mLaunchResultReady  = true;
+                    mLaunchResultOk     = ok;
+                    mLaunchResultError  = std::move(error);
+                }
+            }
+        );
+    }
+
     if (bridgeCopy.queryWorldEntities && inWorld) {
         liveEntities = bridgeCopy.queryWorldEntities();
     }
@@ -810,10 +1108,36 @@ void AndroidEditorSession::tickFrame(float dtSeconds) {
 }
 
 void AndroidEditorSession::submitAction(state::EditorAction action) {
-    bool shouldCloseEditor = false;
+    bool                  shouldCloseEditor         = false;
+    bool                  currentInWorld            = false;
+    bool                  currentInServer           = false;
+    std::filesystem::path currentWorldsRoot;
+    AndroidGameBridge     bridgeForAction;
+    bool                  pendingLeaveExistingWorld = false;
+    bool                  pendingLaunchWorld        = false;
+    std::string           pendingLaunchWorldId;
+    std::string           pendingLaunchLevelName;
+
+    if (action.type == state::EditorActionType::OpenReplay) {
+        AndroidGameBridge bridgeSnap;
+        {
+            std::lock_guard lock(mMutex);
+            bridgeSnap = mBridge;
+        }
+        if (bridgeSnap.isInWorld) {
+            currentInWorld = bridgeSnap.isInWorld();
+        }
+        if (bridgeSnap.isInServer) {
+            currentInServer = bridgeSnap.isInServer();
+        }
+        if (bridgeSnap.worldsRootPath) {
+            currentWorldsRoot = bridgeSnap.worldsRootPath();
+        }
+    }
 
     {
         std::lock_guard lock(mMutex);
+        bridgeForAction = mBridge;
 
         if (mExport.active && action.type != state::EditorActionType::CancelExport
             && action.type != state::EditorActionType::PauseExport
@@ -958,6 +1282,12 @@ void AndroidEditorSession::submitAction(state::EditorAction action) {
             break;
         case state::EditorActionType::OpenReplay: {
             mBrowserOperation = state::ReplayBrowserOperation::OpeningReplay;
+            if (isReplayWorldTransitioning()) {
+                mBrowserError     = "Please wait for replay world transition to finish";
+                mBrowserOperation = state::ReplayBrowserOperation::None;
+                break;
+            }
+
             std::filesystem::path targetPath = action.path;
             if (targetPath.empty() && mBrowserSnapshot) {
                 for (auto const& entry : mBrowserSnapshot->replays) {
@@ -999,14 +1329,75 @@ void AndroidEditorSession::submitAction(state::EditorAction action) {
                 mPreviewFreeView         = false;
                 mPreviewCameraId.reset();
                 mReplaySubjectChoice.clear();
-                mBrowserVisible          = false;
+                mBrowserVisible = false;
                 mBrowserError.clear();
-                mReplayVisible           = true;
-                mEditorVisible           = true;
-                mHudVisible              = true;
                 seedFreeCameraFromReplayLocked();
                 ensureProjectLocked(mTotalTicks, mActiveReplayPath);
                 publishCameraTimelineLocked();
+
+                bool const hasWorldBridge =
+                    static_cast<bool>(mBridge.launchReplayWorldAsync) && static_cast<bool>(mBridge.worldsRootPath);
+                bool const canLaunchNow = !mBridge.canLaunchReplayWorld || mBridge.canLaunchReplayWorld();
+
+                if (hasWorldBridge && canLaunchNow && !currentWorldsRoot.empty()) {
+                    AndroidReplayWorldSpec spec;
+                    spec.levelName        = "Playback Replay";
+                    spec.useVoidGenerator = false;
+                    if (!mActiveReplay->samples.empty()) {
+                        auto const& s0 = mActiveReplay->samples.front();
+                        spec.spawnX    = static_cast<int32_t>(std::llround(s0.x));
+                        spec.spawnY    = std::clamp(static_cast<int32_t>(std::llround(s0.y)), 4, 240);
+                        spec.spawnZ    = static_cast<int32_t>(std::llround(s0.z));
+                        spec.timeOfDay = s0.timeOfDay;
+                    } else {
+                        spec.spawnX = 0;
+                        spec.spawnY = 72;
+                        spec.spawnZ = 0;
+                    }
+
+                    std::string const newWorldId = createReplayWorldId();
+                    std::string       worldErr;
+                    if (!createReplayWorldDirectory(currentWorldsRoot, newWorldId, spec, worldErr)) {
+                        clearReplayEditorStateLocked();
+                        mBrowserVisible = true;
+                        mBrowserError   = worldErr.empty() ? "Failed to prepare replay world" : std::move(worldErr);
+                    } else {
+                        if (mWorldPhase.load(std::memory_order_acquire) == ReplayWorldPhase::ActiveInReplayWorld
+                            && !mLaunchedReplayWorldId.empty()) {
+                            mPendingDeleteWorldId = std::move(mLaunchedReplayWorldId);
+                        }
+                        mLaunchedReplayWorldId  = newWorldId;
+                        mPendingLaunchLevelName = spec.levelName;
+                        mReplayVisible          = false;
+                        mEditorVisible          = false;
+                        mHudVisible             = true;
+                        if (currentInWorld || currentInServer) {
+                            mWorldPhase.store(ReplayWorldPhase::LeavingExistingWorld, std::memory_order_release);
+                            mWorldPhaseElapsedSec     = 0.0f;
+                            mLeaveSettleSec           = 0.0f;
+                            pendingLeaveExistingWorld = currentInWorld;
+                        } else {
+                            mWorldPhase.store(ReplayWorldPhase::LaunchingWorld, std::memory_order_release);
+                            mWorldPhaseElapsedSec = 0.0f;
+                            mLaunchSettleSec      = 0.0f;
+                            mLaunchCallInFlight   = true;
+                            mLaunchResultReady    = false;
+                            mLaunchResultOk       = false;
+                            mLaunchResultError.clear();
+                            pendingLaunchWorldId   = newWorldId;
+                            pendingLaunchLevelName = spec.levelName;
+                            pendingLaunchWorld     = true;
+                        }
+                    }
+                } else if (currentInWorld) {
+                    mReplayVisible = true;
+                    mEditorVisible = true;
+                    mHudVisible    = true;
+                } else {
+                    clearReplayEditorStateLocked();
+                    mBrowserVisible = true;
+                    mBrowserError   = "Replay world launcher not ready yet";
+                }
             }
             mBrowserOperation = state::ReplayBrowserOperation::None;
             break;
@@ -1240,6 +1631,26 @@ void AndroidEditorSession::submitAction(state::EditorAction action) {
         }
 
         rebuildStateLocked();
+    }
+
+    if (pendingLeaveExistingWorld && bridgeForAction.requestLeaveGameAsync) {
+        bridgeForAction.requestLeaveGameAsync();
+    }
+    if (pendingLaunchWorld && bridgeForAction.launchReplayWorldAsync && !pendingLaunchWorldId.empty()) {
+        bridgeForAction.launchReplayWorldAsync(
+            pendingLaunchWorldId,
+            pendingLaunchLevelName,
+            [this, pendingLaunchWorldId](bool ok, std::string error) {
+                std::lock_guard lock(mMutex);
+                if (mWorldPhase.load(std::memory_order_acquire) == ReplayWorldPhase::LaunchingWorld
+                    && mLaunchedReplayWorldId == pendingLaunchWorldId) {
+                    mLaunchCallInFlight = false;
+                    mLaunchResultReady  = true;
+                    mLaunchResultOk     = ok;
+                    mLaunchResultError  = std::move(error);
+                }
+            }
+        );
     }
 
     if (shouldCloseEditor) {

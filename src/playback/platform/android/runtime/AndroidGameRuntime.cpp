@@ -1,5 +1,6 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/core/util/PathUtf8.h"
 #include "playback/ports/PlatformHost.h"
 
 #if defined(__ANDROID__)
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -24,7 +26,12 @@ namespace {
 
 using CiUpdateFn                 = bool (*)(void* ci, bool a, bool b);
 using CiBoolFn                   = bool (*)(void* ci);
+using CiVoidFn                   = void (*)(void* ci);
+using CiPtrFn                    = void* (*)(void* ci);
 using CiGetLocalPlayerFn         = void* (*)(void* ci);
+using MgBoolFn                   = bool (*)(void* mg);
+using MgPtrFn                    = void* (*)(void* mg);
+using MscTickFn                  = uint32_t (*)(void* controller);
 using LevelTickFn                = void (*)(void* level);
 using LoopbackSendFn             = void (*)(void* sender, void* packet);
 using OptionsSetViewPerspFn      = void (*)(void* options, int perspective);
@@ -233,6 +240,60 @@ inline void writeField(void* base, int32_t offset, T const& val) noexcept {
     return out;
 }
 
+[[nodiscard]] void* getMinecraftGamePtr(void* ci, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(ci)) {
+        return nullptr;
+    }
+    void* mg = nullptr;
+    if (a.ciMinecraftGameOff >= 0) {
+        mg = readField<void*>(ci, a.ciMinecraftGameOff);
+    }
+    if (!isSanePtr(mg) && isCodePtrInImage(a.ciGetMinecraftGameVa, a)) {
+        mg = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetMinecraftGameVa))(ci);
+    }
+    return isSanePtr(mg) ? mg : nullptr;
+}
+
+[[nodiscard]] void* getLevelListCachePtr(void* mg, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(mg)) {
+        return nullptr;
+    }
+    void* llc = nullptr;
+    if (isCodePtrInImage(a.mgGetLevelListCacheVa, a)) {
+        llc = reinterpret_cast<MgPtrFn>(stripTag(a.mgGetLevelListCacheVa))(mg);
+    }
+    if (!isSanePtr(llc) && a.mgLevelListCacheOff >= 0) {
+        llc = readField<void*>(mg, a.mgLevelListCacheOff);
+    }
+    return isSanePtr(llc) ? llc : nullptr;
+}
+
+[[nodiscard]] bool isAnyServerActive(void* mg, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(mg)) {
+        return false;
+    }
+    if (isCodePtrInImage(a.mgIsInServerVa, a)
+        && reinterpret_cast<MgBoolFn>(stripTag(a.mgIsInServerVa))(mg)) {
+        return true;
+    }
+    if (isCodePtrInImage(a.mgGetServerInstanceVa, a)
+        && isSanePtr(reinterpret_cast<MgPtrFn>(stripTag(a.mgGetServerInstanceVa))(mg))) {
+        return true;
+    }
+    if (a.mgGameServerStartupOff >= 0) {
+        void* igss = reinterpret_cast<uint8_t*>(mg) + a.mgGameServerStartupOff;
+        if (isCodePtrInImage(a.igssIsInServerVa, a)
+            && reinterpret_cast<MgBoolFn>(stripTag(a.igssIsInServerVa))(igss)) {
+            return true;
+        }
+        if (isCodePtrInImage(a.igssCanStartLocalServerVa, a)
+            && !reinterpret_cast<MgBoolFn>(stripTag(a.igssCanStartLocalServerVa))(igss)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool clientInstanceUpdateDetour(void* ci, bool a, bool b) {
     return AndroidGameRuntime::instance().onClientInstanceUpdate(ci, a, b);
 }
@@ -245,6 +306,10 @@ void loopbackSendDetour(void* sender, void* packet) {
     AndroidGameRuntime::instance().onLoopbackSend(sender, packet);
 }
 
+uint32_t minecraftScreenControllerTickDetour(void* controller) {
+    return AndroidGameRuntime::instance().onMinecraftScreenControllerTick(controller);
+}
+
 } // namespace
 
 struct AndroidGameRuntime::HookOwner {
@@ -252,6 +317,7 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle updateHook;
     pl::memory::HookHandle levelTickHook;
     pl::memory::HookHandle packetHook;
+    pl::memory::HookHandle mscTickHook;
 #endif
 };
 
@@ -340,6 +406,27 @@ bool AndroidGameRuntime::initialize() {
     } else {
         ports::logWarn("AndroidGameRuntime: LoopbackPacketSender::send anchor unresolved; packet hook skipped");
     }
+
+    if (isCodePtrInImage(mDetourAnchors.mscTickVa, mDetourAnchors) && mDetourAnchors.mscScreenModelOff >= 0) {
+        pl::memory::FuncPtr    orig = nullptr;
+        pl::memory::HookHandle handle(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mscTickVa)),
+            reinterpret_cast<pl::memory::FuncPtr>(&minecraftScreenControllerTickDetour),
+            &orig,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && orig != nullptr) {
+            mOrigMscTick.store(orig, std::memory_order_release);
+            mHookOwner->mscTickHook = std::move(handle);
+            mMscTickHooked.store(true, std::memory_order_release);
+        } else {
+            ports::logWarn("AndroidGameRuntime: failed to hook MinecraftScreenController::tick");
+        }
+    } else {
+        ports::logWarn("AndroidGameRuntime: MinecraftScreenController::tick anchor unresolved; mscTick hook skipped");
+    }
+
+    mHasWorldLaunchHooks.store(mAnchors.hasWorldLaunchHooks(), std::memory_order_release);
 #else
     ports::logWarn("AndroidGameRuntime: preloader hook backend unavailable in this build");
 #endif
@@ -355,6 +442,7 @@ void AndroidGameRuntime::shutdown() {
         std::lock_guard lock(mLifecycleMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
+            mHookOwner->mscTickHook.reset();
             mHookOwner->packetHook.reset();
             mHookOwner->levelTickHook.reset();
             mHookOwner->updateHook.reset();
@@ -363,6 +451,8 @@ void AndroidGameRuntime::shutdown() {
         mUpdateHooked.store(false, std::memory_order_release);
         mLevelTickHooked.store(false, std::memory_order_release);
         mPacketHooked.store(false, std::memory_order_release);
+        mMscTickHooked.store(false, std::memory_order_release);
+        mHasWorldLaunchHooks.store(false, std::memory_order_release);
     }
 
     // Drain active detours after unhooking and before clearing anchors or callbacks.
@@ -385,9 +475,14 @@ void AndroidGameRuntime::shutdown() {
             mOrigUpdate.store(nullptr, std::memory_order_release);
             mOrigLevelTick.store(nullptr, std::memory_order_release);
             mOrigLoopbackSend.store(nullptr, std::memory_order_release);
+            mOrigMscTick.store(nullptr, std::memory_order_release);
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInWorld.store(false, std::memory_order_release);
+            mInServer.store(false, std::memory_order_release);
+            mIsLeaveGameDone.store(true, std::memory_order_release);
+            mWorldsPathCaptured.store(false, std::memory_order_release);
             mClientInstance.store(nullptr, std::memory_order_release);
+            mScreenModel.store(nullptr, std::memory_order_release);
             mPacketsSinceTick.store(0u, std::memory_order_release);
             mCiSceneStackOff = -1;
             mAnchors         = AndroidGameAnchors{};
@@ -403,6 +498,10 @@ void AndroidGameRuntime::shutdown() {
     {
         std::lock_guard slock(mScreenMutex);
         mTopScreen.clear();
+    }
+    {
+        std::lock_guard wlock(mWorldsPathMutex);
+        mWorldsBasePath.clear();
     }
 }
 
@@ -431,21 +530,262 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
         out.buildIdHex      = mAnchors.buildIdHex;
         out.anchorResolveMs = mAnchors.resolveMs;
     }
-    out.updateHooked    = mUpdateHooked.load(std::memory_order_acquire);
-    out.levelTickHooked = mLevelTickHooked.load(std::memory_order_acquire);
-    out.packetHooked    = mPacketHooked.load(std::memory_order_acquire);
-    out.hasClient       = isSanePtr(mClientInstance.load(std::memory_order_acquire));
-    out.inWorld         = mInWorld.load(std::memory_order_acquire);
-    out.topScreen       = currentTopScreen();
-    out.updateTicks     = mUpdateTicks.load(std::memory_order_relaxed);
-    out.levelTicks      = mLevelTicks.load(std::memory_order_relaxed);
-    out.observedPackets = mObservedPackets.load(std::memory_order_relaxed);
+    out.updateHooked     = mUpdateHooked.load(std::memory_order_acquire);
+    out.levelTickHooked  = mLevelTickHooked.load(std::memory_order_acquire);
+    out.packetHooked     = mPacketHooked.load(std::memory_order_acquire);
+    out.mscTickHooked    = mMscTickHooked.load(std::memory_order_acquire);
+    out.hasClient        = isSanePtr(mClientInstance.load(std::memory_order_acquire));
+    out.hasScreenModel   = isSanePtr(mScreenModel.load(std::memory_order_acquire));
+    out.worldLaunchReady = canLaunchReplayWorld();
+    out.inWorld          = mInWorld.load(std::memory_order_acquire);
+    out.topScreen        = currentTopScreen();
+    out.updateTicks      = mUpdateTicks.load(std::memory_order_relaxed);
+    out.levelTicks       = mLevelTicks.load(std::memory_order_relaxed);
+    out.observedPackets  = mObservedPackets.load(std::memory_order_relaxed);
     return out;
 }
 
 AndroidGameAnchors const& AndroidGameRuntime::anchors() const noexcept { return mAnchors; }
 
 bool AndroidGameRuntime::isInWorld() const noexcept { return mInWorld.load(std::memory_order_acquire); }
+
+bool AndroidGameRuntime::canLaunchReplayWorld() const noexcept {
+    return mHasWorldLaunchHooks.load(std::memory_order_acquire)
+        && isSanePtr(mClientInstance.load(std::memory_order_acquire))
+        && isSanePtr(mScreenModel.load(std::memory_order_acquire));
+}
+
+bool AndroidGameRuntime::isInServer() const noexcept { return mInServer.load(std::memory_order_acquire); }
+
+bool AndroidGameRuntime::isLeaveGameDone() const noexcept {
+    return mIsLeaveGameDone.load(std::memory_order_acquire);
+}
+
+std::filesystem::path AndroidGameRuntime::worldsRootPath() const {
+    {
+        std::lock_guard lock(mWorldsPathMutex);
+        if (!mWorldsBasePath.empty()) {
+            return mWorldsBasePath;
+        }
+    }
+    if (auto* host = ports::tryPlatformHost()) {
+        std::error_code ec;
+        auto const      base           = host->modDir().parent_path().parent_path();
+        auto const      internalMojang = base / "internal" / "games" / "com.mojang";
+        if (std::filesystem::exists(internalMojang, ec)) {
+            return internalMojang / "minecraftWorlds";
+        }
+        auto const directMojang = base / "games" / "com.mojang";
+        if (std::filesystem::exists(directMojang, ec)) {
+            return directMojang / "minecraftWorlds";
+        }
+    }
+    return "/storage/emulated/0/Android/data/com.mojang.minecraftpe/files/games/com.mojang/minecraftWorlds";
+}
+
+void AndroidGameRuntime::launchReplayWorldAsync(
+    std::string                                     levelId,
+    std::string                                     levelName,
+    std::function<void(bool ok, std::string error)> onResult
+) {
+    if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
+        if (onResult) {
+            onResult(false, "Runtime update hook unavailable");
+        }
+        return;
+    }
+
+    enqueueGameTask([this, levelId = std::move(levelId), levelName = std::move(levelName), onResult = std::move(onResult)](
+                        void* ci
+                    ) mutable {
+        auto finish = [&](bool ok, std::string error) {
+            if (onResult) {
+                onResult(ok, std::move(error));
+            }
+        };
+
+        if (!isSanePtr(ci)) {
+            finish(false, "ClientInstance unavailable");
+            return;
+        }
+
+        AndroidGameAnchors const& a = mDetourAnchors;
+
+        bool inGameNow = mInWorld.load(std::memory_order_acquire);
+        if (isCodePtrInImage(a.ciIsInGameVa, a)) {
+            inGameNow = reinterpret_cast<CiBoolFn>(stripTag(a.ciIsInGameVa))(ci);
+        }
+        void* mg = getMinecraftGamePtr(ci, a);
+        bool inServerNow = mInServer.load(std::memory_order_acquire);
+        if (isSanePtr(mg)) {
+            inServerNow = isAnyServerActive(mg, a);
+        }
+        if (inGameNow || inServerNow) {
+            finish(false, "Cannot launch while in world/server");
+            return;
+        }
+
+        void* msm = mScreenModel.load(std::memory_order_acquire);
+        if (!isSanePtr(msm) || !isCodePtrInImage(a.msmStartLocalServerAsyncVa, a)
+            || !isCodePtrInImage(a.levelSettingsDefaultCtorVa, a) || !isCodePtrInImage(a.levelSettingsDtorVa, a)) {
+            finish(false, "World launch anchors or ScreenModel unavailable");
+            return;
+        }
+
+        void* llc = getLevelListCachePtr(mg, a);
+        if (isSanePtr(llc) && a.llcRefreshLevelSlot >= 0) {
+            uintptr_t const llcVt = readField<uintptr_t>(llc, 0);
+            if (isSaneAddr(llcVt)) {
+                uintptr_t const refreshFn =
+                    readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(llcVt)), a.llcRefreshLevelSlot * 8);
+                if (isCodePtrInImage(refreshFn, a)) {
+                    using LlcStrFn = void (*)(void* llc, std::string const&);
+                    reinterpret_cast<LlcStrFn>(stripTag(refreshFn))(llc, levelId);
+                }
+            }
+        }
+
+        std::string sanitizedName;
+        sanitizedName.reserve(22);
+        for (unsigned char ch : levelName) {
+            if (ch >= 0x20u && ch <= 0x7Eu) {
+                sanitizedName.push_back(static_cast<char>(ch));
+                if (sanitizedName.size() >= 22u) {
+                    break;
+                }
+            }
+        }
+        while (!sanitizedName.empty() && sanitizedName.back() == ' ') {
+            sanitizedName.pop_back();
+        }
+        if (sanitizedName.empty()) {
+            sanitizedName = "Playback Replay";
+        }
+
+        McLibcxxString levelNameStr{};
+        {
+            auto* bytes = reinterpret_cast<uint8_t*>(&levelNameStr);
+            bytes[0] = static_cast<uint8_t>(sanitizedName.size() << 1u);
+            std::memcpy(bytes + 1, sanitizedName.data(), sanitizedName.size());
+            bytes[1u + sanitizedName.size()] = '\0';
+        }
+
+        alignas(16) uint8_t settingsBuf[0x800]{};
+        using CtorDtorFn = void (*)(void*);
+        reinterpret_cast<CtorDtorFn>(stripTag(a.levelSettingsDefaultCtorVa))(settingsBuf);
+
+        using MsmStartLocalServerFn =
+            void (*)(void* msm, std::string const* levelId, McLibcxxString* levelNameInOut, void const* levelSettings);
+        reinterpret_cast<MsmStartLocalServerFn>(stripTag(a.msmStartLocalServerAsyncVa))(
+            msm,
+            &levelId,
+            &levelNameStr,
+            settingsBuf
+        );
+
+        auto const* outBytes = reinterpret_cast<uint8_t const*>(&levelNameStr);
+        if ((outBytes[0] & 1u) != 0u && isSaneAddr(levelNameStr.words[2])) {
+            void* delFn = mMcDeleteFn.load(std::memory_order_acquire);
+            if (delFn != nullptr) {
+                reinterpret_cast<DeleteVoidFn>(delFn)(reinterpret_cast<void*>(levelNameStr.words[2]));
+            }
+        }
+        levelNameStr.words[0] = 0;
+        levelNameStr.words[1] = 0;
+        levelNameStr.words[2] = 0;
+
+        reinterpret_cast<CtorDtorFn>(stripTag(a.levelSettingsDtorVa))(settingsBuf);
+
+        if (auto* host = ports::tryPlatformHost()) {
+            host->log(
+                ports::LogLevel::Info,
+                "AndroidGameRuntime: launched replay world id=" + levelId + " name=" + sanitizedName
+            );
+        }
+        finish(true, {});
+    });
+}
+
+void AndroidGameRuntime::requestLeaveGameAsync() {
+    if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (isCodePtrInImage(mDetourAnchors.ciRequestLeaveGameAsyncVa, mDetourAnchors)) {
+        mIsLeaveGameDone.store(false, std::memory_order_release);
+    }
+    enqueueGameTask([this](void* ci) {
+        if (!isSanePtr(ci)) return;
+        AndroidGameAnchors const& a = mDetourAnchors;
+        if (!isCodePtrInImage(a.ciRequestLeaveGameAsyncVa, a)) return;
+        reinterpret_cast<CiVoidFn>(stripTag(a.ciRequestLeaveGameAsyncVa))(ci);
+    });
+}
+
+void AndroidGameRuntime::deleteWorldAsync(
+    std::string                  levelId,
+    std::filesystem::path        worldsRoot,
+    std::function<void(bool ok)> onDone
+) {
+    auto removeDirSafe = [](std::string const& id, std::filesystem::path const& root) -> bool {
+        if (id.empty() || id == "." || id == ".." || id.find('/') != std::string::npos
+            || id.find('\\') != std::string::npos || root.empty()) {
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(root / core::util::utf8ToPath(id), ec);
+        return !ec;
+    };
+
+    if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
+        bool const ok = removeDirSafe(levelId, worldsRoot);
+        if (onDone) {
+            onDone(ok);
+        }
+        return;
+    }
+
+    enqueueGameTask([this, levelId = std::move(levelId), worldsRoot = std::move(worldsRoot), onDone = std::move(onDone),
+                     removeDirSafe](void* ci) {
+        AndroidGameAnchors const& a = mDetourAnchors;
+        if (isSanePtr(ci)) {
+            void* mg = getMinecraftGamePtr(ci, a);
+            if (isSanePtr(mg) && isAnyServerActive(mg, a)) {
+                if (auto* host = ports::tryPlatformHost()) {
+                    host->log(
+                        ports::LogLevel::Warn,
+                        "AndroidGameRuntime: skipped deleting replay world while server active id=" + levelId
+                    );
+                }
+                if (onDone) {
+                    onDone(false);
+                }
+                return;
+            }
+            void* llc = getLevelListCachePtr(mg, a);
+            if (isSanePtr(llc) && a.llcDeleteLevelSlot >= 0) {
+                uintptr_t const llcVt = readField<uintptr_t>(llc, 0);
+                if (isSaneAddr(llcVt)) {
+                    uintptr_t const delFn =
+                        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(llcVt)), a.llcDeleteLevelSlot * 8);
+                    if (isCodePtrInImage(delFn, a)) {
+                        using LlcDeleteFn = void (*)(void*, std::string const*);
+                        reinterpret_cast<LlcDeleteFn>(stripTag(delFn))(llc, &levelId);
+                    }
+                }
+            }
+        }
+        bool const ok = removeDirSafe(levelId, worldsRoot);
+        if (auto* host = ports::tryPlatformHost()) {
+            host->log(
+                ports::LogLevel::Info,
+                "AndroidGameRuntime: deleted replay world id=" + levelId + (ok ? " ok=true" : " ok=false")
+            );
+        }
+        if (onDone) {
+            onDone(ok);
+        }
+    });
+}
 
 AndroidLivePose AndroidGameRuntime::readLivePose() const noexcept {
     std::lock_guard lock(mPoseMutex);
@@ -639,6 +979,51 @@ void AndroidGameRuntime::pollTopScreenName(void* ci) {
     mTopScreen = std::move(name);
 }
 
+void AndroidGameRuntime::captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors) {
+    if (mWorldsPathCaptured.load(std::memory_order_acquire) || !isSanePtr(mg) || anchors.llcGetBasePathSlot < 0) {
+        return;
+    }
+
+    void* llc = getLevelListCachePtr(mg, anchors);
+    if (!isSanePtr(llc)) {
+        return;
+    }
+
+    uintptr_t const llcVt = readField<uintptr_t>(llc, 0);
+    if (!isSaneAddr(llcVt)) {
+        return;
+    }
+
+    uintptr_t const fn =
+        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(llcVt)), anchors.llcGetBasePathSlot * 8);
+    if (!isCodePtrInImage(fn, anchors)) {
+        return;
+    }
+
+    using LlcGetBasePathFn = McLibcxxString (*)(void* llc);
+    McLibcxxString raw     = reinterpret_cast<LlcGetBasePathFn>(stripTag(fn))(llc);
+    std::string    base    = decodeAndFreeMcString(raw, mMcDeleteFn.load(std::memory_order_acquire));
+    while (!base.empty() && (base.back() == '/' || base.back() == '\\')) {
+        base.pop_back();
+    }
+    if (base.empty()) {
+        return;
+    }
+
+    std::filesystem::path p = core::util::utf8ToPath(base);
+    if (p.filename() != "minecraftWorlds") {
+        p /= "minecraftWorlds";
+    }
+
+    {
+        std::lock_guard lock(mWorldsPathMutex);
+        if (mWorldsBasePath.empty()) {
+            mWorldsBasePath = std::move(p);
+        }
+    }
+    mWorldsPathCaptured.store(true, std::memory_order_release);
+}
+
 bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
@@ -665,6 +1050,18 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         inGame = isSanePtr(reinterpret_cast<CiGetLocalPlayerFn>(stripTag(anchors.ciGetLocalPlayerVa))(ci));
     }
     mInWorld.store(inGame, std::memory_order_release);
+
+    void* mg = getMinecraftGamePtr(ci, anchors);
+    mInServer.store(isAnyServerActive(mg, anchors), std::memory_order_release);
+
+    if (isCodePtrInImage(anchors.ciIsLeaveGameDoneVa, anchors)) {
+        bool const leaveDone = reinterpret_cast<CiBoolFn>(stripTag(anchors.ciIsLeaveGameDoneVa))(ci);
+        mIsLeaveGameDone.store(leaveDone, std::memory_order_release);
+    }
+
+    if (!mWorldsPathCaptured.load(std::memory_order_acquire) && (tick % 15u) == 1u && isSanePtr(mg)) {
+        captureWorldsBasePath(mg, anchors);
+    }
 
     void* lp = nullptr;
     if (inGame && isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
@@ -769,6 +1166,23 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
     if (orig) {
         orig(sender, packet);
     }
+}
+
+uint32_t AndroidGameRuntime::onMinecraftScreenControllerTick(void* controller) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(controller)) {
+        int32_t const off = mDetourAnchors.mscScreenModelOff;
+        if (off >= 0) {
+            void* msm = readField<void*>(controller, off);
+            if (isSanePtr(msm)) {
+                mScreenModel.store(msm, std::memory_order_release);
+            }
+        }
+    }
+
+    auto orig = reinterpret_cast<MscTickFn>(mOrigMscTick.load(std::memory_order_acquire));
+    return orig ? orig(controller) : 0u;
 }
 
 } // namespace playback::platform::android

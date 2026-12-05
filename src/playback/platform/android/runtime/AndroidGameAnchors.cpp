@@ -206,6 +206,40 @@ struct MemOp {
     return std::nullopt;
 }
 
+[[nodiscard]] std::optional<MemOp> decStrXPreIndex(uint32_t w) noexcept {
+    if ((w & 0xFFE00C00u) == 0xF8000C00u) {
+        int32_t imm9 = static_cast<int32_t>((w >> 12) & 0x1FFu);
+        if (imm9 & 0x100) imm9 -= 0x200;
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            imm9,
+        };
+    }
+    return std::nullopt;
+}
+
+struct PairMemOp {
+    uint8_t rt1 = 0;
+    uint8_t rt2 = 0;
+    uint8_t rn  = 0;
+    int32_t off = 0;
+};
+
+[[nodiscard]] std::optional<PairMemOp> decStpXSigned(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xA9000000u) {
+        int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
+        if (imm7 & 0x40) imm7 -= 0x80;
+        return PairMemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 10) & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            imm7 * 8,
+        };
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] std::optional<MemOp> decLdrbUimm(uint32_t w) noexcept {
     if ((w & 0xFFC00000u) == 0x39400000u) {
         return MemOp{
@@ -648,6 +682,12 @@ struct RuntimeImage {
         return isPureVirtual(va);
     }
 
+    [[nodiscard]] uint32_t readRelroU32(uintptr_t va) const noexcept {
+        uint32_t val = 0;
+        std::memcpy(&val, reinterpret_cast<void const*>(va), sizeof(val));
+        return val;
+    }
+
     [[nodiscard]] uint64_t readRelroU64(uintptr_t va) const noexcept {
         uint64_t val = 0;
         std::memcpy(&val, reinterpret_cast<void const*>(va), sizeof(val));
@@ -658,6 +698,34 @@ struct RuntimeImage {
         int64_t val = 0;
         std::memcpy(&val, reinterpret_cast<void const*>(va), sizeof(val));
         return val;
+    }
+
+    [[nodiscard]] bool isPltStub(uintptr_t va) const noexcept {
+        if (!isText(va)) return false;
+        if (!ehStarts.empty() && va > ehStarts.back()) {
+            auto const [ins, cnt] = getInsns(va, 1u);
+            if (cnt == 1u && (ins[0] & 0x9F00001Fu) == 0x90000010u) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] size_t funcSize(uintptr_t fnVa) const noexcept {
+        if (!isText(fnVa) || isPltStub(fnVa)) return 0;
+        auto const [st, en] = funcBounds(fnVa);
+        return (en > st) ? static_cast<size_t>(en - st) : 0u;
+    }
+
+    [[nodiscard]] uintptr_t resolveVeneer(uintptr_t va) const noexcept {
+        for (int hop = 0; hop < 4 && isText(va) && !isPltStub(va); ++hop) {
+            auto const [ins, cnt] = getInsns(va, 1u);
+            if (cnt != 1u) break;
+            auto const br = decBBl(ins[0], va);
+            if (!br || br->isBl || !isText(br->target) || isPltStub(br->target)) break;
+            va = br->target;
+        }
+        return va;
     }
 
     [[nodiscard]] std::pair<uintptr_t, uintptr_t> funcBounds(uintptr_t pc) const noexcept {
@@ -939,8 +1007,8 @@ struct RuntimeImage {
         return results;
     }
 
-    // Resolves primary Itanium RTTI vtable (offset_to_top == 0) using strict slot validation.
-    [[nodiscard]] std::vector<VtableCandidate> resolvePrimaryVtable(std::string_view ztsName) const {
+    // Resolves all Itanium RTTI vtables (offset_to_top <= 0) using strict slot validation.
+    [[nodiscard]] std::vector<VtableCandidate> resolveAllVtables(std::string_view ztsName) const {
         std::vector<VtableCandidate> result;
         std::set<uintptr_t>          seenVt;
         auto                         ztsHits = findRodataCstrExact(ztsName);
@@ -960,7 +1028,7 @@ struct RuntimeImage {
                     if (r2 < relroRange.start + 8u || r2 + 16u > relroRange.end) continue;
                     int64_t const   offToTop = readRelroI64(r2 - 8u);
                     uintptr_t const firstFn  = static_cast<uintptr_t>(readRelroU64(r2 + 8u));
-                    if (offToTop == 0 && isVtableSlotStrict(firstFn)) {
+                    if (offToTop <= 0 && isVtableSlotStrict(firstFn)) {
                         uintptr_t const vtVa = r2 + 8u;
                         if (!seenVt.insert(vtVa).second) continue;
                         VtableCandidate cand;
@@ -984,6 +1052,34 @@ struct RuntimeImage {
             return a.vtable < b.vtable;
         });
         return result;
+    }
+
+    // Resolves primary Itanium RTTI vtable (offset_to_top == 0) using strict slot validation.
+    [[nodiscard]] std::vector<VtableCandidate> resolvePrimaryVtable(std::string_view ztsName) const {
+        auto all = resolveAllVtables(ztsName);
+        all.erase(
+            std::remove_if(all.begin(), all.end(), [](VtableCandidate const& c) { return c.offToTop != 0; }),
+            all.end()
+        );
+        return all;
+    }
+
+    [[nodiscard]] std::vector<uintptr_t> findZtisExact(std::string_view ztsName) const {
+        std::vector<uintptr_t> ztis;
+        for (uintptr_t ztsVa : findRodataCstrExact(ztsName)) {
+            for (uintptr_t ref : findRelroRefs(ztsVa)) {
+                if (ref < relroRange.start + 8u) continue;
+                uintptr_t const ztiVa = ref - 8u;
+                uint64_t const  vptr  = readRelroU64(ztiVa);
+                if (vptr == 0 || isText(static_cast<uintptr_t>(vptr)) || isRodata(static_cast<uintptr_t>(vptr))) {
+                    continue;
+                }
+                ztis.push_back(ztiVa);
+            }
+        }
+        std::sort(ztis.begin(), ztis.end());
+        ztis.erase(std::unique(ztis.begin(), ztis.end()), ztis.end());
+        return ztis;
     }
 
     // Resolves the first matching ZTS candidate among alternates.
@@ -1831,6 +1927,10 @@ bool loadOfflineElf64(
     resolveRequired("SoundSystemFMOD", {"15SoundSystemFMOD"}, true);
     resolveRequired("Packet", {"6Packet"}, false);
     resolveRequired("GuiData", {"7GuiData"}, false);
+    resolveRequired("MinecraftScreenController", {"25MinecraftScreenController"}, true);
+    resolveRequired("StartMenuScreenController", {"25StartMenuScreenController"}, true);
+    resolveRequired("MinecraftScreenModel", {"20MinecraftScreenModel"}, true);
+    resolveRequired("LevelListCache", {"14LevelListCache"}, true);
 
     // Concrete packets & dispatchers
     resolveRequired("MovePlayerPacket", {"16MovePlayerPacket"}, true);
@@ -1887,6 +1987,10 @@ bool loadOfflineElf64(
     assignVt("SoundSystemFMOD", out.vtableSoundSystemFMOD, &out.ssfSlotCount);
     assignVt("Packet", out.vtablePacket);
     assignVt("GuiData", out.vtableGuiData);
+    assignVt("MinecraftScreenController", out.vtableMinecraftScreenController, &out.mscSlotCount);
+    assignVt("StartMenuScreenController", out.vtableStartMenuScreenController, &out.smscSlotCount);
+    assignVt("MinecraftScreenModel", out.vtableMinecraftScreenModel, &out.msmSlotCount);
+    assignVt("LevelListCache", out.vtableLevelListCache, &out.llcSlotCount);
 
     static std::vector<uintptr_t> const kEmptySlots;
     auto getSlots = [&](char const* key) -> std::vector<uintptr_t> const& {
@@ -1895,6 +1999,7 @@ bool loadOfflineElf64(
     };
 
     auto const& ciSlots   = getSlots("ClientInstance");
+    auto const& mgSlots   = getSlots("MinecraftGame");
     auto const& mcSlots   = getSlots("Minecraft");
     auto const& lvSlots   = getSlots("Level");
     auto const& clvSlots  = getSlots("ClientLevel");
@@ -1906,6 +2011,9 @@ bool loadOfflineElf64(
     auto const& lrcSlots  = getSlots("LevelRendererCamera");
     auto const& lpsSlots  = getSlots("LoopbackPacketSender");
     auto const& cnhSlots  = getSlots("ClientNetworkHandler");
+    auto const& mscSlots  = getSlots("MinecraftScreenController");
+    auto const& smscSlots = getSlots("StartMenuScreenController");
+    auto const& llcSlots  = getSlots("LevelListCache");
 
     auto buildFnMap = [&](std::vector<uintptr_t> const& slots) {
         std::unordered_map<uintptr_t, int> m;
@@ -3365,7 +3473,8 @@ bool loadOfflineElf64(
     // C2) Packet vtable layout verified via SetTimePacket & MovePlayerPacket
     {
         auto const& stSlots = getSlots("SetTimePacket");
-        if (stSlots.size() >= 8u && getSlots("MovePlayerPacket").size() >= 8u) {
+        auto const& mpSlots = getSlots("MovePlayerPacket");
+        if (stSlots.size() >= 12u && mpSlots.size() >= 12u) {
             out.packetGetIdSlot   = 2;
             out.packetGetNameSlot = 3;
 
@@ -3379,25 +3488,27 @@ bool loadOfflineElf64(
                 auto const b3 = decBrBlr(ins4[3]);
                 if (d0 && d0->rn == 0 && d0->off == 0 && d2 && (d2->off % 8) == 0
                     && b3 && !b3->isBlr && b3->rn == d2->rt) {
-                    out.packetWriteSlot         = static_cast<int>(idx);
+                    out.packetWriteWithCtxSlot  = static_cast<int>(idx);
                     out.packetWriteWithModeSlot = d2->off / 8;
                     break;
                 }
             }
-            if (out.packetWriteSlot < 0 || out.packetWriteWithModeSlot < 0) {
-                addErr("Packet::write / writeWithSerializationMode slot not found");
+            if (out.packetWriteWithCtxSlot >= 0) {
+                size_t const w1Idx = static_cast<size_t>(out.packetWriteWithCtxSlot + 1);
+                if (w1Idx < stSlots.size() && w1Idx < mpSlots.size() && stSlots[w1Idx] != mpSlots[w1Idx]
+                    && img.isText(stSlots[w1Idx])) {
+                    out.packetWriteSlot = static_cast<int>(w1Idx);
+                }
+            }
+            if (out.packetWriteSlot < 0 || out.packetWriteWithModeSlot < 0 || out.packetWriteWithCtxSlot < 0) {
+                addErr("Packet::write / writeWithSerializationMode / writeWithCtx slot not found");
             }
 
-            size_t const maxReadIdx = std::min<size_t>(14u, stSlots.size());
-            for (size_t idx = 5u; idx < maxReadIdx; ++idx) {
-                if (static_cast<int>(idx) == out.packetWriteSlot
-                    || static_cast<int>(idx) == out.packetWriteWithModeSlot) {
-                    continue;
-                }
-                if (!img.isText(stSlots[idx])) continue;
-                auto const [sz, fins, cnt] = img.getFuncInsns(stSlots[idx], 24u);
+            auto decodeReadWrapperImplSlot = [&](uintptr_t fn) -> int {
+                if (!img.isText(fn)) return -1;
+                auto const [sz, fins, cnt] = img.getFuncInsns(fn, 24u);
                 (void)sz;
-                if (!fins) continue;
+                if (!fins) return -1;
                 bool savesX8 = false;
                 for (size_t j = 0; j < std::min<size_t>(16u, cnt); ++j) {
                     auto const mv = decMovXReg(fins[j]);
@@ -3406,20 +3517,72 @@ bool loadOfflineElf64(
                         break;
                     }
                 }
-                if (!savesX8) continue;
+                if (!savesX8) return -1;
                 size_t const scanN = std::min<size_t>(20u, cnt);
                 for (size_t j = 0; j + 1u < scanN; ++j) {
                     auto const dl = decLdrXUimm(fins[j]);
-                    if (dl && dl->off >= 0x50 && (dl->off % 8) == 0) {
-                        auto const br = decBrBlr(fins[j + 1u]);
+                    if (!dl || dl->off < 0x50 || (dl->off % 8) != 0) continue;
+                    size_t const kEnd = std::min(cnt, j + 5u);
+                    for (size_t k = j + 1u; k < kEnd; ++k) {
+                        auto const br = decBrBlr(fins[k]);
                         if (br && br->isBlr && br->rn == dl->rt) {
-                            out.packetReadSlot     = static_cast<int>(idx);
-                            out.packetReadImplSlot = dl->off / 8;
-                            break;
+                            return dl->off / 8;
                         }
                     }
                 }
-                if (out.packetReadSlot >= 0) break;
+                return -1;
+            };
+
+            auto isVtableTailCallToSlot = [&](uintptr_t fn, int targetSlot) -> bool {
+                if (!img.isText(fn) || targetSlot < 0) return false;
+                auto const [sz, fins, cnt] = img.getFuncInsns(fn, 8u);
+                if (!fins || sz > 0x20u || cnt < 3u) return false;
+                for (size_t j = 0; j + 2u < cnt; ++j) {
+                    auto const l0 = decLdrXUimm(fins[j]);
+                    auto const l1 = decLdrXUimm(fins[j + 1u]);
+                    auto const br = decBrBlr(fins[j + 2u]);
+                    if (l0 && l0->rn == 0 && l0->off == 0 && l1 && l1->rn == l0->rt && l1->off == targetSlot * 8 && br
+                        && !br->isBlr && br->rn == l1->rt) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            std::vector<std::pair<int, int>> readPairs;
+            size_t const                     maxReadIdx = std::min<size_t>(14u, std::min(stSlots.size(), mpSlots.size()));
+            for (size_t idx = 5u; idx < maxReadIdx; ++idx) {
+                int const iIdx = static_cast<int>(idx);
+                if (iIdx == out.packetWriteWithModeSlot || iIdx == out.packetWriteWithCtxSlot
+                    || iIdx == out.packetWriteSlot) {
+                    continue;
+                }
+                int const stImpl = decodeReadWrapperImplSlot(stSlots[idx]);
+                bool const sharedWrapper = (stSlots[idx] == mpSlots[idx]);
+                int const  mpImpl        = sharedWrapper ? stImpl : decodeReadWrapperImplSlot(mpSlots[idx]);
+                int const  implSlot      = (stImpl >= 0) ? stImpl : mpImpl;
+                if (implSlot < 0 || static_cast<size_t>(implSlot) >= stSlots.size()
+                    || static_cast<size_t>(implSlot) >= mpSlots.size()) {
+                    continue;
+                }
+                bool const matched = (stImpl == mpImpl)
+                                     || (stImpl >= 0 && mpImpl < 0 && isVtableTailCallToSlot(mpSlots[idx], iIdx + 1))
+                                     || (mpImpl >= 0 && stImpl < 0 && isVtableTailCallToSlot(stSlots[idx], iIdx + 1));
+                if (matched && stSlots[static_cast<size_t>(implSlot)] != mpSlots[static_cast<size_t>(implSlot)]) {
+                    readPairs.emplace_back(iIdx, implSlot);
+                }
+            }
+            if (readPairs.size() >= 2u) {
+                out.packetReadWithCtxSlot     = readPairs[0].first;
+                out.packetReadWithCtxImplSlot = readPairs[0].second;
+                out.packetReadSlot            = readPairs[1].first;
+                out.packetReadImplSlot        = readPairs[1].second;
+            } else if (readPairs.size() == 1u) {
+                out.packetReadSlot     = readPairs[0].first;
+                out.packetReadImplSlot = readPairs[0].second;
+                out.notes.push_back("Packet::read: only 1 wrapper pair found");
+            } else {
+                addErr("Packet::read / _read slot pair not found");
             }
         } else {
             addErr("Packet vtable layout: reference Packet RTTI missing");
@@ -3454,6 +3617,71 @@ bool loadOfflineElf64(
             out.mcPacketsCreatePacketVa = bestCp;
         } else {
             addErr("MinecraftPackets::createPacket: insufficient ctor caller consensus");
+        }
+
+        // Probe Packet::mHandler offset via __shared_ptr_emplace helpers in createPacket
+        {
+            int32_t foundHandlerOff = -1;
+            auto    probeEmplaceSet = [&](std::set<uintptr_t> const& helperFns, uintptr_t emplaceVt) -> int32_t {
+                uintptr_t const empPage = emplaceVt & ~uintptr_t{0xFFFu};
+                uint32_t const  empOff  = static_cast<uint32_t>(emplaceVt & 0xFFFu);
+                for (uintptr_t hf : helperFns) {
+                    auto const [sz, fins, cnt] = img.getFuncInsns(hf, 96u);
+                    (void)sz;
+                    if (!fins || cnt < 6u) continue;
+                    int32_t pktCtrlOff = -1;
+                    for (size_t j = 0; j < cnt; ++j) {
+                        if (auto const add = decAddXUimm(fins[j]);
+                            add && add->rn == 0 && add->imm >= 0x10 && add->imm <= 0x28 && (add->imm % 8) == 0) {
+                            pktCtrlOff = add->imm;
+                            break;
+                        }
+                        if (auto const sp = decStrXPreIndex(fins[j]);
+                            sp && sp->off >= 0x10 && sp->off <= 0x28 && (sp->off % 8) == 0) {
+                            pktCtrlOff = sp->off;
+                            break;
+                        }
+                    }
+                    if (pktCtrlOff < 0) continue;
+                    for (size_t j = 0; j < cnt; ++j) {
+                        auto const ad = decAdrp(fins[j], hf + j * 4u);
+                        if (!ad) continue;
+                        for (size_t k = j + 1u; k < std::min(cnt, j + 4u); ++k) {
+                            auto const add = decAddXUimm(fins[k]);
+                            if (!add || add->rn != ad->rd) continue;
+                            uintptr_t const targetVa = ad->page + static_cast<uintptr_t>(add->imm);
+                            if (targetVa == emplaceVt || (ad->page == empPage && static_cast<uint32_t>(add->imm) == empOff)) {
+                                continue;
+                            }
+                            if (img.isRodata(targetVa)) continue;
+                            for (size_t m = k + 1u; m < std::min(cnt, k + 8u); ++m) {
+                                if (auto const ds = decStrXUimm(fins[m]);
+                                    ds && ds->rt == add->rd && ds->off > pktCtrlOff && ds->off <= pktCtrlOff + 0x40) {
+                                    return ds->off - pktCtrlOff;
+                                }
+                                if (auto const dp = decStpXSigned(fins[m])) {
+                                    int32_t storeOff = -1;
+                                    if (dp->rt1 == add->rd) storeOff = dp->off;
+                                    else if (dp->rt2 == add->rd) storeOff = dp->off + 8;
+                                    if (storeOff > pktCtrlOff && storeOff <= pktCtrlOff + 0x40) {
+                                        return storeOff - pktCtrlOff;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return -1;
+            };
+
+            for (size_t ei = 0; ei < emplaceHelperSets.size() && ei < emplaceVts.size() && foundHandlerOff < 0; ++ei) {
+                foundHandlerOff = probeEmplaceSet(emplaceHelperSets[ei], emplaceVts[ei]);
+            }
+            if (foundHandlerOff >= 0) {
+                out.packetHandlerOff = foundHandlerOff;
+            } else {
+                addErr("Packet::mHandler offset not found in emplace helpers");
+            }
         }
     }
 
@@ -3554,6 +3782,377 @@ bool loadOfflineElf64(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // 7. World-Launch, Main-Menu & LevelListCache Anchors
+    // -------------------------------------------------------------------------
+
+    // W1) MinecraftScreenController, StartMenuScreenController, mscScreenModelOff
+    {
+        if (mscSlots.size() > 3u && img.isText(mscSlots[3]) && img.funcSize(mscSlots[3]) >= 0x80u) {
+            out.mscTickSlot = 3;
+            out.mscTickVa   = mscSlots[3];
+        } else {
+            addErr("MinecraftScreenController::tick (slot 3) invalid");
+        }
+        if (smscSlots.size() > 3u && img.isText(smscSlots[3]) && img.funcSize(smscSlots[3]) >= 0x80u) {
+            out.smscTickSlot = 3;
+            out.smscTickVa   = smscSlots[3];
+        } else {
+            addErr("StartMenuScreenController::tick (slot 3) invalid");
+        }
+
+        auto const allMsc     = img.resolveAllVtables("25MinecraftScreenController");
+        int64_t    bestNegOff = 0;
+        for (auto const& c : allMsc) {
+            if (c.offToTop < 0 && c.slots.size() <= 4u && (-c.offToTop) >= 0x400) {
+                int64_t const absOff = -c.offToTop;
+                if (bestNegOff == 0 || absOff < bestNegOff) {
+                    bestNegOff = absOff;
+                }
+            }
+        }
+        if (bestNegOff > 0) {
+            out.mscScreenModelOff = static_cast<int32_t>(bestNegOff + 0x28);
+        } else {
+            addErr("MinecraftScreenController::mMinecraftScreenModel offset not found");
+        }
+    }
+
+    // W2) MinecraftScreenModel::startLocalServerAsync & LevelSettings ctor/dtor
+    {
+        uintptr_t launchLamFn = 0;
+        for (auto const& [va, ztsStr] : img.findRodataCstrSubstr("LibraryDeeplinkListener12_launchWorld", 32u)) {
+            (void)va;
+            if (ztsStr.find("__func") == std::string::npos) continue;
+            for (auto const& cand : img.resolvePrimaryVtable(ztsStr)) {
+                if (cand.slots.size() > 6u && img.isText(cand.slots[6])) {
+                    launchLamFn = cand.slots[6];
+                    break;
+                }
+            }
+            if (launchLamFn != 0) break;
+        }
+        if (launchLamFn != 0) {
+            auto const [lSz, lIns, lCnt] = img.getFuncInsns(launchLamFn, 512u);
+            (void)lSz;
+            size_t splitIdx = lCnt;
+            for (size_t j = 0; j < lCnt; ++j) {
+                if (lIns[j] == 0x910003E2u) { // add x2, sp, #0 / mov x2, sp
+                    splitIdx = j;
+                    break;
+                }
+            }
+            if (splitIdx < lCnt) {
+                // Last BL before 0x910003E2 whose resolved target is a real function with funcSize >= 0x300
+                for (size_t j = splitIdx; j-- > 0;) {
+                    auto const br = decBBl(lIns[j], launchLamFn + j * 4u);
+                    if (br && br->isBl) {
+                        uintptr_t const tgt = img.resolveVeneer(br->target);
+                        if (!img.isPltStub(tgt) && (img.ehStarts.empty() || img.funcBounds(tgt).first == tgt)
+                            && img.funcSize(tgt) >= 0x300u) {
+                            out.levelSettingsFromLevelDataCtorVa = tgt;
+                            break;
+                        }
+                    }
+                }
+                if (out.levelSettingsFromLevelDataCtorVa != 0) {
+                    auto const [cSz, cIns, cCnt] = img.getFuncInsns(out.levelSettingsFromLevelDataCtorVa, 32u);
+                    (void)cSz;
+                    for (size_t j = 0; j < cCnt; ++j) {
+                        auto const br = decBBl(cIns[j], out.levelSettingsFromLevelDataCtorVa + j * 4u);
+                        if (br && br->isBl) {
+                            uintptr_t const tgt = img.resolveVeneer(br->target);
+                            if (!img.isPltStub(tgt) && (img.ehStarts.empty() || img.funcBounds(tgt).first == tgt)
+                                && img.funcSize(tgt) >= 0x150u) {
+                                out.levelSettingsDefaultCtorVa = tgt;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (out.levelSettingsDefaultCtorVa == 0) {
+                    addErr("LevelSettings::LevelSettings() default ctor not found");
+                }
+
+                // First BL after 0x910003E2 -> MinecraftScreenModel::startLocalServerAsync
+                size_t slsIdx = lCnt;
+                for (size_t j = splitIdx + 1u; j < lCnt; ++j) {
+                    auto const br = decBBl(lIns[j], launchLamFn + j * 4u);
+                    if (br && br->isBl) {
+                        out.msmStartLocalServerAsyncVa = img.resolveVeneer(br->target);
+                        slsIdx                         = j;
+                        break;
+                    }
+                }
+                if (out.msmStartLocalServerAsyncVa == 0) {
+                    addErr("MinecraftScreenModel::startLocalServerAsync not found");
+                }
+
+                // Track stack offset passed in x3 before startLocalServerAsync, then find ~LevelSettings()
+                if (slsIdx < lCnt) {
+                    std::optional<std::pair<uint8_t, int32_t>> x3StackArg;
+                    size_t const x3Start = (slsIdx > 12u) ? (slsIdx - 12u) : 0u;
+                    for (size_t j = slsIdx; j-- > x3Start;) {
+                        if (auto const add = decAddXUimm(lIns[j]); add && add->rd == 3 && (add->rn == 31 || add->rn == 29)) {
+                            x3StackArg = {add->rn, add->imm};
+                            break;
+                        }
+                    }
+
+                    uintptr_t firstBigDtor = 0;
+                    uintptr_t matchedX0Dtor = 0;
+                    for (size_t j = slsIdx + 1u; j < lCnt; ++j) {
+                        auto const br = decBBl(lIns[j], launchLamFn + j * 4u);
+                        if (!br || !br->isBl) continue;
+                        uintptr_t const tgt = img.resolveVeneer(br->target);
+                        size_t const    fsz = img.funcSize(tgt);
+                        if (fsz < 0x180u || fsz > 0x2000u) continue;
+                        if (firstBigDtor == 0) firstBigDtor = tgt;
+                        if (x3StackArg) {
+                            size_t const kStart = (j > 6u) ? (j - 6u) : (slsIdx + 1u);
+                            for (size_t k = j; k-- > kStart;) {
+                                if (auto const add = decAddXUimm(lIns[k]);
+                                    add && add->rd == 0 && add->rn == x3StackArg->first && add->imm == x3StackArg->second) {
+                                    matchedX0Dtor = tgt;
+                                    break;
+                                }
+                            }
+                            if (matchedX0Dtor != 0) break;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.levelSettingsDtorVa = (matchedX0Dtor != 0) ? matchedX0Dtor : firstBigDtor;
+                    if (out.levelSettingsDtorVa == 0) {
+                        addErr("LevelSettings::~LevelSettings() dtor not found");
+                    }
+                }
+            } else {
+                addErr("LibraryDeeplinkListener::_launchWorld lambda: 0x910003E2 anchor not found");
+            }
+        } else {
+            addErr("LibraryDeeplinkListener::_launchWorld lambda not found");
+        }
+    }
+
+    // W3) IGameServerStartup secondary vtable on MinecraftGame
+    {
+        auto const mgZtis   = img.findZtisExact("14IMinecraftGame");
+        auto const igssZtis = img.findZtisExact("18IGameServerStartup");
+        int64_t    igssOff  = -1;
+        for (uintptr_t mgZti : mgZtis) {
+            if (mgZti + 0x18u > img.relroRange.end) continue;
+            uint32_t const baseCount = img.readRelroU32(mgZti + 0x14u);
+            if (baseCount == 0 || baseCount > 64u) continue;
+            if (mgZti + 0x18u + static_cast<uintptr_t>(baseCount) * 16u > img.relroRange.end) continue;
+            for (uint32_t i = 0; i < baseCount; ++i) {
+                uintptr_t const baseZti  = static_cast<uintptr_t>(img.readRelroU64(mgZti + 0x18u + i * 16u));
+                int64_t const   offFlags = img.readRelroI64(mgZti + 0x20u + i * 16u);
+                for (uintptr_t gZti : igssZtis) {
+                    if (baseZti == gZti) {
+                        igssOff = offFlags >> 8;
+                        break;
+                    }
+                }
+                if (igssOff >= 0) break;
+            }
+            if (igssOff >= 0) break;
+        }
+        if (igssOff >= 0) {
+            auto const allMg = img.resolveAllVtables("13MinecraftGame");
+            for (auto const& c : allMg) {
+                if (c.offToTop == -igssOff && c.slots.size() >= 5u) {
+                    out.mgGameServerStartupOff           = static_cast<int32_t>(igssOff);
+                    out.vtableMinecraftGameServerStartup = c.vtable;
+                    out.igssCanStartLocalServerVa        = c.slots[2];
+                    out.igssStartLocalServerAsyncVa      = c.slots[3];
+                    out.igssIsInServerVa                 = c.slots[4];
+                    break;
+                }
+            }
+            if (out.vtableMinecraftGameServerStartup == 0) {
+                addErr("MinecraftGame: IGameServerStartup secondary vtable not found");
+            }
+        } else {
+            addErr("IMinecraftGame -> IGameServerStartup base offset not found");
+        }
+    }
+
+    // W4) MinecraftGame::getLevelListCache, getServerInstance, isInServer
+    {
+        auto decodeMgLambdaVcallSlot = [&](uintptr_t fn) -> int {
+            auto const [ins4, cnt4] = img.getInsns(fn, 4u);
+            if (cnt4 != 4u) return -1;
+            auto const d0 = decLdrXUimm(ins4[0]);
+            auto const d1 = decLdrXUimm(ins4[1]);
+            auto const d2 = decLdrXUimm(ins4[2]);
+            auto const b3 = decBrBlr(ins4[3]);
+            if (d0 && d0->rn == 0 && d0->rt == 0 && d0->off == 8
+                && d1 && d1->rn == 0 && d1->off == 0
+                && d2 && d2->rn == d1->rt && (d2->off % 8) == 0
+                && b3 && !b3->isBlr && b3->rn == d2->rt) {
+                return d2->off / 8;
+            }
+            return -1;
+        };
+
+        auto decodeTwoInsnGetterOff = [&](uintptr_t fn) -> int32_t {
+            auto const [ins2, cnt2] = img.getInsns(fn, 2u);
+            if (cnt2 == 2u && ins2[1] == kInsnRet) {
+                auto const d0 = decLdrXUimm(ins2[0]);
+                if (d0 && d0->rt == 0 && d0->rn == 0) {
+                    return d0->off;
+                }
+            }
+            return -1;
+        };
+
+        auto endsWith = [](std::string_view s, std::string_view suf) noexcept {
+            return s.size() >= suf.size() && s.substr(s.size() - suf.size()) == suf;
+        };
+
+        auto collectMgLambdaSlotsForSuffix = [&](std::string_view suffix, bool preferOreUi) {
+            std::set<int> slots;
+            auto          processHits = [&](std::vector<std::pair<uintptr_t, std::string>> const& hits) {
+                for (auto const& [va, zts] : hits) {
+                    (void)va;
+                    if (zts.find("13MinecraftGame") == std::string::npos || !endsWith(zts, suffix)) continue;
+                    for (auto const& cand : img.resolvePrimaryVtable(zts)) {
+                        if (cand.slots.size() > 6u && img.isText(cand.slots[6])) {
+                            int const slot = decodeMgLambdaVcallSlot(cand.slots[6]);
+                            if (slot >= 0 && static_cast<size_t>(slot) < mgSlots.size()) {
+                                slots.insert(slot);
+                            }
+                        }
+                    }
+                }
+            };
+            if (preferOreUi) {
+                processHits(img.findRodataCstrSubstr("13MinecraftGame16_initOreUISystem", 128u));
+            }
+            if (slots.empty()) {
+                processHits(img.findRodataCstrSubstr(suffix, 512u));
+            }
+            return std::vector<int>(slots.begin(), slots.end());
+        };
+
+        auto const llcLamSlots = collectMgLambdaSlotsForSuffix("FR15ILevelListCachevEEE", true);
+        if (llcLamSlots.size() == 1u) {
+            out.mgGetLevelListCacheSlot = llcLamSlots[0];
+            out.mgGetLevelListCacheVa   = mgSlots[static_cast<size_t>(llcLamSlots[0])];
+            out.mgLevelListCacheOff     = decodeTwoInsnGetterOff(out.mgGetLevelListCacheVa);
+        } else {
+            addErr("MinecraftGame::getLevelListCache: expected 1 slot, got " + std::to_string(llcLamSlots.size()));
+        }
+
+        auto const siLamSlots = collectMgLambdaSlotsForSuffix("FP14ServerInstancevEEE", true);
+        if (siLamSlots.size() == 1u) {
+            out.mgGetServerInstanceSlot = siLamSlots[0];
+            out.mgGetServerInstanceVa   = mgSlots[static_cast<size_t>(siLamSlots[0])];
+            out.mgServerInstanceOff     = decodeTwoInsnGetterOff(out.mgGetServerInstanceVa);
+        } else {
+            addErr("MinecraftGame::getServerInstance: expected 1 slot, got " + std::to_string(siLamSlots.size()));
+        }
+
+        auto const boolLamSlots = collectMgLambdaSlotsForSuffix("EEFbvEEE", true);
+        auto       extractX0Off = [&](uintptr_t fn) -> int32_t {
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 16u);
+            (void)sz;
+            if (!insns) return -1;
+            for (size_t j = 0; j < std::min<size_t>(cnt, 8u); ++j) {
+                if (auto const d = decLdrXUimm(insns[j]); d && d->rn == 0 && d->off >= 0x40) return d->off;
+                if (auto const d = decLdrbUimm(insns[j]); d && d->rn == 0 && d->off >= 0x40) return d->off;
+            }
+            return -1;
+        };
+
+        std::vector<int> sameOffPairs;
+        std::vector<int> allConsecPairs;
+        for (size_t i = 0; i + 1u < boolLamSlots.size(); ++i) {
+            int const s0 = boolLamSlots[i];
+            int const s1 = boolLamSlots[i + 1u];
+            if (s1 != s0 + 1) continue;
+            allConsecPairs.push_back(s0);
+            int32_t const o0 = extractX0Off(mgSlots[static_cast<size_t>(s0)]);
+            int32_t const o1 = extractX0Off(mgSlots[static_cast<size_t>(s1)]);
+            if (o0 >= 0 && o0 == o1) {
+                sameOffPairs.push_back(s0);
+            }
+        }
+        int chosenIsInServer = -1;
+        if (sameOffPairs.size() == 1u) {
+            chosenIsInServer = sameOffPairs[0];
+        } else if (sameOffPairs.empty() && allConsecPairs.size() == 1u) {
+            chosenIsInServer = allConsecPairs[0];
+        }
+        if (chosenIsInServer >= 0) {
+            out.mgIsInServerSlot = chosenIsInServer;
+            out.mgIsInServerVa   = mgSlots[static_cast<size_t>(chosenIsInServer)];
+        } else {
+            addErr(
+                "MinecraftGame::isInServer: expected 1 consecutive pair (sameOff="
+                + std::to_string(sameOffPairs.size()) + ", consec=" + std::to_string(allConsecPairs.size()) + ")"
+            );
+        }
+    }
+
+    // W5) LevelListCache vtable & slots
+    if (!llcSlots.empty()) {
+        if (llcSlots.size() > 4u && img.isText(llcSlots[3]) && img.funcSize(llcSlots[3]) <= 0xa0u) {
+            auto const voffs = img.extractBlrVoffs(llcSlots[3], 64u);
+            bool       hasConsec = false;
+            for (size_t i = 0; i + 1u < voffs.size(); ++i) {
+                if (voffs[i + 1u] == voffs[i] + 8) {
+                    hasConsec = true;
+                    break;
+                }
+            }
+            if (hasConsec) {
+                out.llcDeleteLevelSlot  = 3;
+                out.llcRefreshLevelSlot = 4;
+            }
+        }
+        if (out.llcDeleteLevelSlot < 0) {
+            addErr("LevelListCache::deleteLevel / refreshLevel slot validation failed");
+        }
+
+        auto isLssThunk = [&](uintptr_t fn, uint8_t expectedReg) -> bool {
+            if (!img.isText(fn)) return false;
+            auto const [ins4, cnt4] = img.getInsns(fn, 4u);
+            if (cnt4 != 4u) return false;
+            auto const d0 = decLdrXUimm(ins4[0]);
+            auto const d1 = decLdrXUimm(ins4[1]);
+            auto const d2 = decLdrXUimm(ins4[2]);
+            auto const b3 = decBrBlr(ins4[3]);
+            return d0 && d0->rn == 0 && d0->rt == 0 && d0->off > 0
+                && d1 && d1->rn == 0 && d1->off == 0
+                && d2 && d2->rn == d1->rt && d2->rt == expectedReg && (d2->off % 8) == 0
+                && b3 && !b3->isBlr && b3->rn == expectedReg;
+        };
+
+        size_t const maxHasIdx = std::min<size_t>(18u, llcSlots.size() - 1u);
+        for (size_t idx = 8u; idx < maxHasIdx; ++idx) {
+            if (isLssThunk(llcSlots[idx + 1u], 3u) && img.isText(llcSlots[idx]) && img.funcSize(llcSlots[idx]) <= 0x100u) {
+                out.llcHasLevelWithIdSlot = static_cast<int>(idx);
+                break;
+            }
+        }
+        if (out.llcHasLevelWithIdSlot < 0) {
+            addErr("LevelListCache::hasLevelWithId slot not found");
+        }
+
+        size_t const minBpIdx = (llcSlots.size() > 5u) ? (llcSlots.size() - 5u) : 0u;
+        for (size_t idx = llcSlots.size(); idx-- > minBpIdx;) {
+            if (isLssThunk(llcSlots[idx], 1u)) {
+                out.llcGetBasePathSlot = static_cast<int>(idx);
+                break;
+            }
+        }
+        if (out.llcGetBasePathSlot < 0) {
+            addErr("LevelListCache::getBasePath slot not found");
+        }
+    }
+
     out.majorLine = detectMajorLine(out);
 
     auto const t1 = std::chrono::steady_clock::now();
@@ -3580,9 +4179,17 @@ bool AndroidGameAnchors::hasPacketHooks() const noexcept {
     return mcpeFound && vtableLoopbackPacketSender != 0 && vtableClientNetworkHandler != 0
         && vtableReadOnlyBinaryStream != 0 && vtableBinaryStream != 0 && loopbackSendSlot >= 0
         && loopbackSendToServerSlot >= 0 && packetGetIdSlot >= 0 && packetGetNameSlot >= 0
-        && packetWriteWithModeSlot >= 0 && packetWriteSlot >= 0 && necMovePlayerSlot >= 0 && necLevelChunkSlot >= 0
+        && packetWriteWithModeSlot >= 0 && packetWriteSlot >= 0 && packetReadSlot >= 0 && packetReadImplSlot >= 0
+        && packetHandlerOff >= 0 && necMovePlayerSlot >= 0 && necLevelChunkSlot >= 0
         && necSetTimeSlot >= 0 && necStartGameSlot >= 0 && necAddActorSlot >= 0 && necAddPlayerSlot >= 0
         && mcPacketsCreatePacketVa != 0;
+}
+
+bool AndroidGameAnchors::hasWorldLaunchHooks() const noexcept {
+    return mcpeFound && mscTickVa != 0 && mscScreenModelOff >= 0 && msmStartLocalServerAsyncVa != 0
+        && levelSettingsDefaultCtorVa != 0 && levelSettingsDtorVa != 0 && ciRequestLeaveGameAsyncVa != 0
+        && ciIsLeaveGameDoneVa != 0 && mgGetLevelListCacheVa != 0 && mgGetServerInstanceVa != 0
+        && mgIsInServerVa != 0 && llcDeleteLevelSlot >= 0 && llcGetBasePathSlot >= 0;
 }
 
 std::string AndroidGameAnchors::toJson() const {
@@ -3596,6 +4203,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"resolveMs\": " << resolveMs << ",\n";
     os << "  \"hasCoreCameraHooks\": " << (hasCoreCameraHooks() ? "true" : "false") << ",\n";
     os << "  \"hasPacketHooks\": " << (hasPacketHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasWorldLaunchHooks\": " << (hasWorldLaunchHooks() ? "true" : "false") << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
     os << "    \"MinecraftGame\": " << formatRvaHex(vtableMinecraftGame, loadBias) << ",\n";
@@ -3616,7 +4224,12 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"BinaryStream\": " << formatRvaHex(vtableBinaryStream, loadBias) << ",\n";
     os << "    \"NetEventCallback\": " << formatRvaHex(vtableNetEventCallback, loadBias) << ",\n";
     os << "    \"ClientNetworkHandler\": " << formatRvaHex(vtableClientNetworkHandler, loadBias) << ",\n";
-    os << "    \"SoundSystemFMOD\": " << formatRvaHex(vtableSoundSystemFMOD, loadBias) << "\n";
+    os << "    \"SoundSystemFMOD\": " << formatRvaHex(vtableSoundSystemFMOD, loadBias) << ",\n";
+    os << "    \"MinecraftScreenController\": " << formatRvaHex(vtableMinecraftScreenController, loadBias) << ",\n";
+    os << "    \"StartMenuScreenController\": " << formatRvaHex(vtableStartMenuScreenController, loadBias) << ",\n";
+    os << "    \"MinecraftScreenModel\": " << formatRvaHex(vtableMinecraftScreenModel, loadBias) << ",\n";
+    os << "    \"MinecraftGameServerStartup\": " << formatRvaHex(vtableMinecraftGameServerStartup, loadBias) << ",\n";
+    os << "    \"LevelListCache\": " << formatRvaHex(vtableLevelListCache, loadBias) << "\n";
     os << "  },\n";
     os << "  \"slots\": {\n";
     os << "    \"ciUpdate\": " << ciUpdateSlot << ",\n";
@@ -3648,15 +4261,28 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"packetGetId\": " << packetGetIdSlot << ",\n";
     os << "    \"packetGetName\": " << packetGetNameSlot << ",\n";
     os << "    \"packetWriteWithMode\": " << packetWriteWithModeSlot << ",\n";
+    os << "    \"packetWriteWithCtx\": " << packetWriteWithCtxSlot << ",\n";
     os << "    \"packetWrite\": " << packetWriteSlot << ",\n";
+    os << "    \"packetReadWithCtx\": " << packetReadWithCtxSlot << ",\n";
+    os << "    \"packetReadWithCtxImpl\": " << packetReadWithCtxImplSlot << ",\n";
     os << "    \"packetRead\": " << packetReadSlot << ",\n";
     os << "    \"packetReadImpl\": " << packetReadImplSlot << ",\n";
+    os << "    \"dispatcherHandle\": " << dispatcherHandleSlot << ",\n";
     os << "    \"necMovePlayer\": " << necMovePlayerSlot << ",\n";
     os << "    \"necLevelChunk\": " << necLevelChunkSlot << ",\n";
     os << "    \"necSetTime\": " << necSetTimeSlot << ",\n";
     os << "    \"necStartGame\": " << necStartGameSlot << ",\n";
     os << "    \"necAddActor\": " << necAddActorSlot << ",\n";
-    os << "    \"necAddPlayer\": " << necAddPlayerSlot << "\n";
+    os << "    \"necAddPlayer\": " << necAddPlayerSlot << ",\n";
+    os << "    \"mscTick\": " << mscTickSlot << ",\n";
+    os << "    \"smscTick\": " << smscTickSlot << ",\n";
+    os << "    \"mgGetLevelListCache\": " << mgGetLevelListCacheSlot << ",\n";
+    os << "    \"mgGetServerInstance\": " << mgGetServerInstanceSlot << ",\n";
+    os << "    \"mgIsInServer\": " << mgIsInServerSlot << ",\n";
+    os << "    \"llcDeleteLevel\": " << llcDeleteLevelSlot << ",\n";
+    os << "    \"llcRefreshLevel\": " << llcRefreshLevelSlot << ",\n";
+    os << "    \"llcHasLevelWithId\": " << llcHasLevelWithIdSlot << ",\n";
+    os << "    \"llcGetBasePath\": " << llcGetBasePathSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
     os << "    \"ciMinecraftOff\": " << formatSignedHex(ciMinecraftOff) << ",\n";
@@ -3672,10 +4298,27 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorRotationOff\": " << formatSignedHex(actorRotationOff) << ",\n";
     os << "    \"lrLevelRendererPlayerOff\": " << formatSignedHex(lrLevelRendererPlayerOff) << ",\n";
     os << "    \"lrcCameraPosOff\": " << formatSignedHex(lrcCameraPosOff) << ",\n";
-    os << "    \"lrcCameraForwardOff\": " << formatSignedHex(lrcCameraForwardOff) << "\n";
+    os << "    \"lrcCameraForwardOff\": " << formatSignedHex(lrcCameraForwardOff) << ",\n";
+    os << "    \"mscScreenModelOff\": " << formatSignedHex(mscScreenModelOff) << ",\n";
+    os << "    \"mgGameServerStartupOff\": " << formatSignedHex(mgGameServerStartupOff) << ",\n";
+    os << "    \"mgLevelListCacheOff\": " << formatSignedHex(mgLevelListCacheOff) << ",\n";
+    os << "    \"mgServerInstanceOff\": " << formatSignedHex(mgServerInstanceOff) << ",\n";
+    os << "    \"packetHandlerOff\": " << formatSignedHex(packetHandlerOff) << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
-    os << "    \"mcPacketsCreatePacket\": " << formatRvaHex(mcPacketsCreatePacketVa, loadBias) << "\n";
+    os << "    \"mcPacketsCreatePacket\": " << formatRvaHex(mcPacketsCreatePacketVa, loadBias) << ",\n";
+    os << "    \"mscTick\": " << formatRvaHex(mscTickVa, loadBias) << ",\n";
+    os << "    \"smscTick\": " << formatRvaHex(smscTickVa, loadBias) << ",\n";
+    os << "    \"msmStartLocalServerAsync\": " << formatRvaHex(msmStartLocalServerAsyncVa, loadBias) << ",\n";
+    os << "    \"levelSettingsDefaultCtor\": " << formatRvaHex(levelSettingsDefaultCtorVa, loadBias) << ",\n";
+    os << "    \"levelSettingsFromLevelDataCtor\": " << formatRvaHex(levelSettingsFromLevelDataCtorVa, loadBias) << ",\n";
+    os << "    \"levelSettingsDtor\": " << formatRvaHex(levelSettingsDtorVa, loadBias) << ",\n";
+    os << "    \"igssCanStartLocalServer\": " << formatRvaHex(igssCanStartLocalServerVa, loadBias) << ",\n";
+    os << "    \"igssStartLocalServerAsync\": " << formatRvaHex(igssStartLocalServerAsyncVa, loadBias) << ",\n";
+    os << "    \"igssIsInServer\": " << formatRvaHex(igssIsInServerVa, loadBias) << ",\n";
+    os << "    \"mgGetLevelListCache\": " << formatRvaHex(mgGetLevelListCacheVa, loadBias) << ",\n";
+    os << "    \"mgGetServerInstance\": " << formatRvaHex(mgGetServerInstanceVa, loadBias) << ",\n";
+    os << "    \"mgIsInServer\": " << formatRvaHex(mgIsInServerVa, loadBias) << "\n";
     os << "  },\n";
     os << "  \"errors\": [";
     for (size_t i = 0; i < errors.size(); ++i) {
@@ -3688,18 +4331,20 @@ std::string AndroidGameAnchors::toJson() const {
 }
 
 std::string AndroidGameAnchors::summaryString() const {
-    char buf[512];
+    char buf[768];
     std::snprintf(
         buf,
         sizeof(buf),
-        "mcpe=%s line=%s build=%s ms=%.1f coreCam=%d pkt=%d errs=%zu "
-        "[CI=%d Lv=%d LP=%d Opt=%s] [tick=%d glr=%d lrcPos=0x%x simTimer=0x%x(inl=%d) nec(mp=%d,lcp=%d)]",
+        "mcpe=%s line=%s build=%s ms=%.1f coreCam=%d pkt=%d world=%d errs=%zu "
+        "[CI=%d Lv=%d LP=%d Opt=%s] [tick=%d glr=%d lrcPos=0x%x simTimer=0x%x(inl=%d) nec(mp=%d,lcp=%d)] "
+        "[mscOff=0x%x igssOff=0x%x mg(llc=%d,si=%d,iis=%d) llc(del=%d,has=%d,bp=%d) pkt(w=%d,r=%d/%d,h=0x%x)]",
         mcpeFound ? "1" : "0",
         majorLine.c_str(),
         buildIdHex.empty() ? "none" : buildIdHex.substr(0, std::min<size_t>(12u, buildIdHex.size())).c_str(),
         resolveMs,
         hasCoreCameraHooks() ? 1 : 0,
         hasPacketHooks() ? 1 : 0,
+        hasWorldLaunchHooks() ? 1 : 0,
         errors.size(),
         ciSlotCount,
         levelSlotCount,
@@ -3711,7 +4356,19 @@ std::string AndroidGameAnchors::summaryString() const {
         static_cast<unsigned int>(std::max(0, mcSimTimerOff)),
         timerInlined ? 1 : 0,
         necMovePlayerSlot,
-        necLevelChunkSlot
+        necLevelChunkSlot,
+        static_cast<unsigned int>(std::max(0, mscScreenModelOff)),
+        static_cast<unsigned int>(std::max(0, mgGameServerStartupOff)),
+        mgGetLevelListCacheSlot,
+        mgGetServerInstanceSlot,
+        mgIsInServerSlot,
+        llcDeleteLevelSlot,
+        llcHasLevelWithIdSlot,
+        llcGetBasePathSlot,
+        packetWriteSlot,
+        packetReadSlot,
+        packetReadImplSlot,
+        static_cast<unsigned int>(std::max(0, packetHandlerOff))
     );
     return std::string(buf);
 }
