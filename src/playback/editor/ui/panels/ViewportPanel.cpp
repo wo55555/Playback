@@ -15,6 +15,7 @@
 
 #include "imgui.h"
 #include "playback/core/i18n/I18n.h"
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 
 #include <glm/mat4x4.hpp>
 #include <glm/vec4.hpp>
@@ -1020,8 +1021,24 @@ void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& video
     float const lineY = ImGui::GetFontSize() + 2.0f;
     float const widest =
         std::max({ImGui::CalcTextSize(position).x, ImGui::CalcTextSize(rotation).x, ImGui::CalcTextSize(lens).x});
-    ImVec2 const boxMin{videoMin.x + pad * 1.5f, videoMin.y + pad * 1.5f};
-    ImVec2 const boxMax{boxMin.x + widest + pad * 2.0f, boxMin.y + lineY * 3.0f + pad * 1.5f};
+    float const boxW = widest + pad * 2.0f;
+    float const boxH = lineY * 3.0f + pad * 1.5f;
+    ImVec2      boxMin{videoMin.x + pad * 1.5f, videoMin.y + pad * 1.5f};
+    if (ctx.tokens.isCompact()) {
+        float const           scale    = metrics::scale();
+        float const           dp       = ctx.tokens.dpiScale;
+        core::ui::RectF const safeRect = core::ui::computeSafeRect(ctx.displayMetrics);
+        float const           topChromeH =
+            std::max(ctx.tokens.controlHeightPx, std::round((ctx.tokens.isTouch() ? 44.0f : 38.0f) * dp));
+        float const minTopY  = safeRect.y + std::round(8.0f * dp) + topChromeH + std::round(10.0f * dp);
+        float const minLeftX = safeRect.x + std::round(12.0f * dp);
+        boxMin.x             = std::max(videoMin.x + 12.0f * scale, minLeftX);
+        boxMin.y             = std::max(videoMin.y + 12.0f * scale, minTopY);
+        if (mVideoRect.max.y > mVideoRect.min.y) {
+            boxMin.y = std::min(boxMin.y, std::max(mVideoRect.min.y, mVideoRect.max.y - boxH - pad));
+        }
+    }
+    ImVec2 const boxMax{boxMin.x + boxW, boxMin.y + boxH};
     drawList->AddRectFilled(boxMin, boxMax, theme::kOverlayBg, theme::kFrameRounding);
     drawList->AddRect(boxMin, boxMax, theme::kBorder, theme::kFrameRounding);
     drawList->AddText({boxMin.x + pad, boxMin.y + pad * 0.75f}, theme::kText, position);

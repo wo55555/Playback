@@ -192,7 +192,7 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
                                     ? solution.inspectorRect.w
                                     : std::clamp(310.0f * scale, minDrawerW, maxDrawerW);
         float const drawerW     = std::min(std::clamp(baseDrawerW, minDrawerW, maxDrawerW), workspaceW);
-        float const drawerX     = railX - drawerW;
+        float const drawerX     = railX - drawerW - 1.0f;
         float const drawerY     = workTop;
         float const drawerH     = contentHeight;
 
@@ -380,7 +380,7 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
             dl->AddRectFilled(
                 drawerMin,
                 drawerMax,
-                IM_COL32(0x18, 0x1a, 0x1f, 0xf2),
+                IM_COL32(0x18, 0x1a, 0x1f, 0xfa),
                 rounding,
                 ImDrawFlags_RoundCornersLeft
             );

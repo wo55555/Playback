@@ -2320,6 +2320,15 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     }
 
                     // Adaptive ruler ticks & labels.
+                    std::string const badgeText  = widgets::formatTick(currentTick);
+                    float const       badgeFont  = std::max(9.5f, metrics::font() * 0.74f);
+                    ImVec2 const      badgeTSize = ImGui::GetFont()->CalcTextSizeA(badgeFont, FLT_MAX, 0.0f, badgeText.c_str());
+                    float const       badgeW     = badgeTSize.x + 10.0f * dp;
+                    float const       badgeH     = badgeTSize.y + 4.0f * dp;
+                    float const       badgeHalfW = badgeW * 0.5f;
+                    float const       clearMinX  = stripCenterX - badgeHalfW - 8.0f * dp;
+                    float const       clearMaxX  = stripCenterX + badgeHalfW + 8.0f * dp;
+
                     int const majorStep = (pxPerTick >= 9.0f * dp) ? 20 : (pxPerTick >= 3.2f * dp) ? 100 : 200;
                     int const minorStep = std::max(5, majorStep / 5);
                     int const minVisTick =
@@ -2339,14 +2348,19 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                             1.0f
                         );
                         if (major) {
-                            std::string const lbl = widgets::formatTickCompact(t);
-                            dl->AddText(
-                                ImGui::GetFont(),
-                                smallFont,
-                                {x + 3.0f * dp, stripMin.y + 1.0f * dp},
-                                IM_COL32(0x9a, 0xa3, 0xb2, 0xc8),
-                                lbl.c_str()
-                            );
+                            std::string const lbl       = widgets::formatTickCompact(t);
+                            ImVec2 const      labelSize = ImGui::GetFont()->CalcTextSizeA(smallFont, FLT_MAX, 0.0f, lbl.c_str());
+                            float const       labelX    = x + 3.0f * dp;
+                            bool const        overlapsCenterBadge = (labelX + labelSize.x) >= clearMinX && labelX <= clearMaxX;
+                            if (!overlapsCenterBadge) {
+                                dl->AddText(
+                                    ImGui::GetFont(),
+                                    smallFont,
+                                    {labelX, stripMin.y + 1.0f * dp},
+                                    IM_COL32(0x9a, 0xa3, 0xb2, 0xc8),
+                                    lbl.c_str()
+                                );
+                            }
                         }
                     }
 
@@ -2501,12 +2515,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         std::max(1.8f, 2.0f * dp)
                     );
 
-                    std::string const badgeText  = widgets::formatTick(currentTick);
-                    float const       badgeFont  = std::max(9.5f, metrics::font() * 0.74f);
-                    ImVec2 const      badgeTSize = ImGui::GetFont()->CalcTextSizeA(badgeFont, FLT_MAX, 0.0f, badgeText.c_str());
-                    float const       badgeW     = badgeTSize.x + 10.0f * dp;
-                    float const       badgeH     = badgeTSize.y + 4.0f * dp;
-                    ImVec2 const      badgeMin{stripCenterX - badgeW * 0.5f, stripMin.y - 1.0f * dp};
+                    ImVec2 const      badgeMin{stripCenterX - badgeHalfW, stripMin.y - 1.0f * dp};
                     ImVec2 const      badgeMax{badgeMin.x + badgeW, badgeMin.y + badgeH};
                     dl->AddRectFilled(badgeMin, badgeMax, kOrangeAccent, badgeH * 0.5f);
                     dl->AddText(
