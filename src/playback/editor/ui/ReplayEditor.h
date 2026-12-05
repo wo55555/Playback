@@ -142,6 +142,7 @@ public:
 
     void                      setGameTexture(ImTextureID texture) { mViewportPanel.setGameTexture(texture); }
     [[nodiscard]] ImTextureID gameTexture() const { return mViewportPanel.gameTexture(); }
+    [[nodiscard]] bool        hasGameTexture() const { return mViewportPanel.hasGameTexture(); }
     [[nodiscard]] Rect        viewportVideoRect() const {
         if (mInspectorDrawerOpen && currentUiTokens().isCompact()) return {};
         return mViewportPanel.videoRect();
@@ -181,9 +182,11 @@ private:
     EditorToast                           mToast;
     std::uint64_t                         mLastHistoryEventSeq{0};
 
-    bool  mFollowExitTapArmed{false};
-    bool  mExitHoldBlocked{false};
-    float mExitHoldSeconds{};
+    bool   mFollowExitTapArmed{false};
+    bool   mExitHoldBlocked{false};
+    float  mExitHoldSeconds{};
+    double mLastTouchBackTimeSec{-10.0};
+    bool   mEscapeConsumedByPopup{false};
 
     float                    mDetailsWidthRatio{0.22f};
     float                    mTimelineHeightRatio{0.24f};

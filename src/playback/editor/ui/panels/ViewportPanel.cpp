@@ -9,6 +9,7 @@
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportTypes.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
@@ -462,11 +463,11 @@ void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
 void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
     drawToolbar(ctx);
 
-    ImVec2 const sceneSize = ImGui::GetContentRegionAvail();
-    ImDrawList*  drawList  = ImGui::GetWindowDrawList();
-    ImVec2 const sceneMin  = ImGui::GetCursorScreenPos();
+    bool const   overlayPassthrough = !mGameTexture && ports::platformHost().traits().usesOverlayViewport;
+    ImVec2 const sceneSize          = ImGui::GetContentRegionAvail();
+    ImDrawList*  drawList           = ImGui::GetWindowDrawList();
+    ImVec2 const sceneMin           = ImGui::GetCursorScreenPos();
     ImVec2 const sceneMax{sceneMin.x + sceneSize.x, sceneMin.y + sceneSize.y};
-    drawList->AddRectFilled(sceneMin, sceneMax, theme::kViewportBg);
 
     guides::Box const frame = guides::fitAspect(
         {
@@ -480,8 +481,29 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
     ImVec2 const videoSize(frame.width(), frame.height());
     mVideoRect = {videoMin, videoMax};
 
+    if (overlayPassthrough) {
+        // Leave videoMin..videoMax transparent so the live 3D framebuffer passes straight through;
+        // mask only the surrounding letterbox/pillarbox regions.
+        if (videoMin.y > sceneMin.y) {
+            drawList->AddRectFilled({sceneMin.x, sceneMin.y}, {sceneMax.x, videoMin.y}, theme::kViewportBg);
+        }
+        if (sceneMax.y > videoMax.y) {
+            drawList->AddRectFilled({sceneMin.x, videoMax.y}, {sceneMax.x, sceneMax.y}, theme::kViewportBg);
+        }
+        if (videoMin.x > sceneMin.x) {
+            drawList->AddRectFilled({sceneMin.x, videoMin.y}, {videoMin.x, videoMax.y}, theme::kViewportBg);
+        }
+        if (sceneMax.x > videoMax.x) {
+            drawList->AddRectFilled({videoMax.x, videoMin.y}, {sceneMax.x, videoMax.y}, theme::kViewportBg);
+        }
+    } else {
+        drawList->AddRectFilled(sceneMin, sceneMax, theme::kViewportBg);
+    }
+
     if (mGameTexture) {
         drawList->AddImage(ImTextureRef(mGameTexture), videoMin, videoMax);
+    }
+    if ((mGameTexture || overlayPassthrough) && videoSize.x > 0.0f && videoSize.y > 0.0f) {
         mCameraPath.draw(ctx, mVideoRect, drawList);
         // Guides live only on this window's draw list, which the export capture never sees; while an export runs they
         // are skipped as well so the preview matches the frames being written.
@@ -549,7 +571,7 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
                                && ctx.gesture.longPressX <= mVideoRect.max.x
                                && ctx.gesture.longPressY >= mVideoRect.min.y
                                && ctx.gesture.longPressY <= mVideoRect.max.y;
-    if (ctx.state.replayVisible && mGameTexture && (rightClickNoDrag || longPressedVideo)) {
+    if (ctx.state.replayVisible && (mGameTexture || overlayPassthrough) && (rightClickNoDrag || longPressedVideo)) {
         ImVec2 const pickPos =
             longPressedVideo ? ImVec2{ctx.gesture.longPressX, ctx.gesture.longPressY} : ImGui::GetMousePos();
         mPickedEntity = pickEntityAt(ctx, pickPos);
@@ -572,11 +594,21 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     float const  height   = compact ? (std::max(control, 34.0f * scale) + std::round(6.0f * scale))
                                     : (control + std::round(8.0f * scale));
     float const  controlY = std::round((height - control) * 0.5f);
-    ImVec2 const origin   = ImGui::GetCursorScreenPos();
-    float const  width    = ImGui::GetContentRegionAvail().x;
-    ImDrawList*  drawList = ImGui::GetWindowDrawList();
-    drawList->AddRectFilled(origin, {origin.x + width, origin.y + height}, theme::kBgHeader);
-    drawList->AddLine({origin.x, origin.y + height}, {origin.x + width, origin.y + height}, theme::kBorder);
+    bool const   overlayPassthrough = !mGameTexture && ports::platformHost().traits().usesOverlayViewport;
+    ImVec2 const origin             = ImGui::GetCursorScreenPos();
+    float const  width              = ImGui::GetContentRegionAvail().x;
+    ImDrawList*  drawList           = ImGui::GetWindowDrawList();
+    float const  bgBottom           = origin.y + height + (overlayPassthrough ? ImGui::GetStyle().ItemSpacing.y : 0.0f);
+    drawList->AddRectFilled(
+        origin,
+        {origin.x + width, bgBottom},
+        overlayPassthrough ? theme::kBgPanel : theme::kBgHeader
+    );
+    drawList->AddLine(
+        {origin.x, overlayPassthrough ? (bgBottom - 1.0f) : (origin.y + height)},
+        {origin.x + width, overlayPassthrough ? (bgBottom - 1.0f) : (origin.y + height)},
+        theme::kBorder
+    );
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGui::BeginChild(
@@ -696,6 +728,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     };
 
     // Groups: view and camera | preview toggles | frame aids, with a divider centred in each group gap.
+    // Compact touch mode delegates camera-mode switching to CompactTouchShell's thumb-reachable bottom-left pill.
     float const separator = groupGap * 2.0f + 1.0f;
     if (compact && width < 520.0f * scale) {
         autoControl.label = nullptr;
@@ -703,10 +736,9 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         autoControl.icon  = ICON_REFRESH;
     }
     auto const totalWidth = [&] {
-        float w = pad * 2.0f + controlWidth(cameraControl) + innerGap + controlWidth(aspectControl) + separator
-                + controlWidth(autoControl) + separator
-                + controlWidth(compact ? cameraPathControl : guidesControl) + innerGap
-                + controlWidth(infoControl);
+        float w = pad * 2.0f + controlWidth(aspectControl) + separator + controlWidth(autoControl) + separator
+                + controlWidth(compact ? cameraPathControl : guidesControl) + innerGap + controlWidth(infoControl);
+        if (!compact) w += controlWidth(cameraControl) + innerGap;
         return w;
     };
     // Too narrow: the auto preview toggle goes icon-only first, then the camera name is shortened.
@@ -715,11 +747,9 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         autoControl.dot   = false;
         autoControl.icon  = ICON_REFRESH;
     }
-    if (float const overflow = totalWidth() - width; overflow > 0.0f) {
-        float const text = ImGui::CalcTextSize(cameraLabel.c_str()).x;
-        if (compact && text - overflow < ImGui::GetFontSize() * 2.0f) {
-            cameraControl.label = nullptr;
-        } else {
+    if (!compact) {
+        if (float const overflow = totalWidth() - width; overflow > 0.0f) {
+            float const text            = ImGui::CalcTextSize(cameraLabel.c_str()).x;
             cameraControl.maxLabelWidth = std::max(ImGui::GetFontSize() * 2.0f, text - overflow);
         }
     }
@@ -734,123 +764,126 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         ImGui::SetCursorPosY(controlY);
     };
 
-    if (toolbarControl(cameraControl)) widgets::openAnchoredPopup("##viewport-camera-menu");
-    playerAnchorMin = ImGui::GetItemRectMin();
-    playerAnchorMax = ImGui::GetItemRectMax();
-    if (widgets::beginAnchoredPopup("##viewport-camera-menu")) {
-        if (ImGui::MenuItem(
-                "playback.refactorEditor.viewport.freeCamera"_tr().c_str(),
-                nullptr,
-                !chipCamera && !following
-            )) {
-            ctx.selection.clear();
-            ctx.submitAction({EditorActionType::ClearPreviewCamera});
-        }
-        if (project && !project->cameras.empty()) ImGui::Separator();
-        if (project) {
-            for (auto const& camera : project->cameras) {
-                bool const        current = !following && chipCamera && chipCamera->id == camera.id;
-                std::string const label   = camera.name + "##cam-" + camera.id;
-                if (ImGui::MenuItem(label.c_str(), nullptr, current)) {
-                    ctx.selection.select(state::editing::model::SelectedCamera{camera.id});
-                    ctx.commands.showSelectionInspector();
-                    EditorAction action{EditorActionType::SetPreviewCamera};
-                    action.id = camera.id;
-                    ctx.submitAction(std::move(action));
+    if (!compact) {
+        if (toolbarControl(cameraControl)) widgets::openAnchoredPopup("##viewport-camera-menu");
+        playerAnchorMin = ImGui::GetItemRectMin();
+        playerAnchorMax = ImGui::GetItemRectMax();
+        if (widgets::beginAnchoredPopup("##viewport-camera-menu")) {
+            if (ImGui::MenuItem(
+                    "playback.refactorEditor.viewport.freeCamera"_tr().c_str(),
+                    nullptr,
+                    !chipCamera && !following
+                )) {
+                ctx.selection.clear();
+                ctx.submitAction({EditorActionType::ClearPreviewCamera});
+            }
+            if (project && !project->cameras.empty()) ImGui::Separator();
+            if (project) {
+                for (auto const& camera : project->cameras) {
+                    bool const        current = !following && chipCamera && chipCamera->id == camera.id;
+                    std::string const label   = camera.name + "##cam-" + camera.id;
+                    if (ImGui::MenuItem(label.c_str(), nullptr, current)) {
+                        ctx.selection.select(state::editing::model::SelectedCamera{camera.id});
+                        ctx.commands.showSelectionInspector();
+                        EditorAction action{EditorActionType::SetPreviewCamera};
+                        action.id = camera.id;
+                        ctx.submitAction(std::move(action));
+                    }
                 }
             }
+            ImGui::Separator();
+            if (ImGui::MenuItem(
+                    "playback.refactorEditor.viewport.teleportToPlayer"_tr().c_str(),
+                    nullptr,
+                    false,
+                    state.replayVisible
+                )) {
+                ctx.submitAction({EditorActionType::TeleportToRecordedPlayer});
+            }
+            if (ImGui::MenuItem(
+                    "playback.refactorEditor.viewport.followTarget"_tr().c_str(),
+                    nullptr,
+                    following,
+                    state.replayVisible
+                )) {
+                ImGui::CloseCurrentPopup();
+                openPlayerPicker = true;
+            }
+            std::string const perspectiveShortcut =
+                input::KeyMap::displayString(input::EditorKeybind::ToggleFollowPerspective);
+            if (ImGui::MenuItem(
+                    "playback.refactorEditor.viewport.firstPerson"_tr().c_str(),
+                    perspectiveShortcut.c_str(),
+                    following && !state.followThirdPerson,
+                    state.replayVisible
+                )) {
+                if (!following) submitFollow(ctx, state.replaySubjectChoice);
+                EditorAction action{EditorActionType::SetFollowThirdPerson};
+                action.value = false;
+                ctx.submitAction(std::move(action));
+            }
+            if (ImGui::MenuItem(
+                    "playback.refactorEditor.viewport.thirdPerson"_tr().c_str(),
+                    perspectiveShortcut.c_str(),
+                    following && state.followThirdPerson,
+                    state.replayVisible
+                )) {
+                if (!following) submitFollow(ctx, state.replaySubjectChoice);
+                EditorAction action{EditorActionType::SetFollowThirdPerson};
+                action.value = true;
+                ctx.submitAction(std::move(action));
+            }
+            // Quick access to nearby entities, prioritizing living mobs; players and full search live in the picker
+            // above.
+            if (ImGui::BeginMenu(
+                    "playback.refactorEditor.viewport.nearbyEntities"_tr().c_str(),
+                    state.replayVisible && !state.replayEntities.empty()
+                )) {
+                size_t     shown          = 0;
+                auto const emitEntityItem = [&](state::ReplayEntityView const& entity) {
+                    if (shown >= kNearbyEntityLimit) return;
+                    ++shown;
+                    bool const        selected = following && state.replaySubjectChoice == entity.choice;
+                    std::string const label    = entity.label + "##" + entity.choice;
+                    if (ImGui::MenuItem(label.c_str(), nullptr, selected)) {
+                        EditorAction action{EditorActionType::SetFollowRecordedPlayer};
+                        action.value = !selected;
+                        action.id    = entity.choice;
+                        ctx.submitAction(std::move(action));
+                    }
+                };
+                for (auto const& entity : state.replayEntities) {
+                    if (entity.mob) emitEntityItem(entity);
+                }
+                for (auto const& entity : state.replayEntities) {
+                    if (!entity.mob) emitEntityItem(entity);
+                }
+                ImGui::EndMenu();
+            }
+            widgets::endAnchoredPopup();
         }
-        ImGui::Separator();
-        if (ImGui::MenuItem(
-                "playback.refactorEditor.viewport.teleportToPlayer"_tr().c_str(),
-                nullptr,
-                false,
-                state.replayVisible
-            )) {
-            ctx.submitAction({EditorActionType::TeleportToRecordedPlayer});
-        }
-        if (ImGui::MenuItem(
-                "playback.refactorEditor.viewport.followTarget"_tr().c_str(),
-                nullptr,
+        if (openPlayerPicker) widgets::openAnchoredPopup("##viewport-player-picker", playerAnchorMin, playerAnchorMax);
+        PlayerPickerResult playerPick;
+        if (drawPlayerPicker(
+                "##viewport-player-picker",
+                PlayerPickerMode::Follow,
+                state.replayPlayers,
+                state.replayEntities,
+                state.replaySubjectChoice,
                 following,
-                state.replayVisible
+                playerPick
             )) {
-            ImGui::CloseCurrentPopup();
-            openPlayerPicker = true;
-        }
-        std::string const perspectiveShortcut =
-            input::KeyMap::displayString(input::EditorKeybind::ToggleFollowPerspective);
-        if (ImGui::MenuItem(
-                "playback.refactorEditor.viewport.firstPerson"_tr().c_str(),
-                perspectiveShortcut.c_str(),
-                following && !state.followThirdPerson,
-                state.replayVisible
-            )) {
-            if (!following) submitFollow(ctx, state.replaySubjectChoice);
-            EditorAction action{EditorActionType::SetFollowThirdPerson};
-            action.value = false;
+            EditorAction action{EditorActionType::SetFollowRecordedPlayer};
+            if (playerPick.stop) action.value = false;
+            else {
+                action.value = true;
+                action.id    = std::move(playerPick.uuid);
+            }
             ctx.submitAction(std::move(action));
         }
-        if (ImGui::MenuItem(
-                "playback.refactorEditor.viewport.thirdPerson"_tr().c_str(),
-                perspectiveShortcut.c_str(),
-                following && state.followThirdPerson,
-                state.replayVisible
-            )) {
-            if (!following) submitFollow(ctx, state.replaySubjectChoice);
-            EditorAction action{EditorActionType::SetFollowThirdPerson};
-            action.value = true;
-            ctx.submitAction(std::move(action));
-        }
-        // Quick access to nearby entities, prioritizing living mobs; players and full search live in the picker above.
-        if (ImGui::BeginMenu(
-                "playback.refactorEditor.viewport.nearbyEntities"_tr().c_str(),
-                state.replayVisible && !state.replayEntities.empty()
-            )) {
-            size_t     shown          = 0;
-            auto const emitEntityItem = [&](state::ReplayEntityView const& entity) {
-                if (shown >= kNearbyEntityLimit) return;
-                ++shown;
-                bool const        selected = following && state.replaySubjectChoice == entity.choice;
-                std::string const label    = entity.label + "##" + entity.choice;
-                if (ImGui::MenuItem(label.c_str(), nullptr, selected)) {
-                    EditorAction action{EditorActionType::SetFollowRecordedPlayer};
-                    action.value = !selected;
-                    action.id    = entity.choice;
-                    ctx.submitAction(std::move(action));
-                }
-            };
-            for (auto const& entity : state.replayEntities) {
-                if (entity.mob) emitEntityItem(entity);
-            }
-            for (auto const& entity : state.replayEntities) {
-                if (!entity.mob) emitEntityItem(entity);
-            }
-            ImGui::EndMenu();
-        }
-        widgets::endAnchoredPopup();
-    }
-    if (openPlayerPicker) widgets::openAnchoredPopup("##viewport-player-picker", playerAnchorMin, playerAnchorMax);
-    PlayerPickerResult playerPick;
-    if (drawPlayerPicker(
-            "##viewport-player-picker",
-            PlayerPickerMode::Follow,
-            state.replayPlayers,
-            state.replayEntities,
-            state.replaySubjectChoice,
-            following,
-            playerPick
-        )) {
-        EditorAction action{EditorActionType::SetFollowRecordedPlayer};
-        if (playerPick.stop) action.value = false;
-        else {
-            action.value = true;
-            action.id    = std::move(playerPick.uuid);
-        }
-        ctx.submitAction(std::move(action));
-    }
 
-    next();
+        next();
+    }
     if (toolbarControl(aspectControl)) widgets::openAnchoredPopup("##viewport-aspect-menu");
     if (widgets::beginAnchoredPopup("##viewport-aspect-menu")) {
         for (auto const& preset : widgets::kAspectPresets) {

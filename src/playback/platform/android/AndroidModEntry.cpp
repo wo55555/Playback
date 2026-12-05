@@ -379,13 +379,46 @@ void setHudContextActiveFromState(state::EditorState const& state) noexcept {
     visuals::gHudContextActive.store(active, std::memory_order_release);
 }
 
-void drawFloatingGlassPill(int surfaceW, int surfaceH, float dpiScale, bool recording, int recordedTicks) {
-    (void)surfaceH;
+[[nodiscard]] std::string localizedHudLabel(char const* key, char const* fallback) {
+    std::string text = i18n::tr(key);
+    if (text.empty() || text == key) {
+        return fallback;
+    }
+    return text;
+}
+
+struct PillLayoutState {
+    bool   collapsed{false};
+    bool   userMoved{false};
+    bool   hasAutoAnchor{false};
+    bool   lastInWorld{false};
+    bool   lastCollapsed{false};
+    bool   lastRecording{false};
+    int    lastSurfaceW{0};
+    int    lastSurfaceH{0};
+    ImVec2 lastWinPos{0.0f, 0.0f};
+};
+
+void drawFloatingGlassPill(
+    int              surfaceW,
+    int              surfaceH,
+    float            dpiScale,
+    bool             recording,
+    int              recordedTicks,
+    bool             inWorld,
+    PillLayoutState& pill
+) {
+    if (surfaceW <= 0 || surfaceH <= 0) {
+        AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
+        return;
+    }
+
     float const scale   = std::max(1.0f, dpiScale);
-    float const padX    = 10.0f * scale;
-    float const padY    = 6.0f * scale;
-    float const btnPadX = 10.0f * scale;
-    float const btnPadY = 6.0f * scale;
+    auto const  safe    = AndroidEglOverlay::instance().safeAreaInsets();
+    float const padX    = (pill.collapsed ? 7.0f : 9.0f) * scale;
+    float const padY    = 5.0f * scale;
+    float const btnPadX = (pill.collapsed && !recording ? 8.0f : 10.0f) * scale;
+    float const btnPadY = 5.5f * scale;
     float const itemGap = 6.0f * scale;
 
     std::string recLabel;
@@ -397,12 +430,37 @@ void drawFloatingGlassPill(int surfaceW, int surfaceH, float dpiScale, bool reco
         std::snprintf(buf, sizeof(buf), "%s %02d:%02d", ICON_VIDEO, mins, secs);
         recLabel = buf;
     } else {
-        recLabel = std::string(ICON_VIDEO) + " REC";
+        recLabel = std::string(ICON_VIDEO) + " " + localizedHudLabel("android.hud.rec", "REC");
     }
 
-    float const posX = static_cast<float>(surfaceW) - 14.0f * scale;
-    float const posY = 14.0f * scale;
-    ImGui::SetNextWindowPos(ImVec2(posX, posY), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    // Context-aware default placement when not manually dragged:
+    // - On menus: top-center (symmetric above the title logo, clear of top-right Social button).
+    // - In-world: top-right (clear sky, keeping Minecraft's top-center Emote/Chat/Pause buttons unblocked).
+    bool const shouldAutoAnchor = !pill.userMoved
+                               && (!pill.hasAutoAnchor || pill.lastInWorld != inWorld
+                                   || pill.lastCollapsed != pill.collapsed || pill.lastRecording != recording
+                                   || pill.lastSurfaceW != surfaceW || pill.lastSurfaceH != surfaceH);
+    if (shouldAutoAnchor) {
+        ImVec2 const anchorPos = inWorld
+                                   ? ImVec2(static_cast<float>(surfaceW) - safe.right - 12.0f * scale, safe.top + 10.0f * scale)
+                                   : ImVec2(static_cast<float>(surfaceW) * 0.5f, safe.top + 10.0f * scale);
+        ImVec2 const anchorPivot = inWorld ? ImVec2(1.0f, 0.0f) : ImVec2(0.5f, 0.0f);
+        ImGui::SetNextWindowPos(anchorPos, ImGuiCond_Always, anchorPivot);
+        pill.hasAutoAnchor = true;
+        pill.lastInWorld   = inWorld;
+        pill.lastCollapsed = pill.collapsed;
+        pill.lastRecording = recording;
+        pill.lastSurfaceW  = surfaceW;
+        pill.lastSurfaceH  = surfaceH;
+    } else {
+        ImGui::SetNextWindowPos(
+            ImVec2(static_cast<float>(surfaceW) * 0.5f, safe.top + 10.0f * scale),
+            ImGuiCond_FirstUseEver,
+            ImVec2(0.5f, 0.0f)
+        );
+    }
+
+    float const pulse = recording ? (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f)) : 0.0f;
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(btnPadX, btnPadY));
@@ -412,11 +470,11 @@ void drawFloatingGlassPill(int surfaceW, int surfaceH, float dpiScale, bool reco
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
     ImGui::PushStyleColor(
         ImGuiCol_WindowBg,
-        recording ? IM_COL32(58, 18, 24, 218) : IM_COL32(18, 22, 30, 208)
+        recording ? IM_COL32(62, 18, 26, static_cast<int>(205 + 22 * pulse)) : IM_COL32(18, 22, 30, 206)
     );
     ImGui::PushStyleColor(
         ImGuiCol_Border,
-        recording ? IM_COL32(244, 88, 96, 190) : IM_COL32(255, 255, 255, 64)
+        recording ? IM_COL32(248, 92, 100, static_cast<int>(165 + 75 * pulse)) : IM_COL32(255, 255, 255, 68)
     );
     ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 255, 255, 16));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255, 255, 255, 34));
@@ -424,53 +482,128 @@ void drawFloatingGlassPill(int surfaceW, int surfaceH, float dpiScale, bool reco
     ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(240, 244, 250, 255));
 
     constexpr ImGuiWindowFlags kPillFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
-                                          | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
-                                          | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse
-                                          | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
-                                          | ImGuiWindowFlags_AlwaysAutoResize;
+                                          | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
+                                          | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings
+                                          | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_AlwaysAutoResize;
 
     if (ImGui::Begin("##playback_android_pill", nullptr, kPillFlags)) {
         auto& session = AndroidEditorSession::instance();
 
-        std::string const replaysLabel = std::string(ICON_FOLDER_OPEN) + " Replays";
-        if (ImGui::Button(replaysLabel.c_str())) {
-            session.openBrowser();
-        }
-        ImGui::SameLine();
+        if (pill.collapsed) {
+            static bool   sChipDragging = false;
+            static ImVec2 sChipDragOrigin{};
 
-        std::string const editorLabel = std::string(ICON_PLAY) + " Editor";
-        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(52, 130, 246, 175));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(72, 148, 255, 210));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(42, 114, 224, 235));
-        if (ImGui::Button(editorLabel.c_str())) {
-            session.openLiveEditor();
-        }
-        ImGui::PopStyleColor(3);
-        ImGui::SameLine();
-
-        ImGui::PushStyleColor(
-            ImGuiCol_Button,
-            recording ? IM_COL32(220, 56, 68, 225) : IM_COL32(190, 52, 62, 145)
-        );
-        ImGui::PushStyleColor(
-            ImGuiCol_ButtonHovered,
-            recording ? IM_COL32(238, 72, 84, 240) : IM_COL32(214, 64, 76, 190)
-        );
-        ImGui::PushStyleColor(
-            ImGuiCol_ButtonActive,
-            recording ? IM_COL32(192, 42, 54, 245) : IM_COL32(172, 42, 52, 220)
-        );
-        if (ImGui::Button(recLabel.c_str())) {
+            std::string const chipLabel =
+                recording ? (recLabel + "##expand_pill") : (std::string(ICON_PLAY) + "##expand_pill");
             if (recording) {
-                (void)session.stopRecordingAndSave();
-            } else {
-                (void)session.startRecording();
+                ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(220, 56, 68, static_cast<int>(195 + 45 * pulse)));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(238, 72, 84, 240));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(192, 42, 54, 245));
             }
-        }
-        ImGui::PopStyleColor(3);
+            bool const chipClicked = ImGui::Button(chipLabel.c_str());
+            if (recording) {
+                ImGui::PopStyleColor(3);
+            }
+            if (ImGui::IsItemActivated()) {
+                sChipDragging   = false;
+                sChipDragOrigin = ImGui::GetWindowPos();
+            }
+            if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                ImVec2 const dragDelta = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 0.0f);
+                float const  slop      = 6.0f * scale;
+                if (sChipDragging || (dragDelta.x * dragDelta.x + dragDelta.y * dragDelta.y) > (slop * slop)) {
+                    sChipDragging  = true;
+                    pill.userMoved = true;
+                    ImGui::SetWindowPos(
+                        ImVec2(sChipDragOrigin.x + dragDelta.x, sChipDragOrigin.y + dragDelta.y),
+                        ImGuiCond_Always
+                    );
+                }
+            }
+            if (chipClicked) {
+                if (!sChipDragging) {
+                    pill.collapsed = false;
+                }
+                sChipDragging = false;
+            } else if (!ImGui::IsItemActive()) {
+                sChipDragging = false;
+            }
+        } else {
+            ImGui::AlignTextToFramePadding();
+            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 110));
+            ImGui::TextUnformatted(ICON_DRAG);
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
 
-        ImVec2 const winPos  = ImGui::GetWindowPos();
-        ImVec2 const winSize = ImGui::GetWindowSize();
+            std::string const replaysLabel =
+                std::string(ICON_FOLDER_OPEN) + " " + localizedHudLabel("android.hud.replays", "Replays");
+            if (ImGui::Button(replaysLabel.c_str())) {
+                session.openBrowser();
+            }
+            ImGui::SameLine();
+
+            std::string const editorLabel =
+                std::string(ICON_PLAY) + " " + localizedHudLabel("android.hud.editor", "Editor");
+            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(52, 130, 246, 175));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(72, 148, 255, 210));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(42, 114, 224, 235));
+            if (ImGui::Button(editorLabel.c_str())) {
+                session.openLiveEditor();
+            }
+            ImGui::PopStyleColor(3);
+            ImGui::SameLine();
+
+            ImGui::PushStyleColor(
+                ImGuiCol_Button,
+                recording ? IM_COL32(220, 56, 68, static_cast<int>(195 + 45 * pulse)) : IM_COL32(190, 52, 62, 145)
+            );
+            ImGui::PushStyleColor(
+                ImGuiCol_ButtonHovered,
+                recording ? IM_COL32(238, 72, 84, 240) : IM_COL32(214, 64, 76, 190)
+            );
+            ImGui::PushStyleColor(
+                ImGuiCol_ButtonActive,
+                recording ? IM_COL32(192, 42, 54, 245) : IM_COL32(172, 42, 52, 220)
+            );
+            if (ImGui::Button(recLabel.c_str())) {
+                if (recording) {
+                    (void)session.stopRecordingAndSave();
+                } else {
+                    (void)session.startRecording();
+                }
+            }
+            ImGui::PopStyleColor(3);
+            ImGui::SameLine();
+
+            std::string const collapseLabel = std::string(ICON_CHEVRONS_LEFT) + "##collapse_pill";
+            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 255, 255, 12));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255, 255, 255, 30));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(255, 255, 255, 50));
+            if (ImGui::Button(collapseLabel.c_str())) {
+                pill.collapsed = true;
+            }
+            ImGui::PopStyleColor(3);
+        }
+
+        ImVec2       winPos   = ImGui::GetWindowPos();
+        ImVec2 const winSize  = ImGui::GetWindowSize();
+        float const  margin   = 8.0f * scale;
+        float const  minX     = safe.left + margin;
+        float const  minY     = safe.top + margin;
+        float const  maxX     = std::max(minX, static_cast<float>(surfaceW) - safe.right - winSize.x - margin);
+        float const  maxY     = std::max(minY, static_cast<float>(surfaceH) - safe.bottom - winSize.y - margin);
+        float const  clampedX = std::clamp(winPos.x, minX, maxX);
+        float const  clampedY = std::clamp(winPos.y, minY, maxY);
+        if (std::abs(clampedX - winPos.x) > 0.5f || std::abs(clampedY - winPos.y) > 0.5f) {
+            winPos = ImVec2(clampedX, clampedY);
+            ImGui::SetWindowPos(winPos, ImGuiCond_Always);
+        }
+        if (!shouldAutoAnchor && !pill.userMoved && ImGui::IsMouseDown(ImGuiMouseButton_Left)
+            && (std::abs(winPos.x - pill.lastWinPos.x) > 2.0f || std::abs(winPos.y - pill.lastWinPos.y) > 2.0f)) {
+            pill.userMoved = true;
+        }
+        pill.lastWinPos = winPos;
+
         AndroidInputBridge::instance().setHudPillRect(
             winPos.x,
             winPos.y,
@@ -576,6 +709,7 @@ public:
         });
 
         mLastRenderFrame = std::chrono::steady_clock::now();
+        mStudioPill      = {};
         mHadCameraActive.store(false, std::memory_order_release);
 
         AndroidEglOverlay::instance().setFrameRenderCallback([this](int surfaceW, int surfaceH, float dpiScale) {
@@ -616,6 +750,7 @@ public:
         AndroidEglOverlay::instance().uninstallHook();
         AndroidInputBridge::instance().uninstall();
         AndroidGameRuntime::instance().shutdown();
+        AndroidGameRuntime::instance().waitForActiveDetours(1000);
 
         if (mHost) {
             (void)mHost->saveConfig();
@@ -689,7 +824,9 @@ private:
                     surfaceH,
                     dpiScale,
                     session.isRecording(),
-                    session.recordedTicks()
+                    session.recordedTicks(),
+                    AndroidGameRuntime::instance().isInWorld(),
+                    mStudioPill
                 );
             } else {
                 AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
@@ -704,6 +841,7 @@ private:
     std::unique_ptr<AndroidPlatformHost>  mHost;
     std::atomic<bool>                     mEnabled{false};
     std::atomic<bool>                     mStudioPillEnabled{true};
+    PillLayoutState                       mStudioPill{};
     std::atomic<bool>                     mHadCameraActive{false};
     std::chrono::steady_clock::time_point mLastRenderFrame{};
 };

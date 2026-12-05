@@ -13,6 +13,9 @@
 #include "playback/visuals/ReplayThumbnail.h"
 
 #include "imgui.h"
+#if defined(IMGUI_ENABLE_FREETYPE)
+#include "misc/freetype/imgui_freetype.h"
+#endif
 #if __has_include("imgui_impl_opengl3.h")
 #include "imgui_impl_opengl3.h"
 #elif __has_include("backends/imgui_impl_opengl3.h")
@@ -139,6 +142,9 @@ void flipRowsVerticalInPlace(uint8_t* rgba, int width, int height) {
 
 void loadReplayUIFonts() {
     auto& io    = ImGui::GetIO();
+#if defined(IMGUI_ENABLE_FREETYPE)
+    io.Fonts->FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
+#endif
     auto  fonts = playback::ports::platformHost().uiFontPaths();
 
     ImFont*     font = nullptr;

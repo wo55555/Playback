@@ -10,6 +10,7 @@
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/ExportSummary.h"
+#include "playback/ports/PlatformHost.h"
 
 #include "imgui.h"
 
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,7 +33,71 @@ using namespace export_page_detail;
 
 namespace ex = playback::exporting;
 
+namespace export_page_detail {
+
+bool supportsVideoExport() noexcept;
+
+std::vector<ex::ExportPreset> pngSequenceBuiltInPresets() {
+    auto const makePngPreset = [](std::string id, std::string nameKey, uint32_t width, uint32_t height, int64_t fps) {
+        ex::ExportPreset preset;
+        preset.id                    = std::move(id);
+        preset.name                  = std::move(nameKey);
+        preset.builtIn               = true;
+        preset.container             = ex::ExportContainer::PngSequence;
+        preset.videoCodec            = ex::ExportVideoCodec::Png;
+        preset.encoder               = ex::ExportEncoderBackend::Software;
+        preset.quality               = ex::ExportQuality::Lossless;
+        preset.resolutionX           = width;
+        preset.resolutionY           = height;
+        preset.frameRate             = {fps, 1};
+        preset.ssaa                  = 1;
+        preset.transparentBackground = false;
+        preset.audio                 = false;
+        return preset;
+    };
+
+    uint32_t nativeW = 1920;
+    uint32_t nativeH = 1080;
+    if (ImGui::GetCurrentContext() != nullptr) {
+        ImVec2 const display = ImGui::GetIO().DisplaySize;
+        if (display.x >= static_cast<float>(kMinExportDimension)
+            && display.y >= static_cast<float>(kMinExportDimension)) {
+            nativeW = static_cast<uint32_t>(std::clamp(
+                static_cast<int>(std::lround(display.x)),
+                kMinExportDimension,
+                static_cast<int>(ex::MaxExportResolution)
+            ));
+            nativeH = static_cast<uint32_t>(std::clamp(
+                static_cast<int>(std::lround(display.y)),
+                kMinExportDimension,
+                static_cast<int>(ex::MaxExportResolution)
+            ));
+        }
+    }
+
+    return {
+        makePngPreset("builtin.png-1080p60", "export.preset.png_1080p60", 1920, 1080, 60),
+        makePngPreset("builtin.png-720p30", "export.preset.png_720p30", 1280, 720, 30),
+        makePngPreset("builtin.png-native", "export.preset.png_native", nativeW, nativeH, 60),
+    };
+}
+
+} // namespace export_page_detail
+
 namespace {
+
+[[nodiscard]] std::string pngPresetLabel(std::string_view key) {
+    auto const& catalog = playback::i18n::Catalog::instance();
+    if (catalog.hasKey(key)) return playback::i18n::tr(key);
+    std::string const fullKey = "playback.refactorEditor." + std::string(key);
+    if (catalog.hasKey(fullKey)) return playback::i18n::tr(fullKey);
+    if (key == "export.preset.png_1080p60") return "1080p 60 PNG";
+    if (key == "export.preset.png_720p30") return "720p 30 PNG";
+    if (key == "export.preset.png_native") {
+        return catalog.activeLocale().starts_with("zh") ? "原生 60 PNG" : "Native 60 PNG";
+    }
+    return std::string(key);
+}
 
 // "1920×1080 · 60 FPS · H.264", the dim line next to a user preset's name.
 std::string presetSummary(ex::ExportPreset const& preset) {
@@ -77,8 +143,22 @@ int dialogButtons(
 } // namespace
 
 void ExportPage::selectPreset(ex::ExportPreset const& preset) {
-    ex::ExportPreset const copy = preset;
+    auto const       traits        = ports::platformHost().traits();
+    bool const       supportsVideo = export_page_detail::supportsVideoExport() && traits.supportsVideoEncoding;
+    ex::ExportPreset copy          = preset;
+    if (!supportsVideo) {
+        copy.container  = ex::ExportContainer::PngSequence;
+        copy.videoCodec = ex::ExportVideoCodec::Png;
+        copy.encoder    = ex::ExportEncoderBackend::Software;
+        copy.quality    = ex::ExportQuality::Lossless;
+        if (!traits.supportsExternalAudio) {
+            copy.audio = false;
+        }
+    }
     auto changes = ex::selectExportPreset(mState, copy, mCaps, ex::queryTransparentBackground(mState.settings));
+    if (!traits.supportsExternalAudio) {
+        mState.settings.externalAudio = false;
+    }
     mCustomResolution = false;
     if (changes.empty()) {
         mState.normalizeNote.clear();
@@ -137,17 +217,21 @@ void ExportPage::drawPresetsCard() {
     // The chips use the whole card width so several fit on a line in a narrow inspector.
     ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetBuiltInLabel"_tr().c_str());
     {
-        constexpr float          chipPad = 4.0f;
-        float const              lockGap = metrics::iconTextGap();
-        float const              gap     = std::round(3.0f * scale);
-        float const              availW  = ImGui::GetContentRegionAvail().x;
-        float const              lockW   = ImGui::CalcTextSize(ICON_LOCK).x;
-        std::string const        locked  = "playback.refactorEditor.export.presetBuiltInLocked"_tr();
-        auto const&              presets = ex::builtInExportPresets();
+        constexpr float   chipPad       = 4.0f;
+        float const       lockGap       = metrics::iconTextGap();
+        float const       gap           = std::round(3.0f * scale);
+        float const       availW        = ImGui::GetContentRegionAvail().x;
+        float const       lockW         = ImGui::CalcTextSize(ICON_LOCK).x;
+        std::string const locked        = "playback.refactorEditor.export.presetBuiltInLocked"_tr();
+        bool const        supportsVideo =
+            export_page_detail::supportsVideoExport() && ports::platformHost().traits().supportsVideoEncoding;
+        std::vector<ex::ExportPreset> const pngPresets =
+            supportsVideo ? std::vector<ex::ExportPreset>{} : export_page_detail::pngSequenceBuiltInPresets();
+        auto const&              presets = supportsVideo ? ex::builtInExportPresets() : pngPresets;
         std::vector<std::string> names;
         std::vector<float>       widths;
         for (auto const& preset : presets) {
-            names.push_back(trKey(preset.name.c_str()));
+            names.push_back(supportsVideo ? trKey(preset.name.c_str()) : pngPresetLabel(preset.name));
             widths.push_back(
                 std::min(availW, chipPad * 2.0f + lockW + lockGap + ImGui::CalcTextSize(names.back().c_str()).x)
             );

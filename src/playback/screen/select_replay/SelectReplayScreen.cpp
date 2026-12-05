@@ -162,9 +162,51 @@ constexpr ImU32 kColorButtonHover   = IM_COL32(64, 67, 72, 255);
 constexpr ImU32 kColorButtonActive  = IM_COL32(78, 81, 88, 255);
 constexpr ImU32 kColorPreviewBg     = IM_COL32(30, 42, 58, 255);
 constexpr ImU32 kColorDanger        = IM_COL32(210, 60, 60, 255);
-constexpr ImU32 kColorText          = IM_COL32(238, 240, 244, 255);
-constexpr ImU32 kColorTextDim       = IM_COL32(164, 168, 176, 255);
-constexpr ImU32 kColorBackdrop      = IM_COL32(0, 0, 0, 88);
+constexpr ImU32 kColorText            = IM_COL32(238, 240, 244, 255);
+constexpr ImU32 kColorTextDim         = IM_COL32(164, 168, 176, 255);
+constexpr ImU32 kColorBackdrop        = IM_COL32(0, 0, 0, 88);
+constexpr ImU32 kColorOverlayBackdrop = IM_COL32(8, 10, 14, 155);
+
+[[nodiscard]] bool isTouchMode() noexcept {
+    return playback::editor::ui::metrics::activeTokens().isTouch();
+}
+
+[[nodiscard]] float effectiveControlHeight() noexcept {
+    auto const& tokens = playback::editor::ui::metrics::activeTokens();
+    if (!tokens.isTouch()) return kControlHeight;
+    return std::round(std::max(kControlHeight, std::max(44.0f, tokens.minHitSizePx)));
+}
+
+[[nodiscard]] float effectiveNavHeight() noexcept {
+    if (!isTouchMode()) return kNavHeight;
+    return std::max(kNavHeight, effectiveControlHeight() + 24.0f);
+}
+
+[[nodiscard]] float effectiveActionBarHeight() noexcept {
+    if (!isTouchMode()) return kActionBarHeight;
+    return std::max(kActionBarHeight, effectiveControlHeight() + 24.0f);
+}
+
+[[nodiscard]] float effectivePopupItemHeight() noexcept {
+    auto const& tokens = playback::editor::ui::metrics::activeTokens();
+    if (!tokens.isTouch()) return kNavigationLayout.popupItemHeight;
+    return std::round(std::max(kNavigationLayout.popupItemHeight, std::max(44.0f, tokens.minHitSizePx)));
+}
+
+[[nodiscard]] float effectiveDetailsActionAreaHeight() noexcept {
+    return effectiveControlHeight() + kDetailsLayout.panelPadding * 2.0f;
+}
+
+[[nodiscard]] std::string friendlyReplaysLocationLabel() {
+    auto const& catalog = playback::i18n::Catalog::instance();
+    if (catalog.hasKey("browser.local_replays")) {
+        return playback::i18n::tr("browser.local_replays");
+    }
+    if (catalog.hasKey("playback.replayBrowser.localReplays")) {
+        return playback::i18n::tr("playback.replayBrowser.localReplays");
+    }
+    return catalog.activeLocale().starts_with("zh") ? "本地回放" : "Local Replays";
+}
 
 // Selection reads as an accent tint over the row, so it stays apparent against the dark panels and is never
 // confused with the neutral hover fill.
@@ -546,7 +588,7 @@ bool toolbarButton(
     char const*      trailingIcon = nullptr
 ) {
     styleButton(active);
-    bool const clicked = ImGui::Button(id, {width, kControlHeight});
+    bool const clicked = ImGui::Button(id, {width, effectiveControlHeight()});
     popButtonStyle();
 
     drawCenteredIconLabel(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), icon, text, trailingIcon);
@@ -560,7 +602,7 @@ bool popupIconMenuItem(char const* id, char const* icon, std::string_view text) 
         id,
         false,
         ImGuiSelectableFlags_None,
-        {ImGui::GetContentRegionAvail().x, kNavigationLayout.popupItemHeight}
+        {ImGui::GetContentRegionAvail().x, effectivePopupItemHeight()}
     );
     ImGui::PopStyleColor(2);
 
@@ -575,7 +617,8 @@ bool viewToggleButton(
     float            segmentWidth,
     bool             overviewSelected
 ) {
-    ImVec2 const size{segmentWidth * 2.0f, kControlHeight};
+    float const  controlHeight = effectiveControlHeight();
+    ImVec2 const size{segmentWidth * 2.0f, controlHeight};
     bool const   clicked  = ImGui::InvisibleButton(id, size);
     bool const   hovered  = ImGui::IsItemHovered();
     bool const   held     = ImGui::IsItemActive();
@@ -606,14 +649,14 @@ bool viewToggleButton(
         ImDrawFlags_RoundCornersRight
     );
 
-    auto const drawLabel = [draw, minimum, segmentWidth](std::string_view text, float segmentMinimumX) {
+    auto const drawLabel = [draw, minimum, segmentWidth, controlHeight](std::string_view text, float segmentMinimumX) {
         ImVec2 const textSize = ImGui::CalcTextSize(text.data(), text.data() + text.size());
         draw->AddText(
             ImGui::GetFont(),
             ImGui::GetFontSize(),
             {
                 segmentMinimumX + (segmentWidth - textSize.x) * 0.5f,
-                minimum.y + (kControlHeight - textSize.y) * 0.5f + kTextOpticalOffsetY,
+                minimum.y + (controlHeight - textSize.y) * 0.5f + kTextOpticalOffsetY,
             },
             kColorText,
             text.data(),
@@ -658,15 +701,16 @@ bool searchInput(
     std::size_t      bufferSize,
     float            width
 ) {
-    ImVec2 const minimum = ImGui::GetCursorScreenPos();
-    ImVec2 const maximum{minimum.x + width, minimum.y + kControlHeight};
+    float const  controlHeight = effectiveControlHeight();
+    ImVec2 const minimum       = ImGui::GetCursorScreenPos();
+    ImVec2 const maximum{minimum.x + width, minimum.y + controlHeight};
     bool const   hovered = ImGui::IsMouseHoveringRect(minimum, maximum);
     ImU32 const  bg      = ImGui::GetColorU32(hovered ? kColorButtonHover : kColorButton);
     ImDrawList*  draw    = ImGui::GetWindowDrawList();
     draw->AddRectFilled(minimum, maximum, bg, ImGui::GetStyle().FrameRounding);
 
     constexpr float iconAreaWidth = 44.0f;
-    ImGui::InvisibleButton("##search-leading", {iconAreaWidth, kControlHeight});
+    ImGui::InvisibleButton("##search-leading", {iconAreaWidth, controlHeight});
     bool const focusFromIcon = ImGui::IsItemClicked(ImGuiMouseButton_Left);
 
     draw->AddText(
@@ -682,7 +726,7 @@ bool searchInput(
 
     ImGui::SetCursorScreenPos({minimum.x + iconAreaWidth, minimum.y + kTextOpticalOffsetY});
     ImGui::SetNextItemWidth(width - iconAreaWidth - 12.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0.0f, (kControlHeight - ImGui::GetFontSize()) * 0.5f});
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0.0f, (controlHeight - ImGui::GetFontSize()) * 0.5f});
     ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(0, 0, 0, 0));
@@ -802,6 +846,7 @@ void SelectReplayScreen::openSelected() {
 }
 
 void SelectReplayScreen::importReplay() {
+    if (!ports::platformHost().traits().supportsFilePicker) return;
     playback::utils::requestPickReplayFile([pending = mPendingImport](std::optional<std::filesystem::path> picked) {
         if (!picked) return;
         std::lock_guard lock(pending->mutex);
@@ -849,8 +894,10 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     ImGui::PopStyleVar();
     ImGui::SetWindowFontScale(kFontScaleBody);
 
-    ImDrawList* const draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled({0.0f, 0.0f}, io.DisplaySize, kColorBackdrop);
+    auto const        traits        = ports::platformHost().traits();
+    ImDrawList* const draw          = ImGui::GetWindowDrawList();
+    ImU32 const       backdropColor = (traits.usesOverlayViewport || isTouchMode()) ? kColorOverlayBackdrop : kColorBackdrop;
+    draw->AddRectFilled({0.0f, 0.0f}, io.DisplaySize, backdropColor);
 
     ImGui::SetCursorPos(panelMinimum);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColorBg);
@@ -874,7 +921,7 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     drawNavigation();
     ImGui::Separator();
 
-    float const actionHeight = (mViewMode == ViewMode::Grid && !mSelectedIds.empty()) ? kActionBarHeight : 0.0f;
+    float const actionHeight = (mViewMode == ViewMode::Grid && !mSelectedIds.empty()) ? effectiveActionBarHeight() : 0.0f;
     mViewTransition          = playback::editor::ui::advanceAnimation(mViewTransition, 1.0f, io.DeltaTime);
     ImGui::BeginChild("##content", {0.0f, -actionHeight}, false, ImGuiWindowFlags_NoScrollbar);
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * mViewTransition);
@@ -900,12 +947,15 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
 }
 
 void SelectReplayScreen::drawNavigation() {
-    ImGui::BeginChild("##header", {0.0f, kNavHeight}, false, ImGuiWindowFlags_NoScrollbar);
+    float const navHeight     = effectiveNavHeight();
+    float const controlHeight = effectiveControlHeight();
+    bool const  supportsFilePicker = ports::platformHost().traits().supportsFilePicker;
+    ImGui::BeginChild("##header", {0.0f, navHeight}, false, ImGuiWindowFlags_NoScrollbar);
 
     float const width  = ImGui::GetWindowWidth();
     float const margin = kNavigationLayout.horizontalMargin;
     float const gap    = kNavigationLayout.controlGap;
-    float const iconW  = kControlHeight;
+    float const iconW  = controlHeight;
 
     std::string const importLabelText   = "playback.replayBrowser.navigation.import"_tr();
     std::string const filterLabelText   = "playback.replayBrowser.navigation.filter"_tr();
@@ -931,14 +981,15 @@ void SelectReplayScreen::drawNavigation() {
     // tooltips still spell out; narrower still, the title goes and the back arrow alone leads the bar.
     constexpr float searchMinWidth   = 180.0f;
     constexpr float searchFloorWidth = 120.0f;
-    float const     fixedW           = iconW + viewW + gap * 3.0f + kNavigationLayout.viewGroupGap;
+    float const     gapCount         = supportsFilePicker ? 3.0f : 2.0f;
+    float const     fixedW           = iconW + viewW + gap * gapCount + kNavigationLayout.viewGroupGap;
     float           controlsLeft     = titleRight + margin;
-    float           importW          = toolbarButtonWidth(ICON_EXPORT, importLabelText);
+    float           importW          = supportsFilePicker ? toolbarButtonWidth(ICON_EXPORT, importLabelText) : 0.0f;
     float           sortW            = toolbarButtonWidth(ICON_SORT, sortLabelText, ICON_CHEVRON_DOWN);
     bool const      compact          = fixedW + importW + sortW + searchMinWidth > width - margin - controlsLeft;
     if (compact) {
-        importW = iconW;
-        sortW   = toolbarButtonWidth(ICON_SORT, {}, ICON_CHEVRON_DOWN);
+        if (supportsFilePicker) importW = iconW;
+        sortW = toolbarButtonWidth(ICON_SORT, {}, ICON_CHEVRON_DOWN);
     }
     bool const showTitle = fixedW + importW + sortW + searchFloorWidth <= width - margin - controlsLeft;
     if (!showTitle) controlsLeft = margin + iconW + gap;
@@ -949,7 +1000,7 @@ void SelectReplayScreen::drawNavigation() {
     );
     float const ctrlW  = searchW + importW + sortW + fixedW;
     float const startX = std::max(controlsLeft, width - margin - ctrlW);
-    float const y      = (kNavHeight - kControlHeight) * 0.5f;
+    float const y      = (navHeight - controlHeight) * 0.5f;
 
     ImGui::SetWindowFontScale(kFontScaleNavBackIcon);
     ImGui::SetCursorPos({margin, y});
@@ -959,7 +1010,7 @@ void SelectReplayScreen::drawNavigation() {
 
     if (showTitle) {
         ImGui::SetWindowFontScale(kFontScaleNavTitle);
-        ImGui::SetCursorPos({titleX, (kNavHeight - titleSize.y) * 0.5f + kTextOpticalOffsetY});
+        ImGui::SetCursorPos({titleX, (navHeight - titleSize.y) * 0.5f + kTextOpticalOffsetY});
         ImGui::PushStyleColor(ImGuiCol_Text, kColorText);
         ImGui::TextUnformatted(title.c_str());
         ImGui::PopStyleColor();
@@ -978,10 +1029,14 @@ void SelectReplayScreen::drawNavigation() {
     }
     x += searchW + gap;
 
-    ImGui::SetCursorPos({x, y});
-    if (toolbarButton("##import", ICON_EXPORT, compact ? std::string_view{} : importLabelText, importW)) importReplay();
-    tooltip("playback.replayBrowser.navigation.importTooltip"_tr().c_str());
-    x += importW + gap;
+    if (supportsFilePicker) {
+        ImGui::SetCursorPos({x, y});
+        if (toolbarButton("##import", ICON_EXPORT, compact ? std::string_view{} : importLabelText, importW)) {
+            importReplay();
+        }
+        tooltip("playback.replayBrowser.navigation.importTooltip"_tr().c_str());
+        x += importW + gap;
+    }
 
     // Keep filtering and sorting in one fixed-label menu so the toolbar stays compact and stable.
     ImGui::SetCursorPos({x, y});
@@ -1379,9 +1434,11 @@ void SelectReplayScreen::drawGrid() {
     float const contentOriginX = ImGui::GetCursorPosX();
     float const gridWidth      = std::max(0.0f, availableWidth - kContentLayout.horizontalMargin * 2.0f);
     float const gridX = contentOriginX + std::max(kContentLayout.horizontalMargin, (availableWidth - gridWidth) * 0.5f);
-    float const locationY   = ImGui::GetCursorPosY() + kContentLayout.locationVerticalGap;
-    std::string const path  = playback::utils::PathUtils::getReplaysDir().generic_string();
-    std::string const count = "playback.replayBrowser.visibleCount"_tr(mVisible.size());
+    auto const        traits            = ports::platformHost().traits();
+    float const       locationY         = ImGui::GetCursorPosY() + kContentLayout.locationVerticalGap;
+    std::string const path              = playback::utils::PathUtils::getReplaysDir().generic_string();
+    std::string const displayedLocation = traits.supportsRevealPath ? path : friendlyReplaysLocationLabel();
+    std::string const count             = "playback.replayBrowser.visibleCount"_tr(mVisible.size());
 
     ImGui::SetCursorPos({gridX, locationY});
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColorPanelBg);
@@ -1398,8 +1455,11 @@ void SelectReplayScreen::drawGrid() {
     ImVec2 const countSize       = ImGui::CalcTextSize(count.c_str());
     float const  countRight      = locationMinimum.x + gridWidth - 12.0f;
     float const  countX          = std::max(locationMinimum.x + 12.0f, countRight - countSize.x);
-    drawIconTextLine(ICON_OPEN, path, {locationMinimum.x + 12.0f, textY}, countX - 18.0f, kColorTextDim);
+    drawIconTextLine(ICON_OPEN, displayedLocation, {locationMinimum.x + 12.0f, textY}, countX - 18.0f, kColorTextDim);
     drawClippedText(count, {countX, textY + kTextOpticalOffsetY}, countRight, kColorTextDim);
+    if (!traits.supportsRevealPath && ImGui::IsWindowHovered()) {
+        ImGui::SetTooltip("%s", path.c_str());
+    }
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
@@ -1414,10 +1474,12 @@ void SelectReplayScreen::drawGrid() {
         ImGui::SetCursorPos({gridX + std::max(0.0f, (gridWidth - emptySize.x) * 0.5f), gridStartY + 56.0f});
         ImGui::TextDisabled("%s", empty.c_str());
         ImGui::SetWindowFontScale(kFontScaleBody);
-        std::string const importFirstLabel = "playback.replayBrowser.importFirst"_tr();
-        float const       importWidth      = toolbarButtonWidth(ICON_EXPORT, importFirstLabel);
-        ImGui::SetCursorPos({gridX + std::max(0.0f, (gridWidth - importWidth) * 0.5f), gridStartY + 104.0f});
-        if (toolbarButton("##import-first", ICON_EXPORT, importFirstLabel, importWidth)) importReplay();
+        if (traits.supportsFilePicker) {
+            std::string const importFirstLabel = "playback.replayBrowser.importFirst"_tr();
+            float const       importWidth      = toolbarButtonWidth(ICON_EXPORT, importFirstLabel);
+            ImGui::SetCursorPos({gridX + std::max(0.0f, (gridWidth - importWidth) * 0.5f), gridStartY + 104.0f});
+            if (toolbarButton("##import-first", ICON_EXPORT, importFirstLabel, importWidth)) importReplay();
+        }
         clearSelectionOnBlankClick();
         return;
     }
@@ -1538,7 +1600,8 @@ void SelectReplayScreen::drawDetailsListItem(
         if (ImGui::MenuItem("playback.replayBrowser.action.copyPath"_tr().c_str())) {
             ImGui::SetClipboardText(replay.path.string().c_str());
         }
-        if (ImGui::MenuItem("playback.replayBrowser.action.showInFolder"_tr().c_str())) {
+        if (ports::platformHost().traits().supportsRevealPath
+            && ImGui::MenuItem("playback.replayBrowser.action.showInFolder"_tr().c_str())) {
             playback::state::EditorAction action{playback::state::EditorActionType::ShowReplayInFolder};
             action.replayId = replay.replayId;
             submit(std::move(action));
@@ -1635,16 +1698,21 @@ void SelectReplayScreen::drawDetails() {
         ImGuiWindowFlags_NoScrollbar
     );
     ImGui::SetWindowFontScale(kFontScaleCardMeta);
-    ImVec2 const      locationMinimum = ImGui::GetWindowPos();
-    float const       locationTextY = locationMinimum.y + (kContentLayout.locationHeight - ImGui::GetFontSize()) * 0.5f;
-    std::string const replayPath    = playback::utils::PathUtils::getReplaysDir().generic_string();
+    ImVec2 const      locationMinimum    = ImGui::GetWindowPos();
+    float const       locationTextY      = locationMinimum.y + (kContentLayout.locationHeight - ImGui::GetFontSize()) * 0.5f;
+    bool const        supportsRevealPath = ports::platformHost().traits().supportsRevealPath;
+    std::string const replayPath         = playback::utils::PathUtils::getReplaysDir().generic_string();
+    std::string const displayedLocation  = supportsRevealPath ? replayPath : friendlyReplaysLocationLabel();
     drawIconTextLine(
         ICON_OPEN,
-        replayPath,
+        displayedLocation,
         {locationMinimum.x + 12.0f, locationTextY},
         locationMinimum.x + contentWidth - 12.0f,
         kColorTextDim
     );
+    if (!supportsRevealPath && ImGui::IsWindowHovered()) {
+        ImGui::SetTooltip("%s", replayPath.c_str());
+    }
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
@@ -1763,7 +1831,7 @@ void SelectReplayScreen::drawDetails() {
         auto const& selectedReplayEntry = **replay;
         float const panelW              = ImGui::GetWindowWidth();
         float const panelH              = ImGui::GetWindowHeight();
-        float const dividerY            = panelH - kDetailsLayout.actionAreaHeight();
+        float const dividerY            = panelH - effectiveDetailsActionAreaHeight();
         float const scrollWidth         = std::max(0.0f, panelW - kDetailsLayout.panelPadding * 2.0f);
         float const scrollHeight        = std::max(0.0f, dividerY - kDetailsLayout.panelPadding);
 
@@ -1871,7 +1939,8 @@ void SelectReplayScreen::drawDetails() {
             kColorCardBorder
         );
 
-        float const buttonWidth = std::max(
+        float const controlHeight = effectiveControlHeight();
+        float const buttonWidth   = std::max(
             0.0f,
             (panelW - kDetailsLayout.panelPadding * 2.0f - kDetailsLayout.actionButtonGap * 2.0f) / 3.0f
         );
@@ -1880,13 +1949,13 @@ void SelectReplayScreen::drawDetails() {
         ImGui::SetCursorPos({kDetailsLayout.panelPadding, buttonY});
         ImGui::BeginDisabled(!selectedReplayEntry.canOpen);
         styleButton(true);
-        if (ImGui::Button("playback.replayBrowser.action.open"_tr().c_str(), {buttonWidth, kControlHeight})) {
+        if (ImGui::Button("playback.replayBrowser.action.open"_tr().c_str(), {buttonWidth, controlHeight})) {
             openSelected();
         }
         popButtonStyle();
         ImGui::SameLine(0.0f, kDetailsLayout.actionButtonGap);
         styleButton();
-        if (ImGui::Button("playback.replayBrowser.action.edit"_tr().c_str(), {buttonWidth, kControlHeight})) {
+        if (ImGui::Button("playback.replayBrowser.action.edit"_tr().c_str(), {buttonWidth, controlHeight})) {
             openRenameDialog();
         }
         popButtonStyle();
@@ -1895,7 +1964,7 @@ void SelectReplayScreen::drawDetails() {
         ImGui::PushStyleColor(ImGuiCol_Button, kColorDanger);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColorDanger);
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, kColorDanger);
-        if (ImGui::Button("playback.replayBrowser.action.delete"_tr().c_str(), {buttonWidth, kControlHeight})) {
+        if (ImGui::Button("playback.replayBrowser.action.delete"_tr().c_str(), {buttonWidth, controlHeight})) {
             mShowDeleteDialog = true;
         }
         ImGui::PopStyleColor(3);
@@ -1908,9 +1977,11 @@ void SelectReplayScreen::drawDetails() {
 }
 
 void SelectReplayScreen::drawActionBar() {
-    auto replay = selectedReplay();
+    auto        replay          = selectedReplay();
+    float const actionBarHeight = effectiveActionBarHeight();
+    float const controlHeight   = effectiveControlHeight();
     ImGui::PushStyleColor(ImGuiCol_ChildBg, kColorPanelBg);
-    ImGui::BeginChild("##actions", {0.0f, kActionBarHeight}, false, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild("##actions", {0.0f, actionBarHeight}, false, ImGuiWindowFlags_NoScrollbar);
 
     float const  contentW   = ImGui::GetWindowWidth();
     ImVec2 const barMinimum = ImGui::GetWindowPos();
@@ -1926,7 +1997,7 @@ void SelectReplayScreen::drawActionBar() {
     float const buttonWidth    = 140.0f;
     float const buttonGap      = 10.0f;
     float const groupWidth     = buttonWidth * 3.0f + buttonGap * 2.0f;
-    float const buttonY        = (kActionBarHeight - kControlHeight) * 0.5f;
+    float const buttonY        = (actionBarHeight - controlHeight) * 0.5f;
     float const availableWidth = ImGui::GetContentRegionAvail().x;
     float const contentOriginX = ImGui::GetCursorPosX();
     float const innerWidth     = std::max(0.0f, availableWidth - kScreenMargin * 2.0f);
@@ -1936,7 +2007,7 @@ void SelectReplayScreen::drawActionBar() {
     ImGui::SetWindowFontScale(kFontScaleSmall);
     drawClippedText(
         summary,
-        {barMinimum.x + innerX, barMinimum.y + (kActionBarHeight - ImGui::GetFontSize()) * 0.5f},
+        {barMinimum.x + innerX, barMinimum.y + (actionBarHeight - ImGui::GetFontSize()) * 0.5f},
         barMinimum.x + buttonX - 24.0f,
         kColorText
     );
@@ -1947,13 +2018,13 @@ void SelectReplayScreen::drawActionBar() {
     ImGui::PushStyleColor(ImGuiCol_Button, kColorAccent);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColorAccentHover);
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, kColorAccent);
-    if (ImGui::Button("playback.replayBrowser.action.open"_tr().c_str(), {buttonWidth, kControlHeight})) {
+    if (ImGui::Button("playback.replayBrowser.action.open"_tr().c_str(), {buttonWidth, controlHeight})) {
         openSelected();
     }
     ImGui::PopStyleColor(3);
     ImGui::SameLine(0.0f, buttonGap);
     styleButton();
-    if (ImGui::Button("playback.replayBrowser.action.edit"_tr().c_str(), {buttonWidth, kControlHeight})) {
+    if (ImGui::Button("playback.replayBrowser.action.edit"_tr().c_str(), {buttonWidth, controlHeight})) {
         openRenameDialog();
     }
     popButtonStyle();
@@ -1962,7 +2033,7 @@ void SelectReplayScreen::drawActionBar() {
     ImGui::PushStyleColor(ImGuiCol_Button, kColorDanger);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kColorDanger);
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, kColorDanger);
-    if (ImGui::Button("playback.replayBrowser.action.delete"_tr().c_str(), {buttonWidth, kControlHeight})) {
+    if (ImGui::Button("playback.replayBrowser.action.delete"_tr().c_str(), {buttonWidth, controlHeight})) {
         mShowDeleteDialog = true;
     }
     ImGui::PopStyleColor(3);

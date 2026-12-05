@@ -98,6 +98,14 @@ std::string batchName(std::string const& desired, std::unordered_set<std::string
 
 namespace export_page_detail {
 
+bool gSupportsVideoExport = true;
+
+void setSupportsVideoExport(bool supported) noexcept { gSupportsVideoExport = supported; }
+
+bool supportsVideoExport() noexcept { return gSupportsVideoExport; }
+
+std::vector<ex::ExportPreset> pngSequenceBuiltInPresets();
+
 // Keys from the exporting layer are either full or relative to the export section.
 std::string trKey(char const* key) {
     if (!key || *key == '\0') return {};
@@ -273,6 +281,8 @@ bool segmented(
 } // namespace export_page_detail
 
 void ExportPage::prepare(int totalTicks, bool ffmpegAvailable, int exportInTick, int exportOutTick) {
+    bool const supportsVideo = ffmpegAvailable && ports::platformHost().traits().supportsVideoEncoding;
+    export_page_detail::setSupportsVideoExport(supportsVideo);
     ensureInitialized();
     totalTicks = std::max(0, totalTicks);
     bool const hasSceneRange =
@@ -283,7 +293,7 @@ void ExportPage::prepare(int totalTicks, bool ffmpegAvailable, int exportInTick,
     mState.singleClipId.clear();
     mState.selectedSceneIds.clear();
     mRangeOpen = true;
-    if (!ffmpegAvailable && mState.settings.container != ex::ExportContainer::PngSequence) {
+    if (!supportsVideo && mState.settings.container != ex::ExportContainer::PngSequence) {
         mState.settings.container = ex::ExportContainer::PngSequence;
         settingsChanged();
     }
@@ -292,15 +302,30 @@ void ExportPage::prepare(int totalTicks, bool ffmpegAvailable, int exportInTick,
 
 void ExportPage::ensureInitialized() {
     if (mInitialized) return;
-    mInitialized      = true;
-    mCaps             = ex::detectedEncoderCapabilities();
-    auto changes      = ex::initializeExportPage(mState, mCaps);
-    mCustomResolution = false;
-    if (changes.empty()) {
-        mState.normalizeNote.clear();
+    mInitialized = true;
+    bool const supportsVideo =
+        export_page_detail::supportsVideoExport() && ports::platformHost().traits().supportsVideoEncoding;
+    if (supportsVideo) {
+        mCaps             = ex::detectedEncoderCapabilities();
+        auto changes      = ex::initializeExportPage(mState, mCaps);
+        mCustomResolution = false;
+        if (changes.empty()) {
+            mState.normalizeNote.clear();
+            return;
+        }
+        mState.normalizeNote.show(std::move(changes), mState.settings);
         return;
     }
-    mState.normalizeNote.show(std::move(changes), mState.settings);
+    mCaps.reset();
+    auto const pngPresets = export_page_detail::pngSequenceBuiltInPresets();
+    if (!pngPresets.empty()) {
+        selectPreset(pngPresets.front());
+    } else {
+        mState.settings.container = ex::ExportContainer::PngSequence;
+        settingsChanged();
+    }
+    ex::ensureExportResolution(mState.settings);
+    mState.normalizeNote.clear();
 }
 
 void ExportPage::drainPendingFolderPick() {
@@ -345,11 +370,28 @@ void ExportPage::settingsChanged() {
 void ExportPage::updateReadiness(PanelContext const& ctx) {
     auto const& state = ctx.state;
     if (!state.project) return;
-    auto const& project = *state.project;
-    auto&       s       = mState.settings;
-    mCaps               = ex::detectedEncoderCapabilities();
+    auto const& project       = *state.project;
+    auto&       s             = mState.settings;
+    auto const  traits        = ports::platformHost().traits();
+    bool const  supportsVideo = state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
+    export_page_detail::setSupportsVideoExport(supportsVideo);
+    if (supportsVideo) {
+        mCaps = ex::detectedEncoderCapabilities();
+    } else {
+        mCaps.reset();
+    }
     ensureInitialized();
     drainPendingFolderPick();
+    if (!supportsVideo && s.container != ex::ExportContainer::PngSequence) {
+        s.container = ex::ExportContainer::PngSequence;
+        settingsChanged();
+    }
+    if (!traits.supportsExternalAudio && s.externalAudio) {
+        s.externalAudio = false;
+    }
+    if (!supportsVideo && !traits.supportsExternalAudio && s.audio) {
+        s.audio = false;
+    }
 
     // Keep the choices in line with the project as it is now.
     auto const  orderedClips = state::editing::ClipOps::collectAllClipsWithCamera(project);
@@ -513,17 +555,20 @@ void ExportPage::updateReadiness(PanelContext const& ctx) {
         }
     }
 
+    bool const        isPngOnly = s.container == ex::ExportContainer::PngSequence || !supportsVideo;
+    std::string const softwareSummaryLabel =
+        isPngOnly ? std::string{}
+                  : (mCaps ? export_page_detail::trKey(ex::summarySoftwareLangKey())
+                           : "playback.refactorEditor.export.encoderDetectingShort"_tr());
     mReadiness = ex::exportReadiness(
         base,
         mCaps,
-        hasExternalTracks,
-        mCaps ? export_page_detail::trKey(ex::summarySoftwareLangKey())
-              : "playback.refactorEditor.export.encoderDetectingShort"_tr(),
+        hasExternalTracks && traits.supportsExternalAudio,
+        softwareSummaryLabel,
         ex::queryTransparentBackground(base)
     );
     if (mReadiness.ready) {
-        bool const formatAvailable =
-            s.container == ex::ExportContainer::PngSequence || state.capabilities.ffmpegVideoExport;
+        bool const formatAvailable = s.container == ex::ExportContainer::PngSequence || supportsVideo;
         bool const validCapture =
             s.resolutionX >= export_page_detail::kMinExportDimension
             && s.resolutionY >= export_page_detail::kMinExportDimension
@@ -600,11 +645,15 @@ void ExportPage::draw(PanelContext const& ctx) {
           "playback.refactorEditor.export.audioChannels"}) {
         widestLabel = std::max(widestLabel, ImGui::CalcTextSize(export_page_detail::trKey(key).c_str()).x);
     }
-    // The format label carries the "?" button.
-    widestLabel = std::max(
-        widestLabel,
-        ImGui::CalcTextSize("playback.refactorEditor.export.format"_tr().c_str()).x + 4.0f * scale + ctrlH
-    );
+    bool const supportsVideo =
+        state.capabilities.ffmpegVideoExport && ports::platformHost().traits().supportsVideoEncoding;
+    if (supportsVideo) {
+        // The format label carries the "?" button.
+        widestLabel = std::max(
+            widestLabel,
+            ImGui::CalcTextSize("playback.refactorEditor.export.format"_tr().c_str()).x + 4.0f * scale + ctrlH
+        );
+    }
     export_page_detail::setLabelWidth(widestLabel);
 
     float const panelLeft = ImGui::GetWindowPos().x - metrics::rail();
@@ -651,28 +700,43 @@ void ExportPage::draw(PanelContext const& ctx) {
     float const footerTop = ImGui::GetCursorPosY();
     drawFooter(ctx);
     mFooterHeight = ImGui::GetCursorPosY() - footerTop;
-    drawFormatTable(mInspectorLeft > 0.0f ? mInspectorLeft : panelLeft);
+    if (supportsVideo) {
+        drawFormatTable(mInspectorLeft > 0.0f ? mInspectorLeft : panelLeft);
+    }
     ImGui::PopStyleVar(3);
 }
 
 void ExportPage::drawFooter(PanelContext const& ctx) {
-    auto const& state        = ctx.state;
-    auto const& status       = state.exportStatus;
-    bool const  exportActive = ex::isExportActive(status.state);
-    auto const& s            = mState.settings;
-    float const ctrlH        = metrics::control();
+    auto const& state         = ctx.state;
+    auto const& status        = state.exportStatus;
+    bool const  exportActive  = ex::isExportActive(status.state);
+    auto const& s             = mState.settings;
+    auto const  traits        = ports::platformHost().traits();
+    bool const  supportsVideo = state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
+    bool const  isPngOnly     = s.container == ex::ExportContainer::PngSequence || !supportsVideo;
+    bool const  encoderReady  = mCaps.has_value() || isPngOnly;
+    float const ctrlH         = metrics::control();
 
     ImGui::Separator();
-    if (mTimelineValid && mFrameCount > 0 && !mCaps) {
+    if (mTimelineValid && mFrameCount > 0 && !encoderReady) {
         // The estimate depends on the encoder, so it waits for detection.
         drawWrappedHint("playback.refactorEditor.export.encoderDetecting"_tr());
     } else if (mTimelineValid && mFrameCount > 0) {
         auto const        stats       = ex::userExportStats();
         std::string const encoderName = ex::resolvedEncoderName(s, mCaps);
-        std::string       line        = "playback.refactorEditor.export.estimateApprox"_tr(
-            ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats))
-        );
-        line += "playback.refactorEditor.export.estimateBasis"_tr();
+        std::string       line;
+        if (isPngOnly) {
+            double const durationSec = static_cast<double>(mFrameCount) / static_cast<double>(std::max(1, fps()));
+            line = "playback.refactorEditor.export.rangeDuration"_tr(durationSec, mFrameCount) + " · "
+                 + "playback.refactorEditor.export.estimateApprox"_tr(
+                     ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats))
+                 );
+        } else {
+            line = "playback.refactorEditor.export.estimateApprox"_tr(
+                ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats))
+            );
+            line += "playback.refactorEditor.export.estimateBasis"_tr();
+        }
         if (auto const seconds = ex::estimateDurationSeconds(s, mFrameCount, stats)) {
             line += " · " + "playback.refactorEditor.export.estimateTime"_tr(shortDuration(*seconds));
         } else {
@@ -708,7 +772,7 @@ void ExportPage::drawFooter(PanelContext const& ctx) {
         action.exportJobs = std::move(jobs);
         ctx.submitAction(std::move(action));
     }
-    if (status.state == ex::ExportState::Completed && !status.outputPath.empty()) {
+    if (traits.supportsRevealPath && status.state == ex::ExportState::Completed && !status.outputPath.empty()) {
         export_page_detail::pushButtonColors(false);
         if (ImGui::Button(
                 (std::string(ICON_FOLDER_OPEN) + "  " + "playback.refactorEditor.export.showInFolder"_tr()).c_str(),

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(playback_android LANGUAGES CXX)
+project(playback_android LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,12 +19,15 @@ set(PLAYBACK_GLM_INCLUDE_DIR "$ENV{PLAYBACK_GLM_INCLUDE_DIR}" CACHE PATH
     "Path to GLM include directory")
 set(PLAYBACK_STB_INCLUDE_DIR "$ENV{PLAYBACK_STB_INCLUDE_DIR}" CACHE PATH
     "Path to stb include directory")
+set(PLAYBACK_FREETYPE_DIR "$ENV{PLAYBACK_FREETYPE_DIR}" CACHE PATH
+    "Optional path to FreeType source directory (enables IMGUI_ENABLE_FREETYPE for CFF2/VF CJK system fonts)")
 
 foreach(_pb_env_var IN ITEMS
     PLAYBACK_OFFLINE_DEPS_DIR
     PLAYBACK_IMGUI_DIR
     PLAYBACK_GLM_INCLUDE_DIR
     PLAYBACK_STB_INCLUDE_DIR
+    PLAYBACK_FREETYPE_DIR
 )
     if(NOT ${_pb_env_var} AND DEFINED ENV{${_pb_env_var}} AND NOT "$ENV{${_pb_env_var}}" STREQUAL "")
         set(${_pb_env_var} "$ENV{${_pb_env_var}}" CACHE PATH "" FORCE)
@@ -119,6 +122,23 @@ target_include_directories(imgui PUBLIC
     "${PLAYBACK_IMGUI_DIR}/backends"
 )
 target_compile_definitions(imgui PUBLIC IMGUI_IMPL_OPENGL_ES3)
+if(PLAYBACK_FREETYPE_DIR AND EXISTS "${PLAYBACK_FREETYPE_DIR}/CMakeLists.txt"
+   AND EXISTS "${PLAYBACK_IMGUI_DIR}/misc/freetype/imgui_freetype.cpp")
+    set(FT_DISABLE_ZLIB OFF CACHE BOOL "" FORCE)
+    set(FT_DISABLE_BZIP2 ON CACHE BOOL "" FORCE)
+    set(FT_DISABLE_PNG ON CACHE BOOL "" FORCE)
+    set(FT_DISABLE_HARFBUZZ ON CACHE BOOL "" FORCE)
+    set(FT_DISABLE_BROTLI ON CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    add_subdirectory("${PLAYBACK_FREETYPE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/freetype" EXCLUDE_FROM_ALL)
+    set_target_properties(freetype PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(freetype PRIVATE -fvisibility=hidden)
+    target_sources(imgui PRIVATE "${PLAYBACK_IMGUI_DIR}/misc/freetype/imgui_freetype.cpp")
+    target_compile_definitions(imgui PUBLIC IMGUI_ENABLE_FREETYPE)
+    target_link_libraries(imgui PUBLIC freetype)
+    message(STATUS "Playback Android: FreeType enabled for Dear ImGui (CFF2/VF system CJK support)")
+endif()
 target_compile_options(imgui PRIVATE
     -fvisibility=hidden
     -fvisibility-inlines-hidden

@@ -1256,5 +1256,27 @@
                 }
             }
         }
+    },
+    "android": {
+        "hud": {
+            "replays": "回放",
+            "editor": "编辑器",
+            "rec": "录制"
+        }
+    },
+    "editor": {
+        "toast": {
+            "back_again_to_exit": "再按一次返回退出编辑器"
+        }
+    },
+    "browser": {
+        "local_replays": "本地回放"
+    },
+    "export": {
+        "preset": {
+            "png_1080p60": "1080p 60 FPS PNG",
+            "png_720p30": "720p 30 FPS PNG",
+            "png_native": "原生分辨率 PNG"
+        }
     }
 }

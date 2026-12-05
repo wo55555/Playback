@@ -453,29 +453,41 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
     ImVec2 const available = ImGui::GetContentRegionAvail();
     if (available.x < 220.0f || available.y < 140.0f) return;
 
-    float const uiScale = metrics::scale();
-    Layout      layout;
-    layout.fullMin        = fullMin;
-    layout.fullMax        = {fullMin.x + available.x, fullMin.y + available.y};
+    float const uiScale     = metrics::scale();
+    bool const  touch       = ctx.tokens.isTouch();
+    float const touchMinHit = touch ? std::clamp(ctx.tokens.minHitSizePx, 36.0f * uiScale, 44.0f * uiScale) : 0.0f;
+    float const touchRowH   = touch ? std::clamp(ctx.tokens.minHitSizePx * 0.78f, 30.0f * uiScale, 36.0f * uiScale) : 0.0f;
+    float const touchBarH   = touch ? std::clamp(ctx.tokens.minHitSizePx * 0.58f, 22.0f * uiScale, 28.0f * uiScale) : 0.0f;
+
+    Layout layout;
+    layout.fullMin = fullMin;
+    layout.fullMax = {fullMin.x + available.x, fullMin.y + available.y};
     if (ctx.tokens.isCompact()) {
+        float const compactTitleH =
+            touch ? std::max(metrics::controlRow(), std::round(touchMinHit) + 2.0f * uiScale) : metrics::controlRow();
         layout.toolbarFit  = {};
-        layout.titleBottom = fullMin.y + metrics::controlRow();
+        layout.titleBottom = fullMin.y + compactTitleH;
     } else {
         layout.toolbarFit  = timeline_toolbar::fit(available.x, toolbarWidths(ctx));
         layout.titleBottom = fullMin.y + metrics::controlRow() * static_cast<float>(layout.toolbarFit.rows);
     }
-    layout.sceneTabBottom = layout.titleBottom + metrics::sceneTabRow();
+    float const sceneTabH = touch ? std::max(metrics::sceneTabRow(), std::round(touchRowH * 0.92f)) : metrics::sceneTabRow();
+    float const rangeBarH = touch ? std::max(metrics::rangeBar(), std::round(touchBarH)) : metrics::rangeBar();
+    layout.sceneTabBottom = layout.titleBottom + sceneTabH;
     layout.rulerTop       = layout.sceneTabBottom;
-    layout.headerHeight   = metrics::ruler();
+    layout.headerHeight   = touch ? std::max(metrics::ruler(), std::round(touchRowH)) : metrics::ruler();
     layout.bodyTop        = layout.rulerTop + layout.headerHeight;
     layout.camerasTop     = layout.bodyTop;
-    layout.bodyBottom     = layout.fullMax.y - metrics::rangeBar();
+    layout.bodyBottom     = layout.fullMax.y - rangeBarH;
 
-    float const toolStripW       = metrics::rail();
+    float const toolStripW =
+        touch ? std::max(metrics::rail(), std::round(touchMinHit) + 2.0f * uiScale) : metrics::rail();
     layout.toolStripRight        = fullMin.x + toolStripW;
     layout.listLeft              = layout.toolStripRight;
     float const fontSize         = ImGui::GetFontSize();
-    float const minimumListWidth = std::max(fontSize * 8.5f, 140.0f * uiScale);
+    float const minimumListWidth = touch
+                                     ? std::max({fontSize * 8.5f, 140.0f * uiScale, std::round(176.0f * uiScale)})
+                                     : std::max(fontSize * 8.5f, 140.0f * uiScale);
     float const maxListWidth =
         std::max(minimumListWidth, available.x - toolStripW - std::max(fontSize * 12.0f, 180.0f * uiScale));
     layout.listWidth   = std::clamp(available.x * mTrackListWidthRatio, minimumListWidth, maxListWidth);

@@ -21,6 +21,7 @@ public:
     // Floating transport capsule over the video; empty when the viewport is not maximized.
     [[nodiscard]] Rect        overlayRect() const { return mOverlayRect; }
     [[nodiscard]] ImTextureID gameTexture() const { return mGameTexture; }
+    [[nodiscard]] bool        hasGameTexture() const { return mGameTexture != ImTextureID{}; }
 
     [[nodiscard]] bool isInfoOverlayVisible() const { return mInfoOverlayVisible; }
     void               setInfoOverlayVisible(bool visible) { mInfoOverlayVisible = visible; }

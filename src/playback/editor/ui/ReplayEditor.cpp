@@ -63,8 +63,10 @@ void ReplayEditor::shutdown() {
     mLastExportState = exporting::ExportState::Idle;
     mToast.clear();
     mLastHistoryEventSeq = 0;
-    mExitHoldSeconds     = 0.0f;
-    mExitHoldBlocked = false;
+    mExitHoldSeconds            = 0.0f;
+    mExitHoldBlocked            = false;
+    mLastTouchBackTimeSec       = -10.0;
+    mEscapeConsumedByPopup      = false;
     mThirdPersonOrbitModeActive = false;
 }
 
@@ -581,9 +583,14 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     }
     mLastExportState = state.exportStatus.state;
 
-    bool const escapeConsumedByUi = !exportActive
-                                 && (mViewportMaximized || ImGui::GetIO().WantTextInput
-                                     || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId));
+    bool const popupOrTextOpen =
+        ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    mEscapeConsumedByPopup = !exportActive && popupOrTextOpen;
+    bool const escapeConsumedByUi =
+        !exportActive
+        && (mViewportMaximized
+            || (currentUiTokens().isCompact() && (mInspectorDrawerOpen || mCompactTimelineExpanded))
+            || popupOrTextOpen);
     if (!exportActive && state.editorVisible) widgets::closeTopPopupOnEscape();
 
     if (state.historyEvent.seq != mLastHistoryEventSeq) {
@@ -635,7 +642,12 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     }
 
     ErrorDialog::getInstance().draw();
-    updateExitHold(escapeConsumedByUi);
+    if (!currentUiTokens().isTouch()) {
+        updateExitHold(escapeConsumedByUi);
+    } else {
+        mExitHoldSeconds = 0.0f;
+        mExitHoldBlocked = false;
+    }
     if (!exportActive) {
         handleKeyboardShortcuts();
         updateFollowExitTap();
@@ -738,9 +750,38 @@ void ReplayEditor::handleKeyboardShortcuts() {
         return;
     }
 
-    if (mViewportMaximized && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        mViewportMaximized = false;
-        return;
+    if (!mEscapeConsumedByPopup && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        if (currentUiTokens().isCompact() && mInspectorDrawerOpen) {
+            mLastTouchBackTimeSec = -10.0;
+            mInspectorDrawerOpen  = false;
+            return;
+        }
+        if (currentUiTokens().isCompact() && mCompactTimelineExpanded) {
+            mLastTouchBackTimeSec = -10.0;
+            setCompactTimelineExpanded(false);
+            return;
+        }
+        if (mViewportMaximized) {
+            mLastTouchBackTimeSec = -10.0;
+            mViewportMaximized    = false;
+            return;
+        }
+        if (mSelection.hasSelection()) {
+            mLastTouchBackTimeSec = -10.0;
+            mSelection.clear();
+            return;
+        }
+        if (currentUiTokens().isTouch()) {
+            double const nowSec = ImGui::GetTime();
+            if (nowSec - mLastTouchBackTimeSec <= 2.0) {
+                mLastTouchBackTimeSec = -10.0;
+                submitAction({playback::state::EditorActionType::StopReplay});
+            } else {
+                mLastTouchBackTimeSec = nowSec;
+                mToast.show("editor.toast.back_again_to_exit"_tr());
+            }
+            return;
+        }
     }
     if (input::KeyMap::pressed(EditorKeybind::ClearSelection)) {
         mSelection.clear();

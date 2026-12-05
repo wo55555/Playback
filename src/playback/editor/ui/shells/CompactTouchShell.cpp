@@ -10,6 +10,8 @@
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportTypes.h"
+#include "playback/ports/PlatformHost.h"
+#include "playback/state/editing/ClipOps.h"
 
 #include "imgui.h"
 
@@ -17,6 +19,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <ranges>
 #include <string>
 #include <utility>
 
@@ -171,6 +174,30 @@ bool touchActionButton(
     return clicked;
 }
 
+[[nodiscard]] std::string elideCompactLabel(std::string_view text, float maxWidth) {
+    std::string out{text};
+    if (maxWidth <= 0.0f || ImGui::CalcTextSize(out.c_str()).x <= maxWidth) return out;
+    float const ellipsisW = ImGui::CalcTextSize("…").x;
+    while (!out.empty() && ImGui::CalcTextSize(out.c_str()).x + ellipsisW > maxWidth) {
+        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
+        if (!out.empty()) out.pop_back();
+    }
+    return out + "…";
+}
+
+[[nodiscard]] char const* cameraModeIcon(state::editing::model::CameraKeyframeMode mode) {
+    using Mode = state::editing::model::CameraKeyframeMode;
+    switch (mode) {
+    case Mode::FirstPerson:
+        return ICON_EYE;
+    case Mode::ThirdPerson:
+        return ICON_USER;
+    case Mode::Interpolated:
+    default:
+        return ICON_CAMERA;
+    }
+}
+
 bool touchVectorButton(
     char const*         id,
     widgets::VectorIcon icon,
@@ -189,33 +216,77 @@ bool touchVectorButton(
     bool const held    = ImGui::IsItemActive();
     ImGui::EndDisabled();
 
-    ImU32 fill   = primaryAccent ? theme::kButtonPrimary : theme::kButtonSubtle;
-    ImU32 border = primaryAccent ? theme::kButtonPrimaryBorder : theme::kButtonSubtleBorder;
-    if (!enabled) {
-        fill   = theme::withAlpha(primaryAccent ? theme::kButtonPrimary : theme::kButtonSubtle, 0x55);
-        border = theme::withAlpha(theme::kButtonSubtleBorder, 0x45);
-    } else if (primaryAccent) {
-        fill   = held ? theme::kButtonPrimaryActive : hovered ? theme::kButtonPrimaryHover : theme::kButtonPrimary;
-        border = theme::kButtonPrimaryBorder;
-    } else if (held) {
-        fill   = theme::kButtonActive;
-        border = theme::kButtonBorder;
-    } else if (hovered) {
-        fill   = theme::kButtonHover;
-        border = theme::kButtonBorder;
+    auto*        drawList = ImGui::GetWindowDrawList();
+    ImVec2 const centre{origin.x + size.x * 0.5f, origin.y + size.y * 0.5f};
+    float const  minDim = std::min(size.x, size.y);
+    float const  radius = minDim * 0.5f;
+
+    if (primaryAccent) {
+        ImU32 fill   = !enabled ? theme::withAlpha(theme::kButtonPrimary, 0x55)
+                     : held     ? theme::kButtonPrimaryActive
+                     : hovered  ? theme::kButtonPrimaryHover
+                                : theme::kButtonPrimary;
+        ImU32 border = !enabled ? theme::withAlpha(theme::kButtonPrimaryBorder, 0x45)
+                                : theme::withAlpha(theme::kButtonPrimaryBorder, 0xd8);
+        if (enabled) {
+            int const ringAlpha = held ? 0x70 : hovered ? 0x58 : 0x38;
+            drawList->AddCircle(
+                centre,
+                radius + 2.0f * scale,
+                theme::withAlpha(theme::kAccent, ringAlpha),
+                32,
+                std::max(1.2f, 1.5f * scale)
+            );
+        }
+        drawList->AddCircleFilled(centre, radius, fill, 32);
+        drawList->AddCircle(centre, radius, border, 32, 1.2f);
+
+        ImU32 const glyphColor = !enabled ? theme::withAlpha(theme::kIconHighlight, 0x70) : theme::kIconHighlight;
+        if (icon == widgets::VectorIcon::Play) {
+            // Optical X nudge (+0.09 * radius) so the right-pointing triangle feels dead-center inside the circle.
+            float const cx    = centre.x + 0.09f * radius;
+            float const halfH = radius * 0.42f;
+            float const halfW = radius * 0.36f;
+            drawList->AddTriangleFilled(
+                {cx - halfW, centre.y - halfH},
+                {cx - halfW, centre.y + halfH},
+                {cx + halfW, centre.y},
+                glyphColor
+            );
+        } else if (icon == widgets::VectorIcon::Pause) {
+            float const barW   = std::max(2.5f, radius * 0.24f);
+            float const barH   = radius * 0.42f;
+            float const barGap = std::max(2.0f, radius * 0.16f);
+            float const barR   = std::min(1.5f * scale, barW * 0.4f);
+            drawList->AddRectFilled(
+                {centre.x - barGap - barW, centre.y - barH},
+                {centre.x - barGap, centre.y + barH},
+                glyphColor,
+                barR
+            );
+            drawList->AddRectFilled(
+                {centre.x + barGap, centre.y - barH},
+                {centre.x + barGap + barW, centre.y + barH},
+                glyphColor,
+                barR
+            );
+        } else {
+            widgets::drawVectorIcon(drawList, centre, minDim * 0.92f, glyphColor, icon);
+        }
+    } else {
+        if (enabled && (hovered || held)) {
+            ImU32 const  hoverFill = held ? theme::kButtonActive : theme::withAlpha(theme::kButtonHover, 0xc8);
+            float const  rounding  = pillShape ? radius : (theme::kButtonRounding * scale);
+            ImVec2 const maxPos{origin.x + size.x, origin.y + size.y};
+            drawList->AddRectFilled(origin, maxPos, hoverFill, rounding);
+        }
+
+        ImU32 const glyphColor = !enabled           ? theme::withAlpha(theme::kTextDim, 0x55)
+                               : (hovered || held)  ? theme::kIconHighlight
+                                                    : theme::withAlpha(theme::kTextDim, 0xee);
+        widgets::drawVectorIcon(drawList, centre, minDim * 0.88f, glyphColor, icon);
     }
 
-    auto*        drawList = ImGui::GetWindowDrawList();
-    float const  rounding = pillShape ? (size.y * 0.5f) : (theme::kButtonRounding * scale);
-    ImVec2 const maxPos{origin.x + size.x, origin.y + size.y};
-    drawList->AddRectFilled(origin, maxPos, fill, rounding);
-    drawList->AddRect(origin, maxPos, border, rounding, 0, 1.0f);
-
-    ImU32 const glyphColor = !enabled ? theme::kTextDim
-                           : (primaryAccent || hovered || held) ? theme::kIconHighlight
-                                                                : theme::kIconInactive;
-    float const glyphBox   = std::min(size.x, size.y);
-    widgets::drawVectorIcon(drawList, {origin.x + size.x * 0.5f, origin.y + size.y * 0.5f}, glyphBox, glyphColor, icon);
     if (allowTooltip && tooltip && *tooltip != '\0') {
         widgets::itemTooltip(tooltip);
     }
@@ -350,6 +421,22 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     };
     core::ui::CompactWorkspaceLayout const layout = core::ui::computeCompactWorkspaceLayout(layoutInput);
 
+    // Snap vertical splits to integer pixels and anchor the bottom edge to displaySize.y to avoid 1-2px bottom seams.
+    float const safeX         = std::floor(safe.minX);
+    float const safeW         = std::max(1.0f, std::ceil(safe.minX + safe.width) - safeX);
+    float const topBarY       = std::floor(layout.topBarY);
+    float const topBarH       = std::max(1.0f, std::floor(layout.topBarHeight));
+    float const viewportY     = topBarY + topBarH;
+    float const dockY         = std::floor(layout.dockY);
+    float const viewportH     = std::max(1.0f, dockY - viewportY);
+    float const screenBottomY = std::ceil(displaySize.y);
+    bool const  hasTimeline   = layout.timelineHeight > 0.0f;
+    float const dockH         = hasTimeline
+                                  ? std::max(1.0f, std::floor(layout.dockTotalHeight))
+                                  : std::max(1.0f, screenBottomY - dockY);
+    float const timelineY     = dockY + dockH;
+    float const timelineH     = hasTimeline ? std::max(1.0f, screenBottomY - timelineY) : 0.0f;
+
     bool const drawerOpen      = ctx.commands.isInspectorDrawerOpen();
     bool const popupOpen       = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     bool const guidesPopupOpen = ImGui::IsPopupOpen("##compact-guides-popup");
@@ -363,30 +450,37 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     ImGuiWindowFlags const bgOverlayBlock = (popupOpen || drawerOpen) ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
 
     // 1. Full-width viewport
     {
-        ImGui::SetNextWindowPos({safe.minX, layout.viewportY});
-        ImGui::SetNextWindowSize({safe.width, layout.viewportHeight});
+        bool const overlayPassthrough =
+            ports::platformHost().traits().usesOverlayViewport && !editor.hasGameTexture();
+        ImGui::SetNextWindowPos({safeX, viewportY});
+        ImGui::SetNextWindowSize({safeW, viewportH});
+        if (overlayPassthrough) {
+            ImGui::SetNextWindowBgAlpha(0.0f);
+        }
         ImGui::Begin(
             "##CompactViewportPanel",
             nullptr,
             baseFlags | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | bgOverlayBlock
+                | (overlayPassthrough ? ImGuiWindowFlags_NoBackground : ImGuiWindowFlags_None)
         );
         editor.mViewportPanel.draw(ctx, false);
         ImGui::End();
 
         editor.mDetailsPanel.exportPage().setPreviewArea(
-            {safe.minX, layout.viewportY},
-            {safe.minX + safe.width, layout.viewportY + layout.viewportHeight},
-            drawerOpen ? (safe.minX + safe.width - layout.drawerWidth) : (safe.minX + safe.width)
+            {safeX, viewportY},
+            {safeX + safeW, viewportY + viewportH},
+            drawerOpen ? (safeX + safeW - layout.drawerWidth) : (safeX + safeW)
         );
     }
 
     // 2. Persistent Bottom Dock (Sheet Handle + Inline Mini Scrubber + Ergonomic Transport Row)
     {
-        ImGui::SetNextWindowPos({safe.minX, layout.dockY});
-        ImGui::SetNextWindowSize({safe.width, layout.dockTotalHeight});
+        ImGui::SetNextWindowPos({safeX, dockY});
+        ImGui::SetNextWindowSize({safeW, dockH});
         ImGui::Begin(
             "##CompactTransportBar",
             nullptr,
@@ -394,16 +488,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         );
         ImVec2 const origin   = ImGui::GetWindowPos();
         ImDrawList*  drawList = ImGui::GetWindowDrawList();
-        drawList->AddRectFilled(
-            origin,
-            {origin.x + safe.width, origin.y + layout.dockTotalHeight},
-            theme::kBgHeader
-        );
-        drawList->AddLine({origin.x, origin.y}, {origin.x + safe.width, origin.y}, theme::kBorder);
-        if (layout.timelineHeight > 0.0f) {
+        drawList->AddRectFilled(origin, {origin.x + safeW, origin.y + dockH}, theme::kBgHeader);
+        drawList->AddLine({origin.x, origin.y}, {origin.x + safeW, origin.y}, theme::kBorder);
+        if (hasTimeline) {
             drawList->AddLine(
-                {origin.x, origin.y + layout.dockTotalHeight - 1.0f},
-                {origin.x + safe.width, origin.y + layout.dockTotalHeight - 1.0f},
+                {origin.x, origin.y + dockH - 1.0f},
+                {origin.x + safeW, origin.y + dockH - 1.0f},
                 theme::kBorder
             );
         }
@@ -588,19 +678,44 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             float const btnSize        = std::min({layout.transportHeight - 4.0f * scale, minHit, maxSlotW});
             float const btnY           = rowTop + std::max(0.0f, (layout.transportHeight - btnSize) * 0.5f);
 
-            // Left cluster: Speed pill + Camera mode pill
+            // Left cluster: Speed pill + Canonical Camera mode pill
             std::string const speedText = formatSpeedTag(ctx.state.playbackSpeed);
             float const       speedW    = measurePillWidth(speedText.c_str(), btnSize, nullptr, scale);
 
-            char const*       camIcon  = ICON_CAMERA;
-            std::string       camLabel = "playback.refactorEditor.compactShell.cameraFree"_tr();
-            if (ctx.state.followingRecordedPlayer) {
+            auto const  project        = ctx.state.project;
+            bool const  following      = ctx.state.followingRecordedPlayer;
+            auto const* selectedCamera = project ? state::editing::ClipOps::selectedCamera(*project, ctx.selection) : nullptr;
+            state::editing::model::CameraEntity const* activeCamera = nullptr;
+            if (!following && !ctx.state.previewFreeView && project && !ctx.state.activeCameraId.empty()) {
+                auto const it =
+                    std::ranges::find(project->cameras, ctx.state.activeCameraId, &state::editing::model::CameraEntity::id);
+                if (it != project->cameras.end()) activeCamera = &*it;
+            }
+            state::editing::model::CameraEntity const* chipCamera = activeCamera;
+
+            char const* camIcon  = ICON_CAMERA;
+            std::string camLabel = "playback.refactorEditor.compactShell.cameraFree"_tr();
+            if (following) {
                 if (ctx.state.followThirdPerson) {
                     camIcon  = ICON_USER;
                     camLabel = "playback.refactorEditor.compactShell.cameraFollow3p"_tr();
                 } else {
                     camIcon  = ICON_EYE;
                     camLabel = "playback.refactorEditor.compactShell.cameraFollow1p"_tr();
+                }
+            } else if (activeCamera) {
+                camLabel = elideCompactLabel(activeCamera->name, 116.0f * scale);
+                auto const activeMode =
+                    ctx.state.cameraTimeline
+                        ? ctx.state.cameraTimeline->shotAt(ctx.state.currentTick).mode
+                        : state::editing::model::CameraKeyframeMode::Interpolated;
+                camIcon = cameraModeIcon(activeMode);
+            } else if (selectedCamera && !ctx.state.previewFreeView) {
+                chipCamera = selectedCamera;
+                camLabel   = elideCompactLabel(selectedCamera->name, 116.0f * scale);
+                if (!selectedCamera->keysByTick.empty()) {
+                    auto const upper = selectedCamera->keysByTick.upper_bound(ctx.state.currentTick);
+                    if (upper != selectedCamera->keysByTick.begin()) camIcon = cameraModeIcon(std::prev(upper)->second.mode);
                 }
             }
             char const* const camBtnText = showPillLabels ? camLabel.c_str() : "";
@@ -619,13 +734,15 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             char const* const tlText  = showPillLabels ? tlLabel.c_str() : "";
             float const       tlW     = measurePillWidth(tlText, btnSize, ICON_CHEVRON_DOWN, scale);
 
-            // Center cluster sizing (auto-drops skip-start/skip-end on ultra-narrow <460dp or tight fit)
+            // Center transport capsule sizing (auto-drops skip-start/skip-end on ultra-narrow <460dp or tight fit)
             float const leftW         = speedW + gap + camW;
             float const rightW        = addKeyW + gap + tlW;
-            float const playW         = std::round(btnSize * 1.18f);
+            float const playW         = btnSize;
+            float const capPadX       = 6.0f * scale;
+            float const capPadY       = std::min(3.0f * scale, std::max(1.0f, (layout.transportHeight - btnSize) * 0.5f));
             float const fullCenterW   = btnSize * 4.0f + playW + gap * 4.0f;
             float const compactCtrW   = btnSize * 2.0f + playW + gap * 2.0f;
-            float const availCenterW  = safe.width - padX * 2.0f - leftW - rightW - gap * 2.0f;
+            float const availCenterW  = safeW - padX * 2.0f - leftW - rightW - gap * 2.0f - capPadX * 2.0f;
             bool const  showSkipEdges = logicalWidthDp >= 460.0f && availCenterW >= fullCenterW;
             float const centerW       = showSkipEdges ? fullCenterW : compactCtrW;
 
@@ -658,41 +775,124 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             }
 
             ImGui::SameLine(0.0f, gap);
+            bool const cameraMenuOpen = ImGui::IsPopupOpen("##compact-camera-menu");
             if (touchActionButton(
                     "##compact-camera-mode",
                     camBtnText,
                     {camW, btnSize},
-                    {.active = ctx.state.followingRecordedPlayer, .subtle = true, .pillShape = true},
+                    {.active = following || chipCamera != nullptr || cameraMenuOpen, .subtle = true, .pillShape = true},
                     scale,
                     camIcon,
                     camLabel.c_str(),
                     allowTooltips
                 )) {
-                if (!ctx.state.followingRecordedPlayer) {
-                    playback::state::EditorAction follow{playback::state::EditorActionType::SetFollowRecordedPlayer};
-                    follow.value = true;
-                    ctx.submitAction(std::move(follow));
-                    playback::state::EditorAction tp{playback::state::EditorActionType::SetFollowThirdPerson};
-                    tp.value = false;
-                    ctx.submitAction(std::move(tp));
-                } else if (!ctx.state.followThirdPerson) {
-                    playback::state::EditorAction tp{playback::state::EditorActionType::SetFollowThirdPerson};
-                    tp.value = true;
-                    ctx.submitAction(std::move(tp));
-                } else {
-                    playback::state::EditorAction tp{playback::state::EditorActionType::SetFollowThirdPerson};
-                    tp.value = false;
-                    ctx.submitAction(std::move(tp));
-                    playback::state::EditorAction follow{playback::state::EditorActionType::SetFollowRecordedPlayer};
-                    follow.value = false;
-                    ctx.submitAction(std::move(follow));
+                widgets::openAnchoredPopup("##compact-camera-menu");
+            }
+            if (widgets::beginAnchoredPopup("##compact-camera-menu")) {
+                float const itemH = std::max(ImGui::GetFrameHeight() + 6.0f * scale, minHit * 0.85f);
+                if (ImGui::Selectable(
+                        "playback.refactorEditor.viewport.freeCamera"_tr().c_str(),
+                        !chipCamera && !following,
+                        0,
+                        {0.0f, itemH}
+                    )) {
+                    if (following) {
+                        playback::state::EditorAction tp{playback::state::EditorActionType::SetFollowThirdPerson};
+                        tp.value = false;
+                        ctx.submitAction(std::move(tp));
+                        playback::state::EditorAction follow{playback::state::EditorActionType::SetFollowRecordedPlayer};
+                        follow.value = false;
+                        ctx.submitAction(std::move(follow));
+                    }
+                    ctx.selection.clear();
+                    ctx.submitAction({playback::state::EditorActionType::ClearPreviewCamera});
+                    ImGui::CloseCurrentPopup();
                 }
+                if (project && !project->cameras.empty()) {
+                    ImGui::Separator();
+                    for (auto const& camera : project->cameras) {
+                        bool const        current = !following && chipCamera && chipCamera->id == camera.id;
+                        std::string const optId   = camera.name + "##compact-cam-" + camera.id;
+                        if (ImGui::Selectable(optId.c_str(), current, 0, {0.0f, itemH})) {
+                            if (following) {
+                                playback::state::EditorAction follow{playback::state::EditorActionType::SetFollowRecordedPlayer};
+                                follow.value = false;
+                                ctx.submitAction(std::move(follow));
+                            }
+                            ctx.selection.select(state::editing::model::SelectedCamera{camera.id});
+                            playback::state::EditorAction action{playback::state::EditorActionType::SetPreviewCamera};
+                            action.id = camera.id;
+                            ctx.submitAction(std::move(action));
+                            ImGui::CloseCurrentPopup();
+                        }
+                    }
+                }
+                if (ctx.state.replayVisible) {
+                    ImGui::Separator();
+                    if (ImGui::Selectable(
+                            "playback.refactorEditor.compactShell.cameraFollow1p"_tr().c_str(),
+                            following && !ctx.state.followThirdPerson,
+                            0,
+                            {0.0f, itemH}
+                        )) {
+                        if (!following) {
+                            playback::state::EditorAction follow{playback::state::EditorActionType::SetFollowRecordedPlayer};
+                            follow.value = true;
+                            follow.id    = ctx.state.replaySubjectChoice;
+                            ctx.submitAction(std::move(follow));
+                        }
+                        playback::state::EditorAction tp{playback::state::EditorActionType::SetFollowThirdPerson};
+                        tp.value = false;
+                        ctx.submitAction(std::move(tp));
+                        ImGui::CloseCurrentPopup();
+                    }
+                    if (ImGui::Selectable(
+                            "playback.refactorEditor.compactShell.cameraFollow3p"_tr().c_str(),
+                            following && ctx.state.followThirdPerson,
+                            0,
+                            {0.0f, itemH}
+                        )) {
+                        if (!following) {
+                            playback::state::EditorAction follow{playback::state::EditorActionType::SetFollowRecordedPlayer};
+                            follow.value = true;
+                            follow.id    = ctx.state.replaySubjectChoice;
+                            ctx.submitAction(std::move(follow));
+                        }
+                        playback::state::EditorAction tp{playback::state::EditorActionType::SetFollowThirdPerson};
+                        tp.value = true;
+                        ctx.submitAction(std::move(tp));
+                        ImGui::CloseCurrentPopup();
+                    }
+                    if (ImGui::Selectable(
+                            "playback.refactorEditor.viewport.teleportToPlayer"_tr().c_str(),
+                            false,
+                            0,
+                            {0.0f, itemH}
+                        )) {
+                        ctx.submitAction({playback::state::EditorActionType::TeleportToRecordedPlayer});
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                widgets::endAnchoredPopup();
             }
 
-            // Draw Center cluster
-            float const minCenterX = padX + leftW + gap;
-            float const maxCenterX = std::max(minCenterX, safe.width - padX - rightW - gap - centerW);
-            float const centerX    = std::clamp((safe.width - centerW) * 0.5f, minCenterX, maxCenterX);
+            // Draw Center transport capsule cluster
+            float const minCenterX = padX + leftW + gap + capPadX;
+            float const maxCenterX = std::max(minCenterX, safeW - padX - rightW - gap - centerW - capPadX);
+            float const centerX    = std::clamp((safeW - centerW) * 0.5f, minCenterX, maxCenterX);
+
+            ImVec2 const capsuleMin{origin.x + centerX - capPadX, origin.y + btnY - capPadY};
+            ImVec2 const capsuleMax{origin.x + centerX + centerW + capPadX, origin.y + btnY + btnSize + capPadY};
+            float const  capsuleRounding = (capsuleMax.y - capsuleMin.y) * 0.5f;
+            drawList->AddRectFilled(capsuleMin, capsuleMax, theme::withAlpha(theme::kInputBg, 0xdc), capsuleRounding);
+            drawList->AddRect(
+                capsuleMin,
+                capsuleMax,
+                theme::withAlpha(theme::kButtonSubtleBorder, 0xb8),
+                capsuleRounding,
+                0,
+                1.0f
+            );
 
             using widgets::VectorIcon;
             ImGui::SetCursorPos({centerX, btnY});
@@ -773,7 +973,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             }
 
             // Draw Right cluster
-            float const rightX = std::max(centerX + centerW + gap, safe.width - padX - rightW);
+            float const rightX = std::max(centerX + centerW + capPadX + gap, safeW - padX - rightW);
             ImGui::SetCursorPos({rightX, btnY});
             if (touchActionButton(
                     "##compact-add-keyframe",
@@ -809,9 +1009,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     }
 
     // 3. Collapsible Bottom Timeline Sheet
-    if (layout.timelineHeight > 0.0f) {
-        ImGui::SetNextWindowPos({safe.minX, layout.timelineY});
-        ImGui::SetNextWindowSize({safe.width, layout.timelineHeight});
+    if (hasTimeline) {
+        ImGui::SetNextWindowPos({safeX, timelineY});
+        ImGui::SetNextWindowSize({safeW, timelineH});
         ImGui::Begin(
             "##CompactTimelinePanel",
             nullptr,
@@ -823,8 +1023,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     // 4. Adaptive Top Bar (also drives EditorMenuBar dialogs)
     {
-        ImGui::SetNextWindowPos({safe.minX, layout.topBarY});
-        ImGui::SetNextWindowSize({safe.width, layout.topBarHeight});
+        ImGui::SetNextWindowPos({safeX, topBarY});
+        ImGui::SetNextWindowSize({safeW, topBarH});
         ImGui::Begin(
             "##CompactTopBar",
             nullptr,
@@ -832,10 +1032,10 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         );
         ImVec2 const origin   = ImGui::GetWindowPos();
         ImDrawList*  drawList = ImGui::GetWindowDrawList();
-        drawList->AddRectFilled(origin, {origin.x + safe.width, origin.y + layout.topBarHeight}, theme::kBgHeader);
+        drawList->AddRectFilled(origin, {origin.x + safeW, origin.y + topBarH}, theme::kBgHeader);
         drawList->AddLine(
-            {origin.x, origin.y + layout.topBarHeight - 1.0f},
-            {origin.x + safe.width, origin.y + layout.topBarHeight - 1.0f},
+            {origin.x, origin.y + topBarH - 1.0f},
+            {origin.x + safeW, origin.y + topBarH - 1.0f},
             theme::kBorder
         );
 
@@ -1151,19 +1351,21 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     }
 
     // 5. Context-Aware Viewport Overlays
-    bool const hideOverlays = drawerOpen || exportActive || (popupOpen && !guidesPopupOpen);
-    if (hideOverlays) {
+    bool const hideOverlays   = drawerOpen || exportActive || (popupOpen && !guidesPopupOpen);
+    bool const hideActionRail = hideOverlays || timelineExpanded;
+    if (hideActionRail) {
         editor.mShellOverlayRect = {};
     }
 
     // 5a. Slim Floating Glass Action Rail (right edge of viewport, icon-only)
+    // Auto-hidden whenever the expanded timeline drawer is open so editing tools are never duplicated.
     float const overlayTopClearance = metrics::control() + std::round(14.0f * scale);
     ImGuiWindowFlags const floatingOverlayFlags =
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove
         | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings
         | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoFocusOnAppearing;
 
-    if (!hideOverlays) {
+    if (!hideActionRail) {
         float const margin   = 10.0f * scale;
         float const capPad   = 6.0f * scale;
         float const capGap   = 6.0f * scale;
@@ -1171,13 +1373,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         float const capsuleW = btnSize + capPad * 2.0f;
         float const capsuleH = btnSize * 3.0f + capGap * 2.0f + capPad * 2.0f;
 
-        float const capsuleX = std::max(safe.minX + margin, safe.minX + safe.width - margin - capsuleW);
-        float const vpTop    = layout.viewportY + overlayTopClearance;
-        float const vpAvailH = std::max(1.0f, layout.dockY - margin - vpTop);
+        float const capsuleX = std::max(safeX + margin, safeX + safeW - margin - capsuleW);
+        float const vpTop    = viewportY + overlayTopClearance;
+        float const vpAvailH = std::max(1.0f, dockY - margin - vpTop);
         float const capsuleY = std::clamp(
             vpTop + (vpAvailH - capsuleH) * 0.5f,
-            layout.viewportY + margin,
-            std::max(layout.viewportY + margin, layout.dockY - margin - capsuleH)
+            viewportY + margin,
+            std::max(viewportY + margin, dockY - margin - capsuleH)
         );
 
         ImGui::SetNextWindowPos({capsuleX, capsuleY});
@@ -1274,7 +1476,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     if (ctx.tokens.showVirtualJoystick && !ctx.state.followingRecordedPlayer && !drawerOpen && !popupOpen
         && !exportActive) {
         float const margin      = 12.0f * scale;
-        float const maxPadByVp  = std::max(64.0f, layout.viewportHeight * 0.50f);
+        float const maxPadByVp  = std::max(64.0f, viewportH * 0.50f);
         float const upperPad    = std::max(64.0f, std::min(112.0f * dpiScale, maxPadByVp));
         float const padDiameter = std::clamp(104.0f * dpiScale, 64.0f, upperPad);
         float const liftGap     = 6.0f * scale;
@@ -1290,11 +1492,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
         float const rightColW = std::max(liftBtnW, chipW);
         float const rightColH = liftBtnH * 2.0f + liftGap + liftGap + chipH;
+        float const leftColH  = padDiameter + liftGap + chipH;
         float const totalW    = padDiameter + colGap + rightColW;
-        float const totalH    = std::max(padDiameter, rightColH);
+        float const totalH    = std::max(leftColH, rightColH);
 
-        float const padX = safe.minX + margin;
-        float const padY = std::max(layout.viewportY + overlayTopClearance, layout.dockY - margin - totalH);
+        float const padX = safeX + margin;
+        float const padY = std::max(viewportY + overlayTopClearance, dockY - margin - totalH);
 
         ImGui::SetNextWindowPos({padX, padY});
         ImGui::SetNextWindowSize({totalW, totalH});
@@ -1302,7 +1505,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImGui::Begin("##CompactFreeCamControls", nullptr, floatingOverlayFlags | inputBlock);
 
         ImVec2 const winOrigin = ImGui::GetWindowPos();
-        float const  padTopY   = std::max(0.0f, (totalH - padDiameter) * 0.5f);
+        float const  padTopY   = 0.0f;
         ImVec2 const circleMin{winOrigin.x, winOrigin.y + padTopY};
         float const  radius = padDiameter * 0.5f;
         ImVec2 const circleCenter{circleMin.x + radius, circleMin.y + radius};
@@ -1350,11 +1553,20 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         padDl->AddLine({circleCenter.x - tickOuter, circleCenter.y}, {circleCenter.x - tickInner, circleCenter.y}, tickCol, 1.4f);
         padDl->AddLine({circleCenter.x + tickInner, circleCenter.y}, {circleCenter.x + tickOuter, circleCenter.y}, tickCol, 1.4f);
 
+        // Place the joystick caption cleanly beneath the ring so it never collides with the south cardinal tick.
         if (!stickActive) {
             std::string const stickLabel = "playback.refactorEditor.compactShell.moveStick"_tr();
             ImVec2 const      labelSize  = ImGui::CalcTextSize(stickLabel.c_str());
+            float const       pillPadX   = 8.0f * scale;
+            float const       pillW      = std::min(padDiameter, labelSize.x + pillPadX * 2.0f);
+            float const       pillH      = std::min(chipH, labelSize.y + 6.0f * scale);
+            float const       captionCY  = winOrigin.y + liftBtnH * 2.0f + liftGap * 2.0f + chipH * 0.5f;
+            ImVec2 const      pillMin{circleCenter.x - pillW * 0.5f, captionCY - pillH * 0.5f};
+            ImVec2 const      pillMax{circleCenter.x + pillW * 0.5f, captionCY + pillH * 0.5f};
+            padDl->AddRectFilled(pillMin, pillMax, theme::withAlpha(theme::kBgPanel, 0xb8), pillH * 0.5f);
+            padDl->AddRect(pillMin, pillMax, theme::withAlpha(theme::kBorder, 0x90), pillH * 0.5f, 0, 1.0f);
             padDl->AddText(
-                {circleCenter.x - labelSize.x * 0.5f, circleMin.y + padDiameter - labelSize.y - 7.0f * scale},
+                {circleCenter.x - labelSize.x * 0.5f, widgets::textYForCentre(captionCY, stickLabel.c_str())},
                 theme::kTextDim,
                 stickLabel.c_str()
             );
@@ -1423,7 +1635,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     if (ctx.tokens.showVirtualJoystick && ctx.state.followingRecordedPlayer && ctx.state.followThirdPerson
         && !drawerOpen && !popupOpen && !exportActive) {
         float const       margin      = 12.0f * scale;
-        float const       maxPadByVp  = std::max(64.0f, layout.viewportHeight * 0.50f);
+        float const       maxPadByVp  = std::max(64.0f, viewportH * 0.50f);
         float const       upperPad    = std::max(64.0f, std::min(112.0f * dpiScale, maxPadByVp));
         float const       padDiameter = std::clamp(100.0f * dpiScale, 64.0f, upperPad);
         std::string const resetLabel  = "playback.refactorEditor.compactShell.resetOrbit"_tr();
@@ -1433,8 +1645,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         float const       gap         = 6.0f * scale;
         float const       totalW      = std::max(padDiameter, resetW);
         float const       totalH      = padDiameter + gap + resetH;
-        float const       padX        = safe.minX + margin;
-        float const       padY        = std::max(layout.viewportY + overlayTopClearance, layout.dockY - margin - totalH);
+        float const       padX        = safeX + margin;
+        float const       padY        = std::max(viewportY + overlayTopClearance, dockY - margin - totalH);
 
         ImGui::SetNextWindowPos({padX, padY});
         ImGui::SetNextWindowSize({totalW, totalH});
@@ -1479,8 +1691,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             1.6f
         );
         padDl->AddCircle(circleCenter, radius * 0.58f, theme::withAlpha(theme::kFineDivider, 0x90), 28, 1.0f);
-        padDl->AddLine({circleCenter.x - radius * 0.55f, circleCenter.y}, {circleCenter.x + radius * 0.55f, circleCenter.y}, theme::kFineDivider, 1.0f);
-        padDl->AddLine({circleCenter.x, circleCenter.y - radius * 0.55f}, {circleCenter.x, circleCenter.y + radius * 0.55f}, theme::kFineDivider, 1.0f);
+        padDl->AddLine({circleCenter.x - radius * 0.45f, circleCenter.y}, {circleCenter.x + radius * 0.45f, circleCenter.y}, theme::kFineDivider, 1.0f);
+        padDl->AddLine({circleCenter.x, circleCenter.y - radius * 0.45f}, {circleCenter.x, circleCenter.y + radius * 0.45f}, theme::kFineDivider, 1.0f);
 
         if (!active) {
             ImVec2 const padLabelSize = ImGui::CalcTextSize(padLabel.c_str());
@@ -1521,12 +1733,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     // 6. Slide-Over Right Inspector Drawer + Dimmed Backdrop Scrim
     if (drawerOpen) {
-        float const drawerTop = layout.viewportY;
-        float const drawerH   = std::max(1.0f, safe.height - layout.topBarHeight);
-        float const drawerW   = layout.drawerWidth;
-        float const backdropW = std::max(0.0f, safe.width - drawerW);
+        float const drawerTop = viewportY;
+        float const drawerH   = std::max(1.0f, screenBottomY - drawerTop);
+        float const drawerW   = std::floor(layout.drawerWidth);
+        float const backdropW = std::max(0.0f, safeW - drawerW);
         if (backdropW > 0.0f) {
-            ImGui::SetNextWindowPos({safe.minX, drawerTop});
+            ImGui::SetNextWindowPos({safeX, drawerTop});
             ImGui::SetNextWindowSize({backdropW, drawerH});
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
             ImGui::Begin(
@@ -1537,8 +1749,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground | inputBlock
             );
             ImGui::GetWindowDrawList()->AddRectFilled(
-                {safe.minX, drawerTop},
-                {safe.minX + backdropW, drawerTop + drawerH},
+                {safeX, drawerTop},
+                {safeX + backdropW, drawerTop + drawerH},
                 theme::kModalDim
             );
             if (ImGui::InvisibleButton("##compact-drawer-backdrop", {backdropW, drawerH})) {
@@ -1552,7 +1764,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         drawerBg.w      = 0.96f;
         ImGui::PushStyleColor(ImGuiCol_WindowBg, drawerBg);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-        float const drawerX = safe.minX + safe.width - drawerW;
+        float const drawerX = safeX + safeW - drawerW;
         ImGui::SetNextWindowPos({drawerX, drawerTop});
         ImGui::SetNextWindowSize({drawerW, drawerH});
         ImGui::Begin(
@@ -1568,8 +1780,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             1.0f
         );
         editor.mDetailsPanel.exportPage().setPreviewArea(
-            {safe.minX, layout.viewportY},
-            {safe.minX + safe.width, layout.viewportY + layout.viewportHeight},
+            {safeX, viewportY},
+            {safeX + safeW, viewportY + viewportH},
             drawerX
         );
         editor.mDetailsPanel.draw(ctx);
@@ -1578,7 +1790,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImGui::PopStyleColor();
     }
 
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
 }
 
 } // namespace playback::editor::ui

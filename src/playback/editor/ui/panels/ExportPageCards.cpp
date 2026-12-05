@@ -12,6 +12,7 @@
 #include "playback/exporting/ExportNormalize.h"
 #include "playback/exporting/ExportSummary.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/ShellUtils.h"
 
@@ -447,170 +448,178 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
     auto&             s     = mState.settings;
     std::string const title = "playback.refactorEditor.export.tabVideo"_tr();
     if (!beginCollapsibleCard({"##export-video", title.c_str()}, mVideoOpen)) return;
-    bool const  ffmpeg = ctx.state.capabilities.ffmpegVideoExport;
-    float const scale  = metrics::scale();
-    float const h      = metrics::control();
+    bool const supportsVideo =
+        ctx.state.capabilities.ffmpegVideoExport && ports::platformHost().traits().supportsVideoEncoding;
+    float const scale = metrics::scale();
+    float const h     = metrics::control();
 
-    {
-        float const startX  = ImGui::GetCursorPosX();
-        float const avail   = ImGui::GetContentRegionAvail().x;
-        bool const  stacked = rowStacks(avail);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%s", "playback.refactorEditor.export.format"_tr().c_str());
-        ImGui::SameLine(0.0f, 4.0f * scale);
-        pushButtonColors(mFormatTableOpen);
-        if (ImGui::Button("?##export-format-table", {h, h})) mFormatTableOpen = !mFormatTableOpen;
-        ImGui::PopStyleColor(4);
-        mFormatButtonMin = ImGui::GetItemRectMin();
-        mFormatButtonMax = ImGui::GetItemRectMax();
-        if (!mFormatTableOpen) widgets::itemTooltip("playback.refactorEditor.export.formatTableButton"_tr().c_str());
-        float const controlX = stacked ? startX : startX + labelColumn(avail);
-        setControlRow(startX, controlX);
-        if (!stacked) ImGui::SameLine(controlX);
-        ImGui::SetNextItemWidth(-FLT_MIN);
-    }
-    if (reasonCombo<ex::ExportContainer>(
-            "##export-container",
-            kContainers,
-            s.container,
-            containerLabel,
-            [&](ex::ExportContainer container) -> char const* {
-                return !ffmpeg && container != ex::ExportContainer::PngSequence
-                         ? "playback.refactorEditor.export.ffmpegUnavailable"
-                         : nullptr;
-            }
-        )) {
-        settingsChanged();
-    }
-
-    rowLabel("playback.refactorEditor.export.videoCodec"_tr().c_str());
-    if (reasonCombo<ex::ExportVideoCodec>(
-            "##export-codec",
-            kCodecs,
-            s.videoCodec,
-            [](ex::ExportVideoCodec codec) { return std::string(ex::codecDisplayName(codec)); },
-            [&](ex::ExportVideoCodec codec) { return ex::videoCodecDisabledReason(s.container, codec); }
-        )) {
-        mState.codecChoice.video = s.videoCodec;
-        settingsChanged();
-    }
-    // Each note sits under the row whose value it describes, such as the backend note under the encoder row.
-    auto const drawNormalizeNotes = [&](std::initializer_list<ex::NormalizeChange> rowChanges) {
-        if (!mState.normalizeNote.visible()) return;
-        // One short line per change in the control column; the full sentence is in the tooltip.
-        constexpr std::array kAudioNames{"AAC", "Opus", "FLAC"};
-        for (auto const change : mState.normalizeNote.changes) {
-            if (std::ranges::find(rowChanges, change) == rowChanges.end()) continue;
-            std::string line;
-            if (change == ex::NormalizeChange::VideoCodec) {
-                line = "playback.refactorEditor.export.normalizeVideoCodecTo"_tr(
-                    std::string(ex::codecDisplayName(s.videoCodec))
-                );
-            } else if (change == ex::NormalizeChange::AudioCodec) {
-                line = "playback.refactorEditor.export.normalizeAudioCodecTo"_tr(
-                    std::string(kAudioNames[static_cast<std::size_t>(s.audioCodec) % kAudioNames.size()])
-                );
-            } else if (change == ex::NormalizeChange::Backend) {
-                line = s.encoder == ex::ExportEncoderBackend::Auto
-                         ? "playback.refactorEditor.export.normalizeBackendShort"_tr()
-                         : "playback.refactorEditor.export.normalizeBackendTo"_tr(backendLabel(s.encoder));
-            } else {
-                line = trKey(ex::normalizeChangeLangKey(change));
-            }
-            alignControl();
-            drawWrappedHint(line);
-            widgets::itemTooltip(trKey(ex::normalizeChangeLangKey(change)).c_str());
+    if (supportsVideo) {
+        {
+            float const startX  = ImGui::GetCursorPosX();
+            float const avail   = ImGui::GetContentRegionAvail().x;
+            bool const  stacked = rowStacks(avail);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", "playback.refactorEditor.export.format"_tr().c_str());
+            ImGui::SameLine(0.0f, 4.0f * scale);
+            pushButtonColors(mFormatTableOpen);
+            if (ImGui::Button("?##export-format-table", {h, h})) mFormatTableOpen = !mFormatTableOpen;
+            ImGui::PopStyleColor(4);
+            mFormatButtonMin = ImGui::GetItemRectMin();
+            mFormatButtonMax = ImGui::GetItemRectMax();
+            if (!mFormatTableOpen) widgets::itemTooltip("playback.refactorEditor.export.formatTableButton"_tr().c_str());
+            float const controlX = stacked ? startX : startX + labelColumn(avail);
+            setControlRow(startX, controlX);
+            if (!stacked) ImGui::SameLine(controlX);
+            ImGui::SetNextItemWidth(-FLT_MIN);
         }
-    };
-    drawNormalizeNotes(
-        {ex::NormalizeChange::VideoCodec, ex::NormalizeChange::AudioCodec, ex::NormalizeChange::TransparentBackground}
-    );
-
-    rowLabel("playback.refactorEditor.export.encoder"_tr().c_str());
-    if (reasonCombo<ex::ExportEncoderBackend>(
-            "##export-encoder",
-            kBackends,
-            s.encoder,
-            backendLabel,
-            [&](ex::ExportEncoderBackend backend) { return ex::backendDisabledReason(s.videoCodec, backend, mCaps); }
-        )) {
-        mState.codecChoice.encoder = s.encoder;
-        settingsChanged();
-    }
-    drawNormalizeNotes({ex::NormalizeChange::Backend});
-    alignControl();
-    bool const hardwareExists = std::ranges::any_of(kBackends, [&](ex::ExportEncoderBackend backend) {
-        return backend != ex::ExportEncoderBackend::Auto && backend != ex::ExportEncoderBackend::Software
-            && !std::string_view(ex::encoderNameFor(s.videoCodec, backend)).empty();
-    });
-    if (!hardwareExists) {
-        drawWrappedHint("playback.refactorEditor.export.encoderFormatSoftwareOnly"_tr());
-    } else if (!mCaps) {
-        drawWrappedHint("playback.refactorEditor.export.encoderDetecting"_tr());
-    } else if (auto const hardware = ex::availableBackends(s.videoCodec, *mCaps);
-               std::ranges::any_of(hardware, [](ex::ExportEncoderBackend backend) {
-                   return backend != ex::ExportEncoderBackend::Software;
-               })) {
-        std::string const separator = "playback.refactorEditor.export.encoderListSeparator"_tr();
-        std::string       names;
-        int               count = 0;
-        for (auto const backend : hardware) {
-            if (backend == ex::ExportEncoderBackend::Software) continue;
-            if (!names.empty()) names += separator;
-            names += backendLabel(backend);
-            ++count;
-        }
-        // One line: the names when they fit, otherwise the count with the names in a tooltip.
-        std::string const full = "playback.refactorEditor.export.encoderDetected"_tr(names);
-        if (ImGui::CalcTextSize(full.c_str()).x <= ImGui::GetContentRegionAvail().x) {
-            ImGui::TextDisabled("%s", full.c_str());
-        } else {
-            drawFittedHint(
-                "playback.refactorEditor.export.encoderDetectedCount"_tr(std::to_string(count)),
-                names.c_str()
-            );
-        }
-    } else if (std::ranges::any_of(kCodecs, [&](ex::ExportVideoCodec codec) {
-                   return std::ranges::any_of(
-                       ex::availableBackends(codec, *mCaps),
-                       [](ex::ExportEncoderBackend backend) { return backend != ex::ExportEncoderBackend::Software; }
-                   );
-               })) {
-        drawWrappedHint(
-            "playback.refactorEditor.export.encoderNoHardwareForCodec"_tr(
-                std::string(ex::codecDisplayName(s.videoCodec))
-            )
-        );
-    } else {
-        drawWrappedHint("playback.refactorEditor.export.encoderSoftwareOnly"_tr());
-    }
-
-    std::string const encoderName = ex::resolvedEncoderName(s, mCaps);
-    rowLabel("playback.refactorEditor.export.quality"_tr().c_str());
-    {
-        std::array const labels{
-            "playback.refactorEditor.export.qualityLow"_tr(),
-            "playback.refactorEditor.export.qualityMedium"_tr(),
-            "playback.refactorEditor.export.qualityHigh"_tr(),
-            "playback.refactorEditor.export.qualityLossless"_tr(),
-        };
-        std::array<char const*, 4> reasons{};
-        for (std::size_t i = 0; i < reasons.size(); ++i) {
-            reasons[i] = ex::qualityDisabledReason(s.videoCodec, encoderName, static_cast<ex::ExportQuality>(i));
-        }
-        int quality = static_cast<int>(s.quality);
-        if (segmented("##export-quality", labels, quality, reasons)) {
-            s.quality = static_cast<ex::ExportQuality>(quality);
+        if (reasonCombo<ex::ExportContainer>(
+                "##export-container",
+                kContainers,
+                s.container,
+                containerLabel,
+                [&](ex::ExportContainer container) -> char const* {
+                    return !supportsVideo && container != ex::ExportContainer::PngSequence
+                             ? "playback.refactorEditor.export.ffmpegUnavailable"
+                             : nullptr;
+                }
+            )) {
             settingsChanged();
         }
-        if (ex::qualityRowDisabledReason(s.videoCodec, encoderName) == nullptr && !encoderName.empty()) {
-            alignControl();
-            std::string const param = encoderShortName(encoderName) + " · "
-                                    + ex::qualityParamLabel(encoderName, s.quality, s.transparentBackground);
-            drawFittedHint(param);
+
+        rowLabel("playback.refactorEditor.export.videoCodec"_tr().c_str());
+        if (reasonCombo<ex::ExportVideoCodec>(
+                "##export-codec",
+                kCodecs,
+                s.videoCodec,
+                [](ex::ExportVideoCodec codec) { return std::string(ex::codecDisplayName(codec)); },
+                [&](ex::ExportVideoCodec codec) { return ex::videoCodecDisabledReason(s.container, codec); }
+            )) {
+            mState.codecChoice.video = s.videoCodec;
+            settingsChanged();
         }
+        // Each note sits under the row whose value it describes, such as the backend note under the encoder row.
+        auto const drawNormalizeNotes = [&](std::initializer_list<ex::NormalizeChange> rowChanges) {
+            if (!mState.normalizeNote.visible()) return;
+            // One short line per change in the control column; the full sentence is in the tooltip.
+            constexpr std::array kAudioNames{"AAC", "Opus", "FLAC"};
+            for (auto const change : mState.normalizeNote.changes) {
+                if (std::ranges::find(rowChanges, change) == rowChanges.end()) continue;
+                std::string line;
+                if (change == ex::NormalizeChange::VideoCodec) {
+                    line = "playback.refactorEditor.export.normalizeVideoCodecTo"_tr(
+                        std::string(ex::codecDisplayName(s.videoCodec))
+                    );
+                } else if (change == ex::NormalizeChange::AudioCodec) {
+                    line = "playback.refactorEditor.export.normalizeAudioCodecTo"_tr(
+                        std::string(kAudioNames[static_cast<std::size_t>(s.audioCodec) % kAudioNames.size()])
+                    );
+                } else if (change == ex::NormalizeChange::Backend) {
+                    line = s.encoder == ex::ExportEncoderBackend::Auto
+                             ? "playback.refactorEditor.export.normalizeBackendShort"_tr()
+                             : "playback.refactorEditor.export.normalizeBackendTo"_tr(backendLabel(s.encoder));
+                } else {
+                    line = trKey(ex::normalizeChangeLangKey(change));
+                }
+                alignControl();
+                drawWrappedHint(line);
+                widgets::itemTooltip(trKey(ex::normalizeChangeLangKey(change)).c_str());
+            }
+        };
+        drawNormalizeNotes(
+            {ex::NormalizeChange::VideoCodec, ex::NormalizeChange::AudioCodec, ex::NormalizeChange::TransparentBackground}
+        );
+
+        rowLabel("playback.refactorEditor.export.encoder"_tr().c_str());
+        if (reasonCombo<ex::ExportEncoderBackend>(
+                "##export-encoder",
+                kBackends,
+                s.encoder,
+                backendLabel,
+                [&](ex::ExportEncoderBackend backend) { return ex::backendDisabledReason(s.videoCodec, backend, mCaps); }
+            )) {
+            mState.codecChoice.encoder = s.encoder;
+            settingsChanged();
+        }
+        drawNormalizeNotes({ex::NormalizeChange::Backend});
+        alignControl();
+        bool const hardwareExists = std::ranges::any_of(kBackends, [&](ex::ExportEncoderBackend backend) {
+            return backend != ex::ExportEncoderBackend::Auto && backend != ex::ExportEncoderBackend::Software
+                && !std::string_view(ex::encoderNameFor(s.videoCodec, backend)).empty();
+        });
+        if (!hardwareExists) {
+            drawWrappedHint("playback.refactorEditor.export.encoderFormatSoftwareOnly"_tr());
+        } else if (!mCaps) {
+            drawWrappedHint("playback.refactorEditor.export.encoderDetecting"_tr());
+        } else if (auto const hardware = ex::availableBackends(s.videoCodec, *mCaps);
+                   std::ranges::any_of(hardware, [](ex::ExportEncoderBackend backend) {
+                       return backend != ex::ExportEncoderBackend::Software;
+                   })) {
+            std::string const separator = "playback.refactorEditor.export.encoderListSeparator"_tr();
+            std::string       names;
+            int               count = 0;
+            for (auto const backend : hardware) {
+                if (backend == ex::ExportEncoderBackend::Software) continue;
+                if (!names.empty()) names += separator;
+                names += backendLabel(backend);
+                ++count;
+            }
+            // One line: the names when they fit, otherwise the count with the names in a tooltip.
+            std::string const full = "playback.refactorEditor.export.encoderDetected"_tr(names);
+            if (ImGui::CalcTextSize(full.c_str()).x <= ImGui::GetContentRegionAvail().x) {
+                ImGui::TextDisabled("%s", full.c_str());
+            } else {
+                drawFittedHint(
+                    "playback.refactorEditor.export.encoderDetectedCount"_tr(std::to_string(count)),
+                    names.c_str()
+                );
+            }
+        } else if (std::ranges::any_of(kCodecs, [&](ex::ExportVideoCodec codec) {
+                       return std::ranges::any_of(
+                           ex::availableBackends(codec, *mCaps),
+                           [](ex::ExportEncoderBackend backend) { return backend != ex::ExportEncoderBackend::Software; }
+                       );
+                   })) {
+            drawWrappedHint(
+                "playback.refactorEditor.export.encoderNoHardwareForCodec"_tr(
+                    std::string(ex::codecDisplayName(s.videoCodec))
+                )
+            );
+        } else {
+            drawWrappedHint("playback.refactorEditor.export.encoderSoftwareOnly"_tr());
+        }
+
+        std::string const encoderName = ex::resolvedEncoderName(s, mCaps);
+        rowLabel("playback.refactorEditor.export.quality"_tr().c_str());
+        {
+            std::array const labels{
+                "playback.refactorEditor.export.qualityLow"_tr(),
+                "playback.refactorEditor.export.qualityMedium"_tr(),
+                "playback.refactorEditor.export.qualityHigh"_tr(),
+                "playback.refactorEditor.export.qualityLossless"_tr(),
+            };
+            std::array<char const*, 4> reasons{};
+            for (std::size_t i = 0; i < reasons.size(); ++i) {
+                reasons[i] = ex::qualityDisabledReason(s.videoCodec, encoderName, static_cast<ex::ExportQuality>(i));
+            }
+            int quality = static_cast<int>(s.quality);
+            if (segmented("##export-quality", labels, quality, reasons)) {
+                s.quality = static_cast<ex::ExportQuality>(quality);
+                settingsChanged();
+            }
+            if (ex::qualityRowDisabledReason(s.videoCodec, encoderName) == nullptr && !encoderName.empty()) {
+                alignControl();
+                std::string const param = encoderShortName(encoderName) + " · "
+                                        + ex::qualityParamLabel(encoderName, s.quality, s.transparentBackground);
+                drawFittedHint(param);
+            }
+        }
+        drawNormalizeNotes({ex::NormalizeChange::Quality});
+    } else {
+        mFormatTableOpen = false;
+        rowLabel("playback.refactorEditor.export.format"_tr().c_str());
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(containerLabel(ex::ExportContainer::PngSequence).c_str());
     }
-    drawNormalizeNotes({ex::NormalizeChange::Quality});
 
     rowLabel("playback.refactorEditor.export.resolution"_tr().c_str());
     {
@@ -768,10 +777,15 @@ void ExportPage::drawBackgroundCard(PanelContext const& ctx) {
 }
 
 void ExportPage::drawAudioCard(PanelContext const& ctx) {
+    auto const traits                = ports::platformHost().traits();
+    bool const supportsVideo         = ctx.state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
+    bool const supportsExternalAudio = traits.supportsExternalAudio;
+    if (!supportsVideo && !supportsExternalAudio) return;
+
     auto&      s                    = mState.settings;
     bool const timelapseTrackActive = keyframe::hasActiveTimelapseTrack(*ctx.state.project);
     bool const fixedTimelapse       = s.timelapse && !timelapseTrackActive;
-    bool const muxes                = ex::containerMuxesAudio(s.container);
+    bool const muxes                = supportsVideo && ex::containerMuxesAudio(s.container);
     auto const codecIndex           = static_cast<std::size_t>(s.audioCodec);
 
     std::string const channels = s.audioStereo ? "playback.refactorEditor.export.audioStereo"_tr()
@@ -839,8 +853,10 @@ void ExportPage::drawAudioCard(PanelContext const& ctx) {
         int                              mono = s.audioStereo ? 0 : 1;
         if (segmented("##export-audio-channels", labels, mono, noReasons)) s.audioStereo = mono == 0;
     }
-    ImGui::Checkbox("playback.refactorEditor.export.externalAudio"_tr().c_str(), &s.externalAudio);
-    widgets::itemTooltip("playback.refactorEditor.export.externalAudioHint"_tr().c_str());
+    if (supportsExternalAudio) {
+        ImGui::Checkbox("playback.refactorEditor.export.externalAudio"_tr().c_str(), &s.externalAudio);
+        widgets::itemTooltip("playback.refactorEditor.export.externalAudioHint"_tr().c_str());
+    }
     endCollapsibleCard();
 }
 
@@ -864,36 +880,41 @@ void ExportPage::drawOutputCard() {
     }
 
     rowLabel("playback.refactorEditor.export.folder"_tr().c_str());
-    std::string const changeLabel = "playback.refactorEditor.export.changeFolder"_tr();
+    bool const        supportsFilePicker = ports::platformHost().traits().supportsFilePicker;
+    std::string const changeLabel        = "playback.refactorEditor.export.changeFolder"_tr();
     float const       buttonW = ImGui::CalcTextSize(changeLabel.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
     float const       gap     = 4.0f * scale;
-    bool const        stacked = ImGui::GetContentRegionAvail().x < buttonW + gap + 80.0f * scale;
-    std::string const folder  = pathUtf8(s.outputDirectory);
-    float const fieldW = stacked ? ImGui::GetContentRegionAvail().x : ImGui::GetContentRegionAvail().x - buttonW - gap;
-    std::string shown  = ellipsizeMiddle(folder, std::max(1.0f, fieldW - ImGui::GetStyle().FramePadding.x * 2.0f));
+    bool const        stacked =
+        supportsFilePicker && ImGui::GetContentRegionAvail().x < buttonW + gap + 80.0f * scale;
+    std::string const folder = pathUtf8(s.outputDirectory);
+    float const       fieldW = !supportsFilePicker || stacked ? ImGui::GetContentRegionAvail().x
+                                                              : ImGui::GetContentRegionAvail().x - buttonW - gap;
+    std::string shown = ellipsizeMiddle(folder, std::max(1.0f, fieldW - ImGui::GetStyle().FramePadding.x * 2.0f));
     shown.resize(std::max<std::size_t>(shown.size() + 1, 2));
     ImGui::SetNextItemWidth(fieldW);
     ImGui::InputText("##export-folder", shown.data(), shown.size(), ImGuiInputTextFlags_ReadOnly);
     std::error_code ec;
     auto const      absolute = std::filesystem::absolute(s.outputDirectory, ec);
     widgets::itemTooltip((ec ? folder : pathUtf8(absolute.lexically_normal())).c_str());
-    if (!stacked) ImGui::SameLine(0.0f, gap);
-    else alignControl();
-    pushButtonColors(false);
-    if (ImGui::Button(
-            (changeLabel + "##export-folder-pick").c_str(),
-            {stacked ? -FLT_MIN : buttonW, metrics::control()}
-        )) {
-        playback::utils::requestPickFolder(
-            s.outputDirectory,
-            [pending = mPendingFolderPick](std::optional<std::filesystem::path> picked) {
-                if (!picked) return;
-                std::lock_guard lock(pending->mutex);
-                pending->path = std::move(*picked);
-            }
-        );
+    if (supportsFilePicker) {
+        if (!stacked) ImGui::SameLine(0.0f, gap);
+        else alignControl();
+        pushButtonColors(false);
+        if (ImGui::Button(
+                (changeLabel + "##export-folder-pick").c_str(),
+                {stacked ? -FLT_MIN : buttonW, metrics::control()}
+            )) {
+            playback::utils::requestPickFolder(
+                s.outputDirectory,
+                [pending = mPendingFolderPick](std::optional<std::filesystem::path> picked) {
+                    if (!picked) return;
+                    std::lock_guard lock(pending->mutex);
+                    pending->path = std::move(*picked);
+                }
+            );
+        }
+        ImGui::PopStyleColor(4);
     }
-    ImGui::PopStyleColor(4);
     endCollapsibleCard();
 }
 
@@ -901,19 +922,23 @@ void ExportPage::drawAdvancedCard(PanelContext const& ctx) {
     auto&             s     = mState.settings;
     std::string const title = "playback.refactorEditor.export.tabAdvanced"_tr();
     if (!beginCollapsibleCard({"##export-advanced", title.c_str()}, mState.advancedOpen)) return;
+    bool const supportsVideo =
+        ctx.state.capabilities.ffmpegVideoExport && ports::platformHost().traits().supportsVideoEncoding;
 
-    rowLabel("playback.refactorEditor.export.encodeSpeed"_tr().c_str());
-    {
-        std::array const labels{
-            "playback.refactorEditor.export.encodeQuality"_tr(),
-            "playback.refactorEditor.export.encodeFast"_tr(),
-            "playback.refactorEditor.export.encodeFastest"_tr(),
-        };
-        std::array<char const*, 3> const noReasons{};
-        int                              speed = static_cast<int>(s.encodeSpeed);
-        if (segmented("##export-speed", labels, speed, noReasons))
-            s.encodeSpeed = static_cast<ex::VideoEncodeSpeed>(speed);
-        widgets::itemTooltip("playback.refactorEditor.export.encodeSpeedHint"_tr().c_str());
+    if (supportsVideo) {
+        rowLabel("playback.refactorEditor.export.encodeSpeed"_tr().c_str());
+        {
+            std::array const labels{
+                "playback.refactorEditor.export.encodeQuality"_tr(),
+                "playback.refactorEditor.export.encodeFast"_tr(),
+                "playback.refactorEditor.export.encodeFastest"_tr(),
+            };
+            std::array<char const*, 3> const noReasons{};
+            int                              speed = static_cast<int>(s.encodeSpeed);
+            if (segmented("##export-speed", labels, speed, noReasons))
+                s.encodeSpeed = static_cast<ex::VideoEncodeSpeed>(speed);
+            widgets::itemTooltip("playback.refactorEditor.export.encodeSpeedHint"_tr().c_str());
+        }
     }
     rowLabel("playback.refactorEditor.export.warmupFrames"_tr().c_str());
     clampedIntInput("##export-warmup", s.warmupFrames, 0, kMaxWarmupFrames);

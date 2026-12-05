@@ -1256,5 +1256,27 @@
                 }
             }
         }
+    },
+    "android": {
+        "hud": {
+            "replays": "Replays",
+            "editor": "Editor",
+            "rec": "REC"
+        }
+    },
+    "editor": {
+        "toast": {
+            "back_again_to_exit": "Press Back again to exit editor"
+        }
+    },
+    "browser": {
+        "local_replays": "Local Replays"
+    },
+    "export": {
+        "preset": {
+            "png_1080p60": "1080p 60 FPS PNG",
+            "png_720p30": "720p 30 FPS PNG",
+            "png_native": "Native PNG"
+        }
     }
 }
