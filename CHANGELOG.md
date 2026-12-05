@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Reloading a replay at the current tick after toggling server resource packs now automatically returns past the Play menu and reopens the replay at the saved tick instead of getting stuck on the Play menu.
+- Replays that enter custom add-on dimensions now transition into and render those dimensions instead of failing at the portal.
 
 ## [0.4.3-mc26.20] - 2026-12-04
 
