@@ -11,8 +11,8 @@
 #include "mc/deps/core/math/Vec2.h"
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/legacy/ActorUniqueID.h"
-#include "mc/platform/UUID.h"
 #include "mc/world/level/ChunkPos.h"
+#include "mc/world/level/dimension/DimensionDefinitionGroup.h"
 
 #include <atomic>
 #include <chrono>
@@ -137,14 +137,11 @@ private:
 
     struct ReplayDimensionProfile {
         struct RecordedCustomDimension {
-            int32_t     dimensionId{};
-            std::string name;
-            int32_t     minY{};
-            int32_t     heightRange{};
-            int32_t     cloudHeight{128};
-            bool        renderClouds{false};
-            mce::UUID   packId{};
-            std::string defaultBiome{"minecraft:ocean"};
+            int32_t                                       dimensionId{};
+            std::string                                   name;
+            int32_t                                       minHeight{};
+            int32_t                                       maxHeight{};
+            DimensionDefinitionGroup::DimensionDefinition definition{};
         };
 
         std::string                                           levelId;
