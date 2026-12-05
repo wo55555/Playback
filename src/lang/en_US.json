@@ -55,6 +55,8 @@
             "visibleCount": "Replay files: {}",
             "fileCount": "Replays: {}",
             "selectedCount": "{} files selected",
+            "selectedTag": "Selected",
+            "detailTitle": "Replay Details",
             "selectForDetails": "Select a replay to view details",
             "pathValue": "Path: {}",
             "problemValue": "Issue: {}",
@@ -63,11 +65,14 @@
             },
             "navigation": {
                 "back": "Back to main menu",
+                "backShort": "Back",
                 "search": "Search replay files",
                 "import": "Import",
                 "importTooltip": "Import replay file",
                 "filter": "Filter",
                 "sort": "Sort",
+                "grid": "Grid",
+                "list": "List",
                 "overview": "Overview",
                 "details": "Details",
                 "switchToOverview": "Switch to overview",
@@ -104,11 +109,14 @@
             },
             "action": {
                 "openReplay": "Open replay",
+                "openEditor": "Open Editor",
                 "copyPath": "Copy path",
                 "showInFolder": "Show in folder",
                 "delete": "Delete",
+                "deleteSelected": "Delete Selected ({})",
                 "open": "Open",
-                "edit": "Edit"
+                "edit": "Edit",
+                "rename": "Rename"
             },
             "dialog": {
                 "cancel": "Cancel",
@@ -144,6 +152,8 @@
                 "renameFile": "Unable to rename replay file: {}"
             },
             "compat": {
+                "playableBadge": "Playable",
+                "brokenBadge": "Broken",
                 "upgradeBadge": "Upgrade",
                 "downgradeBadge": "Downgrade",
                 "upgradeTooltip": "Recorded on Minecraft {} — will open via native upgrade path",

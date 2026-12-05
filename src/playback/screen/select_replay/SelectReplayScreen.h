@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/components/Animator.h"
 #include "playback/state/EditorAction.h"
 #include "playback/state/ReplayBrowserState.h"
@@ -35,13 +36,71 @@ private:
 
     void syncSnapshot();
     void rebuildVisible();
-    void drawNavigation();
-    void drawGrid();
-    void drawDetails();
-    void drawDetailsListItem(playback::state::ReplayBrowserEntry const& replay, std::size_t visibleIndex, float width);
-    void drawCard(playback::state::ReplayBrowserEntry const& replay, std::size_t visibleIndex, float width);
-    void drawPreview(playback::state::ReplayBrowserEntry const& replay, ImVec2 size, float rounding);
-    void drawActionBar();
+    void ensureDefaultSelection(core::ui::LayoutClass layoutClass);
+    void handleKeyboardShortcuts(core::ui::ListLayoutSolution const& solution, core::ui::UiTokens const& tokens);
+    void drawTopBar(
+        core::ui::ListLayoutSolution const& solution,
+        core::ui::DisplayMetrics const&     dm,
+        core::ui::UiTokens const&           tokens
+    );
+    void drawContentArea(
+        core::ui::ListLayoutSolution const& solution,
+        core::ui::DisplayMetrics const&     dm,
+        core::ui::UiTokens const&           tokens,
+        bool                                overlayActive
+    );
+    void drawGrid(
+        core::ui::ListLayoutSolution const& solution,
+        core::ui::DisplayMetrics const&     dm,
+        core::ui::UiTokens const&           tokens,
+        bool                                overlayActive
+    );
+    void drawList(
+        core::ui::ListLayoutSolution const& solution,
+        core::ui::DisplayMetrics const&     dm,
+        core::ui::UiTokens const&           tokens,
+        bool                                overlayActive
+    );
+    void drawCard(
+        playback::state::ReplayBrowserEntry const& replay,
+        std::size_t                                visibleIndex,
+        float                                      width,
+        core::ui::ListLayoutSolution const&        solution,
+        core::ui::DisplayMetrics const&            dm,
+        core::ui::UiTokens const&                  tokens,
+        bool                                       overlayActive
+    );
+    void drawListRow(
+        playback::state::ReplayBrowserEntry const& replay,
+        std::size_t                                visibleIndex,
+        float                                      width,
+        float                                      rowHeight,
+        core::ui::ListLayoutSolution const&        solution,
+        core::ui::UiTokens const&                  tokens,
+        bool                                       overlayActive
+    );
+    void drawItemContextMenu(
+        char const*                                popupId,
+        playback::state::ReplayBrowserEntry const& replay,
+        core::ui::RectF const&                     safeRect
+    );
+    void drawDetailSurface(
+        core::ui::ListLayoutSolution const& solution,
+        core::ui::DisplayMetrics const&     dm,
+        core::ui::UiTokens const&           tokens
+    );
+    void drawDetailContent(
+        core::ui::ListLayoutSolution const& solution,
+        core::ui::DisplayMetrics const&     dm,
+        core::ui::UiTokens const&           tokens,
+        bool                                isSideSheet
+    );
+    void drawPreview(
+        playback::state::ReplayBrowserEntry const& replay,
+        ImVec2                                     size,
+        float                                      rounding,
+        ImDrawFlags                                roundFlags = ImDrawFlags_RoundCornersAll
+    );
     void drawDeleteDialog();
     void drawRenameDialog();
     void openRenameDialog();
@@ -63,6 +122,9 @@ private:
     bool                                       mDescending = true;
     ReplayFilter                               mFilter     = ReplayFilter::All;
     ViewMode                                   mViewMode   = ViewMode::Grid;
+    std::optional<core::ui::LayoutClass>       mLastLayoutClass;
+    bool                                       mDetailDrawerOpen{false};
+    bool                                       mAutoSelectedForSnapshot{false};
     bool                                       mShowDeleteDialog{};
     bool                                       mRenameDialogOpen{};
     std::string                                mRenameBuffer;

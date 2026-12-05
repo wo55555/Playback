@@ -55,6 +55,8 @@
             "visibleCount": "共 {} 个回放文件",
             "fileCount": "回放文件：{}",
             "selectedCount": "已选择 {} 个文件",
+            "selectedTag": "已选中",
+            "detailTitle": "回放详情",
             "selectForDetails": "选择一个回放以查看详细信息",
             "pathValue": "路径：{}",
             "problemValue": "异常：{}",
@@ -63,11 +65,14 @@
             },
             "navigation": {
                 "back": "返回主菜单",
+                "backShort": "返回",
                 "search": "搜索回放文件",
                 "import": "导入",
                 "importTooltip": "导入回放文件",
                 "filter": "筛选",
                 "sort": "排序",
+                "grid": "网格",
+                "list": "列表",
                 "overview": "概况",
                 "details": "详情",
                 "switchToOverview": "切换到概况",
@@ -104,11 +109,14 @@
             },
             "action": {
                 "openReplay": "打开回放",
+                "openEditor": "打开编辑器",
                 "copyPath": "复制路径",
                 "showInFolder": "在文件夹中显示",
                 "delete": "删除",
+                "deleteSelected": "删除所选 ({})",
                 "open": "打开",
-                "edit": "编辑"
+                "edit": "编辑",
+                "rename": "重命名"
             },
             "dialog": {
                 "cancel": "取消",
@@ -144,6 +152,8 @@
                 "renameFile": "重命名文件失败：{}"
             },
             "compat": {
+                "playableBadge": "可播放",
+                "brokenBadge": "已损坏",
                 "upgradeBadge": "升版",
                 "downgradeBadge": "降版",
                 "upgradeTooltip": "录制于 Minecraft {} — 将通过游戏原生升级路径打开",
