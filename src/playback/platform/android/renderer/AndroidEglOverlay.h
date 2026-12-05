@@ -55,6 +55,12 @@ public:
         int                   timeoutMs       = 2000,
         bool                  captureBeforeUi = true
     );
+    bool consumeCapturedReplayThumbnailRgba(
+        std::vector<uint8_t>& outRgba,
+        int&                  outW,
+        int&                  outH,
+        int                   waitMs = 0
+    );
 
     void onActivityPause();
     void onActivityResume();

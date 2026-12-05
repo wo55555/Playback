@@ -474,6 +474,34 @@ bool AndroidEglOverlay::captureNextFrameRgba(
     return true;
 }
 
+bool AndroidEglOverlay::consumeCapturedReplayThumbnailRgba(
+    std::vector<uint8_t>& outRgba,
+    int&                  outW,
+    int&                  outH,
+    int                   waitMs
+) {
+    std::unique_lock lock(mThumbnailCaptureMutex);
+    if (waitMs > 0 && mThumbnailCapturePending && !mThumbnailCaptureReady) {
+        (void)mThumbnailCaptureCv.wait_for(lock, std::chrono::milliseconds(waitMs), [&]() {
+            return mThumbnailCaptureReady || !mHooked.load(std::memory_order_acquire)
+                || mPaused.load(std::memory_order_acquire);
+        });
+    }
+    if (!mThumbnailCaptureReady || mThumbnailCaptureW <= 0 || mThumbnailCaptureH <= 0
+        || mThumbnailCaptureRgba.empty()) {
+        mThumbnailCapturePending = false;
+        return false;
+    }
+    outRgba                  = std::move(mThumbnailCaptureRgba);
+    outW                     = mThumbnailCaptureW;
+    outH                     = mThumbnailCaptureH;
+    mThumbnailCaptureW       = 0;
+    mThumbnailCaptureH       = 0;
+    mThumbnailCaptureReady   = false;
+    mThumbnailCapturePending = false;
+    return true;
+}
+
 void AndroidEglOverlay::requestReplayThumbnailCapture() {
     std::lock_guard lock(mThumbnailCaptureMutex);
     mThumbnailCaptureReady = false;

@@ -2276,7 +2276,7 @@ bool AndroidGameRuntime::onScreenControllerBind4(
         val = (snap.recordState != NativeRecordUiState::Hidden);
         break;
     case fnv1a32("#playback_record_active"):
-        val = (snap.recordState == NativeRecordUiState::Recording || snap.recordState == NativeRecordUiState::Paused);
+        val = core::ui::isRecordingActiveState(snap.recordState);
         break;
     case fnv1a32("#playback_record_idle"):
         val = (snap.recordState == NativeRecordUiState::Idle);
@@ -2290,16 +2290,23 @@ bool AndroidGameRuntime::onScreenControllerBind4(
         val = (snap.recordState == NativeRecordUiState::Paused);
         break;
     case fnv1a32("#playback_record_indicator_visible"):
-        val = (snap.recordState == NativeRecordUiState::Recording || snap.recordState == NativeRecordUiState::Paused)
-           && snap.indicatorPos != NativeIndicatorPos::Hidden;
+        val = core::ui::isRecordingIndicatorVisible(snap.recordState, snap.indicatorPos, snap.thumbnailPending);
         break;
     case fnv1a32("#playback_record_indicator_top_right_visible"):
-        val = (snap.recordState == NativeRecordUiState::Recording || snap.recordState == NativeRecordUiState::Paused)
-           && snap.indicatorPos == NativeIndicatorPos::TopRight;
+        val = core::ui::isRecordingIndicatorVisibleAt(
+            snap.recordState,
+            snap.indicatorPos,
+            NativeIndicatorPos::TopRight,
+            snap.thumbnailPending
+        );
         break;
     case fnv1a32("#playback_record_indicator_top_left_visible"):
-        val = (snap.recordState == NativeRecordUiState::Recording || snap.recordState == NativeRecordUiState::Paused)
-           && snap.indicatorPos == NativeIndicatorPos::TopLeft;
+        val = core::ui::isRecordingIndicatorVisibleAt(
+            snap.recordState,
+            snap.indicatorPos,
+            NativeIndicatorPos::TopLeft,
+            snap.thumbnailPending
+        );
         break;
     case fnv1a32("#playback_hud_hidden"):
         val = snap.wholeHudHidden;

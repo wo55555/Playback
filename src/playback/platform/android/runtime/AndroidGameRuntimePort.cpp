@@ -1,0 +1,127 @@
+#include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
+
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#include "playback/visuals/ReplayHudVisibility.h"
+
+#include <utility>
+
+namespace playback::platform::android {
+
+ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept {
+    ports::RuntimeCapabilities caps{};
+    auto const&                rt = AndroidGameRuntime::instance();
+    caps.packetCapture            = rt.isPacketCaptureReady();
+    caps.packetReplay             = rt.isPacketReplayReady();
+    caps.worldLaunch              = rt.canLaunchReplayWorld();
+    caps.nativeUi                 = rt.isNativeUiHooked();
+    return caps;
+}
+
+bool AndroidGameRuntimePort::isInWorld() const noexcept { return AndroidGameRuntime::instance().isInWorld(); }
+
+bool AndroidGameRuntimePort::isInServer() const noexcept { return AndroidGameRuntime::instance().isInServer(); }
+
+bool AndroidGameRuntimePort::isLeaveWorldDone() const noexcept {
+    return AndroidGameRuntime::instance().isLeaveGameDone();
+}
+
+std::filesystem::path AndroidGameRuntimePort::worldsRootPath() const {
+    return AndroidGameRuntime::instance().worldsRootPath();
+}
+
+ports::LivePose AndroidGameRuntimePort::readLivePose() const {
+    auto const pose = AndroidGameRuntime::instance().readLivePose();
+    return ports::LivePose{
+        .x     = pose.x,
+        .y     = pose.y,
+        .z     = pose.z,
+        .yaw   = pose.yaw,
+        .pitch = pose.pitch,
+        .fov   = pose.fov,
+        .valid = pose.valid,
+    };
+}
+
+std::vector<ports::WorldEntitySnapshot> AndroidGameRuntimePort::queryWorldEntities() const {
+    auto                                    views = AndroidGameRuntime::instance().queryWorldEntities();
+    std::vector<ports::WorldEntitySnapshot> out;
+    out.reserve(views.size());
+    for (auto& view : views) {
+        out.push_back(ports::WorldEntitySnapshot{
+            .choice   = std::move(view.choice),
+            .label    = std::move(view.label),
+            .filter   = view.filter,
+            .x        = view.x,
+            .y        = view.y,
+            .z        = view.z,
+            .height   = view.height,
+            .distance = view.distance,
+            .recorder = view.recorder,
+            .player   = view.player,
+            .mob      = view.mob,
+        });
+    }
+    return out;
+}
+
+void AndroidGameRuntimePort::applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) {
+    AndroidGameRuntime::instance().setCameraOverride(true, x, y, z, yaw, pitch, fov);
+}
+
+void AndroidGameRuntimePort::clearCameraOverride() { AndroidGameRuntime::instance().clearCameraOverride(); }
+
+void AndroidGameRuntimePort::setThirdPerson(bool thirdPerson) {
+    AndroidGameRuntime::instance().setThirdPerson(thirdPerson);
+}
+
+void AndroidGameRuntimePort::setSimulationPaused(bool paused) { AndroidGameRuntime::instance().setSimPaused(paused); }
+
+void AndroidGameRuntimePort::setSimulationTimeScale(float speed) {
+    AndroidGameRuntime::instance().setSimTimeScale(speed);
+}
+
+void AndroidGameRuntimePort::setHudHidden(bool hidden) { visuals::setHudHiddenForExport(hidden); }
+
+void AndroidGameRuntimePort::launchWorldAsync(
+    std::string         levelId,
+    std::string         levelName,
+    LaunchWorldCallback onResult
+) {
+    AndroidGameRuntime::instance().launchReplayWorldAsync(
+        std::move(levelId),
+        std::move(levelName),
+        std::move(onResult)
+    );
+}
+
+void AndroidGameRuntimePort::requestLeaveWorldAsync() { AndroidGameRuntime::instance().requestLeaveGameAsync(); }
+
+void AndroidGameRuntimePort::deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot) {
+    AndroidGameRuntime::instance().deleteWorldAsync(std::move(levelId), std::move(worldsRoot));
+}
+
+void AndroidGameRuntimePort::setInboundPacketObserver(InboundPacketObserver observer) {
+    AndroidGameRuntime::instance().setPacketRecordCallback(std::move(observer));
+}
+
+void AndroidGameRuntimePort::setPacketCaptureEnabled(bool active) {
+    AndroidGameRuntime::instance().setRecordingPacketsActive(active);
+}
+
+void AndroidGameRuntimePort::setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick) {
+    AndroidGameRuntime::instance().setReplayIsolation(active, worldJoined, suppressServerSubTick);
+}
+
+void AndroidGameRuntimePort::enqueueGameThread(GameThreadTask task) {
+    AndroidGameRuntime::instance().enqueueGameThreadCallback(std::move(task));
+}
+
+bool AndroidGameRuntimePort::injectPacketOnGameThread(uint16_t packetId, std::string_view payload) {
+    return AndroidGameRuntime::instance().injectPacketOnGameThread(packetId, payload);
+}
+
+uint64_t AndroidGameRuntimePort::subChunkRequestCount() const noexcept {
+    return AndroidGameRuntime::instance().subChunkRequestCount();
+}
+
+} // namespace playback::platform::android

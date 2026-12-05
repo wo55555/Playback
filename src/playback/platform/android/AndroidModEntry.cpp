@@ -4,6 +4,9 @@
 #include "playback/audio/PreviewAudio.h"
 #include "playback/configuration/Config.h"
 #include "playback/core/i18n/I18n.h"
+#include "playback/core/recording/RecordingEngine.h"
+#include "playback/core/replay/PacketReplaySession.h"
+#include "playback/core/ui/RecordingHudModel.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
@@ -13,10 +16,12 @@
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
 #include "playback/platform/common/LibzipArchive.h"
+#include "playback/platform/common/StbImageCodec.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
-#include "playback/platform/android/runtime/AndroidReplaySessionAdapter.h"
+#include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
+#include "playback/platform/android/runtime/AndroidReplayStore.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
@@ -48,6 +53,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -350,20 +356,6 @@ void setHudContextActiveFromState(state::EditorState const& state) noexcept {
     return text;
 }
 
-[[nodiscard]] std::string formatRecordedDuration(int ticks) {
-    int const totalSec = std::max(0, ticks / 20);
-    int const hours    = totalSec / 3600;
-    int const mins     = (totalSec / 60) % 60;
-    int const secs     = totalSec % 60;
-    char      buf[32]{};
-    if (hours > 0) {
-        std::snprintf(buf, sizeof(buf), "%d:%02d:%02d", hours, mins, secs);
-    } else {
-        std::snprintf(buf, sizeof(buf), "%02d:%02d", mins, secs);
-    }
-    return buf;
-}
-
 struct PillLayoutState {
     bool   collapsed{false};
     bool   userMoved{false};
@@ -377,15 +369,16 @@ struct PillLayoutState {
 };
 
 void drawFloatingGlassPill(
-    int                          surfaceW,
-    int                          surfaceH,
-    float                        dpiScale,
-    bool                         recording,
-    int                          recordedTicks,
-    bool                         inWorld,
-    PillLayoutState&             pill,
-    AndroidReplaySessionAdapter& session,
-    state::EditorController&     controller
+    int                                 surfaceW,
+    int                                 surfaceH,
+    float                               dpiScale,
+    bool                                recording,
+    int                                 recordedTicks,
+    bool                                inWorld,
+    PillLayoutState&                    pill,
+    core::recording::RecordingEngine&   recordingEngine,
+    core::replay::PacketReplaySession&  replaySession,
+    state::EditorController&            controller
 ) {
     if (surfaceW <= 0 || surfaceH <= 0) {
         AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
@@ -532,7 +525,7 @@ void drawFloatingGlassPill(
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(42, 114, 224, 235));
                 if (ImGui::Button(editorLabel.c_str())) {
                     controller.closeBrowser();
-                    session.enterLiveSession();
+                    replaySession.enterLiveSession();
                 }
                 ImGui::PopStyleColor(3);
                 ImGui::SameLine();
@@ -551,9 +544,9 @@ void drawFloatingGlassPill(
                 );
                 if (ImGui::Button(recLabel.c_str())) {
                     if (recording) {
-                        (void)session.stopRecordingAndSave();
+                        (void)recordingEngine.stopAndSave();
                     } else {
-                        (void)session.startRecording();
+                        (void)recordingEngine.startRecording();
                     }
                 }
                 ImGui::PopStyleColor(3);
@@ -712,82 +705,53 @@ public:
         }
         AndroidInputBridge::instance().install();
         bool const eglHooked = AndroidEglOverlay::instance().installHook();
+        mRenderThreadIdHash.store(0, std::memory_order_release);
+        mThumbnailRequestedForRecording = false;
 
-        AndroidGameBridge bridge{};
-        bridge.readLivePose = []() {
-            auto const            pose = AndroidGameRuntime::instance().readLivePose();
-            AndroidGameBridge::LivePose out{};
-            out.x     = pose.x;
-            out.y     = pose.y;
-            out.z     = pose.z;
-            out.yaw   = pose.yaw;
-            out.pitch = pose.pitch;
-            out.fov   = pose.fov;
-            out.valid = pose.valid;
-            return out;
-        };
-        bridge.applyCameraPose = [](float x, float y, float z, float yaw, float pitch, float fov) {
-            AndroidGameRuntime::instance().setCameraOverride(true, x, y, z, yaw, pitch, fov);
-        };
-        bridge.clearCameraPose = []() { AndroidGameRuntime::instance().clearCameraOverride(); };
-        bridge.setThirdPerson  = [](bool thirdPerson) { AndroidGameRuntime::instance().setThirdPerson(thirdPerson); };
-        bridge.setSimPaused    = [](bool paused) { AndroidGameRuntime::instance().setSimPaused(paused); };
-        bridge.setSimTimeScale = [](float speed) { AndroidGameRuntime::instance().setSimTimeScale(speed); };
-        bridge.setHudHidden    = [](bool hidden) { visuals::setHudHiddenForExport(hidden); };
-        bridge.queryWorldEntities = []() { return AndroidGameRuntime::instance().queryWorldEntities(); };
-        bridge.isInWorld          = []() { return AndroidGameRuntime::instance().isInWorld(); };
-        bridge.currentGameVersion = []() {
-            auto line = AndroidGameRuntime::instance().currentMajorLine();
-            if (!line.empty()) {
-                return line;
+        mEditorContext   = std::make_unique<state::EditorContext>();
+        mRuntimePort     = std::make_unique<AndroidGameRuntimePort>();
+        mRecordingEngine = std::make_unique<core::recording::RecordingEngine>(*mRuntimePort);
+        mRecordingEngine->setThumbnailCaptureCallback([this]() -> std::vector<uint8_t> {
+            std::size_t const renderTid = mRenderThreadIdHash.load(std::memory_order_acquire);
+            bool const        onRenderThread =
+                renderTid != 0 && std::hash<std::thread::id>{}(std::this_thread::get_id()) == renderTid;
+            std::vector<uint8_t> rgba;
+            int                  w = 0;
+            int                  h = 0;
+            bool                 gotFrame = AndroidEglOverlay::instance().consumeCapturedReplayThumbnailRgba(
+                rgba,
+                w,
+                h,
+                onRenderThread ? 0 : 400
+            );
+            if (!gotFrame && !onRenderThread) {
+                gotFrame = AndroidEglOverlay::instance().captureNextFrameRgba(rgba, w, h, 600, true);
             }
-            return std::string(profiles::activeTargetProfile().mcVersion);
-        };
-        bridge.currentTopScreen = []() { return AndroidGameRuntime::instance().currentTopScreen(); };
-        bridge.captureFrameRgba = [](std::vector<uint8_t>& outRgba, int& outW, int& outH) {
-            return AndroidEglOverlay::instance().captureNextFrameRgba(outRgba, outW, outH, 2000, true);
-        };
-        bridge.currentProtocolVersion = []() { return profiles::activeTargetProfile().mcCode; };
-        bridge.canLaunchReplayWorld   = []() { return AndroidGameRuntime::instance().canLaunchReplayWorld(); };
-        bridge.isInServer             = []() { return AndroidGameRuntime::instance().isInServer(); };
-        bridge.isLeaveGameDone        = []() { return AndroidGameRuntime::instance().isLeaveGameDone(); };
-        bridge.worldsRootPath         = []() { return AndroidGameRuntime::instance().worldsRootPath(); };
-        bridge.launchReplayWorldAsync =
-            [](std::string levelId, std::string levelName, std::function<void(bool, std::string)> onResult) {
-                AndroidGameRuntime::instance().launchReplayWorldAsync(
-                    std::move(levelId),
-                    std::move(levelName),
-                    std::move(onResult)
-                );
-            };
-        bridge.requestLeaveGameAsync = []() { AndroidGameRuntime::instance().requestLeaveGameAsync(); };
-        bridge.deleteWorldAsync      = [](std::string levelId, std::filesystem::path worldsRoot) {
-            AndroidGameRuntime::instance().deleteWorldAsync(std::move(levelId), std::move(worldsRoot));
-        };
-        bridge.zipArchive              = mZipArchive.get();
-        bridge.setPacketRecordCallback = [](std::function<void(uint16_t, std::string)> cb) {
-            AndroidGameRuntime::instance().setPacketRecordCallback(std::move(cb));
-        };
-        bridge.setRecordingPacketsActive = [](bool active) {
-            AndroidGameRuntime::instance().setRecordingPacketsActive(active);
-        };
-        bridge.setReplayIsolation = [](bool active, bool worldJoined, bool suppressServerSubTick) {
-            AndroidGameRuntime::instance().setReplayIsolation(active, worldJoined, suppressServerSubTick);
-        };
-        bridge.isPacketCaptureReady = []() { return AndroidGameRuntime::instance().isPacketCaptureReady(); };
-        bridge.isPacketReplayReady  = []() { return AndroidGameRuntime::instance().isPacketReplayReady(); };
-        bridge.enqueueGameThreadCallback = [](std::function<void()> fn) {
-            AndroidGameRuntime::instance().enqueueGameThreadCallback(std::move(fn));
-        };
-        bridge.injectPacketOnGameThread = [](uint16_t packetId, std::string_view payload) {
-            return AndroidGameRuntime::instance().injectPacketOnGameThread(packetId, payload);
-        };
-        bridge.subChunkRequestCount = []() { return AndroidGameRuntime::instance().subChunkRequestCount(); };
+            if (!gotFrame || w <= 0 || h <= 0) {
+                return {};
+            }
+            std::vector<uint8_t> png;
+            if (!common::encodeRgbaPngToMemory(
+                    static_cast<uint32_t>(w),
+                    static_cast<uint32_t>(h),
+                    rgba.data(),
+                    static_cast<uint32_t>(w) * 4u,
+                    png,
+                    true
+                )) {
+                return {};
+            }
+            return png;
+        });
+        mRecordingEngine->attachPacketObserver();
 
-        mEditorContext  = std::make_unique<state::EditorContext>();
-        mSessionAdapter = std::make_unique<AndroidReplaySessionAdapter>();
-        mSessionAdapter->initialize(std::move(bridge));
-        mEditorController = std::make_unique<state::EditorController>(*mEditorContext, *mSessionAdapter);
+        mReplaySession = std::make_unique<core::replay::PacketReplaySession>(*mRuntimePort);
+        mReplaySession->setWorldPlatformId(2);
+        mReplaySession->setLegacyReplayLoader(&AndroidReplayStore::loadLegacyReplay);
+        mReplaySession->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });
+        mReplaySession->sweepOrphanWorldsIfIdle();
+
+        mEditorController = std::make_unique<state::EditorController>(*mEditorContext, *mReplaySession);
 
         std::error_code packEc;
         bool const      packPresent = std::filesystem::is_regular_file(
@@ -805,39 +769,36 @@ public:
             }
         };
         uiCallbacks.onRecordToggle = [this]() {
-            if (!mSessionAdapter) {
+            if (!mRecordingEngine) {
                 return;
             }
-            if (!mSessionAdapter->isRecording()) {
-                (void)mSessionAdapter->startRecording();
+            if (!mRecordingEngine->isRecording()) {
+                (void)mRecordingEngine->startRecording();
             } else {
-                (void)mSessionAdapter->toggleRecordingPause();
+                (void)mRecordingEngine->togglePause();
             }
         };
         uiCallbacks.onRecordFinish = [this]() {
-            if (mSessionAdapter && mSessionAdapter->isRecording()) {
-                (void)mSessionAdapter->stopRecordingAndSave();
+            if (mRecordingEngine && mRecordingEngine->isRecording()) {
+                (void)mRecordingEngine->stopAndSave();
             }
         };
         uiCallbacks.onRecordCancel = [this]() {
-            if (mSessionAdapter && mSessionAdapter->isRecording()) {
-                (void)mSessionAdapter->discardRecording();
+            if (mRecordingEngine && mRecordingEngine->isRecording()) {
+                (void)mRecordingEngine->discard();
             }
         };
         uiCallbacks.querySnapshot = [this]() -> NativeUiSnapshot {
             NativeUiSnapshot snap{};
             bool const       exportingNow = mExportingActive.load(std::memory_order_acquire);
-            bool const       hideRecordUi = !mSessionAdapter || mSessionAdapter->isActive()
-                                   || mSessionAdapter->isReplayWorldTransitioning() || exportingNow;
-            if (hideRecordUi) {
-                snap.recordState = NativeRecordUiState::Hidden;
-            } else if (!mSessionAdapter->isRecording()) {
-                snap.recordState = NativeRecordUiState::Idle;
-            } else if (mSessionAdapter->isRecordingPaused()) {
-                snap.recordState = NativeRecordUiState::Paused;
-            } else {
-                snap.recordState = NativeRecordUiState::Recording;
-            }
+            bool const       replayOrExportActive = !mReplaySession || !mRecordingEngine
+                                                   || mReplaySession->isActive()
+                                                   || mReplaySession->isReplayWorldTransitioning() || exportingNow;
+            snap.recordState = core::ui::computeRecordUiState(
+                replayOrExportActive,
+                mRecordingEngine ? mRecordingEngine->isRecording() : false,
+                mRecordingEngine ? mRecordingEngine->isPaused() : false
+            );
 
             switch (screen::recordingIndicatorPosition()) {
             case configuration::RecordingIndicatorPosition::Hidden:
@@ -852,11 +813,11 @@ public:
                 break;
             }
 
-            snap.recordedTicks = mSessionAdapter ? mSessionAdapter->recordedTicks() : 0;
+            snap.recordedTicks = mRecordingEngine ? mRecordingEngine->recordedTicks() : 0;
             snap.statusText    = (snap.recordState == NativeRecordUiState::Paused)
                                    ? localizedHudLabel("playback.recordControls.paused", "Paused")
                                    : localizedHudLabel("playback.recordControls.recording", "Recording");
-            snap.timeText      = formatRecordedDuration(snap.recordedTicks);
+            snap.timeText         = core::ui::formatRecordedDuration(snap.recordedTicks);
             snap.wholeHudHidden   = exportingNow || visuals::isWholeHudHiddenNow();
             snap.chatHidden       = visuals::isHudElementHiddenNow(visuals::HudElement::Chat);
             snap.bossBarHidden    = visuals::isHudElementHiddenNow(visuals::HudElement::BossBar);
@@ -868,8 +829,8 @@ public:
         AndroidGameRuntime::instance().setNativeUiCallbacks(std::move(uiCallbacks));
 
         AndroidGameRuntime::instance().setTickCallback([this](int tickDelta, uint32_t packetsDelta) {
-            if (mSessionAdapter) {
-                mSessionAdapter->onGameTick(tickDelta, packetsDelta);
+            if (mRecordingEngine) {
+                mRecordingEngine->onGameTick(tickDelta, packetsDelta);
             }
         });
 
@@ -921,8 +882,11 @@ public:
         AndroidGameRuntime::instance().setNativeUiCallbacks({});
         AndroidGameRuntime::instance().setRecordingPacketsActive(false);
         AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
-        if (mSessionAdapter) {
-            mSessionAdapter->requestStop();
+        if (mReplaySession) {
+            mReplaySession->requestStop();
+        }
+        if (mRecordingEngine) {
+            mRecordingEngine->detachPacketObserver();
         }
         if (mEditorController) {
             mEditorController->reset();
@@ -935,13 +899,17 @@ public:
         AndroidGameRuntime::instance().shutdown();
         AndroidGameRuntime::instance().waitForActiveDetours(1000);
 
-        // Destroy controller before session adapter so CameraTimelineRegistry never holds a dangling session ref.
+        // Destroy controller before replay session and runtime port so CameraTimelineRegistry never holds a dangling session ref.
         mEditorController.reset();
         if (mEditorContext) {
             mEditorContext->reset();
             mEditorContext.reset();
         }
-        mSessionAdapter.reset();
+        mReplaySession.reset();
+        mRecordingEngine.reset();
+        mRuntimePort.reset();
+        mRenderThreadIdHash.store(0, std::memory_order_release);
+        mThumbnailRequestedForRecording = false;
 
         if (mHost) {
             (void)mHost->saveConfig();
@@ -962,24 +930,46 @@ public:
 
 private:
     void onRenderFrame(int surfaceW, int surfaceH, float dpiScale) {
+        mRenderThreadIdHash.store(
+            std::hash<std::thread::id>{}(std::this_thread::get_id()),
+            std::memory_order_release
+        );
+
         auto const  now = std::chrono::steady_clock::now();
         float const dt  = std::clamp(std::chrono::duration<float>(now - mLastRenderFrame).count(), 0.0f, 0.25f);
         mLastRenderFrame = now;
 
-        if (!mSessionAdapter || !mEditorController || !mEditorContext) {
+        if (!mRuntimePort || !mRecordingEngine || !mReplaySession || !mEditorController || !mEditorContext) {
             return;
         }
 
-        mSessionAdapter->tickFrame(dt);
+        mReplaySession->tickFrame(dt);
+        bool const replaySuppressesCapture =
+            mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning();
+        mRecordingEngine->syncPassiveCapture(
+            mRuntimePort->isInWorld() || mRuntimePort->isInServer(),
+            replaySuppressesCapture
+        );
+
+        bool const recordingNow = mRecordingEngine->isRecording();
+        if (!recordingNow) {
+            mThumbnailRequestedForRecording = false;
+        } else if (
+            !mThumbnailRequestedForRecording && !mRecordingEngine->isPaused()
+            && mRecordingEngine->recordedTicks() >= 10
+        ) {
+            AndroidEglOverlay::instance().requestReplayThumbnailCapture();
+            mThumbnailRequestedForRecording = true;
+        }
 
         bool const hudVisible =
-            !mSessionAdapter->isReplayWorldTransitioning() && mSessionAdapter->isReplayWorldReady();
+            !mReplaySession->isReplayWorldTransitioning() && mReplaySession->isReplayWorldReady();
         mEditorController->tick(hudVisible);
 
         auto const state = mEditorContext->snapshot();
         setHudContextActiveFromState(state);
 
-        bool const transitioning = mSessionAdapter->isReplayWorldTransitioning();
+        bool const transitioning = mReplaySession->isReplayWorldTransitioning();
         bool const exportingNow  = exporting::isExportActive(state.exportStatus.state);
         mExportingActive.store(exportingNow, std::memory_order_release);
         bool const cameraNow     = (!transitioning && state.editorVisible) || exportingNow;
@@ -996,7 +986,7 @@ private:
 
         auto&      editorUi         = editor::ui::ReplayEditor::getInstance();
         bool const editorFullscreen = editorOpen && editorUi.isViewportMaximized();
-        mSessionAdapter->setFullscreenNativeControl(editorFullscreen);
+        mReplaySession->setFullscreenNativeControl(editorFullscreen);
 
         bool const hideNativeHud = (editorOpen && !editorFullscreen) || exportingNow;
         AndroidGameRuntime::instance().setForceHideHud(hideNativeHud);
@@ -1009,7 +999,7 @@ private:
         if (transitioning) {
             AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
             AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
-            drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, mSessionAdapter->replayWorldStatusBanner());
+            drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, mReplaySession->replayWorldStatusBanner());
         } else if (browserOpen) {
             AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
             AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1056,11 +1046,12 @@ private:
                     surfaceW,
                     surfaceH,
                     dpiScale,
-                    mSessionAdapter->isRecording(),
-                    mSessionAdapter->recordedTicks(),
+                    mRecordingEngine->isRecording(),
+                    mRecordingEngine->recordedTicks(),
                     AndroidGameRuntime::instance().isInWorld(),
                     mStudioPill,
-                    *mSessionAdapter,
+                    *mRecordingEngine,
+                    *mReplaySession,
                     *mEditorController
                 );
             } else {
@@ -1071,19 +1062,23 @@ private:
         screen::drawRecordDialogs();
     }
 
-    std::string                                  mModId;
-    std::filesystem::path                        mModDir;
-    std::unique_ptr<AndroidPlatformHost>         mHost;
-    std::unique_ptr<common::LibzipArchive>           mZipArchive;
-    std::unique_ptr<state::EditorContext>        mEditorContext;
-    std::unique_ptr<AndroidReplaySessionAdapter> mSessionAdapter;
-    std::unique_ptr<state::EditorController>     mEditorController;
+    std::string                                        mModId;
+    std::filesystem::path                              mModDir;
+    std::unique_ptr<AndroidPlatformHost>               mHost;
+    std::unique_ptr<common::LibzipArchive>             mZipArchive;
+    std::unique_ptr<state::EditorContext>              mEditorContext;
+    std::unique_ptr<AndroidGameRuntimePort>            mRuntimePort;
+    std::unique_ptr<core::recording::RecordingEngine>  mRecordingEngine;
+    std::unique_ptr<core::replay::PacketReplaySession> mReplaySession;
+    std::unique_ptr<state::EditorController>           mEditorController;
+    std::atomic<std::size_t>                           mRenderThreadIdHash{0};
     std::atomic<bool>                            mEnabled{false};
     std::atomic<bool>                            mStudioPillEnabled{true};
     std::atomic<bool>                            mNativeUiPackPresent{false};
     std::atomic<bool>                            mExportingActive{false};
     PillLayoutState                              mStudioPill{};
     std::atomic<bool>                            mHadCameraActive{false};
+    bool                                         mThumbnailRequestedForRecording{false};
     std::chrono::steady_clock::time_point        mLastRenderFrame{};
 };
 

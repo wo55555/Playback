@@ -315,7 +315,7 @@ bool PlaybackArchiveWriter::finishAndSave(
     std::string const metaJson = meta.toJson();
     entries.push_back(ports::ZipWriteEntry{"metadata.json", toByteVector(metaJson)});
     if (!mThumbnailPng.empty()) {
-        entries.push_back(ports::ZipWriteEntry{"thumbnail.png", mThumbnailPng});
+        entries.push_back(ports::ZipWriteEntry{"icon.png", mThumbnailPng});
     }
 
     std::string writeError;

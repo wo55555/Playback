@@ -310,7 +310,7 @@ void testPassiveWorldCacheAndRecordingEngine() {
     UNIFIED_CHECK(reader.meta().gameVersion == "1.26.66.1");
     UNIFIED_CHECK(reader.meta().protocolVersion == 944u);
 
-    auto const thumbOpt = playback::ports::zipArchive().readEntry(savedPath, "thumbnail.png", 1024u * 1024u, &err);
+    auto const thumbOpt = playback::ports::zipArchive().readEntry(savedPath, "icon.png", 1024u * 1024u, &err);
     UNIFIED_CHECK(thumbOpt.has_value());
     if (thumbOpt) {
         std::vector<uint8_t> const thumbBytes(thumbOpt->begin(), thumbOpt->end());

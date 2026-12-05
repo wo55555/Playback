@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/ui/RecordingHudModel.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/state/EditorState.h"
 
@@ -55,22 +56,9 @@ struct AndroidRuntimeStatus {
     double      anchorResolveMs{0.0};
 };
 
-enum class NativeRecordUiState : uint8_t { Hidden, Idle, Recording, Paused };
-enum class NativeIndicatorPos : uint8_t { Hidden, TopRight, TopLeft };
-
-struct NativeUiSnapshot {
-    NativeRecordUiState recordState{NativeRecordUiState::Hidden};
-    NativeIndicatorPos  indicatorPos{NativeIndicatorPos::TopRight};
-    int                 recordedTicks{0};
-    std::string         statusText;
-    std::string         timeText;
-    bool                wholeHudHidden{false};
-    bool                chatHidden{false};
-    bool                bossBarHidden{false};
-    bool                titleHidden{false};
-    bool                scoreboardHidden{false};
-    bool                actionBarHidden{false};
-};
+using NativeRecordUiState = core::ui::RecordUiState;
+using NativeIndicatorPos  = core::ui::RecordingIndicatorPosition;
+using NativeUiSnapshot    = core::ui::RecordingHudSnapshot;
 
 struct NativeUiCallbacks {
     std::function<void()>             onOpenReplays;

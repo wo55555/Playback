@@ -1,0 +1,51 @@
+#pragma once
+
+#include "playback/ports/IGameRuntime.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace playback::platform::android {
+
+// Adapts AndroidGameRuntime to the platform-independent ports::IGameRuntime interface.
+class AndroidGameRuntimePort final : public ports::IGameRuntime {
+public:
+    AndroidGameRuntimePort()           = default;
+    ~AndroidGameRuntimePort() override = default;
+
+    [[nodiscard]] ports::RuntimeCapabilities capabilities() const noexcept override;
+
+    [[nodiscard]] bool                                    isInWorld() const noexcept override;
+    [[nodiscard]] bool                                    isInServer() const noexcept override;
+    [[nodiscard]] bool                                    isLeaveWorldDone() const noexcept override;
+    [[nodiscard]] std::filesystem::path                   worldsRootPath() const override;
+    [[nodiscard]] ports::LivePose                         readLivePose() const override;
+    [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override;
+
+    void applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) override;
+    void clearCameraOverride() override;
+    void setThirdPerson(bool thirdPerson) override;
+    void setSimulationPaused(bool paused) override;
+    void setSimulationTimeScale(float speed) override;
+    void setHudHidden(bool hidden) override;
+
+    void launchWorldAsync(
+        std::string         levelId,
+        std::string         levelName,
+        LaunchWorldCallback onResult
+    ) override;
+    void requestLeaveWorldAsync() override;
+    void deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot) override;
+
+    void                   setInboundPacketObserver(InboundPacketObserver observer) override;
+    void                   setPacketCaptureEnabled(bool active) override;
+    void                   setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick) override;
+    void                   enqueueGameThread(GameThreadTask task) override;
+    [[nodiscard]] bool     injectPacketOnGameThread(uint16_t packetId, std::string_view payload) override;
+    [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override;
+};
+
+} // namespace playback::platform::android
