@@ -101,7 +101,7 @@ private:
     std::atomic<int>      mSurfaceWidth{0};
     std::atomic<int>      mSurfaceHeight{0};
     std::atomic<int>      mActiveDetourDepth{0};
-    std::atomic<void*>    mOrigEglSwapBuffers{nullptr};
+    void*                 mOrigEglSwapBuffers{nullptr};
 
     struct HookOwner;
     std::unique_ptr<HookOwner> mHookOwner;

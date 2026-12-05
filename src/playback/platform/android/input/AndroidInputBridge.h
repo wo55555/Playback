@@ -113,7 +113,7 @@ private:
     std::atomic<uint64_t> mTouchEventCount{0};
     std::atomic<uint64_t> mKeyEventCount{0};
     std::atomic<int>      mActiveDetourDepth{0};
-    std::atomic<void*>    mOrigMotionEventFromJava{nullptr};
+    void*                 mOrigMotionEventFromJava{nullptr};
 
     struct HookOwner;
     std::unique_ptr<HookOwner> mHookOwner;

@@ -56,6 +56,22 @@ constexpr unsigned kMaxThumbnailsPerFrame   = 2;
 
 using EglSwapBuffersFn = unsigned int (*)(void*, void*);
 
+inline void* loadOrigPtr(void* const& slot) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+#else
+    return slot;
+#endif
+}
+
+inline void clearOrigPtr(void*& slot) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    __atomic_store_n(&slot, nullptr, __ATOMIC_RELEASE);
+#else
+    slot = nullptr;
+#endif
+}
+
 #if defined(__ANDROID__)
 void* resolveSymbol(char const* name, std::initializer_list<char const*> fallbackLibs) {
     if (void* sym = ::dlsym(RTLD_DEFAULT, name)) {
@@ -307,20 +323,21 @@ bool AndroidEglOverlay::installHook() {
         return false;
     }
 
-    pl::memory::FuncPtr    orig = nullptr;
+    clearOrigPtr(mOrigEglSwapBuffers);
     pl::memory::HookHandle handle(
         sym,
         reinterpret_cast<pl::memory::FuncPtr>(&eglSwapBuffersDetour),
-        &orig,
-        pl::memory::HookPriority::Normal
+        &mOrigEglSwapBuffers,
+        pl::memory::HookPriority::Highest
     );
-    if (!handle.installed() || orig == nullptr) {
+    if (!handle.installed() || loadOrigPtr(mOrigEglSwapBuffers) == nullptr) {
+        handle.reset();
+        clearOrigPtr(mOrigEglSwapBuffers);
         ports::logError("AndroidEglOverlay: failed to hook eglSwapBuffers");
         return false;
     }
 
     core::ui::globalInputModeTracker().reset(ports::InputMode::Touch);
-    mOrigEglSwapBuffers.store(orig, std::memory_order_release);
     mHookOwner->eglHook = std::move(handle);
     mHooked.store(true, std::memory_order_release);
     ports::logInfo("AndroidEglOverlay: hooked eglSwapBuffers at {}", sym);
@@ -350,7 +367,7 @@ void AndroidEglOverlay::uninstallHook() {
     mHookOwner->eglHook.reset();
 #endif
     bool const drained = waitForActiveDetours(2000);
-    mOrigEglSwapBuffers.store(nullptr, std::memory_order_release);
+    clearOrigPtr(mOrigEglSwapBuffers);
     mThumbnailLoader.stop();
     if (drained) {
         shutdownImGui();
@@ -829,7 +846,7 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
 unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
     DetourDepthGuard depthGuard(mActiveDetourDepth);
 
-    auto orig = reinterpret_cast<EglSwapBuffersFn>(mOrigEglSwapBuffers.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<EglSwapBuffersFn>(loadOrigPtr(mOrigEglSwapBuffers));
     if (!mHooked.load(std::memory_order_acquire) || mPaused.load(std::memory_order_acquire)) {
         return orig ? orig(dpy, surface) : 0u;
     }

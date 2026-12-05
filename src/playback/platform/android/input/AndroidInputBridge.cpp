@@ -94,6 +94,22 @@ constexpr int kKeyCodeVolumeMute = 164;
     );
 }
 
+inline void* loadOrigPtr(void* const& slot) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+#else
+    return slot;
+#endif
+}
+
+inline void clearOrigPtr(void*& slot) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    __atomic_store_n(&slot, nullptr, __ATOMIC_RELEASE);
+#else
+    slot = nullptr;
+#endif
+}
+
 [[nodiscard]] bool isSystemHardwareKey(int keyCode) noexcept {
     return keyCode == kKeyCodeVolumeUp || keyCode == kKeyCodeVolumeDown || keyCode == kKeyCodePower
         || keyCode == kKeyCodeVolumeMute;
@@ -275,18 +291,19 @@ void AndroidInputBridge::install() {
 
     if (mHookOwner && !mHookOwner->motionEventHook.installed()) {
         if (void* sym = resolveSymbol("GameActivityMotionEvent_fromJava", {"libminecraftpe.so"})) {
-            pl::memory::FuncPtr    orig = nullptr;
+            clearOrigPtr(mOrigMotionEventFromJava);
             pl::memory::HookHandle handle(
                 sym,
                 reinterpret_cast<pl::memory::FuncPtr>(&gameActivityMotionEventFromJavaDetour),
-                &orig,
+                &mOrigMotionEventFromJava,
                 pl::memory::HookPriority::Normal
             );
-            if (handle.installed() && orig != nullptr) {
-                mOrigMotionEventFromJava.store(orig, std::memory_order_release);
+            if (handle.installed() && loadOrigPtr(mOrigMotionEventFromJava) != nullptr) {
                 mHookOwner->motionEventHook = std::move(handle);
                 ports::logInfo("AndroidInputBridge: hooked GameActivityMotionEvent_fromJava at {}", sym);
             } else {
+                handle.reset();
+                clearOrigPtr(mOrigMotionEventFromJava);
                 ports::logWarn("AndroidInputBridge: failed to hook GameActivityMotionEvent_fromJava");
             }
         } else {
@@ -307,7 +324,7 @@ void AndroidInputBridge::uninstall() {
         mHookOwner->motionEventHook.reset();
     }
     waitForActiveDetours(2000);
-    mOrigMotionEventFromJava.store(nullptr, std::memory_order_release);
+    clearOrigPtr(mOrigMotionEventFromJava);
 #endif
 
     mHasMousePos.store(false, std::memory_order_release);
@@ -624,7 +641,7 @@ bool AndroidInputBridge::onGameActivityMotionEventFromJava(
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     DetourDepthGuard depthGuard(mActiveDetourDepth);
     auto orig = reinterpret_cast<GameActivityMotionEventFromJavaFn>(
-        mOrigMotionEventFromJava.load(std::memory_order_acquire)
+        loadOrigPtr(mOrigMotionEventFromJava)
     );
     if (mInstalled.load(std::memory_order_acquire) && env != nullptr && motionEvent != nullptr) {
         inspectJavaMouseMotionEvent(env, motionEvent);

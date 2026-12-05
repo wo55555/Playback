@@ -75,6 +75,22 @@ constexpr float  kMaxSimTimeScale           = 8.0f;
 constexpr float  kMinPitchDegrees           = -89.9f;
 constexpr float  kMaxPitchDegrees           = 89.9f;
 
+inline void* loadOrigPtr(void* const& slot) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+#else
+    return slot;
+#endif
+}
+
+inline void clearOrigPtr(void*& slot) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    __atomic_store_n(&slot, nullptr, __ATOMIC_RELEASE);
+#else
+    slot = nullptr;
+#endif
+}
+
 struct Vec2Data {
     float x{0.0f};
     float y{0.0f};
@@ -666,18 +682,19 @@ bool AndroidGameRuntime::initialize() {
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (isCodePtrInImage(mDetourAnchors.ciUpdateVa, mDetourAnchors)) {
-        pl::memory::FuncPtr    orig = nullptr;
+        clearOrigPtr(mOrigUpdate);
         pl::memory::HookHandle handle(
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.ciUpdateVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&clientInstanceUpdateDetour),
-            &orig,
+            &mOrigUpdate,
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            mOrigUpdate.store(orig, std::memory_order_release);
+        if (handle.installed() && loadOrigPtr(mOrigUpdate) != nullptr) {
             mHookOwner->updateHook = std::move(handle);
             mUpdateHooked.store(true, std::memory_order_release);
         } else {
+            handle.reset();
+            clearOrigPtr(mOrigUpdate);
             ports::logWarn("AndroidGameRuntime: failed to hook ClientInstance::update");
         }
     } else {
@@ -685,18 +702,19 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.levelTickVa, mDetourAnchors)) {
-        pl::memory::FuncPtr    orig = nullptr;
+        clearOrigPtr(mOrigLevelTick);
         pl::memory::HookHandle handle(
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.levelTickVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&levelTickDetour),
-            &orig,
+            &mOrigLevelTick,
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            mOrigLevelTick.store(orig, std::memory_order_release);
+        if (handle.installed() && loadOrigPtr(mOrigLevelTick) != nullptr) {
             mHookOwner->levelTickHook = std::move(handle);
             mLevelTickHooked.store(true, std::memory_order_release);
         } else {
+            handle.reset();
+            clearOrigPtr(mOrigLevelTick);
             ports::logWarn("AndroidGameRuntime: failed to hook Level::tick");
         }
     } else {
@@ -704,18 +722,19 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.loopbackSendVa, mDetourAnchors)) {
-        pl::memory::FuncPtr    orig = nullptr;
+        clearOrigPtr(mOrigLoopbackSend);
         pl::memory::HookHandle handle(
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.loopbackSendVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&loopbackSendDetour),
-            &orig,
+            &mOrigLoopbackSend,
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            mOrigLoopbackSend.store(orig, std::memory_order_release);
+        if (handle.installed() && loadOrigPtr(mOrigLoopbackSend) != nullptr) {
             mHookOwner->packetHook = std::move(handle);
             mPacketHooked.store(true, std::memory_order_release);
         } else {
+            handle.reset();
+            clearOrigPtr(mOrigLoopbackSend);
             ports::logWarn("AndroidGameRuntime: failed to hook LoopbackPacketSender::send");
         }
     } else {
@@ -723,18 +742,19 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.mscTickVa, mDetourAnchors) && mDetourAnchors.mscScreenModelOff >= 0) {
-        pl::memory::FuncPtr    orig = nullptr;
+        clearOrigPtr(mOrigMscTick);
         pl::memory::HookHandle handle(
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mscTickVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&minecraftScreenControllerTickDetour),
-            &orig,
+            &mOrigMscTick,
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            mOrigMscTick.store(orig, std::memory_order_release);
+        if (handle.installed() && loadOrigPtr(mOrigMscTick) != nullptr) {
             mHookOwner->mscTickHook = std::move(handle);
             mMscTickHooked.store(true, std::memory_order_release);
         } else {
+            handle.reset();
+            clearOrigPtr(mOrigMscTick);
             ports::logWarn("AndroidGameRuntime: failed to hook MinecraftScreenController::tick");
         }
     } else {
@@ -742,18 +762,19 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.serverLevelSubTickVa, mDetourAnchors)) {
-        pl::memory::FuncPtr    orig = nullptr;
+        clearOrigPtr(mOrigServerLevelSubTick);
         pl::memory::HookHandle handle(
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.serverLevelSubTickVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&serverLevelSubTickDetour),
-            &orig,
+            &mOrigServerLevelSubTick,
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            mOrigServerLevelSubTick.store(orig, std::memory_order_release);
+        if (handle.installed() && loadOrigPtr(mOrigServerLevelSubTick) != nullptr) {
             mHookOwner->serverSubTickHook = std::move(handle);
             mServerSubTickHooked.store(true, std::memory_order_release);
         } else {
+            handle.reset();
+            clearOrigPtr(mOrigServerLevelSubTick);
             ports::logWarn("AndroidGameRuntime: failed to hook ServerLevel::_subTick");
         }
     } else {
@@ -762,18 +783,19 @@ bool AndroidGameRuntime::initialize() {
 
     if (isCodePtrInImage(mDetourAnchors.mcPacketsCreatePacketVa, mDetourAnchors)
         && mDetourAnchors.packetHandlerOff >= 0 && mDetourAnchors.dispatcherHandleSlot == 2) {
-        pl::memory::FuncPtr    orig = nullptr;
+        clearOrigPtr(mOrigCreatePacket);
         pl::memory::HookHandle handle(
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mcPacketsCreatePacketVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&createPacketDetour),
-            &orig,
+            &mOrigCreatePacket,
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            mOrigCreatePacket.store(orig, std::memory_order_release);
+        if (handle.installed() && loadOrigPtr(mOrigCreatePacket) != nullptr) {
             mHookOwner->createPacketHook = std::move(handle);
             mCreatePacketHooked.store(true, std::memory_order_release);
         } else {
+            handle.reset();
+            clearOrigPtr(mOrigCreatePacket);
             ports::logWarn("AndroidGameRuntime: failed to hook MinecraftPackets::createPacket");
         }
     } else {
@@ -781,18 +803,19 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.optionsGetHideHudVa, mDetourAnchors)) {
-        pl::memory::FuncPtr    orig = nullptr;
+        clearOrigPtr(mOrigOptionsGetHideHud);
         pl::memory::HookHandle handle(
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.optionsGetHideHudVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&optionsGetHideHudDetour),
-            &orig,
+            &mOrigOptionsGetHideHud,
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            mOrigOptionsGetHideHud.store(orig, std::memory_order_release);
+        if (handle.installed() && loadOrigPtr(mOrigOptionsGetHideHud) != nullptr) {
             mHookOwner->optionsGetHideHudHook = std::move(handle);
             mOptionsGetHideHudHooked.store(true, std::memory_order_release);
         } else {
+            handle.reset();
+            clearOrigPtr(mOrigOptionsGetHideHud);
             ports::logWarn("AndroidGameRuntime: failed to hook OptionRegistry::getHideHud");
         }
     } else {
@@ -800,18 +823,19 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.scHandleEventVa, mDetourAnchors)) {
-        pl::memory::FuncPtr    orig = nullptr;
+        clearOrigPtr(mOrigScHandleEvent);
         pl::memory::HookHandle handle(
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.scHandleEventVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&screenControllerHandleEventDetour),
-            &orig,
+            &mOrigScHandleEvent,
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            mOrigScHandleEvent.store(orig, std::memory_order_release);
+        if (handle.installed() && loadOrigPtr(mOrigScHandleEvent) != nullptr) {
             mHookOwner->scHandleEventHook = std::move(handle);
             mScHandleEventHooked.store(true, std::memory_order_release);
         } else {
+            handle.reset();
+            clearOrigPtr(mOrigScHandleEvent);
             ports::logWarn("AndroidGameRuntime: failed to hook ScreenController::handleEvent");
         }
     } else {
@@ -819,18 +843,19 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.scBind4Va, mDetourAnchors)) {
-        pl::memory::FuncPtr    orig = nullptr;
+        clearOrigPtr(mOrigScBind4);
         pl::memory::HookHandle handle(
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.scBind4Va)),
             reinterpret_cast<pl::memory::FuncPtr>(&screenControllerBind4Detour),
-            &orig,
+            &mOrigScBind4,
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            mOrigScBind4.store(orig, std::memory_order_release);
+        if (handle.installed() && loadOrigPtr(mOrigScBind4) != nullptr) {
             mHookOwner->scBind4Hook = std::move(handle);
             mScBindHooked.store(true, std::memory_order_release);
         } else {
+            handle.reset();
+            clearOrigPtr(mOrigScBind4);
             ports::logWarn("AndroidGameRuntime: failed to hook ScreenController::bind");
         }
     } else {
@@ -838,18 +863,19 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.hscTickVa, mDetourAnchors)) {
-        pl::memory::FuncPtr    orig = nullptr;
+        clearOrigPtr(mOrigHscTick);
         pl::memory::HookHandle handle(
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.hscTickVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&hudScreenControllerTickDetour),
-            &orig,
+            &mOrigHscTick,
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            mOrigHscTick.store(orig, std::memory_order_release);
+        if (handle.installed() && loadOrigPtr(mOrigHscTick) != nullptr) {
             mHookOwner->hscTickHook = std::move(handle);
             mHscTickHooked.store(true, std::memory_order_release);
         } else {
+            handle.reset();
+            clearOrigPtr(mOrigHscTick);
             ports::logWarn("AndroidGameRuntime: failed to hook HudScreenController::tick");
         }
     } else {
@@ -955,16 +981,16 @@ void AndroidGameRuntime::shutdown() {
     {
         std::lock_guard lock(mLifecycleMutex);
         if (mStopping.load(std::memory_order_acquire)) {
-            mOrigUpdate.store(nullptr, std::memory_order_release);
-            mOrigLevelTick.store(nullptr, std::memory_order_release);
-            mOrigServerLevelSubTick.store(nullptr, std::memory_order_release);
-            mOrigLoopbackSend.store(nullptr, std::memory_order_release);
-            mOrigMscTick.store(nullptr, std::memory_order_release);
-            mOrigCreatePacket.store(nullptr, std::memory_order_release);
-            mOrigOptionsGetHideHud.store(nullptr, std::memory_order_release);
-            mOrigScHandleEvent.store(nullptr, std::memory_order_release);
-            mOrigScBind4.store(nullptr, std::memory_order_release);
-            mOrigHscTick.store(nullptr, std::memory_order_release);
+            clearOrigPtr(mOrigUpdate);
+            clearOrigPtr(mOrigLevelTick);
+            clearOrigPtr(mOrigServerLevelSubTick);
+            clearOrigPtr(mOrigLoopbackSend);
+            clearOrigPtr(mOrigMscTick);
+            clearOrigPtr(mOrigCreatePacket);
+            clearOrigPtr(mOrigOptionsGetHideHud);
+            clearOrigPtr(mOrigScHandleEvent);
+            clearOrigPtr(mOrigScBind4);
+            clearOrigPtr(mOrigHscTick);
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
             mGameThreadId.store(std::thread::id{}, std::memory_order_release);
@@ -1121,7 +1147,7 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         return false;
     }
 
-    auto origCreatePacket = reinterpret_cast<CreatePacketFn>(mOrigCreatePacket.load(std::memory_order_acquire));
+    auto origCreatePacket = reinterpret_cast<CreatePacketFn>(loadOrigPtr(mOrigCreatePacket));
     if (!origCreatePacket) {
         return false;
     }
@@ -1901,7 +1927,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         applyCameraOverrideOnGameThread(ci, anchors, true);
     }
 
-    auto orig = reinterpret_cast<CiUpdateFn>(mOrigUpdate.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<CiUpdateFn>(loadOrigPtr(mOrigUpdate));
     bool ret  = orig ? orig(ci, a, b) : false;
 
     if (mStopping.load(std::memory_order_acquire) || !isSanePtr(ci)) {
@@ -1995,7 +2021,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
 void AndroidGameRuntime::onLevelTick(void* level) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
-    auto orig = reinterpret_cast<LevelTickFn>(mOrigLevelTick.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<LevelTickFn>(loadOrigPtr(mOrigLevelTick));
     if (orig) {
         orig(level);
     }
@@ -2026,7 +2052,7 @@ void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
         return;
     }
 
-    auto orig = reinterpret_cast<ServerLevelSubTickFn>(mOrigServerLevelSubTick.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<ServerLevelSubTickFn>(loadOrigPtr(mOrigServerLevelSubTick));
     if (orig) {
         orig(serverLevel);
     }
@@ -2063,7 +2089,7 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
         }
     }
 
-    auto orig = reinterpret_cast<LoopbackSendFn>(mOrigLoopbackSend.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<LoopbackSendFn>(loadOrigPtr(mOrigLoopbackSend));
     if (orig) {
         orig(sender, packet);
     }
@@ -2082,7 +2108,7 @@ uint32_t AndroidGameRuntime::onMinecraftScreenControllerTick(void* controller) {
         }
     }
 
-    auto orig = reinterpret_cast<MscTickFn>(mOrigMscTick.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<MscTickFn>(loadOrigPtr(mOrigMscTick));
     return orig ? orig(controller) : 0u;
 }
 
@@ -2092,7 +2118,7 @@ bool AndroidGameRuntime::onOptionsGetHideHud(void* self) {
     if (mForceHideHud.load(std::memory_order_acquire) && !mStopping.load(std::memory_order_acquire)) {
         return true;
     }
-    auto orig = reinterpret_cast<OptionsGetBoolFn>(mOrigOptionsGetHideHud.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<OptionsGetBoolFn>(loadOrigPtr(mOrigOptionsGetHideHud));
     return orig ? orig(self) : false;
 }
 
@@ -2111,7 +2137,7 @@ void AndroidGameRuntime::leavePauseScreen(void* ctrl) noexcept {
 
 uint32_t AndroidGameRuntime::onScreenControllerHandleEvent(void* ctrl, void* screenEvent) {
     DetourDepthGuard depthGuard(mActiveDetours);
-    auto             orig = reinterpret_cast<ScHandleEventFn>(mOrigScHandleEvent.load(std::memory_order_acquire));
+    auto             orig = reinterpret_cast<ScHandleEventFn>(loadOrigPtr(mOrigScHandleEvent));
 
     if (!mStopping.load(std::memory_order_acquire) && isSanePtr(ctrl) && isSanePtr(screenEvent)) {
         uint32_t const evType    = readField<uint32_t>(screenEvent, 0);
@@ -2191,7 +2217,7 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     void*       bag
 ) {
     DetourDepthGuard depthGuard(mActiveDetours);
-    auto             orig = reinterpret_cast<ScBind4Fn>(mOrigScBind4.load(std::memory_order_acquire));
+    auto             orig = reinterpret_cast<ScBind4Fn>(loadOrigPtr(mOrigScBind4));
 
     enum class BindingTarget : uint8_t { None, PauseBool, HudBool, HudString };
     BindingTarget targetKind = BindingTarget::None;
@@ -2338,7 +2364,7 @@ bool AndroidGameRuntime::onScreenControllerBind4(
 
 uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
     DetourDepthGuard depthGuard(mActiveDetours);
-    auto             orig  = reinterpret_cast<MscTickFn>(mOrigHscTick.load(std::memory_order_acquire));
+    auto             orig  = reinterpret_cast<MscTickFn>(loadOrigPtr(mOrigHscTick));
     uint32_t         dirty = orig ? orig(ctrl) : 0u;
 
     if (!mStopping.load(std::memory_order_acquire)) {
@@ -2422,7 +2448,7 @@ void AndroidGameRuntime::clearCapturedNetworkState() {
 AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::onCreatePacket(int packetId) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
-    auto orig = reinterpret_cast<CreatePacketFn>(mOrigCreatePacket.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<CreatePacketFn>(loadOrigPtr(mOrigCreatePacket));
     if (!orig) {
         return {};
     }
