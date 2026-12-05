@@ -277,7 +277,7 @@ constexpr int32_t          kFirstCustomDimensionId    = 1000;
 }
 
 struct DimensionIdTypeHash {
-    size_t operator()(DimensionIdType const& id) const noexcept { return std::hash<uint16_t>{}(id.mValue); }
+    size_t operator()(DimensionIdType const& id) const noexcept { return id.mValue; }
 };
 
 struct DimensionBidirectionalMapLayout {
@@ -297,11 +297,11 @@ struct DimensionBidirectionalMapLayout {
 };
 
 struct DimensionNameIdStoreLayout {
-    DimensionIdType                                  mFirstCustomId;
-    DimensionIdType                                  mMaxId;
-    DimensionIdType                                  mNextCustomId;
-    DimensionBidirectionalMapLayout                  mNameIdMap;
-    std::unordered_map<std::string, DimensionIdType> mUnclaimedNameIdMap;
+    DimensionIdType                 mFirstCustomId;
+    DimensionIdType                 mMaxId;
+    DimensionIdType                 mNextCustomId;
+    DimensionBidirectionalMapLayout mNameIdMap;
+    DimensionBidirectionalMapLayout mUnclaimedNameIdMap;
 };
 
 #pragma clang diagnostic push
@@ -315,6 +315,7 @@ static_assert(offsetof(DimensionNameIdStoreLayout, mUnclaimedNameIdMap) == 136);
 static_assert(
     sizeof(DimensionBidirectionalMapLayout) == sizeof(BidirectionalUnorderedMap<std::string, DimensionIdType>)
 );
+static_assert(sizeof(DimensionNameIdStoreLayout) == 264);
 
 constexpr auto             CenterChunkInjectionBudget = std::chrono::milliseconds(8);
 constexpr auto             OuterChunkInjectionBudget  = std::chrono::milliseconds(4);
