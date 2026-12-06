@@ -63,9 +63,9 @@ struct CardHeaderLook {
 void beginInspector(std::string_view title, std::string_view objectName);
 void beginInspector(std::string_view title, std::string_view subtitle, InspectorHeaderOptions const& options);
 [[nodiscard]] float inspectorHeaderIconSlotWidth(int buttonCount);
-// Draws the shared card header row (metrics::cardHeader() high): background, collapse arrow, bold title, dim badge.
+// Draws the shared section header row (metrics::cardHeader() high): hover tint, collapse chevron, bold title, dim badge.
 void drawCardHeader(ImDrawList* drawList, ImVec2 cardMin, float cardMaxX, CardHeaderLook const& look);
-// Begins a bordered dark card container; pair with endCard() only when this returns true.
+// Begins a clean de-boxed inspector section; pair with endCard() only when this returns true.
 bool beginCard(char const* id, char const* title, CardOptions const& options = {});
 void endCard();
 bool beginSection(char const* label, bool defaultOpen = true);
@@ -89,9 +89,43 @@ bool actionButton(
 // Returns 0 if the first button was clicked, 1 if the second was clicked, or -1 otherwise.
 int actionButtonPair(ActionButtonSpec const& first, ActionButtonSpec const& second);
 bool choiceChip(char const* label, bool active, float width = -1.0f, ImU32 accent = theme::kAccent);
+// Recessed pill trough with raised concentric active segment; returns newly selected index or -1 if unchanged.
+int segmentedControl(
+    char const*        id,
+    char const* const* labels,
+    int                count,
+    int                activeIndex,
+    float              width = -1.0f
+);
 // A label with a switch at the right end of the row, `height` high (the frame height when 0). A disabled switch keeps
 // its look at 40% opacity. Returns true when clicked; the caller flips the value.
 bool switchRow(char const* id, std::string_view label, bool value, bool enabled = true, float height = 0.0f);
+
+// Cohesive 3-axis numeric strip with internal muted axis indicators (X/Y/Z), drag-to-scrub & tap-to-edit.
+bool vec3InputRow(
+    char const* id,
+    char const* label,
+    float       values[3],
+    float       speed           = 0.05f,
+    float       minVal          = 0.0f,
+    float       maxVal          = 0.0f,
+    char const* format          = "%.3f",
+    bool*       activeEditEnded = nullptr
+);
+
+// Cohesive 2-axis numeric strip (e.g. Yaw / Pitch) with internal muted axis tags.
+bool vec2InputRow(
+    char const* id,
+    char const* label,
+    char const* axis0Label,
+    char const* axis1Label,
+    float       values[2],
+    float       speed           = 0.1f,
+    float       minVal          = 0.0f,
+    float       maxVal          = 0.0f,
+    char const* format          = "%.2f",
+    bool*       activeEditEnded = nullptr
+);
 
 // Adaptive numeric slider row: compact 1-line slider for pointer input, or 2-line anti-drift stepper/slider + direct
 // numeric edit pill for touch input. Sets *activeEditEnded when an edit commits (release, stepper, reset, or entry).

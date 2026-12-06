@@ -13,29 +13,67 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <string_view>
 
 namespace playback::editor::ui::property {
 
 namespace {
 
-constexpr ImU32 kSectionColor         = theme::kSection;
-constexpr ImU32 kSectionHoverColor    = theme::kSectionHover;
-constexpr ImU32 kSectionAccentColor   = theme::kAccent;
-constexpr ImU32 kFineDividerColor     = theme::kFineDivider;
+constexpr ImU32 kWhite               = IM_COL32(0xff, 0xff, 0xff, 0xff);
+constexpr ImU32 kRecessedBg          = IM_COL32(0x0f, 0x12, 0x17, 0xff);
+constexpr ImU32 kChipInactiveBg      = IM_COL32(0x1b, 0x20, 0x29, 0xff);
+constexpr ImU32 kSegmentActiveBg     = IM_COL32(0x25, 0x2c, 0x38, 0xff);
+constexpr ImU32 kHeaderHoverTint     = IM_COL32(0xff, 0xff, 0xff, 0x09);
+constexpr ImU32 kSubtleHoverFill     = IM_COL32(0xff, 0xff, 0xff, 0x14);
+constexpr ImU32 kSubtleActiveFill    = IM_COL32(0xff, 0xff, 0xff, 0x20);
+constexpr ImU32 kPrimaryTopHighlight = IM_COL32(0xff, 0xff, 0xff, 0x2c);
+constexpr ImU32 kThumbShadow         = IM_COL32(0x00, 0x00, 0x00, 0x73);
+
+int               sSectionFrame{-1};
+ImDrawList const* sSectionDrawList{nullptr};
+int               sSectionIndex{0};
 
 // Padding follows the font, so the inspector keeps its proportions at every UI scale.
 float uiScale() { return metrics::scale(); }
 
 float availContentWidth() { return std::max(1.0f, ImGui::GetContentRegionAvail().x); }
 
+ImU32 scaleAlpha(ImU32 color, float factor) {
+    int const baseAlpha = static_cast<int>((color >> IM_COL32_A_SHIFT) & 0xffu);
+    int const scaled    = static_cast<int>(std::round(static_cast<float>(baseAlpha) * factor));
+    return theme::withAlpha(color, std::clamp(scaled, 0, 255));
+}
+
+ImU32 applyStyleAlpha(ImU32 color) {
+    float const styleAlpha = ImGui::GetStyle().Alpha;
+    if (styleAlpha >= 0.999f) return color;
+    return scaleAlpha(color, styleAlpha);
+}
+
 ImU32 brightenAccent(ImU32 color) {
-    auto const mix = [](uint32_t channel) { return static_cast<int>(channel + ((255u - channel) * 35u) / 100u); };
+    auto const mix = [](uint32_t channel) { return static_cast<int>(channel + ((255u - channel) * 42u) / 100u); };
     return IM_COL32(
         mix((color >> IM_COL32_R_SHIFT) & 0xffu),
         mix((color >> IM_COL32_G_SHIFT) & 0xffu),
         mix((color >> IM_COL32_B_SHIFT) & 0xffu),
         0xff
     );
+}
+
+std::string_view visibleLabel(char const* label) {
+    if (!label || *label == '\0') return {};
+    std::string_view const sv(label);
+    std::size_t const      sep = sv.find("##");
+    return (sep == std::string_view::npos) ? sv : sv.substr(0, sep);
+}
+
+// Clips a 1px rounded stroke to the top rim so the specular highlight follows the corner curves cleanly.
+void drawTopSpecularHighlight(ImDrawList* dl, ImVec2 minPos, ImVec2 maxPos, float rounding, ImU32 color) {
+    if ((color & IM_COL32_A_MASK) == 0u) return;
+    float const clipBottom = std::min(maxPos.y, minPos.y + std::max(2.0f, rounding * 0.35f));
+    dl->PushClipRect({minPos.x, minPos.y}, {maxPos.x, clipBottom}, true);
+    dl->AddRect({minPos.x + 0.5f, minPos.y + 0.5f}, {maxPos.x - 0.5f, maxPos.y - 0.5f}, color, rounding, 0, 1.0f);
+    dl->PopClipRect();
 }
 
 struct StatusPillLayout {
@@ -51,8 +89,8 @@ StatusPillLayout measureStatusPill(std::string_view text) {
     float const   scale    = uiScale();
     ImFont* const font     = ImGui::GetFont();
     float const   fontSize = std::max(10.0f, std::round(ImGui::GetFontSize() * 0.84f));
-    float const   padX     = 6.0f * scale;
-    float const   padY     = 2.0f * scale;
+    float const   padX     = 7.0f * scale;
+    float const   padY     = 2.5f * scale;
     ImVec2 const  textSize = text.empty()
                                ? ImVec2{0.0f, fontSize}
                                : font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text.data(), text.data() + text.size());
@@ -74,8 +112,8 @@ void drawStatusPill(
     ImVec2 const maxPos   = {minPos.x + width, minPos.y + height};
     float const  rounding = height * 0.5f;
 
-    drawList->AddRectFilled(minPos, maxPos, theme::withAlpha(accentColor, 0x2a), rounding);
-    drawList->AddRect(minPos, maxPos, theme::withAlpha(accentColor, 0x78), rounding, 0, 1.0f);
+    drawList->AddRectFilled(minPos, maxPos, applyStyleAlpha(theme::withAlpha(accentColor, 0x24)), rounding);
+    drawList->AddRect(minPos, maxPos, applyStyleAlpha(theme::withAlpha(accentColor, 0x38)), rounding, 0, 1.0f);
 
     float const textLeft  = minPos.x + layout.padX;
     float const textRight = std::max(textLeft + 1.0f, maxPos.x - layout.padX);
@@ -85,7 +123,7 @@ void drawStatusPill(
         layout.font,
         layout.fontSize,
         {textLeft, textY},
-        brightenAccent(accentColor),
+        applyStyleAlpha(brightenAccent(accentColor)),
         text.data(),
         text.data() + text.size()
     );
@@ -98,23 +136,23 @@ void drawSwitchControl(ImDrawList* drawList, ImVec2 minPos, ImVec2 size, bool va
     ImVec2 const maxPos   = {minPos.x + size.x, minPos.y + size.y};
 
     ImU32 trackFill   = value ? (hovered && !disabled ? theme::kButtonPrimaryHover : theme::kAccent)
-                              : (hovered && !disabled ? theme::kButtonHover : theme::kInputBgActive);
-    ImU32 trackBorder = value ? theme::kButtonPrimaryBorder : theme::kButtonBorder;
-    ImU32 knobColor   = value ? theme::kIconHighlight : theme::kTextDim;
+                              : (hovered && !disabled ? theme::kSurfaceHover : theme::kSurfaceInteractive);
+    ImU32 trackBorder = value ? theme::withAlpha(kWhite, 0x22) : theme::kBorder;
+    ImU32 knobColor   = value ? kWhite : theme::kTextSecondary;
     if (disabled) {
-        trackFill   = theme::withAlpha(trackFill, 0x60);
-        trackBorder = theme::withAlpha(trackBorder, 0x60);
-        knobColor   = theme::withAlpha(knobColor, 0x70);
+        trackFill   = scaleAlpha(trackFill, 0.42f);
+        trackBorder = scaleAlpha(trackBorder, 0.42f);
+        knobColor   = scaleAlpha(knobColor, 0.48f);
     }
 
-    drawList->AddRectFilled(minPos, maxPos, trackFill, rounding);
-    drawList->AddRect(minPos, maxPos, trackBorder, rounding, 0, 1.0f);
+    drawList->AddRectFilled(minPos, maxPos, applyStyleAlpha(trackFill), rounding);
+    drawList->AddRect(minPos, maxPos, applyStyleAlpha(trackBorder), rounding, 0, 1.0f);
 
     float const pad   = 2.0f * scale;
     float const knobR = std::max(2.0f, (size.y - pad * 2.0f) * 0.5f);
     float const knobX = value ? (maxPos.x - pad - knobR) : (minPos.x + pad + knobR);
     float const knobY = minPos.y + size.y * 0.5f;
-    drawList->AddCircleFilled({knobX, knobY}, knobR, knobColor);
+    drawList->AddCircleFilled({knobX, knobY}, knobR, applyStyleAlpha(knobColor), 16);
 }
 
 void drawChevron(ImDrawList* drawList, ImVec2 center, float radius, bool open, ImU32 color, float thickness) {
@@ -140,7 +178,11 @@ struct ButtonPalette {
     ImU32 hover;
     ImU32 active;
     ImU32 border;
+    ImU32 topHighlight;
     ImU32 text;
+    ImU32 textHover;
+    bool  hasBorder;
+    bool  hasTopHighlight;
 };
 
 ButtonPalette paletteFor(ButtonVariant variant) {
@@ -150,8 +192,12 @@ ButtonPalette paletteFor(ButtonVariant variant) {
             theme::kButtonPrimary,
             theme::kButtonPrimaryHover,
             theme::kButtonPrimaryActive,
-            theme::kButtonPrimaryBorder,
-            theme::kIconHighlight,
+            IM_COL32(0, 0, 0, 0),
+            kPrimaryTopHighlight,
+            kWhite,
+            kWhite,
+            false,
+            true,
         };
     case ButtonVariant::Warning:
         return {
@@ -159,7 +205,11 @@ ButtonPalette paletteFor(ButtonVariant variant) {
             theme::kButtonWarningHover,
             theme::kButtonWarningActive,
             theme::kButtonWarningBorder,
+            IM_COL32(0, 0, 0, 0),
             theme::kButtonWarningText,
+            theme::kButtonWarningText,
+            true,
+            false,
         };
     case ButtonVariant::Danger:
         return {
@@ -167,15 +217,23 @@ ButtonPalette paletteFor(ButtonVariant variant) {
             theme::kButtonDangerHover,
             theme::kButtonDangerActive,
             theme::kButtonDangerBorder,
+            IM_COL32(0, 0, 0, 0),
             theme::kButtonDangerText,
+            theme::kButtonDangerText,
+            true,
+            false,
         };
     case ButtonVariant::Subtle:
         return {
-            theme::kButtonSubtle,
-            theme::kButtonSubtleHover,
-            theme::kButtonSubtleActive,
-            theme::kButtonSubtleBorder,
+            IM_COL32(0, 0, 0, 0),
+            kSubtleHoverFill,
+            kSubtleActiveFill,
+            IM_COL32(0, 0, 0, 0),
+            IM_COL32(0, 0, 0, 0),
+            theme::kTextSecondary,
             theme::kText,
+            false,
+            false,
         };
     case ButtonVariant::Secondary:
     default:
@@ -184,42 +242,93 @@ ButtonPalette paletteFor(ButtonVariant variant) {
             theme::kButtonHover,
             theme::kButtonActive,
             theme::kButtonBorder,
-            theme::kIconActive,
+            theme::kTopHighlight,
+            theme::kText,
+            theme::kText,
+            true,
+            true,
         };
     }
 }
 
-std::string buildButtonLabel(char const* label, char const* icon) {
-    if (!icon || *icon == '\0') return label ? std::string(label) : std::string{};
-    return std::string(icon) + "  " + (label ? label : "");
+float measureStyledButtonNeedWidth(char const* label, char const* icon) {
+    float const            scale   = uiScale();
+    std::string_view const vis     = visibleLabel(label);
+    bool const             hasIcon = (icon && *icon != '\0');
+    bool const             hasText = !vis.empty();
+    float const            padX    = 10.0f * scale;
+    float const            iconW   = hasIcon ? widgets::iconGlyphSize() : 0.0f;
+    float const            textW   = hasText ? ImGui::CalcTextSize(vis.data(), vis.data() + vis.size()).x : 0.0f;
+    float const            gap     = (hasIcon && hasText) ? (6.0f * scale) : 0.0f;
+    return padX * 2.0f + iconW + gap + textW;
 }
 
 bool drawStyledButton(
-    std::string const& fullLabel,
-    float              width,
-    bool               enabled,
-    ButtonVariant      variant,
-    char const*        tooltip
+    char const*   label,
+    char const*   icon,
+    float         width,
+    bool          enabled,
+    ButtonVariant variant,
+    char const*   tooltip
 ) {
-    float const   scale         = uiScale();
-    float const   height        = std::round(ImGui::GetFontSize() + 11.0f * scale);
-    float const   resolvedWidth = (width < 0.0f) ? availContentWidth() : width;
-    ButtonPalette palette       = paletteFor(variant);
+    float const            scale         = uiScale();
+    float const            height        = metrics::control();
+    float const            resolvedWidth = (width < 0.0f) ? availContentWidth() : std::max(1.0f, width);
+    ButtonPalette const    palette       = paletteFor(variant);
+    float const            rounding      = theme::kButtonRounding * scale;
+    float const            padX          = 10.0f * scale;
+    ImVec2 const           origin        = ImGui::GetCursorScreenPos();
+    ImVec2 const           maxPos        = {origin.x + resolvedWidth, origin.y + height};
+    char const* const      btnId         = (label && *label != '\0') ? label : ((icon && *icon != '\0') ? icon : "##btn");
 
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kButtonRounding * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {10.0f * scale, 4.0f * scale});
-    ImGui::PushStyleColor(ImGuiCol_Button, palette.fill);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, palette.hover);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, palette.active);
-    ImGui::PushStyleColor(ImGuiCol_Border, palette.border);
-    ImGui::PushStyleColor(ImGuiCol_Text, palette.text);
     ImGui::BeginDisabled(!enabled);
-    bool const clicked = ImGui::Button(fullLabel.c_str(), {resolvedWidth, height});
+    bool const clicked = ImGui::InvisibleButton(btnId, {resolvedWidth, height}) && enabled;
+    bool const hovered = enabled && ImGui::IsItemHovered();
+    bool const held    = enabled && ImGui::IsItemActive();
+
+    auto* const dl   = ImGui::GetWindowDrawList();
+    ImU32 const fill = held ? palette.active : (hovered ? palette.hover : palette.fill);
+    if ((fill & IM_COL32_A_MASK) != 0u) {
+        dl->AddRectFilled(origin, maxPos, applyStyleAlpha(fill), rounding);
+    }
+    if (palette.hasTopHighlight && !held) {
+        drawTopSpecularHighlight(dl, origin, maxPos, rounding, applyStyleAlpha(palette.topHighlight));
+    }
+    if (palette.hasBorder) {
+        dl->AddRect(origin, maxPos, applyStyleAlpha(palette.border), rounding, 0, 1.0f);
+    }
+
+    std::string_view const vis     = visibleLabel(label);
+    bool const             hasIcon = (icon && *icon != '\0');
+    bool const             hasText = !vis.empty();
+    float const            iconW   = hasIcon ? widgets::iconGlyphSize() : 0.0f;
+    float const            textW   = hasText ? ImGui::CalcTextSize(vis.data(), vis.data() + vis.size()).x : 0.0f;
+    float const            gap     = (hasIcon && hasText) ? (6.0f * scale) : 0.0f;
+    float const            totalW  = iconW + gap + textW;
+    float const            clipL   = origin.x + padX;
+    float const            clipR   = std::max(clipL + 1.0f, maxPos.x - padX);
+    float const            startX  = std::max(clipL, std::round(origin.x + (resolvedWidth - totalW) * 0.5f));
+    float const            midY    = origin.y + height * 0.5f;
+    ImU32 const            textCol = applyStyleAlpha((hovered || held) ? palette.textHover : palette.text);
+
+    dl->PushClipRect({clipL, origin.y}, {clipR, maxPos.y}, true);
+    float cursorX = startX;
+    if (hasText) {
+        std::string const visStr(vis);
+        float const       textY = widgets::textYForCentre(midY, visStr.c_str());
+        if (hasIcon) {
+            float const iconY = widgets::textInkCentre(textY, visStr.c_str());
+            widgets::drawIconAtCentre(dl, icon, {cursorX + iconW * 0.5f, iconY}, scaleAlpha(textCol, 0.88f));
+            cursorX += iconW + gap;
+        }
+        dl->AddText({cursorX, textY}, textCol, visStr.c_str());
+    } else if (hasIcon) {
+        widgets::drawIconAtCentre(dl, icon, {origin.x + resolvedWidth * 0.5f, midY}, textCol);
+    }
+    dl->PopClipRect();
+
     ImGui::EndDisabled();
     if (tooltip && *tooltip != '\0') widgets::itemTooltip(tooltip);
-    ImGui::PopStyleColor(5);
-    ImGui::PopStyleVar(3);
     return clicked;
 }
 
@@ -258,6 +367,10 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
     ImVec2 const maximum  = {origin.x + width, origin.y + height};
     auto*        drawList = ImGui::GetWindowDrawList();
 
+    sSectionFrame    = ImGui::GetFrameCount();
+    sSectionDrawList = drawList;
+    sSectionIndex    = 0;
+
     ImGui::Dummy({width, height});
 
     // One unframed line: bold title, then the badge and the dim subtitle.
@@ -278,33 +391,36 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
         textRight = std::max(textX + 1.0f, ImGui::GetItemRectMin().x - 6.0f * scale);
     }
 
-    float const textY = origin.y + std::floor((height - fontSize) * 0.5f);
-    float const bold  = 1.0f;
+    std::string const titleStr(title);
+    float const       textY    = widgets::textYForCentre(origin.y + height * 0.5f, titleStr.c_str());
+    float const       bold     = 1.0f;
+    ImU32 const       titleCol = applyStyleAlpha(theme::kText);
     drawList->PushClipRect({textX, origin.y}, {textRight, maximum.y}, true);
-    drawList->AddText({textX, textY}, theme::kIconActive, title.data(), title.data() + title.size());
-    drawList->AddText({textX + bold, textY}, theme::kIconActive, title.data(), title.data() + title.size());
+    drawList->AddText({textX, textY}, titleCol, title.data(), title.data() + title.size());
+    drawList->AddText({textX + bold, textY}, titleCol, title.data(), title.data() + title.size());
 
     float x = textX + ImGui::CalcTextSize(title.data(), title.data() + title.size()).x + bold + 8.0f * scale;
     if (!options.badgeText.empty() && x < textRight) {
         StatusPillLayout const pillLayout = measureStatusPill(options.badgeText);
         float const            maxPillW   = std::max(1.0f, textRight - x);
         float const            pillW      = std::min(pillLayout.size.x, maxPillW);
-        float const            pillY      = textY + std::floor((fontSize - pillLayout.size.y) * 0.5f);
+        float const            pillY      = origin.y + std::floor((height - pillLayout.size.y) * 0.5f);
         drawStatusPill(drawList, {x, pillY}, options.badgeText, options.badgeColor, maxPillW);
         x += pillW + 6.0f * scale;
     }
     if (!subtitle.empty() && (textRight - x) >= 24.0f * scale) {
         std::string const shown = ellipsizeToWidth(subtitle, textRight - x);
-        drawList->AddText({x, textY}, theme::kTextDim, shown.c_str());
+        float const       subY  = widgets::textYForCentre(origin.y + height * 0.5f, shown.c_str());
+        drawList->AddText({x, subY}, applyStyleAlpha(theme::kTextDim), shown.c_str());
         // Compare the text: a cut can keep the byte count ("NVENC" and "NV" plus an ellipsis are both five bytes).
         if (shown != subtitle && ImGui::IsWindowHovered()
-            && ImGui::IsMouseHoveringRect({x, textY}, {textRight, textY + fontSize})) {
+            && ImGui::IsMouseHoveringRect({x, subY}, {textRight, subY + fontSize})) {
             // Below the header line and inside the inspector, so it does not cover the side rail.
             float const left = ImGui::GetWindowPos().x + 4.0f * scale;
             widgets::hoverTooltipBelow(
                 std::string(subtitle).c_str(),
                 x,
-                textY + fontSize + 4.0f * scale,
+                subY + fontSize + 4.0f * scale,
                 left,
                 ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - 4.0f * scale
             );
@@ -312,47 +428,34 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
     }
     drawList->PopClipRect();
 
+    float const ruleY = std::round(maximum.y) + 0.5f;
+    drawList->AddLine({origin.x, ruleY}, {maximum.x, ruleY}, applyStyleAlpha(theme::kBorderSubtle), 1.0f);
+
     ImGui::SetCursorScreenPos({origin.x, maximum.y});
-    ImGui::Dummy({0.0f, 3.0f * scale});
+    ImGui::Dummy({width, std::max(0.0f, 6.0f * scale - ImGui::GetStyle().ItemSpacing.y)});
 }
 
 bool switchRow(char const* id, std::string_view label, bool value, bool enabled, float height) {
     float const  scale  = uiScale();
-    float const  h      = height > 0.0f ? height : ImGui::GetFrameHeight();
-    float const  width  = std::round(26.0f * scale);
-    float const  knobH  = std::round(14.0f * scale);
+    float const  h      = height > 0.0f ? height : metrics::propertyRow();
+    float const  width  = std::round(30.0f * scale);
+    float const  knobH  = std::round(16.0f * scale);
     ImVec2 const rowMin = ImGui::GetCursorScreenPos();
     float const  rowW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     ImGui::BeginDisabled(!enabled);
     bool const clicked = ImGui::InvisibleButton(id, {rowW, h}) && enabled;
     bool const hovered = enabled && ImGui::IsItemHovered();
     ImGui::EndDisabled();
-    int const    alpha = enabled ? 0xff : 0x66;
-    auto* const  dl    = ImGui::GetWindowDrawList();
+
+    auto* const  dl = ImGui::GetWindowDrawList();
     ImVec2 const switchMin{rowMin.x + rowW - width, std::round(rowMin.y + (h - knobH) * 0.5f)};
-    ImVec2 const switchMax{switchMin.x + width, switchMin.y + knobH};
-    dl->PushClipRect(rowMin, {switchMin.x - 4.0f * scale, rowMin.y + h}, true);
-    dl->AddText(
-        {rowMin.x, std::round(rowMin.y + (h - ImGui::GetFontSize()) * 0.5f)},
-        ImGui::GetColorU32(theme::withAlpha(theme::kText, alpha)),
-        label.data(),
-        label.data() + label.size()
-    );
+    std::string const labelStr(label);
+    float const       textY   = widgets::textYForCentre(rowMin.y + h * 0.5f, labelStr.c_str());
+    ImU32 const       textCol = enabled ? theme::kText : scaleAlpha(theme::kText, 0.42f);
+    dl->PushClipRect(rowMin, {switchMin.x - 6.0f * scale, rowMin.y + h}, true);
+    dl->AddText({rowMin.x, textY}, applyStyleAlpha(textCol), label.data(), label.data() + label.size());
     dl->PopClipRect();
-    ImU32 const track = value ? theme::kAccent : (hovered ? theme::kButtonSubtleHover : theme::kButtonSubtle);
-    dl->AddRectFilled(switchMin, switchMax, ImGui::GetColorU32(theme::withAlpha(track, alpha)), knobH * 0.5f);
-    dl->AddRect(
-        switchMin,
-        switchMax,
-        ImGui::GetColorU32(theme::withAlpha(theme::kButtonSubtleBorder, alpha)),
-        knobH * 0.5f
-    );
-    float const knobX = value ? switchMax.x - knobH * 0.5f : switchMin.x + knobH * 0.5f;
-    dl->AddCircleFilled(
-        {knobX, switchMin.y + knobH * 0.5f},
-        knobH * 0.5f - 2.0f * scale,
-        ImGui::GetColorU32(theme::withAlpha(theme::kText, alpha))
-    );
+    drawSwitchControl(dl, switchMin, {width, knobH}, value, hovered, !enabled);
     return clicked;
 }
 
@@ -364,25 +467,19 @@ float inspectorHeaderIconSlotWidth(int buttonCount) {
 
 void drawCardHeader(ImDrawList* drawList, ImVec2 cardMin, float cardMaxX, CardHeaderLook const& look) {
     float const scale      = uiScale();
-    float const fontSize   = ImGui::GetFontSize();
-    float const padX       = 8.0f * scale;
-    float const rounding   = theme::kButtonRounding * scale;
+    float const padX       = look.inChild ? (8.0f * scale) : (4.0f * scale);
     float const headerH    = metrics::cardHeader();
     float const headerMaxY = cardMin.y + headerH;
-    ImU32 const headerBg   = look.hovered ? theme::kSectionHover : theme::kInspectorCardHeader;
-    if (look.inChild) {
+
+    // Subtle elevated surface tint only on hover; no heavy boxed header bar.
+    if (look.hovered) {
+        float const insetY = 2.0f * scale;
         drawList->AddRectFilled(
-            {cardMin.x + 1.0f, cardMin.y + 1.0f},
-            {cardMaxX - 1.0f, headerMaxY},
-            headerBg,
-            std::max(0.0f, rounding - 1.0f),
-            ImDrawFlags_RoundCornersTop
+            {cardMin.x, cardMin.y + insetY},
+            {cardMaxX, headerMaxY - insetY},
+            applyStyleAlpha(kHeaderHoverTint),
+            6.0f * scale
         );
-        drawList
-            ->AddLine({cardMin.x + 1.0f, headerMaxY}, {cardMaxX - 1.0f, headerMaxY}, theme::kInspectorCardBorder, 1.0f);
-    } else {
-        drawList->AddRectFilled(cardMin, {cardMaxX, headerMaxY}, headerBg, rounding);
-        drawList->AddRect(cardMin, {cardMaxX, headerMaxY}, theme::kInspectorCardBorder, rounding, 0, 1.0f);
     }
 
     float titleX = cardMin.x + padX;
@@ -392,30 +489,36 @@ void drawCardHeader(ImDrawList* drawList, ImVec2 cardMin, float cardMaxX, CardHe
             {cardMin.x + padX + 4.0f * scale, cardMin.y + headerH * 0.5f},
             3.0f * scale,
             look.open,
-            look.hovered ? theme::kIconActive : theme::kTextDim,
+            applyStyleAlpha(look.hovered ? theme::kText : theme::kTextDim),
             std::max(1.3f, 1.4f * scale)
         );
-        titleX += 13.0f * scale;
+        titleX += 14.0f * scale;
     }
 
     // The editor loads a single weight, so the title gets its weight from a second pass one pixel to the right.
-    char const* const title = look.title ? look.title : "";
-    float const       bold  = 1.0f;
-    float const       clipR = std::max(titleX + 1.0f, look.rightX);
-    float const       textY = cardMin.y + std::floor((headerH - fontSize) * 0.5f);
+    char const* const title    = look.title ? look.title : "";
+    float const       bold     = 1.0f;
+    float const       clipR    = std::max(titleX + 1.0f, look.rightX);
+    float const       textY    = widgets::textYForCentre(cardMin.y + headerH * 0.5f, title);
+    ImU32 const       titleCol = applyStyleAlpha(theme::kText);
     drawList->PushClipRect({titleX, cardMin.y}, {clipR, headerMaxY}, true);
-    drawList->AddText({titleX, textY}, theme::kIconActive, title);
-    drawList->AddText({titleX + bold, textY}, theme::kIconActive, title);
+    drawList->AddText({titleX, textY}, titleCol, title);
+    drawList->AddText({titleX + bold, textY}, titleCol, title);
     if (!look.badge.empty()) {
         auto const width = [](std::string_view text) {
             return ImGui::CalcTextSize(text.data(), text.data() + text.size()).x;
         };
-        float const      badgeX = titleX + ImGui::CalcTextSize(title).x + bold + 6.0f * scale;
+        float const      badgeX = titleX + ImGui::CalcTextSize(title).x + bold + 7.0f * scale;
         float const      room   = clipR - badgeX;
         std::string_view badge  = look.badge;
         if (width(badge) > room && !look.badgeCompact.empty()) badge = look.badgeCompact;
         if (width(badge) <= room) {
-            drawList->AddText({badgeX, textY}, theme::kTextDim, badge.data(), badge.data() + badge.size());
+            drawList->AddText(
+                {badgeX, textY},
+                applyStyleAlpha(theme::kTextDim),
+                badge.data(),
+                badge.data() + badge.size()
+            );
         }
     }
     drawList->PopClipRect();
@@ -428,148 +531,114 @@ bool beginCard(char const* id, char const* title, CardOptions const& options) {
 
     float const scale    = uiScale();
     float const fontSize = ImGui::GetFontSize();
-    float const padX     = 8.0f * scale;
-    float const padY     = 6.0f * scale;
-    float const rounding = theme::kButtonRounding * scale;
+    float const padX     = 4.0f * scale;
     float const headerH  = metrics::cardHeader();
     float const availW   = availContentWidth();
+    auto* const drawList = ImGui::GetWindowDrawList();
+
+    int const frame = ImGui::GetFrameCount();
+    if (frame != sSectionFrame || drawList != sSectionDrawList) {
+        sSectionFrame    = frame;
+        sSectionDrawList = drawList;
+        sSectionIndex    = 0;
+    }
+    bool const isFirstSection = (sSectionIndex == 0);
+    ++sSectionIndex;
+
+    if (!isFirstSection) {
+        ImVec2 const rulePos = ImGui::GetCursorScreenPos();
+        float const  ruleY   = std::round(rulePos.y) + 0.5f;
+        drawList->AddLine(
+            {rulePos.x, ruleY},
+            {rulePos.x + availW, ruleY},
+            applyStyleAlpha(theme::kBorderSubtle),
+            1.0f
+        );
+        ImGui::Dummy({availW, std::max(0.0f, 4.0f * scale - ImGui::GetStyle().ItemSpacing.y)});
+    }
 
     ImGui::PushID(safeId);
     ImGuiID const stateId = ImGui::GetID("##card_open");
     ImGuiStorage* storage = ImGui::GetStateStorage();
     bool          open    = options.collapsible ? storage->GetBool(stateId, options.defaultOpen) : true;
-    ImGui::PopID();
 
-    auto const drawHeaderControls = [&](ImDrawList* drawList,
-                                        ImVec2      cardMin,
-                                        float       cardMaxX,
-                                        float       headerMaxY,
-                                        float       hitTopY,
-                                        float       hitLeftX,
-                                        float       hitRightX,
-                                        bool        inChild) {
-        float const switchW       = std::round(fontSize * 1.9f);
-        float const switchH       = std::round(fontSize * 1.05f);
-        float       rightX        = cardMaxX - padX;
-        float       toggleHitMinX = hitRightX;
-        ImVec2      switchMin{};
-        if (options.toggleValue) {
-            switchMin     = {rightX - switchW, cardMin.y + std::floor((headerH - switchH) * 0.5f)};
-            toggleHitMinX = std::min(hitRightX, switchMin.x - 4.0f * scale);
-            rightX        = switchMin.x - 6.0f * scale;
+    ImVec2 const cardMin    = ImGui::GetCursorScreenPos();
+    float const  cardMaxX   = cardMin.x + availW;
+    float const  headerMaxY = cardMin.y + headerH;
+
+    float const switchW       = std::round(fontSize * 1.9f);
+    float const switchH       = std::round(fontSize * 1.05f);
+    float       rightX        = cardMaxX - padX;
+    float       toggleHitMinX = cardMaxX;
+    ImVec2      switchMin{};
+    if (options.toggleValue) {
+        switchMin     = {rightX - switchW, cardMin.y + std::floor((headerH - switchH) * 0.5f)};
+        toggleHitMinX = std::min(cardMaxX, switchMin.x - 4.0f * scale);
+        rightX        = switchMin.x - 8.0f * scale;
+    }
+
+    float const headerBtnW    = std::max(1.0f, toggleHitMinX - cardMin.x);
+    bool        headerHovered = false;
+    ImGui::SetCursorScreenPos(cardMin);
+    if (options.collapsible) {
+        if (ImGui::InvisibleButton("##card_header", {headerBtnW, headerH})) {
+            open = !open;
+            storage->SetBool(stateId, open);
         }
+        headerHovered = ImGui::IsItemHovered();
+    } else {
+        ImGui::Dummy({headerBtnW, headerH});
+    }
 
-        float const hitH          = std::max(1.0f, headerMaxY - hitTopY);
-        float const headerBtnW    = std::max(1.0f, toggleHitMinX - hitLeftX);
-        bool        headerHovered = false;
-        ImGui::SetCursorScreenPos({hitLeftX, hitTopY});
-        if (options.collapsible) {
-            if (ImGui::InvisibleButton("##card_header", {headerBtnW, hitH})) {
-                open = !open;
-                storage->SetBool(stateId, open);
-            }
-            headerHovered = ImGui::IsItemHovered();
-        } else {
-            ImGui::Dummy({headerBtnW, hitH});
+    bool toggleHovered = false;
+    if (options.toggleValue) {
+        ImGui::SetCursorScreenPos({toggleHitMinX, cardMin.y});
+        ImGui::BeginDisabled(options.toggleDisabled);
+        if (ImGui::InvisibleButton("##card_toggle", {std::max(1.0f, cardMaxX - toggleHitMinX), headerH})) {
+            *options.toggleValue = !(*options.toggleValue);
+            if (options.toggleChanged) *options.toggleChanged = true;
         }
+        toggleHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+        ImGui::EndDisabled();
+    }
 
-        bool toggleHovered = false;
-        if (options.toggleValue) {
-            ImGui::SetCursorScreenPos({toggleHitMinX, hitTopY});
-            ImGui::BeginDisabled(options.toggleDisabled);
-            if (ImGui::InvisibleButton("##card_toggle", {std::max(1.0f, hitRightX - toggleHitMinX), hitH})) {
-                *options.toggleValue = !(*options.toggleValue);
-                if (options.toggleChanged) *options.toggleChanged = true;
-            }
-            toggleHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
-            ImGui::EndDisabled();
-        }
+    CardHeaderLook look{};
+    look.title       = safeTitle;
+    look.badge       = options.badgeText ? std::string_view(options.badgeText) : std::string_view{};
+    look.rightX      = rightX;
+    look.collapsible = options.collapsible;
+    look.open        = open;
+    look.hovered     = headerHovered;
+    look.inChild     = false;
+    drawCardHeader(drawList, cardMin, cardMaxX, look);
 
-        CardHeaderLook look{};
-        look.title       = safeTitle;
-        look.badge       = options.badgeText ? std::string_view(options.badgeText) : std::string_view{};
-        look.rightX      = rightX;
-        look.collapsible = options.collapsible;
-        look.open        = inChild;
-        look.hovered     = headerHovered;
-        look.inChild     = inChild;
-        drawCardHeader(drawList, cardMin, cardMaxX, look);
-
-        if (options.toggleValue) {
-            drawSwitchControl(
-                drawList,
-                switchMin,
-                {switchW, switchH},
-                *options.toggleValue,
-                toggleHovered,
-                options.toggleDisabled
-            );
-        }
-    };
-
-    if (!open) {
-        ImVec2 const cardMin    = ImGui::GetCursorScreenPos();
-        float const  cardMaxX   = cardMin.x + availW;
-        float const  headerMaxY = cardMin.y + headerH;
-        ImGui::PushID(safeId);
-        drawHeaderControls(
-            ImGui::GetWindowDrawList(),
-            cardMin,
-            cardMaxX,
-            headerMaxY,
-            cardMin.y,
-            cardMin.x,
-            cardMaxX,
-            false
+    if (options.toggleValue) {
+        drawSwitchControl(
+            drawList,
+            switchMin,
+            {switchW, switchH},
+            *options.toggleValue,
+            toggleHovered,
+            options.toggleDisabled
         );
+    }
+
+    ImGui::SetCursorScreenPos({cardMin.x, headerMaxY});
+    if (!open) {
+        ImGui::Dummy({availW, std::max(0.0f, 4.0f * scale - ImGui::GetStyle().ItemSpacing.y)});
         ImGui::PopID();
         return false;
     }
 
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::kInspectorCard);
-    ImGui::PushStyleColor(ImGuiCol_Border, theme::kInspectorCardBorder);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, rounding);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {padX, padY});
-    bool const childVisible = ImGui::BeginChild(
-        safeId,
-        {availW, 0.0f},
-        ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
-        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
-    );
-    if (!childVisible) {
-        ImGui::EndChild();
-        ImGui::PopStyleVar(3);
-        ImGui::PopStyleColor(2);
-        return false;
-    }
-
-    ImVec2 const cardMin    = ImGui::GetWindowPos();
-    float const  cardW      = ImGui::GetWindowSize().x;
-    float const  cardMaxX   = cardMin.x + cardW;
-    float const  headerMaxY = cardMin.y + headerH;
-    drawHeaderControls(
-        ImGui::GetWindowDrawList(),
-        cardMin,
-        cardMaxX,
-        headerMaxY,
-        cardMin.y + 1.0f,
-        cardMin.x + 1.0f,
-        cardMaxX - 1.0f,
-        true
-    );
-
-    ImGui::SetCursorScreenPos({cardMin.x + padX, headerMaxY});
-    ImGui::Dummy({0.0f, std::max(0.0f, padY - ImGui::GetStyle().ItemSpacing.y)});
+    ImGui::Dummy({availW, std::max(0.0f, 6.0f * scale - ImGui::GetStyle().ItemSpacing.y)});
     ImGui::PushItemWidth(-FLT_MIN);
     return true;
 }
 
 void endCard() {
     ImGui::PopItemWidth();
-    ImGui::EndChild();
-    ImGui::PopStyleVar(3);
-    ImGui::PopStyleColor(2);
+    ImGui::PopID();
+    ImGui::Dummy({0.0f, std::max(0.0f, 10.0f * uiScale() - ImGui::GetStyle().ItemSpacing.y)});
 }
 
 void statusPill(char const* text, ImU32 accentColor, bool rightAligned) {
@@ -629,64 +698,105 @@ void beginDangerFooter() {
     ImGui::Dummy({0.0f, 6.0f * scale});
     ImVec2 const origin = ImGui::GetCursorScreenPos();
     float const  width  = availContentWidth();
-    ImGui::GetWindowDrawList()->AddLine(origin, {origin.x + width, origin.y}, kFineDividerColor, 1.0f);
-    ImGui::Dummy({0.0f, 6.0f * scale});
+    float const  ruleY  = std::round(origin.y) + 0.5f;
+    ImGui::GetWindowDrawList()->AddLine(
+        {origin.x, ruleY},
+        {origin.x + width, ruleY},
+        applyStyleAlpha(theme::kBorderSubtle),
+        1.0f
+    );
+    ImGui::Dummy({0.0f, 8.0f * scale});
     ImGui::PushID("##DangerFooter");
 }
 
 void endDangerFooter() {
     ImGui::PopID();
-    ImGui::Dummy({0.0f, 2.0f * uiScale()});
+    ImGui::Dummy({0.0f, 4.0f * uiScale()});
 }
 
 bool beginSection(char const* label, bool defaultOpen) {
-    ImGuiTreeNodeFlags flags =
-        ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-    if (defaultOpen) flags |= ImGuiTreeNodeFlags_DefaultOpen;
-    float const scale = uiScale();
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kButtonRounding * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {8.0f * scale, 5.0f * scale});
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-    ImGui::PushStyleColor(ImGuiCol_Header, kSectionColor);
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, kSectionHoverColor);
-    ImGui::PushStyleColor(ImGuiCol_HeaderActive, kSectionHoverColor);
-    ImGui::PushStyleColor(ImGuiCol_Border, kFineDividerColor);
-    bool const   open    = ImGui::TreeNodeEx(label, flags);
-    ImVec2 const minimum = ImGui::GetItemRectMin();
-    ImVec2 const maximum = ImGui::GetItemRectMax();
-    float const  barW    = std::max(2.0f, 2.5f * scale);
-    float const  insetY  = 4.0f * scale;
-    ImGui::GetWindowDrawList()->AddRectFilled(
-        {minimum.x + 2.5f * scale, minimum.y + insetY},
-        {minimum.x + 2.5f * scale + barW, maximum.y - insetY},
-        kSectionAccentColor,
-        barW * 0.5f
-    );
-    ImGui::PopStyleColor(4);
-    ImGui::PopStyleVar(3);
-    if (open) {
-        ImGui::PushID(label);
-        ImGui::Dummy({0.0f, 1.0f * scale});
+    char const* const safeLabel = label ? label : "";
+    float const       scale     = uiScale();
+    float const       availW    = availContentWidth();
+    float const       headerH   = metrics::cardHeader();
+    auto* const       drawList  = ImGui::GetWindowDrawList();
+
+    ImGui::PushID(safeLabel);
+    ImGuiID const stateId = ImGui::GetID("##section_open");
+    ImGuiStorage* storage = ImGui::GetStateStorage();
+    bool          open    = storage->GetBool(stateId, defaultOpen);
+
+    ImVec2 const origin = ImGui::GetCursorScreenPos();
+    float const  maxX   = origin.x + availW;
+    float const  maxY   = origin.y + headerH;
+
+    if (ImGui::InvisibleButton("##section_header", {availW, headerH})) {
+        open = !open;
+        storage->SetBool(stateId, open);
     }
-    return open;
+    bool const hovered = ImGui::IsItemHovered();
+
+    CardHeaderLook look{};
+    look.title       = safeLabel;
+    look.rightX      = maxX - 4.0f * scale;
+    look.collapsible = true;
+    look.open        = open;
+    look.hovered     = hovered;
+    look.inChild     = false;
+    drawCardHeader(drawList, origin, maxX, look);
+
+    ImGui::SetCursorScreenPos({origin.x, maxY});
+    if (!open) {
+        ImGui::Dummy({availW, std::max(0.0f, 4.0f * scale - ImGui::GetStyle().ItemSpacing.y)});
+        ImGui::PopID();
+        return false;
+    }
+
+    ImGui::Dummy({availW, std::max(0.0f, 6.0f * scale - ImGui::GetStyle().ItemSpacing.y)});
+    return true;
 }
 
 void endSection() {
     ImGui::PopID();
-    ImGui::Dummy({0.0f, 6.0f * uiScale()});
+    ImGui::Dummy({0.0f, std::max(0.0f, 8.0f * uiScale() - ImGui::GetStyle().ItemSpacing.y)});
 }
 
 void textRow(char const* label, char const* value) {
-    float const scale      = uiScale();
+    char const* const safeLabel = label ? label : "";
+    char const* const safeValue = value ? value : "";
+    float const       scale     = uiScale();
+    float const       fontSize  = ImGui::GetFontSize();
+    float const       width     = availContentWidth();
+    float const       minGap    = 12.0f * scale;
+    float const       labelW    = ImGui::CalcTextSize(safeLabel).x;
+    float const       valueW    = ImGui::CalcTextSize(safeValue).x;
+    bool const        hasNewline = (std::string_view(safeValue).find('\n') != std::string_view::npos);
+
+    if (!hasNewline && labelW + minGap + valueW <= width) {
+        float const  rowH   = std::max(std::round(fontSize + 6.0f * scale), 22.0f * scale);
+        ImVec2 const origin = ImGui::GetCursorScreenPos();
+        auto* const  dl     = ImGui::GetWindowDrawList();
+        float const  midY   = origin.y + rowH * 0.5f;
+        float const  labelY = widgets::textYForCentre(midY, safeLabel);
+        float const  valueY = widgets::textYForCentre(midY, safeValue);
+        dl->AddText({origin.x, labelY}, applyStyleAlpha(theme::kTextDim), safeLabel);
+        dl->AddText({std::round(origin.x + width - valueW), valueY}, applyStyleAlpha(theme::kText), safeValue);
+        ImGui::Dummy({width, rowH});
+        return;
+    }
+
     float const startX     = ImGui::GetCursorPosX();
-    float const width      = availContentWidth();
     float const labelWidth = std::clamp(width * 0.36f, 64.0f * scale, 136.0f * scale);
-    float const textEndX   = startX + ImGui::CalcTextSize(label).x + 10.0f * scale;
-    ImGui::TextDisabled("%s", label);
+    float const textEndX   = startX + labelW + 10.0f * scale;
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextDim);
+    ImGui::TextUnformatted(safeLabel);
+    ImGui::PopStyleColor();
     ImGui::SameLine(std::max(startX + labelWidth, textEndX));
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kText);
     ImGui::PushTextWrapPos(startX + width);
-    ImGui::TextUnformatted(value);
+    ImGui::TextUnformatted(safeValue);
     ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
 }
 
 void formattedRow(std::string_view text) {
@@ -714,66 +824,361 @@ void formattedRow(std::string_view text) {
 
 void separator() {
     float const scale = uiScale();
-    ImGui::Dummy({0.0f, 2.0f * scale});
+    float const padY  = std::max(0.0f, 5.0f * scale - ImGui::GetStyle().ItemSpacing.y);
+    ImGui::Dummy({0.0f, padY});
     ImVec2 const origin = ImGui::GetCursorScreenPos();
     float const  width  = availContentWidth();
-    ImGui::GetWindowDrawList()->AddLine(origin, {origin.x + width, origin.y}, kFineDividerColor, 1.0f);
-    ImGui::Dummy({0.0f, 3.0f * scale});
+    float const  ruleY  = std::round(origin.y) + 0.5f;
+    ImGui::GetWindowDrawList()->AddLine(
+        {origin.x, ruleY},
+        {origin.x + width, ruleY},
+        applyStyleAlpha(theme::kBorderSubtle),
+        1.0f
+    );
+    ImGui::Dummy({0.0f, padY});
 }
 
 bool actionButton(char const* label, bool enabled, ButtonVariant variant, char const* icon, char const* tooltip) {
-    return drawStyledButton(buildButtonLabel(label, icon), -1.0f, enabled, variant, tooltip);
+    return drawStyledButton(label, icon, -1.0f, enabled, variant, tooltip);
 }
 
 int actionButtonPair(ActionButtonSpec const& first, ActionButtonSpec const& second) {
-    float const       scale       = uiScale();
-    float const       gap         = 6.0f * scale;
-    float const       availW      = availContentWidth();
-    float const       halfW       = (availW - gap) * 0.5f;
-    std::string const firstLabel  = buildButtonLabel(first.label, first.icon);
-    std::string const secondLabel = buildButtonLabel(second.label, second.icon);
-    float const       padX        = 16.0f * scale;
-    float const       firstNeed   = ImGui::CalcTextSize(firstLabel.c_str(), nullptr, true).x + padX;
-    float const       secondNeed  = ImGui::CalcTextSize(secondLabel.c_str(), nullptr, true).x + padX;
+    float const scale      = uiScale();
+    float const gap        = 6.0f * scale;
+    float const availW     = availContentWidth();
+    float const halfW      = (availW - gap) * 0.5f;
+    float const firstNeed  = measureStyledButtonNeedWidth(first.label, first.icon);
+    float const secondNeed = measureStyledButtonNeedWidth(second.label, second.icon);
 
     int clicked = -1;
     if (firstNeed <= halfW && secondNeed <= halfW) {
-        if (drawStyledButton(firstLabel, std::floor(halfW), first.enabled, first.variant, first.tooltip)) clicked = 0;
+        if (drawStyledButton(first.label, first.icon, std::floor(halfW), first.enabled, first.variant, first.tooltip)) {
+            clicked = 0;
+        }
         ImGui::SameLine(0.0f, gap);
-        if (drawStyledButton(secondLabel, -1.0f, second.enabled, second.variant, second.tooltip)) clicked = 1;
+        if (drawStyledButton(second.label, second.icon, -1.0f, second.enabled, second.variant, second.tooltip)) {
+            clicked = 1;
+        }
     } else {
-        if (drawStyledButton(firstLabel, -1.0f, first.enabled, first.variant, first.tooltip)) clicked = 0;
-        if (drawStyledButton(secondLabel, -1.0f, second.enabled, second.variant, second.tooltip)) clicked = 1;
+        if (drawStyledButton(first.label, first.icon, -1.0f, first.enabled, first.variant, first.tooltip)) {
+            clicked = 0;
+        }
+        if (drawStyledButton(second.label, second.icon, -1.0f, second.enabled, second.variant, second.tooltip)) {
+            clicked = 1;
+        }
     }
     return clicked;
 }
 
 bool choiceChip(char const* label, bool active, float width, ImU32 accent) {
-    float const scale  = uiScale();
-    float const height = std::round(ImGui::GetFontSize() + 8.0f * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kButtonRounding * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {6.0f * scale, 2.0f * scale});
+    float const       scale     = uiScale();
+    float const       height    = metrics::activeTokens().isTouch()
+                                    ? metrics::control()
+                                    : std::round(ImGui::GetFontSize() + 10.0f * scale);
+    float const       resolvedW = (width < 0.0f) ? availContentWidth() : std::max(1.0f, width);
+    float const       rounding  = theme::kButtonRounding * scale;
+    ImVec2 const      origin    = ImGui::GetCursorScreenPos();
+    ImVec2 const      maxPos    = {origin.x + resolvedW, origin.y + height};
+    char const* const chipId    = (label && *label != '\0') ? label : "##chip";
+
+    bool const clicked = ImGui::InvisibleButton(chipId, {resolvedW, height});
+    bool const hovered = ImGui::IsItemHovered();
+    bool const held    = ImGui::IsItemActive();
+
+    ImU32 fill{};
+    ImU32 border{};
+    ImU32 textCol{};
     if (active) {
-        ImGui::PushStyleColor(ImGuiCol_Button, theme::withAlpha(accent, 0x44));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::withAlpha(accent, 0x5c));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::withAlpha(accent, 0x72));
-        ImGui::PushStyleColor(ImGuiCol_Border, accent);
-        ImGui::PushStyleColor(ImGuiCol_Text, theme::kIconHighlight);
+        fill    = held ? theme::withAlpha(accent, 0x48)
+                       : (hovered ? theme::withAlpha(accent, 0x3a) : theme::withAlpha(accent, 0x2c));
+        border  = held ? accent : (hovered ? theme::withAlpha(accent, 0xa8) : theme::withAlpha(accent, 0x80));
+        textCol = kWhite;
     } else {
-        ImGui::PushStyleColor(ImGuiCol_Button, theme::kButtonSubtle);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonHover);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonActive);
-        ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonSubtleBorder);
-        ImGui::PushStyleColor(ImGuiCol_Text, theme::kText);
+        fill    = held ? theme::kSurfaceActive : (hovered ? theme::kSurfaceHover : kChipInactiveBg);
+        border  = held ? theme::kBorderStrong : (hovered ? theme::kBorder : theme::kBorderSubtle);
+        textCol = (hovered || held) ? theme::kText : theme::kTextSecondary;
     }
-    bool const clicked = ImGui::Button(label, {(width < 0.0f) ? availContentWidth() : width, height});
-    ImGui::PopStyleColor(5);
-    ImGui::PopStyleVar(3);
+
+    auto* const dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(origin, maxPos, applyStyleAlpha(fill), rounding);
+    dl->AddRect(origin, maxPos, applyStyleAlpha(border), rounding, 0, 1.0f);
+
+    std::string_view const vis = visibleLabel(label);
+    if (!vis.empty()) {
+        float const       padX   = 6.0f * scale;
+        float const       clipL  = origin.x + padX;
+        float const       clipR  = std::max(clipL + 1.0f, maxPos.x - padX);
+        std::string const shown  = ellipsizeToWidth(vis, std::max(1.0f, clipR - clipL));
+        float const       textW  = ImGui::CalcTextSize(shown.c_str()).x;
+        float const       textX  = std::max(clipL, std::round(origin.x + (resolvedW - textW) * 0.5f));
+        float const       textY  = widgets::textYForCentre(origin.y + height * 0.5f, shown.c_str());
+        dl->PushClipRect({clipL, origin.y}, {clipR, maxPos.y}, true);
+        dl->AddText({textX, textY}, applyStyleAlpha(textCol), shown.c_str());
+        dl->PopClipRect();
+    }
     return clicked;
 }
 
+int segmentedControl(char const* id, char const* const* labels, int count, int activeIndex, float width) {
+    if (!labels || count <= 0) return -1;
+
+    float const  scale     = uiScale();
+    float const  resolvedW = (width < 0.0f) ? availContentWidth() : std::max(1.0f, width);
+    float const  height    = metrics::control();
+    float const  outerR    = 8.0f * scale;
+    float const  inset     = std::round(2.0f * scale);
+    float const  innerR    = std::max(2.0f, outerR - inset);
+    ImVec2 const origin    = ImGui::GetCursorScreenPos();
+    ImVec2 const maxPos    = {origin.x + resolvedW, origin.y + height};
+    auto* const  dl        = ImGui::GetWindowDrawList();
+
+    // Recessed trough.
+    dl->AddRectFilled(origin, maxPos, applyStyleAlpha(kRecessedBg), outerR);
+    dl->AddRect(origin, maxPos, applyStyleAlpha(theme::kBorderSubtle), outerR, 0, 1.0f);
+
+    float const innerLeft = origin.x + inset;
+    float const innerW    = std::max(1.0f, resolvedW - inset * 2.0f);
+    float const innerTop  = origin.y + inset;
+    float const innerH    = std::max(1.0f, height - inset * 2.0f);
+    int         selected  = -1;
+
+    ImGui::PushID((id && *id != '\0') ? id : "##segmented");
+    for (int i = 0; i < count; ++i) {
+        float const  segMinX = std::round(innerLeft + (innerW * static_cast<float>(i)) / static_cast<float>(count));
+        float const  segMaxX = std::round(innerLeft + (innerW * static_cast<float>(i + 1)) / static_cast<float>(count));
+        float const  segW    = std::max(1.0f, segMaxX - segMinX);
+        ImVec2 const segMin{segMinX, innerTop};
+        ImVec2 const segMax{segMinX + segW, innerTop + innerH};
+
+        ImGui::PushID(i);
+        ImGui::SetCursorScreenPos(segMin);
+        bool const clicked = ImGui::InvisibleButton("##seg", {segW, innerH});
+        bool const hovered = ImGui::IsItemHovered();
+        bool const active  = (i == activeIndex);
+        if (clicked && !active) {
+            selected = i;
+        }
+
+        if (active) {
+            dl->AddRectFilled(segMin, segMax, applyStyleAlpha(kSegmentActiveBg), innerR);
+            drawTopSpecularHighlight(dl, segMin, segMax, innerR, applyStyleAlpha(theme::kTopHighlight));
+            dl->AddRect(segMin, segMax, applyStyleAlpha(theme::kBorder), innerR, 0, 1.0f);
+        } else if (hovered) {
+            dl->AddRectFilled(segMin, segMax, applyStyleAlpha(kHeaderHoverTint), innerR);
+        }
+
+        std::string_view const vis = visibleLabel(labels[i]);
+        if (!vis.empty()) {
+            float const       padX    = 6.0f * scale;
+            float const       clipL   = segMin.x + padX;
+            float const       clipR   = std::max(clipL + 1.0f, segMax.x - padX);
+            std::string const shown   = ellipsizeToWidth(vis, std::max(1.0f, clipR - clipL));
+            float const       textW   = ImGui::CalcTextSize(shown.c_str()).x;
+            float const       textX   = std::max(clipL, std::round(segMin.x + (segW - textW) * 0.5f));
+            float const       textY   = widgets::textYForCentre(segMin.y + innerH * 0.5f, shown.c_str());
+            ImU32 const       textCol = (active || hovered) ? theme::kText : theme::kTextSecondary;
+            dl->PushClipRect({clipL, segMin.y}, {clipR, segMax.y}, true);
+            dl->AddText({textX, textY}, applyStyleAlpha(textCol), shown.c_str());
+            dl->PopClipRect();
+        }
+        ImGui::PopID();
+    }
+    ImGui::PopID();
+
+    ImGui::SetCursorScreenPos({origin.x, maxPos.y});
+    ImGui::Dummy({resolvedW, 0.0f});
+    return selected;
+}
+
 namespace {
+
+template <int N>
+bool vecNInputRow(
+    char const*                      id,
+    char const*                      label,
+    std::array<char const*, N> const axisLabels,
+    std::array<ImU32, N> const       axisColors,
+    float*                           values,
+    float                            speed,
+    float                            minVal,
+    float                            maxVal,
+    char const*                      format,
+    bool*                            activeEditEnded
+) {
+    if (activeEditEnded) *activeEditEnded = false;
+    if (!values) return false;
+
+    float const       scale    = uiScale();
+    float const       fontSize = ImGui::GetFontSize();
+    bool const        isTouch  = metrics::activeTokens().isTouch();
+    float const       availW   = availContentWidth();
+    float const       gap      = std::round(3.0f * scale);
+    float const       cellH    = isTouch
+                                   ? std::max(std::round(42.0f * scale), std::round(metrics::activeTokens().minHitSizePx))
+                                   : metrics::control();
+    float const       rounding = 6.0f * scale;
+    float const       safeSpd  = (std::isfinite(speed) && speed > 0.0f) ? speed : 0.05f;
+    char const* const safeFmt  = (format && *format != '\0') ? format : "%.3f";
+    bool const        bounded  = std::isfinite(minVal) && std::isfinite(maxVal) && (minVal < maxVal);
+    ImGuiSliderFlags const flags = bounded ? ImGuiSliderFlags_AlwaysClamp : ImGuiSliderFlags_None;
+
+    ImGui::PushID((id && *id != '\0') ? id : (label && *label != '\0' ? label : "##vec_row"));
+
+    if (label && *label != '\0') {
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextDim);
+        ImGui::TextUnformatted(label);
+        ImGui::PopStyleColor();
+        ImGui::Dummy({0.0f, std::max(0.0f, 3.0f * scale - ImGui::GetStyle().ItemSpacing.y)});
+    }
+
+    ImVec2 const rowOrigin = ImGui::GetCursorScreenPos();
+    auto* const  dl        = ImGui::GetWindowDrawList();
+    float const  usableW   = std::max(static_cast<float>(N) * 24.0f, availW - gap * static_cast<float>(N - 1));
+    float const  padY      = std::max(1.0f, std::floor((cellH - fontSize) * 0.5f));
+    float const  barW      = std::max(2.0f, 2.5f * scale);
+    float const  barInsetX = 3.5f * scale;
+    float const  barInsetY = isTouch ? (7.0f * scale) : (5.0f * scale);
+
+    bool changed = false;
+    bool ended   = false;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {4.0f * scale, padY});
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Text, theme::kText);
+
+    dl->ChannelsSplit(2);
+    float cellX = rowOrigin.x;
+    for (int i = 0; i < N; ++i) {
+        float const remainingW = std::max(1.0f, (rowOrigin.x + availW) - cellX);
+        float const cellW      = (i == N - 1) ? remainingW : std::floor(usableW / static_cast<float>(N));
+        ImVec2 const cellMin{cellX, rowOrigin.y};
+        ImVec2 const cellMax{cellX + cellW, rowOrigin.y + cellH};
+
+        char const* const tag     = (axisLabels[i] && *axisLabels[i] != '\0') ? axisLabels[i] : "";
+        float const       tagX    = cellMin.x + barInsetX + barW + 4.0f * scale;
+        float const       rawTagW = (*tag != '\0') ? ImGui::CalcTextSize(tag).x : 0.0f;
+        float const       maxTagW = std::max(6.0f * scale, cellW * 0.36f);
+        float const       tagW    = std::min(rawTagW, maxTagW);
+        float const       tagEndX = std::min(cellMax.x - 16.0f * scale, tagX + tagW + 4.0f * scale);
+        float const       dragW   = std::max(16.0f * scale, cellMax.x - tagEndX);
+
+        ImGui::PushID(i);
+        dl->ChannelsSetCurrent(1);
+        ImGui::SetCursorScreenPos({tagEndX, cellMin.y});
+        ImGui::SetNextItemWidth(dragW);
+        if (ImGui::DragFloat("##val", &values[i], safeSpd, bounded ? minVal : 0.0f, bounded ? maxVal : 0.0f, safeFmt, flags)) {
+            if (std::isfinite(values[i])) {
+                if (bounded) values[i] = std::clamp(values[i], minVal, maxVal);
+                changed = true;
+            }
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            ended = true;
+        }
+        bool const itemActive  = ImGui::IsItemActive();
+        bool const itemHovered = ImGui::IsItemHovered()
+                              || (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(cellMin, cellMax));
+
+        dl->ChannelsSetCurrent(0);
+        ImU32 const cellBg     = itemHovered && !itemActive ? theme::kInputBgHover : theme::kInputBg;
+        ImU32 const cellBorder = itemActive ? theme::kAccent : (itemHovered ? theme::kBorderStrong : theme::kBorderSubtle);
+        dl->AddRectFilled(cellMin, cellMax, applyStyleAlpha(cellBg), rounding);
+        dl->AddRect(cellMin, cellMax, applyStyleAlpha(cellBorder), rounding, 0, 1.0f);
+
+        // Left semantic axis bar and muted axis tag.
+        ImU32 const axisCol = axisColors[i];
+        dl->AddRectFilled(
+            {cellMin.x + barInsetX, cellMin.y + barInsetY},
+            {cellMin.x + barInsetX + barW, cellMax.y - barInsetY},
+            applyStyleAlpha(axisCol),
+            barW * 0.5f
+        );
+        if (*tag != '\0') {
+            ImU32 const tagCol = applyStyleAlpha(theme::withAlpha(axisCol, (itemHovered || itemActive) ? 0xe6 : 0xbf));
+            float const tagY   = widgets::textYForCentre(cellMin.y + cellH * 0.5f, tag);
+            dl->PushClipRect({tagX, cellMin.y}, {tagEndX - 1.0f, cellMax.y}, true);
+            dl->AddText({tagX, tagY}, tagCol, tag);
+            dl->PopClipRect();
+        }
+        ImGui::PopID();
+
+        cellX += cellW + gap;
+    }
+    dl->ChannelsMerge();
+
+    ImGui::PopStyleColor(5);
+    ImGui::PopStyleVar(3);
+
+    ImGui::SetCursorScreenPos({rowOrigin.x, rowOrigin.y + cellH});
+    ImGui::Dummy({availW, 0.0f});
+    ImGui::PopID();
+
+    if (activeEditEnded) *activeEditEnded = ended;
+    return changed;
+}
+
+} // namespace
+
+bool vec3InputRow(
+    char const* id,
+    char const* label,
+    float       values[3],
+    float       speed,
+    float       minVal,
+    float       maxVal,
+    char const* format,
+    bool*       activeEditEnded
+) {
+    return vecNInputRow<3>(
+        id,
+        label,
+        {"X", "Y", "Z"},
+        {theme::kAxisX, theme::kAxisY, theme::kAxisZ},
+        values,
+        speed,
+        minVal,
+        maxVal,
+        format,
+        activeEditEnded
+    );
+}
+
+bool vec2InputRow(
+    char const* id,
+    char const* label,
+    char const* axis0Label,
+    char const* axis1Label,
+    float       values[2],
+    float       speed,
+    float       minVal,
+    float       maxVal,
+    char const* format,
+    bool*       activeEditEnded
+) {
+    return vecNInputRow<2>(
+        id,
+        label,
+        {axis0Label ? axis0Label : "X", axis1Label ? axis1Label : "Y"},
+        {theme::kAxisX, theme::kAxisY},
+        values,
+        speed,
+        minVal,
+        maxVal,
+        format,
+        activeEditEnded
+    );
+}
+
+namespace {
+
+ImGuiID sPointerDragId{0};
+float   sPointerDragStart{0.0f};
+bool    sPointerDragMoved{false};
 
 ImGuiID sTouchDragId{0};
 float   sTouchDragStart{0.0f};
@@ -789,6 +1194,57 @@ std::string formatSliderValue(float val, char const* fmt) {
     return std::string(buf);
 }
 
+void drawModernSliderTrack(
+    ImDrawList* dl,
+    ImVec2      trackMin,
+    ImVec2      trackMax,
+    float       railLeft,
+    float       railRight,
+    float       norm,
+    bool        hovered,
+    bool        active,
+    bool        isTouch,
+    float       scale
+) {
+    float const clampedNorm = std::clamp(norm, 0.0f, 1.0f);
+    float const railH       = isTouch ? std::max(5.0f, std::round(6.0f * scale))
+                                      : std::max(3.0f, std::round(4.0f * scale));
+    float const centerY     = std::round((trackMin.y + trackMax.y) * 0.5f);
+    float const railTop     = std::round(centerY - railH * 0.5f);
+    float const railBot     = railTop + railH;
+    float const railR       = railH * 0.5f;
+    float const thumbX      = std::round(railLeft + clampedNorm * std::max(1.0f, railRight - railLeft));
+
+    // Recessed rounded track with subtle hairline border.
+    dl->AddRectFilled({railLeft, railTop}, {railRight, railBot}, applyStyleAlpha(kRecessedBg), railR);
+    dl->AddRect({railLeft, railTop}, {railRight, railBot}, applyStyleAlpha(theme::kBorderSubtle), railR, 0, 1.0f);
+
+    // Luminous accent active fill bar.
+    if (thumbX > railLeft + 0.5f) {
+        ImU32 const fillCol = active ? theme::kAccentHover : theme::kAccent;
+        dl->AddRectFilled({railLeft, railTop}, {thumbX, railBot}, applyStyleAlpha(fillCol), railR);
+    }
+
+    // Crisp circular white thumb growing +1.5px diameter on hover/active with dark shadow ring and drag halo.
+    float const baseR  = isTouch ? (9.0f * scale) : (6.0f * scale);
+    float const thumbR = baseR + ((hovered || active) ? (0.75f * scale) : 0.0f);
+    if (active) {
+        dl->AddCircleFilled(
+            {thumbX, centerY},
+            thumbR + 4.0f * scale,
+            applyStyleAlpha(theme::withAlpha(theme::kAccent, 0x38)),
+            24
+        );
+    }
+    dl->AddCircleFilled(
+        {thumbX, centerY + 0.5f * scale},
+        thumbR + 1.25f * scale,
+        applyStyleAlpha(kThumbShadow),
+        24
+    );
+    dl->AddCircleFilled({thumbX, centerY}, thumbR, applyStyleAlpha(kWhite), 24);
+}
+
 bool drawStepperGlyphButton(char const* id, ImVec2 pos, float size, bool isPlus, bool enabled, float scale) {
     ImGui::SetCursorScreenPos(pos);
     ImGui::BeginDisabled(!enabled);
@@ -797,35 +1253,39 @@ bool drawStepperGlyphButton(char const* id, ImVec2 pos, float size, bool isPlus,
     bool const held    = ImGui::IsItemActive();
     ImGui::EndDisabled();
 
-    ImU32 fill   = theme::kButton;
-    ImU32 border = theme::kButtonBorder;
-    ImU32 glyph  = theme::kIconActive;
+    ImU32 fill   = theme::kSurfaceInteractive;
+    ImU32 border = theme::kBorder;
+    ImU32 glyph  = theme::kText;
     if (!enabled) {
-        fill   = theme::withAlpha(theme::kButtonSubtle, 0x70);
-        border = theme::withAlpha(theme::kButtonSubtleBorder, 0x60);
-        glyph  = theme::withAlpha(theme::kTextDim, 0x60);
+        fill   = scaleAlpha(theme::kSurfaceRaised, 0.55f);
+        border = theme::kBorderSubtle;
+        glyph  = scaleAlpha(theme::kTextDim, 0.50f);
     } else if (held) {
-        fill   = theme::kButtonActive;
+        fill   = theme::kSurfaceActive;
         border = theme::kAccent;
-        glyph  = theme::kIconHighlight;
+        glyph  = kWhite;
     } else if (hovered) {
-        fill   = theme::kButtonHover;
-        border = theme::kButtonBorder;
-        glyph  = theme::kIconHighlight;
+        fill   = theme::kSurfaceHover;
+        border = theme::kBorderStrong;
+        glyph  = kWhite;
     }
 
     auto*        dl       = ImGui::GetWindowDrawList();
     ImVec2 const maxPos   = {pos.x + size, pos.y + size};
-    float const  rounding = theme::kButtonRounding * scale;
-    dl->AddRectFilled(pos, maxPos, fill, rounding);
-    dl->AddRect(pos, maxPos, border, rounding, 0, 1.0f);
+    float const  rounding = size * 0.5f;
+    dl->AddRectFilled(pos, maxPos, applyStyleAlpha(fill), rounding);
+    if (enabled && !held) {
+        drawTopSpecularHighlight(dl, pos, maxPos, rounding, applyStyleAlpha(theme::kTopHighlight));
+    }
+    dl->AddRect(pos, maxPos, applyStyleAlpha(border), rounding, 0, 1.0f);
 
     ImVec2 const center = {std::round(pos.x + size * 0.5f), std::round(pos.y + size * 0.5f)};
-    float const  arm    = std::round(std::min(size * 0.22f, 7.0f * scale));
+    float const  arm    = std::round(std::min(size * 0.20f, 6.5f * scale));
     float const  thick  = std::max(1.5f, 1.8f * scale);
-    dl->AddLine({center.x - arm, center.y}, {center.x + arm, center.y}, glyph, thick);
+    ImU32 const  gCol   = applyStyleAlpha(glyph);
+    dl->AddLine({center.x - arm, center.y}, {center.x + arm, center.y}, gCol, thick);
     if (isPlus) {
-        dl->AddLine({center.x, center.y - arm}, {center.x, center.y + arm}, glyph, thick);
+        dl->AddLine({center.x, center.y - arm}, {center.x, center.y + arm}, gCol, thick);
     }
     return enabled && clicked;
 }
@@ -848,14 +1308,13 @@ bool drawSubtleResetIcon(
 
     auto*        dl       = ImGui::GetWindowDrawList();
     ImVec2 const maxPos   = {pos.x + size, pos.y + size};
-    float const  rounding = theme::kFrameRounding * scale;
+    float const  rounding = 6.0f * scale;
     if (enabled && (hovered || held)) {
-        dl->AddRectFilled(pos, maxPos, held ? theme::kButtonSubtleActive : theme::kButtonSubtleHover, rounding);
-        dl->AddRect(pos, maxPos, theme::kButtonSubtleBorder, rounding, 0, 1.0f);
+        dl->AddRectFilled(pos, maxPos, applyStyleAlpha(held ? kSubtleActiveFill : kSubtleHoverFill), rounding);
     }
-    ImU32 const iconCol = !enabled ? theme::withAlpha(theme::kTextDim, 0x48)
-                                   : (hovered || held ? theme::kText : theme::kTextDim);
-    widgets::drawIconAtCentre(dl, ICON_RESET, {pos.x + size * 0.5f, pos.y + size * 0.5f}, iconCol);
+    ImU32 const iconCol = !enabled ? scaleAlpha(theme::kTextDim, 0.35f)
+                                   : ((hovered || held) ? theme::kText : theme::kTextDim);
+    widgets::drawIconAtCentre(dl, ICON_RESET, {pos.x + size * 0.5f, pos.y + size * 0.5f}, applyStyleAlpha(iconCol));
     return enabled && clicked;
 }
 
@@ -875,12 +1334,12 @@ bool drawDirectNumericEditPopup(
     bool        changed = false;
     float const btnH =
         antiDriftTouch ? std::max(std::round(44.0f * scale), std::round(metrics::activeTokens().minHitSizePx))
-                       : std::round(theme::kControlHeight * scale);
+                       : metrics::control();
     float const padY = std::max(3.0f * scale, std::floor((btnH - ImGui::GetFontSize()) * 0.5f));
     float const gap  = 6.0f * scale;
 
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {8.0f * scale, padY});
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kFrameRounding * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * scale);
     ImGui::SetNextItemWidth(std::max(120.0f * scale, popupMinW - 12.0f * scale));
     if (sNumEditFocus) {
         ImGui::SetKeyboardFocusHere();
@@ -900,28 +1359,16 @@ bool drawDirectNumericEditPopup(
     float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     float const halfW  = std::floor((availW - gap) * 0.5f);
 
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kButtonRounding * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-
-    ImGui::PushStyleColor(ImGuiCol_Button, theme::kButtonSubtle);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonSubtleHover);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonSubtleActive);
-    ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonSubtleBorder);
-    ImGui::PushStyleColor(ImGuiCol_Text, theme::kText);
-    bool const resetClicked = ImGui::Button(ICON_RESET "##num-reset", {halfW, btnH});
-    ImGui::PopStyleColor(5);
-
+    bool const resetClicked = drawStyledButton("##num-reset", ICON_RESET, halfW, true, ButtonVariant::Secondary, nullptr);
     ImGui::SameLine(0.0f, gap);
-
-    ImGui::PushStyleColor(ImGuiCol_Button, theme::kButtonPrimary);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonPrimaryHover);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonPrimaryActive);
-    ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonPrimaryBorder);
-    ImGui::PushStyleColor(ImGuiCol_Text, theme::kIconHighlight);
-    bool const confirmClicked = ImGui::Button(ICON_CHECK "##num-ok", {std::max(1.0f, availW - halfW - gap), btnH});
-    ImGui::PopStyleColor(5);
-
-    ImGui::PopStyleVar(2);
+    bool const confirmClicked = drawStyledButton(
+        "##num-ok",
+        ICON_CHECK,
+        std::max(1.0f, availW - halfW - gap),
+        true,
+        ButtonVariant::Primary,
+        nullptr
+    );
 
     if (resetClicked) {
         if (std::abs(clampedDefault - *value) > 1e-6f) {
@@ -974,6 +1421,7 @@ bool numericSliderRow(
     bool const        isModified     = std::abs(currentVal - clampedDefault) > resetEps;
     std::string const resetTooltip   = formatSliderValue(clampedDefault, fmt);
     char const* const safeLabel      = label ? label : "";
+    float const       valueSpan      = std::max(1e-6f, maxVal - minVal);
 
     bool changed = false;
     bool ended   = false;
@@ -981,47 +1429,140 @@ bool numericSliderRow(
     ImGui::PushID(id && *id != '\0' ? id : safeLabel);
 
     if (!antiDriftTouch) {
-        // Pointer mode: crisp compact 1-line 28dp slider with Ctrl+Click / double-click entry and reset icon.
-        float const  availW   = availContentWidth();
-        float const  rowH     = std::round(theme::kControlHeight * scale);
-        float const  gap      = 6.0f * scale;
-        float const  resetW   = isModified ? rowH : 0.0f;
-        float const  resetGap = isModified ? (4.0f * scale) : 0.0f;
-        float const  labelW   = std::min(std::max(metrics::labelColumn(), availW * 0.30f), availW * 0.42f);
-        float const  sliderW  = std::max(48.0f * scale, availW - labelW - gap - resetGap - resetW);
+        // Pointer mode: 1-line layout with muted label, custom slider track, tabular numeric pill, and subtle reset.
+        float const       availW    = availContentWidth();
+        float const       rowH      = metrics::control();
+        float const       gap       = 6.0f * scale;
+        float const       resetW    = isModified ? rowH : 0.0f;
+        float const       resetGap  = isModified ? (4.0f * scale) : 0.0f;
+        std::string const valueText = formatSliderValue(currentVal, fmt);
+        std::string const minText   = formatSliderValue(minVal, fmt);
+        std::string const maxText   = formatSliderValue(maxVal, fmt);
+        float const       pillPadX  = 6.0f * scale;
+        float const       maxValW   = std::max({
+            ImGui::CalcTextSize(valueText.c_str()).x,
+            ImGui::CalcTextSize(minText.c_str()).x,
+            ImGui::CalcTextSize(maxText.c_str()).x,
+        });
+        float const       pillW     = std::clamp(
+            std::ceil(maxValW + pillPadX * 2.0f),
+            46.0f * scale,
+            std::max(46.0f * scale, availW * 0.28f)
+        );
+        bool const  hasLabel = (*safeLabel != '\0');
+        float const labelGap = hasLabel ? gap : 0.0f;
+        float       labelW   = hasLabel ? std::min(std::max(metrics::labelColumn(), availW * 0.28f), availW * 0.38f) : 0.0f;
+        float const minTrackW = 44.0f * scale;
+        float const nonLabelW = labelGap + minTrackW + gap + pillW + resetGap + resetW;
+        if (hasLabel && labelW + nonLabelW > availW) {
+            labelW = std::max(24.0f * scale, availW - nonLabelW);
+        }
+        float const  sliderW  = std::max(minTrackW, availW - labelW - labelGap - gap - pillW - resetGap - resetW);
         ImVec2 const rowStart = ImGui::GetCursorScreenPos();
         auto*        dl       = ImGui::GetWindowDrawList();
 
-        if (*safeLabel != '\0') {
+        if (hasLabel) {
             std::string const clipped = ellipsizeToWidth(safeLabel, std::max(1.0f, labelW - 2.0f * scale));
             float const       textY   = widgets::textYForCentre(rowStart.y + rowH * 0.5f, clipped.c_str());
-            dl->AddText({rowStart.x, textY}, theme::kTextDim, clipped.c_str());
+            dl->AddText({rowStart.x, textY}, applyStyleAlpha(theme::kTextDim), clipped.c_str());
         }
 
-        float const framePadY = std::max(2.0f * scale, std::floor((rowH - ImGui::GetFontSize()) * 0.5f));
-        ImGui::SetCursorScreenPos({rowStart.x + labelW + gap, rowStart.y});
-        ImGui::SetNextItemWidth(sliderW);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {6.0f * scale, framePadY});
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kFrameRounding * scale);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-        if (ImGui::SliderFloat("##slider", value, minVal, maxVal, fmt, ImGuiSliderFlags_AlwaysClamp)) {
-            if (std::isfinite(*value)) {
-                *value  = std::clamp(*value, minVal, maxVal);
+        // Custom-drawn modern slider track.
+        float const  trackX = rowStart.x + labelW + labelGap;
+        ImVec2 const trackMin{trackX, rowStart.y};
+        ImVec2 const trackMax{trackX + sliderW, rowStart.y + rowH};
+        ImGuiID const trackId = ImGui::GetID("##ptr-track");
+
+        ImGui::SetCursorScreenPos(trackMin);
+        ImGui::InvisibleButton("##ptr-track", {sliderW, rowH});
+        bool const trackHovered     = ImGui::IsItemHovered();
+        bool const trackActivated   = ImGui::IsItemActivated();
+        bool const trackActive      = ImGui::IsItemActive();
+        bool const trackDeactivated = ImGui::IsItemDeactivated();
+
+        float const baseThumbR = 6.0f * scale;
+        float const railLeft   = trackMin.x + baseThumbR + 2.0f * scale;
+        float const railRight  = std::max(railLeft + 1.0f, trackMax.x - baseThumbR - 2.0f * scale);
+        float const railSpan   = std::max(1.0f, railRight - railLeft);
+
+        auto const sampleFromMouse = [&]() -> float {
+            float const t = std::clamp((ImGui::GetIO().MousePos.x - railLeft) / railSpan, 0.0f, 1.0f);
+            return std::clamp(minVal + t * valueSpan, minVal, maxVal);
+        };
+
+        bool openDirectEdit = false;
+        if (trackHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            openDirectEdit = true;
+            if (sPointerDragId == trackId) {
+                sPointerDragId    = 0;
+                sPointerDragMoved = false;
+            }
+        } else if (trackActivated && ImGui::GetIO().KeyCtrl) {
+            openDirectEdit = true;
+        } else if (trackActivated) {
+            float const nextVal = sampleFromMouse();
+            sPointerDragId      = trackId;
+            sPointerDragStart   = currentVal;
+            sPointerDragMoved   = std::abs(nextVal - currentVal) > 1e-6f;
+            if (sPointerDragMoved) {
+                *value  = nextVal;
                 changed = true;
             }
+        } else if (trackActive && sPointerDragId == trackId && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            float const nextVal = sampleFromMouse();
+            if (std::abs(nextVal - *value) > 1e-6f) {
+                *value            = nextVal;
+                sPointerDragMoved = true;
+                changed           = true;
+            }
+        } else if (trackDeactivated && sPointerDragId == trackId) {
+            if (sPointerDragMoved && std::abs(*value - sPointerDragStart) > 1e-6f) {
+                ended = true;
+            }
+            sPointerDragId    = 0;
+            sPointerDragMoved = false;
         }
-        if (ImGui::IsItemDeactivatedAfterEdit()) {
-            ended = true;
-        }
-        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-            sNumEditBuffer = std::clamp(*value, minVal, maxVal);
+
+        float const liveVal = std::isfinite(*value) ? std::clamp(*value, minVal, maxVal) : currentVal;
+        float const norm    = std::clamp((liveVal - minVal) / valueSpan, 0.0f, 1.0f);
+        drawModernSliderTrack(dl, trackMin, trackMax, railLeft, railRight, norm, trackHovered, trackActive, false, scale);
+
+        // Right-aligned tabular numeric pill; clicking opens direct InputFloat edit.
+        float const  pillX = trackMax.x + gap;
+        ImVec2 const pillMin{pillX, rowStart.y};
+        ImVec2 const pillMax{pillX + pillW, rowStart.y + rowH};
+        ImGui::SetCursorScreenPos(pillMin);
+        if (ImGui::InvisibleButton("##value-pill", {pillW, rowH}) || openDirectEdit) {
+            sNumEditBuffer = liveVal;
             sNumEditFocus  = true;
             widgets::openAnchoredPopup("##num-edit");
         }
-        ImGui::PopStyleVar(3);
+        bool const  pillHovered = ImGui::IsItemHovered();
+        bool const  pillActive  = ImGui::IsItemActive();
+        float const pillRound   = 6.0f * scale;
+        ImU32 const pillFill    = pillActive ? theme::kSurfaceActive
+                                             : (pillHovered ? theme::kSurfaceHover : kRecessedBg);
+        ImU32 const pillBorder  = pillActive ? theme::kAccent
+                                             : (pillHovered ? theme::kBorderStrong : theme::kBorderSubtle);
+        dl->AddRectFilled(pillMin, pillMax, applyStyleAlpha(pillFill), pillRound);
+        dl->AddRect(pillMin, pillMax, applyStyleAlpha(pillBorder), pillRound, 0, 1.0f);
+
+        std::string const liveText  = formatSliderValue(liveVal, fmt);
+        float const       liveTextW = ImGui::CalcTextSize(liveText.c_str()).x;
+        float const       clipL     = pillMin.x + pillPadX;
+        float const       clipR     = std::max(clipL + 1.0f, pillMax.x - pillPadX);
+        float const       pillTextX = std::max(clipL, std::round(clipR - liveTextW));
+        float const       pillTextY = widgets::textYForCentre(pillMin.y + rowH * 0.5f, liveText.c_str());
+        dl->PushClipRect({clipL, pillMin.y}, {clipR, pillMax.y}, true);
+        dl->AddText({pillTextX, pillTextY}, applyStyleAlpha(theme::kText), liveText.c_str());
+        dl->PopClipRect();
+
+        if (drawDirectNumericEditPopup(value, minVal, maxVal, clampedDefault, fmt, false, scale, ended)) {
+            changed = true;
+        }
 
         if (isModified) {
-            ImVec2 const resetPos{rowStart.x + labelW + gap + sliderW + resetGap, rowStart.y};
+            ImVec2 const resetPos{pillMax.x + resetGap, rowStart.y};
             if (drawSubtleResetIcon("##reset", resetPos, rowH, true, resetTooltip.c_str(), scale)) {
                 *value  = clampedDefault;
                 changed = true;
@@ -1029,18 +1570,14 @@ bool numericSliderRow(
             }
         }
 
-        if (drawDirectNumericEditPopup(value, minVal, maxVal, clampedDefault, fmt, false, scale, ended)) {
-            changed = true;
-        }
-
         ImGui::SetCursorScreenPos({rowStart.x, rowStart.y + rowH});
         ImGui::Dummy({availW, 0.0f});
     } else {
-        // Touch anti-drift mode: top label + tappable numeric pill + reset; bottom >=44dp [-] slider [+].
+        // Touch anti-drift mode: top label + recessed tappable numeric pill + reset; bottom >=44dp [-] slider [+].
         float const availW = availContentWidth();
         float const gap    = 6.0f * scale;
         float const touchH = std::max(std::round(44.0f * scale), std::round(metrics::activeTokens().minHitSizePx));
-        float const topH   = std::max(std::round(30.0f * scale), std::round(touchH * 0.78f));
+        float const topH   = std::max(std::round(30.0f * scale), std::round(touchH * 0.76f));
         float const rowGap = 4.0f * scale;
 
         ImGuiID const trackId   = ImGui::GetID("##touch-track");
@@ -1061,7 +1598,7 @@ bool numericSliderRow(
         if (*safeLabel != '\0') {
             std::string const clipped = ellipsizeToWidth(safeLabel, maxLabelW);
             float const       textY   = widgets::textYForCentre(topOrigin.y + topH * 0.5f, clipped.c_str());
-            dl->AddText({topOrigin.x, textY}, theme::kText, clipped.c_str());
+            dl->AddText({topOrigin.x, textY}, applyStyleAlpha(theme::kTextSecondary), clipped.c_str());
         }
 
         ImVec2 const pillMin{pillX, topOrigin.y};
@@ -1072,19 +1609,19 @@ bool numericSliderRow(
             sNumEditFocus  = true;
             widgets::openAnchoredPopup("##num-edit");
         }
-        bool const pillHovered = ImGui::IsItemHovered();
-        bool const pillActive  = ImGui::IsItemActive();
-        float const pillRound  = topH * 0.5f;
+        bool const  pillHovered = ImGui::IsItemHovered();
+        bool const  pillActive  = ImGui::IsItemActive();
+        float const pillRound   = topH * 0.5f;
         dl->AddRectFilled(
             pillMin,
             pillMax,
-            pillActive ? theme::kButtonActive : (pillHovered ? theme::kButtonHover : theme::kInputBgActive),
+            applyStyleAlpha(pillActive ? theme::kSurfaceActive : (pillHovered ? theme::kSurfaceHover : kRecessedBg)),
             pillRound
         );
         dl->AddRect(
             pillMin,
             pillMax,
-            (pillHovered || pillActive) ? theme::kAccent : theme::kButtonBorder,
+            applyStyleAlpha((pillHovered || pillActive) ? theme::kAccent : theme::kBorder),
             pillRound,
             0,
             1.0f
@@ -1092,7 +1629,7 @@ bool numericSliderRow(
         float const pillTextX = std::round(pillMin.x + (pillW - valueTextW) * 0.5f);
         float const pillTextY = widgets::textYForCentre(pillMin.y + topH * 0.5f, valueText.c_str());
         dl->PushClipRect({pillMin.x + 4.0f * scale, pillMin.y}, {pillMax.x - 4.0f * scale, pillMax.y}, true);
-        dl->AddText({pillTextX, pillTextY}, theme::kIconHighlight, valueText.c_str());
+        dl->AddText({pillTextX, pillTextY}, applyStyleAlpha(theme::kText), valueText.c_str());
         dl->PopClipRect();
 
         if (drawDirectNumericEditPopup(value, minVal, maxVal, clampedDefault, fmt, true, scale, ended)) {
@@ -1132,11 +1669,10 @@ bool numericSliderRow(
         bool const trackActive      = ImGui::IsItemActive();
         bool const trackDeactivated = ImGui::IsItemDeactivated();
 
-        float const thumbR    = std::round(std::min(touchH * 0.23f, 10.0f * scale));
-        float const railLeft  = trackMin.x + thumbR + 2.0f * scale;
-        float const railRight = std::max(railLeft + 1.0f, trackMax.x - thumbR - 2.0f * scale);
-        float const railSpan  = std::max(1.0f, railRight - railLeft);
-        float const valueSpan = std::max(1e-6f, maxVal - minVal);
+        float const baseThumbR = 9.0f * scale;
+        float const railLeft   = trackMin.x + baseThumbR + 2.0f * scale;
+        float const railRight  = std::max(railLeft + 1.0f, trackMax.x - baseThumbR - 2.0f * scale);
+        float const railSpan   = std::max(1.0f, railRight - railLeft);
 
         auto const sampleFromMouse = [&]() -> float {
             float const t = std::clamp((ImGui::GetIO().MousePos.x - railLeft) / railSpan, 0.0f, 1.0f);
@@ -1173,33 +1709,8 @@ bool numericSliderRow(
 
         float const displayVal =
             (trackActive && sTouchDragId == trackId) ? sTouchDragValue : std::clamp(*value, minVal, maxVal);
-        float const norm   = std::clamp((displayVal - minVal) / valueSpan, 0.0f, 1.0f);
-        float const railH  = std::max(4.0f, std::round(6.0f * scale));
-        float const railY  = std::round(trackMin.y + (touchH - railH) * 0.5f);
-        float const thumbX = std::round(railLeft + norm * railSpan);
-        float const thumbY = std::round(trackMin.y + touchH * 0.5f);
-
-        dl->AddRectFilled({railLeft, railY}, {railRight, railY + railH}, theme::kInputBgActive, railH * 0.5f);
-        dl->AddRect({railLeft, railY}, {railRight, railY + railH}, theme::kButtonSubtleBorder, railH * 0.5f, 0, 1.0f);
-        if (thumbX > railLeft + 1.0f) {
-            dl->AddRectFilled({railLeft, railY}, {thumbX, railY + railH}, theme::kAccent, railH * 0.5f);
-        }
-        if (trackActive) {
-            dl->AddCircleFilled({thumbX, thumbY}, thumbR + 4.0f * scale, theme::withAlpha(theme::kAccent, 0x38), 20);
-        }
-        dl->AddCircleFilled(
-            {thumbX, thumbY},
-            thumbR,
-            (trackActive || trackHovered) ? theme::kIconHighlight : theme::kText,
-            20
-        );
-        dl->AddCircle(
-            {thumbX, thumbY},
-            thumbR,
-            trackActive ? theme::kAccent : theme::kButtonBorder,
-            20,
-            std::max(1.2f, 1.5f * scale)
-        );
+        float const norm = std::clamp((displayVal - minVal) / valueSpan, 0.0f, 1.0f);
+        drawModernSliderTrack(dl, trackMin, trackMax, railLeft, railRight, norm, trackHovered, trackActive, true, scale);
 
         bool const canInc = currentVal < maxVal - 1e-6f;
         if (drawStepperGlyphButton("##inc", {incX, bottomOrigin.y}, stepW, true, canInc, scale)) {
