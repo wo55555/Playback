@@ -157,6 +157,7 @@ void PacketReplaySession::enterLiveSession() {
             mLiveSession   = true;
             mLiveSessionAtomic.store(true, std::memory_order_release);
             mClock.reset(600, true);
+            mFullscreenNativeControl = false;
             mCamera.reset();
             mCamera.seedFreeCamera(s0.x, s0.y, s0.z, s0.yaw, s0.pitch, s0.fov);
             mSeekPending.store(false, std::memory_order_release);
@@ -318,6 +319,7 @@ bool PacketReplaySession::start(std::filesystem::path const& filePath) {
         }
 
         mClock.reset(totalTicks, false);
+        mFullscreenNativeControl = false;
         mCamera.reset();
         mCamera.seedFreeCamera(camX, camY, camZ, camYaw, camPitch, camFov);
         mSeekPending.store(false, std::memory_order_release);
@@ -609,9 +611,23 @@ void PacketReplaySession::tickFrame(float dtSeconds) {
     }
 }
 
-void PacketReplaySession::setFullscreenNativeControl(bool enabled) noexcept {
-    std::lock_guard lock(mMutex);
-    mCamera.setFullscreenNativeControl(enabled);
+void PacketReplaySession::setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview) noexcept {
+    bool changed        = false;
+    bool active         = false;
+    bool isPacketReplay = false;
+    bool paused         = false;
+    {
+        std::lock_guard lock(mMutex);
+        changed                  = (mFullscreenNativeControl != enabled);
+        mFullscreenNativeControl = enabled;
+        mCamera.setFullscreenNativeControl(enabled, suppressTimelinePreview);
+        active         = mActive.load(std::memory_order_acquire);
+        isPacketReplay = mStreamer.isOpen();
+        paused         = mClock.isPaused();
+    }
+    if (changed && active && !isPacketReplay) {
+        mRuntime.setSimulationPaused(enabled ? false : paused);
+    }
 }
 
 bool PacketReplaySession::isReplayWorldTransitioning() const noexcept { return mLifecycle.isTransitioning(); }
@@ -658,16 +674,18 @@ bool PacketReplaySession::isPaused() const {
 }
 
 bool PacketReplaySession::setPaused(bool paused) {
-    bool isPacketReplay = false;
-    bool changed        = false;
+    bool isPacketReplay   = false;
+    bool fullscreenNative = false;
+    bool changed          = false;
     {
         std::lock_guard lock(mMutex);
         changed = (mClock.isPaused() != paused);
         mClock.setPaused(paused);
-        isPacketReplay = mStreamer.isOpen();
+        isPacketReplay   = mStreamer.isOpen();
+        fullscreenNative = mFullscreenNativeControl;
     }
     if (changed) {
-        mRuntime.setSimulationPaused(isPacketReplay ? false : paused);
+        mRuntime.setSimulationPaused((isPacketReplay || fullscreenNative) ? false : paused);
     }
     return true;
 }
@@ -976,6 +994,7 @@ void PacketReplaySession::clearSessionStateLocked() noexcept {
     mRecordedGameVersion.clear();
     mCompatibilityReport = {};
     mClock.reset(0, false);
+    mFullscreenNativeControl = false;
     mCamera.reset();
     syncAtomicsLocked();
 }

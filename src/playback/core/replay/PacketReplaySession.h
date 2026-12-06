@@ -73,7 +73,7 @@ public:
     void enterLiveSession();
     void exitLiveSession();
     void tickFrame(float dtSeconds);
-    void setFullscreenNativeControl(bool enabled) noexcept;
+    void setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview = false) noexcept;
 
     [[nodiscard]] bool        isReplayWorldTransitioning() const noexcept;
     [[nodiscard]] std::string replayWorldStatusBanner() const;
@@ -151,6 +151,7 @@ private:
     SaveLayoutPreferencesFn                  mSaveLayoutFn;
     int32_t                                  mWorldPlatformId{2};
     bool                                     mLiveSession{false};
+    bool                                     mFullscreenNativeControl{false};
     bool                                     mHasLegacyData{false};
     LegacyReplayData                         mLegacyData;
     std::vector<ports::WorldEntitySnapshot> mCachedLiveEntities;

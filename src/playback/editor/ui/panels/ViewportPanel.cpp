@@ -9,6 +9,7 @@
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportTypes.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
@@ -996,7 +997,10 @@ void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& video
     // The timeline sample when the preview draws one, otherwise the pose the frame was drawn with. The view-projection
     // comes first: the renderer pose keeps the camera's FOV field, not the projection the frame used.
     std::optional<keyframe::CameraRenderState> drawn;
-    if (auto const& timeline = ctx.state.cameraTimeline; timeline && !ctx.state.followingRecordedPlayer) {
+    bool const useTimelineSample =
+        keyframe::wasPreviewCameraApplied() && !(ctx.commands.isViewportMaximized() && !mAutoPreview);
+    if (auto const& timeline = ctx.state.cameraTimeline;
+        timeline && !ctx.state.followingRecordedPlayer && useTimelineSample) {
         visuals::ReplaySampleTime const time{std::max(0, ctx.state.currentTick), 1};
         if (auto const sample = timeline->sample(time)) drawn = sample->state;
     }

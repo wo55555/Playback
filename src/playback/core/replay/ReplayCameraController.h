@@ -42,7 +42,7 @@ public:
     void                         seedFreeCamera(float x, float y, float z, float yaw, float pitch, float fov = 70.0f) noexcept;
     [[nodiscard]] FreeCameraPose freeCamera() const noexcept;
 
-    void               setFullscreenNativeControl(bool enabled) noexcept;
+    void               setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview = false) noexcept;
     [[nodiscard]] bool isFullscreenNativeControl() const noexcept;
 
     void syncFreeCameraFromLivePose(ports::LivePose const& live) noexcept;
@@ -86,6 +86,7 @@ private:
     keyframe::CameraRenderState mLastAppliedPose{};
     bool                        mHasAppliedPose{false};
     bool                        mFullscreenNativeControl{false};
+    bool                        mSuppressTimelinePreview{false};
     bool                        mFollowingRecordedPlayer{false};
     bool                        mFollowThirdPerson{false};
     std::string                 mSubjectChoice;

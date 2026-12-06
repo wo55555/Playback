@@ -986,7 +986,8 @@ private:
 
         auto&      editorUi         = editor::ui::ReplayEditor::getInstance();
         bool const editorFullscreen = editorOpen && editorUi.isViewportMaximized();
-        mReplaySession->setFullscreenNativeControl(editorFullscreen);
+        bool const suppressPreview  = editorFullscreen && !editorUi.isAutoPreviewEnabled();
+        mReplaySession->setFullscreenNativeControl(editorFullscreen, suppressPreview);
 
         bool const hideNativeHud = (editorOpen && !editorFullscreen) || exportingNow;
         AndroidGameRuntime::instance().setForceHideHud(hideNativeHud);

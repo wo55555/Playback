@@ -33,6 +33,7 @@ void ReplayCameraController::reset() noexcept {
     mLastAppliedPose         = {};
     mHasAppliedPose          = false;
     mFullscreenNativeControl = false;
+    mSuppressTimelinePreview = false;
     mFollowingRecordedPlayer = false;
     mFollowThirdPerson       = false;
     mSubjectChoice.clear();
@@ -64,7 +65,10 @@ void ReplayCameraController::seedFreeCamera(
 
 ReplayCameraController::FreeCameraPose ReplayCameraController::freeCamera() const noexcept { return mFreePose; }
 
-void ReplayCameraController::setFullscreenNativeControl(bool enabled) noexcept { mFullscreenNativeControl = enabled; }
+void ReplayCameraController::setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview) noexcept {
+    mFullscreenNativeControl = enabled;
+    mSuppressTimelinePreview = enabled && suppressTimelinePreview;
+}
 
 bool ReplayCameraController::isFullscreenNativeControl() const noexcept { return mFullscreenNativeControl; }
 
@@ -252,6 +256,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     )> const&                                              sampleEntityFn,
     ports::LivePose const&                                 livePose
 ) {
+    (void)liveSession;
     FrameCameraOutput out{};
     if (!sessionActive) {
         keyframe::setPreviewCameraApplied(false);
@@ -294,7 +299,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                 cameraToApply = *followedAnchor;
             }
         }
-    } else if (camSampleTime.has_value()) {
+    } else if (camSampleTime.has_value() && !(mFullscreenNativeControl && mSuppressTimelinePreview)) {
         if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
             if (auto const shot = timeline->shotAt(camSampleTime->floorTick())) {
                 previewTimelineDriven = true;
@@ -329,7 +334,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     }
 
     bool const nativeFreeControl =
-        !liveSession && mFullscreenNativeControl && !mFollowingRecordedPlayer && !previewTimelineDriven;
+        mFullscreenNativeControl && !mFollowingRecordedPlayer && !previewTimelineDriven;
 
     if (nativeFreeControl) {
         if (mWasApplyingOverride) {

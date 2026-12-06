@@ -9,6 +9,8 @@
 #include "playback/core/replay/ReplayWorldLifecycle.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/ui/RecordingHudModel.h"
+#include "playback/keyframe/CameraTimelineEvaluator.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/common/LibzipArchive.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/PlatformHost.h"
@@ -18,6 +20,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -375,6 +378,63 @@ void testReplayClockAndCamera() {
     cam.setFullscreenNativeControl(true);
     auto const outNative = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, live);
     UNIFIED_CHECK(!outNative.applyOverride && outNative.clearOverride);
+
+    // Fullscreen native with suppressTimelinePreview=true keeps native control free even when a camera timeline covers
+    // the playhead (both in replay and live sessions), syncing livePose into freePose and lastPreviewPose.
+    playback::state::editing::model::EditorStateExt project;
+    project.totalTicks = 200;
+    playback::state::editing::model::CameraEntity cameraTrack;
+    cameraTrack.id   = "cam_1";
+    cameraTrack.name = "Camera 1";
+    playback::state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.inTick  = 0;
+    clip.outTick = 200;
+    cameraTrack.clips.push_back(clip);
+    playback::state::editing::model::CameraKeyframe kf;
+    kf.position = {100.0f, 90.0f, -40.0f};
+    kf.yaw      = 125.0f;
+    kf.pitch    = -15.0f;
+    kf.fov      = 55.0f;
+    cameraTrack.keysByTick.emplace(0, kf);
+    project.cameras.push_back(std::move(cameraTrack));
+
+    auto const timeline = std::make_shared<playback::keyframe::CameraTimelineEvaluator>(project, std::string("cam_1"));
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    ReplaySampleTime const sampleTick{20, 1};
+    cam.setFullscreenNativeControl(false, false);
+    auto const outTimelineDocked = cam.evaluateFrame(true, false, sampleTick, std::nullopt, {}, live);
+    UNIFIED_CHECK(outTimelineDocked.applyOverride && !outTimelineDocked.clearOverride);
+    UNIFIED_CHECK(std::fabs(outTimelineDocked.x - 100.0f) < 0.01f);
+    UNIFIED_CHECK(playback::keyframe::wasPreviewCameraApplied());
+
+    playback::ports::LivePose const flownLive{25.5f, 82.0f, -14.25f, 64.0f, -8.5f, 70.0f, true};
+    cam.setFullscreenNativeControl(true, true);
+    auto const outFlySuppressed = cam.evaluateFrame(true, false, sampleTick, std::nullopt, {}, flownLive);
+    UNIFIED_CHECK(outFlySuppressed.clearOverride && !outFlySuppressed.applyOverride);
+    UNIFIED_CHECK(!playback::keyframe::wasPreviewCameraApplied());
+    auto const syncedFree = cam.freeCamera();
+    UNIFIED_CHECK(std::fabs(syncedFree.x - 25.5f) < 0.01f && std::fabs(syncedFree.y - 82.0f) < 0.01f);
+    UNIFIED_CHECK(std::fabs(syncedFree.z - (-14.25f)) < 0.01f && std::fabs(syncedFree.yaw - 64.0f) < 0.01f);
+    auto const lastPreview = playback::keyframe::takeLastPreviewPose();
+    UNIFIED_CHECK(lastPreview.has_value() && std::fabs(lastPreview->x - 25.5f) < 0.01f);
+
+    // Live session with fullscreen native + suppressTimelinePreview=true also yields native free control.
+    playback::ports::LivePose const liveFlown{31.0f, 84.0f, -9.0f, 72.0f, -4.0f, 70.0f, true};
+    auto const outLiveFly = cam.evaluateFrame(true, true, sampleTick, std::nullopt, {}, liveFlown);
+    UNIFIED_CHECK(!outLiveFly.applyOverride && !playback::keyframe::wasPreviewCameraApplied());
+    UNIFIED_CHECK(std::fabs(cam.freeCamera().x - 31.0f) < 0.01f);
+
+    // Turning preview back ON inside fullscreen re-engages the timeline camera override.
+    cam.setFullscreenNativeControl(true, false);
+    auto const outFlyPreviewOn = cam.evaluateFrame(true, false, sampleTick, std::nullopt, {}, liveFlown);
+    UNIFIED_CHECK(outFlyPreviewOn.applyOverride && !outFlyPreviewOn.clearOverride);
+    UNIFIED_CHECK(playback::keyframe::wasPreviewCameraApplied());
+    UNIFIED_CHECK(std::fabs(outFlyPreviewOn.x - 100.0f) < 0.01f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
 }
 
 void testReplayWorldLifecycleAndPacketSession() {
@@ -458,6 +518,29 @@ void testReplayWorldLifecycleAndPacketSession() {
     UNIFIED_CHECK(!session.isReplayWorldTransitioning());
     UNIFIED_CHECK(runtime.deleteCount == 1);
     UNIFIED_CHECK(findStaleReplayWorldIds(runtime.worldsRoot).empty());
+
+    // 3. Live session fullscreen native control must unfreeze simulation while active and restore pause on exit.
+    runtime.inWorld = true;
+    session.enterLiveSession();
+    UNIFIED_CHECK(session.isActive() && session.hasJoinedReplayWorld());
+    session.tickFrame(0.05f);
+    UNIFIED_CHECK(runtime.cameraOverrideActive);
+    UNIFIED_CHECK(session.setPaused(false));
+    UNIFIED_CHECK(!runtime.simPaused);
+    UNIFIED_CHECK(session.setPaused(true));
+    UNIFIED_CHECK(runtime.simPaused);
+
+    session.setFullscreenNativeControl(true, true);
+    UNIFIED_CHECK(!runtime.simPaused);
+    UNIFIED_CHECK(session.setPaused(false));
+    UNIFIED_CHECK(session.setPaused(true));
+    UNIFIED_CHECK(!runtime.simPaused);
+    session.tickFrame(0.05f);
+    UNIFIED_CHECK(!runtime.cameraOverrideActive);
+
+    session.setFullscreenNativeControl(false, false);
+    UNIFIED_CHECK(runtime.simPaused);
+    session.exitLiveSession();
 
     std::filesystem::remove_all(tempRoot, ec);
 }
