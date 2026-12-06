@@ -1001,6 +1001,16 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
         bool cameraPath = ctx.commands.isCameraPathVisible();
         if (ImGui::Checkbox(("playback.refactorEditor.menu.cameraPath"_tr() + "##set-path").c_str(), &cameraPath))
             ctx.commands.toggleCameraPath();
+        if (ctx.tokens.isTouch() || ctx.displayMetrics.resolveProfile() == core::ui::LayoutProfile::CompactTouch) {
+            bool showTouchJoystick = ctx.commands.isTouchVirtualJoystickEnabled();
+            if (ImGui::Checkbox(
+                    ("playback.refactorEditor.inspector.touchVirtualJoystick"_tr() + "##set-touch-joystick").c_str(),
+                    &showTouchJoystick
+                )) {
+                ctx.commands.setTouchVirtualJoystickEnabled(showTouchJoystick);
+            }
+            drawWrappedHint("playback.refactorEditor.inspector.touchVirtualJoystickHint"_tr());
+        }
         property::endCard();
     }
 

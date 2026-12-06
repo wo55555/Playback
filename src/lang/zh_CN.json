@@ -1,4 +1,4 @@
-﻿{
+{
     "playback": {
         "command": {
             "playback": {
@@ -804,6 +804,8 @@
                 "settings": "设置",
                 "settingsSubtitle": "编辑器偏好",
                 "viewSettings": "视图",
+                "touchVirtualJoystick": "编辑态显示内置虚拟摇杆",
+                "touchVirtualJoystickHint": "默认关闭；推荐使用右上角「飞行」进入原生移动取景。开启后可在时间轴展开时额外显示内置虚拟摇杆。",
                 "uiScale": "界面缩放",
                 "uiScaleAuto": "自动",
                 "uiScaleSmall": "小 (100%)",
@@ -1238,7 +1240,14 @@
                 "keyframeShort": "添加关键帧",
                 "camera": "相机",
                 "clearExportRange": "清除导出区间",
-                "snap": "吸附"
+                "snap": "吸附",
+                "flyCam": "飞行",
+                "flyCamTooltip": "进入原生飞行取景（使用游戏原生移动与视角控制）",
+                "exitFlyCam": "返回",
+                "exitFlyCamTooltip": "退出飞行取景，返回时间轴编辑",
+                "previewToggle": "预览",
+                "previewToggleTooltip": "切换相机轨自动预览（关闭时可自由飞行）",
+                "addKeyframeTooltip": "在当前时间与视角添加相机关键帧"
             },
             "compat": {
                 "upgradeTag": "升版 ({})",

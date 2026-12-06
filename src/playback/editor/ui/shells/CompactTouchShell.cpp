@@ -723,26 +723,55 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     if (displaySize.x <= 1.0f || displaySize.y <= 1.0f) return;
 
     // 1. Bidirectional sync & mutual exclusivity between SideSheet, MultiTrack BottomSheet, Jog Wheel, and Focus Clean.
+    auto setFocusCleanMode = [&](bool enabled) {
+        if (enabled) {
+            bool const wasActive            = mFocusCleanMode;
+            mFocusCleanMode                 = true;
+            mMultiTrackOpen                 = false;
+            editor.mCompactTimelineExpanded = false;
+            mJogWheelOpen                   = false;
+            ctx.commands.setInspectorDrawerOpen(false);
+            if (!ctx.commands.isViewportMaximized()) ctx.commands.toggleViewportMaximized();
+            if (!wasActive) {
+                if (ctx.tokens.isTouch() && !ctx.state.followingRecordedPlayer
+                    && ctx.commands.isAutoPreviewEnabled()) {
+                    mRestoreAutoPreviewOnExit  = true;
+                    mUserToggledPreviewInFocus = false;
+                    ctx.commands.setAutoPreviewEnabled(false);
+                } else {
+                    mRestoreAutoPreviewOnExit  = false;
+                    mUserToggledPreviewInFocus = false;
+                }
+            }
+        } else {
+            bool const wasActive = mFocusCleanMode;
+            mFocusCleanMode      = false;
+            if (ctx.commands.isViewportMaximized()) ctx.commands.toggleViewportMaximized();
+            if (wasActive && mRestoreAutoPreviewOnExit && !mUserToggledPreviewInFocus) {
+                ctx.commands.setAutoPreviewEnabled(true);
+            }
+            mRestoreAutoPreviewOnExit  = false;
+            mUserToggledPreviewInFocus = false;
+        }
+    };
+
     bool const externalMaximized = ctx.commands.isViewportMaximized();
-    if (externalMaximized && !mFocusCleanMode) {
-        mFocusCleanMode = true;
-        mMultiTrackOpen = false;
-        mJogWheelOpen   = false;
-        ctx.commands.setInspectorDrawerOpen(false);
+    if (externalMaximized && !mPrevExternalMaximized && !mFocusCleanMode) {
+        setFocusCleanMode(true);
+    } else if (!externalMaximized && mPrevExternalMaximized && mFocusCleanMode) {
+        setFocusCleanMode(false);
     }
 
     if (editor.mInspectorDrawerOpen && !mPrevInspectorOpen) {
         mMultiTrackOpen = false;
         mJogWheelOpen   = false;
-        mFocusCleanMode = false;
-        if (ctx.commands.isViewportMaximized()) ctx.commands.toggleViewportMaximized();
+        if (mFocusCleanMode) setFocusCleanMode(false);
     }
 
     if (editor.mCompactTimelineExpanded && !mPrevTimelineExpanded) {
+        if (mFocusCleanMode) setFocusCleanMode(false);
         mMultiTrackOpen = true;
         mJogWheelOpen   = false;
-        mFocusCleanMode = false;
-        if (ctx.commands.isViewportMaximized()) ctx.commands.toggleViewportMaximized();
         ctx.commands.setInspectorDrawerOpen(false);
     } else if (!editor.mCompactTimelineExpanded && mPrevTimelineExpanded) {
         mMultiTrackOpen = false;
@@ -763,8 +792,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     bool const popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     if (!popupOpen && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         if (mFocusCleanMode) {
-            mFocusCleanMode = false;
-            if (ctx.commands.isViewportMaximized()) ctx.commands.toggleViewportMaximized();
+            setFocusCleanMode(false);
             widgets::consumeEscape();
         } else if (mJogWheelOpen) {
             mJogWheelOpen = false;
@@ -781,11 +809,11 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     editor.mCompactTimelineExpanded = mMultiTrackOpen;
 
     auto openInspectorPage = [&](InspectorPage page) {
+        if (mFocusCleanMode) setFocusCleanMode(false);
         editor.mDetailsPanel.setActivePage(page);
         ctx.commands.setInspectorDrawerOpen(true);
         mMultiTrackOpen                 = false;
         mJogWheelOpen                   = false;
-        mFocusCleanMode                 = false;
         editor.mCompactTimelineExpanded = false;
     };
     auto toggleInspectorPage = [&](InspectorPage page) {
@@ -796,32 +824,21 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         }
     };
     auto setMultiTrackOpen = [&](bool open) {
+        if (open && mFocusCleanMode) setFocusCleanMode(false);
         mMultiTrackOpen                 = open;
         editor.mCompactTimelineExpanded = open;
         if (open) {
             ctx.commands.setInspectorDrawerOpen(false);
-            mJogWheelOpen   = false;
-            mFocusCleanMode = false;
+            mJogWheelOpen = false;
         }
     };
     auto setJogWheelOpen = [&](bool open) {
+        if (open && mFocusCleanMode) setFocusCleanMode(false);
         mJogWheelOpen = open;
         if (open) {
             mMultiTrackOpen                 = false;
             editor.mCompactTimelineExpanded = false;
             ctx.commands.setInspectorDrawerOpen(false);
-            mFocusCleanMode = false;
-        }
-    };
-    auto setFocusCleanMode = [&](bool enabled) {
-        mFocusCleanMode = enabled;
-        if (enabled) {
-            mMultiTrackOpen                 = false;
-            editor.mCompactTimelineExpanded = false;
-            mJogWheelOpen                   = false;
-            ctx.commands.setInspectorDrawerOpen(false);
-        } else if (ctx.commands.isViewportMaximized()) {
-            ctx.commands.toggleViewportMaximized();
         }
     };
 
@@ -891,6 +908,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             nullptr,
             baseFlags | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | inputBlock
                 | (overlayPassthrough ? ImGuiWindowFlags_NoBackground : ImGuiWindowFlags_None)
+                | (mFocusCleanMode ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None)
         );
         editor.mViewportPanel.draw(ctx, false);
         ImGui::End();
@@ -900,23 +918,66 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         editor.mDetailsPanel.exportPage().setPreviewArea({0.0f, 0.0f}, displaySize, rightPreviewLimit);
     }
 
-    // 4. Focus Clean Preview Mode: hide all chrome/dock/rig and show only a single compact top-right capsule.
+    // 4. Focus / Native Fly-Cam Mode: hide all chrome/dock/rig and show only a compact top-right capsule.
     if (mFocusCleanMode) {
-        float const       margin    = 10.0f * dp;
-        float const       pad       = 5.0f * dp;
-        float const       gap       = 6.0f * dp;
-        float const       btnH      = std::clamp(36.0f * dp, 32.0f * dp, std::min(44.0f * dp, safeRect.h * 0.25f));
-        std::string const exitLabel = "playback.refactorEditor.compactShell.exitFocus"_tr();
-        float const       exitW     = measureGlassButtonWidth(exitLabel.c_str(), btnH, true, dp);
-        float const       capW      = pad * 2.0f + btnH + gap + exitW;
-        float const       capH      = pad * 2.0f + btnH;
-        float const       capX      = std::max(safeRect.x + margin, safeRect.right() - margin - capW);
-        float const       capY      = safeRect.y + margin;
+        bool const        isTouch       = ctx.tokens.isTouch();
+        float const       margin        = 10.0f * dp;
+        float const       pad           = 5.0f * dp;
+        float const       gap           = 6.0f * dp;
+        float const       maxCapW       = std::max(1.0f, safeRect.w * 0.42f);
+        float const       maxBtnForQuad = std::max(24.0f * dp, (maxCapW - pad * 2.0f - gap * 3.0f) * 0.25f);
+        float const       btnH          = std::min(
+            maxBtnForQuad,
+            std::clamp(36.0f * dp, 32.0f * dp, std::min(44.0f * dp, safeRect.h * 0.25f))
+        );
+        std::string const addKeyBlocked  = ctx.commands.addCameraKeyframeBlockedReason();
+        bool const        canAddKeyframe = total > 0 && addKeyBlocked.empty();
+        std::string const addKeyLabel    = "playback.refactorEditor.compactShell.keyframeShort"_tr();
+        std::string const addKeyTip      = (!canAddKeyframe && !addKeyBlocked.empty())
+                                             ? addKeyBlocked
+                                             : "playback.refactorEditor.compactShell.addKeyframeTooltip"_tr();
+        bool const        autoPrevOn     = ctx.commands.isAutoPreviewEnabled();
+        std::string const previewLabel   = "playback.refactorEditor.compactShell.previewToggle"_tr();
+        std::string const previewTip     = "playback.refactorEditor.compactShell.previewToggleTooltip"_tr();
+        std::string const exitLabel      = isTouch ? "playback.refactorEditor.compactShell.exitFlyCam"_tr()
+                                                   : "playback.refactorEditor.compactShell.exitFocus"_tr();
+        std::string const exitTip        = isTouch ? "playback.refactorEditor.compactShell.exitFlyCamTooltip"_tr()
+                                                   : exitLabel;
+
+        bool  showPreviewText = true;
+        bool  showAddKeyText  = true;
+        bool  showExitText    = true;
+        float addKeyW         = measureGlassButtonWidth(addKeyLabel.c_str(), btnH, true, dp);
+        float previewW        = measureGlassButtonWidth(previewLabel.c_str(), btnH, true, dp);
+        float exitW           = measureGlassButtonWidth(exitLabel.c_str(), btnH, true, dp);
+        auto  calcCapW        = [&]() { return pad * 2.0f + btnH + addKeyW + previewW + exitW + gap * 3.0f; };
+
+        if (calcCapW() > maxCapW) {
+            showPreviewText = false;
+            previewW        = btnH;
+        }
+        if (calcCapW() > maxCapW) {
+            showAddKeyText = false;
+            addKeyW        = btnH;
+        }
+        if (calcCapW() > maxCapW) {
+            showExitText = false;
+            exitW        = btnH;
+        }
+
+        float const capW = calcCapW();
+        float const capH = pad * 2.0f + btnH;
+        float const capX = std::max(safeRect.x + margin, safeRect.right() - margin - capW);
+        float const capY = safeRect.y + margin;
 
         ImGui::SetNextWindowPos({capX, capY});
         ImGui::SetNextWindowSize({capW, capH});
         ImGui::Begin("##CompactFocusCapsule", nullptr, overlayFlags | inputBlock);
-        ImVec2 const winOrigin = ImGui::GetWindowPos();
+        ImVec2 const winOrigin   = ImGui::GetWindowPos();
+        editor.mShellOverlayRect = {
+            {winOrigin.x, winOrigin.y},
+            {winOrigin.x + capW, winOrigin.y + capH},
+        };
         drawFrostedPill(
             ImGui::GetWindowDrawList(),
             winOrigin,
@@ -943,13 +1004,40 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         }
         ImGui::SameLine(0.0f, gap);
         if (glassButton(
+                "##focus-add-keyframe",
+                showAddKeyText ? addKeyLabel.c_str() : "",
+                {addKeyW, btnH},
+                {.enabled = canAddKeyframe, .primaryBlue = canAddKeyframe, .flat = !canAddKeyframe, .pillShape = true},
+                dp,
+                ICON_KEYFRAME,
+                addKeyTip.c_str(),
+                allowTooltips
+            )) {
+            ctx.commands.addCameraKeyframeAtPlayhead();
+        }
+        ImGui::SameLine(0.0f, gap);
+        if (glassButton(
+                "##focus-preview-toggle",
+                showPreviewText ? previewLabel.c_str() : "",
+                {previewW, btnH},
+                {.active = autoPrevOn, .flat = true, .pillShape = true},
+                dp,
+                ICON_EYE,
+                previewTip.c_str(),
+                allowTooltips
+            )) {
+            mUserToggledPreviewInFocus = true;
+            ctx.commands.setAutoPreviewEnabled(!autoPrevOn);
+        }
+        ImGui::SameLine(0.0f, gap);
+        if (glassButton(
                 "##focus-exit",
-                exitLabel.c_str(),
+                showExitText ? exitLabel.c_str() : "",
                 {exitW, btnH},
                 {.flat = true, .pillShape = true},
                 dp,
-                ICON_EYE,
-                exitLabel.c_str(),
+                ICON_BACK,
+                exitTip.c_str(),
                 allowTooltips
             )) {
             setFocusCleanMode(false);
@@ -958,8 +1046,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImGui::End();
 
         ImGui::PopStyleVar(2);
-        mPrevInspectorOpen    = editor.mInspectorDrawerOpen;
-        mPrevTimelineExpanded = editor.mCompactTimelineExpanded;
+        mPrevInspectorOpen     = editor.mInspectorDrawerOpen;
+        mPrevTimelineExpanded  = editor.mCompactTimelineExpanded;
+        mPrevExternalMaximized = ctx.commands.isViewportMaximized();
         return;
     }
 
@@ -1022,7 +1111,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         std::string const exportSlotLabel = hasVideoExport
                                               ? "playback.refactorEditor.compactShell.export"_tr()
                                               : "playback.refactorEditor.compactShell.settings"_tr();
-        std::string const focusLabel      = "playback.refactorEditor.compactShell.focusPreview"_tr();
+        bool const        isTouch         = ctx.tokens.isTouch();
+        bool const        showFlyLabel    = isTouch && safeRect.w >= 480.0f * dp;
+        std::string const flyCamLabel     = "playback.refactorEditor.compactShell.flyCam"_tr();
+        std::string const focusTooltip    = isTouch
+                                              ? "playback.refactorEditor.compactShell.flyCamTooltip"_tr()
+                                              : "playback.refactorEditor.compactShell.focusPreview"_tr();
+        char const* const focusText       = showFlyLabel ? flyCamLabel.c_str() : "";
 
         // Left island width: [<-] [undo] [redo] [save]
         float const leftIslandW = islandPadX * 2.0f + iconBtnW * 4.0f + innerGap * 3.0f;
@@ -1032,11 +1127,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         float const propsBtnFullW  = measureGlassButtonWidth(propsLabel.c_str(), iconBtnW, true, dp);
         float const worldBtnFullW  = measureGlassButtonWidth(worldLabel.c_str(), iconBtnW, true, dp);
         float const exportBtnFullW = measureGlassButtonWidth(exportSlotLabel.c_str(), iconBtnW, true, dp);
-        float const focusBtnW      = iconBtnW;
+        float const focusBtnW      = showFlyLabel ? measureGlassButtonWidth(flyCamLabel.c_str(), iconBtnW, true, dp)
+                                                  : iconBtnW;
 
         float const rightFullW = islandPadX * 2.0f + camBtnFullW + propsBtnFullW + worldBtnFullW + exportBtnFullW
                                + focusBtnW + innerGap * 4.0f;
-        float const rightCondensedW = islandPadX * 2.0f + iconBtnW * 5.0f + innerGap * 4.0f;
+        float const rightCondensedW = islandPadX * 2.0f + iconBtnW * 4.0f + focusBtnW + innerGap * 4.0f;
 
         // Center capsule strings.
         std::string const curTcStr     = widgets::formatTick(currentTick);
@@ -1339,12 +1435,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImGui::SameLine(0.0f, innerGap);
         if (glassButton(
                 "##top-focus",
-                "",
+                focusText,
                 {focusBtnW, btnH},
-                {.flat = true, .pillShape = false},
+                {.flat = !showFlyLabel, .pillShape = showFlyLabel},
                 dp,
                 ICON_EYE,
-                focusLabel.c_str(),
+                focusTooltip.c_str(),
                 allowTooltips
             )) {
             setFocusCleanMode(true);
@@ -1518,7 +1614,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     // 6. Layer 3: Live Thumb-Zone 3D Camera Rig (hidden automatically on keyboard/mouse or gamepad).
     if (solution.showVirtualCameraRig && !exportActive) {
-        if (!ctx.state.followingRecordedPlayer) {
+        if (!ctx.state.followingRecordedPlayer && ctx.commands.isTouchVirtualJoystickEnabled()) {
             float const speed = kBaseFlySpeed * flySpeedMultiplier(mFlySpeedTier);
             float const dt    = std::clamp(io.DeltaTime, 0.0f, 0.1f);
 
@@ -1704,7 +1800,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     ImGui::End();
                 }
             }
-        } else if (ctx.state.followThirdPerson) {
+        } else if (ctx.state.followingRecordedPlayer && ctx.state.followThirdPerson) {
             // Single clean frosted [Reset Orbit] pill at the right thumb edge during 3P follow.
             std::string const resetLabel = "playback.refactorEditor.compactShell.resetOrbit"_tr();
             float const       pillH      = std::clamp(40.0f * dp, 36.0f * dp, 44.0f * dp);
@@ -2138,6 +2234,16 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         bool snapOn = ctx.commands.isSnapEnabled();
                         if (ImGui::MenuItem("playback.refactorEditor.compactShell.snap"_tr().c_str(), nullptr, &snapOn)) {
                             ctx.commands.setSnapEnabled(snapOn);
+                        }
+                        if (ctx.tokens.isTouch()) {
+                            bool showTouchJoystick = ctx.commands.isTouchVirtualJoystickEnabled();
+                            if (ImGui::MenuItem(
+                                    "playback.refactorEditor.inspector.touchVirtualJoystick"_tr().c_str(),
+                                    nullptr,
+                                    &showTouchJoystick
+                                )) {
+                                ctx.commands.setTouchVirtualJoystickEnabled(showTouchJoystick);
+                            }
                         }
                         guides::GuideSet const activeGuides = ctx.commands.compositionGuides();
                         guides::GuideSet       updated      = activeGuides;
@@ -3052,6 +3158,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     editor.mCompactTimelineExpanded = mMultiTrackOpen;
     mPrevInspectorOpen              = editor.mInspectorDrawerOpen;
     mPrevTimelineExpanded           = editor.mCompactTimelineExpanded;
+    mPrevExternalMaximized          = ctx.commands.isViewportMaximized();
 }
 
 } // namespace playback::editor::ui

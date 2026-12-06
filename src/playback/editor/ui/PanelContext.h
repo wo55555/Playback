@@ -92,6 +92,8 @@ public:
     virtual void               setInspectorDrawerOpen(bool open)                                      = 0;
     [[nodiscard]] virtual bool isCompactTimelineExpanded() const                                      = 0;
     virtual void               setCompactTimelineExpanded(bool expanded)                              = 0;
+    [[nodiscard]] virtual bool isTouchVirtualJoystickEnabled() const                                  = 0;
+    virtual void               setTouchVirtualJoystickEnabled(bool enabled)                           = 0;
 
     // What the replay shows and plays; the HUD choices carry over to an export, the audio ones are preview-only.
     [[nodiscard]] virtual bool  isHudElementShown(visuals::HudElement element) const        = 0;

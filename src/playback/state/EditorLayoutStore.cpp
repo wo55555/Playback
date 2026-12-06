@@ -137,6 +137,7 @@ nlohmann::ordered_json buildLayoutPreferencesJson(EditorLayoutPreferences const&
          prefs.simulatedInputMode ? std::string(core::ui::inputModeName(*prefs.simulatedInputMode))
                                   : std::string("auto")                                                              },
         {"compactTouch",                nlohmann::ordered_json{{"timelineExpanded", prefs.compactTimelineExpanded}}  },
+        {"showTouchVirtualJoystick",    prefs.showTouchVirtualJoystick                                               },
         {"shortcutKeyframeLens",        prefs.shortcutKeyframeLensFreeCamera ? "free" : "matchPreview"               },
         {"shortcutKeyframeLensVersion", 2                                                                            },
         {"trackListWidthRatio",         prefs.trackListWidthRatio                                                    },
@@ -226,6 +227,7 @@ EditorLayoutPreferences loadEditorLayoutPreferences() {
     if (compactTouch != config.end() && compactTouch->is_object()) {
         prefs.compactTimelineExpanded = readBool(*compactTouch, "timelineExpanded", prefs.compactTimelineExpanded);
     }
+    prefs.showTouchVirtualJoystick = readBool(config, "showTouchVirtualJoystick", prefs.showTouchVirtualJoystick);
 
     auto const shortcutKeyframeLens        = config.find("shortcutKeyframeLens");
     auto const shortcutKeyframeLensVersion = config.find("shortcutKeyframeLensVersion");

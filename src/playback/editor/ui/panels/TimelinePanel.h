@@ -31,8 +31,8 @@ namespace playback::editor::ui {
 class TimelinePanel {
 public:
     struct DisplayOptions {
-        bool compactSheetMode{false};   // Hides desktop toolbar, V/B/C/P tool strip & track search bar for Mobile 42% BottomSheet
-        bool showOverviewMinimap{true}; // Renders the thin full-replay overview minimap bar above the ruler
+        bool compactSheetMode{false};    // Hides desktop toolbar, V/B/C/P tool strip & track search bar for Mobile 42% BottomSheet
+        bool showOverviewMinimap{false}; // Reserved layout option; overview cues now live inside the bottom range bar
     };
 
     void draw(PanelContext const& ctx, bool allowInput);
@@ -91,8 +91,6 @@ private:
         ImVec2                fullMax{};
         float                 titleBottom{};
         float                 sceneTabBottom{};
-        float                 overviewTop{};
-        float                 overviewHeight{};
         float                 rulerTop{};
         float                 headerHeight{};
         float                 bodyTop{};
@@ -214,7 +212,6 @@ private:
 
     void drawTitleRow(PanelContext const& ctx, Layout const& layout, int displayTick);
     void drawSceneTabs(PanelContext const& ctx, Layout const& layout, bool allowInput);
-    void drawOverviewMinimap(PanelContext const& ctx, Layout const& layout, int displayTick, bool allowInput);
     void drawToolStrip(PanelContext const& ctx, Layout const& layout, bool allowInput);
     void drawTrackHeaders(PanelContext const& ctx, Layout const& layout, bool allowInput);
     // Drawn after the track rows so the row bands do not cover it.
@@ -239,7 +236,7 @@ private:
     void updateActiveDrags(DrawPass& pass);
     void updatePlayheadAndBoxSelect(DrawPass& pass);
 
-    void drawRangeBar(PanelContext const& ctx, Layout const& layout, bool allowInput);
+    void drawRangeBar(PanelContext const& ctx, Layout const& layout, int displayTick, bool allowInput);
     [[nodiscard]] timeline_toolbar::GroupWidths toolbarWidths(PanelContext const& ctx) const;
     float drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick, bool showTotal);
     void  drawTransportGroup(PanelContext const& ctx, float height, float startX);
@@ -284,9 +281,6 @@ private:
     float mRangeDragOriginX{};
     float mRangeDragOriginScroll{};
     float mRangeDragOriginZoom{1.0f};
-    // Overview minimap window pan drag state.
-    bool  mDraggingOverviewWindow{false};
-    float mOverviewDragAnchorOffset{0.0f};
     // Right-click menus. The tick is captured when the menu opens so it does not follow the cursor.
     std::string                                           mKeyframeMenuCameraId;
     int                                                   mKeyframeMenuTick{-1};

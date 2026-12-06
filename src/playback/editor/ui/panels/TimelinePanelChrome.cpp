@@ -936,331 +936,6 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
     }
 }
 
-void TimelinePanel::drawOverviewMinimap(
-    PanelContext const& ctx,
-    Layout const&       layout,
-    int                 displayTick,
-    bool                allowInput
-) {
-    auto const& state   = ctx.state;
-    auto const  project = state.project;
-    if (!project || state.totalTicks <= 0 || layout.overviewHeight <= 0.0f) {
-        mDraggingOverviewWindow = false;
-        return;
-    }
-
-    float const uiScale     = metrics::scale();
-    float const top         = layout.overviewTop;
-    float const height      = layout.overviewHeight;
-    float const bottom      = top + height;
-    float const canvasLeft  = layout.canvasLeft;
-    float const canvasW     = layout.canvasWidth;
-    float const canvasRight = canvasLeft + canvasW;
-    int const   totalTicks  = state.totalTicks;
-    auto*       drawList    = ImGui::GetWindowDrawList();
-
-    constexpr ImU32 kOverviewBg     = IM_COL32(0x0e, 0x11, 0x17, 0xff);
-    constexpr ImU32 kOverviewShadow = IM_COL32(0x00, 0x00, 0x00, 0x2e);
-    drawList->AddRectFilled({layout.fullMin.x, top}, {layout.fullMax.x, bottom}, kOverviewBg);
-    drawList->AddLine({canvasLeft, top}, {canvasRight, top}, kOverviewShadow);
-    drawList->AddLine({layout.fullMin.x, bottom - 1.0f}, {layout.fullMax.x, bottom - 1.0f}, theme::kBorderSubtle);
-    if (layout.toolStripRight > layout.fullMin.x) {
-        drawList->AddLine(
-            {layout.toolStripRight, top},
-            {layout.toolStripRight, bottom - 1.0f},
-            theme::kBorderSubtle
-        );
-    }
-    drawList->AddLine(
-        {layout.listLeft + layout.listWidth, top},
-        {layout.listLeft + layout.listWidth, bottom - 1.0f},
-        theme::kBorderSubtle
-    );
-
-    float const centreY = (top + bottom - 1.0f) * 0.5f;
-
-    // Left gutter: subtle minimap bar icon and dim overview label clipped to listWidth.
-    {
-        float const clipLeft  = layout.listLeft + 2.0f * uiScale;
-        float const clipRight = layout.listLeft + layout.listWidth - 4.0f * uiScale;
-        if (clipRight > clipLeft) {
-            drawList->PushClipRect({clipLeft, top}, {clipRight, bottom - 1.0f}, true);
-            float const padX  = std::max(5.0f, metrics::gutter() * 0.9f);
-            float const iconW = std::round(11.0f * uiScale);
-            float const iconH = std::clamp(std::round(7.0f * uiScale), 6.0f, std::max(6.0f, height - 8.0f));
-            float const iconX = layout.listLeft + padX;
-            float const iconY = std::floor(centreY - iconH * 0.5f + 0.5f);
-            drawList->AddRect(
-                {iconX, iconY},
-                {iconX + iconW, iconY + iconH},
-                theme::withAlpha(theme::kTextDim, 0xb0),
-                1.5f * uiScale,
-                0,
-                1.0f
-            );
-            drawList->AddRectFilled(
-                {iconX + 2.0f * uiScale, iconY + 1.5f * uiScale},
-                {iconX + iconW * 0.62f, iconY + iconH - 1.5f * uiScale},
-                theme::withAlpha(theme::kAccent, 0xcc),
-                1.0f
-            );
-
-            std::string const overviewLabel = "playback.replayBrowser.navigation.overview"_tr();
-            char const* const labelStr      = overviewLabel.empty() ? "Overview" : overviewLabel.c_str();
-            float const       labelFontSize = std::max(10.0f, std::round(metrics::font() * 0.72f));
-            ImFont* const     font          = ImGui::GetFont();
-            ImVec2 const      labelSize     = font->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, labelStr);
-            float const       labelX        = iconX + iconW + 5.0f * uiScale;
-            float const       labelY        = std::floor(centreY - labelSize.y * 0.5f + 0.5f);
-            drawList->AddText(font, labelFontSize, {labelX, labelY}, theme::kTextDim, labelStr);
-            drawList->PopClipRect();
-        }
-    }
-
-    if (canvasW <= 8.0f) {
-        mDraggingOverviewWindow = false;
-        return;
-    }
-
-    struct OverviewWindow {
-        float left{};
-        float right{};
-        float maxScroll{};
-    };
-    float const minWinW       = std::min(canvasW, std::max(14.0f * uiScale, 16.0f));
-    auto const  computeWindow = [&]() -> OverviewWindow {
-        float const span      = std::clamp(1.0f / std::max(kMinZoomScale, mZoomScale), 0.02f, 1.0f);
-        float const maxScr    = maxScrollFor(canvasW, mZoomScale, totalTicks);
-        float const startNorm = maxScr > 0.0f ? (mScrollX / maxScr) * (1.0f - span) : 0.0f;
-        float       left      = canvasLeft + startNorm * canvasW;
-        float       right     = left + span * canvasW;
-        if (right - left < minWinW) {
-            float const mid =
-                std::clamp((left + right) * 0.5f, canvasLeft + minWinW * 0.5f, canvasRight - minWinW * 0.5f);
-            left  = mid - minWinW * 0.5f;
-            right = mid + minWinW * 0.5f;
-        }
-        return {left, right, maxScr};
-    };
-
-    OverviewWindow win = computeWindow();
-    ImGui::SetCursorScreenPos({canvasLeft, top});
-    ImGui::InvisibleButton("##timeline-overview-minimap", {canvasW, height});
-    ImVec2 const mouse      = ImGui::GetMousePos();
-    bool const   hovered    = allowInput && ImGui::IsItemHovered();
-    bool const   overWindow = hovered && mouse.x >= win.left && mouse.x <= win.right;
-    int          drawnTick  = displayTick;
-
-    auto const jumpAndCenterAt = [&](float mouseX) {
-        float const normClick  = std::clamp((mouseX - canvasLeft) / canvasW, 0.0f, 1.0f);
-        int const   targetTick = std::clamp(
-            static_cast<int>(std::lround(normClick * static_cast<float>(totalTicks))),
-            0,
-            totalTicks
-        );
-        submitSeek(ctx, targetTick);
-        drawnTick = targetTick;
-        float const curMaxScroll = maxScrollFor(canvasW, mZoomScale, totalTicks);
-        if (curMaxScroll > 0.0f) {
-            float const fitPpt   = canvasW / static_cast<float>(std::max(1, totalTicks));
-            float const ppt      = fitPpt * mZoomScale;
-            float const targetPx = static_cast<float>(targetTick) * ppt;
-            mScrollX             = std::clamp(targetPx - canvasW * 0.5f, 0.0f, curMaxScroll);
-        }
-    };
-
-    if (!allowInput) {
-        mDraggingOverviewWindow = false;
-    } else {
-        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-            mDraggingOverviewWindow = false;
-            jumpAndCenterAt(mouse.x);
-        } else if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-            if (win.maxScroll > 0.0f && mouse.x >= win.left && mouse.x <= win.right) {
-                mDraggingOverviewWindow   = true;
-                mOverviewDragAnchorOffset = mouse.x - win.left;
-            } else {
-                mDraggingOverviewWindow = false;
-                jumpAndCenterAt(mouse.x);
-            }
-        }
-
-        if (mDraggingOverviewWindow) {
-            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) || win.maxScroll <= 0.0f) {
-                mDraggingOverviewWindow = false;
-            } else {
-                float const drawnWinW   = win.right - win.left;
-                float const movableSpan = std::max(0.0001f, canvasW - drawnWinW);
-                float const newWinLeft =
-                    std::clamp(mouse.x - mOverviewDragAnchorOffset, canvasLeft, canvasRight - drawnWinW);
-                float const normStart = (newWinLeft - canvasLeft) / movableSpan;
-                mScrollX              = std::clamp(normStart * win.maxScroll, 0.0f, win.maxScroll);
-            }
-        }
-
-        if (hovered && ImGui::GetIO().MouseWheel != 0.0f) {
-            float const wheel     = ImGui::GetIO().MouseWheel;
-            float const fitPpt    = canvasW / static_cast<float>(std::max(1, totalTicks));
-            float const oldPpt    = fitPpt * mZoomScale;
-            float const hoverNorm = std::clamp((mouse.x - canvasLeft) / canvasW, 0.0f, 1.0f);
-            float const hoverTick = hoverNorm * static_cast<float>(totalTicks);
-            float       anchorTick{};
-            float       anchorScreenT{};
-            if (mouse.x >= win.left && mouse.x <= win.right) {
-                anchorTick    = hoverTick;
-                anchorScreenT = std::clamp((anchorTick * oldPpt - mScrollX) / canvasW, 0.0f, 1.0f);
-            } else {
-                anchorTick    = (mScrollX + canvasW * 0.5f) / std::max(0.0001f, oldPpt);
-                anchorScreenT = 0.5f;
-            }
-            mZoomScale =
-                std::clamp(mZoomScale * (wheel > 0.0f ? kZoomStep : 1.0f / kZoomStep), kMinZoomScale, kMaxZoomScale);
-            float const nextPpt       = fitPpt * mZoomScale;
-            float const nextMaxScroll = maxScrollFor(canvasW, mZoomScale, totalTicks);
-            mScrollX                  = std::clamp(anchorTick * nextPpt - anchorScreenT * canvasW, 0.0f, nextMaxScroll);
-        }
-
-        if (mDraggingOverviewWindow) {
-            ImGui::SetMouseCursor(theme::kCursorGrabbing);
-        } else if (overWindow && win.maxScroll > 0.0f) {
-            ImGui::SetMouseCursor(theme::kCursorGrab);
-        } else if (hovered) {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        }
-    }
-
-    win = computeWindow();
-
-    auto const tickToX = [&](int tick) {
-        return canvasLeft
-             + (static_cast<float>(std::clamp(tick, 0, totalTicks)) / static_cast<float>(totalTicks)) * canvasW;
-    };
-
-    drawList->PushClipRect({canvasLeft, top}, {canvasRight, bottom - 1.0f}, true);
-
-    // Enabled camera clips in the active scene.
-    float const clipInsetY = std::clamp(std::round(height * 0.24f), 3.0f, std::max(3.0f, height * 0.35f));
-    float const clipTop    = top + clipInsetY;
-    float const clipBot    = std::max(clipTop + 2.0f, bottom - 1.0f - clipInsetY);
-    float const clipRound  = 2.0f * uiScale;
-    int         camIndex   = 0;
-    for (auto const& camera : project->cameras) {
-        ImU32 const camAccent = theme::trackColor(camIndex++);
-        if (!camera.enabled) continue;
-        ImU32 const clipBarFill = theme::withAlpha(camAccent, 0x5c);
-        ImU32 const clipBarRim  = theme::withAlpha(camAccent, 0x8c);
-        for (auto const& clip : camera.clips) {
-            if (!clip.exportEnabled) continue;
-            bool const draggingThis = mClipDragMode != 0 && mClipDragId == clip.id;
-            int const  cIn          = std::clamp(draggingThis ? mClipDragInTick : clip.inTick, 0, totalTicks);
-            int const  cOut         = std::clamp(draggingThis ? mClipDragOutTick : clip.outTick, cIn, totalTicks);
-            if (cIn >= cOut) continue;
-            float const x0 = tickToX(cIn);
-            float const x1 = std::min(canvasRight, std::max(x0 + 2.0f, tickToX(cOut)));
-            drawList->AddRectFilled({x0, clipTop}, {x1, clipBot}, IM_COL32(0x16, 0x1b, 0x24, 0xd8), clipRound);
-            drawList->AddRectFilled({x0, clipTop}, {x1, clipBot}, clipBarFill, clipRound);
-            if (x1 - x0 >= 5.0f * uiScale) {
-                drawList->AddRect({x0, clipTop}, {x1, clipBot}, clipBarRim, clipRound, 0, 1.0f);
-            }
-        }
-    }
-
-    // Camera keyframe pips across the active scene.
-    float const pipRadius =
-        std::min(canvasW * 0.25f, std::clamp(2.0f * uiScale, 1.8f, std::max(1.8f, height * 0.22f)));
-    ImU32 const pipColor    = theme::withAlpha(theme::kSelected, 0xe4);
-    ImU32 const pipDimColor = theme::withAlpha(theme::kSelected, 0x55);
-    for (auto const& camera : project->cameras) {
-        ImU32 const col = camera.enabled ? pipColor : pipDimColor;
-        for (auto const& [tick, _] : camera.keysByTick) {
-            float const kx = std::clamp(tickToX(tick), canvasLeft + pipRadius, canvasRight - pipRadius);
-            if (camera.enabled) {
-                drawList->AddCircleFilled({kx, centreY}, pipRadius + 0.85f, IM_COL32(10, 12, 16, 160));
-            }
-            drawList->AddCircleFilled({kx, centreY}, pipRadius, col);
-        }
-    }
-
-    // Active zoom window highlight box with subtle side grip ticks.
-    float const winTop    = top + 1.5f;
-    float const winBot    = std::max(winTop + 4.0f, bottom - 2.5f);
-    float const winRound  = 3.0f * uiScale;
-    int const   fillAlpha = mDraggingOverviewWindow ? 0x42 : (overWindow ? 0x36 : 0x2a);
-    drawList->AddRectFilled(
-        {win.left, winTop},
-        {win.right, winBot},
-        theme::withAlpha(theme::kAccent, fillAlpha),
-        winRound
-    );
-    if (win.right - win.left > winRound + 4.0f) {
-        drawList->PushClipRect({win.left + 1.0f, winTop}, {win.right - 1.0f, winTop + 2.0f}, true);
-        drawList->AddLine(
-            {win.left + winRound * 0.5f, winTop + 1.0f},
-            {win.right - winRound * 0.5f, winTop + 1.0f},
-            IM_COL32(255, 255, 255, 28),
-            1.0f
-        );
-        drawList->PopClipRect();
-    }
-    drawList->AddRect(
-        {win.left, winTop},
-        {win.right, winBot},
-        theme::kAccent,
-        winRound,
-        0,
-        std::max(1.5f, 1.5f * uiScale)
-    );
-    if (win.right - win.left >= 12.0f * uiScale) {
-        float const gripInsetX = 3.5f * uiScale;
-        float const gripInsetY = std::min(3.5f * uiScale, (winBot - winTop) * 0.26f);
-        ImU32 const gripColor =
-            theme::withAlpha(theme::kIconHighlight, (overWindow || mDraggingOverviewWindow) ? 0xcc : 0x8c);
-        float const gripThick = std::max(1.25f, 1.25f * uiScale);
-        drawList->AddLine(
-            {win.left + gripInsetX, winTop + gripInsetY},
-            {win.left + gripInsetX, winBot - gripInsetY},
-            gripColor,
-            gripThick
-        );
-        drawList->AddLine(
-            {win.right - gripInsetX, winTop + gripInsetY},
-            {win.right - gripInsetX, winBot - gripInsetY},
-            gripColor,
-            gripThick
-        );
-    }
-
-    // Mini playhead line with soft outer glow and crisp top pip.
-    float const playheadX = std::clamp(tickToX(drawnTick), canvasLeft + 1.0f, canvasRight - 1.0f);
-    drawList->AddLine(
-        {playheadX, top + 1.0f},
-        {playheadX, bottom - 2.0f},
-        IM_COL32(0xff, 0x8a, 0x3d, 0x32),
-        std::max(5.0f, 5.0f * uiScale)
-    );
-    drawList->AddLine(
-        {playheadX, top + 1.0f},
-        {playheadX, bottom - 2.0f},
-        IM_COL32(0xff, 0x8a, 0x3d, 0x62),
-        std::max(3.0f, 3.0f * uiScale)
-    );
-    drawList->AddLine(
-        {playheadX, top + 1.0f},
-        {playheadX, bottom - 2.0f},
-        IM_COL32(0xff, 0x8a, 0x3d, 0xff),
-        std::max(1.75f, 1.75f * uiScale)
-    );
-    float const capHalfW = std::max(2.0f, 2.2f * uiScale);
-    drawList->AddRectFilled(
-        {playheadX - capHalfW, top + 1.0f},
-        {playheadX + capHalfW, top + 3.0f * uiScale},
-        IM_COL32(0xff, 0x8a, 0x3d, 0xff),
-        1.0f
-    );
-
-    drawList->PopClipRect();
-}
-
 void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout, bool allowInput) {
     bool const  touch    = ctx.tokens.isTouch();
     auto*       drawList = ImGui::GetWindowDrawList();
@@ -2308,7 +1983,7 @@ void TimelinePanel::drawExportRange(
     else mExportDragOutTick = std::max(dragged, std::min(total, mExportDragInTick + 1));
 }
 
-void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, bool allowInput) {
+void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, int displayTick, bool allowInput) {
     auto const& state     = ctx.state;
     auto*       drawList  = ImGui::GetWindowDrawList();
     float const barTop    = layout.bodyBottom;
@@ -2381,10 +2056,60 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
         mAnimator.animate("range-bar", "body", mRangeDragMode == 3 ? 1.0f : (idle && overBody ? 0.5f : 0.0f));
 
     drawList->AddRectFilled({railLeft, top}, {railLeft + railWidth, bottom}, theme::kRangeTrack, rounding);
+
+    auto const tickToRailX = [&](int tick) {
+        return railLeft
+             + (static_cast<float>(std::clamp(tick, 0, state.totalTicks)) / static_cast<float>(state.totalTicks))
+                   * railWidth;
+    };
+
+    if (state.totalTicks > 0 && state.project && railWidth > 24.0f) {
+        float const clipTop   = top + 0.5f;
+        float const clipBot   = std::max(clipTop + 1.0f, bottom - 0.5f);
+        float const clipRound = std::min(rounding, 2.0f);
+        int         camIndex  = 0;
+        for (auto const& camera : state.project->cameras) {
+            ImU32 const camAccent = theme::trackColor(camIndex++);
+            if (!camera.enabled) continue;
+            ImU32 const clipFill = theme::withAlpha(camAccent, 0x5c);
+            for (auto const& clip : camera.clips) {
+                if (!clip.exportEnabled) continue;
+                bool const draggingThis = mClipDragMode != 0 && mClipDragId == clip.id;
+                int const  cIn          = std::clamp(draggingThis ? mClipDragInTick : clip.inTick, 0, state.totalTicks);
+                int const  cOut = std::clamp(draggingThis ? mClipDragOutTick : clip.outTick, cIn, state.totalTicks);
+                if (cIn >= cOut) continue;
+                float const x0 = tickToRailX(cIn);
+                float const x1 = std::min(railLeft + railWidth, std::max(x0 + 2.0f, tickToRailX(cOut)));
+                if (x1 > x0) {
+                    drawList->AddRectFilled({x0, clipTop}, {x1, clipBot}, clipFill, clipRound);
+                }
+            }
+        }
+    }
+
+    if (state.totalTicks > 0 && state.project && railWidth > 40.0f) {
+        float const pipRadius = std::min(railWidth * 0.25f, std::max(1.1f, 1.25f * uiScale));
+        for (auto const& camera : state.project->cameras) {
+            ImU32 const pipColor = theme::withAlpha(theme::kSelected, camera.enabled ? 0x9c : 0x40);
+            for (auto const& [tick, _] : camera.keysByTick) {
+                float const kx = std::clamp(tickToRailX(tick), railLeft + pipRadius, railLeft + railWidth - pipRadius);
+                drawList->AddCircleFilled({kx, centreY}, pipRadius, pipColor);
+            }
+        }
+    }
+
     ImU32 const thumbColor = bodyAmount <= 0.5f
                                ? lerpColor(theme::kRangeThumb, theme::kRangeThumbHover, bodyAmount * 2.0f)
                                : lerpColor(theme::kRangeThumbHover, theme::kRangeThumbActive, bodyAmount * 2.0f - 1.0f);
-    drawList->AddRectFilled({winLeft, top}, {winRight, bottom}, thumbColor, rounding);
+    drawList->AddRectFilled({winLeft, top}, {winRight, bottom}, theme::withAlpha(thumbColor, 0x8c), rounding);
+    drawList->AddRect(
+        {winLeft, top},
+        {winRight, bottom},
+        lerpColor(theme::kRangeHandle, theme::kIconHighlight, bodyAmount),
+        rounding,
+        0,
+        1.0f
+    );
 
     // Hollow rings: the panel colour fills the centre so the bar appears to pass behind them.
     auto const handle = [&](float centreX, float amount) {
@@ -2401,9 +2126,36 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
     handle(winLeft, leftAmount);
     handle(winRight, rightAmount);
 
+    if (state.totalTicks > 0) {
+        float const phRatio =
+            std::clamp(static_cast<float>(displayTick) / static_cast<float>(state.totalTicks), 0.0f, 1.0f);
+        float const phX   = railLeft + phRatio * railWidth;
+        float const phTop = std::max(barTop + 2.0f, centreY - radius * 1.15f);
+        float const phBot = std::min(layout.fullMax.y - 2.0f, centreY + radius * 1.15f);
+        drawList->AddLine({phX, phTop}, {phX, phBot}, IM_COL32(0xff, 0x8a, 0x3d, 0x38), 3.5f);
+        drawList->AddLine({phX, phTop}, {phX, phBot}, IM_COL32(0xff, 0x8a, 0x3d, 0xe8), 1.5f);
+    }
+
     if (!allowInput) {
         mRangeDragMode = 0;
         return;
+    }
+    if (barHovered && mRangeDragMode == 0 && state.totalTicks > 0) {
+        float const wheel = ImGui::GetIO().MouseWheel;
+        if (std::abs(wheel) > 0.001f) {
+            float const fitPpt        = layout.canvasWidth / static_cast<float>(std::max(1, state.totalTicks));
+            float const oldPpt        = fitPpt * mZoomScale;
+            float const hoverNorm     = std::clamp((mouse.x - railLeft) / railWidth, 0.0f, 1.0f);
+            float const anchorTick    = hoverNorm * static_cast<float>(state.totalTicks);
+            float const anchorScreenT = (mouse.x >= winLeft && mouse.x <= winRight)
+                                          ? std::clamp((anchorTick * oldPpt - mScrollX) / layout.canvasWidth, 0.0f, 1.0f)
+                                          : 0.5f;
+            mZoomScale =
+                std::clamp(mZoomScale * (wheel > 0.0f ? kZoomStep : 1.0f / kZoomStep), kMinZoomScale, kMaxZoomScale);
+            float const nextPpt       = fitPpt * mZoomScale;
+            float const nextMaxScroll = maxScrollFor(layout.canvasWidth, mZoomScale, state.totalTicks);
+            mScrollX = std::clamp(anchorTick * nextPpt - anchorScreenT * layout.canvasWidth, 0.0f, nextMaxScroll);
+        }
     }
     if (barHovered || ImGui::IsItemActive()) {
         ImGui::SetMouseCursor(ImGui::IsItemActive() ? theme::kCursorGrabbing : theme::kCursorGrab);

@@ -107,6 +107,8 @@ public:
     void               setInspectorDrawerOpen(bool open) override { mInspectorDrawerOpen = open; }
     [[nodiscard]] bool isCompactTimelineExpanded() const override { return mCompactTimelineExpanded; }
     void               setCompactTimelineExpanded(bool expanded) override;
+    [[nodiscard]] bool isTouchVirtualJoystickEnabled() const override { return mShowTouchVirtualJoystick; }
+    void               setTouchVirtualJoystickEnabled(bool enabled) override;
 
     [[nodiscard]] bool  isHudElementShown(visuals::HudElement element) const override;
     void                setHudElementShown(visuals::HudElement element, bool shown) override;
@@ -201,6 +203,7 @@ private:
     std::optional<ports::InputMode>        mSimulatedInputMode{};
     bool                            mInspectorDrawerOpen{false};
     bool                            mCompactTimelineExpanded{false};
+    bool                            mShowTouchVirtualJoystick{false};
     BlockPickerFn                   mBlockPicker;
 
     struct TimelineViewPreferences {

@@ -335,7 +335,7 @@ void testEditorLayoutSolver() {
         CHECK(sol.showMenuBar);
         CHECK(sol.showStatusBar);
         CHECK(sol.showInspectorRail);
-        CHECK(sol.showOverviewMinimap);
+        CHECK(!sol.showOverviewMinimap);
         CHECK(!sol.useFixedCenterPlayhead);
         CHECK(!sol.showVirtualCameraRig);
         CHECK(sol.timelineTrackLimit == 0);
@@ -364,7 +364,7 @@ void testEditorLayoutSolver() {
         CHECK(open.showMenuBar);
         CHECK(open.showStatusBar);
         CHECK(open.showInspectorRail);
-        CHECK(open.showOverviewMinimap);
+        CHECK(!open.showOverviewMinimap);
         CHECK(!open.useFixedCenterPlayhead);
         CHECK(!open.showVirtualCameraRig);
         CHECK(open.timelineTrackLimit == 2);

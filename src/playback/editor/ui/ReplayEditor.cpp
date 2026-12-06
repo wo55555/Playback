@@ -132,6 +132,11 @@ void ReplayEditor::setCompactTimelineExpanded(bool expanded) {
     saveLayoutPreferences();
 }
 
+void ReplayEditor::setTouchVirtualJoystickEnabled(bool enabled) {
+    mShowTouchVirtualJoystick = enabled;
+    saveLayoutPreferences();
+}
+
 bool ReplayEditor::isHudElementShown(visuals::HudElement element) const { return visuals::isHudElementShown(element); }
 
 void ReplayEditor::setHudElementShown(visuals::HudElement element, bool shown) {
@@ -237,6 +242,7 @@ void ReplayEditor::loadLayoutPreferences() {
     mLayoutPreference         = prefs.layoutPreference;
     mSimulatedInputMode       = prefs.simulatedInputMode;
     mCompactTimelineExpanded  = prefs.compactTimelineExpanded;
+    mShowTouchVirtualJoystick = prefs.showTouchVirtualJoystick;
     mViewportPanel.setInfoOverlayVisible(prefs.infoOverlayVisible);
     mViewportPanel.setAutoPreviewEnabled(prefs.autoPreviewEnabled);
     mViewportPanel.setCompositionGuides({
@@ -277,6 +283,7 @@ void ReplayEditor::saveLayoutPreferences() const {
     prefs.layoutPreference               = mLayoutPreference;
     prefs.simulatedInputMode             = mSimulatedInputMode;
     prefs.compactTimelineExpanded        = mCompactTimelineExpanded;
+    prefs.showTouchVirtualJoystick       = mShowTouchVirtualJoystick;
     prefs.shortcutKeyframeLensFreeCamera = (mShortcutKeyframeLensMode == ShortcutKeyframeLensMode::FreeCamera);
     prefs.trackListWidthRatio            = mTimelinePanel.trackListWidthRatio();
     for (auto const& [replayPath, preferences] : mTimelineViewPreferences) {

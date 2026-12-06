@@ -18,6 +18,9 @@ private:
     bool mFocusCleanMode{false};
     bool mPrevInspectorOpen{false};
     bool mPrevTimelineExpanded{false};
+    bool mPrevExternalMaximized{false};
+    bool mRestoreAutoPreviewOnExit{false};
+    bool mUserToggledPreviewInFocus{false};
 
     int   mFlySpeedTier{1}; // 0: 0.5x, 1: 1.0x, 2: 2.0x
     float mFixedStripZoom{1.0f};

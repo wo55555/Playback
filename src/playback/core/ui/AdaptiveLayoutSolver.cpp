@@ -307,7 +307,7 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
     out.showMenuBar            = true;
     out.showStatusBar          = true;
     out.showInspectorRail      = true;
-    out.showOverviewMinimap    = true;
+    out.showOverviewMinimap    = false;
     out.useFixedCenterPlayhead = false;
     out.showVirtualCameraRig   = false;
 

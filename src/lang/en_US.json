@@ -1,4 +1,4 @@
-﻿{
+{
     "playback": {
         "command": {
             "playback": {
@@ -804,6 +804,8 @@
                 "settings": "Settings",
                 "settingsSubtitle": "Editor preferences",
                 "viewSettings": "View",
+                "touchVirtualJoystick": "Show built-in virtual joystick while editing",
+                "touchVirtualJoystickHint": "Off by default; use Fly in the top bar for native movement controls. Enable to also show an overlay virtual joystick while the timeline is open.",
                 "uiScale": "Interface scale",
                 "uiScaleAuto": "Auto",
                 "uiScaleSmall": "Small (100%)",
@@ -1238,7 +1240,14 @@
                 "keyframeShort": "Add Key",
                 "camera": "Camera",
                 "clearExportRange": "Clear Export Range",
-                "snap": "Snap"
+                "snap": "Snap",
+                "flyCam": "Fly",
+                "flyCamTooltip": "Fly Camera (use native game movement and look controls)",
+                "exitFlyCam": "Edit",
+                "exitFlyCamTooltip": "Return to timeline editor",
+                "previewToggle": "Preview",
+                "previewToggleTooltip": "Toggle camera track preview (off for free flight)",
+                "addKeyframeTooltip": "Add camera keyframe at current time and pose"
             },
             "compat": {
                 "upgradeTag": "Upgrade ({})",

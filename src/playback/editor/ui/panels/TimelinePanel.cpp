@@ -369,7 +369,6 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         mDraggingAudioDraftTick    = -1;
         mDraggingAudioMoved        = false;
         mRangeDragMode             = 0;
-        mDraggingOverviewWindow    = false;
         mExportMarkerDrag          = 0;
         mExportDragInTick          = -1;
         mExportDragOutTick         = -1;
@@ -444,7 +443,6 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         mExportMarkerDrag       = 0;
         mExportDragInTick       = -1;
         mExportDragOutTick      = -1;
-        mDraggingOverviewWindow = false;
     }
     mSnapGuideTick = -1;
     applyPendingSelection(ctx);
@@ -493,11 +491,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
                                        : metrics::sceneTabRow());
     float const rangeBarH = touch ? std::max(metrics::rangeBar(), std::round(touchBarH)) : metrics::rangeBar();
     layout.sceneTabBottom = layout.titleBottom + sceneTabH;
-    bool const showOverview =
-        options.showOverviewMinimap && !options.compactSheetMode && state.totalTicks > 0 && available.y >= 150.0f * uiScale;
-    layout.overviewTop    = layout.sceneTabBottom;
-    layout.overviewHeight = showOverview ? std::clamp(std::round(18.0f * uiScale), 16.0f, 28.0f) : 0.0f;
-    layout.rulerTop       = layout.overviewTop + layout.overviewHeight;
+    layout.rulerTop       = layout.sceneTabBottom;
     layout.headerHeight   = touch ? std::max(metrics::ruler(), std::round(touchRowH)) : metrics::ruler();
     layout.bodyTop        = layout.rulerTop + layout.headerHeight;
     layout.camerasTop     = layout.bodyTop;
@@ -538,19 +532,9 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     }
 
     float const fitPixelsPerTick = layout.canvasWidth / static_cast<float>(std::max(1, state.totalTicks));
-    float       pixelsPerTick    = fitPixelsPerTick * mZoomScale;
-    float       maxScroll        = std::max(0.0f, state.totalTicks * pixelsPerTick - layout.canvasWidth);
+    float const pixelsPerTick    = fitPixelsPerTick * mZoomScale;
+    float const maxScroll        = std::max(0.0f, state.totalTicks * pixelsPerTick - layout.canvasWidth);
     mScrollX                     = std::clamp(mScrollX, 0.0f, maxScroll);
-
-    if (layout.overviewHeight > 0.0f) {
-        drawOverviewMinimap(ctx, layout, displayTick, allowInput);
-        if (mPendingSeekTick >= 0 && mRulerDragTick < 0) displayTick = mPendingSeekTick;
-        pixelsPerTick = fitPixelsPerTick * mZoomScale;
-        maxScroll     = std::max(0.0f, state.totalTicks * pixelsPerTick - layout.canvasWidth);
-        mScrollX      = std::clamp(mScrollX, 0.0f, maxScroll);
-    } else {
-        mDraggingOverviewWindow = false;
-    }
 
     TimelineScale const scale{layout.canvasLeft, layout.canvasWidth, pixelsPerTick, mScrollX, state.totalTicks};
 
@@ -950,7 +934,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         }
     }
 
-    drawRangeBar(ctx, layout, allowInput);
+    drawRangeBar(ctx, layout, displayTick, allowInput);
 }
 
 } // namespace playback::editor::ui
