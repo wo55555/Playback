@@ -238,7 +238,21 @@ void testSafeRectAndAspectFraming() {
 }
 
 void testListLayoutSolver() {
-    // Studio 1600x900 -> 3 columns, docked detail pane, non-overlapping.
+    auto const checkModalCenteredInSafeRect = [](RectF const& modal, RectF const& safe) {
+        CHECK(!modal.empty());
+        CHECK(modal.x >= safe.x);
+        CHECK(modal.y >= safe.y);
+        CHECK(modal.right() <= safe.right());
+        CHECK(modal.bottom() <= safe.bottom());
+        float const modalCenterX = modal.x + modal.w * 0.5f;
+        float const modalCenterY = modal.y + modal.h * 0.5f;
+        float const safeCenterX  = safe.x + safe.w * 0.5f;
+        float const safeCenterY  = safe.y + safe.h * 0.5f;
+        CHECK(near(modalCenterX, safeCenterX, 1.5f));
+        CHECK(near(modalCenterY, safeCenterY, 1.5f));
+    };
+
+    // Studio 1600x900 -> 4 columns full safe width, centered ModalDialog when open.
     {
         auto const      dm = makeMetrics(1600.0f, 900.0f);
         ListLayoutInput in{};
@@ -246,19 +260,47 @@ void testListLayoutSolver() {
         in.tokens         = buildUiTokens(dm);
         in.detailOpen     = false;
 
-        auto const sol = solveListLayout(in);
-        CHECK(sol.layoutClass == LayoutClass::Studio);
-        CHECK(!sol.fullBleed);
-        CHECK(!sol.compactTopBar);
-        CHECK(!sol.showExplicitCardOverflow);
-        CHECK(sol.detailPresentation == SurfacePresentation::DockedPane);
-        CHECK(near(sol.topBarRect.h, 48.0f));
-        CHECK(near(sol.detailRect.w, 440.0f));
-        CHECK(sol.gridRect.right() <= sol.detailRect.x);
-        CHECK(sol.gridColumns == 3);
+        auto const closed = solveListLayout(in);
+        CHECK(closed.layoutClass == LayoutClass::Studio);
+        CHECK(!closed.fullBleed);
+        CHECK(!closed.compactTopBar);
+        CHECK(!closed.showExplicitCardOverflow);
+        CHECK(near(closed.topBarRect.h, 48.0f));
+        CHECK(near(closed.gridRect.w, closed.safeRect.w));
+        CHECK(closed.gridColumns == 4);
+        CHECK(closed.detailPresentation == SurfacePresentation::Hidden);
+        CHECK(closed.detailRect.empty());
+
+        in.detailOpen   = true;
+        auto const open = solveListLayout(in);
+        CHECK(open.detailPresentation == SurfacePresentation::ModalDialog);
+        CHECK(near(open.gridRect.w, open.safeRect.w));
+        checkModalCenteredInSafeRect(open.detailRect, open.safeRect);
     }
 
-    // Medium 920x640 -> 2 columns full safe width, overlay drawer when open.
+    // Expanded 1280x700 -> 3 columns full safe width, centered ModalDialog when open.
+    {
+        auto const      dm = makeMetrics(1280.0f, 700.0f);
+        ListLayoutInput in{};
+        in.displayMetrics = dm;
+        in.tokens         = buildUiTokens(dm);
+        in.detailOpen     = false;
+
+        auto const closed = solveListLayout(in);
+        CHECK(closed.layoutClass == LayoutClass::Expanded);
+        CHECK(near(closed.gridRect.w, closed.safeRect.w));
+        CHECK(closed.gridColumns == 3);
+        CHECK(closed.detailPresentation == SurfacePresentation::Hidden);
+        CHECK(closed.detailRect.empty());
+
+        in.detailOpen   = true;
+        auto const open = solveListLayout(in);
+        CHECK(open.detailPresentation == SurfacePresentation::ModalDialog);
+        CHECK(near(open.gridRect.w, open.safeRect.w));
+        checkModalCenteredInSafeRect(open.detailRect, open.safeRect);
+    }
+
+    // Medium 920x640 -> 2 columns full safe width, centered ModalDialog when open.
     {
         auto const      dm = makeMetrics(920.0f, 640.0f);
         ListLayoutInput in{};
@@ -277,13 +319,12 @@ void testListLayoutSolver() {
 
         in.detailOpen   = true;
         auto const open = solveListLayout(in);
-        CHECK(open.detailPresentation == SurfacePresentation::OverlayDrawer);
-        CHECK(open.detailRect.w >= 300.0f && open.detailRect.w <= 420.0f);
-        CHECK(near(open.detailRect.right(), open.safeRect.right()));
+        CHECK(open.detailPresentation == SurfacePresentation::ModalDialog);
         CHECK(near(open.gridRect.w, open.safeRect.w));
+        checkModalCenteredInSafeRect(open.detailRect, open.safeRect);
     }
 
-    // Compact landscape phone 2780x1264@3.5 -> full-bleed, 3 cols, explicit overflow, non-modal side sheet.
+    // Compact landscape phone 2780x1264@3.5 -> full-bleed, 3 cols, explicit overflow, centered ModalDialog.
     {
         auto const dm = makeMetrics(
             2780.0f, 1264.0f, 3.5f, playback::ports::InputMode::Touch, LayoutPreference::Auto, {48.0f, 0.0f, 48.0f, 0.0f}
@@ -291,33 +332,46 @@ void testListLayoutSolver() {
         ListLayoutInput in{};
         in.displayMetrics = dm;
         in.tokens         = buildUiTokens(dm);
-        in.detailOpen     = true;
+        in.detailOpen     = false;
 
-        auto const sol = solveListLayout(in);
-        CHECK(sol.layoutClass == LayoutClass::Compact);
-        CHECK(sol.fullBleed);
-        CHECK(sol.compactTopBar);
-        CHECK(sol.showExplicitCardOverflow);
-        CHECK(sol.gridColumns == 3);
-        CHECK(sol.topBarRect.h >= 44.0f * 3.5f - 0.1f);
-        CHECK(sol.detailPresentation == SurfacePresentation::SideSheet);
-        CHECK(near(sol.detailRect.w, sol.safeRect.w * 0.38f));
-        CHECK(near(sol.detailRect.right(), sol.safeRect.right()));
+        auto const closed = solveListLayout(in);
+        CHECK(closed.layoutClass == LayoutClass::Compact);
+        CHECK(closed.fullBleed);
+        CHECK(closed.compactTopBar);
+        CHECK(closed.showExplicitCardOverflow);
+        CHECK(closed.gridColumns == 3);
+        CHECK(closed.topBarRect.h >= 44.0f * 3.5f - 0.1f);
+        CHECK(near(closed.gridRect.w, closed.safeRect.w));
+        CHECK(closed.detailPresentation == SurfacePresentation::Hidden);
+        CHECK(closed.detailRect.empty());
+
+        in.detailOpen   = true;
+        auto const open = solveListLayout(in);
+        CHECK(open.detailPresentation == SurfacePresentation::ModalDialog);
+        CHECK(near(open.gridRect.w, open.safeRect.w));
+        checkModalCenteredInSafeRect(open.detailRect, open.safeRect);
     }
 
-    // Compact narrow (< 640dp safe width) -> 2 columns.
+    // Compact narrow (< 640dp safe width) -> 2 columns, centered ModalDialog when open.
     {
         auto const      dm = makeMetrics(600.0f, 400.0f, 1.0f, playback::ports::InputMode::Touch);
         ListLayoutInput in{};
         in.displayMetrics = dm;
         in.tokens         = buildUiTokens(dm);
-        in.detailOpen     = true;
+        in.detailOpen     = false;
 
-        auto const sol = solveListLayout(in);
-        CHECK(sol.layoutClass == LayoutClass::Compact);
-        CHECK(sol.gridColumns == 2);
-        CHECK(sol.detailPresentation == SurfacePresentation::SideSheet);
-        CHECK(sol.detailRect.w <= sol.safeRect.w * 0.44f + 0.1f);
+        auto const closed = solveListLayout(in);
+        CHECK(closed.layoutClass == LayoutClass::Compact);
+        CHECK(closed.gridColumns == 2);
+        CHECK(near(closed.gridRect.w, closed.safeRect.w));
+        CHECK(closed.detailPresentation == SurfacePresentation::Hidden);
+        CHECK(closed.detailRect.empty());
+
+        in.detailOpen   = true;
+        auto const open = solveListLayout(in);
+        CHECK(open.detailPresentation == SurfacePresentation::ModalDialog);
+        CHECK(near(open.gridRect.w, open.safeRect.w));
+        checkModalCenteredInSafeRect(open.detailRect, open.safeRect);
     }
 }
 

@@ -116,7 +116,9 @@
                 "deleteSelected": "删除所选 ({})",
                 "open": "打开",
                 "edit": "编辑",
-                "rename": "重命名"
+                "rename": "重命名",
+                "viewDetails": "查看详情",
+                "clearSelection": "取消选择"
             },
             "dialog": {
                 "cancel": "取消",

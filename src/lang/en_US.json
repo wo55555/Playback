@@ -116,7 +116,9 @@
                 "deleteSelected": "Delete Selected ({})",
                 "open": "Open",
                 "edit": "Edit",
-                "rename": "Rename"
+                "rename": "Rename",
+                "viewDetails": "View Details",
+                "clearSelection": "Clear"
             },
             "dialog": {
                 "cancel": "Cancel",

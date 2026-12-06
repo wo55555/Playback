@@ -30,6 +30,7 @@ enum class SurfacePresentation : uint8_t {
     SideSheet,
     BottomSheet,
     FloatingPill,
+    ModalDialog,
 };
 
 struct ListLayoutInput {

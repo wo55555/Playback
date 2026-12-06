@@ -22,6 +22,46 @@ namespace {
     return std::clamp(value, lo, hi);
 }
 
+[[nodiscard]] RectF computeCenteredDetailModalRect(
+    RectF safeRect, LayoutClass layoutClass, float dp, float scale
+) noexcept {
+    float marginX = 0.0f;
+    float marginY = 0.0f;
+    float modalW  = 0.0f;
+    float modalH  = 0.0f;
+
+    if (layoutClass == LayoutClass::Compact) {
+        marginX           = std::round(16.0f * dp);
+        marginY           = std::round(12.0f * dp);
+        float const availW = std::max(0.0f, safeRect.w - marginX * 2.0f);
+        float const availH = std::max(0.0f, safeRect.h - marginY * 2.0f);
+        modalW = std::round(safeClamp(safeRect.w * 0.80f, std::min(460.0f * dp, availW), std::min(620.0f * dp, availW)));
+        modalH = std::round(safeClamp(safeRect.h * 0.86f, std::min(280.0f * dp, availH), std::min(332.0f * dp, availH)));
+    } else if (layoutClass == LayoutClass::Medium) {
+        marginX           = std::round(24.0f * scale);
+        marginY           = std::round(20.0f * scale);
+        float const availW = std::max(0.0f, safeRect.w - marginX * 2.0f);
+        float const availH = std::max(0.0f, safeRect.h - marginY * 2.0f);
+        modalW =
+            std::round(safeClamp(safeRect.w * 0.78f, std::min(500.0f * scale, availW), std::min(720.0f * scale, availW)));
+        modalH =
+            std::round(safeClamp(safeRect.h * 0.72f, std::min(360.0f * scale, availH), std::min(460.0f * scale, availH)));
+    } else {
+        marginX           = std::round(32.0f * scale);
+        marginY           = std::round(28.0f * scale);
+        float const availW = std::max(0.0f, safeRect.w - marginX * 2.0f);
+        float const availH = std::max(0.0f, safeRect.h - marginY * 2.0f);
+        modalW =
+            std::round(safeClamp(safeRect.w * 0.52f, std::min(640.0f * scale, availW), std::min(780.0f * scale, availW)));
+        modalH =
+            std::round(safeClamp(safeRect.h * 0.56f, std::min(400.0f * scale, availH), std::min(480.0f * scale, availH)));
+    }
+
+    float const x = safeRect.x + std::round((safeRect.w - modalW) * 0.5f);
+    float const y = safeRect.y + std::round((safeRect.h - modalH) * 0.5f);
+    return RectF{x, y, modalW, modalH};
+}
+
 } // namespace
 
 LayoutClass resolveLayoutClassWithHysteresis(
@@ -149,12 +189,8 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
         out.gridColumns      = (safeWidthDp >= 640.0f) ? 3 : 2;
 
         if (input.detailOpen) {
-            float const ratio     = sanitizePositive(input.tokens.sideSheetRatio, 0.38f);
-            float const maxSheetW = safeW * 0.44f;
-            float const minSheetW = std::min(260.0f * dp, maxSheetW);
-            float const sheetW    = safeClamp(safeW * ratio, minSheetW, maxSheetW);
-            out.detailPresentation = SurfacePresentation::SideSheet;
-            out.detailRect         = RectF{out.safeRect.right() - sheetW, contentY, sheetW, contentH};
+            out.detailPresentation = SurfacePresentation::ModalDialog;
+            out.detailRect         = computeCenteredDetailModalRect(out.safeRect, out.layoutClass, dp, scale);
         } else {
             out.detailPresentation = SurfacePresentation::Hidden;
             out.detailRect         = RectF{};
@@ -177,12 +213,8 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
         out.gridColumns      = 2;
 
         if (input.detailOpen) {
-            float const ratio      = sanitizePositive(input.tokens.detailDrawerRatio, 0.46f);
-            float const minDrawerW = std::min(300.0f * scale, safeW);
-            float const maxDrawerW = std::min(420.0f * scale, safeW);
-            float const drawerW    = safeClamp(safeW * ratio, minDrawerW, maxDrawerW);
-            out.detailPresentation = SurfacePresentation::OverlayDrawer;
-            out.detailRect         = RectF{out.safeRect.right() - drawerW, contentY, drawerW, contentH};
+            out.detailPresentation = SurfacePresentation::ModalDialog;
+            out.detailRect         = computeCenteredDetailModalRect(out.safeRect, out.layoutClass, dp, scale);
         } else {
             out.detailPresentation = SurfacePresentation::Hidden;
             out.detailRect         = RectF{};
@@ -202,19 +234,18 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
     float const contentH = std::max(0.0f, out.safeRect.bottom() - contentY);
     out.cardGapPx        = std::round(12.0f * scale);
 
-    float const detailRatio = sanitizePositive(input.tokens.detailRailRatio, 0.30f);
-    float const maxDetailW  = std::min(440.0f * scale, safeW * 0.45f);
-    float const minDetailW  = std::min(280.0f * scale, maxDetailW);
-    float const detailW     = safeClamp(safeW * detailRatio, minDetailW, maxDetailW);
-
-    out.detailPresentation = SurfacePresentation::DockedPane;
-    out.detailRect         = RectF{out.safeRect.right() - detailW, contentY, detailW, contentH};
-
-    float const gridW   = std::max(0.0f, safeW - detailW - out.cardGapPx);
-    out.gridRect        = RectF{out.safeRect.x, contentY, gridW, contentH};
-    float const minCard = 320.0f * scale;
-    int const   rawCols = (minCard > 0.0f) ? static_cast<int>(std::floor(gridW / minCard)) : 2;
+    out.gridRect        = RectF{out.safeRect.x, contentY, safeW, contentH};
+    float const minCard = 340.0f * scale;
+    int const   rawCols = (minCard > 0.0f) ? static_cast<int>(std::floor(safeW / minCard)) : 2;
     out.gridColumns     = std::clamp(rawCols, 2, 4);
+
+    if (input.detailOpen) {
+        out.detailPresentation = SurfacePresentation::ModalDialog;
+        out.detailRect         = computeCenteredDetailModalRect(out.safeRect, out.layoutClass, dp, scale);
+    } else {
+        out.detailPresentation = SurfacePresentation::Hidden;
+        out.detailRect         = RectF{};
+    }
     return out;
 }
 

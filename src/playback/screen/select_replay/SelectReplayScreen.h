@@ -36,18 +36,25 @@ private:
 
     void syncSnapshot();
     void rebuildVisible();
-    void ensureDefaultSelection(core::ui::LayoutClass layoutClass);
+    void cancelPendingDetailOpen();
+    void armPendingDetailOpen(std::string_view replayId);
     void handleKeyboardShortcuts(core::ui::ListLayoutSolution const& solution, core::ui::UiTokens const& tokens);
     void drawTopBar(
         core::ui::ListLayoutSolution const& solution,
         core::ui::DisplayMetrics const&     dm,
-        core::ui::UiTokens const&           tokens
+        core::ui::UiTokens const&           tokens,
+        bool                                overlayActive
     );
     void drawContentArea(
         core::ui::ListLayoutSolution const& solution,
         core::ui::DisplayMetrics const&     dm,
         core::ui::UiTokens const&           tokens,
         bool                                overlayActive
+    );
+    void drawMultiSelectBar(
+        core::ui::ListLayoutSolution const& solution,
+        core::ui::DisplayMetrics const&     dm,
+        core::ui::UiTokens const&           tokens
     );
     void drawGrid(
         core::ui::ListLayoutSolution const& solution,
@@ -94,7 +101,7 @@ private:
         core::ui::ListLayoutSolution const& solution,
         core::ui::DisplayMetrics const&     dm,
         core::ui::UiTokens const&           tokens,
-        bool                                isSideSheet
+        bool                                isCompact
     );
     void drawPreview(
         playback::state::ReplayBrowserEntry const& replay,
@@ -126,7 +133,8 @@ private:
     ViewMode                                   mViewMode   = ViewMode::Grid;
     std::optional<core::ui::LayoutClass>       mLastLayoutClass;
     bool                                       mDetailDrawerOpen{false};
-    bool                                       mAutoSelectedForSnapshot{false};
+    std::string                                mPendingDetailReplayId;
+    float                                      mPendingDetailTimer{0.0f};
     bool                                       mShowDeleteDialog{};
     bool                                       mRenameDialogOpen{};
     std::string                                mRenameBuffer;
