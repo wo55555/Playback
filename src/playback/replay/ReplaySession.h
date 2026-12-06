@@ -39,6 +39,7 @@ class Dimension;
 class LevelChunk;
 class LevelChunkPacket;
 class Actor;
+class ClientInstance;
 class LegacyClientNetworkHandler;
 class MinecraftScreenModel;
 class Player;
@@ -146,6 +147,12 @@ private:
         std::string                                           levelId;
         std::unordered_map<int, RecordedDimensionHeightRange> heightRanges;
         std::unordered_map<int, std::string>                  names;
+    };
+
+    struct PendingReloadState {
+        std::filesystem::path          replayPath;
+        std::optional<SteadyTimePoint> readySince;
+        std::optional<SteadyTimePoint> lastPopAt;
     };
 
     int    mCurrentTick             = 0;
@@ -491,7 +498,7 @@ private:
     std::optional<std::filesystem::path>                        mMountedReplayPacks;
     bool                                                        mReplayHasServerResourcePacks{false};
     bool                                                        mLoadedWithServerResourcePacksDisabled{false};
-    std::filesystem::path                                       mPendingReloadReplayPath;
+    std::optional<PendingReloadState>                           mPendingReload;
     std::optional<int>                                          mPendingRestoreTickAfterReload;
 
     std::shared_ptr<StartGamePacket const> mReplayStartGame;
@@ -677,6 +684,10 @@ private:
 
     void clearReplayData();
 
+    void clearPendingReloadState() noexcept;
+
+    [[nodiscard]] bool tryStartPendingReload(ClientInstance& client);
+
     void finishWorldCleanup();
 
     [[nodiscard]] state::editing::model::FreezeTrack previewFreezeTrackCopy() const;
@@ -808,8 +819,8 @@ public:
     [[nodiscard]] core::format::ReplayCompatibilityReport compatibilityReport() const;
     [[nodiscard]] std::string                             recordedGameVersion() const;
     [[nodiscard]] std::filesystem::path const& getReplayFilePath() const noexcept { return mReplayFilePath; }
-    [[nodiscard]] bool hasPendingReload() const noexcept { return !mPendingReloadReplayPath.empty(); }
-    bool               requestReloadCurrentReplay(int restoreTick);
+    [[nodiscard]] bool                         hasPendingReload() const noexcept { return mPendingReload.has_value(); }
+    bool                                       requestReloadCurrentReplay(int restoreTick);
 
     void teleportReplayPlayer(::Vec3 const& feetPosition, ::Vec2 const& rotation);
 

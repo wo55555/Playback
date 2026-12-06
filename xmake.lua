@@ -558,6 +558,7 @@ target("editor-unit-tests")
         "tests/editor/ExportPageModelTests.cpp",
         "tests/editor/ExportPauseTests.cpp",
         "tests/editor/ExportPresetTests.cpp",
+        "tests/editor/ReplayReloadStateTests.cpp",
         "tests/editor/SceneVisibilityTests.cpp",
         "tests/editor/StatusBarTextTests.cpp",
         "tests/editor/TextWrapTests.cpp",

@@ -1051,6 +1051,7 @@ void runCoreUnifiedEngineTests();
 void runPlaybackProtocolCodecTests();
 void runTimeOfDayTests();
 void runCompatP2Tests();
+void runReplayReloadStateTests();
 void runCompositionGuideTests();
 void runEntityMenuTests();
 void runExportPageModelTests();
@@ -1103,6 +1104,7 @@ int main() {
     testEscapeClosesTopPopup();
     runTimeOfDayTests();
     runCompatP2Tests();
+    runReplayReloadStateTests();
     runCompositionGuideTests();
     runEntityMenuTests();
     runExportPageModelTests();

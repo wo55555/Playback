@@ -559,20 +559,28 @@ void ReplaySession::finishWorldCleanup() {
     visuals::clearEntityVisibility();
 }
 
+void ReplaySession::clearPendingReloadState() noexcept {
+    mPendingReload.reset();
+    mPendingRestoreTickAfterReload.reset();
+}
+
 bool ReplaySession::requestReloadCurrentReplay(int restoreTick) {
     if (!mActive || mReplayFilePath.empty()) return false;
-    mPendingReloadReplayPath       = mReplayFilePath;
-    mPendingRestoreTickAfterReload = std::clamp(restoreTick, 0, getTotalTicks());
+    auto      reloadPath  = mReplayFilePath;
+    int const clampedTick = std::clamp(restoreTick, 0, getTotalTicks());
+    stop();
+    mPendingReload                 = PendingReloadState{std::move(reloadPath)};
+    mPendingRestoreTickAfterReload = clampedTick;
     getLogger().debug(
         "Requesting in-place reload of replay {} (restoreTick={})",
-        mPendingReloadReplayPath,
+        mPendingReload->replayPath,
         *mPendingRestoreTickAfterReload
     );
-    stop();
     return true;
 }
 
 void ReplaySession::stop() {
+    clearPendingReloadState();
     if (mReplayLevelId.empty()) {
         finishWorldCleanup();
         return;
