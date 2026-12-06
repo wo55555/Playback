@@ -114,8 +114,6 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
         ImFont* const font              = ImGui::GetFont();
 
         state::editing::model::AudioClip const*                   hoveredAudioClip = nullptr;
-        float                                                     hoveredAudioX0   = 0.0f;
-        float                                                     hoveredAudioX1   = 0.0f;
         std::shared_ptr<audio::external::DecodedAudioAsset const> hoveredAsset;
         double                                                    hoveredEffDur   = 0.0;
         double                                                    hoveredStartSec = 0.0;
@@ -283,8 +281,6 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
 
             if (clipHovered) {
                 hoveredAudioClip = &clip;
-                hoveredAudioX0   = x0;
-                hoveredAudioX1   = x1;
                 hoveredAsset     = asset;
                 hoveredEffDur    = effectiveDur;
                 hoveredStartSec  = startOutSec;
@@ -587,8 +583,6 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     // 2) Uniform single-piece rounded clip pills.
     float const                        seamGap              = 0.75f;
     state::editing::model::Clip const* hoveredClipPtr       = nullptr;
-    float                              hoveredClipX0        = 0.0f;
-    float                              hoveredClipX1        = 0.0f;
     bool                               hoveredClipEye       = false;
     bool                               hoveredClipLeftEdge  = false;
     bool                               hoveredClipRightEdge = false;
@@ -650,8 +644,6 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
 
             if (overClip && !hoveredClipPtr) {
                 hoveredClipPtr       = &clip;
-                hoveredClipX0        = x0;
-                hoveredClipX1        = x1;
                 hoveredClipEye       = overEye;
                 hoveredClipLeftEdge  = overLeftEdge;
                 hoveredClipRightEdge = overRightEdge;

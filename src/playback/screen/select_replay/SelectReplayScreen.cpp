@@ -801,6 +801,7 @@ bool drawSearchField(
     ImGui::SetNextItemWidth(inputW);
     float const padY = std::max(0.0f, (height - ImGui::GetFontSize()) * 0.5f);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0.0f, padY});
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(0, 0, 0, 0));
@@ -811,7 +812,7 @@ bool drawSearchField(
     bool              changed = ImGui::InputTextWithHint(id, hintStr.c_str(), buffer.data(), buffer.size());
     bool const        focused = ImGui::IsItemActive() || ImGui::IsItemFocused();
     ImGui::PopStyleColor(5);
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
     if (changed) {
         value = buffer.data();
     }
@@ -1706,7 +1707,7 @@ void SelectReplayScreen::drawTopBar(
                 mViewTransition = 0.0f;
             }
         }
-        tooltip("playback.replayBrowser.navigation.switchToDetails"_tr().c_str());
+        tooltip(listLabelTx.c_str());
     }
 
     ImGui::EndChild();

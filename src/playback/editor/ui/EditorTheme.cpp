@@ -41,7 +41,7 @@ void apply() {
     style.TouchExtraPadding = touch ? ImVec2{4.0f * tokens.dpiScale, 4.0f * tokens.dpiScale} : ImVec2{0.0f, 0.0f};
     style.WindowBorderSize  = 1.0f;
     style.PopupBorderSize   = 1.0f;
-    style.FrameBorderSize   = 0.0f;
+    style.FrameBorderSize   = 1.0f;
 
     auto* colors                          = style.Colors;
     auto  col                             = [](ImU32 rgba) { return ImGui::ColorConvertU32ToFloat4(rgba); };

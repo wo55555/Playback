@@ -1009,10 +1009,16 @@ bool vecNInputRow(
     if (!values) return false;
 
     float const       scale    = uiScale();
-    float const       fontSize = ImGui::GetFontSize();
     bool const        isTouch  = metrics::activeTokens().isTouch();
     float const       availW   = availContentWidth();
-    float const       gap      = std::round(3.0f * scale);
+    bool const        compact3 = (N == 3 && !isTouch);
+    float const       approx3W = (availW - std::round(3.0f * scale) * 2.0f) / 3.0f;
+    float const       gap      = (compact3 && approx3W < 82.0f * scale) ? std::round(2.0f * scale) : std::round(3.0f * scale);
+    bool const        narrow3  = compact3 && approx3W < 84.0f * scale;
+    if (narrow3) {
+        ImGui::SetWindowFontScale(0.88f);
+    }
+    float const       fontSize = ImGui::GetFontSize();
     float const       cellH    = isTouch
                                    ? std::max(std::round(42.0f * scale), std::round(metrics::activeTokens().minHitSizePx))
                                    : metrics::control();
@@ -1025,24 +1031,28 @@ bool vecNInputRow(
     ImGui::PushID((id && *id != '\0') ? id : (label && *label != '\0' ? label : "##vec_row"));
 
     if (label && *label != '\0') {
+        if (narrow3) ImGui::SetWindowFontScale(1.0f);
         ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextDim);
         ImGui::TextUnformatted(label);
         ImGui::PopStyleColor();
         ImGui::Dummy({0.0f, std::max(0.0f, 3.0f * scale - ImGui::GetStyle().ItemSpacing.y)});
+        if (narrow3) ImGui::SetWindowFontScale(0.88f);
     }
 
     ImVec2 const rowOrigin = ImGui::GetCursorScreenPos();
     auto* const  dl        = ImGui::GetWindowDrawList();
     float const  usableW   = std::max(static_cast<float>(N) * 24.0f, availW - gap * static_cast<float>(N - 1));
     float const  padY      = std::max(1.0f, std::floor((cellH - fontSize) * 0.5f));
-    float const  barW      = std::max(2.0f, 2.5f * scale);
-    float const  barInsetX = 3.5f * scale;
+    float const  framePadX = compact3 ? (2.0f * scale) : (4.0f * scale);
+    float const  barW      = compact3 ? std::round(2.0f * scale) : std::max(2.0f, 2.5f * scale);
+    float const  barInsetX = compact3 ? std::round(3.0f * scale) : (3.5f * scale);
     float const  barInsetY = isTouch ? (7.0f * scale) : (5.0f * scale);
+    float const  tagGap    = compact3 ? (3.0f * scale) : (4.0f * scale);
 
     bool changed = false;
     bool ended   = false;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {4.0f * scale, padY});
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {framePadX, padY});
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
@@ -1060,11 +1070,11 @@ bool vecNInputRow(
         ImVec2 const cellMax{cellX + cellW, rowOrigin.y + cellH};
 
         char const* const tag     = (axisLabels[i] && *axisLabels[i] != '\0') ? axisLabels[i] : "";
-        float const       tagX    = cellMin.x + barInsetX + barW + 4.0f * scale;
+        float const       tagX    = cellMin.x + barInsetX + barW + tagGap;
         float const       rawTagW = (*tag != '\0') ? ImGui::CalcTextSize(tag).x : 0.0f;
         float const       maxTagW = std::max(6.0f * scale, cellW * 0.36f);
         float const       tagW    = std::min(rawTagW, maxTagW);
-        float const       tagEndX = std::min(cellMax.x - 16.0f * scale, tagX + tagW + 4.0f * scale);
+        float const       tagEndX = std::min(cellMax.x - 16.0f * scale, tagX + tagW + tagGap);
         float const       dragW   = std::max(16.0f * scale, cellMax.x - tagEndX);
 
         ImGui::PushID(i);
@@ -1110,6 +1120,9 @@ bool vecNInputRow(
         cellX += cellW + gap;
     }
     dl->ChannelsMerge();
+    if (narrow3) {
+        ImGui::SetWindowFontScale(1.0f);
+    }
 
     ImGui::PopStyleColor(5);
     ImGui::PopStyleVar(3);
