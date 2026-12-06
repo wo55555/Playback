@@ -236,7 +236,7 @@ private:
     void updateActiveDrags(DrawPass& pass);
     void updatePlayheadAndBoxSelect(DrawPass& pass);
 
-    void drawRangeBar(PanelContext const& ctx, Layout const& layout, int displayTick, bool allowInput);
+    void drawRangeBar(PanelContext const& ctx, Layout const& layout, bool allowInput);
     [[nodiscard]] timeline_toolbar::GroupWidths toolbarWidths(PanelContext const& ctx) const;
     float drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick, bool showTotal);
     void  drawTransportGroup(PanelContext const& ctx, float height, float startX);

@@ -934,7 +934,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         }
     }
 
-    drawRangeBar(ctx, layout, displayTick, allowInput);
+    drawRangeBar(ctx, layout, allowInput);
 }
 
 } // namespace playback::editor::ui

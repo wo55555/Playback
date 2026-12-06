@@ -1983,7 +1983,7 @@ void TimelinePanel::drawExportRange(
     else mExportDragOutTick = std::max(dragged, std::min(total, mExportDragInTick + 1));
 }
 
-void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, int displayTick, bool allowInput) {
+void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, bool allowInput) {
     auto const& state     = ctx.state;
     auto*       drawList  = ImGui::GetWindowDrawList();
     float const barTop    = layout.bodyBottom;
@@ -2057,59 +2057,10 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
 
     drawList->AddRectFilled({railLeft, top}, {railLeft + railWidth, bottom}, theme::kRangeTrack, rounding);
 
-    auto const tickToRailX = [&](int tick) {
-        return railLeft
-             + (static_cast<float>(std::clamp(tick, 0, state.totalTicks)) / static_cast<float>(state.totalTicks))
-                   * railWidth;
-    };
-
-    if (state.totalTicks > 0 && state.project && railWidth > 24.0f) {
-        float const clipTop   = top + 0.5f;
-        float const clipBot   = std::max(clipTop + 1.0f, bottom - 0.5f);
-        float const clipRound = std::min(rounding, 2.0f);
-        int         camIndex  = 0;
-        for (auto const& camera : state.project->cameras) {
-            ImU32 const camAccent = theme::trackColor(camIndex++);
-            if (!camera.enabled) continue;
-            ImU32 const clipFill = theme::withAlpha(camAccent, 0x5c);
-            for (auto const& clip : camera.clips) {
-                if (!clip.exportEnabled) continue;
-                bool const draggingThis = mClipDragMode != 0 && mClipDragId == clip.id;
-                int const  cIn          = std::clamp(draggingThis ? mClipDragInTick : clip.inTick, 0, state.totalTicks);
-                int const  cOut = std::clamp(draggingThis ? mClipDragOutTick : clip.outTick, cIn, state.totalTicks);
-                if (cIn >= cOut) continue;
-                float const x0 = tickToRailX(cIn);
-                float const x1 = std::min(railLeft + railWidth, std::max(x0 + 2.0f, tickToRailX(cOut)));
-                if (x1 > x0) {
-                    drawList->AddRectFilled({x0, clipTop}, {x1, clipBot}, clipFill, clipRound);
-                }
-            }
-        }
-    }
-
-    if (state.totalTicks > 0 && state.project && railWidth > 40.0f) {
-        float const pipRadius = std::min(railWidth * 0.25f, std::max(1.1f, 1.25f * uiScale));
-        for (auto const& camera : state.project->cameras) {
-            ImU32 const pipColor = theme::withAlpha(theme::kSelected, camera.enabled ? 0x9c : 0x40);
-            for (auto const& [tick, _] : camera.keysByTick) {
-                float const kx = std::clamp(tickToRailX(tick), railLeft + pipRadius, railLeft + railWidth - pipRadius);
-                drawList->AddCircleFilled({kx, centreY}, pipRadius, pipColor);
-            }
-        }
-    }
-
     ImU32 const thumbColor = bodyAmount <= 0.5f
                                ? lerpColor(theme::kRangeThumb, theme::kRangeThumbHover, bodyAmount * 2.0f)
                                : lerpColor(theme::kRangeThumbHover, theme::kRangeThumbActive, bodyAmount * 2.0f - 1.0f);
-    drawList->AddRectFilled({winLeft, top}, {winRight, bottom}, theme::withAlpha(thumbColor, 0x8c), rounding);
-    drawList->AddRect(
-        {winLeft, top},
-        {winRight, bottom},
-        lerpColor(theme::kRangeHandle, theme::kIconHighlight, bodyAmount),
-        rounding,
-        0,
-        1.0f
-    );
+    drawList->AddRectFilled({winLeft, top}, {winRight, bottom}, thumbColor, rounding);
 
     // Hollow rings: the panel colour fills the centre so the bar appears to pass behind them.
     auto const handle = [&](float centreX, float amount) {
@@ -2125,16 +2076,6 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
     };
     handle(winLeft, leftAmount);
     handle(winRight, rightAmount);
-
-    if (state.totalTicks > 0) {
-        float const phRatio =
-            std::clamp(static_cast<float>(displayTick) / static_cast<float>(state.totalTicks), 0.0f, 1.0f);
-        float const phX   = railLeft + phRatio * railWidth;
-        float const phTop = std::max(barTop + 2.0f, centreY - radius * 1.15f);
-        float const phBot = std::min(layout.fullMax.y - 2.0f, centreY + radius * 1.15f);
-        drawList->AddLine({phX, phTop}, {phX, phBot}, IM_COL32(0xff, 0x8a, 0x3d, 0x38), 3.5f);
-        drawList->AddLine({phX, phTop}, {phX, phBot}, IM_COL32(0xff, 0x8a, 0x3d, 0xe8), 1.5f);
-    }
 
     if (!allowInput) {
         mRangeDragMode = 0;
