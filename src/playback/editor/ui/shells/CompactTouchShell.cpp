@@ -3095,7 +3095,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         editor.mDetailsPanel.exportPage().setPreviewArea({0.0f, 0.0f}, displaySize, sheetLeft);
 
         float const sheetPadRight  = std::round(12.0f * dp);
-        float const sheetPadTop    = std::round(12.0f * dp);
+        float const sheetPadTop    = std::round(2.0f * dp);
         float const sheetPadBottom = std::round(12.0f * dp);
         float const contentW       = std::max(1.0f, sheetW - gutterX - sheetPadRight);
         float const contentH       = std::max(1.0f, sheetH - sheetPadTop - sheetPadBottom);

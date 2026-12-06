@@ -986,11 +986,12 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
         );
     }
 
-    float const bodyH      = std::max(1.0f, layout.bodyBottom - layout.bodyTop);
-    float const minMarginY = std::round((touch ? 4.0f : 6.0f) * scale);
+    float const bodyTopY   = layout.bodyTop;
+    float const bodyH      = std::max(1.0f, layout.bodyBottom - bodyTopY);
+    float const edgePad    = std::round((touch ? 6.0f : 4.0f) * scale);
     float const gapY       = std::round((touch ? 4.0f : 3.0f) * scale);
-    float const availBodyH = std::max(1.0f, bodyH - minMarginY * 2.0f);
-    float const maxBtnForH = std::max(14.0f * scale, std::floor((availBodyH - gapY * 3.0f) / 4.0f));
+    float const availH     = std::max(40.0f, bodyH - edgePad * 2.0f);
+    float const maxBtnForH = std::max(16.0f, std::floor((availH - gapY * 3.0f) / 4.0f));
     float const btnSize    = touch
                                ? std::clamp(
                                      maxBtnForH,
@@ -1007,7 +1008,7 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
                                  });
     float const stepY       = btnSize + gapY;
     float const totalStackH = btnSize * 4.0f + gapY * 3.0f;
-    bool const  scrollStrip = touch && (totalStackH + minMarginY * 2.0f > bodyH);
+    bool const  scrollStrip = touch && (totalStackH + edgePad * 2.0f > bodyH);
 
     ImGui::SetCursorScreenPos({layout.fullMin.x, touch ? layout.bodyTop : layout.rulerTop});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
@@ -1019,8 +1020,10 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
     );
     auto*       stripDrawList = ImGui::GetWindowDrawList();
     float const padX          = std::max(0.0f, (stripW - btnSize) * 0.5f);
-    float const bodyPadTop    = touch ? minMarginY : std::max(2.0f * scale, std::floor((bodyH - totalStackH) * 0.5f));
-    float const padTop        = (touch ? 0.0f : layout.headerHeight) + bodyPadTop;
+    float const innerH        = std::max(0.0f, bodyH - edgePad * 2.0f);
+    float const bodyPadTop =
+        scrollStrip ? edgePad : edgePad + std::max(0.0f, std::floor((innerH - totalStackH) * 0.5f));
+    float const padTop = (touch ? 0.0f : layout.headerHeight) + bodyPadTop;
 
     auto const toolStripButton =
         [&](char const* id, ImVec2 const& pos, bool active, char const* tooltip, auto&& drawGlyph) {
