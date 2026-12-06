@@ -592,19 +592,42 @@ bool isHudAttribute(HashedString const& name) {
     });
 }
 
+// BaseAttributeMap::updateAttribute applies value changes via AttributeInstance::addBuff, whose
+// HealthAttributeDelegate rejects decreases on the invulnerable spectator observer and reverts
+// mCurrentValue. Write the target value directly before and after updateAttribute so modifiers,
+// bounds, defaults, and attribute-modified notifications still follow the normal update path.
+void applyHudAttribute(BaseAttributeMap& attributes, AttributeData const& data, AttributeInstanceRef instance) {
+    if (!instance.mPtr) return;
+    if (std::isfinite(data.mCurrentValue)) {
+        instance.mPtr->mCurrentValue = data.mCurrentValue;
+    }
+    AttributeModificationContext context{};
+    context.mAttributeMap = &attributes;
+    BaseAttributeMap::updateAttribute(data, instance, context);
+    auto const minValue = std::min<float>(instance.mPtr->mCurrentMinValue, instance.mPtr->mCurrentMaxValue);
+    auto const maxValue = std::max<float>(instance.mPtr->mCurrentMinValue, instance.mPtr->mCurrentMaxValue);
+    if (std::isfinite(data.mCurrentValue) && std::isfinite(minValue) && std::isfinite(maxValue)) {
+        auto const clampedValue = std::clamp<float>(data.mCurrentValue, minValue, maxValue);
+        if (instance.mPtr->mCurrentValue != clampedValue) {
+            instance.mPtr->mCurrentValue = clampedValue;
+            if (auto const onModified = attributes.mOnAttributeModified.get()) {
+                (attributes.*onModified)(*instance.mPtr);
+            }
+        }
+    }
+}
+
 // The HUD draws health, hunger, armor and experience from the observer's own attributes, so the recorded player's
 // are copied onto it. Only those: movement speed would carry the recorder's sprint into the free camera's FOV.
 // Health never drops below 1: a dead local player would open the death screen.
 void mirrorRecordedAttributes(Player& observer, UpdateAttributesPacket& packet) {
-    auto&                        attributes = *observer.getAttributes();
-    AttributeModificationContext context{};
-    context.mAttributeMap = &attributes;
+    auto& attributes = *observer.getAttributes();
     for (auto& data : *packet.mAttributeData) {
         if (!isHudAttribute(*data.mName)) continue;
         if (*data.mName == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
         auto instance = attributes.getMutableInstance(Attribute::getByName(*data.mName));
-        if (!instance.mPtr || instance.mPtr == &BaseAttributeMap::mInvalidInstance()) continue;
-        BaseAttributeMap::updateAttribute(data, instance, context);
+        if (!instance.mPtr) continue;
+        applyHudAttribute(attributes, data, instance);
     }
 }
 
@@ -628,9 +651,9 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     if (*attribute.mName != value.name) return;
     auto& attributes = *observer.getAttributes();
     auto  instance   = attributes.getMutableInstance(attribute);
-    if (!instance.mPtr || instance.mPtr == &BaseAttributeMap::mInvalidInstance()) return;
+    if (!instance.mPtr) return;
     // Built from the live instance so the modifiers stay; only the values are replaced.
-    AttributeData data{*instance.mPtr};
+    AttributeData data(*instance.mPtr);
     data.mCurrentValue    = value.current;
     data.mMinValue        = value.min;
     data.mMaxValue        = value.max;
@@ -638,9 +661,7 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     data.mDefaultMinValue = value.defaultMin;
     data.mDefaultMaxValue = value.defaultMax;
     if (value.name == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
-    AttributeModificationContext context{};
-    context.mAttributeMap = &attributes;
-    BaseAttributeMap::updateAttribute(data, instance, context);
+    applyHudAttribute(attributes, data, instance);
 }
 
 // While another player's HUD is shown, the recorder's attribute updates are kept for the restore instead of applied.
