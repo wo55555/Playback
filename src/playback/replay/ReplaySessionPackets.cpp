@@ -56,7 +56,6 @@
 #include "mc/world/actor/player/TrustedSkinFlag.h"
 #include "mc/world/attribute/AttributeData.h"
 #include "mc/world/attribute/AttributeInstance.h"
-#include "mc/world/attribute/AttributeModificationContext.h"
 #include "mc/world/attribute/AttributeModifier.h"
 #include "mc/world/attribute/SharedAttributes.h"
 #include "mc/world/level/BlockPalette.h"
@@ -125,21 +124,12 @@ bool equalsIgnoreCase(std::string_view left, std::string_view right) noexcept {
 void mirrorRecordedAttributes(Player& observer, UpdateAttributesPacket& packet) {
     auto* attributes = mutableAttributesOf(observer);
     if (!attributes) return;
-    AttributeModificationContext context{};
-    context.mAttributeMap = attributes;
-    auto applyAttribute   = [&](auto& map, AttributeData const& data) {
-        if constexpr (requires { map.updateOrCreateAttribute(data); }) {
-            map.updateOrCreateAttribute(data);
-        } else {
-            auto instance = mutableAttributeInstance(map, Attribute::getByName(*data.mName));
-            if (!isValidAttributeInstance(instance.mPtr)) return;
-            updateAttributeValue(data, instance, context);
-        }
-    };
     for (auto& data : *packet.mAttributeData) {
         if (!isHudAttribute(*data.mName)) continue;
         if (*data.mName == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
-        applyAttribute(*attributes, data);
+        auto instance = mutableAttributeInstance(*attributes, Attribute::getByName(*data.mName));
+        if (!isValidAttributeInstance(instance.mPtr)) continue;
+        detail::applyHudAttribute(*attributes, data, instance);
     }
 }
 

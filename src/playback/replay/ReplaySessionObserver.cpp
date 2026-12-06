@@ -108,6 +108,42 @@ void updateAttributeValue(
     BaseAttributeMap::updateAttribute(data, instance, context);
 }
 
+template <class MapT>
+void notifyAttributeModified(MapT& attributes, AttributeInstance& instance) {
+    if constexpr (requires { attributes.mOnAttributeModified.get(); }) {
+        if (auto const onModified = attributes.mOnAttributeModified.get()) {
+            (attributes.*onModified)(instance);
+        }
+    } else if constexpr (requires { attributes.mOnAttributeModified; }) {
+        if (auto const onModified = attributes.mOnAttributeModified) {
+            (attributes.*onModified)(instance);
+        }
+    }
+}
+
+// BaseAttributeMap::updateAttribute applies value changes via AttributeInstance::addBuff, whose
+// HealthAttributeDelegate rejects decreases on the invulnerable spectator observer and reverts
+// mCurrentValue. Write the target value directly before and after updateAttribute so modifiers,
+// bounds, defaults, and attribute-modified notifications still follow the normal update path.
+void applyHudAttribute(BaseAttributeMap& attributes, AttributeData const& data, AttributeInstanceRef instance) {
+    if (!instance.mPtr) return;
+    if (std::isfinite(data.mCurrentValue)) {
+        instance.mPtr->mCurrentValue = data.mCurrentValue;
+    }
+    AttributeModificationContext context{};
+    context.mAttributeMap = &attributes;
+    updateAttributeValue(data, instance, context);
+    auto const minValue = std::min<float>(instance.mPtr->mCurrentMinValue, instance.mPtr->mCurrentMaxValue);
+    auto const maxValue = std::max<float>(instance.mPtr->mCurrentMinValue, instance.mPtr->mCurrentMaxValue);
+    if (std::isfinite(data.mCurrentValue) && std::isfinite(minValue) && std::isfinite(maxValue)) {
+        auto const clampedValue = std::clamp<float>(data.mCurrentValue, minValue, maxValue);
+        if (instance.mPtr->mCurrentValue != clampedValue) {
+            instance.mPtr->mCurrentValue = clampedValue;
+            notifyAttributeModified(attributes, *instance.mPtr);
+        }
+    }
+}
+
 void forceFirstPersonCamera() {
     auto client = playback::game::clientInstance();
     if (!client) return;
@@ -177,8 +213,6 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     if (!attributes) return;
     auto instance = mutableAttributeInstance(*attributes, attribute);
     if (!isValidAttributeInstance(instance.mPtr)) return;
-    AttributeModificationContext context{};
-    context.mAttributeMap = attributes;
     // Built from the live instance so the modifiers stay; only the values are replaced.
     AttributeData data{*instance.mPtr};
     data.mCurrentValue    = value.current;
@@ -188,7 +222,7 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     data.mDefaultMinValue = value.defaultMin;
     data.mDefaultMaxValue = value.defaultMax;
     if (value.name == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
-    updateAttributeValue(data, instance, context);
+    detail::applyHudAttribute(*attributes, data, instance);
 }
 
 // Like vanilla third person: back along the view ray from the eyes, stopping short of the first camera-blocking block.

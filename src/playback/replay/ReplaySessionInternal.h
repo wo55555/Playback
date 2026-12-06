@@ -289,6 +289,7 @@ void                            updateAttributeValue(
     AttributeInstanceRef          instance,
     AttributeModificationContext& context
 );
+void applyHudAttribute(BaseAttributeMap& attributes, AttributeData const& data, AttributeInstanceRef instance);
 
 void forceFirstPersonCamera();
 bool isContainerScreenOpener(MinecraftPacketIds packetId);
