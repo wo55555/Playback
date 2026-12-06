@@ -64,7 +64,7 @@ struct EditorLayoutInput {
     bool                       jogWheelOpen{false};
     bool                       focusCleanMode{false};
     float                      inspectorWidthRatio{0.26f};
-    float                      timelineHeightRatio{0.28f};
+    float                      timelineHeightRatio{0.26f};
     float                      targetAspectRatio{16.0f / 9.0f};
     float                      hysteresisDp{20.0f};
 };

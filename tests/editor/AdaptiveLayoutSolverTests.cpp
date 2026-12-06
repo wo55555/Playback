@@ -423,7 +423,7 @@ void testEditorLayoutSolver() {
         CHECK(!open.showVirtualCameraRig);
         CHECK(open.timelineTrackLimit == 2);
         CHECK(open.timelinePresentation == SurfacePresentation::DockedPane);
-        CHECK(open.timelineRect.h >= 164.9f && open.timelineRect.h <= 200.1f);
+        CHECK(open.timelineRect.h >= 149.9f && open.timelineRect.h <= 192.1f);
         CHECK(near(open.inspectorRailRect.w, 44.0f));
         CHECK(near(open.inspectorRailRect.right(), open.safeRect.right()));
         CHECK(open.inspectorPresentation == SurfacePresentation::OverlayDrawer);

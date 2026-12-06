@@ -355,9 +355,9 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
         out.timelineTrackLimit   = 2;
 
         float const maxTlH   = workH * 0.45f;
-        float const minTlH   = std::min(165.0f * scale, maxTlH);
-        float const hiTlH    = std::min(200.0f * scale, maxTlH);
-        float const tlRatio  = safeClamp(sanitizePositive(input.timelineHeightRatio, 0.28f), 0.16f, 0.45f);
+        float const minTlH   = std::min(150.0f * scale, maxTlH);
+        float const hiTlH    = std::min(192.0f * scale, maxTlH);
+        float const tlRatio  = safeClamp(sanitizePositive(input.timelineHeightRatio, 0.26f), 0.16f, 0.45f);
         float const tlH      = safeClamp(workH * tlRatio, minTlH, hiTlH);
         out.timelineRect     = RectF{out.safeRect.x, out.statusBarRect.y - tlH, safeW, tlH};
 
@@ -387,8 +387,8 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
     out.timelineTrackLimit   = 0;
 
     float const maxTlH  = workH * 0.55f;
-    float const minTlH  = std::min(160.0f * scale, maxTlH);
-    float const tlRatio = safeClamp(sanitizePositive(input.timelineHeightRatio, 0.28f), 0.16f, 0.55f);
+    float const minTlH  = std::min(150.0f * scale, maxTlH);
+    float const tlRatio = safeClamp(sanitizePositive(input.timelineHeightRatio, 0.26f), 0.16f, 0.55f);
     float const tlH     = safeClamp(workH * tlRatio, minTlH, maxTlH);
     out.timelineRect    = RectF{out.safeRect.x, out.statusBarRect.y - tlH, safeW, tlH};
 

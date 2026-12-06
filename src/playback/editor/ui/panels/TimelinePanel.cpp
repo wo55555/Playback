@@ -480,8 +480,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         layout.titleBottom = fullMin.y + compactTitleH;
     } else {
         float const titleRowH =
-            (medium && !touch) ? std::max(metrics::control() + 2.0f * uiScale, metrics::controlRow() - 2.0f * uiScale)
-                               : metrics::controlRow();
+            (medium && !touch) ? std::max(metrics::control() + 2.0f * uiScale, metrics::controlRow() - 3.0f * uiScale)
+                               : std::max(metrics::control() + 4.0f * uiScale, metrics::controlRow() - 2.0f * uiScale);
         layout.toolbarFit  = timeline_toolbar::fit(available.x, toolbarWidths(ctx));
         layout.titleBottom = fullMin.y + titleRowH * static_cast<float>(layout.toolbarFit.rows);
     }
@@ -700,28 +700,6 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     drawList->PushClipRect({layout.canvasLeft, layout.camerasTop}, {layout.fullMax.x, layout.bodyBottom}, true);
     float y         = layout.camerasTop - mScrollY;
     int   bandIndex = 0;
-    // Alternating bands continue past the last track so the empty area still reads as timeline lanes.
-    {
-        float const bandHeight = metrics::cameraRow();
-        int         band       = 0;
-        for (float bandY = layout.camerasTop - mScrollY; bandY < layout.bodyBottom; bandY += bandHeight, ++band) {
-            if (bandY + bandHeight < layout.camerasTop) continue;
-            if (band % 2 != 0) {
-                drawList->AddRectFilled(
-                    {layout.canvasLeft, std::max(bandY, layout.camerasTop)},
-                    {layout.fullMax.x, std::min(bandY + bandHeight, layout.bodyBottom)},
-                    theme::kTimelineTrackBg
-                );
-            }
-            if (bandY + bandHeight < layout.bodyBottom) {
-                drawList->AddLine(
-                    {layout.canvasLeft, bandY + bandHeight},
-                    {layout.fullMax.x, bandY + bandHeight},
-                    IM_COL32(0x22, 0x22, 0x26, 0xff)
-                );
-            }
-        }
-    }
     for (auto const& row : mTrackTree.rows()) {
         float const rowBottom = y + row.height;
         if (rowBottom < layout.camerasTop || y > layout.bodyBottom) {
@@ -738,7 +716,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
             .rowBottom      = rowBottom,
             .blockTop       = blockTop,
             .blockBot       = blockBot,
-            .keyCenterY     = std::round(blockTop + (blockBot - blockTop) * 0.515f),
+            .keyCenterY     = std::round((blockTop + blockBot) * 0.5f),
             .cornerFontSize = std::max(9.0f, std::round(metrics::font() * 0.58f)),
             .cornerH        = speedTabH,
             .cornerCenterY  = blockTop + speedTabH * 0.5f,
@@ -746,14 +724,13 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
             .belowFontSize  = std::max(8.5f, std::round(metrics::font() * 0.54f)),
         };
 
-        // Rows carry their own band so real tracks stay distinct from the filler bands underneath.
+        // Alternating row bands with subtle hairline dividers; area below real tracks stays calm canvas.
         drawList->AddRectFilled(
             {layout.canvasLeft, std::max(y, layout.camerasTop)},
             {layout.fullMax.x, std::min(rowBottom, layout.bodyBottom)},
             bandIndex % 2 == 0 ? theme::kTimelineBg : theme::kTimelineTrackBg
         );
-        drawList
-            ->AddLine({layout.canvasLeft, rowBottom}, {layout.fullMax.x, rowBottom}, IM_COL32(0x22, 0x22, 0x26, 0xff));
+        drawList->AddLine({layout.canvasLeft, rowBottom}, {layout.fullMax.x, rowBottom}, theme::kBorderSubtle);
         ++bandIndex;
 
         switch (row.kind) {

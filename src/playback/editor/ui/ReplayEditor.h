@@ -192,7 +192,7 @@ private:
     bool   mEscapeConsumedByPopup{false};
 
     float                    mDetailsWidthRatio{0.22f};
-    float                    mTimelineHeightRatio{0.24f};
+    float                    mTimelineHeightRatio{0.26f};
     float                    mVideoAspectRatio{16.0f / 9.0f};
     UiScaleTier              mUiScaleTier{UiScaleTier::Auto};
     ShortcutKeyframeLensMode mShortcutKeyframeLensMode{ShortcutKeyframeLensMode::MatchPreview};

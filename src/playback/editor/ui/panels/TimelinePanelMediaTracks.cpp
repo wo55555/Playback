@@ -416,13 +416,6 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     float const  eyeIconSize    = rowMetrics.eyeIconSize;
     float const  belowFontSize  = rowMetrics.belowFontSize;
 
-    auto const intervalEndForTick = [&](int tick) -> int {
-        if (!state.cameraTimeline) return state.totalTicks;
-        auto const& transitions = state.cameraTimeline->dimensionTransitionTicks();
-        auto const  it          = std::lower_bound(transitions.begin(), transitions.end(), tick);
-        return it == transitions.end() ? state.totalTicks : std::min(state.totalTicks, *it);
-    };
-
     auto const& camera     = project->cameras[row.cameraIndex];
     ImU32 const trackColor = theme::trackColor(row.cameraIndex);
     bool const  mouseInRow =
@@ -889,105 +882,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
         }
     }
 
-    // 3) 50% centered keyframe baseline & interpolation spans strictly clipped inside clips.
-    {
-        bool const  rowHoveredForKeyAdd = mouseInRow && !camera.locked && (penMode || ImGui::GetIO().KeyCtrl);
-        ImU32 const baselineColor       = IM_COL32(255, 255, 255, rowHoveredForKeyAdd ? 84 : 38);
-        for (auto const& clip : camera.clips) {
-            bool const  draggingThis = mClipDragMode != 0 && mClipDragId == clip.id;
-            float const x0           = std::max(
-                layout.canvasLeft,
-                scale.xAt(static_cast<float>(draggingThis ? mClipDragInTick : clip.inTick))
-            );
-            float const x1 = std::min(
-                layout.fullMax.x,
-                scale.xAt(static_cast<float>(draggingThis ? mClipDragOutTick : clip.outTick))
-            );
-            if (x1 - x0 > 10.0f) {
-                drawDashedHorizontalLine(
-                    drawList,
-                    x0 + 5.0f,
-                    x1 - 5.0f,
-                    keyCenterY,
-                    baselineColor,
-                    4.0f * uiScale,
-                    4.0f * uiScale,
-                    1.0f
-                );
-            }
-        }
-
-        using Mode = state::editing::model::CameraKeyframeMode;
-        for (auto it = camera.keysByTick.begin(); it != camera.keysByTick.end(); ++it) {
-            int const  t0      = it->first;
-            auto const nextIt  = std::next(it);
-            bool const hasNext = nextIt != camera.keysByTick.end();
-
-            ImU32 spanColor = trackColor;
-            int   spanEnd   = state.totalTicks;
-            bool  heldSpan  = false;
-
-            if (it->second.mode == Mode::Interpolated) {
-                int const dimEnd    = intervalEndForTick(t0);
-                spanEnd             = hasNext ? std::min(nextIt->first, dimEnd) : dimEnd;
-                bool const nextSame = hasNext && nextIt->second.mode == Mode::Interpolated
-                                   && intervalEndForTick(nextIt->first) == dimEnd;
-                heldSpan = !nextSame
-                        || it->second.interpolationType == state::editing::model::CameraInterpolationType::Hold;
-            } else if (it->second.mode == Mode::ThirdPerson && it->second.thirdPersonCustom) {
-                int const dimEnd    = intervalEndForTick(t0);
-                spanEnd             = hasNext ? nextIt->first : state.totalTicks;
-                spanColor           = theme::kKeyframeThirdPerson;
-                bool const nextSame = hasNext && nextIt->second.mode == Mode::ThirdPerson
-                                   && nextIt->second.thirdPersonCustom
-                                   && nextIt->second.subject == it->second.subject
-                                   && nextIt->second.thirdPersonFollowRotation
-                                          == it->second.thirdPersonFollowRotation
-                                   && intervalEndForTick(nextIt->first) == dimEnd;
-                heldSpan = !nextSame
-                        || it->second.interpolationType == state::editing::model::CameraInterpolationType::Hold;
-            } else {
-                spanEnd   = hasNext ? nextIt->first : state.totalTicks;
-                spanColor = it->second.mode == Mode::FirstPerson ? theme::kKeyframeFirstPerson
-                                                                 : theme::kKeyframeThirdPerson;
-                heldSpan  = it->second.mode == Mode::ThirdPerson;
-            }
-            if (spanEnd <= t0) continue;
-
-            float const rawSpanX0 = scale.xAt(static_cast<float>(t0));
-            float const rawSpanX1 = scale.xAt(static_cast<float>(spanEnd));
-            ImU32 const spanLineColor =
-                theme::withAlpha(spanColor, !camera.enabled ? 0x48 : (heldSpan ? 0x98 : 0xe4));
-
-            for (auto const& clip : camera.clips) {
-                bool const  draggingThis = mClipDragMode != 0 && mClipDragId == clip.id;
-                float const clipX0 =
-                    scale.xAt(static_cast<float>(draggingThis ? mClipDragInTick : clip.inTick));
-                float const clipX1 =
-                    scale.xAt(static_cast<float>(draggingThis ? mClipDragOutTick : clip.outTick));
-                float const segX0 = std::max({layout.canvasLeft, rawSpanX0, clipX0 + 4.0f});
-                float const segX1 = std::min({layout.fullMax.x, rawSpanX1, clipX1 - 4.0f});
-                if (segX1 <= segX0) continue;
-
-                if (heldSpan) {
-                    drawDashedHorizontalLine(
-                        drawList,
-                        segX0,
-                        segX1,
-                        keyCenterY,
-                        spanLineColor,
-                        4.0f * uiScale,
-                        4.0f * uiScale,
-                        1.25f
-                    );
-                } else {
-                    drawList->AddLine({segX0, keyCenterY}, {segX1, keyCenterY}, spanLineColor, 1.75f);
-                }
-            }
-        }
-    }
-
-    // 4) Keyframe diamonds / squares / circles & below-keyframe perspective labels topmost on row.
+    // 3) Keyframe diamonds / squares / circles & below-keyframe perspective labels topmost on row.
     {
         struct BelowKeyLabel {
             int         tick;

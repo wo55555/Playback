@@ -29,8 +29,8 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
     float const kDetailsMinWidth   = std::max(240.0f, fontSize * 14.0f + metrics::rail());
     float const kViewportMinWidth  = std::max(320.0f, fontSize * 22.0f);
     float const kViewportMinHeight = std::max(180.0f, fontSize * 12.0f);
-    float const kTimelineMinHeight = metrics::toolbarRow() + metrics::sceneTabRow() + metrics::ruler()
-                                   + metrics::cameraRow() * 1.5f + metrics::rangeBar();
+    float const kTimelineMinHeight = metrics::controlRow() + metrics::sceneTabRow() + metrics::ruler()
+                                   + metrics::cameraRow() * 1.85f + metrics::rangeBar();
 
     ImVec2 const             displaySize = ImGui::GetIO().DisplaySize;
     core::ui::DisplayMetrics dm          = ctx.displayMetrics;
@@ -170,9 +170,9 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
         float const workspaceX    = safeRect.x;
         float const workspaceW    = std::max(1.0f, safeRect.w - railW);
 
-        // Keep viewport >= 52% of workspace height while preserving room for toolbar, minimap, and tracks.
-        float const maxTimelineH     = std::max(1.0f, contentHeight * 0.48f - kSplitterThickness);
-        float const desiredMinTlH    = std::max(165.0f * scale, kTimelineMinHeight);
+        // Keep viewport >= 55% of workspace height while preserving room for toolbar, ruler, and tracks.
+        float const maxTimelineH     = std::max(1.0f, contentHeight * 0.45f - kSplitterThickness);
+        float const desiredMinTlH    = std::max(150.0f * scale, kTimelineMinHeight);
         float const minTimelineH     = std::min(desiredMinTlH, maxTimelineH);
         float const minTimelineRatio = minTimelineH / contentHeight;
         float const maxTimelineRatio = maxTimelineH / contentHeight;
@@ -426,11 +426,11 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
     editor.mDetailsWidthRatio    = std::clamp(editor.mDetailsWidthRatio, minDetailsRatio, maxDetailsRatio);
     float const detailsWidth     = safeRect.w * editor.mDetailsWidthRatio;
     float const leftWidth        = safeRect.w - detailsWidth;
-    float const maxTimelineRatio = std::min(0.70f, 1.0f - kViewportMinHeight / contentHeight);
-    float const minTimelineRatio = std::min(kTimelineMinHeight / contentHeight, maxTimelineRatio);
-    editor.mTimelineHeightRatio  = std::clamp(editor.mTimelineHeightRatio, minTimelineRatio, maxTimelineRatio);
-    float const timelineHeight   = contentHeight * editor.mTimelineHeightRatio;
-    float const viewportHeight   = contentHeight - timelineHeight - kSplitterThickness;
+    float const maxTimelineRatio    = std::min(0.70f, 1.0f - kViewportMinHeight / contentHeight);
+    float const minTimelineRatio    = std::min(kTimelineMinHeight / contentHeight, maxTimelineRatio);
+    float const activeTimelineRatio = std::clamp(editor.mTimelineHeightRatio, minTimelineRatio, maxTimelineRatio);
+    float const timelineHeight      = std::round(contentHeight * activeTimelineRatio);
+    float const viewportHeight      = std::max(1.0f, contentHeight - timelineHeight - kSplitterThickness);
 
     {
         float const detailsX = safeRect.right() - detailsWidth;
@@ -520,13 +520,16 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
                 | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground
                 | inputBlock
         );
-        editor.mTimelineHeightRatio = editor.mSplitter.drawHorizontalSplit(
-            1.0f - editor.mTimelineHeightRatio,
+        float const prevTopShare = 1.0f - (timelineHeight / contentHeight);
+        float const nextTopShare = editor.mSplitter.drawHorizontalSplit(
+            prevTopShare,
             leftArea,
             1.0f - maxTimelineRatio,
             1.0f - minTimelineRatio
         );
-        editor.mTimelineHeightRatio = 1.0f - editor.mTimelineHeightRatio;
+        if (std::abs(nextTopShare - prevTopShare) > 1e-5f) {
+            editor.mTimelineHeightRatio = 1.0f - nextTopShare;
+        }
         persistLayoutPreferences();
         ImGui::End();
     }

@@ -200,11 +200,11 @@ void                                      setActiveTokens(core::ui::UiTokens con
 // Above body-text size so icons read as controls; Lucide fills its em box, so the margin stays small.
 [[nodiscard]] inline float iconGlyph() { return font() * 1.12f; }
 [[nodiscard]] inline float toolbarRow() { return iconButton() + 4.0f * scale(); }
-[[nodiscard]] inline float sceneTabRow() { return std::max(22.0f, std::round(font() * 1.45f)); }
-[[nodiscard]] inline float ruler() { return std::max(22.0f, std::round(font() * 1.45f)); }
+[[nodiscard]] inline float sceneTabRow() { return std::max(22.0f, std::round(font() * 1.28f)); }
+[[nodiscard]] inline float ruler() { return std::max(22.0f, std::round(font() * 1.32f)); }
 [[nodiscard]] inline float statusBar() { return font() + 4.0f * scale(); }
 [[nodiscard]] inline float cameraRow() {
-    float const base = std::round(font() * 2.38f);
+    float const base = std::round(font() * 1.98f);
     return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().rowHeightPx)) : base;
 }
 [[nodiscard]] inline float subRow() {
@@ -216,7 +216,7 @@ void                                      setActiveTokens(core::ui::UiTokens con
     return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().minHitSizePx * 0.9f)) : base;
 }
 [[nodiscard]] inline float rail() { return iconButton() + 6.0f * scale(); }
-[[nodiscard]] inline float rangeBar() { return std::max(20.0f, std::round(font() * 1.30f)); }
+[[nodiscard]] inline float rangeBar() { return std::max(18.0f, std::round(font() * 1.00f)); }
 [[nodiscard]] inline float labelColumn() { return font() * 4.6f; }
 [[nodiscard]] inline float splitter() {
     float const base = 4.0f * scale();

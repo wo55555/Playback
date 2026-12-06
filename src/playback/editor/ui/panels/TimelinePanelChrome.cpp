@@ -541,9 +541,11 @@ float TimelinePanel::toolbarHeight(PanelContext const& ctx, float width) const {
         }
         return metrics::controlRow();
     }
-    bool const  medium   = ctx.tokens.layoutClass == core::ui::LayoutClass::Medium && !ctx.tokens.isTouch();
-    float const rowH     = medium ? std::max(metrics::control() + 2.0f * metrics::scale(), metrics::controlRow() - 2.0f * metrics::scale())
-                                  : metrics::controlRow();
+    float const uiScale = metrics::scale();
+    bool const  medium  = ctx.tokens.layoutClass == core::ui::LayoutClass::Medium && !ctx.tokens.isTouch();
+    float const rowH    = medium
+                            ? std::max(metrics::control() + 2.0f * uiScale, metrics::controlRow() - 3.0f * uiScale)
+                            : std::max(metrics::control() + 4.0f * uiScale, metrics::controlRow() - 2.0f * uiScale);
     return rowH * static_cast<float>(timeline_toolbar::fit(width, toolbarWidths(ctx)).rows);
 }
 
@@ -1377,7 +1379,7 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
                 lerpColor(theme::kTimelineSidebar, theme::kRowHighlight, highlight)
             );
         }
-        drawList->AddLine({listLeft, rowBottom}, {listLeft + listW, rowBottom}, IM_COL32(0x25, 0x25, 0x28, 0xff));
+        drawList->AddLine({listLeft, rowBottom}, {listLeft + listW, rowBottom}, theme::kBorderSubtle);
 
         ImU32 const baseSwatch = isSpeedRow     ? theme::kSpeedFast
                                : isFreezeRow    ? kFreezeAccent
@@ -2013,7 +2015,7 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
     bool const  touch     = ctx.tokens.isTouch();
     float const radius    = touch
                               ? std::max(5.5f * uiScale, barHeight * 0.28f)
-                              : std::max(4.0f, std::min(barHeight, metrics::rangeBar()) * 0.26f);
+                              : std::clamp(barHeight * 0.25f, 4.0f, 5.5f * uiScale);
     float const thumbH    = std::max(3.0f, radius * 1.1f);
     float const top       = centreY - thumbH * 0.5f;
     float const bottom    = centreY + thumbH * 0.5f;
