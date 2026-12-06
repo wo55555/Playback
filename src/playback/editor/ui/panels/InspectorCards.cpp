@@ -120,8 +120,8 @@ bool beginCollapsibleCard(CollapsibleCardSpec const& spec, bool& open, bool* act
     if (actionClicked) *actionClicked = false;
     float const scale    = metrics::scale();
     float const fontSize = ImGui::GetFontSize();
-    float const padX     = 8.0f * scale;
-    float const padY     = 6.0f * scale;
+    float const padX     = 10.0f * scale;
+    float const padY     = 8.0f * scale;
     float const rounding = theme::kButtonRounding * scale;
     float const headerH  = metrics::cardHeader();
     float const availW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);

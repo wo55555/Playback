@@ -35,26 +35,26 @@ namespace {
         marginY           = std::round(12.0f * dp);
         float const availW = std::max(0.0f, safeRect.w - marginX * 2.0f);
         float const availH = std::max(0.0f, safeRect.h - marginY * 2.0f);
-        modalW = std::round(safeClamp(safeRect.w * 0.80f, std::min(460.0f * dp, availW), std::min(620.0f * dp, availW)));
-        modalH = std::round(safeClamp(safeRect.h * 0.86f, std::min(280.0f * dp, availH), std::min(332.0f * dp, availH)));
+        modalW = std::round(safeClamp(safeRect.w * 0.78f, std::min(440.0f * dp, availW), std::min(580.0f * dp, availW)));
+        modalH = std::round(safeClamp(safeRect.h * 0.68f, std::min(220.0f * dp, availH), std::min(250.0f * dp, availH)));
     } else if (layoutClass == LayoutClass::Medium) {
         marginX           = std::round(24.0f * scale);
         marginY           = std::round(20.0f * scale);
         float const availW = std::max(0.0f, safeRect.w - marginX * 2.0f);
         float const availH = std::max(0.0f, safeRect.h - marginY * 2.0f);
         modalW =
-            std::round(safeClamp(safeRect.w * 0.78f, std::min(500.0f * scale, availW), std::min(720.0f * scale, availW)));
+            std::round(safeClamp(safeRect.w * 0.76f, std::min(480.0f * scale, availW), std::min(680.0f * scale, availW)));
         modalH =
-            std::round(safeClamp(safeRect.h * 0.72f, std::min(360.0f * scale, availH), std::min(460.0f * scale, availH)));
+            std::round(safeClamp(safeRect.h * 0.62f, std::min(310.0f * scale, availH), std::min(385.0f * scale, availH)));
     } else {
         marginX           = std::round(32.0f * scale);
         marginY           = std::round(28.0f * scale);
         float const availW = std::max(0.0f, safeRect.w - marginX * 2.0f);
         float const availH = std::max(0.0f, safeRect.h - marginY * 2.0f);
         modalW =
-            std::round(safeClamp(safeRect.w * 0.52f, std::min(640.0f * scale, availW), std::min(780.0f * scale, availW)));
+            std::round(safeClamp(safeRect.w * 0.54f, std::min(640.0f * scale, availW), std::min(760.0f * scale, availW)));
         modalH =
-            std::round(safeClamp(safeRect.h * 0.56f, std::min(400.0f * scale, availH), std::min(480.0f * scale, availH)));
+            std::round(safeClamp(safeRect.h * 0.46f, std::min(335.0f * scale, availH), std::min(385.0f * scale, availH)));
     }
 
     float const x = safeRect.x + std::round((safeRect.w - modalW) * 0.5f);
@@ -184,7 +184,7 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
 
         float const contentY = out.topBarRect.bottom();
         float const contentH = std::max(0.0f, out.safeRect.bottom() - contentY);
-        out.cardGapPx        = std::round(std::max(8.0f * dp, 8.0f * scale));
+        out.cardGapPx        = std::round(std::max(10.0f * dp, 10.0f * scale));
         out.gridRect         = RectF{out.safeRect.x, contentY, safeW, contentH};
         out.gridColumns      = (safeWidthDp >= 640.0f) ? 3 : 2;
 
@@ -208,7 +208,7 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
 
         float const contentY = out.topBarRect.bottom();
         float const contentH = std::max(0.0f, out.safeRect.bottom() - contentY);
-        out.cardGapPx        = std::round(10.0f * scale);
+        out.cardGapPx        = std::round(12.0f * scale);
         out.gridRect         = RectF{out.safeRect.x, contentY, safeW, contentH};
         out.gridColumns      = 2;
 
@@ -232,10 +232,10 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
 
     float const contentY = out.topBarRect.bottom();
     float const contentH = std::max(0.0f, out.safeRect.bottom() - contentY);
-    out.cardGapPx        = std::round(12.0f * scale);
+    out.cardGapPx        = std::round(14.0f * scale);
 
     out.gridRect        = RectF{out.safeRect.x, contentY, safeW, contentH};
-    float const minCard = 340.0f * scale;
+    float const minCard = 290.0f * scale;
     int const   rawCols = (minCard > 0.0f) ? static_cast<int>(std::floor(safeW / minCard)) : 2;
     out.gridColumns     = std::clamp(rawCols, 2, 4);
 
@@ -398,7 +398,7 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
     out.inspectorRailRect = RectF{out.safeRect.right() - railW, workY, railW, upperH};
 
     if (input.inspectorOpen) {
-        float const fallbackRatio = sanitizePositive(input.tokens.drawerWidthRatio, 0.26f);
+        float const fallbackRatio = sanitizePositive(input.tokens.drawerWidthRatio, 0.235f);
         float const inspRatio     = safeClamp(sanitizePositive(input.inspectorWidthRatio, fallbackRatio), 0.16f, 0.42f);
         float const availW        = std::max(0.0f, safeW - railW);
         float const maxInspW      = std::min(520.0f * scale, availW * 0.45f);

@@ -161,8 +161,8 @@ constexpr ImU32 kCameraPathSelected = IM_COL32(0xff, 0x30, 0x30, 0xff);
 constexpr ImU32 kCameraPathPlayhead = IM_COL32(0x20, 0xff, 0x20, 0xff);
 
 constexpr float kPanelPadding      = 8.0f;
-constexpr float kInspectorPaddingX = 14.0f;
-constexpr float kInspectorPaddingY = 12.0f;
+constexpr float kInspectorPaddingX = 16.0f;
+constexpr float kInspectorPaddingY = 14.0f;
 constexpr float kItemSpacing       = 4.0f;
 constexpr float kFrameRounding     = 6.0f;
 constexpr float kButtonRounding    = 7.0f;
@@ -174,7 +174,7 @@ constexpr float kControlHeight        = 28.0f;
 constexpr float kIconSize             = 16.0f;
 constexpr float kIconTextGap          = 6.0f;
 constexpr float kToolbarDividerHeight = 20.0f;
-constexpr float kCardHeaderHeight     = 36.0f;
+constexpr float kCardHeaderHeight     = 34.0f;
 constexpr float kInspectorScrollbar   = 7.0f;
 constexpr ImU32 kToolbarDivider       = IM_COL32(0xff, 0xff, 0xff, 0x14);
 

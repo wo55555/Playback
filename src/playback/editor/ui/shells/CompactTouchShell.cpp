@@ -331,7 +331,7 @@ bool glassButton(
     }
 
     auto*        drawList = ImGui::GetWindowDrawList();
-    float const  rounding = style.pillShape ? (size.y * 0.5f) : (8.0f * dp);
+    float const  rounding = style.pillShape ? (size.y * 0.5f) : std::round(8.0f * dp);
     ImVec2 const maxPos{origin.x + size.x, origin.y + size.y};
     if (fill != 0) {
         drawList->AddRectFilled(origin, maxPos, fill, rounding);
@@ -1052,8 +1052,22 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         return;
     }
 
-    // 5. Layer 2: Single-Row Translucent Floating Top Chrome (44dp height inside safeRect).
-    float const topChromeH = std::clamp(solution.topChromeRect.h, 36.0f * dp, std::min(48.0f * dp, safeRect.h));
+    // 5. Layer 2: Single-Row Translucent Floating Top Chrome with concentric pill geometry.
+    float const islandTopY      = std::min(std::round(8.0f * dp), std::max(0.0f, safeRect.h * 0.04f));
+    float const islandMarginX   = std::round(10.0f * dp);
+    float const islandPadX      = std::round(6.0f * dp);
+    float const islandPadY      = std::round(4.0f * dp);
+    float const innerGap        = std::round(5.0f * dp);
+    float const islandGap       = std::round(8.0f * dp);
+    float const islandRadius    = std::round(12.0f * dp);
+    float const maxPillH        = std::max(1.0f, safeRect.h - islandTopY);
+    float const pillH           = std::min(
+        maxPillH,
+        std::clamp(std::round(solution.topChromeRect.h - 4.0f * dp), std::round(34.0f * dp), std::round(42.0f * dp))
+    );
+    float const pillY           = islandTopY;
+    float const topChromeBottom = safeRect.y + pillY + pillH;
+    float const topChromeH      = std::min(safeRect.h, pillY + pillH + 1.0f);
     {
         ImGui::SetNextWindowPos({safeRect.x, safeRect.y});
         ImGui::SetNextWindowSize({safeRect.w, topChromeH});
@@ -1062,17 +1076,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImVec2 const origin   = ImGui::GetWindowPos();
         ImDrawList*  drawList = ImGui::GetWindowDrawList();
 
-        float const islandMarginX = 6.0f * dp;
-        float const islandPadX    = 4.0f * dp;
-        float const islandPadY    = 3.0f * dp;
-        float const pillH         = std::max(30.0f * dp, topChromeH - 4.0f * dp);
-        float const pillY         = std::max(0.0f, (topChromeH - pillH) * 0.5f);
-        float const btnH          = std::max(26.0f * dp, pillH - islandPadY * 2.0f);
-        float const btnY          = pillY + (pillH - btnH) * 0.5f;
-        float const innerGap      = 3.0f * dp;
-        float const islandGap     = 8.0f * dp;
-        float const islandRadius  = 10.0f * dp;
-        float const iconBtnW      = std::max(btnH, 34.0f * dp);
+        float const btnH     = std::max(std::min(pillH, std::round(26.0f * dp)), pillH - islandPadY * 2.0f);
+        float const btnY     = pillY + std::round((pillH - btnH) * 0.5f);
+        float       iconBtnW = std::max(btnH, std::round(34.0f * dp));
 
         // Resolve active camera label & icon for the Right Island camera pill.
         bool const following = ctx.state.followingRecordedPlayer;
@@ -1112,27 +1118,26 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                               ? "playback.refactorEditor.compactShell.export"_tr()
                                               : "playback.refactorEditor.compactShell.settings"_tr();
         bool const        isTouch         = ctx.tokens.isTouch();
-        bool const        showFlyLabel    = isTouch && safeRect.w >= 480.0f * dp;
+        bool              showFlyLabel    = isTouch && safeRect.w >= 480.0f * dp;
         std::string const flyCamLabel     = "playback.refactorEditor.compactShell.flyCam"_tr();
         std::string const focusTooltip    = isTouch
                                               ? "playback.refactorEditor.compactShell.flyCamTooltip"_tr()
                                               : "playback.refactorEditor.compactShell.focusPreview"_tr();
-        char const* const focusText       = showFlyLabel ? flyCamLabel.c_str() : "";
 
         // Left island width: [<-] [undo] [redo] [save]
-        float const leftIslandW = islandPadX * 2.0f + iconBtnW * 4.0f + innerGap * 3.0f;
+        float leftIslandW = islandPadX * 2.0f + iconBtnW * 4.0f + innerGap * 3.0f;
 
         // Measure right island in full-label mode vs condensed icon-only mode.
         float const camBtnFullW    = measureGlassButtonWidth(camShortLabel.c_str(), iconBtnW, true, dp);
         float const propsBtnFullW  = measureGlassButtonWidth(propsLabel.c_str(), iconBtnW, true, dp);
         float const worldBtnFullW  = measureGlassButtonWidth(worldLabel.c_str(), iconBtnW, true, dp);
         float const exportBtnFullW = measureGlassButtonWidth(exportSlotLabel.c_str(), iconBtnW, true, dp);
-        float const focusBtnW      = showFlyLabel ? measureGlassButtonWidth(flyCamLabel.c_str(), iconBtnW, true, dp)
+        float       focusBtnW      = showFlyLabel ? measureGlassButtonWidth(flyCamLabel.c_str(), iconBtnW, true, dp)
                                                   : iconBtnW;
 
         float const rightFullW = islandPadX * 2.0f + camBtnFullW + propsBtnFullW + worldBtnFullW + exportBtnFullW
                                + focusBtnW + innerGap * 4.0f;
-        float const rightCondensedW = islandPadX * 2.0f + iconBtnW * 4.0f + focusBtnW + innerGap * 4.0f;
+        float rightCondensedW = islandPadX * 2.0f + iconBtnW * 4.0f + focusBtnW + innerGap * 4.0f;
 
         // Center capsule strings.
         std::string const curTcStr     = widgets::formatTick(currentTick);
@@ -1148,7 +1153,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         float const dotSize    = 6.0f * dp;
         float const autoTextW  = ImGui::CalcTextSize(autoPrevText.c_str()).x;
         float const chevronW   = 10.0f * dp;
-        float const centerPadX = 10.0f * dp;
+        float const centerPadX = std::round(10.0f * dp);
 
         float const centerFullW = centerPadX * 2.0f + curTcW + totalTcW + aspectW + dotSepW + dotSize + 4.0f * dp
                                 + autoTextW + 5.0f * dp + chevronW;
@@ -1161,8 +1166,21 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         if (!condenseRight && (leftIslandW + centerMediumW + rightFullW + islandGap * 2.0f > usableW)) {
             condenseRight = true;
         }
+        if (condenseRight && showFlyLabel && (leftIslandW + rightCondensedW + islandGap > usableW)) {
+            showFlyLabel    = false;
+            focusBtnW       = iconBtnW;
+            rightCondensedW = islandPadX * 2.0f + iconBtnW * 5.0f + innerGap * 4.0f;
+        }
+        if (condenseRight && (leftIslandW + rightCondensedW + islandGap > usableW)) {
+            float const fixedOverhead = islandPadX * 4.0f + innerGap * 7.0f + islandGap;
+            iconBtnW                  = std::max(std::round(22.0f * dp), std::floor((usableW - fixedOverhead) / 9.0f));
+            focusBtnW                 = iconBtnW;
+            leftIslandW               = islandPadX * 2.0f + iconBtnW * 4.0f + innerGap * 3.0f;
+            rightCondensedW           = islandPadX * 2.0f + iconBtnW * 5.0f + innerGap * 4.0f;
+        }
 
-        float const rightIslandW = condenseRight ? rightCondensedW : rightFullW;
+        char const* const focusText    = showFlyLabel ? flyCamLabel.c_str() : "";
+        float const       rightIslandW = condenseRight ? rightCondensedW : rightFullW;
         float const camBtnW      = condenseRight ? iconBtnW : camBtnFullW;
         float const propsBtnW    = condenseRight ? iconBtnW : propsBtnFullW;
         float const worldBtnW    = condenseRight ? iconBtnW : worldBtnFullW;
@@ -1437,7 +1455,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 "##top-focus",
                 focusText,
                 {focusBtnW, btnH},
-                {.flat = !showFlyLabel, .pillShape = showFlyLabel},
+                {.flat = !showFlyLabel, .pillShape = false},
                 dp,
                 ICON_EYE,
                 focusTooltip.c_str(),
@@ -1584,33 +1602,46 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImGui::End();
     }
 
-    float const workTop = safeRect.y + topChromeH;
+    float const workTop    = topChromeBottom;
+    float const dockMargin = std::round(8.0f * dp);
+    float const dockBottom = safeRect.bottom() - dockMargin;
+
+    // Precompute floating SideSheet geometry so the SideSheet and its paired slim transport bar share exact margins.
+    bool const  showSideSheet = drawerOpen && !solution.inspectorRect.empty();
+    float const sheetInset    = dockMargin;
+    float const sheetTop      = std::max(solution.inspectorRect.y + sheetInset, topChromeBottom + sheetInset);
+    float const sheetRight    = safeRect.right() - sheetInset;
+    float const sheetBottom   = dockBottom;
+    float const maxSheetW     = std::max(1.0f, safeRect.w - sheetInset * 2.0f);
+    float const sheetW =
+        std::min(maxSheetW, std::round(std::min(solution.inspectorRect.w, std::max(220.0f * dp, safeRect.w * 0.44f))));
+    float const sheetLeft = sheetRight - sheetW;
+    float const sheetH    = std::max(1.0f, sheetBottom - sheetTop);
 
     // Precompute bottom Jog Wheel geometry when open so Bottom Dock & Camera Rig respect its bounds with zero overlap.
     bool const  showJogWheel = mJogWheelOpen && !mMultiTrackOpen && !drawerOpen;
-    float const jogMarginR   = 10.0f * dp;
-    float const jogMarginB   = 8.0f * dp;
+    float const jogMarginR   = std::round(10.0f * dp);
+    float const jogMarginB   = dockMargin;
     float const jogRadius =
         std::clamp(78.0f * dp, 54.0f * dp, std::min((safeRect.bottom() - workTop) * 0.30f, safeRect.w * 0.14f));
     ImVec2 const jogCenter{safeRect.right() - jogMarginR - jogRadius, safeRect.bottom() - jogMarginB - jogRadius};
 
     std::string const jogPlayheadLabel = "playback.refactorEditor.compactShell.jogPlayhead"_tr();
     std::string const jogNudgeLabel    = "playback.refactorEditor.compactShell.jogNudge"_tr();
-    float const       jogModeBtnH      = std::clamp(32.0f * dp, 28.0f * dp, 38.0f * dp);
+    float const       jogModeBtnH      = std::clamp(std::round(32.0f * dp), std::round(28.0f * dp), std::round(38.0f * dp));
     float const       jogModeW1        = measureGlassButtonWidth(jogPlayheadLabel.c_str(), 48.0f * dp, false, dp);
     float const       jogModeW2        = measureGlassButtonWidth(jogNudgeLabel.c_str(), 48.0f * dp, false, dp);
     float const       jogModePillW     = jogModeW1 + jogModeW2 + 10.0f * dp;
-    float const       jogModeGap       = 8.0f * dp;
+    float const       jogModeGap       = std::round(8.0f * dp);
     float const       jogAreaLeft      = jogCenter.x - jogRadius - jogModeGap - jogModePillW;
     float const       jogAreaTop       = jogCenter.y - jogRadius - 28.0f * dp;
 
     // Precompute bottom dock top Y for Camera Rig placement.
-    float const scrubDockH     = std::clamp(64.0f * dp, 56.0f * dp, 72.0f * dp);
-    float const contextStripH  = std::clamp(38.0f * dp, 34.0f * dp, 42.0f * dp);
-    float const stripDockGap   = 6.0f * dp;
-    float const bottomMargin   = 4.0f * dp;
-    float const scrubDockTop   = safeRect.bottom() - bottomMargin - scrubDockH;
-    float const rigBottomLimit = scrubDockTop - stripDockGap - contextStripH - 10.0f * dp;
+    float const scrubDockH     = std::clamp(std::round(64.0f * dp), std::round(56.0f * dp), std::round(72.0f * dp));
+    float const contextStripH  = std::clamp(std::round(38.0f * dp), std::round(34.0f * dp), std::round(42.0f * dp));
+    float const stripDockGap   = std::round(8.0f * dp);
+    float const scrubDockTop   = dockBottom - scrubDockH;
+    float const rigBottomLimit = scrubDockTop - stripDockGap - contextStripH - std::round(10.0f * dp);
 
     // 6. Layer 3: Live Thumb-Zone 3D Camera Rig (hidden automatically on keyboard/mouse or gamepad).
     if (solution.showVirtualCameraRig && !exportActive) {
@@ -1831,13 +1862,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     // 7. Layer 4: Bottom Thumb-Zone Precision Timeline Dock (!mMultiTrackOpen && !mFocusCleanMode).
     if (!mMultiTrackOpen) {
-        if (drawerOpen && !solution.inspectorRect.empty()) {
-            // Board 06 State A: Slim transport + progress pill narrowed cleanly to the left 62%.
-            float const dockLeft  = safeRect.x + 8.0f * dp;
-            float const dockRight = solution.inspectorRect.x - 10.0f * dp;
+        if (showSideSheet) {
+            // Board 06 State A: Slim transport + progress pill aligned to the floating SideSheet baseline.
+            float const dockLeft  = safeRect.x + dockMargin;
+            float const dockRight = sheetLeft - sheetInset;
             float const dockW     = dockRight - dockLeft;
-            float const slimH     = std::clamp(48.0f * dp, 42.0f * dp, 52.0f * dp);
-            float const slimY     = safeRect.bottom() - bottomMargin - slimH;
+            float const slimH     = std::clamp(std::round(48.0f * dp), std::round(42.0f * dp), std::round(52.0f * dp));
+            float const slimY     = sheetBottom - slimH;
 
             if (dockW >= 140.0f * dp) {
                 ImGui::SetNextWindowPos({dockLeft, slimY});
@@ -1845,7 +1876,14 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 ImGui::Begin("##CompactSideSheetDock", nullptr, overlayFlags | inputBlock);
                 ImVec2 const winOrigin = ImGui::GetWindowPos();
                 ImDrawList*  dl        = ImGui::GetWindowDrawList();
-                drawFrostedPill(dl, winOrigin, {winOrigin.x + dockW, winOrigin.y + slimH}, 14.0f * dp, kGlassBgStrong, kGlassBorder);
+                drawFrostedPill(
+                    dl,
+                    winOrigin,
+                    {winOrigin.x + dockW, winOrigin.y + slimH},
+                    std::round(14.0f * dp),
+                    kGlassBgStrong,
+                    kGlassBorder
+                );
 
                 float const padX    = 8.0f * dp;
                 float const gap     = 4.0f * dp;
@@ -1920,12 +1958,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             }
         } else {
             // Board 05 & Board 06 State B: Row 1 Contextual Action Strip + Row 2 Fixed-Center-Playhead Scrub Dock.
-            float const dockLeft  = safeRect.x + 8.0f * dp;
-            float const dockRight = showJogWheel ? std::max(dockLeft + 200.0f * dp, jogAreaLeft - 8.0f * dp)
-                                                 : (safeRect.right() - 8.0f * dp);
+            float const dockLeft  = safeRect.x + dockMargin;
+            float const dockRight = showJogWheel ? std::max(dockLeft + 200.0f * dp, jogAreaLeft - dockMargin)
+                                                 : (safeRect.right() - dockMargin);
             float const dockW     = std::max(160.0f * dp, dockRight - dockLeft);
 
-            // Row 1: Floating Contextual Action Strip (6dp above scrub dock, driven by core::ui::contextStripCommands).
+            // Row 1: Floating Contextual Action Strip (8dp above scrub dock, driven by core::ui::contextStripCommands).
             {
                 auto const stripMode = resolveContextStripMode(ctx.selection);
                 auto const commands  = core::ui::contextStripCommands(stripMode);
@@ -2032,14 +2070,16 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     items[i] = std::move(item);
                 }
 
-                float const stripPadX = 5.0f * dp;
-                float const stripPadY = 3.0f * dp;
-                float const itemGap   = 4.0f * dp;
-                float const btnH      = std::max(30.0f * dp, contextStripH - stripPadY * 2.0f);
-                float const minItemW  = std::max(btnH, 36.0f * dp);
+                float const stripPadX     = std::round(5.0f * dp);
+                float const stripTailPadX = !items.back().primaryBlue ? std::round(6.0f * dp) : 0.0f;
+                float const stripPadY     = std::round(3.0f * dp);
+                float const itemGap       = std::round(4.0f * dp);
+                float const btnH          = std::max(std::round(30.0f * dp), contextStripH - stripPadY * 2.0f);
+                float const stripBtnY     = std::round((contextStripH - btnH) * 0.5f);
+                float const minItemW      = std::max(btnH, std::round(36.0f * dp));
 
                 std::array<float, core::ui::kContextStripCommandCount> itemWidths{};
-                float fullStripW = stripPadX * 2.0f + itemGap * static_cast<float>(items.size() - 1);
+                float fullStripW = stripPadX * 2.0f + stripTailPadX + itemGap * static_cast<float>(items.size() - 1);
                 for (std::size_t i = 0; i < items.size(); ++i) {
                     itemWidths[i] = measureGlassButtonWidth(items[i].label.c_str(), minItemW, items[i].icon != nullptr, dp);
                     fullStripW += itemWidths[i];
@@ -2072,7 +2112,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     kGlassBorder
                 );
 
-                ImGui::SetCursorPos({stripPadX, stripPadY});
+                ImGui::SetCursorPos({stripPadX, stripBtnY});
                 for (std::size_t i = 0; i < items.size(); ++i) {
                     if (i > 0) ImGui::SameLine(0.0f, itemGap);
                     auto const&       item  = items[i];
@@ -2271,7 +2311,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     dl,
                     winOrigin,
                     {winOrigin.x + dockW, winOrigin.y + scrubDockH},
-                    14.0f * dp,
+                    std::round(14.0f * dp),
                     kGlassBgStrong,
                     kGlassBorder
                 );
@@ -2774,10 +2814,22 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             mJogNudgeMode = true;
         }
 
-        // Quiet circular borderless [x] close pill cleanly above mode trough.
-        float const closeD = 28.0f * dp;
-        if (modeBarY >= closeD + 6.0f * dp) {
-            ImGui::SetCursorPos({modeBarX + jogModePillW - closeD, modeBarY - closeD - 6.0f * dp});
+        // Quiet circular borderless [x] close pill with crisp 8dp clearance from both mode pill and jog dial rim.
+        float const closeGap = std::round(8.0f * dp);
+        float const closeD   = std::round(28.0f * dp);
+        if (modeBarY >= closeD + closeGap) {
+            float       closeX    = modeBarX + jogModePillW - closeD;
+            float const closeY    = modeBarY - closeD - closeGap;
+            float const localJogX = jogCenter.x - winMinX;
+            float const localJogY = jogCenter.y - winMinY;
+            float const dy        = (closeY + closeD * 0.5f) - localJogY;
+            float const minDist   = jogRadius + closeD * 0.5f + closeGap;
+            if (std::abs(dy) < minDist) {
+                float const reqDx = std::sqrt(std::max(0.0f, minDist * minDist - dy * dy));
+                closeX            = std::min(closeX, std::floor(localJogX - reqDx - closeD * 0.5f));
+            }
+            closeX = std::max(0.0f, closeX);
+            ImGui::SetCursorPos({closeX, closeY});
             ImVec2 const closeOrigin = ImGui::GetCursorScreenPos();
             bool const   closeClick  = ImGui::InvisibleButton("##jog-close", {closeD, closeD});
             bool const   closeHover  = ImGui::IsItemHovered();
@@ -2975,12 +3027,11 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImGui::End();
     }
 
-    // 9. Layer 6: Non-Modal 38% Right SideSheet (Board 06 State A) - leaves left 62% viewport live & unobstructed.
-    if (drawerOpen && !solution.inspectorRect.empty()) {
-        core::ui::RectF const& r = solution.inspectorRect;
-        editor.mShellOverlayRect = {{r.x, r.y}, {r.right(), r.bottom()}};
-        ImGui::SetNextWindowPos({r.x, r.y});
-        ImGui::SetNextWindowSize({r.w, r.h});
+    // 9. Layer 6: Non-Modal 38% Floating Right SideSheet (Board 06 State A) - aligned with bottom dock baseline.
+    if (showSideSheet) {
+        editor.mShellOverlayRect = {{sheetLeft, sheetTop}, {sheetRight, sheetBottom}};
+        ImGui::SetNextWindowPos({sheetLeft, sheetTop});
+        ImGui::SetNextWindowSize({sheetW, sheetH});
         ImGui::Begin(
             "##CompactSideSheet",
             nullptr,
@@ -2991,27 +3042,27 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
         ImVec2 const origin   = ImGui::GetWindowPos();
         ImDrawList*  drawList = ImGui::GetWindowDrawList();
-        float const  rounding = 14.0f * dp;
+        float const  rounding = std::round(14.0f * dp);
         drawList->AddRectFilled(
             origin,
-            {origin.x + r.w, origin.y + r.h},
+            {origin.x + sheetW, origin.y + sheetH},
             kSideSheetBg,
             rounding,
-            ImDrawFlags_RoundCornersLeft
+            ImDrawFlags_RoundCornersAll
         );
         drawList->AddRect(
             origin,
-            {origin.x + r.w, origin.y + r.h},
-            kGlassBorderHi,
+            {origin.x + sheetW, origin.y + sheetH},
+            theme::kBorderSubtle,
             rounding,
-            ImDrawFlags_RoundCornersLeft,
+            ImDrawFlags_RoundCornersAll,
             1.0f
         );
 
         // Left-edge gutter with centered vertical grabber pill (drag right to dismiss).
-        float const gutterX = 10.0f * dp;
+        float const gutterX = std::round(12.0f * dp);
         ImGui::SetCursorPos({0.0f, 0.0f});
-        ImGui::InvisibleButton("##sidesheet-grabber", {gutterX, r.h});
+        ImGui::InvisibleButton("##sidesheet-grabber", {gutterX, sheetH});
         bool const sideGrabHovered = ImGui::IsItemHovered();
         bool const sideGrabActive  = ImGui::IsItemActive();
         if (ImGui::IsItemActivated()) {
@@ -3029,24 +3080,38 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             }
         }
 
-        float const grabH   = 38.0f * dp;
-        float const grabW   = std::max(3.0f, 3.5f * dp);
+        float const grabH   = std::round(38.0f * dp);
+        float const grabW   = std::max(3.0f, std::round(3.5f * dp));
         ImU32 const grabCol = mDraggingSideSheetHandle ? theme::kAccent
                             : (sideGrabHovered || sideGrabActive) ? IM_COL32(0xff, 0xff, 0xff, 0xc8)
                                                                   : IM_COL32(0xff, 0xff, 0xff, 0x55);
         drawList->AddRectFilled(
-            {origin.x + (gutterX - grabW) * 0.5f, origin.y + (r.h - grabH) * 0.5f},
-            {origin.x + (gutterX + grabW) * 0.5f, origin.y + (r.h + grabH) * 0.5f},
+            {origin.x + (gutterX - grabW) * 0.5f, origin.y + (sheetH - grabH) * 0.5f},
+            {origin.x + (gutterX + grabW) * 0.5f, origin.y + (sheetH + grabH) * 0.5f},
             grabCol,
             grabW * 0.5f
         );
 
-        editor.mDetailsPanel.exportPage().setPreviewArea({0.0f, 0.0f}, displaySize, r.x);
+        editor.mDetailsPanel.exportPage().setPreviewArea({0.0f, 0.0f}, displaySize, sheetLeft);
 
-        ImGui::SetCursorPos({gutterX, 2.0f * dp});
+        float const sheetPadRight  = std::round(12.0f * dp);
+        float const sheetPadTop    = std::round(12.0f * dp);
+        float const sheetPadBottom = std::round(12.0f * dp);
+        float const contentW       = std::max(1.0f, sheetW - gutterX - sheetPadRight);
+        float const contentH       = std::max(1.0f, sheetH - sheetPadTop - sheetPadBottom);
+
+        ImGui::SetCursorPos({gutterX, sheetPadTop});
         ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
         bool closeRequested = false;
-        editor.mDetailsPanel.draw(ctx, DetailsPanel::ChromeMode::CompactTabs, &closeRequested);
+        if (ImGui::BeginChild(
+                "##CompactSideSheetContent",
+                {contentW, contentH},
+                ImGuiChildFlags_None,
+                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground
+            )) {
+            editor.mDetailsPanel.draw(ctx, DetailsPanel::ChromeMode::CompactTabs, &closeRequested);
+        }
+        ImGui::EndChild();
         ImGui::PopStyleColor();
         if (closeRequested) {
             ctx.commands.setInspectorDrawerOpen(false);
@@ -3070,7 +3135,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
         ImVec2 const origin   = ImGui::GetWindowPos();
         ImDrawList*  drawList = ImGui::GetWindowDrawList();
-        float const  rounding = 14.0f * dp;
+        float const  rounding = std::round(14.0f * dp);
         drawList->AddRectFilled(
             origin,
             {origin.x + r.w, origin.y + r.h},
@@ -3088,16 +3153,17 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             1.0f
         );
 
-        // Top 26dp grabber bar with centered white handle pill (drag down to close) + right-aligned [Collapse v] pill.
-        float const       grabberH      = std::clamp(26.0f * dp, 24.0f * dp, 32.0f * dp);
-        std::string const collapseLabel = "playback.refactorEditor.compactShell.collapse"_tr();
-        float const       collapseH     = std::max(20.0f * dp, grabberH - 4.0f * dp);
-        float const       collapseW     = measureGlassButtonWidth(collapseLabel.c_str(), 56.0f * dp, true, dp);
-        float const       collapseX     = std::max(8.0f * dp, r.w - 10.0f * dp - collapseW);
-        float const       collapseY     = (grabberH - collapseH) * 0.5f;
+        // Top grabber bar with centered white handle pill (drag down to close) + right-aligned [Collapse v] pill.
+        float const       grabberMarginX = std::round(12.0f * dp);
+        float const       grabberH       = std::clamp(std::round(30.0f * dp), std::round(28.0f * dp), std::round(36.0f * dp));
+        std::string const collapseLabel  = "playback.refactorEditor.compactShell.collapse"_tr();
+        float const       collapseH      = std::max(std::round(22.0f * dp), grabberH - std::round(8.0f * dp));
+        float const       collapseW      = measureGlassButtonWidth(collapseLabel.c_str(), std::round(56.0f * dp), true, dp);
+        float const       collapseX      = std::max(grabberMarginX, r.w - grabberMarginX - collapseW);
+        float const       collapseY      = std::round((grabberH - collapseH) * 0.5f);
 
-        ImGui::SetCursorPos({0.0f, 0.0f});
-        ImGui::InvisibleButton("##multitrack-grabber", {std::max(1.0f, collapseX - 6.0f * dp), grabberH});
+        ImGui::SetCursorPos({grabberMarginX, 0.0f});
+        ImGui::InvisibleButton("##multitrack-grabber", {std::max(1.0f, collapseX - grabberMarginX - std::round(6.0f * dp)), grabberH});
         bool const grabHovered = ImGui::IsItemHovered();
         bool const grabActive  = ImGui::IsItemActive();
 
@@ -3116,14 +3182,16 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             }
         }
 
-        float const handleW = 42.0f * dp;
-        float const handleH = std::max(3.5f, 4.0f * dp);
+        float const handleW = std::round(42.0f * dp);
+        float const handleH = std::max(3.5f, std::round(4.0f * dp));
+        float const handleX = origin.x + std::round((r.w - handleW) * 0.5f);
+        float const handleY = origin.y + std::round((grabberH - handleH) * 0.5f);
         ImU32 const handleCol = mDraggingMultiTrackHandle ? theme::kAccent
                               : (grabHovered || grabActive) ? IM_COL32(0xff, 0xff, 0xff, 0xd8)
                                                             : IM_COL32(0xff, 0xff, 0xff, 0x96);
         drawList->AddRectFilled(
-            {origin.x + (r.w - handleW) * 0.5f, origin.y + (grabberH - handleH) * 0.5f},
-            {origin.x + (r.w + handleW) * 0.5f, origin.y + (grabberH + handleH) * 0.5f},
+            {handleX, handleY},
+            {handleX + handleW, handleY + handleH},
             handleCol,
             handleH * 0.5f
         );

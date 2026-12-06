@@ -110,6 +110,10 @@ constexpr ImU32 kIconActiveFill       = IM_COL32(0xff, 0xff, 0xff, 0x24); // ~14
     return (std::isfinite(tokens.scale) && tokens.scale > 0.25f) ? tokens.scale : 1.0f;
 }
 
+[[nodiscard]] float browserPagePadX(bool isCompact, float dp, float scale) noexcept {
+    return std::round(isCompact ? (12.0f * dp) : (20.0f * scale));
+}
+
 [[nodiscard]] float textOpticalOffsetY() noexcept { return -std::round(ImGui::GetFontSize() * 0.05f); }
 
 [[nodiscard]] std::string friendlyReplaysLocationLabel() {
@@ -906,19 +910,19 @@ struct ListColumnLayout {
 };
 
 [[nodiscard]] ListColumnLayout computeListColumns(float rowW, float scale) {
-    float const padX      = std::round(10.0f * scale);
-    float const thumbW    = std::round(64.0f * scale);
-    float const thumbH    = std::round(36.0f * scale);
-    float const colGap    = std::round(12.0f * scale);
+    float const rowPadX   = std::round(12.0f * scale);
+    float const thumbW    = std::round(72.0f * scale);
+    float const thumbH    = std::round(40.0f * scale);
+    float const colGap    = std::round(16.0f * scale);
     float const moreVis   = std::round(28.0f * scale);
-    float const durW      = std::round(62.0f * scale);
-    float const sizeW     = std::round(72.0f * scale);
-    float const verW      = std::round(108.0f * scale);
-    float const modW      = std::round(118.0f * scale);
+    float const durW      = std::round(74.0f * scale);
+    float const sizeW     = std::round(84.0f * scale);
+    float const verW      = std::round(124.0f * scale);
+    float const modW      = std::round(140.0f * scale);
     float const minNameW  = std::round(160.0f * scale);
 
-    float const nameX     = padX + thumbW + colGap;
-    float const moreRight = rowW - padX;
+    float const nameX     = rowPadX + thumbW + colGap;
+    float const moreRight = rowW - rowPadX;
     float const moreLeft  = moreRight - moreVis;
 
     bool showDuration = true;
@@ -971,8 +975,8 @@ struct ListColumnLayout {
     float const nameW = std::max(40.0f, rightCursor - nameX);
 
     return ListColumnLayout{
-        padX,
-        padX,
+        rowPadX,
+        rowPadX,
         thumbW,
         thumbH,
         nameX,
@@ -1321,9 +1325,9 @@ void SelectReplayScreen::drawTopBar(
     bool const  isMedium           = solution.compactTopBar && !solution.fullBleed;
     bool const  supportsFilePicker = ports::platformHost().traits().supportsFilePicker;
 
-    float const padX        = std::round(isCompact ? (8.0f * dp) : (14.0f * scale));
-    float const gap         = std::round(isCompact ? (6.0f * dp) : (8.0f * scale));
-    float const btnPadX     = std::round(isCompact ? (10.0f * dp) : (10.0f * scale));
+    float const padX        = browserPagePadX(isCompact, dp, scale);
+    float const gap         = std::round(isCompact ? (8.0f * dp) : (10.0f * scale));
+    float const btnPadX     = std::round(isCompact ? (11.0f * dp) : (12.0f * scale));
     float const iconGap     = std::round(5.0f * scale);
     float const rounding    = std::round(8.0f * scale);
     float const troughInset = std::max(2.0f, std::round(2.0f * scale));
@@ -1771,7 +1775,7 @@ void SelectReplayScreen::drawContentArea(
 
     float const scale      = uiScaleFor(tokens);
     bool const  showFooter = !solution.fullBleed;
-    float const footerH    = showFooter ? std::round(30.0f * scale) : 0.0f;
+    float const footerH    = showFooter ? std::round(32.0f * scale) : 0.0f;
     float const bodyH      = std::max(0.0f, solution.gridRect.h - footerH);
 
     ImGui::SetCursorPos({solution.gridRect.x, solution.gridRect.y});
@@ -1871,7 +1875,7 @@ void SelectReplayScreen::drawContentArea(
         ImGui::SetWindowFontScale(kFontScaleMeta);
 
         ImVec2 const fPos  = ImGui::GetWindowPos();
-        float const  fPadX = std::round(14.0f * scale);
+        float const  fPadX = browserPagePadX(solution.fullBleed, dm.effectiveDpi(), scale);
         ImGui::GetWindowDrawList()->AddLine(fPos, {fPos.x + solution.gridRect.w, fPos.y}, theme::kBorderSubtle, 1.0f);
 
         std::uintmax_t totalBytes{};
@@ -2053,8 +2057,8 @@ void SelectReplayScreen::drawGrid(
 ) {
     float const scale   = uiScaleFor(tokens);
     float const dp      = dm.effectiveDpi();
-    float const padX    = std::round(solution.fullBleed ? (8.0f * dp) : (14.0f * scale));
-    float const padY    = std::round(solution.fullBleed ? (8.0f * dp) : (14.0f * scale));
+    float const padX    = browserPagePadX(solution.fullBleed, dp, scale);
+    float const padY    = std::round(solution.fullBleed ? (10.0f * dp) : (18.0f * scale));
     float const gap     = solution.cardGapPx;
     int const   columns = std::max(1, solution.gridColumns);
 
@@ -2063,8 +2067,8 @@ void SelectReplayScreen::drawGrid(
 
     float const baseFont = ImGui::GetFontSize();
     float const thumbH   = std::round(cardW * 9.0f / 16.0f);
-    float const footPadY = std::round(solution.fullBleed ? (9.0f * dp) : (10.0f * scale));
-    float const lineGap  = std::round(4.0f * scale);
+    float const footPadY = std::round(solution.fullBleed ? (10.0f * dp) : (12.0f * scale));
+    float const lineGap  = std::round(5.0f * scale);
     float const titleH   = std::ceil(baseFont * kFontScaleCardTitle);
     float const metaH    = std::ceil(baseFont * kFontScaleMeta);
     float const footerH  = footPadY * 2.0f + titleH + lineGap + metaH;
@@ -2110,9 +2114,9 @@ void SelectReplayScreen::drawCard(
     float const rounding  = std::round(theme::kCardRounding * scale);
     float const baseFont  = ImGui::GetFontSize();
     float const thumbH    = std::round(width * 9.0f / 16.0f);
-    float const footPadX  = std::round(solution.fullBleed ? (11.0f * dp) : (12.0f * scale));
-    float const footPadY  = std::round(solution.fullBleed ? (9.0f * dp) : (10.0f * scale));
-    float const lineGap   = std::round(4.0f * scale);
+    float const footPadX  = std::round(solution.fullBleed ? (12.0f * dp) : (14.0f * scale));
+    float const footPadY  = std::round(solution.fullBleed ? (10.0f * dp) : (12.0f * scale));
+    float const lineGap   = std::round(5.0f * scale);
     float const titleH    = std::ceil(baseFont * kFontScaleCardTitle);
     float const metaH     = std::ceil(baseFont * kFontScaleMeta);
     float const footerH   = footPadY * 2.0f + titleH + lineGap + metaH;
@@ -2261,7 +2265,7 @@ void SelectReplayScreen::drawCard(
     float const moreHitSize  = (touchLike || solution.showExplicitCardOverflow)
                                  ? std::max(42.0f * dp, tokens.minHitSizePx)
                                  : moreVisSize;
-    float const moreCenterX  = width - footPadX - moreVisSize * 0.5f + std::round(4.0f * scale);
+    float const moreCenterX  = width - footPadX - moreVisSize * 0.5f + std::round(2.0f * scale);
     float const moreCenterY  = contentLocalY + titleH * 0.5f;
 
     auto const moreBtn = drawCircularIconButton(
@@ -2359,10 +2363,10 @@ void SelectReplayScreen::drawList(
 ) {
     float const scale      = uiScaleFor(tokens);
     float const dp         = dm.effectiveDpi();
-    float const padX       = std::round(14.0f * scale);
-    float const padY       = std::round(8.0f * scale);
-    float const rowH       = tokens.isTouch() ? std::max(62.0f * dp, std::round(62.0f * scale))
-                                              : std::round(56.0f * scale);
+    float const padX       = browserPagePadX(solution.fullBleed, dp, scale);
+    float const padY       = std::round(10.0f * scale);
+    float const rowH       = tokens.isTouch() ? std::max(64.0f * dp, std::round(64.0f * scale))
+                                              : std::round(58.0f * scale);
     float const rowW       = std::max(120.0f, ImGui::GetContentRegionAvail().x - padX * 2.0f);
     auto const  cols       = computeListColumns(rowW, scale);
     bool const  showHeader = rowW >= 520.0f * scale;
@@ -2489,7 +2493,7 @@ void SelectReplayScreen::drawListRow(
         );
     }
 
-    // Left 64x36dp rounded 16:9 thumbnail.
+    // Left 72x40dp rounded 16:9 thumbnail.
     float const thumbY = std::floor((rowHeight - cols.thumbH) * 0.5f);
     ImGui::SetCursorPos({cols.thumbX, thumbY});
     drawPreview(replay, {cols.thumbW, cols.thumbH}, std::round(5.0f * scale), ImDrawFlags_RoundCornersAll, dp);
@@ -2836,10 +2840,10 @@ void SelectReplayScreen::drawDetailSurface(
     }
 
     // Header bar: crisp replay display name on left, circular close button on right.
-    float const padX       = std::round(isCompact ? (14.0f * dp) : (20.0f * scale));
+    float const padX       = std::round(isCompact ? (16.0f * dp) : (24.0f * scale));
     float const closeVisSz = std::round(isCompact ? (30.0f * dp) : (28.0f * scale));
     float const closeHitSz = isCompact ? std::max(42.0f * dp, tokens.minHitSizePx) : closeVisSz;
-    float const headerH    = std::round(isCompact ? (42.0f * dp) : (46.0f * scale));
+    float const headerH    = std::round(48.0f * unit);
 
     auto const        singleSel   = selectedReplay();
     std::string const headerTitle = singleSel ? (*singleSel)->displayName() : "playback.replayBrowser.detailTitle"_tr();
@@ -2847,7 +2851,7 @@ void SelectReplayScreen::drawDetailSurface(
     float const titleLeft  = pMin.x + padX;
     float       titleRight = pMax.x - padX;
     if (isOverlay) {
-        float const closeCenterX = solution.detailRect.w - padX - closeVisSz * 0.5f + std::round(4.0f * unit);
+        float const closeCenterX = solution.detailRect.w - padX - closeVisSz * 0.5f + std::round(2.0f * unit);
         float const closeCenterY = headerH * 0.5f;
         auto const  closeBtn     = drawCircularIconButton(
             "##rb-detail-close",
@@ -2911,8 +2915,8 @@ void SelectReplayScreen::drawDetailContent(
     float const unit    = isCompact ? dp : scale;
     float const panelW  = ImGui::GetWindowWidth();
     float const panelH  = ImGui::GetWindowHeight();
-    float const padX    = std::round(isCompact ? (14.0f * dp) : (20.0f * scale));
-    float const padY    = std::round(isCompact ? (12.0f * dp) : (18.0f * scale));
+    float const padX    = std::round(isCompact ? (16.0f * dp) : (24.0f * scale));
+    float const padY    = std::round(isCompact ? (14.0f * dp) : (20.0f * scale));
     float const innerW  = std::max(1.0f, panelW - padX * 2.0f);
     float const btnR    = std::round(8.0f * unit);
     float const iconGap = std::round(6.0f * unit);
@@ -2974,10 +2978,9 @@ void SelectReplayScreen::drawDetailContent(
     auto const& replay         = **selectedOpt;
     bool const  supportsReveal = ports::platformHost().traits().supportsRevealPath;
     auto const  status         = replayStatusInfo(replay);
-    float const primaryH       = isCompact ? std::max(std::round(44.0f * dp), tokens.minHitSizePx) : std::round(38.0f * scale);
-    float const secondaryH =
-        isCompact ? std::max(std::round(38.0f * dp), tokens.minHitSizePx * 0.88f) : std::round(32.0f * scale);
-    float const actionGap = std::round(isCompact ? (7.0f * dp) : (8.0f * scale));
+    float const primaryH       = isCompact ? std::max(std::round(44.0f * dp), tokens.minHitSizePx) : std::round(36.0f * scale);
+    float const secondaryH     = isCompact ? std::round(36.0f * dp) : std::round(32.0f * scale);
+    float const actionGap      = std::round(isCompact ? (6.0f * dp) : (8.0f * scale));
     float const prevR     = std::round(8.0f * unit);
 
     auto drawHeroPreview = [&](ImVec2 localPos, float prevW, float prevH) {
@@ -3093,7 +3096,7 @@ void SelectReplayScreen::drawDetailContent(
             ImGui::SetWindowFontScale(kFontScaleMeta);
         }
 
-        y += rowLineH + std::round(8.0f * unit);
+        y += rowLineH + std::round(6.0f * unit);
 
         // Wrapped problem callout or compatibility note so warning text is never truncated.
         if (!replay.canOpen && !replay.problem.empty()) {
@@ -3327,9 +3330,9 @@ void SelectReplayScreen::drawDetailContent(
     bool const isTwoColumn = panelW >= panelH * 1.15f && panelW >= std::round(480.0f * unit);
 
     if (isTwoColumn) {
-        float const colGap = std::round(isCompact ? (16.0f * dp) : (22.0f * scale));
+        float const colGap = std::round(isCompact ? (16.0f * dp) : (24.0f * scale));
         float const innerH = std::max(1.0f, panelH - padY * 2.0f);
-        float const leftW  = std::floor((innerW - colGap) * 0.53f);
+        float const leftW  = std::floor((innerW - colGap) * 0.52f);
         float const rightW = std::max(1.0f, innerW - colGap - leftW);
         float const rightX = padX + leftW + colGap;
 
@@ -3353,24 +3356,27 @@ void SelectReplayScreen::drawDetailContent(
         ImGui::PopStyleColor();
         ImGui::SetWindowFontScale(kFontScaleBody);
 
-        float const statusBlockH = std::round(isCompact ? (64.0f * dp) : (72.0f * scale));
+        float const statusBlockH = std::round(isCompact ? (58.0f * dp) : (68.0f * scale));
         float const maxPrevH     = std::max(std::round(72.0f * unit), innerH - statusBlockH);
         float const prevW        = std::min(leftW, maxPrevH * (16.0f / 9.0f));
         float const prevH        = std::round(prevW * 9.0f / 16.0f);
         float const prevX        = std::floor((leftW - prevW) * 0.5f);
 
         drawHeroPreview({prevX, 0.0f}, prevW, prevH);
-        float const leftEndY = drawStatusBlock(0.0f, prevH + std::round(11.0f * unit), leftW);
+        float const leftEndY = drawStatusBlock(0.0f, prevH + std::round(10.0f * unit), leftW);
         ImGui::SetCursorPos({0.0f, leftEndY});
         ImGui::Dummy({0.0f, 0.0f});
         ImGui::EndChild();
 
         // Right column: flat de-boxed KV metadata above + bottom-pinned action stack below.
-        float const actionTopGap = std::round(isCompact ? (10.0f * dp) : (14.0f * scale));
+        float const actionTopGap = std::round(isCompact ? (8.0f * dp) : (12.0f * scale));
         float const actionStackH = primaryH + actionGap + secondaryH;
         float const metaAvailH   = std::max(0.0f, innerH - actionStackH - actionTopGap);
-        float const rowH         = std::round(isCompact ? (30.0f * dp) : (32.0f * scale));
-        bool const  showPathRow  = !isCompact && supportsReveal && metaAvailH >= rowH * 4.8f;
+        float const baseRowH     = std::round(isCompact ? (18.0f * dp) : (30.0f * scale));
+        float const minCompactH  = std::ceil(ImGui::GetFontSize() * kFontScaleMeta) + std::round(4.0f * dp);
+        float const rowH =
+            isCompact ? std::max(minCompactH, std::min(baseRowH, std::floor((metaAvailH - 2.0f) * 0.25f))) : baseRowH;
+        bool const showPathRow = !isCompact && supportsReveal && metaAvailH >= rowH * 5.0f + 2.0f;
 
         ImGui::SetCursorPos({rightX, padY});
         ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));

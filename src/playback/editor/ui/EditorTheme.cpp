@@ -27,8 +27,8 @@ void apply() {
     bool const  touch  = tokens.isTouch();
 
     style.WindowPadding     = {kPanelPadding * scale, kPanelPadding * scale};
-    style.FramePadding      = {8.0f * scale, 5.0f * scale};
-    style.ItemSpacing       = {8.0f * scale, 6.0f * scale};
+    style.FramePadding      = {9.0f * scale, 5.0f * scale};
+    style.ItemSpacing       = {8.0f * scale, 7.0f * scale};
     style.ItemInnerSpacing  = {6.0f * scale, 4.0f * scale};
     style.FrameRounding     = kFrameRounding * scale;
     style.WindowRounding    = 0.0f;

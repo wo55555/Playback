@@ -120,8 +120,8 @@ void StatusPanel::draw(PanelContext const& ctx) {
     drawList->AddRectFilled(origin, {origin.x + width, origin.y + height}, theme::kBgHeader);
     drawList->AddLine(origin, {origin.x + width, origin.y}, theme::kBorder);
 
-    float const pad     = 10.0f * metrics::scale();
-    float const gap     = 16.0f * metrics::scale();
+    float const pad     = 12.0f * metrics::scale();
+    float const gap     = 18.0f * metrics::scale();
     float const textY   = origin.y + (height - ImGui::GetFontSize()) * 0.5f;
     auto const  measure = [](std::string_view text) {
         return ImGui::CalcTextSize(text.data(), text.data() + text.size()).x;

@@ -123,7 +123,7 @@ struct ToolbarControl {
     float maxLabelWidth{};
 };
 
-float controlPadX() { return std::round(8.0f * metrics::scale()); }
+float controlPadX() { return std::round(10.0f * metrics::scale()); }
 float controlDot() { return std::round(6.0f * metrics::scale()); }
 float controlCaret() { return std::round(8.0f * metrics::scale()); }
 
@@ -659,9 +659,9 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         false,
         ImGuiWindowFlags_NoScrollbar | (compact ? ImGuiWindowFlags_NoScrollWithMouse : ImGuiWindowFlags_None)
     );
-    float const pad      = compact ? std::round(6.0f * scale) : metrics::gutter();
-    float const innerGap = std::round((compact ? 3.0f : 4.0f) * scale);
-    float const groupGap = std::round((compact ? 5.0f : 8.0f) * scale);
+    float const pad      = compact ? std::round(6.0f * scale) : std::round(12.0f * scale);
+    float const innerGap = std::round((compact ? 4.0f : 6.0f) * scale);
+    float const groupGap = std::round((compact ? 6.0f : 10.0f) * scale);
     ImGui::SetCursorPos({pad, controlY});
 
     auto const* selectedCamera   = project ? state::editing::ClipOps::selectedCamera(*project, ctx.selection) : nullptr;
@@ -1037,33 +1037,38 @@ void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& video
         "playback.refactorEditor.viewport.lensOverlay"_tr(pose.fov, ctx.state.currentTick).c_str()
     );
 
-    float const pad   = metrics::gutter();
-    float const lineY = ImGui::GetFontSize() + 2.0f;
+    float const scale    = metrics::scale();
+    float const fontSize = ImGui::GetFontSize();
+    float const padX     = std::round(11.0f * scale);
+    float const padY     = std::round(8.0f * scale);
+    float const offset   = std::round(12.0f * scale);
+    float const lineGap  = std::round(4.0f * scale);
+    float const lineY    = fontSize + lineGap;
     float const widest =
         std::max({ImGui::CalcTextSize(position).x, ImGui::CalcTextSize(rotation).x, ImGui::CalcTextSize(lens).x});
-    float const boxW = widest + pad * 2.0f;
-    float const boxH = lineY * 3.0f + pad * 1.5f;
-    ImVec2      boxMin{videoMin.x + pad * 1.5f, videoMin.y + pad * 1.5f};
+    float const boxW = std::ceil(widest) + padX * 2.0f;
+    float const boxH = padY * 2.0f + lineY * 2.0f + fontSize;
+    ImVec2      boxMin{videoMin.x + offset, videoMin.y + offset};
     if (ctx.tokens.isCompact()) {
-        float const           scale    = metrics::scale();
         float const           dp       = ctx.tokens.dpiScale;
         core::ui::RectF const safeRect = core::ui::computeSafeRect(ctx.displayMetrics);
         float const           topChromeH =
             std::max(ctx.tokens.controlHeightPx, std::round((ctx.tokens.isTouch() ? 44.0f : 38.0f) * dp));
         float const minTopY  = safeRect.y + std::round(8.0f * dp) + topChromeH + std::round(10.0f * dp);
         float const minLeftX = safeRect.x + std::round(12.0f * dp);
-        boxMin.x             = std::max(videoMin.x + 12.0f * scale, minLeftX);
-        boxMin.y             = std::max(videoMin.y + 12.0f * scale, minTopY);
+        boxMin.x             = std::max(videoMin.x + offset, minLeftX);
+        boxMin.y             = std::max(videoMin.y + offset, minTopY);
         if (mVideoRect.max.y > mVideoRect.min.y) {
-            boxMin.y = std::min(boxMin.y, std::max(mVideoRect.min.y, mVideoRect.max.y - boxH - pad));
+            boxMin.y = std::min(boxMin.y, std::max(mVideoRect.min.y, mVideoRect.max.y - boxH - padY));
         }
     }
+    float const  rounding = theme::kFrameRounding * scale;
     ImVec2 const boxMax{boxMin.x + boxW, boxMin.y + boxH};
-    drawList->AddRectFilled(boxMin, boxMax, theme::kOverlayBg, theme::kFrameRounding);
-    drawList->AddRect(boxMin, boxMax, theme::kBorder, theme::kFrameRounding);
-    drawList->AddText({boxMin.x + pad, boxMin.y + pad * 0.75f}, theme::kText, position);
-    drawList->AddText({boxMin.x + pad, boxMin.y + pad * 0.75f + lineY}, theme::kText, rotation);
-    drawList->AddText({boxMin.x + pad, boxMin.y + pad * 0.75f + lineY * 2.0f}, theme::kTextDim, lens);
+    drawList->AddRectFilled(boxMin, boxMax, theme::kOverlayBg, rounding);
+    drawList->AddRect(boxMin, boxMax, theme::kBorder, rounding);
+    drawList->AddText({boxMin.x + padX, boxMin.y + padY}, theme::kText, position);
+    drawList->AddText({boxMin.x + padX, boxMin.y + padY + lineY}, theme::kText, rotation);
+    drawList->AddText({boxMin.x + padX, boxMin.y + padY + lineY * 2.0f}, theme::kTextDim, lens);
 }
 
 void ViewportPanel::drawFloatingTransport(PanelContext const& ctx, ImVec2 const& sceneMin, ImVec2 const& sceneMax) {

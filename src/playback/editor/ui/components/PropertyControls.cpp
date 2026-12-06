@@ -467,7 +467,7 @@ float inspectorHeaderIconSlotWidth(int buttonCount) {
 
 void drawCardHeader(ImDrawList* drawList, ImVec2 cardMin, float cardMaxX, CardHeaderLook const& look) {
     float const scale      = uiScale();
-    float const padX       = look.inChild ? (8.0f * scale) : (4.0f * scale);
+    float const padX       = look.inChild ? (10.0f * scale) : (4.0f * scale);
     float const headerH    = metrics::cardHeader();
     float const headerMaxY = cardMin.y + headerH;
 
@@ -554,7 +554,7 @@ bool beginCard(char const* id, char const* title, CardOptions const& options) {
             applyStyleAlpha(theme::kBorderSubtle),
             1.0f
         );
-        ImGui::Dummy({availW, std::max(0.0f, 4.0f * scale - ImGui::GetStyle().ItemSpacing.y)});
+        ImGui::SetCursorScreenPos({rulePos.x, rulePos.y + std::round(4.0f * scale)});
     }
 
     ImGui::PushID(safeId);
@@ -638,7 +638,8 @@ bool beginCard(char const* id, char const* title, CardOptions const& options) {
 void endCard() {
     ImGui::PopItemWidth();
     ImGui::PopID();
-    ImGui::Dummy({0.0f, std::max(0.0f, 10.0f * uiScale() - ImGui::GetStyle().ItemSpacing.y)});
+    float const scale = uiScale();
+    ImGui::Dummy({0.0f, std::max(0.0f, 13.0f * scale - ImGui::GetStyle().ItemSpacing.y * 2.0f)});
 }
 
 void statusPill(char const* text, ImU32 accentColor, bool rightAligned) {
@@ -758,7 +759,8 @@ bool beginSection(char const* label, bool defaultOpen) {
 
 void endSection() {
     ImGui::PopID();
-    ImGui::Dummy({0.0f, std::max(0.0f, 8.0f * uiScale() - ImGui::GetStyle().ItemSpacing.y)});
+    float const scale = uiScale();
+    ImGui::Dummy({0.0f, std::max(0.0f, 12.0f * scale - ImGui::GetStyle().ItemSpacing.y * 2.0f)});
 }
 
 void textRow(char const* label, char const* value) {
@@ -823,19 +825,17 @@ void formattedRow(std::string_view text) {
 }
 
 void separator() {
-    float const scale = uiScale();
-    float const padY  = std::max(0.0f, 5.0f * scale - ImGui::GetStyle().ItemSpacing.y);
-    ImGui::Dummy({0.0f, padY});
+    float const  scale  = uiScale();
     ImVec2 const origin = ImGui::GetCursorScreenPos();
     float const  width  = availContentWidth();
-    float const  ruleY  = std::round(origin.y) + 0.5f;
+    float const  ruleY  = std::round(origin.y + 1.0f * scale) + 0.5f;
     ImGui::GetWindowDrawList()->AddLine(
         {origin.x, ruleY},
         {origin.x + width, ruleY},
         applyStyleAlpha(theme::kBorderSubtle),
         1.0f
     );
-    ImGui::Dummy({0.0f, padY});
+    ImGui::Dummy({width, std::max(1.0f, std::round(2.0f * scale))});
 }
 
 bool actionButton(char const* label, bool enabled, ButtonVariant variant, char const* icon, char const* tooltip) {
@@ -1012,11 +1012,12 @@ bool vecNInputRow(
     bool const        isTouch  = metrics::activeTokens().isTouch();
     float const       availW   = availContentWidth();
     bool const        compact3 = (N == 3 && !isTouch);
-    float const       approx3W = (availW - std::round(3.0f * scale) * 2.0f) / 3.0f;
-    float const       gap      = (compact3 && approx3W < 82.0f * scale) ? std::round(2.0f * scale) : std::round(3.0f * scale);
-    bool const        narrow3  = compact3 && approx3W < 84.0f * scale;
+    float const       approx3W = (availW - std::round(4.0f * scale) * 2.0f) / 3.0f;
+    float const       gap      = (compact3 && approx3W < 92.0f * scale) ? std::round(3.0f * scale) : std::round(4.0f * scale);
+    bool const        narrow3  = compact3 && approx3W < 96.0f * scale;
+    constexpr float   kNarrow3FontScale = 0.86f;
     if (narrow3) {
-        ImGui::SetWindowFontScale(0.88f);
+        ImGui::SetWindowFontScale(kNarrow3FontScale);
     }
     float const       fontSize = ImGui::GetFontSize();
     float const       cellH    = isTouch
@@ -1035,19 +1036,21 @@ bool vecNInputRow(
         ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextDim);
         ImGui::TextUnformatted(label);
         ImGui::PopStyleColor();
-        ImGui::Dummy({0.0f, std::max(0.0f, 3.0f * scale - ImGui::GetStyle().ItemSpacing.y)});
-        if (narrow3) ImGui::SetWindowFontScale(0.88f);
+        ImGui::SetCursorScreenPos(
+            {ImGui::GetCursorScreenPos().x, ImGui::GetItemRectMax().y + std::round(3.0f * scale)}
+        );
+        if (narrow3) ImGui::SetWindowFontScale(kNarrow3FontScale);
     }
 
     ImVec2 const rowOrigin = ImGui::GetCursorScreenPos();
     auto* const  dl        = ImGui::GetWindowDrawList();
     float const  usableW   = std::max(static_cast<float>(N) * 24.0f, availW - gap * static_cast<float>(N - 1));
     float const  padY      = std::max(1.0f, std::floor((cellH - fontSize) * 0.5f));
-    float const  framePadX = compact3 ? (2.0f * scale) : (4.0f * scale);
+    float const  framePadX = compact3 ? (1.5f * scale) : (4.0f * scale);
     float const  barW      = compact3 ? std::round(2.0f * scale) : std::max(2.0f, 2.5f * scale);
-    float const  barInsetX = compact3 ? std::round(3.0f * scale) : (3.5f * scale);
+    float const  barInsetX = compact3 ? std::round(2.5f * scale) : (3.5f * scale);
     float const  barInsetY = isTouch ? (7.0f * scale) : (5.0f * scale);
-    float const  tagGap    = compact3 ? (3.0f * scale) : (4.0f * scale);
+    float const  tagGap    = compact3 ? (2.0f * scale) : (4.0f * scale);
 
     bool changed = false;
     bool ended   = false;
@@ -1591,7 +1594,7 @@ bool numericSliderRow(
         float const gap    = 6.0f * scale;
         float const touchH = std::max(std::round(44.0f * scale), std::round(metrics::activeTokens().minHitSizePx));
         float const topH   = std::max(std::round(30.0f * scale), std::round(touchH * 0.76f));
-        float const rowGap = 4.0f * scale;
+        float const rowGap = 3.0f * scale;
 
         ImGuiID const trackId   = ImGui::GetID("##touch-track");
         float const   shownVal  = (sTouchDragId == trackId) ? sTouchDragValue : currentVal;

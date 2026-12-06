@@ -191,7 +191,7 @@ private:
     double mLastTouchBackTimeSec{-10.0};
     bool   mEscapeConsumedByPopup{false};
 
-    float                    mDetailsWidthRatio{0.22f};
+    float                    mDetailsWidthRatio{0.235f};
     float                    mTimelineHeightRatio{0.26f};
     float                    mVideoAspectRatio{16.0f / 9.0f};
     UiScaleTier              mUiScaleTier{UiScaleTier::Auto};

@@ -152,6 +152,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
     auto const  deleteShortcut = input::KeyMap::displayString(input::EditorKeybind::DeleteSelection);
     auto const  saveShortcut   = input::KeyMap::displayString(input::EditorKeybind::SaveProject);
     if (ImGui::BeginMenuBar()) {
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10.0f * metrics::scale(), ImGui::GetStyle().ItemSpacing.y});
         if (widgets::beginMenu("playback.refactorEditor.menu.file"_tr().c_str())) {
             if (ImGui::MenuItem(
                     "playback.refactorEditor.menu.saveProject"_tr().c_str(),
@@ -414,6 +415,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
         }
 
         drawSaveIndicator(ctx);
+        ImGui::PopStyleVar();
         ImGui::EndMenuBar();
     }
 }
@@ -429,7 +431,8 @@ void EditorMenuBar::drawSaveIndicator(PanelContext const& ctx) {
     float const       barHeight = ImGui::GetWindowHeight();
     float const       dotD      = std::round(6.0f * scale);
     float const       saveW     = dotD + metrics::iconTextGap() + ImGui::CalcTextSize(saveLabel.c_str()).x;
-    float const       barRight  = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
+    float const       rightPad  = std::max(ImGui::GetStyle().WindowPadding.x, std::round(12.0f * scale));
+    float const       barRight  = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - rightPad;
     float const       saveX     = barRight - saveW;
     ImVec2 const      cursor    = ImGui::GetCursorScreenPos();
     // Nothing is drawn over the menus when the bar is too narrow.

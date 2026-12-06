@@ -93,6 +93,7 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
     auto drawMenuBar = [&] {
         ImGui::SetNextWindowPos(ImVec2(safeRect.x, safeRect.y));
         ImGui::SetNextWindowSize(ImVec2(safeRect.w, menuHeight));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(12.0f * scale), style.WindowPadding.y));
         ImGui::Begin(
             "##EditorMenuBar",
             nullptr,
@@ -104,6 +105,7 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
         editor.mMenuBar.draw(ctx);
         ImGui::SetWindowFontScale(1.0f);
         ImGui::End();
+        ImGui::PopStyleVar();
     };
 
     auto drawStatusBar = [&] {
@@ -186,15 +188,20 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
         float const timelineHeight   = std::clamp(std::round(targetTimelineH), minTimelineH, maxTimelineH);
         float const viewportHeight   = std::max(1.0f, contentHeight - timelineHeight - kSplitterThickness);
 
-        float const minDrawerW  = safeRect.w * 0.30f;
-        float const maxDrawerW  = safeRect.w * 0.44f;
-        float const baseDrawerW = !solution.inspectorRect.empty()
-                                    ? solution.inspectorRect.w
-                                    : std::clamp(310.0f * scale, minDrawerW, maxDrawerW);
-        float const drawerW     = std::min(std::clamp(baseDrawerW, minDrawerW, maxDrawerW), workspaceW);
-        float const drawerX     = railX - drawerW - 1.0f;
-        float const drawerY     = workTop;
-        float const drawerH     = contentHeight;
+        float const drawerMarginY  = std::round(6.0f * scale);
+        float const drawerGapRight = std::round(4.0f * scale);
+        float const minDrawerW     = safeRect.w * 0.30f;
+        float const maxDrawerW     = safeRect.w * 0.44f;
+        float const baseDrawerW    = !solution.inspectorRect.empty()
+                                       ? solution.inspectorRect.w
+                                       : std::clamp(310.0f * scale, minDrawerW, maxDrawerW);
+        float const drawerW        = std::min(
+            std::clamp(baseDrawerW, minDrawerW, maxDrawerW),
+            std::max(1.0f, workspaceW - drawerGapRight)
+        );
+        float const drawerX        = railX - drawerW - drawerGapRight;
+        float const drawerY        = workTop + drawerMarginY;
+        float const drawerH        = std::max(120.0f, contentHeight - drawerMarginY * 2.0f);
 
         ImVec2 const           drawerMin{drawerX, drawerY};
         ImVec2 const           drawerMax{drawerX + drawerW, drawerY + drawerH};
@@ -362,17 +369,23 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
             float const rounding = 10.0f * scale;
             float const shadowW  = 18.0f * scale;
 
-            // Soft left-side drop shadow floating over the right edge of the viewport.
-            dl->PushClipRect({drawerMin.x - shadowW, drawerMin.y}, drawerMax, false);
+            // Soft drop shadow floating behind the rounded overlay drawer.
+            dl->PushClipRect(
+                {drawerMin.x - shadowW, drawerMin.y - drawerMarginY},
+                {drawerMax.x + drawerGapRight, drawerMax.y + drawerMarginY},
+                false
+            );
             for (int i = 0; i < 4; ++i) {
-                float const expand = (4.0f + static_cast<float>(i) * 3.5f) * scale;
-                int const   alpha  = 34 - i * 8;
+                float const expand  = (4.0f + static_cast<float>(i) * 3.5f) * scale;
+                float const spreadY = std::min(drawerMarginY, (1.5f + static_cast<float>(i) * 1.25f) * scale);
+                float const spreadR = std::min(drawerGapRight, (1.0f + static_cast<float>(i) * 0.75f) * scale);
+                int const   alpha   = 34 - i * 8;
                 dl->AddRectFilled(
-                    {drawerMin.x - expand, drawerMin.y},
-                    {drawerMin.x + rounding, drawerMax.y},
+                    {drawerMin.x - expand, drawerMin.y - spreadY * 0.5f},
+                    {drawerMax.x + spreadR, drawerMax.y + spreadY},
                     IM_COL32(0x00, 0x00, 0x00, alpha),
                     rounding,
-                    ImDrawFlags_RoundCornersLeft
+                    ImDrawFlags_RoundCornersAll
                 );
             }
             dl->PopClipRect();
@@ -382,7 +395,7 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
                 drawerMax,
                 IM_COL32(0x18, 0x1a, 0x1f, 0xfa),
                 rounding,
-                ImDrawFlags_RoundCornersLeft
+                ImDrawFlags_RoundCornersAll
             );
 
             Rect const preview = editor.viewportVideoRect();
@@ -394,13 +407,13 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
                 editor.mInspectorDrawerOpen = false;
             }
 
-            // Paint the crisp 1px outer drawer border on top of the header strip so top/left edges stay sharp.
+            // Paint the crisp 1px outer drawer border on top of the header strip so all corners stay sharp.
             dl->AddRect(
                 drawerMin,
                 drawerMax,
                 IM_COL32(0x3d, 0x43, 0x52, 0xff),
                 rounding,
-                ImDrawFlags_RoundCornersLeft,
+                ImDrawFlags_RoundCornersAll,
                 1.0f
             );
             ImGui::End();

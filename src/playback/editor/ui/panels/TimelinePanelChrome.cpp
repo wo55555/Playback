@@ -154,6 +154,10 @@ constexpr int   kToolbarDisabledAlpha = 0x66;
 
 float toolbarPadX() { return std::round(8.0f * metrics::scale()); }
 
+float toolbarEdgePad(PanelContext const& ctx) {
+    return ctx.tokens.isCompact() ? metrics::gutter() : std::round(12.0f * metrics::scale());
+}
+
 // A disabled control keeps its tooltip and adds why it is disabled and what to do instead.
 std::string tooltipWithReason(std::string tooltip, bool enabled, std::string const& reason) {
     if (enabled || reason.empty()) return tooltip;
@@ -179,13 +183,9 @@ void drawToolbarIcon(ImDrawList* drawList, ToolbarIcon const& icon, ImVec2 const
     float const size = metrics::icon();
     if (!icon.glyph) {
         // Vector marks fill less of their box than the glyphs do; this ratio keeps both at one ink height.
-        widgets::drawVectorIcon(
-            drawList,
-            centre,
-            size * metrics::iconButton() / metrics::iconGlyph(),
-            color,
-            icon.vector
-        );
+        float const vectorSize = size * metrics::iconButton() / metrics::iconGlyph();
+        float const optical    = (icon.vector == widgets::VectorIcon::SnapMagnet) ? 0.84f : 1.0f;
+        widgets::drawVectorIcon(drawList, centre, vectorSize * optical, color, icon.vector);
         return;
     }
     ImFont* const      font  = ImGui::GetFont();
@@ -283,8 +283,7 @@ bool toolbarChip(char const* id, char const* label, float width, char const* too
 } // namespace
 
 float TimelinePanel::drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick, bool showTotal) {
-    float const       scale    = metrics::scale();
-    float const       x        = metrics::gutter() + 2.0f * scale;
+    float const       x        = toolbarEdgePad(ctx);
     std::string const curStr   = formatTick(displayTick);
     std::string const totalStr = showTotal ? "  /  " + formatTick(ctx.state.totalTicks) : std::string{};
     float const       curW     = ImGui::CalcTextSize(curStr.c_str()).x;
@@ -510,7 +509,7 @@ timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(PanelContext const& c
         w.history   = unit * 2.0f + gap;
         w.snap      = unit;
         w.separator = metrics::gutter() * 2.0f + 1.0f;
-        w.edge      = metrics::gutter();
+        w.edge      = toolbarEdgePad(ctx);
         return w;
     }
     char speedLabel[24]{};
@@ -519,16 +518,17 @@ timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(PanelContext const& c
     std::string const totalTime = formatTick(ctx.state.totalTicks);
 
     timeline_toolbar::GroupWidths w;
-    bool const medium = ctx.tokens.layoutClass == core::ui::LayoutClass::Medium && !ctx.tokens.isTouch();
-    w.timecode        = metrics::gutter() + 2.0f * metrics::scale() + ImGui::CalcTextSize(totalTime.c_str()).x;
-    w.total           = ImGui::CalcTextSize(("  /  " + totalTime).c_str()).x;
+    bool const  medium  = ctx.tokens.layoutClass == core::ui::LayoutClass::Medium && !ctx.tokens.isTouch();
+    float const edgePad = toolbarEdgePad(ctx);
+    w.timecode          = edgePad + ImGui::CalcTextSize(totalTime.c_str()).x;
+    w.total             = ImGui::CalcTextSize(("  /  " + totalTime).c_str()).x;
     w.play =
         unit * 5.0f + gap * 4.0f + metrics::gutter() + toolbarChipWidth(speedLabel, true) + metrics::gutter() + unit;
     w.inOut     = unit * 2.0f + gap;
     w.history   = unit * 2.0f + gap;
     w.snap      = unit;
     w.separator = medium ? (std::round(metrics::gutter() * 1.25f) + 1.0f) : (metrics::gutter() * 2.0f + 1.0f);
-    w.edge      = medium ? std::round(metrics::gutter() * 0.65f) : metrics::gutter();
+    w.edge      = edgePad;
     return w;
 }
 
@@ -544,8 +544,8 @@ float TimelinePanel::toolbarHeight(PanelContext const& ctx, float width) const {
     float const uiScale = metrics::scale();
     bool const  medium  = ctx.tokens.layoutClass == core::ui::LayoutClass::Medium && !ctx.tokens.isTouch();
     float const rowH    = medium
-                            ? std::max(metrics::control() + 2.0f * uiScale, metrics::controlRow() - 3.0f * uiScale)
-                            : std::max(metrics::control() + 4.0f * uiScale, metrics::controlRow() - 2.0f * uiScale);
+                            ? (metrics::control() + std::round(6.0f * uiScale))
+                            : (metrics::control() + std::round(8.0f * uiScale));
     return rowH * static_cast<float>(timeline_toolbar::fit(width, toolbarWidths(ctx)).rows);
 }
 
@@ -986,8 +986,11 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
         );
     }
 
-    float const availBodyH = std::max(54.0f, layout.bodyBottom - layout.bodyTop - 6.0f * scale);
-    float const maxBtnForH = std::max(18.0f, std::floor((availBodyH - 9.0f * scale) / 4.0f));
+    float const bodyH      = std::max(1.0f, layout.bodyBottom - layout.bodyTop);
+    float const minMarginY = std::round((touch ? 4.0f : 6.0f) * scale);
+    float const gapY       = std::round((touch ? 4.0f : 3.0f) * scale);
+    float const availBodyH = std::max(1.0f, bodyH - minMarginY * 2.0f);
+    float const maxBtnForH = std::max(14.0f * scale, std::floor((availBodyH - gapY * 3.0f) / 4.0f));
     float const btnSize    = touch
                                ? std::clamp(
                                      maxBtnForH,
@@ -999,11 +1002,12 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
                                  )
                                : std::min({
                                      std::round(metrics::iconButton() * 0.92f),
-                                     std::max(18.0f, stripW - 5.0f * scale),
+                                     std::max(14.0f * scale, stripW - 6.0f * scale),
                                      maxBtnForH,
                                  });
-    float const stepY = btnSize + (touch ? 4.0f : 3.0f) * scale;
-    bool const  scrollStrip = touch && (stepY * 4.0f + 4.0f * scale > std::max(1.0f, layout.bodyBottom - layout.bodyTop));
+    float const stepY       = btnSize + gapY;
+    float const totalStackH = btnSize * 4.0f + gapY * 3.0f;
+    bool const  scrollStrip = touch && (totalStackH + minMarginY * 2.0f > bodyH);
 
     ImGui::SetCursorScreenPos({layout.fullMin.x, touch ? layout.bodyTop : layout.rulerTop});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
@@ -1015,7 +1019,8 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
     );
     auto*       stripDrawList = ImGui::GetWindowDrawList();
     float const padX          = std::max(0.0f, (stripW - btnSize) * 0.5f);
-    float const padTop        = (touch ? 0.0f : layout.headerHeight) + 4.0f * scale;
+    float const bodyPadTop    = touch ? minMarginY : std::max(2.0f * scale, std::floor((bodyH - totalStackH) * 0.5f));
+    float const padTop        = (touch ? 0.0f : layout.headerHeight) + bodyPadTop;
 
     auto const toolStripButton =
         [&](char const* id, ImVec2 const& pos, bool active, char const* tooltip, auto&& drawGlyph) {
@@ -1090,7 +1095,8 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
             mTool == TimelineTool::Razor,
             razorTip.c_str(),
             [&](ImVec2 const& centre, ImU32 col) {
-                drawCompactIconAtCentre(stripDrawList, ICON_SPLIT, centre, std::round(metrics::font() * 1.05f), col);
+                float const iconSz = std::min(std::round(metrics::font() * 1.05f), std::round(btnSize * 0.80f));
+                drawCompactIconAtCentre(stripDrawList, ICON_SPLIT, centre, iconSz, col);
             }
         )) {
         mTool = TimelineTool::Razor;
@@ -1135,7 +1141,7 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
                                            std::max(24.0f, layout.headerHeight - 4.0f * scale),
                                            std::round(30.0f * scale)
                                        )
-                                     : std::min(layout.headerHeight - 5.0f * scale, std::round(20.0f * scale));
+                                     : std::min(layout.headerHeight - 6.0f * scale, std::round(20.0f * scale));
     float const btnY             = std::max(0.0f, (layout.headerHeight - btnSize) * 0.5f);
     float const padX             = metrics::gutter() * 0.5f;
     float const gap              = metrics::gutter() * 0.5f;
@@ -1195,11 +1201,13 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
             );
         }
     } else {
+        float const fontSize   = ImGui::GetFontSize();
         float const searchPadY =
-            touch ? std::max(4.0f * scale, std::floor((layout.headerHeight - ImGui::GetFontSize() - 6.0f * scale) * 0.5f))
+            touch ? std::max(4.0f * scale, std::floor((layout.headerHeight - fontSize - 6.0f * scale) * 0.5f))
                   : 2.0f * scale;
-        float const pillH     = std::min(layout.headerHeight - 3.0f * scale, ImGui::GetFontSize() + searchPadY * 2.0f);
-        float const pillY     = std::max(0.0f, (layout.headerHeight - pillH) * 0.5f);
+        float const maxPillH  = std::max(fontSize, layout.headerHeight - 6.0f * scale);
+        float const pillH     = std::min(maxPillH, fontSize + searchPadY * 2.0f);
+        float const pillY     = std::max(0.0f, std::floor((layout.headerHeight - pillH) * 0.5f));
         float const pillW     = std::max(32.0f, listW - padX * 2.0f - btnSize - gap);
         float const pillRound = 6.0f * scale;
         float const iconSz    = std::round(metrics::font() * 0.84f);
@@ -2024,8 +2032,9 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
     float const handleW   = touch ? std::max(radius + 2.0f * uiScale, 16.0f * uiScale)
                                   : (radius + 2.0f * uiScale);
     float const minThumb  = handleW * 2.0f + 6.0f * uiScale;
-    float const railLeft  = barLeft + radius + ring;
-    float const railWidth = barWidth - (radius + ring) * 2.0f;
+    float const endInset  = radius + ring + std::round((touch ? 8.0f : 6.0f) * uiScale);
+    float const railLeft  = barLeft + endInset;
+    float const railWidth = std::max(1.0f, barWidth - endInset * 2.0f);
     if (railWidth <= minThumb) {
         mRangeDragMode = 0;
         return;

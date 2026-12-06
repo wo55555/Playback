@@ -278,7 +278,7 @@ void testListLayoutSolver() {
         checkModalCenteredInSafeRect(open.detailRect, open.safeRect);
     }
 
-    // Expanded 1280x700 -> 3 columns full safe width, centered ModalDialog when open.
+    // Expanded 1280x700 -> 4 columns at 1x scale full safe width, centered ModalDialog when open.
     {
         auto const      dm = makeMetrics(1280.0f, 700.0f);
         ListLayoutInput in{};
@@ -289,7 +289,7 @@ void testListLayoutSolver() {
         auto const closed = solveListLayout(in);
         CHECK(closed.layoutClass == LayoutClass::Expanded);
         CHECK(near(closed.gridRect.w, closed.safeRect.w));
-        CHECK(closed.gridColumns == 3);
+        CHECK(closed.gridColumns == 4);
         CHECK(closed.detailPresentation == SurfacePresentation::Hidden);
         CHECK(closed.detailRect.empty());
 

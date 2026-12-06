@@ -16,7 +16,7 @@ struct TimelineViewPreferences {
 };
 
 struct EditorLayoutPreferences {
-    float                                          detailsWidthRatio{0.22f};
+    float                                          detailsWidthRatio{0.235f};
     float                                          timelineHeightRatio{0.26f};
     float                                          videoAspectRatio{16.0f / 9.0f};
     bool                                           cameraPathVisible{true};

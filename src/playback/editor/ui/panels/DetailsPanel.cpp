@@ -333,8 +333,8 @@ void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeR
         ImGuiStyleVar_WindowPadding,
         {theme::kInspectorPaddingX * scale, theme::kInspectorPaddingY * scale}
     );
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {6.0f * scale, 5.0f * scale});
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {6.0f * scale, 4.0f * scale});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 7.0f * scale});
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {8.0f * scale, 5.0f * scale});
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kFrameRounding * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
     float const scrollbarSize = std::round(theme::kInspectorScrollbar * scale);
@@ -607,14 +607,14 @@ void DetailsPanel::drawDrawerHeader(PanelContext const& ctx, float width, float 
     auto*        drawList = ImGui::GetWindowDrawList();
     float const  scale    = metrics::scale();
 
-    // Frosted obsidian top header matching the rounded-left overlay drawer shell.
+    // Frosted obsidian top header matching the rounded overlay drawer shell.
     float const drawerRound = 10.0f * scale;
     drawList->AddRectFilled(
         origin,
         {origin.x + width, origin.y + height},
         theme::withAlpha(theme::kSurfaceRaised, 0xf5),
         drawerRound,
-        ImDrawFlags_RoundCornersTopLeft
+        ImDrawFlags_RoundCornersTop
     );
     drawList->AddLine(
         {origin.x, origin.y + height - 1.0f},
