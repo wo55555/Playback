@@ -313,9 +313,7 @@ bool ReplaySession::start(std::filesystem::path filePath) {
         for (auto const& snapshot : mSnapshotContexts) {
             auto const minimum = snapshot.dimensionMinHeight;
             auto const maximum = snapshot.dimensionMaxHeight;
-            auto const height  = static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum);
-            if (minimum < std::numeric_limits<short>::min() || maximum > std::numeric_limits<short>::max()
-                || minimum % 16 != 0 || maximum <= minimum || height % 16 != 0) {
+            if (!isValidRecordedHeightRange(minimum, maximum)) {
                 throw std::runtime_error(
                     std::format(
                         "Replay dimension {} has invalid recorded height range [{}, {})",
@@ -345,6 +343,33 @@ bool ReplaySession::start(std::filesystem::path filePath) {
                 );
             }
         }
+        mReplayDimensionDataPayloads.clear();
+        extractRecordedCustomDimensions(configurationPackets, *dimensionProfile, mReplayDimensionDataPayloads);
+        for (size_t i = 1; i < mReaders.size(); ++i) {
+            auto const chunkConfigPackets =
+                mReaders[i]->readConfigurationPackets(static_cast<int32_t>(MinecraftPacketIds::DimensionDataPacket));
+            extractRecordedCustomDimensions(chunkConfigPackets, *dimensionProfile, mReplayDimensionDataPayloads);
+        }
+        for (auto const& snapshot : mSnapshotContexts) {
+            if (snapshot.dimensionId < kFirstCustomDimensionId) continue;
+            auto [it, inserted] = dimensionProfile->customDimensions.try_emplace(snapshot.dimensionId);
+            if (!inserted) continue;
+
+            auto& fallback       = it->second;
+            fallback.dimensionId = snapshot.dimensionId;
+            fallback.name        = !snapshot.dimensionName.empty() ? snapshot.dimensionName
+                                                                   : std::format("playback:custom_{}", snapshot.dimensionId);
+            fallback.minHeight   = snapshot.dimensionMinHeight;
+            fallback.maxHeight   = snapshot.dimensionMaxHeight;
+            applyDimensionDefinitionFields(
+                fallback.definition,
+                fallback.minHeight,
+                fallback.maxHeight,
+                game::compat::makeDimensionType(snapshot.dimensionId),
+                /*isFallback=*/true
+            );
+            dimensionProfile->names.insert_or_assign(snapshot.dimensionId, fallback.name);
+        }
         mReplayDimensionProfile.store(std::move(dimensionProfile), std::memory_order_release);
 
         mCleanupState = CleanupState::None;
@@ -371,6 +396,7 @@ void ReplaySession::clearReplayData() {
         mReplayItemRegistryPayload.clear();
     }
     mReplayDimensionProfile.store({}, std::memory_order_release);
+    mReplayDimensionDataPayloads.clear();
     mStopRequested.store(false, std::memory_order_release);
     mRequestedSeekTick.store(-1, std::memory_order_release);
     integration::clearCompatReplayClock();

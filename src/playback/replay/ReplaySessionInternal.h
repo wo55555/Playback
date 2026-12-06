@@ -2,6 +2,7 @@
 
 #include "ReplaySession.h"
 
+#include "playback/game/compat/DimensionCompat.h"
 #include "playback/ports/PortLogger.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 
@@ -27,6 +28,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -108,9 +110,48 @@ using PortLogger = playback::ports::PortLogger;
 }
 
 inline constexpr std::string_view ReplayLevelIdPrefix       = "__playback_replay_world__";
+inline constexpr int32_t          kFirstCustomDimensionId   = 1000;
 inline constexpr auto             OuterChunkInjectionBudget = std::chrono::milliseconds(4);
 // Server teleport lands one eye height above the request; compensate so the feet agree.
 inline constexpr float            kServerEyeHeight          = 1.62f;
+
+[[nodiscard]] inline bool isValidRecordedHeightRange(int32_t minimum, int32_t maximum) noexcept {
+    auto const height = static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum);
+    return minimum >= std::numeric_limits<short>::min() && maximum <= std::numeric_limits<short>::max()
+        && minimum % 16 == 0 && maximum > minimum && height % 16 == 0;
+}
+
+template <typename Def>
+void applyDimensionDefinitionFields(
+    Def&          def,
+    int32_t       minHeight,
+    int32_t       maxHeight,
+    DimensionType targetType,
+    bool          isFallback = false
+) {
+    if constexpr (requires {
+                      def.mMinY;
+                      def.mHeightRange;
+                  }) {
+        def.mMinY        = minHeight;
+        def.mHeightRange = maxHeight - minHeight;
+    } else {
+        def.mHeightMinimum = minHeight;
+        def.mHeightMaximum = maxHeight;
+    }
+    if constexpr (requires { def.mCloudHeight; }) {
+        if (isFallback) def.mCloudHeight = 128;
+    }
+    if constexpr (requires { def.mDefaultBiome; }) {
+        if (def.mDefaultBiome->empty()) def.mDefaultBiome = std::string{"minecraft:ocean"};
+    }
+    def.mGeneratorType = GeneratorType::Void;
+    if constexpr (requires { def.mDimensionType; }) {
+        def.mDimensionType = targetType;
+    } else {
+        (void)targetType;
+    }
+}
 
 // Tick of the last real step written into each player's PlayerBobComponent. A tick with no movement decays it.
 extern std::unordered_map<int64_t, int> gReplayHandBobTick;
