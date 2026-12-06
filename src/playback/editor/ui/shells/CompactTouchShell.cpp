@@ -41,21 +41,24 @@ constexpr float kBaseFlySpeed      = 10.0f; // blocks per second at 1.0x
 constexpr float kFixedStripMinZoom = 0.35f;
 constexpr float kFixedStripMaxZoom = 8.0f;
 
-// Frosted dark glass palette matched to compact landscape boards.
-constexpr ImU32 kGlassBg       = IM_COL32(0x16, 0x19, 0x20, 0xdc); // ~86% alpha
-constexpr ImU32 kGlassBgStrong = IM_COL32(0x16, 0x19, 0x20, 0xe8); // ~91% alpha
-constexpr ImU32 kGlassBgSheet  = IM_COL32(0x16, 0x19, 0x20, 0xf2); // ~95% alpha
-constexpr ImU32 kSideSheetBg   = IM_COL32(0x18, 0x1a, 0x1f, 0xed); // ~93% alpha
-constexpr ImU32 kGlassRigBg    = IM_COL32(0x16, 0x19, 0x20, 0xa6); // ~65% alpha
-constexpr ImU32 kTrackWellBg   = IM_COL32(0x0c, 0x0e, 0x13, 0xd8);
-constexpr ImU32 kGlassBorder   = IM_COL32(0xff, 0xff, 0xff, 0x22); // rgba(255,255,255,34)
-constexpr ImU32 kGlassBorderHi = IM_COL32(0xff, 0xff, 0xff, 0x52); // ~32% white rim
+// Translucent obsidian glass palette matched to compact full-bleed surfaces.
+constexpr ImU32 kGlassBg       = IM_COL32(15, 18, 25, 224);       // obsidian glass
+constexpr ImU32 kGlassBgStrong = IM_COL32(15, 18, 25, 224);       // unified obsidian glass
+constexpr ImU32 kGlassBgSheet  = IM_COL32(15, 18, 25, 242);       // bottom sheet obsidian
+constexpr ImU32 kSideSheetBg   = IM_COL32(16, 19, 26, 238);       // side sheet obsidian
+constexpr ImU32 kGlassRigBg    = IM_COL32(15, 18, 25, 188);       // translucent virtual camera rig
+constexpr ImU32 kTrackWellBg   = IM_COL32(12, 15, 21, 224);       // recessed track well
+constexpr ImU32 kGlassBorder   = IM_COL32(255, 255, 255, 24);     // crisp 1px hairline border
+constexpr ImU32 kGlassBorderHi = IM_COL32(255, 255, 255, 56);     // hover/active hairline
+constexpr ImU32 kGlassTopSheen = IM_COL32(255, 255, 255, 26);     // clipped 1px top specular sheen
 constexpr ImU32 kSheetTopEdge  = IM_COL32(0x3d, 0x43, 0x52, 0xff); // #3D4352
-constexpr ImU32 kOrangeAccent  = IM_COL32(0xf5, 0x9e, 0x0b, 0xff);
-constexpr ImU32 kOrangeHover   = IM_COL32(0xfb, 0xbf, 0x24, 0xff);
-constexpr ImU32 kOrangeActive  = IM_COL32(0xd9, 0x77, 0x06, 0xff);
-constexpr ImU32 kGlassBtnHover = IM_COL32(0xff, 0xff, 0xff, 0x1c);
-constexpr ImU32 kGlassBtnDown  = IM_COL32(0xff, 0xff, 0xff, 0x2c);
+constexpr ImU32 kOrangeAccent  = IM_COL32(0xff, 0x8a, 0x3d, 0xff); // #FF8A3D cinema playhead/jog accent
+constexpr ImU32 kOrangeHover   = IM_COL32(0xff, 0xa8, 0x66, 0xff);
+constexpr ImU32 kGlassBtnHover = IM_COL32(255, 255, 255, 23);     // rgba(255,255,255,0.09)
+constexpr ImU32 kGlassBtnDown  = IM_COL32(255, 255, 255, 36);
+constexpr ImU32 kStepBtnHover  = IM_COL32(255, 255, 255, 20);     // rgba(255,255,255,0.08)
+constexpr ImU32 kStepBtnDown   = IM_COL32(255, 255, 255, 34);
+constexpr ImU32 kStepIconRest  = IM_COL32(0xdc, 0xe3, 0xee, 0xff); // #DCE3EE balanced transport glyph
 
 [[nodiscard]] float flySpeedMultiplier(int tier) noexcept {
     switch (tier) {
@@ -154,8 +157,27 @@ constexpr ImU32 kGlassBtnDown  = IM_COL32(0xff, 0xff, 0xff, 0x2c);
     return core::ui::ContextStripMode::Global;
 }
 
-void drawFrostedPill(ImDrawList* drawList, ImVec2 minPos, ImVec2 maxPos, float rounding, ImU32 fill, ImU32 border) {
+void drawFrostedPill(
+    ImDrawList* drawList,
+    ImVec2      minPos,
+    ImVec2      maxPos,
+    float       rounding,
+    ImU32       fill,
+    ImU32       border,
+    bool        topSheen = true
+) {
     drawList->AddRectFilled(minPos, maxPos, fill, rounding);
+    if (topSheen && (maxPos.x - minPos.x) > 8.0f && (maxPos.y - minPos.y) > 4.0f) {
+        float const inset = std::min(rounding * 0.65f, (maxPos.x - minPos.x) * 0.35f);
+        drawList->PushClipRect({minPos.x + 1.0f, minPos.y}, {maxPos.x - 1.0f, minPos.y + 2.5f}, true);
+        drawList->AddLine(
+            {minPos.x + inset, minPos.y + 1.0f},
+            {maxPos.x - inset, minPos.y + 1.0f},
+            kGlassTopSheen,
+            1.0f
+        );
+        drawList->PopClipRect();
+    }
     if (border != 0) {
         drawList->AddRect(minPos, maxPos, border, rounding, 0, 1.0f);
     }
@@ -247,32 +269,55 @@ bool glassButton(
     bool const held    = ImGui::IsItemActive();
     ImGui::EndDisabled();
 
-    ImU32 fill   = 0;
-    ImU32 border = 0;
+    ImU32 fill        = 0;
+    ImU32 border      = 0;
+    bool  addTopSheen = false;
 
     if (!style.enabled) {
         if (!style.flat) {
-            fill   = IM_COL32(0x1a, 0x1e, 0x26, 0x66);
-            border = IM_COL32(0xff, 0xff, 0xff, 0x12);
+            fill   = IM_COL32(15, 18, 25, 128);
+            border = IM_COL32(255, 255, 255, 16);
         }
     } else if (style.primaryBlue) {
-        fill   = held ? theme::kButtonPrimaryActive : hovered ? theme::kButtonPrimaryHover : theme::kButtonPrimary;
-        border = theme::withAlpha(theme::kButtonPrimaryBorder, 0xd0);
+        fill        = held ? theme::kButtonPrimaryActive : hovered ? theme::kButtonPrimaryHover : theme::kButtonPrimary;
+        border      = theme::withAlpha(theme::kButtonPrimaryBorder, 0xb8);
+        addTopSheen = true;
     } else if (style.accentOrange) {
-        fill   = style.active
-                   ? (held ? kOrangeActive : hovered ? kOrangeHover : kOrangeAccent)
-                   : (held ? theme::withAlpha(kOrangeAccent, 0x52) : hovered ? theme::withAlpha(kOrangeAccent, 0x38)
-                                                                             : theme::withAlpha(kOrangeAccent, 0x22));
-        border = theme::withAlpha(kOrangeAccent, style.active ? 0xf0 : 0xa0);
+        if (style.active) {
+            fill        = held ? theme::withAlpha(kOrangeAccent, 0x62) : hovered ? theme::withAlpha(kOrangeAccent, 0x52)
+                                                                                 : theme::withAlpha(kOrangeAccent, 0x42);
+            border      = theme::withAlpha(kOrangeAccent, 0xd8);
+            addTopSheen = true;
+        } else if (style.flat) {
+            if (held) {
+                fill = theme::withAlpha(kOrangeAccent, 0x34);
+            } else if (hovered) {
+                fill = theme::withAlpha(kOrangeAccent, 0x22);
+            }
+        } else {
+            fill   = held ? theme::withAlpha(kOrangeAccent, 0x44) : hovered ? theme::withAlpha(kOrangeAccent, 0x30)
+                                                                            : kGlassBg;
+            border = (hovered || held) ? theme::withAlpha(kOrangeAccent, 0xc0) : kGlassBorder;
+            addTopSheen = true;
+        }
     } else if (style.active) {
-        fill   = held ? theme::withAlpha(theme::kAccent, 0x68) : hovered ? theme::withAlpha(theme::kAccent, 0x50)
-                                                                         : theme::withAlpha(theme::kAccent, 0x3a);
-        border = theme::withAlpha(theme::kAccent, 0xd0);
+        fill        = held ? theme::withAlpha(theme::kAccent, 0x60) : hovered ? theme::withAlpha(theme::kAccent, 0x4c)
+                                                                              : theme::withAlpha(theme::kAccent, 0x38);
+        border      = theme::withAlpha(theme::kAccent, 0xc8);
+        addTopSheen = true;
     } else if (style.dangerTone) {
-        fill   = held ? theme::withAlpha(theme::kButtonDangerActive, 0xd8)
-               : hovered ? theme::withAlpha(theme::kButtonDangerHover, 0xc8)
-                         : theme::withAlpha(theme::kButtonDanger, 0x70);
-        border = theme::withAlpha(theme::kButtonDangerBorder, (hovered || held) ? 0xd8 : 0x70);
+        if (style.flat) {
+            if (held) {
+                fill = theme::kButtonDangerActive;
+            } else if (hovered) {
+                fill = theme::kButtonDangerHover;
+            }
+        } else {
+            fill   = held ? theme::withAlpha(theme::kButtonDangerActive, 0xd8)
+                   : hovered ? theme::withAlpha(theme::kButtonDangerHover, 0xc8)
+                             : theme::withAlpha(theme::kButtonDanger, 0x70);
+            border = theme::withAlpha(theme::kButtonDangerBorder, (hovered || held) ? 0xd8 : 0x70);
+        }
     } else if (style.flat) {
         if (held) {
             fill = kGlassBtnDown;
@@ -280,9 +325,9 @@ bool glassButton(
             fill = kGlassBtnHover;
         }
     } else {
-        fill   = held ? IM_COL32(0x2b, 0x31, 0x3d, 0xe8) : hovered ? IM_COL32(0x24, 0x29, 0x34, 0xe0)
-                                                                   : IM_COL32(0x1d, 0x21, 0x2b, 0xd0);
-        border = (hovered || held) ? kGlassBorderHi : kGlassBorder;
+        fill        = held ? IM_COL32(28, 34, 46, 234) : hovered ? IM_COL32(22, 27, 37, 230) : kGlassBg;
+        border      = (hovered || held) ? kGlassBorderHi : kGlassBorder;
+        addTopSheen = true;
     }
 
     auto*        drawList = ImGui::GetWindowDrawList();
@@ -291,21 +336,32 @@ bool glassButton(
     if (fill != 0) {
         drawList->AddRectFilled(origin, maxPos, fill, rounding);
     }
+    if (addTopSheen && size.x > 8.0f && size.y > 4.0f) {
+        float const inset = std::min(rounding * 0.65f, size.x * 0.35f);
+        drawList->PushClipRect({origin.x + 1.0f, origin.y}, {maxPos.x - 1.0f, origin.y + 2.5f}, true);
+        drawList->AddLine(
+            {origin.x + inset, origin.y + 1.0f},
+            {maxPos.x - inset, origin.y + 1.0f},
+            style.primaryBlue ? IM_COL32(255, 255, 255, 52) : kGlassTopSheen,
+            1.0f
+        );
+        drawList->PopClipRect();
+    }
     if (border != 0) {
         drawList->AddRect(origin, maxPos, border, rounding, 0, 1.0f);
     }
 
-    bool const  solidOrange = style.enabled && style.accentOrange && style.active;
-    bool const  brightText  = style.enabled && (style.primaryBlue || style.active || hovered || held);
-    ImU32       textColor   = !style.enabled ? theme::withAlpha(theme::kTextDim, 0x80)
-                            : solidOrange    ? IM_COL32(0x11, 0x13, 0x18, 0xff)
-                            : style.accentOrange ? kOrangeHover
+    bool const activeOrange = style.enabled && style.accentOrange && style.active;
+    bool const brightText   = style.enabled && (style.primaryBlue || style.active || hovered || held);
+    ImU32      textColor    = !style.enabled ? theme::withAlpha(theme::kTextDim, 0x80)
+                            : activeOrange   ? IM_COL32(0xff, 0xee, 0xe0, 0xff)
+                            : (style.accentOrange && (hovered || held)) ? kOrangeHover
                             : style.dangerTone   ? theme::kButtonDangerText
                             : brightText         ? theme::kIconHighlight
                                                  : theme::kText;
-    ImU32       iconColor   = !style.enabled ? theme::withAlpha(theme::kTextDim, 0x80)
-                            : solidOrange    ? IM_COL32(0x11, 0x13, 0x18, 0xff)
-                            : style.accentOrange ? kOrangeHover
+    ImU32      iconColor    = !style.enabled ? theme::withAlpha(theme::kTextDim, 0x80)
+                            : activeOrange   ? IM_COL32(0xff, 0xee, 0xe0, 0xff)
+                            : style.accentOrange ? (hovered || held ? kOrangeHover : theme::withAlpha(kOrangeAccent, 0xd8))
                             : style.dangerTone   ? theme::kButtonDangerText
                             : brightText         ? theme::kIconHighlight
                                                  : theme::kIconActive;
@@ -370,58 +426,34 @@ bool circularTransportButton(
     ImVec2 const centre{origin.x + radius, origin.y + radius};
 
     if (primaryBlue) {
-        ImU32 const fill = !enabled ? theme::withAlpha(theme::kButtonPrimary, 0x55)
+        ImU32 const fill = !enabled ? theme::withAlpha(theme::kAccent, 0x55)
                          : held     ? theme::kButtonPrimaryActive
                          : hovered  ? theme::kButtonPrimaryHover
-                                    : theme::kButtonPrimary;
-        ImU32 const border = !enabled ? theme::withAlpha(theme::kButtonPrimaryBorder, 0x45)
-                                      : theme::withAlpha(theme::kButtonPrimaryBorder, 0xd8);
+                                    : theme::kAccent;
+        ImU32 const border = !enabled ? theme::withAlpha(theme::kButtonPrimaryBorder, 0x40)
+                                      : theme::withAlpha(theme::kButtonPrimaryBorder, 0x90);
         if (enabled) {
-            int const haloAlpha = held ? 0x64 : hovered ? 0x48 : 0x2e;
-            drawList->AddCircleFilled(centre, radius + 3.0f * dp, theme::withAlpha(theme::kAccent, haloAlpha), 32);
+            int const haloAlpha = held ? 0x5c : hovered ? 0x48 : 0x38;
+            drawList->AddCircleFilled(centre, radius + 3.5f * dp, theme::withAlpha(theme::kAccent, haloAlpha), 36);
         }
-        drawList->AddCircleFilled(centre, radius, fill, 32);
-        drawList->AddCircle(centre, radius, border, 32, 1.2f);
+        drawList->AddCircleFilled(centre, radius, fill, 36);
+        if (enabled && radius > 4.0f) {
+            drawList->PathClear();
+            drawList->PathArcTo(centre, std::max(1.0f, radius - 1.0f), -kPi * 0.80f, -kPi * 0.20f, 16);
+            drawList->PathStroke(IM_COL32(255, 255, 255, 68), ImDrawFlags_None, 1.15f);
+        }
+        drawList->AddCircle(centre, radius, border, 36, 1.0f);
 
-        ImU32 const glyphColor = !enabled ? theme::withAlpha(theme::kIconHighlight, 0x70) : theme::kIconHighlight;
-        if (icon == widgets::VectorIcon::Play) {
-            float const cx    = centre.x + 0.08f * radius;
-            float const halfH = radius * 0.42f;
-            float const halfW = radius * 0.36f;
-            drawList->AddTriangleFilled(
-                {cx - halfW, centre.y - halfH},
-                {cx - halfW, centre.y + halfH},
-                {cx + halfW, centre.y},
-                glyphColor
-            );
-        } else if (icon == widgets::VectorIcon::Pause) {
-            float const barW   = std::max(2.5f, radius * 0.24f);
-            float const barH   = radius * 0.40f;
-            float const barGap = std::max(2.0f, radius * 0.16f);
-            float const barR   = std::min(1.5f * dp, barW * 0.4f);
-            drawList->AddRectFilled(
-                {centre.x - barGap - barW, centre.y - barH},
-                {centre.x - barGap, centre.y + barH},
-                glyphColor,
-                barR
-            );
-            drawList->AddRectFilled(
-                {centre.x + barGap, centre.y - barH},
-                {centre.x + barGap + barW, centre.y + barH},
-                glyphColor,
-                barR
-            );
-        } else {
-            widgets::drawVectorIcon(drawList, centre, diameter * 0.88f, glyphColor, icon);
-        }
+        ImU32 const glyphColor = !enabled ? IM_COL32(255, 255, 255, 112) : IM_COL32(255, 255, 255, 255);
+        widgets::drawVectorIcon(drawList, centre, diameter * 0.90f, glyphColor, icon);
     } else {
         if (enabled && (hovered || held)) {
-            drawList->AddCircleFilled(centre, radius, held ? kGlassBtnDown : kGlassBtnHover, 28);
+            drawList->AddCircleFilled(centre, radius, held ? kStepBtnDown : kStepBtnHover, 28);
         }
-        ImU32 const glyphColor = !enabled           ? theme::withAlpha(theme::kTextDim, 0x55)
-                               : (hovered || held)  ? theme::kIconHighlight
-                                                    : theme::withAlpha(theme::kIconActive, 0xe8);
-        widgets::drawVectorIcon(drawList, centre, diameter * 0.78f, glyphColor, icon);
+        ImU32 const glyphColor = !enabled          ? theme::withAlpha(theme::kTextDim, 0x60)
+                               : (hovered || held) ? IM_COL32(255, 255, 255, 255)
+                                                   : kStepIconRest;
+        widgets::drawVectorIcon(drawList, centre, diameter * 0.68f, glyphColor, icon);
     }
 
     if (allowTooltip && tooltip && *tooltip != '\0') {
@@ -980,14 +1012,17 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         }
         std::string const camShortLabel = elideText(camFullLabel, 72.0f * dp);
 
-        std::string const exitLabel   = "playback.refactorEditor.compactShell.exit"_tr();
-        std::string const undoLabel   = "playback.refactorEditor.compactShell.undo"_tr();
-        std::string const redoLabel   = "playback.refactorEditor.compactShell.redo"_tr();
-        std::string const saveLabel   = "playback.refactorEditor.compactShell.save"_tr();
-        std::string const propsLabel  = "playback.refactorEditor.compactShell.properties"_tr();
-        std::string const worldLabel  = "playback.refactorEditor.compactShell.world"_tr();
-        std::string const exportLabel = "playback.refactorEditor.compactShell.export"_tr();
-        std::string const focusLabel  = "playback.refactorEditor.compactShell.focusPreview"_tr();
+        std::string const exitLabel       = "playback.refactorEditor.compactShell.exit"_tr();
+        std::string const undoLabel       = "playback.refactorEditor.compactShell.undo"_tr();
+        std::string const redoLabel       = "playback.refactorEditor.compactShell.redo"_tr();
+        std::string const saveLabel       = "playback.refactorEditor.compactShell.save"_tr();
+        std::string const propsLabel      = "playback.refactorEditor.compactShell.properties"_tr();
+        std::string const worldLabel      = "playback.refactorEditor.compactShell.world"_tr();
+        bool const        hasVideoExport  = ctx.state.capabilities.videoExport;
+        std::string const exportSlotLabel = hasVideoExport
+                                              ? "playback.refactorEditor.compactShell.export"_tr()
+                                              : "playback.refactorEditor.compactShell.settings"_tr();
+        std::string const focusLabel      = "playback.refactorEditor.compactShell.focusPreview"_tr();
 
         // Left island width: [<-] [undo] [redo] [save]
         float const leftIslandW = islandPadX * 2.0f + iconBtnW * 4.0f + innerGap * 3.0f;
@@ -996,7 +1031,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         float const camBtnFullW    = measureGlassButtonWidth(camShortLabel.c_str(), iconBtnW, true, dp);
         float const propsBtnFullW  = measureGlassButtonWidth(propsLabel.c_str(), iconBtnW, true, dp);
         float const worldBtnFullW  = measureGlassButtonWidth(worldLabel.c_str(), iconBtnW, true, dp);
-        float const exportBtnFullW = measureGlassButtonWidth(exportLabel.c_str(), iconBtnW, true, dp);
+        float const exportBtnFullW = measureGlassButtonWidth(exportSlotLabel.c_str(), iconBtnW, true, dp);
         float const focusBtnW      = iconBtnW;
 
         float const rightFullW = islandPadX * 2.0f + camBtnFullW + propsBtnFullW + worldBtnFullW + exportBtnFullW
@@ -1040,7 +1075,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         char const* const camText    = condenseRight ? "" : camShortLabel.c_str();
         char const* const propsText  = condenseRight ? "" : propsLabel.c_str();
         char const* const worldText  = condenseRight ? "" : worldLabel.c_str();
-        char const* const exportText = condenseRight ? "" : exportLabel.c_str();
+        char const* const exportText = condenseRight ? "" : exportSlotLabel.c_str();
 
         // Draw Left Island.
         float const leftIslandX = islandMarginX;
@@ -1125,8 +1160,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         bool const cameraPopupOpen = ImGui::IsPopupOpen("##compact-camera-menu");
         bool const propsActive     = drawerOpen && editor.mDetailsPanel.activePage() == InspectorPage::Selection;
         bool const worldActive     = drawerOpen && editor.mDetailsPanel.activePage() == InspectorPage::World;
+        bool const settingsActive  = drawerOpen && editor.mDetailsPanel.activePage() == InspectorPage::Settings;
         bool const exportActiveCh  = drawerOpen && editor.mDetailsPanel.activePage() == InspectorPage::Export;
-        bool const canExport       = ctx.state.capabilities.videoExport && total > 0 && !exportActive;
+        bool const canExport       = hasVideoExport && total > 0 && !exportActive;
 
         ImGui::SetCursorPos({rightIslandX + islandPadX, btnY});
         if (glassButton(
@@ -1265,23 +1301,38 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         }
 
         ImGui::SameLine(0.0f, innerGap);
-        if (glassButton(
-                "##top-export",
-                exportText,
-                {exportBtnW, btnH},
-                {.active = exportActiveCh, .enabled = canExport || exportActiveCh, .primaryBlue = true, .pillShape = false},
-                dp,
-                ICON_EXPORT,
-                exportLabel.c_str(),
-                allowTooltips
-            )) {
-            if (exportActiveCh) {
-                ctx.commands.setInspectorDrawerOpen(false);
-            } else {
-                mMultiTrackOpen                 = false;
-                editor.mCompactTimelineExpanded = false;
-                mJogWheelOpen                   = false;
-                ctx.commands.openExportDialog();
+        if (hasVideoExport) {
+            if (glassButton(
+                    "##top-export",
+                    exportText,
+                    {exportBtnW, btnH},
+                    {.active = exportActiveCh, .enabled = canExport || exportActiveCh, .primaryBlue = true, .pillShape = false},
+                    dp,
+                    ICON_EXPORT,
+                    exportSlotLabel.c_str(),
+                    allowTooltips
+                )) {
+                if (exportActiveCh) {
+                    ctx.commands.setInspectorDrawerOpen(false);
+                } else {
+                    mMultiTrackOpen                 = false;
+                    editor.mCompactTimelineExpanded = false;
+                    mJogWheelOpen                   = false;
+                    ctx.commands.openExportDialog();
+                }
+            }
+        } else {
+            if (glassButton(
+                    "##top-settings",
+                    exportText,
+                    {exportBtnW, btnH},
+                    {.active = settingsActive, .flat = true, .pillShape = false},
+                    dp,
+                    ICON_SETTINGS,
+                    exportSlotLabel.c_str(),
+                    allowTooltips
+                )) {
+                toggleInspectorPage(InspectorPage::Settings);
             }
         }
 
@@ -1510,12 +1561,15 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 dl->AddCircleFilled(center, stickR, kGlassRigBg, 40);
+                dl->PathClear();
+                dl->PathArcTo(center, std::max(1.0f, stickR - 1.0f), -kPi * 0.78f, -kPi * 0.22f, 18);
+                dl->PathStroke(kGlassTopSheen, ImDrawFlags_None, 1.0f);
                 dl->AddCircle(
                     center,
                     stickR,
-                    active ? theme::withAlpha(theme::kAccent, 0xe8) : hovered ? kGlassBorderHi : IM_COL32(0xff, 0xff, 0xff, 0x52),
+                    active ? theme::withAlpha(theme::kAccent, 0xe0) : hovered ? kGlassBorderHi : kGlassBorder,
                     40,
-                    active ? 1.8f : 1.3f
+                    active ? 1.5f : 1.0f
                 );
                 dl->AddCircle(center, stickR * 0.56f, IM_COL32(0xff, 0xff, 0xff, 0x20), 32, 1.0f);
 
@@ -1583,13 +1637,18 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         ImVec2 const centre{pos.x + btnD * 0.5f, pos.y + btnD * 0.5f};
                         float const  r = btnD * 0.5f;
 
-                        ImU32 const fill = held   ? theme::withAlpha(theme::kAccent, 0x72)
-                                         : accent ? theme::withAlpha(theme::kAccent, 0x3c)
-                                         : hovered ? IM_COL32(0x26, 0x2c, 0x38, 0xc8)
-                                                   : kGlassRigBg;
-                        ImU32 const rim = (held || accent) ? theme::withAlpha(theme::kAccent, 0xe8) : kGlassBorderHi;
+                        ImU32 const fill = held   ? theme::withAlpha(theme::kAccent, 0x62)
+                                         : accent ? theme::withAlpha(theme::kAccent, 0x38)
+                                         : hovered ? IM_COL32(22, 27, 37, 230)
+                                                   : kGlassBg;
+                        ImU32 const rim = (held || accent) ? theme::withAlpha(theme::kAccent, 0xd8)
+                                        : hovered          ? kGlassBorderHi
+                                                           : kGlassBorder;
                         dl->AddCircleFilled(centre, r, fill, 28);
-                        dl->AddCircle(centre, r, rim, 28, held ? 1.6f : 1.2f);
+                        dl->PathClear();
+                        dl->PathArcTo(centre, std::max(1.0f, r - 1.0f), -kPi * 0.78f, -kPi * 0.22f, 14);
+                        dl->PathStroke(kGlassTopSheen, ImDrawFlags_None, 1.0f);
+                        dl->AddCircle(centre, r, rim, 28, (held || accent) ? 1.25f : 1.0f);
                         drawContent(centre, held || hovered || accent);
                         return std::pair<bool, bool>{clicked, held};
                     };
@@ -1932,7 +1991,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                 .enabled     = item.enabled,
                                 .primaryBlue = item.primaryBlue,
                                 .dangerTone  = item.dangerTone,
-                                .flat        = !item.primaryBlue && !item.dangerTone && !item.active,
+                                .flat        = !item.primaryBlue && !item.active,
                                 .pillShape   = true,
                             },
                             dp,
@@ -2190,7 +2249,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         "##dock-multitrack",
                         condenseR ? "" : multiLabel.c_str(),
                         {multiBtnW, flankBtnH},
-                        {.active = mMultiTrackOpen, .pillShape = false},
+                        {.active = mMultiTrackOpen, .flat = true, .pillShape = false},
                         dp,
                         ICON_LIST,
                         multiLabel.c_str(),
@@ -2204,7 +2263,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                             "##dock-jogwheel",
                             condenseR ? "" : jogLabel.c_str(),
                             {jogBtnW, flankBtnH},
-                            {.active = mJogWheelOpen, .accentOrange = true, .pillShape = false},
+                            {.active = mJogWheelOpen, .accentOrange = true, .flat = true, .pillShape = false},
                             dp,
                             nullptr,
                             jogLabel.c_str(),
@@ -2298,8 +2357,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         mFixedStripSnapped   = false;
                     }
 
-                    // Render strip track well + clipped clips/keyframes/ruler.
-                    drawFrostedPill(dl, stripMin, stripMax, 10.0f * dp, kTrackWellBg, IM_COL32(0xff, 0xff, 0xff, 0x1c));
+                    // Render recessed obsidian track well + clipped clips/keyframes/ruler.
+                    drawFrostedPill(dl, stripMin, stripMax, 10.0f * dp, kTrackWellBg, theme::kBorderSubtle, false);
 
                     float const rulerH    = 13.0f * dp;
                     float const overviewH = 3.0f * dp;
@@ -2375,14 +2434,28 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                 if (x1 < stripMin.x || x0 > stripMax.x) continue;
 
                                 bool const  isSel = selectedClip && selectedClip->clipId == clip.id;
-                                ImU32 const fill  = clip.exportEnabled
-                                                      ? theme::withAlpha(theme::kAccent, isSel ? 0x62 : 0x38)
-                                                      : IM_COL32(0x4b, 0x55, 0x63, 0x36);
-                                ImU32 const rim = isSel ? theme::kSelected
-                                                : clip.exportEnabled ? theme::withAlpha(theme::kAccent, 0xb8)
-                                                                     : IM_COL32(0x6b, 0x72, 0x80, 0x80);
-                                dl->AddRectFilled({x0, laneTop}, {x1, laneBot}, fill, 5.0f * dp);
-                                dl->AddRect({x0, laneTop}, {x1, laneBot}, rim, 5.0f * dp, 0, isSel ? 1.5f : 1.0f);
+                                ImU32 const baseFill =
+                                    clip.exportEnabled ? IM_COL32(0x17, 0x1c, 0x25, 0xe4) : IM_COL32(0x16, 0x1a, 0x22, 0xc0);
+                                ImU32 const fill = clip.exportEnabled
+                                                     ? theme::withAlpha(theme::kAccent, isSel ? 0x62 : 0x44)
+                                                     : IM_COL32(0x4b, 0x55, 0x63, 0x2e);
+                                ImU32 const rim  = isSel              ? theme::kSelected
+                                                 : clip.exportEnabled ? IM_COL32(255, 255, 255, 41)
+                                                                      : IM_COL32(255, 255, 255, 26);
+                                float const clipR = 5.0f * dp;
+                                dl->AddRectFilled({x0, laneTop}, {x1, laneBot}, baseFill, clipR);
+                                dl->AddRectFilled({x0, laneTop}, {x1, laneBot}, fill, clipR);
+                                if (clip.exportEnabled && (x1 - x0) > clipR + 4.0f) {
+                                    dl->PushClipRect({x0 + 1.0f, laneTop}, {x1 - 1.0f, laneTop + 2.0f}, true);
+                                    dl->AddLine(
+                                        {x0 + clipR * 0.45f, laneTop + 1.0f},
+                                        {x1 - clipR * 0.45f, laneTop + 1.0f},
+                                        IM_COL32(255, 255, 255, 34),
+                                        1.0f
+                                    );
+                                    dl->PopClipRect();
+                                }
+                                dl->AddRect({x0, laneTop}, {x1, laneBot}, rim, clipR, 0, isSel ? 1.5f : 1.0f);
 
                                 float const visLeft  = std::max(x0, stripMin.x + 4.0f * dp);
                                 float const visRight = std::min(x1, stripMax.x - 4.0f * dp);
@@ -2406,10 +2479,17 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                             dl->AddLine({mx, stripMin.y + rulerH}, {mx, laneBot}, theme::withAlpha(theme::kSuccess, 0x88), 1.2f);
                         }
 
-                        // Diamond keyframes (camera + effect tracks).
+                        // Diamond keyframes (camera + effect tracks) with subtle dark contrast halo.
                         float const dR = std::clamp(5.2f * dp, 4.0f * dp, 6.5f * dp);
                         auto drawDiamond = [&](float kx, bool selected, ImU32 baseFill) {
                             if (kx < stripMin.x - dR || kx > stripMax.x + dR) return;
+                            float const  hR = dR + 2.0f * dp;
+                            ImVec2 const haloPts[4]{
+                                {kx,      laneMidY - hR},
+                                {kx + hR, laneMidY     },
+                                {kx,      laneMidY + hR},
+                                {kx - hR, laneMidY     },
+                            };
                             ImVec2 const pts[4]{
                                 {kx,      laneMidY - dR},
                                 {kx + dR, laneMidY     },
@@ -2417,8 +2497,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                 {kx - dR, laneMidY     },
                             };
                             if (selected) {
-                                dl->AddCircleFilled({kx, laneMidY}, dR + 3.0f * dp, theme::withAlpha(theme::kSelected, 0x45), 16);
+                                dl->AddCircleFilled({kx, laneMidY}, dR + 3.5f * dp, theme::withAlpha(theme::kSelected, 0x45), 16);
                             }
+                            dl->AddConvexPolyFilled(haloPts, 4, IM_COL32(10, 12, 16, 170));
                             dl->AddConvexPolyFilled(pts, 4, selected ? theme::kSelected : baseFill);
                             dl->AddPolyline(pts, 4, theme::kKeyframeOutline, ImDrawFlags_Closed, 1.2f);
                         };
@@ -2536,8 +2617,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     if (showJogWheel) {
         float const winMinX = std::max(safeRect.x, jogAreaLeft - 4.0f * dp);
         float const winMinY = std::max(workTop, jogAreaTop - 4.0f * dp);
-        float const winMaxX = std::min(safeRect.right(), jogCenter.x + jogRadius + 6.0f * dp);
-        float const winMaxY = std::min(safeRect.bottom(), jogCenter.y + jogRadius + 6.0f * dp);
+        float const winMaxX = std::min(safeRect.right(), jogCenter.x + jogRadius + 8.0f * dp);
+        float const winMaxY = std::min(safeRect.bottom(), jogCenter.y + jogRadius + 8.0f * dp);
         float const winW    = std::max(1.0f, winMaxX - winMinX);
         float const winH    = std::max(1.0f, winMaxY - winMinY);
 
@@ -2549,7 +2630,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         float const hubD = std::clamp(44.0f * dp, 36.0f * dp, jogRadius * 0.92f);
         float const hubR = hubD * 0.5f;
 
-        // 8a. Dual-Mode Toggle Pill [Timeline | Nudge] beside wheel's left edge + close button above it.
+        // 8a. Cohesive recessed obsidian pill trough [Timeline | Nudge] beside wheel + quiet borderless [x] close pill.
         float const modeBarH = jogModeBtnH + 6.0f * dp;
         float const modeBarX = jogAreaLeft - winMinX;
         float const modeBarY = std::clamp(
@@ -2562,8 +2643,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             {winMinX + modeBarX, winMinY + modeBarY},
             {winMinX + modeBarX + jogModePillW, winMinY + modeBarY + modeBarH},
             modeBarH * 0.5f,
-            kGlassBgStrong,
-            kGlassBorder
+            IM_COL32(0x0e, 0x11, 0x17, 0xe6),
+            IM_COL32(255, 255, 255, 31),
+            false
         );
         ImGui::SetCursorPos({modeBarX + 3.0f * dp, modeBarY + 3.0f * dp});
         if (glassButton(
@@ -2586,20 +2668,29 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             mJogNudgeMode = true;
         }
 
-        // Compact close [x] pill cleanly above mode pill.
+        // Quiet circular borderless [x] close pill cleanly above mode trough.
         float const closeD = 28.0f * dp;
         if (modeBarY >= closeD + 6.0f * dp) {
             ImGui::SetCursorPos({modeBarX + jogModePillW - closeD, modeBarY - closeD - 6.0f * dp});
-            if (glassButton(
-                    "##jog-close",
-                    "",
-                    {closeD, closeD},
-                    {.pillShape = true},
-                    dp,
-                    ICON_CLOSE,
-                    "playback.refactorEditor.compactShell.close"_tr().c_str(),
-                    allowTooltips
-                )) {
+            ImVec2 const closeOrigin = ImGui::GetCursorScreenPos();
+            bool const   closeClick  = ImGui::InvisibleButton("##jog-close", {closeD, closeD});
+            bool const   closeHover  = ImGui::IsItemHovered();
+            bool const   closeHeld   = ImGui::IsItemActive();
+            ImVec2 const closeCenter{closeOrigin.x + closeD * 0.5f, closeOrigin.y + closeD * 0.5f};
+            ImU32 const  closeBg = closeHeld  ? IM_COL32(34, 40, 52, 212)
+                                 : closeHover ? IM_COL32(26, 31, 42, 196)
+                                              : IM_COL32(14, 17, 24, 148);
+            dl->AddCircleFilled(closeCenter, closeD * 0.5f, closeBg, 28);
+            widgets::drawIconAtCentre(
+                dl,
+                ICON_CLOSE,
+                closeCenter,
+                (closeHover || closeHeld) ? theme::kIconHighlight : theme::kTextSecondary
+            );
+            if (allowTooltips) {
+                widgets::itemTooltip("playback.refactorEditor.compactShell.close"_tr().c_str());
+            }
+            if (closeClick) {
                 setJogWheelOpen(false);
             }
         }
@@ -2660,74 +2751,96 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             mDraggingJogWheel = false;
         }
 
-        // 8d. Render concentric frosted Jog Wheel ring, 36 radial ticks, orange indicator arc & rotating notch.
-        dl->AddCircleFilled(jogCenter, jogRadius, kGlassBgStrong, 56);
+        // 8d. Render precision physical cinema dial: drop-shadow rings, obsidian body, bevel track & 36 graduated ticks.
+        dl->AddCircleFilled({jogCenter.x, jogCenter.y + 2.0f * dp}, jogRadius + 5.5f * dp, IM_COL32(0, 0, 0, 36), 64);
+        dl->AddCircleFilled({jogCenter.x, jogCenter.y + 1.2f * dp}, jogRadius + 3.0f * dp, IM_COL32(0, 0, 0, 64), 64);
+        dl->AddCircleFilled({jogCenter.x, jogCenter.y + 0.5f * dp}, jogRadius + 1.2f * dp, IM_COL32(0, 0, 0, 97), 64);
+
+        dl->AddCircleFilled(jogCenter, jogRadius, IM_COL32(14, 17, 24, 232), 64);
+
+        // Subtle inner concentric bevel tracks and top rim sheen.
+        dl->AddCircle(jogCenter, jogRadius - 13.5f * dp, IM_COL32(255, 255, 255, 18), 56, 1.0f);
+        dl->AddCircle(jogCenter, jogRadius * 0.62f, IM_COL32(255, 255, 255, 18), 48, 1.0f);
+        dl->PathClear();
+        dl->PathArcTo(jogCenter, std::max(1.0f, jogRadius - 1.2f), -kPi * 0.78f, -kPi * 0.22f, 22);
+        dl->PathStroke(IM_COL32(255, 255, 255, 28), ImDrawFlags_None, 1.0f);
         dl->AddCircle(
             jogCenter,
             jogRadius,
-            (mDraggingJogWheel || mJogNudgeMode) ? theme::withAlpha(kOrangeAccent, 0xd8) : kGlassBorderHi,
-            56,
-            (mDraggingJogWheel || mJogNudgeMode) ? 1.8f : 1.3f
+            (mDraggingJogWheel || mJogNudgeMode) ? theme::withAlpha(kOrangeAccent, mDraggingJogWheel ? 0xd8 : 0x90)
+                                                 : IM_COL32(255, 255, 255, 34),
+            64,
+            (mDraggingJogWheel || mJogNudgeMode) ? 1.35f : 1.0f
         );
-        dl->AddCircle(jogCenter, jogRadius * 0.58f, IM_COL32(0xff, 0xff, 0xff, 0x24), 40, 1.0f);
 
-        // 36 crisp radial tick marks around the perimeter.
+        // 36 graduated radial ticks around circumference (major every 3rd tick #94A0B6, minor #495264).
         constexpr int kTickCount = 36;
         for (int i = 0; i < kTickCount; ++i) {
             bool const  major = (i % 3) == 0;
             float const a     = mJogVisualAngle + (static_cast<float>(i) / static_cast<float>(kTickCount)) * kTwoPi;
-            float const rOut  = jogRadius - 4.0f * dp;
-            float const rIn   = jogRadius - (major ? 12.0f : 7.5f) * dp;
+            float const rOut  = jogRadius - (major ? 4.0f : 4.5f) * dp;
+            float const rIn   = jogRadius - (major ? 12.0f : 8.5f) * dp;
             dl->AddLine(
                 {jogCenter.x + std::cos(a) * rIn, jogCenter.y + std::sin(a) * rIn},
                 {jogCenter.x + std::cos(a) * rOut, jogCenter.y + std::sin(a) * rOut},
-                major ? IM_COL32(0xff, 0xff, 0xff, 0x72) : IM_COL32(0xff, 0xff, 0xff, 0x30),
-                major ? 1.5f : 1.0f
+                major ? IM_COL32(0x94, 0xa0, 0xb6, 0xeb) : IM_COL32(0x49, 0x52, 0x64, 0xdc),
+                major ? 1.4f : 1.0f
             );
         }
 
-        // Glowing orange active arc + rotating notch.
+        // Glowing orange active arc + luminous indicator pip on the dial rim.
         float const arcSpan = mDraggingJogWheel ? 0.95f : 0.55f;
+        float const rimArcR = jogRadius - 2.0f * dp;
         dl->PathClear();
-        dl->PathArcTo(jogCenter, jogRadius - 2.0f * dp, mJogVisualAngle - arcSpan * 0.5f, mJogVisualAngle + arcSpan * 0.5f, 20);
+        dl->PathArcTo(jogCenter, rimArcR, mJogVisualAngle - arcSpan * 0.5f, mJogVisualAngle + arcSpan * 0.5f, 20);
         dl->PathStroke(
-            theme::withAlpha(kOrangeAccent, (mDraggingJogWheel || mJogNudgeMode) ? 0xee : 0xa0),
+            theme::withAlpha(kOrangeAccent, mDraggingJogWheel ? 0x56 : 0x34),
             ImDrawFlags_None,
-            std::max(2.5f, 3.0f * dp)
+            std::max(4.5f, 5.5f * dp)
         );
-        float const  notchR = jogRadius * 0.77f;
-        ImVec2 const notchPos{
-            jogCenter.x + std::cos(mJogVisualAngle) * notchR,
-            jogCenter.y + std::sin(mJogVisualAngle) * notchR
+        dl->PathClear();
+        dl->PathArcTo(jogCenter, rimArcR, mJogVisualAngle - arcSpan * 0.5f, mJogVisualAngle + arcSpan * 0.5f, 20);
+        dl->PathStroke(
+            theme::withAlpha(kOrangeAccent, (mDraggingJogWheel || mJogNudgeMode) ? 0xf2 : 0xc0),
+            ImDrawFlags_None,
+            std::max(2.0f, 2.4f * dp)
+        );
+        float const  pipR = jogRadius - 2.5f * dp;
+        ImVec2 const pipPos{
+            jogCenter.x + std::cos(mJogVisualAngle) * pipR,
+            jogCenter.y + std::sin(mJogVisualAngle) * pipR
         };
-        dl->AddCircleFilled(notchPos, 6.0f * dp, theme::withAlpha(kOrangeAccent, 0x45), 16);
-        dl->AddCircleFilled(notchPos, 3.6f * dp, kOrangeAccent, 16);
+        dl->AddCircleFilled(pipPos, 6.2f * dp, theme::withAlpha(kOrangeAccent, 0x48), 16);
+        dl->AddCircleFilled(pipPos, 3.2f * dp, kOrangeAccent, 16);
+        dl->AddCircleFilled(pipPos, 1.4f * dp, IM_COL32(0xff, 0xf3, 0xe6, 0xee), 12);
 
-        // Render integrated blue center [Play/Pause] hub on top of wheel.
-        ImU32 const hubFill = (total <= 0) ? theme::withAlpha(theme::kButtonPrimary, 0x55)
+        // Dark separation moat (#0E1117 @ 90%) around central 44dp primary blue [Play/Pause] hub.
+        float const moatR = hubR + 5.0f * dp;
+        dl->AddCircleFilled(jogCenter, moatR, IM_COL32(0x0e, 0x11, 0x17, 0xe6), 40);
+        dl->AddCircle(jogCenter, moatR, IM_COL32(255, 255, 255, 22), 40, 1.0f);
+
+        ImU32 const hubFill = (total <= 0) ? theme::withAlpha(theme::kAccent, 0x55)
                             : hubHeld      ? theme::kButtonPrimaryActive
                             : hubHovered   ? theme::kButtonPrimaryHover
-                                           : theme::kButtonPrimary;
-        dl->AddCircleFilled(jogCenter, hubR + 3.5f * dp, theme::withAlpha(theme::kAccent, 0x36), 32);
-        dl->AddCircleFilled(jogCenter, hubR, hubFill, 32);
-        dl->AddCircle(jogCenter, hubR, theme::withAlpha(theme::kButtonPrimaryBorder, 0xd8), 32, 1.3f);
-        if (ctx.state.paused) {
-            float const cx    = jogCenter.x + 0.08f * hubR;
-            float const halfH = hubR * 0.42f;
-            float const halfW = hubR * 0.36f;
-            dl->AddTriangleFilled(
-                {cx - halfW, jogCenter.y - halfH},
-                {cx - halfW, jogCenter.y + halfH},
-                {cx + halfW, jogCenter.y},
-                theme::kIconHighlight
-            );
-        } else {
-            float const barW   = std::max(2.5f, hubR * 0.24f);
-            float const barH   = hubR * 0.40f;
-            float const barGap = std::max(2.0f, hubR * 0.16f);
-            dl->AddRectFilled({jogCenter.x - barGap - barW, jogCenter.y - barH}, {jogCenter.x - barGap, jogCenter.y + barH}, theme::kIconHighlight, 1.5f);
-            dl->AddRectFilled({jogCenter.x + barGap, jogCenter.y - barH}, {jogCenter.x + barGap + barW, jogCenter.y + barH}, theme::kIconHighlight, 1.5f);
+                                           : theme::kAccent;
+        if (total > 0) {
+            int const hubHaloAlpha = hubHeld ? 0x58 : hubHovered ? 0x46 : 0x36;
+            dl->AddCircleFilled(jogCenter, hubR + 3.0f * dp, theme::withAlpha(theme::kAccent, hubHaloAlpha), 36);
         }
+        dl->AddCircleFilled(jogCenter, hubR, hubFill, 36);
+        if (total > 0 && hubR > 4.0f) {
+            dl->PathClear();
+            dl->PathArcTo(jogCenter, std::max(1.0f, hubR - 1.0f), -kPi * 0.80f, -kPi * 0.20f, 16);
+            dl->PathStroke(IM_COL32(255, 255, 255, 68), ImDrawFlags_None, 1.15f);
+        }
+        dl->AddCircle(jogCenter, hubR, theme::withAlpha(theme::kButtonPrimaryBorder, 0x90), 36, 1.0f);
+        widgets::drawVectorIcon(
+            dl,
+            jogCenter,
+            hubD * 0.90f,
+            (total <= 0) ? IM_COL32(255, 255, 255, 112) : IM_COL32(255, 255, 255, 255),
+            ctx.state.paused ? widgets::VectorIcon::Play : widgets::VectorIcon::Pause
+        );
 
         // 8e. Crisp translucent delta pill right above the wheel while rotating or briefly after stepping.
         double const sinceStep = ImGui::GetTime() - mJogLastStepTimeSec;

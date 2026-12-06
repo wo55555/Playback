@@ -194,20 +194,29 @@ bool toolbarControl(ToolbarControl const& control) {
     ImU32        fill     = 0;
     ImU32        border   = 0;
     if (control.active) {
-        fill   = theme::withAlpha(theme::kAccent, held ? 0x55 : hovered ? 0x44 : 0x33);
-        border = theme::kAccent;
+        fill   = theme::withAlpha(theme::kAccent, held ? 0x3a : hovered ? 0x30 : 0x24);
+        border = theme::withAlpha(theme::kAccent, held ? 0x99 : hovered ? 0x80 : 0x66);
     } else if (control.framed) {
-        fill   = held ? theme::kInputBgActive : live ? theme::kInputBgHover : theme::kInputBg;
-        border = live ? theme::kButtonBorder : theme::kFineDivider;
+        fill   = held ? IM_COL32(0xff, 0xff, 0xff, 0x21)
+               : live ? IM_COL32(0xff, 0xff, 0xff, 0x17)
+                      : IM_COL32(0xff, 0xff, 0xff, 0x0a);
+        border = live ? theme::kBorderStrong : theme::kBorderSubtle;
     } else if (live) {
-        fill = held ? theme::kButtonActive : theme::kButtonHover;
+        fill = held ? IM_COL32(0xff, 0xff, 0xff, 0x1c) : IM_COL32(0xff, 0xff, 0xff, 0x0f);
     }
     if (fill) drawList->AddRectFilled(origin, max, fade(fill, control.enabled), rounding);
     if (border) drawList->AddRect(origin, max, fade(border, control.enabled), rounding, 0, 1.0f);
 
-    ImU32 const textColour = fade(theme::kText, control.enabled);
+    ImU32 const textColour = fade(
+        (control.active || control.framed || live) ? theme::kText : theme::kTextSecondary,
+        control.enabled
+    );
     ImU32 const iconColour = fade(
-        control.active ? theme::kIconActive : (live ? theme::kIconHighlight : theme::kIconInactive),
+        control.active ? theme::kAccentHover : (live ? theme::kText : theme::kIconInactive),
+        control.enabled
+    );
+    ImU32 const caretColour = fade(
+        control.active ? theme::kAccentHover : (live ? theme::kText : theme::kTextSecondary),
         control.enabled
     );
     float const centreY = origin.y + height * 0.5f;
@@ -220,7 +229,10 @@ bool toolbarControl(ToolbarControl const& control) {
         drawList->AddCircleFilled(
             {x + d * 0.5f, centreY},
             d * 0.5f,
-            fade(control.active ? theme::kAccent : theme::kTextDim, control.enabled)
+            fade(
+                control.active ? theme::kAccentHover : (live ? theme::kTextSecondary : theme::kTextDim),
+                control.enabled
+            )
         );
         x += d + gap;
     }
@@ -236,11 +248,15 @@ bool toolbarControl(ToolbarControl const& control) {
     }
     if (control.caret) {
         // Same stroked chevron as the shared dropdown chip.
-        float const  stroke = std::max(1.5f, height * 0.045f);
-        float const  w      = controlCaret() * 0.5f;
-        ImVec2 const c{x + w, centreY};
-        drawList->AddLine({c.x - w, c.y - w * 0.5f}, {c.x, c.y + w * 0.5f}, iconColour, stroke);
-        drawList->AddLine({c.x, c.y + w * 0.5f}, {c.x + w, c.y - w * 0.5f}, iconColour, stroke);
+        float const  stroke = std::max(1.35f, height * 0.045f);
+        float const  w      = controlCaret() * 0.45f;
+        ImVec2 const c{x + controlCaret() * 0.5f, centreY};
+        ImVec2 const chevron[3]{
+            {c.x - w, c.y - w * 0.45f},
+            {c.x,     c.y + w * 0.45f},
+            {c.x + w, c.y - w * 0.45f},
+        };
+        drawList->AddPolyline(chevron, 3, caretColour, ImDrawFlags_None, stroke);
     }
 
     widgets::itemTooltip(control.tooltip);
@@ -630,13 +646,10 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     drawList->AddRectFilled(
         origin,
         {origin.x + width, bgBottom},
-        overlayPassthrough ? theme::kBgPanel : theme::kBgHeader
+        overlayPassthrough ? theme::kSurfaceBase : theme::kSurfaceRaised
     );
-    drawList->AddLine(
-        {origin.x, overlayPassthrough ? (bgBottom - 1.0f) : (origin.y + height)},
-        {origin.x + width, overlayPassthrough ? (bgBottom - 1.0f) : (origin.y + height)},
-        theme::kBorder
-    );
+    float const bottomLineY = overlayPassthrough ? (bgBottom - 1.0f) : (origin.y + height - 1.0f);
+    drawList->AddLine({origin.x, bottomLineY}, {origin.x + width, bottomLineY}, theme::kBorderSubtle);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGui::BeginChild(
@@ -732,6 +745,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         .tooltip = autoTooltip.c_str(),
         .active  = mAutoPreview,
         .dot     = true,
+        .framed  = false,
     };
     ToolbarControl const guidesControl{
         .id      = "##viewport-guides",
@@ -739,6 +753,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         .tooltip = guidesTooltip.c_str(),
         .caret   = true,
         .active  = mGuides.any(),
+        .framed  = false,
     };
     ToolbarControl const infoControl{
         .id      = "##viewport-info",
@@ -753,6 +768,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         .icon    = ICON_KEYFRAME,
         .tooltip = cameraPathTooltip.c_str(),
         .active  = ctx.commands.isCameraPathVisible(),
+        .framed  = false,
     };
 
     // Groups: view and camera | preview toggles | frame aids, with a divider centred in each group gap.

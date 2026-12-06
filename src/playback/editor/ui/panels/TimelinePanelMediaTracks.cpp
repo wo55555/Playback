@@ -37,6 +37,42 @@ namespace {
 
 constexpr ImU32 kAudioErrorEdge          = IM_COL32(235, 110, 82, 220);
 constexpr ImU32 kAudioErrorText          = IM_COL32(255, 140, 118, 255);
+constexpr ImU32 kClipStudioBase          = IM_COL32(0x17, 0x1c, 0x25, 0xe4);
+constexpr ImU32 kClipStudioBaseDisabled  = IM_COL32(0x16, 0x1a, 0x22, 0xc0);
+constexpr ImU32 kClipTopHighlight        = IM_COL32(255, 255, 255, 34);
+constexpr ImU32 kClipTopHighlightMuted   = IM_COL32(255, 255, 255, 18);
+constexpr ImU32 kClipRimRest             = IM_COL32(255, 255, 255, 41);
+constexpr ImU32 kClipRimDisabled         = IM_COL32(255, 255, 255, 26);
+
+void drawClipTopSpecular(ImDrawList* drawList, float x0, float x1, float top, float bottom, float rounding, bool active) {
+    if (x1 - x0 <= rounding + 2.0f || bottom - top <= 4.0f) return;
+    drawList->PushClipRect({x0 + 1.0f, top}, {x1 - 1.0f, top + 2.0f}, true);
+    drawList->AddLine(
+        {x0 + rounding * 0.45f, top + 1.0f},
+        {x1 - rounding * 0.45f, top + 1.0f},
+        active ? kClipTopHighlight : kClipTopHighlightMuted,
+        1.0f
+    );
+    drawList->PopClipRect();
+}
+
+void drawDiamondContrastHalo(ImDrawList* drawList, float x, float centerY, float radius, int alpha) {
+    float const  hr = radius + 2.0f;
+    ImVec2 const top{x, centerY - hr};
+    ImVec2 const right{x + hr, centerY};
+    ImVec2 const bottom{x, centerY + hr};
+    ImVec2 const left{x - hr, centerY};
+    drawList->AddQuadFilled(top, right, bottom, left, IM_COL32(10, 12, 16, alpha));
+}
+
+void drawSquareContrastHalo(ImDrawList* drawList, float x, float centerY, float radius, int alpha) {
+    float const h = radius * 0.8f + 1.75f;
+    drawList->AddRectFilled({x - h, centerY - h}, {x + h, centerY + h}, IM_COL32(10, 12, 16, alpha), 1.5f);
+}
+
+void drawCircleContrastHalo(ImDrawList* drawList, float x, float centerY, float radius, int alpha) {
+    drawList->AddCircleFilled({x, centerY}, radius * 0.92f + 1.75f, IM_COL32(10, 12, 16, alpha));
+}
 
 using widgets::formatTick;
 
@@ -70,7 +106,7 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
         bool const mouseInRow =
             allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
         auto const    selectedAudioClip = ctx.selection.selectedAudioClip();
-        float const   rounding          = 4.0f * uiScale;
+        float const   rounding          = 5.0f * uiScale;
         float const   midY              = (blockTop + blockBot) * 0.5f;
         float const   waveHalfH         = std::max(2.0f, (blockBot - blockTop) * 0.5f - 2.0f * uiScale);
         float const   stepX             = std::max(2.0f, 2.0f * uiScale);
@@ -110,13 +146,21 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
 
             bool const clipSelected = selectedAudioClip && selectedAudioClip->trackId == audioTrack->id
                                    && selectedAudioClip->clipId == clip.id;
+            bool const clipHovered = mouseInRow && contains({x0, blockTop}, {x1, blockBot}, mouse);
             bool const isFailed   = asset && asset->state == audio::external::AudioLoadState::Failed;
             bool const isPending  = !asset || asset->state == audio::external::AudioLoadState::Pending;
             bool const isReady    = asset && asset->state == audio::external::AudioLoadState::Ready;
             bool const activeClip = trackEnabled && !trackMuted && !clip.muted;
 
-            ImU32 const baseTint  = activeClip ? kAudioAccent : theme::kTrackDisabled;
-            int const   fillAlpha = activeClip ? (clipSelected ? 0x5c : 0x42) : (clipSelected ? 0x48 : 0x2e);
+            ImU32 const baseTint = activeClip ? kAudioAccent : theme::kTrackDisabled;
+            int const   fillAlpha =
+                activeClip ? (clipSelected ? 0x56 : (clipHovered ? 0x48 : 0x3c)) : (clipSelected ? 0x3e : 0x26);
+            drawList->AddRectFilled(
+                {x0, blockTop},
+                {x1, blockBot},
+                activeClip ? kClipStudioBase : kClipStudioBaseDisabled,
+                rounding
+            );
             drawList->AddRectFilled(
                 {x0, blockTop},
                 {x1, blockBot},
@@ -128,7 +172,7 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
                 drawList->AddLine(
                     {x0 + 1.0f, midY},
                     {x1 - 1.0f, midY},
-                    theme::withAlpha(baseTint, activeClip ? 0x55 : 0x30),
+                    IM_COL32(255, 255, 255, activeClip ? 38 : 22),
                     1.0f
                 );
                 float const waveX0 = std::max(x0 + 1.0f, layout.canvasLeft);
@@ -159,10 +203,13 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
                 }
             }
 
-            ImU32 const borderCol = isFailed
-                                      ? kAudioErrorEdge
-                                      : (clipSelected ? theme::kKeyframeSelected
-                                                      : theme::withAlpha(baseTint, activeClip ? 0xc0 : 0x6c));
+            drawClipTopSpecular(drawList, x0, x1, blockTop, blockBot, rounding, activeClip);
+
+            ImU32 const borderCol = isFailed     ? kAudioErrorEdge
+                                  : clipSelected ? theme::kSelected
+                                  : clipHovered  ? theme::kAccent
+                                  : activeClip   ? kClipRimRest
+                                                 : kClipRimDisabled;
             drawList->AddRect(
                 {x0, blockTop},
                 {x1, blockBot},
@@ -234,7 +281,7 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
                 }
             }
 
-            if (mouseInRow && contains({x0, blockTop}, {x1, blockBot}, mouse)) {
+            if (clipHovered) {
                 hoveredAudioClip = &clip;
                 hoveredAudioX0   = x0;
                 hoveredAudioX1   = x1;
@@ -612,7 +659,14 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
 
             bool const  activeClip = camera.enabled && clip.exportEnabled;
             ImU32 const swatch     = activeClip ? trackColor : theme::kTrackDisabled;
-            int const   fillAlpha  = activeClip ? (clipSelected ? 0x82 : 0x64) : (clipSelected ? 0x64 : 0x46);
+            int const   fillAlpha =
+                activeClip ? (clipSelected ? 0x6c : (overClip ? 0x5c : 0x4e)) : (clipSelected ? 0x4c : 0x30);
+            drawList->AddRectFilled(
+                {drawX0, blockTop},
+                {drawX1, blockBot},
+                activeClip ? kClipStudioBase : kClipStudioBaseDisabled,
+                rounding
+            );
             drawList->AddRectFilled(
                 {drawX0, blockTop},
                 {drawX1, blockBot},
@@ -628,21 +682,18 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                     7.0f * uiScale
                 );
             }
-            if (activeClip && drawX1 - drawX0 > rounding + 4.0f) {
-                drawList->AddLine(
-                    {drawX0 + rounding * 0.5f, blockTop + 1.0f},
-                    {drawX1 - rounding * 0.5f, blockTop + 1.0f},
-                    IM_COL32(255, 255, 255, 0x1c),
-                    1.0f
-                );
-            }
+            drawClipTopSpecular(drawList, drawX0, drawX1, blockTop, blockBot, rounding, activeClip);
+            ImU32 const clipRimCol = clipSelected ? theme::kSelected
+                                   : overClip     ? theme::kAccent
+                                   : activeClip   ? kClipRimRest
+                                                  : kClipRimDisabled;
             drawList->AddRect(
                 {drawX0, blockTop},
                 {drawX1, blockBot},
-                clipSelected ? theme::kSelected : theme::withAlpha(swatch, exportOff ? 0x68 : 0xc0),
+                clipRimCol,
                 rounding,
                 0,
-                clipSelected ? 1.75f : 1.0f
+                clipSelected ? 1.5f : 1.0f
             );
 
             bool const touchSelected = ctx.tokens.isTouch() && clipSelected;
@@ -849,7 +900,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     // 3) 50% centered keyframe baseline & interpolation spans strictly clipped inside clips.
     {
         bool const  rowHoveredForKeyAdd = mouseInRow && !camera.locked && (penMode || ImGui::GetIO().KeyCtrl);
-        ImU32 const baselineColor       = IM_COL32(255, 255, 255, rowHoveredForKeyAdd ? 0x64 : 0x28);
+        ImU32 const baselineColor       = IM_COL32(255, 255, 255, rowHoveredForKeyAdd ? 84 : 38);
         for (auto const& clip : camera.clips) {
             bool const  draggingThis = mClipDragMode != 0 && mClipDragId == clip.id;
             float const x0           = std::max(
@@ -985,10 +1036,17 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 fill    = theme::withAlpha(baseColor, 0x36);
                 outline = theme::withAlpha(baseColor, 0x8c);
             }
+            int const haloAlpha = (!inActiveClip && !lit) ? 85 : 170;
             if (key.mode == Mode::Interpolated) {
-                if (hold) drawKeyframeSquare(drawList, x, keyCenterY, radius, fill, outline);
-                else drawKeyframeDiamond(drawList, x, keyCenterY, radius, fill, outline);
+                if (hold) {
+                    drawSquareContrastHalo(drawList, x, keyCenterY, radius, haloAlpha);
+                    drawKeyframeSquare(drawList, x, keyCenterY, radius, fill, outline);
+                } else {
+                    drawDiamondContrastHalo(drawList, x, keyCenterY, radius, haloAlpha);
+                    drawKeyframeDiamond(drawList, x, keyCenterY, radius, fill, outline);
+                }
             } else {
+                drawCircleContrastHalo(drawList, x, keyCenterY, radius, haloAlpha);
                 drawKeyframeCircle(
                     drawList,
                     x,
@@ -1123,6 +1181,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     // Select.
     if (penPreviewTick.has_value()) {
         float const penX = scale.xAt(static_cast<float>(*penPreviewTick));
+        drawDiamondContrastHalo(drawList, penX, keyCenterY, keyRadius, 110);
         drawKeyframeDiamond(
             drawList,
             penX,

@@ -959,17 +959,22 @@ void TimelinePanel::drawOverviewMinimap(
     int const   totalTicks  = state.totalTicks;
     auto*       drawList    = ImGui::GetWindowDrawList();
 
-    constexpr ImU32 kOverviewBg     = IM_COL32(0x12, 0x14, 0x19, 0xff);
-    constexpr ImU32 kOverviewBorder = IM_COL32(0x2d, 0x31, 0x3b, 0xff);
+    constexpr ImU32 kOverviewBg     = IM_COL32(0x0e, 0x11, 0x17, 0xff);
+    constexpr ImU32 kOverviewShadow = IM_COL32(0x00, 0x00, 0x00, 0x2e);
     drawList->AddRectFilled({layout.fullMin.x, top}, {layout.fullMax.x, bottom}, kOverviewBg);
-    drawList->AddLine({layout.fullMin.x, bottom - 1.0f}, {layout.fullMax.x, bottom - 1.0f}, kOverviewBorder);
+    drawList->AddLine({canvasLeft, top}, {canvasRight, top}, kOverviewShadow);
+    drawList->AddLine({layout.fullMin.x, bottom - 1.0f}, {layout.fullMax.x, bottom - 1.0f}, theme::kBorderSubtle);
     if (layout.toolStripRight > layout.fullMin.x) {
-        drawList->AddLine({layout.toolStripRight, top}, {layout.toolStripRight, bottom - 1.0f}, theme::kLine);
+        drawList->AddLine(
+            {layout.toolStripRight, top},
+            {layout.toolStripRight, bottom - 1.0f},
+            theme::kBorderSubtle
+        );
     }
     drawList->AddLine(
         {layout.listLeft + layout.listWidth, top},
         {layout.listLeft + layout.listWidth, bottom - 1.0f},
-        kOverviewBorder
+        theme::kBorderSubtle
     );
 
     float const centreY = (top + bottom - 1.0f) * 0.5f;
@@ -1134,13 +1139,16 @@ void TimelinePanel::drawOverviewMinimap(
     drawList->PushClipRect({canvasLeft, top}, {canvasRight, bottom - 1.0f}, true);
 
     // Enabled camera clips in the active scene.
-    float const clipInsetY  = std::clamp(std::round(height * 0.24f), 3.0f, std::max(3.0f, height * 0.35f));
-    float const clipTop     = top + clipInsetY;
-    float const clipBot     = std::max(clipTop + 2.0f, bottom - 1.0f - clipInsetY);
-    float const clipRound   = 2.0f * uiScale;
-    ImU32 const clipBarFill = theme::withAlpha(theme::kAccent, 0x61);
+    float const clipInsetY = std::clamp(std::round(height * 0.24f), 3.0f, std::max(3.0f, height * 0.35f));
+    float const clipTop    = top + clipInsetY;
+    float const clipBot    = std::max(clipTop + 2.0f, bottom - 1.0f - clipInsetY);
+    float const clipRound  = 2.0f * uiScale;
+    int         camIndex   = 0;
     for (auto const& camera : project->cameras) {
+        ImU32 const camAccent = theme::trackColor(camIndex++);
         if (!camera.enabled) continue;
+        ImU32 const clipBarFill = theme::withAlpha(camAccent, 0x5c);
+        ImU32 const clipBarRim  = theme::withAlpha(camAccent, 0x8c);
         for (auto const& clip : camera.clips) {
             if (!clip.exportEnabled) continue;
             bool const draggingThis = mClipDragMode != 0 && mClipDragId == clip.id;
@@ -1149,19 +1157,26 @@ void TimelinePanel::drawOverviewMinimap(
             if (cIn >= cOut) continue;
             float const x0 = tickToX(cIn);
             float const x1 = std::min(canvasRight, std::max(x0 + 2.0f, tickToX(cOut)));
+            drawList->AddRectFilled({x0, clipTop}, {x1, clipBot}, IM_COL32(0x16, 0x1b, 0x24, 0xd8), clipRound);
             drawList->AddRectFilled({x0, clipTop}, {x1, clipBot}, clipBarFill, clipRound);
+            if (x1 - x0 >= 5.0f * uiScale) {
+                drawList->AddRect({x0, clipTop}, {x1, clipBot}, clipBarRim, clipRound, 0, 1.0f);
+            }
         }
     }
 
     // Camera keyframe pips across the active scene.
     float const pipRadius =
         std::min(canvasW * 0.25f, std::clamp(2.0f * uiScale, 1.8f, std::max(1.8f, height * 0.22f)));
-    ImU32 const pipColor    = theme::withAlpha(theme::kSelected, 0xd9);
+    ImU32 const pipColor    = theme::withAlpha(theme::kSelected, 0xe4);
     ImU32 const pipDimColor = theme::withAlpha(theme::kSelected, 0x55);
     for (auto const& camera : project->cameras) {
         ImU32 const col = camera.enabled ? pipColor : pipDimColor;
         for (auto const& [tick, _] : camera.keysByTick) {
             float const kx = std::clamp(tickToX(tick), canvasLeft + pipRadius, canvasRight - pipRadius);
+            if (camera.enabled) {
+                drawList->AddCircleFilled({kx, centreY}, pipRadius + 0.85f, IM_COL32(10, 12, 16, 160));
+            }
             drawList->AddCircleFilled({kx, centreY}, pipRadius, col);
         }
     }
@@ -1169,14 +1184,24 @@ void TimelinePanel::drawOverviewMinimap(
     // Active zoom window highlight box with subtle side grip ticks.
     float const winTop    = top + 1.5f;
     float const winBot    = std::max(winTop + 4.0f, bottom - 2.5f);
-    float const winRound  = 2.5f * uiScale;
-    int const   fillAlpha = mDraggingOverviewWindow ? 0x4c : (overWindow ? 0x42 : 0x38);
+    float const winRound  = 3.0f * uiScale;
+    int const   fillAlpha = mDraggingOverviewWindow ? 0x42 : (overWindow ? 0x36 : 0x2a);
     drawList->AddRectFilled(
         {win.left, winTop},
         {win.right, winBot},
         theme::withAlpha(theme::kAccent, fillAlpha),
         winRound
     );
+    if (win.right - win.left > winRound + 4.0f) {
+        drawList->PushClipRect({win.left + 1.0f, winTop}, {win.right - 1.0f, winTop + 2.0f}, true);
+        drawList->AddLine(
+            {win.left + winRound * 0.5f, winTop + 1.0f},
+            {win.right - winRound * 0.5f, winTop + 1.0f},
+            IM_COL32(255, 255, 255, 28),
+            1.0f
+        );
+        drawList->PopClipRect();
+    }
     drawList->AddRect(
         {win.left, winTop},
         {win.right, winBot},
@@ -1186,10 +1211,11 @@ void TimelinePanel::drawOverviewMinimap(
         std::max(1.5f, 1.5f * uiScale)
     );
     if (win.right - win.left >= 12.0f * uiScale) {
-        float const gripInsetX = 3.0f * uiScale;
+        float const gripInsetX = 3.5f * uiScale;
         float const gripInsetY = std::min(3.5f * uiScale, (winBot - winTop) * 0.26f);
-        ImU32 const gripColor  = theme::withAlpha(theme::kIconHighlight, 0x99);
-        float const gripThick  = std::max(1.25f, 1.25f * uiScale);
+        ImU32 const gripColor =
+            theme::withAlpha(theme::kIconHighlight, (overWindow || mDraggingOverviewWindow) ? 0xcc : 0x8c);
+        float const gripThick = std::max(1.25f, 1.25f * uiScale);
         drawList->AddLine(
             {win.left + gripInsetX, winTop + gripInsetY},
             {win.left + gripInsetX, winBot - gripInsetY},
@@ -1204,19 +1230,32 @@ void TimelinePanel::drawOverviewMinimap(
         );
     }
 
-    // Mini playhead line with soft outer glow.
+    // Mini playhead line with soft outer glow and crisp top pip.
     float const playheadX = std::clamp(tickToX(drawnTick), canvasLeft + 1.0f, canvasRight - 1.0f);
     drawList->AddLine(
         {playheadX, top + 1.0f},
         {playheadX, bottom - 2.0f},
-        IM_COL32(0xff, 0x8a, 0x3d, 0x48),
-        std::max(4.0f, 4.0f * uiScale)
+        IM_COL32(0xff, 0x8a, 0x3d, 0x32),
+        std::max(5.0f, 5.0f * uiScale)
+    );
+    drawList->AddLine(
+        {playheadX, top + 1.0f},
+        {playheadX, bottom - 2.0f},
+        IM_COL32(0xff, 0x8a, 0x3d, 0x62),
+        std::max(3.0f, 3.0f * uiScale)
     );
     drawList->AddLine(
         {playheadX, top + 1.0f},
         {playheadX, bottom - 2.0f},
         IM_COL32(0xff, 0x8a, 0x3d, 0xff),
-        std::max(2.0f, 2.0f * uiScale)
+        std::max(1.75f, 1.75f * uiScale)
+    );
+    float const capHalfW = std::max(2.0f, 2.2f * uiScale);
+    drawList->AddRectFilled(
+        {playheadX - capHalfW, top + 1.0f},
+        {playheadX + capHalfW, top + 3.0f * uiScale},
+        IM_COL32(0xff, 0x8a, 0x3d, 0xff),
+        1.0f
     );
 
     drawList->PopClipRect();
@@ -1481,15 +1520,43 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
     } else {
         float const searchPadY =
             touch ? std::max(4.0f * scale, std::floor((layout.headerHeight - ImGui::GetFontSize() - 6.0f * scale) * 0.5f))
-                  : 1.5f * scale;
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {touch ? 7.0f * scale : 5.0f * scale, searchPadY});
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f * scale);
-        // The input is frame-height, not button-height; centre it on the same line as the add button.
-        ImGui::SetCursorPos({padX, std::max(0.0f, (layout.headerHeight - ImGui::GetFrameHeight()) * 0.5f)});
+                  : 2.0f * scale;
+        float const pillH     = std::min(layout.headerHeight - 3.0f * scale, ImGui::GetFontSize() + searchPadY * 2.0f);
+        float const pillY     = std::max(0.0f, (layout.headerHeight - pillH) * 0.5f);
+        float const pillW     = std::max(32.0f, listW - padX * 2.0f - btnSize - gap);
+        float const pillRound = 6.0f * scale;
+        float const iconSz    = std::round(metrics::font() * 0.84f);
+        float const iconPadL  = 7.0f * scale;
+        float const iconGap   = 4.0f * scale;
+        bool const  showIcon  = pillW >= iconPadL + iconSz + iconGap + 24.0f * scale;
+        float const inputOffX = showIcon ? (iconPadL + iconSz + iconGap) : (6.0f * scale);
+        float const inputW    = std::max(16.0f, pillW - inputOffX - 4.0f * scale);
+
+        ImVec2 const winPos = ImGui::GetWindowPos();
+        ImVec2 const pillMin{winPos.x + padX, winPos.y + pillY};
+        ImVec2 const pillMax{pillMin.x + pillW, pillMin.y + pillH};
+
+        // Recessed obsidian search pill background beneath the borderless input field.
+        ctrlDrawList->AddRectFilled(pillMin, pillMax, IM_COL32(0x0f, 0x12, 0x17, 0xff), pillRound);
+
+        if (showIcon && allowInput && ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)
+            && contains(pillMin, {pillMin.x + inputOffX, pillMax.y}, ImGui::GetMousePos())) {
+            ImGui::SetKeyboardFocusHere();
+        }
+
+        float const framePadY = std::max(0.0f, (pillH - ImGui::GetFontSize()) * 0.5f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {2.0f * scale, framePadY});
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, pillRound);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled, theme::kTextDim);
+
+        ImGui::SetCursorPos({padX + inputOffX, pillY});
         char search[128]{};
         std::snprintf(search, sizeof(search), "%s", mTrackSearch.c_str());
-        float const searchW = std::max(32.0f, ImGui::GetContentRegionAvail().x - btnSize - gap - padX);
-        ImGui::SetNextItemWidth(searchW);
+        ImGui::SetNextItemWidth(inputW);
         if (ImGui::InputTextWithHint(
                 "##timeline-search",
                 "playback.refactorEditor.timeline.searchTracks"_tr().c_str(),
@@ -1498,9 +1565,28 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
             )) {
             mTrackSearch = search;
         }
-        ImGui::PopStyleVar(2);
-        ImGui::SameLine(0.0f, gap);
-        ImGui::SetCursorPosY(btnY);
+        bool const searchFocused = ImGui::IsItemActive();
+        bool const searchHovered =
+            allowInput && (ImGui::IsItemHovered() || contains(pillMin, pillMax, ImGui::GetMousePos()));
+        ImGui::PopStyleColor(4);
+        ImGui::PopStyleVar(3);
+
+        ImU32 const pillBorderCol =
+            searchFocused ? theme::kAccent : (searchHovered ? theme::kBorderStrong : theme::kBorderSubtle);
+        ctrlDrawList->AddRect(pillMin, pillMax, pillBorderCol, pillRound, 0, 1.0f);
+        if (showIcon) {
+            ImU32 const iconCol =
+                searchFocused ? theme::kAccent : (searchHovered ? theme::kTextSecondary : theme::kTextDim);
+            drawCompactIconAtCentre(
+                ctrlDrawList,
+                ICON_SEARCH,
+                {pillMin.x + iconPadL + iconSz * 0.5f, (pillMin.y + pillMax.y) * 0.5f},
+                iconSz,
+                iconCol
+            );
+        }
+
+        ImGui::SetCursorPos({padX + pillW + gap, btnY});
         {
             ImVec2 const addOrigin = ImGui::GetCursorScreenPos();
             if (ImGui::InvisibleButton("timeline-add", {btnSize, btnSize}) && allowInput) {
@@ -1514,8 +1600,8 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
                 ctrlDrawList->AddRectFilled(
                     addOrigin,
                     {addOrigin.x + btnSize, addOrigin.y + btnSize},
-                    held ? theme::kButtonActive : theme::kButtonHover,
-                    3.0f * scale
+                    held ? theme::kButtonSubtleActive : theme::kButtonSubtleHover,
+                    6.0f * scale
                 );
             }
             drawCompactIconAtCentre(
@@ -1523,7 +1609,7 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
                 ICON_ADD,
                 {addOrigin.x + btnSize * 0.5f, addOrigin.y + btnSize * 0.5f},
                 std::round(metrics::font() * 0.92f),
-                hovered ? theme::kIconHighlight : theme::kIconInactive
+                (hovered || held) ? theme::kIconHighlight : theme::kIconInactive
             );
             widgets::itemTooltip("playback.refactorEditor.timeline.addTrack"_tr().c_str());
         }

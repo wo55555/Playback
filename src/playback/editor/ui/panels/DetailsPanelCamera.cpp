@@ -112,53 +112,40 @@ std::string keyframeShortModeLabel(state::editing::model::CameraKeyframe const& 
 
 template <typename OnSelectFn>
 void drawLensModeChips(char const* idPrefix, std::optional<int> activeMode, bool mixed, OnSelectFn&& onSelect) {
-    float const scale  = metrics::scale();
-    float const gap    = 4.0f * scale;
-    float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    float const chipW  = (availW - gap * 2.0f) / 3.0f;
-    ImGui::PushID(idPrefix);
-    for (int index = 0; index < 3; ++index) {
-        if (index > 0) ImGui::SameLine(0.0f, gap);
-        auto const        value  = static_cast<state::editing::model::CameraKeyframeMode>(index);
-        bool const        active = !mixed && activeMode && *activeMode == index;
-        float const       width  = index == 2 ? -1.0f : std::floor(chipW);
-        std::string const label  = lensModeChipLabel(value) + "##mode-" + std::to_string(index);
-        if (property::choiceChip(label.c_str(), active, width)) {
-            onSelect(index);
-        }
-        widgets::itemTooltip(keyframeModeName(value).c_str());
+    std::array<std::string, 3> const labelStrings{
+        lensModeChipLabel(state::editing::model::CameraKeyframeMode::Interpolated),
+        lensModeChipLabel(state::editing::model::CameraKeyframeMode::FirstPerson),
+        lensModeChipLabel(state::editing::model::CameraKeyframeMode::ThirdPerson),
+    };
+    std::array<char const*, 3> const labels{
+        labelStrings[0].c_str(),
+        labelStrings[1].c_str(),
+        labelStrings[2].c_str(),
+    };
+    int const activeIndex = (!mixed && activeMode) ? *activeMode : -1;
+    int const picked      = property::segmentedControl(idPrefix, labels.data(), 3, activeIndex);
+    if (picked >= 0) {
+        onSelect(picked);
     }
-    ImGui::PopID();
 }
 
 template <typename OnSelectFn>
 void drawThirdPersonStyleChips(char const* idPrefix, std::optional<bool> isCustom, bool mixed, OnSelectFn&& onSelect) {
-    float const scale  = metrics::scale();
-    float const gap    = 4.0f * scale;
-    float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    float const halfW  = (availW - gap) * 0.5f;
     ImGui::TextDisabled("%s", "playback.refactorEditor.details.thirdPersonStyle"_tr().c_str());
     if (mixed) {
         ImGui::SameLine();
         ImGui::TextDisabled("%s", "playback.refactorEditor.details.mixed"_tr().c_str());
     }
-    ImGui::PushID(idPrefix);
-    if (property::choiceChip(
-            ("playback.refactorEditor.details.thirdPersonVanilla"_tr() + "##3p-vanilla").c_str(),
-            !mixed && isCustom && !*isCustom,
-            std::floor(halfW)
-        )) {
+    std::string const                vanillaLabel = "playback.refactorEditor.details.thirdPersonVanilla"_tr();
+    std::string const                customLabel  = "playback.refactorEditor.details.thirdPersonCustomOrbit"_tr();
+    std::array<char const*, 2> const labels{vanillaLabel.c_str(), customLabel.c_str()};
+    int const                        activeIndex = (!mixed && isCustom) ? (*isCustom ? 1 : 0) : -1;
+    int const                        picked      = property::segmentedControl(idPrefix, labels.data(), 2, activeIndex);
+    if (picked == 0) {
         onSelect(false);
-    }
-    ImGui::SameLine(0.0f, gap);
-    if (property::choiceChip(
-            ("playback.refactorEditor.details.thirdPersonCustomOrbit"_tr() + "##3p-custom").c_str(),
-            !mixed && isCustom && *isCustom,
-            -1.0f
-        )) {
+    } else if (picked == 1) {
         onSelect(true);
     }
-    ImGui::PopID();
 }
 
 bool drawTargetDropdownButton(char const* id, char const* label, char const* icon) {
@@ -284,47 +271,41 @@ float keyframeLabelWidth() {
     });
 }
 
-bool vectorInput(
-    char const* id,
-    float (&values)[3],
-    std::array<char const*, 3> const& labels,
-    std::array<ImVec4, 3> const*      colors,
-    char const*                       format,
-    std::array<bool, 3> const*        disabledAxes = nullptr
-) {
-    bool        edited = false;
-    float const scale  = metrics::scale();
-    ImGui::PushID(id);
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {2.5f * scale, 1.0f * scale});
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {3.0f * scale, 2.0f * scale});
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {3.0f * scale, 3.5f * scale});
-    if (ImGui::BeginTable("##axes", 3, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) {
-        ImGui::TableNextRow();
-        for (int axis = 0; axis < 3; ++axis) {
-            ImGui::TableNextColumn();
-            bool const axisDisabled = disabledAxes && (*disabledAxes)[axis];
-            if (axisDisabled) ImGui::BeginDisabled(true);
-            if (colors) ImGui::TextColored((*colors)[axis], "%s", labels[axis]);
-            else ImGui::TextDisabled("%s", labels[axis]);
-            if (axisDisabled) ImGui::EndDisabled();
-        }
-        ImGui::TableNextRow();
-        for (int axis = 0; axis < 3; ++axis) {
-            ImGui::TableNextColumn();
-            ImGui::SetNextItemWidth(-1.0f);
-            ImGui::PushID(axis);
-            bool const axisDisabled = disabledAxes && (*disabledAxes)[axis];
-            if (axisDisabled) ImGui::BeginDisabled(true);
-            ImGui::InputFloat("##value", &values[axis], 0.0f, 0.0f, format);
-            edited |= !axisDisabled && ImGui::IsItemDeactivatedAfterEdit();
-            if (axisDisabled) ImGui::EndDisabled();
-            ImGui::PopID();
-        }
-        ImGui::EndTable();
+template <int N>
+struct VecDraft {
+    std::string          cameraId;
+    int                  tick{-1};
+    bool                 active{false};
+    std::array<float, N> values{};
+
+    [[nodiscard]] bool matches(std::string const& camId, int t) const noexcept {
+        return active && tick == t && cameraId == camId;
     }
-    ImGui::PopStyleVar(3);
-    ImGui::PopID();
-    return edited;
+
+    void set(std::string const& camId, int t, float const (&src)[N]) {
+        cameraId = camId;
+        tick     = t;
+        active   = true;
+        for (int i = 0; i < N; ++i) values[i] = src[i];
+    }
+
+    void clear() noexcept {
+        active = false;
+        cameraId.clear();
+        tick = -1;
+    }
+};
+
+VecDraft<3> sPositionDraft;
+VecDraft<2> sRotationDraft;
+VecDraft<3> sThirdPersonOffsetDraft;
+VecDraft<2> sThirdPersonRotationDraft;
+
+void clearTransformDrafts() noexcept {
+    sPositionDraft.clear();
+    sRotationDraft.clear();
+    sThirdPersonOffsetDraft.clear();
+    sThirdPersonRotationDraft.clear();
 }
 
 void drawMixedCutsFooter(
@@ -1440,6 +1421,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
         mLookAtOffsetDragging = false;
         mLookAtOffsetDragCameraId.clear();
         mLookAtOffsetDragTick = -1;
+        clearTransformDrafts();
     };
 
     auto const* selected = selection.getAs<state::editing::model::SelectedKeyframe>();
@@ -1528,19 +1510,22 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
         }
     }
 
-    int                         tick       = originalTick;
-    float const                 scale      = metrics::scale();
-    float const                 labelWidth = keyframeLabelWidth();
-    static constexpr std::array axisLabels{"X", "Y", "Z"};
-    static std::array const     axisColors{
-        ImGui::ColorConvertU32ToFloat4(theme::kAxisX),
-        ImGui::ColorConvertU32ToFloat4(theme::kAxisY),
-        ImGui::ColorConvertU32ToFloat4(theme::kAxisZ),
-    };
-    auto const       yawLabel   = "playback.refactorEditor.details.yaw"_tr();
-    auto const       pitchLabel = "playback.refactorEditor.details.pitch"_tr();
-    auto const       rollLabel  = "playback.refactorEditor.details.roll"_tr();
-    std::array const yawPitchLabels{yawLabel.c_str(), pitchLabel.c_str()};
+    int         tick       = originalTick;
+    float const scale      = metrics::scale();
+    float const labelWidth = keyframeLabelWidth();
+    auto const  yawLabel   = "playback.refactorEditor.details.yaw"_tr();
+    auto const  pitchLabel = "playback.refactorEditor.details.pitch"_tr();
+    auto const  rollLabel  = "playback.refactorEditor.details.roll"_tr();
+    if (camera->locked || !isFree) {
+        sPositionDraft.clear();
+        sRotationDraft.clear();
+    } else if (key->second.lookAtEnabled) {
+        sRotationDraft.clear();
+    }
+    if (camera->locked || !isCustomThird) {
+        sThirdPersonOffsetDraft.clear();
+        sThirdPersonRotationDraft.clear();
+    }
 
     if (property::beginCard(
             "##card-kf-timing-lens",
@@ -1647,29 +1632,74 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
             ImGui::BeginDisabled(camera->locked);
 
             float position[3] = {key->second.position.x, key->second.position.y, key->second.position.z};
-            ImGui::TextDisabled("%s", "playback.refactorEditor.details.position"_tr().c_str());
-            if (vectorInput("position", position, axisLabels, &axisColors, "%.3f")
-                && std::ranges::all_of(position, [](float value) { return std::isfinite(value); })) {
-                EditorAction action{EditorActionType::SetKeyframePosition};
-                action.id       = camera->id;
-                action.tick     = originalTick;
-                action.position = {position[0], position[1], position[2]};
-                submit(std::move(action));
+            if (sPositionDraft.matches(camera->id, originalTick)) {
+                position[0] = sPositionDraft.values[0];
+                position[1] = sPositionDraft.values[1];
+                position[2] = sPositionDraft.values[2];
+            }
+            bool       posEnded   = false;
+            bool const posChanged = property::vec3InputRow(
+                "position",
+                "playback.refactorEditor.details.position"_tr().c_str(),
+                position,
+                0.05f,
+                0.0f,
+                0.0f,
+                "%.3f",
+                &posEnded
+            );
+            if (posChanged && !posEnded && std::ranges::all_of(position, [](float value) { return std::isfinite(value); })) {
+                sPositionDraft.set(camera->id, originalTick, position);
+            }
+            if (posEnded) {
+                sPositionDraft.clear();
+                if (std::ranges::all_of(position, [](float value) { return std::isfinite(value); })) {
+                    EditorAction action{EditorActionType::SetKeyframePosition};
+                    action.id       = camera->id;
+                    action.tick     = originalTick;
+                    action.position = {position[0], position[1], position[2]};
+                    submit(std::move(action));
+                }
+            } else if (!posChanged && !ImGui::IsAnyItemActive() && sPositionDraft.matches(camera->id, originalTick)) {
+                sPositionDraft.clear();
             }
 
             float yawPitch[2] = {key->second.yaw, key->second.pitch};
-            ImGui::Dummy({0.0f, 2.0f * scale});
-            ImGui::TextDisabled("%s", "playback.refactorEditor.details.rotation"_tr().c_str());
-            ImGui::BeginDisabled(key->second.lookAtEnabled);
-            if (vectorInput2("rotation-yp", yawPitch, yawPitchLabels, "%.2f")
-                && std::ranges::all_of(yawPitch, [](float value) { return std::isfinite(value); })) {
-                EditorAction action{EditorActionType::SetKeyframeRotation};
-                action.id       = camera->id;
-                action.tick     = originalTick;
-                action.position = {yawPitch[0], yawPitch[1], key->second.roll};
-                submit(std::move(action));
+            if (sRotationDraft.matches(camera->id, originalTick)) {
+                yawPitch[0] = sRotationDraft.values[0];
+                yawPitch[1] = sRotationDraft.values[1];
             }
+            ImGui::Dummy({0.0f, 2.0f * scale});
+            ImGui::BeginDisabled(key->second.lookAtEnabled);
+            bool       rotEnded   = false;
+            bool const rotChanged = property::vec2InputRow(
+                "rotation-yp",
+                "playback.refactorEditor.details.rotation"_tr().c_str(),
+                yawLabel.c_str(),
+                pitchLabel.c_str(),
+                yawPitch,
+                0.1f,
+                0.0f,
+                0.0f,
+                "%.2f",
+                &rotEnded
+            );
             ImGui::EndDisabled();
+            if (rotChanged && !rotEnded && std::ranges::all_of(yawPitch, [](float value) { return std::isfinite(value); })) {
+                sRotationDraft.set(camera->id, originalTick, yawPitch);
+            }
+            if (rotEnded) {
+                sRotationDraft.clear();
+                if (std::ranges::all_of(yawPitch, [](float value) { return std::isfinite(value); })) {
+                    EditorAction action{EditorActionType::SetKeyframeRotation};
+                    action.id       = camera->id;
+                    action.tick     = originalTick;
+                    action.position = {yawPitch[0], yawPitch[1], key->second.roll};
+                    submit(std::move(action));
+                }
+            } else if (!rotChanged && !ImGui::IsAnyItemActive() && sRotationDraft.matches(camera->id, originalTick)) {
+                sRotationDraft.clear();
+            }
 
             ImGui::Dummy({0.0f, 2.0f * scale});
             float roll      = key->second.roll;
@@ -1718,6 +1748,9 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
             }
             ImGui::EndDisabled();
             property::endCard();
+        } else {
+            sPositionDraft.clear();
+            sRotationDraft.clear();
         }
 
         bool                  lookAtEnabled = key->second.lookAtEnabled;
@@ -1880,23 +1913,72 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 key->second.thirdPersonOffset.y,
                 key->second.thirdPersonOffset.z,
             };
-            ImGui::TextDisabled("%s", "playback.refactorEditor.details.thirdPersonOffset"_tr().c_str());
-            if (vectorInput("3p-offset", offset, axisLabels, &axisColors, "%.3f")
+            if (sThirdPersonOffsetDraft.matches(camera->id, originalTick)) {
+                offset[0] = sThirdPersonOffsetDraft.values[0];
+                offset[1] = sThirdPersonOffsetDraft.values[1];
+                offset[2] = sThirdPersonOffsetDraft.values[2];
+            }
+            bool       offset3pEnded   = false;
+            bool const offset3pChanged = property::vec3InputRow(
+                "3p-offset",
+                "playback.refactorEditor.details.thirdPersonOffset"_tr().c_str(),
+                offset,
+                0.05f,
+                0.0f,
+                0.0f,
+                "%.3f",
+                &offset3pEnded
+            );
+            if (offset3pChanged && !offset3pEnded
                 && std::ranges::all_of(offset, [](float value) { return std::isfinite(value); })) {
-                auto updated              = key->second;
-                updated.thirdPersonOffset = {offset[0], offset[1], offset[2]};
-                submitThirdPerson(std::move(updated));
+                sThirdPersonOffsetDraft.set(camera->id, originalTick, offset);
+            }
+            if (offset3pEnded) {
+                sThirdPersonOffsetDraft.clear();
+                if (std::ranges::all_of(offset, [](float value) { return std::isfinite(value); })) {
+                    auto updated              = key->second;
+                    updated.thirdPersonOffset = {offset[0], offset[1], offset[2]};
+                    submitThirdPerson(std::move(updated));
+                }
+            } else if (!offset3pChanged && !ImGui::IsAnyItemActive()
+                       && sThirdPersonOffsetDraft.matches(camera->id, originalTick)) {
+                sThirdPersonOffsetDraft.clear();
             }
 
             ImGui::Dummy({0.0f, 2.0f * scale});
             float yawPitch3p[2] = {key->second.thirdPersonYaw, key->second.thirdPersonPitch};
-            ImGui::TextDisabled("%s", "playback.refactorEditor.details.rotation"_tr().c_str());
-            if (vectorInput2("3p-rotation-yp", yawPitch3p, yawPitchLabels, "%.2f")
+            if (sThirdPersonRotationDraft.matches(camera->id, originalTick)) {
+                yawPitch3p[0] = sThirdPersonRotationDraft.values[0];
+                yawPitch3p[1] = sThirdPersonRotationDraft.values[1];
+            }
+            bool       rot3pEnded   = false;
+            bool const rot3pChanged = property::vec2InputRow(
+                "3p-rotation-yp",
+                "playback.refactorEditor.details.rotation"_tr().c_str(),
+                yawLabel.c_str(),
+                pitchLabel.c_str(),
+                yawPitch3p,
+                0.1f,
+                0.0f,
+                0.0f,
+                "%.2f",
+                &rot3pEnded
+            );
+            if (rot3pChanged && !rot3pEnded
                 && std::ranges::all_of(yawPitch3p, [](float value) { return std::isfinite(value); })) {
-                auto updated             = key->second;
-                updated.thirdPersonYaw   = yawPitch3p[0];
-                updated.thirdPersonPitch = yawPitch3p[1];
-                submitThirdPerson(std::move(updated));
+                sThirdPersonRotationDraft.set(camera->id, originalTick, yawPitch3p);
+            }
+            if (rot3pEnded) {
+                sThirdPersonRotationDraft.clear();
+                if (std::ranges::all_of(yawPitch3p, [](float value) { return std::isfinite(value); })) {
+                    auto updated             = key->second;
+                    updated.thirdPersonYaw   = yawPitch3p[0];
+                    updated.thirdPersonPitch = yawPitch3p[1];
+                    submitThirdPerson(std::move(updated));
+                }
+            } else if (!rot3pChanged && !ImGui::IsAnyItemActive()
+                       && sThirdPersonRotationDraft.matches(camera->id, originalTick)) {
+                sThirdPersonRotationDraft.clear();
             }
 
             ImGui::Dummy({0.0f, 2.0f * scale});
@@ -1942,6 +2024,9 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
             }
             ImGui::EndDisabled();
             property::endCard();
+        } else {
+            sThirdPersonOffsetDraft.clear();
+            sThirdPersonRotationDraft.clear();
         }
     }
 
