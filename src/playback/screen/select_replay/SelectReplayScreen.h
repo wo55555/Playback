@@ -76,6 +76,7 @@ private:
         float                                      width,
         float                                      rowHeight,
         core::ui::ListLayoutSolution const&        solution,
+        core::ui::DisplayMetrics const&            dm,
         core::ui::UiTokens const&                  tokens,
         bool                                       overlayActive
     );
@@ -99,7 +100,8 @@ private:
         playback::state::ReplayBrowserEntry const& replay,
         ImVec2                                     size,
         float                                      rounding,
-        ImDrawFlags                                roundFlags = ImDrawFlags_RoundCornersAll
+        ImDrawFlags                                roundFlags = ImDrawFlags_RoundCornersAll,
+        float                                      dp         = 1.0f
     );
     void drawDeleteDialog();
     void drawRenameDialog();
