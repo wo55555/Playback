@@ -575,3 +575,36 @@ target("editor-unit-tests")
         local _, active_target = resolve_active_target(io, os, path, json, config)
         apply_matrix_defines(target, active_target)
     end)
+
+if is_plat("windows") then
+target("ui-preview")
+    set_default(false)
+    set_kind("binary")
+    set_rundir("$(projectdir)")
+    apply_common_target_flags()
+    add_deps("playback_core")
+    add_packages("imgui", "stb")
+    add_includedirs("include", "src")
+    add_syslinks("d3d11", "dxgi", "user32", "gdi32")
+    add_files(
+        "src/playback/editor/ui/**.cpp",
+        "src/playback/screen/select_replay/SelectReplayScreen.cpp",
+        "src/playback/editor/graphics/ReplayUILayout.cpp",
+        "src/playback/state/EditorLayoutStore.cpp",
+        "src/playback/exporting/ExportPlanCompiler.cpp",
+        "src/playback/exporting/TransparentBackground.cpp",
+        "src/playback/utils/ShellUtils.cpp",
+        "src/playback/platform/common/StbImageCodec.cpp",
+        "tools/ui_preview/UiPreviewStubs.cpp",
+        "tools/ui_preview/main.cpp"
+    )
+    remove_files("src/playback/editor/ui/panels/StatusBarText.cpp")
+    on_load(function (target)
+        import("core.base.json")
+        import("core.project.config")
+        local _, active_target = resolve_active_target(io, os, path, json, config)
+        apply_matrix_defines(target, active_target)
+        local repo_root = os.projectdir():gsub("\\", "/")
+        target:add("defines", 'PLAYBACK_UI_PREVIEW_REPO_ROOT="' .. repo_root .. '"')
+    end)
+end
