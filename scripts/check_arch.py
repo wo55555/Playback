@@ -719,6 +719,33 @@ def check_no_platform_macros_in_shared() -> list[str]:
     return errors
 
 
+FORBIDDEN_LEGACY_UI_TOKENS = re.compile(
+    r'\b(UiTokens|buildUiTokens|currentUiTokens|setCurrentUiTokens|activeTokens|setActiveTokens|DesignTokens)\b'
+)
+
+
+def check_no_legacy_ui_tokens() -> list[str]:
+    errors: list[str] = []
+    scan_dirs = ("src/playback", "tests", "tools/ui_preview")
+    for rel_dir in scan_dirs:
+        base = ROOT / rel_dir
+        if not base.exists():
+            continue
+        for file_path in sorted(base.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(cleaned.splitlines(), 1):
+                match = FORBIDDEN_LEGACY_UI_TOKENS.search(line)
+                if match:
+                    errors.append(
+                        f"[legacy-ui-tokens] {rel}:{lineno}: banned legacy UI token '{match.group(1)}': "
+                        f"{line.strip()}"
+                    )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
@@ -737,6 +764,7 @@ def main() -> int:
     errors.extend(check_platform_isolation())
     errors.extend(check_windows_only_files())
     errors.extend(check_no_platform_macros_in_shared())
+    errors.extend(check_no_legacy_ui_tokens())
     errors.extend(check_android_cmake_sync())
     errors.extend(check_matrix_and_tooth())
     errors.extend(check_static_symbols())

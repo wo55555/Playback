@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/CompositionGuides.h"
@@ -131,6 +132,7 @@ struct PanelContext {
     std::optional<graphics::RenderCameraProjection> cameraProjection;
     core::ui::DisplayMetrics                        displayMetrics{};
     core::ui::UiMetrics                             uiMetrics{};
+    core::ui::EditorLayoutSolution                  layoutSolution{};
     core::ui::GestureOutput                         gesture{};
 
     void submitAction(playback::state::EditorAction action) const {

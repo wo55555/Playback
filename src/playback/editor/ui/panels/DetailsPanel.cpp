@@ -977,7 +977,7 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
                     }
                 }
                 std::string const activeProfileLabel =
-                    (ctx.displayMetrics.resolveProfile() == core::ui::LayoutProfile::CompactTouch)
+                    (ctx.layoutSolution.layoutClass == core::ui::LayoutClass::Compact)
                         ? "playback.settings.ui.layoutPreference.compactTouch"_tr()
                         : "playback.settings.ui.layoutPreference.desktop"_tr();
                 std::string const activeInputLabel = [&] {
@@ -1001,7 +1001,7 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
         bool cameraPath = ctx.commands.isCameraPathVisible();
         if (ImGui::Checkbox(("playback.refactorEditor.menu.cameraPath"_tr() + "##set-path").c_str(), &cameraPath))
             ctx.commands.toggleCameraPath();
-        if (ctx.uiMetrics.isTouch() || ctx.displayMetrics.resolveProfile() == core::ui::LayoutProfile::CompactTouch) {
+        if (ctx.uiMetrics.isTouch() || ctx.layoutSolution.layoutClass == core::ui::LayoutClass::Compact) {
             bool showTouchJoystick = ctx.commands.isTouchVirtualJoystickEnabled();
             if (ImGui::Checkbox(
                     ("playback.refactorEditor.inspector.touchVirtualJoystick"_tr() + "##set-touch-joystick").c_str(),

@@ -1,6 +1,7 @@
 #include "RenderMode.h"
 
 #include "playback/core/i18n/I18n.h"
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/ReplayEditor.h"
 #include "playback/editor/ui/components/Widgets.h"
@@ -110,11 +111,19 @@ void RenderMode::draw(PanelContext const& ctx) {
     float const  uiScale = metrics::scale();
     auto const&  style   = ImGui::GetStyle();
     ImVec2 const padding{24.0f * uiScale, 22.0f * uiScale};
-    float const  modalWidth = std::max(1.0f, std::min(480.0f * uiScale, displaySize.x - 24.0f));
-    ImGui::SetNextWindowPos({displaySize.x * 0.5f, displaySize.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
+    core::ui::RectF safeRect = core::ui::computeSafeRect(ctx.displayMetrics);
+    if (safeRect.empty()) {
+        safeRect = {0.0f, 0.0f, displaySize.x, displaySize.y};
+    }
+    float const modalWidth = std::max(1.0f, std::min(480.0f * uiScale, safeRect.w - 24.0f));
+    ImGui::SetNextWindowPos(
+        {safeRect.x + safeRect.w * 0.5f, safeRect.y + safeRect.h * 0.5f},
+        ImGuiCond_Always,
+        {0.5f, 0.5f}
+    );
     // Height fits the rows; every row is laid out in every state, so the height never changes.
     ImGui::SetNextWindowSize({modalWidth, 0.0f}, ImGuiCond_Always);
-    ImGui::SetNextWindowSizeConstraints({modalWidth, 0.0f}, {modalWidth, std::max(1.0f, displaySize.y - 24.0f)});
+    ImGui::SetNextWindowSizeConstraints({modalWidth, 0.0f}, {modalWidth, std::max(1.0f, safeRect.h - 24.0f)});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f * uiScale);
     ImGui::SetNextWindowBgAlpha(0.84f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, padding);

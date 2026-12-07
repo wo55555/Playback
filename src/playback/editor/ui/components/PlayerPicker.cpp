@@ -1,10 +1,12 @@
 ﻿#include "PlayerPicker.h"
 
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/ui/component/SearchBar.h"
+#include "playback/ui/foundation/Context.h"
 
 #include "imgui.h"
 #include <imgui_internal.h>
@@ -595,12 +597,16 @@ bool drawPlayerPicker(
     result           = {};
     ImGuiID const id = ImGui::GetID(popupId);
 
-    // Wide enough for the longest name, never narrower than the trigger, capped to a third of the screen.
-    float const font     = metrics::font();
-    float const viewport = ImGui::GetMainViewport()->WorkSize.x;
-    float const padding  = ImGui::GetStyle().WindowPadding.x * 2.0f + 20.0f * metrics::scale();
-    float const ceiling  = std::max(font * 22.0f, viewport * 0.34f);
-    float const width    = std::clamp(
+    core::ui::RectF safeRect = core::ui::computeSafeRect(playback::ui::ctx().displayMetrics);
+    if (safeRect.empty()) {
+        ImGuiViewport const* vp = ImGui::GetMainViewport();
+        safeRect                = {vp->WorkPos.x, vp->WorkPos.y, vp->WorkSize.x, vp->WorkSize.y};
+    }
+    // Wide enough for the longest name, never narrower than the trigger, capped to a third of the safe area.
+    float const font    = metrics::font();
+    float const padding = ImGui::GetStyle().WindowPadding.x * 2.0f + 20.0f * metrics::scale();
+    float const ceiling = std::max(font * 22.0f, safeRect.w * 0.34f);
+    float const width   = std::clamp(
         std::max(widgets::anchoredPopupTriggerWidth(popupId), preferredContentWidth(players, entities) + padding),
         font * 22.0f,
         ceiling
@@ -608,6 +614,14 @@ bool drawPlayerPicker(
     if (!widgets::beginAnchoredPopup(popupId, width)) {
         pickerUi().erase(id);
         return false;
+    }
+
+    ImVec2 const winPos   = ImGui::GetWindowPos();
+    ImVec2 const winSize  = ImGui::GetWindowSize();
+    float const  clampedX = std::clamp(winPos.x, safeRect.x, std::max(safeRect.x, safeRect.right() - winSize.x));
+    float const  clampedY = std::clamp(winPos.y, safeRect.y, std::max(safeRect.y, safeRect.bottom() - winSize.y));
+    if (clampedX != winPos.x || clampedY != winPos.y) {
+        ImGui::SetWindowPos({clampedX, clampedY});
     }
 
     ListOptions options;

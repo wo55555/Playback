@@ -1,39 +1,18 @@
 #include "MessageDialog.h"
 
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
+#include "playback/ui/component/Button.h"
+#include "playback/ui/foundation/Context.h"
 
 #include <algorithm>
 #include <cfloat>
-#include <string>
 #include <vector>
 
 namespace playback::editor::ui {
 
 namespace {
-
-constexpr ImU32 kDialogBg      = IM_COL32(0x20, 0x21, 0x24, 0xff);
-constexpr ImU32 kDialogBorder  = IM_COL32(0x4c, 0x50, 0x56, 0xdc);
-constexpr ImU32 kDialogText    = IM_COL32(0xee, 0xf0, 0xf4, 0xff);
-constexpr ImU32 kDialogTextDim = IM_COL32(0xa4, 0xa8, 0xb0, 0xff);
-
-struct ButtonColors {
-    ImU32 idle;
-    ImU32 hover;
-    ImU32 active;
-};
-
-ButtonColors buttonColors(DialogButtonKind kind) {
-    switch (kind) {
-    case DialogButtonKind::Primary:
-        return {theme::kAccent, theme::kAccentHover, theme::kAccent};
-    case DialogButtonKind::Danger:
-        return {IM_COL32(0xc8, 0x3c, 0x3c, 0xff), IM_COL32(0xdc, 0x52, 0x52, 0xff), IM_COL32(0xb0, 0x34, 0x34, 0xff)};
-    case DialogButtonKind::Secondary:
-    default:
-        return {IM_COL32(0x34, 0x36, 0x3a, 0xff), IM_COL32(0x42, 0x45, 0x4a, 0xff), IM_COL32(0x4e, 0x51, 0x58, 0xff)};
-    }
-}
 
 // Body text lines up with the title rather than the badge.
 float gIndent{};
@@ -42,24 +21,45 @@ bool  gScrolls{};
 float gMaxHeight{};
 float gPadding{};
 
+playback::ui::ButtonVariant toButtonVariant(DialogButtonKind kind) noexcept {
+    switch (kind) {
+    case DialogButtonKind::Primary:
+        return playback::ui::ButtonVariant::Primary;
+    case DialogButtonKind::Danger:
+        return playback::ui::ButtonVariant::Danger;
+    case DialogButtonKind::Secondary:
+    default:
+        return playback::ui::ButtonVariant::Secondary;
+    }
+}
+
 } // namespace
 
 bool beginMessageDialog(char const* id, char const* icon, ImU32 tone, std::string_view title, float fontScale) {
     // The popup's own font size, which the caller's window scale does not affect.
-    ImGuiStyle const&    style    = ImGui::GetStyle();
-    float const          font     = style.FontSizeBase * style.FontScaleMain * style.FontScaleDpi * fontScale;
-    ImGuiViewport const* viewport = ImGui::GetMainViewport();
-    float const          width    = std::max(font * 8.0f, std::min(font * 24.0f, viewport->WorkSize.x - font * 2.0f));
+    ImGuiStyle const& style  = ImGui::GetStyle();
+    float const       font   = style.FontSizeBase * style.FontScaleMain * style.FontScaleDpi * fontScale;
+    auto const&       colors = playback::ui::ctx().theme.colors;
+    core::ui::RectF   safeRect = core::ui::computeSafeRect(playback::ui::ctx().displayMetrics);
+    if (safeRect.empty()) {
+        ImGuiViewport const* viewport = ImGui::GetMainViewport();
+        safeRect = {viewport->WorkPos.x, viewport->WorkPos.y, viewport->WorkSize.x, viewport->WorkSize.y};
+    }
+    float const width = std::max(font * 8.0f, std::min(font * 24.0f, safeRect.w - font * 2.0f));
     // Re-centred every frame, so the dialog follows the window when it is resized while open.
-    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
-    gMaxHeight = std::max(font * 8.0f, viewport->WorkSize.y - font * 2.0f);
+    ImGui::SetNextWindowPos(
+        {safeRect.x + safeRect.w * 0.5f, safeRect.y + safeRect.h * 0.5f},
+        ImGuiCond_Always,
+        {0.5f, 0.5f}
+    );
+    gMaxHeight = std::max(font * 8.0f, safeRect.h - font * 2.0f);
     gPadding   = font * 1.2f;
     ImGui::SetNextWindowSizeConstraints({width, 0.0f}, {width, gMaxHeight});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {font * 1.4f, font * 1.2f});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, font * 0.6f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, kDialogBg);
-    ImGui::PushStyleColor(ImGuiCol_Border, kDialogBorder);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, playback::ui::toImU32(colors.surfaceContainerHigh));
+    ImGui::PushStyleColor(ImGuiCol_Border, playback::ui::toImU32(colors.outlineVariant));
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize
                            | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
     if (!gScrolls) flags |= ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
@@ -83,7 +83,7 @@ bool beginMessageDialog(char const* id, char const* icon, ImU32 tone, std::strin
     draw->AddText({centre.x - iconSize.x * 0.5f, centre.y - iconSize.y * 0.5f}, tone, icon);
 
     ImGui::SetCursorScreenPos({origin.x + badge + gap, origin.y + (badge - ImGui::GetTextLineHeight()) * 0.5f});
-    ImGui::PushStyleColor(ImGuiCol_Text, kDialogText);
+    ImGui::PushStyleColor(ImGuiCol_Text, playback::ui::toImU32(colors.onSurface));
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted(title.data(), title.data() + title.size());
     ImGui::PopTextWrapPos();
@@ -96,7 +96,11 @@ bool beginMessageDialog(char const* id, char const* icon, ImU32 tone, std::strin
 }
 
 void dialogText(std::string_view text, bool secondary) {
-    ImGui::PushStyleColor(ImGuiCol_Text, secondary ? kDialogTextDim : kDialogText);
+    auto const& colors = playback::ui::ctx().theme.colors;
+    ImGui::PushStyleColor(
+        ImGuiCol_Text,
+        playback::ui::toImU32(secondary ? colors.onSurfaceVariant : colors.onSurface)
+    );
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted(text.data(), text.data() + text.size());
     ImGui::PopTextWrapPos();
@@ -109,17 +113,18 @@ int dialogButtons(std::initializer_list<DialogButton> buttons) {
     float const padding = font * 1.2f;
     float const gap     = font * 0.5f;
 
-    std::vector<std::string> labels;
-    std::vector<float>       widths;
-    float                    total{};
-    int                      confirm = -1;
-    int                      cancel  = -1;
-    for (auto const& button : buttons) {
-        auto const index = static_cast<int>(labels.size());
-        if (button.kind == DialogButtonKind::Primary && !button.disabled && confirm < 0) confirm = index;
-        if (button.kind == DialogButtonKind::Secondary && cancel < 0) cancel = index;
-        labels.emplace_back(button.label);
-        widths.push_back(std::max(font * 5.5f, ImGui::CalcTextSize(labels.back().c_str()).x + padding * 2.0f));
+    std::vector<float> widths;
+    widths.reserve(buttons.size());
+    float total{};
+    int   confirm = -1;
+    int   cancel  = -1;
+    for (auto const& btn : buttons) {
+        auto const index = static_cast<int>(widths.size());
+        if (btn.kind == DialogButtonKind::Primary && !btn.disabled && confirm < 0) confirm = index;
+        if (btn.kind == DialogButtonKind::Secondary && cancel < 0) cancel = index;
+        float const textW =
+            btn.label.empty() ? 0.0f : ImGui::CalcTextSize(btn.label.data(), btn.label.data() + btn.label.size()).x;
+        widths.push_back(std::max(font * 5.5f, textW + padding * 2.0f));
         total += widths.back() + (index > 0 ? gap : 0.0f);
     }
     if (cancel < 0 && buttons.size() == 1) cancel = 0;
@@ -130,21 +135,22 @@ int dialogButtons(std::initializer_list<DialogButton> buttons) {
 
     int clicked = -1;
     int index   = 0;
-    for (auto const& button : buttons) {
+    for (auto const& btn : buttons) {
         if (index > 0) ImGui::SameLine(0.0f, gap);
-        auto const colors = buttonColors(button.kind);
-        ImGui::PushStyleColor(ImGuiCol_Button, colors.idle);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.hover);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.active);
-        ImGui::PushStyleColor(ImGuiCol_Text, kDialogText);
         ImGui::PushID(index);
-        ImGui::BeginDisabled(button.disabled);
-        if (ImGui::Button(labels[static_cast<size_t>(index)].c_str(), {widths[static_cast<size_t>(index)], height})) {
+        if (playback::ui::button(
+                "##dlg-btn",
+                playback::ui::ButtonProps{
+                    .label            = btn.label,
+                    .variant          = toButtonVariant(btn.kind),
+                    .enabled          = !btn.disabled,
+                    .explicitWidthPx  = widths[static_cast<size_t>(index)],
+                    .explicitHeightPx = height,
+                }
+            )) {
             clicked = index;
         }
-        ImGui::EndDisabled();
         ImGui::PopID();
-        ImGui::PopStyleColor(4);
         ++index;
     }
     ImGui::Indent(gIndent);

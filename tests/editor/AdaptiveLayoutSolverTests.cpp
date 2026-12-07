@@ -696,6 +696,96 @@ void testEditorCommandSpec() {
     }
 }
 
+void testSafeAreaBoundsAcrossAllTiers() {
+    auto const rectInsideSafe = [](RectF const& inner, RectF const& safe) {
+        return inner.x >= safe.x - 0.1f && inner.y >= safe.y - 0.1f && inner.right() <= safe.right() + 0.1f &&
+               inner.bottom() <= safe.bottom() + 0.1f;
+    };
+
+    SafeAreaInsets const insets{44.0f, 28.0f, 16.0f, 24.0f};
+
+    // 1. Compact landscape (1280x720, touch, dp=2.0f): full-bleed 3D viewport, interactive chrome stays inside safeRect.
+    {
+        auto const        dm = makeMetrics(1280.0f, 720.0f, 2.0f, playback::ports::InputMode::Touch, LayoutPreference::Auto, insets);
+        EditorLayoutInput in{};
+        in.displayMetrics      = dm;
+        in.uiMetrics           = buildUiMetrics(dm);
+        in.inspectorOpen       = true;
+        in.jogWheelOpen        = true;
+
+        auto const sol = solveEditorLayout(in);
+        CHECK(sol.layoutClass == LayoutClass::Compact);
+        CHECK(near(sol.safeRect.x, insets.left));
+        CHECK(near(sol.safeRect.y, insets.top));
+        CHECK(near(sol.safeRect.w, 1280.0f - insets.left - insets.right));
+        CHECK(near(sol.safeRect.h, 720.0f - insets.top - insets.bottom));
+        CHECK(near(sol.viewportRect.x, 0.0f));
+        CHECK(near(sol.viewportRect.y, 0.0f));
+        CHECK(near(sol.viewportRect.w, 1280.0f));
+        CHECK(near(sol.viewportRect.h, 720.0f));
+        CHECK(sol.inspectorPresentation == SurfacePresentation::SideSheet);
+        CHECK(rectInsideSafe(sol.topChromeRect, sol.safeRect));
+        CHECK(rectInsideSafe(sol.inspectorRect, sol.safeRect));
+        CHECK(rectInsideSafe(sol.timelineRect, sol.safeRect));
+        CHECK(rectInsideSafe(sol.contextStripRect, sol.safeRect));
+        CHECK(rectInsideSafe(sol.jogWheelRect, sol.safeRect));
+
+        in.multiTrackOpen   = true;
+        auto const solMulti = solveEditorLayout(in);
+        CHECK(solMulti.timelinePresentation == SurfacePresentation::BottomSheet);
+        CHECK(rectInsideSafe(solMulti.timelineRect, solMulti.safeRect));
+        CHECK(rectInsideSafe(solMulti.contextStripRect, solMulti.safeRect));
+    }
+
+    // 2. Compact portrait (720x1280, touch, dp=2.0f): list BottomSheet stays inside safeRect.
+    {
+        auto const      dm = makeMetrics(720.0f, 1280.0f, 2.0f, playback::ports::InputMode::Touch, LayoutPreference::Auto, insets);
+        ListLayoutInput in{};
+        in.displayMetrics = dm;
+        in.uiMetrics      = buildUiMetrics(dm);
+        in.detailOpen     = true;
+
+        auto const sol = solveListLayout(in);
+        CHECK(sol.layoutClass == LayoutClass::Compact);
+        CHECK(sol.detailPresentation == SurfacePresentation::BottomSheet);
+        CHECK(sol.detailRect.x >= sol.safeRect.x - 0.1f);
+        CHECK(sol.detailRect.right() <= sol.safeRect.right() + 0.1f);
+        CHECK(sol.detailRect.bottom() <= sol.safeRect.bottom() + 0.1f);
+    }
+
+    // 3. Medium touch tablet (1600x1200, dp=2.0f -> 800x600dp): rail, inspector, viewport, timeline inside safeRect.
+    {
+        auto const        dm = makeMetrics(1600.0f, 1200.0f, 2.0f, playback::ports::InputMode::Touch, LayoutPreference::Auto, insets);
+        EditorLayoutInput in{};
+        in.displayMetrics = dm;
+        in.uiMetrics      = buildUiMetrics(dm);
+        in.inspectorOpen  = true;
+
+        auto const sol = solveEditorLayout(in);
+        CHECK(sol.layoutClass == LayoutClass::Medium);
+        CHECK(near(sol.inspectorRailRect.w, 56.0f * 2.0f));
+        CHECK(rectInsideSafe(sol.inspectorRailRect, sol.safeRect));
+        CHECK(rectInsideSafe(sol.inspectorRect, sol.safeRect));
+        CHECK(rectInsideSafe(sol.viewportRect, sol.safeRect));
+        CHECK(rectInsideSafe(sol.timelineRect, sol.safeRect));
+    }
+
+    // 4. ExtraLarge desktop (2560x1440, dp=1.0f): gridRect centered inside safeRect with w == 1440.
+    {
+        auto const      dm = makeMetrics(2560.0f, 1440.0f, 1.0f, playback::ports::InputMode::MouseKeyboard, LayoutPreference::Auto, insets);
+        ListLayoutInput in{};
+        in.displayMetrics = dm;
+        in.uiMetrics      = buildUiMetrics(dm);
+        in.detailOpen     = false;
+
+        auto const sol = solveListLayout(in);
+        CHECK(sol.layoutClass == LayoutClass::ExtraLarge);
+        CHECK(near(sol.gridRect.w, 1440.0f));
+        CHECK(near(sol.gridRect.x + sol.gridRect.w * 0.5f, sol.safeRect.x + sol.safeRect.w * 0.5f, 1.5f));
+        CHECK(rectInsideSafe(sol.gridRect, sol.safeRect));
+    }
+}
+
 } // namespace
 
 void runAdaptiveLayoutSolverTests() {
@@ -708,6 +798,7 @@ void runAdaptiveLayoutSolverTests() {
     testEditorLayoutSolver();
     testTouchDisambiguator();
     testEditorCommandSpec();
+    testSafeAreaBoundsAcrossAllTiers();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " AdaptiveLayoutSolver test(s) failed\n";
         std::exit(EXIT_FAILURE);

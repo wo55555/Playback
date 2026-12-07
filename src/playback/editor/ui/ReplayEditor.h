@@ -147,7 +147,7 @@ public:
     [[nodiscard]] ImTextureID gameTexture() const { return mViewportPanel.gameTexture(); }
     [[nodiscard]] bool        hasGameTexture() const { return mViewportPanel.hasGameTexture(); }
     [[nodiscard]] Rect        viewportVideoRect() const {
-        if (mInspectorDrawerOpen && currentUiMetrics().isCompact()) return {};
+        if (mInspectorDrawerOpen && mEditorLayoutSolution.layoutClass == core::ui::LayoutClass::Compact) return {};
         return mViewportPanel.videoRect();
     }
     [[nodiscard]] Rect viewportOverlayRect() const {
@@ -200,6 +200,7 @@ private:
     Rect                     mShellOverlayRect{};
     core::ui::LayoutPreference             mLayoutPreference{core::ui::LayoutPreference::Auto};
     std::optional<core::ui::LayoutClass>   mLastEditorLayoutClass{};
+    core::ui::EditorLayoutSolution         mEditorLayoutSolution{};
     std::optional<ports::InputMode>        mSimulatedInputMode{};
     bool                            mInspectorDrawerOpen{false};
     bool                            mCompactTimelineExpanded{false};

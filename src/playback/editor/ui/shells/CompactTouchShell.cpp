@@ -884,8 +884,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     core::ui::EditorLayoutInput layoutInput{};
     layoutInput.displayMetrics      = dm;
-    layoutInput.uiMetrics              = ctx.uiMetrics;
-    layoutInput.previousClass       = editor.mLastEditorLayoutClass;
+    layoutInput.uiMetrics           = ctx.uiMetrics;
+    layoutInput.previousClass       = ctx.layoutSolution.layoutClass;
     layoutInput.inspectorOpen       = drawerOpen;
     layoutInput.multiTrackOpen      = mMultiTrackOpen;
     layoutInput.jogWheelOpen        = mJogWheelOpen;
@@ -893,9 +893,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     layoutInput.inspectorWidthRatio = editor.mDetailsWidthRatio;
     layoutInput.timelineHeightRatio = editor.mTimelineHeightRatio;
     layoutInput.targetAspectRatio   = ctx.commands.videoAspectRatio();
+    layoutInput.hysteresisDp        = 20.0f;
 
     core::ui::EditorLayoutSolution const solution = core::ui::solveEditorLayout(layoutInput);
-    editor.mLastEditorLayoutClass                 = solution.layoutClass;
 
     core::ui::RectF const safeRect = solution.safeRect.empty()
                                        ? core::ui::RectF{0.0f, 0.0f, displaySize.x, displaySize.y}

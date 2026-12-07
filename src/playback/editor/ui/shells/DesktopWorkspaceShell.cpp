@@ -34,18 +34,9 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
     float const kTimelineMinHeight = metrics::controlRow() + metrics::sceneTabRow() + metrics::ruler()
                                    + metrics::cameraRow() * 1.85f + metrics::rangeBar();
 
-    ImVec2 const             displaySize = ImGui::GetIO().DisplaySize;
-    core::ui::DisplayMetrics dm          = ctx.displayMetrics;
-    if (dm.framebufferWidth <= 0.0f || dm.framebufferHeight <= 0.0f) {
-        dm.framebufferWidth  = std::max(1.0f, displaySize.x);
-        dm.framebufferHeight = std::max(1.0f, displaySize.y);
-    }
-
-    constexpr float             kHysteresisDp = 20.0f;
-    core::ui::LayoutClass const resolvedClass =
-        core::ui::resolveLayoutClassWithHysteresis(dm, editor.mLastEditorLayoutClass, kHysteresisDp);
     bool const isMedium =
-        (resolvedClass == core::ui::LayoutClass::Medium || resolvedClass == core::ui::LayoutClass::Compact);
+        (ctx.layoutSolution.layoutClass == core::ui::LayoutClass::Medium
+         || ctx.layoutSolution.layoutClass == core::ui::LayoutClass::Compact);
 
     // Open the overlay drawer automatically when an external command switches inspector pages in Medium mode.
     if (isMedium) {
@@ -61,9 +52,9 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
     }
 
     core::ui::EditorLayoutInput layoutInput{};
-    layoutInput.displayMetrics      = dm;
+    layoutInput.displayMetrics      = ctx.displayMetrics;
     layoutInput.uiMetrics           = ctx.uiMetrics;
-    layoutInput.previousClass       = editor.mLastEditorLayoutClass;
+    layoutInput.previousClass       = ctx.layoutSolution.layoutClass;
     layoutInput.inspectorOpen       = isMedium ? editor.mInspectorDrawerOpen : true;
     layoutInput.multiTrackOpen      = false;
     layoutInput.jogWheelOpen        = false;
@@ -71,14 +62,18 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
     layoutInput.inspectorWidthRatio = editor.mDetailsWidthRatio;
     layoutInput.timelineHeightRatio = editor.mTimelineHeightRatio;
     layoutInput.targetAspectRatio   = editor.videoAspectRatio();
-    layoutInput.hysteresisDp        = kHysteresisDp;
+    layoutInput.hysteresisDp        = 20.0f;
 
     core::ui::EditorLayoutSolution const solution = core::ui::solveEditorLayout(layoutInput);
-    editor.mLastEditorLayoutClass                 = solution.layoutClass;
 
-    core::ui::RectF safeRect = solution.safeRect;
+    core::ui::RectF safeRect = !solution.safeRect.empty() ? solution.safeRect : ctx.layoutSolution.safeRect;
     if (safeRect.empty()) {
-        safeRect = core::ui::RectF{0.0f, 0.0f, std::max(1.0f, displaySize.x), std::max(1.0f, displaySize.y)};
+        safeRect = core::ui::RectF{
+            0.0f,
+            0.0f,
+            std::max(1.0f, ctx.displayMetrics.framebufferWidth),
+            std::max(1.0f, ctx.displayMetrics.framebufferHeight)
+        };
     }
 
     float const menuHeight    = std::min(kMenuHeight, safeRect.h);
@@ -165,7 +160,7 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
     }
 
     if (isMedium) {
-        float const dp            = dm.effectiveDpi();
+        float const dp            = ctx.displayMetrics.effectiveDpi();
         float const fallbackRailW = std::min(std::max(44.0f * dp, 44.0f * scale), safeRect.w * 0.15f);
         float const railW         = !solution.inspectorRailRect.empty()
                                       ? std::min(solution.inspectorRailRect.w, safeRect.w * 0.15f)
