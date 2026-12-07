@@ -481,13 +481,16 @@ void CameraPathOverlay::draw(PanelContext const& ctx, Rect const& videoRect, ImD
     auto const shot         = timeline->shotAt(ctx.state.currentTick);
     bool const keyframeView = shot ? shot.isEvaluatorDriven() : !ctx.state.followingRecordedPlayer;
     if (ctx.state.paused && keyframeView) {
-        // Reuse the render frame's sample time so the glyph matches the pose the camera was drawn with.
-        auto const time =
-            ctx.cameraProjection->sampleTime.value_or(visuals::ReplaySampleTime{ctx.state.currentTick, 1});
-        auto current = timeline->sample(time);
-        if (!current) current = timeline->sampleKeyframePath(time);
-        if (current) {
-            drawCameraGlyph(painter, current->state, aspect, theme::kCameraPathPlayhead, kGlyphThickness);
+        // Read the main-thread-published camera state or pure keyframe path; never sample the timeline on the render
+        // thread.
+        std::optional<keyframe::CameraRenderState> pose = ctx.state.sampledCameraState;
+        if (!pose) {
+            auto const time =
+                ctx.cameraProjection->sampleTime.value_or(visuals::ReplaySampleTime{ctx.state.currentTick, 1});
+            if (auto const fallback = timeline->sampleKeyframePath(time)) pose = fallback->state;
+        }
+        if (pose) {
+            drawCameraGlyph(painter, *pose, aspect, theme::kCameraPathPlayhead, kGlyphThickness);
         }
     }
     drawList->PopClipRect();
