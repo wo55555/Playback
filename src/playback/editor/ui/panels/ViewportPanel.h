@@ -7,6 +7,7 @@
 
 #include "imgui.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -54,6 +55,7 @@ private:
     // Empty-space menu: the block under the cursor, else the rendered camera position, as command-ready text.
     std::string mPickedCoords;
     bool        mPickedCoordsIsBlock{};
+    uint64_t    mPendingBlockPickToken{0};
 };
 
 } // namespace playback::editor::ui
