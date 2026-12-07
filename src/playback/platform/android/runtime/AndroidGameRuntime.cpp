@@ -541,6 +541,10 @@ uint32_t minecraftScreenControllerTickDetour(void* controller) {
     return AndroidGameRuntime::instance().onMinecraftScreenControllerTick(controller);
 }
 
+uint32_t startMenuScreenControllerTickDetour(void* controller) {
+    return AndroidGameRuntime::instance().onStartMenuScreenControllerTick(controller);
+}
+
 AndroidGameRuntime::RawSharedPtr createPacketDetour(int packetId) {
     return AndroidGameRuntime::instance().onCreatePacket(packetId);
 }
@@ -601,6 +605,7 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle levelTickHook;
     pl::memory::HookHandle packetHook;
     pl::memory::HookHandle mscTickHook;
+    pl::memory::HookHandle smscTickHook;
     pl::memory::HookHandle serverSubTickHook;
     pl::memory::HookHandle createPacketHook;
     pl::memory::HookHandle optionsGetHideHudHook;
@@ -656,7 +661,7 @@ bool AndroidGameRuntime::initialize() {
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.ciUpdateVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&clientInstanceUpdateDetour),
             &mOrigUpdate,
-            pl::memory::HookPriority::Normal
+            pl::memory::HookPriority::High
         );
         if (handle.installed() && loadOrigPtr(mOrigUpdate) != nullptr) {
             mHookOwner->updateHook = std::move(handle);
@@ -728,6 +733,28 @@ bool AndroidGameRuntime::initialize() {
         }
     } else {
         ports::logWarn("AndroidGameRuntime: MinecraftScreenController::tick anchor unresolved; mscTick hook skipped");
+    }
+
+    if (isCodePtrInImage(mDetourAnchors.smscTickVa, mDetourAnchors)
+        && stripTag(mDetourAnchors.smscTickVa) != stripTag(mDetourAnchors.mscTickVa)
+        && mDetourAnchors.mscScreenModelOff >= 0) {
+        clearOrigPtr(mOrigSmscTick);
+        pl::memory::HookHandle handle(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.smscTickVa)),
+            reinterpret_cast<pl::memory::FuncPtr>(&startMenuScreenControllerTickDetour),
+            &mOrigSmscTick,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && loadOrigPtr(mOrigSmscTick) != nullptr) {
+            mHookOwner->smscTickHook = std::move(handle);
+            mSmscTickHooked.store(true, std::memory_order_release);
+        } else {
+            handle.reset();
+            clearOrigPtr(mOrigSmscTick);
+            ports::logWarn("AndroidGameRuntime: failed to hook StartMenuScreenController::tick");
+        }
+    } else {
+        ports::logWarn("AndroidGameRuntime: StartMenuScreenController::tick anchor unresolved; smscTick hook skipped");
     }
 
     if (isCodePtrInImage(mDetourAnchors.serverLevelSubTickVa, mDetourAnchors)) {
@@ -906,6 +933,7 @@ void AndroidGameRuntime::shutdown() {
             mHookOwner->optionsGetHideHudHook.reset();
             mHookOwner->createPacketHook.reset();
             mHookOwner->serverSubTickHook.reset();
+            mHookOwner->smscTickHook.reset();
             mHookOwner->mscTickHook.reset();
             mHookOwner->packetHook.reset();
             mHookOwner->levelTickHook.reset();
@@ -916,6 +944,7 @@ void AndroidGameRuntime::shutdown() {
         mLevelTickHooked.store(false, std::memory_order_release);
         mPacketHooked.store(false, std::memory_order_release);
         mMscTickHooked.store(false, std::memory_order_release);
+        mSmscTickHooked.store(false, std::memory_order_release);
         mServerSubTickHooked.store(false, std::memory_order_release);
         mCreatePacketHooked.store(false, std::memory_order_release);
         mOptionsGetHideHudHooked.store(false, std::memory_order_release);
@@ -2051,20 +2080,39 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
     }
 }
 
+void AndroidGameRuntime::captureScreenModelFromController(void* ctrl, char const* source) noexcept {
+    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(ctrl)) {
+        return;
+    }
+    int32_t const off = mDetourAnchors.mscScreenModelOff;
+    if (off < 0) {
+        return;
+    }
+    void* msm = readField<void*>(ctrl, off);
+    if (!isSanePtr(msm)) {
+        return;
+    }
+    void* prev = mScreenModel.exchange(msm, std::memory_order_release);
+    if (prev == nullptr) {
+        ports::logInfo("AndroidGameRuntime: captured ScreenModel via {}", source ? source : "unknown");
+    }
+}
+
 uint32_t AndroidGameRuntime::onMinecraftScreenControllerTick(void* controller) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
-    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(controller)) {
-        int32_t const off = mDetourAnchors.mscScreenModelOff;
-        if (off >= 0) {
-            void* msm = readField<void*>(controller, off);
-            if (isSanePtr(msm)) {
-                mScreenModel.store(msm, std::memory_order_release);
-            }
-        }
-    }
+    captureScreenModelFromController(controller, "mscTick");
 
     auto orig = reinterpret_cast<MscTickFn>(loadOrigPtr(mOrigMscTick));
+    return orig ? orig(controller) : 0u;
+}
+
+uint32_t AndroidGameRuntime::onStartMenuScreenControllerTick(void* controller) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    captureScreenModelFromController(controller, "smscTick");
+
+    auto orig = reinterpret_cast<MscTickFn>(loadOrigPtr(mOrigSmscTick));
     return orig ? orig(controller) : 0u;
 }
 
@@ -2104,6 +2152,7 @@ uint32_t AndroidGameRuntime::onScreenControllerHandleEvent(void* ctrl, void* scr
             AndroidGameAnchors const& a       = mDetourAnchors;
 
             if (a.vtableStartMenuScreenController != 0 && vt == stripTag(a.vtableStartMenuScreenController)) {
+                captureScreenModelFromController(ctrl, "startMenuEvent");
                 if (btnHash == fnv1a32("button.playback_open_replays")) {
                     std::function<void()> cb;
                     {
@@ -2116,6 +2165,7 @@ uint32_t AndroidGameRuntime::onScreenControllerHandleEvent(void* ctrl, void* scr
                     return 0x28u;
                 }
             } else if (a.vtablePauseScreenController != 0 && vt == stripTag(a.vtablePauseScreenController)) {
+                captureScreenModelFromController(ctrl, "pauseEvent");
                 if (btnHash == fnv1a32("button.playback_record_toggle")) {
                     std::function<NativeUiSnapshot()> queryFn;
                     std::function<void()>             toggleCb;
@@ -2321,6 +2371,7 @@ bool AndroidGameRuntime::onScreenControllerBind4(
 
 uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
     DetourDepthGuard depthGuard(mActiveDetours);
+    captureScreenModelFromController(ctrl, "hudTick");
     auto             orig  = reinterpret_cast<MscTickFn>(loadOrigPtr(mOrigHscTick));
     uint32_t         dirty = orig ? orig(ctrl) : 0u;
 

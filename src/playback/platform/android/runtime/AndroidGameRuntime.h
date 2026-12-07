@@ -158,6 +158,7 @@ public:
     void         onServerLevelSubTick(void* serverLevel);
     void         onLoopbackSend(void* sender, void* packet);
     uint32_t     onMinecraftScreenControllerTick(void* controller);
+    uint32_t     onStartMenuScreenControllerTick(void* controller);
     RawSharedPtr onCreatePacket(int packetId);
     void         onProxyHandle(void const* dispatcher, void const* netId, void* callback, RawSharedPtr* pktSp);
     bool         onOptionsGetHideHud(void* self);
@@ -198,6 +199,7 @@ private:
     void resetTurnTrackingState() noexcept;
     void const* getOrCreateProxyDispatcher(void const* origHandler);
     void        clearCapturedNetworkState();
+    void        captureScreenModelFromController(void* ctrl, char const* source) noexcept;
     void        leavePauseScreen(void* ctrl) noexcept;
 
     std::unique_ptr<HookOwner>     mHookOwner;
@@ -215,6 +217,7 @@ private:
     std::atomic<bool>            mLevelTickHooked{false};
     std::atomic<bool>            mPacketHooked{false};
     std::atomic<bool>            mMscTickHooked{false};
+    std::atomic<bool>            mSmscTickHooked{false};
     std::atomic<bool>            mServerSubTickHooked{false};
     std::atomic<bool>            mCreatePacketHooked{false};
     std::atomic<bool>            mOptionsGetHideHudHooked{false};
@@ -243,6 +246,7 @@ private:
     void*                        mOrigServerLevelSubTick{nullptr};
     void*                        mOrigLoopbackSend{nullptr};
     void*                        mOrigMscTick{nullptr};
+    void*                        mOrigSmscTick{nullptr};
     void*                        mOrigCreatePacket{nullptr};
     void*                        mOrigOptionsGetHideHud{nullptr};
     void*                        mOrigScHandleEvent{nullptr};
