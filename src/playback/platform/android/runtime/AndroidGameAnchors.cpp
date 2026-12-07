@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -474,6 +476,14 @@ struct BranchCallerHit {
     bool      isBl = false;
 };
 
+[[nodiscard]] inline size_t anchorWorkerCount(size_t maxWorkers = 8u) noexcept {
+    unsigned int const hw = std::thread::hardware_concurrency();
+    if (hw == 0u) return std::min<size_t>(4u, maxWorkers);
+    return std::clamp<size_t>(static_cast<size_t>(hw), 1u, maxWorkers);
+}
+
+using RodataExactCache = std::unordered_map<std::string_view, std::vector<uintptr_t>>;
+
 struct RuntimeImage {
     bool                   found = false;
     std::string            path;
@@ -871,6 +881,7 @@ struct RuntimeImage {
     [[nodiscard]] std::vector<uintptr_t> findRodataCstrExact(std::string_view s) const {
         std::vector<uintptr_t> res;
         if (s.empty()) return res;
+        size_t const numThreads = anchorWorkerCount();
         for (auto const& r : roRanges) {
             auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
             size_t const len  = static_cast<size_t>(r.end - r.start);
@@ -880,38 +891,184 @@ struct RuntimeImage {
                 res.push_back(r.start);
             }
 
-            size_t pos = 0;
-            while (pos + s.size() + 2u <= len) {
-                void const* hit = std::memchr(base + pos, static_cast<unsigned char>(s[0]), len - pos - s.size());
-                if (!hit) break;
-                size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
-                if (idx > 0 && base[idx - 1] == 0 && base[idx + s.size()] == 0
-                    && std::memcmp(base + idx, s.data(), s.size()) == 0) {
-                    res.push_back(r.start + idx);
+            size_t const scanEnd = len - s.size();
+            if (scanEnd <= 1u) continue;
+            size_t const total = scanEnd - 1u;
+
+            if (numThreads <= 1u || total < (256u * 1024u)) {
+                size_t pos = 1u;
+                while (pos < scanEnd) {
+                    void const* hit = std::memchr(base + pos, static_cast<unsigned char>(s[0]), scanEnd - pos);
+                    if (!hit) break;
+                    size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                    if (base[idx - 1u] == 0 && base[idx + s.size()] == 0
+                        && std::memcmp(base + idx, s.data(), s.size()) == 0) {
+                        res.push_back(r.start + idx);
+                    }
+                    pos = idx + 1u;
                 }
-                pos = idx + 1u;
+            } else {
+                std::vector<std::vector<uintptr_t>> chunks(numThreads);
+                std::vector<std::thread>            threads;
+                threads.reserve(numThreads - 1u);
+                auto worker = [&](size_t t) {
+                    size_t const cStart = 1u + (total * t) / numThreads;
+                    size_t const cEnd   = 1u + (total * (t + 1u)) / numThreads;
+                    size_t       pos    = cStart;
+                    auto&        local  = chunks[t];
+                    while (pos < cEnd) {
+                        void const* hit = std::memchr(base + pos, static_cast<unsigned char>(s[0]), cEnd - pos);
+                        if (!hit) break;
+                        size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                        if (base[idx - 1u] == 0 && base[idx + s.size()] == 0
+                            && std::memcmp(base + idx, s.data(), s.size()) == 0) {
+                            local.push_back(r.start + idx);
+                        }
+                        pos = idx + 1u;
+                    }
+                };
+                for (size_t t = 1u; t < numThreads; ++t) {
+                    threads.emplace_back(worker, t);
+                }
+                worker(0u);
+                for (auto& th : threads) th.join();
+                for (auto const& c : chunks) {
+                    res.insert(res.end(), c.begin(), c.end());
+                }
             }
         }
         return res;
     }
 
+    [[nodiscard]] RodataExactCache findRodataCstrExactBatch(std::vector<std::string_view> const& queries) const {
+        RodataExactCache results;
+        if (queries.empty() || roRanges.empty()) return results;
+
+        struct ByteGroup {
+            uint8_t                       c0 = 0;
+            std::vector<std::string_view> strs;
+        };
+        std::array<int, 256> groupIdx{};
+        groupIdx.fill(-1);
+        std::vector<ByteGroup> groups;
+
+        for (std::string_view q : queries) {
+            if (q.empty()) continue;
+            if (!results.try_emplace(q).second) continue;
+            uint8_t const c0 = static_cast<uint8_t>(q[0]);
+            if (groupIdx[c0] < 0) {
+                groupIdx[c0] = static_cast<int>(groups.size());
+                groups.push_back(ByteGroup{c0, {q}});
+            } else {
+                groups[static_cast<size_t>(groupIdx[c0])].strs.push_back(q);
+            }
+        }
+        if (groups.empty()) return results;
+
+        size_t const        numThreads = std::min(anchorWorkerCount(), groups.size());
+        std::atomic<size_t> nextGroup{0u};
+
+        auto worker = [&]() {
+            while (true) {
+                size_t const gIdx = nextGroup.fetch_add(1u, std::memory_order_relaxed);
+                if (gIdx >= groups.size()) break;
+                auto const&   g  = groups[gIdx];
+                uint8_t const c0 = g.c0;
+                for (auto const& r : roRanges) {
+                    auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
+                    size_t const len  = static_cast<size_t>(r.end - r.start);
+                    if (len < 2u) continue;
+
+                    if (base[0] == c0) {
+                        for (std::string_view s : g.strs) {
+                            if (len >= s.size() + 1u && base[s.size()] == 0
+                                && std::memcmp(base, s.data(), s.size()) == 0) {
+                                results[s].push_back(r.start);
+                            }
+                        }
+                    }
+
+                    size_t pos = 1u;
+                    while (pos < len) {
+                        void const* hit = std::memchr(base + pos, c0, len - pos);
+                        if (!hit) break;
+                        size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                        if (base[idx - 1u] == 0) {
+                            for (std::string_view s : g.strs) {
+                                if (idx + s.size() < len && base[idx + s.size()] == 0
+                                    && std::memcmp(base + idx, s.data(), s.size()) == 0) {
+                                    results[s].push_back(r.start + idx);
+                                }
+                            }
+                        }
+                        pos = idx + 1u;
+                    }
+                }
+            }
+        };
+
+        if (numThreads <= 1u) {
+            worker();
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(numThreads - 1u);
+            for (size_t t = 1u; t < numThreads; ++t) {
+                threads.emplace_back(worker);
+            }
+            worker();
+            for (auto& th : threads) th.join();
+        }
+        return results;
+    }
+
     [[nodiscard]] std::vector<uintptr_t> findRodataCstrTail(std::string_view s) const {
         std::vector<uintptr_t> res;
         if (s.empty()) return res;
+        size_t const numThreads = anchorWorkerCount();
         for (auto const& r : roRanges) {
             auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
             size_t const len  = static_cast<size_t>(r.end - r.start);
             if (len < s.size() + 1u) continue;
 
-            size_t pos = 0;
-            while (pos + s.size() + 1u <= len) {
-                void const* hit = std::memchr(base + pos, static_cast<unsigned char>(s[0]), len - pos - s.size());
-                if (!hit) break;
-                size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
-                if (base[idx + s.size()] == 0 && std::memcmp(base + idx, s.data(), s.size()) == 0) {
-                    res.push_back(r.start + idx);
+            size_t const scanEnd = len - s.size();
+            if (numThreads <= 1u || scanEnd < (256u * 1024u)) {
+                size_t pos = 0;
+                while (pos < scanEnd) {
+                    void const* hit = std::memchr(base + pos, static_cast<unsigned char>(s[0]), scanEnd - pos);
+                    if (!hit) break;
+                    size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                    if (base[idx + s.size()] == 0 && std::memcmp(base + idx, s.data(), s.size()) == 0) {
+                        res.push_back(r.start + idx);
+                    }
+                    pos = idx + 1u;
                 }
-                pos = idx + 1u;
+            } else {
+                std::vector<std::vector<uintptr_t>> chunks(numThreads);
+                std::vector<std::thread>            threads;
+                threads.reserve(numThreads - 1u);
+                auto worker = [&](size_t t) {
+                    size_t const cStart = (scanEnd * t) / numThreads;
+                    size_t const cEnd   = (scanEnd * (t + 1u)) / numThreads;
+                    size_t       pos    = cStart;
+                    auto&        local  = chunks[t];
+                    while (pos < cEnd) {
+                        void const* hit = std::memchr(base + pos, static_cast<unsigned char>(s[0]), cEnd - pos);
+                        if (!hit) break;
+                        size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                        if (base[idx + s.size()] == 0 && std::memcmp(base + idx, s.data(), s.size()) == 0) {
+                            local.push_back(r.start + idx);
+                        }
+                        pos = idx + 1u;
+                    }
+                };
+                for (size_t t = 1u; t < numThreads; ++t) {
+                    threads.emplace_back(worker, t);
+                }
+                worker(0u);
+                for (auto& th : threads) th.join();
+                for (auto const& c : chunks) {
+                    res.insert(res.end(), c.begin(), c.end());
+                }
             }
         }
         return res;
@@ -1005,58 +1162,82 @@ struct RuntimeImage {
         std::unordered_map<uintptr_t, std::vector<uintptr_t>> results;
         if (targetVas.empty() || textRange.start >= textRange.end) return results;
 
-        std::unordered_map<uintptr_t, std::vector<std::pair<uint32_t, uintptr_t>>> byPage;
-        uint64_t                                                                   pageBloom = 0;
+        std::vector<uintptr_t> uniqueVas;
+        uniqueVas.reserve(targetVas.size());
+        std::unordered_map<uintptr_t, std::vector<std::pair<uint32_t, size_t>>> byPage;
+        std::array<uint64_t, 64>                                                pageBloom{};
         for (uintptr_t va : targetVas) {
             if (va == 0) continue;
-            results.try_emplace(va);
+            if (!results.try_emplace(va).second) continue;
+            size_t const vaIdx = uniqueVas.size();
+            uniqueVas.push_back(va);
             uintptr_t const page = va & ~uintptr_t{0xFFFu};
             uint32_t const  off  = static_cast<uint32_t>(va & 0xFFFu);
-            auto&           vec  = byPage[page];
-            bool            dup  = false;
-            for (auto const& p : vec) {
-                if (p.second == va) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
-                vec.emplace_back(off, va);
-            }
-            uint64_t const h  = (static_cast<uint64_t>(page >> 12) * 0x9E3779B97F4A7C15ULL) >> 58;
-            pageBloom        |= (1ULL << h);
+            byPage[page].emplace_back(off, vaIdx);
+            uint64_t const h   = (static_cast<uint64_t>(page >> 12) * 0x9E3779B97F4A7C15ULL) >> 52;
+            pageBloom[h >> 6] |= (1ULL << (h & 63u));
         }
         if (byPage.empty()) return results;
 
-        auto const*  insns = reinterpret_cast<uint32_t const*>(textRange.start);
-        size_t const n     = static_cast<size_t>((textRange.end - textRange.start) / 4u);
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t const w = insns[i];
-            if ((w & 0x9F000000u) != 0x90000000u) continue;
-            uintptr_t const pc   = textRange.start + i * 4u;
-            auto const      adrp = decAdrp(w, pc);
-            if (!adrp) continue;
-            uint64_t const h = (static_cast<uint64_t>(adrp->page >> 12) * 0x9E3779B97F4A7C15ULL) >> 58;
-            if ((pageBloom & (1ULL << h)) == 0) continue;
-            auto pageIt = byPage.find(adrp->page);
-            if (pageIt == byPage.end()) continue;
+        auto const*  insns      = reinterpret_cast<uint32_t const*>(textRange.start);
+        size_t const n          = static_cast<size_t>((textRange.end - textRange.start) / 4u);
+        size_t const numThreads = (n >= 262144u) ? anchorWorkerCount() : 1u;
 
-            auto const&  wants = pageIt->second;
-            size_t const endJ  = std::min(i + 1u + window, n);
-            for (size_t j = i + 1u; j < endJ; ++j) {
-                uint32_t const w2 = insns[j];
-                if ((w2 & 0xFFC00000u) == 0x91000000u && ((w2 >> 5) & 0x1Fu) == adrp->rd) {
-                    uint32_t const imm12 = (w2 >> 10) & 0xFFFu;
-                    for (auto const& [wantOff, fullVa] : wants) {
-                        if (wantOff == imm12) {
-                            results[fullVa].push_back(pc);
+        auto scanChunk = [&](size_t cStart, size_t cEnd, std::vector<std::vector<uintptr_t>>& localHits) {
+            for (size_t i = cStart; i < cEnd; ++i) {
+                uint32_t const w = insns[i];
+                if ((w & 0x9F000000u) != 0x90000000u) continue;
+                uintptr_t const pc   = textRange.start + i * 4u;
+                auto const      adrp = decAdrp(w, pc);
+                if (!adrp) continue;
+                uint64_t const h = (static_cast<uint64_t>(adrp->page >> 12) * 0x9E3779B97F4A7C15ULL) >> 52;
+                if ((pageBloom[h >> 6] & (1ULL << (h & 63u))) == 0) continue;
+                auto pageIt = byPage.find(adrp->page);
+                if (pageIt == byPage.end()) continue;
+
+                auto const&  wants = pageIt->second;
+                size_t const endJ  = std::min(i + 1u + window, n);
+                for (size_t j = i + 1u; j < endJ; ++j) {
+                    uint32_t const w2 = insns[j];
+                    if ((w2 & 0xFFC00000u) == 0x91000000u && ((w2 >> 5) & 0x1Fu) == adrp->rd) {
+                        uint32_t const imm12 = (w2 >> 10) & 0xFFFu;
+                        for (auto const& [wantOff, vaIdx] : wants) {
+                            if (wantOff == imm12) {
+                                localHits[vaIdx].push_back(pc);
+                            }
                         }
+                        break;
                     }
-                    break;
+                    if ((w2 & 0x9F000000u) == 0x90000000u && (w2 & 0x1Fu) == adrp->rd) {
+                        break;
+                    }
                 }
-                if ((w2 & 0x9F000000u) == 0x90000000u && (w2 & 0x1Fu) == adrp->rd) {
-                    break;
-                }
+            }
+        };
+
+        std::vector<std::vector<std::vector<uintptr_t>>> threadHits(
+            numThreads,
+            std::vector<std::vector<uintptr_t>>(uniqueVas.size())
+        );
+        if (numThreads <= 1u) {
+            scanChunk(0u, n, threadHits[0]);
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(numThreads - 1u);
+            for (size_t t = 1u; t < numThreads; ++t) {
+                size_t const cStart = (n * t) / numThreads;
+                size_t const cEnd   = (n * (t + 1u)) / numThreads;
+                threads.emplace_back([&, t, cStart, cEnd]() { scanChunk(cStart, cEnd, threadHits[t]); });
+            }
+            scanChunk(0u, n / numThreads, threadHits[0]);
+            for (auto& th : threads) th.join();
+        }
+
+        for (size_t vaIdx = 0; vaIdx < uniqueVas.size(); ++vaIdx) {
+            auto& dst = results[uniqueVas[vaIdx]];
+            for (size_t t = 0; t < numThreads; ++t) {
+                auto const& src = threadHits[t][vaIdx];
+                dst.insert(dst.end(), src.begin(), src.end());
             }
         }
         return results;
@@ -1068,39 +1249,84 @@ struct RuntimeImage {
         std::unordered_map<uintptr_t, std::vector<BranchCallerHit>> results;
         if (targetVas.empty() || textRange.start >= textRange.end) return results;
 
-        uint64_t bloom = 0;
+        std::vector<uintptr_t>                uniqueVas;
+        std::unordered_map<uintptr_t, size_t> vaToIdx;
+        std::array<uint64_t, 64>              bloom{};
+        uniqueVas.reserve(targetVas.size());
         for (uintptr_t va : targetVas) {
             if (!isText(va)) continue;
-            results.try_emplace(va);
-            uint64_t const h  = (static_cast<uint64_t>(va >> 2) * 0x9E3779B97F4A7C15ULL) >> 58;
-            bloom            |= (1ULL << h);
+            if (!results.try_emplace(va).second) continue;
+            vaToIdx.emplace(va, uniqueVas.size());
+            uniqueVas.push_back(va);
+            uint64_t const h  = (static_cast<uint64_t>(va >> 2) * 0x9E3779B97F4A7C15ULL) >> 52;
+            bloom[h >> 6]    |= (1ULL << (h & 63u));
         }
-        if (results.empty()) return results;
+        if (uniqueVas.empty()) return results;
 
-        auto const*  insns = reinterpret_cast<uint32_t const*>(textRange.start);
-        size_t const n     = static_cast<size_t>((textRange.end - textRange.start) / 4u);
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t const w  = insns[i];
-            uint32_t const op = w & 0xFC000000u;
-            if (op != 0x14000000u && op != 0x94000000u) continue;
-            int64_t const   imm26 = signExt(w & 0x03FFFFFFu, 26);
-            uintptr_t const pc    = textRange.start + i * 4u;
-            uintptr_t const dest  = static_cast<uintptr_t>(static_cast<int64_t>(pc) + (imm26 << 2));
-            uint64_t const  h     = (static_cast<uint64_t>(dest >> 2) * 0x9E3779B97F4A7C15ULL) >> 58;
-            if ((bloom & (1ULL << h)) == 0) continue;
-            auto it = results.find(dest);
-            if (it != results.end()) {
-                it->second.push_back(BranchCallerHit{pc, op == 0x94000000u});
+        auto const*  insns      = reinterpret_cast<uint32_t const*>(textRange.start);
+        size_t const n          = static_cast<size_t>((textRange.end - textRange.start) / 4u);
+        size_t const numThreads = (n >= 262144u) ? anchorWorkerCount() : 1u;
+
+        auto scanChunk = [&](size_t cStart, size_t cEnd, std::vector<std::vector<BranchCallerHit>>& localHits) {
+            for (size_t i = cStart; i < cEnd; ++i) {
+                uint32_t const w  = insns[i];
+                uint32_t const op = w & 0xFC000000u;
+                if (op != 0x14000000u && op != 0x94000000u) continue;
+                int64_t const   imm26 = signExt(w & 0x03FFFFFFu, 26);
+                uintptr_t const pc    = textRange.start + i * 4u;
+                uintptr_t const dest  = static_cast<uintptr_t>(static_cast<int64_t>(pc) + (imm26 << 2));
+                uint64_t const  h     = (static_cast<uint64_t>(dest >> 2) * 0x9E3779B97F4A7C15ULL) >> 52;
+                if ((bloom[h >> 6] & (1ULL << (h & 63u))) == 0) continue;
+                auto it = vaToIdx.find(dest);
+                if (it != vaToIdx.end()) {
+                    localHits[it->second].push_back(BranchCallerHit{pc, op == 0x94000000u});
+                }
+            }
+        };
+
+        std::vector<std::vector<std::vector<BranchCallerHit>>> threadHits(
+            numThreads,
+            std::vector<std::vector<BranchCallerHit>>(uniqueVas.size())
+        );
+        if (numThreads <= 1u) {
+            scanChunk(0u, n, threadHits[0]);
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(numThreads - 1u);
+            for (size_t t = 1u; t < numThreads; ++t) {
+                size_t const cStart = (n * t) / numThreads;
+                size_t const cEnd   = (n * (t + 1u)) / numThreads;
+                threads.emplace_back([&, t, cStart, cEnd]() { scanChunk(cStart, cEnd, threadHits[t]); });
+            }
+            scanChunk(0u, n / numThreads, threadHits[0]);
+            for (auto& th : threads) th.join();
+        }
+
+        for (size_t vaIdx = 0; vaIdx < uniqueVas.size(); ++vaIdx) {
+            auto& dst = results[uniqueVas[vaIdx]];
+            for (size_t t = 0; t < numThreads; ++t) {
+                auto const& src = threadHits[t][vaIdx];
+                dst.insert(dst.end(), src.begin(), src.end());
             }
         }
         return results;
     }
 
     // Resolves all Itanium RTTI vtables (offset_to_top <= 0) using strict slot validation.
-    [[nodiscard]] std::vector<VtableCandidate> resolveAllVtables(std::string_view ztsName) const {
+    [[nodiscard]] std::vector<VtableCandidate>
+    resolveAllVtables(std::string_view ztsName, RodataExactCache const* exactCache = nullptr) const {
         std::vector<VtableCandidate> result;
         std::set<uintptr_t>          seenVt;
-        auto                         ztsHits = findRodataCstrExact(ztsName);
+        std::vector<uintptr_t>       ztsHits;
+        if (exactCache) {
+            if (auto it = exactCache->find(ztsName); it != exactCache->end()) {
+                ztsHits = it->second;
+            } else {
+                ztsHits = findRodataCstrExact(ztsName);
+            }
+        } else {
+            ztsHits = findRodataCstrExact(ztsName);
+        }
         if (ztsHits.empty()) {
             ztsHits = findRodataCstrTail(ztsName);
         }
@@ -1144,8 +1370,9 @@ struct RuntimeImage {
     }
 
     // Resolves primary Itanium RTTI vtable (offset_to_top == 0) using strict slot validation.
-    [[nodiscard]] std::vector<VtableCandidate> resolvePrimaryVtable(std::string_view ztsName) const {
-        auto all = resolveAllVtables(ztsName);
+    [[nodiscard]] std::vector<VtableCandidate>
+    resolvePrimaryVtable(std::string_view ztsName, RodataExactCache const* exactCache = nullptr) const {
+        auto all = resolveAllVtables(ztsName, exactCache);
         all.erase(
             std::remove_if(all.begin(), all.end(), [](VtableCandidate const& c) { return c.offToTop != 0; }),
             all.end()
@@ -1172,10 +1399,12 @@ struct RuntimeImage {
     }
 
     // Resolves the first matching ZTS candidate among alternates.
-    [[nodiscard]] std::pair<std::string, std::optional<VtableCandidate>>
-    resolvePrimaryFromAlternates(std::initializer_list<char const*> ztsCandidates) const {
+    [[nodiscard]] std::pair<std::string, std::optional<VtableCandidate>> resolvePrimaryFromAlternates(
+        std::initializer_list<char const*> ztsCandidates,
+        RodataExactCache const*            exactCache = nullptr
+    ) const {
         for (char const* zts : ztsCandidates) {
-            auto cands = resolvePrimaryVtable(zts);
+            auto cands = resolvePrimaryVtable(zts, exactCache);
             if (cands.size() == 1u) {
                 return {std::string(zts), std::move(cands[0])};
             }
@@ -1986,6 +2215,7 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
         return out;
     }
 
+    std::thread relroThread([&img]() { img.buildRelroIndex(); });
     img.parseEhFrameHdr();
     if (!img.ehStarts.empty() && img.ehStarts.front() >= img.rxMain.start && img.ehStarts.front() < img.rxMain.end) {
         img.textRange.start = img.ehStarts.front();
@@ -1993,7 +2223,7 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
     } else {
         img.textRange = img.rxMain;
     }
-    img.buildRelroIndex();
+    relroThread.join();
 
     out.mcpeFound  = true;
     out.mcpePath   = img.path;
@@ -2008,10 +2238,88 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
     // -------------------------------------------------------------------------
     // 1. Primary RTTI Vtables
     // -------------------------------------------------------------------------
+    static constexpr std::array<char const*, 4> kEmplaceZts = {
+        "NSt6__ndk120__shared_ptr_emplaceI16MovePlayerPacketNS_9allocatorIS1_EEEE",
+        "NSt6__ndk120__shared_ptr_emplaceI15StartGamePacketNS_9allocatorIS1_EEEE",
+        "NSt6__ndk120__shared_ptr_emplaceI13SetTimePacketNS_9allocatorIS1_EEEE",
+        "NSt6__ndk120__shared_ptr_emplaceI16LevelChunkPacketNS_9allocatorIS1_EEEE",
+    };
+    static constexpr std::string_view kStrPtr         = "textures/ui/pointer";
+    static constexpr std::string_view kStrReqLeave    = "virtual void ClientInstance::requestLeaveGame(bool, bool)";
+    static constexpr std::string_view kStrReqLeaveAsy = "requestLeaveGameAsync";
+    static constexpr std::string_view kStrPauseScreen = "pause_screen";
+    static constexpr std::string_view kStrLvTick      = "virtual void Level::tick()";
+    static constexpr std::string_view kStrHideHud     = "options.hidehud";
+    static constexpr std::string_view kStrIgpsRender =
+        "virtual void InGamePlayScreen::_renderLevel(ScreenContext &, const FrameRenderObject &)";
+
+    auto const exactCache = img.findRodataCstrExactBatch({
+        "14ClientInstance",
+        "13MinecraftGame",
+        "9Minecraft",
+        "5Level",
+        "11ServerLevel",
+        "11ClientLevel",
+        "16MultiPlayerLevel",
+        "9Dimension",
+        "11LocalPlayer",
+        "6Player",
+        "5Actor",
+        "10SceneStack",
+        "14OptionRegistry",
+        "7Options",
+        "13LevelRenderer",
+        "19LevelRendererPlayer",
+        "19LevelRendererCamera",
+        "20LoopbackPacketSender",
+        "20ReadOnlyBinaryStream",
+        "12BinaryStream",
+        "16NetEventCallback",
+        "26LegacyClientNetworkHandler",
+        "22ClientNetworkHandler",
+        "19ClientPacketHandler",
+        "15SoundSystemFMOD",
+        "6Packet",
+        "7GuiData",
+        "25MinecraftScreenController",
+        "25StartMenuScreenController",
+        "16ScreenController",
+        "21PauseScreenController",
+        "19HudScreenController",
+        "20MinecraftScreenModel",
+        "14LevelListCache",
+        "16MovePlayerPacket",
+        "15StartGamePacket",
+        "16LevelChunkPacket",
+        "13SetTimePacket",
+        "14AddActorPacket",
+        "15AddPlayerPacket",
+        "21PlayerAuthInputPacket",
+        "31PacketHandlerDispatcherInstanceI16MovePlayerPacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI15StartGamePacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI16LevelChunkPacketLb1EE",
+        "31PacketHandlerDispatcherInstanceI16LevelChunkPacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI13SetTimePacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI14AddActorPacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI15AddPlayerPacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI21PlayerAuthInputPacketLb0EE",
+        kEmplaceZts[0],
+        kEmplaceZts[1],
+        kEmplaceZts[2],
+        kEmplaceZts[3],
+        kStrPtr,
+        kStrReqLeave,
+        kStrReqLeaveAsy,
+        kStrPauseScreen,
+        kStrLvTick,
+        kStrHideHud,
+        kStrIgpsRender,
+    });
+
     std::unordered_map<std::string, VtableCandidate> vtables;
 
     auto resolveRequired = [&](std::string const& key, std::initializer_list<char const*> names, bool required) {
-        auto [matched, cand] = img.resolvePrimaryFromAlternates(names);
+        auto [matched, cand] = img.resolvePrimaryFromAlternates(names, &exactCache);
         if (cand) {
             vtables.emplace(key, std::move(*cand));
             return matched;
@@ -2181,22 +2489,57 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
     // -------------------------------------------------------------------------
     // 2. Collect Lambda RTTIs & Batch ADRP+ADD Xref Scan (1 pass over .text)
     // -------------------------------------------------------------------------
-    auto collectLambdaVtables = [&](std::string_view sub) {
-        std::vector<uintptr_t> vts;
-        for (auto const& [va, ztsStr] : img.findRodataCstrSubstr(sub, 16u)) {
+    std::vector<std::pair<uintptr_t, std::string>> subHitsLvIlgd;
+    std::vector<std::pair<uintptr_t, std::string>> subHitsLp;
+    std::vector<std::pair<uintptr_t, std::string>> subHitsGev;
+    std::vector<std::pair<uintptr_t, std::string>> subHitsPreRender;
+    std::vector<std::pair<uintptr_t, std::string>> subHitsLrcRender;
+
+    {
+        std::thread t0([&]() { subHitsLvIlgd = img.findRodataCstrSubstr("ZN5Level15isLeaveGameDone", 16u); });
+        std::thread t1([&]() { subHitsLp = img.findRodataCstrSubstr("FP11LocalPlayerv", 16u); });
+        std::thread t2([&]() {
+            subHitsGev = img.findRodataCstrSubstr("ZN13MinecraftGame23onGameEventNotification", 16u);
+        });
+        std::thread t3([&]() {
+            subHitsPreRender = img.findRodataCstrSubstr("virtual void LevelRendererPlayer::preRenderUpdate(", 5u);
+        });
+        subHitsLrcRender = img.findRodataCstrSubstr("virtual void LevelRendererCamera::render(", 5u);
+        t0.join();
+        t1.join();
+        t2.join();
+        t3.join();
+    }
+
+    // Batch-resolve exact ZTS strings for the collected lambda RTTIs
+    std::vector<std::string_view> lambdaZtsQueries;
+    auto                          appendZtsQueries = [&lambdaZtsQueries](auto const& hits) {
+        for (auto const& [va, ztsStr] : hits) {
             (void)va;
-            for (auto const& cand : img.resolvePrimaryVtable(ztsStr)) {
+            lambdaZtsQueries.push_back(ztsStr);
+        }
+    };
+    appendZtsQueries(subHitsLvIlgd);
+    appendZtsQueries(subHitsLp);
+    appendZtsQueries(subHitsGev);
+    RodataExactCache const lambdaExactCache = img.findRodataCstrExactBatch(lambdaZtsQueries);
+
+    auto collectLambdaVtablesFromHits = [&](std::vector<std::pair<uintptr_t, std::string>> const& hits) {
+        std::vector<uintptr_t> vts;
+        for (auto const& [va, ztsStr] : hits) {
+            (void)va;
+            for (auto const& cand : img.resolvePrimaryVtable(ztsStr, &lambdaExactCache)) {
                 vts.push_back(cand.vtable);
             }
         }
         return vts;
     };
 
-    auto collectLambdaSlot6 = [&](std::string_view sub) {
+    auto collectLambdaSlot6FromHits = [&](std::vector<std::pair<uintptr_t, std::string>> const& hits) {
         std::vector<uintptr_t> fns;
-        for (auto const& [va, ztsStr] : img.findRodataCstrSubstr(sub, 16u)) {
+        for (auto const& [va, ztsStr] : hits) {
             (void)va;
-            for (auto const& cand : img.resolvePrimaryVtable(ztsStr)) {
+            for (auto const& cand : img.resolvePrimaryVtable(ztsStr, &lambdaExactCache)) {
                 if (cand.slots.size() > 6u && img.isText(cand.slots[6])) {
                     fns.push_back(cand.slots[6]);
                 }
@@ -2205,21 +2548,25 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
         return fns;
     };
 
-    auto const lvIlgdLamVts   = collectLambdaVtables("ZN5Level15isLeaveGameDone");
-    auto const lpLamSlot6Fns  = collectLambdaSlot6("FP11LocalPlayerv");
-    auto const gevLamSlot6Fns = collectLambdaSlot6("ZN13MinecraftGame23onGameEventNotification");
+    auto const lvIlgdLamVts   = collectLambdaVtablesFromHits(subHitsLvIlgd);
+    auto const lpLamSlot6Fns  = collectLambdaSlot6FromHits(subHitsLp);
+    auto const gevLamSlot6Fns = collectLambdaSlot6FromHits(subHitsGev);
 
-    auto const hitsPtr         = img.findRodataCstrExact("textures/ui/pointer");
-    auto const hitsReqLeave    = img.findRodataCstrExact("virtual void ClientInstance::requestLeaveGame(bool, bool)");
-    auto const hitsReqLeaveAsy = img.findRodataCstrExact("requestLeaveGameAsync");
-    auto const hitsPauseScreen = img.findRodataCstrExact("pause_screen");
-    auto const hitsLvTick      = img.findRodataCstrExact("virtual void Level::tick()");
-    auto const hitsHideHud     = img.findRodataCstrExact("options.hidehud");
+    auto lookupExact = [&exactCache](std::string_view key) -> std::vector<uintptr_t> {
+        if (auto it = exactCache.find(key); it != exactCache.end()) {
+            return it->second;
+        }
+        return {};
+    };
 
-    std::vector<uintptr_t> hitsIgpsRender;
-    hitsIgpsRender = img.findRodataCstrExact(
-        "virtual void InGamePlayScreen::_renderLevel(ScreenContext &, const FrameRenderObject &)"
-    );
+    auto const hitsPtr         = lookupExact(kStrPtr);
+    auto const hitsReqLeave    = lookupExact(kStrReqLeave);
+    auto const hitsReqLeaveAsy = lookupExact(kStrReqLeaveAsy);
+    auto const hitsPauseScreen = lookupExact(kStrPauseScreen);
+    auto const hitsLvTick      = lookupExact(kStrLvTick);
+    auto const hitsHideHud     = lookupExact(kStrHideHud);
+
+    std::vector<uintptr_t> hitsIgpsRender = lookupExact(kStrIgpsRender);
     if (hitsIgpsRender.empty()) {
         for (auto const& [va, txt] : img.findRodataCstrSubstr("InGamePlayScreen::_renderLevel(", 5u)) {
             (void)txt;
@@ -2228,12 +2575,12 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
     }
 
     std::vector<uintptr_t> hitsPreRenderUpdate;
-    for (auto const& [va, txt] : img.findRodataCstrSubstr("virtual void LevelRendererPlayer::preRenderUpdate(", 5u)) {
+    for (auto const& [va, txt] : subHitsPreRender) {
         (void)txt;
         hitsPreRenderUpdate.push_back(va);
     }
     std::vector<uintptr_t> hitsLrcRender;
-    for (auto const& [va, txt] : img.findRodataCstrSubstr("virtual void LevelRendererCamera::render(", 5u)) {
+    for (auto const& [va, txt] : subHitsLrcRender) {
         (void)txt;
         hitsLrcRender.push_back(va);
     }
@@ -2257,15 +2604,9 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
     auto const extraRenScope    = collectScopeStructTargets(hitsLrcRender);
 
     // Emplace helpers for MinecraftPackets::createPacket
-    static constexpr std::array<char const*, 4> kEmplaceZts = {
-        "NSt6__ndk120__shared_ptr_emplaceI16MovePlayerPacketNS_9allocatorIS1_EEEE",
-        "NSt6__ndk120__shared_ptr_emplaceI15StartGamePacketNS_9allocatorIS1_EEEE",
-        "NSt6__ndk120__shared_ptr_emplaceI13SetTimePacketNS_9allocatorIS1_EEEE",
-        "NSt6__ndk120__shared_ptr_emplaceI16LevelChunkPacketNS_9allocatorIS1_EEEE",
-    };
     std::vector<uintptr_t> emplaceVts;
     for (char const* ez : kEmplaceZts) {
-        auto cands = img.resolvePrimaryVtable(ez);
+        auto cands = img.resolvePrimaryVtable(ez, &exactCache);
         if (cands.size() == 1u) {
             emplaceVts.push_back(cands[0].vtable);
         }
@@ -4344,13 +4685,23 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
             return s.size() >= suf.size() && s.substr(s.size() - suf.size()) == suf;
         };
 
+        auto const                    oreUiHits = img.findRodataCstrSubstr("13MinecraftGame16_initOreUISystem", 128u);
+        std::vector<std::string_view> oreUiZtsQueries;
+        oreUiZtsQueries.reserve(oreUiHits.size());
+        for (auto const& [va, zts] : oreUiHits) {
+            (void)va;
+            oreUiZtsQueries.push_back(zts);
+        }
+        RodataExactCache const oreUiExactCache = img.findRodataCstrExactBatch(oreUiZtsQueries);
+
         auto collectMgLambdaSlotsForSuffix = [&](std::string_view suffix, bool preferOreUi) {
             std::set<int> slots;
-            auto          processHits = [&](std::vector<std::pair<uintptr_t, std::string>> const& hits) {
+            auto          processHits = [&](std::vector<std::pair<uintptr_t, std::string>> const& hits,
+                                   RodataExactCache const*                               cache) {
                 for (auto const& [va, zts] : hits) {
                     (void)va;
                     if (zts.find("13MinecraftGame") == std::string::npos || !endsWith(zts, suffix)) continue;
-                    for (auto const& cand : img.resolvePrimaryVtable(zts)) {
+                    for (auto const& cand : img.resolvePrimaryVtable(zts, cache)) {
                         if (cand.slots.size() > 6u && img.isText(cand.slots[6])) {
                             int const slot = decodeMgLambdaVcallSlot(cand.slots[6]);
                             if (slot >= 0 && static_cast<size_t>(slot) < mgSlots.size()) {
@@ -4361,10 +4712,10 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
                 }
             };
             if (preferOreUi) {
-                processHits(img.findRodataCstrSubstr("13MinecraftGame16_initOreUISystem", 128u));
+                processHits(oreUiHits, &oreUiExactCache);
             }
             if (slots.empty()) {
-                processHits(img.findRodataCstrSubstr(suffix, 512u));
+                processHits(img.findRodataCstrSubstr(suffix, 512u), nullptr);
             }
             return std::vector<int>(slots.begin(), slots.end());
         };
