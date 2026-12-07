@@ -5,6 +5,7 @@
 #include "playback/state/ReplayBrowserState.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -37,6 +38,10 @@ struct ProjectPersistenceState {
     bool        dirty{};
     std::string projectFile;
     std::string error;
+    // When the project file was last written this session; empty before the first write.
+    std::chrono::system_clock::time_point savedAt{};
+    // Seconds until the edits not yet written are autosaved, or -1 when nothing is waiting.
+    int autosaveInSeconds{-1};
 };
 
 struct ReplayPlayerView {
@@ -51,6 +56,8 @@ struct ReplayEntityView {
     std::string label;
     float       distance{};
     bool        mob{};
+    // visuals::EntityFilterCategory of the entity, for the render filter that hides it.
+    uint8_t filter{};
 };
 
 struct EditorState {
@@ -67,6 +74,7 @@ struct EditorState {
     std::string                                                  replaySubjectChoice;
     // The camera track under the playhead, if any.
     std::string                                                  activeCameraId;
+    bool                                                         previewFreeView{}; // the free camera covers the clips
     std::vector<ReplayPlayerView>                                replayPlayers;
     std::vector<ReplayEntityView>                                replayEntities;
     float                                                        playbackSpeed{1.0f};
@@ -87,6 +95,8 @@ struct EditorState {
     ProjectPersistenceState                                      persistence;
     exporting::ExportStatus                                      exportStatus;
     ReplayBrowserState                                           browser;
+    // World name of the open replay, for default export file names.
+    std::string activeReplayWorldName;
 };
 
 } // namespace playback::state

@@ -12,6 +12,7 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/editor/ui/ReplayEditor.h"
+#include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/GuiScaleHooks.h"
 #include "playback/exporting/IdleDetectionHooks.h"
@@ -27,6 +28,7 @@
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -146,6 +148,7 @@ bool Playback::hook() {
     }
     screen::hookRecordControls(true);
     visuals::hookReplayHudVisibility(true);
+    visuals::hookReplayEntityVisibility(true);
     if (!visuals::hookReplayWorldEnv(true)) {
         getSelf().getLogger().warn("Unable to install replay world environment hooks");
     }
@@ -252,6 +255,7 @@ bool Playback::unhook() {
         return false;
     }
 
+    exporting::stopEncoderDetection();
     audio::external::shutdownPreview();
     audio::external::shutdownAudioCache();
     (void)audio::hookMemorySounds(false);
@@ -261,6 +265,7 @@ bool Playback::unhook() {
         getSelf().getLogger().warn("Unable to remove the seek freeze hook during shutdown");
     }
     visuals::hookReplayWorldEnv(false);
+    visuals::hookReplayEntityVisibility(false);
     visuals::hookReplayHudVisibility(false);
     screen::hookRecordControls(false);
     screen::hookMainMenu(false);

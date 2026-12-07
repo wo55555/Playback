@@ -17,9 +17,55 @@ namespace playback::exporting {
 struct FrameRate {
     int64_t numerator{60};
     int64_t denominator{1};
+
+    bool operator==(FrameRate const&) const = default;
 };
 
 enum class ExportFormat : uint8_t { Mp4Video, PngSequence };
+
+enum class ExportContainer : uint8_t {
+    Mp4         = 0,
+    Mkv         = 1,
+    Mov         = 2,
+    WebM        = 3,
+    Gif         = 4,
+    PngSequence = 5,
+};
+
+enum class ExportVideoCodec : uint8_t {
+    H264   = 0,
+    H265   = 1,
+    Av1    = 2,
+    Vp9    = 3,
+    ProRes = 4,
+    Gif    = 5,
+    Png    = 6,
+};
+
+enum class ExportEncoderBackend : uint8_t {
+    Auto            = 0,
+    Software        = 1,
+    Nvenc           = 2,
+    Amf             = 3,
+    Qsv             = 4,
+    MediaFoundation = 5,
+};
+
+enum class ExportQuality : uint8_t {
+    Low      = 0,
+    Medium   = 1,
+    High     = 2,
+    Lossless = 3,
+};
+
+// Every container except a PNG sequence goes through the FFmpeg writer, which the old format calls MP4.
+[[nodiscard]] constexpr ExportFormat exportFormatForContainer(ExportContainer container) {
+    return container == ExportContainer::PngSequence ? ExportFormat::PngSequence : ExportFormat::Mp4Video;
+}
+
+[[nodiscard]] constexpr ExportContainer containerForExportFormat(ExportFormat format) {
+    return format == ExportFormat::PngSequence ? ExportContainer::PngSequence : ExportContainer::Mp4;
+}
 
 enum class ExportRangeMode : uint8_t {
     EnabledClips  = 0,
@@ -87,7 +133,8 @@ struct ExportSettings {
     int64_t               startTick{};
     int64_t               endTick{};
     FrameRate             frameRate{};
-    ExportFormat          format{ExportFormat::PngSequence};
+    // Derived from container when the plan is compiled; set container, not this.
+    ExportFormat format{ExportFormat::Mp4Video};
 
     uint32_t resolutionX{};
     uint32_t resolutionY{};
@@ -95,16 +142,24 @@ struct ExportSettings {
     uint32_t warmupFrames{60};
     // Extra renders per frame so ray-traced temporal accumulation can settle; each one costs a full render.
     uint32_t extraRenders{0};
-    // MP4 only; the defaults are what the writer used before these were configurable.
+    // The defaults are what the writer used before these were configurable.
     VideoEncodeSpeed encodeSpeed{VideoEncodeSpeed::Quality};
-    uint32_t         videoCrf{18};
-    // Capture game audio during export: muxed into MP4, written as a sidecar .wav for PNG sequences.
+    // Exact libx264 CRF from the legacy dialog; overrides quality for libx264 unless it is Lossless.
+    std::optional<uint32_t> videoCrf;
+    // Defaults reproduce the fixed libx264 MP4 output: High is CRF 18.
+    ExportContainer      container{ExportContainer::Mp4};
+    ExportVideoCodec     videoCodec{ExportVideoCodec::H264};
+    ExportEncoderBackend encoder{ExportEncoderBackend::Software};
+    ExportQuality        quality{ExportQuality::High};
+    bool                 transparentBackground{false};
+    // Capture game audio during export: muxed into the video, written as a sidecar .wav when the container has no
+    // audio.
     bool audio{true};
     // Mix enabled external audio tracks; stays active even when fixed-interval timelapse disables game audio capture.
     bool externalAudio{true};
     // Mono is an equal-weight fold of the stereo capture.
     bool audioStereo{true};
-    // MP4 only; the sidecar of a PNG sequence stays an uncompressed WAV.
+    // Muxed containers only; the sidecar of a PNG sequence or GIF stays an uncompressed WAV.
     AudioCodec audioCodec{AudioCodec::Aac};
     uint32_t   audioBitrateKbps{192};
     // Leave the whole HUD out of the captured frames, whatever the preview shows.
@@ -113,6 +168,8 @@ struct ExportSettings {
     std::vector<std::string> selectedClipIds;
     bool                     timelapse{false};
     uint32_t                 timelapseIntervalMs{1000};
+
+    bool operator==(ExportSettings const&) const = default;
 };
 
 enum class ExportError : uint8_t {
@@ -137,6 +194,8 @@ enum class ExportState : uint8_t {
     Idle,
     Preparing,
     Running,
+    // Frame capture is parked between two frames; the writer and the encoder process stay open.
+    Paused,
     Finalizing,
     Cancelling,
     Completed,
@@ -144,10 +203,17 @@ enum class ExportState : uint8_t {
     Faulted,
 };
 
+// Paused counts as active: the export still owns the replay, the preview and the writer until it is resumed or
+// cancelled.
 [[nodiscard]] constexpr bool isExportActive(ExportState state) noexcept {
-    return state == ExportState::Preparing || state == ExportState::Running || state == ExportState::Finalizing
-        || state == ExportState::Cancelling;
+    return state == ExportState::Preparing || state == ExportState::Running || state == ExportState::Paused
+        || state == ExportState::Finalizing || state == ExportState::Cancelling;
 }
+
+// Only a running export can pause; once it is finishing or cancelling a pause request does nothing.
+[[nodiscard]] constexpr bool canPauseExport(ExportState state) noexcept { return state == ExportState::Running; }
+
+[[nodiscard]] constexpr bool canResumeExport(ExportState state) noexcept { return state == ExportState::Paused; }
 
 struct ExportStatus {
     ExportState           state{ExportState::Idle};

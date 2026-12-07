@@ -23,6 +23,7 @@
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -228,6 +229,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1231,8 +1233,13 @@ void clearReplayParticles() {
     auto* renderer = client->getLevelRenderer();
     if (!renderer) return;
 
-    if (auto particles = renderer->mParticleEngine.get()) particles->clear();
+    auto particleEngine = renderer->mParticleEngine.get();
+    if (particleEngine) particleEngine->clear();
     if (auto systems = renderer->mParticleSystemEngine.get()) systems->clear();
+    // The legacy engine caches one emitter per particle type and only respawns unset ones, so drop the now stale cache.
+    if (particleEngine) {
+        reinterpret_cast<std::unordered_map<ParticleType, uint64_t>*>(&particleEngine->mNewParticleSystemMap)->clear();
+    }
 }
 
 // The forced level ticks of a seek never tick the particle systems, which age by wall-clock time between their own
@@ -1654,6 +1661,7 @@ void ReplaySession::clearReplayData() {
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     mPendingReplayDimension.reset();
     mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();
@@ -1750,6 +1758,7 @@ void ReplaySession::finishWorldCleanup() {
     mReplayLevelId.clear();
     mOrphanReplayWorldsScanned = false;
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
 }
 
 void ReplaySession::clearPendingReloadState() noexcept {
@@ -2176,6 +2185,44 @@ state::editing::model::Vec3 ReplaySession::clipCameraRay(
     return {anchor.x + dx * scale, anchor.y + dy * scale, anchor.z + dz * scale};
 }
 
+std::optional<std::array<int, 3>> ReplaySession::pickBlock(
+    state::editing::model::Vec3 const& origin,
+    state::editing::model::Vec3 const& direction,
+    float                              maxDistance
+) const {
+    if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return std::nullopt;
+    if (!std::isfinite(maxDistance) || maxDistance <= 0.0f) return std::nullopt;
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) return std::nullopt;
+    if (!std::isfinite(direction.x) || !std::isfinite(direction.y) || !std::isfinite(direction.z)) return std::nullopt;
+    float const lenSq = direction.x * direction.x + direction.y * direction.y + direction.z * direction.z;
+    if (!std::isfinite(lenSq)) return std::nullopt;
+    float const len = std::sqrt(lenSq);
+    if (len <= 1e-5f) return std::nullopt;
+    state::editing::model::Vec3 const dir{direction.x / len, direction.y / len, direction.z / len};
+    // Short segments, like the camera clip: one long ray can end in unloaded chunks before reaching nearby terrain.
+    constexpr float Segment = 16.0f;
+    auto&           region  = mReplayPlayer->getDimensionBlockSource();
+    for (float from = 0.0f; from < maxDistance; from += Segment) {
+        float const  to = std::min(maxDistance, from + Segment);
+        ::Vec3 const start{origin.x + dir.x * from, origin.y + dir.y * from, origin.z + dir.z * from};
+        ::Vec3 const end{origin.x + dir.x * to, origin.y + dir.y * to, origin.z + dir.z * to};
+        auto const   hit = region.clip(
+            start,
+            end,
+            false,
+            ShapeType::Outline,
+            static_cast<int>(Segment) + 1,
+            false,
+            false,
+            nullptr,
+            [](BlockSource const&, Block const&, bool) { return true; },
+            false
+        );
+        if (hit.mType == HitResultType::Tile) return std::array<int, 3>{hit.mBlock.x, hit.mBlock.y, hit.mBlock.z};
+    }
+    return std::nullopt;
+}
+
 void ReplaySession::parkObserverAfterFollow() {
     if (!mFollowExitParkPending) return;
     // An export drives the observer and syncs it when it ends; a dimension change teleports it on both sides.
@@ -2436,6 +2483,18 @@ std::optional<ActorUniqueID> ReplaySession::resolveReplaySubjectId(std::string c
     return it->second.id;
 }
 
+std::optional<int64_t> ReplaySession::resolveReplaySubjectRawId(std::string const& choice) const {
+    auto const id = resolveReplaySubjectId(choice);
+    if (!id) return std::nullopt;
+    return id->rawID;
+}
+
+Level* ReplaySession::getActiveLevel() const noexcept {
+    if (!mActive || !mReplayWorldJoined || !mReplayPlayer) return nullptr;
+    auto& level = mReplayPlayer->getLevel();
+    return isReplayLevel(level) ? &level : nullptr;
+}
+
 void ReplaySession::refreshReplayEntityList() {
     std::vector<ReplayEntityInfo>                 entities;
     std::unordered_map<int64_t, EntityAnchorMeta> anchors;
@@ -2513,6 +2572,7 @@ void ReplaySession::refreshReplayEntityList() {
             ReplayEntityInfo info;
             info.player   = player;
             info.mob      = isMob;
+            info.filter   = static_cast<uint8_t>(visuals::replayEntityFilterCategory(*actor));
             info.recorder = isRecorder;
             if (isRecorder) {
                 // the empty choice
@@ -3506,9 +3566,15 @@ void ReplaySession::setExportCameraViewpoint(std::optional<ReplayCameraViewpoint
 
 std::optional<ReplayCameraViewpoint> ReplaySession::currentCameraViewpoint() const noexcept {
     if (!isReadyForExport()) return std::nullopt;
-    auto const            position = mReplayPlayer->getPosition();
-    auto const            rotation = mReplayPlayer->getRotation();
-    ReplayCameraViewpoint viewpoint{position.x, position.y, position.z, rotation.x, rotation.y, 0.0f, 70.0f};
+    auto const position = mReplayPlayer->getPosition();
+    auto const rotation = mReplayPlayer->getRotation();
+    float      fov      = 70.0f;
+    if (auto const rendererCamera = editor::graphics::currentRendererCameraState();
+        rendererCamera && std::isfinite(rendererCamera->fov) && rendererCamera->fov > 1.0f
+        && rendererCamera->fov < 179.0f) {
+        fov = rendererCamera->fov;
+    }
+    ReplayCameraViewpoint viewpoint{position.x, position.y, position.z, rotation.x, rotation.y, 0.0f, fov};
     if (!std::isfinite(viewpoint.x) || !std::isfinite(viewpoint.y) || !std::isfinite(viewpoint.z)
         || !std::isfinite(viewpoint.pitch) || !std::isfinite(viewpoint.yaw)) {
         return std::nullopt;
@@ -9970,6 +10036,7 @@ void ReplaySession::onLevelStartJoin() {
 
 void ReplaySession::onLevelExit() {
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     if (mReplayLevelId.empty()) return;
     if (mCleanupState == CleanupState::None) {
         if (!mActive || !mReplayWorldJoined) return;
@@ -9987,6 +10054,7 @@ void ReplaySession::onLevelExit() {
 
 void ReplaySession::onLevelJoinCancelled() {
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     mPendingRestoreTickAfterReload.reset();
     if (mReplayLevelId.empty() || mReplayWorldJoined) return;
     if (mCleanupState == CleanupState::None) {

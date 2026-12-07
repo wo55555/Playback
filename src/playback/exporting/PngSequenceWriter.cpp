@@ -1,5 +1,6 @@
 ﻿#include "PngSequenceWriter.h"
 
+#include "EncoderCatalog.h"
 #include "FrameWriterUtils.h"
 #include "playback/Playback.h"
 #include "playback/visuals/ReplayThumbnail.h"
@@ -75,6 +76,7 @@ struct PngSequenceWriter::Impl {
     uint32_t                frameHeight{};
     uint32_t                targetWidth{};
     uint32_t                targetHeight{};
+    bool                    requireAlpha{};
     ExportError             error{ExportError::None};
     std::string             message;
     std::filesystem::path   latestFramePath;
@@ -136,11 +138,28 @@ struct PngSequenceWriter::Impl {
                 }
                 break;
             }
+            if (requireAlpha && !item.frame.alphaKeyed) {
+                std::scoped_lock lock(mutex);
+                if (state != FrameWriterState::Cancelling) {
+                    setFailureLocked(
+                        ExportError::InvalidFrame,
+                        "Transparent background was requested but the captured frame has no alpha; the export was "
+                        "stopped"
+                    );
+                }
+                break;
+            }
             detail::copyPackedRgba(item.frame, rgba);
             auto const output  = framePath(directory, item.index);
             auto const partial = temporaryFramePath(directory, item.index);
-            bool const encoded =
-                visuals::writeRgbaPng(partial, item.frame.width, item.frame.height, rgba.data(), item.frame.width * 4);
+            bool const encoded = visuals::writeRgbaPng(
+                partial,
+                item.frame.width,
+                item.frame.height,
+                rgba.data(),
+                item.frame.width * 4,
+                requireAlpha
+            );
 
             bool committed = false;
             {
@@ -216,6 +235,8 @@ bool PngSequenceWriter::open(CompiledExportPlan const& plan) {
         mImpl->directory    = plan.outputPath;
         mImpl->targetWidth  = plan.settings.resolutionX;
         mImpl->targetHeight = plan.settings.resolutionY;
+        mImpl->requireAlpha =
+            plan.settings.transparentBackground && supportsAlpha(plan.settings.container, plan.settings.videoCodec);
     }
 
     std::error_code ec;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/panels/ExportPage.h"
 
 #include <array>
 #include <optional>
@@ -9,7 +10,7 @@
 
 namespace playback::editor::ui {
 
-enum class InspectorPage { Selection, Export, Preview, Settings };
+enum class InspectorPage { Selection, World, Export, Settings };
 
 class DetailsPanel {
 public:
@@ -17,12 +18,17 @@ public:
 
     [[nodiscard]] InspectorPage page() const { return mPage; }
     void                        setPage(InspectorPage page) { mPage = page; }
+    [[nodiscard]] ExportPage&       exportPage() { return mExportPage; }
+    [[nodiscard]] ExportPage const& exportPage() const { return mExportPage; }
 
 private:
     void drawRail(float width, float height);
     void drawSelectionPage(PanelContext const& ctx);
-    void drawExportPage(PanelContext const& ctx);
-    void drawPreviewPage(PanelContext const& ctx);
+    void drawWorldPage(PanelContext const& ctx);
+    void drawWorldEntitiesCard(PanelContext const& ctx);
+    void drawWorldRenderFilterCard(PanelContext const& ctx);
+    void drawWorldEnvironmentCard(PanelContext const& ctx);
+    void drawWorldHudCard(PanelContext const& ctx);
     void drawSettingsPage(PanelContext const& ctx);
     void resetAudioDrafts();
     void resetSelectionDrafts();
@@ -94,6 +100,16 @@ private:
     int                         mTimeOfDayKeyDragValue{6000};
     bool                        mDaytimeOverrideDragging{false};
     int                         mDaytimeOverrideDragValue{6000};
+    bool                                                                mWorldEntitiesOpen{true};
+    bool                                                                mWorldRenderFilterOpen{true};
+    bool                                                                mWorldEnvironmentOpen{true};
+    // Frames left for the export page link to scroll the world page to the environment card.
+    int                                                                 mScrollToEnvironment{};
+    float                                                               mScrollToEnvironmentY{-1.0f};
+    bool                                                                mWorldHudOpen{false};
+    bool                                                                mWorldAudioOpen{true};
+    std::array<char, 128>                                               mWorldEntitySearch{};
+    int                                                                 mWorldEntityFilter{0};
     std::string                 mAudioTrackNameId;
     std::array<char, 128>       mAudioTrackNameBuffer{};
     bool                        mAudioTrackNameEditing{false};
@@ -107,6 +123,9 @@ private:
     bool                                                                mAudioClipVolumeDragging{false};
     float                                                               mAudioClipVolumeDragValue{1.0f};
     std::unordered_map<std::string, state::editing::model::CameraShake> mCameraShakeDrafts;
+    // Entity names seen during this session (name, is a mob), for hidden rows whose entity is absent now.
+    std::unordered_map<std::string, std::pair<std::string, bool>>       mSeenEntities;
+    ExportPage                                                          mExportPage;
 };
 
 } // namespace playback::editor::ui

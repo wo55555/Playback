@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "CameraEntity.h"
+#include "SceneVisibility.h"
 #include "Track.h"
 
 #include <string>
@@ -22,6 +23,9 @@ struct Scene {
     bool                      daytimeOverrideEnabled{false};
     int                       daytimeOverrideTicks{6000};
     WeatherOverride           weatherOverride{WeatherOverride::Recorded};
+    SkyMode                   skyMode{SkyMode::Vanilla};
+    int                       skyColor{DefaultSkyColor};
+    SceneVisibility           visibility;
     std::vector<AudioTrack>   audioTracks;
 
     int exportInTick{-1};
@@ -51,6 +55,9 @@ struct EditorStateExt {
     bool                      daytimeOverrideEnabled{false};
     int                       daytimeOverrideTicks{6000};
     WeatherOverride           weatherOverride{WeatherOverride::Recorded};
+    SkyMode                   skyMode{SkyMode::Vanilla};
+    int                       skyColor{DefaultSkyColor};
+    SceneVisibility           visibility;
     std::vector<AudioTrack>   audioTracks;
     int                       exportInTick{-1};
     int                       exportOutTick{-1};

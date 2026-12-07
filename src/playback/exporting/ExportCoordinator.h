@@ -25,7 +25,10 @@ public:
     [[nodiscard]] bool                    finish(); // Requests asynchronous finalization.
     void                                  fail(ExportError error, std::string message);
     void                                  cancel();
-    void                                  reset();
+    // Only flips the state; the driver stops starting frames and the writer simply waits for more input.
+    [[nodiscard]] bool pause();
+    [[nodiscard]] bool resume();
+    void               reset();
 
     [[nodiscard]] ExportStatus                      status() const;
     [[nodiscard]] std::optional<CompiledExportPlan> plan() const;
