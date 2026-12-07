@@ -10,6 +10,7 @@
 #include "playback/editor/ui/ReplayEditor.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/ui/foundation/Context.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
 #include "imgui.h"
@@ -1436,7 +1437,10 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
 
-    cb(width, height, dpiScale);
+    {
+        playback::ui::FrameScope uiFrame(dm, uiMetrics);
+        cb(width, height, dpiScale);
+    }
 
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     bool const wantSoftKeyboard = uiMetrics.autoSoftKeyboard && io.WantTextInput;

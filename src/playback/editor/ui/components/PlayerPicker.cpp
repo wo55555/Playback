@@ -4,8 +4,10 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/ui/component/SearchBar.h"
 
 #include "imgui.h"
+#include <imgui_internal.h>
 #include "playback/core/i18n/I18n.h"
 
 #include <algorithm>
@@ -37,17 +39,6 @@ struct PickerUi {
 std::unordered_map<ImGuiID, PickerUi>& pickerUi() {
     static std::unordered_map<ImGuiID, PickerUi> states;
     return states;
-}
-
-struct SearchEdit {
-    int move{0};
-};
-
-int searchCallback(ImGuiInputTextCallbackData* data) {
-    if (data->EventFlag != ImGuiInputTextFlags_CallbackHistory) return 0;
-    auto* edit = static_cast<SearchEdit*>(data->UserData);
-    edit->move = data->EventKey == ImGuiKey_UpArrow ? -1 : 1;
-    return 0;
 }
 
 [[nodiscard]] std::string_view trim(std::string_view text) {
@@ -388,47 +379,40 @@ void drawListBody(
         ui.highlight = -1;
         if (options.popup) ui.search[0] = '\0';
     }
+    float const  rowHeight = metrics::subRow();
+    float const  inner     = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    float const  iconBox   = metrics::iconButton();
+    ImVec2 const origin    = ImGui::GetCursorScreenPos();
+
+    bool const hasQuery = ui.search[0] != '\0';
+    ImGui::PushID("##player-picker-search");
+    ImGuiID const searchInputId = ImGui::GetID("##search-input");
+    ImGui::PopID();
+    bool const wasSearchActive = ImGui::GetActiveID() == searchInputId;
+
     // An inspector list only takes the keyboard when asked, so editor shortcuts keep working.
     if ((options.popup && appearing) || options.focusSearch) ImGui::SetKeyboardFocusHere();
 
-    float const rowHeight = metrics::subRow();
-    float const inner     = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    ImVec2 const origin   = ImGui::GetCursorScreenPos();
-    auto*        drawList = ImGui::GetWindowDrawList();
-    drawList->AddRectFilled(
-        origin,
-        {origin.x + inner, origin.y + rowHeight},
-        theme::kInputBg,
-        theme::kFrameRounding
-    );
+    std::string searchQuery(ui.search);
+    if (playback::ui::searchBar(
+            "##player-picker-search",
+            searchQuery,
+            {
+                .hint     = "playback.refactorEditor.playerPicker.searchHint"_tr(),
+                .widthPx  = inner,
+                .heightPx = rowHeight,
+            }
+        )) {
+        std::snprintf(ui.search, sizeof(ui.search), "%s", searchQuery.c_str());
+    }
 
-    float const iconBox = metrics::iconButton();
-    widgets::drawIconAtCentre(
-        drawList,
-        ICON_SEARCH,
-        {origin.x + iconBox * 0.5f, origin.y + rowHeight * 0.5f},
-        theme::kTextDim
-    );
+    bool const submitted =
+        wasSearchActive && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter));
+    int const move = !wasSearchActive                        ? 0
+                   : ImGui::IsKeyPressed(ImGuiKey_UpArrow)   ? -1
+                   : ImGui::IsKeyPressed(ImGuiKey_DownArrow) ? 1
+                                                             : 0;
 
-    bool const        hasQuery = ui.search[0] != '\0';
-    float const       closeBox = hasQuery ? iconBox : 0.0f;
-    SearchEdit        edit;
-    ImGui::SetCursorScreenPos({origin.x + iconBox, origin.y + (rowHeight - ImGui::GetFrameHeight()) * 0.5f});
-    ImGui::SetNextItemWidth(std::max(1.0f, inner - iconBox - closeBox));
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(0, 0, 0, 0));
-    bool const submitted = ImGui::InputTextWithHint(
-        "##player-picker-search",
-        "playback.refactorEditor.playerPicker.searchHint"_tr().c_str(),
-        ui.search,
-        sizeof(ui.search),
-        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory
-            | ImGuiInputTextFlags_EscapeClearsAll,
-        searchCallback,
-        &edit
-    );
-    ImGui::PopStyleColor(3);
     bool const escape = options.popup && ImGui::IsKeyPressed(ImGuiKey_Escape);
     if (hasQuery && escape) {
         // EscapeClearsAll already emptied the buffer. Swallow this press so the popup stays open.
@@ -437,19 +421,6 @@ void drawListBody(
         ImGui::CloseCurrentPopup();
     }
 
-    if (hasQuery) {
-        ImGui::SetCursorScreenPos({origin.x + inner - iconBox, origin.y});
-        if (ImGui::InvisibleButton("##player-picker-clear", {iconBox, rowHeight})) {
-            ui.search[0] = '\0';
-            ImGui::SetKeyboardFocusHere(-1);
-        }
-        widgets::drawIconAtCentre(
-            drawList,
-            ICON_CLOSE,
-            {origin.x + inner - iconBox * 0.5f, origin.y + rowHeight * 0.5f},
-            ImGui::IsItemHovered() ? theme::kIconHighlight : theme::kTextDim
-        );
-    }
     ImGui::SetCursorScreenPos({origin.x, origin.y + rowHeight + 4.0f * scale});
 
     if ((appearing || current != ui.lastCurrent) && !options.mixed && !current.empty()) {
@@ -486,7 +457,7 @@ void drawListBody(
     }
     int const choices = selectableCount(rows);
     if (ui.highlight >= choices) ui.highlight = choices - 1;
-    if (edit.move != 0) moveHighlight(rows, ui.highlight, edit.move);
+    if (move != 0) moveHighlight(rows, ui.highlight, move);
     int const highlightedRow = selectableIndex(rows, ui.highlight);
 
     bool currentMissing = !options.mixed && !current.empty() && current != recorderUuid;
@@ -554,7 +525,7 @@ void drawListBody(
             if (!pinned && !row.selectable) tip += "\n" + "playback.refactorEditor.playerPicker.absentHint"_tr();
             widgets::hoverTooltip(tip.c_str());
         }
-        if (edit.move != 0 && selected) ImGui::SetScrollHereY(0.5f);
+        if (move != 0 && selected) ImGui::SetScrollHereY(0.5f);
         if (!pinned && pressed && row.selectable) {
             result.picked = true;
             result.uuid   = row.uuid;

@@ -1116,10 +1116,13 @@ struct PreviewApp {
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
 
-        if (screen == PreviewScreen::ReplayBrowser) {
-            playback::screen::select_replay::SelectReplayScreen::getInstance().draw(mock.browserState, browserSubmit);
-        } else {
-            playback::editor::ui::ReplayEditor::getInstance().draw(mock.editorState, editorSubmit);
+        {
+            playback::ui::FrameScope uiFrame(styleTracker.lastDisplayMetrics, styleTracker.lastUiMetrics);
+            if (screen == PreviewScreen::ReplayBrowser) {
+                playback::screen::select_replay::SelectReplayScreen::getInstance().draw(mock.browserState, browserSubmit);
+            } else {
+                playback::editor::ui::ReplayEditor::getInstance().draw(mock.editorState, editorSubmit);
+            }
         }
 
         ImGui::Render();
@@ -1746,14 +1749,16 @@ int runInteractiveMode(PreviewApp& app, CliOptions const& opts) {
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
 
-        if (state.screen == PreviewScreen::ReplayBrowser) {
-            playback::screen::select_replay::SelectReplayScreen::getInstance().draw(app.mock.browserState, app.browserSubmit);
-        } else if (state.screen == PreviewScreen::ReplayEditor) {
-            playback::editor::ui::ReplayEditor::getInstance().draw(app.mock.editorState, app.editorSubmit);
-        } else {
+        {
             playback::ui::FrameScope uiFrame(app.styleTracker.lastDisplayMetrics, app.styleTracker.lastUiMetrics);
-            playback::ui::applyTheme(playback::ui::ctx().theme);
-            playback::ui::gallery::drawComponentGallery(app.galleryState);
+            if (state.screen == PreviewScreen::ReplayBrowser) {
+                playback::screen::select_replay::SelectReplayScreen::getInstance().draw(app.mock.browserState, app.browserSubmit);
+            } else if (state.screen == PreviewScreen::ReplayEditor) {
+                playback::editor::ui::ReplayEditor::getInstance().draw(app.mock.editorState, app.editorSubmit);
+            } else {
+                playback::ui::applyTheme(playback::ui::ctx().theme);
+                playback::ui::gallery::drawComponentGallery(app.galleryState);
+            }
         }
 
         bool const doCapture = state.captureRequested;

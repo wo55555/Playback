@@ -17,6 +17,7 @@
 #include "playback/screen/select_replay/SelectReplayScreen.h"
 #include "playback/screen/RecordDialogs.h"
 #include "playback/state/EditorContext.h"
+#include "playback/ui/foundation/Context.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
 
@@ -835,33 +836,36 @@ struct ImGuiRenderer::Impl {
             state.browser.visible || recordDialogActive || exporting::isExportActive(state.exportStatus.state);
         beginReplayMouseFrame(io.DisplaySize.x, io.DisplaySize.y, blockGameInput);
         ImGui::NewFrame();
-        beginThumbnailFrame();
-        auto submit = [this](EditorAction action) {
-            if (editorContext) editorContext->submit(std::move(action));
-        };
-        auto& replayBrowser = playback::screen::select_replay::SelectReplayScreen::getInstance();
-        auto& replayEditor  = ui::ReplayEditor::getInstance();
-        if (state.browser.visible) {
-            setReplayThirdPersonOrbitMode(false);
-            replayBrowser.draw(state.browser, submit);
-        } else if (state.editorVisible || exportFrame) {
-            replayEditor.setGameTexture(static_cast<ImTextureID>(reinterpret_cast<intptr_t>(d3d11GameSrv.Get())));
-            replayEditor.draw(state, submit);
-            bool const exportActive = exporting::isExportActive(state.exportStatus.state);
-            if (exportActive) {
-                setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
-                setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
+        {
+            playback::ui::FrameScope uiFrame(ui::currentDisplayMetrics(), ui::currentUiMetrics());
+            beginThumbnailFrame();
+            auto submit = [this](EditorAction action) {
+                if (editorContext) editorContext->submit(std::move(action));
+            };
+            auto& replayBrowser = playback::screen::select_replay::SelectReplayScreen::getInstance();
+            auto& replayEditor  = ui::ReplayEditor::getInstance();
+            if (state.browser.visible) {
+                setReplayThirdPersonOrbitMode(false);
+                replayBrowser.draw(state.browser, submit);
+            } else if (state.editorVisible || exportFrame) {
+                replayEditor.setGameTexture(static_cast<ImTextureID>(reinterpret_cast<intptr_t>(d3d11GameSrv.Get())));
+                replayEditor.draw(state, submit);
+                bool const exportActive = exporting::isExportActive(state.exportStatus.state);
+                if (exportActive) {
+                    setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
+                    setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
+                } else {
+                    auto viewport = replayEditor.viewportVideoRect();
+                    setReplayGameViewport(viewport.min.x, viewport.min.y, viewport.max.x, viewport.max.y);
+                    auto overlay = replayEditor.viewportOverlayRect();
+                    setReplayGameViewportExclusion(overlay.min.x, overlay.min.y, overlay.max.x, overlay.max.y);
+                }
+                setReplayThirdPersonOrbitMode(exportActive ? false : replayEditor.thirdPersonOrbitModeActive());
             } else {
-                auto viewport = replayEditor.viewportVideoRect();
-                setReplayGameViewport(viewport.min.x, viewport.min.y, viewport.max.x, viewport.max.y);
-                auto overlay = replayEditor.viewportOverlayRect();
-                setReplayGameViewportExclusion(overlay.min.x, overlay.min.y, overlay.max.x, overlay.max.y);
+                setReplayThirdPersonOrbitMode(false);
             }
-            setReplayThirdPersonOrbitMode(exportActive ? false : replayEditor.thirdPersonOrbitModeActive());
-        } else {
-            setReplayThirdPersonOrbitMode(false);
+            playback::screen::drawRecordDialogs();
         }
-        playback::screen::drawRecordDialogs();
         endReplayMouseFrame(getSwapChainWindow(sc));
         ImGui::Render();
         thumbnailLoader.endFrame();
@@ -1707,38 +1711,41 @@ bool ImGuiRenderer::renderInternal(
             state.browser.visible || p.recordDialogActive || exporting::isExportActive(state.exportStatus.state);
         beginReplayMouseFrame(io.DisplaySize.x, io.DisplaySize.y, blockGameInput);
         ImGui::NewFrame();
-        p.beginThumbnailFrame();
-        auto submit = [&p](EditorAction action) {
-            if (p.editorContext) p.editorContext->submit(std::move(action));
-        };
-        auto& replayBrowser = playback::screen::select_replay::SelectReplayScreen::getInstance();
-        auto& replayEditor  = ui::ReplayEditor::getInstance();
-        if (state.browser.visible) {
-            setReplayThirdPersonOrbitMode(false);
-            replayBrowser.draw(state.browser, submit);
-        } else if (state.editorVisible || exportOverlay) {
-            // During export only captured frames refresh the copy, so show the latest one instead of this slot.
-            auto const textureIndex =
-                exportOverlay || seekFrozen ? p.lastGameTextureIndex : std::optional<UINT>{fi};
-            replayEditor.setGameTexture(
-                textureIndex ? static_cast<ImTextureID>(p.frames[*textureIndex].gameSrvGpu.ptr) : ImTextureID{}
-            );
-            replayEditor.draw(state, submit);
-            bool const exportActive = exporting::isExportActive(state.exportStatus.state);
-            if (exportActive) {
-                setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
-                setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
+        {
+            playback::ui::FrameScope uiFrame(ui::currentDisplayMetrics(), ui::currentUiMetrics());
+            p.beginThumbnailFrame();
+            auto submit = [&p](EditorAction action) {
+                if (p.editorContext) p.editorContext->submit(std::move(action));
+            };
+            auto& replayBrowser = playback::screen::select_replay::SelectReplayScreen::getInstance();
+            auto& replayEditor  = ui::ReplayEditor::getInstance();
+            if (state.browser.visible) {
+                setReplayThirdPersonOrbitMode(false);
+                replayBrowser.draw(state.browser, submit);
+            } else if (state.editorVisible || exportOverlay) {
+                // During export only captured frames refresh the copy, so show the latest one instead of this slot.
+                auto const textureIndex =
+                    exportOverlay || seekFrozen ? p.lastGameTextureIndex : std::optional<UINT>{fi};
+                replayEditor.setGameTexture(
+                    textureIndex ? static_cast<ImTextureID>(p.frames[*textureIndex].gameSrvGpu.ptr) : ImTextureID{}
+                );
+                replayEditor.draw(state, submit);
+                bool const exportActive = exporting::isExportActive(state.exportStatus.state);
+                if (exportActive) {
+                    setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
+                    setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
+                } else {
+                    auto viewport = replayEditor.viewportVideoRect();
+                    setReplayGameViewport(viewport.min.x, viewport.min.y, viewport.max.x, viewport.max.y);
+                    auto overlay = replayEditor.viewportOverlayRect();
+                    setReplayGameViewportExclusion(overlay.min.x, overlay.min.y, overlay.max.x, overlay.max.y);
+                }
+                setReplayThirdPersonOrbitMode(exportActive ? false : replayEditor.thirdPersonOrbitModeActive());
             } else {
-                auto viewport = replayEditor.viewportVideoRect();
-                setReplayGameViewport(viewport.min.x, viewport.min.y, viewport.max.x, viewport.max.y);
-                auto overlay = replayEditor.viewportOverlayRect();
-                setReplayGameViewportExclusion(overlay.min.x, overlay.min.y, overlay.max.x, overlay.max.y);
+                setReplayThirdPersonOrbitMode(false);
             }
-            setReplayThirdPersonOrbitMode(exportActive ? false : replayEditor.thirdPersonOrbitModeActive());
-        } else {
-            setReplayThirdPersonOrbitMode(false);
+            playback::screen::drawRecordDialogs();
         }
-        playback::screen::drawRecordDialogs();
         endReplayMouseFrame(getSwapChainWindow(swapChain));
         ImGui::Render();
         p.thumbnailLoader.endFrame();

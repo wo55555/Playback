@@ -12,6 +12,7 @@
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
 #include "playback/state/editing/ClipOps.h"
+#include "playback/ui/component/SearchBar.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
@@ -298,26 +299,17 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
     ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
     ImGui::BeginDisabled(empty);
     std::string const searchHint = "playback.refactorEditor.world.search"_tr();
-    float const       searchIconW = ImGui::GetFontSize() + 4.0f * scale;
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {searchIconW + 2.0f * scale, ImGui::GetStyle().FramePadding.y});
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    ImGui::InputTextWithHint(
-        "##world-entity-search",
-        searchHint.c_str(),
-        mWorldEntitySearch.data(),
-        mWorldEntitySearch.size()
-    );
-    ImGui::PopStyleVar();
-    {
-        ImVec2 const boxMin = ImGui::GetItemRectMin();
-        float const  boxH   = ImGui::GetItemRectSize().y;
-        widgets::drawIconCentred(
-            ImGui::GetWindowDrawList(),
-            ICON_SEARCH,
-            {boxMin.x + 2.0f * scale + (searchIconW - boxH) * 0.5f, boxMin.y},
-            boxH,
-            theme::withAlpha(theme::kTextDim, empty ? 0x66 : 0xff)
-        );
+    std::string       searchQuery(mWorldEntitySearch.data());
+    if (playback::ui::searchBar(
+            "##world-entity-search",
+            searchQuery,
+            {
+                .hint     = searchHint,
+                .heightPx = ImGui::GetFrameHeight(),
+                .enabled  = !empty,
+            }
+        )) {
+        std::snprintf(mWorldEntitySearch.data(), mWorldEntitySearch.size(), "%s", searchQuery.c_str());
     }
     emptyTooltip();
 

@@ -6,6 +6,7 @@
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/replay/PacketReplaySession.h"
+#include "playback/core/ui/FloatingPillModel.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -31,6 +32,8 @@
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
+#include "playback/ui/component/Button.h"
+#include "playback/ui/foundation/Context.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
@@ -356,18 +359,6 @@ void setHudContextActiveFromState(state::EditorState const& state) noexcept {
     return text;
 }
 
-struct PillLayoutState {
-    bool   collapsed{false};
-    bool   userMoved{false};
-    bool   hasAutoAnchor{false};
-    bool   lastInWorld{false};
-    bool   lastCollapsed{false};
-    bool   lastRecording{false};
-    int    lastSurfaceW{0};
-    int    lastSurfaceH{0};
-    ImVec2 lastWinPos{0.0f, 0.0f};
-};
-
 void drawFloatingGlassPill(
     int                                 surfaceW,
     int                                 surfaceH,
@@ -375,83 +366,57 @@ void drawFloatingGlassPill(
     bool                                recording,
     int                                 recordedTicks,
     bool                                inWorld,
-    PillLayoutState&                    pill,
+    core::ui::FloatingPillState&        pill,
     core::recording::RecordingEngine&   recordingEngine,
     core::replay::PacketReplaySession&  replaySession,
     state::EditorController&            controller
 ) {
-    if (surfaceW <= 0 || surfaceH <= 0) {
+    core::ui::FloatingPillInput const input{
+        .surfaceW      = surfaceW,
+        .surfaceH      = surfaceH,
+        .dpiScale      = dpiScale,
+        .safeArea      = AndroidEglOverlay::instance().safeAreaInsets(),
+        .inWorld       = inWorld,
+        .recording     = recording,
+        .recordedTicks = recordedTicks,
+    };
+    core::ui::FloatingPillLayout const layout = core::ui::solveFloatingPillLayout(input, pill);
+    if (!layout.visible) {
         AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
         return;
     }
 
-    float const scale   = std::max(1.0f, dpiScale);
-    auto const  safe    = AndroidEglOverlay::instance().safeAreaInsets();
-    float const padX    = (pill.collapsed ? 7.0f : 9.0f) * scale;
-    float const padY    = 5.0f * scale;
-    float const btnPadX = (pill.collapsed && !recording ? 8.0f : 10.0f) * scale;
-    float const btnPadY = 5.5f * scale;
-    float const itemGap = 6.0f * scale;
-
-    std::string recLabel;
-    if (recording) {
-        int const totalSec = std::max(0, recordedTicks / 20);
-        int const mins     = totalSec / 60;
-        int const secs     = totalSec % 60;
-        char      buf[48]{};
-        std::snprintf(buf, sizeof(buf), "%s %02d:%02d", ICON_VIDEO, mins, secs);
-        recLabel = buf;
-    } else {
-        recLabel = std::string(ICON_VIDEO) + " " + localizedHudLabel("android.hud.rec", "REC");
-    }
+    std::string const recText = recording
+                                  ? core::ui::formatFloatingPillDuration(recordedTicks)
+                                  : localizedHudLabel("android.hud.rec", "REC");
 
     // Context-aware default placement when not manually dragged:
     // - On menus: top-center (symmetric above the title logo, clear of top-right Social button).
     // - In-world: top-right (clear sky, keeping Minecraft's top-center Emote/Chat/Pause buttons unblocked).
-    bool const shouldAutoAnchor = !pill.userMoved
-                               && (!pill.hasAutoAnchor || pill.lastInWorld != inWorld
-                                   || pill.lastCollapsed != pill.collapsed || pill.lastRecording != recording
-                                   || pill.lastSurfaceW != surfaceW || pill.lastSurfaceH != surfaceH);
-    if (shouldAutoAnchor) {
-        ImVec2 const anchorPos = inWorld
-                                   ? ImVec2(static_cast<float>(surfaceW) - safe.right - 12.0f * scale, safe.top + 10.0f * scale)
-                                   : ImVec2(static_cast<float>(surfaceW) * 0.5f, safe.top + 10.0f * scale);
-        ImVec2 const anchorPivot = inWorld ? ImVec2(1.0f, 0.0f) : ImVec2(0.5f, 0.0f);
-        ImGui::SetNextWindowPos(anchorPos, ImGuiCond_Always, anchorPivot);
-        pill.hasAutoAnchor = true;
-        pill.lastInWorld   = inWorld;
-        pill.lastCollapsed = pill.collapsed;
-        pill.lastRecording = recording;
-        pill.lastSurfaceW  = surfaceW;
-        pill.lastSurfaceH  = surfaceH;
-    } else {
-        ImGui::SetNextWindowPos(
-            ImVec2(static_cast<float>(surfaceW) * 0.5f, safe.top + 10.0f * scale),
-            ImGuiCond_FirstUseEver,
-            ImVec2(0.5f, 0.0f)
-        );
-    }
+    ImGui::SetNextWindowPos(
+        ImVec2(layout.anchorX, layout.anchorY),
+        layout.shouldAutoAnchor ? ImGuiCond_Always : ImGuiCond_FirstUseEver,
+        ImVec2(layout.pivotX, layout.pivotY)
+    );
 
-    float const pulse = (inWorld && recording) ? (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f)) : 0.0f;
+    auto const& themeColors = playback::ui::ctx().theme.colors;
+    float const pulse =
+        (inWorld && recording) ? (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f)) : 0.0f;
+    ImVec4 const winBgCol =
+        (inWorld && recording)
+            ? ImGui::ColorConvertU32ToFloat4(IM_COL32(62, 18, 26, static_cast<int>(205 + 22 * pulse)))
+            : playback::ui::toImVec4(themeColors.glassSurfaceElevated);
+    ImVec4 const borderCol =
+        (inWorld && recording)
+            ? ImGui::ColorConvertU32ToFloat4(IM_COL32(248, 92, 100, static_cast<int>(165 + 75 * pulse)))
+            : playback::ui::toImVec4(themeColors.outlineVariant);
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padX, padY));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(btnPadX, btnPadY));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(itemGap, itemGap));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 22.0f * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 16.0f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(layout.padPx, layout.padPx));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(layout.itemGapPx, layout.itemGapPx));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, layout.outerCornerRadiusPx);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-    ImGui::PushStyleColor(
-        ImGuiCol_WindowBg,
-        (inWorld && recording) ? IM_COL32(62, 18, 26, static_cast<int>(205 + 22 * pulse)) : IM_COL32(18, 22, 30, 206)
-    );
-    ImGui::PushStyleColor(
-        ImGuiCol_Border,
-        (inWorld && recording) ? IM_COL32(248, 92, 100, static_cast<int>(165 + 75 * pulse)) : IM_COL32(255, 255, 255, 68)
-    );
-    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 255, 255, 16));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255, 255, 255, 34));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(255, 255, 255, 56));
-    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(240, 244, 250, 255));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, winBgCol);
+    ImGui::PushStyleColor(ImGuiCol_Border, borderCol);
 
     constexpr ImGuiWindowFlags kPillFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
                                           | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
@@ -463,25 +428,36 @@ void drawFloatingGlassPill(
             static bool   sChipDragging = false;
             static ImVec2 sChipDragOrigin{};
 
-            std::string const chipLabel = (inWorld && recording)
-                                            ? (recLabel + "##expand_pill")
-                                            : (std::string(inWorld ? ICON_PLAY : ICON_FOLDER_OPEN) + "##expand_pill");
-            if (inWorld && recording) {
-                ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(220, 56, 68, static_cast<int>(195 + 45 * pulse)));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(238, 72, 84, 240));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(192, 42, 54, 245));
-            }
-            bool const chipClicked = ImGui::Button(chipLabel.c_str());
-            if (inWorld && recording) {
-                ImGui::PopStyleColor(3);
-            }
+            bool const chipClicked = (inWorld && recording)
+                                       ? playback::ui::button(
+                                             "##expand_pill",
+                                             playback::ui::ButtonProps{
+                                                 .label            = recText,
+                                                 .icon             = ICON_VIDEO,
+                                                 .variant          = playback::ui::ButtonVariant::Danger,
+                                                 .size             = core::ui::ButtonSize::Sm,
+                                                 .shape            = core::ui::ShapeRole::Pill,
+                                                 .selected         = true,
+                                                 .explicitHeightPx = layout.visualButtonHeightPx,
+                                             }
+                                         )
+                                       : playback::ui::iconButton(
+                                             "##expand_pill",
+                                             inWorld ? ICON_PLAY : ICON_FOLDER_OPEN,
+                                             playback::ui::ButtonProps{
+                                                 .variant          = playback::ui::ButtonVariant::Glass,
+                                                 .size             = core::ui::ButtonSize::Sm,
+                                                 .shape            = core::ui::ShapeRole::Circle,
+                                                 .explicitHeightPx = layout.visualButtonHeightPx,
+                                             }
+                                         );
             if (ImGui::IsItemActivated()) {
                 sChipDragging   = false;
                 sChipDragOrigin = ImGui::GetWindowPos();
             }
             if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                 ImVec2 const dragDelta = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 0.0f);
-                float const  slop      = 6.0f * scale;
+                float const  slop      = layout.dragSlopPx;
                 if (sChipDragging || (dragDelta.x * dragDelta.x + dragDelta.y * dragDelta.y) > (slop * slop)) {
                     sChipDragging  = true;
                     pill.userMoved = true;
@@ -504,89 +480,102 @@ void drawFloatingGlassPill(
                 sChipDragging = false;
             }
         } else {
-            ImGui::AlignTextToFramePadding();
-            ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 110));
-            ImGui::TextUnformatted(ICON_DRAG);
-            ImGui::PopStyleColor();
+            ImVec2 const dragSz     = ImGui::CalcTextSize(ICON_DRAG);
+            ImVec2 const dragCursor = ImGui::GetCursorScreenPos();
+            float const  scale      = std::max(1.0f, dpiScale);
+            ImGui::Dummy(ImVec2(dragSz.x + 2.0f * scale, layout.visualButtonHeightPx));
+            ImGui::GetWindowDrawList()->AddText(
+                ImVec2(dragCursor.x, dragCursor.y + (layout.visualButtonHeightPx - dragSz.y) * 0.5f),
+                playback::ui::toImU32(themeColors.onSurfaceMuted),
+                ICON_DRAG
+            );
             ImGui::SameLine();
 
-            std::string const replaysLabel =
-                std::string(ICON_FOLDER_OPEN) + " " + localizedHudLabel("android.hud.replays", "Replays");
-            if (ImGui::Button(replaysLabel.c_str())) {
+            std::string const replaysLabel = localizedHudLabel("android.hud.replays", "Replays");
+            if (playback::ui::button(
+                    "##pill_replays",
+                    playback::ui::ButtonProps{
+                        .label            = replaysLabel,
+                        .icon             = ICON_FOLDER_OPEN,
+                        .variant          = playback::ui::ButtonVariant::Secondary,
+                        .size             = core::ui::ButtonSize::Sm,
+                        .shape            = core::ui::ShapeRole::Pill,
+                        .explicitHeightPx = layout.visualButtonHeightPx,
+                    }
+                )) {
                 controller.openBrowser();
             }
             ImGui::SameLine();
 
             if (inWorld) {
-                std::string const editorLabel =
-                    std::string(ICON_PLAY) + " " + localizedHudLabel("android.hud.editor", "Editor");
-                ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(52, 130, 246, 175));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(72, 148, 255, 210));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(42, 114, 224, 235));
-                if (ImGui::Button(editorLabel.c_str())) {
+                std::string const editorLabel = localizedHudLabel("android.hud.editor", "Editor");
+                if (playback::ui::button(
+                        "##pill_editor",
+                        playback::ui::ButtonProps{
+                            .label            = editorLabel,
+                            .icon             = ICON_PLAY,
+                            .variant          = playback::ui::ButtonVariant::Primary,
+                            .size             = core::ui::ButtonSize::Sm,
+                            .shape            = core::ui::ShapeRole::Pill,
+                            .explicitHeightPx = layout.visualButtonHeightPx,
+                        }
+                    )) {
                     controller.closeBrowser();
                     replaySession.enterLiveSession();
                 }
-                ImGui::PopStyleColor(3);
                 ImGui::SameLine();
 
-                ImGui::PushStyleColor(
-                    ImGuiCol_Button,
-                    recording ? IM_COL32(220, 56, 68, static_cast<int>(195 + 45 * pulse)) : IM_COL32(190, 52, 62, 145)
-                );
-                ImGui::PushStyleColor(
-                    ImGuiCol_ButtonHovered,
-                    recording ? IM_COL32(238, 72, 84, 240) : IM_COL32(214, 64, 76, 190)
-                );
-                ImGui::PushStyleColor(
-                    ImGuiCol_ButtonActive,
-                    recording ? IM_COL32(192, 42, 54, 245) : IM_COL32(172, 42, 52, 220)
-                );
-                if (ImGui::Button(recLabel.c_str())) {
+                if (playback::ui::button(
+                        "##pill_rec",
+                        playback::ui::ButtonProps{
+                            .label            = recText,
+                            .icon             = ICON_VIDEO,
+                            .variant          = playback::ui::ButtonVariant::Danger,
+                            .size             = core::ui::ButtonSize::Sm,
+                            .shape            = core::ui::ShapeRole::Pill,
+                            .selected         = recording,
+                            .explicitHeightPx = layout.visualButtonHeightPx,
+                        }
+                    )) {
                     if (recording) {
                         (void)recordingEngine.stopAndSave();
                     } else {
                         (void)recordingEngine.startRecording();
                     }
                 }
-                ImGui::PopStyleColor(3);
                 ImGui::SameLine();
             }
 
-            std::string const collapseLabel = std::string(ICON_CHEVRONS_LEFT) + "##collapse_pill";
-            ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(255, 255, 255, 12));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(255, 255, 255, 30));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(255, 255, 255, 50));
-            if (ImGui::Button(collapseLabel.c_str())) {
+            if (playback::ui::iconButton(
+                    "##collapse_pill",
+                    ICON_CHEVRONS_LEFT,
+                    playback::ui::ButtonProps{
+                        .variant          = playback::ui::ButtonVariant::Ghost,
+                        .size             = core::ui::ButtonSize::Sm,
+                        .shape            = core::ui::ShapeRole::Circle,
+                        .explicitHeightPx = layout.visualButtonHeightPx,
+                    }
+                )) {
                 pill.collapsed = true;
             }
-            ImGui::PopStyleColor(3);
         }
 
-        ImVec2       winPos   = ImGui::GetWindowPos();
-        ImVec2 const winSize  = ImGui::GetWindowSize();
-        float const  margin   = 8.0f * scale;
-        float const  minX     = safe.left + margin;
-        float const  minY     = safe.top + margin;
-        float const  maxX     = std::max(minX, static_cast<float>(surfaceW) - safe.right - winSize.x - margin);
-        float const  maxY     = std::max(minY, static_cast<float>(surfaceH) - safe.bottom - winSize.y - margin);
-        float const  clampedX = std::clamp(winPos.x, minX, maxX);
-        float const  clampedY = std::clamp(winPos.y, minY, maxY);
-        if (std::abs(clampedX - winPos.x) > 0.5f || std::abs(clampedY - winPos.y) > 0.5f) {
-            winPos = ImVec2(clampedX, clampedY);
+        ImVec2                winPos  = ImGui::GetWindowPos();
+        ImVec2 const          winSize = ImGui::GetWindowSize();
+        core::ui::RectF const clamped =
+            core::ui::clampFloatingPillRect(winPos.x, winPos.y, winSize.x, winSize.y, input);
+        if (std::abs(clamped.x - winPos.x) > 0.5f || std::abs(clamped.y - winPos.y) > 0.5f) {
+            winPos = ImVec2(clamped.x, clamped.y);
             ImGui::SetWindowPos(winPos, ImGuiCond_Always);
         }
-        if (!shouldAutoAnchor && !pill.userMoved && ImGui::IsMouseDown(ImGuiMouseButton_Left)
-            && (std::abs(winPos.x - pill.lastWinPos.x) > 2.0f || std::abs(winPos.y - pill.lastWinPos.y) > 2.0f)) {
-            pill.userMoved = true;
-        }
-        pill.lastWinPos = winPos;
+        bool const userDragging = !layout.shouldAutoAnchor && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+        core::ui::registerFloatingPillPosition(pill, clamped.x, clamped.y, userDragging, layout.dragSlopPx);
 
         AndroidInputBridge::instance().setHudPillRect(
-            winPos.x,
-            winPos.y,
-            winPos.x + winSize.x,
-            winPos.y + winSize.y,
+            clamped.x,
+            clamped.y,
+            clamped.right(),
+            clamped.bottom(),
             true
         );
     } else {
@@ -594,8 +583,8 @@ void drawFloatingGlassPill(
     }
     ImGui::End();
 
-    ImGui::PopStyleColor(6);
-    ImGui::PopStyleVar(6);
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(4);
 }
 
 void drawReplayWorldTransitionToast(
@@ -1077,7 +1066,7 @@ private:
     std::atomic<bool>                            mStudioPillEnabled{true};
     std::atomic<bool>                            mNativeUiPackPresent{false};
     std::atomic<bool>                            mExportingActive{false};
-    PillLayoutState                              mStudioPill{};
+    core::ui::FloatingPillState                  mStudioPill{};
     std::atomic<bool>                            mHadCameraActive{false};
     bool                                         mThumbnailRequestedForRecording{false};
     std::chrono::steady_clock::time_point        mLastRenderFrame{};

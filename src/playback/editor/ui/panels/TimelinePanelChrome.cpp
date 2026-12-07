@@ -11,6 +11,7 @@
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
+#include "playback/ui/component/SearchBar.h"
 
 #include "playback/core/i18n/I18n.h"
 
@@ -1212,67 +1213,18 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         float const pillH     = std::min(maxPillH, fontSize + searchPadY * 2.0f);
         float const pillY     = std::max(0.0f, std::floor((layout.headerHeight - pillH) * 0.5f));
         float const pillW     = std::max(32.0f, listW - padX * 2.0f - btnSize - gap);
-        float const pillRound = 6.0f * scale;
-        float const iconSz    = std::round(metrics::font() * 0.84f);
-        float const iconPadL  = 7.0f * scale;
-        float const iconGap   = 4.0f * scale;
-        bool const  showIcon  = pillW >= iconPadL + iconSz + iconGap + 24.0f * scale;
-        float const inputOffX = showIcon ? (iconPadL + iconSz + iconGap) : (6.0f * scale);
-        float const inputW    = std::max(16.0f, pillW - inputOffX - 4.0f * scale);
 
-        ImVec2 const winPos = ImGui::GetWindowPos();
-        ImVec2 const pillMin{winPos.x + padX, winPos.y + pillY};
-        ImVec2 const pillMax{pillMin.x + pillW, pillMin.y + pillH};
-
-        // Recessed obsidian search pill background beneath the borderless input field.
-        ctrlDrawList->AddRectFilled(pillMin, pillMax, IM_COL32(0x0f, 0x12, 0x17, 0xff), pillRound);
-
-        if (showIcon && allowInput && ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)
-            && contains(pillMin, {pillMin.x + inputOffX, pillMax.y}, ImGui::GetMousePos())) {
-            ImGui::SetKeyboardFocusHere();
-        }
-
-        float const framePadY = std::max(0.0f, (pillH - ImGui::GetFontSize()) * 0.5f);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {2.0f * scale, framePadY});
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, pillRound);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_TextDisabled, theme::kTextDim);
-
-        ImGui::SetCursorPos({padX + inputOffX, pillY});
-        char search[128]{};
-        std::snprintf(search, sizeof(search), "%s", mTrackSearch.c_str());
-        ImGui::SetNextItemWidth(inputW);
-        if (ImGui::InputTextWithHint(
-                "##timeline-search",
-                "playback.refactorEditor.timeline.searchTracks"_tr().c_str(),
-                search,
-                sizeof(search)
-            )) {
-            mTrackSearch = search;
-        }
-        bool const searchFocused = ImGui::IsItemActive();
-        bool const searchHovered =
-            allowInput && (ImGui::IsItemHovered() || contains(pillMin, pillMax, ImGui::GetMousePos()));
-        ImGui::PopStyleColor(4);
-        ImGui::PopStyleVar(3);
-
-        ImU32 const pillBorderCol =
-            searchFocused ? theme::kAccent : (searchHovered ? theme::kBorderStrong : theme::kBorderSubtle);
-        ctrlDrawList->AddRect(pillMin, pillMax, pillBorderCol, pillRound, 0, 1.0f);
-        if (showIcon) {
-            ImU32 const iconCol =
-                searchFocused ? theme::kAccent : (searchHovered ? theme::kTextSecondary : theme::kTextDim);
-            drawCompactIconAtCentre(
-                ctrlDrawList,
-                ICON_SEARCH,
-                {pillMin.x + iconPadL + iconSz * 0.5f, (pillMin.y + pillMax.y) * 0.5f},
-                iconSz,
-                iconCol
-            );
-        }
+        ImGui::SetCursorPos({padX, pillY});
+        playback::ui::searchBar(
+            "##timeline-search",
+            mTrackSearch,
+            {
+                .hint     = "playback.refactorEditor.timeline.searchTracks"_tr(),
+                .widthPx  = pillW,
+                .heightPx = pillH,
+                .enabled  = allowInput,
+            }
+        );
 
         ImGui::SetCursorPos({padX + pillW + gap, btnY});
         {

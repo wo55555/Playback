@@ -7,6 +7,12 @@
 #include <cstdint>
 #include <optional>
 
+#ifdef small
+#pragma push_macro("small")
+#undef small
+#define PLAYBACK_RESTORE_SMALL_MACRO
+#endif
+
 namespace playback::core::ui {
 
 struct Rgba8 {
@@ -377,6 +383,11 @@ struct ThemeSpec {
     spec.dimens.minHitSizePx    = touch ? (48.0f * dp) : (26.0f * scale);
     return spec;
 }
+
+#ifdef PLAYBACK_RESTORE_SMALL_MACRO
+#pragma pop_macro("small")
+#undef PLAYBACK_RESTORE_SMALL_MACRO
+#endif
 
 [[nodiscard]] constexpr float concentricInnerRadius(float outerRadius, float padding) noexcept {
     float const inner = outerRadius - (padding > 0.0f ? padding : 0.0f);
