@@ -2,31 +2,96 @@ add_rules("mode.debug", "mode.release")
 
 add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
 
+-- Standalone, fully static GPL ffmpeg.exe built with the MSYS2 MINGW64 GCC toolchain.
+-- Codec libraries come from MSYS2 static packages because x265, libvpl and svt-av1 are
+-- C/C++ GCC builds that cannot be linked by an MSVC-built FFmpeg.
 package("playback-ffmpeg")
     set_kind("binary")
-    set_base("ffmpeg")
-    add_urls("https://ffmpeg.org/releases/ffmpeg-$(version).tar.bz2")
-    add_versions("7.1", "fd59e6160476095082e94150ada5a6032d7dcc282fe38ce682a00c18e7820528")
-    on_load(function (package)
-        package:add("deps", "nasm")
-        if package:config("libx264") then
-            package:add("deps", "x264")
-        end
-        package:add("deps", "msys2", {configs = {msystem = "MINGW64", base_devel = true}})
-    end)
+    set_homepage("https://www.ffmpeg.org")
+    set_license("GPL-3.0")
+    add_urls("https://ffmpeg.org/releases/ffmpeg-$(version).tar.bz2", {alias = "home"})
+    add_urls("https://github.com/FFmpeg/FFmpeg/archive/n$(version).zip", {alias = "github"})
+    add_versions("home:8.1.2", "b4925bd4411e654ad3884bc8da1860b0d860bd64a95a17220de48cfcd5f0a859")
+    add_versions("github:8.1.2", "c6660eee2507ef9644c7dff3b91df97cdc89332effedfbd19d1819291fd820b4")
+    add_configs("codecs", {description = "Bundled encoder set (bump to force a rebuild).", default = "x264-x265-svtav1-vpx-nvenc-amf-qsv-3", type = "string"})
+    add_deps("msys2", {configs = {msystem = "MINGW64", base_devel = true}})
     on_install("@windows", function (package)
         local msys2      = assert(package:dep("msys2"), "MSYS2 dependency was not resolved")
         local msys2_base = assert(msys2:dep("msys2-base"), "MSYS2 base dependency was not resolved")
-        local bash        = path.join(msys2_base:installdir("usr", "bin"), "bash.exe")
-        os.vrunv(bash, {
-            "-leo",
-            "pipefail",
-            "-c",
-            "pacman --noconfirm -S --needed --overwrite '*' make mingw-w64-ucrt-x86_64-uchardet " ..
-                "mingw-w64-ucrt-x86_64-iconv mingw-w64-ucrt-x86_64-pkgconf"
-        })
-        os.addenv("PATH", msys2_base:installdir("ucrt64", "bin"))
-        package:base():script("install")(package)
+        local bash       = path.join(msys2_base:installdir("usr", "bin"), "bash.exe")
+        local envs       = {MSYSTEM = "MINGW64", CHERE_INVOKING = "1", MSYS2_PATH_TYPE = "minimal"}
+        local function run(script)
+            os.vrunv(bash, {"-leo", "pipefail", "-c", script}, {envs = envs})
+        end
+
+        local mingw_packages = {
+            "libx264", "x265", "svt-av1", "libvpx", "ffnvcodec-headers", "amf-headers", "libvpl", "zlib", "nasm",
+            "pkgconf", "gcc"
+        }
+        for i, name in ipairs(mingw_packages) do
+            mingw_packages[i] = "mingw-w64-x86_64-" .. name
+        end
+        run("pacman --noconfirm -S --needed make diffutils " .. table.concat(mingw_packages, " "))
+
+        local configs = {
+            "--prefix=\"$(cygpath -u '" .. path.unix(package:installdir()) .. "')\"",
+            "--target-os=mingw64",
+            "--arch=x86_64",
+            "--pkg-config=pkg-config",
+            "--pkg-config-flags=--static",
+            "--extra-ldflags=-static",
+            "--extra-libs=-lstdc++",
+            "--enable-static",
+            "--disable-shared",
+            "--disable-debug",
+            "--disable-doc",
+            "--disable-ffplay",
+            "--disable-ffprobe",
+            "--disable-autodetect",
+            "--disable-network",
+            "--disable-everything",
+            "--enable-indev=lavfi",
+            "--enable-protocol=file,pipe",
+            -- Export encoders (EncoderCatalog.cpp), the audio mux (ExportAudioMuxer.cpp) and the WAV sidecar.
+            "--enable-encoder=libx264,libx265,libsvtav1,libvpx_vp9,prores_ks,gif,png",
+            "--enable-encoder=h264_nvenc,hevc_nvenc,av1_nvenc,h264_amf,hevc_amf,av1_amf",
+            "--enable-encoder=h264_qsv,hevc_qsv,av1_qsv,h264_mf,hevc_mf",
+            "--enable-encoder=aac,opus,flac,pcm_s16le,pcm_f32le,rawvideo,wrapped_avframe",
+            "--enable-muxer=mp4,mov,matroska,webm,gif,image2,wav,null,rawvideo,pcm_f32le",
+            -- Imported audio (ExternalAudioCache.cpp: wav, mp3, ogg, flac, m4a, aac, opus) and the mod's own
+            -- exports, so audio can be muxed into them and frames can be extracted.
+            "--enable-demuxer=rawvideo,wav,mov,matroska,image2,image2pipe,image_png_pipe,gif,mp3,ogg,flac,aac,pcm_f32le",
+            "--enable-decoder=rawvideo,wrapped_avframe,h264,hevc,vp9,prores,gif,png",
+            "--enable-decoder=aac,mp3,mp3float,vorbis,opus,flac,alac,adpcm_ms,adpcm_ima_wav,pcm_alaw,pcm_mulaw",
+            "--enable-decoder=pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le",
+            "--enable-parser=h264,hevc,av1,vp9,png,gif,aac,mpegaudio,flac,opus,vorbis",
+            "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe,av1_frame_split,extract_extradata",
+            -- The CLI auto-inserts scale/format/aresample/aformat/trim/atrim and transpose/hflip/vflip (autorotate).
+            "--enable-filter=scale,format,aformat,aresample,null,anull,trim,atrim,transpose,hflip,vflip",
+            "--enable-filter=pad,split,palettegen,paletteuse,fps,setpts,colorchannelmixer",
+            "--enable-filter=testsrc,testsrc2,color,nullsrc,sine,anullsrc",
+            "--enable-gpl",
+            "--enable-version3",
+            "--enable-w32threads",
+            "--enable-d3d11va",
+            "--enable-dxva2",
+            "--enable-mediafoundation",
+            "--enable-zlib",
+            "--enable-libx264",
+            "--enable-libx265",
+            "--enable-libsvtav1",
+            "--enable-libvpx",
+            "--enable-ffnvcodec",
+            "--enable-nvenc",
+            "--enable-amf",
+            "--enable-libvpl",
+        }
+        -- x265.pc lists -lgcc_s and -lgcc. The first breaks the static link; the second links libgcc's
+        -- __main ahead of the CRT's, so C++ static constructors run twice and libvpl crashes at startup.
+        run("mkdir -p pkgconfig && sed -E 's/-lgcc(_s)?\\b//g' /mingw64/lib/pkgconfig/x265.pc > pkgconfig/x265.pc && " ..
+            "export PKG_CONFIG_PATH=\"$PWD/pkgconfig\" && ./configure " .. table.concat(configs, " ") ..
+            " || { tail -n 40 ffbuild/config.log; exit 1; }")
+        run("make -j" .. tostring(os.default_njob()) .. " && make install")
     end)
     on_test(function (package)
         os.vrun("ffmpeg -version")
@@ -48,16 +113,7 @@ add_requires("xxhash")
 add_requires("openssl")
 add_requires("libzip")
 add_requires("imgui v1.92.7", {configs = {dx11 = true, dx12 = true}})
-add_requires("playback-ffmpeg 7.1", {
-    configs = {
-        shared = false,
-        gpl = true,
-        ffmpeg = true,
-        ffprobe = false,
-        ffplay = false,
-        libx264 = true,
-    }
-})
+add_requires("playback-ffmpeg 8.1.2")
 
 if not has_config("vs_runtime") then
     set_runtimes("MD")
@@ -175,12 +231,13 @@ target("editor-unit-tests")
     set_languages("c++20")
     add_cxflags("/utf-8")
     add_includedirs("tests/stubs", "src", "include")
+    add_syslinks("d3d11", "d3dcompiler")
     on_load(function (target)
         import("core.project.project")
         local ll_pkg = project.required_package("levilamina")
         if ll_pkg then
             for _, dir in ipairs(ll_pkg:get("sysincludedirs") or {}) do
-                if dir:find("nlohmann_json", 1, true) then
+                if dir:find("nlohmann_json", 1, true) or dir:find("glm", 1, true) then
                     target:add("sysincludedirs", dir)
                 end
             end
@@ -188,11 +245,31 @@ target("editor-unit-tests")
     end)
     add_files(
         "tests/editor/CompatP2Tests.cpp",
+        "tests/editor/CompositionGuideTests.cpp",
+        "tests/editor/DownsampleShaderTests.cpp",
         "tests/editor/EditorCommandsAndNavTests.cpp",
+        "tests/editor/EntityMenuTests.cpp",
+        "tests/editor/ExportEncoderTests.cpp",
+        "tests/editor/ExportPresetTests.cpp",
+        "tests/editor/ExportPageModelTests.cpp",
+        "tests/editor/ExportPauseTests.cpp",
         "tests/editor/ReplayReloadStateTests.cpp",
         "tests/editor/TimeOfDayTests.cpp",
         "src/playback/integration/ModDataCodec.cpp",
         "src/playback/integration/ModDataRegistry.cpp",
+        "tests/editor/SceneVisibilityTests.cpp",
+        "tests/editor/StatusBarTextTests.cpp",
+        "tests/editor/TransparentExportTests.cpp",
+        "tests/editor/TimelineToolbarLayoutTests.cpp",
+        "tests/editor/TextWrapTests.cpp",
+        "src/playback/editor/ui/panels/StatusBarText.cpp",
+        "src/playback/exporting/EncoderCatalog.cpp",
+        "src/playback/exporting/ExportEstimate.cpp",
+        "src/playback/exporting/ExportNaming.cpp",
+        "src/playback/exporting/ExportNormalize.cpp",
+        "src/playback/exporting/ExportPageModel.cpp",
+        "src/playback/exporting/ExportPresets.cpp",
+        "src/playback/exporting/ExportSummary.cpp",
         "src/playback/keyframe/CameraKeyframeChange.cpp",
         "src/playback/keyframe/CameraKeyframeHandler.cpp",
         "src/playback/keyframe/CameraTimelineEvaluator.cpp",
@@ -201,9 +278,17 @@ target("editor-unit-tests")
         "src/playback/keyframe/TimelapseTimelineEvaluator.cpp",
         "src/playback/keyframe/TimeOfDayTimelineEvaluator.cpp",
         "src/playback/keyframe/WeatherTimelineEvaluator.cpp",
+        "src/playback/state/editing/commands/AudioCommands.cpp",
         "src/playback/state/editing/commands/CameraCommands.cpp",
         "src/playback/state/editing/commands/ClipCommands.cpp",
+        "src/playback/state/editing/commands/CommandFactory.cpp",
+        "src/playback/state/editing/commands/CommandStack.cpp",
+        "src/playback/state/editing/commands/FreezeCommands.cpp",
+        "src/playback/state/editing/commands/MarkerCommands.cpp",
+        "src/playback/state/editing/commands/SpeedCommands.cpp",
+        "src/playback/state/editing/commands/TimelapseCommands.cpp",
         "src/playback/state/editing/commands/TimeOfDayCommands.cpp",
+        "src/playback/state/editing/commands/VisibilityCommands.cpp",
         "src/playback/state/editing/commands/WeatherCommands.cpp",
         "src/playback/state/editing/CameraBindingOps.cpp",
         "src/playback/state/editing/ClipOps.cpp",
