@@ -459,12 +459,12 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     if (available.x < 220.0f || available.y < minHeight) return;
 
     float const uiScale     = metrics::scale();
-    float const dp          = std::max(0.5f, ctx.tokens.dpiScale);
-    bool const  touch       = ctx.tokens.isTouch();
-    bool const  medium      = ctx.tokens.layoutClass == core::ui::LayoutClass::Medium;
-    float const touchMinHit = touch ? std::clamp(ctx.tokens.minHitSizePx, 36.0f * uiScale, 44.0f * uiScale) : 0.0f;
-    float const touchRowH   = touch ? std::clamp(ctx.tokens.minHitSizePx * 0.78f, 30.0f * uiScale, 36.0f * uiScale) : 0.0f;
-    float const touchBarH   = touch ? std::clamp(ctx.tokens.minHitSizePx * 0.58f, 22.0f * uiScale, 28.0f * uiScale) : 0.0f;
+    float const dp          = std::max(0.5f, ctx.uiMetrics.dpiScale);
+    bool const  touch       = ctx.uiMetrics.isTouch();
+    bool const  medium      = ctx.uiMetrics.layoutClass == core::ui::LayoutClass::Medium;
+    float const touchMinHit = touch ? std::clamp(ctx.uiMetrics.minHitSizePx, 36.0f * uiScale, 44.0f * uiScale) : 0.0f;
+    float const touchRowH   = touch ? std::clamp(ctx.uiMetrics.minHitSizePx * 0.78f, 30.0f * uiScale, 36.0f * uiScale) : 0.0f;
+    float const touchBarH   = touch ? std::clamp(ctx.uiMetrics.minHitSizePx * 0.58f, 22.0f * uiScale, 28.0f * uiScale) : 0.0f;
 
     Layout layout;
     layout.fullMin          = fullMin;
@@ -473,7 +473,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     if (options.compactSheetMode) {
         layout.toolbarFit  = {};
         layout.titleBottom = fullMin.y;
-    } else if (ctx.tokens.isCompact()) {
+    } else if (ctx.uiMetrics.isCompact()) {
         float const compactTitleH =
             touch ? std::max(metrics::controlRow(), std::round(touchMinHit) + 2.0f * uiScale) : metrics::controlRow();
         layout.toolbarFit  = {};
@@ -668,8 +668,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     ImVec2 const boxMax{std::max(mBoxStart.x, boxMouse.x), std::max(mBoxStart.y, boxMouse.y)};
 
     float const keyRadius    = metrics::keyframeRadius();
-    float const keyHitRadius = std::max(keyRadius, ctx.tokens.keyframeHitRadiusPx);
-    float const keyHitExtra  = ctx.tokens.isTouch() ? std::max(0.0f, ctx.tokens.keyframeHitRadiusPx - keyRadius) : 0.0f;
+    float const keyHitRadius = std::max(keyRadius, ctx.uiMetrics.keyframeHitRadiusPx);
+    float const keyHitExtra  = ctx.uiMetrics.isTouch() ? std::max(0.0f, ctx.uiMetrics.keyframeHitRadiusPx - keyRadius) : 0.0f;
 
     std::optional<keyframe::SpeedTimeMapping> audioTimeMapping;
     if (!project->audioTracks.empty()

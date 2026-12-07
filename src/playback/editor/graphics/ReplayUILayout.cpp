@@ -13,7 +13,7 @@ std::atomic<core::ui::LayoutPreference> gLayoutPreference{core::ui::LayoutPrefer
 
 std::mutex               gFrameUiStateMutex;
 core::ui::DisplayMetrics gDisplayMetrics{};
-core::ui::UiTokens       gUiTokens{};
+core::ui::UiMetrics       gUiMetrics{};
 core::ui::GestureOutput  gGestureOutput{};
 
 } // namespace
@@ -40,14 +40,14 @@ void setCurrentDisplayMetrics(core::ui::DisplayMetrics const& metrics) noexcept 
     gDisplayMetrics = metrics;
 }
 
-core::ui::UiTokens currentUiTokens() noexcept {
+core::ui::UiMetrics currentUiMetrics() noexcept {
     std::scoped_lock lock(gFrameUiStateMutex);
-    return gUiTokens;
+    return gUiMetrics;
 }
 
-void setCurrentUiTokens(core::ui::UiTokens const& tokens) noexcept {
+void setCurrentUiMetrics(core::ui::UiMetrics const& uiMetrics) noexcept {
     std::scoped_lock lock(gFrameUiStateMutex);
-    gUiTokens = tokens;
+    gUiMetrics = uiMetrics;
 }
 
 core::ui::GestureOutput currentGestureOutput() noexcept {

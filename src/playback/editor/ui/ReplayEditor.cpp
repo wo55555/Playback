@@ -30,9 +30,9 @@ namespace {
 constexpr float kExitHoldDuration      = 0.8f;
 constexpr float kExitHoldFeedbackDelay = 0.12f;
 
-bool usesOverlayInspectorDrawer(core::ui::UiTokens const& tokens) noexcept {
-    return tokens.isCompact() || tokens.layoutClass == core::ui::LayoutClass::Medium
-        || tokens.layoutClass == core::ui::LayoutClass::Compact;
+bool usesOverlayInspectorDrawer(core::ui::UiMetrics const& uiMetrics) noexcept {
+    return uiMetrics.isCompact() || uiMetrics.layoutClass == core::ui::LayoutClass::Medium
+        || uiMetrics.layoutClass == core::ui::LayoutClass::Compact;
 }
 
 } // namespace
@@ -195,7 +195,7 @@ void ReplayEditor::adjustFreeCamera(float forward, float right, float up, float 
 
 void ReplayEditor::showSelectionInspector() {
     mDetailsPanel.setPage(InspectorPage::Selection);
-    if (usesOverlayInspectorDrawer(currentUiTokens())) {
+    if (usesOverlayInspectorDrawer(currentUiMetrics())) {
         mInspectorDrawerOpen = true;
     }
 }
@@ -349,7 +349,7 @@ bool ReplayEditor::prepareExportPage() {
         exportEndTick()
     );
     mDetailsPanel.setPage(InspectorPage::Export);
-    if (usesOverlayInspectorDrawer(currentUiTokens())) {
+    if (usesOverlayInspectorDrawer(currentUiMetrics())) {
         mInspectorDrawerOpen = true;
     }
     return true;
@@ -415,7 +415,7 @@ PanelContext ReplayEditor::frameContext() {
         *this,
         graphics::currentRenderCameraProjection(),
         currentDisplayMetrics(),
-        currentUiTokens(),
+        currentUiMetrics(),
         currentGestureOutput()
     };
 }
@@ -603,8 +603,8 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     }
     mLastExportState = state.exportStatus.state;
 
-    auto const& tokens     = currentUiTokens();
-    bool const  usesDrawer = usesOverlayInspectorDrawer(tokens);
+    auto const& uiMetrics  = currentUiMetrics();
+    bool const  usesDrawer = usesOverlayInspectorDrawer(uiMetrics);
     bool const  popupOrTextOpen =
         ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     mEscapeConsumedByPopup = !exportActive && popupOrTextOpen;
@@ -612,7 +612,7 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
         !exportActive
         && (mViewportMaximized
             || (usesDrawer && mInspectorDrawerOpen)
-            || (tokens.isCompact() && mCompactTimelineExpanded)
+            || (uiMetrics.isCompact() && mCompactTimelineExpanded)
             || popupOrTextOpen);
     if (!exportActive && state.editorVisible) widgets::closeTopPopupOnEscape();
 
@@ -648,7 +648,7 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
         // Keep the live 3D preview running behind non-modal drawers while excluding the drawer rect from camera capture.
         if (mInspectorDrawerOpen && (mShellOverlayRect.GetWidth() <= 0.0f || mShellOverlayRect.GetHeight() <= 0.0f)) {
             char const* const drawerWindow =
-                tokens.isCompact() ? "##CompactDetailsDrawer" : "##MediumInspectorDrawer";
+                uiMetrics.isCompact() ? "##CompactDetailsDrawer" : "##MediumInspectorDrawer";
             if (ImGuiWindow const* drawer = ImGui::FindWindowByName(drawerWindow);
                 drawer && drawer->Active && drawer->Size.x > 0.0f && drawer->Size.y > 0.0f) {
                 mShellOverlayRect = {drawer->Pos, {drawer->Pos.x + drawer->Size.x, drawer->Pos.y + drawer->Size.y}};
@@ -674,7 +674,7 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     }
 
     ErrorDialog::getInstance().draw();
-    if (!currentUiTokens().isTouch()) {
+    if (!currentUiMetrics().isTouch()) {
         updateExitHold(escapeConsumedByUi);
     } else {
         mExitHoldSeconds = 0.0f;
@@ -783,12 +783,12 @@ void ReplayEditor::handleKeyboardShortcuts() {
     }
 
     if (!mEscapeConsumedByPopup && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        if (usesOverlayInspectorDrawer(currentUiTokens()) && mInspectorDrawerOpen) {
+        if (usesOverlayInspectorDrawer(currentUiMetrics()) && mInspectorDrawerOpen) {
             mLastTouchBackTimeSec = -10.0;
             mInspectorDrawerOpen  = false;
             return;
         }
-        if (currentUiTokens().isCompact() && mCompactTimelineExpanded) {
+        if (currentUiMetrics().isCompact() && mCompactTimelineExpanded) {
             mLastTouchBackTimeSec = -10.0;
             setCompactTimelineExpanded(false);
             return;
@@ -803,7 +803,7 @@ void ReplayEditor::handleKeyboardShortcuts() {
             mSelection.clear();
             return;
         }
-        if (currentUiTokens().isTouch()) {
+        if (currentUiMetrics().isTouch()) {
             double const nowSec = ImGui::GetTime();
             if (nowSec - mLastTouchBackTimeSec <= 2.0) {
                 mLastTouchBackTimeSec = -10.0;

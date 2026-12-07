@@ -247,7 +247,7 @@ void DetailsPanel::resetSelectionDrafts() {
 }
 
 void DetailsPanel::draw(PanelContext const& ctx) {
-    draw(ctx, ctx.tokens.isCompact() ? ChromeMode::CompactTabs : ChromeMode::VerticalRail, nullptr);
+    draw(ctx, ctx.uiMetrics.isCompact() ? ChromeMode::CompactTabs : ChromeMode::VerticalRail, nullptr);
 }
 
 void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeRequested) {
@@ -301,8 +301,8 @@ void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeR
     float        bodyH  = avail.y;
     switch (chrome) {
     case ChromeMode::CompactTabs: {
-        float const touchMinH = std::max(std::round(44.0f * std::max(scale, ctx.tokens.dpiScale)), std::round(ctx.tokens.minHitSizePx));
-        float const headerH   = ctx.tokens.isTouch()
+        float const touchMinH = std::max(std::round(44.0f * std::max(scale, ctx.uiMetrics.dpiScale)), std::round(ctx.uiMetrics.minHitSizePx));
+        float const headerH   = ctx.uiMetrics.isTouch()
                                   ? touchMinH
                                   : std::max(metrics::controlRow(), std::round(36.0f * scale));
         drawCompactHeader(ctx, avail.x, headerH, closeRequested);
@@ -311,8 +311,8 @@ void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeR
         break;
     }
     case ChromeMode::DrawerHeader: {
-        float const touchMinH = std::max(std::round(44.0f * std::max(scale, ctx.tokens.dpiScale)), std::round(ctx.tokens.minHitSizePx));
-        float const headerH   = ctx.tokens.isTouch() ? touchMinH : std::round(36.0f * scale);
+        float const touchMinH = std::max(std::round(44.0f * std::max(scale, ctx.uiMetrics.dpiScale)), std::round(ctx.uiMetrics.minHitSizePx));
+        float const headerH   = ctx.uiMetrics.isTouch() ? touchMinH : std::round(36.0f * scale);
         drawDrawerHeader(ctx, avail.x, headerH, closeRequested);
         bodyY = origin.y + headerH;
         bodyH = std::max(1.0f, avail.y - headerH);
@@ -515,7 +515,7 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
     };
 
     float const pad        = 6.0f * scale;
-    float const closeW     = std::min(width * 0.24f, std::max(height, std::max(metrics::iconButton(), ctx.tokens.minHitSizePx)));
+    float const closeW     = std::min(width * 0.24f, std::max(height, std::max(metrics::iconButton(), ctx.uiMetrics.minHitSizePx)));
     float const segLeft    = origin.x + pad;
     float const segTop     = origin.y + 4.0f * scale;
     float const segBottom  = origin.y + height - 4.0f * scale;
@@ -646,7 +646,7 @@ void DetailsPanel::drawDrawerHeader(PanelContext const& ctx, float width, float 
     }
 
     float const padX    = 12.0f * scale;
-    float const closeW  = std::min(width * 0.25f, std::max(height, ctx.tokens.isTouch() ? ctx.tokens.minHitSizePx : 32.0f * scale));
+    float const closeW  = std::min(width * 0.25f, std::max(height, ctx.uiMetrics.isTouch() ? ctx.uiMetrics.minHitSizePx : 32.0f * scale));
     float const centreY = origin.y + height * 0.5f;
     float const iconBox = metrics::iconGlyph();
 
@@ -1001,7 +1001,7 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
         bool cameraPath = ctx.commands.isCameraPathVisible();
         if (ImGui::Checkbox(("playback.refactorEditor.menu.cameraPath"_tr() + "##set-path").c_str(), &cameraPath))
             ctx.commands.toggleCameraPath();
-        if (ctx.tokens.isTouch() || ctx.displayMetrics.resolveProfile() == core::ui::LayoutProfile::CompactTouch) {
+        if (ctx.uiMetrics.isTouch() || ctx.displayMetrics.resolveProfile() == core::ui::LayoutProfile::CompactTouch) {
             bool showTouchJoystick = ctx.commands.isTouchVirtualJoystickEnabled();
             if (ImGui::Checkbox(
                     ("playback.refactorEditor.inspector.touchVirtualJoystick"_tr() + "##set-touch-joystick").c_str(),

@@ -872,7 +872,7 @@ int actionButtonPair(ActionButtonSpec const& first, ActionButtonSpec const& seco
 
 bool choiceChip(char const* label, bool active, float width, ImU32 accent) {
     float const       scale     = uiScale();
-    float const       height    = metrics::activeTokens().isTouch()
+    float const       height    = metrics::activeUiMetrics().isTouch()
                                     ? metrics::control()
                                     : std::round(ImGui::GetFontSize() + 10.0f * scale);
     float const       resolvedW = (width < 0.0f) ? availContentWidth() : std::max(1.0f, width);
@@ -1009,7 +1009,7 @@ bool vecNInputRow(
     if (!values) return false;
 
     float const       scale    = uiScale();
-    bool const        isTouch  = metrics::activeTokens().isTouch();
+    bool const        isTouch  = metrics::activeUiMetrics().isTouch();
     float const       availW   = availContentWidth();
     bool const        compact3 = (N == 3 && !isTouch);
     float const       approx3W = (availW - std::round(4.0f * scale) * 2.0f) / 3.0f;
@@ -1021,7 +1021,7 @@ bool vecNInputRow(
     }
     float const       fontSize = ImGui::GetFontSize();
     float const       cellH    = isTouch
-                                   ? std::max(std::round(42.0f * scale), std::round(metrics::activeTokens().minHitSizePx))
+                                   ? std::max(std::round(42.0f * scale), std::round(metrics::activeUiMetrics().minHitSizePx))
                                    : metrics::control();
     float const       rounding = 6.0f * scale;
     float const       safeSpd  = (std::isfinite(speed) && speed > 0.0f) ? speed : 0.05f;
@@ -1349,7 +1349,7 @@ bool drawDirectNumericEditPopup(
 
     bool        changed = false;
     float const btnH =
-        antiDriftTouch ? std::max(std::round(44.0f * scale), std::round(metrics::activeTokens().minHitSizePx))
+        antiDriftTouch ? std::max(std::round(44.0f * scale), std::round(metrics::activeUiMetrics().minHitSizePx))
                        : metrics::control();
     float const padY = std::max(3.0f * scale, std::floor((btnH - ImGui::GetFontSize()) * 0.5f));
     float const gap  = 6.0f * scale;
@@ -1592,7 +1592,7 @@ bool numericSliderRow(
         // Touch anti-drift mode: top label + recessed tappable numeric pill + reset; bottom >=44dp [-] slider [+].
         float const availW = availContentWidth();
         float const gap    = 6.0f * scale;
-        float const touchH = std::max(std::round(44.0f * scale), std::round(metrics::activeTokens().minHitSizePx));
+        float const touchH = std::max(std::round(44.0f * scale), std::round(metrics::activeUiMetrics().minHitSizePx));
         float const topH   = std::max(std::round(30.0f * scale), std::round(touchH * 0.76f));
         float const rowGap = 3.0f * scale;
 

@@ -2,7 +2,7 @@
 
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/GestureRecognizer.h"
-#include "playback/core/ui/UiTokens.h"
+#include "playback/core/ui/UiMetrics.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -85,8 +85,8 @@ void                                     setCurrentLayoutPreference(core::ui::La
 [[nodiscard]] core::ui::DisplayMetrics currentDisplayMetrics() noexcept;
 void                                   setCurrentDisplayMetrics(core::ui::DisplayMetrics const& metrics) noexcept;
 
-[[nodiscard]] core::ui::UiTokens currentUiTokens() noexcept;
-void                             setCurrentUiTokens(core::ui::UiTokens const& tokens) noexcept;
+[[nodiscard]] core::ui::UiMetrics currentUiMetrics() noexcept;
+void                              setCurrentUiMetrics(core::ui::UiMetrics const& uiMetrics) noexcept;
 
 [[nodiscard]] core::ui::GestureOutput currentGestureOutput() noexcept;
 void                                  setCurrentGestureOutput(core::ui::GestureOutput const& gesture) noexcept;

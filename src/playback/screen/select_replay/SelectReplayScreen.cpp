@@ -106,8 +106,8 @@ constexpr ImU32 kIconActiveFill       = IM_COL32(0xff, 0xff, 0xff, 0x24); // ~14
     return std::string(trimmed);
 }
 
-[[nodiscard]] float uiScaleFor(core::ui::UiTokens const& tokens) noexcept {
-    return (std::isfinite(tokens.scale) && tokens.scale > 0.25f) ? tokens.scale : 1.0f;
+[[nodiscard]] float uiScaleFor(core::ui::UiMetrics const& uiMetrics) noexcept {
+    return (std::isfinite(uiMetrics.scale) && uiMetrics.scale > 0.25f) ? uiMetrics.scale : 1.0f;
 }
 
 [[nodiscard]] float browserPagePadX(bool isCompact, float dp, float scale) noexcept {
@@ -402,7 +402,7 @@ void drawActivityDot(ImDrawList* draw, ImVec2 buttonMax, float buttonMinY, float
 }
 
 void tooltip(char const* text) {
-    if (!playback::editor::ui::metrics::activeTokens().enableHoverTooltips) return;
+    if (!playback::editor::ui::metrics::activeUiMetrics().enableHoverTooltips) return;
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", text);
 }
 
@@ -1129,7 +1129,7 @@ void SelectReplayScreen::importReplay() {
 
 void SelectReplayScreen::handleKeyboardShortcuts(
     core::ui::ListLayoutSolution const& solution,
-    core::ui::UiTokens const&           tokens
+    core::ui::UiMetrics const&           uiMetrics
 ) {
     if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
 
@@ -1145,7 +1145,7 @@ void SelectReplayScreen::handleKeyboardShortcuts(
         return;
     }
 
-    if (!tokens.hasKeyboard || ImGui::GetIO().WantTextInput) return;
+    if (!uiMetrics.hasKeyboard || ImGui::GetIO().WantTextInput) return;
 
     if ((ImGui::IsKeyPressed(ImGuiKey_Space, false) || ImGui::IsKeyPressed(ImGuiKey_I, false))
         && selectedReplay().has_value()) {
@@ -1228,14 +1228,14 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
         dm.framebufferWidth  = io.DisplaySize.x;
         dm.framebufferHeight = io.DisplaySize.y;
     }
-    auto const tokens = playback::editor::ui::currentUiTokens();
+    auto const uiMetrics = playback::editor::ui::currentUiMetrics();
 
     if (mSelectedIds.size() != 1) mDetailDrawerOpen = false;
 
     auto solveCurrentLayout = [&]() {
         core::ui::ListLayoutInput layoutInput{};
         layoutInput.displayMetrics = dm;
-        layoutInput.tokens         = tokens;
+        layoutInput.uiMetrics         = uiMetrics;
         layoutInput.previousClass  = mLastLayoutClass;
         layoutInput.detailOpen     = mDetailDrawerOpen;
         return core::ui::solveListLayout(layoutInput);
@@ -1261,7 +1261,7 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     ImGui::GetWindowDrawList()->AddRectFilled({0.0f, 0.0f}, io.DisplaySize, theme::kSurfaceCanvas);
 
     bool const detailWasOpen = mDetailDrawerOpen;
-    handleKeyboardShortcuts(solution, tokens);
+    handleKeyboardShortcuts(solution, uiMetrics);
 
     // Advance desktop single-click detail timer after shortcuts so double-clicks never flash the modal.
     if (!mPendingDetailReplayId.empty()) {
@@ -1293,12 +1293,12 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
 
     mViewTransition = playback::editor::ui::advanceAnimation(mViewTransition, 1.0f, io.DeltaTime);
 
-    drawTopBar(solution, dm, tokens, overlayActive);
-    drawContentArea(solution, dm, tokens, overlayActive);
+    drawTopBar(solution, dm, uiMetrics, overlayActive);
+    drawContentArea(solution, dm, uiMetrics, overlayActive);
     if (mSelectedIds.size() > 1 && !overlayActive) {
-        drawMultiSelectBar(solution, dm, tokens);
+        drawMultiSelectBar(solution, dm, uiMetrics);
     }
-    drawDetailSurface(solution, dm, tokens);
+    drawDetailSurface(solution, dm, uiMetrics);
 
     ImGui::EndDisabled();
 
@@ -1314,12 +1314,12 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
 void SelectReplayScreen::drawTopBar(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiTokens const&           tokens,
+    core::ui::UiMetrics const&           uiMetrics,
     bool                                overlayActive
 ) {
     if (solution.topBarRect.empty()) return;
 
-    float const scale              = uiScaleFor(tokens);
+    float const scale              = uiScaleFor(uiMetrics);
     float const dp                 = dm.effectiveDpi();
     bool const  isCompact          = solution.fullBleed;
     bool const  isMedium           = solution.compactTopBar && !solution.fullBleed;
@@ -1335,8 +1335,8 @@ void SelectReplayScreen::drawTopBar(
     float const barW = solution.topBarRect.w;
     float const barH = solution.topBarRect.h;
     // Preserve >= 44dp touch ergonomics while keeping pointer controls sleek (~30-32dp).
-    float const desiredH = isCompact ? std::max(44.0f * dp, tokens.controlHeightPx)
-                                     : std::max(std::round(30.0f * scale), tokens.controlHeightPx);
+    float const desiredH = isCompact ? std::max(44.0f * dp, uiMetrics.controlHeightPx)
+                                     : std::max(std::round(30.0f * scale), uiMetrics.controlHeightPx);
     float const controlH = isCompact ? std::min(desiredH, barH)
                                      : std::min(desiredH, std::max(24.0f, barH - std::round(10.0f * scale)));
     float const iconW    = controlH;
@@ -1587,7 +1587,7 @@ void SelectReplayScreen::drawTopBar(
         ImGui::OpenPopup("##rb-sort-menu");
     }
     tooltip(sortFilterTx.c_str());
-    float const popItemH = tokens.isTouch() ? std::max(44.0f * dp, tokens.minHitSizePx) : std::round(28.0f * scale);
+    float const popItemH = uiMetrics.isTouch() ? std::max(44.0f * dp, uiMetrics.minHitSizePx) : std::round(28.0f * scale);
     if (beginAnchoredPopup("##rb-sort-menu", sortMin, sortMax, solution.safeRect, std::round(190.0f * scale), popItemH)) {
         ImGui::TextDisabled("%s", filterLabelTx.c_str());
         for (auto filter : {ReplayFilter::All, ReplayFilter::Playable, ReplayFilter::Broken}) {
@@ -1768,12 +1768,12 @@ void SelectReplayScreen::drawTopBar(
 void SelectReplayScreen::drawContentArea(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiTokens const&           tokens,
+    core::ui::UiMetrics const&           uiMetrics,
     bool                                overlayActive
 ) {
     if (solution.gridRect.empty()) return;
 
-    float const scale      = uiScaleFor(tokens);
+    float const scale      = uiScaleFor(uiMetrics);
     bool const  showFooter = !solution.fullBleed;
     float const footerH    = showFooter ? std::round(32.0f * scale) : 0.0f;
     float const bodyH      = std::max(0.0f, solution.gridRect.h - footerH);
@@ -1819,7 +1819,7 @@ void SelectReplayScreen::drawContentArea(
 
         if (ports::platformHost().traits().supportsFilePicker && mSearch.empty() && mFilter == ReplayFilter::All) {
             std::string const importFirst = "playback.replayBrowser.importFirst"_tr();
-            float const       btnH        = tokens.isTouch() ? std::max(44.0f * dm.effectiveDpi(), tokens.controlHeightPx)
+            float const       btnH        = uiMetrics.isTouch() ? std::max(44.0f * dm.effectiveDpi(), uiMetrics.controlHeightPx)
                                                              : std::round(34.0f * scale);
             float const       btnW        = measureButtonWidth(
                 ICON_EXPORT,
@@ -1845,9 +1845,9 @@ void SelectReplayScreen::drawContentArea(
             }
         }
     } else if (solution.fullBleed || mViewMode == ViewMode::Grid) {
-        drawGrid(solution, dm, tokens, overlayActive);
+        drawGrid(solution, dm, uiMetrics, overlayActive);
     } else {
-        drawList(solution, dm, tokens, overlayActive);
+        drawList(solution, dm, uiMetrics, overlayActive);
     }
 
     // Clicking empty grid canvas clears selection and closes any pending detail open.
@@ -1903,7 +1903,7 @@ void SelectReplayScreen::drawContentArea(
                 if (pathHovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 if (pathClicked) playback::utils::revealInExplorer(replaysDir);
                 tooltip("playback.replayBrowser.action.showInFolder"_tr().c_str());
-            } else if (pathHovered && tokens.enableHoverTooltips) {
+            } else if (pathHovered && uiMetrics.enableHoverTooltips) {
                 ImGui::SetTooltip("%s", replayPath.c_str());
             }
         }
@@ -1933,11 +1933,11 @@ void SelectReplayScreen::drawContentArea(
 void SelectReplayScreen::drawMultiSelectBar(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiTokens const&           tokens
+    core::ui::UiMetrics const&           uiMetrics
 ) {
     if (solution.gridRect.empty() || mSelectedIds.size() <= 1) return;
 
-    float const scale     = uiScaleFor(tokens);
+    float const scale     = uiScaleFor(uiMetrics);
     float const dp        = dm.effectiveDpi();
     bool const  isCompact = solution.fullBleed;
     float const unit      = isCompact ? dp : scale;
@@ -1957,7 +1957,7 @@ void SelectReplayScreen::drawMultiSelectBar(
     float const gap     = std::round(10.0f * unit);
     float const btnPadX = std::round(12.0f * unit);
     float const iconGap = std::round(6.0f * unit);
-    float const btnH    = isCompact ? std::max(std::round(36.0f * dp), tokens.controlHeightPx) : std::round(30.0f * scale);
+    float const btnH    = isCompact ? std::max(std::round(36.0f * dp), uiMetrics.controlHeightPx) : std::round(30.0f * scale);
     float const btnR    = std::round(7.0f * unit);
 
     ImGui::SetWindowFontScale(kFontScaleBody);
@@ -2052,10 +2052,10 @@ void SelectReplayScreen::drawMultiSelectBar(
 void SelectReplayScreen::drawGrid(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiTokens const&           tokens,
+    core::ui::UiMetrics const&           uiMetrics,
     bool                                overlayActive
 ) {
-    float const scale   = uiScaleFor(tokens);
+    float const scale   = uiScaleFor(uiMetrics);
     float const dp      = dm.effectiveDpi();
     float const padX    = browserPagePadX(solution.fullBleed, dp, scale);
     float const padY    = std::round(solution.fullBleed ? (10.0f * dp) : (18.0f * scale));
@@ -2090,7 +2090,7 @@ void SelectReplayScreen::drawGrid(
                 std::size_t const visibleIdx = static_cast<std::size_t>(row * columns + col);
                 if (visibleIdx >= mVisible.size()) break;
                 if (col > 0) ImGui::SameLine(0.0f, gap);
-                drawCard(items[mVisible[visibleIdx]], visibleIdx, cardW, solution, dm, tokens, overlayActive);
+                drawCard(items[mVisible[visibleIdx]], visibleIdx, cardW, solution, dm, uiMetrics, overlayActive);
             }
         }
     }
@@ -2104,13 +2104,13 @@ void SelectReplayScreen::drawCard(
     float                                      width,
     core::ui::ListLayoutSolution const&        solution,
     core::ui::DisplayMetrics const&            dm,
-    core::ui::UiTokens const&                  tokens,
+    core::ui::UiMetrics const&                  uiMetrics,
     bool                                       overlayActive
 ) {
-    float const scale     = uiScaleFor(tokens);
+    float const scale     = uiScaleFor(uiMetrics);
     float const dp        = dm.effectiveDpi();
     bool const  selected  = mSelectedIds.contains(replay.replayId);
-    bool const  touchLike = tokens.isTouch() || solution.fullBleed;
+    bool const  touchLike = uiMetrics.isTouch() || solution.fullBleed;
     float const rounding  = std::round(theme::kCardRounding * scale);
     float const baseFont  = ImGui::GetFontSize();
     float const thumbH    = std::round(width * 9.0f / 16.0f);
@@ -2263,7 +2263,7 @@ void SelectReplayScreen::drawCard(
     float const contentLocalY = footerTop + std::floor((footerH - (titleH + lineGap + metaH)) * 0.5f);
     float const moreVisSize  = std::round(28.0f * scale);
     float const moreHitSize  = (touchLike || solution.showExplicitCardOverflow)
-                                 ? std::max(42.0f * dp, tokens.minHitSizePx)
+                                 ? std::max(42.0f * dp, uiMetrics.minHitSizePx)
                                  : moreVisSize;
     float const moreCenterX  = width - footPadX - moreVisSize * 0.5f + std::round(2.0f * scale);
     float const moreCenterY  = contentLocalY + titleH * 0.5f;
@@ -2358,14 +2358,14 @@ void SelectReplayScreen::drawCard(
 void SelectReplayScreen::drawList(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiTokens const&           tokens,
+    core::ui::UiMetrics const&           uiMetrics,
     bool                                overlayActive
 ) {
-    float const scale      = uiScaleFor(tokens);
+    float const scale      = uiScaleFor(uiMetrics);
     float const dp         = dm.effectiveDpi();
     float const padX       = browserPagePadX(solution.fullBleed, dp, scale);
     float const padY       = std::round(10.0f * scale);
-    float const rowH       = tokens.isTouch() ? std::max(64.0f * dp, std::round(64.0f * scale))
+    float const rowH       = uiMetrics.isTouch() ? std::max(64.0f * dp, std::round(64.0f * scale))
                                               : std::round(58.0f * scale);
     float const rowW       = std::max(120.0f, ImGui::GetContentRegionAvail().x - padX * 2.0f);
     auto const  cols       = computeListColumns(rowW, scale);
@@ -2434,7 +2434,7 @@ void SelectReplayScreen::drawList(
         for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
             auto const visibleIdx = static_cast<std::size_t>(i);
             ImGui::SetCursorPosX(padX);
-            drawListRow(items[mVisible[visibleIdx]], visibleIdx, rowW, rowH, solution, dm, tokens, overlayActive);
+            drawListRow(items[mVisible[visibleIdx]], visibleIdx, rowW, rowH, solution, dm, uiMetrics, overlayActive);
         }
     }
     ImGui::Dummy({0.0f, padY});
@@ -2448,13 +2448,13 @@ void SelectReplayScreen::drawListRow(
     float                                      rowHeight,
     core::ui::ListLayoutSolution const&        solution,
     core::ui::DisplayMetrics const&            dm,
-    core::ui::UiTokens const&                  tokens,
+    core::ui::UiMetrics const&                  uiMetrics,
     bool                                       overlayActive
 ) {
-    float const scale     = uiScaleFor(tokens);
+    float const scale     = uiScaleFor(uiMetrics);
     float const dp        = dm.effectiveDpi();
     bool const  selected  = mSelectedIds.contains(replay.replayId);
-    bool const  touchLike = tokens.isTouch() || solution.fullBleed;
+    bool const  touchLike = uiMetrics.isTouch() || solution.fullBleed;
     float const rounding  = std::round(6.0f * scale);
     auto const  cols      = computeListColumns(width, scale);
 
@@ -2514,7 +2514,7 @@ void SelectReplayScreen::drawListRow(
     drawItemContextMenu("##row-ctx", replay, solution.safeRect);
 
     // Trailing quiet borderless [⋮] button.
-    float const moreHitSize = touchLike ? std::max(42.0f * dp, tokens.minHitSizePx) : cols.moreVisualSize;
+    float const moreHitSize = touchLike ? std::max(42.0f * dp, uiMetrics.minHitSizePx) : cols.moreVisualSize;
     auto const  moreBtn     = drawCircularIconButton(
         "##row-more",
         ICON_MORE,
@@ -2698,7 +2698,7 @@ void SelectReplayScreen::drawItemContextMenu(
 void SelectReplayScreen::drawDetailSurface(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiTokens const&           tokens
+    core::ui::UiMetrics const&           uiMetrics
 ) {
     using playback::core::ui::SurfacePresentation;
     if (solution.detailPresentation == SurfacePresentation::Hidden || solution.detailRect.empty()) return;
@@ -2708,7 +2708,7 @@ void SelectReplayScreen::drawDetailSurface(
     bool const  isSideSheet = solution.detailPresentation == SurfacePresentation::SideSheet;
     bool const  isCompact   = solution.fullBleed || isSideSheet;
     bool const  isOverlay   = !isDocked;
-    float const scale       = uiScaleFor(tokens);
+    float const scale       = uiScaleFor(uiMetrics);
     float const dp          = dm.effectiveDpi();
     float const unit        = isCompact ? dp : scale;
     float const modalR      = std::round(12.0f * unit);
@@ -2842,7 +2842,7 @@ void SelectReplayScreen::drawDetailSurface(
     // Header bar: crisp replay display name on left, circular close button on right.
     float const padX       = std::round(isCompact ? (16.0f * dp) : (24.0f * scale));
     float const closeVisSz = std::round(isCompact ? (30.0f * dp) : (28.0f * scale));
-    float const closeHitSz = isCompact ? std::max(42.0f * dp, tokens.minHitSizePx) : closeVisSz;
+    float const closeHitSz = isCompact ? std::max(42.0f * dp, uiMetrics.minHitSizePx) : closeVisSz;
     float const headerH    = std::round(48.0f * unit);
 
     auto const        singleSel   = selectedReplay();
@@ -2895,7 +2895,7 @@ void SelectReplayScreen::drawDetailSurface(
     ImGui::PopStyleColor();
     ImGui::SetWindowFontScale(kFontScaleBody);
 
-    drawDetailContent(solution, dm, tokens, isCompact);
+    drawDetailContent(solution, dm, uiMetrics, isCompact);
 
     ImGui::EndChild();
     ImGui::EndChild();
@@ -2907,10 +2907,10 @@ void SelectReplayScreen::drawDetailSurface(
 void SelectReplayScreen::drawDetailContent(
     core::ui::ListLayoutSolution const&,
     core::ui::DisplayMetrics const& dm,
-    core::ui::UiTokens const&       tokens,
+    core::ui::UiMetrics const&       uiMetrics,
     bool                            isCompact
 ) {
-    float const scale   = uiScaleFor(tokens);
+    float const scale   = uiScaleFor(uiMetrics);
     float const dp      = dm.effectiveDpi();
     float const unit    = isCompact ? dp : scale;
     float const panelW  = ImGui::GetWindowWidth();
@@ -2946,7 +2946,7 @@ void SelectReplayScreen::drawDetailContent(
         draw->AddLine({origin.x + padX, origin.y + y}, {origin.x + padX + innerW, origin.y + y}, theme::kBorderSubtle, 1.0f);
         y += std::round(14.0f * unit);
 
-        float const delBtnH = isCompact ? std::max(std::round(44.0f * dp), tokens.minHitSizePx) : std::round(36.0f * scale);
+        float const delBtnH = isCompact ? std::max(std::round(44.0f * dp), uiMetrics.minHitSizePx) : std::round(36.0f * scale);
         ImGui::SetCursorPos({padX, y});
         std::string const delLabel = "playback.replayBrowser.action.deleteSelected"_tr(mSelectedIds.size());
         if (styledButton("##rb-del-multi", ICON_DELETE, delLabel, {innerW, delBtnH}, ActionButtonTone::Danger, btnR, iconGap)) {
@@ -2978,7 +2978,7 @@ void SelectReplayScreen::drawDetailContent(
     auto const& replay         = **selectedOpt;
     bool const  supportsReveal = ports::platformHost().traits().supportsRevealPath;
     auto const  status         = replayStatusInfo(replay);
-    float const primaryH       = isCompact ? std::max(std::round(44.0f * dp), tokens.minHitSizePx) : std::round(36.0f * scale);
+    float const primaryH       = isCompact ? std::max(std::round(44.0f * dp), uiMetrics.minHitSizePx) : std::round(36.0f * scale);
     float const secondaryH     = isCompact ? std::round(36.0f * dp) : std::round(32.0f * scale);
     float const actionGap      = std::round(isCompact ? (6.0f * dp) : (8.0f * scale));
     float const prevR     = std::round(8.0f * unit);
@@ -2996,13 +2996,13 @@ void SelectReplayScreen::drawDetailContent(
         ImGui::SetCursorPos(localPos);
         bool const prevClicked = ImGui::InvisibleButton("##rb-detail-preview-hit", {prevW, prevH});
         bool const prevHovered = ImGui::IsItemHovered();
-        if (prevHovered && replay.canOpen && !tokens.isTouch()) {
+        if (prevHovered && replay.canOpen && !uiMetrics.isTouch()) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
         if (prevClicked && replay.canOpen) openSelected();
 
         float const detailPlayVis =
-            (replay.canOpen && !tokens.isTouch())
+            (replay.canOpen && !uiMetrics.isTouch())
                 ? mAnimator.animate("detail-play", replay.replayId, prevHovered ? 1.0f : 0.0f, true)
                 : 0.0f;
         if (detailPlayVis > 0.01f) {
@@ -3189,7 +3189,7 @@ void SelectReplayScreen::drawDetailContent(
             float const       valX      = std::max(rowLeft + labelW + rowGapX, rowRight - valW);
             drawEllipsizedText(fittedVal, {valX, textY}, rowRight, rows[i].valueColor);
 
-            if (rows[i].showFullTooltip && tokens.enableHoverTooltips
+            if (rows[i].showFullTooltip && uiMetrics.enableHoverTooltips
                 && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
                 && ImGui::IsMouseHoveringRect({rowLeft, rowTop}, {rowRight, rowTop + rowH})) {
                 ImGui::SetTooltip("%s", rows[i].value.c_str());

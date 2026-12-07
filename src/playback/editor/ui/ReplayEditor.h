@@ -147,7 +147,7 @@ public:
     [[nodiscard]] ImTextureID gameTexture() const { return mViewportPanel.gameTexture(); }
     [[nodiscard]] bool        hasGameTexture() const { return mViewportPanel.hasGameTexture(); }
     [[nodiscard]] Rect        viewportVideoRect() const {
-        if (mInspectorDrawerOpen && currentUiTokens().isCompact()) return {};
+        if (mInspectorDrawerOpen && currentUiMetrics().isCompact()) return {};
         return mViewportPanel.videoRect();
     }
     [[nodiscard]] Rect viewportOverlayRect() const {

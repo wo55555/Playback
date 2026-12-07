@@ -288,7 +288,7 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
 
     std::optional<state::ViewportEntityView> best;
     double                                   bestDepth = std::numeric_limits<double>::max();
-    float const                              pickSlack = std::max(kPickSlackPixels, ctx.tokens.entityPickSlackPx);
+    float const                              pickSlack = std::max(kPickSlackPixels, ctx.uiMetrics.entityPickSlackPx);
     for (auto const& entity : ctx.state.viewportEntities) {
         // A screen rectangle from the feet and head points, widened to the box half width at that depth.
         auto const feet = project(entity.x, entity.y, entity.z);
@@ -479,7 +479,7 @@ void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
 }
 
 void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
-    bool const compact = ctx.tokens.isCompact();
+    bool const compact = ctx.uiMetrics.isCompact();
     if (!compact) drawToolbar(ctx);
 
     bool const   overlayPassthrough = !mGameTexture && ports::platformHost().traits().usesOverlayViewport;
@@ -534,8 +534,8 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
     }
     if (compact && overlayPassthrough) {
         if (!maximized && !exportActive && videoSize.x > 0.0f && videoSize.y > 0.0f) {
-            float const     leg    = std::min({16.0f * ctx.tokens.dpiScale, videoSize.x * 0.5f, videoSize.y * 0.5f});
-            float const     stroke = 1.5f * ctx.tokens.dpiScale;
+            float const     leg    = std::min({16.0f * ctx.uiMetrics.dpiScale, videoSize.x * 0.5f, videoSize.y * 0.5f});
+            float const     stroke = 1.5f * ctx.uiMetrics.dpiScale;
             constexpr ImU32 kBracketColour = IM_COL32(255, 255, 255, 165);
             if (leg > 0.0f && stroke > 0.0f) {
                 ImVec2 const tl[3]{{videoMin.x, videoMin.y + leg}, videoMin, {videoMin.x + leg, videoMin.y}};
@@ -590,7 +590,7 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
             ctx.commands.adjustThirdPersonOrbit(0.0f, 0.0f, (1.0f - ctx.gesture.pinchScaleDelta) * 5.0f);
         }
     }
-    bool const dragFreeCamLookActive = (ctx.tokens.isTouch() || (overlayPassthrough && !maximized))
+    bool const dragFreeCamLookActive = (ctx.uiMetrics.isTouch() || (overlayPassthrough && !maximized))
                                     && ctx.state.editorVisible && !ctx.state.followingRecordedPlayer && !exportActive;
     if (dragFreeCamLookActive && ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)
         && !ctx.gesture.pinchActive && !ctx.gesture.twoFingerPanActive) {
@@ -633,7 +633,7 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
 void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     auto const&  state    = ctx.state;
     auto const   project  = state.project;
-    bool const   compact  = ctx.tokens.isCompact();
+    bool const   compact  = ctx.uiMetrics.isCompact();
     float const  scale    = metrics::scale();
     float const  control  = metrics::control();
     float const  height   = compact ? (std::max(control, 34.0f * scale) + std::round(6.0f * scale))
@@ -1049,11 +1049,11 @@ void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& video
     float const boxW = std::ceil(widest) + padX * 2.0f;
     float const boxH = padY * 2.0f + lineY * 2.0f + fontSize;
     ImVec2      boxMin{videoMin.x + offset, videoMin.y + offset};
-    if (ctx.tokens.isCompact()) {
-        float const           dp       = ctx.tokens.dpiScale;
+    if (ctx.uiMetrics.isCompact()) {
+        float const           dp       = ctx.uiMetrics.dpiScale;
         core::ui::RectF const safeRect = core::ui::computeSafeRect(ctx.displayMetrics);
         float const           topChromeH =
-            std::max(ctx.tokens.controlHeightPx, std::round((ctx.tokens.isTouch() ? 44.0f : 38.0f) * dp));
+            std::max(ctx.uiMetrics.controlHeightPx, std::round((ctx.uiMetrics.isTouch() ? 44.0f : 38.0f) * dp));
         float const minTopY  = safeRect.y + std::round(8.0f * dp) + topChromeH + std::round(10.0f * dp);
         float const minLeftX = safeRect.x + std::round(12.0f * dp);
         boxMin.x             = std::max(videoMin.x + offset, minLeftX);

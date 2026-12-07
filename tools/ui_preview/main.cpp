@@ -17,7 +17,7 @@
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/InputModeTracker.h"
-#include "playback/core/ui/UiTokens.h"
+#include "playback/core/ui/UiMetrics.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorTheme.h"
@@ -692,13 +692,13 @@ struct StyleTracker {
         dm.setInputCapabilities(tracker.capabilities());
         dm.preference = editor::ui::currentLayoutPreference();
 
-        auto const tokens = core::ui::buildUiTokens(dm, uiScale);
+        auto const uiMetrics = core::ui::buildUiMetrics(dm, uiScale);
         editor::ui::setCurrentDisplayMetrics(dm);
-        editor::ui::setCurrentUiTokens(tokens);
-        editor::ui::metrics::setActiveTokens(tokens);
+        editor::ui::setCurrentUiMetrics(uiMetrics);
+        editor::ui::metrics::setActiveUiMetrics(uiMetrics);
         editor::ui::setCurrentGestureOutput(core::ui::GestureOutput{});
 
-        if (tokens.isTouch()) {
+        if (uiMetrics.isTouch()) {
             io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
             io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
         } else {

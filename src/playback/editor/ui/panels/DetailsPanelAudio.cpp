@@ -254,7 +254,7 @@ bool DetailsPanel::drawAudioTrack(PanelContext const& ctx) {
         drawAudioVolumeControl(
             "audio-track",
             editable,
-            ctx.tokens.enableAntiDriftNumeric,
+            ctx.uiMetrics.enableAntiDriftNumeric,
             track->volume,
             track->id,
             mAudioTrackVolumeDragId,
@@ -566,7 +566,7 @@ bool DetailsPanel::drawAudioClip(PanelContext const& ctx) {
         drawAudioVolumeControl(
             "audio-clip",
             editable,
-            ctx.tokens.enableAntiDriftNumeric,
+            ctx.uiMetrics.enableAntiDriftNumeric,
             clip->volume,
             clip->id,
             mAudioClipVolumeDragId,

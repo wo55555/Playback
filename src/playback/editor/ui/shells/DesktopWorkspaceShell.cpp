@@ -60,7 +60,7 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
 
     core::ui::EditorLayoutInput layoutInput{};
     layoutInput.displayMetrics      = dm;
-    layoutInput.tokens              = ctx.tokens;
+    layoutInput.uiMetrics           = ctx.uiMetrics;
     layoutInput.previousClass       = editor.mLastEditorLayoutClass;
     layoutInput.inspectorOpen       = isMedium ? editor.mInspectorDrawerOpen : true;
     layoutInput.multiTrackOpen      = false;

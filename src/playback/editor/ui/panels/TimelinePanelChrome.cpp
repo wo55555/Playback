@@ -155,7 +155,7 @@ constexpr int   kToolbarDisabledAlpha = 0x66;
 float toolbarPadX() { return std::round(8.0f * metrics::scale()); }
 
 float toolbarEdgePad(PanelContext const& ctx) {
-    return ctx.tokens.isCompact() ? metrics::gutter() : std::round(12.0f * metrics::scale());
+    return ctx.uiMetrics.isCompact() ? metrics::gutter() : std::round(12.0f * metrics::scale());
 }
 
 // A disabled control keeps its tooltip and adds why it is disabled and what to do instead.
@@ -503,7 +503,7 @@ void TimelinePanel::drawExportRangeGroup(PanelContext const& ctx, float rowY, fl
 timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(PanelContext const& ctx) const {
     float const unit = metrics::control();
     float const gap  = kToolbarButtonGap;
-    if (ctx.tokens.isCompact()) {
+    if (ctx.uiMetrics.isCompact()) {
         timeline_toolbar::GroupWidths w;
         w.inOut     = unit * 2.0f + gap;
         w.history   = unit * 2.0f + gap;
@@ -518,7 +518,7 @@ timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(PanelContext const& c
     std::string const totalTime = formatTick(ctx.state.totalTicks);
 
     timeline_toolbar::GroupWidths w;
-    bool const  medium  = ctx.tokens.layoutClass == core::ui::LayoutClass::Medium && !ctx.tokens.isTouch();
+    bool const  medium  = ctx.uiMetrics.layoutClass == core::ui::LayoutClass::Medium && !ctx.uiMetrics.isTouch();
     float const edgePad = toolbarEdgePad(ctx);
     w.timecode          = edgePad + ImGui::CalcTextSize(totalTime.c_str()).x;
     w.total             = ImGui::CalcTextSize(("  /  " + totalTime).c_str()).x;
@@ -533,16 +533,16 @@ timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(PanelContext const& c
 }
 
 float TimelinePanel::toolbarHeight(PanelContext const& ctx, float width) const {
-    if (ctx.tokens.isCompact()) {
-        if (ctx.tokens.isTouch()) {
+    if (ctx.uiMetrics.isCompact()) {
+        if (ctx.uiMetrics.isTouch()) {
             float const uiScale     = metrics::scale();
-            float const touchMinHit = std::clamp(ctx.tokens.minHitSizePx, 36.0f * uiScale, 44.0f * uiScale);
+            float const touchMinHit = std::clamp(ctx.uiMetrics.minHitSizePx, 36.0f * uiScale, 44.0f * uiScale);
             return std::max(metrics::controlRow(), std::round(touchMinHit) + 2.0f * uiScale);
         }
         return metrics::controlRow();
     }
     float const uiScale = metrics::scale();
-    bool const  medium  = ctx.tokens.layoutClass == core::ui::LayoutClass::Medium && !ctx.tokens.isTouch();
+    bool const  medium  = ctx.uiMetrics.layoutClass == core::ui::LayoutClass::Medium && !ctx.uiMetrics.isTouch();
     float const rowH    = medium
                             ? (metrics::control() + std::round(6.0f * uiScale))
                             : (metrics::control() + std::round(8.0f * uiScale));
@@ -562,7 +562,7 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
     ImGui::BeginChild("##TimelineTitle", {width, height}, false, ImGuiWindowFlags_NoScrollbar);
     bool const  exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
     float const rowH =
-        ctx.tokens.isCompact() ? height : (height / static_cast<float>(std::max(1, layout.toolbarFit.rows)));
+        ctx.uiMetrics.isCompact() ? height : (height / static_cast<float>(std::max(1, layout.toolbarFit.rows)));
     float const unit         = metrics::control();
     float const rowY         = std::max(0.0f, std::round((rowH - unit) * 0.5f));
     float const gap          = kToolbarButtonGap;
@@ -573,7 +573,7 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
         widgets::toolbarDivider(childDrawList, layout.fullMin.x + std::round(x), layout.fullMin.y + rowTop, rowH);
     };
 
-    if (ctx.tokens.isCompact()) {
+    if (ctx.uiMetrics.isCompact()) {
         // CompactTouchShell owns the persistent bottom transport bar and timecode readout; keep this row dedicated
         // to single-row editing actions so tracks keep maximum vertical space on small screens.
         bool const        hasProject      = ctx.state.project != nullptr;
@@ -585,7 +585,7 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
         bool const        canDelete       = hasProject && !exportActive && ctx.selection.hasSelection();
         float const       compactGap      = std::max(
             gap,
-            std::round((ctx.tokens.isTouch() ? 6.0f : 4.0f) * metrics::scale())
+            std::round((ctx.uiMetrics.isTouch() ? 6.0f : 4.0f) * metrics::scale())
         );
         float const       sepW            = divGap * 2.0f + 1.0f;
 
@@ -723,7 +723,7 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
     drawList->AddLine({layout.fullMin.x, bottom}, {layout.fullMax.x, bottom}, theme::kBorder);
 
     float const uiScale    = metrics::scale();
-    bool const  touch      = ctx.tokens.isTouch();
+    bool const  touch      = ctx.uiMetrics.isTouch();
     float const padX       = touch ? 12.0f * uiScale : 10.0f * uiScale;
     float const closeW     = touch ? std::round(24.0f * uiScale) : 12.0f * uiScale;
     float const closeGap   = touch ? 6.0f * uiScale : 4.0f * uiScale;
@@ -939,7 +939,7 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
 }
 
 void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout, bool allowInput) {
-    bool const  touch    = ctx.tokens.isTouch();
+    bool const  touch    = ctx.uiMetrics.isTouch();
     auto*       drawList = ImGui::GetWindowDrawList();
     float const scale    = metrics::scale();
     float const stripW   = layout.toolStripRight - layout.fullMin.x;
@@ -1138,7 +1138,7 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         ImGuiWindowFlags_NoScrollbar
     );
     auto*       ctrlDrawList     = ImGui::GetWindowDrawList();
-    bool const  touch            = ctx.tokens.isTouch();
+    bool const  touch            = ctx.uiMetrics.isTouch();
     float const btnSize          = touch
                                      ? std::min(
                                            std::max(24.0f, layout.headerHeight - 4.0f * scale),
@@ -2023,7 +2023,7 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
     float const maxScroll   = maxScrollFor(layout.canvasWidth, mZoomScale, state.totalTicks);
     float const windowStart = maxScroll > 0.0f ? (mScrollX / maxScroll) * (1.0f - windowSpan) : 0.0f;
     // Thin bar whose ends carry ring handles centred on the window edges.
-    bool const  touch     = ctx.tokens.isTouch();
+    bool const  touch     = ctx.uiMetrics.isTouch();
     float const radius    = touch
                               ? std::max(5.5f * uiScale, barHeight * 0.28f)
                               : std::clamp(barHeight * 0.25f, 4.0f, 5.5f * uiScale);

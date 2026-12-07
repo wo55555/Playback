@@ -1,6 +1,6 @@
 ﻿#pragma once
 
-#include "playback/core/ui/UiTokens.h"
+#include "playback/core/ui/UiMetrics.h"
 
 #include "imgui.h"
 
@@ -185,8 +185,8 @@ void apply();
 // Every editor dimension derives from the font size, so raising theme::kEditorFontScale rescales the whole editor.
 namespace playback::editor::ui::metrics {
 
-void                                      setActiveTokens(core::ui::UiTokens const& tokens) noexcept;
-[[nodiscard]] core::ui::UiTokens const& activeTokens() noexcept;
+void                                       setActiveUiMetrics(core::ui::UiMetrics const& uiMetrics) noexcept;
+[[nodiscard]] core::ui::UiMetrics const& activeUiMetrics() noexcept;
 
 [[nodiscard]] inline float font() { return ImGui::GetFontSize(); }
 
@@ -195,7 +195,7 @@ void                                      setActiveTokens(core::ui::UiTokens con
 
 [[nodiscard]] inline float iconButton() {
     float const base = std::round(font() + 9.0f * scale());
-    return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().minHitSizePx)) : base;
+    return activeUiMetrics().isTouch() ? std::max(base, std::round(activeUiMetrics().minHitSizePx)) : base;
 }
 // Above body-text size so icons read as controls; Lucide fills its em box, so the margin stays small.
 [[nodiscard]] inline float iconGlyph() { return font() * 1.12f; }
@@ -205,29 +205,29 @@ void                                      setActiveTokens(core::ui::UiTokens con
 [[nodiscard]] inline float statusBar() { return font() + 4.0f * scale(); }
 [[nodiscard]] inline float cameraRow() {
     float const base = std::round(font() * 1.98f);
-    return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().rowHeightPx)) : base;
+    return activeUiMetrics().isTouch() ? std::max(base, std::round(activeUiMetrics().rowHeightPx)) : base;
 }
 [[nodiscard]] inline float subRow() {
     float const base = font() * 1.55f;
-    return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().rowHeightPx * 0.85f)) : base;
+    return activeUiMetrics().isTouch() ? std::max(base, std::round(activeUiMetrics().rowHeightPx * 0.85f)) : base;
 }
 [[nodiscard]] inline float propertyRow() {
     float const base = font() + 8.0f * scale();
-    return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().minHitSizePx * 0.9f)) : base;
+    return activeUiMetrics().isTouch() ? std::max(base, std::round(activeUiMetrics().minHitSizePx * 0.9f)) : base;
 }
 [[nodiscard]] inline float rail() { return iconButton() + 6.0f * scale(); }
 [[nodiscard]] inline float rangeBar() { return std::max(18.0f, std::round(font() * 1.00f)); }
 [[nodiscard]] inline float labelColumn() { return font() * 4.6f; }
 [[nodiscard]] inline float splitter() {
     float const base = 4.0f * scale();
-    return activeTokens().isTouch() ? std::max(base, 10.0f * activeTokens().dpiScale) : base;
+    return activeUiMetrics().isTouch() ? std::max(base, 10.0f * activeUiMetrics().dpiScale) : base;
 }
 [[nodiscard]] inline float trackSwatch() { return std::max(3.0f, 3.0f * scale()); }
 [[nodiscard]] inline float keyframeRadius() { return std::max(3.5f, font() * 0.31f); }
 [[nodiscard]] inline float gutter() { return 6.0f * scale(); }
 [[nodiscard]] inline float control() {
     float const base = std::round(theme::kControlHeight * scale());
-    return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().minHitSizePx)) : base;
+    return activeUiMetrics().isTouch() ? std::max(base, std::round(activeUiMetrics().minHitSizePx)) : base;
 }
 // A toolbar row holding design-height controls, with the same vertical padding as toolbarRow().
 [[nodiscard]] inline float controlRow() { return control() + 4.0f * scale(); }
@@ -236,7 +236,7 @@ void                                      setActiveTokens(core::ui::UiTokens con
 [[nodiscard]] inline float toolbarDivider() { return std::round(theme::kToolbarDividerHeight * scale()); }
 [[nodiscard]] inline float cardHeader() {
     float const base = std::round(theme::kCardHeaderHeight * scale());
-    return activeTokens().isTouch() ? std::max(base, std::round(activeTokens().rowHeightPx)) : base;
+    return activeUiMetrics().isTouch() ? std::max(base, std::round(activeUiMetrics().rowHeightPx)) : base;
 }
 
 } // namespace playback::editor::ui::metrics

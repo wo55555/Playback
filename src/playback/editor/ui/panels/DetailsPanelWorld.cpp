@@ -248,7 +248,7 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
                 5.0f,
                 "%.0f%%",
                 100.0f,
-                ctx.tokens.enableAntiDriftNumeric,
+                ctx.uiMetrics.enableAntiDriftNumeric,
                 &volumeEnded
             )) {
             ctx.commands.setPreviewAudioVolume(percent / 100.0f, volumeEnded);

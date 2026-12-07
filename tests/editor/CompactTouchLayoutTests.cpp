@@ -2,7 +2,7 @@
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/TouchJoystickModel.h"
-#include "playback/core/ui/UiTokens.h"
+#include "playback/core/ui/UiMetrics.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -264,12 +264,12 @@ void testInputModeTrackerOrthogonalCapabilities() {
     CHECK((tracker.capabilities() == InputCapabilities{PrimaryPointer::Mouse, false, true}));
 }
 
-void testDisplayMetricsAndUiTokens() {
+void testDisplayMetricsAndUiMetrics() {
     using playback::ports::InputCapabilities;
     using playback::ports::InputMode;
     using playback::ports::PrimaryPointer;
 
-    // Touch + no keyboard on compact phone (< 480dp height) -> soft keyboard & virtual joystick enabled, compact touch.
+    // Touch + no keyboard on compact phone (< 480dp height) -> soft keyboard & virtual joystick enabled, 48dp touch baseline.
     {
         DisplayMetrics dm{};
         dm.framebufferWidth  = 800.0f;
@@ -280,36 +280,41 @@ void testDisplayMetricsAndUiTokens() {
         CHECK(dm.resolveLayoutClass() == LayoutClass::Compact);
         CHECK(dm.resolveProfile() == LayoutProfile::CompactTouch);
 
-        auto const tokens = buildUiTokens(dm);
-        CHECK(tokens.isTouch());
-        CHECK(!tokens.isMouse());
-        CHECK(tokens.autoSoftKeyboard);
-        CHECK(!tokens.showCustomCursor);
-        CHECK(!tokens.enableHoverTooltips);
-        CHECK(tokens.showVirtualJoystick);
+        auto const metrics = buildUiMetrics(dm);
+        CHECK(metrics.isTouch());
+        CHECK(!metrics.isMouse());
+        CHECK(metrics.density == Density::Touch);
+        CHECK(near(metrics.minHitSizePx, 48.0f));
+        CHECK(near(metrics.rowHeightPx, 48.0f));
+        CHECK(near(metrics.controlHeightPx, 44.0f));
+        CHECK(near(metrics.iconRailWidthPx, 56.0f));
+        CHECK(metrics.autoSoftKeyboard);
+        CHECK(!metrics.showCustomCursor);
+        CHECK(!metrics.enableHoverTooltips);
+        CHECK(metrics.showVirtualJoystick);
     }
 
-    // Touch + hardware keyboard on 1280x800 tablet -> Expanded desktop shell with touch tokens, autoSoftKeyboard disabled.
+    // Touch + hardware keyboard on 1280x800 tablet -> Large desktop shell with touch metrics, autoSoftKeyboard disabled.
     {
         DisplayMetrics dm{};
         dm.framebufferWidth  = 1280.0f;
         dm.framebufferHeight = 800.0f;
         dm.dpiScale          = 1.0f;
         dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Touch, true, false});
-        CHECK(dm.resolveLayoutClass() == LayoutClass::Expanded);
+        CHECK(dm.resolveLayoutClass() == LayoutClass::Large);
         CHECK(dm.resolveProfile() == LayoutProfile::Desktop);
 
-        auto const tokens = buildUiTokens(dm);
-        CHECK(tokens.isTouch());
-        CHECK(!tokens.isMouse());
-        CHECK(tokens.hasKeyboard);
-        CHECK(!tokens.autoSoftKeyboard);
-        CHECK(!tokens.showCustomCursor);
-        CHECK(!tokens.enableHoverTooltips);
-        CHECK(tokens.showVirtualJoystick);
+        auto const metrics = buildUiMetrics(dm);
+        CHECK(metrics.isTouch());
+        CHECK(!metrics.isMouse());
+        CHECK(metrics.hasKeyboard);
+        CHECK(!metrics.autoSoftKeyboard);
+        CHECK(!metrics.showCustomCursor);
+        CHECK(!metrics.enableHoverTooltips);
+        CHECK(metrics.showVirtualJoystick);
     }
 
-    // Mouse + >= 960dp -> Desktop, mouse cursor & hover tooltips enabled.
+    // Mouse + 1280x800 -> Large Desktop, mouse cursor & hover tooltips enabled.
     {
         DisplayMetrics dm{};
         dm.framebufferWidth  = 1280.0f;
@@ -317,16 +322,20 @@ void testDisplayMetricsAndUiTokens() {
         dm.dpiScale          = 1.0f;
         dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Mouse, true, false});
         CHECK(dm.activeInput == InputMode::MouseKeyboard);
-        CHECK(dm.resolveLayoutClass() == LayoutClass::Expanded);
+        CHECK(dm.resolveLayoutClass() == LayoutClass::Large);
         CHECK(dm.resolveProfile() == LayoutProfile::Desktop);
 
-        auto const tokens = buildUiTokens(dm);
-        CHECK(tokens.isMouse());
-        CHECK(!tokens.isTouch());
-        CHECK(tokens.showCustomCursor);
-        CHECK(tokens.enableHoverTooltips);
-        CHECK(!tokens.autoSoftKeyboard);
-        CHECK(!tokens.showVirtualJoystick);
+        auto const metrics = buildUiMetrics(dm);
+        CHECK(metrics.isMouse());
+        CHECK(!metrics.isTouch());
+        CHECK(near(metrics.minHitSizePx, 26.0f));
+        CHECK(near(metrics.rowHeightPx, 24.0f));
+        CHECK(near(metrics.controlHeightPx, 28.0f));
+        CHECK(near(metrics.iconRailWidthPx, 44.0f));
+        CHECK(metrics.showCustomCursor);
+        CHECK(metrics.enableHoverTooltips);
+        CHECK(!metrics.autoSoftKeyboard);
+        CHECK(!metrics.showVirtualJoystick);
     }
 
     // Mouse + 800x480 narrow window -> Medium Desktop shell with mouse cursor & hover tooltips enabled.
@@ -339,13 +348,13 @@ void testDisplayMetricsAndUiTokens() {
         CHECK(dm.resolveLayoutClass() == LayoutClass::Medium);
         CHECK(dm.resolveProfile() == LayoutProfile::Desktop);
 
-        auto const tokens = buildUiTokens(dm);
-        CHECK(tokens.isMouse());
-        CHECK(!tokens.isTouch());
-        CHECK(tokens.showCustomCursor);
-        CHECK(tokens.enableHoverTooltips);
-        CHECK(!tokens.autoSoftKeyboard);
-        CHECK(!tokens.showVirtualJoystick);
+        auto const metrics = buildUiMetrics(dm);
+        CHECK(metrics.isMouse());
+        CHECK(!metrics.isTouch());
+        CHECK(metrics.showCustomCursor);
+        CHECK(metrics.enableHoverTooltips);
+        CHECK(!metrics.autoSoftKeyboard);
+        CHECK(!metrics.showVirtualJoystick);
     }
 
     // Mouse + tiny window (< 480dp height) -> CompactTouch with mouse cursor & hover tooltips enabled.
@@ -358,13 +367,13 @@ void testDisplayMetricsAndUiTokens() {
         CHECK(dm.resolveLayoutClass() == LayoutClass::Compact);
         CHECK(dm.resolveProfile() == LayoutProfile::CompactTouch);
 
-        auto const tokens = buildUiTokens(dm);
-        CHECK(tokens.isMouse());
-        CHECK(!tokens.isTouch());
-        CHECK(tokens.showCustomCursor);
-        CHECK(tokens.enableHoverTooltips);
-        CHECK(!tokens.autoSoftKeyboard);
-        CHECK(!tokens.showVirtualJoystick);
+        auto const metrics = buildUiMetrics(dm);
+        CHECK(metrics.isMouse());
+        CHECK(!metrics.isTouch());
+        CHECK(metrics.showCustomCursor);
+        CHECK(metrics.enableHoverTooltips);
+        CHECK(!metrics.autoSoftKeyboard);
+        CHECK(!metrics.showVirtualJoystick);
     }
 }
 
@@ -379,7 +388,7 @@ void runCompactTouchLayoutTests() {
     testVirtualJoystick();
     testFreeCameraStep();
     testInputModeTrackerOrthogonalCapabilities();
-    testDisplayMetricsAndUiTokens();
+    testDisplayMetricsAndUiMetrics();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " CompactTouchLayout test(s) failed\n";
         std::exit(EXIT_FAILURE);

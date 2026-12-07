@@ -130,7 +130,7 @@ struct PanelContext {
     EditorCommands&                                 commands;
     std::optional<graphics::RenderCameraProjection> cameraProjection;
     core::ui::DisplayMetrics                        displayMetrics{};
-    core::ui::UiTokens                              tokens{};
+    core::ui::UiMetrics                             uiMetrics{};
     core::ui::GestureOutput                         gesture{};
 
     void submitAction(playback::state::EditorAction action) const {

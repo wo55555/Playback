@@ -2,6 +2,7 @@
 
 #include "playback/ports/PlatformHost.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -15,9 +16,38 @@ struct SafeAreaInsets {
     float bottom{0.0f};
 };
 
+enum class WidthSizeClass : uint8_t { Compact, Medium, Expanded, Large, ExtraLarge };
+enum class HeightSizeClass : uint8_t { Compact, Medium, Expanded };
+
+[[nodiscard]] constexpr WidthSizeClass classifyWidthDp(float w) noexcept {
+    if (w < 600.0f) {
+        return WidthSizeClass::Compact;
+    }
+    if (w < 840.0f) {
+        return WidthSizeClass::Medium;
+    }
+    if (w < 1200.0f) {
+        return WidthSizeClass::Expanded;
+    }
+    if (w < 1600.0f) {
+        return WidthSizeClass::Large;
+    }
+    return WidthSizeClass::ExtraLarge;
+}
+
+[[nodiscard]] constexpr HeightSizeClass classifyHeightDp(float h) noexcept {
+    if (h < 480.0f) {
+        return HeightSizeClass::Compact;
+    }
+    if (h < 900.0f) {
+        return HeightSizeClass::Medium;
+    }
+    return HeightSizeClass::Expanded;
+}
+
 enum class LayoutProfile : uint8_t { Desktop, CompactTouch };
 
-enum class LayoutClass : uint8_t { Compact, Medium, Expanded, Studio };
+enum class LayoutClass : uint8_t { Compact, Medium, Expanded, Large, ExtraLarge };
 
 [[nodiscard]] constexpr std::string_view layoutClassName(LayoutClass layoutClass) noexcept {
     switch (layoutClass) {
@@ -25,8 +55,10 @@ enum class LayoutClass : uint8_t { Compact, Medium, Expanded, Studio };
         return "compact";
     case LayoutClass::Medium:
         return "medium";
-    case LayoutClass::Studio:
-        return "studio";
+    case LayoutClass::Large:
+        return "large";
+    case LayoutClass::ExtraLarge:
+        return "extra_large";
     case LayoutClass::Expanded:
     default:
         return "expanded";
@@ -87,6 +119,7 @@ struct DisplayMetrics {
     float                    framebufferHeight{1080.0f};
     float                    dpiScale{1.0f};
     float                    userScale{1.0f};
+    float                    fontScale{1.0f};
     SafeAreaInsets           safeArea{};
     ports::InputMode         activeInput{ports::InputMode::MouseKeyboard};
     ports::InputCapabilities inputCapabilities{};
@@ -119,12 +152,24 @@ struct DisplayMetrics {
         return dpiScale > 0.25f ? dpiScale : 1.0f;
     }
 
+    [[nodiscard]] constexpr float effectiveFontScale() const noexcept {
+        return (fontScale >= 0.5f && fontScale <= 2.5f) ? std::clamp(fontScale, 0.85f, 1.5f) : 1.0f;
+    }
+
     [[nodiscard]] constexpr float logicalWidthDp() const noexcept {
         return framebufferWidth / effectiveDpi();
     }
 
     [[nodiscard]] constexpr float logicalHeightDp() const noexcept {
         return framebufferHeight / effectiveDpi();
+    }
+
+    [[nodiscard]] constexpr WidthSizeClass widthSizeClass() const noexcept {
+        return classifyWidthDp(logicalWidthDp());
+    }
+
+    [[nodiscard]] constexpr HeightSizeClass heightSizeClass() const noexcept {
+        return classifyHeightDp(logicalHeightDp());
     }
 
     [[nodiscard]] constexpr LayoutClass resolveLayoutClass() const noexcept {
@@ -134,18 +179,27 @@ struct DisplayMetrics {
         float const w = logicalWidthDp();
         float const h = logicalHeightDp();
         if (preference == LayoutPreference::ForceDesktop) {
-            return (w >= 1440.0f && h >= 720.0f) ? LayoutClass::Studio : LayoutClass::Expanded;
-        }
-        if (h < 480.0f || w < 640.0f) {
-            return LayoutClass::Compact;
-        }
-        if (w < 960.0f) {
-            return LayoutClass::Medium;
-        }
-        if (w < 1440.0f || h < 720.0f) {
+            if (w >= 1600.0f) {
+                return LayoutClass::ExtraLarge;
+            }
+            if (w >= 1200.0f) {
+                return LayoutClass::Large;
+            }
             return LayoutClass::Expanded;
         }
-        return LayoutClass::Studio;
+        if (h < 480.0f || w < 600.0f) {
+            return LayoutClass::Compact;
+        }
+        if (w < 840.0f) {
+            return LayoutClass::Medium;
+        }
+        if (w < 1200.0f) {
+            return LayoutClass::Expanded;
+        }
+        if (w < 1600.0f) {
+            return LayoutClass::Large;
+        }
+        return LayoutClass::ExtraLarge;
     }
 
     [[nodiscard]] constexpr LayoutProfile resolveProfile() const noexcept {

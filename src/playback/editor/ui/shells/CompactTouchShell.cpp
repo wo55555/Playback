@@ -733,7 +733,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             ctx.commands.setInspectorDrawerOpen(false);
             if (!ctx.commands.isViewportMaximized()) ctx.commands.toggleViewportMaximized();
             if (!wasActive) {
-                if (ctx.tokens.isTouch() && !ctx.state.followingRecordedPlayer
+                if (ctx.uiMetrics.isTouch() && !ctx.state.followingRecordedPlayer
                     && ctx.commands.isAutoPreviewEnabled()) {
                     mRestoreAutoPreviewOnExit  = true;
                     mUserToggledPreviewInFocus = false;
@@ -853,7 +853,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     core::ui::EditorLayoutInput layoutInput{};
     layoutInput.displayMetrics      = dm;
-    layoutInput.tokens              = ctx.tokens;
+    layoutInput.uiMetrics              = ctx.uiMetrics;
     layoutInput.previousClass       = editor.mLastEditorLayoutClass;
     layoutInput.inspectorOpen       = drawerOpen;
     layoutInput.multiTrackOpen      = mMultiTrackOpen;
@@ -870,9 +870,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                        ? core::ui::RectF{0.0f, 0.0f, displaySize.x, displaySize.y}
                                        : solution.safeRect;
     float const           dp       = dm.effectiveDpi();
-    float const           scale    = std::max(0.85f, ctx.tokens.scale > 0.25f ? ctx.tokens.scale : metrics::scale());
-    float const           minHit   = std::max(36.0f * dp, ctx.tokens.minHitSizePx);
-    bool const            allowTooltips = ctx.tokens.enableHoverTooltips;
+    float const           scale    = std::max(0.85f, ctx.uiMetrics.scale > 0.25f ? ctx.uiMetrics.scale : metrics::scale());
+    float const           minHit   = std::max(36.0f * dp, ctx.uiMetrics.minHitSizePx);
+    bool const            allowTooltips = ctx.uiMetrics.enableHoverTooltips;
     bool const            exportActive  = exporting::isExportActive(ctx.state.exportStatus.state);
 
     int const  total          = std::max(0, ctx.state.totalTicks);
@@ -920,7 +920,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     // 4. Focus / Native Fly-Cam Mode: hide all chrome/dock/rig and show only a compact top-right capsule.
     if (mFocusCleanMode) {
-        bool const        isTouch       = ctx.tokens.isTouch();
+        bool const        isTouch       = ctx.uiMetrics.isTouch();
         float const       margin        = 10.0f * dp;
         float const       pad           = 5.0f * dp;
         float const       gap           = 6.0f * dp;
@@ -1117,7 +1117,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         std::string const exportSlotLabel = hasVideoExport
                                               ? "playback.refactorEditor.compactShell.export"_tr()
                                               : "playback.refactorEditor.compactShell.settings"_tr();
-        bool const        isTouch         = ctx.tokens.isTouch();
+        bool const        isTouch         = ctx.uiMetrics.isTouch();
         bool              showFlyLabel    = isTouch && safeRect.w >= 480.0f * dp;
         std::string const flyCamLabel     = "playback.refactorEditor.compactShell.flyCam"_tr();
         std::string const focusTooltip    = isTouch
@@ -2275,7 +2275,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         if (ImGui::MenuItem("playback.refactorEditor.compactShell.snap"_tr().c_str(), nullptr, &snapOn)) {
                             ctx.commands.setSnapEnabled(snapOn);
                         }
-                        if (ctx.tokens.isTouch()) {
+                        if (ctx.uiMetrics.isTouch()) {
                             bool showTouchJoystick = ctx.commands.isTouchVirtualJoystickEnabled();
                             if (ImGui::MenuItem(
                                     "playback.refactorEditor.inspector.touchVirtualJoystick"_tr().c_str(),

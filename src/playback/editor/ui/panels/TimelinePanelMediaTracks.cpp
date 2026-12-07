@@ -626,7 +626,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 showEye && overClip && mTool == TimelineTool::Select && !penPreviewTick.has_value()
                 && !altBoxSelect
                 && contains({eyeX - 2.0f, blockTop}, {x1, blockTop + eyeBox + 3.0f * uiScale}, mouse);
-            float const edgeHitWidth = std::max(6.0f * uiScale, ctx.tokens.clipEdgeHandlePx);
+            float const edgeHitWidth = std::max(6.0f * uiScale, ctx.uiMetrics.clipEdgeHandlePx);
             float const handleReach  = std::min(edgeHitWidth, std::max(2.0f, (rawX1 - rawX0) * 0.25f));
             bool const  overLeftEdge = mTool == TimelineTool::Select && overClip && !overEye
                                    && !penPreviewTick.has_value() && !altBoxSelect
@@ -681,12 +681,12 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 clipSelected ? 1.5f : 1.0f
             );
 
-            bool const touchSelected = ctx.tokens.isTouch() && clipSelected;
+            bool const touchSelected = ctx.uiMetrics.isTouch() && clipSelected;
             bool const showTrimGrips = (overClip || clipSelected || draggingThis)
                                     && mTool == TimelineTool::Select && rawX1 - rawX0 >= 12.0f * uiScale
                                     && !camera.locked && !clip.locked;
             float const gripW =
-                touchSelected ? std::max(4.5f * uiScale, 4.0f * ctx.tokens.dpiScale) : 2.75f * uiScale;
+                touchSelected ? std::max(4.5f * uiScale, 4.0f * ctx.uiMetrics.dpiScale) : 2.75f * uiScale;
             float const gripInset = 2.5f * uiScale;
             if (showTrimGrips) {
                 float const gripTop = blockTop + (touchSelected ? 3.5f * uiScale : 5.0f * uiScale);

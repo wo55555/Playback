@@ -22,6 +22,19 @@ namespace {
     return std::clamp(value, lo, hi);
 }
 
+[[nodiscard]] LayoutClass classifyWidthNonCompact(float w) noexcept {
+    if (w < 840.0f) {
+        return LayoutClass::Medium;
+    }
+    if (w < 1200.0f) {
+        return LayoutClass::Expanded;
+    }
+    if (w < 1600.0f) {
+        return LayoutClass::Large;
+    }
+    return LayoutClass::ExtraLarge;
+}
+
 [[nodiscard]] RectF computeCenteredDetailModalRect(
     RectF safeRect, LayoutClass layoutClass, float dp, float scale
 ) noexcept {
@@ -31,15 +44,15 @@ namespace {
     float modalH  = 0.0f;
 
     if (layoutClass == LayoutClass::Compact) {
-        marginX           = std::round(16.0f * dp);
-        marginY           = std::round(12.0f * dp);
+        marginX            = std::round(16.0f * dp);
+        marginY            = std::round(8.0f * dp);
         float const availW = std::max(0.0f, safeRect.w - marginX * 2.0f);
-        float const availH = std::max(0.0f, safeRect.h - marginY * 2.0f);
+        float const usableH = std::max(0.0f, safeRect.h - marginY * 2.0f);
         modalW = std::round(safeClamp(safeRect.w * 0.78f, std::min(440.0f * dp, availW), std::min(580.0f * dp, availW)));
-        modalH = std::round(safeClamp(safeRect.h * 0.68f, std::min(220.0f * dp, availH), std::min(250.0f * dp, availH)));
+        modalH = std::round(safeClamp(safeRect.h * 0.82f, std::min(260.0f * dp, usableH), usableH));
     } else if (layoutClass == LayoutClass::Medium) {
-        marginX           = std::round(24.0f * scale);
-        marginY           = std::round(20.0f * scale);
+        marginX            = std::round(24.0f * scale);
+        marginY            = std::round(20.0f * scale);
         float const availW = std::max(0.0f, safeRect.w - marginX * 2.0f);
         float const availH = std::max(0.0f, safeRect.h - marginY * 2.0f);
         modalW =
@@ -47,8 +60,8 @@ namespace {
         modalH =
             std::round(safeClamp(safeRect.h * 0.62f, std::min(310.0f * scale, availH), std::min(385.0f * scale, availH)));
     } else {
-        marginX           = std::round(32.0f * scale);
-        marginY           = std::round(28.0f * scale);
+        marginX            = std::round(32.0f * scale);
+        marginY            = std::round(28.0f * scale);
         float const availW = std::max(0.0f, safeRect.w - marginX * 2.0f);
         float const availH = std::max(0.0f, safeRect.h - marginY * 2.0f);
         modalW =
@@ -79,50 +92,62 @@ LayoutClass resolveLayoutClassWithHysteresis(
 
     switch (*previous) {
     case LayoutClass::Compact:
-        if (h < 480.0f + band || w < 640.0f + band) {
+        if (h < 480.0f + band || w < 600.0f + band) {
             return LayoutClass::Compact;
         }
-        if (w < 960.0f) {
-            return LayoutClass::Medium;
-        }
-        if (w < 1440.0f || h < 720.0f) {
-            return LayoutClass::Expanded;
-        }
-        return LayoutClass::Studio;
+        return classifyWidthNonCompact(w);
 
     case LayoutClass::Medium:
-        if (h < 480.0f - band || w < 640.0f - band) {
+        if (h < 480.0f - band || w < 600.0f - band) {
             return LayoutClass::Compact;
         }
-        if (w >= 960.0f + band) {
-            return (w >= 1440.0f && h >= 720.0f) ? LayoutClass::Studio : LayoutClass::Expanded;
+        if (w >= 840.0f + band) {
+            return classifyWidthNonCompact(w);
         }
         return LayoutClass::Medium;
 
     case LayoutClass::Expanded:
-        if (h < 480.0f - band || w < 640.0f - band) {
+        if (h < 480.0f - band || w < 600.0f - band) {
             return LayoutClass::Compact;
         }
-        if (w < 960.0f - band) {
+        if (w < 840.0f - band) {
             return LayoutClass::Medium;
         }
-        if (w >= 1440.0f + band && h >= 720.0f + band) {
-            return LayoutClass::Studio;
+        if (w >= 1200.0f + band) {
+            return (w >= 1600.0f + band) ? LayoutClass::ExtraLarge : LayoutClass::Large;
         }
         return LayoutClass::Expanded;
 
-    case LayoutClass::Studio:
-    default:
-        if (h < 480.0f - band || w < 640.0f - band) {
+    case LayoutClass::Large:
+        if (h < 480.0f - band || w < 600.0f - band) {
             return LayoutClass::Compact;
         }
-        if (w < 960.0f - band) {
+        if (w < 840.0f - band) {
             return LayoutClass::Medium;
         }
-        if (w < 1440.0f - band || h < 720.0f - band) {
+        if (w < 1200.0f - band) {
             return LayoutClass::Expanded;
         }
-        return LayoutClass::Studio;
+        if (w >= 1600.0f + band) {
+            return LayoutClass::ExtraLarge;
+        }
+        return LayoutClass::Large;
+
+    case LayoutClass::ExtraLarge:
+    default:
+        if (h < 480.0f - band || w < 600.0f - band) {
+            return LayoutClass::Compact;
+        }
+        if (w < 840.0f - band) {
+            return LayoutClass::Medium;
+        }
+        if (w < 1200.0f - band) {
+            return LayoutClass::Expanded;
+        }
+        if (w < 1600.0f - band) {
+            return LayoutClass::Large;
+        }
+        return LayoutClass::ExtraLarge;
     }
 }
 
@@ -168,8 +193,10 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
     out.layoutClass = resolveLayoutClassWithHysteresis(input.displayMetrics, input.previousClass, input.hysteresisDp);
     out.safeRect    = computeSafeRect(input.displayMetrics);
 
-    float const dp          = input.displayMetrics.effectiveDpi();
-    float const scale       = (std::isfinite(input.tokens.scale) && input.tokens.scale > 0.25f) ? input.tokens.scale : 1.0f;
+    float const dp = input.displayMetrics.effectiveDpi();
+    float const scale =
+        (std::isfinite(input.uiMetrics.scale) && input.uiMetrics.scale > 0.25f) ? input.uiMetrics.scale : 1.0f;
+    float const unit        = input.uiMetrics.isTouch() ? dp : scale;
     float const safeW       = out.safeRect.w;
     float const safeH       = out.safeRect.h;
     float const safeWidthDp = safeW / dp;
@@ -179,6 +206,8 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
         out.compactTopBar            = true;
         out.showExplicitCardOverflow = true;
 
+        out.horizontalMarginPx = std::round((safeWidthDp < 400.0f ? 12.0f : 16.0f) * dp);
+
         float const topBarH = std::min(std::max(44.0f * dp, 40.0f * scale), safeH);
         out.topBarRect      = RectF{out.safeRect.x, out.safeRect.y, safeW, topBarH};
 
@@ -186,11 +215,19 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
         float const contentH = std::max(0.0f, out.safeRect.bottom() - contentY);
         out.cardGapPx        = std::round(std::max(10.0f * dp, 10.0f * scale));
         out.gridRect         = RectF{out.safeRect.x, contentY, safeW, contentH};
-        out.gridColumns      = (safeWidthDp >= 640.0f) ? 3 : 2;
+        out.gridColumns      = (safeWidthDp < 440.0f) ? 1 : ((safeWidthDp < 600.0f) ? 2 : 3);
 
         if (input.detailOpen) {
-            out.detailPresentation = SurfacePresentation::ModalDialog;
-            out.detailRect         = computeCenteredDetailModalRect(out.safeRect, out.layoutClass, dp, scale);
+            if (safeW < safeH) {
+                out.detailPresentation = SurfacePresentation::BottomSheet;
+                float const maxSheetH  = safeH * 0.82f;
+                float const minSheetH  = std::min(320.0f * dp, maxSheetH);
+                float const sheetH     = std::round(safeClamp(safeH * 0.68f, minSheetH, maxSheetH));
+                out.detailRect         = RectF{out.safeRect.x, out.safeRect.bottom() - sheetH, safeW, sheetH};
+            } else {
+                out.detailPresentation = SurfacePresentation::ModalDialog;
+                out.detailRect         = computeCenteredDetailModalRect(out.safeRect, out.layoutClass, dp, scale);
+            }
         } else {
             out.detailPresentation = SurfacePresentation::Hidden;
             out.detailRect         = RectF{};
@@ -201,14 +238,16 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
     if (out.layoutClass == LayoutClass::Medium) {
         out.fullBleed                = false;
         out.compactTopBar            = true;
-        out.showExplicitCardOverflow = input.tokens.isTouch();
+        out.showExplicitCardOverflow = input.uiMetrics.isTouch();
 
-        float const topBarH = std::min(std::round(44.0f * scale), safeH);
+        out.horizontalMarginPx = std::round(24.0f * unit);
+
+        float const topBarH = std::min(std::round(44.0f * unit), safeH);
         out.topBarRect      = RectF{out.safeRect.x, out.safeRect.y, safeW, topBarH};
 
         float const contentY = out.topBarRect.bottom();
         float const contentH = std::max(0.0f, out.safeRect.bottom() - contentY);
-        out.cardGapPx        = std::round(12.0f * scale);
+        out.cardGapPx        = std::round(12.0f * unit);
         out.gridRect         = RectF{out.safeRect.x, contentY, safeW, contentH};
         out.gridColumns      = 2;
 
@@ -222,22 +261,33 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
         return out;
     }
 
-    // Expanded / Studio
+    // Expanded / Large / ExtraLarge
     out.fullBleed                = false;
     out.compactTopBar            = false;
-    out.showExplicitCardOverflow = input.tokens.isTouch();
+    out.showExplicitCardOverflow = input.uiMetrics.isTouch();
 
-    float const topBarH = std::min(std::round(48.0f * scale), safeH);
-    out.topBarRect      = RectF{out.safeRect.x, out.safeRect.y, safeW, topBarH};
+    out.horizontalMarginPx = std::round(24.0f * unit);
+    float const contentW =
+        (out.layoutClass == LayoutClass::ExtraLarge && safeW > 1440.0f * unit) ? std::round(1440.0f * unit) : safeW;
+    float const contentX = out.safeRect.x + std::round((safeW - contentW) * 0.5f);
+
+    float const topBarH = std::min(std::round(48.0f * unit), safeH);
+    out.topBarRect      = RectF{contentX, out.safeRect.y, contentW, topBarH};
 
     float const contentY = out.topBarRect.bottom();
     float const contentH = std::max(0.0f, out.safeRect.bottom() - contentY);
-    out.cardGapPx        = std::round(14.0f * scale);
+    out.cardGapPx        = std::round(14.0f * unit);
+    out.gridRect         = RectF{contentX, contentY, contentW, contentH};
 
-    out.gridRect        = RectF{out.safeRect.x, contentY, safeW, contentH};
     float const minCard = 290.0f * scale;
-    int const   rawCols = (minCard > 0.0f) ? static_cast<int>(std::floor(safeW / minCard)) : 2;
-    out.gridColumns     = std::clamp(rawCols, 2, 4);
+    int const   rawCols = (minCard > 0.0f) ? static_cast<int>(std::floor(contentW / minCard)) : 2;
+    if (out.layoutClass == LayoutClass::ExtraLarge) {
+        out.gridColumns = 4;
+    } else if (out.layoutClass == LayoutClass::Large) {
+        out.gridColumns = std::clamp(rawCols, 3, 4);
+    } else {
+        out.gridColumns = std::clamp(rawCols, 2, 3);
+    }
 
     if (input.detailOpen) {
         out.detailPresentation = SurfacePresentation::ModalDialog;
@@ -254,8 +304,9 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
     out.layoutClass = resolveLayoutClassWithHysteresis(input.displayMetrics, input.previousClass, input.hysteresisDp);
     out.safeRect    = computeSafeRect(input.displayMetrics);
 
-    float const dp     = input.displayMetrics.effectiveDpi();
-    float const scale  = (std::isfinite(input.tokens.scale) && input.tokens.scale > 0.25f) ? input.tokens.scale : 1.0f;
+    float const dp = input.displayMetrics.effectiveDpi();
+    float const scale =
+        (std::isfinite(input.uiMetrics.scale) && input.uiMetrics.scale > 0.25f) ? input.uiMetrics.scale : 1.0f;
     float const safeW  = out.safeRect.w;
     float const safeH  = out.safeRect.h;
     float const aspect = sanitizePositive(input.targetAspectRatio, 16.0f / 9.0f);
@@ -270,20 +321,20 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
         out.showOverviewMinimap    = false;
         out.useFixedCenterPlayhead = true;
         out.showVirtualCameraRig =
-            input.tokens.showVirtualJoystick && !input.focusCleanMode && !input.inspectorOpen && !input.multiTrackOpen;
+            input.uiMetrics.showVirtualJoystick && !input.focusCleanMode && !input.inspectorOpen && !input.multiTrackOpen;
 
         out.viewportRect    = RectF{0.0f, 0.0f, fbW, fbH};
         out.framing16x9Rect = computeCenteredAspectRect(out.viewportRect, aspect);
 
-        float const topH = std::min(44.0f * dp, safeH);
+        float const topH  = std::min(44.0f * dp, safeH);
         out.topChromeRect = RectF{out.safeRect.x, out.safeRect.y, safeW, topH};
 
         float const workTop = out.topChromeRect.bottom();
         float const workH   = std::max(0.0f, out.safeRect.bottom() - workTop);
 
         if (input.inspectorOpen) {
-            float const sheetRatio  = sanitizePositive(input.tokens.sideSheetRatio, 0.38f);
-            float const sheetW      = safeClamp(safeW * sheetRatio, 0.0f, safeW);
+            float const sheetRatio    = sanitizePositive(input.uiMetrics.sideSheetRatio, 0.38f);
+            float const sheetW        = safeClamp(safeW * sheetRatio, 0.0f, safeW);
             out.inspectorPresentation = SurfacePresentation::SideSheet;
             out.inspectorRect         = RectF{out.safeRect.right() - sheetW, workTop, sheetW, workH};
         } else {
@@ -297,7 +348,7 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
             out.contextStripRect     = RectF{};
             out.timelineTrackLimit   = 0;
         } else if (input.multiTrackOpen) {
-            float const sheetRatio   = sanitizePositive(input.tokens.multiTrackSheetRatio, 0.42f);
+            float const sheetRatio   = sanitizePositive(input.uiMetrics.multiTrackSheetRatio, 0.42f);
             float const sheetH       = safeClamp(safeH * sheetRatio, 0.0f, workH);
             out.timelinePresentation = SurfacePresentation::BottomSheet;
             out.timelineTrackLimit   = 3;
@@ -334,7 +385,7 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
         return out;
     }
 
-    // Shared desktop chrome for Medium, Expanded, Studio
+    // Shared desktop chrome for Medium, Expanded, Large, ExtraLarge
     out.showMenuBar            = true;
     out.showStatusBar          = true;
     out.showInspectorRail      = true;
@@ -354,15 +405,18 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
         out.timelinePresentation = SurfacePresentation::DockedPane;
         out.timelineTrackLimit   = 2;
 
-        float const maxTlH   = workH * 0.45f;
-        float const minTlH   = std::min(150.0f * scale, maxTlH);
-        float const hiTlH    = std::min(192.0f * scale, maxTlH);
-        float const tlRatio  = safeClamp(sanitizePositive(input.timelineHeightRatio, 0.26f), 0.16f, 0.45f);
-        float const tlH      = safeClamp(workH * tlRatio, minTlH, hiTlH);
-        out.timelineRect     = RectF{out.safeRect.x, out.statusBarRect.y - tlH, safeW, tlH};
+        float const maxTlH  = workH * 0.45f;
+        float const minTlH  = std::min(150.0f * scale, maxTlH);
+        float const hiTlH   = std::min(192.0f * scale, maxTlH);
+        float const tlRatio = safeClamp(sanitizePositive(input.timelineHeightRatio, 0.26f), 0.16f, 0.45f);
+        float const tlH     = safeClamp(workH * tlRatio, minTlH, hiTlH);
+        out.timelineRect    = RectF{out.safeRect.x, out.statusBarRect.y - tlH, safeW, tlH};
 
         float const upperH    = std::max(0.0f, workH - tlH);
-        float const railW     = std::min(std::max(44.0f * dp, 44.0f * scale), safeW * 0.15f);
+        float const railBase  = sanitizePositive(
+            input.uiMetrics.iconRailWidthPx, input.uiMetrics.isTouch() ? (56.0f * dp) : (44.0f * scale)
+        );
+        float const railW     = std::min(railBase, safeW * 0.15f);
         out.inspectorRailRect = RectF{out.safeRect.right() - railW, workY, railW, upperH};
 
         float const vpW     = std::max(0.0f, safeW - railW);
@@ -370,9 +424,9 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
         out.framing16x9Rect = computeCenteredAspectRect(out.viewportRect, aspect);
 
         if (input.inspectorOpen) {
-            float const minDrawerW = safeW * 0.30f;
-            float const maxDrawerW = safeW * 0.44f;
-            float const drawerW    = std::min(safeClamp(310.0f * scale, minDrawerW, maxDrawerW), vpW);
+            float const minDrawerW    = safeW * 0.30f;
+            float const maxDrawerW    = safeW * 0.44f;
+            float const drawerW       = std::min(safeClamp(310.0f * scale, minDrawerW, maxDrawerW), vpW);
             out.inspectorPresentation = SurfacePresentation::OverlayDrawer;
             out.inspectorRect         = RectF{out.inspectorRailRect.x - drawerW, workY, drawerW, upperH};
         } else {
@@ -382,7 +436,7 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
         return out;
     }
 
-    // Expanded / Studio
+    // Expanded / Large / ExtraLarge
     out.timelinePresentation = SurfacePresentation::DockedPane;
     out.timelineTrackLimit   = 0;
 
@@ -393,16 +447,18 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
     out.timelineRect    = RectF{out.safeRect.x, out.statusBarRect.y - tlH, safeW, tlH};
 
     float const upperH    = std::max(0.0f, workH - tlH);
-    float const railBase  = sanitizePositive(input.tokens.iconRailWidthPx, 44.0f * scale);
+    float const railBase  = sanitizePositive(input.uiMetrics.iconRailWidthPx, 44.0f * scale);
     float const railW     = std::min(railBase, safeW * 0.15f);
     out.inspectorRailRect = RectF{out.safeRect.right() - railW, workY, railW, upperH};
 
     if (input.inspectorOpen) {
-        float const fallbackRatio = sanitizePositive(input.tokens.drawerWidthRatio, 0.235f);
+        float const fallbackRatio = sanitizePositive(input.uiMetrics.drawerWidthRatio, 0.235f);
         float const inspRatio     = safeClamp(sanitizePositive(input.inspectorWidthRatio, fallbackRatio), 0.16f, 0.42f);
         float const availW        = std::max(0.0f, safeW - railW);
-        float const maxInspW      = std::min(520.0f * scale, availW * 0.45f);
-        float const minInspW      = std::min(260.0f * scale, maxInspW);
+        bool const  isLargeOrXl   = (out.layoutClass == LayoutClass::Large || out.layoutClass == LayoutClass::ExtraLarge);
+        float const maxInspW      = isLargeOrXl ? std::min(440.0f * scale, availW * 0.36f)
+                                                : std::min(420.0f * scale, availW * 0.42f);
+        float const minInspW      = std::min((isLargeOrXl ? 280.0f : 260.0f) * scale, maxInspW);
         float const inspW         = safeClamp(safeW * inspRatio, minInspW, maxInspW);
         out.inspectorPresentation = SurfacePresentation::DockedPane;
         out.inspectorRect         = RectF{out.inspectorRailRect.x - inspW, workY, inspW, upperH};

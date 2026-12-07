@@ -38,6 +38,8 @@ public:
 
     void                                   setSafeAreaInsets(float left, float top, float right, float bottom) noexcept;
     [[nodiscard]] core::ui::SafeAreaInsets safeAreaInsets() const noexcept;
+    void                                   setFontScale(float scale) noexcept;
+    [[nodiscard]] float                    fontScale() const noexcept;
 
     bool installHook();
     void uninstallHook();
@@ -91,6 +93,7 @@ private:
     void ensureImGuiInitialized();
     void renderImGuiFrame(int width, int height);
     [[nodiscard]] float resolveDisplayDensity(int width, int height) noexcept;
+    void refreshAndroidWindowMetrics(int width, int height) noexcept;
     void serviceCaptureRequest(int width, int height, bool beforeUiStage);
     void servicePendingThumbnail(int width, int height);
     void evictOldestThumbnailIfNeeded();
@@ -132,9 +135,14 @@ private:
     int                                   mCachedDensityHeight{0};
     int                                   mDensityRetryCountdown{0};
 
-    // Display cutout / gesture-bar safe-area insets.
+    // Display cutout / gesture-bar safe-area insets & font scale.
     mutable std::mutex       mSafeAreaMutex;
     core::ui::SafeAreaInsets mSafeAreaInsets{};
+    std::atomic<float>       mFontScale{1.0f};
+    std::atomic<bool>        mMetricsDirty{true};
+    int                      mLastMetricsSurfaceW{0};
+    int                      mLastMetricsSurfaceH{0};
+    uint64_t                 mLastMetricsQueryFrame{0};
 
     // Framebuffer capture synchronization.
     std::mutex              mCaptureRequestMutex;

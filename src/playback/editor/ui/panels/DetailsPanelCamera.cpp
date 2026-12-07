@@ -1713,7 +1713,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 1.0f,
                 "%.1f\xC2\xB0",
                 0.0f,
-                ctx.tokens.enableAntiDriftNumeric,
+                ctx.uiMetrics.enableAntiDriftNumeric,
                 &rollEnded
             );
             if (rollEnded && std::isfinite(roll)) {
@@ -1736,7 +1736,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 1.0f,
                 "%.1f\xC2\xB0",
                 70.0f,
-                ctx.tokens.enableAntiDriftNumeric,
+                ctx.uiMetrics.enableAntiDriftNumeric,
                 &fovEnded
             );
             if (fovEnded && std::isfinite(fov)) {
@@ -1795,7 +1795,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 0.1f,
                 "%.2f",
                 0.0f,
-                ctx.tokens.enableAntiDriftNumeric,
+                ctx.uiMetrics.enableAntiDriftNumeric,
                 &offsetEnded
             );
             if (offsetChanged && !offsetEnded && std::isfinite(offsetY)) {
@@ -1898,7 +1898,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 0.25f,
                 "%.2f",
                 4.0f,
-                ctx.tokens.enableAntiDriftNumeric,
+                ctx.uiMetrics.enableAntiDriftNumeric,
                 &distanceEnded
             );
             if (distanceEnded && std::isfinite(distance)) {
@@ -1993,7 +1993,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 1.0f,
                 "%.1f\xC2\xB0",
                 0.0f,
-                ctx.tokens.enableAntiDriftNumeric,
+                ctx.uiMetrics.enableAntiDriftNumeric,
                 &roll3pEnded
             );
             if (roll3pEnded && std::isfinite(roll3p)) {
@@ -2014,7 +2014,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 1.0f,
                 "%.1f\xC2\xB0",
                 70.0f,
-                ctx.tokens.enableAntiDriftNumeric,
+                ctx.uiMetrics.enableAntiDriftNumeric,
                 &fov3pEnded
             );
             if (fov3pEnded && std::isfinite(fov3p)) {

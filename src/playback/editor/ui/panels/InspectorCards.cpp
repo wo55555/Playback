@@ -264,7 +264,7 @@ void endCollapsibleCard() {
 }
 
 void drawSideTooltip(char const* text, ImVec2 anchorMin, ImVec2 anchorMax) {
-    if (!text || !metrics::activeTokens().enableHoverTooltips) return;
+    if (!text || !metrics::activeUiMetrics().enableHoverTooltips) return;
     float const  scale    = metrics::scale();
     ImVec2 const pad      = {6.0f * scale, 4.0f * scale};
     ImVec2 const textSize = ImGui::CalcTextSize(text);

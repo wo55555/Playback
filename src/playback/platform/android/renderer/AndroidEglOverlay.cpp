@@ -2,7 +2,7 @@
 
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/InputModeTracker.h"
-#include "playback/core/ui/UiTokens.h"
+#include "playback/core/ui/UiMetrics.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
@@ -101,19 +101,28 @@ struct JniLocalRef {
     JniLocalRef& operator=(JniLocalRef const&) = delete;
 };
 
-[[nodiscard]] float queryAndroidDisplayDensity() noexcept {
+struct AndroidWindowMetricsSnapshot {
+    float                    density{0.0f};
+    float                    fontScale{1.0f};
+    bool                     hasSafeArea{false};
+    core::ui::SafeAreaInsets safeArea{};
+};
+
+[[nodiscard]] AndroidWindowMetricsSnapshot queryAndroidWindowMetrics() noexcept {
+    AndroidWindowMetricsSnapshot snapshot{};
+
     using GetCreatedJavaVMsFn = jint (*)(JavaVM**, jsize, jsize*);
     auto getCreatedJavaVMs = reinterpret_cast<GetCreatedJavaVMsFn>(
         resolveSymbol("JNI_GetCreatedJavaVMs", {"libnativehelper.so", "libart.so"})
     );
     if (!getCreatedJavaVMs) {
-        return 0.0f;
+        return snapshot;
     }
 
     JavaVM* vmBuf[1]{};
     jsize   vmCount = 0;
     if (getCreatedJavaVMs(vmBuf, 1, &vmCount) != JNI_OK || vmCount <= 0 || !vmBuf[0]) {
-        return 0.0f;
+        return snapshot;
     }
 
     JavaVM*    vm           = vmBuf[0];
@@ -122,11 +131,11 @@ struct JniLocalRef {
     jint const envStatus    = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
     if (envStatus == JNI_EDETACHED) {
         if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
-            return 0.0f;
+            return snapshot;
         }
         attachedHere = true;
     } else if (envStatus != JNI_OK || !env) {
-        return 0.0f;
+        return snapshot;
     }
 
     struct DetachGuard {
@@ -148,35 +157,43 @@ struct JniLocalRef {
     };
 
     if (clearException()) {
-        return 0.0f;
+        return snapshot;
     }
 
-    jobject resourcesObj = nullptr;
+    jobject resourcesObj      = nullptr;
+    jobject activityThreadObj = nullptr;
 
-    // Query Application/Context Resources.getDisplayMetrics().density via ActivityThread.
+    // Query Application/Context Resources & ActivityThread via ActivityThread.
     jclass activityThreadCls = env->FindClass("android/app/ActivityThread");
-    if (clearException()) {
-        if (activityThreadCls) env->DeleteLocalRef(activityThreadCls);
-        activityThreadCls = nullptr;
-    }
-    if (activityThreadCls) {
-        JniLocalRef atClsRef{env, activityThreadCls};
+    JniLocalRef atClsRef{env, activityThreadCls};
+    bool const hasActivityThreadCls = !clearException() && activityThreadCls != nullptr;
+
+    if (hasActivityThreadCls) {
+        jmethodID const currentAtMid = env->GetStaticMethodID(
+            activityThreadCls,
+            "currentActivityThread",
+            "()Landroid/app/ActivityThread;"
+        );
+        if (!clearException() && currentAtMid) {
+            activityThreadObj = env->CallStaticObjectMethod(activityThreadCls, currentAtMid);
+            if (clearException()) {
+                if (activityThreadObj) env->DeleteLocalRef(activityThreadObj);
+                activityThreadObj = nullptr;
+            }
+        }
+
         jmethodID const currentAppMid = env->GetStaticMethodID(
             activityThreadCls,
             "currentApplication",
             "()Landroid/app/Application;"
         );
         if (!clearException() && currentAppMid) {
-            jobject appObj = env->CallStaticObjectMethod(activityThreadCls, currentAppMid);
-            if (clearException()) {
-                if (appObj) env->DeleteLocalRef(appObj);
-                appObj = nullptr;
-            }
-            if (appObj) {
-                JniLocalRef appRef{env, appObj};
-                jclass contextCls = env->FindClass("android/content/Context");
+            jobject     appObj = env->CallStaticObjectMethod(activityThreadCls, currentAppMid);
+            JniLocalRef appRef{env, appObj};
+            if (!clearException() && appObj) {
+                jclass      contextCls = env->FindClass("android/content/Context");
+                JniLocalRef ctxClsRef{env, contextCls};
                 if (!clearException() && contextCls) {
-                    JniLocalRef ctxClsRef{env, contextCls};
                     jmethodID const getResourcesMid = env->GetMethodID(
                         contextCls,
                         "getResources",
@@ -189,74 +206,379 @@ struct JniLocalRef {
                             resourcesObj = nullptr;
                         }
                     }
-                } else if (contextCls) {
-                    env->DeleteLocalRef(contextCls);
+                }
+            }
+        }
+    }
+    JniLocalRef atObjRef{env, activityThreadObj};
+
+    jclass      resourcesCls = env->FindClass("android/content/res/Resources");
+    JniLocalRef resClsRef{env, resourcesCls};
+    if (!clearException() && resourcesCls) {
+        if (!resourcesObj) {
+            jmethodID const getSystemMid = env->GetStaticMethodID(
+                resourcesCls,
+                "getSystem",
+                "()Landroid/content/res/Resources;"
+            );
+            if (!clearException() && getSystemMid) {
+                resourcesObj = env->CallStaticObjectMethod(resourcesCls, getSystemMid);
+                if (clearException()) {
+                    if (resourcesObj) env->DeleteLocalRef(resourcesObj);
+                    resourcesObj = nullptr;
+                }
+            }
+        }
+        JniLocalRef resObjRef{env, resourcesObj};
+        if (resourcesObj) {
+            jmethodID const getMetricsMid = env->GetMethodID(
+                resourcesCls,
+                "getDisplayMetrics",
+                "()Landroid/util/DisplayMetrics;"
+            );
+            if (!clearException() && getMetricsMid) {
+                jobject     metricsObj = env->CallObjectMethod(resourcesObj, getMetricsMid);
+                JniLocalRef metricsObjRef{env, metricsObj};
+                if (!clearException() && metricsObj) {
+                    jclass      metricsCls = env->FindClass("android/util/DisplayMetrics");
+                    JniLocalRef metricsClsRef{env, metricsCls};
+                    if (!clearException() && metricsCls) {
+                        jfieldID const densityFid = env->GetFieldID(metricsCls, "density", "F");
+                        if (!clearException() && densityFid) {
+                            jfloat const density = env->GetFloatField(metricsObj, densityFid);
+                            if (!clearException() && std::isfinite(density) && density > 0.0f) {
+                                snapshot.density = static_cast<float>(density);
+                            }
+                        }
+                        jfieldID const scaledDensityFid = env->GetFieldID(metricsCls, "scaledDensity", "F");
+                        if (!clearException() && scaledDensityFid) {
+                            jfloat const scaledDensity = env->GetFloatField(metricsObj, scaledDensityFid);
+                            if (!clearException() && snapshot.density > 0.0f && std::isfinite(scaledDensity) &&
+                                scaledDensity > 0.0f) {
+                                snapshot.fontScale = std::clamp(
+                                    static_cast<float>(scaledDensity) / snapshot.density,
+                                    0.85f,
+                                    1.5f
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (resourcesObj) {
+        env->DeleteLocalRef(resourcesObj);
+        resourcesObj = nullptr;
+    }
+
+    // Query DisplayCutout + visible systemBars WindowInsets from the active Activity.
+    if (hasActivityThreadCls && activityThreadObj) {
+        jfieldID activitiesFid = env->GetFieldID(activityThreadCls, "mActivities", "Landroid/util/ArrayMap;");
+        if (clearException() || !activitiesFid) {
+            activitiesFid = env->GetFieldID(activityThreadCls, "mActivities", "Ljava/util/Map;");
+            if (clearException()) {
+                activitiesFid = nullptr;
+            }
+        }
+
+        jobject     activitiesMap = activitiesFid ? env->GetObjectField(activityThreadObj, activitiesFid) : nullptr;
+        JniLocalRef activitiesMapRef{env, activitiesMap};
+        if (!clearException() && activitiesMap) {
+            jclass      mapCls = env->FindClass("java/util/Map");
+            JniLocalRef mapClsRef{env, mapCls};
+            jmethodID const valuesMid =
+                (!clearException() && mapCls)
+                    ? env->GetMethodID(mapCls, "values", "()Ljava/util/Collection;")
+                    : nullptr;
+            jobject valuesCol =
+                (!clearException() && valuesMid) ? env->CallObjectMethod(activitiesMap, valuesMid) : nullptr;
+            JniLocalRef valuesColRef{env, valuesCol};
+
+            if (!clearException() && valuesCol) {
+                jclass      colCls = env->FindClass("java/util/Collection");
+                JniLocalRef colClsRef{env, colCls};
+                jmethodID const toArrayMid =
+                    (!clearException() && colCls)
+                        ? env->GetMethodID(colCls, "toArray", "()[Ljava/lang/Object;")
+                        : nullptr;
+                auto recordsArr =
+                    (!clearException() && toArrayMid)
+                        ? static_cast<jobjectArray>(env->CallObjectMethod(valuesCol, toArrayMid))
+                        : nullptr;
+                JniLocalRef recordsArrRef{env, recordsArr};
+
+                if (!clearException() && recordsArr) {
+                    jsize const recordCount = env->GetArrayLength(recordsArr);
+                    if (!clearException() && recordCount > 0) {
+                        jobject     activeActivity   = nullptr;
+                        jobject     fallbackActivity = nullptr;
+                        jclass      recordCls        = env->FindClass("android/app/ActivityThread$ActivityClientRecord");
+                        JniLocalRef recordClsRef{env, recordCls};
+                        if (!clearException() && recordCls) {
+                            jfieldID const activityFid =
+                                env->GetFieldID(recordCls, "activity", "Landroid/app/Activity;");
+                            bool const hasActivityFid = !clearException() && activityFid != nullptr;
+                            jfieldID const pausedFid  = env->GetFieldID(recordCls, "paused", "Z");
+                            bool const hasPausedFid   = !clearException() && pausedFid != nullptr;
+
+                            if (hasActivityFid) {
+                                for (jsize i = 0; i < recordCount; ++i) {
+                                    jobject     rec = env->GetObjectArrayElement(recordsArr, i);
+                                    JniLocalRef recRef{env, rec};
+                                    if (clearException() || !rec) {
+                                        continue;
+                                    }
+                                    jobject act = env->GetObjectField(rec, activityFid);
+                                    if (clearException() || !act) {
+                                        if (act) env->DeleteLocalRef(act);
+                                        continue;
+                                    }
+                                    bool isPaused = false;
+                                    if (hasPausedFid) {
+                                        jboolean const pausedVal = env->GetBooleanField(rec, pausedFid);
+                                        if (!clearException()) {
+                                            isPaused = (pausedVal == JNI_TRUE);
+                                        }
+                                    }
+                                    if (!isPaused) {
+                                        activeActivity = act;
+                                        break;
+                                    }
+                                    if (!fallbackActivity) {
+                                        fallbackActivity = act;
+                                    } else {
+                                        env->DeleteLocalRef(act);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (activeActivity && fallbackActivity) {
+                            env->DeleteLocalRef(fallbackActivity);
+                            fallbackActivity = nullptr;
+                        }
+                        jobject     targetActivity = activeActivity ? activeActivity : fallbackActivity;
+                        JniLocalRef targetActivityRef{env, targetActivity};
+
+                        if (targetActivity) {
+                            jclass      activityCls = env->FindClass("android/app/Activity");
+                            JniLocalRef activityClsRef{env, activityCls};
+                            jmethodID const getWindowMid =
+                                (!clearException() && activityCls)
+                                    ? env->GetMethodID(activityCls, "getWindow", "()Landroid/view/Window;")
+                                    : nullptr;
+                            jobject windowObj =
+                                (!clearException() && getWindowMid)
+                                    ? env->CallObjectMethod(targetActivity, getWindowMid)
+                                    : nullptr;
+                            JniLocalRef windowObjRef{env, windowObj};
+
+                            if (!clearException() && windowObj) {
+                                jclass      windowCls = env->FindClass("android/view/Window");
+                                JniLocalRef windowClsRef{env, windowCls};
+                                jmethodID const getDecorViewMid =
+                                    (!clearException() && windowCls)
+                                        ? env->GetMethodID(windowCls, "getDecorView", "()Landroid/view/View;")
+                                        : nullptr;
+                                jobject decorViewObj =
+                                    (!clearException() && getDecorViewMid)
+                                        ? env->CallObjectMethod(windowObj, getDecorViewMid)
+                                        : nullptr;
+                                JniLocalRef decorViewRef{env, decorViewObj};
+
+                                if (!clearException() && decorViewObj) {
+                                    jclass      viewCls = env->FindClass("android/view/View");
+                                    JniLocalRef viewClsRef{env, viewCls};
+                                    jmethodID const getRootInsetsMid =
+                                        (!clearException() && viewCls)
+                                            ? env->GetMethodID(
+                                                  viewCls,
+                                                  "getRootWindowInsets",
+                                                  "()Landroid/view/WindowInsets;"
+                                              )
+                                            : nullptr;
+                                    jobject rootInsetsObj =
+                                        (!clearException() && getRootInsetsMid)
+                                            ? env->CallObjectMethod(decorViewObj, getRootInsetsMid)
+                                            : nullptr;
+                                    JniLocalRef rootInsetsRef{env, rootInsetsObj};
+
+                                    if (!clearException() && rootInsetsObj) {
+                                        jclass      windowInsetsCls = env->FindClass("android/view/WindowInsets");
+                                        JniLocalRef windowInsetsClsRef{env, windowInsetsCls};
+                                        if (!clearException() && windowInsetsCls) {
+                                            // Path A (API 30+): WindowInsets.Type.displayCutout() + systemBars().
+                                            jclass      typeCls = env->FindClass("android/view/WindowInsets$Type");
+                                            JniLocalRef typeClsRef{env, typeCls};
+                                            if (!clearException() && typeCls) {
+                                                jmethodID const displayCutoutTypeMid =
+                                                    env->GetStaticMethodID(typeCls, "displayCutout", "()I");
+                                                bool const hasCutoutTypeMid =
+                                                    !clearException() && displayCutoutTypeMid != nullptr;
+                                                jmethodID const systemBarsTypeMid =
+                                                    env->GetStaticMethodID(typeCls, "systemBars", "()I");
+                                                bool const hasSysBarsTypeMid =
+                                                    !clearException() && systemBarsTypeMid != nullptr;
+                                                jmethodID const getInsetsIgnoringVisMid = env->GetMethodID(
+                                                    windowInsetsCls,
+                                                    "getInsetsIgnoringVisibility",
+                                                    "(I)Landroid/graphics/Insets;"
+                                                );
+                                                bool const hasGetInsetsIgnoringVisMid =
+                                                    !clearException() && getInsetsIgnoringVisMid != nullptr;
+                                                jmethodID const getInsetsMid = env->GetMethodID(
+                                                    windowInsetsCls,
+                                                    "getInsets",
+                                                    "(I)Landroid/graphics/Insets;"
+                                                );
+                                                bool const hasGetInsetsMid =
+                                                    !clearException() && getInsetsMid != nullptr;
+
+                                                jclass      insetsCls = env->FindClass("android/graphics/Insets");
+                                                JniLocalRef insetsClsRef{env, insetsCls};
+                                                if (!clearException() && insetsCls) {
+                                                    jfieldID const leftFid = env->GetFieldID(insetsCls, "left", "I");
+                                                    bool const hasLeft = !clearException() && leftFid != nullptr;
+                                                    jfieldID const topFid  = env->GetFieldID(insetsCls, "top", "I");
+                                                    bool const hasTop  = !clearException() && topFid != nullptr;
+                                                    jfieldID const rightFid = env->GetFieldID(insetsCls, "right", "I");
+                                                    bool const hasRight = !clearException() && rightFid != nullptr;
+                                                    jfieldID const bottomFid =
+                                                        env->GetFieldID(insetsCls, "bottom", "I");
+                                                    bool const hasBottom = !clearException() && bottomFid != nullptr;
+
+                                                    if (hasLeft && hasTop && hasRight && hasBottom) {
+                                                        auto readInsetsObj = [&](jobject                   insetsObj,
+                                                                                 core::ui::SafeAreaInsets& out) noexcept {
+                                                            if (!insetsObj) return false;
+                                                            jint const l = env->GetIntField(insetsObj, leftFid);
+                                                            if (clearException()) return false;
+                                                            jint const t = env->GetIntField(insetsObj, topFid);
+                                                            if (clearException()) return false;
+                                                            jint const r = env->GetIntField(insetsObj, rightFid);
+                                                            if (clearException()) return false;
+                                                            jint const b = env->GetIntField(insetsObj, bottomFid);
+                                                            if (clearException()) return false;
+                                                            out.left   = std::max(0.0f, static_cast<float>(l));
+                                                            out.top    = std::max(0.0f, static_cast<float>(t));
+                                                            out.right  = std::max(0.0f, static_cast<float>(r));
+                                                            out.bottom = std::max(0.0f, static_cast<float>(b));
+                                                            return true;
+                                                        };
+
+                                                        core::ui::SafeAreaInsets cutoutInsets{};
+                                                        core::ui::SafeAreaInsets sysBarsInsets{};
+                                                        bool                     gotCutout  = false;
+                                                        bool                     gotSysBars = false;
+
+                                                        if (hasCutoutTypeMid && hasGetInsetsIgnoringVisMid) {
+                                                            jint const cutoutMask = env->CallStaticIntMethod(
+                                                                typeCls,
+                                                                displayCutoutTypeMid
+                                                            );
+                                                            if (!clearException()) {
+                                                                jobject obj = env->CallObjectMethod(
+                                                                    rootInsetsObj,
+                                                                    getInsetsIgnoringVisMid,
+                                                                    cutoutMask
+                                                                );
+                                                                JniLocalRef objRef{env, obj};
+                                                                if (!clearException() && obj) {
+                                                                    gotCutout = readInsetsObj(obj, cutoutInsets);
+                                                                }
+                                                            }
+                                                        }
+
+                                                        if (hasSysBarsTypeMid && hasGetInsetsMid) {
+                                                            jint const sysBarsMask = env->CallStaticIntMethod(
+                                                                typeCls,
+                                                                systemBarsTypeMid
+                                                            );
+                                                            if (!clearException()) {
+                                                                jobject obj = env->CallObjectMethod(
+                                                                    rootInsetsObj,
+                                                                    getInsetsMid,
+                                                                    sysBarsMask
+                                                                );
+                                                                JniLocalRef objRef{env, obj};
+                                                                if (!clearException() && obj) {
+                                                                    gotSysBars = readInsetsObj(obj, sysBarsInsets);
+                                                                }
+                                                            }
+                                                        }
+
+                                                        if (gotCutout || gotSysBars) {
+                                                            snapshot.safeArea.left =
+                                                                std::max(cutoutInsets.left, sysBarsInsets.left);
+                                                            snapshot.safeArea.top =
+                                                                std::max(cutoutInsets.top, sysBarsInsets.top);
+                                                            snapshot.safeArea.right =
+                                                                std::max(cutoutInsets.right, sysBarsInsets.right);
+                                                            snapshot.safeArea.bottom =
+                                                                std::max(cutoutInsets.bottom, sysBarsInsets.bottom);
+                                                            snapshot.hasSafeArea = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            // Path B (API 28-29 fallback): WindowInsets.getDisplayCutout().
+                                            if (!snapshot.hasSafeArea) {
+                                                jmethodID const getDisplayCutoutMid = env->GetMethodID(
+                                                    windowInsetsCls,
+                                                    "getDisplayCutout",
+                                                    "()Landroid/view/DisplayCutout;"
+                                                );
+                                                if (!clearException() && getDisplayCutoutMid) {
+                                                    jobject cutoutObj = env->CallObjectMethod(
+                                                        rootInsetsObj,
+                                                        getDisplayCutoutMid
+                                                    );
+                                                    JniLocalRef cutoutRef{env, cutoutObj};
+                                                    if (!clearException()) {
+                                                        if (!cutoutObj) {
+                                                            snapshot.safeArea    = {};
+                                                            snapshot.hasSafeArea = true;
+                                                        } else {
+                                                            jclass cutoutCls =
+                                                                env->FindClass("android/view/DisplayCutout");
+                                                            JniLocalRef cutoutClsRef{env, cutoutCls};
+                                                            if (!clearException() && cutoutCls) {
+                                                                auto readCutoutInset = [&](char const* name,
+                                                                                           float&      out) noexcept {
+                                                                    jmethodID const mid =
+                                                                        env->GetMethodID(cutoutCls, name, "()I");
+                                                                    if (clearException() || !mid) return false;
+                                                                    jint const val = env->CallIntMethod(cutoutObj, mid);
+                                                                    if (clearException()) return false;
+                                                                    out = std::max(0.0f, static_cast<float>(val));
+                                                                    return true;
+                                                                };
+                                                                core::ui::SafeAreaInsets cutout{};
+                                                                if (readCutoutInset("getSafeInsetLeft", cutout.left) &&
+                                                                    readCutoutInset("getSafeInsetTop", cutout.top) &&
+                                                                    readCutoutInset("getSafeInsetRight", cutout.right) &&
+                                                                    readCutoutInset("getSafeInsetBottom", cutout.bottom)) {
+                                                                    snapshot.safeArea    = cutout;
+                                                                    snapshot.hasSafeArea = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    jclass resourcesCls = env->FindClass("android/content/res/Resources");
-    if (clearException() || !resourcesCls) {
-        if (resourcesCls) env->DeleteLocalRef(resourcesCls);
-        if (resourcesObj) env->DeleteLocalRef(resourcesObj);
-        return 0.0f;
-    }
-    JniLocalRef resClsRef{env, resourcesCls};
-
-    if (!resourcesObj) {
-        jmethodID const getSystemMid = env->GetStaticMethodID(
-            resourcesCls,
-            "getSystem",
-            "()Landroid/content/res/Resources;"
-        );
-        if (!clearException() && getSystemMid) {
-            resourcesObj = env->CallStaticObjectMethod(resourcesCls, getSystemMid);
-            if (clearException()) {
-                if (resourcesObj) env->DeleteLocalRef(resourcesObj);
-                resourcesObj = nullptr;
-            }
-        }
-    }
-    if (!resourcesObj) {
-        return 0.0f;
-    }
-    JniLocalRef resObjRef{env, resourcesObj};
-
-    jmethodID const getMetricsMid = env->GetMethodID(
-        resourcesCls,
-        "getDisplayMetrics",
-        "()Landroid/util/DisplayMetrics;"
-    );
-    if (clearException() || !getMetricsMid) {
-        return 0.0f;
-    }
-
-    jobject metricsObj = env->CallObjectMethod(resourcesObj, getMetricsMid);
-    if (clearException() || !metricsObj) {
-        if (metricsObj) env->DeleteLocalRef(metricsObj);
-        return 0.0f;
-    }
-    JniLocalRef metricsObjRef{env, metricsObj};
-
-    jclass metricsCls = env->FindClass("android/util/DisplayMetrics");
-    if (clearException() || !metricsCls) {
-        if (metricsCls) env->DeleteLocalRef(metricsCls);
-        return 0.0f;
-    }
-    JniLocalRef metricsClsRef{env, metricsCls};
-
-    jfieldID const densityFid = env->GetFieldID(metricsCls, "density", "F");
-    if (clearException() || !densityFid) {
-        return 0.0f;
-    }
-
-    jfloat const density = env->GetFloatField(metricsObj, densityFid);
-    if (clearException()) {
-        return 0.0f;
-    }
-
-    return (std::isfinite(density) && density > 0.0f) ? static_cast<float>(density) : 0.0f;
+    return snapshot;
 }
 #endif
 
@@ -483,6 +805,15 @@ core::ui::SafeAreaInsets AndroidEglOverlay::safeAreaInsets() const noexcept {
     return mSafeAreaInsets;
 }
 
+void AndroidEglOverlay::setFontScale(float scale) noexcept {
+    float const sanitized = (std::isfinite(scale) && scale > 0.0f) ? std::clamp(scale, 0.85f, 1.5f) : 1.0f;
+    mFontScale.store(sanitized, std::memory_order_release);
+}
+
+float AndroidEglOverlay::fontScale() const noexcept {
+    return mFontScale.load(std::memory_order_acquire);
+}
+
 bool AndroidEglOverlay::installHook() {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (mHooked.load(std::memory_order_acquire) && mHookOwner->eglHook.installed()) {
@@ -635,7 +966,10 @@ void AndroidEglOverlay::onActivityPause() {
     mCaptureCv.notify_all();
 }
 
-void AndroidEglOverlay::onActivityResume() { mPaused.store(false, std::memory_order_release); }
+void AndroidEglOverlay::onActivityResume() {
+    mMetricsDirty.store(true, std::memory_order_release);
+    mPaused.store(false, std::memory_order_release);
+}
 
 bool AndroidEglOverlay::captureNextFrameRgba(
     std::vector<uint8_t>& outRgba,
@@ -941,7 +1275,7 @@ float AndroidEglOverlay::resolveDisplayDensity(int width, int height) noexcept {
     bool const dimensionsChanged = (width != mCachedDensityWidth || height != mCachedDensityHeight);
     if (dimensionsChanged || (mCachedNativeDensity <= 0.0f && (mDensityRetryCountdown-- <= 0))) {
         float const prevDensity = mCachedNativeDensity;
-        float const queried     = queryAndroidDisplayDensity();
+        float const queried     = queryAndroidWindowMetrics().density;
         mCachedDensityWidth     = width;
         mCachedDensityHeight    = height;
         if (queried > 0.0f) {
@@ -965,6 +1299,37 @@ float AndroidEglOverlay::resolveDisplayDensity(int width, int height) noexcept {
     (void)width;
     (void)height;
     return 0.0f;
+#endif
+}
+
+void AndroidEglOverlay::refreshAndroidWindowMetrics(int width, int height) noexcept {
+#if defined(__ANDROID__)
+    uint64_t const frame         = mFrameCount.load(std::memory_order_relaxed);
+    bool const     dirty         = mMetricsDirty.load(std::memory_order_acquire);
+    bool const     sizeChanged   = (width != mLastMetricsSurfaceW || height != mLastMetricsSurfaceH);
+    bool const     periodicCheck = (frame - mLastMetricsQueryFrame) >= 120u;
+    if (!dirty && !sizeChanged && !periodicCheck) {
+        return;
+    }
+
+    mMetricsDirty.store(false, std::memory_order_release);
+    mLastMetricsSurfaceW   = width;
+    mLastMetricsSurfaceH   = height;
+    mLastMetricsQueryFrame = frame;
+
+    AndroidWindowMetricsSnapshot const snapshot = queryAndroidWindowMetrics();
+    setFontScale(snapshot.fontScale);
+    if (snapshot.hasSafeArea) {
+        setSafeAreaInsets(
+            snapshot.safeArea.left,
+            snapshot.safeArea.top,
+            snapshot.safeArea.right,
+            snapshot.safeArea.bottom
+        );
+    }
+#else
+    (void)width;
+    (void)height;
 #endif
 }
 
@@ -1029,15 +1394,16 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     dm.framebufferHeight = h;
     dm.dpiScale          = dpiScale;
     dm.userScale         = uiScale;
+    dm.fontScale         = fontScale();
     dm.setInputCapabilities(core::ui::globalInputModeTracker().capabilities());
     dm.preference        = editor::ui::currentLayoutPreference();
     dm.safeArea          = safeAreaInsets();
-    auto const tokens    = core::ui::buildUiTokens(dm, uiScale);
+    auto const uiMetrics = core::ui::buildUiMetrics(dm, uiScale);
     editor::ui::setCurrentDisplayMetrics(dm);
-    editor::ui::setCurrentUiTokens(tokens);
-    editor::ui::metrics::setActiveTokens(tokens);
+    editor::ui::setCurrentUiMetrics(uiMetrics);
+    editor::ui::metrics::setActiveUiMetrics(uiMetrics);
 
-    bool const isTouch = tokens.isTouch();
+    bool const isTouch = uiMetrics.isTouch();
     if (isTouch) {
         io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
     } else {
@@ -1063,7 +1429,7 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
         mHasAppliedStyleScale   = true;
     }
     style.FontSizeBase  = editor::ui::kBaseFontSize;
-    style.FontScaleMain = uiScale;
+    style.FontScaleMain = uiScale * dm.effectiveFontScale();
 
     mThumbnailUploadsThisFrame = 0;
     mThumbnailLoader.beginFrame();
@@ -1073,7 +1439,7 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     cb(width, height, dpiScale);
 
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-    bool const wantSoftKeyboard = tokens.autoSoftKeyboard && io.WantTextInput;
+    bool const wantSoftKeyboard = uiMetrics.autoSoftKeyboard && io.WantTextInput;
     if (wantSoftKeyboard != mSoftKeyboardShown) {
         if (wantSoftKeyboard) {
             pl::input::showKeyboard();
@@ -1131,6 +1497,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
 
     EGLContext currentCtx = ::eglGetCurrentContext();
     if (currentCtx != EGL_NO_CONTEXT && w > 0 && h > 0) {
+        refreshAndroidWindowMetrics(w, h);
         if (mImguiInitialized && currentCtx != mBoundEglContext) {
             ports::logInfo("AndroidEglOverlay: EGLContext changed; reinitializing ImGui OpenGL3 backend");
             clearThumbnailTextures(false);

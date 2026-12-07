@@ -7,12 +7,12 @@
 namespace playback::editor::ui::metrics {
 
 namespace {
-core::ui::UiTokens gActiveTokens{};
+core::ui::UiMetrics gActiveUiMetrics{};
 } // namespace
 
-void setActiveTokens(core::ui::UiTokens const& tokens) noexcept { gActiveTokens = tokens; }
+void setActiveUiMetrics(core::ui::UiMetrics const& uiMetrics) noexcept { gActiveUiMetrics = uiMetrics; }
 
-core::ui::UiTokens const& activeTokens() noexcept { return gActiveTokens; }
+core::ui::UiMetrics const& activeUiMetrics() noexcept { return gActiveUiMetrics; }
 
 } // namespace playback::editor::ui::metrics
 
@@ -23,8 +23,8 @@ void apply() {
 
     // Spacing follows the font so raising the UI scale grows padding along with glyphs; borders stay 1px.
     float const scale  = metrics::scale();
-    auto const& tokens = metrics::activeTokens();
-    bool const  touch  = tokens.isTouch();
+    auto const& uiMetrics = metrics::activeUiMetrics();
+    bool const  touch     = uiMetrics.isTouch();
 
     style.WindowPadding     = {kPanelPadding * scale, kPanelPadding * scale};
     style.FramePadding      = {9.0f * scale, 5.0f * scale};
@@ -36,9 +36,9 @@ void apply() {
     style.GrabRounding      = 999.0f;
     style.PopupRounding     = 10.0f * scale;
     style.TabRounding       = 6.0f * scale;
-    style.ScrollbarSize     = touch ? std::max(10.0f * scale, 14.0f * tokens.dpiScale) : 10.0f * scale;
+    style.ScrollbarSize     = touch ? std::max(10.0f * scale, 14.0f * uiMetrics.dpiScale) : 10.0f * scale;
     style.ScrollbarRounding = 999.0f;
-    style.TouchExtraPadding = touch ? ImVec2{4.0f * tokens.dpiScale, 4.0f * tokens.dpiScale} : ImVec2{0.0f, 0.0f};
+    style.TouchExtraPadding = touch ? ImVec2{uiMetrics.touchExtraPaddingPx, uiMetrics.touchExtraPaddingPx} : ImVec2{0.0f, 0.0f};
     style.WindowBorderSize  = 1.0f;
     style.PopupBorderSize   = 1.0f;
     style.FrameBorderSize   = 1.0f;

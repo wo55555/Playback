@@ -229,6 +229,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayWorldLifecycle.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayWorldSpec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/AdaptiveLayoutSolver.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/ui/FloatingPillModel.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/GestureRecognizer.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/InputModeTracker.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/RecordingHudModel.cpp"

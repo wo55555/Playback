@@ -1049,6 +1049,7 @@ void runCorePlatformHostTests();
 void runCoreProfileTests();
 void runCoreUnifiedEngineTests();
 void runPlaybackProtocolCodecTests();
+void runThemeSpecAndPillTests();
 void runTimeOfDayTests();
 void runCompatP2Tests();
 void runReplayReloadStateTests();
@@ -1086,6 +1087,7 @@ int main() {
     runCoreProfileTests();
     runCoreUnifiedEngineTests();
     runPlaybackProtocolCodecTests();
+    runThemeSpecAndPillTests();
     testTimelineNavigationSmartEdges();
     testTimelineNavigationExportPointJump();
     testAddKeyframeOverwriteAndUndo();

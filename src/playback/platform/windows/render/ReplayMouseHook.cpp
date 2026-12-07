@@ -3,7 +3,7 @@
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/GestureRecognizer.h"
 #include "playback/core/ui/InputModeTracker.h"
-#include "playback/core/ui/UiTokens.h"
+#include "playback/core/ui/UiMetrics.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorTheme.h"
@@ -830,19 +830,19 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
     dm.userScale         = uiScale;
     dm.setInputCapabilities(inputCaps);
     dm.preference = ui::currentLayoutPreference();
-    auto const tokens = core::ui::buildUiTokens(dm, uiScale);
+    auto const uiMetrics = core::ui::buildUiMetrics(dm, uiScale);
     ui::setCurrentDisplayMetrics(dm);
-    ui::setCurrentUiTokens(tokens);
-    ui::metrics::setActiveTokens(tokens);
+    ui::setCurrentUiMetrics(uiMetrics);
+    ui::metrics::setActiveUiMetrics(uiMetrics);
 
-    if (tokens.isTouch()) {
+    if (uiMetrics.isTouch()) {
         io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
     } else {
         io.ConfigFlags &= ~ImGuiConfigFlags_IsTouchScreen;
     }
     ImGui::GetStyle().TouchExtraPadding =
-        tokens.isTouch() ? ImVec2(6.0f * dm.effectiveDpi(), 6.0f * dm.effectiveDpi()) : ImVec2(0.0f, 0.0f);
-    io.AddMouseSourceEvent(tokens.isTouch() ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
+        uiMetrics.isTouch() ? ImVec2(6.0f * dm.effectiveDpi(), 6.0f * dm.effectiveDpi()) : ImVec2(0.0f, 0.0f);
+    io.AddMouseSourceEvent(uiMetrics.isTouch() ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
 
     if (focused) {
         RECT clientRect{};

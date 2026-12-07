@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/ui/DisplayMetrics.h"
-#include "playback/core/ui/UiTokens.h"
+#include "playback/core/ui/UiMetrics.h"
 
 #include <cstdint>
 #include <optional>
@@ -35,7 +35,7 @@ enum class SurfacePresentation : uint8_t {
 
 struct ListLayoutInput {
     DisplayMetrics             displayMetrics{};
-    UiTokens                   tokens{};
+    UiMetrics                  uiMetrics{};
     std::optional<LayoutClass> previousClass{};
     bool                       detailOpen{false};
     float                      hysteresisDp{20.0f};
@@ -50,6 +50,7 @@ struct ListLayoutSolution {
     SurfacePresentation detailPresentation{SurfacePresentation::Hidden};
     int                 gridColumns{3};
     float               cardGapPx{12.0f};
+    float               horizontalMarginPx{16.0f};
     bool                compactTopBar{false};
     bool                fullBleed{false};
     bool                showExplicitCardOverflow{false};
@@ -57,7 +58,7 @@ struct ListLayoutSolution {
 
 struct EditorLayoutInput {
     DisplayMetrics             displayMetrics{};
-    UiTokens                   tokens{};
+    UiMetrics                  uiMetrics{};
     std::optional<LayoutClass> previousClass{};
     bool                       inspectorOpen{true};
     bool                       multiTrackOpen{false};

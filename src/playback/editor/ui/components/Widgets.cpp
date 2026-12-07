@@ -112,7 +112,7 @@ void toolbarDivider(ImDrawList* drawList, float x, float rowTop, float rowHeight
 }
 
 void itemTooltip(char const* text) {
-    if (!metrics::activeTokens().enableHoverTooltips) return;
+    if (!metrics::activeUiMetrics().enableHoverTooltips) return;
     if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) return;
     hoverTooltip(text);
 }
@@ -122,7 +122,7 @@ static ImVec2 tooltipPad() { return {8.0f * metrics::scale(), 5.0f * metrics::sc
 static void drawTooltipBox(char const* text, ImVec2 origin, ImVec2 size, float wrapWidth);
 
 void hoverTooltip(char const* text) {
-    if (!text || !metrics::activeTokens().enableHoverTooltips) return;
+    if (!text || !metrics::activeUiMetrics().enableHoverTooltips) return;
 
     // Panels are separate windows, so a real tooltip window can land behind one; this list draws last.
     ImVec2 const pad     = tooltipPad();
@@ -141,7 +141,7 @@ void hoverTooltip(char const* text) {
 }
 
 void hoverTooltipBelow(char const* text, float startX, float top, float left, float right) {
-    if (!text || !metrics::activeTokens().enableHoverTooltips) return;
+    if (!text || !metrics::activeUiMetrics().enableHoverTooltips) return;
 
     ImVec2 const pad       = tooltipPad();
     float const  wrapWidth = std::max(1.0f, std::min(metrics::font() * 26.0f, right - left - pad.x * 2.0f));

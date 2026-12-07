@@ -2,7 +2,7 @@
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/EditorCommandSpec.h"
 #include "playback/core/ui/TouchDisambiguator.h"
-#include "playback/core/ui/UiTokens.h"
+#include "playback/core/ui/UiMetrics.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -49,40 +49,62 @@ void testLayoutClassAndProfileResolution() {
     CHECK(layoutClassName(LayoutClass::Compact) == "compact");
     CHECK(layoutClassName(LayoutClass::Medium) == "medium");
     CHECK(layoutClassName(LayoutClass::Expanded) == "expanded");
-    CHECK(layoutClassName(LayoutClass::Studio) == "studio");
+    CHECK(layoutClassName(LayoutClass::Large) == "large");
+    CHECK(layoutClassName(LayoutClass::ExtraLarge) == "extra_large");
 
     // Landscape phones (height < 480dp) -> Compact / CompactTouch.
     auto const phoneHiDpi = makeMetrics(2780.0f, 1264.0f, 3.5f, playback::ports::InputMode::Touch);
     CHECK(phoneHiDpi.resolveLayoutClass() == LayoutClass::Compact);
     CHECK(phoneHiDpi.resolveProfile() == LayoutProfile::CompactTouch);
+    CHECK(phoneHiDpi.widthSizeClass() == WidthSizeClass::Medium);
+    CHECK(phoneHiDpi.heightSizeClass() == HeightSizeClass::Compact);
 
     auto const phone720p = makeMetrics(1280.0f, 720.0f, 2.0f, playback::ports::InputMode::Touch);
     CHECK(phone720p.resolveLayoutClass() == LayoutClass::Compact);
     CHECK(phone720p.resolveProfile() == LayoutProfile::CompactTouch);
 
-    // Narrow PC windows (w < 640dp or h < 480dp) -> Compact / CompactTouch.
-    CHECK(makeMetrics(639.0f, 600.0f).resolveLayoutClass() == LayoutClass::Compact);
+    // Narrow PC windows (w < 600dp or h < 480dp) -> Compact / CompactTouch.
+    CHECK(makeMetrics(599.0f, 600.0f).resolveLayoutClass() == LayoutClass::Compact);
     CHECK(makeMetrics(800.0f, 479.0f).resolveLayoutClass() == LayoutClass::Compact);
+    CHECK(makeMetrics(599.0f, 600.0f).widthSizeClass() == WidthSizeClass::Compact);
 
-    // Medium narrow desktop windows & tablets (640 <= w < 960, h >= 480) -> Medium / Desktop.
-    auto const mediumWin = makeMetrics(920.0f, 640.0f);
+    // Medium (600 <= w < 840, h >= 480) -> Medium / Desktop.
+    auto const mediumWin = makeMetrics(760.0f, 560.0f);
     CHECK(mediumWin.resolveLayoutClass() == LayoutClass::Medium);
     CHECK(mediumWin.resolveProfile() == LayoutProfile::Desktop);
+    CHECK(mediumWin.widthSizeClass() == WidthSizeClass::Medium);
+    CHECK(mediumWin.heightSizeClass() == HeightSizeClass::Medium);
+    CHECK(makeMetrics(600.0f, 600.0f).resolveLayoutClass() == LayoutClass::Medium);
+    CHECK(makeMetrics(839.0f, 640.0f).resolveLayoutClass() == LayoutClass::Medium);
 
-    auto const smallMedium = makeMetrics(760.0f, 560.0f);
-    CHECK(smallMedium.resolveLayoutClass() == LayoutClass::Medium);
-    CHECK(smallMedium.resolveProfile() == LayoutProfile::Desktop);
-
-    // Expanded (960 <= w < 1440 or h < 720) -> Expanded / Desktop.
+    // Expanded (840 <= w < 1200, h >= 480) -> Expanded / Desktop.
+    CHECK(makeMetrics(840.0f, 640.0f).resolveLayoutClass() == LayoutClass::Expanded);
     CHECK(makeMetrics(960.0f, 660.0f).resolveLayoutClass() == LayoutClass::Expanded);
-    CHECK(makeMetrics(1920.0f, 1080.0f, 1.5f).resolveLayoutClass() == LayoutClass::Expanded);
-    CHECK(makeMetrics(1600.0f, 700.0f).resolveLayoutClass() == LayoutClass::Expanded);
+    CHECK(makeMetrics(1199.0f, 700.0f).resolveLayoutClass() == LayoutClass::Expanded);
+    CHECK(makeMetrics(960.0f, 660.0f).widthSizeClass() == WidthSizeClass::Expanded);
 
-    // Studio (w >= 1440 && h >= 720) -> Studio / Desktop.
-    auto const studioWin = makeMetrics(1600.0f, 900.0f);
-    CHECK(studioWin.resolveLayoutClass() == LayoutClass::Studio);
-    CHECK(studioWin.resolveProfile() == LayoutProfile::Desktop);
-    CHECK(makeMetrics(1440.0f, 720.0f).resolveLayoutClass() == LayoutClass::Studio);
+    // Large (1200 <= w < 1600, h >= 480) -> Large / Desktop.
+    CHECK(makeMetrics(1200.0f, 700.0f).resolveLayoutClass() == LayoutClass::Large);
+    CHECK(makeMetrics(1920.0f, 1080.0f, 1.5f).resolveLayoutClass() == LayoutClass::Large);
+    CHECK(makeMetrics(1599.0f, 900.0f).resolveLayoutClass() == LayoutClass::Large);
+    CHECK(makeMetrics(1280.0f, 800.0f).widthSizeClass() == WidthSizeClass::Large);
+
+    // ExtraLarge (w >= 1600, h >= 480) -> ExtraLarge / Desktop.
+    auto const extraLargeWin = makeMetrics(1600.0f, 900.0f);
+    CHECK(extraLargeWin.resolveLayoutClass() == LayoutClass::ExtraLarge);
+    CHECK(extraLargeWin.resolveProfile() == LayoutProfile::Desktop);
+    CHECK(extraLargeWin.widthSizeClass() == WidthSizeClass::ExtraLarge);
+    CHECK(extraLargeWin.heightSizeClass() == HeightSizeClass::Expanded);
+    CHECK(makeMetrics(2560.0f, 1440.0f).resolveLayoutClass() == LayoutClass::ExtraLarge);
+
+    // effectiveFontScale clamped to [0.85f, 1.5f].
+    DisplayMetrics fontDm = makeMetrics(1600.0f, 900.0f);
+    fontDm.fontScale      = 0.5f;
+    CHECK(near(fontDm.effectiveFontScale(), 0.85f));
+    fontDm.fontScale = 1.2f;
+    CHECK(near(fontDm.effectiveFontScale(), 1.2f));
+    fontDm.fontScale = 2.5f;
+    CHECK(near(fontDm.effectiveFontScale(), 1.5f));
 
     // Explicit LayoutPreference overrides.
     auto const forcedCompact = makeMetrics(
@@ -97,67 +119,81 @@ void testLayoutClassAndProfileResolution() {
     CHECK(forcedDesktopSmall.resolveLayoutClass() == LayoutClass::Expanded);
     CHECK(forcedDesktopSmall.resolveProfile() == LayoutProfile::Desktop);
 
+    auto const forcedDesktopMed = makeMetrics(
+        1280.0f, 720.0f, 1.0f, playback::ports::InputMode::Touch, LayoutPreference::ForceDesktop
+    );
+    CHECK(forcedDesktopMed.resolveLayoutClass() == LayoutClass::Large);
+    CHECK(forcedDesktopMed.resolveProfile() == LayoutProfile::Desktop);
+
     auto const forcedDesktopLarge = makeMetrics(
         1600.0f, 900.0f, 1.0f, playback::ports::InputMode::Touch, LayoutPreference::ForceDesktop
     );
-    CHECK(forcedDesktopLarge.resolveLayoutClass() == LayoutClass::Studio);
+    CHECK(forcedDesktopLarge.resolveLayoutClass() == LayoutClass::ExtraLarge);
     CHECK(forcedDesktopLarge.resolveProfile() == LayoutProfile::Desktop);
 }
 
-void testAdaptiveUiTokens() {
+void testAdaptiveUiMetrics() {
     using playback::ports::InputCapabilities;
     using playback::ports::InputMode;
     using playback::ports::PrimaryPointer;
 
-    // Compact touch phone.
+    // Compact touch phone (48dp touch baseline + 56dp icon rail).
     {
-        auto const dm     = makeMetrics(2780.0f, 1264.0f, 3.5f, InputMode::Touch);
-        auto const tokens = buildUiTokens(dm, 1.0f);
-        CHECK(tokens.layoutClass == LayoutClass::Compact);
-        CHECK(tokens.layoutProfile == LayoutProfile::CompactTouch);
-        CHECK(tokens.showVirtualJoystick);
-        CHECK(tokens.enableAntiDriftNumeric);
-        CHECK(near(tokens.controlHeightPx, 44.0f * 3.5f));
-        CHECK(near(tokens.touchExtraPaddingPx, 6.0f * 3.5f));
-        CHECK(near(tokens.iconRailWidthPx, 44.0f * 3.5f));
-        CHECK(near(tokens.drawerWidthRatio, 0.38f));
-        CHECK(near(tokens.detailRailRatio, 0.30f));
-        CHECK(near(tokens.detailDrawerRatio, 0.46f));
-        CHECK(near(tokens.sideSheetRatio, 0.38f));
-        CHECK(near(tokens.multiTrackSheetRatio, 0.42f));
+        auto dm      = makeMetrics(2780.0f, 1264.0f, 3.5f, InputMode::Touch);
+        dm.fontScale = 1.25f;
+        auto const metrics = buildUiMetrics(dm, 1.0f);
+        CHECK(metrics.density == Density::Touch);
+        CHECK(metrics.layoutClass == LayoutClass::Compact);
+        CHECK(metrics.layoutProfile == LayoutProfile::CompactTouch);
+        CHECK(metrics.showVirtualJoystick);
+        CHECK(metrics.enableAntiDriftNumeric);
+        CHECK(near(metrics.minHitSizePx, 48.0f * 3.5f));
+        CHECK(near(metrics.rowHeightPx, 48.0f * 3.5f));
+        CHECK(near(metrics.controlHeightPx, 44.0f * 3.5f));
+        CHECK(near(metrics.touchExtraPaddingPx, 6.0f * 3.5f));
+        CHECK(near(metrics.iconRailWidthPx, 56.0f * 3.5f));
+        CHECK(near(metrics.sp(14.0f), 14.0f * metrics.scale * dm.effectiveFontScale()));
+        CHECK(near(metrics.drawerWidthRatio, 0.38f));
+        CHECK(near(metrics.detailRailRatio, 0.30f));
+        CHECK(near(metrics.detailDrawerRatio, 0.46f));
+        CHECK(near(metrics.sideSheetRatio, 0.38f));
+        CHECK(near(metrics.multiTrackSheetRatio, 0.42f));
     }
 
     // Medium desktop window.
     {
-        auto const dm     = makeMetrics(920.0f, 640.0f, 1.0f, InputMode::MouseKeyboard);
-        auto const tokens = buildUiTokens(dm, 1.25f);
-        CHECK(tokens.layoutClass == LayoutClass::Medium);
-        CHECK(tokens.layoutProfile == LayoutProfile::Desktop);
-        CHECK(!tokens.showVirtualJoystick);
-        CHECK(!tokens.enableAntiDriftNumeric);
-        CHECK(near(tokens.controlHeightPx, 28.0f * 1.25f));
-        CHECK(near(tokens.touchExtraPaddingPx, 0.0f));
-        CHECK(near(tokens.iconRailWidthPx, 44.0f * 1.25f));
-        CHECK(near(tokens.drawerWidthRatio, 0.34f));
+        auto const dm      = makeMetrics(760.0f, 640.0f, 1.0f, InputMode::MouseKeyboard);
+        auto const metrics = buildUiMetrics(dm, 1.25f);
+        CHECK(metrics.density != Density::Touch);
+        CHECK(metrics.layoutClass == LayoutClass::Medium);
+        CHECK(metrics.layoutProfile == LayoutProfile::Desktop);
+        CHECK(!metrics.showVirtualJoystick);
+        CHECK(!metrics.enableAntiDriftNumeric);
+        CHECK(near(metrics.minHitSizePx, 26.0f * 1.25f));
+        CHECK(near(metrics.rowHeightPx, 24.0f * 1.25f));
+        CHECK(near(metrics.controlHeightPx, 28.0f * 1.25f));
+        CHECK(near(metrics.touchExtraPaddingPx, 0.0f));
+        CHECK(near(metrics.iconRailWidthPx, 44.0f * 1.25f));
+        CHECK(near(metrics.drawerWidthRatio, 0.34f));
     }
 
-    // Studio desktop window.
+    // ExtraLarge desktop window.
     {
-        auto const dm     = makeMetrics(1600.0f, 900.0f, 1.0f, InputMode::MouseKeyboard);
-        auto const tokens = buildUiTokens(dm, 1.0f);
-        CHECK(tokens.layoutClass == LayoutClass::Studio);
-        CHECK(near(tokens.drawerWidthRatio, 0.26f));
-        CHECK(!tokens.showVirtualJoystick);
+        auto const dm      = makeMetrics(1600.0f, 900.0f, 1.0f, InputMode::MouseKeyboard);
+        auto const metrics = buildUiMetrics(dm, 1.0f);
+        CHECK(metrics.layoutClass == LayoutClass::ExtraLarge);
+        CHECK(near(metrics.drawerWidthRatio, 0.26f));
+        CHECK(!metrics.showVirtualJoystick);
     }
 
     // Gamepad disables virtual joystick automatically.
     {
         auto const dmGamepad = makeMetrics(1280.0f, 720.0f, 2.0f, InputMode::Gamepad);
-        CHECK(!buildUiTokens(dmGamepad).showVirtualJoystick);
+        CHECK(!buildUiMetrics(dmGamepad).showVirtualJoystick);
 
         DisplayMetrics dmCaps = makeMetrics(1280.0f, 720.0f, 2.0f, InputMode::Touch);
         dmCaps.setInputCapabilities(InputCapabilities{PrimaryPointer::Touch, false, true});
-        CHECK(!buildUiTokens(dmCaps).showVirtualJoystick);
+        CHECK(!buildUiMetrics(dmCaps).showVirtualJoystick);
     }
 }
 
@@ -165,30 +201,34 @@ void testHysteresisDeadband() {
     // No previous class falls back to stateless resolution.
     CHECK(resolveLayoutClassWithHysteresis(makeMetrics(960.0f, 660.0f), std::nullopt) == LayoutClass::Expanded);
 
-    // Compact <-> Medium around h=480dp and w=640dp.
+    // Compact <-> Medium around h=480dp and w=600dp.
     CHECK(resolveLayoutClassWithHysteresis(makeMetrics(800.0f, 495.0f), LayoutClass::Compact) == LayoutClass::Compact);
     CHECK(resolveLayoutClassWithHysteresis(makeMetrics(800.0f, 505.0f), LayoutClass::Compact) == LayoutClass::Medium);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(655.0f, 600.0f), LayoutClass::Compact) == LayoutClass::Compact);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(665.0f, 600.0f), LayoutClass::Compact) == LayoutClass::Medium);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(615.0f, 600.0f), LayoutClass::Compact) == LayoutClass::Compact);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(625.0f, 600.0f), LayoutClass::Compact) == LayoutClass::Medium);
 
     CHECK(resolveLayoutClassWithHysteresis(makeMetrics(800.0f, 465.0f), LayoutClass::Medium) == LayoutClass::Medium);
     CHECK(resolveLayoutClassWithHysteresis(makeMetrics(800.0f, 455.0f), LayoutClass::Medium) == LayoutClass::Compact);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(625.0f, 600.0f), LayoutClass::Medium) == LayoutClass::Medium);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(615.0f, 600.0f), LayoutClass::Medium) == LayoutClass::Compact);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(585.0f, 600.0f), LayoutClass::Medium) == LayoutClass::Medium);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(575.0f, 600.0f), LayoutClass::Medium) == LayoutClass::Compact);
 
-    // Medium <-> Expanded around w=960dp.
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(975.0f, 660.0f), LayoutClass::Medium) == LayoutClass::Medium);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(985.0f, 660.0f), LayoutClass::Medium) == LayoutClass::Expanded);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(945.0f, 660.0f), LayoutClass::Expanded) == LayoutClass::Expanded);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(935.0f, 660.0f), LayoutClass::Expanded) == LayoutClass::Medium);
+    // Medium <-> Expanded around w=840dp.
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(855.0f, 660.0f), LayoutClass::Medium) == LayoutClass::Medium);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(865.0f, 660.0f), LayoutClass::Medium) == LayoutClass::Expanded);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(825.0f, 660.0f), LayoutClass::Expanded) == LayoutClass::Expanded);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(815.0f, 660.0f), LayoutClass::Expanded) == LayoutClass::Medium);
 
-    // Expanded <-> Studio around w=1440dp and h=720dp.
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1455.0f, 735.0f), LayoutClass::Expanded) == LayoutClass::Expanded);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1465.0f, 745.0f), LayoutClass::Expanded) == LayoutClass::Studio);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1425.0f, 780.0f), LayoutClass::Studio) == LayoutClass::Studio);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1415.0f, 780.0f), LayoutClass::Studio) == LayoutClass::Expanded);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1600.0f, 705.0f), LayoutClass::Studio) == LayoutClass::Studio);
-    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1600.0f, 695.0f), LayoutClass::Studio) == LayoutClass::Expanded);
+    // Expanded <-> Large around w=1200dp.
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1215.0f, 740.0f), LayoutClass::Expanded) == LayoutClass::Expanded);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1225.0f, 740.0f), LayoutClass::Expanded) == LayoutClass::Large);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1185.0f, 780.0f), LayoutClass::Large) == LayoutClass::Large);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1175.0f, 780.0f), LayoutClass::Large) == LayoutClass::Expanded);
+
+    // Large <-> ExtraLarge around w=1600dp.
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1615.0f, 900.0f), LayoutClass::Large) == LayoutClass::Large);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1625.0f, 900.0f), LayoutClass::Large) == LayoutClass::ExtraLarge);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1585.0f, 900.0f), LayoutClass::ExtraLarge) == LayoutClass::ExtraLarge);
+    CHECK(resolveLayoutClassWithHysteresis(makeMetrics(1575.0f, 900.0f), LayoutClass::ExtraLarge) == LayoutClass::Large);
 
     // Explicit preference bypasses hysteresis.
     auto const forced = makeMetrics(
@@ -252,21 +292,22 @@ void testListLayoutSolver() {
         CHECK(near(modalCenterY, safeCenterY, 1.5f));
     };
 
-    // Studio 1600x900 -> 4 columns full safe width, centered ModalDialog when open.
+    // ExtraLarge 1920x1080 -> 4 columns capped to 1440dp centered inside safeRect, centered ModalDialog when open.
     {
-        auto const      dm = makeMetrics(1600.0f, 900.0f);
+        auto const      dm = makeMetrics(1920.0f, 1080.0f);
         ListLayoutInput in{};
         in.displayMetrics = dm;
-        in.tokens         = buildUiTokens(dm);
+        in.uiMetrics      = buildUiMetrics(dm);
         in.detailOpen     = false;
 
         auto const closed = solveListLayout(in);
-        CHECK(closed.layoutClass == LayoutClass::Studio);
+        CHECK(closed.layoutClass == LayoutClass::ExtraLarge);
         CHECK(!closed.fullBleed);
         CHECK(!closed.compactTopBar);
         CHECK(!closed.showExplicitCardOverflow);
         CHECK(near(closed.topBarRect.h, 48.0f));
-        CHECK(near(closed.gridRect.w, closed.safeRect.w));
+        CHECK(closed.gridRect.w <= 1440.0f + 0.1f);
+        CHECK(near(closed.gridRect.x + closed.gridRect.w * 0.5f, closed.safeRect.x + closed.safeRect.w * 0.5f, 1.5f));
         CHECK(closed.gridColumns == 4);
         CHECK(closed.detailPresentation == SurfacePresentation::Hidden);
         CHECK(closed.detailRect.empty());
@@ -274,21 +315,22 @@ void testListLayoutSolver() {
         in.detailOpen   = true;
         auto const open = solveListLayout(in);
         CHECK(open.detailPresentation == SurfacePresentation::ModalDialog);
-        CHECK(near(open.gridRect.w, open.safeRect.w));
+        CHECK(open.gridRect.w <= 1440.0f + 0.1f);
         checkModalCenteredInSafeRect(open.detailRect, open.safeRect);
     }
 
-    // Expanded 1280x700 -> 4 columns at 1x scale full safe width, centered ModalDialog when open.
+    // Large 1280x700 -> 4 columns at 1x scale full safe width, centered ModalDialog when open.
     {
         auto const      dm = makeMetrics(1280.0f, 700.0f);
         ListLayoutInput in{};
         in.displayMetrics = dm;
-        in.tokens         = buildUiTokens(dm);
+        in.uiMetrics      = buildUiMetrics(dm);
         in.detailOpen     = false;
 
         auto const closed = solveListLayout(in);
-        CHECK(closed.layoutClass == LayoutClass::Expanded);
+        CHECK(closed.layoutClass == LayoutClass::Large);
         CHECK(near(closed.gridRect.w, closed.safeRect.w));
+        CHECK(near(closed.horizontalMarginPx, 24.0f));
         CHECK(closed.gridColumns == 4);
         CHECK(closed.detailPresentation == SurfacePresentation::Hidden);
         CHECK(closed.detailRect.empty());
@@ -300,12 +342,12 @@ void testListLayoutSolver() {
         checkModalCenteredInSafeRect(open.detailRect, open.safeRect);
     }
 
-    // Medium 920x640 -> 2 columns full safe width, centered ModalDialog when open.
+    // Medium 760x640 -> 2 columns full safe width, centered ModalDialog when open.
     {
-        auto const      dm = makeMetrics(920.0f, 640.0f);
+        auto const      dm = makeMetrics(760.0f, 640.0f);
         ListLayoutInput in{};
         in.displayMetrics = dm;
-        in.tokens         = buildUiTokens(dm);
+        in.uiMetrics      = buildUiMetrics(dm);
         in.detailOpen     = false;
 
         auto const closed = solveListLayout(in);
@@ -314,6 +356,7 @@ void testListLayoutSolver() {
         CHECK(!closed.fullBleed);
         CHECK(closed.gridColumns == 2);
         CHECK(near(closed.gridRect.w, closed.safeRect.w));
+        CHECK(near(closed.horizontalMarginPx, 24.0f));
         CHECK(closed.detailPresentation == SurfacePresentation::Hidden);
         CHECK(closed.detailRect.empty());
 
@@ -331,7 +374,7 @@ void testListLayoutSolver() {
         );
         ListLayoutInput in{};
         in.displayMetrics = dm;
-        in.tokens         = buildUiTokens(dm);
+        in.uiMetrics      = buildUiMetrics(dm);
         in.detailOpen     = false;
 
         auto const closed = solveListLayout(in);
@@ -342,6 +385,7 @@ void testListLayoutSolver() {
         CHECK(closed.gridColumns == 3);
         CHECK(closed.topBarRect.h >= 44.0f * 3.5f - 0.1f);
         CHECK(near(closed.gridRect.w, closed.safeRect.w));
+        CHECK(near(closed.horizontalMarginPx, std::round(16.0f * 3.5f)));
         CHECK(closed.detailPresentation == SurfacePresentation::Hidden);
         CHECK(closed.detailRect.empty());
 
@@ -352,12 +396,27 @@ void testListLayoutSolver() {
         checkModalCenteredInSafeRect(open.detailRect, open.safeRect);
     }
 
-    // Compact narrow (< 640dp safe width) -> 2 columns, centered ModalDialog when open.
+    // Compact portrait (safeW < safeH) -> BottomSheet detail presentation when open.
     {
-        auto const      dm = makeMetrics(600.0f, 400.0f, 1.0f, playback::ports::InputMode::Touch);
+        auto const      dm = makeMetrics(500.0f, 900.0f, 1.0f, playback::ports::InputMode::Touch);
         ListLayoutInput in{};
         in.displayMetrics = dm;
-        in.tokens         = buildUiTokens(dm);
+        in.uiMetrics      = buildUiMetrics(dm);
+        in.detailOpen     = true;
+
+        auto const open = solveListLayout(in);
+        CHECK(open.layoutClass == LayoutClass::Compact);
+        CHECK(open.detailPresentation == SurfacePresentation::BottomSheet);
+        CHECK(!open.detailRect.empty());
+        CHECK(near(open.detailRect.bottom(), open.safeRect.bottom()));
+    }
+
+    // Compact narrow landscape (< 600dp safe width) -> 2 columns, centered ModalDialog when open.
+    {
+        auto const      dm = makeMetrics(580.0f, 400.0f, 1.0f, playback::ports::InputMode::Touch);
+        ListLayoutInput in{};
+        in.displayMetrics = dm;
+        in.uiMetrics      = buildUiMetrics(dm);
         in.detailOpen     = false;
 
         auto const closed = solveListLayout(in);
@@ -376,16 +435,16 @@ void testListLayoutSolver() {
 }
 
 void testEditorLayoutSolver() {
-    // Studio 1600x900: docked inspector + 44px rail + docked timeline + menu & status bars.
+    // ExtraLarge 1600x900: docked inspector + 44px rail + docked timeline + menu & status bars.
     {
         auto const        dm = makeMetrics(1600.0f, 900.0f);
         EditorLayoutInput in{};
         in.displayMetrics = dm;
-        in.tokens         = buildUiTokens(dm);
+        in.uiMetrics      = buildUiMetrics(dm);
         in.inspectorOpen  = true;
 
         auto const sol = solveEditorLayout(in);
-        CHECK(sol.layoutClass == LayoutClass::Studio);
+        CHECK(sol.layoutClass == LayoutClass::ExtraLarge);
         CHECK(sol.showMenuBar);
         CHECK(sol.showStatusBar);
         CHECK(sol.showInspectorRail);
@@ -405,12 +464,27 @@ void testEditorLayoutSolver() {
         CHECK(near(noInsp.viewportRect.w + noInsp.inspectorRailRect.w, noInsp.safeRect.w));
     }
 
-    // Medium 920x640: 44dp rail on far right, overlay inspector drawer, compact 2-track timeline.
+    // Large 1280x800: docked inspector + 44px rail + docked timeline.
     {
-        auto const        dm = makeMetrics(920.0f, 640.0f);
+        auto const        dm = makeMetrics(1280.0f, 800.0f);
         EditorLayoutInput in{};
         in.displayMetrics = dm;
-        in.tokens         = buildUiTokens(dm);
+        in.uiMetrics      = buildUiMetrics(dm);
+        in.inspectorOpen  = true;
+
+        auto const sol = solveEditorLayout(in);
+        CHECK(sol.layoutClass == LayoutClass::Large);
+        CHECK(sol.inspectorPresentation == SurfacePresentation::DockedPane);
+        CHECK(sol.timelinePresentation == SurfacePresentation::DockedPane);
+        CHECK(near(sol.viewportRect.w + sol.inspectorRect.w + sol.inspectorRailRect.w, sol.safeRect.w));
+    }
+
+    // Medium 760x640 (pointer): 44dp rail on far right, overlay inspector drawer, compact 2-track timeline.
+    {
+        auto const        dm = makeMetrics(760.0f, 640.0f);
+        EditorLayoutInput in{};
+        in.displayMetrics = dm;
+        in.uiMetrics      = buildUiMetrics(dm);
         in.inspectorOpen  = true;
 
         auto const open = solveEditorLayout(in);
@@ -439,6 +513,19 @@ void testEditorLayoutSolver() {
         CHECK(near(closed.viewportRect.w, open.viewportRect.w));
     }
 
+    // Medium 760x640 (touch): rail width follows uiMetrics.iconRailWidthPx (56dp).
+    {
+        auto const        dm = makeMetrics(760.0f, 640.0f, 1.0f, playback::ports::InputMode::Touch);
+        EditorLayoutInput in{};
+        in.displayMetrics = dm;
+        in.uiMetrics      = buildUiMetrics(dm);
+        in.inspectorOpen  = false;
+
+        auto const sol = solveEditorLayout(in);
+        CHECK(sol.layoutClass == LayoutClass::Medium);
+        CHECK(near(sol.inspectorRailRect.w, 56.0f));
+    }
+
     // Compact 2780x1264@3.5: full-bleed viewport, 16:9 guide, FloatingPill / BottomSheet / SideSheet / FocusClean / JogWheel.
     {
         auto const dm = makeMetrics(
@@ -446,7 +533,7 @@ void testEditorLayoutSolver() {
         );
         EditorLayoutInput in{};
         in.displayMetrics = dm;
-        in.tokens         = buildUiTokens(dm);
+        in.uiMetrics      = buildUiMetrics(dm);
         in.inspectorOpen  = false;
         in.multiTrackOpen = false;
         in.jogWheelOpen   = false;
@@ -614,7 +701,7 @@ void testEditorCommandSpec() {
 void runAdaptiveLayoutSolverTests() {
     gFailureCount = 0;
     testLayoutClassAndProfileResolution();
-    testAdaptiveUiTokens();
+    testAdaptiveUiMetrics();
     testHysteresisDeadband();
     testSafeRectAndAspectFraming();
     testListLayoutSolver();
