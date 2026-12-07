@@ -205,9 +205,11 @@ void copyDimensionDefinition(Def& dst, Def const& src) {
         dst.mRenderClouds = src.mRenderClouds;
     }
     dst.mGeneratorType = src.mGeneratorType;
-    if constexpr (requires { dst.mDimensionType; }) {
-        dst.mDimensionType = src.mDimensionType;
-    }
+    [&](auto& target, auto const& source) {
+        if constexpr (requires { target.mDimensionType; }) {
+            target.mDimensionType = source.mDimensionType;
+        }
+    }(dst, src);
     if constexpr (requires { dst.mPackId; }) {
         dst.mPackId = src.mPackId;
     }
@@ -1048,48 +1050,54 @@ void ReplaySession::extractRecordedCustomDimensions(
 
         auto const& dimensionPacket = static_cast<DimensionDataPacket const&>(*pkt);
         for (auto const& [name, def] : dimensionPacket.mDimensionDefinitionGroup->mDimensionDefinitions.get()) {
-            if constexpr (requires { def.mDimensionType; }) {
-                int32_t const dimId = game::compat::dimensionIdValue(*def.mDimensionType);
-                if (dimId < kFirstCustomDimensionId || dimId >= std::numeric_limits<uint16_t>::max() || name.empty()) {
-                    continue;
-                }
+            [&](auto const& definition) {
+                if constexpr (requires { definition.mDimensionType; }) {
+                    int32_t const dimId = game::compat::dimensionIdValue(*definition.mDimensionType);
+                    if (dimId < kFirstCustomDimensionId || dimId >= std::numeric_limits<uint16_t>::max()
+                        || name.empty()) {
+                        return;
+                    }
 
-                auto const packetRange = extractDimensionDefinitionHeightRange(def);
-                int32_t    resolvedMinHeight{};
-                int32_t    resolvedMaxHeight{};
-                if (auto const rangeIt = profile.heightRanges.find(dimId); rangeIt != profile.heightRanges.end()) {
-                    resolvedMinHeight = rangeIt->second.minimum;
-                    resolvedMaxHeight = rangeIt->second.maximum;
-                } else if (packetRange) {
-                    resolvedMinHeight = packetRange->first;
-                    resolvedMaxHeight = packetRange->second;
-                    profile.heightRanges.emplace(
-                        dimId,
-                        RecordedDimensionHeightRange{resolvedMinHeight, resolvedMaxHeight}
+                    auto const packetRange = extractDimensionDefinitionHeightRange(definition);
+                    int32_t    resolvedMinHeight{};
+                    int32_t    resolvedMaxHeight{};
+                    if (auto const rangeIt = profile.heightRanges.find(dimId); rangeIt != profile.heightRanges.end()) {
+                        resolvedMinHeight = rangeIt->second.minimum;
+                        resolvedMaxHeight = rangeIt->second.maximum;
+                    } else if (packetRange) {
+                        resolvedMinHeight = packetRange->first;
+                        resolvedMaxHeight = packetRange->second;
+                        profile.heightRanges.emplace(
+                            dimId,
+                            RecordedDimensionHeightRange{resolvedMinHeight, resolvedMaxHeight}
+                        );
+                    } else {
+                        getLogger().warn(
+                            "Skipping recorded custom dimension '{}' (id={}) with invalid height range",
+                            name,
+                            dimId
+                        );
+                        return;
+                    }
+
+                    auto& recorded       = profile.customDimensions[dimId];
+                    recorded.dimensionId = dimId;
+                    recorded.name        = name;
+                    recorded.minHeight   = resolvedMinHeight;
+                    recorded.maxHeight   = resolvedMaxHeight;
+                    copyDimensionDefinition(recorded.definition, definition);
+                    applyDimensionDefinitionFields(
+                        recorded.definition,
+                        recorded.minHeight,
+                        recorded.maxHeight,
+                        game::compat::makeDimensionType(dimId)
                     );
+                    profile.names.insert_or_assign(dimId, name);
                 } else {
-                    getLogger()
-                        .warn("Skipping recorded custom dimension '{}' (id={}) with invalid height range", name, dimId);
-                    continue;
+                    (void)name;
+                    (void)definition;
                 }
-
-                auto& recorded       = profile.customDimensions[dimId];
-                recorded.dimensionId = dimId;
-                recorded.name        = name;
-                recorded.minHeight   = resolvedMinHeight;
-                recorded.maxHeight   = resolvedMaxHeight;
-                copyDimensionDefinition(recorded.definition, def);
-                applyDimensionDefinitionFields(
-                    recorded.definition,
-                    recorded.minHeight,
-                    recorded.maxHeight,
-                    game::compat::makeDimensionType(dimId)
-                );
-                profile.names.insert_or_assign(dimId, name);
-            } else {
-                (void)name;
-                (void)def;
-            }
+            }(def);
         }
     }
 }
@@ -1132,93 +1140,95 @@ void ReplaySession::registerCustomDimension(
     auto&      dimMgr     = level.getDimensionManager();
     auto const targetType = game::compat::makeDimensionType(custom.dimensionId);
 
-    if constexpr (requires(DimensionManager& mgr, std::string const& name, DimensionType dimType) {
-                      mgr.mDimensionDefinitionGroup;
-                      mgr.mDimensionNameIdStore;
-                      mgr._registerCustomDimensionWithFactory(name, dimType);
-                  }) {
-        auto const dimIdType   = DimensionIdType{static_cast<uint16_t>(custom.dimensionId)};
-        auto*      nameIdStore = resolveDimensionNameIdStore(dimMgr.mDimensionNameIdStore.get().get());
+    [&](auto& mgr) {
+        if constexpr (requires(std::string const& name, DimensionType dimType) {
+                          mgr.mDimensionDefinitionGroup;
+                          mgr.mDimensionNameIdStore;
+                          mgr._registerCustomDimensionWithFactory(name, dimType);
+                      }) {
+            auto const dimIdType   = DimensionIdType{static_cast<uint16_t>(custom.dimensionId)};
+            auto*      nameIdStore = resolveDimensionNameIdStore(mgr.mDimensionNameIdStore.get().get());
 
-        if (nameIdStore) {
-            bool nameMatched = false;
-            bool idMatched   = false;
-            if (auto const nameIt = nameIdStore->mNameIdMap.mRight.find(custom.name);
-                nameIt != nameIdStore->mNameIdMap.mRight.end()) {
-                if (game::compat::dimensionIdValue(nameIt->second) != game::compat::dimensionIdValue(dimIdType)) {
-                    getLogger().warn(
-                        "Skipping custom dimension '{}' (id={}) on replay {}: name already mapped to id={}",
-                        custom.name,
-                        custom.dimensionId,
-                        side,
-                        game::compat::dimensionIdValue(nameIt->second)
-                    );
+            if (nameIdStore) {
+                bool nameMatched = false;
+                bool idMatched   = false;
+                if (auto const nameIt = nameIdStore->mNameIdMap.mRight.find(custom.name);
+                    nameIt != nameIdStore->mNameIdMap.mRight.end()) {
+                    if (game::compat::dimensionIdValue(nameIt->second) != game::compat::dimensionIdValue(dimIdType)) {
+                        getLogger().warn(
+                            "Skipping custom dimension '{}' (id={}) on replay {}: name already mapped to id={}",
+                            custom.name,
+                            custom.dimensionId,
+                            side,
+                            game::compat::dimensionIdValue(nameIt->second)
+                        );
+                        return;
+                    }
+                    nameMatched = true;
+                }
+                if (auto const idIt = nameIdStore->mNameIdMap.mLeft.find(dimIdType);
+                    idIt != nameIdStore->mNameIdMap.mLeft.end()) {
+                    if (idIt->second != custom.name) {
+                        getLogger().warn(
+                            "Skipping custom dimension '{}' (id={}) on replay {}: id already mapped to '{}'",
+                            custom.name,
+                            custom.dimensionId,
+                            side,
+                            idIt->second
+                        );
+                        return;
+                    }
+                    idMatched = true;
+                }
+                if (nameMatched && idMatched) {
                     return;
                 }
-                nameMatched = true;
             }
-            if (auto const idIt = nameIdStore->mNameIdMap.mLeft.find(dimIdType);
-                idIt != nameIdStore->mNameIdMap.mLeft.end()) {
-                if (idIt->second != custom.name) {
-                    getLogger().warn(
-                        "Skipping custom dimension '{}' (id={}) on replay {}: id already mapped to '{}'",
-                        custom.name,
-                        custom.dimensionId,
-                        side,
-                        idIt->second
-                    );
-                    return;
-                }
-                idMatched = true;
-            }
-            if (nameMatched && idMatched) {
-                return;
-            }
-        }
 
-        auto [it, inserted] = dimMgr.mDimensionDefinitionGroup->mDimensionDefinitions.get().try_emplace(custom.name);
-        if (inserted) {
-            copyDimensionDefinition(it->second, custom.definition);
-            applyDimensionDefinitionFields(it->second, custom.minHeight, custom.maxHeight, targetType);
+            auto [it, inserted] = mgr.mDimensionDefinitionGroup->mDimensionDefinitions.get().try_emplace(custom.name);
+            if (inserted) {
+                copyDimensionDefinition(it->second, custom.definition);
+                applyDimensionDefinitionFields(it->second, custom.minHeight, custom.maxHeight, targetType);
+            } else {
+                getLogger().debug(
+                    "Dimension definition for '{}' (id={}) was already present on replay {}",
+                    custom.name,
+                    custom.dimensionId,
+                    side
+                );
+            }
+
+            if (nameIdStore && !nameIdStore->mNameIdMap.contains(custom.name)
+                && !nameIdStore->mNameIdMap.contains(dimIdType)) {
+                nameIdStore->mNameIdMap.emplace(custom.name, dimIdType);
+                auto const nextCustom = game::compat::dimensionIdValue(nameIdStore->mNextCustomId);
+                auto const maxId      = game::compat::dimensionIdValue(nameIdStore->mMaxId);
+                auto const dimIdVal   = game::compat::dimensionIdValue(dimIdType);
+                if (nextCustom <= dimIdVal && dimIdVal < maxId && dimIdVal < std::numeric_limits<uint16_t>::max()) {
+                    nameIdStore->mNextCustomId = DimensionIdType{static_cast<uint16_t>(dimIdVal + 1)};
+                }
+            }
+
+            mgr._registerCustomDimensionWithFactory(custom.name, targetType);
+            getLogger().info(
+                "Registered replay custom dimension '{}' (id={}, height=[{}, {})) on replay {}",
+                custom.name,
+                custom.dimensionId,
+                custom.minHeight,
+                custom.maxHeight,
+                side
+            );
         } else {
+            (void)mgr;
+            (void)targetType;
             getLogger().debug(
-                "Dimension definition for '{}' (id={}) was already present on replay {}",
+                "Skipping custom dimension '{}' (id={}) registration on replay {}: unsupported DimensionManager layout",
                 custom.name,
                 custom.dimensionId,
                 side
             );
         }
-
-        if (nameIdStore && !nameIdStore->mNameIdMap.contains(custom.name)
-            && !nameIdStore->mNameIdMap.contains(dimIdType)) {
-            nameIdStore->mNameIdMap.emplace(custom.name, dimIdType);
-            auto const nextCustom = game::compat::dimensionIdValue(nameIdStore->mNextCustomId);
-            auto const maxId      = game::compat::dimensionIdValue(nameIdStore->mMaxId);
-            auto const dimIdVal   = game::compat::dimensionIdValue(dimIdType);
-            if (nextCustom <= dimIdVal && dimIdVal < maxId && dimIdVal < std::numeric_limits<uint16_t>::max()) {
-                nameIdStore->mNextCustomId = DimensionIdType{static_cast<uint16_t>(dimIdVal + 1)};
-            }
-        }
-
-        dimMgr._registerCustomDimensionWithFactory(custom.name, targetType);
-        getLogger().info(
-            "Registered replay custom dimension '{}' (id={}, height=[{}, {})) on replay {}",
-            custom.name,
-            custom.dimensionId,
-            custom.minHeight,
-            custom.maxHeight,
-            side
-        );
-    } else {
-        (void)dimMgr;
-        (void)targetType;
-        getLogger().debug(
-            "Skipping custom dimension '{}' (id={}) registration on replay {}: unsupported DimensionManager layout",
-            custom.name,
-            custom.dimensionId,
-            side
-        );
-    }
+    }(dimMgr);
 }
 
 void ReplaySession::setMinecraftScreenModel(std::shared_ptr<MinecraftScreenModel> const& screenModel) {
