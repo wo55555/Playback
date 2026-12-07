@@ -559,6 +559,18 @@ std::optional<std::array<int, 3>> ReplayEditor::pickBlock(
     return mBlockPicker ? mBlockPicker(origin, direction, maxDistance) : std::nullopt;
 }
 
+uint64_t ReplayEditor::requestBlockPick(
+    state::editing::model::Vec3 const& origin,
+    state::editing::model::Vec3 const& direction,
+    float                              maxDistance
+) {
+    return mBlockPickRequester ? mBlockPickRequester(origin, direction, maxDistance) : 0;
+}
+
+EditorCommands::BlockPickResult ReplayEditor::pollBlockPick(uint64_t token) const {
+    return mBlockPickPoller ? mBlockPickPoller(token) : EditorCommands::BlockPickResult{};
+}
+
 void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction const& submit) {
     bool const exportActive = exporting::isExportActive(state.exportStatus.state);
     if (!state.editorVisible && !exportActive) {

@@ -138,10 +138,21 @@ public:
         state::editing::model::Vec3 const& direction,
         float                              maxDistance
     ) const override;
+    [[nodiscard]] uint64_t requestBlockPick(
+        state::editing::model::Vec3 const& origin,
+        state::editing::model::Vec3 const& direction,
+        float                              maxDistance
+    ) override;
+    [[nodiscard]] BlockPickResult pollBlockPick(uint64_t token) const override;
 
     using BlockPickerFn = std::function<std::optional<
         std::array<int, 3>>(state::editing::model::Vec3 const&, state::editing::model::Vec3 const&, float)>;
+    using BlockPickRequesterFn =
+        std::function<uint64_t(state::editing::model::Vec3 const&, state::editing::model::Vec3 const&, float)>;
+    using BlockPickPollerFn = std::function<BlockPickResult(uint64_t)>;
     void setBlockPicker(BlockPickerFn fn) { mBlockPicker = std::move(fn); }
+    void setBlockPickRequester(BlockPickRequesterFn fn) { mBlockPickRequester = std::move(fn); }
+    void setBlockPickPoller(BlockPickPollerFn fn) { mBlockPickPoller = std::move(fn); }
 
     void                      setGameTexture(ImTextureID texture) { mViewportPanel.setGameTexture(texture); }
     [[nodiscard]] ImTextureID gameTexture() const { return mViewportPanel.gameTexture(); }
@@ -206,6 +217,8 @@ private:
     bool                                 mCompactTimelineExpanded{false};
     bool                                 mShowTouchVirtualJoystick{false};
     BlockPickerFn                        mBlockPicker;
+    BlockPickRequesterFn                 mBlockPickRequester;
+    BlockPickPollerFn                    mBlockPickPoller;
 
     struct TimelineViewPreferences {
         float zoomScale{1.0f};

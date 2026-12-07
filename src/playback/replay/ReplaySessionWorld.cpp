@@ -919,6 +919,7 @@ bool ReplaySession::refreshReplayPlayer() {
     }
 
     mReplayPlayer = player;
+    mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     if (mPendingReplayDimension && player->getDimensionId() != *mPendingReplayDimension) {
         mReplayDimension.store(nullptr, std::memory_order_release);
     } else {
@@ -1249,6 +1250,7 @@ void ReplaySession::onLevelJoined(Player& player) {
     }
 
     allowServerSubTicks(4);
+    mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     mReplayWorldJoined.store(true, std::memory_order_release);
     mReplayPlayer = &player;
     if (!refreshReplayPlayer()) {

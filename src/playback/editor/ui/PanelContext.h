@@ -124,6 +124,26 @@ public:
         state::editing::model::Vec3 const& direction,
         float                              maxDistance
     ) const = 0;
+
+    struct BlockPickResult {
+        bool                              ready{false};
+        std::optional<std::array<int, 3>> block;
+    };
+
+    [[nodiscard]] virtual uint64_t requestBlockPick(
+        state::editing::model::Vec3 const& origin,
+        state::editing::model::Vec3 const& direction,
+        float                              maxDistance
+    ) {
+        (void)origin;
+        (void)direction;
+        (void)maxDistance;
+        return 0;
+    }
+    [[nodiscard]] virtual BlockPickResult pollBlockPick(uint64_t token) const {
+        (void)token;
+        return {};
+    }
 };
 
 // Everything a panel needs for one frame, so panels stay callable without the editor singleton.

@@ -40,6 +40,8 @@ bool hookReplayUI(bool enable) {
         if (gController) gController->setRendererAvailable(false);
         ui::ReplayEditor::getInstance().shutdown();
         ui::ReplayEditor::getInstance().setBlockPicker({});
+        ui::ReplayEditor::getInstance().setBlockPickRequester({});
+        ui::ReplayEditor::getInstance().setBlockPickPoller({});
         editor::graphics::overlayRenderer().setContext(nullptr);
         if (gController) gController->reset();
         if (gContext) gContext->reset();
@@ -63,6 +65,15 @@ bool hookReplayUI(bool enable) {
                                                           state::editing::model::Vec3 const& direction,
                                                           float                              maxDistance) {
             return replay::ReplaySession::getInstance().pickBlock(origin, direction, maxDistance);
+        });
+        ui::ReplayEditor::getInstance().setBlockPickRequester([](state::editing::model::Vec3 const& origin,
+                                                                 state::editing::model::Vec3 const& direction,
+                                                                 float                              maxDistance) {
+            return replay::ReplaySession::getInstance().requestBlockPick(origin, direction, maxDistance);
+        });
+        ui::ReplayEditor::getInstance().setBlockPickPoller([](uint64_t token) {
+            auto const result = replay::ReplaySession::getInstance().pollBlockPick(token);
+            return ui::EditorCommands::BlockPickResult{result.ready, result.block};
         });
 
         // Install early because the renderer-init callback is not guaranteed during enable().
@@ -112,6 +123,8 @@ bool hookReplayUI(bool enable) {
 
     ui::ReplayEditor::getInstance().shutdown();
     ui::ReplayEditor::getInstance().setBlockPicker({});
+    ui::ReplayEditor::getInstance().setBlockPickRequester({});
+    ui::ReplayEditor::getInstance().setBlockPickPoller({});
     editor::graphics::overlayRenderer().setContext(nullptr);
     if (gController) gController->reset();
     if (gContext) gContext->reset();

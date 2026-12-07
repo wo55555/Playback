@@ -397,9 +397,10 @@ bool applyFollowCameraEcs(keyframe::CameraRenderState const& state) noexcept {
 }
 
 void publishRenderCameraProjection(
-    mce::Camera&                                    worldCamera,
-    mce::Camera*                                    clientCamera,
-    std::optional<visuals::ReplaySampleTime> const& sampleTime
+    mce::Camera&                                      worldCamera,
+    mce::Camera*                                      clientCamera,
+    std::optional<visuals::ReplaySampleTime> const&   sampleTime,
+    std::optional<keyframe::CameraRenderState> const& sampledState = std::nullopt
 ) noexcept;
 
 bool applyTimelineCamera(
@@ -427,7 +428,7 @@ bool applyTimelineCamera(
     writeLevelCameraPose(level, position, basis);
     // Publish here so the overlay's view matches the pose this frame is rendered with.
     if (context.source == keyframe::CameraTimelineSource::Preview) {
-        publishRenderCameraProjection(*worldCamera, clientCamera, context.time);
+        publishRenderCameraProjection(*worldCamera, clientCamera, context.time, sample.state);
     }
 
     auto const localPosition  = ::glm::vec3{};
@@ -510,9 +511,10 @@ float nearPlaneOfProjection(::glm::mat4x4 const& projection, float fallback) noe
 
 // World camera owns the view; projection falls back to the client camera, then a synthesized perspective.
 void publishRenderCameraProjection(
-    mce::Camera&                                    worldCamera,
-    mce::Camera*                                    clientCamera,
-    std::optional<visuals::ReplaySampleTime> const& sampleTime
+    mce::Camera&                                      worldCamera,
+    mce::Camera*                                      clientCamera,
+    std::optional<visuals::ReplaySampleTime> const&   sampleTime,
+    std::optional<keyframe::CameraRenderState> const& sampledState
 ) noexcept {
     auto const view = game::compat::cameraViewMatrix(worldCamera);
 
@@ -543,7 +545,7 @@ void publishRenderCameraProjection(
     if (!finite(transform)) return;
 
     std::scoped_lock lock(gRendererCameraMutex);
-    gRenderCameraProjection = RenderCameraProjection{transform, nearW, sampleTime};
+    gRenderCameraProjection = RenderCameraProjection{transform, nearW, sampleTime, sampledState};
 }
 
 thread_local std::optional<keyframe::CameraRenderState> gPausedAppliedPose;
@@ -898,8 +900,12 @@ void afterCreateViewRenderObject(LevelRendererPlayer& level, ::ViewRenderObject*
             publishRenderCameraProjection(
                 level.mWorldSpaceCamera.get(),
                 client ? &client->getCamera() : nullptr,
+                std::nullopt,
                 std::nullopt
             );
+        } else if (!pending.context) {
+            std::scoped_lock lock(gRendererCameraMutex);
+            if (gRenderCameraProjection) gRenderCameraProjection->sampledState.reset();
         }
         return;
     }

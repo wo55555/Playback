@@ -693,10 +693,54 @@ ReplaySession::sampleEntityAnchor(visuals::ReplaySampleTime const& time, std::st
     };
 }
 
+bool ReplaySession::isOnClientThread() const {
+    auto const owner = mClientThreadId.load(std::memory_order_acquire);
+    return owner != std::thread::id{} && owner == std::this_thread::get_id();
+}
+
+void ReplaySession::clearBlockPickState() {
+    std::scoped_lock lock(mBlockPickMutex);
+    mPendingBlockPick.reset();
+    mCompletedBlockPick.reset();
+}
+
+void ReplaySession::processPendingBlockPick() {
+    std::optional<PendingBlockPickRequest> request;
+    {
+        std::scoped_lock lock(mBlockPickMutex);
+        if (!mPendingBlockPick) return;
+        request = std::exchange(mPendingBlockPick, std::nullopt);
+    }
+    auto const       block = pickBlock(request->origin, request->direction, request->maxDistance);
+    std::scoped_lock lock(mBlockPickMutex);
+    mCompletedBlockPick = CompletedBlockPick{request->token, block};
+}
+
+uint64_t ReplaySession::requestBlockPick(
+    state::editing::model::Vec3 const& origin,
+    state::editing::model::Vec3 const& direction,
+    float                              maxDistance
+) {
+    std::scoped_lock lock(mBlockPickMutex);
+    uint64_t const   token = mNextBlockPickToken++;
+    if (mNextBlockPickToken == 0) ++mNextBlockPickToken;
+    mPendingBlockPick = PendingBlockPickRequest{token, origin, direction, maxDistance};
+    return token;
+}
+
+ReplaySession::BlockPickResult ReplaySession::pollBlockPick(uint64_t token) const {
+    if (token == 0) return {};
+    std::scoped_lock lock(mBlockPickMutex);
+    if (!mCompletedBlockPick || mCompletedBlockPick->token != token) return {};
+    return BlockPickResult{true, mCompletedBlockPick->block};
+}
+
 state::editing::model::Vec3 ReplaySession::clipCameraRay(
     state::editing::model::Vec3 const& anchor,
     state::editing::model::Vec3 const& target
 ) const {
+    // BlockSource is only safe on the client main thread; other threads fall back to the unclipped target.
+    if (!isOnClientThread()) return target;
     if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return target;
     float const dx       = target.x - anchor.x;
     float const dy       = target.y - anchor.y;
@@ -735,6 +779,8 @@ std::optional<std::array<int, 3>> ReplaySession::pickBlock(
     state::editing::model::Vec3 const& direction,
     float                              maxDistance
 ) const {
+    // BlockSource is only safe on the client main thread; off-thread callers must use requestBlockPick/pollBlockPick.
+    if (!isOnClientThread()) return std::nullopt;
     if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return std::nullopt;
     if (!std::isfinite(maxDistance) || maxDistance <= 0.0f) return std::nullopt;
     if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) return std::nullopt;

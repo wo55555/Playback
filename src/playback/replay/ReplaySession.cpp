@@ -396,6 +396,8 @@ void ReplaySession::clearReplayData() {
         std::lock_guard lock(mReplayItemRegistryMutex);
         mReplayItemRegistryPayload.clear();
     }
+    mClientThreadId.store(std::thread::id{}, std::memory_order_release);
+    clearBlockPickState();
     mReplayDimensionProfile.store({}, std::memory_order_release);
     mReplayDimensionDataPayloads.clear();
     mStopRequested.store(false, std::memory_order_release);
@@ -2008,10 +2010,12 @@ void ReplaySession::tick() {
 }
 
 void ReplaySession::updateControlPlane() {
+    mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     if (mStopRequested.exchange(false, std::memory_order_acq_rel)) {
         if (mActive) stop();
         return;
     }
+    processPendingBlockPick();
     if (!mActive || !mReplayWorldJoined || !mPendingReplayDimension) return;
 
     try {
@@ -2169,6 +2173,8 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     }
 
     mReplayFilePath            = std::move(filePath);
+    mClientThreadId.store(std::thread::id{}, std::memory_order_release);
+    clearBlockPickState();
     mCurrentTick               = 0;
     mPreviewPlayheadTick       = 0;
     mResumeAfterFreezeSeek     = false;
