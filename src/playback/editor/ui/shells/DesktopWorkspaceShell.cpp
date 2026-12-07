@@ -6,6 +6,8 @@
 #include "playback/editor/ui/ReplayEditor.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/ui/component/Button.h"
+#include "playback/ui/foundation/Context.h"
 
 #include "imgui.h"
 
@@ -282,8 +284,18 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
             );
             ImVec2 const railOrigin = ImGui::GetCursorScreenPos();
             auto*        dl         = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(railOrigin, {railOrigin.x + railW, railOrigin.y + contentHeight}, theme::kRailBg);
-            dl->AddLine(railOrigin, {railOrigin.x, railOrigin.y + contentHeight}, theme::kBorder, 1.0f);
+            auto const&  uiTheme    = playback::ui::ctx().theme;
+            dl->AddRectFilled(
+                railOrigin,
+                {railOrigin.x + railW, railOrigin.y + contentHeight},
+                playback::ui::toImU32(uiTheme.colors.surfaceContainerLow)
+            );
+            dl->AddLine(
+                railOrigin,
+                {railOrigin.x, railOrigin.y + contentHeight},
+                playback::ui::toImU32(uiTheme.colors.outlineVariant),
+                1.0f
+            );
 
             struct RailEntry {
                 InspectorPage page;
@@ -304,11 +316,17 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
             float       y       = railOrigin.y + 8.0f * scale;
 
             for (auto const& entry : entries) {
-                bool const active = editor.mInspectorDrawerOpen && editor.mDetailsPanel.activePage() == entry.page;
+                bool const   active = editor.mInspectorDrawerOpen && editor.mDetailsPanel.activePage() == entry.page;
                 ImVec2 const btnPos{railOrigin.x + std::round((railW - btnSize) * 0.5f), y};
                 ImGui::SetCursorScreenPos(btnPos);
                 ImGui::PushID(static_cast<int>(entry.page));
-                if (ImGui::InvisibleButton("##medium-rail-btn", {btnSize, btnSize})) {
+                playback::ui::ButtonProps props{};
+                props.variant          = active ? playback::ui::ButtonVariant::Tonal : playback::ui::ButtonVariant::Ghost;
+                props.selected         = active;
+                props.explicitWidthPx  = btnSize;
+                props.explicitHeightPx = btnSize;
+                props.tooltip          = entry.tooltip.c_str();
+                if (playback::ui::iconButton("##medium-rail-btn", entry.icon, props)) {
                     if (active) {
                         editor.mInspectorDrawerOpen = false;
                     } else {
@@ -317,37 +335,16 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
                     }
                     mLastMediumPage = editor.mDetailsPanel.activePage();
                 }
-                bool const hovered = ImGui::IsItemHovered();
-                bool const held    = ImGui::IsItemActive();
-                if (hovered) widgets::itemTooltip(entry.tooltip.c_str());
                 ImGui::PopID();
 
-                ImVec2 const btnMax{btnPos.x + btnSize, btnPos.y + btnSize};
-                float const  btnRound = theme::kButtonRounding * scale;
                 if (active) {
-                    dl->AddRectFilled(btnPos, btnMax, theme::withAlpha(theme::kAccent, 0x2e), btnRound);
-                    dl->AddRect(btnPos, btnMax, theme::withAlpha(theme::kAccent, 0x80), btnRound, 0, 1.0f);
                     dl->AddRectFilled(
                         {railOrigin.x + 1.0f, y + insetY},
                         {railOrigin.x + 1.0f + barW, y + btnSize - insetY},
-                        theme::kRailActive,
+                        playback::ui::toImU32(uiTheme.colors.primary),
                         barW * 0.5f
                     );
-                } else if (hovered || held) {
-                    dl->AddRectFilled(
-                        btnPos,
-                        btnMax,
-                        theme::withAlpha(theme::kText, held ? 0x22 : 0x14),
-                        btnRound
-                    );
                 }
-
-                widgets::drawIconAtCentre(
-                    dl,
-                    entry.icon,
-                    {btnPos.x + btnSize * 0.5f, btnPos.y + btnSize * 0.5f},
-                    active ? theme::kAccent : (hovered ? theme::kIconHighlight : theme::kTextDim)
-                );
                 y += btnSize + gap;
             }
             ImGui::End();
@@ -411,7 +408,7 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
             dl->AddRect(
                 drawerMin,
                 drawerMax,
-                IM_COL32(0x3d, 0x43, 0x52, 0xff),
+                playback::ui::toImU32(playback::ui::ctx().theme.colors.outlineVariant),
                 rounding,
                 ImDrawFlags_RoundCornersAll,
                 1.0f

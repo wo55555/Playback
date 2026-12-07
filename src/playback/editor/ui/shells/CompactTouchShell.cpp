@@ -5,6 +5,7 @@
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/core/ui/EditorCommandSpec.h"
+#include "playback/core/ui/ThemeSpec.h"
 #include "playback/core/ui/TouchJoystickModel.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/ReplayEditor.h"
@@ -13,6 +14,9 @@
 #include "playback/exporting/ExportTypes.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
+#include "playback/ui/foundation/Context.h"
+#include "playback/ui/foundation/Interaction.h"
+#include "playback/ui/foundation/Painter.h"
 
 #include "imgui.h"
 
@@ -43,7 +47,6 @@ constexpr float kFixedStripMaxZoom = 8.0f;
 
 // Translucent obsidian glass palette matched to compact full-bleed surfaces.
 constexpr ImU32 kGlassBg       = IM_COL32(15, 18, 25, 224);       // obsidian glass
-constexpr ImU32 kGlassBgStrong = IM_COL32(15, 18, 25, 224);       // unified obsidian glass
 constexpr ImU32 kGlassBgSheet  = IM_COL32(15, 18, 25, 242);       // bottom sheet obsidian
 constexpr ImU32 kSideSheetBg   = IM_COL32(16, 19, 26, 238);       // side sheet obsidian
 constexpr ImU32 kGlassRigBg    = IM_COL32(15, 18, 25, 188);       // translucent virtual camera rig
@@ -54,11 +57,18 @@ constexpr ImU32 kGlassTopSheen = IM_COL32(255, 255, 255, 26);     // clipped 1px
 constexpr ImU32 kSheetTopEdge  = IM_COL32(0x3d, 0x43, 0x52, 0xff); // #3D4352
 constexpr ImU32 kOrangeAccent  = IM_COL32(0xff, 0x8a, 0x3d, 0xff); // #FF8A3D cinema playhead/jog accent
 constexpr ImU32 kOrangeHover   = IM_COL32(0xff, 0xa8, 0x66, 0xff);
-constexpr ImU32 kGlassBtnHover = IM_COL32(255, 255, 255, 23);     // rgba(255,255,255,0.09)
-constexpr ImU32 kGlassBtnDown  = IM_COL32(255, 255, 255, 36);
 constexpr ImU32 kStepBtnHover  = IM_COL32(255, 255, 255, 20);     // rgba(255,255,255,0.08)
 constexpr ImU32 kStepBtnDown   = IM_COL32(255, 255, 255, 34);
 constexpr ImU32 kStepIconRest  = IM_COL32(0xdc, 0xe3, 0xee, 0xff); // #DCE3EE balanced transport glyph
+
+[[nodiscard]] constexpr core::ui::Rgba8 rgbaFromImU32(ImU32 col) noexcept {
+    return core::ui::Rgba8{
+        static_cast<uint8_t>((col >> IM_COL32_R_SHIFT) & 0xffu),
+        static_cast<uint8_t>((col >> IM_COL32_G_SHIFT) & 0xffu),
+        static_cast<uint8_t>((col >> IM_COL32_B_SHIFT) & 0xffu),
+        static_cast<uint8_t>((col >> IM_COL32_A_SHIFT) & 0xffu),
+    };
+}
 
 [[nodiscard]] float flySpeedMultiplier(int tier) noexcept {
     switch (tier) {
@@ -166,9 +176,36 @@ void drawFrostedPill(
     ImU32       border,
     bool        topSheen = true
 ) {
-    drawList->AddRectFilled(minPos, maxPos, fill, rounding);
-    if (topSheen && (maxPos.x - minPos.x) > 8.0f && (maxPos.y - minPos.y) > 4.0f) {
-        float const inset = std::min(rounding * 0.65f, (maxPos.x - minPos.x) * 0.35f);
+    core::ui::RectF const rect{minPos.x, minPos.y, maxPos.x - minPos.x, maxPos.y - minPos.y};
+    if (rect.empty()) {
+        return;
+    }
+
+    if (topSheen && fill == kGlassBg) {
+        playback::ui::paintFrostedGlass(drawList, rect, rounding, false);
+        if (border != 0 && border != kGlassBorder) {
+            playback::ui::paintSurface(
+                drawList,
+                rect,
+                core::ui::Rgba8{0, 0, 0, 0},
+                rounding,
+                rgbaFromImU32(border),
+                1.0f
+            );
+        }
+        return;
+    }
+
+    playback::ui::paintSurface(
+        drawList,
+        rect,
+        rgbaFromImU32(fill),
+        rounding,
+        border != 0 ? rgbaFromImU32(border) : core::ui::Rgba8{0, 0, 0, 0},
+        1.0f
+    );
+    if (topSheen && rect.w > 8.0f && rect.h > 4.0f) {
+        float const inset = std::min(rounding * 0.65f, rect.w * 0.35f);
         drawList->PushClipRect({minPos.x + 1.0f, minPos.y}, {maxPos.x - 1.0f, minPos.y + 2.5f}, true);
         drawList->AddLine(
             {minPos.x + inset, minPos.y + 1.0f},
@@ -177,9 +214,6 @@ void drawFrostedPill(
             1.0f
         );
         drawList->PopClipRect();
-    }
-    if (border != 0) {
-        drawList->AddRect(minPos, maxPos, border, rounding, 0, 1.0f);
     }
 }
 
@@ -233,6 +267,7 @@ struct GlassButtonStyle {
     bool  flat{false}; // transparent idle inside an outer glass island
     bool  pillShape{true};
     ImU32 statusDotColor{0};
+    float customRounding{-1.0f};
 };
 
 [[nodiscard]] float measureGlassButtonWidth(
@@ -262,16 +297,21 @@ bool glassButton(
     bool                    allowTooltip = false,
     bool                    useJogVector = false
 ) {
-    ImVec2 const origin = ImGui::GetCursorScreenPos();
-    ImGui::BeginDisabled(!style.enabled);
-    bool const clicked = ImGui::InvisibleButton(id, size);
-    bool const hovered = ImGui::IsItemHovered();
-    bool const held    = ImGui::IsItemActive();
-    ImGui::EndDisabled();
+    ImVec2 const          origin = ImGui::GetCursorScreenPos();
+    core::ui::RectF const rect{origin.x, origin.y, size.x, size.y};
+    auto const            res = playback::ui::interact(
+        id,
+        rect,
+        playback::ui::InteractionOptions{.enabled = style.enabled, .advanceCursor = true}
+    );
+    bool const clicked = res.clicked;
+    bool const hovered = res.hovered;
+    bool const held    = res.held;
 
-    ImU32 fill        = 0;
-    ImU32 border      = 0;
-    bool  addTopSheen = false;
+    ImU32           fill        = 0;
+    ImU32           border      = 0;
+    bool            addTopSheen = false;
+    core::ui::Rgba8 overlayTint{255, 255, 255, 255};
 
     if (!style.enabled) {
         if (!style.flat) {
@@ -279,62 +319,54 @@ bool glassButton(
             border = IM_COL32(255, 255, 255, 16);
         }
     } else if (style.primaryBlue) {
-        fill        = held ? theme::kButtonPrimaryActive : hovered ? theme::kButtonPrimaryHover : theme::kButtonPrimary;
+        fill        = theme::kButtonPrimary;
         border      = theme::withAlpha(theme::kButtonPrimaryBorder, 0xb8);
         addTopSheen = true;
     } else if (style.accentOrange) {
+        overlayTint = rgbaFromImU32(kOrangeAccent);
         if (style.active) {
-            fill        = held ? theme::withAlpha(kOrangeAccent, 0x62) : hovered ? theme::withAlpha(kOrangeAccent, 0x52)
-                                                                                 : theme::withAlpha(kOrangeAccent, 0x42);
+            fill        = theme::withAlpha(kOrangeAccent, 0x42);
             border      = theme::withAlpha(kOrangeAccent, 0xd8);
             addTopSheen = true;
-        } else if (style.flat) {
-            if (held) {
-                fill = theme::withAlpha(kOrangeAccent, 0x34);
-            } else if (hovered) {
-                fill = theme::withAlpha(kOrangeAccent, 0x22);
-            }
-        } else {
-            fill   = held ? theme::withAlpha(kOrangeAccent, 0x44) : hovered ? theme::withAlpha(kOrangeAccent, 0x30)
-                                                                            : kGlassBg;
-            border = (hovered || held) ? theme::withAlpha(kOrangeAccent, 0xc0) : kGlassBorder;
+        } else if (!style.flat) {
+            fill        = kGlassBg;
+            border      = (hovered || held) ? theme::withAlpha(kOrangeAccent, 0xc0) : kGlassBorder;
             addTopSheen = true;
         }
     } else if (style.active) {
-        fill        = held ? theme::withAlpha(theme::kAccent, 0x60) : hovered ? theme::withAlpha(theme::kAccent, 0x4c)
-                                                                              : theme::withAlpha(theme::kAccent, 0x38);
+        overlayTint = rgbaFromImU32(theme::kAccent);
+        fill        = theme::withAlpha(theme::kAccent, 0x38);
         border      = theme::withAlpha(theme::kAccent, 0xc8);
         addTopSheen = true;
     } else if (style.dangerTone) {
-        if (style.flat) {
-            if (held) {
-                fill = theme::kButtonDangerActive;
-            } else if (hovered) {
-                fill = theme::kButtonDangerHover;
-            }
-        } else {
-            fill   = held ? theme::withAlpha(theme::kButtonDangerActive, 0xd8)
-                   : hovered ? theme::withAlpha(theme::kButtonDangerHover, 0xc8)
-                             : theme::withAlpha(theme::kButtonDanger, 0x70);
+        overlayTint = rgbaFromImU32(theme::kButtonDanger);
+        if (!style.flat) {
+            fill   = theme::withAlpha(theme::kButtonDanger, 0x70);
             border = theme::withAlpha(theme::kButtonDangerBorder, (hovered || held) ? 0xd8 : 0x70);
         }
-    } else if (style.flat) {
-        if (held) {
-            fill = kGlassBtnDown;
-        } else if (hovered) {
-            fill = kGlassBtnHover;
-        }
-    } else {
-        fill        = held ? IM_COL32(28, 34, 46, 234) : hovered ? IM_COL32(22, 27, 37, 230) : kGlassBg;
+    } else if (!style.flat) {
+        fill        = kGlassBg;
         border      = (hovered || held) ? kGlassBorderHi : kGlassBorder;
         addTopSheen = true;
     }
 
     auto*        drawList = ImGui::GetWindowDrawList();
-    float const  rounding = style.pillShape ? (size.y * 0.5f) : std::round(8.0f * dp);
+    float const  rounding = (style.customRounding >= 0.0f) ? style.customRounding
+                          : style.pillShape                ? (size.y * 0.5f)
+                                                           : std::round(8.0f * dp);
     ImVec2 const maxPos{origin.x + size.x, origin.y + size.y};
-    if (fill != 0) {
-        drawList->AddRectFilled(origin, maxPos, fill, rounding);
+    if (fill != 0 || border != 0) {
+        playback::ui::paintSurface(
+            drawList,
+            rect,
+            fill != 0 ? rgbaFromImU32(fill) : core::ui::Rgba8{0, 0, 0, 0},
+            rounding,
+            border != 0 ? rgbaFromImU32(border) : core::ui::Rgba8{0, 0, 0, 0},
+            1.0f
+        );
+    }
+    if (style.enabled) {
+        playback::ui::paintStateOverlay(drawList, rect, res.state, overlayTint, rounding);
     }
     if (addTopSheen && size.x > 8.0f && size.y > 4.0f) {
         float const inset = std::min(rounding * 0.65f, size.x * 0.35f);
@@ -346,9 +378,6 @@ bool glassButton(
             1.0f
         );
         drawList->PopClipRect();
-    }
-    if (border != 0) {
-        drawList->AddRect(origin, maxPos, border, rounding, 0, 1.0f);
     }
 
     bool const activeOrange = style.enabled && style.accentOrange && style.active;
@@ -394,8 +423,7 @@ bool glassButton(
         ImVec2 const dotCenter = hasLabel
                                    ? ImVec2{cursorX + 5.0f * dp + dotRadius, centreY}
                                    : ImVec2{maxPos.x - 6.0f * dp, origin.y + 6.5f * dp};
-        drawList->AddCircleFilled(dotCenter, dotRadius + 1.5f * dp, theme::withAlpha(style.statusDotColor, 0x45), 14);
-        drawList->AddCircleFilled(dotCenter, dotRadius, style.statusDotColor, 14);
+        playback::ui::paintStatusDot(drawList, dotCenter, dotRadius, rgbaFromImU32(style.statusDotColor), true);
     }
 
     if (allowTooltip && tooltip && *tooltip != '\0') {
@@ -415,11 +443,14 @@ bool circularTransportButton(
     bool                allowTooltip = false
 ) {
     ImVec2 const origin = ImGui::GetCursorScreenPos();
-    ImGui::BeginDisabled(!enabled);
-    bool const clicked = ImGui::InvisibleButton(id, {diameter, diameter});
-    bool const hovered = ImGui::IsItemHovered();
-    bool const held    = ImGui::IsItemActive();
-    ImGui::EndDisabled();
+    auto const   res    = playback::ui::interact(
+        id,
+        core::ui::RectF{origin.x, origin.y, diameter, diameter},
+        playback::ui::InteractionOptions{.enabled = enabled, .advanceCursor = true}
+    );
+    bool const clicked = res.clicked;
+    bool const hovered = res.hovered;
+    bool const held    = res.held;
 
     auto*        drawList = ImGui::GetWindowDrawList();
     float const  radius   = diameter * 0.5f;
@@ -982,7 +1013,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             ImGui::GetWindowDrawList(),
             winOrigin,
             {winOrigin.x + capW, winOrigin.y + capH},
-            capH * 0.5f,
+            core::ui::concentricOuterRadius(btnH * 0.5f, pad),
             kGlassBg,
             kGlassBorder
         );
@@ -1059,7 +1090,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     float const islandPadY      = std::round(4.0f * dp);
     float const innerGap        = std::round(5.0f * dp);
     float const islandGap       = std::round(8.0f * dp);
-    float const islandRadius    = std::round(12.0f * dp);
+    float const islandRadius    = core::ui::concentricOuterRadius(std::round(8.0f * dp), islandPadY);
+    float const islandInnerR    = core::ui::concentricInnerRadius(islandRadius, islandPadY);
     float const maxPillH        = std::max(1.0f, safeRect.h - islandTopY);
     float const pillH           = std::min(
         maxPillH,
@@ -1207,7 +1239,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 "##top-exit",
                 "",
                 {iconBtnW, btnH},
-                {.flat = true, .pillShape = false},
+                {.flat = true, .pillShape = false, .customRounding = islandInnerR},
                 dp,
                 ICON_BACK,
                 exitLabel.c_str(),
@@ -1220,7 +1252,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 "##top-undo",
                 "",
                 {iconBtnW, btnH},
-                {.enabled = ctx.state.canUndo && !exportActive, .flat = true, .pillShape = false},
+                {.enabled = ctx.state.canUndo && !exportActive, .flat = true, .pillShape = false, .customRounding = islandInnerR},
                 dp,
                 ICON_UNDO,
                 undoLabel.c_str(),
@@ -1233,7 +1265,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 "##top-redo",
                 "",
                 {iconBtnW, btnH},
-                {.enabled = ctx.state.canRedo && !exportActive, .flat = true, .pillShape = false},
+                {.enabled = ctx.state.canRedo && !exportActive, .flat = true, .pillShape = false, .customRounding = islandInnerR},
                 dp,
                 ICON_REDO,
                 redoLabel.c_str(),
@@ -1250,7 +1282,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 "##top-save",
                 "",
                 {iconBtnW, btnH},
-                {.enabled = project != nullptr && !exportActive, .flat = true, .pillShape = false, .statusDotColor = saveDotColor},
+                {.enabled = project != nullptr && !exportActive, .flat = true, .pillShape = false, .statusDotColor = saveDotColor, .customRounding = islandInnerR},
                 dp,
                 ICON_SAVE,
                 saveTip.c_str(),
@@ -1283,7 +1315,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 "##top-camera",
                 camText,
                 {camBtnW, btnH},
-                {.active = following || chipCamera != nullptr || cameraPopupOpen, .flat = true, .pillShape = false},
+                {.active = following || chipCamera != nullptr || cameraPopupOpen, .flat = true, .pillShape = false, .customRounding = islandInnerR},
                 dp,
                 camIcon,
                 camFullLabel.c_str(),
@@ -1391,7 +1423,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 "##top-props",
                 propsText,
                 {propsBtnW, btnH},
-                {.active = propsActive, .flat = true, .pillShape = false, .statusDotColor = propsDot},
+                {.active = propsActive, .flat = true, .pillShape = false, .statusDotColor = propsDot, .customRounding = islandInnerR},
                 dp,
                 ICON_SETTINGS,
                 propsLabel.c_str(),
@@ -1405,7 +1437,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 "##top-world",
                 worldText,
                 {worldBtnW, btnH},
-                {.active = worldActive, .flat = true, .pillShape = false},
+                {.active = worldActive, .flat = true, .pillShape = false, .customRounding = islandInnerR},
                 dp,
                 ICON_WORLD,
                 worldLabel.c_str(),
@@ -1420,7 +1452,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     "##top-export",
                     exportText,
                     {exportBtnW, btnH},
-                    {.active = exportActiveCh, .enabled = canExport || exportActiveCh, .primaryBlue = true, .pillShape = false},
+                    {.active = exportActiveCh, .enabled = canExport || exportActiveCh, .primaryBlue = true, .pillShape = false, .customRounding = islandInnerR},
                     dp,
                     ICON_EXPORT,
                     exportSlotLabel.c_str(),
@@ -1440,7 +1472,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     "##top-settings",
                     exportText,
                     {exportBtnW, btnH},
-                    {.active = settingsActive, .flat = true, .pillShape = false},
+                    {.active = settingsActive, .flat = true, .pillShape = false, .customRounding = islandInnerR},
                     dp,
                     ICON_SETTINGS,
                     exportSlotLabel.c_str(),
@@ -1455,7 +1487,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 "##top-focus",
                 focusText,
                 {focusBtnW, btnH},
-                {.flat = !showFlyLabel, .pillShape = false},
+                {.flat = !showFlyLabel, .pillShape = false, .customRounding = islandInnerR},
                 dp,
                 ICON_EYE,
                 focusTooltip.c_str(),
@@ -1475,16 +1507,18 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             float const maxX         = std::max(minX, rightIslandX - islandGap - capsuleW);
             float const capsuleX     = std::clamp(idealX, minX, maxX);
 
+            ImVec2 const          capMin{origin.x + capsuleX, origin.y + pillY};
+            ImVec2 const          capMax{capMin.x + capsuleW, capMin.y + pillH};
+            core::ui::RectF const capRect{capMin.x, capMin.y, capsuleW, pillH};
             ImGui::SetCursorPos({capsuleX, pillY});
-            bool const centerClicked = ImGui::InvisibleButton("##compact-center-pill", {capsuleW, pillH});
-            bool const centerHovered = ImGui::IsItemHovered();
+            auto const centerRes     = playback::ui::interact("##compact-center-pill", capRect, {.advanceCursor = true});
+            bool const centerClicked = centerRes.clicked;
+            bool const centerHovered = centerRes.hovered;
             bool const centerOpen    = ImGui::IsPopupOpen("##compact-center-popover");
             if (centerClicked) {
                 widgets::openAnchoredPopup("##compact-center-popover");
             }
 
-            ImVec2 const capMin{origin.x + capsuleX, origin.y + pillY};
-            ImVec2 const capMax{capMin.x + capsuleW, capMin.y + pillH};
             drawFrostedPill(
                 drawList,
                 capMin,
@@ -1492,6 +1526,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 islandRadius,
                 centerOpen ? IM_COL32(0x1f, 0x25, 0x32, 0xea) : kGlassBg,
                 (centerHovered || centerOpen) ? kGlassBorderHi : kGlassBorder
+            );
+            playback::ui::paintStateOverlay(
+                drawList,
+                capRect,
+                centerRes.state,
+                core::ui::Rgba8{255, 255, 255, 255},
+                islandRadius
             );
 
             float const centreY = capMin.y + pillH * 0.5f;
@@ -1515,10 +1556,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 drawList->AddText({cx, widgets::textYForCentre(centreY, " · ")}, theme::kTextDim, " · ");
                 cx += dotSepW;
                 ImU32 const dotCol = autoPrevOn ? theme::kSuccess : theme::kTextDim;
-                if (autoPrevOn) {
-                    drawList->AddCircleFilled({cx + dotSize * 0.5f, centreY}, dotSize * 0.85f, theme::withAlpha(dotCol, 0x38), 12);
-                }
-                drawList->AddCircleFilled({cx + dotSize * 0.5f, centreY}, dotSize * 0.5f, dotCol, 12);
+                playback::ui::paintStatusDot(
+                    drawList,
+                    {cx + dotSize * 0.5f, centreY},
+                    dotSize * 0.5f,
+                    rgbaFromImU32(dotCol),
+                    autoPrevOn
+                );
                 cx += dotSize;
                 if (showAutoText) {
                     cx += 4.0f * dp;
@@ -1757,10 +1801,15 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
                     auto drawCircleRigButton = [&](char const* id, float localY, bool accent, auto&& drawContent) {
                         ImGui::SetCursorPos({0.0f, localY});
-                        ImVec2 const pos     = ImGui::GetCursorScreenPos();
-                        bool const   clicked = ImGui::InvisibleButton(id, {btnD, btnD});
-                        bool const   hovered = ImGui::IsItemHovered();
-                        bool const   held    = ImGui::IsItemActive();
+                        ImVec2 const pos = ImGui::GetCursorScreenPos();
+                        auto const   res = playback::ui::interact(
+                            id,
+                            core::ui::RectF{pos.x, pos.y, btnD, btnD},
+                            playback::ui::InteractionOptions{.advanceCursor = true}
+                        );
+                        bool const   clicked = res.clicked;
+                        bool const   hovered = res.hovered;
+                        bool const   held    = res.held;
                         ImVec2 const centre{pos.x + btnD * 0.5f, pos.y + btnD * 0.5f};
                         float const  r = btnD * 0.5f;
 
@@ -1881,7 +1930,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     winOrigin,
                     {winOrigin.x + dockW, winOrigin.y + slimH},
                     std::round(14.0f * dp),
-                    kGlassBgStrong,
+                    kGlassBg,
                     kGlassBorder
                 );
 
@@ -2102,12 +2151,14 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 ImGui::SetNextWindowPos({stripX, stripY});
                 ImGui::SetNextWindowSize({stripW, contextStripH});
                 ImGui::Begin("##CompactContextStrip", nullptr, overlayFlags | inputBlock);
-                ImVec2 const winOrigin = ImGui::GetWindowPos();
+                ImVec2 const winOrigin     = ImGui::GetWindowPos();
+                float const  stripRounding = core::ui::concentricOuterRadius(btnH * 0.5f, stripPadY);
+                float const  stripBtnR     = core::ui::concentricInnerRadius(stripRounding, stripBtnY);
                 drawFrostedPill(
                     ImGui::GetWindowDrawList(),
                     winOrigin,
                     {winOrigin.x + stripW, winOrigin.y + contextStripH},
-                    contextStripH * 0.5f,
+                    stripRounding,
                     kGlassBg,
                     kGlassBorder
                 );
@@ -2123,12 +2174,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                             txt,
                             {itemWidths[i], btnH},
                             {
-                                .active      = item.active,
-                                .enabled     = item.enabled,
-                                .primaryBlue = item.primaryBlue,
-                                .dangerTone  = item.dangerTone,
-                                .flat        = !item.primaryBlue && !item.active,
-                                .pillShape   = true,
+                                .active         = item.active,
+                                .enabled        = item.enabled,
+                                .primaryBlue    = item.primaryBlue,
+                                .dangerTone     = item.dangerTone,
+                                .flat           = !item.primaryBlue && !item.active,
+                                .pillShape      = true,
+                                .customRounding = stripBtnR,
                             },
                             dp,
                             item.icon,
@@ -2307,17 +2359,18 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 ImGui::Begin("##CompactScrubDock", nullptr, overlayFlags | inputBlock);
                 ImVec2 const winOrigin = ImGui::GetWindowPos();
                 ImDrawList*  dl        = ImGui::GetWindowDrawList();
+                float const  padX       = 8.0f * dp;
+                float const  padY       = 6.0f * dp;
+                float const  dockRadius = core::ui::concentricOuterRadius(std::round(8.0f * dp), padY);
                 drawFrostedPill(
                     dl,
                     winOrigin,
                     {winOrigin.x + dockW, winOrigin.y + scrubDockH},
-                    std::round(14.0f * dp),
-                    kGlassBgStrong,
+                    dockRadius,
+                    kGlassBg,
                     kGlassBorder
                 );
 
-                float const padX       = 8.0f * dp;
-                float const padY       = 6.0f * dp;
                 float const flankGap   = 5.0f * dp;
                 float const playD      = std::clamp(44.0f * dp, 38.0f * dp, scrubDockH - 10.0f * dp);
                 float const stepD      = std::clamp(40.0f * dp, 34.0f * dp, scrubDockH - 12.0f * dp);
@@ -2325,6 +2378,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 float const playY      = (scrubDockH - playD) * 0.5f;
                 float const stepY      = (scrubDockH - stepD) * 0.5f;
                 float const flankBtnY  = (scrubDockH - flankBtnH) * 0.5f;
+                float const flankBtnR  = std::max(std::round(6.0f * dp), core::ui::concentricInnerRadius(dockRadius, flankBtnY));
 
                 // When Jog Wheel is open, its hub already carries Play/Pause; omit duplicate Play/Pause on narrow widths.
                 bool const showDockPlay = !showJogWheel || (dockW >= 420.0f * dp);
@@ -2395,7 +2449,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         "##dock-multitrack",
                         condenseR ? "" : multiLabel.c_str(),
                         {multiBtnW, flankBtnH},
-                        {.active = mMultiTrackOpen, .flat = true, .pillShape = false},
+                        {.active = mMultiTrackOpen, .flat = true, .pillShape = false, .customRounding = flankBtnR},
                         dp,
                         ICON_LIST,
                         multiLabel.c_str(),
@@ -2409,7 +2463,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                             "##dock-jogwheel",
                             condenseR ? "" : jogLabel.c_str(),
                             {jogBtnW, flankBtnH},
-                            {.active = mJogWheelOpen, .accentOrange = true, .flat = true, .pillShape = false},
+                            {.active = mJogWheelOpen, .accentOrange = true, .flat = true, .pillShape = false, .customRounding = flankBtnR},
                             dp,
                             nullptr,
                             jogLabel.c_str(),
@@ -2504,7 +2558,15 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     }
 
                     // Render recessed obsidian track well + clipped clips/keyframes/ruler.
-                    drawFrostedPill(dl, stripMin, stripMax, 10.0f * dp, kTrackWellBg, theme::kBorderSubtle, false);
+                    drawFrostedPill(
+                        dl,
+                        stripMin,
+                        stripMax,
+                        core::ui::concentricInnerRadius(dockRadius, padY),
+                        kTrackWellBg,
+                        theme::kBorderSubtle,
+                        false
+                    );
 
                     float const rulerH    = 13.0f * dp;
                     float const overviewH = 3.0f * dp;
@@ -2788,7 +2850,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             dl,
             {winMinX + modeBarX, winMinY + modeBarY},
             {winMinX + modeBarX + jogModePillW, winMinY + modeBarY + modeBarH},
-            modeBarH * 0.5f,
+            core::ui::concentricOuterRadius(jogModeBtnH * 0.5f, 3.0f * dp),
             IM_COL32(0x0e, 0x11, 0x17, 0xe6),
             IM_COL32(255, 255, 255, 31),
             false
@@ -2830,15 +2892,21 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             }
             closeX = std::max(0.0f, closeX);
             ImGui::SetCursorPos({closeX, closeY});
-            ImVec2 const closeOrigin = ImGui::GetCursorScreenPos();
-            bool const   closeClick  = ImGui::InvisibleButton("##jog-close", {closeD, closeD});
-            bool const   closeHover  = ImGui::IsItemHovered();
-            bool const   closeHeld   = ImGui::IsItemActive();
-            ImVec2 const closeCenter{closeOrigin.x + closeD * 0.5f, closeOrigin.y + closeD * 0.5f};
-            ImU32 const  closeBg = closeHeld  ? IM_COL32(34, 40, 52, 212)
-                                 : closeHover ? IM_COL32(26, 31, 42, 196)
-                                              : IM_COL32(14, 17, 24, 148);
-            dl->AddCircleFilled(closeCenter, closeD * 0.5f, closeBg, 28);
+            ImVec2 const          closeOrigin = ImGui::GetCursorScreenPos();
+            core::ui::RectF const closeRect{closeOrigin.x, closeOrigin.y, closeD, closeD};
+            auto const            closeRes   = playback::ui::interact("##jog-close", closeRect, {.advanceCursor = true});
+            bool const            closeClick = closeRes.clicked;
+            bool const            closeHover = closeRes.hovered;
+            bool const            closeHeld  = closeRes.held;
+            ImVec2 const          closeCenter{closeOrigin.x + closeD * 0.5f, closeOrigin.y + closeD * 0.5f};
+            dl->AddCircleFilled(closeCenter, closeD * 0.5f, IM_COL32(14, 17, 24, 148), 28);
+            playback::ui::paintStateOverlay(
+                dl,
+                closeRect,
+                closeRes.state,
+                core::ui::Rgba8{255, 255, 255, 255},
+                closeD * 0.5f
+            );
             widgets::drawIconAtCentre(
                 dl,
                 ICON_CLOSE,
@@ -3018,7 +3086,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 {dpX, dpY},
                 {dpX + dpW, dpY + dpH},
                 dpH * 0.5f,
-                kGlassBgStrong,
+                kGlassBg,
                 theme::withAlpha(kOrangeAccent, 0xb8)
             );
             dl->AddText(ImGui::GetFont(), fontSz, {dpX + 7.0f * dp, dpY + 4.0f * dp}, kOrangeHover, deltaStr.c_str());
@@ -3043,28 +3111,26 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImVec2 const origin   = ImGui::GetWindowPos();
         ImDrawList*  drawList = ImGui::GetWindowDrawList();
         float const  rounding = std::round(14.0f * dp);
-        drawList->AddRectFilled(
-            origin,
-            {origin.x + sheetW, origin.y + sheetH},
-            kSideSheetBg,
+        playback::ui::paintSurface(
+            drawList,
+            core::ui::RectF{origin.x, origin.y, sheetW, sheetH},
+            rgbaFromImU32(kSideSheetBg),
             rounding,
+            rgbaFromImU32(theme::kBorderSubtle),
+            1.0f,
             ImDrawFlags_RoundCornersAll
-        );
-        drawList->AddRect(
-            origin,
-            {origin.x + sheetW, origin.y + sheetH},
-            theme::kBorderSubtle,
-            rounding,
-            ImDrawFlags_RoundCornersAll,
-            1.0f
         );
 
         // Left-edge gutter with centered vertical grabber pill (drag right to dismiss).
         float const gutterX = std::round(12.0f * dp);
         ImGui::SetCursorPos({0.0f, 0.0f});
-        ImGui::InvisibleButton("##sidesheet-grabber", {gutterX, sheetH});
-        bool const sideGrabHovered = ImGui::IsItemHovered();
-        bool const sideGrabActive  = ImGui::IsItemActive();
+        auto const sideGrabRes     = playback::ui::interact(
+            "##sidesheet-grabber",
+            core::ui::RectF{origin.x, origin.y, gutterX, sheetH},
+            playback::ui::InteractionOptions{.minHitSizePx = gutterX, .advanceCursor = true}
+        );
+        bool const sideGrabHovered = sideGrabRes.hovered;
+        bool const sideGrabActive  = sideGrabRes.held;
         if (ImGui::IsItemActivated()) {
             mDraggingSideSheetHandle = true;
             mSideSheetHandleStartX   = io.MousePos.x;
@@ -3136,22 +3202,16 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImVec2 const origin   = ImGui::GetWindowPos();
         ImDrawList*  drawList = ImGui::GetWindowDrawList();
         float const  rounding = std::round(14.0f * dp);
-        drawList->AddRectFilled(
-            origin,
-            {origin.x + r.w, origin.y + r.h},
-            kGlassBgSheet,
+        playback::ui::paintSurface(
+            drawList,
+            core::ui::RectF{origin.x, origin.y, r.w, r.h},
+            rgbaFromImU32(kGlassBgSheet),
             rounding,
+            rgbaFromImU32(kGlassBorder),
+            1.0f,
             ImDrawFlags_RoundCornersTop
         );
         drawList->AddLine({origin.x + rounding * 0.5f, origin.y}, {origin.x + r.w - rounding * 0.5f, origin.y}, kSheetTopEdge, 1.0f);
-        drawList->AddRect(
-            origin,
-            {origin.x + r.w, origin.y + r.h},
-            kGlassBorder,
-            rounding,
-            ImDrawFlags_RoundCornersTop,
-            1.0f
-        );
 
         // Top grabber bar with centered white handle pill (drag down to close) + right-aligned [Collapse v] pill.
         float const       grabberMarginX = std::round(12.0f * dp);
@@ -3163,9 +3223,14 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         float const       collapseY      = std::round((grabberH - collapseH) * 0.5f);
 
         ImGui::SetCursorPos({grabberMarginX, 0.0f});
-        ImGui::InvisibleButton("##multitrack-grabber", {std::max(1.0f, collapseX - grabberMarginX - std::round(6.0f * dp)), grabberH});
-        bool const grabHovered = ImGui::IsItemHovered();
-        bool const grabActive  = ImGui::IsItemActive();
+        float const grabberW   = std::max(1.0f, collapseX - grabberMarginX - std::round(6.0f * dp));
+        auto const  grabRes    = playback::ui::interact(
+            "##multitrack-grabber",
+            core::ui::RectF{origin.x + grabberMarginX, origin.y, grabberW, grabberH},
+            playback::ui::InteractionOptions{.minHitSizePx = grabberH, .advanceCursor = true}
+        );
+        bool const grabHovered = grabRes.hovered;
+        bool const grabActive  = grabRes.held;
 
         if (ImGui::IsItemActivated()) {
             mDraggingMultiTrackHandle = true;

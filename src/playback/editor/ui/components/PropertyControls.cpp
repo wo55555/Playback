@@ -3,6 +3,9 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/ui/component/Button.h"
+#include "playback/ui/foundation/Interaction.h"
+#include "playback/ui/foundation/Painter.h"
 
 #include "imgui.h"
 
@@ -26,7 +29,6 @@ constexpr ImU32 kSegmentActiveBg     = IM_COL32(0x25, 0x2c, 0x38, 0xff);
 constexpr ImU32 kHeaderHoverTint     = IM_COL32(0xff, 0xff, 0xff, 0x09);
 constexpr ImU32 kSubtleHoverFill     = IM_COL32(0xff, 0xff, 0xff, 0x14);
 constexpr ImU32 kSubtleActiveFill    = IM_COL32(0xff, 0xff, 0xff, 0x20);
-constexpr ImU32 kPrimaryTopHighlight = IM_COL32(0xff, 0xff, 0xff, 0x2c);
 constexpr ImU32 kThumbShadow         = IM_COL32(0x00, 0x00, 0x00, 0x73);
 
 int               sSectionFrame{-1};
@@ -98,6 +100,15 @@ StatusPillLayout measureStatusPill(std::string_view text) {
     return {font, fontSize, padX, padY, textSize, size};
 }
 
+core::ui::Rgba8 rgbaFromImU32(ImU32 color) noexcept {
+    return core::ui::Rgba8{
+        static_cast<uint8_t>((color >> IM_COL32_R_SHIFT) & 0xffu),
+        static_cast<uint8_t>((color >> IM_COL32_G_SHIFT) & 0xffu),
+        static_cast<uint8_t>((color >> IM_COL32_B_SHIFT) & 0xffu),
+        static_cast<uint8_t>((color >> IM_COL32_A_SHIFT) & 0xffu),
+    };
+}
+
 void drawStatusPill(
     ImDrawList*      drawList,
     ImVec2           minPos,
@@ -112,8 +123,14 @@ void drawStatusPill(
     ImVec2 const maxPos   = {minPos.x + width, minPos.y + height};
     float const  rounding = height * 0.5f;
 
-    drawList->AddRectFilled(minPos, maxPos, applyStyleAlpha(theme::withAlpha(accentColor, 0x24)), rounding);
-    drawList->AddRect(minPos, maxPos, applyStyleAlpha(theme::withAlpha(accentColor, 0x38)), rounding, 0, 1.0f);
+    playback::ui::paintSurface(
+        drawList,
+        core::ui::RectF{minPos.x, minPos.y, width, height},
+        rgbaFromImU32(applyStyleAlpha(theme::withAlpha(accentColor, 0x24))),
+        rounding,
+        rgbaFromImU32(applyStyleAlpha(theme::withAlpha(accentColor, 0x38))),
+        1.0f
+    );
 
     float const textLeft  = minPos.x + layout.padX;
     float const textRight = std::max(textLeft + 1.0f, maxPos.x - layout.padX);
@@ -173,81 +190,19 @@ void drawChevron(ImDrawList* drawList, ImVec2 center, float radius, bool open, I
     drawList->AddPolyline(pts.data(), static_cast<int>(pts.size()), color, ImDrawFlags_None, thickness);
 }
 
-struct ButtonPalette {
-    ImU32 fill;
-    ImU32 hover;
-    ImU32 active;
-    ImU32 border;
-    ImU32 topHighlight;
-    ImU32 text;
-    ImU32 textHover;
-    bool  hasBorder;
-    bool  hasTopHighlight;
-};
-
-ButtonPalette paletteFor(ButtonVariant variant) {
+playback::ui::ButtonVariant mapButtonVariant(ButtonVariant variant) noexcept {
     switch (variant) {
     case ButtonVariant::Primary:
-        return {
-            theme::kButtonPrimary,
-            theme::kButtonPrimaryHover,
-            theme::kButtonPrimaryActive,
-            IM_COL32(0, 0, 0, 0),
-            kPrimaryTopHighlight,
-            kWhite,
-            kWhite,
-            false,
-            true,
-        };
+        return playback::ui::ButtonVariant::Primary;
     case ButtonVariant::Warning:
-        return {
-            theme::kButtonWarning,
-            theme::kButtonWarningHover,
-            theme::kButtonWarningActive,
-            theme::kButtonWarningBorder,
-            IM_COL32(0, 0, 0, 0),
-            theme::kButtonWarningText,
-            theme::kButtonWarningText,
-            true,
-            false,
-        };
+        return playback::ui::ButtonVariant::Warning;
     case ButtonVariant::Danger:
-        return {
-            theme::kButtonDanger,
-            theme::kButtonDangerHover,
-            theme::kButtonDangerActive,
-            theme::kButtonDangerBorder,
-            IM_COL32(0, 0, 0, 0),
-            theme::kButtonDangerText,
-            theme::kButtonDangerText,
-            true,
-            false,
-        };
+        return playback::ui::ButtonVariant::Danger;
     case ButtonVariant::Subtle:
-        return {
-            IM_COL32(0, 0, 0, 0),
-            kSubtleHoverFill,
-            kSubtleActiveFill,
-            IM_COL32(0, 0, 0, 0),
-            IM_COL32(0, 0, 0, 0),
-            theme::kTextSecondary,
-            theme::kText,
-            false,
-            false,
-        };
+        return playback::ui::ButtonVariant::Ghost;
     case ButtonVariant::Secondary:
     default:
-        return {
-            theme::kButton,
-            theme::kButtonHover,
-            theme::kButtonActive,
-            theme::kButtonBorder,
-            theme::kTopHighlight,
-            theme::kText,
-            theme::kText,
-            true,
-            true,
-        };
+        return playback::ui::ButtonVariant::Secondary;
     }
 }
 
@@ -271,65 +226,19 @@ bool drawStyledButton(
     ButtonVariant variant,
     char const*   tooltip
 ) {
-    float const            scale         = uiScale();
-    float const            height        = metrics::control();
-    float const            resolvedWidth = (width < 0.0f) ? availContentWidth() : std::max(1.0f, width);
-    ButtonPalette const    palette       = paletteFor(variant);
-    float const            rounding      = theme::kButtonRounding * scale;
-    float const            padX          = 10.0f * scale;
-    ImVec2 const           origin        = ImGui::GetCursorScreenPos();
-    ImVec2 const           maxPos        = {origin.x + resolvedWidth, origin.y + height};
-    char const* const      btnId         = (label && *label != '\0') ? label : ((icon && *icon != '\0') ? icon : "##btn");
+    float const       resolvedWidth = (width < 0.0f) ? availContentWidth() : std::max(1.0f, width);
+    char const* const btnId         = (label && *label != '\0') ? label : ((icon && *icon != '\0') ? icon : "##btn");
 
-    ImGui::BeginDisabled(!enabled);
-    bool const clicked = ImGui::InvisibleButton(btnId, {resolvedWidth, height}) && enabled;
-    bool const hovered = enabled && ImGui::IsItemHovered();
-    bool const held    = enabled && ImGui::IsItemActive();
-
-    auto* const dl   = ImGui::GetWindowDrawList();
-    ImU32 const fill = held ? palette.active : (hovered ? palette.hover : palette.fill);
-    if ((fill & IM_COL32_A_MASK) != 0u) {
-        dl->AddRectFilled(origin, maxPos, applyStyleAlpha(fill), rounding);
-    }
-    if (palette.hasTopHighlight && !held) {
-        drawTopSpecularHighlight(dl, origin, maxPos, rounding, applyStyleAlpha(palette.topHighlight));
-    }
-    if (palette.hasBorder) {
-        dl->AddRect(origin, maxPos, applyStyleAlpha(palette.border), rounding, 0, 1.0f);
-    }
-
-    std::string_view const vis     = visibleLabel(label);
-    bool const             hasIcon = (icon && *icon != '\0');
-    bool const             hasText = !vis.empty();
-    float const            iconW   = hasIcon ? widgets::iconGlyphSize() : 0.0f;
-    float const            textW   = hasText ? ImGui::CalcTextSize(vis.data(), vis.data() + vis.size()).x : 0.0f;
-    float const            gap     = (hasIcon && hasText) ? (6.0f * scale) : 0.0f;
-    float const            totalW  = iconW + gap + textW;
-    float const            clipL   = origin.x + padX;
-    float const            clipR   = std::max(clipL + 1.0f, maxPos.x - padX);
-    float const            startX  = std::max(clipL, std::round(origin.x + (resolvedWidth - totalW) * 0.5f));
-    float const            midY    = origin.y + height * 0.5f;
-    ImU32 const            textCol = applyStyleAlpha((hovered || held) ? palette.textHover : palette.text);
-
-    dl->PushClipRect({clipL, origin.y}, {clipR, maxPos.y}, true);
-    float cursorX = startX;
-    if (hasText) {
-        std::string const visStr(vis);
-        float const       textY = widgets::textYForCentre(midY, visStr.c_str());
-        if (hasIcon) {
-            float const iconY = widgets::textInkCentre(textY, visStr.c_str());
-            widgets::drawIconAtCentre(dl, icon, {cursorX + iconW * 0.5f, iconY}, scaleAlpha(textCol, 0.88f));
-            cursorX += iconW + gap;
-        }
-        dl->AddText({cursorX, textY}, textCol, visStr.c_str());
-    } else if (hasIcon) {
-        widgets::drawIconAtCentre(dl, icon, {origin.x + resolvedWidth * 0.5f, midY}, textCol);
-    }
-    dl->PopClipRect();
-
-    ImGui::EndDisabled();
-    if (tooltip && *tooltip != '\0') widgets::itemTooltip(tooltip);
-    return clicked;
+    playback::ui::ButtonProps props{};
+    props.label            = visibleLabel(label);
+    props.icon             = icon;
+    props.variant          = mapButtonVariant(variant);
+    props.shape            = core::ui::ShapeRole::Sm;
+    props.enabled          = enabled;
+    props.explicitWidthPx  = resolvedWidth;
+    props.explicitHeightPx = metrics::control();
+    props.tooltip          = tooltip;
+    return playback::ui::button(btnId, props);
 }
 
 // Cuts text to whole UTF-8 characters that fit maxWidth together with a trailing "…".
@@ -579,27 +488,35 @@ bool beginCard(char const* id, char const* title, CardOptions const& options) {
 
     float const headerBtnW    = std::max(1.0f, toggleHitMinX - cardMin.x);
     bool        headerHovered = false;
-    ImGui::SetCursorScreenPos(cardMin);
     if (options.collapsible) {
-        if (ImGui::InvisibleButton("##card_header", {headerBtnW, headerH})) {
+        auto const headerRes = playback::ui::interact(
+            "##card_header",
+            core::ui::RectF{cardMin.x, cardMin.y, headerBtnW, headerH}
+        );
+        if (headerRes.clicked) {
             open = !open;
             storage->SetBool(stateId, open);
         }
-        headerHovered = ImGui::IsItemHovered();
+        headerHovered = headerRes.hovered;
     } else {
+        ImGui::SetCursorScreenPos(cardMin);
         ImGui::Dummy({headerBtnW, headerH});
     }
 
     bool toggleHovered = false;
     if (options.toggleValue) {
-        ImGui::SetCursorScreenPos({toggleHitMinX, cardMin.y});
-        ImGui::BeginDisabled(options.toggleDisabled);
-        if (ImGui::InvisibleButton("##card_toggle", {std::max(1.0f, cardMaxX - toggleHitMinX), headerH})) {
+        playback::ui::InteractionOptions toggleOpts{};
+        toggleOpts.enabled   = !options.toggleDisabled;
+        auto const toggleRes = playback::ui::interact(
+            "##card_toggle",
+            core::ui::RectF{toggleHitMinX, cardMin.y, std::max(1.0f, cardMaxX - toggleHitMinX), headerH},
+            toggleOpts
+        );
+        if (toggleRes.clicked) {
             *options.toggleValue = !(*options.toggleValue);
             if (options.toggleChanged) *options.toggleChanged = true;
         }
-        toggleHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
-        ImGui::EndDisabled();
+        toggleHovered = toggleRes.hovered;
     }
 
     CardHeaderLook look{};

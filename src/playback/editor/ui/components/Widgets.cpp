@@ -5,6 +5,9 @@
 #include "playback/editor/ui/iconfont.h"
 
 #include "playback/core/i18n/I18n.h"
+#include "playback/ui/component/Overlay.h"
+#include "playback/ui/foundation/Interaction.h"
+#include "playback/ui/foundation/Painter.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -121,24 +124,7 @@ static ImVec2 tooltipPad() { return {8.0f * metrics::scale(), 5.0f * metrics::sc
 
 static void drawTooltipBox(char const* text, ImVec2 origin, ImVec2 size, float wrapWidth);
 
-void hoverTooltip(char const* text) {
-    if (!text || !metrics::activeUiMetrics().enableHoverTooltips) return;
-
-    // Panels are separate windows, so a real tooltip window can land behind one; this list draws last.
-    ImVec2 const pad     = tooltipPad();
-    ImVec2 const display = ImGui::GetIO().DisplaySize;
-    // Long hints wrap into a paragraph rather than one line wider than the screen.
-    float const  wrapWidth = std::max(1.0f, std::min(metrics::font() * 26.0f, display.x - pad.x * 4.0f));
-    ImVec2 const textSize  = ImGui::CalcTextSize(text, nullptr, false, wrapWidth);
-    ImVec2 const mouse     = ImGui::GetMousePos();
-    float const  width     = textSize.x + pad.x * 2.0f;
-    float const  height    = textSize.y + pad.y * 2.0f;
-    float const  offset    = 16.0f * metrics::scale();
-    ImVec2       origin{mouse.x + offset, mouse.y + offset};
-    if (origin.x + width > display.x) origin.x = std::max(0.0f, mouse.x - width - offset * 0.5f);
-    if (origin.y + height > display.y) origin.y = std::max(0.0f, mouse.y - height - offset * 0.5f);
-    drawTooltipBox(text, origin, {width, height}, wrapWidth);
-}
+void hoverTooltip(char const* text) { playback::ui::tooltip(text); }
 
 void hoverTooltipBelow(char const* text, float startX, float top, float left, float right) {
     if (!text || !metrics::activeUiMetrics().enableHoverTooltips) return;
@@ -185,11 +171,12 @@ ButtonFrame squareButton(char const* id, bool enabled, bool active) {
     frame.size   = iconButtonSize();
     frame.origin = ImGui::GetCursorScreenPos();
 
-    ImGui::BeginDisabled(!enabled);
-    frame.clicked      = ImGui::InvisibleButton(id, {frame.size, frame.size});
-    bool const hovered = ImGui::IsItemHovered();
-    bool const held    = ImGui::IsItemActive();
-    ImGui::EndDisabled();
+    auto const res = playback::ui::interact(
+        id,
+        core::ui::RectF{frame.origin.x, frame.origin.y, frame.size, frame.size},
+        playback::ui::InteractionOptions{.enabled = enabled, .advanceCursor = true}
+    );
+    frame.clicked = res.clicked;
 
     ImU32 fill   = IM_COL32(0x00, 0x00, 0x00, 0x00);
     ImU32 border = IM_COL32(0x00, 0x00, 0x00, 0x00);
@@ -197,20 +184,16 @@ ButtonFrame squareButton(char const* id, bool enabled, bool active) {
         if (!enabled) {
             fill   = theme::withAlpha(theme::kAccent, 0x1c);
             border = theme::withAlpha(theme::kAccent, 0x38);
-        } else if (held) {
+        } else if (res.held) {
             fill   = theme::withAlpha(theme::kAccent, 0x57);
             border = theme::withAlpha(theme::kAccentHover, 0xad);
-        } else if (hovered) {
+        } else if (res.hovered) {
             fill   = theme::withAlpha(theme::kAccent, 0x42);
             border = theme::withAlpha(theme::kAccent, 0x94);
         } else {
             fill   = theme::withAlpha(theme::kAccent, 0x2e);
             border = theme::withAlpha(theme::kAccent, 0x73);
         }
-    } else if (enabled && held) {
-        fill = IM_COL32(0xff, 0xff, 0xff, 0x22);
-    } else if (enabled && hovered) {
-        fill = IM_COL32(0xff, 0xff, 0xff, 0x14);
     }
 
     float const  rounding = theme::kButtonRounding * metrics::scale();
@@ -218,6 +201,11 @@ ButtonFrame squareButton(char const* id, bool enabled, bool active) {
     auto*        drawList = ImGui::GetWindowDrawList();
     if ((fill & IM_COL32_A_MASK) != 0) {
         drawList->AddRectFilled(frame.origin, maxPos, fill, rounding);
+    }
+    if (!active && enabled) {
+        playback::ui::paintStateOverlay(
+            drawList, res.visualRect, res.state, core::ui::Palette::kTextPrimary, rounding
+        );
     }
     if ((border & IM_COL32_A_MASK) != 0) {
         drawList->AddRect(frame.origin, maxPos, border, rounding, 0, 1.0f);
@@ -227,9 +215,9 @@ ButtonFrame squareButton(char const* id, bool enabled, bool active) {
     if (!enabled) {
         frame.color = theme::kTextDim;
     } else if (active) {
-        frame.color = (hovered || held) ? theme::kText : kActiveIconTint;
+        frame.color = (res.hovered || res.held) ? theme::kText : kActiveIconTint;
     } else {
-        frame.color = (hovered || held) ? theme::kText : theme::kIconInactive;
+        frame.color = (res.hovered || res.held) ? theme::kText : theme::kIconInactive;
     }
     return frame;
 }
