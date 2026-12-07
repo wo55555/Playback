@@ -1545,6 +1545,8 @@ void ReplaySession::clearReplayData() {
         std::lock_guard lock(mReplayItemRegistryMutex);
         mReplayItemRegistryPayload.clear();
     }
+    mClientThreadId.store(std::thread::id{}, std::memory_order_release);
+    clearBlockPickState();
     mReplayDimensionProfile.store({}, std::memory_order_release);
     mReplayDimensionDataPayloads.clear();
     mStopRequested.store(false, std::memory_order_release);
@@ -2122,10 +2124,54 @@ ReplaySession::sampleEntityAnchor(visuals::ReplaySampleTime const& time, std::st
     };
 }
 
+bool ReplaySession::isOnClientThread() const {
+    auto const owner = mClientThreadId.load(std::memory_order_acquire);
+    return owner != std::thread::id{} && owner == std::this_thread::get_id();
+}
+
+void ReplaySession::clearBlockPickState() {
+    std::scoped_lock lock(mBlockPickMutex);
+    mPendingBlockPick.reset();
+    mCompletedBlockPick.reset();
+}
+
+void ReplaySession::processPendingBlockPick() {
+    std::optional<PendingBlockPickRequest> request;
+    {
+        std::scoped_lock lock(mBlockPickMutex);
+        if (!mPendingBlockPick) return;
+        request = std::exchange(mPendingBlockPick, std::nullopt);
+    }
+    auto const       block = pickBlock(request->origin, request->direction, request->maxDistance);
+    std::scoped_lock lock(mBlockPickMutex);
+    mCompletedBlockPick = CompletedBlockPick{request->token, block};
+}
+
+uint64_t ReplaySession::requestBlockPick(
+    state::editing::model::Vec3 const& origin,
+    state::editing::model::Vec3 const& direction,
+    float                              maxDistance
+) {
+    std::scoped_lock lock(mBlockPickMutex);
+    uint64_t const   token = mNextBlockPickToken++;
+    if (mNextBlockPickToken == 0) ++mNextBlockPickToken;
+    mPendingBlockPick = PendingBlockPickRequest{token, origin, direction, maxDistance};
+    return token;
+}
+
+ReplaySession::BlockPickResult ReplaySession::pollBlockPick(uint64_t token) const {
+    if (token == 0) return {};
+    std::scoped_lock lock(mBlockPickMutex);
+    if (!mCompletedBlockPick || mCompletedBlockPick->token != token) return {};
+    return BlockPickResult{true, mCompletedBlockPick->block};
+}
+
 state::editing::model::Vec3 ReplaySession::clipCameraRay(
     state::editing::model::Vec3 const& anchor,
     state::editing::model::Vec3 const& target
 ) const {
+    // BlockSource is only safe on the client main thread; other threads fall back to the unclipped target.
+    if (!isOnClientThread()) return target;
     if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return target;
     float const dx       = target.x - anchor.x;
     float const dy       = target.y - anchor.y;
@@ -2164,6 +2210,8 @@ std::optional<std::array<int, 3>> ReplaySession::pickBlock(
     state::editing::model::Vec3 const& direction,
     float                              maxDistance
 ) const {
+    // BlockSource is only safe on the client main thread; off-thread callers must use requestBlockPick/pollBlockPick.
+    if (!isOnClientThread()) return std::nullopt;
     if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return std::nullopt;
     if (!std::isfinite(maxDistance) || maxDistance <= 0.0f) return std::nullopt;
     if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) return std::nullopt;
@@ -4659,10 +4707,12 @@ void ReplaySession::tick() {
 }
 
 void ReplaySession::updateControlPlane() {
+    mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     if (mStopRequested.exchange(false, std::memory_order_acq_rel)) {
         if (mActive) stop();
         return;
     }
+    processPendingBlockPick();
     if (!mActive || !mReplayWorldJoined || !mPendingReplayDimension) return;
 
     try {
@@ -4781,6 +4831,8 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     }
 
     mReplayFilePath          = std::move(filePath);
+    mClientThreadId.store(std::thread::id{}, std::memory_order_release);
+    clearBlockPickState();
     mCurrentTick             = 0;
     mPreviewPlayheadTick       = 0;
     mResumeAfterFreezeSeek     = false;
@@ -6085,6 +6137,7 @@ bool ReplaySession::refreshReplayPlayer() {
         return false;
     }
 
+    mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     mReplayPlayer = player;
     if (mPendingReplayDimension && player->getDimensionId() != *mPendingReplayDimension) {
         mReplayDimension.store(nullptr, std::memory_order_release);
@@ -9892,6 +9945,7 @@ void ReplaySession::onLevelJoined(Player& player) {
     }
 
     allowServerSubTicks(4);
+    mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     mReplayWorldJoined.store(true, std::memory_order_release);
     mReplayPlayer      = &player;
     if (!refreshReplayPlayer()) {

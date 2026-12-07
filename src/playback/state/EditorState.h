@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "playback/exporting/ExportTypes.h"
+#include "playback/keyframe/CameraRenderState.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/ReplayBrowserState.h"
 #include "playback/state/editing/models/EditorStateExt.h"
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -91,6 +93,7 @@ struct EditorState {
     EditorHistoryEvent                                           historyEvent;
     std::shared_ptr<state::editing::model::EditorStateExt const> project;
     keyframe::CameraTimelineHandle                               cameraTimeline;
+    std::optional<keyframe::CameraRenderState>                   sampledCameraState;
     EditorCapabilities                                           capabilities;
     ProjectPersistenceState                                      persistence;
     exporting::ExportStatus                                      exportStatus;

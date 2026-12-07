@@ -15,6 +15,7 @@
 #include "mc/world/level/ChunkPos.h"
 #include "mc/world/level/dimension/DimensionDefinitionGroup.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -28,6 +29,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -525,6 +527,24 @@ private:
 
     std::unordered_map<uint16_t, integration::ModChannelDictEntry> mChunkModChannels;
 
+    // Client main thread owning the live Level, Player, and BlockSource for raycasts.
+    std::atomic<std::thread::id> mClientThreadId{};
+
+    struct PendingBlockPickRequest {
+        uint64_t                    token{};
+        state::editing::model::Vec3 origin;
+        state::editing::model::Vec3 direction;
+        float                       maxDistance{};
+    };
+    struct CompletedBlockPick {
+        uint64_t                          token{};
+        std::optional<std::array<int, 3>> block;
+    };
+    mutable std::mutex                     mBlockPickMutex;
+    uint64_t                               mNextBlockPickToken{1};
+    std::optional<PendingBlockPickRequest> mPendingBlockPick;
+    std::optional<CompletedBlockPick>      mCompletedBlockPick;
+
 public:
     bool mIsProcessingSnapshot = false;
 
@@ -774,6 +794,10 @@ private:
         std::optional<std::string> const& subjectChoice
     ) const noexcept;
 
+    [[nodiscard]] bool isOnClientThread() const;
+    void               processPendingBlockPick();
+    void               clearBlockPickState();
+
 public:
     bool start(std::filesystem::path filePath);
     void stop();
@@ -922,6 +946,19 @@ public:
         state::editing::model::Vec3 const& direction,
         float                              maxDistance
     ) const;
+
+    struct BlockPickResult {
+        bool                              ready{false};
+        std::optional<std::array<int, 3>> block;
+    };
+
+    // Queues a block raycast from UI threads so BlockSource is only accessed on the client main thread.
+    uint64_t requestBlockPick(
+        state::editing::model::Vec3 const& origin,
+        state::editing::model::Vec3 const& direction,
+        float                              maxDistance
+    );
+    [[nodiscard]] BlockPickResult pollBlockPick(uint64_t token) const;
 
     struct ReplayPlayerInfo {
         std::string uuid;
