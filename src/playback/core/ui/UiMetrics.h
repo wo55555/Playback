@@ -100,7 +100,7 @@ struct UiMetrics {
     metrics.detailRailRatio        = 0.30f;
     metrics.detailDrawerRatio      = 0.46f;
     metrics.sideSheetRatio         = 0.38f;
-    metrics.multiTrackSheetRatio   = 0.42f;
+    metrics.multiTrackSheetRatio   = 0.52f;
 
     switch (layoutClass) {
     case LayoutClass::Compact:

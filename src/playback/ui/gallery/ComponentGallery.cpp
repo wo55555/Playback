@@ -454,13 +454,14 @@ void drawComponentGallery(GalleryState& state) {
         drawTopBanner();
         ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceSm));
 
-        bool const  twoColumns = (dm.logicalWidthDp() >= 720.0f);
-        float const availW     = ImGui::GetContentRegionAvail().x;
-        float const colGap     = theme.dimens.spaceMd;
+        bool const  twoColumns    = (dm.logicalWidthDp() >= 720.0f);
+        float const availW        = ImGui::GetContentRegionAvail().x;
+        float const colGap        = theme.dimens.spaceMd;
+        float const footerReserve = theme.dimens.buttonHeightMd + theme.dimens.spaceLg * 2.0f;
 
         if (twoColumns) {
             float const colW = (availW - colGap) * 0.5f;
-            if (ImGui::BeginChild("##gallery_col_left", ImVec2(colW, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
+            if (ImGui::BeginChild("##gallery_col_left", ImVec2(colW, -footerReserve), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
                 drawSurfaceAndButtonsCard(state);
                 ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceSm));
                 drawListItemCard(state);
@@ -470,7 +471,7 @@ void drawComponentGallery(GalleryState& state) {
 
             ImGui::SameLine(0.0f, colGap);
 
-            if (ImGui::BeginChild("##gallery_col_right", ImVec2(colW, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
+            if (ImGui::BeginChild("##gallery_col_right", ImVec2(colW, -footerReserve), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
                 drawSearchAndSelectionCard(state);
                 ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceSm));
                 drawCollapsibleCard(state);
@@ -485,7 +486,7 @@ void drawComponentGallery(GalleryState& state) {
             drawListItemCard(state);
             ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceMd));
             drawCollapsibleCard(state);
-            ImGui::Dummy(ImVec2(0.0f, theme.dimens.space2xl * 2.0f));
+            ImGui::Dummy(ImVec2(0.0f, footerReserve));
         }
     }
     ImGui::End();

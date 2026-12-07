@@ -348,7 +348,7 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
             out.contextStripRect     = RectF{};
             out.timelineTrackLimit   = 0;
         } else if (input.multiTrackOpen) {
-            float const sheetRatio   = sanitizePositive(input.uiMetrics.multiTrackSheetRatio, 0.42f);
+            float const sheetRatio   = sanitizePositive(input.uiMetrics.multiTrackSheetRatio, 0.52f);
             float const sheetH       = safeClamp(safeH * sheetRatio, 0.0f, workH);
             out.timelinePresentation = SurfacePresentation::BottomSheet;
             out.timelineTrackLimit   = 3;

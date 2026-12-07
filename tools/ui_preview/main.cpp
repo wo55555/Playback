@@ -15,6 +15,7 @@
 #include "backends/imgui_impl_dx11.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include <cfloat>
 
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
@@ -90,7 +91,7 @@ struct ViewportPreset {
 
 constexpr std::array<ViewportPreset, 4> kInteractivePresets{{
     {"PC 1600x900", 1600, 900, 1.0f, false},
-    {"PC 880x620", 880, 620, 1.0f, false},
+    {"PC 780x620", 780, 620, 1.0f, false},
     {"PC 760x420", 760, 420, 1.0f, false},
     {"Android 1280x720 @2x Touch", 1280, 720, 2.0f, true},
 }};
@@ -1143,7 +1144,7 @@ struct PreviewApp {
         runFrame(screen, width, height, dpiScale, isAndroidTouch);
         io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
         runFrame(screen, width, height, dpiScale, isAndroidTouch);
-        io.AddMousePosEvent(-10000.0f, -10000.0f);
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         runFrame(screen, width, height, dpiScale, isAndroidTouch);
     }
 
@@ -1188,7 +1189,7 @@ struct PreviewApp {
         editor.setLayoutPreference(playback::core::ui::LayoutPreference::Auto);
 
         auto& io = ImGui::GetIO();
-        io.AddMousePosEvent(-10000.0f, -10000.0f);
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
 
         bool const runPc      = (opts.preset == PresetFilter::All || opts.preset == PresetFilter::Pc);
         bool const runAndroid = (opts.preset == PresetFilter::All || opts.preset == PresetFilter::Android);
@@ -1268,8 +1269,8 @@ struct PreviewApp {
             }
             ensureBrowserModalClosed(1600, 900, 1.0f, false);
 
-            // 04: PC Replay Browser Medium 880x620
-            if (!captureScene(opts.outDir, "04_pc_list_medium_880x620.png", PreviewScreen::ReplayBrowser, 880, 620, 1.0f, false, 8)) {
+            // 04: PC Replay Browser Medium 780x620
+            if (!captureScene(opts.outDir, "04_pc_list_medium_780x620.png", PreviewScreen::ReplayBrowser, 780, 620, 1.0f, false, 8)) {
                 return false;
             }
 
@@ -1287,17 +1288,17 @@ struct PreviewApp {
                 return false;
             }
 
-            // 07: PC Editor Medium Rail 880x620
+            // 07: PC Editor Medium Rail 780x620
             editor.setInspectorDrawerOpen(false);
             editor.setCompactTimelineExpanded(false);
-            if (!captureScene(opts.outDir, "07_pc_editor_medium_rail_880x620.png", PreviewScreen::ReplayEditor, 880, 620, 1.0f, false, 6)) {
+            if (!captureScene(opts.outDir, "07_pc_editor_medium_rail_780x620.png", PreviewScreen::ReplayEditor, 780, 620, 1.0f, false, 6)) {
                 return false;
             }
 
-            // 08: PC Editor Medium Drawer 880x620
+            // 08: PC Editor Medium Drawer 780x620
             editor.focusCameraKeyframe("cam-1", 80);
             editor.setInspectorDrawerOpen(true);
-            if (!captureScene(opts.outDir, "08_pc_editor_medium_drawer_880x620.png", PreviewScreen::ReplayEditor, 880, 620, 1.0f, false, 6)) {
+            if (!captureScene(opts.outDir, "08_pc_editor_medium_drawer_780x620.png", PreviewScreen::ReplayEditor, 780, 620, 1.0f, false, 6)) {
                 return false;
             }
 

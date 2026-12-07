@@ -448,8 +448,10 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     applyPendingSelection(ctx);
 
     mAnimator.beginFrame();
+    float const dp          = std::max(0.5f, ctx.uiMetrics.dpiScale);
+    float const compactRowH = std::max(std::round(metrics::font() * 1.98f), std::round(38.0f * dp));
     mTrackTree.setSearch(options.compactSheetMode ? std::string_view{} : std::string_view{mTrackSearch});
-    mTrackTree.rebuild(*project);
+    mTrackTree.rebuild(*project, options.compactSheetMode ? compactRowH : 0.0f);
     int displayTick = mPendingSeekTick >= 0 ? mPendingSeekTick : state.currentTick;
     if (mRulerDragTick >= 0) displayTick = mRulerDragTick;
 
@@ -459,7 +461,6 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     if (available.x < 220.0f || available.y < minHeight) return;
 
     float const uiScale     = metrics::scale();
-    float const dp          = std::max(0.5f, ctx.uiMetrics.dpiScale);
     bool const  touch       = ctx.uiMetrics.isTouch();
     bool const  medium      = ctx.uiMetrics.layoutClass == core::ui::LayoutClass::Medium;
     float const touchMinHit = touch ? std::clamp(ctx.uiMetrics.minHitSizePx, 36.0f * uiScale, 44.0f * uiScale) : 0.0f;
@@ -486,13 +487,17 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         layout.titleBottom = fullMin.y + titleRowH * static_cast<float>(layout.toolbarFit.rows);
     }
     float const sceneTabH = options.compactSheetMode
-                              ? std::max(metrics::sceneTabRow(), std::round(32.0f * dp))
+                              ? std::max(metrics::sceneTabRow(), std::round(24.0f * dp))
                               : (touch ? std::max(metrics::sceneTabRow(), std::round(touchRowH * 0.92f))
                                        : metrics::sceneTabRow());
-    float const rangeBarH = touch ? std::max(metrics::rangeBar(), std::round(touchBarH)) : metrics::rangeBar();
+    float const rangeBarH = options.compactSheetMode
+                              ? std::max(metrics::rangeBar(), std::round(22.0f * dp))
+                              : (touch ? std::max(metrics::rangeBar(), std::round(touchBarH)) : metrics::rangeBar());
     layout.sceneTabBottom = layout.titleBottom + sceneTabH;
     layout.rulerTop       = layout.sceneTabBottom;
-    layout.headerHeight   = touch ? std::max(metrics::ruler(), std::round(touchRowH)) : metrics::ruler();
+    layout.headerHeight   = options.compactSheetMode
+                              ? std::max(metrics::ruler(), std::round(28.0f * dp))
+                              : (touch ? std::max(metrics::ruler(), std::round(touchRowH)) : metrics::ruler());
     layout.bodyTop        = layout.rulerTop + layout.headerHeight;
     layout.camerasTop     = layout.bodyTop;
     layout.bodyBottom     = layout.fullMax.y - rangeBarH;
@@ -505,9 +510,9 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     layout.listLeft       = layout.toolStripRight;
     float const fontSize  = ImGui::GetFontSize();
     if (options.compactSheetMode) {
-        float const minSheetListW = std::round(108.0f * dp);
-        float const maxSheetListW = std::max(minSheetListW, std::min(std::round(150.0f * dp), available.x * 0.45f));
-        layout.listWidth          = std::clamp(std::round(available.x * 0.19f), minSheetListW, maxSheetListW);
+        float const minSheetListW = std::round(136.0f * dp);
+        float const maxSheetListW = std::max(minSheetListW, std::min(std::round(180.0f * dp), available.x * 0.36f));
+        layout.listWidth          = std::clamp(std::round(available.x * 0.24f), minSheetListW, maxSheetListW);
     } else {
         float const minimumListWidth =
             touch ? std::max({fontSize * 8.5f, 140.0f * uiScale, std::round(176.0f * uiScale)})

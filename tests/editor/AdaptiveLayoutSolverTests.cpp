@@ -157,7 +157,7 @@ void testAdaptiveUiMetrics() {
         CHECK(near(metrics.detailRailRatio, 0.30f));
         CHECK(near(metrics.detailDrawerRatio, 0.46f));
         CHECK(near(metrics.sideSheetRatio, 0.38f));
-        CHECK(near(metrics.multiTrackSheetRatio, 0.42f));
+        CHECK(near(metrics.multiTrackSheetRatio, 0.52f));
     }
 
     // Medium desktop window.
@@ -567,13 +567,13 @@ void testEditorLayoutSolver() {
         CHECK(near(inspSol.inspectorRect.right(), inspSol.safeRect.right()));
         CHECK(!inspSol.showVirtualCameraRig);
 
-        // Multi-track BottomSheet (42% safeH, 3-track limit) suppresses virtual camera rig.
+        // Multi-track BottomSheet (52% safeH, 3-track limit) suppresses virtual camera rig.
         EditorLayoutInput withSheet = in;
         withSheet.multiTrackOpen    = true;
         auto const sheetSol         = solveEditorLayout(withSheet);
         CHECK(sheetSol.timelinePresentation == SurfacePresentation::BottomSheet);
         CHECK(sheetSol.timelineTrackLimit == 3);
-        CHECK(near(sheetSol.timelineRect.h, sheetSol.safeRect.h * 0.42f));
+        CHECK(near(sheetSol.timelineRect.h, sheetSol.safeRect.h * 0.52f));
         CHECK(!sheetSol.showVirtualCameraRig);
 
         // Focus-clean mode hides timeline & virtual camera rig.

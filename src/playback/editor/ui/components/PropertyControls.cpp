@@ -109,6 +109,36 @@ core::ui::Rgba8 rgbaFromImU32(ImU32 color) noexcept {
     };
 }
 
+template <typename MeasureFn>
+std::string ellipsizeWithMeasure(std::string_view text, float maxWidth, MeasureFn&& measure) {
+    if (measure(text) <= maxWidth) return std::string(text);
+    constexpr std::string_view kEllipsis = "\xE2\x80\xA6";
+    std::size_t                end       = text.size();
+    while (end > 0) {
+        do {
+            --end;
+        } while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80);
+        std::string out(text.substr(0, end));
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        out += kEllipsis;
+        if (measure(out) <= maxWidth) return out;
+    }
+    return std::string(kEllipsis);
+}
+
+std::string ellipsizeToFontWidth(ImFont* font, float fontSize, std::string_view text, float maxWidth) {
+    return ellipsizeWithMeasure(text, maxWidth, [font, fontSize](std::string_view s) {
+        return font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, s.data(), s.data() + s.size()).x;
+    });
+}
+
+// Cuts text to whole UTF-8 characters that fit maxWidth together with a trailing "…".
+std::string ellipsizeToWidth(std::string_view text, float maxWidth) {
+    return ellipsizeWithMeasure(text, maxWidth, [](std::string_view s) {
+        return ImGui::CalcTextSize(s.data(), s.data() + s.size()).x;
+    });
+}
+
 void drawStatusPill(
     ImDrawList*      drawList,
     ImVec2           minPos,
@@ -132,6 +162,11 @@ void drawStatusPill(
         1.0f
     );
 
+    float const       maxTextW = std::max(1.0f, width - layout.padX * 2.0f);
+    std::string const shown =
+        (layout.textSize.x > maxTextW + 0.5f) ? ellipsizeToFontWidth(layout.font, layout.fontSize, text, maxTextW)
+                                              : std::string(text);
+
     float const textLeft  = minPos.x + layout.padX;
     float const textRight = std::max(textLeft + 1.0f, maxPos.x - layout.padX);
     float const textY     = minPos.y + std::floor((height - layout.textSize.y) * 0.5f);
@@ -141,8 +176,8 @@ void drawStatusPill(
         layout.fontSize,
         {textLeft, textY},
         applyStyleAlpha(brightenAccent(accentColor)),
-        text.data(),
-        text.data() + text.size()
+        shown.data(),
+        shown.data() + shown.size()
     );
     drawList->PopClipRect();
 }
@@ -241,24 +276,6 @@ bool drawStyledButton(
     return playback::ui::button(btnId, props);
 }
 
-// Cuts text to whole UTF-8 characters that fit maxWidth together with a trailing "…".
-std::string ellipsizeToWidth(std::string_view text, float maxWidth) {
-    auto const width = [](std::string_view s) { return ImGui::CalcTextSize(s.data(), s.data() + s.size()).x; };
-    if (width(text) <= maxWidth) return std::string(text);
-    constexpr std::string_view kEllipsis = "\xE2\x80\xA6";
-    std::size_t                end       = text.size();
-    while (end > 0) {
-        do {
-            --end;
-        } while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80);
-        std::string out(text.substr(0, end));
-        while (!out.empty() && out.back() == ' ') out.pop_back();
-        out += kEllipsis;
-        if (width(out) <= maxWidth) return out;
-    }
-    return std::string(kEllipsis);
-}
-
 } // namespace
 
 void beginInspector(std::string_view title, std::string_view objectName) {
@@ -266,30 +283,60 @@ void beginInspector(std::string_view title, std::string_view objectName) {
 }
 
 void beginInspector(std::string_view title, std::string_view subtitle, InspectorHeaderOptions const& options) {
-    float const  scale    = uiScale();
-    float const  fontSize = ImGui::GetFontSize();
-    float const  padY     = 7.0f * scale;
-    float const  minSlotH = options.renderRightSlot ? (metrics::iconButton() + 8.0f * scale) : 0.0f;
-    float const  height   = std::max(std::round(fontSize + padY * 2.0f), std::round(minSlotH));
-    float const  width    = availContentWidth();
+    float const  scale     = uiScale();
+    bool const   isTouch   = metrics::activeUiMetrics().isTouch();
+    float const  fontSize  = ImGui::GetFontSize();
+    float const  padY      = 7.0f * scale;
+    float const  minSlotH  = options.renderRightSlot ? (metrics::iconButton() + 8.0f * scale) : 0.0f;
+    float const  textRow1H = std::round(fontSize + padY * 2.0f);
+    float const  width     = availContentWidth();
     ImVec2 const origin   = ImGui::GetCursorScreenPos();
-    ImVec2 const maximum  = {origin.x + width, origin.y + height};
     auto*        drawList = ImGui::GetWindowDrawList();
 
     sSectionFrame    = ImGui::GetFrameCount();
     sSectionDrawList = drawList;
     sSectionIndex    = 0;
 
-    ImGui::Dummy({width, height});
+    float const textX    = origin.x + 2.0f * scale;
+    float const maxRight = origin.x + width;
+    float const bold     = 1.0f;
 
-    // One unframed line: bold title, then the badge and the dim subtitle.
-    float const textX     = origin.x + 2.0f * scale;
-    float       textRight = std::max(textX + 1.0f, maximum.x);
+    float const reservedW = options.renderRightSlot
+                              ? (options.rightSlotWidth > 0.0f ? options.rightSlotWidth : metrics::iconButton())
+                              : 0.0f;
+    float const estSlotX  = std::max(textX + 24.0f * scale, maxRight - reservedW);
+    float const estTextRight =
+        options.renderRightSlot ? std::max(textX + 1.0f, estSlotX - 6.0f * scale) : std::max(textX + 1.0f, maxRight);
+    float const inlineAvail = std::max(1.0f, estTextRight - textX);
 
+    float const            titleW     = ImGui::CalcTextSize(title.data(), title.data() + title.size()).x + bold;
+    StatusPillLayout const pillLayout = !options.badgeText.empty() ? measureStatusPill(options.badgeText) : StatusPillLayout{};
+    float const            subW =
+        !subtitle.empty() ? ImGui::CalcTextSize(subtitle.data(), subtitle.data() + subtitle.size()).x : 0.0f;
+
+    float neededInline = titleW;
+    if (!options.badgeText.empty()) neededInline += 8.0f * scale + pillLayout.size.x;
+    if (!subtitle.empty()) neededInline += (options.badgeText.empty() ? 8.0f : 6.0f) * scale + subW;
+    bool const hasMeta  = !options.badgeText.empty() || !subtitle.empty();
+    bool const wrapMeta = hasMeta && (neededInline > inlineAvail + 0.5f);
+
+    bool const touchWrap = isTouch && wrapMeta;
+    float const row1H       = touchWrap ? textRow1H : std::max(textRow1H, std::round(minSlotH));
+    float const row2Overlap = std::round(2.0f * scale);
+    float const row2Y       = origin.y + row1H - row2Overlap;
+    float const row2H       = wrapMeta ? (std::max(pillLayout.size.y, fontSize) + std::round(6.0f * scale)) : 0.0f;
+    float const totalHeight =
+        touchWrap ? std::max(row1H + row2H - row2Overlap, options.renderRightSlot ? std::round(metrics::iconButton()) : 0.0f)
+                  : (wrapMeta ? (row1H + row2H - row2Overlap) : row1H);
+    ImVec2 const maximum = {maxRight, origin.y + totalHeight};
+
+    ImGui::Dummy({width, totalHeight});
+
+    float textRight = std::max(textX + 1.0f, maximum.x);
     if (options.renderRightSlot) {
-        float const reservedW = options.rightSlotWidth > 0.0f ? options.rightSlotWidth : metrics::iconButton();
-        float const slotX     = std::max(textX + 24.0f * scale, maximum.x - reservedW);
-        float const slotY     = origin.y + std::floor((height - metrics::iconButton()) * 0.5f);
+        float const slotX = std::max(textX + 24.0f * scale, maximum.x - reservedW);
+        float const slotY =
+            origin.y + std::floor(((touchWrap ? totalHeight : row1H) - metrics::iconButton()) * 0.5f);
         ImGui::SetCursorScreenPos({slotX, slotY});
         ImGui::PushID("##InspectorHeaderRight");
         ImGui::BeginGroup();
@@ -300,42 +347,70 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
         textRight = std::max(textX + 1.0f, ImGui::GetItemRectMin().x - 6.0f * scale);
     }
 
-    std::string const titleStr(title);
-    float const       textY    = widgets::textYForCentre(origin.y + height * 0.5f, titleStr.c_str());
-    float const       bold     = 1.0f;
-    ImU32 const       titleCol = applyStyleAlpha(theme::kText);
-    drawList->PushClipRect({textX, origin.y}, {textRight, maximum.y}, true);
-    drawList->AddText({textX, textY}, titleCol, title.data(), title.data() + title.size());
-    drawList->AddText({textX + bold, textY}, titleCol, title.data(), title.data() + title.size());
-
-    float x = textX + ImGui::CalcTextSize(title.data(), title.data() + title.size()).x + bold + 8.0f * scale;
-    if (!options.badgeText.empty() && x < textRight) {
-        StatusPillLayout const pillLayout = measureStatusPill(options.badgeText);
-        float const            maxPillW   = std::max(1.0f, textRight - x);
-        float const            pillW      = std::min(pillLayout.size.x, maxPillW);
-        float const            pillY      = origin.y + std::floor((height - pillLayout.size.y) * 0.5f);
-        drawStatusPill(drawList, {x, pillY}, options.badgeText, options.badgeColor, maxPillW);
-        x += pillW + 6.0f * scale;
-    }
-    if (!subtitle.empty() && (textRight - x) >= 24.0f * scale) {
-        std::string const shown = ellipsizeToWidth(subtitle, textRight - x);
-        float const       subY  = widgets::textYForCentre(origin.y + height * 0.5f, shown.c_str());
-        drawList->AddText({x, subY}, applyStyleAlpha(theme::kTextDim), shown.c_str());
+    auto const drawSubtitle = [&](float subX, float subMaxRight, float centerY) {
+        float const availSubW = subMaxRight - subX;
+        if (subtitle.empty() || availSubW < 24.0f * scale) return;
+        std::string const shown = ellipsizeToWidth(subtitle, availSubW);
+        float const       subY  = widgets::textYForCentre(centerY, shown.c_str());
+        drawList->AddText({subX, subY}, applyStyleAlpha(theme::kTextDim), shown.c_str());
         // Compare the text: a cut can keep the byte count ("NVENC" and "NV" plus an ellipsis are both five bytes).
         if (shown != subtitle && ImGui::IsWindowHovered()
-            && ImGui::IsMouseHoveringRect({x, subY}, {textRight, subY + fontSize})) {
+            && ImGui::IsMouseHoveringRect({subX, subY}, {subMaxRight, subY + fontSize})) {
             // Below the header line and inside the inspector, so it does not cover the side rail.
             float const left = ImGui::GetWindowPos().x + 4.0f * scale;
             widgets::hoverTooltipBelow(
                 std::string(subtitle).c_str(),
-                x,
+                subX,
                 subY + fontSize + 4.0f * scale,
                 left,
                 ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - 4.0f * scale
             );
         }
+    };
+
+    ImU32 const titleCol = applyStyleAlpha(theme::kText);
+    if (!wrapMeta) {
+        // One unframed line: bold title, then the badge and the dim subtitle.
+        std::string const titleStr(title);
+        float const       textY = widgets::textYForCentre(origin.y + row1H * 0.5f, titleStr.c_str());
+        drawList->PushClipRect({textX, origin.y}, {textRight, maximum.y}, true);
+        drawList->AddText({textX, textY}, titleCol, title.data(), title.data() + title.size());
+        drawList->AddText({textX + bold, textY}, titleCol, title.data(), title.data() + title.size());
+
+        float x = textX + titleW + 8.0f * scale;
+        if (!options.badgeText.empty() && x < textRight) {
+            float const maxPillW = std::max(1.0f, textRight - x);
+            float const pillW    = std::min(pillLayout.size.x, maxPillW);
+            float const pillY    = origin.y + std::floor((row1H - pillLayout.size.y) * 0.5f);
+            drawStatusPill(drawList, {x, pillY}, options.badgeText, options.badgeColor, maxPillW);
+            x += pillW + 6.0f * scale;
+        }
+        drawSubtitle(x, textRight, origin.y + row1H * 0.5f);
+        drawList->PopClipRect();
+    } else {
+        float const       row1Avail  = std::max(1.0f, textRight - textX);
+        std::string const shownTitle =
+            (titleW > row1Avail + 0.5f) ? ellipsizeToWidth(title, std::max(1.0f, row1Avail - bold)) : std::string(title);
+        float const textY = widgets::textYForCentre(origin.y + row1H * 0.5f, shownTitle.c_str());
+        drawList->PushClipRect({textX, origin.y}, {textRight, origin.y + row1H}, true);
+        drawList->AddText({textX, textY}, titleCol, shownTitle.data(), shownTitle.data() + shownTitle.size());
+        drawList->AddText({textX + bold, textY}, titleCol, shownTitle.data(), shownTitle.data() + shownTitle.size());
+        drawList->PopClipRect();
+
+        float const row2CenterY = row2Y + row2H * 0.5f;
+        float const row2Right   = (touchWrap && options.renderRightSlot) ? textRight : maximum.x;
+        float       x           = textX;
+        drawList->PushClipRect({textX, row2Y}, {row2Right, maximum.y}, true);
+        if (!options.badgeText.empty()) {
+            float const maxPillW = std::max(1.0f, row2Right - textX);
+            float const pillW    = std::min(pillLayout.size.x, maxPillW);
+            float const pillY    = std::floor(row2CenterY - pillLayout.size.y * 0.5f);
+            drawStatusPill(drawList, {x, pillY}, options.badgeText, options.badgeColor, maxPillW);
+            x += pillW + 6.0f * scale;
+        }
+        drawSubtitle(x, row2Right, row2CenterY);
+        drawList->PopClipRect();
     }
-    drawList->PopClipRect();
 
     float const ruleY = std::round(maximum.y) + 0.5f;
     drawList->AddLine({origin.x, ruleY}, {maximum.x, ruleY}, applyStyleAlpha(theme::kBorderSubtle), 1.0f);
@@ -886,16 +961,24 @@ int segmentedControl(char const* id, char const* const* labels, int count, int a
 
         std::string_view const vis = visibleLabel(labels[i]);
         if (!vis.empty()) {
-            float const       padX    = 6.0f * scale;
-            float const       clipL   = segMin.x + padX;
-            float const       clipR   = std::max(clipL + 1.0f, segMax.x - padX);
-            std::string const shown   = ellipsizeToWidth(vis, std::max(1.0f, clipR - clipL));
-            float const       textW   = ImGui::CalcTextSize(shown.c_str()).x;
-            float const       textX   = std::max(clipL, std::round(segMin.x + (segW - textW) * 0.5f));
-            float const       textY   = widgets::textYForCentre(segMin.y + innerH * 0.5f, shown.c_str());
-            ImU32 const       textCol = (active || hovered) ? theme::kText : theme::kTextSecondary;
+            float const       clipPad    = (segW < 92.0f * scale) ? (2.5f * scale) : (6.0f * scale);
+            float const       clipL      = segMin.x + clipPad;
+            float const       clipR      = std::max(clipL + 1.0f, segMax.x - clipPad);
+            float const       availTextW = std::max(1.0f, clipR - clipL);
+            ImFont* const     font       = ImGui::GetFont();
+            float const       baseSize   = ImGui::GetFontSize();
+            float const       rawW       = font->CalcTextSizeA(baseSize, FLT_MAX, 0.0f, vis.data(), vis.data() + vis.size()).x;
+            float const       fitScale   = (rawW > availTextW && rawW > 0.0f)
+                                               ? std::clamp(availTextW / rawW, 0.80f, 1.0f)
+                                               : 1.0f;
+            float const       drawSize   = baseSize * fitScale;
+            std::string const shown      = ellipsizeToFontWidth(font, drawSize, vis, availTextW);
+            ImVec2 const      textSize   = font->CalcTextSizeA(drawSize, FLT_MAX, 0.0f, shown.data(), shown.data() + shown.size());
+            float const       textX      = std::max(clipL, std::round(segMin.x + (segW - textSize.x) * 0.5f));
+            float const       textY      = std::floor(segMin.y + (innerH - textSize.y) * 0.5f);
+            ImU32 const       textCol    = (active || hovered) ? theme::kText : theme::kTextSecondary;
             dl->PushClipRect({clipL, segMin.y}, {clipR, segMax.y}, true);
-            dl->AddText({textX, textY}, applyStyleAlpha(textCol), shown.c_str());
+            dl->AddText(font, drawSize, {textX, textY}, applyStyleAlpha(textCol), shown.data(), shown.data() + shown.size());
             dl->PopClipRect();
         }
         ImGui::PopID();
@@ -928,13 +1011,14 @@ bool vecNInputRow(
     float const       scale    = uiScale();
     bool const        isTouch  = metrics::activeUiMetrics().isTouch();
     float const       availW   = availContentWidth();
-    bool const        compact3 = (N == 3 && !isTouch);
-    float const       approx3W = (availW - std::round(4.0f * scale) * 2.0f) / 3.0f;
-    float const       gap      = (compact3 && approx3W < 92.0f * scale) ? std::round(3.0f * scale) : std::round(4.0f * scale);
-    bool const        narrow3  = compact3 && approx3W < 96.0f * scale;
-    constexpr float   kNarrow3FontScale = 0.86f;
+    bool const        compact3         = (N == 3 && !isTouch);
+    float const       approx3W         = (availW - std::round(4.0f * scale) * 2.0f) / 3.0f;
+    float const       gap              = (compact3 && approx3W < 92.0f * scale) ? std::round(3.0f * scale) : std::round(4.0f * scale);
+    bool const        narrow3          = compact3 && approx3W < 96.0f * scale;
+    bool const        veryNarrow3      = compact3 && approx3W < 84.0f * scale;
+    float const       narrow3FontScale = veryNarrow3 ? 0.78f : 0.86f;
     if (narrow3) {
-        ImGui::SetWindowFontScale(kNarrow3FontScale);
+        ImGui::SetWindowFontScale(narrow3FontScale);
     }
     float const       fontSize = ImGui::GetFontSize();
     float const       cellH    = isTouch
@@ -956,18 +1040,18 @@ bool vecNInputRow(
         ImGui::SetCursorScreenPos(
             {ImGui::GetCursorScreenPos().x, ImGui::GetItemRectMax().y + std::round(3.0f * scale)}
         );
-        if (narrow3) ImGui::SetWindowFontScale(kNarrow3FontScale);
+        if (narrow3) ImGui::SetWindowFontScale(narrow3FontScale);
     }
 
     ImVec2 const rowOrigin = ImGui::GetCursorScreenPos();
     auto* const  dl        = ImGui::GetWindowDrawList();
     float const  usableW   = std::max(static_cast<float>(N) * 24.0f, availW - gap * static_cast<float>(N - 1));
     float const  padY      = std::max(1.0f, std::floor((cellH - fontSize) * 0.5f));
-    float const  framePadX = compact3 ? (1.5f * scale) : (4.0f * scale);
+    float const  framePadX = veryNarrow3 ? (1.0f * scale) : (compact3 ? (1.5f * scale) : (4.0f * scale));
     float const  barW      = compact3 ? std::round(2.0f * scale) : std::max(2.0f, 2.5f * scale);
-    float const  barInsetX = compact3 ? std::round(2.5f * scale) : (3.5f * scale);
+    float const  barInsetX = veryNarrow3 ? std::round(2.0f * scale) : (compact3 ? std::round(2.5f * scale) : (3.5f * scale));
     float const  barInsetY = isTouch ? (7.0f * scale) : (5.0f * scale);
-    float const  tagGap    = compact3 ? (2.0f * scale) : (4.0f * scale);
+    float const  tagGap    = veryNarrow3 ? (1.5f * scale) : (compact3 ? (2.0f * scale) : (4.0f * scale));
 
     bool changed = false;
     bool ended   = false;

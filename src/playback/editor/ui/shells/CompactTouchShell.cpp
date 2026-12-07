@@ -1187,10 +1187,10 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         float const chevronW   = 10.0f * dp;
         float const centerPadX = std::round(10.0f * dp);
 
-        float const centerFullW = centerPadX * 2.0f + curTcW + totalTcW + aspectW + dotSepW + dotSize + 4.0f * dp
-                                + autoTextW + 5.0f * dp + chevronW;
+        float const centerFullW = centerPadX * 2.0f + curTcW + totalTcW + aspectW + dotSepW + 1.5f * dp + dotSize
+                                + 7.0f * dp + autoTextW + 5.0f * dp + chevronW;
         float const centerMediumW =
-            centerPadX * 2.0f + curTcW + totalTcW + aspectW + dotSepW + dotSize + 5.0f * dp + chevronW;
+            centerPadX * 2.0f + curTcW + totalTcW + aspectW + dotSepW + 1.5f * dp + dotSize + 5.0f * dp + chevronW;
         float const centerSlimW = centerPadX * 2.0f + curTcW + totalTcW + 5.0f * dp + chevronW;
 
         float const usableW       = std::max(1.0f, safeRect.w - islandMarginX * 2.0f);
@@ -1555,6 +1555,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 cx += aspectW;
                 drawList->AddText({cx, widgets::textYForCentre(centreY, " · ")}, theme::kTextDim, " · ");
                 cx += dotSepW;
+                cx += 1.5f * dp;
                 ImU32 const dotCol = autoPrevOn ? theme::kSuccess : theme::kTextDim;
                 playback::ui::paintStatusDot(
                     drawList,
@@ -1565,7 +1566,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 );
                 cx += dotSize;
                 if (showAutoText) {
-                    cx += 4.0f * dp;
+                    cx += 7.0f * dp;
                     drawList->AddText(
                         {cx, widgets::textYForCentre(centreY, autoPrevText.c_str())},
                         autoPrevOn ? theme::kSuccess : theme::kTextDim,
@@ -3185,7 +3186,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImGui::End();
     }
 
-    // 10. Layer 7: Non-Modal 42% Multi-Track BottomSheet (Board 06 State C) - upper 58% viewport stays live.
+    // 10. Layer 7: Non-Modal 52% Multi-Track BottomSheet (Board 06 State C) - upper 48% viewport stays live.
     if (mMultiTrackOpen && !solution.timelineRect.empty()) {
         core::ui::RectF const& r = solution.timelineRect;
         editor.mShellOverlayRect = {{r.x, r.y}, {r.right(), r.bottom()}};
@@ -3211,13 +3212,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             1.0f,
             ImDrawFlags_RoundCornersTop
         );
-        drawList->AddLine({origin.x + rounding * 0.5f, origin.y}, {origin.x + r.w - rounding * 0.5f, origin.y}, kSheetTopEdge, 1.0f);
+        drawList->AddLine({origin.x + rounding, origin.y}, {origin.x + r.w - rounding, origin.y}, kSheetTopEdge, 1.0f);
 
         // Top grabber bar with centered white handle pill (drag down to close) + right-aligned [Collapse v] pill.
         float const       grabberMarginX = std::round(12.0f * dp);
-        float const       grabberH       = std::clamp(std::round(30.0f * dp), std::round(28.0f * dp), std::round(36.0f * dp));
+        float const       grabberH       = std::clamp(std::round(22.0f * dp), std::round(20.0f * dp), std::round(26.0f * dp));
         std::string const collapseLabel  = "playback.refactorEditor.compactShell.collapse"_tr();
-        float const       collapseH      = std::max(std::round(22.0f * dp), grabberH - std::round(8.0f * dp));
+        float const       collapseH      = std::max(std::round(18.0f * dp), grabberH - std::round(6.0f * dp));
         float const       collapseW      = measureGlassButtonWidth(collapseLabel.c_str(), std::round(56.0f * dp), true, dp);
         float const       collapseX      = std::max(grabberMarginX, r.w - grabberMarginX - collapseW);
         float const       collapseY      = std::round((grabberH - collapseH) * 0.5f);

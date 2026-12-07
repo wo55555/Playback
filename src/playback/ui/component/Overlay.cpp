@@ -178,6 +178,13 @@ void tooltip(char const* text) {
         return;
     }
 
+    ImVec2 const mousePos = ImGui::GetIO().MousePos;
+    ImVec2 const display  = ImGui::GetIO().DisplaySize;
+    if (!ImGui::IsMousePosValid(&mousePos) || mousePos.x < 0.0f || mousePos.y < 0.0f || mousePos.x > display.x
+        || mousePos.y > display.y) {
+        return;
+    }
+
     auto const&  theme   = c.theme;
     float const  u       = theme.unit();
     float const  padX    = theme.dimens.spaceSm;
@@ -185,10 +192,9 @@ void tooltip(char const* text) {
     ImVec2 const textSz  = ImGui::CalcTextSize(text);
     float const  boxW    = textSz.x + padX * 2.0f;
     float const  boxH    = textSz.y + padY * 2.0f;
-    ImVec2 const display = ImGui::GetIO().DisplaySize;
     float const  margin  = 8.0f * u;
 
-    ImVec2 pos(ImGui::GetIO().MousePos.x + 12.0f * u, ImGui::GetIO().MousePos.y + 16.0f * u);
+    ImVec2 pos(mousePos.x + 12.0f * u, mousePos.y + 16.0f * u);
     if (display.x > boxW + margin * 2.0f) {
         pos.x = std::clamp(pos.x, margin, display.x - boxW - margin);
     }

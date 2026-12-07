@@ -64,7 +64,8 @@ InteractionResult interact(
         bool const focused = ImGui::IsItemFocused();
 
         result.clicked       = pressed;
-        result.hovered       = hovered || ImGui::IsItemHovered();
+        bool const mouseInHit = ImGui::IsMousePosValid() && ImGui::IsMouseHoveringRect(hitBB.Min, hitBB.Max, true);
+        result.hovered        = mouseInHit && (hovered || ImGui::IsItemHovered());
         result.held          = held;
         result.focused       = focused;
         result.doubleClicked = result.hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
