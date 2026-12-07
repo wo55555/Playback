@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Following a player in third-person preview no longer shows the hotbar.
 - The editor playhead now returns to its pre-export position after an export finishes or is cancelled instead of jumping to the out point.
 - Exporting without camera keyframes now matches the preview camera's field of view instead of narrowing to 70 degrees.
+- Report the active export camera mode, followed actor, HUD visibility, and running export state accurately through the compatibility API during video export.
 - Reloading a replay at the current tick after toggling server resource packs now automatically returns past the Play menu and reopens the replay at the saved tick instead of getting stuck on the Play menu.
 - Replays that enter custom add-on dimensions now transition into and render those dimensions instead of failing at the portal.
 

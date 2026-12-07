@@ -1,7 +1,9 @@
 #include "playback/CompatApi.h"
 #include "playback/audio/MemorySoundAttenuation.h"
+#include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataCodec.h"
 #include "playback/integration/ModDataRegistry.h"
+#include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/packet/CustomPacketFilter.h"
 
 #include <cmath>
@@ -11,6 +13,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -504,6 +507,412 @@ void testCustomPacketFilter() {
     CHECK(extractRuntimePacketId(payload) == sampleId);
 }
 
+void testCompatCameraResolution() {
+    using namespace playback::integration;
+
+    // Export FirstPerson render shot (recorder "") even when interactiveFollow == false.
+    {
+        CompatCameraResolveInput input;
+        input.exporting         = true;
+        input.exportRenderShot  = CompatTrackCameraShot{CompatTrackCameraMode::FirstPerson, std::string{""}};
+        input.interactiveFollow = false;
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(res.firstPersonFollow);
+        CHECK(!res.thirdPersonFollow);
+        CHECK(res.followedSubject.has_value());
+        CHECK(*res.followedSubject == "");
+    }
+
+    // Export FirstPerson render shot (specific player UUID) ignores interactiveFollow == false
+    // as well as stale interactive/preview flags.
+    for (bool const staleFlags : {false, true}) {
+        CompatCameraResolveInput input;
+        input.exporting = true;
+        input.exportRenderShot =
+            CompatTrackCameraShot{CompatTrackCameraMode::FirstPerson, std::string{"player-2"}};
+        input.exportTimelineShot =
+            CompatTrackCameraShot{CompatTrackCameraMode::ThirdPerson, std::string{"stale-timeline"}};
+        input.interactiveFollow               = staleFlags;
+        input.interactiveThirdPerson          = staleFlags;
+        input.interactiveSubject              = staleFlags ? "stale-interactive" : "";
+        input.previewPersonShot               = staleFlags;
+        input.previewPersonThirdPerson        = staleFlags;
+        input.previewPersonSubject            = staleFlags ? "stale-preview" : "";
+        input.previewCustomThirdPerson        = staleFlags;
+        input.previewCustomThirdPersonSubject = staleFlags ? "stale-custom" : "";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(res.firstPersonFollow);
+        CHECK(!res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{"player-2"});
+    }
+
+    // Export FirstPerson render shot (recorder "") also ignores stale interactive/preview flags.
+    {
+        CompatCameraResolveInput input;
+        input.exporting                       = true;
+        input.exportRenderShot                = CompatTrackCameraShot{CompatTrackCameraMode::FirstPerson, std::string{""}};
+        input.interactiveFollow               = true;
+        input.interactiveThirdPerson          = true;
+        input.interactiveSubject              = "stale-interactive";
+        input.previewPersonShot               = true;
+        input.previewPersonThirdPerson        = true;
+        input.previewPersonSubject            = "stale-preview";
+        input.previewCustomThirdPerson        = true;
+        input.previewCustomThirdPersonSubject = "stale-custom";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(res.firstPersonFollow);
+        CHECK(!res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{""});
+    }
+
+    // Export ThirdPerson render shot (entity subject).
+    {
+        CompatCameraResolveInput input;
+        input.exporting          = true;
+        input.exportRenderShot   = CompatTrackCameraShot{CompatTrackCameraMode::ThirdPerson, std::string{"entity:99"}};
+        input.interactiveFollow  = true;
+        input.interactiveSubject = "stale-interactive";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(!res.firstPersonFollow);
+        CHECK(res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{"entity:99"});
+    }
+
+    // Export Interpolated / observer fallback render shot ignores stale interactive/preview flags.
+    {
+        CompatCameraResolveInput input;
+        input.exporting                       = true;
+        input.exportRenderShot                = CompatTrackCameraShot{CompatTrackCameraMode::Interpolated, std::nullopt};
+        input.exportTimelineShot              = CompatTrackCameraShot{CompatTrackCameraMode::FirstPerson, std::string{""}};
+        input.interactiveFollow               = true;
+        input.interactiveThirdPerson          = false;
+        input.interactiveSubject              = "stale-interactive";
+        input.previewPersonShot               = true;
+        input.previewPersonThirdPerson        = true;
+        input.previewPersonSubject            = "stale-preview";
+        input.previewCustomThirdPerson        = true;
+        input.previewCustomThirdPersonSubject = "stale-custom";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(!res.firstPersonFollow);
+        CHECK(!res.thirdPersonFollow);
+        CHECK(!res.followedSubject.has_value());
+    }
+
+    // Export between frames (exportRenderShot == nullopt) keeps exportTimelineShot without flickering to Freecam.
+    {
+        CompatCameraResolveInput input;
+        input.exporting          = true;
+        input.exportRenderShot   = std::nullopt;
+        input.exportTimelineShot = CompatTrackCameraShot{CompatTrackCameraMode::FirstPerson, std::string{""}};
+        input.interactiveFollow  = false;
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(res.firstPersonFollow);
+        CHECK(!res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{""});
+    }
+    {
+        CompatCameraResolveInput input;
+        input.exporting          = true;
+        input.exportRenderShot   = std::nullopt;
+        input.exportTimelineShot = CompatTrackCameraShot{CompatTrackCameraMode::ThirdPerson, std::string{"player-4"}};
+        input.interactiveFollow  = true;
+        input.interactiveSubject = "stale-interactive";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(!res.firstPersonFollow);
+        CHECK(res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{"player-4"});
+    }
+
+    // Editor preview shots (not exporting, interactiveFollow == false).
+    {
+        CompatCameraResolveInput input;
+        input.previewPersonShot    = true;
+        input.previewPersonSubject = "";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(res.firstPersonFollow);
+        CHECK(!res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{""});
+    }
+    {
+        CompatCameraResolveInput input;
+        input.previewPersonShot        = true;
+        input.previewPersonThirdPerson = true;
+        input.previewPersonSubject     = "player-2";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(!res.firstPersonFollow);
+        CHECK(res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{"player-2"});
+    }
+    {
+        CompatCameraResolveInput input;
+        input.previewCustomThirdPerson        = true;
+        input.previewCustomThirdPersonSubject = "player-3";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(!res.firstPersonFollow);
+        CHECK(res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{"player-3"});
+    }
+    {
+        CompatCameraResolveInput input;
+        auto const res = resolveCompatCamera(input);
+        CHECK(!res.firstPersonFollow);
+        CHECK(!res.thirdPersonFollow);
+        CHECK(!res.followedSubject.has_value());
+    }
+
+    // Interactive follow, ThirdPerson follow, Freecam, and interactive precedence over preview shots.
+    {
+        CompatCameraResolveInput input;
+        input.interactiveFollow  = true;
+        input.interactiveSubject = "";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(res.firstPersonFollow);
+        CHECK(!res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{""});
+    }
+    {
+        CompatCameraResolveInput input;
+        input.interactiveFollow      = true;
+        input.interactiveThirdPerson = true;
+        input.interactiveSubject     = "entity:7";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(!res.firstPersonFollow);
+        CHECK(res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{"entity:7"});
+    }
+    {
+        CompatCameraResolveInput input;
+        input.interactiveFollow               = true;
+        input.interactiveThirdPerson          = false;
+        input.interactiveSubject              = "player-interactive";
+        input.previewPersonShot               = true;
+        input.previewPersonThirdPerson        = true;
+        input.previewPersonSubject            = "player-preview";
+        input.previewCustomThirdPerson        = true;
+        input.previewCustomThirdPersonSubject = "player-custom";
+
+        auto const res = resolveCompatCamera(input);
+        CHECK(res.firstPersonFollow);
+        CHECK(!res.thirdPersonFollow);
+        CHECK(res.followedSubject == std::optional<std::string>{"player-interactive"});
+    }
+}
+
+void testCameraTimelineEvaluationModeAndSubject() {
+    using playback::keyframe::CameraRenderState;
+    using playback::keyframe::CameraTimelineEvaluator;
+    using playback::keyframe::EntityPoseSampler;
+    using playback::keyframe::SubjectViewSampler;
+    using playback::state::editing::model::CameraEntity;
+    using playback::state::editing::model::CameraKeyframe;
+    using playback::state::editing::model::CameraKeyframeMode;
+    using playback::state::editing::model::Clip;
+    using playback::state::editing::model::EditorStateExt;
+    using playback::visuals::ReplaySampleTime;
+
+    auto makeProject = [](int tick, CameraKeyframe key) {
+        EditorStateExt project;
+        project.totalTicks = 200;
+        CameraEntity cam;
+        cam.id   = "cam_1";
+        cam.name = "Camera 1";
+        Clip clip;
+        clip.id        = "clip_1";
+        clip.inTick    = 0;
+        clip.outTick   = 200;
+        clip.trackTick = 0;
+        cam.clips.push_back(std::move(clip));
+        cam.keysByTick.emplace(tick, std::move(key));
+        project.cameras.push_back(std::move(cam));
+        return project;
+    };
+
+    std::string lastSubjectArg;
+    bool        lastThirdPersonArg = false;
+    int         subjectCalls       = 0;
+    SubjectViewSampler subjectSampler =
+        [&](ReplaySampleTime const&, std::string const& subject, bool thirdPerson) -> std::optional<CameraRenderState> {
+        ++subjectCalls;
+        lastSubjectArg     = subject;
+        lastThirdPersonArg = thirdPerson;
+        return CameraRenderState{1.0f, 65.0f, 2.0f, 15.0f, 5.0f, 0.0f, 70.0f};
+    };
+
+    std::string lastEntityPoseSubject;
+    int         entityPoseCalls = 0;
+    EntityPoseSampler entityPoseSampler =
+        [&](ReplaySampleTime const&, std::string const& subject) -> std::optional<CameraRenderState> {
+        ++entityPoseCalls;
+        lastEntityPoseSubject = subject;
+        return CameraRenderState{10.0f, 70.0f, 20.0f, 0.0f, 0.0f, 0.0f, 70.0f};
+    };
+
+    ReplaySampleTime const t10{10, 1};
+
+    // 1. FirstPerson keyframe with recorder subject ("").
+    {
+        CameraKeyframe key;
+        key.mode    = CameraKeyframeMode::FirstPerson;
+        key.subject = "";
+        CameraTimelineEvaluator evaluator(makeProject(0, key), std::nullopt, false, {}, subjectSampler, entityPoseSampler);
+        auto const eval = evaluator.sample(t10);
+        CHECK(eval.has_value());
+        if (eval) {
+            CHECK(eval->mode == CameraKeyframeMode::FirstPerson);
+            CHECK(eval->subject.has_value());
+            CHECK(*eval->subject == "");
+        }
+        CHECK(subjectCalls == 1);
+        CHECK(lastSubjectArg == "");
+        CHECK(!lastThirdPersonArg);
+    }
+
+    // 2. FirstPerson keyframe with player UUID ("uuid-b").
+    {
+        CameraKeyframe key;
+        key.mode    = CameraKeyframeMode::FirstPerson;
+        key.subject = "uuid-b";
+        CameraTimelineEvaluator evaluator(makeProject(0, key), std::nullopt, false, {}, subjectSampler, entityPoseSampler);
+        auto const eval = evaluator.sample(t10);
+        CHECK(eval.has_value());
+        if (eval) {
+            CHECK(eval->mode == CameraKeyframeMode::FirstPerson);
+            CHECK(eval->subject == std::optional<std::string>{"uuid-b"});
+        }
+        CHECK(subjectCalls == 2);
+        CHECK(lastSubjectArg == "uuid-b");
+        CHECK(!lastThirdPersonArg);
+    }
+
+    // 3. Standard ThirdPerson keyframe (thirdPersonCustom = false, subject = "uuid-c").
+    {
+        CameraKeyframe key;
+        key.mode              = CameraKeyframeMode::ThirdPerson;
+        key.thirdPersonCustom = false;
+        key.subject           = "uuid-c";
+        CameraTimelineEvaluator evaluator(makeProject(0, key), std::nullopt, false, {}, subjectSampler, entityPoseSampler);
+        auto const eval = evaluator.sample(t10);
+        CHECK(eval.has_value());
+        if (eval) {
+            CHECK(eval->mode == CameraKeyframeMode::ThirdPerson);
+            CHECK(eval->subject == std::optional<std::string>{"uuid-c"});
+        }
+        CHECK(subjectCalls == 3);
+        CHECK(lastSubjectArg == "uuid-c");
+        CHECK(lastThirdPersonArg);
+    }
+
+    // 4. Custom ThirdPerson keyframe (thirdPersonCustom = true, subject = "entity:42").
+    {
+        CameraKeyframe key;
+        key.mode                = CameraKeyframeMode::ThirdPerson;
+        key.thirdPersonCustom   = true;
+        key.thirdPersonDistance = 5.0f;
+        key.subject             = "entity:42";
+        CameraTimelineEvaluator evaluator(makeProject(0, key), std::nullopt, false, {}, subjectSampler, entityPoseSampler);
+        auto const eval = evaluator.sample(t10);
+        CHECK(eval.has_value());
+        if (eval) {
+            CHECK(eval->mode == CameraKeyframeMode::ThirdPerson);
+            CHECK(eval->subject == std::optional<std::string>{"entity:42"});
+        }
+        CHECK(entityPoseCalls == 1);
+        CHECK(lastEntityPoseSubject == "entity:42");
+    }
+
+    // 5. Interpolated keyframe returns Interpolated mode and nullopt subject.
+    {
+        CameraKeyframe key;
+        key.mode     = CameraKeyframeMode::Interpolated;
+        key.position = {12.0f, 80.0f, -4.0f};
+        key.subject  = "ignored-stale-subject";
+        CameraTimelineEvaluator evaluator(makeProject(0, key), std::nullopt, false, {}, subjectSampler, entityPoseSampler);
+        auto const eval = evaluator.sample(t10);
+        CHECK(eval.has_value());
+        if (eval) {
+            CHECK(eval->mode == CameraKeyframeMode::Interpolated);
+            CHECK(!eval->subject.has_value());
+        }
+    }
+
+    // 6. Single multi-keyframe timeline transitioning through all five modes/subjects.
+    {
+        EditorStateExt project;
+        project.totalTicks = 200;
+        CameraEntity cam;
+        cam.id   = "cam_1";
+        cam.name = "Camera 1";
+        Clip clip;
+        clip.id        = "clip_1";
+        clip.inTick    = 0;
+        clip.outTick   = 200;
+        clip.trackTick = 0;
+        cam.clips.push_back(std::move(clip));
+
+        CameraKeyframe k0;
+        k0.mode    = CameraKeyframeMode::FirstPerson;
+        k0.subject = "";
+        cam.keysByTick.emplace(0, k0);
+
+        CameraKeyframe k20;
+        k20.mode    = CameraKeyframeMode::FirstPerson;
+        k20.subject = "uuid-b";
+        cam.keysByTick.emplace(20, k20);
+
+        CameraKeyframe k40;
+        k40.mode              = CameraKeyframeMode::ThirdPerson;
+        k40.thirdPersonCustom = false;
+        k40.subject           = "uuid-c";
+        cam.keysByTick.emplace(40, k40);
+
+        CameraKeyframe k60;
+        k60.mode              = CameraKeyframeMode::ThirdPerson;
+        k60.thirdPersonCustom = true;
+        k60.subject           = "entity:42";
+        cam.keysByTick.emplace(60, k60);
+
+        CameraKeyframe k80;
+        k80.mode     = CameraKeyframeMode::Interpolated;
+        k80.position = {3.0f, 90.0f, 4.0f};
+        cam.keysByTick.emplace(80, k80);
+
+        project.cameras.push_back(std::move(cam));
+        CameraTimelineEvaluator evaluator(std::move(project), std::nullopt, false, {}, subjectSampler, entityPoseSampler);
+
+        auto const e10 = evaluator.sample(ReplaySampleTime{10, 1});
+        CHECK(e10.has_value());
+        CHECK(e10 && e10->mode == CameraKeyframeMode::FirstPerson && e10->subject == std::optional<std::string>{""});
+
+        auto const e30 = evaluator.sample(ReplaySampleTime{30, 1});
+        CHECK(e30.has_value());
+        CHECK(e30 && e30->mode == CameraKeyframeMode::FirstPerson && e30->subject == std::optional<std::string>{"uuid-b"});
+
+        auto const e50 = evaluator.sample(ReplaySampleTime{50, 1});
+        CHECK(e50.has_value());
+        CHECK(e50 && e50->mode == CameraKeyframeMode::ThirdPerson && e50->subject == std::optional<std::string>{"uuid-c"});
+
+        auto const e70 = evaluator.sample(ReplaySampleTime{70, 1});
+        CHECK(e70.has_value());
+        CHECK(e70 && e70->mode == CameraKeyframeMode::ThirdPerson && e70->subject == std::optional<std::string>{"entity:42"});
+
+        auto const e90 = evaluator.sample(ReplaySampleTime{90, 1});
+        CHECK(e90.has_value());
+        CHECK(e90 && e90->mode == CameraKeyframeMode::Interpolated && !e90->subject.has_value());
+    }
+}
+
 } // namespace
 
 void runCompatP2Tests() {
@@ -513,6 +922,8 @@ void runCompatP2Tests() {
     testModDataRegistryAndLateJoin();
     testMemorySoundAttenuation();
     testCustomPacketFilter();
+    testCompatCameraResolution();
+    testCameraTimelineEvaluationModeAndSubject();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " CompatP2 test(s) failed\n";
         std::exit(EXIT_FAILURE);
