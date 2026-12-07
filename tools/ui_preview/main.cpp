@@ -8,6 +8,9 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wrl/client.h>
+#ifdef small
+#undef small
+#endif
 
 #include "backends/imgui_impl_dx11.h"
 #include "imgui.h"
@@ -29,6 +32,9 @@
 #include "playback/state/EditorAction.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/ReplayBrowserState.h"
+#include "playback/ui/foundation/Context.h"
+#include "playback/ui/gallery/ComponentGallery.h"
+#include "playback/ui/theme/Theme.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 
 #include <algorithm>
@@ -61,10 +67,12 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 enum class PresetFilter : uint8_t { All, Pc, Android };
-enum class PreviewScreen : uint8_t { ReplayBrowser, ReplayEditor };
+enum class PreviewScreen : uint8_t { ReplayBrowser, ReplayEditor, ComponentGallery };
 
 struct CliOptions {
     bool                  headless{false};
+    bool                  gallery{false};
+    bool                  showHitboxes{false};
     std::filesystem::path outDir{"ui_preview_out"};
     PresetFilter          preset{PresetFilter::All};
     std::string           lang{"zh_CN"};
@@ -91,6 +99,8 @@ void printUsage() {
     std::printf(
         "Usage: ui-preview [options]\n"
         "  --headless                 Run offscreen batch capture and exit\n"
+        "  --gallery                  Render ComponentGallery PNGs into --out and exit\n"
+        "  --show-hitboxes            Enable playback::ui hitbox debug overlay\n"
         "  --out <dir>                Output directory for headless PNGs (default: ui_preview_out)\n"
         "  --preset <all|pc|android>  Scene subset to capture in headless mode (default: all)\n"
         "  --lang <zh_CN|en_US>       Locale code (default: zh_CN)\n"
@@ -108,6 +118,14 @@ bool parseCli(int argc, char** argv, CliOptions& opts) {
         }
         if (arg == "--headless") {
             opts.headless = true;
+            continue;
+        }
+        if (arg == "--gallery") {
+            opts.gallery = true;
+            continue;
+        }
+        if (arg == "--show-hitboxes") {
+            opts.showHitboxes = true;
             continue;
         }
         auto nextValue = [&](std::string_view flag) -> std::optional<std::string_view> {
@@ -639,11 +657,13 @@ void loadPreviewFonts() {
 }
 
 struct StyleTracker {
-    ImGuiStyle baseStyle{};
-    bool       hasBase{false};
-    bool       lastAndroid{false};
-    float      lastDpi{-1.0f};
-    float      lastUiScale{-1.0f};
+    ImGuiStyle                     baseStyle{};
+    bool                           hasBase{false};
+    bool                           lastAndroid{false};
+    float                          lastDpi{-1.0f};
+    float                          lastUiScale{-1.0f};
+    playback::core::ui::DisplayMetrics lastDisplayMetrics{};
+    playback::core::ui::UiMetrics      lastUiMetrics{};
 
     void applyFrameMetrics(int width, int height, float dpiScale, bool isAndroidTouch, float deltaTime) {
         using namespace playback;
@@ -693,6 +713,8 @@ struct StyleTracker {
         dm.preference = editor::ui::currentLayoutPreference();
 
         auto const uiMetrics = core::ui::buildUiMetrics(dm, uiScale);
+        lastDisplayMetrics   = dm;
+        lastUiMetrics        = uiMetrics;
         editor::ui::setCurrentDisplayMetrics(dm);
         editor::ui::setCurrentUiMetrics(uiMetrics);
         editor::ui::metrics::setActiveUiMetrics(uiMetrics);
@@ -1029,6 +1051,7 @@ struct PreviewApp {
     D3D11Context                                   d3d;
     StyleTracker                                   styleTracker;
     MockDataBundle                                 mock;
+    playback::ui::gallery::GalleryState            galleryState;
     std::vector<ComPtr<ID3D11ShaderResourceView>>  ownedTextures;
     ID3D11ShaderResourceView*                      viewportSrv{nullptr};
     playback::screen::select_replay::SelectReplayScreen::SubmitAction browserSubmit;
@@ -1355,6 +1378,70 @@ struct PreviewApp {
 
         return true;
     }
+
+    void runGalleryFrame(int width, int height, float dpiScale, bool isAndroidTouch, float dt = 1.0f / 60.0f) {
+        if (d3d.headless) {
+            d3d.ensureOffscreenTarget(width, height);
+        }
+        styleTracker.applyFrameMetrics(width, height, dpiScale, isAndroidTouch, dt);
+        ImGui_ImplDX11_NewFrame();
+        ImGui::NewFrame();
+
+        {
+            playback::ui::FrameScope uiFrame(styleTracker.lastDisplayMetrics, styleTracker.lastUiMetrics);
+            playback::ui::applyTheme(playback::ui::ctx().theme);
+            playback::ui::gallery::drawComponentGallery(galleryState);
+        }
+
+        ImGui::Render();
+        d3d.renderImGuiDrawData(ImGui::GetDrawData());
+    }
+
+    bool captureGalleryScene(
+        std::filesystem::path const& outDir,
+        char const*                  filename,
+        int                          width,
+        int                          height,
+        float                        dpiScale,
+        bool                         isAndroidTouch,
+        bool                         showHitboxes,
+        int                          warmupCount = 4
+    ) {
+        bool const prevHitboxes = playback::ui::debugShowHitboxes();
+        playback::ui::setDebugShowHitboxes(showHitboxes);
+        for (int i = 0; i < warmupCount; ++i) {
+            runGalleryFrame(width, height, dpiScale, isAndroidTouch);
+        }
+        auto const outPath = outDir / filename;
+        bool const ok      = d3d.saveActiveTargetToPng(outPath);
+        playback::ui::setDebugShowHitboxes(prevHitboxes);
+        if (!ok) {
+            std::fprintf(stderr, "Failed to write %s\n", outPath.string().c_str());
+            return false;
+        }
+        std::printf("Captured %s (%dx%d)\n", outPath.string().c_str(), width, height);
+        return true;
+    }
+
+    bool runGallerySuite(CliOptions const& opts) {
+        std::error_code ec;
+        std::filesystem::create_directories(opts.outDir, ec);
+        if (ec) {
+            std::fprintf(stderr, "Failed to create output directory: %s\n", opts.outDir.string().c_str());
+            return false;
+        }
+
+        if (!captureGalleryScene(opts.outDir, "gallery_desktop_1600x900.png", 1600, 900, 1.0f, false, opts.showHitboxes)) {
+            return false;
+        }
+        if (!captureGalleryScene(opts.outDir, "gallery_touch_1280x720.png", 1280, 720, 2.0f, true, opts.showHitboxes)) {
+            return false;
+        }
+        if (!captureGalleryScene(opts.outDir, "gallery_touch_hitboxes_1280x720.png", 1280, 720, 2.0f, true, true)) {
+            return false;
+        }
+        return true;
+    }
 };
 
 // --- Interactive Win32 window state & message mapping ---
@@ -1538,6 +1625,10 @@ void drawFloatingSwitcher(InteractiveState& st, HWND hwnd, CliOptions const& opt
         if (ImGui::RadioButton("ReplayEditor", st.screen == PreviewScreen::ReplayEditor)) {
             st.screen = PreviewScreen::ReplayEditor;
         }
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Gallery", st.screen == PreviewScreen::ComponentGallery)) {
+            st.screen = PreviewScreen::ComponentGallery;
+        }
 
         ImGui::Separator();
         if (ImGui::BeginCombo("Preset", kInteractivePresets[static_cast<size_t>(st.presetIndex)].label)) {
@@ -1555,6 +1646,11 @@ void drawFloatingSwitcher(InteractiveState& st, HWND hwnd, CliOptions const& opt
 
         if (ImGui::Checkbox("zh_CN", &st.langZh)) {
             playback::i18n::setActiveLocale(st.langZh ? "zh_CN" : "en_US");
+        }
+        ImGui::SameLine();
+        bool showHitboxes = playback::ui::debugShowHitboxes();
+        if (ImGui::Checkbox("Hitboxes", &showHitboxes)) {
+            playback::ui::setDebugShowHitboxes(showHitboxes);
         }
         ImGui::SameLine();
         if (ImGui::Button("Capture PNG")) {
@@ -1652,8 +1748,12 @@ int runInteractiveMode(PreviewApp& app, CliOptions const& opts) {
 
         if (state.screen == PreviewScreen::ReplayBrowser) {
             playback::screen::select_replay::SelectReplayScreen::getInstance().draw(app.mock.browserState, app.browserSubmit);
-        } else {
+        } else if (state.screen == PreviewScreen::ReplayEditor) {
             playback::editor::ui::ReplayEditor::getInstance().draw(app.mock.editorState, app.editorSubmit);
+        } else {
+            playback::ui::FrameScope uiFrame(app.styleTracker.lastDisplayMetrics, app.styleTracker.lastUiMetrics);
+            playback::ui::applyTheme(playback::ui::ctx().theme);
+            playback::ui::gallery::drawComponentGallery(app.galleryState);
         }
 
         bool const doCapture = state.captureRequested;
@@ -1729,8 +1829,28 @@ int main(int argc, char** argv) {
     app.mock = buildMockData();
     app.setupMockCallbacks();
 
+    if (opts.showHitboxes) {
+        playback::ui::setDebugShowHitboxes(true);
+    }
+
     int exitCode = 0;
-    if (opts.headless) {
+    if (opts.gallery) {
+        auto const startTime = std::chrono::steady_clock::now();
+        if (!app.d3d.initHeadless()) {
+            std::fprintf(stderr, "Failed to initialize D3D11 headless device\n");
+            exitCode = 1;
+        } else {
+            ImGui_ImplDX11_Init(app.d3d.device.Get(), app.d3d.context.Get());
+            loadPreviewFonts();
+            if (!app.runGallerySuite(opts)) {
+                exitCode = 1;
+            }
+            ImGui_ImplDX11_Shutdown();
+        }
+        auto const elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count();
+        std::printf("Gallery capture finished in %lld ms (exit=%d)\n", static_cast<long long>(elapsedMs), exitCode);
+    } else if (opts.headless) {
         auto const startTime = std::chrono::steady_clock::now();
         if (!app.d3d.initHeadless()) {
             std::fprintf(stderr, "Failed to initialize D3D11 headless device\n");

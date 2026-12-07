@@ -395,12 +395,40 @@ target("playback_core")
         add_core_header_deps(target, project)
     end)
 
+local playback_ui_files = {
+    "src/playback/ui/component/Button.cpp",
+    "src/playback/ui/component/ListItem.cpp",
+    "src/playback/ui/component/Overlay.cpp",
+    "src/playback/ui/component/SearchBar.cpp",
+    "src/playback/ui/component/Selection.cpp",
+    "src/playback/ui/component/Surface.cpp",
+    "src/playback/ui/foundation/Context.cpp",
+    "src/playback/ui/foundation/Interaction.cpp",
+    "src/playback/ui/foundation/Painter.cpp",
+    "src/playback/ui/theme/Theme.cpp",
+}
+
+target("playback_ui")
+    set_kind("static")
+    apply_common_target_flags()
+    add_deps("playback_core")
+    add_packages("imgui", {public = true})
+    add_includedirs("include", "src", {public = true})
+    add_files(table.unpack(playback_ui_files))
+    on_load(function (target)
+        import("core.base.json")
+        import("core.project.config")
+        local _, active_target = resolve_active_target(io, os, path, json, config)
+        apply_matrix_defines(target, active_target)
+    end)
+
 target("playback")
     add_rules("@levibuildscript/linkrule")
     add_rules("@levibuildscript/modpacker", {
         modVersion = get_config("_pb_mod_version") or ""
     })
     add_deps("playback_core")
+    add_deps("playback_ui")
     apply_common_target_flags()
     add_packages("levilamina")
     add_packages("stduuid")
@@ -422,6 +450,8 @@ target("playback")
     add_headerfiles("include/**.h", "src/**.h")
     add_files("src/**.cpp")
     remove_files(table.unpack(playback_core_files))
+    remove_files(table.unpack(playback_ui_files))
+    remove_files("src/playback/ui/gallery/**.cpp")
     if pb_os == "android" then
         remove_files("src/playback/platform/windows/**.cpp")
         -- Windows-only D3D/Win32 hook and desktop FFmpeg/media TUs; replaced by
@@ -586,10 +616,12 @@ target("ui-preview")
     set_rundir("$(projectdir)")
     apply_common_target_flags()
     add_deps("playback_core")
+    add_deps("playback_ui")
     add_packages("imgui", "stb")
     add_includedirs("include", "src")
     add_syslinks("d3d11", "dxgi", "user32", "gdi32")
     add_files(
+        "src/playback/ui/gallery/ComponentGallery.cpp",
         "src/playback/editor/ui/**.cpp",
         "src/playback/screen/select_replay/SelectReplayScreen.cpp",
         "src/playback/editor/graphics/ReplayUILayout.cpp",

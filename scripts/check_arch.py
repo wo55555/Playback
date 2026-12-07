@@ -74,15 +74,15 @@ def strip_cmake_comments(text: str) -> str:
     return pattern.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", text)
 
 
-def parse_cmake_core_sources() -> tuple[list[str], list[str]]:
+def parse_cmake_source_list(var_name: str, tag: str) -> tuple[list[str], list[str]]:
     cmake_path = ROOT / "android" / "CMakeLists.txt"
     if not cmake_path.is_file():
-        return [], ["[android-cmake-sync] android/CMakeLists.txt is missing"]
+        return [], [f"[{tag}] android/CMakeLists.txt is missing"]
 
     cleaned = strip_cmake_comments(cmake_path.read_text(encoding="utf-8"))
-    match = re.search(r'\bset\s*\(\s*PLAYBACK_CORE_SOURCES\b(.*?)\)', cleaned, re.DOTALL)
+    match = re.search(rf'\bset\s*\(\s*{re.escape(var_name)}\b(.*?)\)', cleaned, re.DOTALL)
     if not match:
-        return [], ["[android-cmake-sync] could not find PLAYBACK_CORE_SOURCES block in android/CMakeLists.txt"]
+        return [], [f"[{tag}] could not find {var_name} block in android/CMakeLists.txt"]
 
     files: list[str] = []
     for quoted, bare in re.findall(r'"([^"]+)"|(\S+)', match.group(1)):
@@ -315,6 +315,27 @@ def check_host_port_discipline() -> list[str]:
                 errors.append(
                     f"[host-port] {rel}:{lineno}: direct getSelf().getLogger() is restricted; use playback::ports::log*"
                 )
+    return errors
+
+
+FORBIDDEN_PLAYBACK_UI_INCLUDES = re.compile(
+    r'^\s*#\s*include\s*[<"](playback/state/|playback/replay/|playback/record/|playback/editor/|mc/|ll/|Windows\.h|windows\.h|d3d|dxgi|wrl/|jni\.h)',
+    re.IGNORECASE,
+)
+
+
+def check_playback_ui_purity() -> list[str]:
+    errors: list[str] = []
+    ui_dir = ROOT / "src" / "playback" / "ui"
+    if not ui_dir.exists():
+        return errors
+    for file_path in sorted(ui_dir.rglob("*")):
+        if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            continue
+        rel = file_path.relative_to(ROOT).as_posix()
+        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
+            if FORBIDDEN_PLAYBACK_UI_INCLUDES.search(line):
+                errors.append(f"[playback-ui-purity] {rel}:{lineno}: forbidden include: {line.strip()}")
     return errors
 
 
@@ -617,32 +638,38 @@ def check_no_raw_signatures() -> list[str]:
     return errors
 
 
-def check_android_cmake_sync() -> list[str]:
+def _check_xmake_cmake_list_sync(lua_var: str, cmake_var: str) -> list[str]:
     errors: list[str] = []
-
-    xmake_core, xmake_errs = parse_lua_file_list("playback_core_files", "android-cmake-sync")
-    cmake_core, cmake_errs = parse_cmake_core_sources()
+    xmake_files, xmake_errs = parse_lua_file_list(lua_var, "android-cmake-sync")
+    cmake_files, cmake_errs = parse_cmake_source_list(cmake_var, "android-cmake-sync")
     errors.extend(xmake_errs)
     errors.extend(cmake_errs)
 
     if not xmake_errs and not cmake_errs:
-        if len(xmake_core) != len(set(xmake_core)):
-            errors.append("[android-cmake-sync] duplicate entries in xmake.lua playback_core_files")
-        if len(cmake_core) != len(set(cmake_core)):
-            errors.append("[android-cmake-sync] duplicate entries in android/CMakeLists.txt PLAYBACK_CORE_SOURCES")
+        if len(xmake_files) != len(set(xmake_files)):
+            errors.append(f"[android-cmake-sync] duplicate entries in xmake.lua {lua_var}")
+        if len(cmake_files) != len(set(cmake_files)):
+            errors.append(f"[android-cmake-sync] duplicate entries in android/CMakeLists.txt {cmake_var}")
 
-        xmake_set = set(xmake_core)
-        cmake_set = set(cmake_core)
+        xmake_set = set(xmake_files)
+        cmake_set = set(cmake_files)
         for missing in sorted(xmake_set - cmake_set):
             errors.append(
-                f"[android-cmake-sync] xmake.lua playback_core_files entry missing from "
-                f"android/CMakeLists.txt PLAYBACK_CORE_SOURCES: '{missing}'"
+                f"[android-cmake-sync] xmake.lua {lua_var} entry missing from "
+                f"android/CMakeLists.txt {cmake_var}: '{missing}'"
             )
         for extra in sorted(cmake_set - xmake_set):
             errors.append(
-                f"[android-cmake-sync] android/CMakeLists.txt PLAYBACK_CORE_SOURCES entry missing from "
-                f"xmake.lua playback_core_files: '{extra}'"
+                f"[android-cmake-sync] android/CMakeLists.txt {cmake_var} entry missing from "
+                f"xmake.lua {lua_var}: '{extra}'"
             )
+    return errors
+
+
+def check_android_cmake_sync() -> list[str]:
+    errors: list[str] = []
+    errors.extend(_check_xmake_cmake_list_sync("playback_core_files", "PLAYBACK_CORE_SOURCES"))
+    errors.extend(_check_xmake_cmake_list_sync("playback_ui_files", "PLAYBACK_UI_SOURCES"))
 
     manifest_path = ROOT / "android" / "manifest.json"
     matrix_path = ROOT / "targets" / "matrix.json"
@@ -672,6 +699,7 @@ def check_no_platform_macros_in_shared() -> list[str]:
         "src/playback/profiles",
         "src/playback/state",
         "src/playback/keyframe",
+        "src/playback/ui",
     )
     for rel_dir in shared_dirs:
         base = ROOT / rel_dir
@@ -700,6 +728,7 @@ def main() -> int:
     errors.extend(check_compat_api_header())
     errors.extend(check_host_port_discipline())
     errors.extend(check_game_service_discipline())
+    errors.extend(check_playback_ui_purity())
     errors.extend(check_ui_shell_purity())
     errors.extend(check_editor_d3d_isolation())
     errors.extend(check_state_ui_isolation())

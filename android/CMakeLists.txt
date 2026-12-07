@@ -299,6 +299,26 @@ target_compile_options(playback_core PRIVATE
     -fvisibility-inlines-hidden
 )
 
+set(PLAYBACK_UI_SOURCES
+    "${PLAYBACK_ROOT}/src/playback/ui/component/Button.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ui/component/ListItem.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ui/component/Overlay.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ui/component/SearchBar.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ui/component/Selection.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ui/component/Surface.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ui/foundation/Context.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ui/foundation/Interaction.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ui/foundation/Painter.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ui/theme/Theme.cpp"
+)
+
+add_library(playback_ui STATIC ${PLAYBACK_UI_SOURCES})
+set_target_properties(playback_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(playback_ui PUBLIC "${PLAYBACK_ROOT}/include" "${PLAYBACK_ROOT}/src")
+target_compile_definitions(playback_ui PUBLIC ${PLAYBACK_ANDROID_COMMON_DEFINES})
+target_link_libraries(playback_ui PUBLIC playback_core imgui)
+target_compile_options(playback_ui PRIVATE -Wall -Wextra -Wno-unused-parameter -fvisibility=hidden -fvisibility-inlines-hidden)
+
 # Android shared native mod: libplayback_android.so
 file(GLOB_RECURSE PLAYBACK_EDITOR_UI_SOURCES CONFIGURE_DEPENDS
     "${PLAYBACK_ROOT}/src/playback/editor/ui/*.cpp"
@@ -340,6 +360,7 @@ target_compile_definitions(playback_android PRIVATE ${PLAYBACK_ANDROID_COMMON_DE
 target_link_libraries(playback_android
     PRIVATE
     playback_core
+    playback_ui
     imgui
     preloader
     nlohmann_json::nlohmann_json
