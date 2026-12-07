@@ -279,6 +279,33 @@ void addBar(ImDrawList* drawList, ImVec2 const& c, float left, float right, floa
 
 } // namespace
 
+ImU32 drawRailButtonChrome(
+    ImDrawList*   drawList,
+    ImVec2 const& minPos,
+    float         size,
+    bool          active,
+    bool          hovered,
+    bool          held,
+    bool          enabled
+) {
+    float const  scale    = metrics::scale();
+    float const  rounding = std::min(theme::kButtonRounding * scale, size * 0.28f);
+    ImVec2 const maxPos{minPos.x + size, minPos.y + size};
+    if (active) {
+        ImU32 const fill   = !enabled ? theme::withAlpha(theme::kAccent, 0x1c)
+                                      : theme::withAlpha(theme::kAccent, held ? 0x52 : (hovered ? 0x42 : 0x32));
+        ImU32 const border = !enabled ? theme::withAlpha(theme::kAccent, 0x38)
+                                      : theme::withAlpha(theme::kAccentHover, held ? 0xb8 : (hovered ? 0x9e : 0x80));
+        drawList->AddRectFilled(minPos, maxPos, fill, rounding);
+        drawList->AddRect(minPos, maxPos, border, rounding, 0, 1.0f);
+    } else if (enabled && (hovered || held)) {
+        drawList->AddRectFilled(minPos, maxPos, IM_COL32(0xff, 0xff, 0xff, held ? 0x1e : 0x12), rounding);
+    }
+    if (!enabled) return theme::kTextDim;
+    if (active) return theme::kIconHighlight;
+    return (hovered || held) ? theme::kIconActive : theme::kIconInactive;
+}
+
 float textOffsetInBox(float boxHeight) {
     float const fontSize = ImGui::GetFontSize();
     if (ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(fontSize)) {

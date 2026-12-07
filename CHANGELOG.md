@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Regrouped the preview toolbar controls and added a three-part editor status bar with a save status indicator and tooltip in the top bar.
 - Redesigned the timeline toolbar with playback controls centered beneath the preview, trimmed duplicate toolbar buttons, and added disabled-control tooltips explaining why actions are unavailable.
 - The `26.60` build now requires LeviLamina `>=26.60.12 <26.61.0` after switching item-descriptor conversion to the exported SDK symbol.
+- Restored the centered solid floating panel style over a translucent backdrop scrim for the Replay Browser so the live game title screen remains visible around the replay list.
+- Unified the active button highlight across the timeline tool strip and inspector icon rails with a symmetric centered style, anchored the timeline tool strip to the top without the redundant shortcut badge, and increased scene tab height and padding.
 
 ### Fixed
 
@@ -48,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - First-person video exports no longer fail camera verification or stall frames when third-party mods tilt the first-person view with recoil, shake, or camera-bone animations.
 - Reloading a replay at the current tick after toggling server resource packs now automatically returns past the Play menu and reopens the replay at the saved tick instead of getting stuck on the Play menu.
 - Replays that enter custom add-on dimensions now transition into and render those dimensions instead of failing at the portal.
+- Auto UI scale now defaults to Huge (175%) on displays 1300px tall or larger (1440p, 1600p, and 4K) so high-resolution screens open at a comfortable default size.
 
 ## [0.4.3-mc26.20] - 2026-12-04
 

@@ -44,6 +44,18 @@ bool iconButton(char const* id, char const* icon, char const* tooltip, bool enab
 // Icon button that stays lit while `active`, for view toggles in toolbars.
 bool iconToggle(char const* id, char const* icon, char const* tooltip, bool active, bool enabled = true);
 
+// Paints unified symmetric rail-button chrome (used by both the timeline tool strip and inspector icon rails)
+// and returns the foreground icon color.
+[[nodiscard]] ImU32 drawRailButtonChrome(
+    ImDrawList*   drawList,
+    ImVec2 const& minPos,
+    float         size,
+    bool          active,
+    bool          hovered,
+    bool          held,
+    bool          enabled = true
+);
+
 // Icon glyphs are drawn larger than body text so they read as buttons rather than characters.
 [[nodiscard]] float iconGlyphSize();
 

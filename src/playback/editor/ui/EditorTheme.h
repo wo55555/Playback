@@ -200,7 +200,7 @@ void                                     setActiveUiMetrics(core::ui::UiMetrics 
 // Above body-text size so icons read as controls; Lucide fills its em box, so the margin stays small.
 [[nodiscard]] inline float iconGlyph() { return font() * 1.12f; }
 [[nodiscard]] inline float toolbarRow() { return iconButton() + 4.0f * scale(); }
-[[nodiscard]] inline float sceneTabRow() { return std::max(22.0f, std::round(font() * 1.28f)); }
+[[nodiscard]] inline float sceneTabRow() { return std::max(28.0f, std::round(font() + 10.0f * scale())); }
 [[nodiscard]] inline float ruler() { return std::max(22.0f, std::round(font() * 1.32f)); }
 [[nodiscard]] inline float statusBar() { return font() + 4.0f * scale(); }
 [[nodiscard]] inline float cameraRow() {

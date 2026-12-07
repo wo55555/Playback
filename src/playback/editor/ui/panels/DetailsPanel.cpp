@@ -421,17 +421,13 @@ void DetailsPanel::drawRail(float width, float height) {
         Entry{InspectorPage::Settings,  ICON_SETTINGS,   "playback.refactorEditor.inspector.settings"_tr(),  true},
     };
 
-    float const button   = metrics::iconButton();
-    float const gap      = 4.0f * scale;
-    float const rounding = theme::kButtonRounding * scale;
-    float const barW     = std::max(2.0f, 2.5f * scale);
-    float const insetY   = 5.0f * scale;
-    float const btnX     = std::round(origin.x + (width - button) * 0.5f);
-    float       y        = origin.y + 6.0f * scale;
+    float const button = metrics::iconButton();
+    float const gap    = std::round(4.0f * scale);
+    float const btnX   = std::round(origin.x + (width - button) * 0.5f);
+    float       y      = origin.y + std::round(6.0f * scale);
     for (auto const& entry : entries) {
         bool const   active = mPage == entry.page;
         ImVec2 const btnMin{btnX, y};
-        ImVec2 const btnMax{btnX + button, y + button};
         ImGui::SetCursorScreenPos(btnMin);
         ImGui::PushID(static_cast<int>(entry.page));
         ImGui::BeginDisabled(!entry.enabled);
@@ -443,22 +439,8 @@ void DetailsPanel::drawRail(float width, float height) {
         ImGui::PopID();
         if (clicked && entry.enabled) mPage = entry.page;
 
-        if (active) {
-            ImU32 const fill = theme::withAlpha(theme::kAccent, held ? 0x36 : (hovered ? 0x2c : 0x22));
-            drawList->AddRectFilled(btnMin, btnMax, fill, rounding);
-            drawList->AddRectFilled(
-                {origin.x + 1.0f, y + insetY},
-                {origin.x + 1.0f + barW, y + button - insetY},
-                theme::kAccent,
-                barW * 0.5f
-            );
-        } else if (entry.enabled && (hovered || held)) {
-            drawList->AddRectFilled(btnMin, btnMax, IM_COL32(0xff, 0xff, 0xff, held ? 0x1e : 0x12), rounding);
-        }
-
         ImU32 const iconCol =
-            active ? ((hovered || held) ? theme::kText : theme::kAccentHover)
-                   : (!entry.enabled ? theme::kTextDim : ((hovered || held) ? theme::kText : theme::kTextDim));
+            widgets::drawRailButtonChrome(drawList, btnMin, button, active, hovered, held, entry.enabled);
         widgets::drawIconAtCentre(drawList, entry.icon, {btnX + button * 0.5f, y + button * 0.5f}, iconCol);
         y += button + gap;
     }

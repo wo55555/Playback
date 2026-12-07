@@ -107,6 +107,74 @@ constexpr ImU32 kDotBroken            = IM_COL32(0xef, 0x44, 0x44, 0xff);
     return (std::isfinite(uiMetrics.scale) && uiMetrics.scale > 0.25f) ? uiMetrics.scale : 1.0f;
 }
 
+[[nodiscard]] core::ui::RectF
+applyFloatingPanelLayout(core::ui::ListLayoutSolution& solution, core::ui::UiMetrics const& uiMetrics) {
+    if (solution.fullBleed || solution.safeRect.empty()) {
+        return solution.safeRect;
+    }
+
+    float const scale     = uiScaleFor(uiMetrics);
+    float const minMargin = std::round(24.0f * scale);
+    float const maxPanelW = std::min(solution.safeRect.w * 0.86f, solution.safeRect.w - minMargin * 2.0f);
+    float const panelW    = std::max(std::min(solution.safeRect.w, 320.0f), maxPanelW);
+    float const panelH    = std::max(
+        std::min(solution.safeRect.h, 240.0f),
+        std::min(solution.safeRect.h * 0.90f, solution.safeRect.h - minMargin * 2.0f)
+    );
+    core::ui::RectF const panelRect{
+        std::round(solution.safeRect.x + (solution.safeRect.w - panelW) * 0.5f),
+        std::round(solution.safeRect.y + (solution.safeRect.h - panelH) * 0.5f),
+        std::round(panelW),
+        std::round(panelH),
+    };
+
+    float const topBarH = std::min(solution.topBarRect.h, panelRect.h);
+    solution.topBarRect = {panelRect.x, panelRect.y, panelRect.w, topBarH};
+    solution.gridRect   = {
+        panelRect.x,
+        solution.topBarRect.bottom(),
+        panelRect.w,
+        std::max(0.0f, panelRect.bottom() - solution.topBarRect.bottom()),
+    };
+
+    if (solution.layoutClass == core::ui::LayoutClass::Medium) {
+        solution.gridColumns = 2;
+    } else {
+        int const rawCols    = static_cast<int>(std::floor(panelRect.w / (290.0f * scale)));
+        int const maxCols    = (solution.layoutClass == core::ui::LayoutClass::Expanded) ? 3 : 4;
+        solution.gridColumns = std::clamp(rawCols, 2, maxCols);
+    }
+
+    if (solution.detailPresentation == core::ui::SurfacePresentation::ModalDialog && !solution.detailRect.empty()) {
+        float const maxModalW = std::max(280.0f, panelRect.w - std::round(32.0f * scale));
+        float const maxModalH = std::max(240.0f, panelRect.h - std::round(32.0f * scale));
+        float const modalW    = std::min(solution.detailRect.w, maxModalW);
+        float const modalH    = std::min(solution.detailRect.h, maxModalH);
+        solution.detailRect   = {
+            std::round(panelRect.x + (panelRect.w - modalW) * 0.5f),
+            std::round(panelRect.y + (panelRect.h - modalH) * 0.5f),
+            std::round(modalW),
+            std::round(modalH),
+        };
+    } else if ((solution.detailPresentation == core::ui::SurfacePresentation::DockedPane
+                || solution.detailPresentation == core::ui::SurfacePresentation::SideSheet)
+               && !solution.detailRect.empty()) {
+        float const detailW = std::min(solution.detailRect.w, std::max(220.0f, panelRect.w * 0.45f));
+        solution.detailRect = {
+            std::round(panelRect.right() - detailW),
+            solution.gridRect.y,
+            std::round(detailW),
+            solution.gridRect.h,
+        };
+        if (solution.detailPresentation == core::ui::SurfacePresentation::DockedPane) {
+            solution.gridRect.w = std::max(0.0f, solution.detailRect.x - solution.gridRect.x);
+        }
+    }
+
+    solution.safeRect = panelRect;
+    return panelRect;
+}
+
 [[nodiscard]] float textOpticalOffsetY() noexcept { return -std::round(ImGui::GetFontSize() * 0.05f); }
 
 [[nodiscard]] std::string friendlyReplaysLocationLabel() {
@@ -983,6 +1051,7 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     };
     auto solution    = solveCurrentLayout();
     mLastLayoutClass = solution.layoutClass;
+    auto panelRect   = applyFloatingPanelLayout(solution, uiMetrics);
 
     ImGui::SetNextWindowPos({0.0f, 0.0f});
     ImGui::SetNextWindowSize(io.DisplaySize);
@@ -997,9 +1066,6 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     );
     ImGui::PopStyleVar(2);
     ImGui::SetWindowFontScale(kFontScaleBody);
-
-    // Full-bleed dark obsidian backdrop across the display while interactive chrome stays inside safeRect.
-    ImGui::GetWindowDrawList()->AddRectFilled({0.0f, 0.0f}, io.DisplaySize, theme::kSurfaceCanvas);
 
     bool const detailWasOpen = mDetailDrawerOpen;
     handleKeyboardShortcuts(solution, uiMetrics);
@@ -1020,7 +1086,63 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
 
     if (mSelectedIds.size() != 1) mDetailDrawerOpen = false;
     if (mDetailDrawerOpen != detailWasOpen) {
-        solution = solveCurrentLayout();
+        solution  = solveCurrentLayout();
+        panelRect = applyFloatingPanelLayout(solution, uiMetrics);
+    }
+
+    ImDrawList* const rootDraw = ImGui::GetWindowDrawList();
+    if (solution.fullBleed) {
+        rootDraw->AddRectFilled({0.0f, 0.0f}, io.DisplaySize, theme::kSurfaceCanvas);
+        if (!solution.topBarRect.empty()) {
+            rootDraw->AddRectFilled(
+                {solution.topBarRect.x, solution.topBarRect.y},
+                {solution.topBarRect.right(), solution.topBarRect.bottom()},
+                theme::kSurfaceBase
+            );
+        }
+    } else {
+        float const scale   = uiScaleFor(uiMetrics);
+        float const panelR  = std::round(12.0f * scale);
+        float const footerH = std::min(std::round(32.0f * scale), solution.gridRect.h);
+
+        // Light translucent scrim so the live game panorama stays clearly visible around the panel.
+        rootDraw->AddRectFilled({0.0f, 0.0f}, io.DisplaySize, IM_COL32(0x06, 0x08, 0x0c, 0x58));
+
+        // Soft drop shadow behind the floating glass panel.
+        rootDraw->AddRectFilled(
+            {panelRect.x, panelRect.y + 6.0f * scale},
+            {panelRect.right(), panelRect.bottom() + 10.0f * scale},
+            IM_COL32(0x00, 0x00, 0x00, 0x66),
+            panelR + 2.0f * scale
+        );
+
+        // Solid dark obsidian floating panel fill.
+        rootDraw->AddRectFilled(
+            {panelRect.x, panelRect.y},
+            {panelRect.right(), panelRect.bottom()},
+            theme::kSurfaceCanvas,
+            panelR
+        );
+
+        // Top-bar and footer tints painted with outer corner rounding only so child regions never bleed square corners.
+        if (!solution.topBarRect.empty()) {
+            rootDraw->AddRectFilled(
+                {panelRect.x, panelRect.y},
+                {panelRect.right(), solution.topBarRect.bottom()},
+                theme::kSurfaceBase,
+                panelR,
+                ImDrawFlags_RoundCornersTop
+            );
+        }
+        if (footerH > 0.0f) {
+            rootDraw->AddRectFilled(
+                {panelRect.x, panelRect.bottom() - footerH},
+                {panelRect.right(), panelRect.bottom()},
+                theme::kSurfaceBase,
+                panelR,
+                ImDrawFlags_RoundCornersBottom
+            );
+        }
     }
 
     bool const overlayActive = solution.detailPresentation != core::ui::SurfacePresentation::Hidden;
@@ -1036,6 +1158,25 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
 
     drawTopBar(solution, dm, uiMetrics, overlayActive);
     drawContentArea(solution, dm, uiMetrics, overlayActive);
+    if (!solution.fullBleed) {
+        float const scale  = uiScaleFor(uiMetrics);
+        float const panelR = std::round(12.0f * scale);
+        rootDraw->AddRect(
+            {panelRect.x, panelRect.y},
+            {panelRect.right(), panelRect.bottom()},
+            IM_COL32(0xff, 0xff, 0xff, 0x26),
+            panelR,
+            0,
+            1.0f
+        );
+        drawTopHighlight(
+            rootDraw,
+            {panelRect.x, panelRect.y},
+            {panelRect.right(), panelRect.bottom()},
+            panelR,
+            theme::kTopHighlight
+        );
+    }
     if (mSelectedIds.size() > 1 && !overlayActive) {
         drawMultiSelectBar(solution, dm, uiMetrics);
     }
@@ -1084,7 +1225,7 @@ void SelectReplayScreen::drawTopBar(
     float const ctrlY    = std::floor((barH - controlH) * 0.5f);
 
     ImGui::SetCursorPos({solution.topBarRect.x, solution.topBarRect.y});
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::kSurfaceBase);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGuiWindowFlags barFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
     if (overlayActive) barFlags |= ImGuiWindowFlags_NoInputs;
@@ -1580,7 +1721,7 @@ void SelectReplayScreen::drawContentArea(
     float const bodyH      = std::max(0.0f, solution.gridRect.h - footerH);
 
     ImGui::SetCursorPos({solution.gridRect.x, solution.gridRect.y});
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::kSurfaceCanvas);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGuiWindowFlags bodyFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
     if (overlayActive) bodyFlags |= ImGuiWindowFlags_NoInputs;
@@ -1669,7 +1810,7 @@ void SelectReplayScreen::drawContentArea(
     // Clean minimal desktop footer: hoverable path on left, muted stats on right.
     if (showFooter && footerH > 0.0f) {
         ImGui::SetCursorPos({0.0f, bodyH});
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::kSurfaceBase);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
         ImGuiWindowFlags footerFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
         if (overlayActive) footerFlags |= ImGuiWindowFlags_NoInputs;

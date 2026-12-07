@@ -301,23 +301,20 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
             };
 
             float const btnSize = std::min(std::max(metrics::iconButton(), 32.0f * scale), railW - 6.0f * scale);
-            float const gap     = 6.0f * scale;
-            float const barW    = std::max(2.0f, 2.5f * scale);
-            float const insetY  = 4.0f * scale;
-            float       y       = railOrigin.y + 8.0f * scale;
+            float const gap     = std::round(4.0f * scale);
+            float       y       = railOrigin.y + std::round(6.0f * scale);
 
             for (auto const& entry : entries) {
                 bool const   active = editor.mInspectorDrawerOpen && editor.mDetailsPanel.activePage() == entry.page;
-                ImVec2 const btnPos{railOrigin.x + std::round((railW - btnSize) * 0.5f), y};
+                ImVec2 const btnPos{std::round(railOrigin.x + (railW - btnSize) * 0.5f), y};
                 ImGui::SetCursorScreenPos(btnPos);
                 ImGui::PushID(static_cast<int>(entry.page));
-                playback::ui::ButtonProps props{};
-                props.variant  = active ? playback::ui::ButtonVariant::Tonal : playback::ui::ButtonVariant::Ghost;
-                props.selected = active;
-                props.explicitWidthPx  = btnSize;
-                props.explicitHeightPx = btnSize;
-                props.tooltip          = entry.tooltip.c_str();
-                if (playback::ui::iconButton("##medium-rail-btn", entry.icon, props)) {
+                bool const clicked = ImGui::InvisibleButton("##medium-rail-btn", {btnSize, btnSize});
+                bool const hovered = ImGui::IsItemHovered();
+                bool const held    = ImGui::IsItemActive();
+                widgets::itemTooltip(entry.tooltip.c_str());
+                ImGui::PopID();
+                if (clicked) {
                     if (active) {
                         editor.mInspectorDrawerOpen = false;
                     } else {
@@ -326,16 +323,14 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
                     }
                     mLastMediumPage = editor.mDetailsPanel.activePage();
                 }
-                ImGui::PopID();
 
-                if (active) {
-                    dl->AddRectFilled(
-                        {railOrigin.x + 1.0f, y + insetY},
-                        {railOrigin.x + 1.0f + barW, y + btnSize - insetY},
-                        playback::ui::toImU32(uiTheme.colors.primary),
-                        barW * 0.5f
-                    );
-                }
+                ImU32 const iconCol = widgets::drawRailButtonChrome(dl, btnPos, btnSize, active, hovered, held, true);
+                widgets::drawIconAtCentre(
+                    dl,
+                    entry.icon,
+                    {btnPos.x + btnSize * 0.5f, btnPos.y + btnSize * 0.5f},
+                    iconCol
+                );
                 y += btnSize + gap;
             }
             ImGui::End();

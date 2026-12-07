@@ -718,10 +718,10 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
 
     float const uiScale    = metrics::scale();
     bool const  touch      = ctx.uiMetrics.isTouch();
-    float const padX       = touch ? 12.0f * uiScale : 10.0f * uiScale;
+    float const padX       = touch ? 16.0f * uiScale : 14.0f * uiScale;
     float const closeW     = touch ? std::round(24.0f * uiScale) : 12.0f * uiScale;
-    float const closeGap   = touch ? 6.0f * uiScale : 4.0f * uiScale;
-    float const minTabW    = touch ? 92.0f * uiScale : 64.0f * uiScale;
+    float const closeGap   = touch ? 8.0f * uiScale : 6.0f * uiScale;
+    float const minTabW    = touch ? 104.0f * uiScale : 78.0f * uiScale;
     bool const  canClose   = project->scenes.size() > 1;
     float       totalTabsW = 0.0f;
     for (auto const& scene : project->scenes) {
@@ -729,7 +729,7 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
         totalTabsW            += std::max(minTabW, textSize.x + padX * 2.0f + (canClose ? (closeGap + closeW) : 0.0f));
     }
 
-    float const addSize  = std::max(18.0f * uiScale, height - 4.0f * uiScale);
+    float const addSize  = std::max(18.0f * uiScale, height - 6.0f * uiScale);
     float const addPad   = metrics::gutter() * 0.5f;
     float const maxTabsW = std::max(40.0f, width - addSize - addPad * 2.0f - metrics::gutter() * 0.75f);
     float const tabsW    = std::min(totalTabsW, maxTabsW);
@@ -943,47 +943,12 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
     );
     drawList
         ->AddLine({layout.toolStripRight, layout.rulerTop}, {layout.toolStripRight, layout.bodyBottom}, theme::kLine);
-    drawList->AddLine({layout.fullMin.x, layout.bodyTop}, {layout.toolStripRight, layout.bodyTop}, theme::kLine);
 
-    // Top cell aligned with ruler/track-controls: compact active tool shortcut badge pill.
-    {
-        input::EditorKeybind const activeBind =
-            mTool == TimelineTool::BoxSelect
-                ? input::EditorKeybind::BoxSelectTool
-                : (mTool == TimelineTool::Razor ? input::EditorKeybind::RazorTool
-                                                : (mTool == TimelineTool::Pen ? input::EditorKeybind::PenTool
-                                                                              : input::EditorKeybind::SelectTool));
-        std::string keyText = input::KeyMap::displayString(activeBind);
-        if (keyText.empty()) {
-            keyText = mTool == TimelineTool::BoxSelect
-                        ? "B"
-                        : (mTool == TimelineTool::Razor ? "C" : (mTool == TimelineTool::Pen ? "P" : "V"));
-        } else if (keyText.size() > 2) {
-            keyText.resize(2);
-        }
-        float const   badgeFont = std::max(10.0f, std::round(metrics::font() * 0.72f));
-        ImFont* const font      = ImGui::GetFont();
-        ImVec2 const  keySize   = font->CalcTextSizeA(badgeFont, FLT_MAX, 0.0f, keyText.c_str());
-        float const   chipW     = std::max(16.0f * scale, keySize.x + 7.0f * scale);
-        float const   chipH     = std::max(14.0f * scale, layout.headerHeight - 7.0f * scale);
-        float const   chipX     = layout.fullMin.x + (stripW - chipW) * 0.5f;
-        float const   chipY     = layout.rulerTop + (layout.headerHeight - chipH) * 0.5f;
-        drawList->AddRectFilled({chipX, chipY}, {chipX + chipW, chipY + chipH}, theme::kInputBg, 3.0f * scale);
-        drawList->AddRect({chipX, chipY}, {chipX + chipW, chipY + chipH}, theme::kBorder, 3.0f * scale, 0, 1.0f);
-        drawList->AddText(
-            font,
-            badgeFont,
-            {chipX + (chipW - keySize.x) * 0.5f, std::floor(chipY + (chipH - keySize.y) * 0.5f + 0.5f)},
-            theme::kAccent,
-            keyText.c_str()
-        );
-    }
-
-    float const bodyTopY   = layout.bodyTop;
-    float const bodyH      = std::max(1.0f, layout.bodyBottom - bodyTopY);
-    float const edgePad    = std::round((touch ? 6.0f : 4.0f) * scale);
-    float const gapY       = std::round((touch ? 4.0f : 3.0f) * scale);
-    float const availH     = std::max(40.0f, bodyH - edgePad * 2.0f);
+    float const stripTopY  = layout.rulerTop;
+    float const stripH     = std::max(1.0f, layout.bodyBottom - stripTopY);
+    float const edgePad    = std::round(6.0f * scale);
+    float const gapY       = std::round(4.0f * scale);
+    float const availH     = std::max(40.0f, stripH - edgePad * 2.0f);
     float const maxBtnForH = std::max(16.0f, std::floor((availH - gapY * 3.0f) / 4.0f));
     float const btnSize =
         touch ? std::clamp(
@@ -992,28 +957,25 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
                     std::max(std::round(26.0f * scale), std::min(std::round(36.0f * scale), stripW - 4.0f * scale))
                 )
               : std::min({
-                    std::round(metrics::iconButton() * 0.92f),
+                    metrics::iconButton(),
                     std::max(14.0f * scale, stripW - 6.0f * scale),
                     maxBtnForH,
                 });
     float const stepY       = btnSize + gapY;
     float const totalStackH = btnSize * 4.0f + gapY * 3.0f;
-    bool const  scrollStrip = touch && (totalStackH + edgePad * 2.0f > bodyH);
+    bool const  scrollStrip = touch && (totalStackH + edgePad * 2.0f > stripH);
 
-    ImGui::SetCursorScreenPos({layout.fullMin.x, touch ? layout.bodyTop : layout.rulerTop});
+    ImGui::SetCursorScreenPos({layout.fullMin.x, stripTopY});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGui::BeginChild(
         "##TimelineToolStrip",
-        {stripW, std::max(1.0f, layout.bodyBottom - (touch ? layout.bodyTop : layout.rulerTop))},
+        {stripW, stripH},
         false,
         scrollStrip ? ImGuiWindowFlags_None : ImGuiWindowFlags_NoScrollbar
     );
     auto*       stripDrawList = ImGui::GetWindowDrawList();
-    float const padX          = std::max(0.0f, (stripW - btnSize) * 0.5f);
-    float const innerH        = std::max(0.0f, bodyH - edgePad * 2.0f);
-    float const bodyPadTop =
-        scrollStrip ? edgePad : edgePad + std::max(0.0f, std::floor((innerH - totalStackH) * 0.5f));
-    float const padTop = (touch ? 0.0f : layout.headerHeight) + bodyPadTop;
+    float const padX          = std::max(0.0f, std::round((stripW - btnSize) * 0.5f));
+    float const padTop        = edgePad;
 
     auto const toolStripButton =
         [&](char const* id, ImVec2 const& pos, bool active, char const* tooltip, auto&& drawGlyph) {
@@ -1021,31 +983,9 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
             ImVec2 const origin  = ImGui::GetCursorScreenPos();
             bool const   clicked = ImGui::InvisibleButton(id, {btnSize, btnSize});
             bool const   hovered = allowInput && ImGui::IsItemHovered();
-            if (active) {
-                stripDrawList->AddRectFilled(
-                    origin,
-                    {origin.x + btnSize, origin.y + btnSize},
-                    theme::withAlpha(theme::kAccent, 0x38),
-                    4.0f * scale
-                );
-                float const barW      = 2.5f * scale;
-                float const barInsetY = 4.0f * scale;
-                stripDrawList->AddRectFilled(
-                    {origin.x, origin.y + barInsetY},
-                    {origin.x + barW, origin.y + btnSize - barInsetY},
-                    theme::kAccent,
-                    1.5f * scale
-                );
-            } else if (hovered) {
-                stripDrawList->AddRectFilled(
-                    origin,
-                    {origin.x + btnSize, origin.y + btnSize},
-                    theme::kButtonHover,
-                    4.0f * scale
-                );
-            }
-            ImU32 const iconCol =
-                active ? theme::kIconHighlight : (hovered ? theme::kIconActive : theme::kIconInactive);
+            bool const   held    = allowInput && ImGui::IsItemActive();
+            ImU32 const  iconCol =
+                widgets::drawRailButtonChrome(stripDrawList, origin, btnSize, active, hovered, held, true);
             drawGlyph(ImVec2{origin.x + btnSize * 0.5f, origin.y + btnSize * 0.5f}, iconCol);
             widgets::itemTooltip(tooltip);
             return clicked && allowInput;
