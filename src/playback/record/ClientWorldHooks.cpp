@@ -107,6 +107,8 @@ void recordSynthesizedSoundEvent(
 }
 
 void onClientChunkCompleted(ChunkPos const& pos, Dimension const& dimension) {
+    // Integrated server dimensions share this hook in local worlds; only client chunks belong to recorder/replay state.
+    if (!dimension.mLevel.isClientSide()) return;
     try {
         Recorder::getInstance().recordCompletedChunk(pos, dimension);
     } catch (std::exception const& exception) {
