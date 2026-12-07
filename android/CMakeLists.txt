@@ -11,16 +11,19 @@ endif()
 
 set(PLAYBACK_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 
+option(PLAYBACK_ANDROID_ENABLE_FREETYPE "Enable FreeType for Dear ImGui CJK font rendering" ON)
+option(PLAYBACK_STRIP_LEVIPACK "Strip debug symbols from libplayback_android.so when packaging .levipack" ON)
+
 set(PLAYBACK_OFFLINE_DEPS_DIR "$ENV{PLAYBACK_OFFLINE_DEPS_DIR}" CACHE PATH
     "Optional directory containing cached Android FetchContent source dependencies")
 set(PLAYBACK_IMGUI_DIR "$ENV{PLAYBACK_IMGUI_DIR}" CACHE PATH
-    "Path to Dear ImGui source directory")
+    "Optional path to Dear ImGui source directory (auto-fetched via FetchContent if unset)")
 set(PLAYBACK_GLM_INCLUDE_DIR "$ENV{PLAYBACK_GLM_INCLUDE_DIR}" CACHE PATH
-    "Path to GLM include directory")
+    "Optional path to GLM include directory (auto-fetched via FetchContent if unset)")
 set(PLAYBACK_STB_INCLUDE_DIR "$ENV{PLAYBACK_STB_INCLUDE_DIR}" CACHE PATH
-    "Path to stb include directory")
+    "Optional path to stb include directory (auto-fetched via FetchContent if unset)")
 set(PLAYBACK_FREETYPE_DIR "$ENV{PLAYBACK_FREETYPE_DIR}" CACHE PATH
-    "Optional path to FreeType source directory (enables IMGUI_ENABLE_FREETYPE for CFF2/VF CJK system fonts)")
+    "Optional path to FreeType source directory (auto-fetched via FetchContent when PLAYBACK_ANDROID_ENABLE_FREETYPE=ON)")
 
 foreach(_pb_env_var IN ITEMS
     PLAYBACK_OFFLINE_DEPS_DIR
@@ -34,14 +37,15 @@ foreach(_pb_env_var IN ITEMS
     endif()
 endforeach()
 
-foreach(_pb_dep_var IN ITEMS PLAYBACK_IMGUI_DIR PLAYBACK_GLM_INCLUDE_DIR PLAYBACK_STB_INCLUDE_DIR)
-    if(NOT ${_pb_dep_var})
+foreach(_pb_dep_var IN ITEMS
+    PLAYBACK_IMGUI_DIR
+    PLAYBACK_GLM_INCLUDE_DIR
+    PLAYBACK_STB_INCLUDE_DIR
+    PLAYBACK_FREETYPE_DIR
+)
+    if(${_pb_dep_var} AND NOT EXISTS "${${_pb_dep_var}}")
         message(FATAL_ERROR
-            "${_pb_dep_var} is not set. Pass -D${_pb_dep_var}=<path> or set environment variable ${_pb_dep_var}.")
-    endif()
-    if(NOT EXISTS "${${_pb_dep_var}}")
-        message(FATAL_ERROR
-            "${_pb_dep_var} does not exist: '${${_pb_dep_var}}'. Pass -D${_pb_dep_var}=<path> or set environment variable ${_pb_dep_var}.")
+            "${_pb_dep_var} does not exist: '${${_pb_dep_var}}'. Pass a valid path or unset ${_pb_dep_var} to use FetchContent.")
     endif()
 endforeach()
 
@@ -76,8 +80,23 @@ if(PLAYBACK_OFFLINE_DEPS_DIR)
     if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/xxhash-src")
         set(FETCHCONTENT_SOURCE_DIR_XXHASH "${PLAYBACK_OFFLINE_DEPS_DIR}/xxhash-src" CACHE PATH "" FORCE)
     endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/imgui-src")
+        set(FETCHCONTENT_SOURCE_DIR_IMGUI "${PLAYBACK_OFFLINE_DEPS_DIR}/imgui-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/glm-src")
+        set(FETCHCONTENT_SOURCE_DIR_GLM "${PLAYBACK_OFFLINE_DEPS_DIR}/glm-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/stb-src")
+        set(FETCHCONTENT_SOURCE_DIR_STB "${PLAYBACK_OFFLINE_DEPS_DIR}/stb-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${PLAYBACK_OFFLINE_DEPS_DIR}/freetype-src")
+        set(FETCHCONTENT_SOURCE_DIR_FREETYPE "${PLAYBACK_OFFLINE_DEPS_DIR}/freetype-src" CACHE PATH "" FORCE)
+    endif()
 endif()
 
+if(POLICY CMP0169)
+    cmake_policy(SET CMP0169 OLD)
+endif()
 include(FetchContent)
 
 FetchContent_Declare(
@@ -167,6 +186,54 @@ set_target_properties(xxhash PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(xxhash PUBLIC "${xxhash_SOURCE_DIR}")
 target_compile_options(xxhash PRIVATE -fvisibility=hidden)
 
+if(NOT PLAYBACK_IMGUI_DIR)
+    FetchContent_Declare(
+        imgui
+        URL https://github.com/ocornut/imgui/archive/refs/tags/v1.92.7.tar.gz
+    )
+    FetchContent_GetProperties(imgui)
+    if(NOT imgui_POPULATED)
+        FetchContent_Populate(imgui)
+    endif()
+    set(PLAYBACK_IMGUI_DIR "${imgui_SOURCE_DIR}")
+endif()
+
+if(NOT PLAYBACK_GLM_INCLUDE_DIR)
+    FetchContent_Declare(
+        glm
+        URL https://github.com/g-truc/glm/archive/refs/tags/1.0.1.tar.gz
+    )
+    FetchContent_GetProperties(glm)
+    if(NOT glm_POPULATED)
+        FetchContent_Populate(glm)
+    endif()
+    set(PLAYBACK_GLM_INCLUDE_DIR "${glm_SOURCE_DIR}")
+endif()
+
+if(NOT PLAYBACK_STB_INCLUDE_DIR)
+    FetchContent_Declare(
+        stb
+        URL https://github.com/nothings/stb/archive/f0569113c93ad095470c54bf34a17b36646bbbb5.tar.gz
+    )
+    FetchContent_GetProperties(stb)
+    if(NOT stb_POPULATED)
+        FetchContent_Populate(stb)
+    endif()
+    set(PLAYBACK_STB_INCLUDE_DIR "${stb_SOURCE_DIR}")
+endif()
+
+if(PLAYBACK_ANDROID_ENABLE_FREETYPE AND NOT PLAYBACK_FREETYPE_DIR)
+    FetchContent_Declare(
+        freetype
+        URL https://github.com/freetype/freetype/archive/refs/tags/VER-2-13-3.tar.gz
+    )
+    FetchContent_GetProperties(freetype)
+    if(NOT freetype_POPULATED)
+        FetchContent_Populate(freetype)
+    endif()
+    set(PLAYBACK_FREETYPE_DIR "${freetype_SOURCE_DIR}")
+endif()
+
 set(PLAYBACK_ANDROID_COMMON_DEFINES
     PLAYBACK_TARGET_ID="android-arm64-26.60"
     PLAYBACK_MC_VERSION="26.60"
@@ -189,7 +256,9 @@ target_include_directories(imgui PUBLIC
     "${PLAYBACK_IMGUI_DIR}/backends"
 )
 target_compile_definitions(imgui PUBLIC IMGUI_IMPL_OPENGL_ES3)
-if(PLAYBACK_FREETYPE_DIR AND EXISTS "${PLAYBACK_FREETYPE_DIR}/CMakeLists.txt"
+if(PLAYBACK_ANDROID_ENABLE_FREETYPE
+   AND PLAYBACK_FREETYPE_DIR
+   AND EXISTS "${PLAYBACK_FREETYPE_DIR}/CMakeLists.txt"
    AND EXISTS "${PLAYBACK_IMGUI_DIR}/misc/freetype/imgui_freetype.cpp")
     set(FT_DISABLE_ZLIB OFF CACHE BOOL "" FORCE)
     set(FT_DISABLE_BZIP2 ON CACHE BOOL "" FORCE)
@@ -401,6 +470,11 @@ set(PLAYBACK_LEVIPACK_OUTPUT "${CMAKE_BINARY_DIR}/playback-android-${PLAYBACK_MO
 file(GLOB PLAYBACK_LANG_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/src/lang/*.json")
 file(GLOB_RECURSE PLAYBACK_RESOURCE_PACK_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/resources/*")
 
+set(_pb_strip_cmd)
+if(PLAYBACK_STRIP_LEVIPACK AND CMAKE_STRIP)
+    set(_pb_strip_cmd COMMAND "${CMAKE_STRIP}" --strip-unneeded "${PLAYBACK_STAGE_DIR}/libplayback_android.so")
+endif()
+
 add_custom_command(
     OUTPUT "${PLAYBACK_LEVIPACK_OUTPUT}"
     DEPENDS
@@ -419,6 +493,7 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "$<TARGET_FILE:playback_android>"
         "${PLAYBACK_STAGE_DIR}/libplayback_android.so"
+    ${_pb_strip_cmd}
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${PLAYBACK_ROOT}/assets/fonts/lucide.ttf"
         "${PLAYBACK_STAGE_DIR}/fonts/lucide.ttf"

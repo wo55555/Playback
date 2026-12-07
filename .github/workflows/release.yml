@@ -21,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       targets: ${{ steps.plan.outputs.targets }}
+      android_asset: ${{ steps.plan.outputs.android_asset }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -44,10 +45,13 @@ jobs:
 
           matrix = json.loads(pathlib.Path("targets/matrix.json").read_text(encoding="utf-8"))
           tooth = json.loads(pathlib.Path("tooth.json").read_text(encoding="utf-8"))
+          android_manifest = json.loads(pathlib.Path("android/manifest.json").read_text(encoding="utf-8"))
           if matrix.get("version") != version:
               raise SystemExit(f"targets/matrix.json version {matrix.get('version')} != tag {version}")
           if tooth.get("version") != version:
               raise SystemExit(f"tooth.json version {tooth.get('version')} != tag {version}")
+          if android_manifest.get("version") != version:
+              raise SystemExit(f"android/manifest.json version {android_manifest.get('version')} != tag {version}")
 
           active = [
               {
@@ -60,12 +64,25 @@ jobs:
                   "asset_name": t["asset_name"],
               }
               for t in matrix["targets"]
-              if t.get("tier") == "active"
+              if t.get("tier") == "active" and t.get("packaging") == "levilamina"
           ]
           if not active:
-              raise SystemExit("targets/matrix.json has no active targets")
+              raise SystemExit("targets/matrix.json has no active Windows targets")
+
+          android_assets = {
+              t.get("asset_name", "")
+              for t in matrix["targets"]
+              if t.get("packaging") == "preloader-universal"
+          }
+          if len(android_assets) > 1:
+              raise SystemExit(f"Conflicting preloader-universal asset_name values: {sorted(android_assets)}")
+          android_asset = next(iter(android_assets), "")
+          if len(android_assets) == 1 and not android_asset:
+              raise SystemExit("preloader-universal target is missing asset_name")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write("targets=" + json.dumps(active, separators=(",", ":")) + "\n")
+              out.write(f"android_asset={android_asset}\n")
 
   build:
     needs:
@@ -147,10 +164,105 @@ jobs:
           path: |
             bin/
 
+  build-android:
+    needs:
+      - plan
+    if: ${{ needs.plan.outputs.android_asset != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - name: Ensure Ninja is installed
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ninja-build
+          fi
+
+      - id: ndk
+        name: Resolve Android NDK
+        run: |
+          ndk_home=""
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            ndk_home="${ANDROID_NDK_LATEST_HOME}"
+          elif [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "${ANDROID_NDK_ROOT}" ]; then
+            ndk_home="${ANDROID_NDK_ROOT}"
+          elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -d "${ANDROID_SDK_ROOT}/ndk" ]; then
+            latest="$(ls -1 "${ANDROID_SDK_ROOT}/ndk" | sort -V | tail -n 1 || true)"
+            if [ -n "${latest}" ] && [ -d "${ANDROID_SDK_ROOT}/ndk/${latest}" ]; then
+              ndk_home="${ANDROID_SDK_ROOT}/ndk/${latest}"
+            fi
+          fi
+          if [ -z "${ndk_home}" ]; then
+            sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            sdkmanager="${sdk_root}/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "${sdkmanager}" ]; then
+              echo "sdkmanager not found at ${sdkmanager}" >&2
+              exit 1
+            fi
+            yes | "${sdkmanager}" --licenses >/dev/null || true
+            "${sdkmanager}" "ndk;28.2.13676358"
+            ndk_home="${sdk_root}/ndk/28.2.13676358"
+          fi
+          if [ ! -f "${ndk_home}/build/cmake/android.toolchain.cmake" ]; then
+            echo "Android NDK toolchain missing at ${ndk_home}/build/cmake/android.toolchain.cmake" >&2
+            exit 1
+          fi
+          echo "NDK_HOME=${ndk_home}" >> "$GITHUB_ENV"
+          echo "id=$(basename "${ndk_home}")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        with:
+          path: build-android/_deps
+          key: android-deps-v1-${{ steps.ndk.outputs.id }}-${{ hashFiles('android/CMakeLists.txt') }}
+          restore-keys: |
+            android-deps-v1-${{ steps.ndk.outputs.id }}-
+
+      - name: Configure Android ARM64
+        run: |
+          cmake -S android -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPLAYBACK_STRIP_LEVIPACK=ON
+
+      - name: Build Android ARM64
+        run: |
+          cmake --build build-android --target playback_android playback_android_levipack -j
+
+      - name: Verify Android release asset
+        env:
+          ANDROID_ASSET: ${{ needs.plan.outputs.android_asset }}
+        run: |
+          asset_path="build-android/${ANDROID_ASSET}"
+          if [ ! -f "${asset_path}" ]; then
+            echo "Expected Android release asset missing: ${asset_path}" >&2
+            exit 1
+          fi
+          unzip -l "${asset_path}"
+          tmpdir="$(mktemp -d)"
+          unzip -j -q "${asset_path}" "Playback/libplayback_android.so" -d "${tmpdir}"
+          if readelf -S "${tmpdir}/libplayback_android.so" | grep -q '\.debug_info'; then
+            echo "libplayback_android.so inside ${ANDROID_ASSET} still contains .debug_info!" >&2
+            exit 1
+          fi
+          rm -rf "${tmpdir}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-${{ env.TAG }}-android-arm64
+          path: build-android/${{ needs.plan.outputs.android_asset }}
+
   upload-to-release:
     needs:
       - plan
       - build
+      - build-android
+    if: ${{ !failure() && !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') }}
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -169,6 +281,7 @@ jobs:
 
       - env:
           TARGETS: ${{ needs.plan.outputs.targets }}
+          ANDROID_ASSET: ${{ needs.plan.outputs.android_asset }}
           PREFIX: ${{ github.event.repository.name }}-${{ env.TAG }}-
         run: |
           set -euo pipefail
@@ -188,6 +301,9 @@ jobs:
             cp CHANGELOG.md LICENSE README.md README_ZH.md "$dir/"
             (cd "$dir" && zip -r "../../release-assets/${asset}" *)
           done
+          if [ -n "${ANDROID_ASSET:-}" ]; then
+            cp "artifacts/${PREFIX}android-arm64/${ANDROID_ASSET}" "release-assets/${ANDROID_ASSET}"
+          fi
           ls -la release-assets/
 
       - uses: softprops/action-gh-release@v3
@@ -203,6 +319,7 @@ jobs:
     needs:
       - plan
       - build
+      - build-android
       - upload-to-release
     if: ${{ always() }}
     runs-on: ubuntu-latest
@@ -212,7 +329,9 @@ jobs:
         shell: pwsh
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          PLAN_RESULT: ${{ needs.plan.result }}
           BUILD_RESULT: ${{ needs.build.result }}
+          ANDROID_RESULT: ${{ needs.build-android.result }}
           UPLOAD_RESULT: ${{ needs.upload-to-release.result }}
           REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ env.TAG }}
@@ -226,8 +345,8 @@ jobs:
             exit 0
           }
 
-          $results = @($env:BUILD_RESULT, $env:UPLOAD_RESULT)
-          $succeeded = ($results | Where-Object { $_ -ne "success" }).Count -eq 0
+          $results = @($env:PLAN_RESULT, $env:BUILD_RESULT, $env:ANDROID_RESULT, $env:UPLOAD_RESULT) | Where-Object { $_ -ne "skipped" }
+          $succeeded = ($results.Count -gt 0) -and (($results | Where-Object { $_ -ne "success" }).Count -eq 0)
           $payload = @{
             username = "Playback GitHub"
             allowed_mentions = @{ parse = @() }

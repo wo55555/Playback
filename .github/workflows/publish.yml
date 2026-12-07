@@ -29,6 +29,10 @@ jobs:
           if ($tooth -ne $version) {
             throw "tooth.json version $tooth does not match targets/matrix.json $version; run xmake f and commit it"
           }
+          $androidManifest = (Get-Content android/manifest.json -Raw | ConvertFrom-Json).version
+          if ($androidManifest -ne $version) {
+            throw "android/manifest.json version $androidManifest does not match targets/matrix.json $version"
+          }
 
           $tag = "v$version"
           if (git ls-remote --tags origin "refs/tags/$tag") { throw "Tag $tag already exists" }

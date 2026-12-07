@@ -2,13 +2,17 @@ on:
   pull_request:
     branches:
       - main
+      - develop
+      - experiment
   push:
     branches:
       - main
+      - develop
+      - experiment
   workflow_dispatch:
     inputs:
       target_id:
-        description: "Specific target id from targets/matrix.json, or 'all' for every active target"
+        description: "Specific target id from targets/matrix.json, 'android', or 'all' for every active target plus Android"
         required: false
         default: "all"
 
@@ -20,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       targets: ${{ steps.plan.outputs.targets }}
+      build_android: ${{ steps.plan.outputs.build_android }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,49 +44,94 @@ jobs:
         run: |
           import json, os, pathlib, subprocess
 
+          ANDROID_PATH_PREFIXES = (
+              "android/",
+              "src/playback/platform/android/",
+              "src/playback/core/",
+              "src/playback/ui/",
+              "src/playback/editor/ui/",
+              "src/playback/screen/",
+              "src/playback/state/",
+              "src/playback/ports/",
+          )
+          ANDROID_EXACT_PATHS = {
+              "targets/matrix.json",
+              ".github/workflows/build.yml",
+          }
+
           matrix = json.loads(pathlib.Path("targets/matrix.json").read_text(encoding="utf-8"))
-          active = [t for t in matrix["targets"] if t.get("tier") == "active"]
+          active = [
+              t for t in matrix["targets"]
+              if t.get("tier") == "active" and t.get("packaging") == "levilamina"
+          ]
           by_id = {t["id"]: t for t in matrix["targets"]}
           event = os.environ.get("EVENT_NAME", "")
 
           selected = []
+          build_android = False
           if event == "workflow_dispatch":
               req = (os.environ.get("INPUT_TARGET") or "all").strip()
               if req == "all":
                   selected = active
+                  build_android = True
+              elif req == "android":
+                  build_android = True
               elif req in by_id:
-                  selected = [by_id[req]]
+                  target = by_id[req]
+                  if target.get("os") == "android":
+                      build_android = True
+                  elif target.get("packaging") == "levilamina":
+                      selected = [target]
+                  else:
+                      raise SystemExit(f"Unsupported packaging for target_id: {req}")
               else:
                   raise SystemExit(f"Unknown target_id: {req}")
           elif event == "pull_request":
               labels = json.loads(os.environ.get("PR_LABELS") or "[]")
+              diff = []
+              base = os.environ.get("BASE_SHA", "")
+              head = os.environ.get("HEAD_SHA", "")
+              if base and head:
+                  diff = subprocess.check_output(
+                      ["git", "diff", "--name-only", f"{base}..{head}"], text=True
+                  ).splitlines()
+
               if "target:all" in labels:
                   selected = active
+                  build_android = True
               else:
                   for label in labels:
                       if label.startswith("target:"):
                           tid = label[len("target:"):]
-                          if tid in by_id:
-                              selected.append(by_id[tid])
-                  if not selected:
-                      base = os.environ.get("BASE_SHA", "")
-                      head = os.environ.get("HEAD_SHA", "")
-                      if base and head:
-                          diff = subprocess.check_output(
-                              ["git", "diff", "--name-only", f"{base}..{head}"], text=True
-                          ).splitlines()
-                          for t in active:
-                              if t.get("profile") in diff:
-                                  selected.append(t)
+                          if tid == "android":
+                              build_android = True
+                          elif tid in by_id:
+                              target = by_id[tid]
+                              if target.get("os") == "android":
+                                  build_android = True
+                              elif target.get("packaging") == "levilamina":
+                                  selected.append(target)
+                  if not selected and diff:
+                      for t in active:
+                          if t.get("profile") in diff:
+                              selected.append(t)
                   if not selected:
                       selected = [by_id[matrix["default_pr_target"]]]
+                  if not build_android and diff:
+                      build_android = any(
+                          p.startswith(ANDROID_PATH_PREFIXES) or p in ANDROID_EXACT_PATHS
+                          for p in diff
+                      )
           else:
               selected = active
+              build_android = True
 
-          # Deduplicate while preserving order
+          # Deduplicate Windows levilamina targets while preserving order
           seen = set()
           unique = []
           for t in selected:
+              if t.get("packaging") != "levilamina":
+                  continue
               if t["id"] not in seen:
                   seen.add(t["id"])
                   unique.append({
@@ -94,10 +144,12 @@ jobs:
                   })
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write("targets=" + json.dumps(unique, separators=(",", ":")) + "\n")
+              out.write(f"build_android={'true' if build_android else 'false'}\n")
 
   build:
     needs:
       - plan
+    if: ${{ needs.plan.outputs.targets != '[]' }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -167,9 +219,102 @@ jobs:
           path: |
             bin/
 
+  build-android:
+    needs:
+      - plan
+    if: ${{ needs.plan.outputs.build_android == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Ensure Ninja is installed
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ninja-build
+          fi
+
+      - id: ndk
+        name: Resolve Android NDK
+        run: |
+          ndk_home=""
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "${ANDROID_NDK_LATEST_HOME}" ]; then
+            ndk_home="${ANDROID_NDK_LATEST_HOME}"
+          elif [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "${ANDROID_NDK_ROOT}" ]; then
+            ndk_home="${ANDROID_NDK_ROOT}"
+          elif [ -n "${ANDROID_SDK_ROOT:-}" ] && [ -d "${ANDROID_SDK_ROOT}/ndk" ]; then
+            latest="$(ls -1 "${ANDROID_SDK_ROOT}/ndk" | sort -V | tail -n 1 || true)"
+            if [ -n "${latest}" ] && [ -d "${ANDROID_SDK_ROOT}/ndk/${latest}" ]; then
+              ndk_home="${ANDROID_SDK_ROOT}/ndk/${latest}"
+            fi
+          fi
+          if [ -z "${ndk_home}" ]; then
+            sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            sdkmanager="${sdk_root}/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "${sdkmanager}" ]; then
+              echo "sdkmanager not found at ${sdkmanager}" >&2
+              exit 1
+            fi
+            yes | "${sdkmanager}" --licenses >/dev/null || true
+            "${sdkmanager}" "ndk;28.2.13676358"
+            ndk_home="${sdk_root}/ndk/28.2.13676358"
+          fi
+          if [ ! -f "${ndk_home}/build/cmake/android.toolchain.cmake" ]; then
+            echo "Android NDK toolchain missing at ${ndk_home}/build/cmake/android.toolchain.cmake" >&2
+            exit 1
+          fi
+          echo "NDK_HOME=${ndk_home}" >> "$GITHUB_ENV"
+          echo "id=$(basename "${ndk_home}")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        with:
+          path: build-android/_deps
+          key: android-deps-v1-${{ steps.ndk.outputs.id }}-${{ hashFiles('android/CMakeLists.txt') }}
+          restore-keys: |
+            android-deps-v1-${{ steps.ndk.outputs.id }}-
+
+      - name: Configure Android ARM64
+        run: |
+          cmake -S android -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPLAYBACK_STRIP_LEVIPACK=ON
+
+      - name: Build Android ARM64
+        run: |
+          cmake --build build-android --target playback_android playback_android_levipack -j
+
+      - name: Verify Android .levipack
+        run: |
+          shopt -s nullglob
+          packs=(build-android/playback-android-*-arm64-v8a.levipack)
+          if [ "${#packs[@]}" -ne 1 ]; then
+            echo "Expected 1 .levipack file, found ${#packs[@]}" >&2
+            exit 1
+          fi
+          unzip -l "${packs[0]}"
+          tmpdir="$(mktemp -d)"
+          unzip -j -q "${packs[0]}" "Playback/libplayback_android.so" -d "${tmpdir}"
+          if readelf -S "${tmpdir}/libplayback_android.so" | grep -q '\.debug_info'; then
+            echo "libplayback_android.so inside .levipack still contains .debug_info!" >&2
+            exit 1
+          fi
+          rm -rf "${tmpdir}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-${{ github.sha }}-android-arm64
+          path: build-android/playback-android-*-arm64-v8a.levipack
+
   notify-discord:
     needs:
+      - plan
       - build
+      - build-android
     if: ${{ always() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     steps:
@@ -178,7 +323,9 @@ jobs:
         shell: pwsh
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          PLAN_RESULT: ${{ needs.plan.result }}
           BUILD_RESULT: ${{ needs.build.result }}
+          ANDROID_RESULT: ${{ needs.build-android.result }}
           REPOSITORY: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
           COMMIT_SHA: ${{ github.sha }}
@@ -191,13 +338,14 @@ jobs:
             exit 0
           }
 
-          $succeeded = $env:BUILD_RESULT -eq "success"
+          $results = @($env:PLAN_RESULT, $env:BUILD_RESULT, $env:ANDROID_RESULT) | Where-Object { $_ -ne "skipped" }
+          $succeeded = ($results.Count -gt 0) -and (($results | Where-Object { $_ -ne "success" }).Count -eq 0)
           $payload = @{
             username = "Playback GitHub"
             allowed_mentions = @{ parse = @() }
             embeds = @(
               @{
-                title = if ($succeeded) { "Main build succeeded" } else { "Main build $($env:BUILD_RESULT)" }
+                title = if ($succeeded) { "$($env:REF_NAME) build succeeded" } else { "$($env:REF_NAME) build failed" }
                 url = $env:RUN_URL
                 color = if ($succeeded) { 5763719 } else { 15548997 }
                 fields = @(
