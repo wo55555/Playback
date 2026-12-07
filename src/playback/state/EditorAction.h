@@ -4,6 +4,7 @@
 #include "playback/state/editing/models/CameraEntity.h"
 #include "playback/state/editing/models/CameraKeyframe.h"
 #include "playback/state/editing/models/MathTypes.h"
+#include "playback/state/editing/models/SceneVisibility.h"
 #include "playback/state/editing/models/SelectionModel.h"
 
 #include <cstddef>
@@ -23,6 +24,9 @@ enum class EditorActionType {
     StopReplay,
     StartExport,
     CancelExport,
+    // Pause holds the export between two frames; cancel still works while paused.
+    PauseExport,
+    ResumeExport,
     OpenReplayBrowser,
     CloseReplayBrowser,
     RefreshReplayBrowser,
@@ -35,6 +39,7 @@ enum class EditorActionType {
     SaveProject,
     LoadProject,
     TeleportToRecordedPlayer,
+    TeleportToEntity,
     SetFollowRecordedPlayer,
     SetReplaySubjectChoice,
     SetFollowThirdPerson,
@@ -168,6 +173,7 @@ enum class EditorActionType {
     SetDaytimeOverride,
     // kind (static_cast<int>(WeatherOverride)).
     SetWeatherOverride,
+    SetSkyOverride,
     AddWeatherTrack,
     RemoveWeatherTrack,
     // value (enabled).
@@ -188,6 +194,11 @@ enum class EditorActionType {
     SetWeatherKeyframeValue,
     // ticks + kind (static_cast<int>(WeatherOverride)).
     SetWeatherKeyframesValue,
+    // entityKeys + value (hidden).
+    SetEntityHidden,
+    // visibility; replaces the whole struct, hidden entity list included.
+    SetVisibilityFilter,
+    ShowAllEntities,
     // value (disabled).
     SetDisableServerResourcePacks,
     ReloadReplayAtCurrentTick,
@@ -254,6 +265,8 @@ struct EditorAction {
     std::vector<editing::model::KeyframeRef>            keyframeRefs;
     std::vector<state::editing::model::SelectedClipCut> clipCuts;
     std::vector<int>                                    ticks;
+    std::vector<std::string>                            entityKeys;
+    std::optional<editing::model::SceneVisibility>      visibility;
     size_t                                   historySteps{1};
 };
 

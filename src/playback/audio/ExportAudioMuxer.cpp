@@ -1,13 +1,15 @@
 #include "ExportAudioMuxer.h"
 
 #include "playback/Playback.h"
+#include "playback/exporting/EncoderCatalog.h"
+#include "playback/exporting/FfmpegTool.h"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <fstream>
 #include <string>
 #include <system_error>
-#include <vector>
 
 namespace playback::audio::exportmux {
 
@@ -15,104 +17,41 @@ namespace {
 
 auto& logger() { return Playback::getInstance().getSelf().getLogger(); }
 
-// Same resolution order as the video writer: bundled tool first, then PATH.
-std::filesystem::path locateFfmpeg() {
-    std::error_code ec;
-    auto const      bundled = Playback::getInstance().getSelf().getModDir() / "tools" / "ffmpeg.exe";
-    if (std::filesystem::is_regular_file(bundled, ec)) return bundled;
-
-    DWORD const required = SearchPathW(nullptr, L"ffmpeg.exe", nullptr, 0, nullptr, nullptr);
-    if (required == 0) return {};
-    std::vector<wchar_t> buffer(static_cast<size_t>(required) + 1);
-    DWORD const          copied =
-        SearchPathW(nullptr, L"ffmpeg.exe", nullptr, static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
-    if (copied == 0 || copied >= buffer.size()) return {};
-    return std::filesystem::path(std::wstring(buffer.data(), copied));
+[[nodiscard]] std::string utf8Path(std::filesystem::path const& path) {
+    auto const u8 = path.u8string();
+    return std::string(reinterpret_cast<char const*>(u8.data()), u8.size());
 }
 
-std::wstring quote(std::wstring const& arg) {
-    if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring::npos) return arg;
-    std::wstring result      = L"\"";
-    size_t       backslashes = 0;
-    for (wchar_t c : arg) {
-        if (c == L'\\') {
-            ++backslashes;
+[[nodiscard]] std::string readLogTail(std::filesystem::path const& path) {
+    constexpr std::streamoff MaxBytes = 512;
+    std::ifstream            input(path, std::ios::binary | std::ios::ate);
+    if (!input) return {};
+    auto const size = input.tellg();
+    if (size <= 0) return {};
+    auto const offset = std::max<std::streamoff>(0, static_cast<std::streamoff>(size) - MaxBytes);
+    input.seekg(offset);
+    std::string tail(static_cast<std::size_t>(static_cast<std::streamoff>(size) - offset), '\0');
+    if (!input.read(tail.data(), static_cast<std::streamsize>(tail.size()))) return {};
+    while (!tail.empty() && (tail.back() == '\n' || tail.back() == '\r' || tail.back() == ' ')) tail.pop_back();
+    std::string singleLine;
+    singleLine.reserve(tail.size());
+    for (char const ch : tail) {
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            if (!singleLine.empty() && singleLine.back() != ' ') singleLine += " | ";
             continue;
         }
-        if (c == L'"') {
-            result.append(backslashes * 2 + 1, L'\\');
-            result.push_back(L'"');
-            backslashes = 0;
-            continue;
-        }
-        result.append(backslashes, L'\\');
-        backslashes = 0;
-        result.push_back(c);
+        singleLine.push_back(ch);
     }
-    result.append(backslashes * 2, L'\\');
-    result.push_back(L'"');
-    return result;
-}
-
-// Run ffmpeg to completion, capturing stderr to a log file. Returns the process exit code.
-DWORD runFfmpeg(
-    std::wstring const&          commandLine,
-    std::filesystem::path const& executable,
-    std::filesystem::path const& logPath
-) {
-    SECURITY_ATTRIBUTES attributes{};
-    attributes.nLength        = sizeof(attributes);
-    attributes.bInheritHandle = TRUE;
-
-    HANDLE logRaw = CreateFileW(
-        logPath.c_str(),
-        GENERIC_WRITE,
-        FILE_SHARE_READ,
-        &attributes,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_TEMPORARY,
-        nullptr
-    );
-
-    STARTUPINFOW startup{};
-    startup.cb         = sizeof(startup);
-    startup.dwFlags    = STARTF_USESTDHANDLES;
-    startup.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
-    startup.hStdOutput = logRaw != INVALID_HANDLE_VALUE ? logRaw : GetStdHandle(STD_OUTPUT_HANDLE);
-    startup.hStdError  = startup.hStdOutput;
-
-    std::vector<wchar_t> cmd(commandLine.begin(), commandLine.end());
-    cmd.push_back(L'\0');
-
-    PROCESS_INFORMATION processInfo{};
-    BOOL const          created = CreateProcessW(
-        executable.c_str(),
-        cmd.data(),
-        nullptr,
-        nullptr,
-        TRUE,
-        CREATE_NO_WINDOW,
-        nullptr,
-        nullptr,
-        &startup,
-        &processInfo
-    );
-    if (logRaw != INVALID_HANDLE_VALUE) CloseHandle(logRaw);
-    if (!created) return DWORD(-1);
-
-    WaitForSingleObject(processInfo.hProcess, 120'000);
-    DWORD exitCode = 1;
-    GetExitCodeProcess(processInfo.hProcess, &exitCode);
-    CloseHandle(processInfo.hProcess);
-    CloseHandle(processInfo.hThread);
-    return exitCode;
+    return singleLine;
 }
 
 } // namespace
 
-bool muxIntoMp4(
+bool muxAudioIntoVideo(
     std::filesystem::path const& videoPath,
     std::filesystem::path const& sidecarWav,
+    exporting::ExportContainer   container,
     exporting::AudioCodec        codec,
     uint32_t                     bitrateKbps
 ) {
@@ -120,16 +59,15 @@ bool muxIntoMp4(
     if (!std::filesystem::is_regular_file(videoPath, ec) || !std::filesystem::is_regular_file(sidecarWav, ec)) {
         logger().warn(
             "Export audio mux: video or sidecar missing (video={}, wav={})",
-            videoPath.string(),
-            sidecarWav.string()
+            utf8Path(videoPath),
+            utf8Path(sidecarWav)
         );
         return false;
     }
-    auto const ffmpeg = locateFfmpeg();
-    if (ffmpeg.empty()) {
+    if (exporting::ffmpegExecutable().empty()) {
         logger().warn(
             "Export audio mux: ffmpeg.exe not found; keeping silent video and sidecar {}",
-            sidecarWav.string()
+            utf8Path(sidecarWav)
         );
         return false;
     }
@@ -140,45 +78,43 @@ bool muxIntoMp4(
     auto const logPath   = videoPath.parent_path() / (stem + L".mux.log");
     std::filesystem::remove(muxed, ec);
 
-    std::wstring command  = quote(ffmpeg.wstring());
-    command              += L" -hide_banner -loglevel error -nostdin -y";
-    command              += L" -i " + quote(videoPath.wstring());
-    command              += L" -i " + quote(sidecarWav.wstring());
-    command               += L" -map 0:v:0 -map 1:a:0 -c:v copy -c:a ";
-    for (char const* c = exporting::ffmpegAudioEncoder(codec); *c != '\0'; ++c) command.push_back(wchar_t(*c));
-    // ffmpeg's own Opus encoder, and FLAC inside MP4 on older builds, only run with the experimental flag.
-    if (codec != exporting::AudioCodec::Aac) command += L" -strict -2";
-    if (exporting::audioCodecUsesBitrate(codec)) {
-        auto const kbps =
-            std::clamp(bitrateKbps, exporting::MinExportAudioBitrateKbps, exporting::MaxExportAudioBitrateKbps);
-        command += L" -b:a " + std::to_wstring(kbps) + L"k";
+    using exporting::quoteWindowsArgument;
+    std::wstring arguments  = L"-hide_banner -loglevel error -nostdin -y";
+    arguments              += L" -i " + quoteWindowsArgument(videoPath.wstring());
+    arguments              += L" -i " + quoteWindowsArgument(sidecarWav.wstring());
+    arguments              += L" -map 0:v:0 -map 1:a:0";
+    for (auto const& arg : exporting::buildAudioMuxArgs(container, codec, bitrateKbps)) {
+        arguments += L" " + quoteWindowsArgument(std::wstring(arg.begin(), arg.end()));
     }
-    command += L" -shortest ";
-    command += quote(muxed.wstring());
+    arguments += L" -shortest ";
+    arguments += quoteWindowsArgument(muxed.wstring());
 
-    DWORD const exitCode = runFfmpeg(command, ffmpeg, logPath);
-    std::filesystem::remove(logPath, ec);
-    if (exitCode != 0 || !std::filesystem::is_regular_file(muxed, ec)) {
+    auto const exitCode = exporting::runFfmpeg(arguments, logPath, 120'000);
+    if (exitCode != 0u || !std::filesystem::is_regular_file(muxed, ec)) {
+        std::string const logTail = readLogTail(logPath);
+        std::filesystem::remove(logPath, ec);
         logger().warn(
-            "Export audio mux: ffmpeg exited {}; keeping silent video and sidecar {}",
-            exitCode,
-            sidecarWav.string()
+            "Export audio mux: ffmpeg exited {}; keeping silent video and sidecar {}{}",
+            exitCode ? static_cast<int64_t>(*exitCode) : -1,
+            utf8Path(sidecarWav),
+            logTail.empty() ? std::string{} : " (" + logTail + ")"
         );
         std::filesystem::remove(muxed, ec);
         return false;
     }
+    std::filesystem::remove(logPath, ec);
 
     // Atomically replace the silent video with the muxed one, then drop the sidecar.
     if (!MoveFileExW(muxed.c_str(), videoPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         logger().warn(
             "Export audio mux: unable to replace {} (error {}); keeping both files",
-            videoPath.string(),
+            utf8Path(videoPath),
             GetLastError()
         );
         return false;
     }
     std::filesystem::remove(sidecarWav, ec);
-    logger().info("Export audio muxed into {}", videoPath.string());
+    logger().info("Export audio muxed into {}", utf8Path(videoPath));
     return true;
 }
 

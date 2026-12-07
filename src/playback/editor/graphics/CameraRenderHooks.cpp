@@ -2,6 +2,7 @@
 
 #include "playback/Playback.h"
 #include "playback/editor/input/EditorInput.h"
+#include "playback/editor/ui/panels/EntityMenuModel.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/replay/ReplaySession.h"
@@ -743,9 +744,25 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera const& camera) noexcept {
-    auto const position  = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
-    auto const direction = normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
+    auto const position    = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
+    auto const projection  = camera.getProjectionMatrix();
+    bool const perspective = isPerspective(projection);
+    auto       direction   = normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
+    if (!finite(direction) || dot(direction, direction) <= 0.5f) {
+        // mCameraForward can be unset or degenerate; fall back to the camera matrices.
+        if (perspective && !camera.viewMatrixStack->stack->empty()) {
+            auto const viewProjection = ::glm::dmat4{projection} * ::glm::dmat4{camera.viewMatrixStack->top()._m.get()};
+            if (auto const forward = ui::entity_menu::unprojectDirection(viewProjection, 0.0, 0.0)) {
+                direction = ::glm::vec3{forward->x, forward->y, forward->z};
+            }
+        }
+    }
     if (!finite(position) || !finite(direction) || dot(direction, direction) <= 0.5f) return;
+    auto const  projectedFov = perspective ? ui::entity_menu::fovYFromProjection(projection) : std::nullopt;
+    float const fov =
+        projectedFov
+            ? *projectedFov
+            : (std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f);
     keyframe::CameraRenderState state{
         position.x,
         position.y,
@@ -753,7 +770,7 @@ void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera co
         std::atan2(-direction.x, direction.z) / RadiansPerDegree,
         std::asin(std::clamp(-direction.y, -1.0f, 1.0f)) / RadiansPerDegree,
         0.0f,
-        std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f,
+        fov,
     };
     std::scoped_lock lock(gRendererCameraMutex);
     gRendererCameraState = state;

@@ -113,8 +113,10 @@ void unwrapHideHud() {
 // While a replay subject is on screen. Another player's unknown or spectator mode still shows the survival HUD,
 // because the observer itself is a spectator and would otherwise hide the hotbar.
 std::optional<GameType> drivenGameType() {
-    // A followed mob has no hotbar or hearts to show; the spectator observer's own HUD stays.
-    if (!isReplaySubjectViewDriven() || !isReplaySubjectPlayer()) return std::nullopt;
+    // A followed mob or third-person view has no hotbar or hearts to show; the spectator observer's own HUD stays.
+    if (!isReplaySubjectViewDriven() || !isReplaySubjectPlayer() || isReplaySubjectThirdPerson()) {
+        return std::nullopt;
+    }
     // With the hotbar switched off the observer's own spectator HUD is what remains, and it has none.
     if (isHudElementHiddenNow(HudElement::Hotbar)) return std::nullopt;
     int const value = gGameType.load(std::memory_order_acquire);

@@ -1,5 +1,9 @@
 ﻿#include "ExportPlanCompiler.h"
 
+#include "EncoderCatalog.h"
+#include "EncoderDetection.h"
+#include "playback/audio/ExternalAudioMixer.h"
+
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
@@ -133,7 +137,9 @@ void appendOrMergeSlice(std::vector<ExportSlice>& slices, int64_t inTick, int64_
 
 std::filesystem::path buildExportOutputPath(ExportSettings const& settings) {
     auto const baseName = outputBaseName(settings.outputName);
-    if (settings.format == ExportFormat::Mp4Video) return settings.outputDirectory / utf8Path(baseName + ".mp4");
+    if (exportFormatForContainer(settings.container) == ExportFormat::Mp4Video) {
+        return settings.outputDirectory / utf8Path(baseName + containerExtension(settings.container));
+    }
     // A frame sequence is many files, so it still needs a folder of its own to live in.
     return settings.outputDirectory / utf8Path(baseName);
 }
@@ -203,7 +209,7 @@ std::optional<ExportFramePlan> CompiledExportPlan::frame(uint64_t frameIndex) co
 
 ExportPlanCompileResult
 ExportPlanCompiler::compile(ExportSettings const& settings, state::editing::model::EditorStateExt const& project) {
-    if (settings.format != ExportFormat::PngSequence && settings.format != ExportFormat::Mp4Video) {
+    if (settings.container > ExportContainer::PngSequence) {
         return failure(ExportError::InvalidSettings, "The requested export format is not supported");
     }
     if (settings.rangeMode != ExportRangeMode::EnabledClips && settings.rangeMode != ExportRangeMode::SequenceInOut
@@ -246,9 +252,15 @@ ExportPlanCompiler::compile(ExportSettings const& settings, state::editing::mode
     if (settings.extraRenders > MaxExportExtraRenders) {
         return failure(ExportError::InvalidSettings, "The export extra render count is too large");
     }
-    if (settings.videoCrf > MaxExportCrf || settings.encodeSpeed > VideoEncodeSpeed::Fastest) {
+    if ((settings.videoCrf && *settings.videoCrf > MaxExportCrf) || settings.encodeSpeed > VideoEncodeSpeed::Fastest
+        || settings.quality > ExportQuality::Lossless) {
         return failure(ExportError::InvalidSettings, "The video encoder quality or speed setting is invalid");
     }
+    auto const caps                   = detectedEncoderCapabilities();
+    bool const hasExternalAudioTracks = audio::external::hasPlayableExternalAudio(project.audioTracks);
+    auto const issues =
+        caps ? validate(settings, *caps, hasExternalAudioTracks) : validate(settings, hasExternalAudioTracks);
+    if (!issues.empty()) return failure(ExportError::InvalidSettings, encoderIssueMessage(issues.front()));
     bool const keyframeTimelapse = keyframe::hasActiveTimelapseTrack(project);
     if (!keyframeTimelapse && settings.timelapse
         && (settings.timelapseIntervalMs < MinTimelapseIntervalMs
@@ -260,6 +272,7 @@ ExportPlanCompiler::compile(ExportSettings const& settings, state::editing::mode
     }
 
     ExportSettings normalized = settings;
+    normalized.format         = exportFormatForContainer(normalized.container);
     normalized.frameRate      = normalizeFrameRate(normalized.frameRate);
     if (keyframeTimelapse) normalized.timelapse = false;
     if (normalized.timelapse) normalized.audio = false;

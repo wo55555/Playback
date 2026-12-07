@@ -16,7 +16,6 @@ namespace playback::editor::ui::property {
 
 namespace {
 
-constexpr ImU32 kInspectorHeaderColor = theme::kInspectorHeader;
 constexpr ImU32 kSectionColor         = theme::kSection;
 constexpr ImU32 kSectionHoverColor    = theme::kSectionHover;
 constexpr ImU32 kSectionAccentColor   = theme::kAccent;
@@ -222,6 +221,24 @@ bool drawStyledButton(
     return clicked;
 }
 
+// Cuts text to whole UTF-8 characters that fit maxWidth together with a trailing "…".
+std::string ellipsizeToWidth(std::string_view text, float maxWidth) {
+    auto const width = [](std::string_view s) { return ImGui::CalcTextSize(s.data(), s.data() + s.size()).x; };
+    if (width(text) <= maxWidth) return std::string(text);
+    constexpr std::string_view kEllipsis = "\xE2\x80\xA6";
+    std::size_t                end       = text.size();
+    while (end > 0) {
+        do {
+            --end;
+        } while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80);
+        std::string out(text.substr(0, end));
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        out += kEllipsis;
+        if (width(out) <= maxWidth) return out;
+    }
+    return std::string(kEllipsis);
+}
+
 } // namespace
 
 void beginInspector(std::string_view title, std::string_view objectName) {
@@ -232,40 +249,22 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
     float const  scale    = uiScale();
     float const  fontSize = ImGui::GetFontSize();
     float const  padY     = 7.0f * scale;
-    float const  lineGap  = 3.0f * scale;
-    bool const   hasLine2 = !subtitle.empty() || !options.badgeText.empty();
     float const  minSlotH = options.renderRightSlot ? (metrics::iconButton() + 8.0f * scale) : 0.0f;
-    float const  textH =
-        hasLine2 ? std::round(fontSize * 2.0f + padY * 2.0f + lineGap) : std::round(fontSize + padY * 2.0f);
-    float const  height   = std::max(textH, std::round(minSlotH));
+    float const  height   = std::max(std::round(fontSize + padY * 2.0f), std::round(minSlotH));
     float const  width    = availContentWidth();
-    float const  rounding = theme::kButtonRounding * scale;
     ImVec2 const origin   = ImGui::GetCursorScreenPos();
     ImVec2 const maximum  = {origin.x + width, origin.y + height};
     auto*        drawList = ImGui::GetWindowDrawList();
 
-    drawList->AddRectFilled(origin, maximum, kInspectorHeaderColor, rounding);
-    drawList->AddRect(origin, maximum, kFineDividerColor, rounding, 0, 1.0f);
-
-    // Rounded accent pill inset cleanly along the left edge.
-    float const barW     = std::max(2.5f, 3.0f * scale);
-    float const barInset = 5.0f * scale;
-    drawList->AddRectFilled(
-        {origin.x + 3.0f * scale, origin.y + barInset},
-        {origin.x + 3.0f * scale + barW, maximum.y - barInset},
-        options.accentColor,
-        barW * 0.5f
-    );
-
     ImGui::Dummy({width, height});
 
-    float const textX     = origin.x + 12.0f * scale;
-    float       textRight = std::max(textX + 1.0f, maximum.x - 8.0f * scale);
+    // One unframed line: bold title, then the badge and the dim subtitle.
+    float const textX     = origin.x + 2.0f * scale;
+    float       textRight = std::max(textX + 1.0f, maximum.x);
 
     if (options.renderRightSlot) {
-        float const rightPad  = 8.0f * scale;
         float const reservedW = options.rightSlotWidth > 0.0f ? options.rightSlotWidth : metrics::iconButton();
-        float const slotX     = std::max(textX + 24.0f * scale, maximum.x - rightPad - reservedW);
+        float const slotX     = std::max(textX + 24.0f * scale, maximum.x - reservedW);
         float const slotY     = origin.y + std::floor((height - metrics::iconButton()) * 0.5f);
         ImGui::SetCursorScreenPos({slotX, slotY});
         ImGui::PushID("##InspectorHeaderRight");
@@ -277,26 +276,36 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
         textRight = std::max(textX + 1.0f, ImGui::GetItemRectMin().x - 6.0f * scale);
     }
 
-    float const titleY = hasLine2 ? (origin.y + padY) : (origin.y + std::floor((height - fontSize) * 0.5f));
+    float const textY = origin.y + std::floor((height - fontSize) * 0.5f);
+    float const bold  = 1.0f;
     drawList->PushClipRect({textX, origin.y}, {textRight, maximum.y}, true);
-    drawList->AddText({textX, titleY}, theme::kIconActive, title.data(), title.data() + title.size());
+    drawList->AddText({textX, textY}, theme::kIconActive, title.data(), title.data() + title.size());
+    drawList->AddText({textX + bold, textY}, theme::kIconActive, title.data(), title.data() + title.size());
 
-    if (hasLine2) {
-        float const line2Y = origin.y + padY + fontSize + lineGap;
-        float       line2X = textX;
-        if (!options.badgeText.empty() && line2X < textRight) {
-            StatusPillLayout const pillLayout = measureStatusPill(options.badgeText);
-            float const            maxPillW   = std::max(1.0f, textRight - line2X);
-            float const            pillW      = std::min(pillLayout.size.x, maxPillW);
-            float const            pillY      = line2Y + std::floor((fontSize - pillLayout.size.y) * 0.5f);
-            drawStatusPill(drawList, {line2X, pillY}, options.badgeText, options.badgeColor, maxPillW);
-            line2X += pillW + 6.0f * scale;
-        }
-        float const minSubtitleW = options.badgeText.empty() ? 1.0f : 24.0f * scale;
-        if (!subtitle.empty() && (textRight - line2X) >= minSubtitleW) {
-            drawList->PushClipRect({line2X, line2Y}, {textRight, maximum.y}, true);
-            drawList->AddText({line2X, line2Y}, theme::kTextDim, subtitle.data(), subtitle.data() + subtitle.size());
-            drawList->PopClipRect();
+    float x = textX + ImGui::CalcTextSize(title.data(), title.data() + title.size()).x + bold + 8.0f * scale;
+    if (!options.badgeText.empty() && x < textRight) {
+        StatusPillLayout const pillLayout = measureStatusPill(options.badgeText);
+        float const            maxPillW   = std::max(1.0f, textRight - x);
+        float const            pillW      = std::min(pillLayout.size.x, maxPillW);
+        float const            pillY      = textY + std::floor((fontSize - pillLayout.size.y) * 0.5f);
+        drawStatusPill(drawList, {x, pillY}, options.badgeText, options.badgeColor, maxPillW);
+        x += pillW + 6.0f * scale;
+    }
+    if (!subtitle.empty() && (textRight - x) >= 24.0f * scale) {
+        std::string const shown = ellipsizeToWidth(subtitle, textRight - x);
+        drawList->AddText({x, textY}, theme::kTextDim, shown.c_str());
+        // Compare the text: a cut can keep the byte count ("NVENC" and "NV" plus an ellipsis are both five bytes).
+        if (shown != subtitle && ImGui::IsWindowHovered()
+            && ImGui::IsMouseHoveringRect({x, textY}, {textRight, textY + fontSize})) {
+            // Below the header line and inside the inspector, so it does not cover the side rail.
+            float const left = ImGui::GetWindowPos().x + 4.0f * scale;
+            widgets::hoverTooltipBelow(
+                std::string(subtitle).c_str(),
+                x,
+                textY + fontSize + 4.0f * scale,
+                left,
+                ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - 4.0f * scale
+            );
         }
     }
     drawList->PopClipRect();
@@ -305,10 +314,109 @@ void beginInspector(std::string_view title, std::string_view subtitle, Inspector
     ImGui::Dummy({0.0f, 3.0f * scale});
 }
 
+bool switchRow(char const* id, std::string_view label, bool value, bool enabled, float height) {
+    float const  scale  = uiScale();
+    float const  h      = height > 0.0f ? height : ImGui::GetFrameHeight();
+    float const  width  = std::round(26.0f * scale);
+    float const  knobH  = std::round(14.0f * scale);
+    ImVec2 const rowMin = ImGui::GetCursorScreenPos();
+    float const  rowW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    ImGui::BeginDisabled(!enabled);
+    bool const clicked = ImGui::InvisibleButton(id, {rowW, h}) && enabled;
+    bool const hovered = enabled && ImGui::IsItemHovered();
+    ImGui::EndDisabled();
+    int const    alpha = enabled ? 0xff : 0x66;
+    auto* const  dl    = ImGui::GetWindowDrawList();
+    ImVec2 const switchMin{rowMin.x + rowW - width, std::round(rowMin.y + (h - knobH) * 0.5f)};
+    ImVec2 const switchMax{switchMin.x + width, switchMin.y + knobH};
+    dl->PushClipRect(rowMin, {switchMin.x - 4.0f * scale, rowMin.y + h}, true);
+    dl->AddText(
+        {rowMin.x, std::round(rowMin.y + (h - ImGui::GetFontSize()) * 0.5f)},
+        ImGui::GetColorU32(theme::withAlpha(theme::kText, alpha)),
+        label.data(),
+        label.data() + label.size()
+    );
+    dl->PopClipRect();
+    ImU32 const track = value ? theme::kAccent : (hovered ? theme::kButtonSubtleHover : theme::kButtonSubtle);
+    dl->AddRectFilled(switchMin, switchMax, ImGui::GetColorU32(theme::withAlpha(track, alpha)), knobH * 0.5f);
+    dl->AddRect(
+        switchMin,
+        switchMax,
+        ImGui::GetColorU32(theme::withAlpha(theme::kButtonSubtleBorder, alpha)),
+        knobH * 0.5f
+    );
+    float const knobX = value ? switchMax.x - knobH * 0.5f : switchMin.x + knobH * 0.5f;
+    dl->AddCircleFilled(
+        {knobX, switchMin.y + knobH * 0.5f},
+        knobH * 0.5f - 2.0f * scale,
+        ImGui::GetColorU32(theme::withAlpha(theme::kText, alpha))
+    );
+    return clicked;
+}
+
 float inspectorHeaderIconSlotWidth(int buttonCount) {
     if (buttonCount <= 0) return 0.0f;
     return static_cast<float>(buttonCount) * metrics::iconButton()
          + static_cast<float>(buttonCount - 1) * ImGui::GetStyle().ItemSpacing.x;
+}
+
+void drawCardHeader(ImDrawList* drawList, ImVec2 cardMin, float cardMaxX, CardHeaderLook const& look) {
+    float const scale      = uiScale();
+    float const fontSize   = ImGui::GetFontSize();
+    float const padX       = 8.0f * scale;
+    float const rounding   = theme::kButtonRounding * scale;
+    float const headerH    = metrics::cardHeader();
+    float const headerMaxY = cardMin.y + headerH;
+    ImU32 const headerBg   = look.hovered ? theme::kSectionHover : theme::kInspectorCardHeader;
+    if (look.inChild) {
+        drawList->AddRectFilled(
+            {cardMin.x + 1.0f, cardMin.y + 1.0f},
+            {cardMaxX - 1.0f, headerMaxY},
+            headerBg,
+            std::max(0.0f, rounding - 1.0f),
+            ImDrawFlags_RoundCornersTop
+        );
+        drawList
+            ->AddLine({cardMin.x + 1.0f, headerMaxY}, {cardMaxX - 1.0f, headerMaxY}, theme::kInspectorCardBorder, 1.0f);
+    } else {
+        drawList->AddRectFilled(cardMin, {cardMaxX, headerMaxY}, headerBg, rounding);
+        drawList->AddRect(cardMin, {cardMaxX, headerMaxY}, theme::kInspectorCardBorder, rounding, 0, 1.0f);
+    }
+
+    float titleX = cardMin.x + padX;
+    if (look.collapsible) {
+        drawChevron(
+            drawList,
+            {cardMin.x + padX + 4.0f * scale, cardMin.y + headerH * 0.5f},
+            3.0f * scale,
+            look.open,
+            look.hovered ? theme::kIconActive : theme::kTextDim,
+            std::max(1.3f, 1.4f * scale)
+        );
+        titleX += 13.0f * scale;
+    }
+
+    // The editor loads a single weight, so the title gets its weight from a second pass one pixel to the right.
+    char const* const title = look.title ? look.title : "";
+    float const       bold  = 1.0f;
+    float const       clipR = std::max(titleX + 1.0f, look.rightX);
+    float const       textY = cardMin.y + std::floor((headerH - fontSize) * 0.5f);
+    drawList->PushClipRect({titleX, cardMin.y}, {clipR, headerMaxY}, true);
+    drawList->AddText({titleX, textY}, theme::kIconActive, title);
+    drawList->AddText({titleX + bold, textY}, theme::kIconActive, title);
+    if (!look.badge.empty()) {
+        auto const width = [](std::string_view text) {
+            return ImGui::CalcTextSize(text.data(), text.data() + text.size()).x;
+        };
+        float const      badgeX = titleX + ImGui::CalcTextSize(title).x + bold + 6.0f * scale;
+        float const      room   = clipR - badgeX;
+        std::string_view badge  = look.badge;
+        if (width(badge) > room && !look.badgeCompact.empty()) badge = look.badgeCompact;
+        if (width(badge) <= room) {
+            drawList->AddText({badgeX, textY}, theme::kTextDim, badge.data(), badge.data() + badge.size());
+        }
+    }
+    drawList->PopClipRect();
 }
 
 bool beginCard(char const* id, char const* title, CardOptions const& options) {
@@ -321,7 +429,7 @@ bool beginCard(char const* id, char const* title, CardOptions const& options) {
     float const padX     = 8.0f * scale;
     float const padY     = 6.0f * scale;
     float const rounding = theme::kButtonRounding * scale;
-    float const headerH  = std::round(fontSize + 12.0f * scale);
+    float const headerH  = metrics::cardHeader();
     float const availW   = availContentWidth();
 
     ImGui::PushID(safeId);
@@ -375,25 +483,15 @@ bool beginCard(char const* id, char const* title, CardOptions const& options) {
             ImGui::EndDisabled();
         }
 
-        ImU32 const headerBg = headerHovered ? theme::kSectionHover : theme::kInspectorCardHeader;
-        if (inChild) {
-            drawList->AddRectFilled(
-                {cardMin.x + 1.0f, cardMin.y + 1.0f},
-                {cardMaxX - 1.0f, headerMaxY},
-                headerBg,
-                std::max(0.0f, rounding - 1.0f),
-                ImDrawFlags_RoundCornersTop
-            );
-            drawList->AddLine(
-                {cardMin.x + 1.0f, headerMaxY},
-                {cardMaxX - 1.0f, headerMaxY},
-                theme::kInspectorCardBorder,
-                1.0f
-            );
-        } else {
-            drawList->AddRectFilled(cardMin, {cardMaxX, headerMaxY}, headerBg, rounding);
-            drawList->AddRect(cardMin, {cardMaxX, headerMaxY}, theme::kInspectorCardBorder, rounding, 0, 1.0f);
-        }
+        CardHeaderLook look{};
+        look.title       = safeTitle;
+        look.badge       = options.badgeText ? std::string_view(options.badgeText) : std::string_view{};
+        look.rightX      = rightX;
+        look.collapsible = options.collapsible;
+        look.open        = inChild;
+        look.hovered     = headerHovered;
+        look.inChild     = inChild;
+        drawCardHeader(drawList, cardMin, cardMaxX, look);
 
         if (options.toggleValue) {
             drawSwitchControl(
@@ -405,39 +503,6 @@ bool beginCard(char const* id, char const* title, CardOptions const& options) {
                 options.toggleDisabled
             );
         }
-
-        if (options.badgeText && *options.badgeText != '\0') {
-            StatusPillLayout const pillLayout = measureStatusPill(options.badgeText);
-            float const            titleGap   = 8.0f * scale;
-            float const            leftMinW   = (options.collapsible ? 13.0f * scale : 0.0f) + padX + 40.0f * scale;
-            float const            maxPillW   = std::max(0.0f, rightX - (cardMin.x + leftMinW + titleGap));
-            float const            pillW      = std::min(pillLayout.size.x, maxPillW);
-            if (pillW >= 12.0f * scale) {
-                ImVec2 const pillPos{rightX - pillW, cardMin.y + std::floor((headerH - pillLayout.size.y) * 0.5f)};
-                drawStatusPill(drawList, pillPos, options.badgeText, options.badgeColor, maxPillW);
-                rightX = pillPos.x - titleGap;
-            }
-        }
-
-        float titleX = cardMin.x + padX;
-        if (options.collapsible) {
-            ImU32 const caretColor = headerHovered ? theme::kIconActive : theme::kTextDim;
-            drawChevron(
-                drawList,
-                {cardMin.x + padX + 4.0f * scale, cardMin.y + headerH * 0.5f},
-                3.0f * scale,
-                inChild,
-                caretColor,
-                std::max(1.3f, 1.4f * scale)
-            );
-            titleX += 13.0f * scale;
-        }
-
-        float const titleRight = std::max(titleX + 1.0f, rightX);
-        float const titleY     = cardMin.y + std::floor((headerH - fontSize) * 0.5f);
-        drawList->PushClipRect({titleX, cardMin.y}, {titleRight, headerMaxY}, true);
-        drawList->AddText({titleX, titleY}, theme::kIconActive, safeTitle);
-        drawList->PopClipRect();
     };
 
     if (!open) {
