@@ -2,6 +2,8 @@
 
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
+#include "playback/editor/ui/CompositionGuides.h"
+#include "playback/exporting/ExportPageModel.h"
 #include "playback/state/EditorAction.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/editing/models/SelectionModel.h"
@@ -35,6 +37,10 @@ public:
     [[nodiscard]] virtual bool isCameraPathVisible() const = 0;
     virtual bool               deleteSelection()           = 0;
     virtual bool               addKeyframeAtPlayhead()     = 0;
+    // A camera keyframe from the current view, on the selected or resolved camera track whatever else is selected.
+    virtual bool addCameraKeyframeAtPlayhead() = 0;
+    // Why addCameraKeyframeAtPlayhead() can't add a keyframe now; empty when it can.
+    [[nodiscard]] virtual std::string  addCameraKeyframeBlockedReason()   = 0;
     virtual bool               selectAllKeyframes()        = 0;
     virtual bool               copySelection()             = 0;
     virtual bool               pasteAtPlayhead()           = 0;
@@ -52,6 +58,8 @@ public:
     virtual void                setInfoOverlayVisible(bool visible) = 0;
     [[nodiscard]] virtual bool  isAutoPreviewEnabled() const        = 0;
     virtual void                setAutoPreviewEnabled(bool enabled) = 0;
+    [[nodiscard]] virtual guides::GuideSet compositionGuides() const                       = 0;
+    virtual void                           setCompositionGuides(guides::GuideSet set)      = 0;
     [[nodiscard]] virtual bool  isSnapEnabled() const               = 0;
     virtual void                setSnapEnabled(bool enabled)        = 0;
     [[nodiscard]] virtual float videoAspectRatio() const            = 0;
@@ -65,6 +73,8 @@ public:
     [[nodiscard]] virtual int exportStartTick() const                 = 0;
     [[nodiscard]] virtual int exportEndTick() const                   = 0;
     [[nodiscard]] virtual int exportFps() const                       = 0;
+    // The export page's summary and whether its export could start, kept current every frame.
+    [[nodiscard]] virtual exporting::ExportReadiness const& exportReadiness() const                 = 0;
     virtual void              setExportRange(int inTick, int outTick) = 0;
     virtual void              markExportPoint(bool isIn)              = 0;
     virtual void              clearExportRange()                      = 0;

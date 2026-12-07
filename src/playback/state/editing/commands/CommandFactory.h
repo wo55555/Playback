@@ -2,6 +2,7 @@
 
 #include "playback/state/editing/models/CameraEntity.h"
 #include "playback/state/editing/models/IEditCommand.h"
+#include "playback/state/editing/models/SceneVisibility.h"
 #include "playback/state/editing/models/SelectionModel.h"
 #include "playback/state/editing/models/Track.h"
 
@@ -171,6 +172,7 @@ public:
     static std::unique_ptr<model::IEditCommand> createClearTimeOfDayKeyframes();
     static std::unique_ptr<model::IEditCommand> createSetSceneDaytimeOverride(bool enabled, int ticks);
     static std::unique_ptr<model::IEditCommand> createSetSceneWeatherOverride(model::WeatherOverride weather);
+    static std::unique_ptr<model::IEditCommand> createSetSceneSky(model::SkyMode mode, int color);
 
     static std::unique_ptr<model::IEditCommand> createAddWeatherTrack();
     static std::unique_ptr<model::IEditCommand> createRemoveWeatherTrack();
@@ -185,6 +187,10 @@ public:
     static std::unique_ptr<model::IEditCommand> createSetWeatherKeyframeValue(int tick, model::WeatherOverride weather);
     static std::unique_ptr<model::IEditCommand>
     createSetWeatherKeyframesValue(std::vector<int> ticks, model::WeatherOverride weather);
+
+    static std::unique_ptr<model::IEditCommand> createSetEntityHidden(std::vector<std::string> keys, bool hidden);
+    static std::unique_ptr<model::IEditCommand> createSetVisibilityFilter(model::SceneVisibility visibility);
+    static std::unique_ptr<model::IEditCommand> createShowAllEntities();
 
     static std::unique_ptr<model::IEditCommand> createAddAudioTrack(const std::string& name = {});
     static std::unique_ptr<model::IEditCommand> createRemoveAudioTrack(const std::string& trackId);

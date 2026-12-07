@@ -1,3 +1,4 @@
+#include "playback/editor/ui/components/PopupEscape.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/ClientCameraCapture.h"
 #include "playback/keyframe/KeyframeTrack.h"
@@ -828,6 +829,33 @@ EditorStateExt makeMultiCameraState(int totalTicks = 200) {
     return state;
 }
 
+void testClipOpsResolveCameraKeyframeTarget() {
+    using ClipOps::CameraKeyframeBlock;
+    EditorStateExt state = makeMultiCameraState(200);
+    SelectionModel sel;
+
+    // A non-camera track selection still targets a camera track.
+    sel.select(SelectedSpeedTrack{});
+    auto target = ClipOps::resolveCameraKeyframeTarget(state, sel, 40);
+    CHECK(target.block == CameraKeyframeBlock::None && target.cameraId == "cam_1");
+
+    sel.select(SelectedCamera{"cam_2"});
+    target = ClipOps::resolveCameraKeyframeTarget(state, sel, 40);
+    CHECK(target.block == CameraKeyframeBlock::None && target.cameraId == "cam_2");
+
+    state.cameras[1].keysByTick[40] = {};
+    target                          = ClipOps::resolveCameraKeyframeTarget(state, sel, 40);
+    CHECK(target.block == CameraKeyframeBlock::KeyframeExists && target.cameraId.empty());
+    CHECK(ClipOps::resolveCameraKeyframeTarget(state, sel, 41).block == CameraKeyframeBlock::None);
+
+    state.cameras[1].locked = true;
+    CHECK(ClipOps::resolveCameraKeyframeTarget(state, sel, 41).block == CameraKeyframeBlock::SelectedCameraLocked);
+
+    for (auto& camera : state.cameras) camera.locked = true;
+    sel.select(SelectedSpeedTrack{});
+    CHECK(ClipOps::resolveCameraKeyframeTarget(state, sel, 41).block == CameraKeyframeBlock::NoCamera);
+}
+
 void testClipOpsSelectedCamera() {
     EditorStateExt state = makeMultiCameraState(200);
     SelectionModel sel;
@@ -1018,6 +1046,30 @@ void testClipOpsResolveExportToggleClip() {
 void runTimeOfDayTests();
 void runCompatP2Tests();
 void runReplayReloadStateTests();
+void runCompositionGuideTests();
+void runSceneVisibilityTests();
+void runExportEncoderTests();
+void runExportPresetTests();
+void runExportPauseTests();
+void runExportPageModelTests();
+void runTimelineToolbarLayoutTests();
+void runTextWrapTests();
+void runTransparentExportTests();
+void runDownsampleShaderTests();
+void runStatusBarTextTests();
+void runEntityMenuTests();
+
+void testEscapeClosesTopPopup() {
+    using playback::editor::ui::widgets::escapeClosesTopPopup;
+    using playback::editor::ui::widgets::EscapeState;
+    CHECK(escapeClosesTopPopup(EscapeState{true, false, 1, true, false}));
+    CHECK(escapeClosesTopPopup(EscapeState{true, false, 3, true, false}));
+    CHECK(!escapeClosesTopPopup(EscapeState{false, false, 1, true, false}));
+    CHECK(!escapeClosesTopPopup(EscapeState{true, true, 1, true, false}));
+    CHECK(!escapeClosesTopPopup(EscapeState{true, false, 0, false, false}));
+    CHECK(!escapeClosesTopPopup(EscapeState{true, false, 1, false, false}));
+    CHECK(!escapeClosesTopPopup(EscapeState{true, false, 2, true, true}));
+}
 
 int main() {
     testTimelineNavigationSmartEdges();
@@ -1033,10 +1085,24 @@ int main() {
     testFollowModeSuppressesActiveCameraId();
     testClipOpsSelectedCamera();
     testClipOpsResolveKeyframeTargetCamera();
+    testClipOpsResolveCameraKeyframeTarget();
     testClipOpsResolveExportToggleClip();
+    testEscapeClosesTopPopup();
     runTimeOfDayTests();
     runCompatP2Tests();
     runReplayReloadStateTests();
+    runCompositionGuideTests();
+    runSceneVisibilityTests();
+    runExportEncoderTests();
+    runExportPresetTests();
+    runExportPauseTests();
+    runExportPageModelTests();
+    runTimelineToolbarLayoutTests();
+    runTextWrapTests();
+    runTransparentExportTests();
+    runDownsampleShaderTests();
+    runStatusBarTextTests();
+    runEntityMenuTests();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " test(s) failed\n";
         return EXIT_FAILURE;

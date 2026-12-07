@@ -3,6 +3,7 @@
 #include "AudioHooks.h"
 #include "ExportAudioWav.h"
 #include "FmodMinimal.h"
+#include "playback/exporting/ExportNaming.h"
 
 #include "playback/Playback.h"
 #include "playback/exporting/ExportTypes.h"
@@ -445,7 +446,7 @@ void exportBegin(exporting::ExportSettings const& settings) {
     std::lock_guard lock(gMutex);
     gFrameNum       = settings.frameRate.numerator > 0 ? settings.frameRate.numerator : 60;
     gFrameDen       = settings.frameRate.denominator > 0 ? settings.frameRate.denominator : 1;
-    gSidecar        = settings.outputDirectory / (settings.outputName + ".audio.wav");
+    gSidecar        = settings.outputDirectory / exporting::utf8Path(exporting::audioCaptureFileName(settings));
     gStereo         = settings.audioStereo;
     gFirstFrame     = true;
     gAcceptedFrames = 0;

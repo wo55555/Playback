@@ -165,6 +165,11 @@ void ReplayEditor::setAutoPreviewEnabled(bool enabled) {
     saveLayoutPreferences();
 }
 
+void ReplayEditor::setCompositionGuides(guides::GuideSet set) {
+    mViewportPanel.setCompositionGuides(set);
+    saveLayoutPreferences();
+}
+
 void ReplayEditor::setSnapEnabled(bool enabled) {
     mTimelinePanel.setSnapEnabled(enabled);
     saveLayoutPreferences();
@@ -260,6 +265,7 @@ void ReplayEditor::loadLayoutPreferences() {
     mShortcutKeyframeLensMode = ShortcutKeyframeLensMode::MatchPreview;
     mViewportPanel.setInfoOverlayVisible(true);
     mViewportPanel.setAutoPreviewEnabled(true);
+    mViewportPanel.setCompositionGuides({});
     mTimelinePanel.setSnapEnabled(true);
     mTimelinePanel.setViewPreferences(0.18f, 1.0f, 0.0f);
     mTimelineViewPreferences.clear();
@@ -280,6 +286,14 @@ void ReplayEditor::loadLayoutPreferences() {
                 readBool(config, "autoPreview", mViewportPanel.isAutoPreviewEnabled())
             );
             mTimelinePanel.setSnapEnabled(readBool(config, "snap", mTimelinePanel.isSnapEnabled()));
+            auto const compositionGuides = config.find("compositionGuides");
+            if (compositionGuides != config.end() && compositionGuides->is_object()) {
+                mViewportPanel.setCompositionGuides({
+                    .thirds = readBool(*compositionGuides, "thirds", false),
+                    .centre = readBool(*compositionGuides, "centre", false),
+                    .safe   = readBool(*compositionGuides, "safe", false),
+                });
+            }
             auto const uiScale = config.find("uiScale");
             if (uiScale != config.end() && uiScale->is_string()) {
                 mUiScaleTier = uiScaleTierFromName(uiScale->get<std::string>());
@@ -374,6 +388,12 @@ void ReplayEditor::saveLayoutPreferences() const {
         {"volume",            audio::preview::volume()             },
         {"silentWhilePaused", audio::preview::isSilentWhilePaused()}
     };
+    auto const             guideSet = mViewportPanel.compositionGuides();
+    nlohmann::ordered_json compositionGuides{
+        {"thirds", guideSet.thirds},
+        {"centre", guideSet.centre},
+        {"safe",   guideSet.safe  }
+    };
 
     nlohmann::ordered_json const config{
         {"detailsWidthRatio",           mDetailsWidthRatio                                                   },
@@ -382,6 +402,7 @@ void ReplayEditor::saveLayoutPreferences() const {
         {"showCameraPath",              mCameraPathVisible                                                   },
         {"infoOverlay",                 mViewportPanel.isInfoOverlayVisible()                                },
         {"autoPreview",                 mViewportPanel.isAutoPreviewEnabled()                                },
+        {"compositionGuides",           std::move(compositionGuides)                                         },
         {"snap",                        mTimelinePanel.isSnapEnabled()                                       },
         {"uiScale",                     std::string(uiScaleTierName(mUiScaleTier))                           },
         {"shortcutKeyframeLens",
@@ -436,51 +457,35 @@ void ReplayEditor::submitAction(playback::state::EditorAction action) const {
     if (mSubmit) (*mSubmit)(std::move(action));
 }
 
-void ReplayEditor::openExportDialog() {
+bool ReplayEditor::prepareExportPage() {
     auto const& currentState = state();
     if (!currentState.capabilities.videoExport || currentState.totalTicks <= 0
         || exporting::isExportActive(currentState.exportStatus.state)) {
-        return;
+        return false;
     }
-    mMenuBar.openExportDialog(
+    mDetailsPanel.exportPage().prepare(
         currentState.totalTicks,
         currentState.capabilities.ffmpegVideoExport,
         exportStartTick(),
         exportEndTick()
     );
+    mDetailsPanel.setPage(InspectorPage::Export);
+    return true;
 }
 
+void ReplayEditor::openExportDialog() { prepareExportPage(); }
+
 void ReplayEditor::openExportSingleClip(std::string const& clipId) {
-    auto const& currentState = state();
-    if (!currentState.capabilities.videoExport || currentState.totalTicks <= 0
-        || exporting::isExportActive(currentState.exportStatus.state)) {
-        return;
-    }
-    mMenuBar.openExportSingleClip(
-        clipId,
-        currentState.totalTicks,
-        currentState.capabilities.ffmpegVideoExport,
-        exportStartTick(),
-        exportEndTick()
-    );
+    if (prepareExportPage()) mDetailsPanel.exportPage().presetSingleClip(clipId);
 }
 
 void ReplayEditor::openExportScene(std::string const& sceneId) {
-    auto const& currentState = state();
-    if (!currentState.capabilities.videoExport || currentState.totalTicks <= 0
-        || exporting::isExportActive(currentState.exportStatus.state)) {
-        return;
-    }
-    std::string const activeSceneId = currentState.project ? currentState.project->activeSceneId : std::string{};
-    size_t const      sceneCount    = currentState.project ? currentState.project->scenes.size() : size_t{0};
-    mMenuBar.openExportScene(
+    if (!prepareExportPage()) return;
+    auto const& project = state().project;
+    mDetailsPanel.exportPage().presetScene(
         sceneId,
-        activeSceneId,
-        sceneCount,
-        currentState.totalTicks,
-        currentState.capabilities.ffmpegVideoExport,
-        exportStartTick(),
-        exportEndTick()
+        project ? project->activeSceneId : std::string{},
+        project ? project->scenes.size() : std::size_t{0}
     );
 }
 
@@ -546,6 +551,16 @@ bool ReplayEditor::addKeyframeAtPlayhead() {
     auto const ctx = frameContext();
     mTimelinePanel.flushDebouncedSeek(ctx);
     return mTimelinePanel.addKeyframeAtPlayhead(ctx);
+}
+
+bool ReplayEditor::addCameraKeyframeAtPlayhead() {
+    auto const ctx = frameContext();
+    mTimelinePanel.flushDebouncedSeek(ctx);
+    return mTimelinePanel.addCameraKeyframeAtPlayhead(ctx);
+}
+
+std::string ReplayEditor::addCameraKeyframeBlockedReason() {
+    return mTimelinePanel.addCameraKeyframeBlockedReason(frameContext());
 }
 
 bool ReplayEditor::selectAllKeyframes() { return mTimelinePanel.selectAllKeyframes(frameContext()); }
@@ -660,6 +675,7 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     bool const escapeConsumedByUi = !exportActive
                                  && (mViewportMaximized || ImGui::GetIO().WantTextInput
                                      || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId));
+    if (!exportActive && state.editorVisible) widgets::closeTopPopupOnEscape();
 
     if (state.historyEvent.seq != mLastHistoryEventSeq) {
         mLastHistoryEventSeq = state.historyEvent.seq;
