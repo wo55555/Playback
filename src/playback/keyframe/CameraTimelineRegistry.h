@@ -20,6 +20,7 @@ struct CameraTimelineSample {
     CameraRenderState                         state;
     std::string                               cameraId;
     state::editing::model::CameraKeyframeMode mode{state::editing::model::CameraKeyframeMode::Interpolated};
+    std::optional<std::string>                subject;
 };
 
 using CameraTimelineAppliedFlag = std::shared_ptr<std::atomic_bool>;

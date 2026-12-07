@@ -42,6 +42,11 @@ void reportTickPacing() {
     );
 }
 
+void updateExportActivity(bool active, replay::ReplaySession const& replay) {
+    setExportActivityActive(active);
+    if (replay.isActive()) replay.publishCompatSnapshot();
+}
+
 } // namespace
 
 ReplayExportDriver::ReplayExportDriver(ExportCoordinator& coordinator, replay::ReplaySession& replay)
@@ -142,7 +147,7 @@ bool ReplayExportDriver::start(
     mWaitCharged.reset();
     mDriverTicks = 0;
     (void)runtime::takeOfflineReplayTickPacing();
-    setExportActivityActive(true);
+    updateExportActivity(true, mReplay);
     mPhase = Phase::Rendering;
     getLogger().info(
         "Video export started: output={}, frames={}, ticks={}-{}, fps={}/{}, resolution={}x{}, ssaa={}, "
@@ -236,18 +241,18 @@ void ReplayExportDriver::tick() try {
             }
             mExportAudioTracks.clear();
             restoreReplayState();
-            setExportActivityActive(false);
+            updateExportActivity(false, mReplay);
             mPhase = Phase::Completed;
             getLogger().info("Video export completed: {} frames written to {}", mNextFrameIndex, mPlan->outputPath);
         } else if (coordinatorStatus.state == ExportState::Cancelled) {
             mExportAudioTracks.clear();
             restoreReplayState();
-            setExportActivityActive(false);
+            updateExportActivity(false, mReplay);
             mPhase = Phase::Cancelled;
         } else if (coordinatorStatus.state == ExportState::Faulted) {
             mExportAudioTracks.clear();
             restoreReplayState();
-            setExportActivityActive(false);
+            updateExportActivity(false, mReplay);
             mPhase = Phase::Faulted;
         }
         return;
@@ -259,14 +264,14 @@ void ReplayExportDriver::tick() try {
     if (coordinatorStatus.state == ExportState::Faulted) {
         closeCapture(true);
         restoreReplayState();
-        setExportActivityActive(false);
+        updateExportActivity(false, mReplay);
         mPhase = Phase::Faulted;
         return;
     }
     if (coordinatorStatus.state == ExportState::Cancelled) {
         closeCapture(true);
         restoreReplayState();
-        setExportActivityActive(false);
+        updateExportActivity(false, mReplay);
         mPhase = Phase::Cancelled;
         return;
     }
@@ -346,7 +351,7 @@ void ReplayExportDriver::cancel() try {
     if (!preserveFailure) {
         mPhase = Phase::Cancelling;
     } else {
-        setExportActivityActive(false);
+        updateExportActivity(false, mReplay);
     }
 } catch (...) {
     applyExportEcoMode(false);
@@ -357,7 +362,7 @@ void ReplayExportDriver::reset() {
     if (isActive() || mPhase == Phase::Faulted) cancel();
     closeCapture(true);
     mCoordinator.reset();
-    setExportActivityActive(false);
+    updateExportActivity(false, mReplay);
     mPlan.reset();
     mExportAudioTracks.clear();
     mReadyFrames.clear();
@@ -491,7 +496,7 @@ void ReplayExportDriver::finish() {
             mPhase = Phase::Cancelling;
         } else {
             restoreReplayState();
-            setExportActivityActive(false);
+            updateExportActivity(false, mReplay);
             mPhase = Phase::Faulted;
         }
         return;
@@ -512,10 +517,12 @@ void ReplayExportDriver::restoreReplayState() {
     // exportEnd is idempotent and must run on every exit path (success, cancel, fault); this is the common funnel.
     playback::audio::exportcap::exportEnd();
     visuals::setHudHiddenForExport(false);
-    if (!mPreviousPaused) return;
-    bool const previousPaused = *mPreviousPaused;
-    mPreviousPaused.reset();
-    if (mReplay.isActive()) (void)mReplay.setPaused(previousPaused);
+    if (mPreviousPaused) {
+        bool const previousPaused = *mPreviousPaused;
+        mPreviousPaused.reset();
+        if (mReplay.isActive()) (void)mReplay.setPaused(previousPaused);
+    }
+    if (mReplay.isActive()) mReplay.publishCompatSnapshot();
 }
 
 void ReplayExportDriver::closeCapture(bool cancelled) {
