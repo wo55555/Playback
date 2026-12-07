@@ -13,7 +13,7 @@
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/legacy/ActorUniqueID.h"
 #include "mc/world/level/ChunkPos.h"
-
+#include "mc/world/level/dimension/DimensionDefinitionGroup.h"
 
 #include <atomic>
 #include <chrono>
@@ -136,9 +136,23 @@ private:
     };
 
     struct ReplayDimensionProfile {
+        struct RecordedCustomDimension {
+            int32_t                                       dimensionId{};
+            std::string                                   name;
+            int32_t                                       minHeight{};
+            int32_t                                       maxHeight{};
+            DimensionDefinitionGroup::DimensionDefinition definition{};
+        };
+
         std::string                                           levelId;
         std::unordered_map<int, RecordedDimensionHeightRange> heightRanges;
         std::unordered_map<int, std::string>                  names;
+        std::unordered_map<int, RecordedCustomDimension>      customDimensions;
+    };
+
+    struct RecordedDimensionDataPayload {
+        std::string payload;
+        bool        applied{false};
     };
 
     struct PendingReloadState {
@@ -494,7 +508,8 @@ private:
     std::optional<PendingReloadState>                           mPendingReload;
     std::optional<int>                                          mPendingRestoreTickAfterReload;
 
-    std::shared_ptr<StartGamePacket const> mReplayStartGame;
+    std::shared_ptr<StartGamePacket const>    mReplayStartGame;
+    std::vector<RecordedDimensionDataPayload> mReplayDimensionDataPayloads;
     // applyRecordedBlockRegistry runs from two hooks that can fire concurrently while the replay world loads.
     std::recursive_mutex mRecordedBlockRegistryMutex;
     bool                 mRecordedBlockRegistryApplied{};
@@ -613,6 +628,20 @@ private:
     void prepareRecordedBlockRegistry(std::vector<PlaybackSerializedGamePacket> const& packets);
 
     void prepareRecordedItemRegistry(std::vector<PlaybackSerializedGamePacket> const& packets);
+
+    static void extractRecordedCustomDimensions(
+        std::vector<PlaybackSerializedGamePacket> const& packets,
+        ReplayDimensionProfile&                          profile,
+        std::vector<RecordedDimensionDataPayload>&       outPayloads
+    );
+
+    void applyRecordedDimensionDataToClient();
+
+    static void registerCustomDimension(
+        Level&                                                 level,
+        ReplayDimensionProfile::RecordedCustomDimension const& custom,
+        std::string_view                                       side
+    );
 
     size_t preloadRecordedBlockGeometry(std::vector<std::pair<std::string, CompoundTag>> const& properties);
 

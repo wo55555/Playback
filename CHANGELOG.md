@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - First-person video exports no longer fail camera verification or stall frames when third-party mods tilt the first-person view with recoil, shake, or camera-bone animations.
 - Report the active export camera mode, followed actor, HUD visibility, and running export state accurately through the compatibility API during video export.
 - Reloading a replay at the current tick after toggling server resource packs now automatically returns past the Play menu and reopens the replay at the saved tick instead of getting stuck on the Play menu.
+- Replays that enter custom add-on dimensions now transition into and render those dimensions instead of failing at the portal.
 
 ## [0.4.3-mc26.10] - 2026-12-04
 
