@@ -19,6 +19,8 @@ struct RenderCameraProjection {
     float        nearClipW{0.001f};
     // Sample time this view was rendered at, so overlays sample the timeline at the same instant.
     std::optional<visuals::ReplaySampleTime> sampleTime;
+    // Timeline pose that produced this view, captured on the client main thread so overlays avoid re-sampling.
+    std::optional<keyframe::CameraRenderState> sampledState;
 };
 
 [[nodiscard]] bool                                       hookCameraRender(bool enable);
