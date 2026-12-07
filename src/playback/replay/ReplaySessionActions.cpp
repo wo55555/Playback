@@ -379,7 +379,10 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
     }
 
     float      effectiveVolume             = volume;
-    bool const isFirstPersonRecorderFollow = isFirstPersonFollowView() && visuals::isReplaySubjectRecorder();
+    auto const compatCamera                = resolveEffectiveCompatCamera();
+    bool const isFirstPersonRecorderFollow = compatCamera.firstPersonFollow && compatCamera.followedSubject.has_value()
+                                          && mRecordedLocalPlayerId.has_value()
+                                          && resolveReplaySubjectId(*compatCamera.followedSubject) == mRecordedLocalPlayerId;
     if (!isFirstPersonRecorderFollow && !is3D) {
         std::optional<Vec3> recorderPos;
         if (auto const sampleTime = getCameraRenderSampleTime()) {

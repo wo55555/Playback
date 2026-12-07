@@ -4,6 +4,7 @@
 #include "playback/core/replay/ReplayClock.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/game/Services.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
@@ -449,6 +450,13 @@ void ReplaySession::clearReplayData() {
     mExportTargetTick          = -1;
     mExportForceSnapshotOnSeek = false;
     mExportCameraViewpoint.reset();
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        mExportShotMode = state::editing::model::CameraKeyframeMode::Interpolated;
+        mExportShotSubject.reset();
+        mPreviewCustomThirdPerson = false;
+        mPreviewCustomThirdPersonSubject.clear();
+    }
     mPlaybackSpeed           = 1.0f;
     mClipSpeedScale          = 1.0f;
     mPlaybackTickAccumulator = 0.0f;
@@ -673,8 +681,32 @@ bool ReplaySession::setPaused(bool paused) {
 
 int ReplaySession::getTotalTicks() const { return std::max(0, mMeta.totalTicks); }
 
+namespace {
+
+[[nodiscard]] integration::CompatTrackCameraMode toCompatMode(state::editing::model::CameraKeyframeMode mode) noexcept {
+    using state::editing::model::CameraKeyframeMode;
+    switch (mode) {
+    case CameraKeyframeMode::FirstPerson:
+        return integration::CompatTrackCameraMode::FirstPerson;
+    case CameraKeyframeMode::ThirdPerson:
+        return integration::CompatTrackCameraMode::ThirdPerson;
+    case CameraKeyframeMode::Interpolated:
+    default:
+        return integration::CompatTrackCameraMode::Interpolated;
+    }
+}
+
+} // namespace
+
 double ReplaySession::getCompatReplayTimeSeconds() const noexcept {
     if (!mActive.load(std::memory_order_acquire)) return 0.0;
+    if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
+        ctx && ctx->source == keyframe::CameraTimelineSource::Export && ctx->time.isValid()) {
+        return static_cast<double>(ctx->time.value()) / 20.0;
+    }
+    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) {
+        return static_cast<double>(std::max(0, getCurrentTick())) / 20.0;
+    }
     if (auto const sample = getCameraRenderSampleTime()) {
         return static_cast<double>(sample->value()) / 20.0;
     }
@@ -692,17 +724,80 @@ int64_t ReplaySession::getRecordedPlayerRuntimeId() const noexcept {
     return 0;
 }
 
-int64_t ReplaySession::getFollowedActorRuntimeId() const noexcept {
-    if (!mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
-        || !isFollowViewActive() || !mReplayPlayer) {
+void ReplaySession::setExportCompatCamera(
+    state::editing::model::CameraKeyframeMode mode,
+    std::optional<std::string>                subject
+) {
+    bool changed = false;
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        if (mExportShotMode != mode || mExportShotSubject != subject) {
+            mExportShotMode    = mode;
+            mExportShotSubject = std::move(subject);
+            changed            = true;
+        }
+    }
+    if (changed && isActive()) publishCompatSnapshot();
+}
+
+integration::CompatCameraResolveResult ReplaySession::resolveEffectiveCompatCamera() const {
+    integration::CompatCameraResolveInput input{};
+    if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
+        ctx && ctx->source == keyframe::CameraTimelineSource::Export) {
+        if (ctx->sample) {
+            input.exportRenderShot = integration::CompatTrackCameraShot{
+                toCompatMode(ctx->sample->mode),
+                ctx->sample->subject,
+            };
+        } else {
+            input.exportRenderShot = integration::CompatTrackCameraShot{
+                integration::CompatTrackCameraMode::Interpolated,
+                std::nullopt,
+            };
+        }
+    }
+    input.exporting = (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive)
+                   || exporting::isExportActivityActive();
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        input.exportTimelineShot = integration::CompatTrackCameraShot{
+            toCompatMode(mExportShotMode),
+            mExportShotSubject,
+        };
+        input.previewCustomThirdPerson        = mPreviewCustomThirdPerson;
+        input.previewCustomThirdPersonSubject = mPreviewCustomThirdPersonSubject;
+    }
+    input.interactiveFollow        = mFollowRecordedPlayer.load(std::memory_order_acquire);
+    input.interactiveThirdPerson   = mFollowThirdPerson.load(std::memory_order_acquire);
+    input.previewPersonShot        = mPreviewShotMode.load(std::memory_order_acquire) == PreviewShotMode::Person;
+    input.previewPersonThirdPerson = mShotThirdPerson.load(std::memory_order_acquire);
+    if (input.interactiveFollow || input.previewPersonShot) {
+        auto subjectChoice = replaySubjectChoice();
+        if (input.interactiveFollow) {
+            input.interactiveSubject = subjectChoice;
+        }
+        if (input.previewPersonShot) {
+            input.previewPersonSubject = std::move(subjectChoice);
+        }
+    }
+    return integration::resolveCompatCamera(input);
+}
+
+int64_t ReplaySession::resolveFollowedActorRuntimeId(std::optional<std::string> const& subjectChoice) const noexcept {
+    if (!subjectChoice || !mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
+        || !mReplayPlayer) {
         return 0;
     }
-    auto const id = resolveReplaySubjectId(replaySubjectChoice());
+    auto const id = resolveReplaySubjectId(*subjectChoice);
     if (!id) return 0;
     if (auto* actor = mReplayPlayer->getLevel().fetchEntity(*id, false)) {
         return static_cast<int64_t>(actor->getRuntimeID().rawID);
     }
     return 0;
+}
+
+int64_t ReplaySession::getFollowedActorRuntimeId() const noexcept {
+    return resolveFollowedActorRuntimeId(resolveEffectiveCompatCamera().followedSubject);
 }
 
 void ReplaySession::publishCompatSnapshot() const {
@@ -712,24 +807,25 @@ void ReplaySession::publishCompatSnapshot() const {
         return;
     }
 
-    bool const firstPersonFollow = isFirstPersonFollowView();
-    bool const thirdPersonFollow = isThirdPersonFollowView();
+    auto const camera = resolveEffectiveCompatCamera();
+    bool const exporting =
+        exporting::isExportActivityActive() || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive;
 
     integration::CompatSessionSnapshot snapshot{};
     snapshot.replayActive             = true;
     snapshot.previewing               = isPreviewing();
-    snapshot.paused                   = isPaused();
+    snapshot.paused                   = isPaused() && !exporting;
     snapshot.catchingUp               = isInSeekBulkCatchUp();
-    snapshot.firstPersonFollow        = firstPersonFollow;
-    snapshot.thirdPersonFollow        = thirdPersonFollow;
-    snapshot.firstPersonModHudVisible = visuals::shouldShowFirstPersonModHud();
+    snapshot.firstPersonFollow        = camera.firstPersonFollow;
+    snapshot.thirdPersonFollow        = camera.thirdPersonFollow;
+    snapshot.firstPersonModHudVisible = camera.firstPersonFollow && visuals::shouldShowFirstPersonModHud();
     snapshot.wholeHudHidden           = visuals::isWholeHudHiddenNow();
     snapshot.currentTick              = static_cast<int32_t>(getCurrentTick());
     snapshot.totalTicks               = static_cast<int32_t>(getTotalTicks());
     snapshot.playbackSpeed            = static_cast<double>(effectivePlaybackSpeed());
     snapshot.replayTimeSeconds        = getCompatReplayTimeSeconds();
     snapshot.recordedPlayerRuntimeId  = static_cast<uint64_t>(getRecordedPlayerRuntimeId());
-    snapshot.followedActorRuntimeId   = static_cast<uint64_t>(getFollowedActorRuntimeId());
+    snapshot.followedActorRuntimeId   = static_cast<uint64_t>(resolveFollowedActorRuntimeId(camera.followedSubject));
     integration::publishCompatSessionSnapshot(snapshot);
 }
 
@@ -904,6 +1000,11 @@ bool ReplaySession::beginExportTimeline(int startTick) {
     // The export warm-up waits for a menu-free scene, so a preview from before the export must not stay open.
     closeScreenPreview("exportBegin");
     popReplayScreen();
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        mExportShotMode = state::editing::model::CameraKeyframeMode::Interpolated;
+        mExportShotSubject.reset();
+    }
     clearPreviewShot();
     setFollowRecordedPlayer(false);
     mTeleportToSubjectPending = false;
@@ -1085,6 +1186,11 @@ void ReplaySession::endExportTimeline() {
     mExportForceSnapshotOnSeek = false;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Inactive;
     mExportCameraViewpoint.reset();
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        mExportShotMode = state::editing::model::CameraKeyframeMode::Interpolated;
+        mExportShotSubject.reset();
+    }
     mResumeAfterFreezeSeek = false;
     mPreviewPlayheadTick   = mCurrentTick;
     if (wasActive) {

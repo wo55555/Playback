@@ -458,6 +458,11 @@ void ReplaySession::setFollowRecordedPlayer(bool follow) {
         resetThirdPersonOrbit();
         mPreviewShotMode.store(PreviewShotMode::None, std::memory_order_release);
         mShotThirdPerson.store(false, std::memory_order_release);
+        {
+            std::lock_guard lock(mCompatShotMutex);
+            mPreviewCustomThirdPerson = false;
+            mPreviewCustomThirdPersonSubject.clear();
+        }
         setShotSubject(std::nullopt);
     }
     applyFollowView();
@@ -573,6 +578,11 @@ void ReplaySession::setShotSubject(std::optional<std::string> subject) {
 void ReplaySession::clearPreviewShot() {
     mPreviewShotMode.store(PreviewShotMode::None, std::memory_order_release);
     mShotThirdPerson.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        mPreviewCustomThirdPerson = false;
+        mPreviewCustomThirdPersonSubject.clear();
+    }
     setShotSubject(std::nullopt);
     applyFollowView();
 }
@@ -584,7 +594,9 @@ void ReplaySession::updatePreviewShot() {
     using state::editing::model::CameraKeyframeMode;
     auto                       mode = PreviewShotMode::None;
     std::optional<std::string> subject;
-    bool                       third = false;
+    bool                       third             = false;
+    bool                       customThirdPerson = false;
+    std::string                customThirdPersonSubject;
     // Captured player input and explicit follow mode own the camera over any track under the playhead.
     if (!editor::input::isGameInputCaptured() && !isFollowingRecordedPlayer()) {
         if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
@@ -592,6 +604,10 @@ void ReplaySession::updatePreviewShot() {
             auto const shot = timeline->shotAt(time ? time->floorTick() : getCurrentTick());
             if (shot && shot.isEvaluatorDriven()) {
                 mode = PreviewShotMode::Keyframe;
+                if (shot.mode == CameraKeyframeMode::ThirdPerson && shot.thirdPersonCustom) {
+                    customThirdPerson        = true;
+                    customThirdPersonSubject = shot.subject;
+                }
             } else if (shot) {
                 mode    = PreviewShotMode::Person;
                 subject = shot.subject;
@@ -608,6 +624,11 @@ void ReplaySession::updatePreviewShot() {
             third,
             mCurrentTick
         );
+    }
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        mPreviewCustomThirdPerson        = customThirdPerson;
+        mPreviewCustomThirdPersonSubject = std::move(customThirdPersonSubject);
     }
     setShotSubject(std::move(subject));
     applyFollowView();
