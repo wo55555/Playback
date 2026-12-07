@@ -350,6 +350,9 @@ LL_TYPE_INSTANCE_HOOK(
             bool const firstPerson = mode == state::editing::model::CameraKeyframeMode::FirstPerson;
             visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, firstPerson);
             visuals::setReplaySubjectThirdPerson(mode == state::editing::model::CameraKeyframeMode::ThirdPerson);
+            auto& replay = replay::ReplaySession::getInstance();
+            replay.syncFollowedPlayerHud();
+            replay.publishCompatSnapshot();
             // The hand and sleep-vignette hooks read the view weight sampled for the frame being drawn.
             if (firstPerson) (void)visuals::sampleReplaySubjectViewWeight(sample->sample.clientTime);
             auto pose   = replay::ReplaySession::getInstance().createReplayEntityRenderScope(sample->sample.clientTime);
@@ -361,6 +364,7 @@ LL_TYPE_INSTANCE_HOOK(
             origin(client, timer);
             finishOfflineRenderTime();
         }
+        replay::ReplaySession::getInstance().publishCompatSnapshot();
         completeClockSample(sample->token, sample->renderSerial, poseApplied);
         return;
     }
@@ -515,6 +519,14 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
     }
     if (cameraSample && !editor::graphics::isCameraRenderInstalled())
         return OfflineRenderClockPublishResult::Unavailable;
+    if (cameraSample) {
+        replay::ReplaySession::getInstance().setExportCompatCamera(cameraSample->mode, cameraSample->subject);
+    } else {
+        replay::ReplaySession::getInstance().setExportCompatCamera(
+            state::editing::model::CameraKeyframeMode::Interpolated,
+            std::nullopt
+        );
+    }
     auto const cameraAppliedFlag =
         cameraSample ? std::make_shared<std::atomic_bool>(false) : keyframe::CameraTimelineAppliedFlag{};
     {

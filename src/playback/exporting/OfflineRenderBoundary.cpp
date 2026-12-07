@@ -825,6 +825,11 @@ void OfflineRenderBoundary::updateExportCamera(ExportFramePlan const& frame) {
 
 void OfflineRenderBoundary::updateExportCameraAt(visuals::ReplaySampleTime const& time, bool allowObserverFallback) {
     auto const cameraSample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, time);
+    if (cameraSample) {
+        mReplay.setExportCompatCamera(cameraSample->mode, cameraSample->subject);
+    } else {
+        mReplay.setExportCompatCamera(state::editing::model::CameraKeyframeMode::Interpolated, std::nullopt);
+    }
     auto       viewpoint    = mReplay.exportCameraViewpoint();
     if (cameraSample) {
         viewpoint = replay::ReplayCameraViewpoint{
