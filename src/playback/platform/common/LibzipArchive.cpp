@@ -75,10 +75,7 @@ std::optional<std::string> LibzipArchive::readEntry(
         return std::nullopt;
     }
 
-    std::unique_ptr<zip_file_t, decltype(&zip_fclose)> file(
-        zip_fopen(archive.get(), nameStr.c_str(), 0),
-        &zip_fclose
-    );
+    std::unique_ptr<zip_file_t, decltype(&zip_fclose)> file(zip_fopen(archive.get(), nameStr.c_str(), 0), &zip_fclose);
     if (!file) {
         if (error) {
             *error = zip_strerror(archive.get());
@@ -131,9 +128,9 @@ bool LibzipArchive::replaceEntry(
     }
 
     zip_int64_t const index = zip_name_locate(archive.get(), nameStr.c_str(), 0);
-    bool const        added = index >= 0
-                              ? (zip_file_replace(archive.get(), static_cast<zip_uint64_t>(index), source, ZIP_FL_ENC_UTF_8) == 0)
-                              : (zip_file_add(archive.get(), nameStr.c_str(), source, ZIP_FL_OVERWRITE | ZIP_FL_ENC_UTF_8) >= 0);
+    bool const        added =
+        index >= 0 ? (zip_file_replace(archive.get(), static_cast<zip_uint64_t>(index), source, ZIP_FL_ENC_UTF_8) == 0)
+                          : (zip_file_add(archive.get(), nameStr.c_str(), source, ZIP_FL_OVERWRITE | ZIP_FL_ENC_UTF_8) >= 0);
     if (!added) {
         zip_source_free(source);
         error = zip_strerror(archive.get());

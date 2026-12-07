@@ -148,7 +148,7 @@ std::optional<ClipTrimTarget> findTrimmableClip(
 } // namespace
 
 void TimelinePanel::setViewPreferences(float trackListWidthRatio, float zoomScale, float horizontalScroll) {
-    mTrackListWidthRatio = std::clamp(trackListWidthRatio, 0.15f, 0.50f);
+    mTrackListWidthRatio   = std::clamp(trackListWidthRatio, 0.15f, 0.50f);
     mZoomScale             = std::clamp(zoomScale, kMinZoomScale, kMaxZoomScale);
     mScrollX               = std::max(0.0f, horizontalScroll);
     mScrollY               = 0.0f;
@@ -163,14 +163,14 @@ void TimelinePanel::setViewPreferences(float trackListWidthRatio, float zoomScal
     mRulerDragTick = -1;
     mAnimator.clear();
     mDraggingKeyframeCameraId.clear();
-    mDraggingKeyframeStartTick = -1;
-    mDraggingKeyframeMoved     = false;
-    mDraggingSpeedKeyframeOriginTick = -1;
-    mDraggingSpeedKeyframeTick       = -1;
-    mDraggingSpeedKeyframeMoved      = false;
-    mDraggingFreezeKeyframeOriginTick = -1;
-    mDraggingFreezeKeyframeTick       = -1;
-    mDraggingFreezeKeyframeMoved      = false;
+    mDraggingKeyframeStartTick           = -1;
+    mDraggingKeyframeMoved               = false;
+    mDraggingSpeedKeyframeOriginTick     = -1;
+    mDraggingSpeedKeyframeTick           = -1;
+    mDraggingSpeedKeyframeMoved          = false;
+    mDraggingFreezeKeyframeOriginTick    = -1;
+    mDraggingFreezeKeyframeTick          = -1;
+    mDraggingFreezeKeyframeMoved         = false;
     mDraggingTimelapseKeyframeOriginTick = -1;
     mDraggingTimelapseKeyframeTick       = -1;
     mDraggingTimelapseKeyframeMoved      = false;
@@ -190,15 +190,15 @@ void TimelinePanel::setViewPreferences(float trackListWidthRatio, float zoomScal
     mDraggingAudioDraftTick  = -1;
     mDraggingAudioMoved      = false;
     mTrackDragCameraId.clear();
-    mTrackDragCancelled        = false;
-    mClipDragMode              = 0;
+    mTrackDragCancelled = false;
+    mClipDragMode       = 0;
     mClipDragCameraId.clear();
     mClipDragId.clear();
-    mClipDragMoved             = false;
-    mRangeDragMode             = 0;
-    mExportMarkerDrag          = 0;
-    mExportDragInTick          = -1;
-    mExportDragOutTick         = -1;
+    mClipDragMoved     = false;
+    mRangeDragMode     = 0;
+    mExportMarkerDrag  = 0;
+    mExportDragInTick  = -1;
+    mExportDragOutTick = -1;
 }
 
 bool TimelinePanel::isSeekInFlight(PanelContext const& ctx) const {
@@ -675,7 +675,8 @@ bool TimelinePanel::copySelection(PanelContext const& ctx) {
     std::vector<ClipboardKey> clip;
     int                       firstTick = std::numeric_limits<int>::max();
     for (auto const& selected : ctx.selection.keyframes()) {
-        auto const camera = std::ranges::find(project->cameras, selected.trackId, &state::editing::model::CameraEntity::id);
+        auto const camera =
+            std::ranges::find(project->cameras, selected.trackId, &state::editing::model::CameraEntity::id);
         if (camera == project->cameras.end()) continue;
         auto const key = camera->keysByTick.find(selected.tick);
         if (key == camera->keysByTick.end()) continue;
@@ -737,7 +738,7 @@ bool TimelinePanel::addMarkerAt(PanelContext const& ctx, int tick) {
         ctx.selection.select(state::editing::model::SelectedMarker{existing->id});
         return false;
     }
-    std::string id = state::editing::command::nextMarkerId(*project);
+    std::string  id = state::editing::command::nextMarkerId(*project);
     EditorAction action{EditorActionType::AddMarker};
     action.id   = id;
     action.tick = tick;
@@ -1120,7 +1121,9 @@ void TimelinePanel::applyPendingSelection(PanelContext const& ctx) {
 
     bool done = false;
     if (!mPendingMarkerSelection.empty()) {
-        if (std::ranges::any_of(project->markers, [&](auto const& marker) { return marker.id == mPendingMarkerSelection; })) {
+        if (std::ranges::any_of(project->markers, [&](auto const& marker) {
+                return marker.id == mPendingMarkerSelection;
+            })) {
             ctx.selection.select(state::editing::model::SelectedMarker{mPendingMarkerSelection});
             done = true;
         }
@@ -1208,7 +1211,8 @@ void TimelinePanel::applyPendingSelection(PanelContext const& ctx) {
     } else {
         std::vector<state::editing::model::SelectedKeyframe> present;
         for (auto const& key : mPendingKeySelection) {
-            auto const camera = std::ranges::find(project->cameras, key.trackId, &state::editing::model::CameraEntity::id);
+            auto const camera =
+                std::ranges::find(project->cameras, key.trackId, &state::editing::model::CameraEntity::id);
             if (camera != project->cameras.end() && camera->keysByTick.contains(key.tick)) present.push_back(key);
         }
         // Wait until every key exists; on the last frame settle for whatever made it.

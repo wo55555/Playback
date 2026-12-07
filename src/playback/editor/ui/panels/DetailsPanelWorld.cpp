@@ -170,7 +170,7 @@ struct WorldEntityRow {
             row.label                 = "playback.refactorEditor.world.entityFallback"_tr(
                 shortId.empty() ? key.substr(prefix.size()) : shortId
             );
-            row.kind  = WorldEntityKind::Other;
+            row.kind = WorldEntityKind::Other;
         } else {
             row.label = key.empty() ? "playback.refactorEditor.playerPicker.recorder"_tr() : key;
             row.kind  = WorldEntityKind::Player;
@@ -276,13 +276,13 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
     auto const& visibility = ctx.state.project->visibility;
     auto const  rows =
         buildWorldEntityRows(ctx.state.replayPlayers, ctx.state.replayEntities, visibility, mSeenEntities);
-    bool const  empty      = rows.empty();
+    bool const empty = rows.empty();
 
     std::string const   title   = "playback.refactorEditor.world.entities"_tr();
     std::string const   showAll = "playback.refactorEditor.world.showAll"_tr();
     bool                showAllClicked{};
     CollapsibleCardSpec spec{"##card-world-entities", title.c_str(), std::to_string(rows.size())};
-    spec.actionLabel   = showAll.c_str();
+    spec.actionLabel                = showAll.c_str();
     spec.actionEnabled              = !visibility.hiddenEntities.empty();
     std::string const nothingHidden = "playback.refactorEditor.world.whyNothingHidden"_tr();
     spec.actionDisabledTooltip      = nothingHidden.c_str();
@@ -409,19 +409,18 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
     if (listed.empty()) {
         ImGui::TextDisabled("%s", "playback.refactorEditor.world.noMatches"_tr().c_str());
     } else {
-        float const       rowH       = std::round(ImGui::GetFontSize() + 8.0f * scale);
-        int const         rowCount   = static_cast<int>(listed.size());
-        std::string const recorder   = "playback.refactorEditor.world.recorderTag"_tr();
-        std::string const absent     = "playback.refactorEditor.world.absentTag"_tr();
-        std::string const showTip    = "playback.refactorEditor.world.showEntity"_tr();
-        std::string const hideTip    = "playback.refactorEditor.world.hideEntity"_tr();
-        std::string const followTip    = "playback.refactorEditor.world.followEntity"_tr();
-        std::string const moveTip      = "playback.refactorEditor.world.teleportEntity"_tr();
-        bool const        exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
-        std::string const subjectChoice =
-            ctx.state.followingRecordedPlayer ? ctx.state.replaySubjectChoice : "";
-        float const minNameW = ImGui::CalcTextSize("wo55\xE2\x80\xA6").x;
-        using Visibility     = state::editing::model::SceneVisibility;
+        float const       rowH          = std::round(ImGui::GetFontSize() + 8.0f * scale);
+        int const         rowCount      = static_cast<int>(listed.size());
+        std::string const recorder      = "playback.refactorEditor.world.recorderTag"_tr();
+        std::string const absent        = "playback.refactorEditor.world.absentTag"_tr();
+        std::string const showTip       = "playback.refactorEditor.world.showEntity"_tr();
+        std::string const hideTip       = "playback.refactorEditor.world.hideEntity"_tr();
+        std::string const followTip     = "playback.refactorEditor.world.followEntity"_tr();
+        std::string const moveTip       = "playback.refactorEditor.world.teleportEntity"_tr();
+        bool const        exportActive  = exporting::isExportActive(ctx.state.exportStatus.state);
+        std::string const subjectChoice = ctx.state.followingRecordedPlayer ? ctx.state.replaySubjectChoice : "";
+        float const       minNameW      = ImGui::CalcTextSize("wo55\xE2\x80\xA6").x;
+        using Visibility                = state::editing::model::SceneVisibility;
         struct RowFilter {
             bool Visibility::* flag;
             char const*        key;
@@ -436,7 +435,7 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
             RowFilter{&Visibility::hideProjectiles,   "playback.refactorEditor.world.filter.projectiles"  },
             RowFilter{&Visibility::hideOtherEntities, "playback.refactorEditor.world.filter.otherEntities"},
         };
-        float const       listHeight = rowH * static_cast<float>(std::min(rowCount, 10));
+        float const listHeight = rowH * static_cast<float>(std::min(rowCount, 10));
         ImGui::BeginChild("##world-entity-list", {-FLT_MIN, listHeight});
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0.0f, 0.0f});
         ImDrawList*      drawList = ImGui::GetWindowDrawList();
@@ -466,10 +465,10 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
                 ImGui::EndDisabled();
                 bool const eyeHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
                 if (eyeHovered) {
-                    std::string const tip = filteredOut ? "playback.refactorEditor.world.filteredOutTip"_tr(
-                                                              playback::i18n::lookup(filterKey)
-                                                          )
-                                                        : (hidden ? showTip : hideTip);
+                    std::string const tip =
+                        filteredOut
+                            ? "playback.refactorEditor.world.filteredOutTip"_tr(playback::i18n::lookup(filterKey))
+                            : (hidden ? showTip : hideTip);
                     drawSideTooltip(tip.c_str(), eyeMin, {max.x, max.y});
                 }
                 if (toggled) {
@@ -491,10 +490,9 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
                 ImVec2 const      moveMin{eyeMin.x - rowH, min.y};
                 float const       textRight   = (showActions ? followMin.x : eyeMin.x) - 4.0f * scale;
                 auto const        actionState = entity_menu::rowButtonState(row.present, exportActive);
-                std::string const reason      = actionState.reasonKey.empty()
-                                                  ? std::string{}
-                                                  : playback::i18n::lookup(actionState.reasonKey);
-                auto const        rowButton =
+                std::string const reason =
+                    actionState.reasonKey.empty() ? std::string{} : playback::i18n::lookup(actionState.reasonKey);
+                auto const rowButton =
                     [&](char const* id, ImVec2 buttonMin, char const*, bool on, std::string const& tip) {
                         ImGui::SetCursorScreenPos(buttonMin);
                         ImGui::BeginDisabled(!actionState.enabled);
@@ -531,9 +529,9 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
                         ctx.submitAction(std::move(action));
                     }
                 }
-                ImU32 const marker = row.kind == WorldEntityKind::Player ? theme::kAccent
-                                   : row.kind == WorldEntityKind::Mob    ? theme::kSuccess
-                                                                         : theme::kTextDim;
+                ImU32 const       marker   = row.kind == WorldEntityKind::Player ? theme::kAccent
+                                           : row.kind == WorldEntityKind::Mob    ? theme::kSuccess
+                                                                                 : theme::kTextDim;
                 char const* const kindIcon = row.kind == WorldEntityKind::Player ? ICON_USER
                                            : row.kind == WorldEntityKind::Mob    ? ICON_ENTITY_MOB
                                                                                  : ICON_ENTITY_OTHER;
@@ -1056,10 +1054,10 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
             float       sumW     = 0.0f;
             for (float const w : cellWidths) sumW += w;
             // One row with a tighter gap when that fits; otherwise lines of even length, so no swatch is left alone.
-            float const  gapRoom = (availRow - sumW) / static_cast<float>(kCells - 1);
-            float const  cellGap = std::clamp(gapRoom, 3.0f * scale, 8.0f * scale);
-            float const  lineH   = swatch + 2.0f * scale + ImGui::GetFontSize();
-            auto const   lines   = entity_menu::balancedFlowLines(cellWidths, cellGap, availRow);
+            float const         gapRoom = (availRow - sumW) / static_cast<float>(kCells - 1);
+            float const         cellGap = std::clamp(gapRoom, 3.0f * scale, 8.0f * scale);
+            float const         lineH   = swatch + 2.0f * scale + ImGui::GetFontSize();
+            auto const          lines   = entity_menu::balancedFlowLines(cellWidths, cellGap, availRow);
             std::vector<size_t> column(kCells);
             std::vector<float>  columnW;
             for (size_t i = 0; i < kCells; ++i) {
@@ -1067,10 +1065,10 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
                 if (columnW.size() <= column[i]) columnW.push_back(0.0f);
                 columnW[column[i]] = std::max(columnW[column[i]], cellWidths[i]);
             }
-            ImVec2 const origin  = ImGui::GetCursorScreenPos();
-            ImDrawList*  dl      = ImGui::GetWindowDrawList();
-            float        x       = origin.x;
-            int          line    = 0;
+            ImVec2 const origin = ImGui::GetCursorScreenPos();
+            ImDrawList*  dl     = ImGui::GetWindowDrawList();
+            float        x      = origin.x;
+            int          line   = 0;
             ImGui::Dummy({0.0f, 2.0f * scale});
             ImVec2 const top{origin.x, ImGui::GetCursorScreenPos().y};
             ImGui::BeginDisabled(swatchesOff);
@@ -1082,7 +1080,7 @@ void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
                 float const cellW = columnW[column[i]];
                 x                 = origin.x;
                 for (size_t c = 0; c < column[i]; ++c) x += columnW[c] + cellGap;
-                float const  y     = top.y + static_cast<float>(line) * (lineH + 4.0f * scale);
+                float const  y = top.y + static_cast<float>(line) * (lineH + 4.0f * scale);
                 ImVec2 const swatchMin{std::round(x + (cellW - swatch) * 0.5f), y};
                 ImGui::SetCursorScreenPos(swatchMin);
                 ImGui::PushID(static_cast<int>(i));

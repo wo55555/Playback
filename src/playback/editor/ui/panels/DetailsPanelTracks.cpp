@@ -1208,8 +1208,8 @@ bool DetailsPanel::drawTimeOfDayKeyframes(PanelContext const& ctx) {
         std::to_string(validTicks.size()) + " " + "playback.refactorEditor.details.keyframesLabel"_tr();
     std::string const                countBadge = std::to_string(validTicks.size());
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.badgeText   = countBadge;
-    headerOpts.badgeColor  = theme::kTimeOfDayAccent;
+    headerOpts.badgeText  = countBadge;
+    headerOpts.badgeColor = theme::kTimeOfDayAccent;
     property::beginInspector("playback.refactorEditor.timeOfDay.keyframesTitle"_tr(), subtitle, headerOpts);
 
     std::string const     scopeText = "playback.refactorEditor.details.scopeAll"_tr(validTicks.size());
@@ -1667,8 +1667,8 @@ bool DetailsPanel::drawWeatherKeyframes(PanelContext const& ctx) {
         std::to_string(validTicks.size()) + " " + "playback.refactorEditor.details.keyframesLabel"_tr();
     std::string const                countBadge = std::to_string(validTicks.size());
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.badgeText   = countBadge;
-    headerOpts.badgeColor  = theme::kAccent;
+    headerOpts.badgeText  = countBadge;
+    headerOpts.badgeColor = theme::kAccent;
     property::beginInspector("playback.refactorEditor.weather.keyframesTitle"_tr(), subtitle, headerOpts);
 
     std::string const     scopeText = "playback.refactorEditor.details.scopeAll"_tr(validTicks.size());

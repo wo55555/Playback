@@ -39,7 +39,7 @@ bool canResetCameraTrackClips(state::editing::model::CameraEntity const& camera,
 } // namespace
 
 void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
-    auto const project = ctx.state.project;
+    auto const project            = ctx.state.project;
     using CameraInterpolationType = state::editing::model::CameraInterpolationType;
 
     if (widgets::beginAnchoredPopup("##timeline-keyframe-menu")) {
@@ -68,7 +68,7 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                 ImGui::Separator();
             }
             using CameraKeyframeMode = state::editing::model::CameraKeyframeMode;
-            auto const setLensMode = [&](char const* label, CameraKeyframeMode mode) {
+            auto const setLensMode   = [&](char const* label, CameraKeyframeMode mode) {
                 if (ImGui::MenuItem(label, nullptr, !group && key->mode == mode, editable)) {
                     EditorAction action{group ? EditorActionType::SetKeyframesMode : EditorActionType::SetKeyframeMode};
                     action.id   = camera->id;
@@ -105,9 +105,8 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                     ctx.submitAction(std::move(action));
                 }
             };
-            bool const keyIsEvaluator =
-                key->mode == CameraKeyframeMode::Interpolated
-                || (key->mode == CameraKeyframeMode::ThirdPerson && key->thirdPersonCustom);
+            bool const keyIsEvaluator = key->mode == CameraKeyframeMode::Interpolated
+                                     || (key->mode == CameraKeyframeMode::ThirdPerson && key->thirdPersonCustom);
             bool const interpEnabled = editable && (group || keyIsEvaluator);
             if (ImGui::BeginMenu("playback.refactorEditor.details.interpolation"_tr().c_str(), interpEnabled)) {
                 setInterpolation(
@@ -179,7 +178,10 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                     input::KeyMap::displayString(input::EditorKeybind::Copy).c_str()
                 )) {
                 if (group) copySelection(ctx);
-                else mKeyframeClipboard = {ClipboardKey{camera->id, 0, *key}};
+                else
+                    mKeyframeClipboard = {
+                        ClipboardKey{camera->id, 0, *key}
+                    };
             }
 
             ImGui::SetNextItemWidth(96.0f * metrics::scale());
@@ -205,7 +207,8 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                 }
             }
 
-            if (ImGui::MenuItem("playback.refactorEditor.timeline.seekHere"_tr().c_str())) seekTo(ctx, mKeyframeMenuTick);
+            if (ImGui::MenuItem("playback.refactorEditor.timeline.seekHere"_tr().c_str()))
+                seekTo(ctx, mKeyframeMenuTick);
             if (!group
                 && ImGui::MenuItem(
                     "playback.refactorEditor.timeline.captureKeyframe"_tr().c_str(),
@@ -377,9 +380,10 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                 bool const renameCommitted = renameEntered || ImGui::IsItemDeactivatedAfterEdit();
                 ImGui::EndDisabled();
                 if (editable && renameCommitted) {
-                    std::string name = mRenameBuffer.data();
+                    std::string name  = mRenameBuffer.data();
                     auto const  first = name.find_first_not_of(" \t");
-                    name = first == std::string::npos ? std::string{} : name.substr(first, name.find_last_not_of(" \t") - first + 1);
+                    name              = first == std::string::npos ? std::string{}
+                                                                   : name.substr(first, name.find_last_not_of(" \t") - first + 1);
                     if (!name.empty() && name != camera->name) {
                         EditorAction action{EditorActionType::RenameCamera};
                         action.id   = camera->id;
@@ -390,21 +394,17 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                     if (renameEntered) ImGui::CloseCurrentPopup();
                 }
                 ImGui::Separator();
-                if (ImGui::MenuItem(
-                        (camera->enabled ? "playback.refactorEditor.timeline.disableTrack"_tr()
-                                         : "playback.refactorEditor.timeline.enableTrack"_tr())
-                            .c_str()
-                    )) {
+                if (ImGui::MenuItem((camera->enabled ? "playback.refactorEditor.timeline.disableTrack"_tr()
+                                                     : "playback.refactorEditor.timeline.enableTrack"_tr())
+                                        .c_str())) {
                     EditorAction action{EditorActionType::SetCameraEnabled};
                     action.id    = camera->id;
                     action.value = !camera->enabled;
                     ctx.submitAction(std::move(action));
                 }
-                if (ImGui::MenuItem(
-                        (camera->locked ? "playback.refactorEditor.timeline.unlockTrack"_tr()
-                                        : "playback.refactorEditor.timeline.lockTrack"_tr())
-                            .c_str()
-                    )) {
+                if (ImGui::MenuItem((camera->locked ? "playback.refactorEditor.timeline.unlockTrack"_tr()
+                                                    : "playback.refactorEditor.timeline.lockTrack"_tr())
+                                        .c_str())) {
                     EditorAction action{EditorActionType::SetCameraLocked};
                     action.id    = camera->id;
                     action.value = !camera->locked;
@@ -876,7 +876,8 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                 if (entered) ImGui::CloseCurrentPopup();
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("playback.refactorEditor.timeline.seekToMarker"_tr().c_str())) seekTo(ctx, marker->tick);
+            if (ImGui::MenuItem("playback.refactorEditor.timeline.seekToMarker"_tr().c_str()))
+                seekTo(ctx, marker->tick);
             if (ImGui::MenuItem(
                     "playback.refactorEditor.timeline.deleteMarker"_tr().c_str(),
                     input::KeyMap::displayString(input::EditorKeybind::DeleteSelection).c_str()

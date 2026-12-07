@@ -834,10 +834,12 @@ void beforeCreateViewRenderObject(LevelRendererPlayer& level) {
     auto const context = keyframe::currentCameraTimelineRenderContext();
     if (!context || context->source != keyframe::CameraTimelineSource::Export) {
         if (gFollowCamera) applyFollowCameraEcs(*gFollowCamera);
-        gPendingViewRenderObjects.push_back(PendingViewRenderObject{
-            PendingViewRenderObject::Mode::NonExport,
-            context,
-        });
+        gPendingViewRenderObjects.push_back(
+            PendingViewRenderObject{
+                PendingViewRenderObject::Mode::NonExport,
+                context,
+            }
+        );
         return;
     }
     if (!context->sample) {
@@ -870,13 +872,15 @@ void beforeCreateViewRenderObject(LevelRendererPlayer& level) {
         writeLevelCameraPose(level, position, basis);
     }
 
-    gPendingViewRenderObjects.push_back(PendingViewRenderObject{
-        PendingViewRenderObject::Mode::Export,
-        context,
-        position,
-        basis,
-        rolled,
-    });
+    gPendingViewRenderObjects.push_back(
+        PendingViewRenderObject{
+            PendingViewRenderObject::Mode::Export,
+            context,
+            position,
+            basis,
+            rolled,
+        }
+    );
 }
 
 void afterCreateViewRenderObject(LevelRendererPlayer& level, ::ViewRenderObject* viewRenderObject) {

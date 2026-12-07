@@ -26,11 +26,7 @@ void writeUnsignedIntAt(ByteBuffer& buffer, uint64_t pos, uint32_t value) {
     buffer.writeAt(pos, bytes, sizeof(bytes));
 }
 
-bool decodeSnapshotContextPayload(
-    std::string_view         payload,
-    PlaybackSnapshotContext& out,
-    std::string*             error
-) {
+bool decodeSnapshotContextPayload(std::string_view payload, PlaybackSnapshotContext& out, std::string* error) {
     ByteBuffer buf(payload);
     if (!readSnapshotContext(buf, out, error)) {
         return false;
@@ -196,18 +192,20 @@ bool decodeMoveEntitiesPayload(
                 setError(error, "PlaybackChunkReader: truncated v2 MoveEntities entry");
                 return false;
             }
-            outSamples.push_back(EntityMoveSample{
-                .actorUniqueId = idRes.value(),
-                .x             = xRes.value(),
-                .y             = yRes.value(),
-                .z             = zRes.value(),
-                .pitch         = pitchRes.value(),
-                .yaw           = yawRes.value(),
-                .headYaw       = headYawRes.value(),
-                .bodyYaw       = bodyYawRes.value(),
-                .onGround      = onGroundRes.value(),
-                .isPlayer      = false,
-            });
+            outSamples.push_back(
+                EntityMoveSample{
+                    .actorUniqueId = idRes.value(),
+                    .x             = xRes.value(),
+                    .y             = yRes.value(),
+                    .z             = zRes.value(),
+                    .pitch         = pitchRes.value(),
+                    .yaw           = yawRes.value(),
+                    .headYaw       = headYawRes.value(),
+                    .bodyYaw       = bodyYawRes.value(),
+                    .onGround      = onGroundRes.value(),
+                    .isPlayer      = false,
+                }
+            );
         }
     } else {
         int32_t const count = markerOrCount;
@@ -311,25 +309,25 @@ bool readSnapshotContext(ByteBuffer& in, PlaybackSnapshotContext& out, std::stri
         return false;
     }
 
-    auto const dimIdRes    = in.getVarInt();
-    auto const minHRes     = in.getVarInt();
-    auto const maxHRes     = in.getVarInt();
-    auto const xRes        = in.getFloat();
-    auto const yRes        = in.getFloat();
-    auto const zRes        = in.getFloat();
-    auto const yawRes      = in.getFloat();
-    auto const pitchRes    = in.getFloat();
-    auto const camXRes     = in.getFloat();
-    auto const camYRes     = in.getFloat();
-    auto const camZRes     = in.getFloat();
-    auto const fovRes      = in.getFloat();
-    auto const hasViewRes  = in.getBool();
-    auto const viewXRes    = in.getFloat();
-    auto const viewYRes    = in.getFloat();
-    auto const viewZRes    = in.getFloat();
-    auto const viewYawRes  = in.getFloat();
-    auto const viewPitRes  = in.getFloat();
-    auto       dimNameRes  = in.getString(kMaxStringLength);
+    auto const dimIdRes   = in.getVarInt();
+    auto const minHRes    = in.getVarInt();
+    auto const maxHRes    = in.getVarInt();
+    auto const xRes       = in.getFloat();
+    auto const yRes       = in.getFloat();
+    auto const zRes       = in.getFloat();
+    auto const yawRes     = in.getFloat();
+    auto const pitchRes   = in.getFloat();
+    auto const camXRes    = in.getFloat();
+    auto const camYRes    = in.getFloat();
+    auto const camZRes    = in.getFloat();
+    auto const fovRes     = in.getFloat();
+    auto const hasViewRes = in.getBool();
+    auto const viewXRes   = in.getFloat();
+    auto const viewYRes   = in.getFloat();
+    auto const viewZRes   = in.getFloat();
+    auto const viewYawRes = in.getFloat();
+    auto const viewPitRes = in.getFloat();
+    auto       dimNameRes = in.getString(kMaxStringLength);
 
     if (!dimIdRes || !minHRes || !maxHRes || !xRes || !yRes || !zRes || !yawRes || !pitchRes || !camXRes || !camYRes
         || !camZRes || !fovRes || !hasViewRes || !viewXRes || !viewYRes || !viewZRes || !viewYawRes || !viewPitRes
@@ -565,9 +563,9 @@ bool PlaybackChunkReader::open(std::string_view chunkBytes, std::string* error) 
         return false;
     }
 
-    mSnapshotSize   = snapSize;
-    mSnapshotOffset = mStream.mReadPointer;
-    mActionsOffset  = mSnapshotOffset + static_cast<uint64_t>(mSnapshotSize);
+    mSnapshotSize        = snapSize;
+    mSnapshotOffset      = mStream.mReadPointer;
+    mActionsOffset       = mSnapshotOffset + static_cast<uint64_t>(mSnapshotSize);
     mStream.mReadPointer = mActionsOffset;
     mIsOpen              = true;
     return true;
@@ -594,8 +592,7 @@ bool PlaybackChunkReader::readSnapshotContextOnly(PlaybackSnapshotContext& outCt
         return false;
     }
 
-    std::string_view const payload =
-        snapBuf.view().substr(static_cast<std::size_t>(snapBuf.mReadPointer), dataSize);
+    std::string_view const payload = snapBuf.view().substr(static_cast<std::size_t>(snapBuf.mReadPointer), dataSize);
     return decodeSnapshotContextPayload(payload, outCtx, nullptr);
 }
 
@@ -702,9 +699,8 @@ bool PlaybackChunkReader::dispatchFrame(
         return false;
     }
 
-    std::string_view const payload =
-        mStream.view().substr(static_cast<std::size_t>(mStream.mReadPointer), dataSize);
-    mStream.mReadPointer += dataSize;
+    std::string_view const payload  = mStream.view().substr(static_cast<std::size_t>(mStream.mReadPointer), dataSize);
+    mStream.mReadPointer           += dataSize;
 
     switch (static_cast<action::ActionId>(rawId)) {
     case action::ActionId::NextTick: {

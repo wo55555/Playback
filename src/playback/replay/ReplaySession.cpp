@@ -214,7 +214,7 @@ void ageReplayParticles() {
 
 } // namespace
 
-ReplaySession::ReplaySession()  = default;
+ReplaySession::ReplaySession() = default;
 
 ReplaySession::~ReplaySession() = default;
 
@@ -756,8 +756,8 @@ integration::CompatCameraResolveResult ReplaySession::resolveEffectiveCompatCame
             };
         }
     }
-    input.exporting = (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive)
-                   || exporting::isExportActivityActive();
+    input.exporting =
+        (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) || exporting::isExportActivityActive();
     {
         std::lock_guard lock(mCompatShotMutex);
         input.exportTimelineShot = integration::CompatTrackCameraShot{
@@ -784,8 +784,8 @@ integration::CompatCameraResolveResult ReplaySession::resolveEffectiveCompatCame
 }
 
 int64_t ReplaySession::resolveFollowedActorRuntimeId(std::optional<std::string> const& subjectChoice) const noexcept {
-    if (!subjectChoice || !mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
-        || !mReplayPlayer) {
+    if (!subjectChoice || !mActive.load(std::memory_order_acquire)
+        || !mReplayWorldJoined.load(std::memory_order_acquire) || !mReplayPlayer) {
         return 0;
     }
     auto const id = resolveReplaySubjectId(*subjectChoice);
@@ -1931,12 +1931,12 @@ void ReplaySession::tick() {
             holdItemUseBetweenTicks();
             return;
         }
-        float const speed          = effectivePlaybackSpeed();
-        mPlaybackTickAccumulator  += speed;
+        float const speed         = effectivePlaybackSpeed();
+        mPlaybackTickAccumulator += speed;
         int const ticksToAdvance  = static_cast<int>(mPlaybackTickAccumulator);
         mPlaybackTickAccumulator -= static_cast<float>(ticksToAdvance);
-        auto const freezeTrack      = previewFreezeTrackCopy();
-        bool const hasFreeze        = !exportActive && keyframe::hasActiveFreezeTrack(freezeTrack);
+        auto const freezeTrack    = previewFreezeTrackCopy();
+        bool const hasFreeze      = !exportActive && keyframe::hasActiveFreezeTrack(freezeTrack);
         if (!hasFreeze) {
             if (ticksToAdvance == 0) holdItemUseBetweenTicks();
             for (int tick = 0; tick < ticksToAdvance && !chunkInjectionHoldsReplay() && !mPendingSnapshotApply
@@ -2016,7 +2016,7 @@ void ReplaySession::updateControlPlane() {
 
     try {
         CompatSnapshotGuard compatScope{*this};
-        auto request = mDimensionTransitionRequest;
+        auto                request = mDimensionTransitionRequest;
         if (!request) throw std::runtime_error("Replay dimension transition lost its server request");
 
         if (mRequestedSeekTick.load(std::memory_order_acquire) >= 0) {
@@ -2072,7 +2072,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
         return false;
     }
 
-    mMeta = PlaybackMeta::fromJson(*metadata);
+    mMeta                        = PlaybackMeta::fromJson(*metadata);
     auto const compatibilityMode = mMeta.compatibilityWithRuntime();
     if (compatibilityMode == core::format::ReplayCompatibilityMode::Incompatible) {
         getLogger().error(
@@ -2168,14 +2168,14 @@ bool ReplaySession::init(std::filesystem::path filePath) {
         }
     }
 
-    mReplayFilePath          = std::move(filePath);
-    mCurrentTick             = 0;
+    mReplayFilePath            = std::move(filePath);
+    mCurrentTick               = 0;
     mPreviewPlayheadTick       = 0;
     mResumeAfterFreezeSeek     = false;
-    mReaderIndex             = 0;
-    mSeekTargetTick          = -1;
-    mExportSeekRequested     = false;
-    mSnapMovementDuringSeek  = false;
+    mReaderIndex               = 0;
+    mSeekTargetTick            = -1;
+    mExportSeekRequested       = false;
+    mSnapMovementDuringSeek    = false;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Inactive;
     mExportTargetTick          = -1;
     mExportForceSnapshotOnSeek = false;
@@ -2214,7 +2214,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mPendingLevelChunkCursor = 0;
     mPendingSubChunkCursor   = 0;
     restoreObserverSkin();
-    mReplayPlayer            = nullptr;
+    mReplayPlayer = nullptr;
     {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();

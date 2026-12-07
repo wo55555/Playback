@@ -47,19 +47,18 @@ struct NoopSlot {
 
 namespace detail {
 [[nodiscard]] ListItemResponse beginListItemFrame(char const* id, ListItemProps const& props);
-void                           paintLabelContent(core::ui::RectF contentRect, LabelContent const& content, bool selected);
-void                           paintPropertyContent(core::ui::RectF contentRect, PropertyContent const& content, bool selected);
-void                           endListItemFrame(ListItemResponse const& res);
+void paintLabelContent(core::ui::RectF contentRect, LabelContent const& content, bool selected);
+void paintPropertyContent(core::ui::RectF contentRect, PropertyContent const& content, bool selected);
+void endListItemFrame(ListItemResponse const& res);
 } // namespace detail
 
 template <typename ContentSlot, typename TrailingSlot = NoopSlot>
-    requires(!std::is_same_v<std::decay_t<ContentSlot>, LabelContent> && !std::is_same_v<std::decay_t<ContentSlot>, PropertyContent>)
-ListItemResponse listItem(
-    char const*          id,
-    ListItemProps const& props,
-    ContentSlot&&        contentSlot,
-    TrailingSlot&&       trailingSlot = {}
-) {
+    requires(
+        !std::is_same_v<std::decay_t<ContentSlot>, LabelContent>
+        && !std::is_same_v<std::decay_t<ContentSlot>, PropertyContent>
+    )
+ListItemResponse
+listItem(char const* id, ListItemProps const& props, ContentSlot&& contentSlot, TrailingSlot&& trailingSlot = {}) {
     ListItemResponse res = detail::beginListItemFrame(id, props);
     contentSlot(res.contentRect);
     if constexpr (!std::is_same_v<std::decay_t<TrailingSlot>, NoopSlot>) {
@@ -70,12 +69,8 @@ ListItemResponse listItem(
 }
 
 template <typename TrailingSlot = NoopSlot>
-ListItemResponse listItem(
-    char const*          id,
-    ListItemProps const& props,
-    LabelContent const&  content,
-    TrailingSlot&&       trailingSlot = {}
-) {
+ListItemResponse
+listItem(char const* id, ListItemProps const& props, LabelContent const& content, TrailingSlot&& trailingSlot = {}) {
     ListItemResponse res = detail::beginListItemFrame(id, props);
     detail::paintLabelContent(res.contentRect, content, props.selected);
     if constexpr (!std::is_same_v<std::decay_t<TrailingSlot>, NoopSlot>) {
@@ -86,12 +81,8 @@ ListItemResponse listItem(
 }
 
 template <typename TrailingSlot = NoopSlot>
-ListItemResponse listItem(
-    char const*            id,
-    ListItemProps const&   props,
-    PropertyContent const& content,
-    TrailingSlot&&         trailingSlot = {}
-) {
+ListItemResponse
+listItem(char const* id, ListItemProps const& props, PropertyContent const& content, TrailingSlot&& trailingSlot = {}) {
     ListItemResponse res = detail::beginListItemFrame(id, props);
     detail::paintPropertyContent(res.contentRect, content, props.selected);
     if constexpr (!std::is_same_v<std::decay_t<TrailingSlot>, NoopSlot>) {

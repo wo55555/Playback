@@ -285,8 +285,6 @@ bool WindowsPlatformHost::requestDeferredWindowClose(void* nativeWindow) {
 
 std::string WindowsPlatformHost::currentGameVersion() const { return game::compat::currentGameVersionString(); }
 
-int WindowsPlatformHost::currentProtocolVersion() const {
-    return static_cast<int>(ll::getNetworkProtocolVersion());
-}
+int WindowsPlatformHost::currentProtocolVersion() const { return static_cast<int>(ll::getNetworkProtocolVersion()); }
 
 } // namespace playback::platform::windows

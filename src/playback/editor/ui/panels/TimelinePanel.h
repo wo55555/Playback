@@ -31,7 +31,9 @@ namespace playback::editor::ui {
 class TimelinePanel {
 public:
     struct DisplayOptions {
-        bool compactSheetMode{false};    // Hides desktop toolbar, V/B/C/P tool strip & track search bar for Mobile 42% BottomSheet
+        bool compactSheetMode{
+            false
+        }; // Hides desktop toolbar, V/B/C/P tool strip & track search bar for Mobile 42% BottomSheet
         bool showOverviewMinimap{false}; // Reserved layout option; overview cues now live inside the bottom range bar
     };
 

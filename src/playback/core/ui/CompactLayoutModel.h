@@ -115,9 +115,10 @@ struct CompactWorkspaceLayout {
     out.topBarDensity = resolveTopBarDensity(logicalW);
     out.topBarHeight =
         std::clamp(in.minHitPx + 4.0f * uiScale, 36.0f * uiScale, std::max(36.0f * uiScale, safeH * 0.14f));
-    out.sheetHandleHeight = std::round(14.0f * uiScale);
-    out.miniScrubberHeight =
-        (in.showMiniScrubber && in.timelineDetent == TimelineSheetDetent::Collapsed) ? std::round(24.0f * uiScale) : 0.0f;
+    out.sheetHandleHeight  = std::round(14.0f * uiScale);
+    out.miniScrubberHeight = (in.showMiniScrubber && in.timelineDetent == TimelineSheetDetent::Collapsed)
+                               ? std::round(24.0f * uiScale)
+                               : 0.0f;
     out.transportHeight =
         std::clamp(in.minHitPx + 4.0f * uiScale, 36.0f * uiScale, std::max(36.0f * uiScale, safeH * 0.15f));
     out.dockTotalHeight = out.sheetHandleHeight + out.miniScrubberHeight + out.transportHeight;
@@ -125,10 +126,9 @@ struct CompactWorkspaceLayout {
     if (in.timelineDetent == TimelineSheetDetent::Collapsed) {
         out.timelineHeight = 0.0f;
     } else {
-        float const ratio = (in.customTimelineRatio > 0.0f)
-                              ? std::clamp(in.customTimelineRatio, 0.22f, 0.62f)
-                              : detentHeightRatio(in.timelineDetent, logicalH);
-        float const maxTl = std::max(1.0f, (safeH - out.topBarHeight - out.dockTotalHeight) * 0.65f);
+        float const ratio  = (in.customTimelineRatio > 0.0f) ? std::clamp(in.customTimelineRatio, 0.22f, 0.62f)
+                                                             : detentHeightRatio(in.timelineDetent, logicalH);
+        float const maxTl  = std::max(1.0f, (safeH - out.topBarHeight - out.dockTotalHeight) * 0.65f);
         out.timelineHeight = std::clamp(safeH * ratio, std::min(140.0f * uiScale, maxTl), maxTl);
     }
 

@@ -21,17 +21,17 @@ public:
     WindowsReplaySessionAdapter& operator=(WindowsReplaySessionAdapter const&) = delete;
 
     // Lifecycle
-    [[nodiscard]] bool                            start(std::filesystem::path const& filePath) override;
-    void                                          requestStop() override;
-    [[nodiscard]] bool                            requestReloadCurrentReplay(int restoreTick) override;
-    [[nodiscard]] bool                            isActive() const noexcept override;
-    [[nodiscard]] bool                            hasJoinedReplayWorld() const noexcept override;
-    [[nodiscard]] bool                            isReplayWorldReady() const override;
-    [[nodiscard]] bool                            hasPendingReload() const noexcept override;
-    [[nodiscard]] std::filesystem::path           getReplayFilePath() const override;
-    [[nodiscard]] bool                            replayHasServerResourcePacks() const noexcept override;
-    [[nodiscard]] bool                            loadedWithServerResourcePacksDisabled() const noexcept override;
-    [[nodiscard]] std::string                     recordedGameVersion() const override;
+    [[nodiscard]] bool                  start(std::filesystem::path const& filePath) override;
+    void                                requestStop() override;
+    [[nodiscard]] bool                  requestReloadCurrentReplay(int restoreTick) override;
+    [[nodiscard]] bool                  isActive() const noexcept override;
+    [[nodiscard]] bool                  hasJoinedReplayWorld() const noexcept override;
+    [[nodiscard]] bool                  isReplayWorldReady() const override;
+    [[nodiscard]] bool                  hasPendingReload() const noexcept override;
+    [[nodiscard]] std::filesystem::path getReplayFilePath() const override;
+    [[nodiscard]] bool                  replayHasServerResourcePacks() const noexcept override;
+    [[nodiscard]] bool                  loadedWithServerResourcePacksDisabled() const noexcept override;
+    [[nodiscard]] std::string           recordedGameVersion() const override;
     [[nodiscard]] core::format::ReplayCompatibilityReport compatibilityReport() const override;
 
     // Playback clock & speed
@@ -93,10 +93,10 @@ public:
     [[nodiscard]] exporting::ExportStatus exportStatus() const override;
     void                                  setExportRendererAvailable(bool available) override;
     [[nodiscard]] bool                    startExport(
-        exporting::ExportSettings                    settings,
-        state::editing::model::EditorStateExt const& project,
-        std::optional<std::string>                   cameraFallback = std::nullopt
-    ) override;
+                           exporting::ExportSettings                    settings,
+                           state::editing::model::EditorStateExt const& project,
+                           std::optional<std::string>                   cameraFallback = std::nullopt
+                       ) override;
     void               failExport(exporting::ExportError error, std::string message) override;
     void               cancelExport() override;
     [[nodiscard]] bool pauseExport() override;
@@ -111,14 +111,14 @@ public:
     [[nodiscard]] float previewAudioVolume() const noexcept override;
     [[nodiscard]] bool  isPreviewAudioMuted() const noexcept override;
     void                updateExternalAudioPreview(
-        state::editing::model::EditorStateExt const& project,
-        long double                                  replayTick,
-        bool                                         playing,
-        bool                                         seeking,
-        bool                                         exporting,
-        float                                        masterVolume,
-        bool                                         masterMuted
-    ) override;
+                       state::editing::model::EditorStateExt const& project,
+                       long double                                  replayTick,
+                       bool                                         playing,
+                       bool                                         seeking,
+                       bool                                         exporting,
+                       float                                        masterVolume,
+                       bool                                         masterMuted
+                   ) override;
     void stopExternalAudioPreview() override;
     void saveLayoutPreferences() override;
 

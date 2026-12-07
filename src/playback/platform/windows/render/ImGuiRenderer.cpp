@@ -1,10 +1,10 @@
 #include "playback/platform/windows/render/ImGuiRenderer.h"
 
+#include "playback/editor/graphics/ReplayMouseHook.h"
 #include "playback/platform/windows/render/D3D11FrameTapBackend.h"
 #include "playback/platform/windows/render/D3D12Compat.h"
 #include "playback/platform/windows/render/D3D12FrameTapBackend.h"
 #include "playback/platform/windows/render/D3D12Hooks.h"
-#include "playback/editor/graphics/ReplayMouseHook.h"
 
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
@@ -14,8 +14,8 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/screen/select_replay/SelectReplayScreen.h"
 #include "playback/screen/RecordDialogs.h"
+#include "playback/screen/select_replay/SelectReplayScreen.h"
 #include "playback/state/EditorContext.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/visuals/ReplayThumbnail.h"
@@ -284,26 +284,26 @@ struct ImGuiRenderer::Impl {
     uint32_t                                exportCaptureReopenCapacity{};
     EditorContext*                          editorContext{};
     // Set by renderInternal (render thread) so the D3D11/D3D12 draw paths below see it.
-    bool                                    recordDialogActive{};
-    IDXGISwapChain*                         swapChain{};
-    ComPtr<IDXGISwapChain3>                 swapChain3;
-    ComPtr<ID3D12Device>                    device;
-    ComPtr<ID3D12CommandQueue>              commandQueue;
-    ComPtr<ID3D12DescriptorHeap>            rtvHeap;
-    ComPtr<ID3D12DescriptorHeap>            srvHeap;
-    ComPtr<ID3D12Fence>                     fence;
-    std::vector<FrameResources>             frames;
-    std::vector<UINT64>                     frameFences;
-    std::array<bool, SrvDescriptorCount>    srvUsed{};
-    HANDLE                                  fenceEvent{};
-    ImGuiContext*                           imguiCtx{};
-    DXGI_FORMAT                             rtvFormat{};
-    UINT                                    rtvDescSize{};
-    UINT                                    srvDescSize{};
-    UINT64                                  lastFenceValue{};
-    size_t                                  frameCursor{};
-    SwapChainGeometry                       d3d12Geometry{};
-    std::optional<UINT>                     lastGameTextureIndex;
+    bool                                 recordDialogActive{};
+    IDXGISwapChain*                      swapChain{};
+    ComPtr<IDXGISwapChain3>              swapChain3;
+    ComPtr<ID3D12Device>                 device;
+    ComPtr<ID3D12CommandQueue>           commandQueue;
+    ComPtr<ID3D12DescriptorHeap>         rtvHeap;
+    ComPtr<ID3D12DescriptorHeap>         srvHeap;
+    ComPtr<ID3D12Fence>                  fence;
+    std::vector<FrameResources>          frames;
+    std::vector<UINT64>                  frameFences;
+    std::array<bool, SrvDescriptorCount> srvUsed{};
+    HANDLE                               fenceEvent{};
+    ImGuiContext*                        imguiCtx{};
+    DXGI_FORMAT                          rtvFormat{};
+    UINT                                 rtvDescSize{};
+    UINT                                 srvDescSize{};
+    UINT64                               lastFenceValue{};
+    size_t                               frameCursor{};
+    SwapChainGeometry                    d3d12Geometry{};
+    std::optional<UINT>                  lastGameTextureIndex;
     // Export resizes the game swap chain, so its UI goes to a window-sized composition layer above it.
     struct ExportSurface {
         HWND                                                              window{};

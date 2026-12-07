@@ -1,5 +1,5 @@
-#include "playback/platform/windows/render/DownsampleShader.h"
 #include "playback/exporting/AlphaKey.h"
+#include "playback/platform/windows/render/DownsampleShader.h"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>

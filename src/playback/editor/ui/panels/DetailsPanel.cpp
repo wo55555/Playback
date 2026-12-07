@@ -162,14 +162,7 @@ void drawTopSpecularHighlight(ImDrawList* drawList, ImVec2 minPos, ImVec2 maxPos
     if ((color & IM_COL32_A_MASK) == 0u) return;
     float const clipBottom = std::min(maxPos.y, minPos.y + std::max(2.0f, rounding * 0.35f));
     drawList->PushClipRect({minPos.x, minPos.y}, {maxPos.x, clipBottom}, true);
-    drawList->AddRect(
-        {minPos.x + 0.5f, minPos.y + 0.5f},
-        {maxPos.x - 0.5f, maxPos.y - 0.5f},
-        color,
-        rounding,
-        0,
-        1.0f
-    );
+    drawList->AddRect({minPos.x + 0.5f, minPos.y + 0.5f}, {maxPos.x - 0.5f, maxPos.y - 0.5f}, color, rounding, 0, 1.0f);
     drawList->PopClipRect();
 }
 
@@ -181,9 +174,9 @@ void drawGhostCloseButton(
     bool        hovered,
     bool        active
 ) {
-    float const  closeW     = closeMax.x - closeMin.x;
-    float const  closeH     = closeMax.y - closeMin.y;
-    ImVec2 const centre     = {closeMin.x + closeW * 0.5f, closeMin.y + closeH * 0.5f};
+    float const  closeW = closeMax.x - closeMin.x;
+    float const  closeH = closeMax.y - closeMin.y;
+    ImVec2 const centre = {closeMin.x + closeW * 0.5f, closeMin.y + closeH * 0.5f};
     if (hovered || active) {
         float const visualSize = std::max(1.0f, std::min(closeW, closeH) - 8.0f * scale);
         float const half       = visualSize * 0.5f;
@@ -301,18 +294,23 @@ void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeR
     float        bodyH  = avail.y;
     switch (chrome) {
     case ChromeMode::CompactTabs: {
-        float const touchMinH = std::max(std::round(44.0f * std::max(scale, ctx.uiMetrics.dpiScale)), std::round(ctx.uiMetrics.minHitSizePx));
-        float const headerH   = ctx.uiMetrics.isTouch()
-                                  ? touchMinH
-                                  : std::max(metrics::controlRow(), std::round(36.0f * scale));
+        float const touchMinH = std::max(
+            std::round(44.0f * std::max(scale, ctx.uiMetrics.dpiScale)),
+            std::round(ctx.uiMetrics.minHitSizePx)
+        );
+        float const headerH =
+            ctx.uiMetrics.isTouch() ? touchMinH : std::max(metrics::controlRow(), std::round(36.0f * scale));
         drawCompactHeader(ctx, avail.x, headerH, closeRequested);
         bodyY = origin.y + headerH;
         bodyH = std::max(1.0f, avail.y - headerH);
         break;
     }
     case ChromeMode::DrawerHeader: {
-        float const touchMinH = std::max(std::round(44.0f * std::max(scale, ctx.uiMetrics.dpiScale)), std::round(ctx.uiMetrics.minHitSizePx));
-        float const headerH   = ctx.uiMetrics.isTouch() ? touchMinH : std::round(36.0f * scale);
+        float const touchMinH = std::max(
+            std::round(44.0f * std::max(scale, ctx.uiMetrics.dpiScale)),
+            std::round(ctx.uiMetrics.minHitSizePx)
+        );
+        float const headerH = ctx.uiMetrics.isTouch() ? touchMinH : std::round(36.0f * scale);
         drawDrawerHeader(ctx, avail.x, headerH, closeRequested);
         bodyY = origin.y + headerH;
         bodyH = std::max(1.0f, avail.y - headerH);
@@ -341,11 +339,7 @@ void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeR
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, scrollbarSize);
     ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, scrollbarSize * 0.5f);
     ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonSubtleBorder);
-    ImGui::BeginChild(
-        "##InspectorBody",
-        {std::max(1.0f, bodyW), bodyH},
-        ImGuiChildFlags_AlwaysUseWindowPadding
-    );
+    ImGui::BeginChild("##InspectorBody", {std::max(1.0f, bodyW), bodyH}, ImGuiChildFlags_AlwaysUseWindowPadding);
     std::string selectionKey;
     if (mPage == InspectorPage::Selection) {
         if (!ctx.selection.hasSelection()) {
@@ -462,9 +456,9 @@ void DetailsPanel::drawRail(float width, float height) {
             drawList->AddRectFilled(btnMin, btnMax, IM_COL32(0xff, 0xff, 0xff, held ? 0x1e : 0x12), rounding);
         }
 
-        ImU32 const iconCol = active
-                                ? ((hovered || held) ? theme::kText : theme::kAccentHover)
-                                : (!entry.enabled ? theme::kTextDim : ((hovered || held) ? theme::kText : theme::kTextDim));
+        ImU32 const iconCol =
+            active ? ((hovered || held) ? theme::kText : theme::kAccentHover)
+                   : (!entry.enabled ? theme::kTextDim : ((hovered || held) ? theme::kText : theme::kTextDim));
         widgets::drawIconAtCentre(drawList, entry.icon, {btnX + button * 0.5f, y + button * 0.5f}, iconCol);
         y += button + gap;
     }
@@ -489,46 +483,43 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
     };
     std::array const entries{
         Entry{
-            InspectorPage::Selection,
-            ICON_PANEL_LEFT,
-            "playback.refactorEditor.compactShell.tabSelection"_tr(),
-            "playback.refactorEditor.inspector.selection"_tr(),
-        },
+              InspectorPage::Selection,
+              ICON_PANEL_LEFT,                                 "playback.refactorEditor.compactShell.tabSelection"_tr(),
+              "playback.refactorEditor.inspector.selection"_tr(),
+              },
         Entry{
-            InspectorPage::World,
-            ICON_WORLD,
-            "playback.refactorEditor.compactShell.tabWorld"_tr(),
-            "playback.refactorEditor.inspector.world"_tr(),
-        },
+              InspectorPage::World,
+              ICON_WORLD,                                                              "playback.refactorEditor.compactShell.tabWorld"_tr(),
+              "playback.refactorEditor.inspector.world"_tr(),
+              },
         Entry{
-            InspectorPage::Export,
-            ICON_EXPORT,
-            "playback.refactorEditor.compactShell.tabExport"_tr(),
-            "playback.refactorEditor.inspector.export"_tr(),
-        },
+              InspectorPage::Export,
+              ICON_EXPORT, "playback.refactorEditor.compactShell.tabExport"_tr(),
+              "playback.refactorEditor.inspector.export"_tr(),
+              },
         Entry{
-            InspectorPage::Settings,
-            ICON_SETTINGS,
-            "playback.refactorEditor.compactShell.tabSettings"_tr(),
-            "playback.refactorEditor.inspector.settings"_tr(),
-        },
+              InspectorPage::Settings,
+              ICON_SETTINGS,                                     "playback.refactorEditor.compactShell.tabSettings"_tr(),
+              "playback.refactorEditor.inspector.settings"_tr(),
+              },
     };
 
-    float const pad        = 6.0f * scale;
-    float const closeW     = std::min(width * 0.24f, std::max(height, std::max(metrics::iconButton(), ctx.uiMetrics.minHitSizePx)));
-    float const segLeft    = origin.x + pad;
-    float const segTop     = origin.y + 4.0f * scale;
-    float const segBottom  = origin.y + height - 4.0f * scale;
-    float const segRight   = std::max(segLeft + 4.0f, origin.x + width - closeW - pad);
-    float const outerR     = 8.0f * scale;
-    float const inset      = std::round(2.0f * scale);
-    float const pillRound  = std::max(2.0f, outerR - inset);
-    float const innerLeft  = segLeft + inset;
-    float const innerW     = std::max(1.0f, (segRight - segLeft) - inset * 2.0f);
-    float const innerTop   = segTop + inset;
-    float const innerBot   = std::max(innerTop + 1.0f, segBottom - inset);
-    float const tabW       = innerW / static_cast<float>(entries.size());
-    float const labelGap   = 5.0f * scale;
+    float const pad = 6.0f * scale;
+    float const closeW =
+        std::min(width * 0.24f, std::max(height, std::max(metrics::iconButton(), ctx.uiMetrics.minHitSizePx)));
+    float const segLeft   = origin.x + pad;
+    float const segTop    = origin.y + 4.0f * scale;
+    float const segBottom = origin.y + height - 4.0f * scale;
+    float const segRight  = std::max(segLeft + 4.0f, origin.x + width - closeW - pad);
+    float const outerR    = 8.0f * scale;
+    float const inset     = std::round(2.0f * scale);
+    float const pillRound = std::max(2.0f, outerR - inset);
+    float const innerLeft = segLeft + inset;
+    float const innerW    = std::max(1.0f, (segRight - segLeft) - inset * 2.0f);
+    float const innerTop  = segTop + inset;
+    float const innerBot  = std::max(innerTop + 1.0f, segBottom - inset);
+    float const tabW      = innerW / static_cast<float>(entries.size());
+    float const labelGap  = 5.0f * scale;
 
     // Recessed segmented trough behind the 4 inspector page tabs.
     drawList->AddRectFilled({segLeft, segTop}, {segRight, segBottom}, theme::kInputBg, outerR);
@@ -537,7 +528,8 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
     bool showLabels = width >= 300.0f * scale;
     if (showLabels) {
         for (auto const& entry : entries) {
-            float const needW = metrics::iconGlyph() + labelGap + ImGui::CalcTextSize(entry.label.c_str()).x + 12.0f * scale;
+            float const needW =
+                metrics::iconGlyph() + labelGap + ImGui::CalcTextSize(entry.label.c_str()).x + 12.0f * scale;
             if (needW > tabW) {
                 showLabels = false;
                 break;
@@ -547,10 +539,12 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
 
     constexpr ImU32 kSegmentActiveBg = IM_COL32(0x25, 0x2c, 0x38, 0xff);
     for (size_t i = 0; i < entries.size(); ++i) {
-        auto const&  entry    = entries[i];
-        float const  pillMinX = std::round(innerLeft + (innerW * static_cast<float>(i)) / static_cast<float>(entries.size()));
-        float const  pillMaxX = std::round(innerLeft + (innerW * static_cast<float>(i + 1)) / static_cast<float>(entries.size()));
-        float const  segW     = std::max(1.0f, pillMaxX - pillMinX);
+        auto const& entry = entries[i];
+        float const pillMinX =
+            std::round(innerLeft + (innerW * static_cast<float>(i)) / static_cast<float>(entries.size()));
+        float const pillMaxX =
+            std::round(innerLeft + (innerW * static_cast<float>(i + 1)) / static_cast<float>(entries.size()));
+        float const  segW = std::max(1.0f, pillMaxX - pillMinX);
         ImVec2 const pillMin{pillMinX, innerTop};
         ImVec2 const pillMax{pillMinX + segW, innerBot};
         bool const   active = mPage == entry.page;
@@ -645,8 +639,9 @@ void DetailsPanel::drawDrawerHeader(PanelContext const& ctx, float width, float 
         break;
     }
 
-    float const padX    = 12.0f * scale;
-    float const closeW  = std::min(width * 0.25f, std::max(height, ctx.uiMetrics.isTouch() ? ctx.uiMetrics.minHitSizePx : 32.0f * scale));
+    float const padX = 12.0f * scale;
+    float const closeW =
+        std::min(width * 0.25f, std::max(height, ctx.uiMetrics.isTouch() ? ctx.uiMetrics.minHitSizePx : 32.0f * scale));
     float const centreY = origin.y + height * 0.5f;
     float const iconBox = metrics::iconGlyph();
 
@@ -666,13 +661,8 @@ void DetailsPanel::drawDrawerHeader(PanelContext const& ctx, float width, float 
 
     ImFont* const font     = ImGui::GetFont();
     float const   pillFont = std::max(10.0f, std::round(ImGui::GetFontSize() * 0.80f));
-    ImVec2 const  pillText = font->CalcTextSizeA(
-        pillFont,
-        FLT_MAX,
-        0.0f,
-        drawerPill.data(),
-        drawerPill.data() + drawerPill.size()
-    );
+    ImVec2 const  pillText =
+        font->CalcTextSizeA(pillFont, FLT_MAX, 0.0f, drawerPill.data(), drawerPill.data() + drawerPill.size());
     float const pillPadX = 7.0f * scale;
     float const pillPadY = 2.0f * scale;
     float const pillW    = std::ceil(pillText.x + pillPadX * 2.0f);
@@ -680,12 +670,12 @@ void DetailsPanel::drawDrawerHeader(PanelContext const& ctx, float width, float 
     float const pillGap  = 8.0f * scale;
     bool const  showPill = (titleX + titleSize.x + pillGap + pillW) <= titleMaxX;
 
-    drawList->PushClipRect({titleX, origin.y}, {showPill ? (titleMaxX - pillW - pillGap) : titleMaxX, origin.y + height}, true);
-    drawList->AddText(
-        {titleX, widgets::textYForCentre(centreY, pageTitle.c_str())},
-        theme::kText,
-        pageTitle.c_str()
+    drawList->PushClipRect(
+        {titleX, origin.y},
+        {showPill ? (titleMaxX - pillW - pillGap) : titleMaxX, origin.y + height},
+        true
     );
+    drawList->AddText({titleX, widgets::textYForCentre(centreY, pageTitle.c_str())}, theme::kText, pageTitle.c_str());
     drawList->PopClipRect();
 
     if (showPill) {
@@ -897,9 +887,8 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
     {
         auto const& schema      = core::ui::playbackSettingsSchema();
         auto const  findSetting = [&](std::string_view id) -> core::ui::SettingDescriptor const* {
-            auto const it = std::find_if(schema.begin(), schema.end(), [&](auto const& entry) {
-                return entry.id == id;
-            });
+            auto const it =
+                std::find_if(schema.begin(), schema.end(), [&](auto const& entry) { return entry.id == id; });
             return it != schema.end() ? &*it : nullptr;
         };
         auto const* layoutDesc = findSetting("ui.layoutPreference");

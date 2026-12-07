@@ -30,9 +30,7 @@ void                     setActorStatusFlag(Actor& actor, ActorFlags flag, bool 
     return effect.mDuration->mValue;
 }
 
-[[nodiscard]] inline bool isActorRiding(Actor const& actor) {
-    return actor.getVehicle() != nullptr;
-}
+[[nodiscard]] inline bool isActorRiding(Actor const& actor) { return actor.getVehicle() != nullptr; }
 
 #if __has_include("mc/entity/components/MobWalkAnimationComponent.h")
 using WalkAnimationComponent = MobWalkAnimationComponent;

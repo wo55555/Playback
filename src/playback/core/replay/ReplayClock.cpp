@@ -37,19 +37,19 @@ float ReplayClock::stepPlaybackSpeed(float currentSpeed, int direction) noexcept
     }
     size_t const nearest = nearestSpeedIndex(snapped);
     int const    delta   = direction < 0 ? -1 : 1;
-    int const    next    = std::clamp(static_cast<int>(nearest) + delta, 0, static_cast<int>(PlaybackSpeeds.size()) - 1);
+    int const    next = std::clamp(static_cast<int>(nearest) + delta, 0, static_cast<int>(PlaybackSpeeds.size()) - 1);
     return PlaybackSpeeds[static_cast<size_t>(next)];
 }
 
 void ReplayClock::reset(int totalTicks, bool paused) noexcept {
-    mTotalTicks         = std::max(0, totalTicks);
-    mCurrentTick        = 0;
-    mAppliedTick        = 0;
-    mTickAccumulator    = 0.0f;
-    mPreviewPartialTick = 0.0f;
-    mPlaybackSpeed      = 1.0f;
-    mClipSpeedScale     = 1.0f;
-    mPaused             = paused;
+    mTotalTicks          = std::max(0, totalTicks);
+    mCurrentTick         = 0;
+    mAppliedTick         = 0;
+    mTickAccumulator     = 0.0f;
+    mPreviewPartialTick  = 0.0f;
+    mPlaybackSpeed       = 1.0f;
+    mClipSpeedScale      = 1.0f;
+    mPaused              = paused;
     mFreezeTrack.present = false;
     mFreezeTrack.enabled = true;
     mFreezeTrack.locked  = false;
@@ -57,10 +57,10 @@ void ReplayClock::reset(int totalTicks, bool paused) noexcept {
 }
 
 void ReplayClock::setTotalTicks(int totalTicks) noexcept {
-    mTotalTicks         = std::max(0, totalTicks);
-    int const maxTick   = std::max(0, mTotalTicks - 1);
-    mCurrentTick        = std::clamp(mCurrentTick, 0, maxTick);
-    mAppliedTick        = std::clamp(mAppliedTick, 0, maxTick);
+    mTotalTicks       = std::max(0, totalTicks);
+    int const maxTick = std::max(0, mTotalTicks - 1);
+    mCurrentTick      = std::clamp(mCurrentTick, 0, maxTick);
+    mAppliedTick      = std::clamp(mAppliedTick, 0, maxTick);
 }
 
 void ReplayClock::setPaused(bool paused) noexcept { mPaused = paused; }
@@ -132,10 +132,10 @@ ReplayClock::FrameAdvance ReplayClock::advanceFrame(float dtSeconds, int maxStep
         return result;
     }
 
-    float const effSpeed = std::clamp(mPlaybackSpeed * mClipSpeedScale, 0.01f, 32.0f);
-    mTickAccumulator += clampedDt * 20.0f * effSpeed;
+    float const effSpeed  = std::clamp(mPlaybackSpeed * mClipSpeedScale, 0.01f, 32.0f);
+    mTickAccumulator     += clampedDt * 20.0f * effSpeed;
 
-    bool const hasFreeze = keyframe::hasActiveFreezeTrack(mFreezeTrack);
+    bool const hasFreeze     = keyframe::hasActiveFreezeTrack(mFreezeTrack);
     int        playheadSteps = 0;
 
     while (mTickAccumulator >= 1.0f && playheadSteps < maxStepsPerFrame) {
@@ -164,7 +164,7 @@ ReplayClock::FrameAdvance ReplayClock::advanceFrame(float dtSeconds, int maxStep
                     std::clamp(static_cast<int>(std::floor(eval.clientTick)), 0, mTotalTicks - 1);
                 if (targetEntityTick > mAppliedTick) {
                     result.steps += (targetEntityTick - mAppliedTick);
-                    mAppliedTick = targetEntityTick;
+                    mAppliedTick  = targetEntityTick;
                 }
             }
         } else {

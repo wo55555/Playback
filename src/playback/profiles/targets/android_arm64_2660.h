@@ -8,7 +8,8 @@
 
 namespace playback::profiles::detail {
 
-// Verified Android ARM64 field offsets and vtable slots for libminecraftpe.so 26.6x (1.26.60.4 / 1.26.62.1 / 1.26.66.1).
+// Verified Android ARM64 field offsets and vtable slots for libminecraftpe.so 26.6x (1.26.60.4 / 1.26.62.1
+// / 1.26.66.1).
 inline constexpr std::array<FieldBinding, 24> kFields{
     {
      {"android.ci.m_minecraft_game", 0x1a0u},

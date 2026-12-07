@@ -23,13 +23,7 @@ namespace {
     return ImGui::CalcTextSize(text.data(), text.data() + text.size());
 }
 
-void drawTextClippedSv(
-    ImDrawList*      dl,
-    ImVec2           pos,
-    ImVec2           clipMax,
-    core::ui::Rgba8  color,
-    std::string_view text
-) {
+void drawTextClippedSv(ImDrawList* dl, ImVec2 pos, ImVec2 clipMax, core::ui::Rgba8 color, std::string_view text) {
     if (text.empty()) {
         return;
     }
@@ -86,11 +80,8 @@ bool switchRow(char const* id, std::string_view label, bool& value, bool enabled
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (enabled && res.state != core::ui::InteractionState::None) {
-        auto const hoverCol = theme.colors.applyInteractionState(
-            core::ui::Rgba8{0, 0, 0, 0},
-            theme.colors.onSurface,
-            res.state
-        );
+        auto const hoverCol =
+            theme.colors.applyInteractionState(core::ui::Rgba8{0, 0, 0, 0}, theme.colors.onSurface, res.state);
         dl->AddRectFilled(
             ImVec2(rowRect.x, rowRect.y),
             ImVec2(rowRect.right(), rowRect.bottom()),
@@ -135,13 +126,12 @@ bool switchRow(char const* id, std::string_view label, bool& value, bool enabled
         );
     }
 
-    float const minCx  = trackX + trackH * 0.5f;
-    float const maxCx  = trackX + trackW - trackH * 0.5f;
-    float const thumbX = minCx + (maxCx - minCx) * t;
-    float const thumbY = trackY + trackH * 0.5f;
-    float const thumbR = (6.0f + 1.5f * t) * u;
-    auto const  thumbCol =
-        applyDisabledFg(value ? theme.colors.onPrimary : theme.colors.onSurfaceVariant, enabled);
+    float const minCx    = trackX + trackH * 0.5f;
+    float const maxCx    = trackX + trackW - trackH * 0.5f;
+    float const thumbX   = minCx + (maxCx - minCx) * t;
+    float const thumbY   = trackY + trackH * 0.5f;
+    float const thumbR   = (6.0f + 1.5f * t) * u;
+    auto const  thumbCol = applyDisabledFg(value ? theme.colors.onPrimary : theme.colors.onSurfaceVariant, enabled);
     dl->AddCircleFilled(ImVec2(thumbX, thumbY), thumbR, toImU32(thumbCol));
 
     float const textY = rowRect.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f;
@@ -179,11 +169,8 @@ bool checkboxRow(char const* id, std::string_view label, bool& value, bool enabl
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (enabled && res.state != core::ui::InteractionState::None) {
-        auto const hoverCol = theme.colors.applyInteractionState(
-            core::ui::Rgba8{0, 0, 0, 0},
-            theme.colors.onSurface,
-            res.state
-        );
+        auto const hoverCol =
+            theme.colors.applyInteractionState(core::ui::Rgba8{0, 0, 0, 0}, theme.colors.onSurface, res.state);
         dl->AddRectFilled(
             ImVec2(rowRect.x, rowRect.y),
             ImVec2(rowRect.right(), rowRect.bottom()),
@@ -295,10 +282,8 @@ bool filterChip(char const* id, ChipProps const& props) {
     opts.advanceCursor = true;
     auto const res     = interact(id, chipRect, opts);
 
-    core::ui::Rgba8 bg =
-        props.selected ? theme.colors.primaryContainer : theme.colors.surfaceContainerHigh;
-    core::ui::Rgba8 fg =
-        props.selected ? theme.colors.onPrimaryContainer : theme.colors.onSurfaceVariant;
+    core::ui::Rgba8 bg     = props.selected ? theme.colors.primaryContainer : theme.colors.surfaceContainerHigh;
+    core::ui::Rgba8 fg     = props.selected ? theme.colors.onPrimaryContainer : theme.colors.onSurfaceVariant;
     core::ui::Rgba8 border = props.selected ? theme.colors.primary : theme.colors.outlineVariant;
 
     if (!props.enabled) {
@@ -331,19 +316,11 @@ bool filterChip(char const* id, ChipProps const& props) {
         if (!props.enabled) {
             dotCol = dotCol.withAlpha(core::ui::Palette::kDisabledFgAlpha);
         }
-        dl->AddCircleFilled(
-            ImVec2(cx + dotD * 0.5f, chipRect.y + height * 0.5f),
-            dotD * 0.5f,
-            toImU32(dotCol)
-        );
+        dl->AddCircleFilled(ImVec2(cx + dotD * 0.5f, chipRect.y + height * 0.5f), dotD * 0.5f, toImU32(dotCol));
         cx += dotD + gap;
     }
     if (hasIcon) {
-        dl->AddText(
-            ImVec2(cx, chipRect.y + (height - iconSz.y) * 0.5f),
-            toImU32(fg),
-            props.icon
-        );
+        dl->AddText(ImVec2(cx, chipRect.y + (height - iconSz.y) * 0.5f), toImU32(fg), props.icon);
         cx += iconSz.x + gap;
     }
     if (hasLabel) {
@@ -362,23 +339,18 @@ bool filterChip(char const* id, ChipProps const& props) {
     return res.clicked && props.enabled;
 }
 
-void statusBadge(
-    std::string_view    text,
-    core::ui::ColorRole tone,
-    char const*         icon,
-    bool                showDot
-) {
+void statusBadge(std::string_view text, core::ui::ColorRole tone, char const* icon, bool showDot) {
     auto const& theme = ctx().theme;
     float const u     = theme.unit();
     float const padX  = theme.dimens.spaceSm;
     float const gap   = theme.dimens.spaceXs;
 
-    bool const   hasIcon  = icon != nullptr && icon[0] != '\0';
-    bool const   hasText  = !text.empty();
-    float const  dotD     = 6.0f * u;
-    ImVec2 const iconSz   = hasIcon ? ImGui::CalcTextSize(icon) : ImVec2(0.0f, 0.0f);
-    ImVec2 const textSz   = hasText ? calcTextSizeSv(text) : ImVec2(0.0f, 0.0f);
-    float const  badgeH   = std::max(ImGui::GetTextLineHeight() + 4.0f * u, 20.0f * u);
+    bool const   hasIcon = icon != nullptr && icon[0] != '\0';
+    bool const   hasText = !text.empty();
+    float const  dotD    = 6.0f * u;
+    ImVec2 const iconSz  = hasIcon ? ImGui::CalcTextSize(icon) : ImVec2(0.0f, 0.0f);
+    ImVec2 const textSz  = hasText ? calcTextSizeSv(text) : ImVec2(0.0f, 0.0f);
+    float const  badgeH  = std::max(ImGui::GetTextLineHeight() + 4.0f * u, 20.0f * u);
 
     float contentW = 0.0f;
     if (showDot) {
@@ -397,36 +369,23 @@ void statusBadge(
         contentW += textSz.x;
     }
 
-    float const badgeW = padX * 2.0f + contentW;
-    ImVec2 const pos   = ImGui::GetCursorScreenPos();
+    float const  badgeW = padX * 2.0f + contentW;
+    ImVec2 const pos    = ImGui::GetCursorScreenPos();
     ImGui::Dummy(ImVec2(badgeW, badgeH));
 
     core::ui::Rgba8 const bg = resolveColorRole(theme.colors, tone);
     core::ui::Rgba8 const fg = resolveOnColorRole(theme.colors, tone);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(
-        pos,
-        ImVec2(pos.x + badgeW, pos.y + badgeH),
-        toImU32(bg),
-        badgeH * 0.5f
-    );
+    dl->AddRectFilled(pos, ImVec2(pos.x + badgeW, pos.y + badgeH), toImU32(bg), badgeH * 0.5f);
 
     float cx = pos.x + padX;
     if (showDot) {
-        dl->AddCircleFilled(
-            ImVec2(cx + dotD * 0.5f, pos.y + badgeH * 0.5f),
-            dotD * 0.5f,
-            toImU32(fg)
-        );
+        dl->AddCircleFilled(ImVec2(cx + dotD * 0.5f, pos.y + badgeH * 0.5f), dotD * 0.5f, toImU32(fg));
         cx += dotD + gap;
     }
     if (hasIcon) {
-        dl->AddText(
-            ImVec2(cx, pos.y + (badgeH - iconSz.y) * 0.5f),
-            toImU32(fg),
-            icon
-        );
+        dl->AddText(ImVec2(cx, pos.y + (badgeH - iconSz.y) * 0.5f), toImU32(fg), icon);
         cx += iconSz.x + gap;
     }
     if (hasText) {
@@ -575,15 +534,9 @@ bool sliderRow(char const* id, float& value, SliderProps const& props) {
             trackH * 0.5f
         );
         if (norm > 0.0f) {
-            auto const fillCol =
-                props.enabled ? theme.colors.primary
-                              : theme.colors.primary.withAlpha(core::ui::Palette::kDisabledBgAlpha);
-            dl->AddRectFilled(
-                ImVec2(ctrlX, trackY),
-                ImVec2(thumbX, trackY + trackH),
-                toImU32(fillCol),
-                trackH * 0.5f
-            );
+            auto const fillCol = props.enabled ? theme.colors.primary
+                                               : theme.colors.primary.withAlpha(core::ui::Palette::kDisabledBgAlpha);
+            dl->AddRectFilled(ImVec2(ctrlX, trackY), ImVec2(thumbX, trackY + trackH), toImU32(fillCol), trackH * 0.5f);
         }
 
         dl->AddCircleFilled(

@@ -67,20 +67,16 @@ public:
     [[nodiscard]] bool openArchive(std::filesystem::path const& filePath, std::string* outError = nullptr);
     void               close() noexcept;
     [[nodiscard]] bool isOpen() const noexcept;
-    [[nodiscard]] format::PlaybackMeta const& meta() const noexcept;
-    [[nodiscard]] format::ReplayCompatibilityReport compatibilityReport(int currentProtocolVersion) const;
+    [[nodiscard]] format::PlaybackMeta const&                    meta() const noexcept;
+    [[nodiscard]] format::ReplayCompatibilityReport              compatibilityReport(int currentProtocolVersion) const;
     [[nodiscard]] std::optional<format::PlaybackSnapshotContext> initialCameraPose() const noexcept;
 
     // Snapshot, seek, tick stepping, and two-phase Void terrain streaming
     [[nodiscard]] bool primeInitialSnapshot(uint64_t currentSubChunkReqCount, std::string* outError = nullptr);
-    [[nodiscard]] bool seekToTick(
-        int          targetTick,
-        uint64_t     currentSubChunkReqCount,
-        std::string* outError = nullptr
-    );
-    [[nodiscard]] int stepTicks(int steps, bool wrappedToStart, uint64_t currentSubChunkReqCount);
-    void              tickSubChunkWaves(float dtSeconds, uint64_t currentSubChunkReqCount);
-    void              clearPendingQueues() noexcept;
+    [[nodiscard]] bool seekToTick(int targetTick, uint64_t currentSubChunkReqCount, std::string* outError = nullptr);
+    [[nodiscard]] int  stepTicks(int steps, bool wrappedToStart, uint64_t currentSubChunkReqCount);
+    void               tickSubChunkWaves(float dtSeconds, uint64_t currentSubChunkReqCount);
+    void               clearPendingQueues() noexcept;
     [[nodiscard]] std::vector<QueuedPacket> popNextInjectBatch(
         std::size_t maxNormal   = kDefaultMaxNormalBatch,
         std::size_t maxSubChunk = kDefaultMaxSubChunkBatch
@@ -88,20 +84,20 @@ public:
     void dispatchInjectBatch(ports::IGameRuntime& runtime, bool canInject);
 
     // Telemetry and state queries
-    [[nodiscard]] std::size_t                              pendingNormalCount() const noexcept;
-    [[nodiscard]] std::size_t                              pendingSubChunkCount() const noexcept;
-    [[nodiscard]] std::size_t                              deferredSnapshotSubChunkCount() const noexcept;
-    [[nodiscard]] int                                      subChunkWaveCount() const noexcept;
-    [[nodiscard]] bool                                     isInitialSnapshotDrained() const noexcept;
-    [[nodiscard]] int                                      appliedTick() const noexcept;
-    [[nodiscard]] int                                      totalTicks() const noexcept;
-    [[nodiscard]] int                                      injectInFlightCount() const noexcept;
-    [[nodiscard]] uint64_t                                 injectedOkCount() const noexcept;
-    [[nodiscard]] uint64_t                                 injectedFailCount() const noexcept;
+    [[nodiscard]] std::size_t                                pendingNormalCount() const noexcept;
+    [[nodiscard]] std::size_t                                pendingSubChunkCount() const noexcept;
+    [[nodiscard]] std::size_t                                deferredSnapshotSubChunkCount() const noexcept;
+    [[nodiscard]] int                                        subChunkWaveCount() const noexcept;
+    [[nodiscard]] bool                                       isInitialSnapshotDrained() const noexcept;
+    [[nodiscard]] int                                        appliedTick() const noexcept;
+    [[nodiscard]] int                                        totalTicks() const noexcept;
+    [[nodiscard]] int                                        injectInFlightCount() const noexcept;
+    [[nodiscard]] uint64_t                                   injectedOkCount() const noexcept;
+    [[nodiscard]] uint64_t                                   injectedFailCount() const noexcept;
     [[nodiscard]] std::optional<keyframe::CameraRenderState> sampleEntityAnchor(std::string_view subject) const;
-    [[nodiscard]] std::optional<int64_t>                   resolveSubjectRawId(std::string_view choice) const;
-    [[nodiscard]] std::vector<ports::ReplayPlayerInfo>     replayPlayers() const;
-    [[nodiscard]] std::vector<ports::ReplayEntityInfo>     replayEntities(float camX, float camY, float camZ) const;
+    [[nodiscard]] std::optional<int64_t>                     resolveSubjectRawId(std::string_view choice) const;
+    [[nodiscard]] std::vector<ports::ReplayPlayerInfo>       replayPlayers() const;
+    [[nodiscard]] std::vector<ports::ReplayEntityInfo>       replayEntities(float camX, float camY, float camZ) const;
 
 private:
     struct InternalQueuedPacket {
@@ -133,22 +129,22 @@ private:
     std::atomic<uint64_t>              mInjectedOkCount{0};
     std::atomic<uint64_t>              mInjectedFailCount{0};
 
-    format::PlaybackArchiveReader                mArchiveReader;
-    std::deque<InternalQueuedPacket>             mPendingInjectQueue;
-    std::vector<std::string>                     mSnapshotSubChunks;
-    std::deque<std::string>                      mPendingSubChunkQueue;
-    uint64_t                                     mSubChunkLastReqCount{0};
-    int                                          mSubChunkWaveCount{0};
-    float                                        mSubChunkWaveCooldownSec{0.0f};
-    float                                        mFallbackSubChunkTimerSec{0.0f};
-    bool                                         mSnapshotLevelChunksDone{false};
-    bool                                         mSnapshotOrSeekPrimed{false};
-    bool                                         mInitialSnapshotQueued{false};
-    bool                                         mPhase1DoneLogged{false};
-    std::size_t                                  mInitialSnapshotRemaining{0};
-    int                                          mAppliedTick{0};
-    bool                                         mHasLatestPose{false};
-    keyframe::CameraRenderState                  mLatestPose{};
+    format::PlaybackArchiveReader                  mArchiveReader;
+    std::deque<InternalQueuedPacket>               mPendingInjectQueue;
+    std::vector<std::string>                       mSnapshotSubChunks;
+    std::deque<std::string>                        mPendingSubChunkQueue;
+    uint64_t                                       mSubChunkLastReqCount{0};
+    int                                            mSubChunkWaveCount{0};
+    float                                          mSubChunkWaveCooldownSec{0.0f};
+    float                                          mFallbackSubChunkTimerSec{0.0f};
+    bool                                           mSnapshotLevelChunksDone{false};
+    bool                                           mSnapshotOrSeekPrimed{false};
+    bool                                           mInitialSnapshotQueued{false};
+    bool                                           mPhase1DoneLogged{false};
+    std::size_t                                    mInitialSnapshotRemaining{0};
+    int                                            mAppliedTick{0};
+    bool                                           mHasLatestPose{false};
+    keyframe::CameraRenderState                    mLatestPose{};
     std::unordered_map<int64_t, TrackedEntityPose> mEntityPoses;
 };
 

@@ -49,12 +49,7 @@ bool beginSheet(
 void endSheet();
 
 template <typename HeaderTrailingSlot, typename BodySlot>
-void card(
-    char const*          id,
-    CardProps const&     props,
-    HeaderTrailingSlot&& trailingSlot,
-    BodySlot&&           bodySlot
-) {
+void card(char const* id, CardProps const& props, HeaderTrailingSlot&& trailingSlot, BodySlot&& bodySlot) {
     core::ui::RectF trailingRect{};
     bool const      bodyOpen = beginCard(id, props, &trailingRect);
     if (!trailingRect.empty()) {

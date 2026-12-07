@@ -181,7 +181,9 @@ bool PlaybackApp::hook() {
         (void)audio::exportcap::install();
     }
     if (!audio::hookMemorySounds(true)) {
-        ports::logWarn("Unable to install memory sound hooks; custom in-memory sounds will not be recorded or replayed");
+        ports::logWarn(
+            "Unable to install memory sound hooks; custom in-memory sounds will not be recorded or replayed"
+        );
     }
     screen::hookRecordControls(true);
     visuals::hookReplayHudVisibility(true);

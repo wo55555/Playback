@@ -57,13 +57,13 @@ public:
     mutable std::vector<std::pair<playback::ports::LogLevel, std::string>> mLogs;
 
 private:
-    std::filesystem::path         mRoot;
+    std::filesystem::path           mRoot;
     playback::configuration::Config mConfig;
     playback::ports::IPlatformHost* mPrevious{};
 };
 
 void testPlatformHostAndPathUtils() {
-    auto const tempRoot = std::filesystem::temp_directory_path() / "playback_core_host_test";
+    auto const      tempRoot = std::filesystem::temp_directory_path() / "playback_core_host_test";
     std::error_code ec;
     std::filesystem::remove_all(tempRoot, ec);
 
@@ -81,7 +81,7 @@ void testPlatformHostAndPathUtils() {
 
         // Verify ProjectStore saves and reloads through pure playback_core without MC/LL dependencies.
         playback::state::editing::model::EditorStateExt project;
-        project.projectName = "sample_replay";
+        project.projectName    = "sample_replay";
         auto const projectPath = playback::state::editing::ProjectStore::defaultProjectPath("sample_replay.lpr");
         HOST_CHECK(projectPath == (tempRoot / "data" / "projects" / "sample_replay.pbproj").lexically_normal());
 

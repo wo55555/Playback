@@ -63,12 +63,8 @@ struct ButtonColorSet {
     }
 }
 
-[[nodiscard]] ButtonColorSet resolveButtonColors(
-    core::ui::ColorScheme const& colors,
-    ButtonVariant                variant,
-    bool                         selected,
-    bool                         enabled
-) noexcept {
+[[nodiscard]] ButtonColorSet
+resolveButtonColors(core::ui::ColorScheme const& colors, ButtonVariant variant, bool selected, bool enabled) noexcept {
     ButtonColorSet out{};
     switch (variant) {
     case ButtonVariant::Primary:
@@ -155,13 +151,13 @@ struct ButtonColorSet {
 }
 
 void drawCenteredContent(
-    ImDrawList*           draw,
-    core::ui::RectF       rect,
-    char const*           icon,
-    std::string_view      label,
-    char const*           trailingIcon,
-    float                 gap,
-    core::ui::Rgba8       fgColor
+    ImDrawList*      draw,
+    core::ui::RectF  rect,
+    char const*      icon,
+    std::string_view label,
+    char const*      trailingIcon,
+    float            gap,
+    core::ui::Rgba8  fgColor
 ) {
     bool const hasIcon     = icon != nullptr && icon[0] != '\0';
     bool const hasLabel    = !label.empty();
@@ -228,9 +224,7 @@ bool button(char const* id, ButtonProps const& props) {
     auto const& colors = theme.colors;
     float const u      = theme.unit();
 
-    float const height = props.explicitHeightPx > 0.0f
-                           ? props.explicitHeightPx
-                           : theme.dimens.buttonHeight(props.size);
+    float const height = props.explicitHeightPx > 0.0f ? props.explicitHeightPx : theme.dimens.buttonHeight(props.size);
     float const padX   = buttonPadX(theme, props.size);
     float const gap    = buttonGap(theme, props.size);
 
@@ -361,9 +355,9 @@ bool segmentedControl(
 
     float sumNaturalW = 0.0f;
     for (auto const& item : items) {
-        bool const  hasIcon  = item.icon != nullptr && item.icon[0] != '\0';
-        bool const  hasLabel = !item.label.empty();
-        float       contentW = 0.0f;
+        bool const hasIcon  = item.icon != nullptr && item.icon[0] != '\0';
+        bool const hasLabel = !item.label.empty();
+        float      contentW = 0.0f;
         if (hasIcon) {
             contentW += measureCStr(item.icon).x;
         }
@@ -398,8 +392,8 @@ bool segmentedControl(
         1.0f
     );
 
-    bool  changed = false;
-    float curX    = troughRect.x + pad;
+    bool        changed   = false;
+    float       curX      = troughRect.x + pad;
     float const equalSegW = (totalW - pad * 2.0f) / static_cast<float>(items.size());
 
     ImGui::PushID(id);
@@ -448,12 +442,7 @@ bool segmentedControl(
             core::ui::Rgba8 const pillCol = item.enabled
                                               ? colors.primaryContainer
                                               : colors.onSurface.withAlpha(core::ui::Palette::kDisabledBgAlpha);
-            draw->AddRectFilled(
-                {segRect.x, segRect.y},
-                {segRect.right(), segRect.bottom()},
-                toImU32(pillCol),
-                innerR
-            );
+            draw->AddRectFilled({segRect.x, segRect.y}, {segRect.right(), segRect.bottom()}, toImU32(pillCol), innerR);
         }
 
         if (item.enabled) {

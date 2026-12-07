@@ -173,8 +173,8 @@ private:
 
     int    mCurrentTick             = 0;
     size_t mReaderIndex             = 0;
-    int      mChunkInjectionTicks         = 0;
-    int      mChunkInjectionIdleTicks     = 0;
+    int    mChunkInjectionTicks     = 0;
+    int    mChunkInjectionIdleTicks = 0;
     // Lets chunk injection count each session tick once, even when catch-up drains it several times in one tick.
     uint64_t mSessionTickSerial           = 0;
     uint64_t mChunkInjectionCountedSerial = 0;
@@ -193,8 +193,8 @@ private:
     std::atomic<bool>             mActive{false};
     bool                          mIsPaused = false;
     std::atomic<bool>             mReplayWorldJoined{false};
-    bool                          mWorldReady                    = false;
-    bool                          mReplayFailed                  = false;
+    bool                          mWorldReady   = false;
+    bool                          mReplayFailed = false;
     std::atomic<int>              mAllowedServerSubTicks{0};
     static constexpr size_t       MaxSkippedCustomPacketWarnings = 8;
     size_t                        mSkippedCustomPacketWarnings   = 0;
@@ -423,8 +423,8 @@ private:
     std::unordered_set<ChunkPos>                                mDirectSnapshotColumns;
     std::unordered_set<ChunkPos>                                mDirectSubChunkColumns;
     std::unordered_set<int>                                     mDirectLevelChunkIndices;
-    std::vector<int>                                                 mPendingSubChunkIndices;
-    std::vector<PendingSubChunkPacket>                               mPendingSubChunkPackets;
+    std::vector<int>                                            mPendingSubChunkIndices;
+    std::vector<PendingSubChunkPacket>                          mPendingSubChunkPackets;
     // Indices into mPendingSubChunkPackets: those with every dependency completed, and those still waiting per column.
     std::priority_queue<size_t, std::vector<size_t>, std::greater<>> mReadySubChunkPackets;
     std::unordered_map<ChunkPos, std::vector<size_t>>                mSubChunkPacketsAwaitingColumn;
@@ -973,9 +973,7 @@ public:
     // Choice string that follows one replay entity. Player uuids never carry this prefix.
     static constexpr std::string_view EntityChoicePrefix = core::replay::EntityChoicePrefix;
 
-    [[nodiscard]] static std::string entityChoice(int64_t rawId) {
-        return core::replay::makeEntityChoice(rawId);
-    }
+    [[nodiscard]] static std::string entityChoice(int64_t rawId) { return core::replay::makeEntityChoice(rawId); }
 
     [[nodiscard]] static std::optional<int64_t> parseEntityChoice(std::string_view choice);
 

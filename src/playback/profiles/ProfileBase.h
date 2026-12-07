@@ -4,11 +4,8 @@
 
 namespace playback::profiles {
 
-[[nodiscard]] constexpr TargetProfile makeWindowsX64ProfileBase(
-    std::string_view targetId,
-    std::string_view mcVersion,
-    int              mcCode
-) noexcept {
+[[nodiscard]] constexpr TargetProfile
+makeWindowsX64ProfileBase(std::string_view targetId, std::string_view mcVersion, int mcCode) noexcept {
     TargetProfile profile{};
     profile.targetId        = targetId;
     profile.osName          = "windows";
@@ -19,11 +16,8 @@ namespace playback::profiles {
     return profile;
 }
 
-[[nodiscard]] constexpr TargetProfile makeAndroidArm64ProfileBase(
-    std::string_view targetId,
-    std::string_view mcVersion,
-    int              mcCode
-) noexcept {
+[[nodiscard]] constexpr TargetProfile
+makeAndroidArm64ProfileBase(std::string_view targetId, std::string_view mcVersion, int mcCode) noexcept {
     TargetProfile profile{};
     profile.targetId        = targetId;
     profile.osName          = "android";

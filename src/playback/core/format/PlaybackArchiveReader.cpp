@@ -50,12 +50,14 @@ public:
     }
 
     void onConfigurationPacket(uint16_t packetId, std::string_view payload) override {
-        mOutPackets.push_back(ReplayPacketEvent{
-            .packetId      = packetId,
-            .payload       = std::string(payload),
-            .isSnapshot    = true,
-            .isLocalPlayer = false,
-        });
+        mOutPackets.push_back(
+            ReplayPacketEvent{
+                .packetId      = packetId,
+                .payload       = std::string(payload),
+                .isSnapshot    = true,
+                .isLocalPlayer = false,
+            }
+        );
     }
 
     void onLevelChunkCached(int32_t cacheIndex) override {
@@ -64,12 +66,14 @@ public:
             mFailed = true;
             return;
         }
-        mOutPackets.push_back(ReplayPacketEvent{
-            .packetId      = protocol::PacketIds::FullChunkData,
-            .payload       = std::move(payload),
-            .isSnapshot    = true,
-            .isLocalPlayer = false,
-        });
+        mOutPackets.push_back(
+            ReplayPacketEvent{
+                .packetId      = protocol::PacketIds::FullChunkData,
+                .payload       = std::move(payload),
+                .isSnapshot    = true,
+                .isLocalPlayer = false,
+            }
+        );
     }
 
     void onSubChunkCached(int32_t cacheIndex) override {
@@ -78,30 +82,36 @@ public:
             mFailed = true;
             return;
         }
-        mOutPackets.push_back(ReplayPacketEvent{
-            .packetId      = protocol::PacketIds::SubChunkPacket,
-            .payload       = std::move(payload),
-            .isSnapshot    = true,
-            .isLocalPlayer = false,
-        });
+        mOutPackets.push_back(
+            ReplayPacketEvent{
+                .packetId      = protocol::PacketIds::SubChunkPacket,
+                .payload       = std::move(payload),
+                .isSnapshot    = true,
+                .isLocalPlayer = false,
+            }
+        );
     }
 
     void onCreateLocalPlayer(std::string_view rawAddPlayerPayload) override {
-        mOutPackets.push_back(ReplayPacketEvent{
-            .packetId      = protocol::PacketIds::AddPlayer,
-            .payload       = std::string(rawAddPlayerPayload),
-            .isSnapshot    = true,
-            .isLocalPlayer = true,
-        });
+        mOutPackets.push_back(
+            ReplayPacketEvent{
+                .packetId      = protocol::PacketIds::AddPlayer,
+                .payload       = std::string(rawAddPlayerPayload),
+                .isSnapshot    = true,
+                .isLocalPlayer = true,
+            }
+        );
     }
 
     void onGamePacket(uint16_t packetId, std::string_view payload) override {
-        mOutPackets.push_back(ReplayPacketEvent{
-            .packetId      = packetId,
-            .payload       = std::string(payload),
-            .isSnapshot    = true,
-            .isLocalPlayer = false,
-        });
+        mOutPackets.push_back(
+            ReplayPacketEvent{
+                .packetId      = packetId,
+                .payload       = std::string(payload),
+                .isSnapshot    = true,
+                .isLocalPlayer = false,
+            }
+        );
     }
 
     [[nodiscard]] bool               failed() const noexcept { return mFailed; }
@@ -121,42 +131,43 @@ class TimelineSink final : public IPlaybackActionSink {
 public:
     using ResolverFn = bool (*)(void* ctx, int32_t cacheIndex, std::string& outPayload, std::string* error);
 
-    TimelineSink(
-        ReplayTickBatch& outBatch,
-        void*            resolverCtx,
-        ResolverFn       resolveLevelChunk,
-        ResolverFn       resolveSubChunk
-    )
+    TimelineSink(ReplayTickBatch& outBatch, void* resolverCtx, ResolverFn resolveLevelChunk, ResolverFn resolveSubChunk)
     : mOutBatch(outBatch),
       mResolverCtx(resolverCtx),
       mResolveLevelChunk(resolveLevelChunk),
       mResolveSubChunk(resolveSubChunk) {}
 
     void onConfigurationPacket(uint16_t packetId, std::string_view payload) override {
-        mOutBatch.packets.push_back(ReplayPacketEvent{
-            .packetId      = packetId,
-            .payload       = std::string(payload),
-            .isSnapshot    = false,
-            .isLocalPlayer = false,
-        });
+        mOutBatch.packets.push_back(
+            ReplayPacketEvent{
+                .packetId      = packetId,
+                .payload       = std::string(payload),
+                .isSnapshot    = false,
+                .isLocalPlayer = false,
+            }
+        );
     }
 
     void onGamePacket(uint16_t packetId, std::string_view payload) override {
-        mOutBatch.packets.push_back(ReplayPacketEvent{
-            .packetId      = packetId,
-            .payload       = std::string(payload),
-            .isSnapshot    = false,
-            .isLocalPlayer = false,
-        });
+        mOutBatch.packets.push_back(
+            ReplayPacketEvent{
+                .packetId      = packetId,
+                .payload       = std::string(payload),
+                .isSnapshot    = false,
+                .isLocalPlayer = false,
+            }
+        );
     }
 
     void onCreateLocalPlayer(std::string_view rawAddPlayerPayload) override {
-        mOutBatch.packets.push_back(ReplayPacketEvent{
-            .packetId      = protocol::PacketIds::AddPlayer,
-            .payload       = std::string(rawAddPlayerPayload),
-            .isSnapshot    = false,
-            .isLocalPlayer = true,
-        });
+        mOutBatch.packets.push_back(
+            ReplayPacketEvent{
+                .packetId      = protocol::PacketIds::AddPlayer,
+                .payload       = std::string(rawAddPlayerPayload),
+                .isSnapshot    = false,
+                .isLocalPlayer = true,
+            }
+        );
     }
 
     void onLevelChunkCached(int32_t cacheIndex) override {
@@ -165,12 +176,14 @@ public:
             mFailed = true;
             return;
         }
-        mOutBatch.packets.push_back(ReplayPacketEvent{
-            .packetId      = protocol::PacketIds::FullChunkData,
-            .payload       = std::move(payload),
-            .isSnapshot    = false,
-            .isLocalPlayer = false,
-        });
+        mOutBatch.packets.push_back(
+            ReplayPacketEvent{
+                .packetId      = protocol::PacketIds::FullChunkData,
+                .payload       = std::move(payload),
+                .isSnapshot    = false,
+                .isLocalPlayer = false,
+            }
+        );
     }
 
     void onSubChunkCached(int32_t cacheIndex) override {
@@ -179,12 +192,14 @@ public:
             mFailed = true;
             return;
         }
-        mOutBatch.packets.push_back(ReplayPacketEvent{
-            .packetId      = protocol::PacketIds::SubChunkPacket,
-            .payload       = std::move(payload),
-            .isSnapshot    = false,
-            .isLocalPlayer = false,
-        });
+        mOutBatch.packets.push_back(
+            ReplayPacketEvent{
+                .packetId      = protocol::PacketIds::SubChunkPacket,
+                .payload       = std::move(payload),
+                .isSnapshot    = false,
+                .isLocalPlayer = false,
+            }
+        );
     }
 
     void onLocalCameraPose(
@@ -231,11 +246,7 @@ private:
 
 } // namespace
 
-bool PlaybackArchiveReader::open(
-    ports::IZipArchive&          zip,
-    std::filesystem::path const& filePath,
-    std::string*                 error
-) {
+bool PlaybackArchiveReader::open(ports::IZipArchive& zip, std::filesystem::path const& filePath, std::string* error) {
     close();
 
     std::string readError;
@@ -264,12 +275,14 @@ bool PlaybackArchiveReader::open(
     if (!parsedMeta.chunks.empty()) {
         for (auto const& [chunkName, chunkMeta] : parsedMeta.chunks) {
             int const duration = std::max(0, chunkMeta.duration);
-            chunks.push_back(ChunkDescriptor{
-                .name              = chunkName,
-                .startTick         = runningTick,
-                .duration          = duration,
-                .forcePlaySnapshot = chunkMeta.forcePlaySnapshot,
-            });
+            chunks.push_back(
+                ChunkDescriptor{
+                    .name              = chunkName,
+                    .startTick         = runningTick,
+                    .duration          = duration,
+                    .forcePlaySnapshot = chunkMeta.forcePlaySnapshot,
+                }
+            );
             runningTick += duration;
         }
     } else {
@@ -279,12 +292,14 @@ bool PlaybackArchiveReader::open(
             if (!probe) {
                 break;
             }
-            chunks.push_back(ChunkDescriptor{
-                .name              = std::move(probeName),
-                .startTick         = 0,
-                .duration          = 0,
-                .forcePlaySnapshot = false,
-            });
+            chunks.push_back(
+                ChunkDescriptor{
+                    .name              = std::move(probeName),
+                    .startTick         = 0,
+                    .duration          = 0,
+                    .forcePlaySnapshot = false,
+                }
+            );
         }
     }
 
@@ -293,10 +308,10 @@ bool PlaybackArchiveReader::open(
         return false;
     }
 
-    mZip       = &zip;
-    mFilePath  = filePath;
-    mMeta      = std::move(parsedMeta);
-    mChunks    = std::move(chunks);
+    mZip        = &zip;
+    mFilePath   = filePath;
+    mMeta       = std::move(parsedMeta);
+    mChunks     = std::move(chunks);
     mTotalTicks = mMeta.totalTicks > 0 ? mMeta.totalTicks : runningTick;
 
     if (!openChunk(0, error)) {
@@ -315,11 +330,11 @@ bool PlaybackArchiveReader::open(
 }
 
 void PlaybackArchiveReader::close() {
-    mIsOpen            = false;
-    mZip               = nullptr;
+    mIsOpen = false;
+    mZip    = nullptr;
     mFilePath.clear();
-    mMeta              = {};
-    mInitialContext    = {};
+    mMeta           = {};
+    mInitialContext = {};
     mChunks.clear();
     mCurrentChunkIndex = -1;
     mCurrentTick       = 0;
@@ -616,10 +631,8 @@ bool PlaybackArchiveReader::loadNextCacheSlice(
     }
 
     std::vector<std::string> decoded;
-    auto const               bytesSpan = std::span<uint8_t const>(
-        reinterpret_cast<uint8_t const*>(compressed->data()),
-        compressed->size()
-    );
+    auto const               bytesSpan =
+        std::span<uint8_t const>(reinterpret_cast<uint8_t const*>(compressed->data()), compressed->size());
     if (!decodeChunkCache(bytesSpan, decoded)) {
         setReaderError(error, "PlaybackArchiveReader: failed to decode " + entryName);
         return false;

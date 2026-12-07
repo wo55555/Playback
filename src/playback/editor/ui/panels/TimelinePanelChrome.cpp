@@ -87,12 +87,8 @@ bool speedTrackEquals(state::editing::model::SpeedTrack const& a, state::editing
 
 } // namespace
 
-std::string TimelinePanel::markerAt(
-    PanelContext const&  ctx,
-    Layout const&        layout,
-    TimelineScale const& scale,
-    ImVec2               mouse
-) const {
+std::string
+TimelinePanel::markerAt(PanelContext const& ctx, Layout const& layout, TimelineScale const& scale, ImVec2 mouse) const {
     auto const project = ctx.state.project;
     if (!project || mouse.y < layout.rulerTop || mouse.y > layout.bodyTop || mouse.x < layout.canvasLeft
         || mouse.x > layout.fullMax.x) {
@@ -131,7 +127,8 @@ void TimelinePanel::drawMarkers(PanelContext const& ctx, Layout const& layout, T
         bool const  active = dragging || (selected && selected->markerId == marker.id);
         ImU32 const color  = active ? theme::kIconHighlight : theme::kWarning;
         // A tag shape pointing down at its tick, plus a faint line through the lanes.
-        drawList->AddLine({x, layout.bodyTop}, {x, layout.bodyBottom}, theme::withAlpha(color, active ? 150 : 70), 1.0f);
+        drawList
+            ->AddLine({x, layout.bodyTop}, {x, layout.bodyBottom}, theme::withAlpha(color, active ? 150 : 70), 1.0f);
         float const shoulder = bottom - half;
         drawList->AddRectFilled({x - half, top}, {x + half, shoulder}, color, 1.5f);
         drawList->AddTriangleFilled({x - half, shoulder}, {x + half, shoulder}, {x, bottom}, color);
@@ -544,14 +541,13 @@ float TimelinePanel::toolbarHeight(PanelContext const& ctx, float width) const {
     }
     float const uiScale = metrics::scale();
     bool const  medium  = ctx.uiMetrics.layoutClass == core::ui::LayoutClass::Medium && !ctx.uiMetrics.isTouch();
-    float const rowH    = medium
-                            ? (metrics::control() + std::round(6.0f * uiScale))
-                            : (metrics::control() + std::round(8.0f * uiScale));
+    float const rowH =
+        medium ? (metrics::control() + std::round(6.0f * uiScale)) : (metrics::control() + std::round(8.0f * uiScale));
     return rowH * static_cast<float>(timeline_toolbar::fit(width, toolbarWidths(ctx)).rows);
 }
 
 void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, int displayTick) {
-    float const height   = layout.titleBottom - layout.fullMin.y;
+    float const height = layout.titleBottom - layout.fullMin.y;
     if (height <= 0.5f) return;
     float const width    = layout.fullMax.x - layout.fullMin.x;
     auto*       drawList = ImGui::GetWindowDrawList();
@@ -564,10 +560,10 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
     bool const  exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
     float const rowH =
         ctx.uiMetrics.isCompact() ? height : (height / static_cast<float>(std::max(1, layout.toolbarFit.rows)));
-    float const unit         = metrics::control();
-    float const rowY         = std::max(0.0f, std::round((rowH - unit) * 0.5f));
-    float const gap          = kToolbarButtonGap;
-    float const divGap       = metrics::gutter();
+    float const unit   = metrics::control();
+    float const rowY   = std::max(0.0f, std::round((rowH - unit) * 0.5f));
+    float const gap    = kToolbarButtonGap;
+    float const divGap = metrics::gutter();
 
     auto*      childDrawList = ImGui::GetWindowDrawList();
     auto const separator     = [&](float x, float rowTop) {
@@ -584,11 +580,8 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
         bool const        canSplit        = hasProject && !exportActive && ctx.commands.canSplitClipAtPlayhead();
         bool const        canAddMarker    = hasProject && !exportActive;
         bool const        canDelete       = hasProject && !exportActive && ctx.selection.hasSelection();
-        float const       compactGap      = std::max(
-            gap,
-            std::round((ctx.uiMetrics.isTouch() ? 6.0f : 4.0f) * metrics::scale())
-        );
-        float const       sepW            = divGap * 2.0f + 1.0f;
+        float const compactGap = std::max(gap, std::round((ctx.uiMetrics.isTouch() ? 6.0f : 4.0f) * metrics::scale()));
+        float const sepW       = divGap * 2.0f + 1.0f;
 
         std::string const addKeyTooltip = tooltipWithReason(
             "playback.refactorEditor.viewport.menuAddKeyframeHere"_tr(),
@@ -649,9 +642,9 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
         return;
     }
 
-    auto const fit     = layout.toolbarFit;
-    bool const wrapped = fit.rows > 1;
-    auto const w       = toolbarWidths(ctx);
+    auto const  fit       = layout.toolbarFit;
+    bool const  wrapped   = fit.rows > 1;
+    auto const  w         = toolbarWidths(ctx);
     float const timeRight = drawTimecodeReadout(ctx, rowH, displayTick, fit.showTotal);
     float const playX     = std::round(fit.playX);
     drawTransportGroup(ctx, rowH, playX);
@@ -732,8 +725,8 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
     bool const  canClose   = project->scenes.size() > 1;
     float       totalTabsW = 0.0f;
     for (auto const& scene : project->scenes) {
-        ImVec2 const textSize = ImGui::CalcTextSize(scene.name.c_str());
-        totalTabsW += std::max(minTabW, textSize.x + padX * 2.0f + (canClose ? (closeGap + closeW) : 0.0f));
+        ImVec2 const textSize  = ImGui::CalcTextSize(scene.name.c_str());
+        totalTabsW            += std::max(minTabW, textSize.x + padX * 2.0f + (canClose ? (closeGap + closeW) : 0.0f));
     }
 
     float const addSize  = std::max(18.0f * uiScale, height - 4.0f * uiScale);
@@ -754,8 +747,7 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
         auto const&  scene    = project->scenes[i];
         bool const   active   = scene.id == project->activeSceneId;
         ImVec2 const textSize = ImGui::CalcTextSize(scene.name.c_str());
-        float const  tabW =
-            std::max(minTabW, textSize.x + padX * 2.0f + (canClose ? (closeGap + closeW) : 0.0f));
+        float const  tabW     = std::max(minTabW, textSize.x + padX * 2.0f + (canClose ? (closeGap + closeW) : 0.0f));
 
         ImVec2 const tabMin{layout.fullMin.x + cursorX - ImGui::GetScrollX(), top};
         ImVec2 const tabMax{tabMin.x + tabW, bottom};
@@ -993,20 +985,17 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
     float const gapY       = std::round((touch ? 4.0f : 3.0f) * scale);
     float const availH     = std::max(40.0f, bodyH - edgePad * 2.0f);
     float const maxBtnForH = std::max(16.0f, std::floor((availH - gapY * 3.0f) / 4.0f));
-    float const btnSize    = touch
-                               ? std::clamp(
-                                     maxBtnForH,
-                                     std::round(26.0f * scale),
-                                     std::max(
-                                         std::round(26.0f * scale),
-                                         std::min(std::round(36.0f * scale), stripW - 4.0f * scale)
-                                     )
-                                 )
-                               : std::min({
-                                     std::round(metrics::iconButton() * 0.92f),
-                                     std::max(14.0f * scale, stripW - 6.0f * scale),
-                                     maxBtnForH,
-                                 });
+    float const btnSize =
+        touch ? std::clamp(
+                    maxBtnForH,
+                    std::round(26.0f * scale),
+                    std::max(std::round(26.0f * scale), std::min(std::round(36.0f * scale), stripW - 4.0f * scale))
+                )
+              : std::min({
+                    std::round(metrics::iconButton() * 0.92f),
+                    std::max(14.0f * scale, stripW - 6.0f * scale),
+                    maxBtnForH,
+                });
     float const stepY       = btnSize + gapY;
     float const totalStackH = btnSize * 4.0f + gapY * 3.0f;
     bool const  scrollStrip = touch && (totalStackH + edgePad * 2.0f > bodyH);
@@ -1141,10 +1130,7 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
     auto*       ctrlDrawList     = ImGui::GetWindowDrawList();
     bool const  touch            = ctx.uiMetrics.isTouch();
     float const btnSize          = touch
-                                     ? std::min(
-                                           std::max(24.0f, layout.headerHeight - 4.0f * scale),
-                                           std::round(30.0f * scale)
-                                       )
+                                     ? std::min(std::max(24.0f, layout.headerHeight - 4.0f * scale), std::round(30.0f * scale))
                                      : std::min(layout.headerHeight - 6.0f * scale, std::round(20.0f * scale));
     float const btnY             = std::max(0.0f, (layout.headerHeight - btnSize) * 0.5f);
     float const padX             = metrics::gutter() * 0.5f;
@@ -1156,8 +1142,8 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         // Compact sheet mode hides the desktop search box and gives the header cell to a clean touch add-track button.
         float const maxPillH = std::max(16.0f, layout.headerHeight - 2.0f * scale);
         float const pillH    = std::clamp(layout.headerHeight - 6.0f * scale, std::min(16.0f, maxPillH), maxPillH);
-        float const pillY = std::max(0.0f, (layout.headerHeight - pillH) * 0.5f);
-        float const pillW = std::max(24.0f, listW - padX * 2.0f);
+        float const pillY    = std::max(0.0f, (layout.headerHeight - pillH) * 0.5f);
+        float const pillW    = std::max(24.0f, listW - padX * 2.0f);
         ImGui::SetCursorPos({padX, pillY});
         ImVec2 const addOrigin = ImGui::GetCursorScreenPos();
         if (ImGui::InvisibleButton("timeline-add", {pillW, pillH}) && allowInput) {
@@ -1165,16 +1151,10 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
             addMenuMin       = ImGui::GetItemRectMin();
             addMenuMax       = ImGui::GetItemRectMax();
         }
-        bool const hovered = allowInput && ImGui::IsItemHovered();
-        bool const held    = allowInput && ImGui::IsItemActive();
-        ImU32 const bgCol =
-            held ? theme::kButtonActive : (hovered ? theme::kButtonHover : theme::kButtonSubtle);
-        ctrlDrawList->AddRectFilled(
-            addOrigin,
-            {addOrigin.x + pillW, addOrigin.y + pillH},
-            bgCol,
-            4.0f * scale
-        );
+        bool const  hovered = allowInput && ImGui::IsItemHovered();
+        bool const  held    = allowInput && ImGui::IsItemActive();
+        ImU32 const bgCol   = held ? theme::kButtonActive : (hovered ? theme::kButtonHover : theme::kButtonSubtle);
+        ctrlDrawList->AddRectFilled(addOrigin, {addOrigin.x + pillW, addOrigin.y + pillH}, bgCol, 4.0f * scale);
         ctrlDrawList->AddRect(
             addOrigin,
             {addOrigin.x + pillW, addOrigin.y + pillH},
@@ -1183,13 +1163,13 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
             0,
             1.0f
         );
-        float const iconSz   = std::round(metrics::font() * 0.86f);
-        float const iconCx   = addOrigin.x + 8.0f * scale + iconSz * 0.5f;
-        float const centreY  = addOrigin.y + pillH * 0.5f;
-        ImU32 const fgColor  = hovered ? theme::kIconHighlight : theme::kText;
+        float const iconSz  = std::round(metrics::font() * 0.86f);
+        float const iconCx  = addOrigin.x + 8.0f * scale + iconSz * 0.5f;
+        float const centreY = addOrigin.y + pillH * 0.5f;
+        ImU32 const fgColor = hovered ? theme::kIconHighlight : theme::kText;
         drawCompactIconAtCentre(ctrlDrawList, ICON_ADD, {iconCx, centreY}, iconSz, fgColor);
-        float const labelX   = iconCx + iconSz * 0.5f + 4.0f * scale;
-        float const maxLblW  = (addOrigin.x + pillW - 6.0f * scale) - labelX;
+        float const labelX  = iconCx + iconSz * 0.5f + 4.0f * scale;
+        float const maxLblW = (addOrigin.x + pillW - 6.0f * scale) - labelX;
         if (maxLblW > 12.0f) {
             float const       lblFont = std::max(10.5f, std::round(metrics::font() * 0.82f));
             ImFont* const     font    = ImGui::GetFont();
@@ -1205,14 +1185,14 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
             );
         }
     } else {
-        float const fontSize   = ImGui::GetFontSize();
+        float const fontSize = ImGui::GetFontSize();
         float const searchPadY =
             touch ? std::max(4.0f * scale, std::floor((layout.headerHeight - fontSize - 6.0f * scale) * 0.5f))
                   : 2.0f * scale;
-        float const maxPillH  = std::max(fontSize, layout.headerHeight - 6.0f * scale);
-        float const pillH     = std::min(maxPillH, fontSize + searchPadY * 2.0f);
-        float const pillY     = std::max(0.0f, std::floor((layout.headerHeight - pillH) * 0.5f));
-        float const pillW     = std::max(32.0f, listW - padX * 2.0f - btnSize - gap);
+        float const maxPillH = std::max(fontSize, layout.headerHeight - 6.0f * scale);
+        float const pillH    = std::min(maxPillH, fontSize + searchPadY * 2.0f);
+        float const pillY    = std::max(0.0f, std::floor((layout.headerHeight - pillH) * 0.5f));
+        float const pillW    = std::max(32.0f, listW - padX * 2.0f - btnSize - gap);
 
         ImGui::SetCursorPos({padX, pillY});
         playback::ui::searchBar(
@@ -1276,28 +1256,28 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         project ? state::editing::ClipOps::selectedCamera(*project, ctx.selection) : nullptr;
     auto const selectedAudioTrackId = ctx.selection.selectedAudioTrackId();
     auto const selectedAudioClip    = ctx.selection.selectedAudioClip();
-    bool   openTrackMenu = false;
-    ImVec2 trackMenuMin{};
-    ImVec2 trackMenuMax{};
-    bool   openSpeedMenu = false;
-    ImVec2 speedMenuMin{};
-    ImVec2 speedMenuMax{};
-    bool   openFreezeMenu = false;
-    ImVec2 freezeMenuMin{};
-    ImVec2 freezeMenuMax{};
-    bool   openTimelapseMenu = false;
-    ImVec2 timelapseMenuMin{};
-    ImVec2 timelapseMenuMax{};
-    bool   openTimeOfDayMenu = false;
-    ImVec2 timeOfDayMenuMin{};
-    ImVec2 timeOfDayMenuMax{};
-    bool   openWeatherMenu = false;
-    ImVec2 weatherMenuMin{};
-    ImVec2 weatherMenuMax{};
-    bool   openAudioMenu = false;
-    ImVec2 audioMenuMin{};
-    ImVec2 audioMenuMax{};
-    float  rowY = layout.camerasTop - mScrollY;
+    bool       openTrackMenu        = false;
+    ImVec2     trackMenuMin{};
+    ImVec2     trackMenuMax{};
+    bool       openSpeedMenu = false;
+    ImVec2     speedMenuMin{};
+    ImVec2     speedMenuMax{};
+    bool       openFreezeMenu = false;
+    ImVec2     freezeMenuMin{};
+    ImVec2     freezeMenuMax{};
+    bool       openTimelapseMenu = false;
+    ImVec2     timelapseMenuMin{};
+    ImVec2     timelapseMenuMax{};
+    bool       openTimeOfDayMenu = false;
+    ImVec2     timeOfDayMenuMin{};
+    ImVec2     timeOfDayMenuMax{};
+    bool       openWeatherMenu = false;
+    ImVec2     weatherMenuMin{};
+    ImVec2     weatherMenuMax{};
+    bool       openAudioMenu = false;
+    ImVec2     audioMenuMin{};
+    ImVec2     audioMenuMax{};
+    float      rowY = layout.camerasTop - mScrollY;
     for (auto const& row : mTrackTree.rows()) {
         float const rowBottom = rowY + row.height;
         if (rowBottom < layout.camerasTop || rowY > layout.bodyBottom) {
@@ -1377,7 +1357,7 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
                                      : (isWeatherRow ? (row.enabled ? kWeatherAccent : theme::kTextDim)
                                                      : (isAudioRow ? (row.enabled ? kAudioAccent : theme::kTextDim)
                                                                    : textColor)))));
-        std::string const& label     = row.name;
+        std::string const& label = row.name;
         // Text centres on the fractional row, then the icon centres on the text's optical middle.
         float const rowCentre = (rowY + rowBottom) * 0.5f;
         float const textY     = widgets::textYForCentre(rowCentre, label.c_str());
@@ -1397,9 +1377,8 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         );
         labelX += iconBox + metrics::gutter() * 0.5f;
 
-        float const controlWidth = touch
-                                     ? std::max(std::round(metrics::font() * 1.15f), std::round(28.0f * scale))
-                                     : std::round(metrics::font() * 1.15f);
+        float const controlWidth  = touch ? std::max(std::round(metrics::font() * 1.15f), std::round(28.0f * scale))
+                                          : std::round(metrics::font() * 1.15f);
         float const controlGap    = (touch ? 4.0f : 2.0f) * scale;
         float const eyeX          = listLeft + listW - controlWidth - metrics::gutter();
         float const muteX         = isAudioRow ? (eyeX - controlWidth - controlGap) : eyeX;
@@ -1833,9 +1812,9 @@ void TimelinePanel::drawRuler(
             major ? theme::kRulerMajor : theme::kRulerMinor
         );
         if (!major) continue;
-        std::string const label      = formatTickCompact(tick);
-        float const       labelWidth = font->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, label.c_str()).x;
-        float const       labelX     = x + 3.0f * uiScale;
+        std::string const label            = formatTickCompact(tick);
+        float const       labelWidth       = font->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, label.c_str()).x;
+        float const       labelX           = x + 3.0f * uiScale;
         float const       labelY           = layout.rulerTop + 2.0f * uiScale;
         float const       clearPad         = 3.0f * uiScale;
         bool const        overlapsPlayhead = labelX + labelWidth > playheadBadge.badgeX - clearPad
@@ -1975,17 +1954,15 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
     float const maxScroll   = maxScrollFor(layout.canvasWidth, mZoomScale, state.totalTicks);
     float const windowStart = maxScroll > 0.0f ? (mScrollX / maxScroll) * (1.0f - windowSpan) : 0.0f;
     // Thin bar whose ends carry ring handles centred on the window edges.
-    bool const  touch     = ctx.uiMetrics.isTouch();
-    float const radius    = touch
-                              ? std::max(5.5f * uiScale, barHeight * 0.28f)
-                              : std::clamp(barHeight * 0.25f, 4.0f, 5.5f * uiScale);
+    bool const  touch = ctx.uiMetrics.isTouch();
+    float const radius =
+        touch ? std::max(5.5f * uiScale, barHeight * 0.28f) : std::clamp(barHeight * 0.25f, 4.0f, 5.5f * uiScale);
     float const thumbH    = std::max(3.0f, radius * 1.1f);
     float const top       = centreY - thumbH * 0.5f;
     float const bottom    = centreY + thumbH * 0.5f;
     float const rounding  = thumbH * 0.5f;
     float const ring      = std::max(1.5f, 1.5f * uiScale);
-    float const handleW   = touch ? std::max(radius + 2.0f * uiScale, 16.0f * uiScale)
-                                  : (radius + 2.0f * uiScale);
+    float const handleW   = touch ? std::max(radius + 2.0f * uiScale, 16.0f * uiScale) : (radius + 2.0f * uiScale);
     float const minThumb  = handleW * 2.0f + 6.0f * uiScale;
     float const endInset  = radius + ring + std::round((touch ? 8.0f : 6.0f) * uiScale);
     float const railLeft  = barLeft + endInset;
@@ -2050,13 +2027,14 @@ void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, 
     if (barHovered && mRangeDragMode == 0 && state.totalTicks > 0) {
         float const wheel = ImGui::GetIO().MouseWheel;
         if (std::abs(wheel) > 0.001f) {
-            float const fitPpt        = layout.canvasWidth / static_cast<float>(std::max(1, state.totalTicks));
-            float const oldPpt        = fitPpt * mZoomScale;
-            float const hoverNorm     = std::clamp((mouse.x - railLeft) / railWidth, 0.0f, 1.0f);
-            float const anchorTick    = hoverNorm * static_cast<float>(state.totalTicks);
-            float const anchorScreenT = (mouse.x >= winLeft && mouse.x <= winRight)
-                                          ? std::clamp((anchorTick * oldPpt - mScrollX) / layout.canvasWidth, 0.0f, 1.0f)
-                                          : 0.5f;
+            float const fitPpt     = layout.canvasWidth / static_cast<float>(std::max(1, state.totalTicks));
+            float const oldPpt     = fitPpt * mZoomScale;
+            float const hoverNorm  = std::clamp((mouse.x - railLeft) / railWidth, 0.0f, 1.0f);
+            float const anchorTick = hoverNorm * static_cast<float>(state.totalTicks);
+            float const anchorScreenT =
+                (mouse.x >= winLeft && mouse.x <= winRight)
+                    ? std::clamp((anchorTick * oldPpt - mScrollX) / layout.canvasWidth, 0.0f, 1.0f)
+                    : 0.5f;
             mZoomScale =
                 std::clamp(mZoomScale * (wheel > 0.0f ? kZoomStep : 1.0f / kZoomStep), kMinZoomScale, kMaxZoomScale);
             float const nextPpt       = fitPpt * mZoomScale;

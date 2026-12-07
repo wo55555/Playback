@@ -173,7 +173,12 @@ bool ReplayExporter::exportReplay(
     if (closeZip) {
         auto stats = playback::io::packs::writeReplayResourcePacks(zip, recordDir);
         if (stats.packs > 0) {
-            ports::logDebug("Added {} resource packs ({} files, {} bytes) to the replay", stats.packs, stats.entries, stats.bytes);
+            ports::logDebug(
+                "Added {} resource packs ({} files, {} bytes) to the replay",
+                stats.packs,
+                stats.entries,
+                stats.bytes
+            );
         }
     }
 

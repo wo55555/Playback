@@ -37,28 +37,20 @@ struct FloatingPillLayout {
     float anchorY{0.0f};
     float pivotX{0.5f};
     float pivotY{0.0f};
-    float padPx{6.0f};               // Uniform outer-to-inner padding (concentric on both X & Y)
+    float padPx{6.0f}; // Uniform outer-to-inner padding (concentric on both X & Y)
     float innerCornerRadiusPx{18.0f};
     float outerCornerRadiusPx{24.0f}; // Exact concentric: innerCornerRadiusPx + padPx
     float itemGapPx{6.0f};
     float visualButtonHeightPx{36.0f};
-    float minTouchHitSizePx{48.0f};   // Android M3 48dp touch hitbox
+    float minTouchHitSizePx{48.0f}; // Android M3 48dp touch hitbox
     float dragSlopPx{6.0f};
     RectF clampBounds{};
 };
 
-[[nodiscard]] FloatingPillLayout solveFloatingPillLayout(
-    FloatingPillInput const& input,
-    FloatingPillState&       state
-) noexcept;
+[[nodiscard]] FloatingPillLayout
+solveFloatingPillLayout(FloatingPillInput const& input, FloatingPillState& state) noexcept;
 
-[[nodiscard]] RectF clampFloatingPillRect(
-    float                    x,
-    float                    y,
-    float                    w,
-    float                    h,
-    FloatingPillInput const& input
-) noexcept;
+[[nodiscard]] RectF clampFloatingPillRect(float x, float y, float w, float h, FloatingPillInput const& input) noexcept;
 
 void registerFloatingPillPosition(
     FloatingPillState& state,

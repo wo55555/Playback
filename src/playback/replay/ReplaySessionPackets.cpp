@@ -233,9 +233,9 @@ void updateReplayHandBob(Actor& actor, float horizontalSpeed) {
         bob = context.tryGetComponent<PlayerBobComponent>();
         if (!bob) return;
     }
-    float const target = actor.getStatusFlag(ActorFlags::Swimming) ? 0.0f : std::min(0.1f, horizontalSpeed);
-    bob->mBobPrev      = bob->mBob;
-    bob->mBob         += (target - bob->mBob) * 0.08f;
+    float const target  = actor.getStatusFlag(ActorFlags::Swimming) ? 0.0f : std::min(0.1f, horizontalSpeed);
+    bob->mBobPrev       = bob->mBob;
+    bob->mBob          += (target - bob->mBob) * 0.08f;
 }
 
 void syncReplayRenderTransform(Actor& actor, Vec3 const& position, Vec2 const& rotation) {
@@ -576,7 +576,10 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             warnSkippedCustomPacket("unable to create or bind handler");
             return true;
         }
-        getLogger().error("Unable to bind replay game packet {}: network handler unavailable", static_cast<int>(packetId));
+        getLogger().error(
+            "Unable to bind replay game packet {}: network handler unavailable",
+            static_cast<int>(packetId)
+        );
         return false;
     }
     auto packet = MinecraftPackets::createPacket(packetId);
@@ -629,10 +632,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                 warnSkippedCustomPacket("unable to read or deserialize payload");
                 return true;
             }
-            getLogger().warn(
-                "Dropping replay game packet {} after unknown read error",
-                static_cast<int>(packetId)
-            );
+            getLogger().warn("Dropping replay game packet {} after unknown read error", static_cast<int>(packetId));
             recordDroppedPacket();
             return true;
         }
@@ -696,8 +696,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             filtered.reserve(rules.size());
             for (auto const& rule : rules) {
                 auto const& ruleName = *rule.mName;
-                if (equalsIgnoreCase(ruleName, "dodaylightcycle")
-                    || equalsIgnoreCase(ruleName, "doweathercycle")) {
+                if (equalsIgnoreCase(ruleName, "dodaylightcycle") || equalsIgnoreCase(ruleName, "doweathercycle")) {
                     continue;
                 }
                 filtered.push_back(rule);
@@ -769,7 +768,8 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                         forgetReplayIdentity(uuid);
                     }
                     if (subjectLeft) {
-                        getLogger().debug("replay subject left uuid={} tick={} fallback=recorder", choice, mCurrentTick);
+                        getLogger()
+                            .debug("replay subject left uuid={} tick={} fallback=recorder", choice, mCurrentTick);
                         setReplaySubjectChoice({});
                     } else {
                         rebindReplaySubject();
@@ -1079,10 +1079,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             recordDroppedPacket();
             return true;
         } catch (...) {
-            getLogger().warn(
-                "Dropping replay game packet {} after unknown handler error",
-                static_cast<int>(packetId)
-            );
+            getLogger().warn("Dropping replay game packet {} after unknown handler error", static_cast<int>(packetId));
             recordDroppedPacket();
             return true;
         }

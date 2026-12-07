@@ -382,9 +382,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     ActiveRendererInitDetour activeDetour;
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !hookD3D12(true)) {
-        ports::logError(
-            "Unable to install replay ImGui timeline hooks before D3D12 renderer initialization"
-        );
+        ports::logError("Unable to install replay ImGui timeline hooks before D3D12 renderer initialization");
     }
     bool const initialized = origin(init);
     gD3D12RendererActive.store(initialized, std::memory_order_release);
@@ -636,7 +634,7 @@ bool hookRendererInit(bool enable) {
 
     if (enable) {
         std::vector<std::pair<bool*, bool (*)()>> installedInCall;
-        auto rollbackCall = [&] {
+        auto                                      rollbackCall = [&] {
             gRendererInitHookStopping.store(true, std::memory_order_release);
             for (auto it = installedInCall.rbegin(); it != installedInCall.rend(); ++it) {
                 if ((*it->second)()) {

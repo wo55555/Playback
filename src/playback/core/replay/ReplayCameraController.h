@@ -12,7 +12,8 @@
 
 namespace playback::core::replay {
 
-/// Shared replay camera state machine covering free camera, follow orbit, preview timeline, and native Spectator control.
+/// Shared replay camera state machine covering free camera, follow orbit, preview timeline, and native Spectator
+/// control.
 class ReplayCameraController {
 public:
     struct FreeCameraPose {
@@ -39,7 +40,7 @@ public:
 
     void reset() noexcept;
 
-    void                         seedFreeCamera(float x, float y, float z, float yaw, float pitch, float fov = 70.0f) noexcept;
+    void seedFreeCamera(float x, float y, float z, float yaw, float pitch, float fov = 70.0f) noexcept;
     [[nodiscard]] FreeCameraPose freeCamera() const noexcept;
 
     void               setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview = false) noexcept;
@@ -70,15 +71,13 @@ public:
     ) const noexcept;
 
     [[nodiscard]] FrameCameraOutput evaluateFrame(
-        bool                                                   sessionActive,
-        bool                                                   liveSession,
-        std::optional<ReplaySampleTime> const&                 camSampleTime,
-        std::optional<keyframe::CameraRenderState> const&      followedAnchor,
-        std::function<std::optional<keyframe::CameraRenderState>(
-            ReplaySampleTime const&,
-            std::string const&
-        )> const&                                              sampleEntityFn,
-        ports::LivePose const&                                 livePose
+        bool                                              sessionActive,
+        bool                                              liveSession,
+        std::optional<ReplaySampleTime> const&            camSampleTime,
+        std::optional<keyframe::CameraRenderState> const& followedAnchor,
+        std::function<std::optional<keyframe::CameraRenderState>(ReplaySampleTime const&, std::string const&)> const&
+                               sampleEntityFn,
+        ports::LivePose const& livePose
     );
 
 private:

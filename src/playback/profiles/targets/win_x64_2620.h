@@ -30,9 +30,11 @@ inline constexpr std::array<SignatureBinding, 4> kSignatures{
      {game::sig::keys::RenderChunkPromoteSortedGeometry,
          "56 57 53 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 38 0F B6 41 09 3C 01"},
      {game::sig::keys::ActorBatchAdd,
-         "41 56 56 57 53 48 83 EC 38 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 30 48 8B 01 48 85 C0 0F 84 ?? ?? ?? ?? 49 8B 18 48 85 DB 0F 84"},
+         "41 56 56 57 53 48 83 EC 38 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 30 48 8B 01 48 85 C0 0F 84 ?? ?? ?? ?? "
+         "49 8B 18 48 85 DB 0F 84"},
      {game::sig::keys::SceneClearPass,
-         "55 41 57 41 56 56 57 53 48 81 EC B8 02 00 00 48 8D AC 24 80 00 00 00 48 C7 85 30 02 00 00 FE FF FF FF 4C 89 CF 48 89 D3"},
+         "55 41 57 41 56 56 57 53 48 81 EC B8 02 00 00 48 8D AC 24 80 00 00 00 48 C7 85 30 02 00 00 FE FF FF FF 4C 89 "
+         "CF 48 89 D3"},
      }
 };
 

@@ -308,9 +308,7 @@ int TimelinePanel::snapTick(int tick, int totalTicks) const {
     return std::clamp(static_cast<int>(std::round(static_cast<float>(tick) / GridTicks) * GridTicks), 0, totalTicks);
 }
 
-void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) {
-    draw(ctx, allowInput, DisplayOptions{});
-}
+void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) { draw(ctx, allowInput, DisplayOptions{}); }
 
 void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOptions const& options) {
     std::optional<PendingAudioPick::Result> pendingAudioPick;
@@ -342,14 +340,14 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         mRulerDragTick    = -1;
         mDraggingPlayhead = false;
         mDraggingKeyframeCameraId.clear();
-        mDraggingKeyframeStartTick       = -1;
-        mDraggingKeyframeMoved           = false;
-        mDraggingSpeedKeyframeOriginTick = -1;
-        mDraggingSpeedKeyframeTick       = -1;
-        mDraggingSpeedKeyframeMoved      = false;
-        mDraggingFreezeKeyframeOriginTick = -1;
-        mDraggingFreezeKeyframeTick       = -1;
-        mDraggingFreezeKeyframeMoved      = false;
+        mDraggingKeyframeStartTick           = -1;
+        mDraggingKeyframeMoved               = false;
+        mDraggingSpeedKeyframeOriginTick     = -1;
+        mDraggingSpeedKeyframeTick           = -1;
+        mDraggingSpeedKeyframeMoved          = false;
+        mDraggingFreezeKeyframeOriginTick    = -1;
+        mDraggingFreezeKeyframeTick          = -1;
+        mDraggingFreezeKeyframeMoved         = false;
         mDraggingTimelapseKeyframeOriginTick = -1;
         mDraggingTimelapseKeyframeTick       = -1;
         mDraggingTimelapseKeyframeMoved      = false;
@@ -365,23 +363,23 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         mWeatherGroupDragDelta               = 0;
         mDraggingAudioTrackId.clear();
         mDraggingAudioClipId.clear();
-        mDraggingAudioOriginTick   = -1;
-        mDraggingAudioDraftTick    = -1;
-        mDraggingAudioMoved        = false;
-        mRangeDragMode             = 0;
-        mExportMarkerDrag          = 0;
-        mExportDragInTick          = -1;
-        mExportDragOutTick         = -1;
-        mGroupDrag                 = false;
-        mGroupDragDelta            = 0;
-        mBoxPending                = false;
-        mBoxSelecting              = false;
-        mBoxClickTimeOfDay         = false;
-        mBoxClickWeather           = false;
-        mPenPendingAdd             = false;
-        mPenPendingTimeOfDay       = false;
-        mPenPendingWeather         = false;
-        mPenPendingTick            = -1;
+        mDraggingAudioOriginTick = -1;
+        mDraggingAudioDraftTick  = -1;
+        mDraggingAudioMoved      = false;
+        mRangeDragMode           = 0;
+        mExportMarkerDrag        = 0;
+        mExportDragInTick        = -1;
+        mExportDragOutTick       = -1;
+        mGroupDrag               = false;
+        mGroupDragDelta          = 0;
+        mBoxPending              = false;
+        mBoxSelecting            = false;
+        mBoxClickTimeOfDay       = false;
+        mBoxClickWeather         = false;
+        mPenPendingAdd           = false;
+        mPenPendingTimeOfDay     = false;
+        mPenPendingWeather       = false;
+        mPenPendingTick          = -1;
         mBoxClickCameraId.clear();
         mBoxClickClipId.clear();
         mBoxClickKeyTick = -1;
@@ -396,14 +394,14 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         mLastActiveSceneId = project->activeSceneId;
         mScrollY           = 0.0f;
         mDraggingKeyframeCameraId.clear();
-        mDraggingKeyframeStartTick       = -1;
-        mDraggingKeyframeMoved           = false;
-        mDraggingSpeedKeyframeOriginTick = -1;
-        mDraggingSpeedKeyframeTick       = -1;
-        mDraggingSpeedKeyframeMoved      = false;
-        mDraggingFreezeKeyframeOriginTick = -1;
-        mDraggingFreezeKeyframeTick       = -1;
-        mDraggingFreezeKeyframeMoved      = false;
+        mDraggingKeyframeStartTick           = -1;
+        mDraggingKeyframeMoved               = false;
+        mDraggingSpeedKeyframeOriginTick     = -1;
+        mDraggingSpeedKeyframeTick           = -1;
+        mDraggingSpeedKeyframeMoved          = false;
+        mDraggingFreezeKeyframeOriginTick    = -1;
+        mDraggingFreezeKeyframeTick          = -1;
+        mDraggingFreezeKeyframeMoved         = false;
         mDraggingTimelapseKeyframeOriginTick = -1;
         mDraggingTimelapseKeyframeTick       = -1;
         mDraggingTimelapseKeyframeMoved      = false;
@@ -419,19 +417,19 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         mWeatherGroupDragDelta               = 0;
         mDraggingAudioTrackId.clear();
         mDraggingAudioClipId.clear();
-        mDraggingAudioOriginTick   = -1;
-        mDraggingAudioDraftTick    = -1;
-        mDraggingAudioMoved        = false;
-        mGroupDrag                 = false;
-        mGroupDragDelta            = 0;
-        mBoxPending                = false;
-        mBoxSelecting              = false;
-        mBoxClickTimeOfDay         = false;
-        mBoxClickWeather           = false;
-        mPenPendingAdd             = false;
-        mPenPendingTimeOfDay       = false;
-        mPenPendingWeather         = false;
-        mPenPendingTick            = -1;
+        mDraggingAudioOriginTick = -1;
+        mDraggingAudioDraftTick  = -1;
+        mDraggingAudioMoved      = false;
+        mGroupDrag               = false;
+        mGroupDragDelta          = 0;
+        mBoxPending              = false;
+        mBoxSelecting            = false;
+        mBoxClickTimeOfDay       = false;
+        mBoxClickWeather         = false;
+        mPenPendingAdd           = false;
+        mPenPendingTimeOfDay     = false;
+        mPenPendingWeather       = false;
+        mPenPendingTick          = -1;
         mBoxClickCameraId.clear();
         mBoxClickClipId.clear();
         mBoxClickKeyTick = -1;
@@ -440,9 +438,9 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         mClipDragCameraId.clear();
         mClipDragId.clear();
         mClipDragMoved     = false;
-        mExportMarkerDrag       = 0;
-        mExportDragInTick       = -1;
-        mExportDragOutTick      = -1;
+        mExportMarkerDrag  = 0;
+        mExportDragInTick  = -1;
+        mExportDragOutTick = -1;
     }
     mSnapGuideTick = -1;
     applyPendingSelection(ctx);
@@ -464,8 +462,10 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     bool const  touch       = ctx.uiMetrics.isTouch();
     bool const  medium      = ctx.uiMetrics.layoutClass == core::ui::LayoutClass::Medium;
     float const touchMinHit = touch ? std::clamp(ctx.uiMetrics.minHitSizePx, 36.0f * uiScale, 44.0f * uiScale) : 0.0f;
-    float const touchRowH   = touch ? std::clamp(ctx.uiMetrics.minHitSizePx * 0.78f, 30.0f * uiScale, 36.0f * uiScale) : 0.0f;
-    float const touchBarH   = touch ? std::clamp(ctx.uiMetrics.minHitSizePx * 0.58f, 22.0f * uiScale, 28.0f * uiScale) : 0.0f;
+    float const touchRowH =
+        touch ? std::clamp(ctx.uiMetrics.minHitSizePx * 0.78f, 30.0f * uiScale, 36.0f * uiScale) : 0.0f;
+    float const touchBarH =
+        touch ? std::clamp(ctx.uiMetrics.minHitSizePx * 0.58f, 22.0f * uiScale, 28.0f * uiScale) : 0.0f;
 
     Layout layout;
     layout.fullMin          = fullMin;
@@ -486,10 +486,10 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         layout.toolbarFit  = timeline_toolbar::fit(available.x, toolbarWidths(ctx));
         layout.titleBottom = fullMin.y + titleRowH * static_cast<float>(layout.toolbarFit.rows);
     }
-    float const sceneTabH = options.compactSheetMode
-                              ? std::max(metrics::sceneTabRow(), std::round(24.0f * dp))
-                              : (touch ? std::max(metrics::sceneTabRow(), std::round(touchRowH * 0.92f))
-                                       : metrics::sceneTabRow());
+    float const sceneTabH =
+        options.compactSheetMode
+            ? std::max(metrics::sceneTabRow(), std::round(24.0f * dp))
+            : (touch ? std::max(metrics::sceneTabRow(), std::round(touchRowH * 0.92f)) : metrics::sceneTabRow());
     float const rangeBarH = options.compactSheetMode
                               ? std::max(metrics::rangeBar(), std::round(22.0f * dp))
                               : (touch ? std::max(metrics::rangeBar(), std::round(touchBarH)) : metrics::rangeBar());
@@ -502,10 +502,10 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     layout.camerasTop     = layout.bodyTop;
     layout.bodyBottom     = layout.fullMax.y - rangeBarH;
 
-    float const toolStripW = options.compactSheetMode
-                               ? 0.0f
-                               : (touch ? std::max(metrics::rail(), std::round(touchMinHit) + 2.0f * uiScale)
-                                        : metrics::rail());
+    float const toolStripW =
+        options.compactSheetMode
+            ? 0.0f
+            : (touch ? std::max(metrics::rail(), std::round(touchMinHit) + 2.0f * uiScale) : metrics::rail());
     layout.toolStripRight = fullMin.x + toolStripW;
     layout.listLeft       = layout.toolStripRight;
     float const fontSize  = ImGui::GetFontSize();
@@ -515,8 +515,9 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         layout.listWidth          = std::clamp(std::round(available.x * 0.24f), minSheetListW, maxSheetListW);
     } else {
         float const minimumListWidth =
-            touch ? std::max({fontSize * 8.5f, 140.0f * uiScale, std::round(176.0f * uiScale)})
-                  : (medium ? std::max(fontSize * 7.5f, 124.0f * uiScale) : std::max(fontSize * 8.5f, 140.0f * uiScale));
+            touch
+                ? std::max({fontSize * 8.5f, 140.0f * uiScale, std::round(176.0f * uiScale)})
+                : (medium ? std::max(fontSize * 7.5f, 124.0f * uiScale) : std::max(fontSize * 8.5f, 140.0f * uiScale));
         float const maxListWidth =
             std::max(minimumListWidth, available.x - toolStripW - std::max(fontSize * 12.0f, 180.0f * uiScale));
         layout.listWidth = std::clamp(available.x * mTrackListWidthRatio, minimumListWidth, maxListWidth);
@@ -595,7 +596,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
             auto const marker = std::ranges::find(project->markers, hoveredMarker, &state::editing::model::Marker::id);
             ctx.selection.select(state::editing::model::SelectedMarker{hoveredMarker});
             ctx.commands.showSelectionInspector();
-            mMarkerMenuId   = hoveredMarker;
+            mMarkerMenuId = hoveredMarker;
             mMarkerRenameId.clear();
             float const x = scale.xAt(static_cast<float>(marker->tick));
             widgets::openAnchoredPopup("##timeline-marker-menu", {x, layout.rulerTop}, {x, layout.bodyTop});
@@ -674,7 +675,8 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
 
     float const keyRadius    = metrics::keyframeRadius();
     float const keyHitRadius = std::max(keyRadius, ctx.uiMetrics.keyframeHitRadiusPx);
-    float const keyHitExtra  = ctx.uiMetrics.isTouch() ? std::max(0.0f, ctx.uiMetrics.keyframeHitRadiusPx - keyRadius) : 0.0f;
+    float const keyHitExtra =
+        ctx.uiMetrics.isTouch() ? std::max(0.0f, ctx.uiMetrics.keyframeHitRadiusPx - keyRadius) : 0.0f;
 
     std::optional<keyframe::SpeedTimeMapping> audioTimeMapping;
     if (!project->audioTracks.empty()
@@ -712,10 +714,10 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
             ++bandIndex;
             continue;
         }
-        float const vPad      = std::max(2.5f, std::round(3.0f * uiScale));
-        float const blockTop  = y + vPad;
-        float const blockBot  = rowBottom - vPad;
-        float const speedTabH = std::max(10.5f, std::round(11.0f * uiScale));
+        float const      vPad      = std::max(2.5f, std::round(3.0f * uiScale));
+        float const      blockTop  = y + vPad;
+        float const      blockBot  = rowBottom - vPad;
+        float const      speedTabH = std::max(10.5f, std::round(11.0f * uiScale));
         RowMetrics const rowMetrics{
             .rowTop         = y,
             .rowBottom      = rowBottom,
@@ -881,8 +883,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
             if (ctx.gesture.pinchActive && ctx.gesture.pinchScaleDelta > 0.0f) {
                 float const anchorX    = std::clamp(gestureCenter.x - layout.canvasLeft, 0.0f, layout.canvasWidth);
                 float const anchorTick = scale.tickAtExact(layout.canvasLeft + anchorX);
-                mZoomScale =
-                    std::clamp(mZoomScale * ctx.gesture.pinchScaleDelta, kMinZoomScale, kMaxZoomScale);
+                mZoomScale = std::clamp(mZoomScale * ctx.gesture.pinchScaleDelta, kMinZoomScale, kMaxZoomScale);
                 float const nextPixelsPerTick = fitPixelsPerTick * mZoomScale;
                 currentMaxScroll = std::max(0.0f, state.totalTicks * nextPixelsPerTick - layout.canvasWidth);
                 mScrollX         = std::clamp(anchorTick * nextPixelsPerTick - anchorX, 0.0f, currentMaxScroll);

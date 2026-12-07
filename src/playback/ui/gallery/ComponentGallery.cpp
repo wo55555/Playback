@@ -95,24 +95,27 @@ void drawSurfaceAndButtonsCard(GalleryState& state) {
             core::ui::SurfaceRole role;
             char const*           label;
         };
-        static constexpr std::array<SwatchEntry, 6> kSwatches{{
-            {core::ui::SurfaceRole::Lowest, "Lowest"},
-            {core::ui::SurfaceRole::Low, "Low"},
-            {core::ui::SurfaceRole::Default, "Default"},
-            {core::ui::SurfaceRole::High, "High"},
-            {core::ui::SurfaceRole::Highest, "Highest"},
-            {core::ui::SurfaceRole::Glass, "Glass"},
-        }};
+        static constexpr std::array<SwatchEntry, 6> kSwatches{
+            {
+             {core::ui::SurfaceRole::Lowest, "Lowest"},
+             {core::ui::SurfaceRole::Low, "Low"},
+             {core::ui::SurfaceRole::Default, "Default"},
+             {core::ui::SurfaceRole::High, "High"},
+             {core::ui::SurfaceRole::Highest, "Highest"},
+             {core::ui::SurfaceRole::Glass, "Glass"},
+             }
+        };
 
         ImGui::PushStyleColor(ImGuiCol_Text, ui::toImVec4(theme.colors.onSurfaceVariant));
         ImGui::TextUnformatted("Surface Ladder");
         ImGui::PopStyleColor();
 
-        float const availW  = ImGui::GetContentRegionAvail().x;
-        float const swatchW = (availW - gap * static_cast<float>(kSwatches.size() - 1)) / static_cast<float>(kSwatches.size());
-        float const swatchH = 26.0f * u;
-        ImVec2 const origin = ImGui::GetCursorScreenPos();
-        ImDrawList*  dl     = ImGui::GetWindowDrawList();
+        float const availW = ImGui::GetContentRegionAvail().x;
+        float const swatchW =
+            (availW - gap * static_cast<float>(kSwatches.size() - 1)) / static_cast<float>(kSwatches.size());
+        float const  swatchH = 26.0f * u;
+        ImVec2 const origin  = ImGui::GetCursorScreenPos();
+        ImDrawList*  dl      = ImGui::GetWindowDrawList();
 
         for (size_t i = 0; i < kSwatches.size(); ++i) {
             float const           x = origin.x + static_cast<float>(i) * (swatchW + gap);
@@ -141,16 +144,18 @@ void drawSurfaceAndButtonsCard(GalleryState& state) {
             ui::ButtonVariant variant;
             bool              enabled;
         };
-        static constexpr std::array<VariantSample, 8> kVariants{{
-            {"##btn_primary", "Primary", ICON_PLAY, ui::ButtonVariant::Primary, true},
-            {"##btn_secondary", "Secondary", ICON_CAMERA, ui::ButtonVariant::Secondary, true},
-            {"##btn_tonal", "Tonal", ICON_EXPORT, ui::ButtonVariant::Tonal, true},
-            {"##btn_ghost", "Ghost", ICON_EYE, ui::ButtonVariant::Ghost, true},
-            {"##btn_glass", "Glass", ICON_FILTER, ui::ButtonVariant::Glass, true},
-            {"##btn_warning", "Warning", ICON_WARNING, ui::ButtonVariant::Warning, true},
-            {"##btn_danger", "Danger", ICON_TRASH, ui::ButtonVariant::Danger, true},
-            {"##btn_disabled", "Disabled", ICON_LOCK, ui::ButtonVariant::Secondary, false},
-        }};
+        static constexpr std::array<VariantSample, 8> kVariants{
+            {
+             {"##btn_primary", "Primary", ICON_PLAY, ui::ButtonVariant::Primary, true},
+             {"##btn_secondary", "Secondary", ICON_CAMERA, ui::ButtonVariant::Secondary, true},
+             {"##btn_tonal", "Tonal", ICON_EXPORT, ui::ButtonVariant::Tonal, true},
+             {"##btn_ghost", "Ghost", ICON_EYE, ui::ButtonVariant::Ghost, true},
+             {"##btn_glass", "Glass", ICON_FILTER, ui::ButtonVariant::Glass, true},
+             {"##btn_warning", "Warning", ICON_WARNING, ui::ButtonVariant::Warning, true},
+             {"##btn_danger", "Danger", ICON_TRASH, ui::ButtonVariant::Danger, true},
+             {"##btn_disabled", "Disabled", ICON_LOCK, ui::ButtonVariant::Secondary, false},
+             }
+        };
 
         for (size_t i = 0; i < kVariants.size(); ++i) {
             if (i > 0 && (i % 4) != 0) {
@@ -176,12 +181,14 @@ void drawSurfaceAndButtonsCard(GalleryState& state) {
             char const*          label;
             core::ui::ButtonSize size;
         };
-        static constexpr std::array<SizeSample, 4> kSizes{{
-            {"##sz_xs", "Xs", core::ui::ButtonSize::Xs},
-            {"##sz_sm", "Sm", core::ui::ButtonSize::Sm},
-            {"##sz_md", "Md", core::ui::ButtonSize::Md},
-            {"##sz_lg", "Lg", core::ui::ButtonSize::Lg},
-        }};
+        static constexpr std::array<SizeSample, 4> kSizes{
+            {
+             {"##sz_xs", "Xs", core::ui::ButtonSize::Xs},
+             {"##sz_sm", "Sm", core::ui::ButtonSize::Sm},
+             {"##sz_md", "Md", core::ui::ButtonSize::Md},
+             {"##sz_lg", "Lg", core::ui::ButtonSize::Lg},
+             }
+        };
         for (size_t i = 0; i < kSizes.size(); ++i) {
             if (i > 0) ImGui::SameLine(0.0f, gap);
             ui::ButtonProps bp{};
@@ -192,21 +199,59 @@ void drawSurfaceAndButtonsCard(GalleryState& state) {
         }
 
         ImGui::SameLine(0.0f, theme.dimens.spaceMd);
-        ui::iconButton("##ib_video", ICON_VIDEO, ui::ButtonProps{.variant = ui::ButtonVariant::Secondary, .size = core::ui::ButtonSize::Sm, .statusDot = core::ui::ColorRole::Primary, .tooltip = "Video Track"});
+        ui::iconButton(
+            "##ib_video",
+            ICON_VIDEO,
+            ui::ButtonProps{
+                .variant   = ui::ButtonVariant::Secondary,
+                .size      = core::ui::ButtonSize::Sm,
+                .statusDot = core::ui::ColorRole::Primary,
+                .tooltip   = "Video Track"
+            }
+        );
         ImGui::SameLine(0.0f, gap);
-        ui::iconButton("##ib_cam", ICON_CAMERA, ui::ButtonProps{.variant = ui::ButtonVariant::Secondary, .size = core::ui::ButtonSize::Sm, .statusDot = core::ui::ColorRole::Success, .tooltip = "Camera Active"});
+        ui::iconButton(
+            "##ib_cam",
+            ICON_CAMERA,
+            ui::ButtonProps{
+                .variant   = ui::ButtonVariant::Secondary,
+                .size      = core::ui::ButtonSize::Sm,
+                .statusDot = core::ui::ColorRole::Success,
+                .tooltip   = "Camera Active"
+            }
+        );
         ImGui::SameLine(0.0f, gap);
-        ui::iconButton("##ib_warn", ICON_WARNING, ui::ButtonProps{.variant = ui::ButtonVariant::Ghost, .size = core::ui::ButtonSize::Sm, .statusDot = core::ui::ColorRole::Warning, .tooltip = "Warning"});
+        ui::iconButton(
+            "##ib_warn",
+            ICON_WARNING,
+            ui::ButtonProps{
+                .variant   = ui::ButtonVariant::Ghost,
+                .size      = core::ui::ButtonSize::Sm,
+                .statusDot = core::ui::ColorRole::Warning,
+                .tooltip   = "Warning"
+            }
+        );
         ImGui::SameLine(0.0f, gap);
-        ui::iconButton("##ib_del", ICON_TRASH, ui::ButtonProps{.variant = ui::ButtonVariant::Ghost, .size = core::ui::ButtonSize::Sm, .statusDot = core::ui::ColorRole::Danger, .tooltip = "Delete"});
+        ui::iconButton(
+            "##ib_del",
+            ICON_TRASH,
+            ui::ButtonProps{
+                .variant   = ui::ButtonVariant::Ghost,
+                .size      = core::ui::ButtonSize::Sm,
+                .statusDot = core::ui::ColorRole::Danger,
+                .tooltip   = "Delete"
+            }
+        );
 
         // SegmentedControl
         ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceXs));
-        static constexpr std::array<ui::SegmentItem, 3> kSegments{{
-            {"Camera", ICON_CAMERA, nullptr, true},
-            {"Timeline", ICON_CLOCK, nullptr, true},
-            {"Export", ICON_EXPORT, nullptr, true},
-        }};
+        static constexpr std::array<ui::SegmentItem, 3> kSegments{
+            {
+             {"Camera", ICON_CAMERA, nullptr, true},
+             {"Timeline", ICON_CLOCK, nullptr, true},
+             {"Export", ICON_EXPORT, nullptr, true},
+             }
+        };
         ui::segmentedControl("##gallery_segments", kSegments, state.selectedSegment, core::ui::ButtonSize::Sm, true);
     }
     ui::endCard();
@@ -222,9 +267,17 @@ void drawSearchAndSelectionCard(GalleryState& state) {
     cardProps.surface = core::ui::SurfaceRole::Low;
 
     if (ui::beginCard("##card_search_selection", cardProps)) {
-        ui::searchBar("##gallery_search_populated", state.searchQuery, ui::SearchBarProps{.hint = "Search replays...", .clearable = true});
+        ui::searchBar(
+            "##gallery_search_populated",
+            state.searchQuery,
+            ui::SearchBarProps{.hint = "Search replays...", .clearable = true}
+        );
         ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceXs));
-        ui::searchBar("##gallery_search_empty", state.emptySearchQuery, ui::SearchBarProps{.hint = "Filter by world or tag...", .clearable = true});
+        ui::searchBar(
+            "##gallery_search_empty",
+            state.emptySearchQuery,
+            ui::SearchBarProps{.hint = "Filter by world or tag...", .clearable = true}
+        );
 
         ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceXs));
         ImGui::PushStyleColor(ImGuiCol_Text, ui::toImVec4(theme.colors.onSurfaceVariant));
@@ -237,12 +290,14 @@ void drawSearchAndSelectionCard(GalleryState& state) {
             core::ui::ColorRole dot;
             bool                enabled;
         };
-        static constexpr std::array<ChipSpec, 4> kChips{{
-            {"##chip_all", "All", core::ui::ColorRole::Primary, true},
-            {"##chip_overworld", "Overworld", core::ui::ColorRole::None, true},
-            {"##chip_nether", "Nether", core::ui::ColorRole::Warning, true},
-            {"##chip_archived", "Archived", core::ui::ColorRole::None, false},
-        }};
+        static constexpr std::array<ChipSpec, 4> kChips{
+            {
+             {"##chip_all", "All", core::ui::ColorRole::Primary, true},
+             {"##chip_overworld", "Overworld", core::ui::ColorRole::None, true},
+             {"##chip_nether", "Nether", core::ui::ColorRole::Warning, true},
+             {"##chip_archived", "Archived", core::ui::ColorRole::None, false},
+             }
+        };
         for (size_t i = 0; i < kChips.size(); ++i) {
             if (i > 0) ImGui::SameLine(0.0f, gap);
             ui::ChipProps cp{};
@@ -283,7 +338,7 @@ void drawListItemCard(GalleryState& state) {
     if (ui::beginCard("##card_list_items", cardProps)) {
         {
             ui::ListItemProps lp{};
-            lp.selected = (state.selectedListRow == 0);
+            lp.selected    = (state.selectedListRow == 0);
             auto const res = ui::listItem(
                 "##row_0",
                 lp,
@@ -298,8 +353,8 @@ void drawListItemCard(GalleryState& state) {
         }
         {
             ui::ListItemProps lp{};
-            lp.selected  = (state.selectedListRow == 1);
-            lp.accentBar = true;
+            lp.selected    = (state.selectedListRow == 1);
+            lp.accentBar   = true;
             auto const res = ui::listItem(
                 "##row_1",
                 lp,
@@ -320,10 +375,10 @@ void drawListItemCard(GalleryState& state) {
                 "##row_2",
                 lp,
                 ui::LabelContent{
-                    .leadingIcon = ICON_WORLD,
-                    .title       = "Survival Season 4",
-                    .subtitle    = "1.26.20 Overworld",
-                    .leadingTint = core::ui::ColorRole::Success,
+                          .leadingIcon = ICON_WORLD,
+                          .title       = "Survival Season 4",
+                          .subtitle    = "1.26.20 Overworld",
+                          .leadingTint = core::ui::ColorRole::Success,
                 },
                 [&](core::ui::RectF trailingRect) {
                     ImGui::SetCursorScreenPos(ImVec2(
@@ -333,7 +388,11 @@ void drawListItemCard(GalleryState& state) {
                     ui::iconButton(
                         "##row_2_more",
                         ICON_MORE,
-                        ui::ButtonProps{.variant = ui::ButtonVariant::Ghost, .size = core::ui::ButtonSize::Xs, .tooltip = "More"}
+                        ui::ButtonProps{
+                                  .variant = ui::ButtonVariant::Ghost,
+                                  .size    = core::ui::ButtonSize::Xs,
+                                  .tooltip = "More"
+                        }
                     );
                 }
             );
@@ -341,7 +400,11 @@ void drawListItemCard(GalleryState& state) {
         }
 
         ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceXs));
-        ui::listItem("##prop_res", ui::ListItemProps{}, ui::PropertyContent{.label = "Resolution", .value = "1920 x 1080"});
+        ui::listItem(
+            "##prop_res",
+            ui::ListItemProps{},
+            ui::PropertyContent{.label = "Resolution", .value = "1920 x 1080"}
+        );
         ui::listItem("##prop_fps", ui::ListItemProps{}, ui::PropertyContent{.label = "Frame Rate", .value = "60 fps"});
     }
     ui::endCard();
@@ -370,7 +433,11 @@ void drawCollapsibleCard(GalleryState& state) {
             ui::iconButton(
                 "##card_reset_btn",
                 ICON_RESET,
-                ui::ButtonProps{.variant = ui::ButtonVariant::Ghost, .size = core::ui::ButtonSize::Xs, .tooltip = "Reset"}
+                ui::ButtonProps{
+                    .variant = ui::ButtonVariant::Ghost,
+                    .size    = core::ui::ButtonSize::Xs,
+                    .tooltip = "Reset"
+                }
             );
         },
         [&]() {
@@ -380,7 +447,12 @@ void drawCollapsibleCard(GalleryState& state) {
             ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceXs));
             ui::button(
                 "##collapsible_export",
-                ui::ButtonProps{.label = "Export Preset", .icon = ICON_EXPORT, .variant = ui::ButtonVariant::Tonal, .size = core::ui::ButtonSize::Sm}
+                ui::ButtonProps{
+                    .label   = "Export Preset",
+                    .icon    = ICON_EXPORT,
+                    .variant = ui::ButtonVariant::Tonal,
+                    .size    = core::ui::ButtonSize::Sm
+                }
             );
         }
     );
@@ -404,16 +476,19 @@ void drawFloatingCapsule(GalleryState& state, ImVec2 vpPos, ImVec2 vpSize) {
             char const* icon;
             char const* tip;
         };
-        static constexpr std::array<CapItem, 4> kCapItems{{
-            {"##cap_play", ICON_PLAY, "Play"},
-            {"##cap_pause", ICON_PAUSE, "Pause"},
-            {"##cap_kf", ICON_ADD_KEYFRAME, "Add Keyframe"},
-            {"##cap_cfg", ICON_SETTINGS, "Settings"},
-        }};
+        static constexpr std::array<CapItem, 4> kCapItems{
+            {
+             {"##cap_play", ICON_PLAY, "Play"},
+             {"##cap_pause", ICON_PAUSE, "Pause"},
+             {"##cap_kf", ICON_ADD_KEYFRAME, "Add Keyframe"},
+             {"##cap_cfg", ICON_SETTINGS, "Settings"},
+             }
+        };
         for (size_t i = 0; i < kCapItems.size(); ++i) {
             if (i > 0) ImGui::SameLine(0.0f, gap);
             ui::ButtonProps bp{};
-            bp.variant          = (state.capsuleActionIndex == static_cast<int>(i)) ? ui::ButtonVariant::Primary : ui::ButtonVariant::Ghost;
+            bp.variant          = (state.capsuleActionIndex == static_cast<int>(i)) ? ui::ButtonVariant::Primary
+                                                                                    : ui::ButtonVariant::Ghost;
             bp.size             = core::ui::ButtonSize::Md;
             bp.shape            = core::ui::ShapeRole::Pill;
             bp.selected         = (state.capsuleActionIndex == static_cast<int>(i));
@@ -461,7 +536,12 @@ void drawComponentGallery(GalleryState& state) {
 
         if (twoColumns) {
             float const colW = (availW - colGap) * 0.5f;
-            if (ImGui::BeginChild("##gallery_col_left", ImVec2(colW, -footerReserve), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
+            if (ImGui::BeginChild(
+                    "##gallery_col_left",
+                    ImVec2(colW, -footerReserve),
+                    ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoBackground
+                )) {
                 drawSurfaceAndButtonsCard(state);
                 ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceSm));
                 drawListItemCard(state);
@@ -471,7 +551,12 @@ void drawComponentGallery(GalleryState& state) {
 
             ImGui::SameLine(0.0f, colGap);
 
-            if (ImGui::BeginChild("##gallery_col_right", ImVec2(colW, -footerReserve), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
+            if (ImGui::BeginChild(
+                    "##gallery_col_right",
+                    ImVec2(colW, -footerReserve),
+                    ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoBackground
+                )) {
                 drawSearchAndSelectionCard(state);
                 ImGui::Dummy(ImVec2(0.0f, theme.dimens.spaceSm));
                 drawCollapsibleCard(state);

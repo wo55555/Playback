@@ -51,12 +51,13 @@ public:
 private:
     using StringMap = std::unordered_map<std::string, std::string>;
 
-    [[nodiscard]] std::string const* findInLocaleLocked(std::string const& normalizedLocale, std::string_view key) const;
+    [[nodiscard]] std::string const*
+    findInLocaleLocked(std::string const& normalizedLocale, std::string_view key) const;
 
-    mutable std::shared_mutex                    mMutex;
-    std::unordered_map<std::string, StringMap>   mTables;
-    std::string                                  mActiveLocale{"en_us"};
-    std::string                                  mFallbackLocale{"en_us"};
+    mutable std::shared_mutex                  mMutex;
+    std::unordered_map<std::string, StringMap> mTables;
+    std::string                                mActiveLocale{"en_us"};
+    std::string                                mFallbackLocale{"en_us"};
 };
 
 inline LoadResult loadDirectory(std::filesystem::path const& dir, std::string_view defaultLocale = "en_US") {
@@ -88,7 +89,9 @@ struct TrKey {
 };
 
 [[nodiscard]] constexpr TrKey operator""_tr(char const* str, std::size_t len) noexcept {
-    return TrKey{std::string_view{str, len}};
+    return TrKey{
+        std::string_view{str, len}
+    };
 }
 
 } // namespace literals

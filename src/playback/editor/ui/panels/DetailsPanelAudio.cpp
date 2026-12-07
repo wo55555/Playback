@@ -53,8 +53,8 @@ void drawAudioVolumeControl(
     float const displayed = (dragging && dragId == targetId) ? dragValue : committed;
     float       volumePct = displayed * 100.0f;
 
-    std::string const sliderId    = std::string("##") + idPrefix + "-volume";
-    bool              volumeEnded = false;
+    std::string const sliderId      = std::string("##") + idPrefix + "-volume";
+    bool              volumeEnded   = false;
     bool const        volumeChanged = property::numericSliderRow(
         sliderId.c_str(),
         "playback.refactorEditor.audio.volume"_tr().c_str(),
@@ -296,21 +296,19 @@ bool DetailsPanel::drawAudioTrack(PanelContext const& ctx) {
                 property::ButtonVariant::Primary,
                 ICON_AUDIO
             )) {
-            utils::requestPickAudioFile(
-                [pending = mPendingAudioPick, trackId = track->id, playheadTick](
-                    std::optional<std::filesystem::path> picked
-                ) {
-                    if (!picked) return;
-                    std::lock_guard lock(pending->mutex);
-                    pending->result = PendingAudioPick::Result{
-                        PendingAudioPick::Kind::AddClip,
-                        trackId,
-                        {},
-                        playheadTick,
-                        std::move(*picked),
-                    };
-                }
-            );
+            utils::requestPickAudioFile([pending = mPendingAudioPick,
+                                         trackId = track->id,
+                                         playheadTick](std::optional<std::filesystem::path> picked) {
+                if (!picked) return;
+                std::lock_guard lock(pending->mutex);
+                pending->result = PendingAudioPick::Result{
+                    PendingAudioPick::Kind::AddClip,
+                    trackId,
+                    {},
+                    playheadTick,
+                    std::move(*picked),
+                };
+            });
         }
         property::endCard();
     }
@@ -448,9 +446,9 @@ bool DetailsPanel::drawAudioClip(PanelContext const& ctx) {
                 ImGui::SameLine(0.0f, gap);
                 if (ImGui::Button((browseLabel + "##audio-clip-browse").c_str(), {browseW, 0.0f})) {
                     utils::requestPickAudioFile(
-                        [pending = mPendingAudioPick, trackId = track->id, clipId = clip->id](
-                            std::optional<std::filesystem::path> picked
-                        ) {
+                        [pending = mPendingAudioPick,
+                         trackId = track->id,
+                         clipId  = clip->id](std::optional<std::filesystem::path> picked) {
                             if (!picked) return;
                             std::lock_guard lock(pending->mutex);
                             pending->result = PendingAudioPick::Result{

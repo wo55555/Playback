@@ -64,13 +64,7 @@ public:
     [[nodiscard]] uint64_t   touchEventCount() const noexcept;
     [[nodiscard]] uint64_t   keyEventCount() const noexcept;
 
-    void drainFrameToImGui(
-        ImGuiIO& io,
-        float    surfaceWidth,
-        float    surfaceHeight,
-        float    dpiScale,
-        uint64_t nowMs
-    );
+    void drainFrameToImGui(ImGuiIO& io, float surfaceWidth, float surfaceHeight, float dpiScale, uint64_t nowMs);
 
     void releaseAllForPause();
     void enqueueKey(int keyCode, uint32_t unicodeChar, bool down);

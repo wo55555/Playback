@@ -64,9 +64,7 @@ RecordingEngine::RecordingEngine(ports::IGameRuntime& runtime, std::filesystem::
   mAlive(std::make_shared<std::atomic<bool>>(true)),
   mReplaysDirOverride(std::move(replaysDirOverride)) {}
 
-RecordingEngine::~RecordingEngine() {
-    mAlive->store(false, std::memory_order_release);
-}
+RecordingEngine::~RecordingEngine() { mAlive->store(false, std::memory_order_release); }
 
 void RecordingEngine::setThumbnailCaptureCallback(ThumbnailPngCaptureFn fn) {
     std::lock_guard lock(mMutex);
@@ -257,8 +255,7 @@ bool RecordingEngine::stopAndSave(std::filesystem::path* outSavedPath, std::stri
         mSaving.store(false, std::memory_order_release);
     }
 
-    bool const wantCapture = mRuntime.capabilities().packetCapture
-                          && (mRuntime.isInWorld() || mRuntime.isInServer())
+    bool const wantCapture = mRuntime.capabilities().packetCapture && (mRuntime.isInWorld() || mRuntime.isInServer())
                           && !mSuppressPassiveCapture.load(std::memory_order_acquire);
     if (wantCapture != mPacketCaptureEnabled.load(std::memory_order_acquire)) {
         mRuntime.setPacketCaptureEnabled(wantCapture);
@@ -306,8 +303,7 @@ bool RecordingEngine::discard() {
         mRecordedPacketCount.store(0, std::memory_order_release);
     }
 
-    bool const wantCapture = mRuntime.capabilities().packetCapture
-                          && (mRuntime.isInWorld() || mRuntime.isInServer())
+    bool const wantCapture = mRuntime.capabilities().packetCapture && (mRuntime.isInWorld() || mRuntime.isInServer())
                           && !mSuppressPassiveCapture.load(std::memory_order_acquire);
     if (wantCapture != mPacketCaptureEnabled.load(std::memory_order_acquire)) {
         mRuntime.setPacketCaptureEnabled(wantCapture);

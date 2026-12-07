@@ -22,32 +22,32 @@ struct AndroidGameAnchors {
     double      resolveMs = 0.0;
 
     // Primary RTTI vtables (offset_to_top == 0, pointing to slot 0)
-    uintptr_t   vtableClientInstance     = 0;
-    uintptr_t   vtableMinecraftGame      = 0;
-    uintptr_t   vtableMinecraft          = 0;
-    uintptr_t   vtableLevel              = 0;
-    uintptr_t   vtableServerLevel        = 0;
-    uintptr_t   vtableMultiPlayerLevel   = 0;
+    uintptr_t   vtableClientInstance   = 0;
+    uintptr_t   vtableMinecraftGame    = 0;
+    uintptr_t   vtableMinecraft        = 0;
+    uintptr_t   vtableLevel            = 0;
+    uintptr_t   vtableServerLevel      = 0;
+    uintptr_t   vtableMultiPlayerLevel = 0;
     std::string clientLevelRttiClass;
-    uintptr_t   vtableDimension          = 0;
-    uintptr_t   vtableLocalPlayer        = 0;
-    uintptr_t   vtablePlayer             = 0;
-    uintptr_t   vtableActor              = 0;
-    uintptr_t   vtableSceneStack         = 0;
-    uintptr_t   vtableOptions            = 0;
+    uintptr_t   vtableDimension   = 0;
+    uintptr_t   vtableLocalPlayer = 0;
+    uintptr_t   vtablePlayer      = 0;
+    uintptr_t   vtableActor       = 0;
+    uintptr_t   vtableSceneStack  = 0;
+    uintptr_t   vtableOptions     = 0;
     std::string optionsRttiClass;
-    uintptr_t   vtableLevelRenderer      = 0;
-    uintptr_t   vtableLevelRendererPlayer = 0;
-    uintptr_t   vtableLevelRendererCamera = 0;
+    uintptr_t   vtableLevelRenderer        = 0;
+    uintptr_t   vtableLevelRendererPlayer  = 0;
+    uintptr_t   vtableLevelRendererCamera  = 0;
     uintptr_t   vtableLoopbackPacketSender = 0;
     uintptr_t   vtableReadOnlyBinaryStream = 0;
-    uintptr_t   vtableBinaryStream       = 0;
-    uintptr_t   vtableNetEventCallback   = 0;
+    uintptr_t   vtableBinaryStream         = 0;
+    uintptr_t   vtableNetEventCallback     = 0;
     uintptr_t   vtableClientNetworkHandler = 0;
     std::string clientNetworkHandlerRttiClass;
-    uintptr_t   vtableSoundSystemFMOD    = 0;
-    uintptr_t   vtablePacket             = 0;
-    uintptr_t   vtableGuiData            = 0;
+    uintptr_t   vtableSoundSystemFMOD = 0;
+    uintptr_t   vtablePacket          = 0;
+    uintptr_t   vtableGuiData         = 0;
 
     // Primary vtable slot counts
     int ciSlotCount          = 0;
@@ -134,11 +134,11 @@ struct AndroidGameAnchors {
     int32_t   timerTimeScaleOff      = -1;
     int32_t   timerTicksPerSecondOff = -1;
 
-    int       levelTickSlot           = -1;
-    uintptr_t levelTickVa             = 0;
-    int       serverLevelSubTickSlot  = -1;
-    uintptr_t serverLevelSubTickVa    = 0;
-    uintptr_t clientLevelTickVa       = 0;
+    int       levelTickSlot          = -1;
+    uintptr_t levelTickVa            = 0;
+    int       serverLevelSubTickSlot = -1;
+    uintptr_t serverLevelSubTickVa   = 0;
+    uintptr_t clientLevelTickVa      = 0;
 
     int       sceneStackGetTopScreenNameSlot = -1;
     uintptr_t sceneStackGetTopScreenNameVa   = 0;
@@ -273,16 +273,16 @@ struct AndroidGameAnchors {
     uintptr_t vtableHudScreenController   = 0;
     size_t    hscSlotCount                = 0;
 
-    int       scTickSlot                  = -1;
-    int       scHandleEventSlot           = -1;
-    int       scBind4Slot                 = -1;
-    uintptr_t scHandleEventVa             = 0;
-    uintptr_t scBind4Va                   = 0;
-    uintptr_t hscTickVa                   = 0;
-    uintptr_t uiPropertyBagSetBoolVa      = 0;
-    uintptr_t uiPropertyBagSetStringVa    = 0;
-    int       msmLeaveScreenSlot          = -1;
-    uintptr_t msmLeaveScreenVa            = 0;
+    int       scTickSlot               = -1;
+    int       scHandleEventSlot        = -1;
+    int       scBind4Slot              = -1;
+    uintptr_t scHandleEventVa          = 0;
+    uintptr_t scBind4Va                = 0;
+    uintptr_t hscTickVa                = 0;
+    uintptr_t uiPropertyBagSetBoolVa   = 0;
+    uintptr_t uiPropertyBagSetStringVa = 0;
+    int       msmLeaveScreenSlot       = -1;
+    uintptr_t msmLeaveScreenVa         = 0;
 
     // Diagnostics
     std::vector<std::string> errors;

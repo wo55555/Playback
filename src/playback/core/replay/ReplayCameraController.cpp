@@ -45,14 +45,7 @@ void ReplayCameraController::reset() noexcept {
     mAppliedThirdPerson.reset();
 }
 
-void ReplayCameraController::seedFreeCamera(
-    float x,
-    float y,
-    float z,
-    float yaw,
-    float pitch,
-    float fov
-) noexcept {
+void ReplayCameraController::seedFreeCamera(float x, float y, float z, float yaw, float pitch, float fov) noexcept {
     mFreePose.x      = std::isfinite(x) ? x : 0.0f;
     mFreePose.y      = std::isfinite(y) ? y : 72.0f;
     mFreePose.z      = std::isfinite(z) ? z : 0.0f;
@@ -108,11 +101,7 @@ ports::OrbitCameraSnapshot ReplayCameraController::thirdPersonOrbitSnapshot() co
     };
 }
 
-void ReplayCameraController::adjustThirdPersonOrbit(
-    float deltaYaw,
-    float deltaPitch,
-    float deltaDistance
-) noexcept {
+void ReplayCameraController::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) noexcept {
     float const dYaw   = std::isfinite(deltaYaw) ? deltaYaw : 0.0f;
     float const dPitch = std::isfinite(deltaPitch) ? deltaPitch : 0.0f;
     float const dDist  = std::isfinite(deltaDistance) ? deltaDistance : 0.0f;
@@ -160,14 +149,15 @@ void ReplayCameraController::adjustFreeCamera(
 }
 
 void ReplayCameraController::parkObserver(keyframe::CameraRenderState const& pose) noexcept {
-    mFreePose.x      = std::isfinite(pose.x) ? pose.x : mFreePose.x;
-    mFreePose.y      = std::isfinite(pose.y) ? pose.y : mFreePose.y;
-    mFreePose.z      = std::isfinite(pose.z) ? pose.z : mFreePose.z;
-    mFreePose.yaw    = std::isfinite(pose.yaw) ? pose.yaw : mFreePose.yaw;
-    mFreePose.pitch  = sanitizePitch(pose.pitch, mFreePose.pitch);
-    mFreePose.fov    = sanitizeFov(pose.fov, 70.0f);
-    mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, pose.roll, mFreePose.fov};
-    mHasAppliedPose  = true;
+    mFreePose.x     = std::isfinite(pose.x) ? pose.x : mFreePose.x;
+    mFreePose.y     = std::isfinite(pose.y) ? pose.y : mFreePose.y;
+    mFreePose.z     = std::isfinite(pose.z) ? pose.z : mFreePose.z;
+    mFreePose.yaw   = std::isfinite(pose.yaw) ? pose.yaw : mFreePose.yaw;
+    mFreePose.pitch = sanitizePitch(pose.pitch, mFreePose.pitch);
+    mFreePose.fov   = sanitizeFov(pose.fov, 70.0f);
+    mLastAppliedPose =
+        {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, pose.roll, mFreePose.fov};
+    mHasAppliedPose = true;
 }
 
 void ReplayCameraController::teleportToAnchor(keyframe::CameraRenderState const& anchor) noexcept {
@@ -179,8 +169,8 @@ void ReplayCameraController::teleportToAnchor(keyframe::CameraRenderState const&
     mFreePose.yaw            = placed.yaw;
     mFreePose.pitch          = sanitizePitch(placed.pitch);
     mFreePose.fov            = sanitizeFov(placed.fov, 70.0f);
-    mLastAppliedPose         = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
-    mHasAppliedPose          = true;
+    mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
+    mHasAppliedPose  = true;
 }
 
 ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
@@ -246,15 +236,13 @@ ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
 }
 
 ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
-    bool                                                   sessionActive,
-    bool                                                   liveSession,
-    std::optional<ReplaySampleTime> const&                 camSampleTime,
-    std::optional<keyframe::CameraRenderState> const&      followedAnchor,
-    std::function<std::optional<keyframe::CameraRenderState>(
-        ReplaySampleTime const&,
-        std::string const&
-    )> const&                                              sampleEntityFn,
-    ports::LivePose const&                                 livePose
+    bool                                              sessionActive,
+    bool                                              liveSession,
+    std::optional<ReplaySampleTime> const&            camSampleTime,
+    std::optional<keyframe::CameraRenderState> const& followedAnchor,
+    std::function<std::optional<keyframe::CameraRenderState>(ReplaySampleTime const&, std::string const&)> const&
+                           sampleEntityFn,
+    ports::LivePose const& livePose
 ) {
     (void)liveSession;
     FrameCameraOutput out{};
@@ -333,8 +321,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         }
     }
 
-    bool const nativeFreeControl =
-        mFullscreenNativeControl && !mFollowingRecordedPlayer && !previewTimelineDriven;
+    bool const nativeFreeControl = mFullscreenNativeControl && !mFollowingRecordedPlayer && !previewTimelineDriven;
 
     if (nativeFreeControl) {
         if (mWasApplyingOverride) {

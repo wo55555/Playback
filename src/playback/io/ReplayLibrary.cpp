@@ -62,7 +62,7 @@ ReplaySummary readReplaySummary(std::filesystem::directory_entry const& entry) {
     }
 
     std::string readError;
-    auto        metadata = ports::zipArchive().readEntry(summary.path, "metadata.json", MaxReplayMetadataBytes, &readError);
+    auto metadata = ports::zipArchive().readEntry(summary.path, "metadata.json", MaxReplayMetadataBytes, &readError);
     if (!metadata.has_value()) {
         if (!readError.empty()) {
             ports::logWarn("Unable to read metadata.json from {}: {}", core::util::pathToUtf8(summary.path), readError);
@@ -315,8 +315,8 @@ bool ReplayLibrary::importReplay(std::filesystem::path const& source, std::strin
     while (std::filesystem::exists(destination, ec)) {
         destination = directory
                     / core::util::utf8ToPath(
-                        core::util::pathToUtf8(source.stem()) + " (" + std::to_string(suffix++) + ")"
-                        + core::util::pathToUtf8(source.extension())
+                          core::util::pathToUtf8(source.stem()) + " (" + std::to_string(suffix++) + ")"
+                          + core::util::pathToUtf8(source.extension())
                     );
     }
     if (ec) {
@@ -347,9 +347,7 @@ bool ReplayLibrary::deleteReplay(ReplaySummary const& replay, std::string& error
     return true;
 }
 
-bool ReplayLibrary::showInFolder(ReplaySummary const& replay) {
-    return ports::platformHost().revealPath(replay.path);
-}
+bool ReplayLibrary::showInFolder(ReplaySummary const& replay) { return ports::platformHost().revealPath(replay.path); }
 
 bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view newName, std::string& error) {
     error.clear();
@@ -361,7 +359,8 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
     }
 
     std::string readError;
-    auto const  metadata = ports::zipArchive().readEntry(replay.path, "metadata.json", MaxReplayMetadataBytes, &readError);
+    auto const  metadata =
+        ports::zipArchive().readEntry(replay.path, "metadata.json", MaxReplayMetadataBytes, &readError);
     if (!metadata.has_value()) {
         if (!readError.empty()) {
             ports::logWarn("Unable to read metadata.json from {}: {}", core::util::pathToUtf8(replay.path), readError);

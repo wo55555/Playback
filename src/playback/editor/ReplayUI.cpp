@@ -59,13 +59,11 @@ bool hookReplayUI(bool enable) {
         editor::graphics::setReplayUIActive(true);
 
         ui::ReplayEditor::getInstance().initialize();
-        ui::ReplayEditor::getInstance().setBlockPicker(
-            [](state::editing::model::Vec3 const& origin,
-               state::editing::model::Vec3 const& direction,
-               float                              maxDistance) {
-                return replay::ReplaySession::getInstance().pickBlock(origin, direction, maxDistance);
-            }
-        );
+        ui::ReplayEditor::getInstance().setBlockPicker([](state::editing::model::Vec3 const& origin,
+                                                          state::editing::model::Vec3 const& direction,
+                                                          float                              maxDistance) {
+            return replay::ReplaySession::getInstance().pickBlock(origin, direction, maxDistance);
+        });
 
         // Install early because the renderer-init callback is not guaranteed during enable().
         if (!hookReplayUIRendererInit(true)) {

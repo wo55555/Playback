@@ -22,9 +22,7 @@ void setOptionalError(std::string* outError, std::string message) {
     }
 }
 
-[[nodiscard]] float sanitizeAngle(float value) noexcept {
-    return std::isfinite(value) ? value : 0.0f;
-}
+[[nodiscard]] float sanitizeAngle(float value) noexcept { return std::isfinite(value) ? value : 0.0f; }
 
 [[nodiscard]] float sanitizePitch(float value) noexcept {
     return std::clamp(std::isfinite(value) ? value : 0.0f, -89.9f, 89.9f);
@@ -90,8 +88,9 @@ bool ReplayPacketStreamer::isChunkPacketId(uint16_t packetId) noexcept {
     return packetId == FullChunkData || packetId == SubChunkPacket;
 }
 
-ReplayPacketStreamer::SpawnAndCameraSeed
-ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(std::optional<format::PlaybackSnapshotContext> const& pose) noexcept {
+ReplayPacketStreamer::SpawnAndCameraSeed ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(
+    std::optional<format::PlaybackSnapshotContext> const& pose
+) noexcept {
     if (!pose.has_value()) {
         return SpawnAndCameraSeed{};
     }
@@ -133,7 +132,7 @@ bool ReplayPacketStreamer::openArchive(std::filesystem::path const& filePath, st
     mAppliedTick = 0;
 
     auto const seed = computeSafeSpawnAndInitialCamera(mArchiveReader.initialContext());
-    mLatestPose = keyframe::CameraRenderState{
+    mLatestPose     = keyframe::CameraRenderState{
         seed.camX,
         seed.camY,
         seed.camZ,
@@ -231,11 +230,7 @@ bool ReplayPacketStreamer::primeInitialSnapshot(uint64_t currentSubChunkReqCount
     return true;
 }
 
-bool ReplayPacketStreamer::seekToTick(
-    int          targetTick,
-    uint64_t     currentSubChunkReqCount,
-    std::string* outError
-) {
+bool ReplayPacketStreamer::seekToTick(int targetTick, uint64_t currentSubChunkReqCount, std::string* outError) {
     if (!mArchiveReader.isOpen()) {
         setOptionalError(outError, "ReplayPacketStreamer: archive is not open");
         return false;
@@ -329,7 +324,7 @@ void ReplayPacketStreamer::tickSubChunkWaves(float dtSeconds, uint64_t currentSu
         if (currentSubChunkReqCount < mSubChunkLastReqCount) {
             mSubChunkLastReqCount = currentSubChunkReqCount;
         }
-        mSubChunkWaveCooldownSec = std::max(0.0f, mSubChunkWaveCooldownSec - dt);
+        mSubChunkWaveCooldownSec   = std::max(0.0f, mSubChunkWaveCooldownSec - dt);
         mFallbackSubChunkTimerSec += dt;
 
         bool const waveByRequest =
@@ -339,7 +334,7 @@ void ReplayPacketStreamer::tickSubChunkWaves(float dtSeconds, uint64_t currentSu
         if (mPendingInjectQueue.empty() && mPendingSubChunkQueue.empty()
             && mInjectInFlight->load(std::memory_order_acquire) == 0 && mSubChunkWaveCount < kMaxSubChunkWaves
             && (waveByRequest || waveByFallback)) {
-            mSubChunkLastReqCount    = currentSubChunkReqCount;
+            mSubChunkLastReqCount = currentSubChunkReqCount;
             ++mSubChunkWaveCount;
             mSubChunkWaveCooldownSec = 0.25f;
             for (auto const& payload : mSnapshotSubChunks) {
@@ -374,19 +369,23 @@ ReplayPacketStreamer::popNextInjectBatch(std::size_t maxNormal, std::size_t maxS
             if (item.isInitialSnapshot && mInitialSnapshotRemaining > 0) {
                 --mInitialSnapshotRemaining;
             }
-            batch.push_back(QueuedPacket{
-                .packetId = item.packetId,
-                .payload  = std::move(item.payload),
-            });
+            batch.push_back(
+                QueuedPacket{
+                    .packetId = item.packetId,
+                    .payload  = std::move(item.payload),
+                }
+            );
         }
     } else if (!mPendingSubChunkQueue.empty()) {
         std::size_t const count = std::min(maxSubChunk, mPendingSubChunkQueue.size());
         batch.reserve(count);
         for (std::size_t i = 0; i < count; ++i) {
-            batch.push_back(QueuedPacket{
-                .packetId = protocol::PacketIds::SubChunkPacket,
-                .payload  = std::move(mPendingSubChunkQueue.front()),
-            });
+            batch.push_back(
+                QueuedPacket{
+                    .packetId = protocol::PacketIds::SubChunkPacket,
+                    .payload  = std::move(mPendingSubChunkQueue.front()),
+                }
+            );
             mPendingSubChunkQueue.pop_front();
         }
     }
@@ -411,37 +410,35 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
     auto inFlight     = mInjectInFlight;
     inFlight->fetch_add(1, std::memory_order_acq_rel);
 
-    runtime.enqueueGameThread(
-        [this,
-         &runtime,
-         alive        = std::move(alive),
-         streamActive = std::move(streamActive),
-         inFlight     = std::move(inFlight),
-         batch        = std::move(batch)]() mutable {
-            struct InFlightGuard {
-                std::shared_ptr<std::atomic<int>> counter;
-                ~InFlightGuard() {
-                    if (counter) {
-                        counter->fetch_sub(1, std::memory_order_acq_rel);
-                    }
+    runtime.enqueueGameThread([this,
+                               &runtime,
+                               alive        = std::move(alive),
+                               streamActive = std::move(streamActive),
+                               inFlight     = std::move(inFlight),
+                               batch        = std::move(batch)]() mutable {
+        struct InFlightGuard {
+            std::shared_ptr<std::atomic<int>> counter;
+            ~InFlightGuard() {
+                if (counter) {
+                    counter->fetch_sub(1, std::memory_order_acq_rel);
                 }
-            } guard{std::move(inFlight)};
-
-            if (!alive->load(std::memory_order_acquire)) {
-                return;
             }
-            for (auto const& pkt : batch) {
-                if (!streamActive->load(std::memory_order_acquire)) {
-                    break;
-                }
-                if (runtime.injectPacketOnGameThread(pkt.packetId, pkt.payload)) {
-                    mInjectedOkCount.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    mInjectedFailCount.fetch_add(1, std::memory_order_relaxed);
-                }
+        } guard{std::move(inFlight)};
+
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        for (auto const& pkt : batch) {
+            if (!streamActive->load(std::memory_order_acquire)) {
+                break;
+            }
+            if (runtime.injectPacketOnGameThread(pkt.packetId, pkt.payload)) {
+                mInjectedOkCount.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                mInjectedFailCount.fetch_add(1, std::memory_order_relaxed);
             }
         }
-    );
+    });
 }
 
 std::size_t ReplayPacketStreamer::pendingNormalCount() const noexcept { return mPendingInjectQueue.size(); }
@@ -495,7 +492,7 @@ std::optional<int64_t> ReplayPacketStreamer::resolveSubjectRawId(std::string_vie
     if (auto const parsed = parseEntityChoice(choice)) {
         return *parsed;
     }
-    int64_t    actorId = 0;
+    int64_t actorId      = 0;
     auto const [ptr, ec] = std::from_chars(choice.data(), choice.data() + choice.size(), actorId);
     if (ec == std::errc{} && ptr == choice.data() + choice.size()) {
         return actorId;
@@ -510,12 +507,14 @@ std::vector<ports::ReplayPlayerInfo> ReplayPacketStreamer::replayPlayers() const
     }
 
     if (mHasLatestPose) {
-        out.push_back(ports::ReplayPlayerInfo{
-            .uuid     = {},
-            .name     = "Recorder",
-            .recorder = true,
-            .present  = true,
-        });
+        out.push_back(
+            ports::ReplayPlayerInfo{
+                .uuid     = {},
+                .name     = "Recorder",
+                .recorder = true,
+                .present  = true,
+            }
+        );
     }
 
     std::vector<ports::ReplayPlayerInfo> others;
@@ -523,12 +522,14 @@ std::vector<ports::ReplayPlayerInfo> ReplayPacketStreamer::replayPlayers() const
         if (!tracked.isPlayer) {
             continue;
         }
-        others.push_back(ports::ReplayPlayerInfo{
-            .uuid     = makeEntityChoice(actorId),
-            .name     = "Player #" + std::to_string(actorId),
-            .recorder = false,
-            .present  = true,
-        });
+        others.push_back(
+            ports::ReplayPlayerInfo{
+                .uuid     = makeEntityChoice(actorId),
+                .name     = "Player #" + std::to_string(actorId),
+                .recorder = false,
+                .present  = true,
+            }
+        );
     }
     std::sort(others.begin(), others.end(), [](ports::ReplayPlayerInfo const& a, ports::ReplayPlayerInfo const& b) {
         return a.name < b.name;
@@ -537,8 +538,7 @@ std::vector<ports::ReplayPlayerInfo> ReplayPacketStreamer::replayPlayers() const
     return out;
 }
 
-std::vector<ports::ReplayEntityInfo>
-ReplayPacketStreamer::replayEntities(float camX, float camY, float camZ) const {
+std::vector<ports::ReplayEntityInfo> ReplayPacketStreamer::replayEntities(float camX, float camY, float camZ) const {
     std::vector<ports::ReplayEntityInfo> out;
     if (!mArchiveReader.isOpen()) {
         return out;
@@ -546,36 +546,40 @@ ReplayPacketStreamer::replayEntities(float camX, float camY, float camZ) const {
 
     if (mHasLatestPose) {
         float const recY = mLatestPose.y - 1.62f;
-        out.push_back(ports::ReplayEntityInfo{
-            .choice   = {},
-            .label    = "Recorder",
-            .filter   = 0,
-            .x        = mLatestPose.x,
-            .y        = recY,
-            .z        = mLatestPose.z,
-            .height   = 1.8f,
-            .distance = computeDistance(mLatestPose.x, recY, mLatestPose.z, camX, camY, camZ),
-            .recorder = true,
-            .player   = true,
-            .mob      = false,
-        });
+        out.push_back(
+            ports::ReplayEntityInfo{
+                .choice   = {},
+                .label    = "Recorder",
+                .filter   = 0,
+                .x        = mLatestPose.x,
+                .y        = recY,
+                .z        = mLatestPose.z,
+                .height   = 1.8f,
+                .distance = computeDistance(mLatestPose.x, recY, mLatestPose.z, camX, camY, camZ),
+                .recorder = true,
+                .player   = true,
+                .mob      = false,
+            }
+        );
     }
 
     out.reserve(out.size() + mEntityPoses.size());
     for (auto const& [actorId, tracked] : mEntityPoses) {
-        out.push_back(ports::ReplayEntityInfo{
-            .choice   = makeEntityChoice(actorId),
-            .label    = (tracked.isPlayer ? "Player #" : "Entity #") + std::to_string(actorId),
-            .filter   = 0,
-            .x        = tracked.x,
-            .y        = tracked.y,
-            .z        = tracked.z,
-            .height   = tracked.isPlayer ? 1.8f : 1.5f,
-            .distance = computeDistance(tracked.x, tracked.y, tracked.z, camX, camY, camZ),
-            .recorder = false,
-            .player   = tracked.isPlayer,
-            .mob      = !tracked.isPlayer,
-        });
+        out.push_back(
+            ports::ReplayEntityInfo{
+                .choice   = makeEntityChoice(actorId),
+                .label    = (tracked.isPlayer ? "Player #" : "Entity #") + std::to_string(actorId),
+                .filter   = 0,
+                .x        = tracked.x,
+                .y        = tracked.y,
+                .z        = tracked.z,
+                .height   = tracked.isPlayer ? 1.8f : 1.5f,
+                .distance = computeDistance(tracked.x, tracked.y, tracked.z, camX, camY, camZ),
+                .recorder = false,
+                .player   = tracked.isPlayer,
+                .mob      = !tracked.isPlayer,
+            }
+        );
     }
 
     std::sort(out.begin(), out.end(), [](ports::ReplayEntityInfo const& a, ports::ReplayEntityInfo const& b) {
@@ -640,19 +644,18 @@ void ReplayPacketStreamer::applyTickPose(format::ReplayTickBatch const& batch) {
             TrackedEntityPose{
                 .anchorPose =
                     keyframe::CameraRenderState{
-                        move.x,
-                        move.y + eyeHeight,
-                        move.z,
-                        sanitizeAngle(move.yaw),
-                        sanitizePitch(move.pitch),
-                        0.0f,
-                        70.0f,
-                    },
+                                                move.x,
+                                                move.y + eyeHeight,
+                                                move.z,
+                                                sanitizeAngle(move.yaw),
+                                                sanitizePitch(move.pitch),
+                                                0.0f, 70.0f,
+                                                },
                 .x        = move.x,
                 .y        = move.y,
                 .z        = move.z,
                 .isPlayer = move.isPlayer,
-            }
+        }
         );
     }
 }
@@ -670,11 +673,13 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
             mSnapshotSubChunks.push_back(evt.payload);
             return;
         }
-        mPendingInjectQueue.push_back(InternalQueuedPacket{
-            .packetId          = evt.packetId,
-            .payload           = evt.payload,
-            .isInitialSnapshot = isInitialSnapshot,
-        });
+        mPendingInjectQueue.push_back(
+            InternalQueuedPacket{
+                .packetId          = evt.packetId,
+                .payload           = evt.payload,
+                .isInitialSnapshot = isInitialSnapshot,
+            }
+        );
         if (isInitialSnapshot) {
             ++mInitialSnapshotRemaining;
         }

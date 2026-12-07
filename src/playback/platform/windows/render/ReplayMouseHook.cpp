@@ -424,9 +424,9 @@ LRESULT CALLBACK cursorWndProc(HWND window, UINT message, WPARAM wParam, LPARAM 
                 if (GetPointerInfo(pointerId, &info)) {
                     POINT pt = info.ptPixelLocation;
                     if (ScreenToClient(window, &pt)) {
-                        float const x  = static_cast<float>(pt.x) * gInputScaleX.load(std::memory_order_relaxed);
-                        float const y  = static_cast<float>(pt.y) * gInputScaleY.load(std::memory_order_relaxed);
-                        auto const  id = static_cast<int32_t>(pointerId);
+                        float const      x  = static_cast<float>(pt.x) * gInputScaleX.load(std::memory_order_relaxed);
+                        float const      y  = static_cast<float>(pt.y) * gInputScaleY.load(std::memory_order_relaxed);
+                        auto const       id = static_cast<int32_t>(pointerId);
                         std::scoped_lock lock(gGestureMutex);
                         if (message == WM_POINTERDOWN) {
                             gGestureRecognizer.onTouchDown(id, x, y, nowMs);
@@ -515,11 +515,7 @@ void setMouseOwner(MouseOwner owner) {
     input::setGameInputCaptured(owner == MouseOwner::GameCaptured);
     gMouseOwner.store(owner, std::memory_order_release);
     if (previous != owner) {
-        ports::logDebug(
-            "Replay mouse owner changed ({} -> {})",
-            mouseOwnerName(previous),
-            mouseOwnerName(owner)
-        );
+        ports::logDebug("Replay mouse owner changed ({} -> {})", mouseOwnerName(previous), mouseOwnerName(owner));
     }
 }
 
@@ -718,7 +714,7 @@ bool hookReplayMouse(bool enable) {
 
         gInstalled.store(false, std::memory_order_release);
         if (!grabHookInstalled) grabHookInstalled = ReplayMouseGrabHook::hook() == 0;
-        auto& eventBus      = ll::event::EventBus::getInstance();
+        auto& eventBus = ll::event::EventBus::getInstance();
         gMouseInputListener =
             eventBus.emplaceListener<ll::event::MouseInputEvent>(&handleMouseInput, ll::event::EventPriority::Highest);
         gKeyInputListener =
@@ -821,15 +817,15 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
     }
     ui::setCurrentGestureOutput(gesture);
 
-    auto const  inputCaps = core::ui::globalInputModeTracker().capabilities();
-    float const uiScale   = ui::calculateReplayUIScale(ui::currentUiScaleTier(), displayHeight);
+    auto const               inputCaps = core::ui::globalInputModeTracker().capabilities();
+    float const              uiScale   = ui::calculateReplayUIScale(ui::currentUiScaleTier(), displayHeight);
     core::ui::DisplayMetrics dm{};
     dm.framebufferWidth  = displayWidth;
     dm.framebufferHeight = displayHeight;
     dm.dpiScale          = dpiScale;
     dm.userScale         = uiScale;
     dm.setInputCapabilities(inputCaps);
-    dm.preference = ui::currentLayoutPreference();
+    dm.preference        = ui::currentLayoutPreference();
     auto const uiMetrics = core::ui::buildUiMetrics(dm, uiScale);
     ui::setCurrentDisplayMetrics(dm);
     ui::setCurrentUiMetrics(uiMetrics);
@@ -855,11 +851,7 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
                 float const oldX   = gInputScaleX.exchange(scaleX, std::memory_order_relaxed);
                 float const oldY   = gInputScaleY.exchange(scaleY, std::memory_order_relaxed);
                 if (std::abs(oldX - scaleX) > 0.001f || std::abs(oldY - scaleY) > 0.001f) {
-                    ports::logDebug(
-                        "Replay mouse input scale changed (scale={}x{})",
-                        scaleX,
-                        scaleY
-                    );
+                    ports::logDebug("Replay mouse input scale changed (scale={}x{})", scaleX, scaleY);
                 }
             }
         }

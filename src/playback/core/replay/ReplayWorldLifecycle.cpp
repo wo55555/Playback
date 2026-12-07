@@ -98,10 +98,9 @@ ReplayWorldLifecycle::beginReplayWorld(ports::IGameRuntime& runtime, ReplayWorld
             };
         }
 
-        std::string const             launchLevelName =
-            spec.levelName.empty() ? std::string("Playback Replay") : spec.levelName;
-        bool                          pendingLeaveExistingWorld = false;
-        bool                          pendingLaunchWorld        = false;
+        std::string const launchLevelName = spec.levelName.empty() ? std::string("Playback Replay") : spec.levelName;
+        bool              pendingLeaveExistingWorld = false;
+        bool              pendingLaunchWorld        = false;
         std::shared_ptr<LaunchResult> launchResult;
         std::vector<std::string>      immediateDeletes;
 
@@ -482,8 +481,8 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
         }
 
         case ReplayWorldPhase::DeletingWorld: {
-            mWorldPhaseElapsedSec += dt;
-            bool const readyToDelete = (!inWorld && !inServer && leaveDone);
+            mWorldPhaseElapsedSec    += dt;
+            bool const readyToDelete  = (!inWorld && !inServer && leaveDone);
             if (readyToDelete) {
                 if (!mDeleteAsyncDispatched && !mPendingDeleteWorldId.empty() && !worldsRoot.empty()) {
                     shouldCallDeleteAsync  = true;
@@ -583,13 +582,9 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
     return outcome;
 }
 
-ReplayWorldPhase ReplayWorldLifecycle::phase() const noexcept {
-    return mPhase.load(std::memory_order_acquire);
-}
+ReplayWorldPhase ReplayWorldLifecycle::phase() const noexcept { return mPhase.load(std::memory_order_acquire); }
 
-bool ReplayWorldLifecycle::hasJoinedReplayWorld() const noexcept {
-    return phase() == ReplayWorldPhase::InReplayWorld;
-}
+bool ReplayWorldLifecycle::hasJoinedReplayWorld() const noexcept { return phase() == ReplayWorldPhase::InReplayWorld; }
 
 bool ReplayWorldLifecycle::hasLaunchedReplayWorld() const noexcept {
     return mHasLaunchedReplayWorld.load(std::memory_order_acquire);
@@ -597,10 +592,8 @@ bool ReplayWorldLifecycle::hasLaunchedReplayWorld() const noexcept {
 
 bool ReplayWorldLifecycle::isTransitioning() const noexcept {
     ReplayWorldPhase const currentPhase = mPhase.load(std::memory_order_acquire);
-    return currentPhase == ReplayWorldPhase::LeavingExistingWorld
-        || currentPhase == ReplayWorldPhase::LaunchingWorld
-        || currentPhase == ReplayWorldPhase::LeavingReplayWorld
-        || currentPhase == ReplayWorldPhase::DeletingWorld;
+    return currentPhase == ReplayWorldPhase::LeavingExistingWorld || currentPhase == ReplayWorldPhase::LaunchingWorld
+        || currentPhase == ReplayWorldPhase::LeavingReplayWorld || currentPhase == ReplayWorldPhase::DeletingWorld;
 }
 
 std::string ReplayWorldLifecycle::statusBanner() const {

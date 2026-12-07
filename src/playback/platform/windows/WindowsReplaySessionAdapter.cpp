@@ -77,9 +77,7 @@ int WindowsReplaySessionAdapter::getAppliedReplayTick() const {
     return replay::ReplaySession::getInstance().getAppliedReplayTick();
 }
 
-int WindowsReplaySessionAdapter::getTotalTicks() const {
-    return replay::ReplaySession::getInstance().getTotalTicks();
-}
+int WindowsReplaySessionAdapter::getTotalTicks() const { return replay::ReplaySession::getInstance().getTotalTicks(); }
 
 float WindowsReplaySessionAdapter::previewPartialTick() const noexcept {
     return replay::ReplaySession::getInstance().previewPartialTick();
@@ -217,7 +215,7 @@ void WindowsReplaySessionAdapter::requestTeleportToRecordedPlayer() {
 }
 
 std::vector<ports::ReplayPlayerInfo> WindowsReplaySessionAdapter::replayPlayers() const {
-    auto                          source = replay::ReplaySession::getInstance().replayPlayers();
+    auto                                 source = replay::ReplaySession::getInstance().replayPlayers();
     std::vector<ports::ReplayPlayerInfo> result;
     result.reserve(source.size());
     for (auto& entry : source) {
@@ -232,7 +230,7 @@ std::vector<ports::ReplayPlayerInfo> WindowsReplaySessionAdapter::replayPlayers(
 }
 
 std::vector<ports::ReplayEntityInfo> WindowsReplaySessionAdapter::replayEntities() const {
-    auto                          source = replay::ReplaySession::getInstance().replayEntities();
+    auto                                 source = replay::ReplaySession::getInstance().replayEntities();
     std::vector<ports::ReplayEntityInfo> result;
     result.reserve(source.size());
     for (auto& entry : source) {
@@ -273,20 +271,14 @@ void WindowsReplaySessionAdapter::applyEntityVisibility(
     state::editing::model::SceneVisibility const& visibility,
     uint64_t                                      subjectGeneration
 ) {
-    mEntityVisibility.apply(
-        replay::ReplaySession::getInstance(),
-        visibility,
-        static_cast<size_t>(subjectGeneration)
-    );
+    mEntityVisibility.apply(replay::ReplaySession::getInstance(), visibility, static_cast<size_t>(subjectGeneration));
 }
 
 void WindowsReplaySessionAdapter::clearEntityVisibility() { mEntityVisibility.clear(); }
 
 void WindowsReplaySessionAdapter::invalidateEntityVisibility() noexcept { mEntityVisibility.invalidate(); }
 
-bool WindowsReplaySessionAdapter::isExportAvailable() const {
-    return mExportDriver && mExportDriver->isAvailable();
-}
+bool WindowsReplaySessionAdapter::isExportAvailable() const { return mExportDriver && mExportDriver->isAvailable(); }
 
 bool WindowsReplaySessionAdapter::isExportFormatAvailable(exporting::ExportFormat format) const {
     return exporting::ExportCoordinator::isFormatAvailable(format);

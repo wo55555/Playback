@@ -15,8 +15,8 @@ namespace playback::i18n {
 namespace {
 
 void flattenJsonObject(
-    nlohmann::json const&                        node,
-    std::string const&                           prefix,
+    nlohmann::json const&                         node,
+    std::string const&                            prefix,
     std::unordered_map<std::string, std::string>& out
 ) {
     if (!node.is_object()) {
@@ -139,7 +139,7 @@ LoadResult Catalog::loadDirectory(std::filesystem::path const& dir, std::string_
 
     {
         std::unique_lock lock(mMutex);
-        mTables = std::move(loaded);
+        mTables                             = std::move(loaded);
         std::string const normalizedDefault = normalizeLocale(defaultLocale);
         if (!normalizedDefault.empty()) {
             mActiveLocale = normalizedDefault;

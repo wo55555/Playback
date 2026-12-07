@@ -357,7 +357,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             );
             break;
         }
-        auto& session = mSession;
+        auto&                                        session     = mSession;
         int const                                    clampedTick = std::clamp(action.tick, 0, mProject.totalTicks);
         state::editing::model::CameraEntity const*   targetCam   = nullptr;
         state::editing::model::CameraKeyframe const* existingKey = nullptr;
@@ -699,11 +699,10 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                         && settings.thirdPersonOffset.y == existing.thirdPersonOffset.y
                         && settings.thirdPersonOffset.z == existing.thirdPersonOffset.z;
                     if (action.value || onlyFollowRotationToggled) {
-                        auto const sampleTime = mSession.getEntityRenderSampleTime().value_or(
-                            mSession.getCameraRenderSampleTime().value_or(
+                        auto const sampleTime =
+                            mSession.getEntityRenderSampleTime().value_or(mSession.getCameraRenderSampleTime().value_or(
                                 core::replay::ReplaySampleTime{std::max(0, action.tick), 1}
-                            )
-                        );
+                            ));
                         if (auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, existing.subject)) {
                             auto const converted = keyframe::convertThirdPersonFollowRotation(
                                 *subjectEye,
@@ -802,11 +801,10 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                     mProject
                 );
             } else if (freeCam) {
-                auto const sampleTime = mSession.getEntityRenderSampleTime().value_or(
-                    mSession.getCameraRenderSampleTime().value_or(
+                auto const sampleTime =
+                    mSession.getEntityRenderSampleTime().value_or(mSession.getCameraRenderSampleTime().value_or(
                         core::replay::ReplaySampleTime{std::max(0, action.tick), 1}
-                    )
-                );
+                    ));
                 if (auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, updated.subject)) {
                     auto const params = keyframe::captureCustomThirdPersonFromFreeCamera(
                         freeCam->toRenderState(),
@@ -1206,9 +1204,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         mPreviewCameraId.reset();
         auto const& pose       = key->second;
         auto const  sampleTime = mSession.getEntityRenderSampleTime().value_or(
-            mSession.getCameraRenderSampleTime().value_or(
-                core::replay::ReplaySampleTime{std::max(0, action.tick), 1}
-            )
+            mSession.getCameraRenderSampleTime().value_or(core::replay::ReplaySampleTime{std::max(0, action.tick), 1})
         );
         if (pose.mode == state::editing::model::CameraKeyframeMode::ThirdPerson && pose.thirdPersonCustom) {
             if (auto const subjectEye = mSession.sampleEntityAnchor(sampleTime, pose.subject)) {
@@ -1366,8 +1362,7 @@ void EditorController::publishState(bool hudVisible) {
             static_cast<uint32_t>(mProject.skyColor)
         );
     }
-    if (sessionActive && mSession.hasJoinedReplayWorld()
-        && !exporting::isExportActive(currentExportStatus.state)) {
+    if (sessionActive && mSession.hasJoinedReplayWorld() && !exporting::isExportActive(currentExportStatus.state)) {
         auto const   entitySampleTime = mSession.getEntityRenderSampleTime();
         double const sampleTick =
             entitySampleTime ? static_cast<double>(entitySampleTime->value()) : static_cast<double>(state.currentTick);

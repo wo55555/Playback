@@ -31,14 +31,14 @@ struct LegacyReplaySample {
 };
 
 struct LegacyReplayData {
-    std::string                            displayName;
-    std::string                            gameVersion;
-    int                                    protocolVersion{0};
-    int                                    totalTicks{0};
-    std::vector<LegacyReplaySample>        samples;
-    std::vector<ports::ReplayPlayerInfo>   players;
-    std::vector<ports::ReplayEntityInfo>   entities;
-    format::ReplayCompatibilityReport      compatibility;
+    std::string                          displayName;
+    std::string                          gameVersion;
+    int                                  protocolVersion{0};
+    int                                  totalTicks{0};
+    std::vector<LegacyReplaySample>      samples;
+    std::vector<ports::ReplayPlayerInfo> players;
+    std::vector<ports::ReplayEntityInfo> entities;
+    format::ReplayCompatibilityReport    compatibility;
 };
 
 using LegacyReplayLoaderFn = std::function<bool(
@@ -116,11 +116,11 @@ public:
     [[nodiscard]] ports::OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const override;
     [[nodiscard]] std::string                              userReplaySubjectChoice() const override;
     void                                                   setReplaySubjectChoice(std::string choice) override;
-    [[nodiscard]] std::optional<int64_t>                   resolveReplaySubjectRawId(std::string const& choice) const override;
-    [[nodiscard]] bool                                     isFollowingRecordedPlayer() const noexcept override;
-    void                                                   setFollowRecordedPlayer(bool follow) override;
-    [[nodiscard]] bool                                     isFollowThirdPerson() const noexcept override;
-    void                                                   setFollowThirdPerson(bool thirdPerson) override;
+    [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawId(std::string const& choice) const override;
+    [[nodiscard]] bool                   isFollowingRecordedPlayer() const noexcept override;
+    void                                 setFollowRecordedPlayer(bool follow) override;
+    [[nodiscard]] bool                   isFollowThirdPerson() const noexcept override;
+    void                                 setFollowThirdPerson(bool thirdPerson) override;
     void adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) override;
     void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) override;
     void resetThirdPersonOrbit() override;
@@ -146,17 +146,17 @@ private:
     ReplayWorldLifecycle   mLifecycle;
     ReplayPacketStreamer   mStreamer;
 
-    std::filesystem::path                    mReplayFilePath;
-    LegacyReplayLoaderFn                     mLegacyLoader;
-    SaveLayoutPreferencesFn                  mSaveLayoutFn;
-    int32_t                                  mWorldPlatformId{2};
-    bool                                     mLiveSession{false};
-    bool                                     mFullscreenNativeControl{false};
-    bool                                     mHasLegacyData{false};
-    LegacyReplayData                         mLegacyData;
+    std::filesystem::path                   mReplayFilePath;
+    LegacyReplayLoaderFn                    mLegacyLoader;
+    SaveLayoutPreferencesFn                 mSaveLayoutFn;
+    int32_t                                 mWorldPlatformId{2};
+    bool                                    mLiveSession{false};
+    bool                                    mFullscreenNativeControl{false};
+    bool                                    mHasLegacyData{false};
+    LegacyReplayData                        mLegacyData;
     std::vector<ports::WorldEntitySnapshot> mCachedLiveEntities;
-    std::string                              mRecordedGameVersion;
-    format::ReplayCompatibilityReport        mCompatibilityReport{};
+    std::string                             mRecordedGameVersion;
+    format::ReplayCompatibilityReport       mCompatibilityReport{};
 
     std::atomic<bool>  mActive{false};
     std::atomic<bool>  mLiveSessionAtomic{false};

@@ -17,7 +17,7 @@ public:
 
     void reset(ports::InputMode initialMode);
 
-    void                                            setSimulatedInputMode(std::optional<ports::InputMode> simulated);
+    void                                          setSimulatedInputMode(std::optional<ports::InputMode> simulated);
     [[nodiscard]] std::optional<ports::InputMode> simulatedInputMode() const;
 
     void onTouchEvent(uint64_t nowMs);

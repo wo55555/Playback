@@ -134,28 +134,28 @@ public:
         playback::ports::setPlatformHost(mPrevHost);
     }
 
-    [[nodiscard]] std::filesystem::path modDir() const override { return mRoot; }
-    [[nodiscard]] std::filesystem::path dataDir() const override { return mRoot / "data"; }
-    [[nodiscard]] std::filesystem::path configDir() const override { return mRoot / "config"; }
+    [[nodiscard]] std::filesystem::path            modDir() const override { return mRoot; }
+    [[nodiscard]] std::filesystem::path            dataDir() const override { return mRoot / "data"; }
+    [[nodiscard]] std::filesystem::path            configDir() const override { return mRoot / "config"; }
     [[nodiscard]] playback::configuration::Config& config() override { return mConfig; }
     void                                           log(playback::ports::LogLevel, std::string_view) const override {}
     [[nodiscard]] playback::ports::PlatformTraits  traits() const noexcept override { return {}; }
-    bool patchVtableSlot(void**, void*, void**) override { return false; }
+    bool                                           patchVtableSlot(void**, void*, void**) override { return false; }
     void requestFilePick(playback::ports::FilePickRequest, playback::ports::FilePickCallback cb) override {
         if (cb) cb(std::nullopt);
     }
-    bool                                         revealPath(std::filesystem::path const&) override { return false; }
-    [[nodiscard]] playback::ports::UiFontPaths   uiFontPaths() const override { return {}; }
-    bool                                         requestDeferredWindowClose(void*) override { return false; }
-    [[nodiscard]] std::string                    currentGameVersion() const override { return "1.26.66.1"; }
-    [[nodiscard]] int                            currentProtocolVersion() const override { return 944; }
+    bool                                       revealPath(std::filesystem::path const&) override { return false; }
+    [[nodiscard]] playback::ports::UiFontPaths uiFontPaths() const override { return {}; }
+    bool                                       requestDeferredWindowClose(void*) override { return false; }
+    [[nodiscard]] std::string                  currentGameVersion() const override { return "1.26.66.1"; }
+    [[nodiscard]] int                          currentProtocolVersion() const override { return 944; }
 
 private:
     std::filesystem::path                     mRoot;
     playback::ports::IPlatformHost*           mPrevHost{nullptr};
     bool                                      mHadZip{false};
     playback::ports::IZipArchive*             mPrevZip{nullptr};
-    playback::configuration::Config          mConfig;
+    playback::configuration::Config           mConfig;
     playback::platform::common::LibzipArchive mZip;
 };
 
@@ -223,7 +223,7 @@ void testReplayWorldSpec() {
     UNIFIED_CHECK(storageVer == 10u);
     UNIFIED_CHECK(payloadLen + 8u == bytes.size());
 
-    auto const tempRoot = std::filesystem::temp_directory_path() / "pb_u5_world_spec_test";
+    auto const      tempRoot = std::filesystem::temp_directory_path() / "pb_u5_world_spec_test";
     std::error_code ec;
     std::filesystem::remove_all(tempRoot, ec);
     std::string err;
@@ -259,7 +259,7 @@ void testPassiveWorldCacheAndRecordingEngine() {
     cache.observePacket(protocol::PacketIds::ResourcePacksInfo, "rp_info_v2");
     UNIFIED_CHECK(cache.configCount() == 1);
 
-    auto const tempRoot = std::filesystem::temp_directory_path() / "pb_u5_recording_engine_test";
+    auto const      tempRoot = std::filesystem::temp_directory_path() / "pb_u5_recording_engine_test";
     std::error_code ec;
     std::filesystem::remove_all(tempRoot, ec);
     std::filesystem::create_directories(tempRoot / "replays", ec);
@@ -373,7 +373,7 @@ void testReplayClockAndCamera() {
 
     // Editor overlay -> applies camera override; fullscreen native -> clears override
     playback::ports::LivePose live{1.0f, 70.0f, 2.0f, 20.0f, 5.0f, 70.0f, true};
-    auto const outEditor = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, live);
+    auto const                outEditor = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, live);
     UNIFIED_CHECK(outEditor.applyOverride && !outEditor.clearOverride);
     cam.setFullscreenNativeControl(true);
     auto const outNative = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, live);
@@ -422,7 +422,7 @@ void testReplayClockAndCamera() {
 
     // Live session with fullscreen native + suppressTimelinePreview=true also yields native free control.
     playback::ports::LivePose const liveFlown{31.0f, 84.0f, -9.0f, 72.0f, -4.0f, 70.0f, true};
-    auto const outLiveFly = cam.evaluateFrame(true, true, sampleTick, std::nullopt, {}, liveFlown);
+    auto const                      outLiveFly = cam.evaluateFrame(true, true, sampleTick, std::nullopt, {}, liveFlown);
     UNIFIED_CHECK(!outLiveFly.applyOverride && !playback::keyframe::wasPreviewCameraApplied());
     UNIFIED_CHECK(std::fabs(cam.freeCamera().x - 31.0f) < 0.01f);
 
@@ -444,12 +444,16 @@ void testReplayWorldLifecycleAndPacketSession() {
 
     UNIFIED_CHECK(ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::FullChunkData));
     UNIFIED_CHECK(ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::SubChunkPacket));
-    UNIFIED_CHECK(!ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::MovePlayer, /*isSnapshot=*/true));
-    UNIFIED_CHECK(ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::MovePlayer, /*isSnapshot=*/false));
+    UNIFIED_CHECK(
+        !ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::MovePlayer, /*isSnapshot=*/true)
+    );
+    UNIFIED_CHECK(
+        ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::MovePlayer, /*isSnapshot=*/false)
+    );
     UNIFIED_CHECK(!ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::StartGame));
     UNIFIED_CHECK(!ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::Disconnect));
 
-    auto const tempRoot = std::filesystem::temp_directory_path() / "pb_u5_packet_session_test";
+    auto const      tempRoot = std::filesystem::temp_directory_path() / "pb_u5_packet_session_test";
     std::error_code ec;
     std::filesystem::remove_all(tempRoot, ec);
     std::filesystem::create_directories(tempRoot / "replays", ec);

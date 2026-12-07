@@ -96,9 +96,7 @@ bool isHudAttribute(HashedString const& name) {
     });
 }
 
-bool isValidAttributeInstance(AttributeInstance const* ptr) {
-    return game::compat::isValidAttributeInstance(ptr);
-}
+bool isValidAttributeInstance(AttributeInstance const* ptr) { return game::compat::isValidAttributeInstance(ptr); }
 
 void updateAttributeValue(
     AttributeData const&          data,
@@ -526,9 +524,10 @@ void ReplaySession::adjustFreeCamera(float forward, float right, float up, float
     if (forward == 0.0f && right == 0.0f && up == 0.0f && deltaYaw == 0.0f && deltaPitch == 0.0f) {
         return;
     }
-    Vec3 const pos  = mReplayPlayer->getPosition();
-    Vec2 const rot  = mReplayPlayer->getRotation();
-    auto const next = core::ui::applyFreeCameraStep({pos.x, pos.y, pos.z, rot.y, rot.x}, forward, right, up, deltaYaw, deltaPitch);
+    Vec3 const pos = mReplayPlayer->getPosition();
+    Vec2 const rot = mReplayPlayer->getRotation();
+    auto const next =
+        core::ui::applyFreeCameraStep({pos.x, pos.y, pos.z, rot.y, rot.x}, forward, right, up, deltaYaw, deltaPitch);
     moveObserverTo(Vec3{next.x, next.y, next.z}, Vec2{next.pitchDeg, next.yawDeg});
 }
 
@@ -913,8 +912,8 @@ void ReplaySession::refreshReplayPlayerRoster() {
         return true;
     });
 
-    std::lock_guard lock(mReplayPlayersMutex);
-    bool            changed = false;
+    std::lock_guard                 lock(mReplayPlayersMutex);
+    bool                            changed = false;
     std::unordered_set<std::string> spawned;
     spawned.reserve(live.size());
     for (auto& [uuid, info] : live) {
@@ -1439,7 +1438,7 @@ void ReplaySession::rebindReplaySubject() {
     bool const  player    = actor->isPlayer();
     float const eyeHeight = player ? 0.0f : entityEyeHeight(*actor);
     bool const  changed   = !visuals::isReplaySubject(*renderKey) || visuals::isReplaySubjectRecorder() != recorder
-                        || visuals::isReplaySubjectPlayer() != player;
+                      || visuals::isReplaySubjectPlayer() != player;
     visuals::setReplaySubjectRecorder(recorder);
     visuals::setReplaySubjectEntity(player, eyeHeight);
     visuals::setReplaySubject(*renderKey);

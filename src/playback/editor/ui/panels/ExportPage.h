@@ -148,9 +148,7 @@ private:
     ImVec2                                                     mPresetMenuMax{};
     int                                                        mRangeDragTick{-1};
     bool                                                       mWorldPageRequested{};
-    std::shared_ptr<PendingFolderPick>                         mPendingFolderPick{
-        std::make_shared<PendingFolderPick>()
-    };
+    std::shared_ptr<PendingFolderPick> mPendingFolderPick{std::make_shared<PendingFolderPick>()};
 };
 
 } // namespace playback::editor::ui

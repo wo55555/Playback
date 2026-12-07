@@ -84,22 +84,22 @@ constexpr ImGuiMouseCursor kCursorGrab     = ImGuiMouseCursor_COUNT;
 constexpr ImGuiMouseCursor kCursorGrabbing = ImGuiMouseCursor_COUNT + 1;
 
 // Timeline surfaces.
-constexpr ImU32 kTimelineBg        = IM_COL32(0x0f, 0x12, 0x17, 0xff);
-constexpr ImU32 kTimelineSidebar   = IM_COL32(0x15, 0x19, 0x20, 0xff);
-constexpr ImU32 kTimelineRuler     = IM_COL32(0x13, 0x16, 0x1d, 0xff);
-constexpr ImU32 kTimelineTrackBg   = IM_COL32(0x12, 0x15, 0x1b, 0xff);
-constexpr ImU32 kLine              = kBorder;
-constexpr ImU32 kRulerMajor        = IM_COL32(0x7c, 0x86, 0x98, 0xff);
-constexpr ImU32 kRulerMinor        = IM_COL32(0x3a, 0x42, 0x52, 0xff);
-constexpr ImU32 kTrackGrid         = IM_COL32(0xff, 0xff, 0xff, 0x0a);
-constexpr ImU32 kRowHighlight      = IM_COL32(0xff, 0xff, 0xff, 0x0c);
-constexpr ImU32 kRowSelectedBorder = IM_COL32(0x5b, 0x8d, 0xd9, 0x88);
+constexpr ImU32 kTimelineBg          = IM_COL32(0x0f, 0x12, 0x17, 0xff);
+constexpr ImU32 kTimelineSidebar     = IM_COL32(0x15, 0x19, 0x20, 0xff);
+constexpr ImU32 kTimelineRuler       = IM_COL32(0x13, 0x16, 0x1d, 0xff);
+constexpr ImU32 kTimelineTrackBg     = IM_COL32(0x12, 0x15, 0x1b, 0xff);
+constexpr ImU32 kLine                = kBorder;
+constexpr ImU32 kRulerMajor          = IM_COL32(0x7c, 0x86, 0x98, 0xff);
+constexpr ImU32 kRulerMinor          = IM_COL32(0x3a, 0x42, 0x52, 0xff);
+constexpr ImU32 kTrackGrid           = IM_COL32(0xff, 0xff, 0xff, 0x0a);
+constexpr ImU32 kRowHighlight        = IM_COL32(0xff, 0xff, 0xff, 0x0c);
+constexpr ImU32 kRowSelectedBorder   = IM_COL32(0x5b, 0x8d, 0xd9, 0x88);
 constexpr ImU32 kKeyframe            = IM_COL32(0x46, 0xc8, 0xa0, 0xff);
 constexpr ImU32 kKeyframeFirstPerson = IM_COL32(0x4f, 0xc3, 0xf7, 0xff);
 constexpr ImU32 kKeyframeThirdPerson = IM_COL32(0xb8, 0x86, 0xf8, 0xff);
 constexpr ImU32 kKeyframeSelected    = IM_COL32(0xff, 0xd2, 0x3c, 0xff);
 constexpr ImU32 kKeyframeDisabled  = IM_COL32(0x6a, 0x6a, 0x6a, 0xff);
-constexpr ImU32 kKeyframeOutline   = kSurfaceCanvas;
+constexpr ImU32 kKeyframeOutline     = kSurfaceCanvas;
 constexpr ImU32 kPlayhead          = IM_COL32(0xf2, 0xa3, 0x3c, 0xff);
 constexpr ImU32 kPlayheadLabel     = IM_COL32(0x11, 0x11, 0x11, 0xff);
 constexpr ImU32 kExportRange       = withAlpha(kAccent, 0x59);
@@ -185,7 +185,7 @@ void apply();
 // Every editor dimension derives from the font size, so raising theme::kEditorFontScale rescales the whole editor.
 namespace playback::editor::ui::metrics {
 
-void                                       setActiveUiMetrics(core::ui::UiMetrics const& uiMetrics) noexcept;
+void                                     setActiveUiMetrics(core::ui::UiMetrics const& uiMetrics) noexcept;
 [[nodiscard]] core::ui::UiMetrics const& activeUiMetrics() noexcept;
 
 [[nodiscard]] inline float font() { return ImGui::GetFontSize(); }

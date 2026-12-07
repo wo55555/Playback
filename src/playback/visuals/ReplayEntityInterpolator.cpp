@@ -541,7 +541,11 @@ struct ScopedReplayEntityPose::State {
     ~State() {
         if (gActiveState == this) gActiveState = previous;
         if (hidden) {
-            game::compat::setActorStatusFlag(*hidden->actor, ActorFlags::HiddenWhenInvisible, hidden->hiddenWhenInvisible);
+            game::compat::setActorStatusFlag(
+                *hidden->actor,
+                ActorFlags::HiddenWhenInvisible,
+                hidden->hiddenWhenInvisible
+            );
             game::compat::setActorStatusFlag(*hidden->actor, ActorFlags::Invisible, hidden->invisible);
         }
         for (auto walk = walkAnimations.rbegin(); walk != walkAnimations.rend(); ++walk) {
@@ -854,8 +858,8 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                         (void)applyTarget(*target, std::nullopt);
                         continue;
                     }
-                    float const                deltaYaw = std::remainder(it->second.newYaw - attachment->vehicleTickYaw, 360.0f);
-                    EntityRenderPosition const rotated  = rotateHorizontalOffset(attachment->seatOffset, deltaYaw);
+                    float const deltaYaw = std::remainder(it->second.newYaw - attachment->vehicleTickYaw, 360.0f);
+                    EntityRenderPosition const rotated = rotateHorizontalOffset(attachment->seatOffset, deltaYaw);
                     Vec3 const  lockedPos{
                         it->second.newExportPos.x + rotated.x,
                         it->second.newExportPos.y + rotated.y,

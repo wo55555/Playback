@@ -336,9 +336,8 @@ void ReplayReader::dispatchActionFrame(uint64_t limitOffset, char const* regionN
         throw std::runtime_error(std::format("Action {} extends beyond the replay {}", actionName, regionName));
     }
 
-    ScopedSliceBuffer
-          slice(mActionBuffer, mActionBufferInUse, mStream.mView.data() + mStream.mReadPointer, dataSize);
-    auto& actionStream = slice.get();
+    ScopedSliceBuffer slice(mActionBuffer, mActionBufferInUse, mStream.mView.data() + mStream.mReadPointer, dataSize);
+    auto&             actionStream = slice.get();
     dispatchAction(id, session, actionStream);
 
     if (actionStream.mReadPointer != actionStream.getWritePointer()) {

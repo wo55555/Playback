@@ -37,17 +37,16 @@ public:
     void               closeExportCapture() override;
     [[nodiscard]] bool armExportCapture(visuals::FrameTicket const& ticket) override;
     // Blocks for up to `wait` when no frame is ready yet.
-    [[nodiscard]] std::optional<visuals::CapturedFrame> collectExportFrame(
-        std::chrono::milliseconds wait = {}
-    ) override;
+    [[nodiscard]] std::optional<visuals::CapturedFrame>
+                                          collectExportFrame(std::chrono::milliseconds wait = {}) override;
     [[nodiscard]] visuals::FrameTapStatus exportCaptureStatus() const override;
     [[nodiscard]] void*                   acquireReplayThumbnailTexture(std::filesystem::path const& path) override;
 
-    bool               render(IDXGISwapChain* swapChain, bool allowFrameCapture = true);
-    bool               renderExportOverlay(IDXGISwapChain* swapChain);
+    bool render(IDXGISwapChain* swapChain, bool allowFrameCapture = true);
+    bool renderExportOverlay(IDXGISwapChain* swapChain);
     // Render thread, once the renderer has submitted a scene: takes an armed export capture from the back buffer
     // without waiting for the Present that follows. False leaves the capture to that Present.
-    bool               captureSubmittedScene();
+    bool captureSubmittedScene();
     // True while captureSubmittedScene has a backend to capture with.
     [[nodiscard]] bool canCaptureSubmittedScene() const override;
     void               pollFrameCapture() override;

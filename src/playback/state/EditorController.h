@@ -72,10 +72,10 @@ private:
     std::string                                  mActiveReplayPath;
     std::optional<std::string>                   mPreviewCameraId;
     // View-only: the preview shows the free camera even inside a clip, until a camera is chosen or playback starts.
-    bool                                         mPreviewFreeView{false};
-    int                                          mProjectTotalTicks{-1};
-    bool                                         mExportTickedBeforeClientUpdate{};
-    bool                                         mExportTickReentered{};
+    bool mPreviewFreeView{false};
+    int  mProjectTotalTicks{-1};
+    bool mExportTickedBeforeClientUpdate{};
+    bool mExportTickReentered{};
 
     std::filesystem::path                 mProjectFile;
     std::string                           mProjectError;

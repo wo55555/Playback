@@ -80,14 +80,14 @@ void advanceReplayWalkAnimation(
     int                                     tick,
     std::optional<visuals::EntityRenderKey> renderKey
 ) {
-    auto&       state       = gReplayWalkAnimState[actor.getOrCreateUniqueID().rawID];
-    float const prevSpeed   = state.speedNew;
-    float const prevPos     = state.pos;
-    float const targetSpeed = riding ? 0.0f : std::min(horizontalDistance * 4.0f, 1.0f);
-    state.speedOld          = state.speedNew;
-    state.speedNew         += (targetSpeed - state.speedNew) * 0.4f;
-    state.pos              += state.speedNew;
-    state.lastTick          = tick;
+    auto&       state        = gReplayWalkAnimState[actor.getOrCreateUniqueID().rawID];
+    float const prevSpeed    = state.speedNew;
+    float const prevPos      = state.pos;
+    float const targetSpeed  = riding ? 0.0f : std::min(horizontalDistance * 4.0f, 1.0f);
+    state.speedOld           = state.speedNew;
+    state.speedNew          += (targetSpeed - state.speedNew) * 0.4f;
+    state.pos               += state.speedNew;
+    state.lastTick           = tick;
 
     if (auto* walk = game::compat::walkAnimationComponent(actor)) {
         walk->mWalkAnimSpeedO = state.speedOld;
@@ -122,12 +122,12 @@ void decayIdleReplayWalkAnimation(
             ++it;
             continue;
         }
-        float const prevSpeed = state.speedNew;
-        float const prevPos   = state.pos;
-        state.speedOld        = state.speedNew;
-        state.speedNew       += (0.0f - state.speedNew) * 0.4f;
-        state.pos            += state.speedNew;
-        state.lastTick        = tick;
+        float const prevSpeed  = state.speedNew;
+        float const prevPos    = state.pos;
+        state.speedOld         = state.speedNew;
+        state.speedNew        += (0.0f - state.speedNew) * 0.4f;
+        state.pos             += state.speedNew;
+        state.lastTick         = tick;
 
         bool const settled = state.speedNew < 1e-4f && state.speedOld < 1e-4f;
         if (settled) {
@@ -306,16 +306,16 @@ float decodeRotationByte(uchar value) { return static_cast<float>(static_cast<sc
 } // namespace
 
 void ReplaySession::handleLocalCameraOffset(PlaybackBuffer& data) {
-    float const x   = data.getFloat().value();
-    float const y   = data.getFloat().value();
-    float const z   = data.getFloat().value();
-    float const fov = data.getFloat().value();
-    bool const  hasView   = data.getBool().value();
-    float const viewX     = data.getFloat().value();
-    float const viewY     = data.getFloat().value();
-    float const viewZ     = data.getFloat().value();
-    float const viewYaw   = data.getFloat().value();
-    float const viewPitch = data.getFloat().value();
+    float const                              x         = data.getFloat().value();
+    float const                              y         = data.getFloat().value();
+    float const                              z         = data.getFloat().value();
+    float const                              fov       = data.getFloat().value();
+    bool const                               hasView   = data.getBool().value();
+    float const                              viewX     = data.getFloat().value();
+    float const                              viewY     = data.getFloat().value();
+    float const                              viewZ     = data.getFloat().value();
+    float const                              viewYaw   = data.getFloat().value();
+    float const                              viewPitch = data.getFloat().value();
     std::optional<visuals::EntityRenderPose> view;
     if (hasView)
         view = visuals::EntityRenderPose{
@@ -378,11 +378,11 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
         return;
     }
 
-    float      effectiveVolume             = volume;
-    auto const compatCamera                = resolveEffectiveCompatCamera();
-    bool const isFirstPersonRecorderFollow = compatCamera.firstPersonFollow && compatCamera.followedSubject.has_value()
-                                          && mRecordedLocalPlayerId.has_value()
-                                          && resolveReplaySubjectId(*compatCamera.followedSubject) == mRecordedLocalPlayerId;
+    float      effectiveVolume = volume;
+    auto const compatCamera    = resolveEffectiveCompatCamera();
+    bool const isFirstPersonRecorderFollow =
+        compatCamera.firstPersonFollow && compatCamera.followedSubject.has_value() && mRecordedLocalPlayerId.has_value()
+        && resolveReplaySubjectId(*compatCamera.followedSubject) == mRecordedLocalPlayerId;
     if (!isFirstPersonRecorderFollow && !is3D) {
         std::optional<Vec3> recorderPos;
         if (auto const sampleTime = getCameraRenderSampleTime()) {
@@ -430,7 +430,7 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
             int        errorCode   = 0;
             if (auto* rawArchive = zip_open(archivePath.c_str(), ZIP_RDONLY, &errorCode)) {
                 std::unique_ptr<zip_t, decltype(&zip_close)> archive(rawArchive, &zip_close);
-                auto const entryName = std::format("sounds/{:016x}.bin", contentHash);
+                auto const                                   entryName = std::format("sounds/{:016x}.bin", contentHash);
                 if (auto dataBytes = detail::readArchiveEntry(archive.get(), entryName, MaxSingleMemorySoundBytes);
                     dataBytes && !dataBytes->empty()) {
                     loaded = std::make_shared<std::string>(std::move(*dataBytes));
@@ -462,9 +462,9 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
     auto const soundEngine = client->getSoundEngine().get();
     if (!soundEngine) return;
 
-    uint8_t const slot  = mMemorySoundSlot;
-    mMemorySoundSlot    = static_cast<uint8_t>((mMemorySoundSlot + 1) & 7);
-    auto const    alias = std::format("playback_mem/{:016x}#{}", contentHash, slot);
+    uint8_t const slot = mMemorySoundSlot;
+    mMemorySoundSlot   = static_cast<uint8_t>((mMemorySoundSlot + 1) & 7);
+    auto const alias   = std::format("playback_mem/{:016x}#{}", contentHash, slot);
 
     audio::MemorySoundReplayScope const replayScope;
     (void)audio::playMemorySound(
@@ -542,8 +542,8 @@ void ReplaySession::handleModData(PlaybackBuffer& data) {
     int64_t     actorId = entry->actorRuntimeId;
     if (entry->isLocalPlayer) {
         int64_t const liveRecordedPlayerId = getRecordedPlayerRuntimeId();
-        actorId = liveRecordedPlayerId != 0 ? liveRecordedPlayerId
-                                            : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
+        actorId                            = liveRecordedPlayerId != 0 ? liveRecordedPlayerId
+                                                                       : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
     }
     uint32_t const flags = isInSeekBulkCatchUp() ? PLAYBACK_RECORD_CATCH_UP : PLAYBACK_RECORD_NONE;
     integration::ModDataRegistry::instance().deliverModRecord(
@@ -582,7 +582,7 @@ void ReplaySession::handlePersistentBlockUpdate(PlaybackBuffer& data) {
         return;
     }
 
-    auto& blockSource = replayDimension->getBlockSourceFromMainChunkSource();
+    auto&      blockSource   = replayDimension->getBlockSourceFromMainChunkSource();
     auto const changeContext = []<typename Ctx = BlockChangeContext>() -> Ctx {
         if constexpr (requires { Ctx::structureChange(); }) {
             return Ctx::structureChange();
@@ -606,9 +606,8 @@ void ReplaySession::handlePersistentBlockUpdate(PlaybackBuffer& data) {
                 continue;
             }
             BlockPos const pos{entry.x, entry.y, entry.z};
-            bool const     applied = entry.layer == 0
-                                       ? blockSource.setBlock(pos, *block, 3, nullptr, changeContext)
-                                       : blockSource.setExtraBlock(pos, *block, 3);
+            bool const     applied = entry.layer == 0 ? blockSource.setBlock(pos, *block, 3, nullptr, changeContext)
+                                                      : blockSource.setExtraBlock(pos, *block, 3);
             if (!applied) {
                 recordDroppedBlocks();
                 continue;
@@ -647,10 +646,9 @@ void ReplaySession::handlePersistentItemUpdate(PlaybackBuffer& data) {
 
     auto& level        = mReplayPlayer->getLevel();
     auto  resolveActor = [&](core::format::PersistentItemUpdateEntry const& entry) -> Actor* {
-        bool const isRecordedLocal =
-            entry.actorUniqueId == record::RecordedPlayerUniqueIdValue
-            || entry.actorRuntimeId == record::RecordedPlayerRuntimeIdValue
-            || (mRecordedLocalPlayerId && entry.actorUniqueId == mRecordedLocalPlayerId->rawID);
+        bool const isRecordedLocal = entry.actorUniqueId == record::RecordedPlayerUniqueIdValue
+                                  || entry.actorRuntimeId == record::RecordedPlayerRuntimeIdValue
+                                  || (mRecordedLocalPlayerId && entry.actorUniqueId == mRecordedLocalPlayerId->rawID);
         if (isRecordedLocal) {
             if (mRecordedLocalPlayerId) {
                 if (auto* actor = level.fetchEntity(*mRecordedLocalPlayerId, false)) return actor;
@@ -930,7 +928,7 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                         false,
                         true,
                         false
-                    }
+                }
                 );
                 mSeekBulkCatchUpDirty = true;
             } else {
@@ -957,7 +955,7 @@ void ReplaySession::handleMoveEntities(PlaybackBuffer& data) {
                         rotY,
                         headRotY,
                         bodyRotY
-                    }
+                }
                 );
                 mSeekBulkCatchUpDirty = true;
             }

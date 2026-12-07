@@ -780,7 +780,7 @@ std::optional<std::filesystem::path> mountReplayPacks(
     auto startedAt = std::chrono::steady_clock::now();
     auto path      = replayFile.string();
     int  zipError  = 0;
-    auto skip = [](std::string_view reason) -> std::optional<std::filesystem::path> {
+    auto skip      = [](std::string_view reason) -> std::optional<std::filesystem::path> {
         ports::logDebug("Replay embeds no resource packs: {}", reason);
         return std::nullopt;
     };

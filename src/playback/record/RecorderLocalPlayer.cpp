@@ -205,7 +205,7 @@ PlaybackCameraSample captureLocalCameraSample(LocalPlayer& player) {
     Vec3       offset{0.0f, 0.0f, 0.0f};
     if (player.getEntityContext().hasComponent<VanillaOffsetComponent>()) {
         auto const camera = VanillaOffsetSystem::getCameraPosition(player, 1.0f);
-        offset = {camera.x - position.x, camera.y - position.y, camera.z - position.z};
+        offset            = {camera.x - position.x, camera.y - position.y, camera.z - position.z};
     }
 
     auto const client        = playback::game::clientInstance();
@@ -392,22 +392,19 @@ bool Recorder::writeSnapshot() {
     }
 
     if (!modDictEntries.empty()) {
-        auto sharedDict =
-            std::make_shared<std::vector<core::format::ModChannelDictEntry>>(std::move(modDictEntries));
-        auto sharedBaseline =
-            std::make_shared<std::vector<core::format::ModDataEntry>>(std::move(modBaselineEntries));
-        if (!mAsyncReplaySaver->submit(
-                [dict = std::move(sharedDict), baseline = std::move(sharedBaseline)](ReplayWriter& writer) {
-                    writer.startAction(ActionId::ModChannelDict);
-                    core::format::writeModChannelDict(writer.mStream, *dict);
-                    writer.finishAction(ActionId::ModChannelDict);
-                    if (!baseline->empty()) {
-                        writer.startAction(ActionId::ModStateBaseline);
-                        core::format::writeModStateBaseline(writer.mStream, *baseline);
-                        writer.finishAction(ActionId::ModStateBaseline);
-                    }
+        auto sharedDict = std::make_shared<std::vector<core::format::ModChannelDictEntry>>(std::move(modDictEntries));
+        auto sharedBaseline = std::make_shared<std::vector<core::format::ModDataEntry>>(std::move(modBaselineEntries));
+        if (!mAsyncReplaySaver->submit([dict     = std::move(sharedDict),
+                                        baseline = std::move(sharedBaseline)](ReplayWriter& writer) {
+                writer.startAction(ActionId::ModChannelDict);
+                core::format::writeModChannelDict(writer.mStream, *dict);
+                writer.finishAction(ActionId::ModChannelDict);
+                if (!baseline->empty()) {
+                    writer.startAction(ActionId::ModStateBaseline);
+                    core::format::writeModStateBaseline(writer.mStream, *baseline);
+                    writer.finishAction(ActionId::ModStateBaseline);
                 }
-            )) {
+            })) {
             auto error = mAsyncReplaySaver->getError();
             failRecording(error.value_or("Unable to queue replay snapshot mod data"));
             return false;
@@ -432,9 +429,7 @@ bool Recorder::writeTickBoundary() {
         return false;
     }
 
-    if (!mAsyncReplaySaver->submit([](ReplayWriter& writer) {
-            writer.startAndFinishAction(ActionId::NextTick);
-        })) {
+    if (!mAsyncReplaySaver->submit([](ReplayWriter& writer) { writer.startAndFinishAction(ActionId::NextTick); })) {
         auto error = mAsyncReplaySaver->getError();
         failRecording(error.value_or("Unable to queue a replay tick boundary"));
         return false;
@@ -804,12 +799,7 @@ bool Recorder::writeLocalPlayerState() {
         mLastLocalHudItems->items[index] = item;
     };
     for (int slot = 0; slot < detail::HudHotbarSlots; ++slot) {
-        recordSlot(
-            static_cast<size_t>(slot),
-            ContainerID::Inventory,
-            slot,
-            localPlayer->getInventory().getItem(slot)
-        );
+        recordSlot(static_cast<size_t>(slot), ContainerID::Inventory, slot, localPlayer->getInventory().getItem(slot));
     }
     for (int slot = 0; slot < detail::HudArmorSlots; ++slot) {
         recordSlot(
@@ -883,7 +873,7 @@ bool Recorder::writeLocalPlayerState() {
             return static_cast<bool>(player.mSwinging);
         }
     }(*localPlayer);
-    int const  swingTime = localPlayer->mSwingTime;
+    int const swingTime = localPlayer->mSwingTime;
     if (!swinging) {
         mLastLocalPlayerSwingTime.reset();
     } else {

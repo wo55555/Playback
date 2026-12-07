@@ -2,9 +2,9 @@
 
 #if defined(_WIN32)
 
+#include "playback/platform/common/LibzipArchive.h"
 #include "playback/platform/windows/WindowsPlatformHost.h"
 #include "playback/platform/windows/WindowsReplaySessionAdapter.h"
-#include "playback/platform/common/LibzipArchive.h"
 
 #include <memory>
 

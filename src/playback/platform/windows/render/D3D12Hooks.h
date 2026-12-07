@@ -1,7 +1,7 @@
 ﻿#pragma once
 
-#include "playback/platform/windows/render/D3D12Compat.h"
 #include "playback/editor/graphics/RendererLifecycle.h"
+#include "playback/platform/windows/render/D3D12Compat.h"
 
 #include <Windows.h>
 #include <dxgi1_4.h>

@@ -42,30 +42,30 @@ private:
     void drawTopBar(
         core::ui::ListLayoutSolution const& solution,
         core::ui::DisplayMetrics const&     dm,
-        core::ui::UiMetrics const&           uiMetrics,
+        core::ui::UiMetrics const&          uiMetrics,
         bool                                overlayActive
     );
     void drawContentArea(
         core::ui::ListLayoutSolution const& solution,
         core::ui::DisplayMetrics const&     dm,
-        core::ui::UiMetrics const&           uiMetrics,
+        core::ui::UiMetrics const&          uiMetrics,
         bool                                overlayActive
     );
     void drawMultiSelectBar(
         core::ui::ListLayoutSolution const& solution,
         core::ui::DisplayMetrics const&     dm,
-        core::ui::UiMetrics const&           uiMetrics
+        core::ui::UiMetrics const&          uiMetrics
     );
     void drawGrid(
         core::ui::ListLayoutSolution const& solution,
         core::ui::DisplayMetrics const&     dm,
-        core::ui::UiMetrics const&           uiMetrics,
+        core::ui::UiMetrics const&          uiMetrics,
         bool                                overlayActive
     );
     void drawList(
         core::ui::ListLayoutSolution const& solution,
         core::ui::DisplayMetrics const&     dm,
-        core::ui::UiMetrics const&           uiMetrics,
+        core::ui::UiMetrics const&          uiMetrics,
         bool                                overlayActive
     );
     void drawCard(
@@ -74,7 +74,7 @@ private:
         float                                      width,
         core::ui::ListLayoutSolution const&        solution,
         core::ui::DisplayMetrics const&            dm,
-        core::ui::UiMetrics const&                  uiMetrics,
+        core::ui::UiMetrics const&                 uiMetrics,
         bool                                       overlayActive
     );
     void drawListRow(
@@ -84,7 +84,7 @@ private:
         float                                      rowHeight,
         core::ui::ListLayoutSolution const&        solution,
         core::ui::DisplayMetrics const&            dm,
-        core::ui::UiMetrics const&                  uiMetrics,
+        core::ui::UiMetrics const&                 uiMetrics,
         bool                                       overlayActive
     );
     void drawItemContextMenu(
@@ -95,12 +95,12 @@ private:
     void drawDetailSurface(
         core::ui::ListLayoutSolution const& solution,
         core::ui::DisplayMetrics const&     dm,
-        core::ui::UiMetrics const&           uiMetrics
+        core::ui::UiMetrics const&          uiMetrics
     );
     void drawDetailContent(
         core::ui::ListLayoutSolution const& solution,
         core::ui::DisplayMetrics const&     dm,
-        core::ui::UiMetrics const&           uiMetrics,
+        core::ui::UiMetrics const&          uiMetrics,
         bool                                isCompact
     );
     void drawPreview(

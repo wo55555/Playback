@@ -39,22 +39,22 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
     if (allowInput && ctx.gesture.longPressTriggered && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
         ImVec2 const lpPos{ctx.gesture.longPressX, ctx.gesture.longPressY};
         if (contains({layout.canvasLeft, layout.rulerTop}, {layout.fullMax.x, layout.bodyBottom}, lpPos)) {
-            mBoxPending                           = false;
-            mBoxSelecting                         = false;
-            mRulerDragTick                        = -1;
+            mBoxPending    = false;
+            mBoxSelecting  = false;
+            mRulerDragTick = -1;
             mMarkerDragId.clear();
-            mGroupDrag                            = false;
+            mGroupDrag = false;
             mDraggingKeyframeCameraId.clear();
-            mClipDragMode                         = 0;
+            mClipDragMode = 0;
             mClipDragCameraId.clear();
             mClipDragId.clear();
-            mDraggingSpeedKeyframeOriginTick      = -1;
-            mDraggingFreezeKeyframeOriginTick     = -1;
-            mDraggingTimelapseKeyframeOriginTick  = -1;
-            mDraggingTimeOfDayKeyframeOriginTick  = -1;
-            mTimeOfDayGroupDrag                   = false;
-            mDraggingWeatherKeyframeOriginTick    = -1;
-            mWeatherGroupDrag                     = false;
+            mDraggingSpeedKeyframeOriginTick     = -1;
+            mDraggingFreezeKeyframeOriginTick    = -1;
+            mDraggingTimelapseKeyframeOriginTick = -1;
+            mDraggingTimeOfDayKeyframeOriginTick = -1;
+            mTimeOfDayGroupDrag                  = false;
+            mDraggingWeatherKeyframeOriginTick   = -1;
+            mWeatherGroupDrag                    = false;
             mDraggingAudioClipId.clear();
             mDraggingAudioTrackId.clear();
 
@@ -91,8 +91,8 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                         switch (row.kind) {
                         case TrackRowKind::Camera: {
                             if (row.cameraIndex >= 0 && row.cameraIndex < static_cast<int>(project->cameras.size())) {
-                                auto const&        camera     = project->cameras[row.cameraIndex];
-                                float const        keyCenterY = std::round(lpBlockTop + (lpBlockBot - lpBlockTop) * 0.515f);
+                                auto const& camera     = project->cameras[row.cameraIndex];
+                                float const keyCenterY = std::round(lpBlockTop + (lpBlockBot - lpBlockTop) * 0.515f);
                                 std::optional<int> hitKeyTick;
                                 float              hitKeyX      = 0.0f;
                                 float              hitKeyRadius = keyRadius;
@@ -119,7 +119,9 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                                     mKeyframeMenuTickEdit = *hitKeyTick;
                                     mKeyframeMenuGroup    = hitKeySel && ctx.selection.keyframeCount() > 1;
                                     if (!mKeyframeMenuGroup) {
-                                        ctx.selection.select(state::editing::model::SelectedKeyframe{camera.id, *hitKeyTick});
+                                        ctx.selection.select(
+                                            state::editing::model::SelectedKeyframe{camera.id, *hitKeyTick}
+                                        );
                                         ctx.commands.showSelectionInspector();
                                     }
                                     widgets::openAnchoredPopup(
@@ -132,8 +134,10 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                                     float                              hitClipX0 = 0.0f;
                                     float                              hitClipX1 = 0.0f;
                                     for (auto const& clip : camera.clips) {
-                                        float const cx0 = std::max(layout.canvasLeft, scale.xAt(static_cast<float>(clip.inTick)));
-                                        float const cx1 = std::min(layout.fullMax.x, scale.xAt(static_cast<float>(clip.outTick)));
+                                        float const cx0 =
+                                            std::max(layout.canvasLeft, scale.xAt(static_cast<float>(clip.inTick)));
+                                        float const cx1 =
+                                            std::min(layout.fullMax.x, scale.xAt(static_cast<float>(clip.outTick)));
                                         if (cx1 > cx0 && lpPos.x >= cx0 && lpPos.x <= cx1) {
                                             hitClip   = &clip;
                                             hitClipX0 = cx0;
@@ -171,38 +175,62 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                             mSpeedLaneMenuTick = tick;
                             ctx.selection.selectSpeedTrack();
                             ctx.commands.showSelectionInspector();
-                            widgets::openAnchoredPopup("##timeline-speed-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            widgets::openAnchoredPopup(
+                                "##timeline-speed-menu",
+                                {anchorX, lpBlockTop},
+                                {anchorX, lpBlockBot}
+                            );
                             break;
                         case TrackRowKind::Freeze:
                             mFreezeLaneMenuTick = tick;
                             ctx.selection.selectFreezeTrack();
                             ctx.commands.showSelectionInspector();
-                            widgets::openAnchoredPopup("##timeline-freeze-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            widgets::openAnchoredPopup(
+                                "##timeline-freeze-menu",
+                                {anchorX, lpBlockTop},
+                                {anchorX, lpBlockBot}
+                            );
                             break;
                         case TrackRowKind::Timelapse:
                             mTimelapseLaneMenuTick = tick;
                             ctx.selection.selectTimelapseTrack();
                             ctx.commands.showSelectionInspector();
-                            widgets::openAnchoredPopup("##timeline-timelapse-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            widgets::openAnchoredPopup(
+                                "##timeline-timelapse-menu",
+                                {anchorX, lpBlockTop},
+                                {anchorX, lpBlockBot}
+                            );
                             break;
                         case TrackRowKind::TimeOfDay:
                             mTimeOfDayLaneMenuTick = tick;
                             ctx.selection.selectTimeOfDayTrack();
                             ctx.commands.showSelectionInspector();
-                            widgets::openAnchoredPopup("##timeline-time-of-day-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            widgets::openAnchoredPopup(
+                                "##timeline-time-of-day-menu",
+                                {anchorX, lpBlockTop},
+                                {anchorX, lpBlockBot}
+                            );
                             break;
                         case TrackRowKind::Weather:
                             mWeatherLaneMenuTick = tick;
                             ctx.selection.selectWeatherTrack();
                             ctx.commands.showSelectionInspector();
-                            widgets::openAnchoredPopup("##weather-lane-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            widgets::openAnchoredPopup(
+                                "##weather-lane-menu",
+                                {anchorX, lpBlockTop},
+                                {anchorX, lpBlockBot}
+                            );
                             break;
                         case TrackRowKind::Audio:
                             mAudioTrackMenuId  = row.id;
                             mAudioLaneMenuTick = tick;
                             ctx.selection.selectAudioTrack(row.id);
                             ctx.commands.showSelectionInspector();
-                            widgets::openAnchoredPopup("##timeline-audio-menu", {anchorX, lpBlockTop}, {anchorX, lpBlockBot});
+                            widgets::openAnchoredPopup(
+                                "##timeline-audio-menu",
+                                {anchorX, lpBlockTop},
+                                {anchorX, lpBlockBot}
+                            );
                             break;
                         }
                         handled = true;
@@ -213,7 +241,11 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                 if (!handled) {
                     mRulerMenuTick           = std::clamp(scale.tickAt(lpPos.x), 0, state.totalTicks);
                     float const rulerAnchorX = scale.xAt(static_cast<float>(mRulerMenuTick));
-                    widgets::openAnchoredPopup("##timeline-ruler-menu", {rulerAnchorX, lpPos.y}, {rulerAnchorX, lpPos.y});
+                    widgets::openAnchoredPopup(
+                        "##timeline-ruler-menu",
+                        {rulerAnchorX, lpPos.y},
+                        {rulerAnchorX, lpPos.y}
+                    );
                 }
             }
         }
@@ -249,12 +281,13 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
     // Shift snaps a drag onto nearby edit points; otherwise the whole-second grid applies when enabled.
     auto const dragTarget = [&](std::function<bool(std::string const&, int)> const& skipKey) {
         int const raw = pass.tickFromMouse();
-        return shiftSnap ? snapToEditPoints(ctx, raw, scale.pixelsPerTick, true, true, skipKey, {}) : snapTick(raw, state.totalTicks);
+        return shiftSnap ? snapToEditPoints(ctx, raw, scale.pixelsPerTick, true, true, skipKey, {})
+                         : snapTick(raw, state.totalTicks);
     };
 
     if (allowInput && mGroupDrag) {
         if (ImGui::GetMousePos().x != mDraggingKeyframeStartMouseX) mDraggingKeyframeMoved = true;
-        auto const& keys = ctx.selection.keyframes();
+        auto const& keys  = ctx.selection.keyframes();
         int         delta = 0;
         if (mDraggingKeyframeMoved && !keys.empty()) {
             int const target =
@@ -267,7 +300,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                 minTick = std::min(minTick, key.tick);
                 maxTick = std::max(maxTick, key.tick);
             }
-            delta = std::clamp(delta, -minTick, state.totalTicks - maxTick);
+            delta               = std::clamp(delta, -minTick, state.totalTicks - maxTick);
             bool const collides = std::ranges::any_of(keys, [&](auto const& key) {
                 auto const camera =
                     std::ranges::find(project->cameras, key.trackId, &state::editing::model::CameraEntity::id);
@@ -310,14 +343,13 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
     } else if (allowInput && !mDraggingKeyframeCameraId.empty()) {
         // Any horizontal movement latches into a drag, so a plain click only seeks.
         if (ImGui::GetMousePos().x != mDraggingKeyframeStartMouseX) mDraggingKeyframeMoved = true;
-        int const candidateTick =
-            mDraggingKeyframeMoved
-                ? boundedKeyframeTick(dragTarget([&](std::string const& id, int tick) {
-                      return id == mDraggingKeyframeCameraId && tick == mDraggingKeyframeStartTick;
-                  }))
-                : mDraggingKeyframeStartTick;
-        mDraggingKeyframeTick = candidateTick;
-        float const markerX   = scale.xAt(static_cast<float>(candidateTick));
+        int const candidateTick = mDraggingKeyframeMoved
+                                    ? boundedKeyframeTick(dragTarget([&](std::string const& id, int tick) {
+                                          return id == mDraggingKeyframeCameraId && tick == mDraggingKeyframeStartTick;
+                                      }))
+                                    : mDraggingKeyframeStartTick;
+        mDraggingKeyframeTick   = candidateTick;
+        float const markerX     = scale.xAt(static_cast<float>(candidateTick));
         drawList->AddLine(
             {markerX, layout.bodyTop},
             {markerX, layout.bodyBottom},
@@ -332,7 +364,9 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                     action.tick          = mDraggingKeyframeStartTick;
                     action.secondaryTick = candidateTick;
                     ctx.submitAction(std::move(action));
-                    queueKeyframeSelection({{mDraggingKeyframeCameraId, candidateTick}});
+                    queueKeyframeSelection({
+                        {mDraggingKeyframeCameraId, candidateTick}
+                    });
                 }
             } else {
                 submitSeek(ctx, mDraggingKeyframeStartTick);

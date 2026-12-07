@@ -129,8 +129,8 @@ struct DisplayMetrics {
     constexpr void setInputCapabilities(ports::InputCapabilities caps) noexcept {
         inputCapabilities    = caps;
         hasInputCapabilities = true;
-        activeInput = (caps.primaryPointer == ports::PrimaryPointer::Mouse) ? ports::InputMode::MouseKeyboard
-                                                                            : ports::InputMode::Touch;
+        activeInput          = (caps.primaryPointer == ports::PrimaryPointer::Mouse) ? ports::InputMode::MouseKeyboard
+                                                                                     : ports::InputMode::Touch;
     }
 
     [[nodiscard]] constexpr ports::InputCapabilities effectiveInputCapabilities() const noexcept {
@@ -148,25 +148,17 @@ struct DisplayMetrics {
         }
     }
 
-    [[nodiscard]] constexpr float effectiveDpi() const noexcept {
-        return dpiScale > 0.25f ? dpiScale : 1.0f;
-    }
+    [[nodiscard]] constexpr float effectiveDpi() const noexcept { return dpiScale > 0.25f ? dpiScale : 1.0f; }
 
     [[nodiscard]] constexpr float effectiveFontScale() const noexcept {
         return (fontScale >= 0.5f && fontScale <= 2.5f) ? std::clamp(fontScale, 0.85f, 1.5f) : 1.0f;
     }
 
-    [[nodiscard]] constexpr float logicalWidthDp() const noexcept {
-        return framebufferWidth / effectiveDpi();
-    }
+    [[nodiscard]] constexpr float logicalWidthDp() const noexcept { return framebufferWidth / effectiveDpi(); }
 
-    [[nodiscard]] constexpr float logicalHeightDp() const noexcept {
-        return framebufferHeight / effectiveDpi();
-    }
+    [[nodiscard]] constexpr float logicalHeightDp() const noexcept { return framebufferHeight / effectiveDpi(); }
 
-    [[nodiscard]] constexpr WidthSizeClass widthSizeClass() const noexcept {
-        return classifyWidthDp(logicalWidthDp());
-    }
+    [[nodiscard]] constexpr WidthSizeClass widthSizeClass() const noexcept { return classifyWidthDp(logicalWidthDp()); }
 
     [[nodiscard]] constexpr HeightSizeClass heightSizeClass() const noexcept {
         return classifyHeightDp(logicalHeightDp());

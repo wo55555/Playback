@@ -37,9 +37,9 @@ playback::ui::ButtonVariant toButtonVariant(DialogButtonKind kind) noexcept {
 
 bool beginMessageDialog(char const* id, char const* icon, ImU32 tone, std::string_view title, float fontScale) {
     // The popup's own font size, which the caller's window scale does not affect.
-    ImGuiStyle const& style  = ImGui::GetStyle();
-    float const       font   = style.FontSizeBase * style.FontScaleMain * style.FontScaleDpi * fontScale;
-    auto const&       colors = playback::ui::ctx().theme.colors;
+    ImGuiStyle const& style    = ImGui::GetStyle();
+    float const       font     = style.FontSizeBase * style.FontScaleMain * style.FontScaleDpi * fontScale;
+    auto const&       colors   = playback::ui::ctx().theme.colors;
     core::ui::RectF   safeRect = core::ui::computeSafeRect(playback::ui::ctx().displayMetrics);
     if (safeRect.empty()) {
         ImGuiViewport const* viewport = ImGui::GetMainViewport();
@@ -97,10 +97,7 @@ bool beginMessageDialog(char const* id, char const* icon, ImU32 tone, std::strin
 
 void dialogText(std::string_view text, bool secondary) {
     auto const& colors = playback::ui::ctx().theme.colors;
-    ImGui::PushStyleColor(
-        ImGuiCol_Text,
-        playback::ui::toImU32(secondary ? colors.onSurfaceVariant : colors.onSurface)
-    );
+    ImGui::PushStyleColor(ImGuiCol_Text, playback::ui::toImU32(secondary ? colors.onSurfaceVariant : colors.onSurface));
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted(text.data(), text.data() + text.size());
     ImGui::PopTextWrapPos();

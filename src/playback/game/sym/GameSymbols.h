@@ -26,7 +26,8 @@ struct VerifiedGameImage {
     size_t    size{0};
 };
 
-// Verifies the active target's binary fingerprint (when specified) and returns the game image base and size, or {} on mismatch.
+// Verifies the active target's binary fingerprint (when specified) and returns the game image base and size, or {} on
+// mismatch.
 [[nodiscard]] VerifiedGameImage verifiedGameImage() noexcept;
 
 // Verifies the active target's binary fingerprint (when specified) and returns the game image base, or 0 on mismatch.
@@ -49,9 +50,7 @@ template <class Fn>
 }
 
 // Explicit optional-resolution helpers for callsites that provide a sanctioned non-symbol fallback.
-[[nodiscard]] inline uintptr_t resolveOptionalAddress(std::string_view key) noexcept {
-    return resolveAddress(key);
-}
+[[nodiscard]] inline uintptr_t resolveOptionalAddress(std::string_view key) noexcept { return resolveAddress(key); }
 
 template <class Fn>
     requires std::is_function_v<std::remove_pointer_t<Fn>>

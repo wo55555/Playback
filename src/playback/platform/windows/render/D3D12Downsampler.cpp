@@ -120,10 +120,7 @@ struct D3D12Downsampler::Impl {
         pipelineDesc.CS.BytecodeLength  = shader->GetBufferSize();
         HRESULT const pipelineResult    = device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&pipeline));
         if (FAILED(pipelineResult)) {
-            ports::logError(
-                "Downsample pipeline creation failed (hr=0x{:08X})",
-                static_cast<uint32_t>(pipelineResult)
-            );
+            ports::logError("Downsample pipeline creation failed (hr=0x{:08X})", static_cast<uint32_t>(pipelineResult));
             failed = true;
             return false;
         }

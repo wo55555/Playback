@@ -64,7 +64,7 @@ void testRgba8AndColorScheme() {
     CHECK(scheme.surfaceColor(SurfaceRole::Lowest).toAbgr32() != scheme.surfaceColor(SurfaceRole::Highest).toAbgr32());
     auto const scrim = scheme.surfaceColor(SurfaceRole::Scrim);
     CHECK(scrim.a > 0 && scrim.a < 255);
-    auto const glass = scheme.surfaceColor(SurfaceRole::Glass);
+    auto const glass     = scheme.surfaceColor(SurfaceRole::Glass);
     auto const glassElev = scheme.surfaceColor(SurfaceRole::GlassElevated);
     CHECK(glass.a > 0 && glassElev.a > 0);
 

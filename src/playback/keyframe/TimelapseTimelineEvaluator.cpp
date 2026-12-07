@@ -100,7 +100,7 @@ findSegmentAt(TimelapseTrack const& track, long double replayTick) noexcept {
         if (!inFrac) {
             value = value * 10.0 + static_cast<double>(digit);
         } else {
-            value += static_cast<double>(digit) * fracScale;
+            value     += static_cast<double>(digit) * fracScale;
             fracScale *= 0.1;
         }
     }

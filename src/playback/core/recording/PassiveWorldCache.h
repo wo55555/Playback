@@ -52,7 +52,13 @@ private:
         std::string payload;
     };
 
-    void observeConfigurationPacket(uint16_t packetId, std::string payload, bool startsEpoch, std::optional<uint16_t> supersedes, bool keepsSequence);
+    void observeConfigurationPacket(
+        uint16_t                packetId,
+        std::string             payload,
+        bool                    startsEpoch,
+        std::optional<uint16_t> supersedes,
+        bool                    keepsSequence
+    );
 
     std::vector<core::format::SerializedPacket>   mConfigPackets;
     std::unordered_map<uint16_t, std::size_t>     mConfigPacketIndices;

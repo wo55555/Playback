@@ -103,10 +103,10 @@ using namespace playback::packet;
 
 namespace {
 
-#define PB_ASSERT_PACKET_ID(name)                                                                                     \
-    static_assert(                                                                                                    \
-        playback::core::protocol::PacketIds::name == static_cast<uint16_t>(MinecraftPacketIds::name),                 \
-        "PacketIds::" #name " drifted from MinecraftPacketIds::" #name                                                \
+#define PB_ASSERT_PACKET_ID(name)                                                                                      \
+    static_assert(                                                                                                     \
+        playback::core::protocol::PacketIds::name == static_cast<uint16_t>(MinecraftPacketIds::name),                  \
+        "PacketIds::" #name " drifted from MinecraftPacketIds::" #name                                                 \
     )
 
 PB_ASSERT_PACKET_ID(Disconnect);
@@ -439,8 +439,8 @@ void saveItemNbt(ItemStack const& item, SaveContext const& saveContext, bool& ou
 }
 
 void appendPersistentBlockUpdates(
-    Packet const&                                        packet,
-    BlockPalette const&                                  palette,
+    Packet const&                                          packet,
+    BlockPalette const&                                    palette,
     std::vector<core::format::PersistentBlockUpdateEntry>& entries
 ) {
     auto appendBlock = [&](BlockPos const& pos, uint32_t layer, uint runtimeId) {
@@ -483,11 +483,11 @@ void appendPersistentBlockUpdates(
 }
 
 void appendPersistentItemUpdates(
-    Packet const&                                       packet,
-    Level&                                              level,
-    Player const*                                       localPlayer,
-    std::optional<ActorUniqueID> const&                 recordedLocalId,
-    std::optional<ActorRuntimeID> const&                recordedLocalRuntimeId,
+    Packet const&                                         packet,
+    Level&                                                level,
+    Player const*                                         localPlayer,
+    std::optional<ActorUniqueID> const&                   recordedLocalId,
+    std::optional<ActorRuntimeID> const&                  recordedLocalRuntimeId,
     std::vector<core::format::PersistentItemUpdateEntry>& entries
 ) {
     auto const packetId = packet.getId();
@@ -513,17 +513,15 @@ void appendPersistentItemUpdates(
         return isLocalPlayer;
     };
 
-    auto emitEntry = [&](int64_t                                uniqueId,
-                         uint64_t                               runtimeId,
-                         core::format::PersistentItemSlotKind   slot,
-                         ItemStack const&                       item) {
-        core::format::PersistentItemUpdateEntry entry;
-        entry.actorUniqueId  = uniqueId;
-        entry.actorRuntimeId = runtimeId;
-        entry.slot           = slot;
-        saveItemNbt(item, *saveContext, entry.wasNonEmpty, entry.itemNbt);
-        entries.push_back(std::move(entry));
-    };
+    auto emitEntry =
+        [&](int64_t uniqueId, uint64_t runtimeId, core::format::PersistentItemSlotKind slot, ItemStack const& item) {
+            core::format::PersistentItemUpdateEntry entry;
+            entry.actorUniqueId  = uniqueId;
+            entry.actorRuntimeId = runtimeId;
+            entry.slot           = slot;
+            saveItemNbt(item, *saveContext, entry.wasNonEmpty, entry.itemNbt);
+            entries.push_back(std::move(entry));
+        };
 
     if (packetId == MinecraftPacketIds::PlayerEquipment) {
         auto const&                          equipment = static_cast<MobEquipmentPacket const&>(packet);
@@ -561,13 +559,17 @@ void appendPersistentItemUpdates(
         SharedTypes::Legacy::EquipmentSlot   actorSlot;
         NetworkItemStackDescriptor const*    descriptor;
     };
-    std::array<ArmorSlotMapping, 5> const slots{{
-        {core::format::PersistentItemSlotKind::ArmorHead,  SharedTypes::Legacy::EquipmentSlot::Head,  &*armor.mHead },
-        {core::format::PersistentItemSlotKind::ArmorChest, SharedTypes::Legacy::EquipmentSlot::Torso, &*armor.mTorso},
-        {core::format::PersistentItemSlotKind::ArmorLegs,  SharedTypes::Legacy::EquipmentSlot::Legs,  &*armor.mLegs },
-        {core::format::PersistentItemSlotKind::ArmorFeet,  SharedTypes::Legacy::EquipmentSlot::Feet,  &*armor.mFeet },
-        {core::format::PersistentItemSlotKind::ArmorBody,  SharedTypes::Legacy::EquipmentSlot::Body,  &*armor.mBody },
-    }};
+    std::array<ArmorSlotMapping, 5> const slots{
+        {
+         {core::format::PersistentItemSlotKind::ArmorHead, SharedTypes::Legacy::EquipmentSlot::Head, &*armor.mHead},
+         {core::format::PersistentItemSlotKind::ArmorChest,
+             SharedTypes::Legacy::EquipmentSlot::Torso,
+             &*armor.mTorso},
+         {core::format::PersistentItemSlotKind::ArmorLegs, SharedTypes::Legacy::EquipmentSlot::Legs, &*armor.mLegs},
+         {core::format::PersistentItemSlotKind::ArmorFeet, SharedTypes::Legacy::EquipmentSlot::Feet, &*armor.mFeet},
+         {core::format::PersistentItemSlotKind::ArmorBody, SharedTypes::Legacy::EquipmentSlot::Body, &*armor.mBody},
+         }
+    };
 
     for (auto const& mapping : slots) {
         if (isLocal && localPlayer) {
@@ -996,11 +998,8 @@ void Recorder::recordConfigurationPacket(
         mConfigurationPacketIndices.emplace(packetId, mConfigurationPackets.size());
         mConfigurationPackets.push_back({packetId, std::move(stream.mBuffer)});
     } catch (std::exception const& exception) {
-        detail::getRecorderLogger().error(
-            "Unable to serialize replay configuration packet {}: {}",
-            packet.getName(),
-            exception.what()
-        );
+        detail::getRecorderLogger()
+            .error("Unable to serialize replay configuration packet {}: {}", packet.getName(), exception.what());
     } catch (...) {
         detail::getRecorderLogger().error("Unable to serialize replay configuration packet {}", packet.getName());
     }
@@ -1066,10 +1065,10 @@ std::string Recorder::encodePersistentColumnFromPackets(
     for (auto const& data : subChunkData) {
         core::format::PersistentSubChunkData persistentSub;
         auto const&                          offset = *data.mSubChunkPosOffset;
-        persistentSub.offsetX = static_cast<int8_t>(offset.mX);
-        persistentSub.offsetY = static_cast<int8_t>(offset.mY);
-        persistentSub.offsetZ = static_cast<int8_t>(offset.mZ);
-        persistentSub.allAir  = static_cast<SubChunkPacket::SubChunkRequestResult const&>(data.mResult)
+        persistentSub.offsetX                       = static_cast<int8_t>(offset.mX);
+        persistentSub.offsetY                       = static_cast<int8_t>(offset.mY);
+        persistentSub.offsetZ                       = static_cast<int8_t>(offset.mZ);
+        persistentSub.allAir = static_cast<SubChunkPacket::SubChunkRequestResult const&>(data.mResult)
                             == SubChunkPacket::SubChunkRequestResult::SuccessAllAir;
 
         [&](auto const& serializedSub) {
@@ -1249,7 +1248,8 @@ void Recorder::resolveDeferredCompletedChunks(
                     detail::getRecorderLogger()
                         .warn("Unable to capture completed chunk ({}, {}): {}", job.pos.x, job.pos.z, exception.what());
                 } catch (...) {
-                    detail::getRecorderLogger().warn("Unable to capture completed chunk ({}, {})", job.pos.x, job.pos.z);
+                    detail::getRecorderLogger()
+                        .warn("Unable to capture completed chunk ({}, {})", job.pos.x, job.pos.z);
                 }
             }
         };
@@ -1432,8 +1432,7 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
                 return false;
             }
         };
-        if (packetId == MinecraftPacketIds::AddActor
-            && hasNullEntityData(static_cast<AddActorPacket const&>(packet))) {
+        if (packetId == MinecraftPacketIds::AddActor && hasNullEntityData(static_cast<AddActorPacket const&>(packet))) {
             return;
         }
         if (packetId == MinecraftPacketIds::AddItemActor
@@ -1524,11 +1523,8 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
                 }
             }
         } catch (std::exception const& exception) {
-            detail::getRecorderLogger().warn(
-                "Unable to capture persistent update for {}: {}",
-                packet.getName(),
-                exception.what()
-            );
+            detail::getRecorderLogger()
+                .warn("Unable to capture persistent update for {}: {}", packet.getName(), exception.what());
             persistentBlockEntries.clear();
             persistentItemEntries.clear();
         } catch (...) {
@@ -1610,11 +1606,8 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
             mPendingPersistentItemUpdates.push_back(std::move(entry));
         }
     } catch (std::exception const& exception) {
-        detail::getRecorderLogger().error(
-            "Unable to serialize incoming game packet {}: {}",
-            packet.getName(),
-            exception.what()
-        );
+        detail::getRecorderLogger()
+            .error("Unable to serialize incoming game packet {}: {}", packet.getName(), exception.what());
     } catch (...) {
         detail::getRecorderLogger().error("Unable to serialize incoming game packet {}", packet.getName());
     }

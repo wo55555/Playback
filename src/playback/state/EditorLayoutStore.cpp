@@ -19,13 +19,9 @@ namespace playback::state {
 
 namespace {
 
-std::filesystem::path layoutPreferencesPath() {
-    return ports::platformHost().configDir() / "editor-layout.json";
-}
+std::filesystem::path layoutPreferencesPath() { return ports::platformHost().configDir() / "editor-layout.json"; }
 
-std::filesystem::path legacyLayoutPreferencesPath() {
-    return ports::platformHost().modDir() / "editor-layout.json";
-}
+std::filesystem::path legacyLayoutPreferencesPath() { return ports::platformHost().modDir() / "editor-layout.json"; }
 
 std::ifstream openLayoutPreferencesInput() {
     auto const    primaryPath = layoutPreferencesPath();
@@ -123,31 +119,31 @@ nlohmann::ordered_json buildLayoutPreferencesJson(EditorLayoutPreferences const&
     };
 
     return nlohmann::ordered_json{
-        {"detailsWidthRatio",           prefs.detailsWidthRatio                                                      },
-        {"timelineHeightRatio",         prefs.timelineHeightRatio                                                    },
-        {"videoAspectRatio",            prefs.videoAspectRatio                                                       },
-        {"showCameraPath",              prefs.cameraPathVisible                                                      },
-        {"infoOverlay",                 prefs.infoOverlayVisible                                                     },
-        {"autoPreview",                 prefs.autoPreviewEnabled                                                     },
-        {"compositionGuides",           std::move(compositionGuides)                                                 },
-        {"snap",                        prefs.snapEnabled                                                            },
-        {"uiScale",                     prefs.uiScaleTierName                                                        },
-        {"layoutPreference",            std::string(core::ui::layoutPreferenceName(prefs.layoutPreference))          },
+        {"detailsWidthRatio",           prefs.detailsWidthRatio                                                    },
+        {"timelineHeightRatio",         prefs.timelineHeightRatio                                                  },
+        {"videoAspectRatio",            prefs.videoAspectRatio                                                     },
+        {"showCameraPath",              prefs.cameraPathVisible                                                    },
+        {"infoOverlay",                 prefs.infoOverlayVisible                                                   },
+        {"autoPreview",                 prefs.autoPreviewEnabled                                                   },
+        {"compositionGuides",           std::move(compositionGuides)                                               },
+        {"snap",                        prefs.snapEnabled                                                          },
+        {"uiScale",                     prefs.uiScaleTierName                                                      },
+        {"layoutPreference",            std::string(core::ui::layoutPreferenceName(prefs.layoutPreference))        },
         {"simulatedInputMode",
          prefs.simulatedInputMode ? std::string(core::ui::inputModeName(*prefs.simulatedInputMode))
-                                  : std::string("auto")                                                              },
-        {"compactTouch",                nlohmann::ordered_json{{"timelineExpanded", prefs.compactTimelineExpanded}}  },
-        {"showTouchVirtualJoystick",    prefs.showTouchVirtualJoystick                                               },
-        {"shortcutKeyframeLens",        prefs.shortcutKeyframeLensFreeCamera ? "free" : "matchPreview"               },
-        {"shortcutKeyframeLensVersion", 2                                                                            },
-        {"trackListWidthRatio",         prefs.trackListWidthRatio                                                    },
-        {"disableServerResourcePacks",  ports::platformHost().config().replay.disableServerResourcePacks             },
-        {"ignoredCustomPackets",        ports::platformHost().config().replay.ignoredCustomPackets                   },
+                                  : std::string("auto")                                                            },
+        {"compactTouch",                nlohmann::ordered_json{{"timelineExpanded", prefs.compactTimelineExpanded}}},
+        {"showTouchVirtualJoystick",    prefs.showTouchVirtualJoystick                                             },
+        {"shortcutKeyframeLens",        prefs.shortcutKeyframeLensFreeCamera ? "free" : "matchPreview"             },
+        {"shortcutKeyframeLensVersion", 2                                                                          },
+        {"trackListWidthRatio",         prefs.trackListWidthRatio                                                  },
+        {"disableServerResourcePacks",  ports::platformHost().config().replay.disableServerResourcePacks           },
+        {"ignoredCustomPackets",        ports::platformHost().config().replay.ignoredCustomPackets                 },
         {"recordingIndicatorPosition",
-         std::string(configuration::recordingIndicatorPositionName(screen::recordingIndicatorPosition()))             },
-        {"hud",                         std::move(hud)                                                               },
-        {"previewAudio",                std::move(previewAudio)                                                      },
-        {"timelineViews",               std::move(timelineViews)                                                     }
+         std::string(configuration::recordingIndicatorPositionName(screen::recordingIndicatorPosition()))          },
+        {"hud",                         std::move(hud)                                                             },
+        {"previewAudio",                std::move(previewAudio)                                                    },
+        {"timelineViews",               std::move(timelineViews)                                                   }
     };
 }
 
@@ -283,10 +279,8 @@ EditorLayoutPreferences loadEditorLayoutPreferences() {
             prefs.timelineViews.insert_or_assign(
                 replayPath,
                 TimelineViewPreferences{
-                    zoomScale == view.end() ? 1.0f
-                                            : std::clamp(readFiniteFloat(view, "zoomScale", 1.0f), 1.0f, 20.0f),
-                    zoomScale == view.end() ? 0.0f
-                                            : std::max(0.0f, readFiniteFloat(view, "horizontalScroll", 0.0f))
+                    zoomScale == view.end() ? 1.0f : std::clamp(readFiniteFloat(view, "zoomScale", 1.0f), 1.0f, 20.0f),
+                    zoomScale == view.end() ? 0.0f : std::max(0.0f, readFiniteFloat(view, "horizontalScroll", 0.0f))
                 }
             );
         }
@@ -304,9 +298,8 @@ void saveEditorLayoutPreferences() {
     if (input) {
         auto config = nlohmann::ordered_json::parse(input, nullptr, false);
         if (config.is_object()) {
-            config["disableServerResourcePacks"] =
-                ports::platformHost().config().replay.disableServerResourcePacks;
-            config["ignoredCustomPackets"] = ports::platformHost().config().replay.ignoredCustomPackets;
+            config["disableServerResourcePacks"] = ports::platformHost().config().replay.disableServerResourcePacks;
+            config["ignoredCustomPackets"]       = ports::platformHost().config().replay.ignoredCustomPackets;
             config["recordingIndicatorPosition"] =
                 std::string(configuration::recordingIndicatorPositionName(screen::recordingIndicatorPosition()));
             writeLayoutPreferencesJson(config);

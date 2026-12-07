@@ -63,12 +63,12 @@ using namespace detail;
 
 namespace {
 
-constexpr auto             CenterChunkInjectionBudget = std::chrono::milliseconds(8);
+constexpr auto CenterChunkInjectionBudget = std::chrono::milliseconds(8);
 
-constexpr auto             SnapshotGamePacketBudget   = std::chrono::milliseconds(2);
+constexpr auto SnapshotGamePacketBudget = std::chrono::milliseconds(2);
 
 // Snapshot entities a seek waits on drain in one pass of up to this long instead of a few per client tick.
-constexpr auto       SeekEntityPacketBudget = std::chrono::milliseconds(50);
+constexpr auto SeekEntityPacketBudget = std::chrono::milliseconds(50);
 
 bool isSuccessfulSubChunkResult(SubChunkPacket::SubChunkRequestResult result) {
     return result == SubChunkPacket::SubChunkRequestResult::Success
@@ -213,11 +213,11 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
     }
     drainReaderDroppedFrames();
 
-    int const snapshotChunkX = static_cast<int>(std::floor(view.x / 16.0f));
-    int const snapshotChunkZ = static_cast<int>(std::floor(view.z / 16.0f));
-    int       centerX        = snapshotChunkX;
-    int       centerZ        = snapshotChunkZ;
-    bool      followCenter   = false;
+    int const   snapshotChunkX = static_cast<int>(std::floor(view.x / 16.0f));
+    int const   snapshotChunkZ = static_cast<int>(std::floor(view.z / 16.0f));
+    int         centerX        = snapshotChunkX;
+    int         centerZ        = snapshotChunkZ;
+    bool        followCenter   = false;
     std::string followSubject;
     if (auto const followed = followedPlayerChunkCenter(replayDimension->getDimensionId())) {
         centerX       = static_cast<int>(std::floor(followed->x / 16.0f));
@@ -246,10 +246,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
         auto const* meta = getOrDecodeChunkPacketMeta(index, true);
         if (!meta) {
             if (isCrossVersionMode()) {
-                getLogger().warn(
-                    "Dropping unreadable replay LevelChunk packet {} while preparing streaming",
-                    index
-                );
+                getLogger().warn("Dropping unreadable replay LevelChunk packet {} while preparing streaming", index);
                 recordDroppedPacket();
                 continue;
             }
@@ -321,10 +318,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
         auto const* meta = getOrDecodeChunkPacketMeta(index, false);
         if (!meta) {
             if (isCrossVersionMode()) {
-                getLogger().warn(
-                    "Dropping unreadable replay SubChunk packet {} while preparing streaming",
-                    index
-                );
+                getLogger().warn("Dropping unreadable replay SubChunk packet {} while preparing streaming", index);
                 recordDroppedPacket();
                 continue;
             }
@@ -1203,12 +1197,11 @@ bool ReplaySession::finishChunkInjection() {
 
     // Preserve the 1-tick PlayerList -> remote AddPlayer skin timing when remote players are queued;
     // when an interactive seek has no remote AddPlayer packets left, drain non-player snapshot packets now.
-    bool const seeking                 = mSeekTargetTick >= 0 && !mExportSeekRequested;
-    bool const hasPendingRemotePlayers = std::any_of(
-        mPendingSnapshotGamePackets.begin(),
-        mPendingSnapshotGamePackets.end(),
-        [](auto const& entry) { return entry.first == MinecraftPacketIds::AddPlayer; }
-    );
+    bool const seeking = mSeekTargetTick >= 0 && !mExportSeekRequested;
+    bool const hasPendingRemotePlayers =
+        std::any_of(mPendingSnapshotGamePackets.begin(), mPendingSnapshotGamePackets.end(), [](auto const& entry) {
+            return entry.first == MinecraftPacketIds::AddPlayer;
+        });
     if (seeking && !hasPendingRemotePlayers) {
         if (!mPendingSnapshotGamePackets.empty()) {
             auto const deadline = std::chrono::steady_clock::now() + SeekEntityPacketBudget;
@@ -1351,12 +1344,11 @@ void ReplaySession::handlePersistentChunkCached(PlaybackBuffer& data) {
 
             for (auto const& persistentSub : col->subChunks) {
                 SubChunkPacket::SubChunkPosOffset offset{};
-                offset.mX = static_cast<schar>(persistentSub.offsetX);
-                offset.mY = static_cast<schar>(persistentSub.offsetY);
-                offset.mZ = static_cast<schar>(persistentSub.offsetZ);
-                auto const result = persistentSub.allAir
-                                      ? SubChunkPacket::SubChunkRequestResult::SuccessAllAir
-                                      : SubChunkPacket::SubChunkRequestResult::Success;
+                offset.mX         = static_cast<schar>(persistentSub.offsetX);
+                offset.mY         = static_cast<schar>(persistentSub.offsetY);
+                offset.mZ         = static_cast<schar>(persistentSub.offsetZ);
+                auto const result = persistentSub.allAir ? SubChunkPacket::SubChunkRequestResult::SuccessAllAir
+                                                         : SubChunkPacket::SubChunkRequestResult::Success;
                 subChunkPacket.mSubChunkData->emplace_back(offset, result);
                 auto& entry               = subChunkPacket.mSubChunkData->back();
                 entry.mSerializedSubChunk = persistentSub.serializedSubChunk;
@@ -1433,8 +1425,8 @@ bool ReplaySession::deferSeekChunk(int index, bool levelChunk) {
 
     auto const sequence = ++mSeekDeferredSequence;
     if (levelChunk) {
-        bool const skipped = meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId();
-        ChunkPos const pos = meta->pos;
+        bool const     skipped = meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId();
+        ChunkPos const pos     = meta->pos;
         mSeekDeferredLevelChunkPackets.push_back(SeekDeferredLevelChunk{index, sequence, pos, skipped});
         if (!skipped) {
             mSeekLatestLevelChunks.insert_or_assign(pos, sequence);
@@ -1728,8 +1720,8 @@ void ReplaySession::clearSeekChunkDeferral() {
     mSeekLatestSubChunks.clear();
     mSeekHeldBlockPackets.clear();
     mSeekReleasedPackets.clear();
-    mSeekTickInterrupted = false;
-    mSeekTickResuming    = false;
+    mSeekTickInterrupted     = false;
+    mSeekTickResuming        = false;
     mSeekWindowEntered       = false;
     mSeekFlushedBatch        = false;
     mTimelineChunksStreaming = false;
@@ -2102,10 +2094,7 @@ bool ReplaySession::injectChunkPacket(std::string_view payload, MinecraftPacketI
             }
             return false;
         } catch (...) {
-            getLogger().warn(
-                "Replay chunk packet {} handler failed in cross-version mode",
-                static_cast<int>(packetId)
-            );
+            getLogger().warn("Replay chunk packet {} handler failed in cross-version mode", static_cast<int>(packetId));
             if (packetId == MinecraftPacketIds::FullChunkData) {
                 auto const&      pos = *static_cast<LevelChunkPacket const&>(*packet).mPos;
                 std::scoped_lock lock(mPendingLevelChunksMutex);

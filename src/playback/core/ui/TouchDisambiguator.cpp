@@ -23,12 +23,8 @@ void TouchDisambiguator::reset() noexcept {
     mHoldReady          = false;
 }
 
-TouchDisambiguationEvent TouchDisambiguator::onDown(
-    float    x,
-    float    y,
-    uint64_t nowMs,
-    bool     inScrollableRegion
-) noexcept {
+TouchDisambiguationEvent
+TouchDisambiguator::onDown(float x, float y, uint64_t nowMs, bool inScrollableRegion) noexcept {
     float const sx      = sanitizeCoord(x);
     float const sy      = sanitizeCoord(y);
     mState              = TouchDisambiguationState::Pending;

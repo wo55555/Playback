@@ -32,11 +32,7 @@ public:
     void setSimulationTimeScale(float speed) override;
     void setHudHidden(bool hidden) override;
 
-    void launchWorldAsync(
-        std::string         levelId,
-        std::string         levelName,
-        LaunchWorldCallback onResult
-    ) override;
+    void launchWorldAsync(std::string levelId, std::string levelName, LaunchWorldCallback onResult) override;
     void requestLeaveWorldAsync() override;
     void deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot) override;
 

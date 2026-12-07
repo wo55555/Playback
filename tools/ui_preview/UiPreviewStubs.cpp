@@ -113,7 +113,8 @@ public:
         return false;
     }
 
-    void requestFilePick(playback::ports::FilePickRequest request, playback::ports::FilePickCallback callback) override {
+    void
+    requestFilePick(playback::ports::FilePickRequest request, playback::ports::FilePickCallback callback) override {
         (void)request;
         if (callback) callback(std::nullopt);
     }
@@ -124,10 +125,10 @@ public:
     }
 
     [[nodiscard]] playback::ports::UiFontPaths uiFontPaths() const override {
-        std::scoped_lock           lock(mMutex);
+        std::scoped_lock             lock(mMutex);
         playback::ports::UiFontPaths paths;
 
-        std::filesystem::path const winFonts(L"C:\\Windows\\Fonts");
+        std::filesystem::path const             winFonts(L"C:\\Windows\\Fonts");
         constexpr std::array<wchar_t const*, 4> kWinFonts{
             L"msyh.ttc",
             L"msyh.ttf",
@@ -135,7 +136,7 @@ public:
             L"segoeui.ttf",
         };
         for (wchar_t const* name : kWinFonts) {
-            auto candidate = winFonts / name;
+            auto            candidate = winFonts / name;
             std::error_code ec;
             if (std::filesystem::exists(candidate, ec) && !ec) {
                 paths.cjkFonts.push_back(std::move(candidate));
@@ -143,7 +144,7 @@ public:
         }
 
         if (!mRepoRoot.empty()) {
-            auto iconCandidate = mRepoRoot / "assets" / "fonts" / "lucide.ttf";
+            auto            iconCandidate = mRepoRoot / "assets" / "fonts" / "lucide.ttf";
             std::error_code ec;
             if (std::filesystem::exists(iconCandidate, ec) && !ec) {
                 paths.iconFont = std::move(iconCandidate);
@@ -164,10 +165,10 @@ public:
     [[nodiscard]] int currentProtocolVersion() const override { return 924; }
 
 private:
-    mutable std::mutex             mMutex;
-    std::filesystem::path          mRepoRoot;
-    std::filesystem::path          mTempRoot;
-    std::atomic<bool>              mAndroidTouch{false};
+    mutable std::mutex              mMutex;
+    std::filesystem::path           mRepoRoot;
+    std::filesystem::path           mTempRoot;
+    std::atomic<bool>               mAndroidTouch{false};
     playback::configuration::Config mConfig{};
 };
 
@@ -554,7 +555,7 @@ namespace playback::screen {
 
 namespace {
 
-std::atomic<RecordDialog> gActiveRecordDialog{RecordDialog::None};
+std::atomic<RecordDialog>                              gActiveRecordDialog{RecordDialog::None};
 std::atomic<configuration::RecordingIndicatorPosition> gIndicatorPos{
     configuration::RecordingIndicatorPosition::TopRight
 };

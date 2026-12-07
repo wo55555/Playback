@@ -66,9 +66,7 @@ struct ReplayThumbnailLoader::Impl {
     void run() {
         std::unique_lock lock(mutex);
         while (!stopRequested) {
-            changed.wait(lock, [&] {
-                return stopRequested || (!frameOpen && !queued.empty() && hasCacheSpace());
-            });
+            changed.wait(lock, [&] { return stopRequested || (!frameOpen && !queued.empty() && hasCacheSpace()); });
             if (stopRequested) break;
             active = std::move(queued.front());
             queued.pop_front();
@@ -89,8 +87,7 @@ struct ReplayThumbnailLoader::Impl {
                 return stopRequested || active->generation != generation || active->cancelled
                     || (!frameOpen && hasCacheSpace());
             });
-            if (!stopRequested && active->generation == generation && !active->cancelled
-                && active->frame == frame) {
+            if (!stopRequested && active->generation == generation && !active->cancelled && active->frame == frame) {
                 if (cache.size() == MaxDecodedThumbnails) cache.erase(replaceable());
                 bool const consumed = pixels == failure;
                 cache.push_back({std::move(active->path), std::move(pixels), active->frame, consumed});

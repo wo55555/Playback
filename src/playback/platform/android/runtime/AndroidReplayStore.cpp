@@ -35,8 +35,8 @@ void synthesizeFallbackBaseline(core::replay::LegacyReplayData& data) {
     if (data.samples.empty()) {
         int const stepTicks = 20;
         for (int tick = 0; tick <= totalTicks; tick += stepTicks) {
-            float const t     = static_cast<float>(tick) / static_cast<float>(std::max(1, totalTicks));
-            float const angle = t * 6.2831853f * 0.25f;
+            float const                      t = static_cast<float>(tick) / static_cast<float>(std::max(1, totalTicks));
+            float const                      angle = t * 6.2831853f * 0.25f;
             core::replay::LegacyReplaySample sample;
             sample.tick  = static_cast<float>(tick);
             sample.x     = std::cos(angle) * 8.0f;
@@ -71,12 +71,14 @@ void synthesizeFallbackBaseline(core::replay::LegacyReplayData& data) {
     if (data.players.empty()) {
         for (auto const& ent : data.entities) {
             if (!ent.player) continue;
-            data.players.push_back(ports::ReplayPlayerInfo{
-                .uuid     = ent.choice,
-                .name     = ent.label,
-                .recorder = ent.recorder,
-                .present  = true,
-            });
+            data.players.push_back(
+                ports::ReplayPlayerInfo{
+                    .uuid     = ent.choice,
+                    .name     = ent.label,
+                    .recorder = ent.recorder,
+                    .present  = true,
+                }
+            );
         }
     }
 }
@@ -111,16 +113,15 @@ bool AndroidReplayStore::loadLegacyReplay(
 
     std::string const stem = core::util::pathToUtf8(archivePath.stem());
     try {
-        auto const meta          = core::format::PlaybackMeta::fromJson(*metaText);
-        std::string const name   = (meta.name.empty() || meta.name == "Unnamed") ? stem : meta.name;
-        outData.displayName      = meta.worldName.empty() ? name : meta.worldName;
-        outData.gameVersion      = meta.gameVersion;
-        outData.protocolVersion  = meta.protocolVersion;
-        outData.totalTicks       = meta.totalTicks;
+        auto const        meta  = core::format::PlaybackMeta::fromJson(*metaText);
+        std::string const name  = (meta.name.empty() || meta.name == "Unnamed") ? stem : meta.name;
+        outData.displayName     = meta.worldName.empty() ? name : meta.worldName;
+        outData.gameVersion     = meta.gameVersion;
+        outData.protocolVersion = meta.protocolVersion;
+        outData.totalTicks      = meta.totalTicks;
 
-        int const targetProtocol = runtimeProtocolVersion > 0
-                                     ? runtimeProtocolVersion
-                                     : core::format::PlaybackMeta::currentProtocolVersion();
+        int const targetProtocol =
+            runtimeProtocolVersion > 0 ? runtimeProtocolVersion : core::format::PlaybackMeta::currentProtocolVersion();
         outData.compatibility      = {};
         outData.compatibility.mode = core::format::classifyReplayCompatibility(
             meta.schemaVersion,
@@ -129,13 +130,9 @@ bool AndroidReplayStore::loadLegacyReplay(
             targetProtocol
         );
         if (outData.compatibility.mode == core::format::ReplayCompatibilityMode::Incompatible) {
-            std::string const targetGame = runtimeGameVersion.empty()
-                                             ? core::format::PlaybackMeta::currentGameVersion()
-                                             : std::string(runtimeGameVersion);
-            outError                     = "playback.replayBrowser.problem.versionMismatch"_tr(
-                meta.gameVersion,
-                targetGame
-            );
+            std::string const targetGame = runtimeGameVersion.empty() ? core::format::PlaybackMeta::currentGameVersion()
+                                                                      : std::string(runtimeGameVersion);
+            outError = "playback.replayBrowser.problem.versionMismatch"_tr(meta.gameVersion, targetGame);
             return false;
         }
     } catch (std::exception const& e) {
@@ -163,7 +160,11 @@ bool AndroidReplayStore::loadLegacyReplay(
                 }
             }
         } catch (std::exception const& e) {
-            ports::logWarn("Failed parsing android_track.json in {}: {}", core::util::pathToUtf8(archivePath), e.what());
+            ports::logWarn(
+                "Failed parsing android_track.json in {}: {}",
+                core::util::pathToUtf8(archivePath),
+                e.what()
+            );
         }
     }
 

@@ -208,18 +208,12 @@ bool toolbarControl(ToolbarControl const& control) {
     if (fill) drawList->AddRectFilled(origin, max, fade(fill, control.enabled), rounding);
     if (border) drawList->AddRect(origin, max, fade(border, control.enabled), rounding, 0, 1.0f);
 
-    ImU32 const textColour = fade(
-        (control.active || control.framed || live) ? theme::kText : theme::kTextSecondary,
-        control.enabled
-    );
-    ImU32 const iconColour = fade(
-        control.active ? theme::kAccentHover : (live ? theme::kText : theme::kIconInactive),
-        control.enabled
-    );
-    ImU32 const caretColour = fade(
-        control.active ? theme::kAccentHover : (live ? theme::kText : theme::kTextSecondary),
-        control.enabled
-    );
+    ImU32 const textColour =
+        fade((control.active || control.framed || live) ? theme::kText : theme::kTextSecondary, control.enabled);
+    ImU32 const iconColour =
+        fade(control.active ? theme::kAccentHover : (live ? theme::kText : theme::kIconInactive), control.enabled);
+    ImU32 const caretColour =
+        fade(control.active ? theme::kAccentHover : (live ? theme::kText : theme::kTextSecondary), control.enabled);
     float const centreY = origin.y + height * 0.5f;
     float const gap     = metrics::iconTextGap();
     bool const  square  = !control.label && !control.caret;
@@ -329,8 +323,7 @@ void ViewportPanel::pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse) {
             mVideoRect.GetHeight()
         );
         if (auto const direction = entity_menu::unprojectDirection(ctx.cameraProjection->viewProjection, ndcX, ndcY)) {
-            if (auto const block =
-                    ctx.commands.pickBlock(*eye, *direction, kPickBlockDistance)) {
+            if (auto const block = ctx.commands.pickBlock(*eye, *direction, kPickBlockDistance)) {
                 mPickedCoords        = entity_menu::formatBlockCoords((*block)[0], (*block)[1], (*block)[2]);
                 mPickedCoordsIsBlock = true;
                 return;
@@ -362,7 +355,7 @@ void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
     if (mPickedEntity) {
         auto const& entity = *mPickedEntity;
         ImGui::TextDisabled("%s", entityMenuLabel(entity).c_str());
-        bool const following = ctx.state.followingRecordedPlayer && ctx.state.replaySubjectChoice == entity.choice;
+        bool const following   = ctx.state.followingRecordedPlayer && ctx.state.replaySubjectChoice == entity.choice;
         bool const thirdPerson = ctx.state.followThirdPerson;
         auto const follow      = entity_menu::followState(exportActive);
         if (item(
@@ -538,18 +531,26 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
             float const     stroke = 1.5f * ctx.uiMetrics.dpiScale;
             constexpr ImU32 kBracketColour = IM_COL32(255, 255, 255, 165);
             if (leg > 0.0f && stroke > 0.0f) {
-                ImVec2 const tl[3]{{videoMin.x, videoMin.y + leg}, videoMin, {videoMin.x + leg, videoMin.y}};
+                ImVec2 const tl[3]{
+                    {videoMin.x,       videoMin.y + leg},
+                    videoMin,
+                    {videoMin.x + leg, videoMin.y      }
+                };
                 ImVec2 const tr[3]{
-                    {videoMax.x - leg, videoMin.y},
-                    {videoMax.x, videoMin.y},
-                    {videoMax.x, videoMin.y + leg}
+                    {videoMax.x - leg, videoMin.y      },
+                    {videoMax.x,       videoMin.y      },
+                    {videoMax.x,       videoMin.y + leg}
                 };
                 ImVec2 const bl[3]{
-                    {videoMin.x, videoMax.y - leg},
-                    {videoMin.x, videoMax.y},
-                    {videoMin.x + leg, videoMax.y}
+                    {videoMin.x,       videoMax.y - leg},
+                    {videoMin.x,       videoMax.y      },
+                    {videoMin.x + leg, videoMax.y      }
                 };
-                ImVec2 const br[3]{{videoMax.x - leg, videoMax.y}, videoMax, {videoMax.x, videoMax.y - leg}};
+                ImVec2 const br[3]{
+                    {videoMax.x - leg, videoMax.y      },
+                    videoMax,
+                    {videoMax.x,       videoMax.y - leg}
+                };
                 drawList->AddPolyline(tl, 3, kBracketColour, ImDrawFlags_None, stroke);
                 drawList->AddPolyline(tr, 3, kBracketColour, ImDrawFlags_None, stroke);
                 drawList->AddPolyline(bl, 3, kBracketColour, ImDrawFlags_None, stroke);
@@ -564,8 +565,8 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
     // The floating transport overlaps this hit box; without this it would keep the hover id.
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##viewport-video", videoSize);
-    bool const thirdPersonOrbitActive = ctx.state.editorVisible && ctx.state.followingRecordedPlayer
-                                     && ctx.state.followThirdPerson && !exportActive;
+    bool const thirdPersonOrbitActive =
+        ctx.state.editorVisible && ctx.state.followingRecordedPlayer && ctx.state.followThirdPerson && !exportActive;
     if (thirdPersonOrbitActive) {
         if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             ImVec2 const delta = ImGui::GetIO().MouseDelta;
@@ -611,8 +612,7 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
     bool const rightClickNoDrag = ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)
                                && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).x == 0.0f
                                && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).y == 0.0f;
-    bool const longPressedVideo = ctx.gesture.longPressTriggered
-                               && ctx.gesture.longPressX >= mVideoRect.min.x
+    bool const longPressedVideo = ctx.gesture.longPressTriggered && ctx.gesture.longPressX >= mVideoRect.min.x
                                && ctx.gesture.longPressX <= mVideoRect.max.x
                                && ctx.gesture.longPressY >= mVideoRect.min.y
                                && ctx.gesture.longPressY <= mVideoRect.max.y;
@@ -636,8 +636,8 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     bool const   compact  = ctx.uiMetrics.isCompact();
     float const  scale    = metrics::scale();
     float const  control  = metrics::control();
-    float const  height   = compact ? (std::max(control, 34.0f * scale) + std::round(6.0f * scale))
-                                    : (control + std::round(8.0f * scale));
+    float const  height =
+        compact ? (std::max(control, 34.0f * scale) + std::round(6.0f * scale)) : (control + std::round(8.0f * scale));
     float const  controlY = std::round((height - control) * 0.5f);
     bool const   overlayPassthrough = !mGameTexture && ports::platformHost().traits().usesOverlayViewport;
     ImVec2 const origin             = ImGui::GetCursorScreenPos();
@@ -997,7 +997,7 @@ void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& video
     // The timeline sample when the preview draws one, otherwise the pose the frame was drawn with. The view-projection
     // comes first: the renderer pose keeps the camera's FOV field, not the projection the frame used.
     std::optional<keyframe::CameraRenderState> drawn;
-    bool const useTimelineSample =
+    bool const                                 useTimelineSample =
         keyframe::wasPreviewCameraApplied() && !(ctx.commands.isViewportMaximized() && !mAutoPreview);
     if (auto const& timeline = ctx.state.cameraTimeline;
         timeline && !ctx.state.followingRecordedPlayer && useTimelineSample) {

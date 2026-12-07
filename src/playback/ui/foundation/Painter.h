@@ -25,12 +25,7 @@ void paintSurface(
     bool                  withBorder = false
 );
 
-void paintFrostedGlass(
-    ImDrawList*     dl,
-    core::ui::RectF rect,
-    float           roundingPx = 0.0f,
-    bool            elevated   = false
-);
+void paintFrostedGlass(ImDrawList* dl, core::ui::RectF rect, float roundingPx = 0.0f, bool elevated = false);
 
 void paintStateOverlay(
     ImDrawList*                dl,
@@ -40,13 +35,7 @@ void paintStateOverlay(
     float                      roundingPx = 0.0f
 );
 
-void paintStatusDot(
-    ImDrawList*     dl,
-    ImVec2          center,
-    float           radiusPx,
-    core::ui::Rgba8 color,
-    bool            glow = false
-);
+void paintStatusDot(ImDrawList* dl, ImVec2 center, float radiusPx, core::ui::Rgba8 color, bool glow = false);
 
 void paintCenteredIconAndLabel(
     ImDrawList*     dl,

@@ -69,13 +69,13 @@ private:
 #endif
 };
 
-SharedSlot<Binding const>                        gPreview;
-SharedSlot<Binding const>                        gExport;
-SharedSlot<CameraTimelineRenderContext const>    gPreviewRenderContext;
-SharedSlot<CameraTimelineRenderContext const>    gExportRenderContext;
-thread_local CameraTimelineRenderContextHandle   gRenderContext;
-std::atomic_bool                                 gPreviewWasApplied{};
-std::atomic_uint64_t                             gPreviewGeneration{};
+SharedSlot<Binding const>                      gPreview;
+SharedSlot<Binding const>                      gExport;
+SharedSlot<CameraTimelineRenderContext const>  gPreviewRenderContext;
+SharedSlot<CameraTimelineRenderContext const>  gExportRenderContext;
+thread_local CameraTimelineRenderContextHandle gRenderContext;
+std::atomic_bool                               gPreviewWasApplied{};
+std::atomic_uint64_t                           gPreviewGeneration{};
 
 std::mutex                       gPreviewPoseMutex;
 std::optional<CameraRenderState> gLastPreviewPose;

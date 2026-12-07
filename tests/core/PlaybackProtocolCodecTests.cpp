@@ -123,9 +123,8 @@ void testChunkCacheCodecRoundTripAndErrors() {
         large.append(makePseudoRandomBytes(20480, 0x0F0F0F0Fu));
         PC_CHECK(large.size() >= 128u * 1024u);
 
-        std::vector<std::string> const inputs = {large, blockA, ""};
-        size_t const                   packedSize =
-            (4u + large.size()) + (4u + blockA.size()) + (4u + 0u);
+        std::vector<std::string> const inputs     = {large, blockA, ""};
+        size_t const                   packedSize = (4u + large.size()) + (4u + blockA.size()) + (4u + 0u);
 
         std::string              compressed;
         std::vector<std::string> decoded;
@@ -172,14 +171,14 @@ void testChunkCacheCodecRoundTripAndErrors() {
 }
 
 struct RecordedChunkEvents {
-    int                                            snapshotBegins = 0;
-    int                                            snapshotEnds   = 0;
+    int                                                          snapshotBegins = 0;
+    int                                                          snapshotEnds   = 0;
     std::vector<playback::core::format::PlaybackSnapshotContext> contexts;
-    std::vector<std::string>                       localPlayers;
-    std::vector<std::pair<uint16_t, std::string>>  configPackets;
-    std::vector<int32_t>                           levelChunks;
-    std::vector<int32_t>                           subChunks;
-    std::vector<std::pair<uint16_t, std::string>>  gamePackets;
+    std::vector<std::string>                                     localPlayers;
+    std::vector<std::pair<uint16_t, std::string>>                configPackets;
+    std::vector<int32_t>                                         levelChunks;
+    std::vector<int32_t>                                         subChunks;
+    std::vector<std::pair<uint16_t, std::string>>                gamePackets;
     struct CameraOffsetSample {
         float x{};
         float y{};
@@ -427,8 +426,7 @@ struct TempArchivePathGuard {
 
     explicit TempArchivePathGuard(std::string_view stem) {
         auto const stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path             = std::filesystem::temp_directory_path()
-             / (std::string(stem) + "_" + std::to_string(stamp) + ".playback");
+        path = std::filesystem::temp_directory_path() / (std::string(stem) + "_" + std::to_string(stamp) + ".playback");
         std::error_code ec;
         std::filesystem::remove(path, ec);
     }
@@ -787,8 +785,8 @@ void testRealSamplePlaybackSmoke() {
 
     std::filesystem::path const samplePath("E:\\LeviInstances\\work\\pb-stage-b-mobile-ui\\sample_2620.playback");
     if (!std::filesystem::exists(samplePath)) {
-        std::cout << "[PlaybackProtocolCodecTests] Skipping real sample smoke test (missing: "
-                  << samplePath.string() << ")\n";
+        std::cout << "[PlaybackProtocolCodecTests] Skipping real sample smoke test (missing: " << samplePath.string()
+                  << ")\n";
         return;
     }
 
@@ -832,8 +830,8 @@ void testRealSamplePlaybackSmoke() {
         bool            reachedEnd = false;
         bool const      tickOk     = reader.readNextTick(batch, reachedEnd, &err);
         if (!tickOk) {
-            std::cerr << "[PlaybackProtocolCodecTests] sample_2620 readNextTick err at tick " << ticksRead
-                      << ": " << err << '\n';
+            std::cerr << "[PlaybackProtocolCodecTests] sample_2620 readNextTick err at tick " << ticksRead << ": "
+                      << err << '\n';
             PC_CHECK(tickOk);
             break;
         }
@@ -841,7 +839,7 @@ void testRealSamplePlaybackSmoke() {
             break;
         }
         ++ticksRead;
-        moveSamples += batch.entityMoves.size();
+        moveSamples     += batch.entityMoves.size();
         timelinePackets += batch.packets.size();
         if (batch.localCamera.has_value()) {
             ++cameraSamples;
@@ -867,10 +865,10 @@ void testRealSamplePlaybackSmoke() {
     PC_CHECK(tick80.tickIndex == 80);
 
     std::cout << "[PlaybackProtocolCodecTests] sample_2620.playback: snapPackets=" << snapPackets.size()
-              << " (levelChunks=" << snapLevelChunks << ", subChunks=" << snapSubChunks
-              << ", other=" << snapOther << "), ticks=" << ticksRead
-              << ", moveEntitiesSamples=" << moveSamples << ", timelinePackets=" << timelinePackets
-              << ", cameraSamples=" << cameraSamples << ", seek80Packets=" << seekPackets.size() << '\n';
+              << " (levelChunks=" << snapLevelChunks << ", subChunks=" << snapSubChunks << ", other=" << snapOther
+              << "), ticks=" << ticksRead << ", moveEntitiesSamples=" << moveSamples
+              << ", timelinePackets=" << timelinePackets << ", cameraSamples=" << cameraSamples
+              << ", seek80Packets=" << seekPackets.size() << '\n';
 }
 
 } // namespace

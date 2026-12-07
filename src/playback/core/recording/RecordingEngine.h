@@ -51,23 +51,23 @@ public:
     [[nodiscard]] std::string           currentDisplayName() const;
 
 private:
-    ports::IGameRuntime&                  mRuntime;
-    std::shared_ptr<std::atomic<bool>>    mAlive;
-    mutable std::mutex                    mMutex;
-    std::filesystem::path                 mReplaysDirOverride;
-    ThumbnailPngCaptureFn                 mThumbnailCaptureFn;
-    PassiveWorldCache                     mPassiveCache;
-    core::format::PlaybackArchiveWriter   mArchiveWriter;
-    std::string                           mCurrentDisplayName;
-    std::filesystem::path                 mLastSavedPath;
-    std::atomic<bool>                     mRecording{false};
-    std::atomic<bool>                     mPaused{false};
-    std::atomic<bool>                     mSaving{false};
-    std::atomic<bool>                     mSuppressPassiveCapture{false};
-    std::atomic<bool>                     mPacketCaptureEnabled{false};
-    std::atomic<bool>                     mPassiveCacheNonEmpty{false};
-    std::atomic<int>                      mRecordedTicks{0};
-    std::atomic<uint64_t>                 mRecordedPacketCount{0};
+    ports::IGameRuntime&                mRuntime;
+    std::shared_ptr<std::atomic<bool>>  mAlive;
+    mutable std::mutex                  mMutex;
+    std::filesystem::path               mReplaysDirOverride;
+    ThumbnailPngCaptureFn               mThumbnailCaptureFn;
+    PassiveWorldCache                   mPassiveCache;
+    core::format::PlaybackArchiveWriter mArchiveWriter;
+    std::string                         mCurrentDisplayName;
+    std::filesystem::path               mLastSavedPath;
+    std::atomic<bool>                   mRecording{false};
+    std::atomic<bool>                   mPaused{false};
+    std::atomic<bool>                   mSaving{false};
+    std::atomic<bool>                   mSuppressPassiveCapture{false};
+    std::atomic<bool>                   mPacketCaptureEnabled{false};
+    std::atomic<bool>                   mPassiveCacheNonEmpty{false};
+    std::atomic<int>                    mRecordedTicks{0};
+    std::atomic<uint64_t>               mRecordedPacketCount{0};
 };
 
 } // namespace playback::core::recording

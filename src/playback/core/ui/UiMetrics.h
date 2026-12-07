@@ -39,25 +39,15 @@ struct UiMetrics {
     float                 multiTrackSheetRatio{0.42f};
     float                 compactTimelineRatio{0.38f};
 
-    [[nodiscard]] constexpr bool isTouch() const noexcept {
-        return primaryPointer == ports::PrimaryPointer::Touch;
-    }
+    [[nodiscard]] constexpr bool isTouch() const noexcept { return primaryPointer == ports::PrimaryPointer::Touch; }
 
-    [[nodiscard]] constexpr bool isMouse() const noexcept {
-        return primaryPointer == ports::PrimaryPointer::Mouse;
-    }
+    [[nodiscard]] constexpr bool isMouse() const noexcept { return primaryPointer == ports::PrimaryPointer::Mouse; }
 
-    [[nodiscard]] constexpr bool isCompact() const noexcept {
-        return layoutProfile == LayoutProfile::CompactTouch;
-    }
+    [[nodiscard]] constexpr bool isCompact() const noexcept { return layoutProfile == LayoutProfile::CompactTouch; }
 
-    [[nodiscard]] constexpr float sp(float baseSp) const noexcept {
-        return baseSp * scale * fontScale;
-    }
+    [[nodiscard]] constexpr float sp(float baseSp) const noexcept { return baseSp * scale * fontScale; }
 
-    [[nodiscard]] constexpr float unit() const noexcept {
-        return isTouch() ? dpiScale : scale;
-    }
+    [[nodiscard]] constexpr float unit() const noexcept { return isTouch() ? dpiScale : scale; }
 };
 
 [[nodiscard]] constexpr UiMetrics buildUiMetrics(DisplayMetrics const& dm, float uiScale = 1.0f) noexcept {
@@ -70,21 +60,20 @@ struct UiMetrics {
     float const         scale       = (uiScale > 0.5f ? uiScale : 1.0f);
 
     UiMetrics metrics{};
-    metrics.inputMode     = dm.activeInput;
+    metrics.inputMode      = dm.activeInput;
     metrics.primaryPointer = caps.primaryPointer;
-    metrics.hasKeyboard   = caps.hasKeyboard;
-    metrics.hasGamepad    = caps.hasGamepad;
-    metrics.layoutProfile = profile;
-    metrics.layoutClass   = layoutClass;
-    metrics.density       = touch
-                              ? Density::Touch
-                              : ((layoutClass == LayoutClass::Large || layoutClass == LayoutClass::ExtraLarge)
-                                     ? Density::Comfortable
-                                     : Density::Compact);
-    metrics.showCustomCursor       = mouse;
-    metrics.enableHoverTooltips    = mouse;
-    metrics.autoSoftKeyboard       = touch && !caps.hasKeyboard;
-    metrics.showVirtualJoystick    = metrics.isTouch() && !caps.hasGamepad && dm.activeInput != ports::InputMode::Gamepad;
+    metrics.hasKeyboard    = caps.hasKeyboard;
+    metrics.hasGamepad     = caps.hasGamepad;
+    metrics.layoutProfile  = profile;
+    metrics.layoutClass    = layoutClass;
+    metrics.density =
+        touch ? Density::Touch
+              : ((layoutClass == LayoutClass::Large || layoutClass == LayoutClass::ExtraLarge) ? Density::Comfortable
+                                                                                               : Density::Compact);
+    metrics.showCustomCursor    = mouse;
+    metrics.enableHoverTooltips = mouse;
+    metrics.autoSoftKeyboard    = touch && !caps.hasKeyboard;
+    metrics.showVirtualJoystick = metrics.isTouch() && !caps.hasGamepad && dm.activeInput != ports::InputMode::Gamepad;
     metrics.enableAntiDriftNumeric = touch;
     metrics.scale                  = scale;
     metrics.dpiScale               = dp;

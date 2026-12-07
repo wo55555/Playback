@@ -37,9 +37,9 @@ struct BarrierState {
     std::timed_mutex   captureMutex;
     std::mutex         bindingMutex;
     InsertGroupBinding binding;
-    game::compat::ClientLevelT*  activeLevel{};
+    game::compat::ClientLevelT* activeLevel{};
     TaskGroup*         pendingInsertGroup{};
-    game::compat::ClientLevelT*  pendingInsertGroupLevel{};
+    game::compat::ClientLevelT* pendingInsertGroupLevel{};
     bool               discoveryHookInstalled{};
 };
 
@@ -281,7 +281,8 @@ ChunkMutationBarrier::TickBoundaryGuard::TickBoundaryGuard(game::compat::ClientL
 
 ChunkMutationBarrier::TickBoundaryGuard::~TickBoundaryGuard() noexcept { tickBoundaryLevel = mPreviousLevel; }
 
-ChunkMutationBarrier::TickBoundaryGuard ChunkMutationBarrier::enterTickBoundary(game::compat::ClientLevelT& level) noexcept {
+ChunkMutationBarrier::TickBoundaryGuard
+ChunkMutationBarrier::enterTickBoundary(game::compat::ClientLevelT& level) noexcept {
     return TickBoundaryGuard(level);
 }
 
@@ -413,9 +414,9 @@ bool hookChunkMutationBarrier(bool enable) {
     }
 
     InsertGroupBinding previousBinding;
-    game::compat::ClientLevelT*  previousActiveLevel{};
+    game::compat::ClientLevelT* previousActiveLevel{};
     TaskGroup*         previousPendingInsertGroup{};
-    game::compat::ClientLevelT*  previousPendingInsertGroupLevel{};
+    game::compat::ClientLevelT* previousPendingInsertGroupLevel{};
     {
         std::lock_guard bindingLock(state.bindingMutex);
         if (noneInstalled() && !state.discoveryHookInstalled) return true;

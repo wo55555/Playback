@@ -49,8 +49,7 @@ std::string_view actionIdName(ActionId id) noexcept {
 }
 
 bool isValidActionId(uint8_t raw) noexcept {
-    return raw >= static_cast<uint8_t>(ActionId::NextTick)
-        && raw <= static_cast<uint8_t>(ActionId::ModData);
+    return raw >= static_cast<uint8_t>(ActionId::NextTick) && raw <= static_cast<uint8_t>(ActionId::ModData);
 }
 
 void dispatchAction(ActionId id, replay::ReplaySession& session, io::PlaybackBuffer& data) {

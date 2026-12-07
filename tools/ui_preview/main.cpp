@@ -89,12 +89,14 @@ struct ViewportPreset {
     bool        isAndroidTouch;
 };
 
-constexpr std::array<ViewportPreset, 4> kInteractivePresets{{
-    {"PC 1600x900", 1600, 900, 1.0f, false},
-    {"PC 780x620", 780, 620, 1.0f, false},
-    {"PC 760x420", 760, 420, 1.0f, false},
-    {"Android 1280x720 @2x Touch", 1280, 720, 2.0f, true},
-}};
+constexpr std::array<ViewportPreset, 4> kInteractivePresets{
+    {
+     {"PC 1600x900", 1600, 900, 1.0f, false},
+     {"PC 780x620", 780, 620, 1.0f, false},
+     {"PC 760x420", 760, 420, 1.0f, false},
+     {"Android 1280x720 @2x Touch", 1280, 720, 2.0f, true},
+     }
+};
 
 void printUsage() {
     std::printf(
@@ -227,26 +229,89 @@ struct BackdropTheme {
     float                  phase;
 };
 
-constexpr std::array<BackdropTheme, 6> kProceduralThemes{{
-    // Daylight Alpine Valley (also used as default editor backdrop)
-    {{48, 114, 212}, {154, 206, 245}, {255, 246, 198}, {76, 112, 138}, {68, 128, 72}, {92, 166, 68}, {114, 88, 64}, {42, 112, 178}, 0.76f, 0.24f, 0.0f},
-    // Golden Sunset Peaks
-    {{44, 48, 108}, {236, 146, 94}, {255, 216, 136}, {104, 72, 102}, {82, 86, 62}, {118, 134, 58}, {94, 70, 56}, {56, 86, 132}, 0.28f, 0.34f, 1.3f},
-    // Emerald Mountain Ridge
-    {{38, 102, 186}, {132, 198, 224}, {245, 248, 222}, {58, 98, 112}, {48, 118, 84}, {72, 158, 86}, {98, 96, 92}, {34, 124, 152}, 0.62f, 0.20f, 2.6f},
-    // Crimson Nether Horizon
-    {{58, 18, 24}, {154, 48, 34}, {255, 164, 72}, {84, 30, 32}, {106, 42, 34}, {136, 54, 42}, {74, 34, 34}, {232, 104, 28}, 0.50f, 0.42f, 3.9f},
-    // Twilight Taiga Coast
-    {{22, 34, 68}, {86, 116, 164}, {218, 228, 248}, {46, 66, 92}, {42, 78, 68}, {56, 102, 78}, {76, 74, 82}, {30, 68, 118}, 0.80f, 0.22f, 5.1f},
-    // Warm Mesa Canyon
-    {{66, 124, 196}, {216, 196, 162}, {255, 236, 184}, {156, 104, 78}, {178, 98, 62}, {198, 126, 74}, {148, 72, 48}, {54, 128, 156}, 0.36f, 0.26f, 6.4f},
-}};
+constexpr std::array<BackdropTheme, 6> kProceduralThemes{
+    {
+     // Daylight Alpine Valley (also used as default editor backdrop)
+        {{48, 114, 212},
+         {154, 206, 245},
+         {255, 246, 198},
+         {76, 112, 138},
+         {68, 128, 72},
+         {92, 166, 68},
+         {114, 88, 64},
+         {42, 112, 178},
+         0.76f,
+         0.24f,
+         0.0f},
+     // Golden Sunset Peaks
+        {{44, 48, 108},
+         {236, 146, 94},
+         {255, 216, 136},
+         {104, 72, 102},
+         {82, 86, 62},
+         {118, 134, 58},
+         {94, 70, 56},
+         {56, 86, 132},
+         0.28f,
+         0.34f,
+         1.3f},
+     // Emerald Mountain Ridge
+        {{38, 102, 186},
+         {132, 198, 224},
+         {245, 248, 222},
+         {58, 98, 112},
+         {48, 118, 84},
+         {72, 158, 86},
+         {98, 96, 92},
+         {34, 124, 152},
+         0.62f,
+         0.20f,
+         2.6f},
+     // Crimson Nether Horizon
+        {{58, 18, 24},
+         {154, 48, 34},
+         {255, 164, 72},
+         {84, 30, 32},
+         {106, 42, 34},
+         {136, 54, 42},
+         {74, 34, 34},
+         {232, 104, 28},
+         0.50f,
+         0.42f,
+         3.9f},
+     // Twilight Taiga Coast
+        {{22, 34, 68},
+         {86, 116, 164},
+         {218, 228, 248},
+         {46, 66, 92},
+         {42, 78, 68},
+         {56, 102, 78},
+         {76, 74, 82},
+         {30, 68, 118},
+         0.80f,
+         0.22f,
+         5.1f},
+     // Warm Mesa Canyon
+        {{66, 124, 196},
+         {216, 196, 162},
+         {255, 236, 184},
+         {156, 104, 78},
+         {178, 98, 62},
+         {198, 126, 74},
+         {148, 72, 48},
+         {54, 128, 156},
+         0.36f,
+         0.26f,
+         6.4f},
+     }
+};
 
 std::vector<uint8_t> buildProceduralBackdrop(uint32_t width, uint32_t height, BackdropTheme const& t) {
     std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4u, 255u);
 
     auto lerpU8 = [](uint8_t a, uint8_t b, float f) -> uint8_t {
-        float const v = static_cast<float>(a) + (static_cast<float>(b) - static_cast<float>(a)) * std::clamp(f, 0.0f, 1.0f);
+        float const v =
+            static_cast<float>(a) + (static_cast<float>(b) - static_cast<float>(a)) * std::clamp(f, 0.0f, 1.0f);
         return static_cast<uint8_t>(std::clamp(std::lround(v), 0l, 255l));
     };
 
@@ -329,7 +394,8 @@ std::vector<uint8_t> buildProceduralBackdrop(uint32_t width, uint32_t height, Ba
                 auto           clampAdd = [&](uint8_t base) -> uint8_t {
                     return static_cast<uint8_t>(std::clamp(std::lround(static_cast<float>(base) + jitter), 0l, 255l));
                 };
-                bool const isGrassLayer = (ny - nearY) < (static_cast<float>(blockPx) * 1.4f / static_cast<float>(height));
+                bool const isGrassLayer =
+                    (ny - nearY) < (static_cast<float>(blockPx) * 1.4f / static_cast<float>(height));
                 if (isGrassLayer) {
                     r = clampAdd(t.grassTop[0]);
                     g = clampAdd(t.grassTop[1]);
@@ -415,11 +481,11 @@ struct D3D11Context {
     bool                           headless{true};
 
     bool initHeadless() {
-        headless                                        = true;
-        UINT const                        flags         = 0;
-        constexpr D3D_FEATURE_LEVEL       levels[]      = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
-        D3D_FEATURE_LEVEL                 selectedLevel = D3D_FEATURE_LEVEL_11_0;
-        HRESULT hr = D3D11CreateDevice(
+        headless                                  = true;
+        UINT const                  flags         = 0;
+        constexpr D3D_FEATURE_LEVEL levels[]      = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
+        D3D_FEATURE_LEVEL           selectedLevel = D3D_FEATURE_LEVEL_11_0;
+        HRESULT                     hr            = D3D11CreateDevice(
             nullptr,
             D3D_DRIVER_TYPE_HARDWARE,
             nullptr,
@@ -647,22 +713,17 @@ void loadPreviewFonts() {
     if (!fonts.iconFont.empty()) {
         auto const iconPathUtf8 = playback::core::util::pathToUtf8(fonts.iconFont);
         if (!iconPathUtf8.empty()) {
-            io.Fonts->AddFontFromFileTTF(
-                iconPathUtf8.c_str(),
-                playback::editor::ui::kBaseFontSize,
-                &cfg,
-                iconRange
-            );
+            io.Fonts->AddFontFromFileTTF(iconPathUtf8.c_str(), playback::editor::ui::kBaseFontSize, &cfg, iconRange);
         }
     }
 }
 
 struct StyleTracker {
-    ImGuiStyle                     baseStyle{};
-    bool                           hasBase{false};
-    bool                           lastAndroid{false};
-    float                          lastDpi{-1.0f};
-    float                          lastUiScale{-1.0f};
+    ImGuiStyle                         baseStyle{};
+    bool                               hasBase{false};
+    bool                               lastAndroid{false};
+    float                              lastDpi{-1.0f};
+    float                              lastUiScale{-1.0f};
     playback::core::ui::DisplayMetrics lastDisplayMetrics{};
     playback::core::ui::UiMetrics      lastUiMetrics{};
 
@@ -974,10 +1035,13 @@ MockDataBundle buildMockData() {
     }
 
     Scene scene1;
-    scene1.id            = "scene-1";
-    scene1.name          = "Scene 1";
-    scene1.cameras       = {cam1, cam2};
-    scene1.markers       = {{"m-1", "Hero Shot", 80}, {"m-2", "Cut to Cam 2", 1200}};
+    scene1.id      = "scene-1";
+    scene1.name    = "Scene 1";
+    scene1.cameras = {cam1, cam2};
+    scene1.markers = {
+        {"m-1", "Hero Shot",    80  },
+        {"m-2", "Cut to Cam 2", 1200}
+    };
     scene1.exportInTick  = 0;
     scene1.exportOutTick = 1200;
 
@@ -1018,18 +1082,18 @@ MockDataBundle buildMockData() {
     auto const passiveMobFilter = static_cast<uint8_t>(visuals::EntityFilterCategory::PassiveMobs);
     auto const playerFilter     = static_cast<uint8_t>(visuals::EntityFilterCategory::Players);
     es.replayEntities           = {
-        {"player:wo555", "wo555", 0.0f, false, playerFilter},
-        {"entity:3669", "llama #3669", 8.4f, true, passiveMobFilter},
-        {"entity:3679", "cow #3679", 14.2f, true, passiveMobFilter},
-        {"entity:8271", "sheep #8271", 19.6f, true, passiveMobFilter},
-        {"entity:0975", "pig #0975", 23.1f, true, passiveMobFilter},
+        {"player:wo555", "wo555",       0.0f,  false, playerFilter    },
+        {"entity:3669",  "llama #3669", 8.4f,  true,  passiveMobFilter},
+        {"entity:3679",  "cow #3679",   14.2f, true,  passiveMobFilter},
+        {"entity:8271",  "sheep #8271", 19.6f, true,  passiveMobFilter},
+        {"entity:0975",  "pig #0975",   23.1f, true,  passiveMobFilter},
     };
     es.viewportEntities = {
-        {"player:wo555", "wo555", -364.0f, 76.0f, -148.0f, 1.8f, 7.2f, true, true, false, playerFilter},
-        {"entity:3669", "llama #3669", -360.5f, 76.0f, -144.2f, 1.87f, 8.4f, false, false, true, passiveMobFilter},
-        {"entity:3679", "cow #3679", -355.0f, 75.0f, -140.8f, 1.4f, 14.2f, false, false, true, passiveMobFilter},
-        {"entity:8271", "sheep #8271", -351.2f, 75.0f, -136.4f, 1.3f, 19.6f, false, false, true, passiveMobFilter},
-        {"entity:0975", "pig #0975", -347.8f, 75.0f, -133.0f, 0.9f, 23.1f, false, false, true, passiveMobFilter},
+        {"player:wo555", "wo555",       -364.0f, 76.0f, -148.0f, 1.8f,  7.2f,  true,  true,  false, playerFilter    },
+        {"entity:3669",  "llama #3669", -360.5f, 76.0f, -144.2f, 1.87f, 8.4f,  false, false, true,  passiveMobFilter},
+        {"entity:3679",  "cow #3679",   -355.0f, 75.0f, -140.8f, 1.4f,  14.2f, false, false, true,  passiveMobFilter},
+        {"entity:8271",  "sheep #8271", -351.2f, 75.0f, -136.4f, 1.3f,  19.6f, false, false, true,  passiveMobFilter},
+        {"entity:0975",  "pig #0975",   -347.8f, 75.0f, -133.0f, 0.9f,  23.1f, false, false, true,  passiveMobFilter},
     };
 
     return bundle;
@@ -1049,12 +1113,12 @@ ImGuiWindow* findActiveWindowContaining(char const* needle) {
 }
 
 struct PreviewApp {
-    D3D11Context                                   d3d;
-    StyleTracker                                   styleTracker;
-    MockDataBundle                                 mock;
-    playback::ui::gallery::GalleryState            galleryState;
-    std::vector<ComPtr<ID3D11ShaderResourceView>>  ownedTextures;
-    ID3D11ShaderResourceView*                      viewportSrv{nullptr};
+    D3D11Context                                                      d3d;
+    StyleTracker                                                      styleTracker;
+    MockDataBundle                                                    mock;
+    playback::ui::gallery::GalleryState                               galleryState;
+    std::vector<ComPtr<ID3D11ShaderResourceView>>                     ownedTextures;
+    ID3D11ShaderResourceView*                                         viewportSrv{nullptr};
     playback::screen::select_replay::SelectReplayScreen::SubmitAction browserSubmit;
     playback::editor::ui::SubmitAction                                editorSubmit;
 
@@ -1109,7 +1173,14 @@ struct PreviewApp {
         };
     }
 
-    void runFrame(PreviewScreen screen, int width, int height, float dpiScale, bool isAndroidTouch, float dt = 1.0f / 60.0f) {
+    void runFrame(
+        PreviewScreen screen,
+        int           width,
+        int           height,
+        float         dpiScale,
+        bool          isAndroidTouch,
+        float         dt = 1.0f / 60.0f
+    ) {
         if (d3d.headless) {
             d3d.ensureOffscreenTarget(width, height);
         }
@@ -1120,7 +1191,10 @@ struct PreviewApp {
         {
             playback::ui::FrameScope uiFrame(styleTracker.lastDisplayMetrics, styleTracker.lastUiMetrics);
             if (screen == PreviewScreen::ReplayBrowser) {
-                playback::screen::select_replay::SelectReplayScreen::getInstance().draw(mock.browserState, browserSubmit);
+                playback::screen::select_replay::SelectReplayScreen::getInstance().draw(
+                    mock.browserState,
+                    browserSubmit
+                );
             } else {
                 playback::editor::ui::ReplayEditor::getInstance().draw(mock.editorState, editorSubmit);
             }
@@ -1136,7 +1210,8 @@ struct PreviewApp {
         }
     }
 
-    void injectClick(PreviewScreen screen, int width, int height, float dpiScale, bool isAndroidTouch, float x, float y) {
+    void
+    injectClick(PreviewScreen screen, int width, int height, float dpiScale, bool isAndroidTouch, float x, float y) {
         auto& io = ImGui::GetIO();
         io.AddMousePosEvent(x, y);
         runFrame(screen, width, height, dpiScale, isAndroidTouch);
@@ -1148,7 +1223,8 @@ struct PreviewApp {
         runFrame(screen, width, height, dpiScale, isAndroidTouch);
     }
 
-    void injectKeyPress(PreviewScreen screen, int width, int height, float dpiScale, bool isAndroidTouch, ImGuiKey key) {
+    void
+    injectKeyPress(PreviewScreen screen, int width, int height, float dpiScale, bool isAndroidTouch, ImGuiKey key) {
         auto& io = ImGui::GetIO();
         io.AddKeyEvent(key, true);
         runFrame(screen, width, height, dpiScale, isAndroidTouch);
@@ -1222,7 +1298,7 @@ struct PreviewApp {
             if (findActiveWindowContaining("##card")) return true;
             auto* topBar = findActiveWindowContaining("##rb-topbar");
             if (!topBar) return false;
-            float const scale  = playback::editor::ui::calculateReplayUIScale(
+            float const scale = playback::editor::ui::calculateReplayUIScale(
                 playback::editor::ui::currentUiScaleTier(),
                 static_cast<float>(h)
             );
@@ -1242,7 +1318,16 @@ struct PreviewApp {
 
         if (runPc) {
             // 01: PC Replay Browser Grid 1600x900
-            if (!captureScene(opts.outDir, "01_pc_list_grid_1600x900.png", PreviewScreen::ReplayBrowser, 1600, 900, 1.0f, false, 14)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "01_pc_list_grid_1600x900.png",
+                    PreviewScreen::ReplayBrowser,
+                    1600,
+                    900,
+                    1.0f,
+                    false,
+                    14
+                )) {
                 return false;
             }
 
@@ -1250,7 +1335,16 @@ struct PreviewApp {
             if (!switchBrowserToList(1600, 900)) {
                 std::fprintf(stderr, "Warning: could not verify list view transition for 02_pc_list_table\n");
             }
-            if (!captureScene(opts.outDir, "02_pc_list_table_1600x900.png", PreviewScreen::ReplayBrowser, 1600, 900, 1.0f, false, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "02_pc_list_table_1600x900.png",
+                    PreviewScreen::ReplayBrowser,
+                    1600,
+                    900,
+                    1.0f,
+                    false,
+                    6
+                )) {
                 return false;
             }
 
@@ -1264,13 +1358,31 @@ struct PreviewApp {
             if (!findActiveWindowContaining("##rb-modal-overlay")) {
                 std::fprintf(stderr, "Warning: PC replay detail modal was not detected open\n");
             }
-            if (!captureScene(opts.outDir, "03_pc_list_modal_1600x900.png", PreviewScreen::ReplayBrowser, 1600, 900, 1.0f, false, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "03_pc_list_modal_1600x900.png",
+                    PreviewScreen::ReplayBrowser,
+                    1600,
+                    900,
+                    1.0f,
+                    false,
+                    6
+                )) {
                 return false;
             }
             ensureBrowserModalClosed(1600, 900, 1.0f, false);
 
             // 04: PC Replay Browser Medium 780x620
-            if (!captureScene(opts.outDir, "04_pc_list_medium_780x620.png", PreviewScreen::ReplayBrowser, 780, 620, 1.0f, false, 8)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "04_pc_list_medium_780x620.png",
+                    PreviewScreen::ReplayBrowser,
+                    780,
+                    620,
+                    1.0f,
+                    false,
+                    8
+                )) {
                 return false;
             }
 
@@ -1278,34 +1390,79 @@ struct PreviewApp {
             editor.selection().clear();
             editor.setInspectorDrawerOpen(false);
             editor.setCompactTimelineExpanded(false);
-            if (!captureScene(opts.outDir, "05_pc_editor_expanded_1600x900.png", PreviewScreen::ReplayEditor, 1600, 900, 1.0f, false, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "05_pc_editor_expanded_1600x900.png",
+                    PreviewScreen::ReplayEditor,
+                    1600,
+                    900,
+                    1.0f,
+                    false,
+                    6
+                )) {
                 return false;
             }
 
             // 06: PC Editor Keyframe Inspector 1600x900
             editor.focusCameraKeyframe("cam-1", 80);
-            if (!captureScene(opts.outDir, "06_pc_editor_kf_inspector_1600x900.png", PreviewScreen::ReplayEditor, 1600, 900, 1.0f, false, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "06_pc_editor_kf_inspector_1600x900.png",
+                    PreviewScreen::ReplayEditor,
+                    1600,
+                    900,
+                    1.0f,
+                    false,
+                    6
+                )) {
                 return false;
             }
 
             // 07: PC Editor Medium Rail 780x620
             editor.setInspectorDrawerOpen(false);
             editor.setCompactTimelineExpanded(false);
-            if (!captureScene(opts.outDir, "07_pc_editor_medium_rail_780x620.png", PreviewScreen::ReplayEditor, 780, 620, 1.0f, false, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "07_pc_editor_medium_rail_780x620.png",
+                    PreviewScreen::ReplayEditor,
+                    780,
+                    620,
+                    1.0f,
+                    false,
+                    6
+                )) {
                 return false;
             }
 
             // 08: PC Editor Medium Drawer 780x620
             editor.focusCameraKeyframe("cam-1", 80);
             editor.setInspectorDrawerOpen(true);
-            if (!captureScene(opts.outDir, "08_pc_editor_medium_drawer_780x620.png", PreviewScreen::ReplayEditor, 780, 620, 1.0f, false, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "08_pc_editor_medium_drawer_780x620.png",
+                    PreviewScreen::ReplayEditor,
+                    780,
+                    620,
+                    1.0f,
+                    false,
+                    6
+                )) {
                 return false;
             }
 
             // 09: PC Editor Compact 760x420
             editor.setInspectorDrawerOpen(false);
             editor.setCompactTimelineExpanded(false);
-            if (!captureScene(opts.outDir, "09_pc_editor_compact_760x420.png", PreviewScreen::ReplayEditor, 760, 420, 1.0f, false, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "09_pc_editor_compact_760x420.png",
+                    PreviewScreen::ReplayEditor,
+                    760,
+                    420,
+                    1.0f,
+                    false,
+                    6
+                )) {
                 return false;
             }
         }
@@ -1315,7 +1472,16 @@ struct PreviewApp {
             ensureBrowserModalClosed(1280, 720, 2.0f, true);
 
             // 10: Android Replay Browser Grid 1280x720 @2x Touch
-            if (!captureScene(opts.outDir, "10_android_list_grid_1280x720.png", PreviewScreen::ReplayBrowser, 1280, 720, 2.0f, true, 14)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "10_android_list_grid_1280x720.png",
+                    PreviewScreen::ReplayBrowser,
+                    1280,
+                    720,
+                    2.0f,
+                    true,
+                    14
+                )) {
                 return false;
             }
 
@@ -1331,7 +1497,16 @@ struct PreviewApp {
             if (!findActiveWindowContaining("##rb-modal-overlay") && !findActiveWindowContaining("##rb-detail")) {
                 std::fprintf(stderr, "Warning: Android replay detail modal was not detected open\n");
             }
-            if (!captureScene(opts.outDir, "11_android_list_modal_1280x720.png", PreviewScreen::ReplayBrowser, 1280, 720, 2.0f, true, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "11_android_list_modal_1280x720.png",
+                    PreviewScreen::ReplayBrowser,
+                    1280,
+                    720,
+                    2.0f,
+                    true,
+                    6
+                )) {
                 return false;
             }
             ensureBrowserModalClosed(1280, 720, 2.0f, true);
@@ -1339,7 +1514,16 @@ struct PreviewApp {
             // 12: Android Editor Main 1280x720 @2x Touch
             editor.setInspectorDrawerOpen(false);
             editor.setCompactTimelineExpanded(false);
-            if (!captureScene(opts.outDir, "12_android_editor_main_1280x720.png", PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "12_android_editor_main_1280x720.png",
+                    PreviewScreen::ReplayEditor,
+                    1280,
+                    720,
+                    2.0f,
+                    true,
+                    6
+                )) {
                 return false;
             }
 
@@ -1347,14 +1531,32 @@ struct PreviewApp {
             editor.focusCameraKeyframe("cam-1", 80);
             editor.setInspectorDrawerOpen(true);
             editor.setCompactTimelineExpanded(false);
-            if (!captureScene(opts.outDir, "13_android_editor_sidesheet_1280x720.png", PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "13_android_editor_sidesheet_1280x720.png",
+                    PreviewScreen::ReplayEditor,
+                    1280,
+                    720,
+                    2.0f,
+                    true,
+                    6
+                )) {
                 return false;
             }
 
             // 14: Android Editor Multi-Track BottomSheet 1280x720 @2x Touch
             editor.setInspectorDrawerOpen(false);
             editor.setCompactTimelineExpanded(true);
-            if (!captureScene(opts.outDir, "14_android_editor_multitrack_1280x720.png", PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "14_android_editor_multitrack_1280x720.png",
+                    PreviewScreen::ReplayEditor,
+                    1280,
+                    720,
+                    2.0f,
+                    true,
+                    6
+                )) {
                 return false;
             }
 
@@ -1363,7 +1565,7 @@ struct PreviewApp {
             editor.setCompactTimelineExpanded(false);
             warmupFrames(PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true, 6);
             if (auto* scrubDock = ImGui::FindWindowByName("##CompactScrubDock"); scrubDock != nullptr) {
-                constexpr float kDp = 2.0f;
+                constexpr float kDp  = 2.0f;
                 float const     tapX = scrubDock->Pos.x + scrubDock->Size.x - 8.0f * kDp - 20.0f * kDp;
                 float const     tapY = scrubDock->Pos.y + scrubDock->Size.y * 0.5f;
                 injectClick(PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true, tapX, tapY);
@@ -1375,7 +1577,16 @@ struct PreviewApp {
             if (!jogWin || (!jogWin->Active && !jogWin->WasActive)) {
                 std::fprintf(stderr, "Warning: ##CompactJogWheel was not detected open\n");
             }
-            if (!captureScene(opts.outDir, "15_android_editor_jogwheel_1280x720.png", PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true, 6)) {
+            if (!captureScene(
+                    opts.outDir,
+                    "15_android_editor_jogwheel_1280x720.png",
+                    PreviewScreen::ReplayEditor,
+                    1280,
+                    720,
+                    2.0f,
+                    true,
+                    6
+                )) {
                 return false;
             }
         }
@@ -1435,7 +1646,15 @@ struct PreviewApp {
             return false;
         }
 
-        if (!captureGalleryScene(opts.outDir, "gallery_desktop_1600x900.png", 1600, 900, 1.0f, false, opts.showHitboxes)) {
+        if (!captureGalleryScene(
+                opts.outDir,
+                "gallery_desktop_1600x900.png",
+                1600,
+                900,
+                1.0f,
+                false,
+                opts.showHitboxes
+            )) {
             return false;
         }
         if (!captureGalleryScene(opts.outDir, "gallery_touch_1280x720.png", 1280, 720, 2.0f, true, opts.showHitboxes)) {
@@ -1511,7 +1730,7 @@ ImGuiKey virtualKeyToImGuiKey(WPARAM vk) {
 }
 
 void resizeWindowClientArea(HWND hwnd, int clientW, int clientH) {
-    RECT rc{0, 0, clientW, clientH};
+    RECT        rc{0, 0, clientW, clientH};
     DWORD const style   = static_cast<DWORD>(GetWindowLongW(hwnd, GWL_STYLE));
     DWORD const exStyle = static_cast<DWORD>(GetWindowLongW(hwnd, GWL_EXSTYLE));
     AdjustWindowRectEx(&rc, style, FALSE, exStyle);
@@ -1560,7 +1779,10 @@ LRESULT CALLBACK previewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             io.AddMouseButtonEvent(ImGuiMouseButton_Middle, false);
             return 0;
         case WM_MOUSEWHEEL:
-            io.AddMouseWheelEvent(0.0f, static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / static_cast<float>(WHEEL_DELTA));
+            io.AddMouseWheelEvent(
+                0.0f,
+                static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / static_cast<float>(WHEEL_DELTA)
+            );
             return 0;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
@@ -1753,7 +1975,10 @@ int runInteractiveMode(PreviewApp& app, CliOptions const& opts) {
         {
             playback::ui::FrameScope uiFrame(app.styleTracker.lastDisplayMetrics, app.styleTracker.lastUiMetrics);
             if (state.screen == PreviewScreen::ReplayBrowser) {
-                playback::screen::select_replay::SelectReplayScreen::getInstance().draw(app.mock.browserState, app.browserSubmit);
+                playback::screen::select_replay::SelectReplayScreen::getInstance().draw(
+                    app.mock.browserState,
+                    app.browserSubmit
+                );
             } else if (state.screen == PreviewScreen::ReplayEditor) {
                 playback::editor::ui::ReplayEditor::getInstance().draw(app.mock.editorState, app.editorSubmit);
             } else {
@@ -1762,7 +1987,7 @@ int runInteractiveMode(PreviewApp& app, CliOptions const& opts) {
             }
         }
 
-        bool const doCapture = state.captureRequested;
+        bool const doCapture   = state.captureRequested;
         state.captureRequested = false;
         if (!doCapture) {
             drawFloatingSwitcher(state, hwnd, opts);
@@ -1804,10 +2029,10 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    auto const repoRoot = findRepoRoot();
+    auto const      repoRoot = findRepoRoot();
     std::error_code ec;
-    auto const tempRoot = std::filesystem::temp_directory_path(ec)
-                        / ("playback_ui_preview_" + std::to_string(GetCurrentProcessId()));
+    auto const      tempRoot =
+        std::filesystem::temp_directory_path(ec) / ("playback_ui_preview_" + std::to_string(GetCurrentProcessId()));
     std::filesystem::remove_all(tempRoot, ec);
     std::filesystem::create_directories(tempRoot / "config", ec);
 
@@ -1817,15 +2042,20 @@ int main(int argc, char** argv) {
     auto const langDir    = repoRoot / "src" / "lang";
     auto const loadResult = playback::i18n::loadDirectory(langDir);
     if (!loadResult.ok) {
-        std::fprintf(stderr, "Warning: failed to load translations from %s (%s)\n", langDir.string().c_str(), loadResult.error.c_str());
+        std::fprintf(
+            stderr,
+            "Warning: failed to load translations from %s (%s)\n",
+            langDir.string().c_str(),
+            loadResult.error.c_str()
+        );
     }
     playback::i18n::setActiveLocale(opts.lang);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
-    auto& io       = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    io.LogFilename = nullptr;
+    auto& io        = ImGui::GetIO();
+    io.IniFilename  = nullptr;
+    io.LogFilename  = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui::StyleColorsDark();
 

@@ -62,13 +62,8 @@ namespace playback::platform::common {
 
 namespace {
 
-[[nodiscard]] bool validateRgbaEncodeArgs(
-    uint32_t       width,
-    uint32_t       height,
-    uint8_t const* rgba,
-    uint32_t       rowPitch,
-    int&           strideOut
-) {
+[[nodiscard]] bool
+validateRgbaEncodeArgs(uint32_t width, uint32_t height, uint8_t const* rgba, uint32_t rowPitch, int& strideOut) {
     if (width == 0 || height == 0 || !rgba) return false;
 
     constexpr auto maxInt      = static_cast<uint64_t>(std::numeric_limits<int>::max());
@@ -85,12 +80,8 @@ namespace {
     return true;
 }
 
-[[nodiscard]] std::vector<uint8_t> packRgbaToRgb(
-    uint32_t       width,
-    uint32_t       height,
-    uint8_t const* rgba,
-    int            strideBytes
-) {
+[[nodiscard]] std::vector<uint8_t>
+packRgbaToRgb(uint32_t width, uint32_t height, uint8_t const* rgba, int strideBytes) {
     size_t const         rowBytes = static_cast<size_t>(width) * 3;
     std::vector<uint8_t> rgb(rowBytes * static_cast<size_t>(height));
     for (uint32_t y = 0; y < height; ++y) {
@@ -105,39 +96,31 @@ namespace {
     return rgb;
 }
 
-[[nodiscard]] std::pair<uint32_t, uint32_t> computeScaledDimensions(
-    uint32_t width,
-    uint32_t height,
-    uint32_t maxOutWidth,
-    uint32_t maxOutHeight
-) {
+[[nodiscard]] std::pair<uint32_t, uint32_t>
+computeScaledDimensions(uint32_t width, uint32_t height, uint32_t maxOutWidth, uint32_t maxOutHeight) {
     bool const hasWidthLimit  = maxOutWidth > 0 && width > maxOutWidth;
     bool const hasHeightLimit = maxOutHeight > 0 && height > maxOutHeight;
     if (!hasWidthLimit && !hasHeightLimit) return {width, height};
 
     if (maxOutWidth > 0 && maxOutHeight > 0) {
         if (static_cast<uint64_t>(width) * maxOutHeight > static_cast<uint64_t>(height) * maxOutWidth) {
-            auto const scaledHeight = static_cast<uint32_t>(
-                std::max<uint64_t>(1, (static_cast<uint64_t>(height) * maxOutWidth) / width)
-            );
+            auto const scaledHeight =
+                static_cast<uint32_t>(std::max<uint64_t>(1, (static_cast<uint64_t>(height) * maxOutWidth) / width));
             return {maxOutWidth, scaledHeight};
         }
-        auto const scaledWidth = static_cast<uint32_t>(
-            std::max<uint64_t>(1, (static_cast<uint64_t>(width) * maxOutHeight) / height)
-        );
+        auto const scaledWidth =
+            static_cast<uint32_t>(std::max<uint64_t>(1, (static_cast<uint64_t>(width) * maxOutHeight) / height));
         return {scaledWidth, maxOutHeight};
     }
 
     if (hasWidthLimit) {
-        auto const scaledHeight = static_cast<uint32_t>(
-            std::max<uint64_t>(1, (static_cast<uint64_t>(height) * maxOutWidth) / width)
-        );
+        auto const scaledHeight =
+            static_cast<uint32_t>(std::max<uint64_t>(1, (static_cast<uint64_t>(height) * maxOutWidth) / width));
         return {maxOutWidth, scaledHeight};
     }
 
-    auto const scaledWidth = static_cast<uint32_t>(
-        std::max<uint64_t>(1, (static_cast<uint64_t>(width) * maxOutHeight) / height)
-    );
+    auto const scaledWidth =
+        static_cast<uint32_t>(std::max<uint64_t>(1, (static_cast<uint64_t>(width) * maxOutHeight) / height));
     return {scaledWidth, maxOutHeight};
 }
 
@@ -280,9 +263,9 @@ bool decodePngToRgba(
     uint64_t const rawPixelBytes = static_cast<uint64_t>(headerWidth) * headerHeight * 4;
     if (rawPixelBytes > std::numeric_limits<size_t>::max()) return false;
 
-    int decodedWidth    = 0;
-    int decodedHeight   = 0;
-    int decodedChannels = 0;
+    int                                       decodedWidth    = 0;
+    int                                       decodedHeight   = 0;
+    int                                       decodedChannels = 0;
     std::unique_ptr<stbi_uc, void (*)(void*)> decoded(
         stbi_load_from_memory(png.data(), pngBytes, &decodedWidth, &decodedHeight, &decodedChannels, STBI_rgb_alpha),
         stbi_image_free

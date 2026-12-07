@@ -11,7 +11,7 @@ UiContext makeDefaultContext() noexcept {
     return defaultCtx;
 }
 
-thread_local UiContext* gActiveCtx        = nullptr;
+thread_local UiContext* gActiveCtx         = nullptr;
 thread_local bool       gDebugShowHitboxes = false;
 
 UiContext& fallbackContext() noexcept {
@@ -27,7 +27,7 @@ FrameScope::FrameScope(
     core::ui::UiMetrics const&      uiMetrics,
     core::ui::ThemeSpec const&      theme
 )
-    : mPrev(gActiveCtx) {
+: mPrev(gActiveCtx) {
     mCurrent.displayMetrics = dm;
     mCurrent.uiMetrics      = uiMetrics;
     mCurrent.theme          = theme;
@@ -36,11 +36,9 @@ FrameScope::FrameScope(
 }
 
 FrameScope::FrameScope(core::ui::DisplayMetrics const& dm, core::ui::UiMetrics const& uiMetrics)
-    : FrameScope(dm, uiMetrics, core::ui::buildThemeSpec(uiMetrics)) {}
+: FrameScope(dm, uiMetrics, core::ui::buildThemeSpec(uiMetrics)) {}
 
-FrameScope::~FrameScope() {
-    gActiveCtx = mPrev;
-}
+FrameScope::~FrameScope() { gActiveCtx = mPrev; }
 
 ContentColorScope::ContentColorScope(core::ui::Rgba8 color) {
     ctx().contentColorStack.push_back(color);
@@ -59,13 +57,9 @@ ContentColorScope::~ContentColorScope() {
     }
 }
 
-UiContext& ctx() noexcept {
-    return (gActiveCtx != nullptr) ? *gActiveCtx : fallbackContext();
-}
+UiContext& ctx() noexcept { return (gActiveCtx != nullptr) ? *gActiveCtx : fallbackContext(); }
 
-bool hasFrameScope() noexcept {
-    return gActiveCtx != nullptr;
-}
+bool hasFrameScope() noexcept { return gActiveCtx != nullptr; }
 
 core::ui::Rgba8 currentContentColor() noexcept {
     UiContext const& current = ctx();
@@ -82,13 +76,9 @@ void setDebugShowHitboxes(bool enabled) noexcept {
     }
 }
 
-bool debugShowHitboxes() noexcept {
-    return (gActiveCtx != nullptr) ? gActiveCtx->showHitboxes : gDebugShowHitboxes;
-}
+bool debugShowHitboxes() noexcept { return (gActiveCtx != nullptr) ? gActiveCtx->showHitboxes : gDebugShowHitboxes; }
 
-ImU32 toImU32(core::ui::Rgba8 color) noexcept {
-    return IM_COL32(color.r, color.g, color.b, color.a);
-}
+ImU32 toImU32(core::ui::Rgba8 color) noexcept { return IM_COL32(color.r, color.g, color.b, color.a); }
 
 ImVec4 toImVec4(core::ui::Rgba8 color) noexcept {
     constexpr float kInv255 = 1.0f / 255.0f;

@@ -74,10 +74,10 @@ public:
     void                       setTimelineTool(TimelineTool tool) override { mTimelinePanel.setTool(tool); }
     bool                       selectCameraByIndex(std::size_t index);
 
-    [[nodiscard]] bool             isInfoOverlayVisible() const override { return mViewportPanel.isInfoOverlayVisible(); }
-    void                           setInfoOverlayVisible(bool visible) override;
-    [[nodiscard]] bool             isAutoPreviewEnabled() const override { return mViewportPanel.isAutoPreviewEnabled(); }
-    void                           setAutoPreviewEnabled(bool enabled) override;
+    [[nodiscard]] bool isInfoOverlayVisible() const override { return mViewportPanel.isInfoOverlayVisible(); }
+    void               setInfoOverlayVisible(bool visible) override;
+    [[nodiscard]] bool isAutoPreviewEnabled() const override { return mViewportPanel.isAutoPreviewEnabled(); }
+    void               setAutoPreviewEnabled(bool enabled) override;
     [[nodiscard]] guides::GuideSet compositionGuides() const override { return mViewportPanel.compositionGuides(); }
     void                           setCompositionGuides(guides::GuideSet set) override;
     [[nodiscard]] bool             isSnapEnabled() const override { return mTimelinePanel.isSnapEnabled(); }
@@ -87,20 +87,20 @@ public:
     void                openExportDialog() override;
     void                      openExportSingleClip(std::string const& clipId) override;
     void                      openExportScene(std::string const& sceneId) override;
-    [[nodiscard]] int                               exportStartTick() const override;
-    [[nodiscard]] int                               exportEndTick() const override;
-    [[nodiscard]] int                               exportFps() const override { return mDetailsPanel.exportPage().fps(); }
+    [[nodiscard]] int              exportStartTick() const override;
+    [[nodiscard]] int              exportEndTick() const override;
+    [[nodiscard]] int              exportFps() const override { return mDetailsPanel.exportPage().fps(); }
     [[nodiscard]] exporting::ExportReadiness const& exportReadiness() const override {
         return mDetailsPanel.exportPage().readiness();
     }
-    void                                            setExportRange(int inTick, int outTick) override;
+    void                      setExportRange(int inTick, int outTick) override;
     void                      markExportPoint(bool isIn) override;
     void                      clearExportRange() override;
     [[nodiscard]] UiScaleTier uiScaleTier() const override { return mUiScaleTier; }
     void                      setUiScaleTier(UiScaleTier tier) override;
 
-    [[nodiscard]] core::ui::LayoutPreference layoutPreference() const override { return mLayoutPreference; }
-    void                                     setLayoutPreference(core::ui::LayoutPreference pref) override;
+    [[nodiscard]] core::ui::LayoutPreference      layoutPreference() const override { return mLayoutPreference; }
+    void                                          setLayoutPreference(core::ui::LayoutPreference pref) override;
     [[nodiscard]] std::optional<ports::InputMode> simulatedInputMode() const override;
     void                                          setSimulatedInputMode(std::optional<ports::InputMode> mode) override;
     [[nodiscard]] bool isInspectorDrawerOpen() const override { return mInspectorDrawerOpen; }
@@ -139,8 +139,8 @@ public:
         float                              maxDistance
     ) const override;
 
-    using BlockPickerFn = std::function<
-        std::optional<std::array<int, 3>>(state::editing::model::Vec3 const&, state::editing::model::Vec3 const&, float)>;
+    using BlockPickerFn = std::function<std::optional<
+        std::array<int, 3>>(state::editing::model::Vec3 const&, state::editing::model::Vec3 const&, float)>;
     void setBlockPicker(BlockPickerFn fn) { mBlockPicker = std::move(fn); }
 
     void                      setGameTexture(ImTextureID texture) { mViewportPanel.setGameTexture(texture); }
@@ -191,21 +191,21 @@ private:
     double mLastTouchBackTimeSec{-10.0};
     bool   mEscapeConsumedByPopup{false};
 
-    float                    mDetailsWidthRatio{0.235f};
-    float                    mTimelineHeightRatio{0.26f};
+    float                                mDetailsWidthRatio{0.235f};
+    float                                mTimelineHeightRatio{0.26f};
     float                    mVideoAspectRatio{16.0f / 9.0f};
     UiScaleTier              mUiScaleTier{UiScaleTier::Auto};
     ShortcutKeyframeLensMode mShortcutKeyframeLensMode{ShortcutKeyframeLensMode::MatchPreview};
     bool                     mThirdPersonOrbitModeActive{false};
-    Rect                     mShellOverlayRect{};
-    core::ui::LayoutPreference             mLayoutPreference{core::ui::LayoutPreference::Auto};
-    std::optional<core::ui::LayoutClass>   mLastEditorLayoutClass{};
-    core::ui::EditorLayoutSolution         mEditorLayoutSolution{};
-    std::optional<ports::InputMode>        mSimulatedInputMode{};
-    bool                            mInspectorDrawerOpen{false};
-    bool                            mCompactTimelineExpanded{false};
-    bool                            mShowTouchVirtualJoystick{false};
-    BlockPickerFn                   mBlockPicker;
+    Rect                                 mShellOverlayRect{};
+    core::ui::LayoutPreference           mLayoutPreference{core::ui::LayoutPreference::Auto};
+    std::optional<core::ui::LayoutClass> mLastEditorLayoutClass{};
+    core::ui::EditorLayoutSolution       mEditorLayoutSolution{};
+    std::optional<ports::InputMode>      mSimulatedInputMode{};
+    bool                                 mInspectorDrawerOpen{false};
+    bool                                 mCompactTimelineExpanded{false};
+    bool                                 mShowTouchVirtualJoystick{false};
+    BlockPickerFn                        mBlockPicker;
 
     struct TimelineViewPreferences {
         float zoomScale{1.0f};

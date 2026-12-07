@@ -33,7 +33,7 @@ struct PacketLifecycleSemantics {
     PacketLifecycle                   lifecycle{PacketLifecycle::Timeline};
     bool                              replayEverySnapshot{};
     bool                              startsConfigurationEpoch{};
-    std::optional<uint16_t> supersedes;
+    std::optional<uint16_t>           supersedes;
 
     [[nodiscard]] constexpr bool isConfiguration() const noexcept {
         return lifecycle == PacketLifecycle::PreWorldHandshake || lifecycle == PacketLifecycle::SnapshotLatest

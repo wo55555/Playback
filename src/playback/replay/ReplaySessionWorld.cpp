@@ -240,9 +240,8 @@ void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverr
     if (!mActive) return;
 
     if (mReplayPlayer && (mReplayTime || mTimeOfDayOverride)) {
-        int const effectiveInt =
-            mTimeOfDayOverride ? static_cast<int>(std::floor(*mTimeOfDayOverride)) : *mReplayTime;
-        auto& level = mReplayPlayer->getLevel();
+        int const effectiveInt = mTimeOfDayOverride ? static_cast<int>(std::floor(*mTimeOfDayOverride)) : *mReplayTime;
+        auto&     level        = mReplayPlayer->getLevel();
         if (level.getTime() != effectiveInt) level.setTime(effectiveInt);
     }
 
@@ -390,7 +389,7 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
         transitionView       = PlaybackView{position.x, position.y, position.z, rotation.y, rotation.x};
     }
     // Actor::teleport lands one eye height above the request. Snapshot and observer positions are already eye height.
-    transitionView.y -= kServerEyeHeight;
+    transitionView.y                   -= kServerEyeHeight;
     bool const relocateWithinDimension  = useSnapshotView && !serverPlayerRelocated;
     if (!ensureReplayDimension(targetDimension, transitionView, relocateWithinDimension)) {
         if (!mReplayFailed) {
@@ -528,7 +527,7 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
                                     : "operator-player")
     );
 
-    mChunkInjectionPending = true;
+    mChunkInjectionPending                    = true;
     std::optional<size_t> const inFlightLimit = levelChunksInFlightLimit();
     getLogger().debug(
         "Starting distance-prioritized replay chunk streaming with {} columns, {} SubChunk packets, and a LevelChunk "
@@ -601,7 +600,7 @@ bool ReplaySession::ensureReplayDimension(
     mChunkIsolationDimension.reset();
     mReplayDimension.store(nullptr, std::memory_order_release);
 
-    mPendingReplayDimension            = target;
+    mPendingReplayDimension = target;
     mDimensionTransitionPending.store(true, std::memory_order_release);
     mDimensionTransitionRequest        = request;
     mDimensionTransitionSettledUpdates = 0;
@@ -670,8 +669,7 @@ bool ReplaySession::ensureReplayDimension(
 
             auto const targetId = game::compat::dimensionIdValue(target);
             if (targetId >= kFirstCustomDimensionId && profile) {
-                if (auto const it = profile->customDimensions.find(targetId);
-                    it != profile->customDimensions.end()) {
+                if (auto const it = profile->customDimensions.find(targetId); it != profile->customDimensions.end()) {
                     registerCustomDimension(*level, it->second, "server");
                 }
             }
@@ -715,7 +713,8 @@ bool ReplaySession::ensureReplayDimension(
                 return;
             }
         } catch (std::exception const& e) {
-            getLogger().error("Unable to change replay dimension to {}: {}", game::compat::dimensionIdValue(target), e.what());
+            getLogger()
+                .error("Unable to change replay dimension to {}: {}", game::compat::dimensionIdValue(target), e.what());
             fail();
         } catch (...) {
             getLogger().error("Unable to change replay dimension to {}", game::compat::dimensionIdValue(target));
@@ -1051,8 +1050,7 @@ void ReplaySession::extractRecordedCustomDimensions(
         for (auto const& [name, def] : dimensionPacket.mDimensionDefinitionGroup->mDimensionDefinitions.get()) {
             if constexpr (requires { def.mDimensionType; }) {
                 int32_t const dimId = game::compat::dimensionIdValue(*def.mDimensionType);
-                if (dimId < kFirstCustomDimensionId || dimId >= std::numeric_limits<uint16_t>::max()
-                    || name.empty()) {
+                if (dimId < kFirstCustomDimensionId || dimId >= std::numeric_limits<uint16_t>::max() || name.empty()) {
                     continue;
                 }
 
@@ -1070,11 +1068,8 @@ void ReplaySession::extractRecordedCustomDimensions(
                         RecordedDimensionHeightRange{resolvedMinHeight, resolvedMaxHeight}
                     );
                 } else {
-                    getLogger().warn(
-                        "Skipping recorded custom dimension '{}' (id={}) with invalid height range",
-                        name,
-                        dimId
-                    );
+                    getLogger()
+                        .warn("Skipping recorded custom dimension '{}' (id={}) with invalid height range", name, dimId);
                     continue;
                 }
 
@@ -1245,7 +1240,7 @@ void ReplaySession::onLevelJoined(Player& player) {
 
     allowServerSubTicks(4);
     mReplayWorldJoined.store(true, std::memory_order_release);
-    mReplayPlayer      = &player;
+    mReplayPlayer = &player;
     if (!refreshReplayPlayer()) {
         getLogger().error("Replay player is unavailable immediately after joining the replay world");
     }
@@ -1332,10 +1327,9 @@ bool ReplaySession::tryStartPendingReload(ClientInstance& client) {
         (static_cast<uint32_t>(topScene) & static_cast<uint32_t>(ui::SceneType::StartMenuScene)) != 0;
     bool const startMenuOnStack  = sceneStack && sceneStack->isOnSceneStack(ui::SceneType::StartMenuScene);
     int const  scheduledPopCount = sceneStack ? sceneStack->getScheduledPopCount() : 0;
-    bool const popRateLimited =
-        mPendingReload->lastPopAt
-        && ((now - *mPendingReload->lastPopAt)
-            < std::chrono::milliseconds(playback::core::replay::kPendingReloadPopCooldownMs));
+    bool const popRateLimited    = mPendingReload->lastPopAt
+                             && ((now - *mPendingReload->lastPopAt)
+                                 < std::chrono::milliseconds(playback::core::replay::kPendingReloadPopCooldownMs));
     int64_t const elapsedMs =
         (!showingBlockingScreen && mPendingReload->readySince)
             ? std::chrono::duration_cast<std::chrono::milliseconds>(now - *mPendingReload->readySince).count()

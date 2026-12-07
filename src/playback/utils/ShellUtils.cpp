@@ -24,8 +24,8 @@ void requestPickAudioFile(ports::FilePickCallback callback, std::filesystem::pat
     request.initialDir = initial;
     request.filters    = {
         {"Audio Files (*.wav;*.mp3;*.ogg;*.flac;*.m4a;*.aac;*.opus)",
-            {"wav", "mp3", "ogg", "flac", "m4a", "aac", "opus"}},
-        {"All Files (*.*)", {"*"}},
+         {"wav", "mp3", "ogg", "flac", "m4a", "aac", "opus"}               },
+        {"All Files (*.*)",                                           {"*"}},
     };
     ports::platformHost().requestFilePick(std::move(request), std::move(callback));
 }

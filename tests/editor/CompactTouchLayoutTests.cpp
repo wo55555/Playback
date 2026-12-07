@@ -269,7 +269,8 @@ void testDisplayMetricsAndUiMetrics() {
     using playback::ports::InputMode;
     using playback::ports::PrimaryPointer;
 
-    // Touch + no keyboard on compact phone (< 480dp height) -> soft keyboard & virtual joystick enabled, 48dp touch baseline.
+    // Touch + no keyboard on compact phone (< 480dp height) -> soft keyboard & virtual joystick enabled, 48dp touch
+    // baseline.
     {
         DisplayMetrics dm{};
         dm.framebufferWidth  = 800.0f;
@@ -294,7 +295,8 @@ void testDisplayMetricsAndUiMetrics() {
         CHECK(metrics.showVirtualJoystick);
     }
 
-    // Touch + hardware keyboard on 1280x800 tablet -> Large desktop shell with touch metrics, autoSoftKeyboard disabled.
+    // Touch + hardware keyboard on 1280x800 tablet -> Large desktop shell with touch metrics, autoSoftKeyboard
+    // disabled.
     {
         DisplayMetrics dm{};
         dm.framebufferWidth  = 1280.0f;

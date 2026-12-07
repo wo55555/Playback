@@ -18,11 +18,7 @@ constexpr bool rectsDiffer(core::ui::RectF a, core::ui::RectF b) noexcept {
 
 } // namespace
 
-InteractionResult interact(
-    char const*               id,
-    core::ui::RectF           visualRect,
-    InteractionOptions const& opts
-) {
+InteractionResult interact(char const* id, core::ui::RectF visualRect, InteractionOptions const& opts) {
     InteractionResult result{};
     ImGuiWindow*      win = ImGui::GetCurrentWindow();
     if (win == nullptr || win->SkipItems) {
@@ -38,15 +34,15 @@ InteractionResult interact(
         ImGui::ItemSize(visualBB);
     }
 
-    UiContext const& current = ctx();
-    float const      effectiveMinHit =
-        (opts.minHitSizePx > 0.0f) ? opts.minHitSizePx
-                                   : (current.uiMetrics.isTouch() ? current.uiMetrics.minHitSizePx : 0.0f);
+    UiContext const& current         = ctx();
+    float const      effectiveMinHit = (opts.minHitSizePx > 0.0f)
+                                         ? opts.minHitSizePx
+                                         : (current.uiMetrics.isTouch() ? current.uiMetrics.minHitSizePx : 0.0f);
 
-    core::ui::RectF const hitRect =
-        (effectiveMinHit > 0.0f) ? core::ui::expandTouchHitbox(visualRect, effectiveMinHit, opts.hitClipBounds)
-                                 : visualRect;
-    result.hitRect = hitRect;
+    core::ui::RectF const hitRect = (effectiveMinHit > 0.0f)
+                                      ? core::ui::expandTouchHitbox(visualRect, effectiveMinHit, opts.hitClipBounds)
+                                      : visualRect;
+    result.hitRect                = hitRect;
 
     ImRect const hitBB(ImVec2{hitRect.x, hitRect.y}, ImVec2{hitRect.right(), hitRect.bottom()});
     bool const   visible = ImGui::ItemAdd(hitBB, imguiId);
@@ -63,13 +59,13 @@ InteractionResult interact(
         }
         bool const focused = ImGui::IsItemFocused();
 
-        result.clicked       = pressed;
+        result.clicked        = pressed;
         bool const mouseInHit = ImGui::IsMousePosValid() && ImGui::IsMouseHoveringRect(hitBB.Min, hitBB.Max, true);
         result.hovered        = mouseInHit && (hovered || ImGui::IsItemHovered());
-        result.held          = held;
-        result.focused       = focused;
-        result.doubleClicked = result.hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
-        result.rightClicked  = result.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+        result.held           = held;
+        result.focused        = focused;
+        result.doubleClicked  = result.hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+        result.rightClicked   = result.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
 
         if (held) {
             result.state = core::ui::InteractionState::Pressed;
@@ -119,9 +115,9 @@ float animateFloat(ImGuiID id, float target, float durationSec) noexcept {
         return cur;
     }
 
-    float const dt    = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
-    float const alpha = 1.0f - std::exp(-dt * (4.0f / durationSec));
-    cur += (target - cur) * alpha;
+    float const dt     = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
+    float const alpha  = 1.0f - std::exp(-dt * (4.0f / durationSec));
+    cur               += (target - cur) * alpha;
     if (std::abs(target - cur) < 1e-4f) {
         cur = target;
     }

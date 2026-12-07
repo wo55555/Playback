@@ -104,9 +104,8 @@ template <typename CompT>
 }
 
 template <typename DispatcherT>
-inline constexpr bool kHasRenderBasic = requires {
-    static_cast<void (DispatcherT::*)(::BaseActorRenderContext&, ::Actor&, bool)>(&DispatcherT::render);
-};
+inline constexpr bool kHasRenderBasic =
+    requires { static_cast<void (DispatcherT::*)(::BaseActorRenderContext&, ::Actor&, bool)>(&DispatcherT::render); };
 
 template <typename DispatcherT>
 inline constexpr bool kHasRenderPosRot = requires {
@@ -124,9 +123,8 @@ inline constexpr bool kHasRenderCamera = requires {
 };
 
 template <typename DispatcherT>
-inline constexpr bool kHasRenderEffects = requires {
-    static_cast<void (DispatcherT::*)(::BaseActorRenderContext&, ::Actor&)>(&DispatcherT::renderEffects);
-};
+inline constexpr bool kHasRenderEffects =
+    requires { static_cast<void (DispatcherT::*)(::BaseActorRenderContext&, ::Actor&)>(&DispatcherT::renderEffects); };
 
 template <typename DispatcherT>
 inline constexpr bool kHasExtractRenderTextObjects = requires {
@@ -142,12 +140,11 @@ inline constexpr bool kHasExtractRenderTextObjects = requires {
 };
 
 template <typename DispatcherT = ::ActorRenderDispatcher>
-struct EntityVisibilityRenderBasicHook
-: game::MemberHookBase<
-      EntityVisibilityRenderBasicHook<DispatcherT>,
-      DispatcherT,
-      ll::memory::HookPriority::Lowest,
-      void(::BaseActorRenderContext&, ::Actor&, bool)> {
+struct EntityVisibilityRenderBasicHook : game::MemberHookBase<
+                                             EntityVisibilityRenderBasicHook<DispatcherT>,
+                                             DispatcherT,
+                                             ll::memory::HookPriority::Lowest,
+                                             void(::BaseActorRenderContext&, ::Actor&, bool)> {
     using Fn = void (DispatcherT::*)(::BaseActorRenderContext&, ::Actor&, bool);
 
     static auto identifier() { return static_cast<Fn>(&DispatcherT::render); }
@@ -207,11 +204,10 @@ struct EntityVisibilityRenderCameraHook
 };
 
 template <typename Tag = void>
-struct EntityVisibilityBatchAddHook
-: game::StaticHookBase<
-      EntityVisibilityBatchAddHook<Tag>,
-      ll::memory::HookPriority::Normal,
-      bool(void*, ::Actor&, void*, bool)> {
+struct EntityVisibilityBatchAddHook : game::StaticHookBase<
+                                          EntityVisibilityBatchAddHook<Tag>,
+                                          ll::memory::HookPriority::Normal,
+                                          bool(void*, ::Actor&, void*, bool)> {
     static uintptr_t identifier() { return game::sig::resolveSignature(game::sig::keys::ActorBatchAdd); }
 
     static bool detour(void* batch, ::Actor& actor, void* key, bool flag) {
@@ -275,12 +271,11 @@ struct EntityShadowExtractHook
 };
 
 template <typename DispatcherT = ::ActorRenderDispatcher>
-struct EntityVisibilityEffectsHook
-: game::MemberHookBase<
-      EntityVisibilityEffectsHook<DispatcherT>,
-      DispatcherT,
-      ll::memory::HookPriority::Normal,
-      void(::BaseActorRenderContext&, ::Actor&)> {
+struct EntityVisibilityEffectsHook : game::MemberHookBase<
+                                         EntityVisibilityEffectsHook<DispatcherT>,
+                                         DispatcherT,
+                                         ll::memory::HookPriority::Normal,
+                                         void(::BaseActorRenderContext&, ::Actor&)> {
     using Fn = void (DispatcherT::*)(::BaseActorRenderContext&, ::Actor&);
 
     static auto identifier() { return static_cast<Fn>(&DispatcherT::renderEffects); }
@@ -292,20 +287,19 @@ struct EntityVisibilityEffectsHook
 };
 
 template <typename DispatcherT = ::ActorRenderDispatcher>
-struct EntityVisibilityNameTagHook
-: game::MemberHookBase<
-      EntityVisibilityNameTagHook<DispatcherT>,
-      DispatcherT,
-      ll::memory::HookPriority::Normal,
-      ::std::vector<::NameTagRenderObject>(
-          ::Font&,
-          ::Tessellator&,
-          ::Actor&,
-          ::std::string const&,
-          ::Vec3,
-          float,
-          ::mce::Color
-      )> {
+struct EntityVisibilityNameTagHook : game::MemberHookBase<
+                                         EntityVisibilityNameTagHook<DispatcherT>,
+                                         DispatcherT,
+                                         ll::memory::HookPriority::Normal,
+                                         ::std::vector<::NameTagRenderObject>(
+                                             ::Font&,
+                                             ::Tessellator&,
+                                             ::Actor&,
+                                             ::std::string const&,
+                                             ::Vec3,
+                                             float,
+                                             ::mce::Color
+                                         )> {
     using Fn = ::std::vector<::NameTagRenderObject> (DispatcherT::*)(
         ::Font&,
         ::Tessellator&,
@@ -379,11 +373,10 @@ struct ParticleSkipHook<ClassT, void (ClassT::*)(Args...) const, Tag>
 };
 
 template <typename ClassT, typename Tag, typename... Args>
-struct ParticleSkipHook<ClassT, void (*)(Args...), Tag>
-: game::StaticHookBase<
-      ParticleSkipHook<ClassT, void (*)(Args...), Tag>,
-      ll::memory::HookPriority::Normal,
-      void(Args...)> {
+struct ParticleSkipHook<ClassT, void (*)(Args...), Tag> : game::StaticHookBase<
+                                                              ParticleSkipHook<ClassT, void (*)(Args...), Tag>,
+                                                              ll::memory::HookPriority::Normal,
+                                                              void(Args...)> {
     static auto identifier() { return Tag::fnPtr(); }
 
     static void detour(Args... args) {
@@ -432,19 +425,19 @@ template <
 game::HookGroup buildEntityVisibilityHooks() {
     std::vector<game::HookSlot> slots;
     if constexpr (kHasRenderBasic<DispatcherT>) {
-        slots.push_back(game::makeHookSlot<EntityVisibilityRenderBasicHook<DispatcherT>>(
-            "ActorRenderDispatcher::render(basic)"
-        ));
+        slots.push_back(
+            game::makeHookSlot<EntityVisibilityRenderBasicHook<DispatcherT>>("ActorRenderDispatcher::render(basic)")
+        );
     }
     if constexpr (kHasRenderPosRot<DispatcherT>) {
-        slots.push_back(game::makeHookSlot<EntityVisibilityRenderPosRotHook<DispatcherT>>(
-            "ActorRenderDispatcher::render(posRot)"
-        ));
+        slots.push_back(
+            game::makeHookSlot<EntityVisibilityRenderPosRotHook<DispatcherT>>("ActorRenderDispatcher::render(posRot)")
+        );
     }
     if constexpr (kHasRenderCamera<DispatcherT>) {
-        slots.push_back(game::makeHookSlot<EntityVisibilityRenderCameraHook<DispatcherT>>(
-            "ActorRenderDispatcher::render(camera)"
-        ));
+        slots.push_back(
+            game::makeHookSlot<EntityVisibilityRenderCameraHook<DispatcherT>>("ActorRenderDispatcher::render(camera)")
+        );
     }
     if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::ActorBatchAdd)) {
         slots.push_back(game::makeHookSlot<EntityVisibilityBatchAddHook<>>("actor render batch add"));
@@ -462,9 +455,11 @@ game::HookGroup buildEntityVisibilityHooks() {
         );
     }
     if constexpr (kHasExtractRenderTextObjects<DispatcherT>) {
-        slots.push_back(game::makeHookSlot<EntityVisibilityNameTagHook<DispatcherT>>(
-            "ActorRenderDispatcher::extractRenderTextObjects"
-        ));
+        slots.push_back(
+            game::makeHookSlot<EntityVisibilityNameTagHook<DispatcherT>>(
+                "ActorRenderDispatcher::extractRenderTextObjects"
+            )
+        );
     }
     if constexpr (HasParticleLayerRender<EngineT>) {
         using Hook = ParticleSkipHook<EngineT, decltype(&EngineT::render), ParticleLayerRenderTag<EngineT>>;

@@ -85,7 +85,7 @@ void recordSynthesizedSoundEvent(
     ActorDefinitionIdentifier const& definition = actor.mIdentifier;
     sound.mActorIdentifier                      = definition.mCanonicalName->getString();
     sound.mActor                                = actor.mActorId;
-    auto applySoundFields = [&](auto& pkt) {
+    auto applySoundFields                       = [&](auto& pkt) {
         if constexpr (requires { pkt.mSoundEvent->mSound; }) {
             pkt.mSoundEvent->mSound = soundValue;
         } else {

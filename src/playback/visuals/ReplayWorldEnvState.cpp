@@ -67,9 +67,7 @@ bool isRainSuppressedMode(ReplayWeatherMode mode) noexcept {
     return mode == ReplayWeatherMode::Clear || mode == ReplayWeatherMode::Overcast || mode == ReplayWeatherMode::Snow;
 }
 
-float targetFogLevelForMode(ReplayWeatherMode mode) noexcept {
-    return mode == ReplayWeatherMode::Clear ? 0.0f : 1.0f;
-}
+float targetFogLevelForMode(ReplayWeatherMode mode) noexcept { return mode == ReplayWeatherMode::Clear ? 0.0f : 1.0f; }
 
 void pinWeatherLevels(Weather& weather, ReplayWeatherMode mode) noexcept {
     float const targetRain        = (mode == ReplayWeatherMode::Clear) ? 0.0f : 1.0f;

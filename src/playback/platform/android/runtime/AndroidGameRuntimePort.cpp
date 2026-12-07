@@ -47,19 +47,21 @@ std::vector<ports::WorldEntitySnapshot> AndroidGameRuntimePort::queryWorldEntiti
     std::vector<ports::WorldEntitySnapshot> out;
     out.reserve(views.size());
     for (auto& view : views) {
-        out.push_back(ports::WorldEntitySnapshot{
-            .choice   = std::move(view.choice),
-            .label    = std::move(view.label),
-            .filter   = view.filter,
-            .x        = view.x,
-            .y        = view.y,
-            .z        = view.z,
-            .height   = view.height,
-            .distance = view.distance,
-            .recorder = view.recorder,
-            .player   = view.player,
-            .mob      = view.mob,
-        });
+        out.push_back(
+            ports::WorldEntitySnapshot{
+                .choice   = std::move(view.choice),
+                .label    = std::move(view.label),
+                .filter   = view.filter,
+                .x        = view.x,
+                .y        = view.y,
+                .z        = view.z,
+                .height   = view.height,
+                .distance = view.distance,
+                .recorder = view.recorder,
+                .player   = view.player,
+                .mob      = view.mob,
+            }
+        );
     }
     return out;
 }
@@ -87,11 +89,8 @@ void AndroidGameRuntimePort::launchWorldAsync(
     std::string         levelName,
     LaunchWorldCallback onResult
 ) {
-    AndroidGameRuntime::instance().launchReplayWorldAsync(
-        std::move(levelId),
-        std::move(levelName),
-        std::move(onResult)
-    );
+    AndroidGameRuntime::instance()
+        .launchReplayWorldAsync(std::move(levelId), std::move(levelName), std::move(onResult));
 }
 
 void AndroidGameRuntimePort::requestLeaveWorldAsync() { AndroidGameRuntime::instance().requestLeaveGameAsync(); }

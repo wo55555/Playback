@@ -40,7 +40,7 @@ void writeModChannelDict(ByteBuffer& out, std::span<ModChannelDictEntry const> e
 void writeModStateBaseline(ByteBuffer& out, std::span<ModDataEntry const> entries);
 [[nodiscard]] std::optional<std::vector<ModDataEntry>> readModStateBaseline(ByteBuffer& in);
 
-void writeModData(ByteBuffer& out, ModDataEntry const& entry);
+void                                      writeModData(ByteBuffer& out, ModDataEntry const& entry);
 [[nodiscard]] std::optional<ModDataEntry> readModData(ByteBuffer& in);
 
 } // namespace playback::core::format

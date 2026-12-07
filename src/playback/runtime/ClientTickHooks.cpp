@@ -191,7 +191,7 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
     if (isInitFinished && replay.isActive() && replay.hasJoinedReplayWorld()) {
         auto const topScene = static_cast<unsigned int>(self.getTopSceneType());
         auto const hudScene = static_cast<unsigned int>(ui::SceneType::HudScene);
-        hudVisible = (topScene & hudScene) != 0 && self.isInWorldAndNotShowingAnyMenuScreens()
+        hudVisible          = (topScene & hudScene) != 0 && self.isInWorldAndNotShowingAnyMenuScreens()
                   && !self.isShowingLoadingScreen() && !self.isShowingProgressScreen()
                   && !self.isShowingWorldProgressScreen();
     }

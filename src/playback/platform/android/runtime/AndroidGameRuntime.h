@@ -80,9 +80,9 @@ public:
         void* ptr{nullptr};
         void* cntrl{nullptr};
 
-        RawSharedPtr() noexcept                              = default;
-        RawSharedPtr(RawSharedPtr const&) noexcept           = default;
-        RawSharedPtr(RawSharedPtr&&) noexcept                = default;
+        RawSharedPtr() noexcept                               = default;
+        RawSharedPtr(RawSharedPtr const&) noexcept            = default;
+        RawSharedPtr(RawSharedPtr&&) noexcept                 = default;
         RawSharedPtr& operator=(RawSharedPtr const&) noexcept = default;
         RawSharedPtr& operator=(RawSharedPtr&&) noexcept      = default;
         ~RawSharedPtr() noexcept {}
@@ -109,21 +109,21 @@ public:
     void setRecordingPacketsActive(bool active);
     void setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick);
 
-    [[nodiscard]] AndroidRuntimeStatus       status() const;
-    [[nodiscard]] AndroidGameAnchors const&  anchors() const noexcept;
-    [[nodiscard]] bool                       isInWorld() const noexcept;
-    [[nodiscard]] bool                       canLaunchReplayWorld() const noexcept;
-    [[nodiscard]] bool                       isInServer() const noexcept;
-    [[nodiscard]] bool                       isLeaveGameDone() const noexcept;
-    [[nodiscard]] bool                       isPacketCaptureReady() const noexcept;
-    [[nodiscard]] bool                       isPacketReplayReady() const noexcept;
-    [[nodiscard]] uint64_t                   subChunkRequestCount() const noexcept {
+    [[nodiscard]] AndroidRuntimeStatus      status() const;
+    [[nodiscard]] AndroidGameAnchors const& anchors() const noexcept;
+    [[nodiscard]] bool                      isInWorld() const noexcept;
+    [[nodiscard]] bool                      canLaunchReplayWorld() const noexcept;
+    [[nodiscard]] bool                      isInServer() const noexcept;
+    [[nodiscard]] bool                      isLeaveGameDone() const noexcept;
+    [[nodiscard]] bool                      isPacketCaptureReady() const noexcept;
+    [[nodiscard]] bool                      isPacketReplayReady() const noexcept;
+    [[nodiscard]] uint64_t                  subChunkRequestCount() const noexcept {
         return mSubChunkRequestCount.load(std::memory_order_acquire);
     }
-    [[nodiscard]] std::filesystem::path      worldsRootPath() const;
-    [[nodiscard]] AndroidLivePose            readLivePose() const noexcept;
-    [[nodiscard]] std::string                currentTopScreen() const;
-    [[nodiscard]] std::string                currentMajorLine() const;
+    [[nodiscard]] std::filesystem::path worldsRootPath() const;
+    [[nodiscard]] AndroidLivePose       readLivePose() const noexcept;
+    [[nodiscard]] std::string           currentTopScreen() const;
+    [[nodiscard]] std::string           currentMajorLine() const;
 
     void enqueueGameThreadCallback(std::function<void()> fn);
     bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload);
@@ -135,11 +135,8 @@ public:
         std::function<void(bool ok, std::string error)> onResult
     );
     void requestLeaveGameAsync();
-    void deleteWorldAsync(
-        std::string                  levelId,
-        std::filesystem::path        worldsRoot,
-        std::function<void(bool ok)> onDone = {}
-    );
+    void
+    deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot, std::function<void(bool ok)> onDone = {});
 
     void setCameraOverride(bool active, float x, float y, float z, float yaw, float pitch, float fov);
     void clearCameraOverride();
@@ -166,13 +163,13 @@ public:
     bool         onOptionsGetHideHud(void* self);
     uint32_t     onScreenControllerHandleEvent(void* ctrl, void* screenEvent);
     bool         onScreenControllerBind4(
-        void*       ctrl,
-        void const* bindingName,
-        uint32_t    bindingHash,
-        void const* bindingNameOverride,
-        void*       bag
-    );
-    uint32_t     onHudScreenControllerTick(void* ctrl);
+                void*       ctrl,
+                void const* bindingName,
+                uint32_t    bindingHash,
+                void const* bindingNameOverride,
+                void*       bag
+            );
+    uint32_t onHudScreenControllerTick(void* ctrl);
 
 private:
     AndroidGameRuntime();
@@ -193,12 +190,12 @@ private:
         float fov{70.0f};
     };
 
-    void        enqueueGameTask(std::function<void(void* ci)> fn);
-    void        drainGameTasks(void* ci);
-    void        pollTopScreenName(void* ci);
-    void        captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
-    void        applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
-    void        resetTurnTrackingState() noexcept;
+    void enqueueGameTask(std::function<void(void* ci)> fn);
+    void drainGameTasks(void* ci);
+    void pollTopScreenName(void* ci);
+    void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
+    void applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
+    void resetTurnTrackingState() noexcept;
     void const* getOrCreateProxyDispatcher(void const* origHandler);
     void        clearCapturedNetworkState();
     void        leavePauseScreen(void* ctrl) noexcept;
@@ -266,10 +263,10 @@ private:
     mutable std::mutex mPoseMutex;
     AndroidLivePose    mLivePose{};
 
-    mutable std::mutex  mOverrideMutex;
-    std::atomic<bool>   mCameraOverrideActive{false};
+    mutable std::mutex    mOverrideMutex;
+    std::atomic<bool>     mCameraOverrideActive{false};
     std::atomic<uint64_t> mTurnResetSeq{0};
-    CameraOverrideState mCameraOverride{};
+    CameraOverrideState   mCameraOverride{};
 
     // Game-thread-only turn tracking state for LocalPlayer::applyTurnDelta cadence control.
     bool     mTurnTickWatchActive{false};

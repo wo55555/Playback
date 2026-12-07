@@ -9,9 +9,7 @@ namespace playback::core::ui {
 
 namespace {
 
-[[nodiscard]] float resolveDp(float dpiScale) noexcept {
-    return (dpiScale > 0.25f) ? dpiScale : 1.0f;
-}
+[[nodiscard]] float resolveDp(float dpiScale) noexcept { return (dpiScale > 0.25f) ? dpiScale : 1.0f; }
 
 [[nodiscard]] RectF computePillClampBounds(FloatingPillInput const& input, float dp) noexcept {
     float const edgeMargin = 8.0f * dp;
@@ -31,34 +29,27 @@ namespace {
 
 } // namespace
 
-FloatingPillLayout solveFloatingPillLayout(
-    FloatingPillInput const& input,
-    FloatingPillState&       state
-) noexcept {
+FloatingPillLayout solveFloatingPillLayout(FloatingPillInput const& input, FloatingPillState& state) noexcept {
     FloatingPillLayout out{};
     if (input.surfaceW <= 0 || input.surfaceH <= 0) {
         return out;
     }
 
-    float const dp            = resolveDp(input.dpiScale);
-    out.visible               = true;
-    out.padPx                 = 6.0f * dp;
-    out.visualButtonHeightPx  = 36.0f * dp;
-    out.innerCornerRadiusPx   = out.visualButtonHeightPx * 0.5f;
-    out.outerCornerRadiusPx   = out.innerCornerRadiusPx + out.padPx;
-    out.itemGapPx             = 6.0f * dp;
-    out.minTouchHitSizePx     = 48.0f * dp;
-    out.dragSlopPx            = 6.0f * dp;
-    out.clampBounds           = computePillClampBounds(input, dp);
+    float const dp           = resolveDp(input.dpiScale);
+    out.visible              = true;
+    out.padPx                = 6.0f * dp;
+    out.visualButtonHeightPx = 36.0f * dp;
+    out.innerCornerRadiusPx  = out.visualButtonHeightPx * 0.5f;
+    out.outerCornerRadiusPx  = out.innerCornerRadiusPx + out.padPx;
+    out.itemGapPx            = 6.0f * dp;
+    out.minTouchHitSizePx    = 48.0f * dp;
+    out.dragSlopPx           = 6.0f * dp;
+    out.clampBounds          = computePillClampBounds(input, dp);
 
-    out.shouldAutoAnchor = !state.userMoved && (
-        !state.hasAutoAnchor ||
-        state.lastInWorld != input.inWorld ||
-        state.lastCollapsed != state.collapsed ||
-        state.lastRecording != input.recording ||
-        state.lastSurfaceW != input.surfaceW ||
-        state.lastSurfaceH != input.surfaceH
-    );
+    out.shouldAutoAnchor = !state.userMoved
+                        && (!state.hasAutoAnchor || state.lastInWorld != input.inWorld
+                            || state.lastCollapsed != state.collapsed || state.lastRecording != input.recording
+                            || state.lastSurfaceW != input.surfaceW || state.lastSurfaceH != input.surfaceH);
 
     if (input.inWorld) {
         out.anchorX = static_cast<float>(input.surfaceW) - input.safeArea.right - 12.0f * dp;
@@ -66,8 +57,8 @@ FloatingPillLayout solveFloatingPillLayout(
         out.pivotX  = 1.0f;
         out.pivotY  = 0.0f;
     } else {
-        out.anchorX = input.safeArea.left +
-                      (static_cast<float>(input.surfaceW) - input.safeArea.left - input.safeArea.right) * 0.5f;
+        out.anchorX = input.safeArea.left
+                    + (static_cast<float>(input.surfaceW) - input.safeArea.left - input.safeArea.right) * 0.5f;
         out.anchorY = input.safeArea.top + 10.0f * dp;
         out.pivotX  = 0.5f;
         out.pivotY  = 0.0f;
@@ -85,13 +76,7 @@ FloatingPillLayout solveFloatingPillLayout(
     return out;
 }
 
-RectF clampFloatingPillRect(
-    float                    x,
-    float                    y,
-    float                    w,
-    float                    h,
-    FloatingPillInput const& input
-) noexcept {
+RectF clampFloatingPillRect(float x, float y, float w, float h, FloatingPillInput const& input) noexcept {
     float const dp     = resolveDp(input.dpiScale);
     RectF const bounds = computePillClampBounds(input, dp);
     float const maxX   = std::max(bounds.x, bounds.right() - w);
@@ -118,8 +103,6 @@ void registerFloatingPillPosition(
     state.customPosY = y;
 }
 
-std::string formatFloatingPillDuration(int recordedTicks) {
-    return formatRecordedDuration(recordedTicks);
-}
+std::string formatFloatingPillDuration(int recordedTicks) { return formatRecordedDuration(recordedTicks); }
 
 } // namespace playback::core::ui

@@ -529,12 +529,11 @@ template <typename CamT, typename FnPtr, typename Tag>
 struct SolidSkySkipHook;
 
 template <typename CamT, typename Tag, typename... Args>
-struct SolidSkySkipHook<CamT, void (CamT::*)(Args...), Tag>
-: game::MemberHookBase<
-      SolidSkySkipHook<CamT, void (CamT::*)(Args...), Tag>,
-      CamT,
-      ll::memory::HookPriority::Normal,
-      void(Args...)> {
+struct SolidSkySkipHook<CamT, void (CamT::*)(Args...), Tag> : game::MemberHookBase<
+                                                                  SolidSkySkipHook<CamT, void (CamT::*)(Args...), Tag>,
+                                                                  CamT,
+                                                                  ll::memory::HookPriority::Normal,
+                                                                  void(Args...)> {
     static auto identifier() { return Tag::fnPtr(); }
 
     void detour(Args... args) {
@@ -560,10 +559,8 @@ struct SolidSkySkipHook<CamT, void (CamT::*)(Args...) const, Tag>
 
 template <typename CamT, typename Tag, typename... Args>
 struct SolidSkySkipHook<CamT, void (*)(Args...), Tag>
-: game::StaticHookBase<
-      SolidSkySkipHook<CamT, void (*)(Args...), Tag>,
-      ll::memory::HookPriority::Normal,
-      void(Args...)> {
+: game::
+      StaticHookBase<SolidSkySkipHook<CamT, void (*)(Args...), Tag>, ll::memory::HookPriority::Normal, void(Args...)> {
     static auto identifier() { return Tag::fnPtr(); }
 
     static void detour(Args... args) {
@@ -618,11 +615,10 @@ concept HasVoidRenderClouds = requires {
 
 // The scene pass clears to a color copied out during frame extraction; uncovered sky pixels show it.
 template <typename Tag = void>
-struct ReplaySceneClearPassHook
-: game::StaticHookBase<
-      ReplaySceneClearPassHook<Tag>,
-      ll::memory::HookPriority::Normal,
-      void*(void*, void*, uint32_t*, std::string const*, void*, void*, void*, void*)> {
+struct ReplaySceneClearPassHook : game::StaticHookBase<
+                                      ReplaySceneClearPassHook<Tag>,
+                                      ll::memory::HookPriority::Normal,
+                                      void*(void*, void*, uint32_t*, std::string const*, void*, void*, void*, void*)> {
     static uintptr_t identifier() { return game::sig::resolveSignature(game::sig::keys::SceneClearPass); }
 
     static void* detour(

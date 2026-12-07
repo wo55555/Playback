@@ -47,7 +47,9 @@ void applyTheme(core::ui::ThemeSpec const& spec) {
     c[ImGuiCol_FrameBg]        = toImVec4(colors.surfaceContainerHigh);
     c[ImGuiCol_FrameBgHovered] = toImVec4(colors.surfaceContainerHighest);
     c[ImGuiCol_FrameBgActive]  = toImVec4(colors.applyInteractionState(
-        colors.surfaceContainerHighest, colors.onSurface, core::ui::InteractionState::Pressed
+        colors.surfaceContainerHighest,
+        colors.onSurface,
+        core::ui::InteractionState::Pressed
     ));
 
     c[ImGuiCol_TitleBg]          = toImVec4(colors.surfaceContainerLowest);
@@ -106,10 +108,7 @@ void applyTheme(core::ui::ThemeSpec const& spec) {
     c[ImGuiCol_ModalWindowDimBg]      = toImVec4(colors.scrim);
 }
 
-core::ui::Rgba8 resolveColorRole(
-    core::ui::ColorScheme const& colors,
-    core::ui::ColorRole          role
-) noexcept {
+core::ui::Rgba8 resolveColorRole(core::ui::ColorScheme const& colors, core::ui::ColorRole role) noexcept {
     switch (role) {
     case core::ui::ColorRole::Primary:
         return colors.primary;
@@ -133,10 +132,7 @@ core::ui::Rgba8 resolveColorRole(
     }
 }
 
-core::ui::Rgba8 resolveOnColorRole(
-    core::ui::ColorScheme const& colors,
-    core::ui::ColorRole          role
-) noexcept {
+core::ui::Rgba8 resolveOnColorRole(core::ui::ColorScheme const& colors, core::ui::ColorRole role) noexcept {
     switch (role) {
     case core::ui::ColorRole::Primary:
         return colors.onPrimary;

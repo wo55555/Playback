@@ -28,10 +28,10 @@ public:
 
     bool patchVtableSlot(void** slot, void* newFn, void** oldFnOut) override;
 
-    void                               requestFilePick(ports::FilePickRequest request, ports::FilePickCallback callback) override;
-    bool                               revealPath(std::filesystem::path const& path) override;
-    [[nodiscard]] ports::UiFontPaths   uiFontPaths() const override;
-    bool                               requestDeferredWindowClose(void* nativeWindow) override;
+    void requestFilePick(ports::FilePickRequest request, ports::FilePickCallback callback) override;
+    bool revealPath(std::filesystem::path const& path) override;
+    [[nodiscard]] ports::UiFontPaths uiFontPaths() const override;
+    bool                             requestDeferredWindowClose(void* nativeWindow) override;
 
     [[nodiscard]] std::string currentGameVersion() const override;
     [[nodiscard]] int         currentProtocolVersion() const override;

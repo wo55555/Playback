@@ -19,10 +19,8 @@
 #else
 #define PLAYBACK_HAS_ACTOR_ANIMATION_PLAYER_HEADER 0
 #endif
-#if PLAYBACK_HAS_ACTOR_ANIMATION_PLAYER_HEADER \
-    && __has_include("mc/world/actor/animation/ActorAnimationControllerStatePlayer.h") \
-    && __has_include("mc/world/actor/animation/ApplyAnimationContext.h") \
-    && __has_include("mc/world/actor/animation/BoneOrientationTransform.h")
+#if PLAYBACK_HAS_ACTOR_ANIMATION_PLAYER_HEADER                                                                         \
+    && __has_include("mc/world/actor/animation/ActorAnimationControllerStatePlayer.h") && __has_include("mc/world/actor/animation/ApplyAnimationContext.h") && __has_include("mc/world/actor/animation/BoneOrientationTransform.h")
 #define PLAYBACK_HAS_ANIMATION_APPLY_CONTEXT_HEADERS 1
 #include "mc/world/actor/animation/ActorAnimationControllerStatePlayer.h"
 #include "mc/world/actor/animation/ApplyAnimationContext.h"
@@ -260,12 +258,12 @@ void repairAttachableBoneBindings(AnimationComponent& parentAc, AttachableSlotIn
                 bone.mParentSkeletalHierarchyIndex = SkeletalHierarchyIndex::Unknown;
                 bone.mBoneBindingMethod            = BoneBindingMethod::Unset;
             } else if (method == BoneBindingMethod::MatchingParentBoneName) {
-                auto const        cachedHierarchy = static_cast<SkeletalHierarchyIndex>(bone.mParentSkeletalHierarchyIndex);
-                auto const        cachedBoneIndex = static_cast<int>(bone.mParentBoneIndex);
-                auto const* const parentBones     = isActiveHierarchy(activeHierarchies, cachedHierarchy)
-                                                      ? findBoneOrientations(parentAc, cachedHierarchy)
-                                                      : nullptr;
-                bool const        valid           = parentBones != nullptr && cachedBoneIndex >= 0
+                auto const cachedHierarchy    = static_cast<SkeletalHierarchyIndex>(bone.mParentSkeletalHierarchyIndex);
+                auto const cachedBoneIndex    = static_cast<int>(bone.mParentBoneIndex);
+                auto const* const parentBones = isActiveHierarchy(activeHierarchies, cachedHierarchy)
+                                                  ? findBoneOrientations(parentAc, cachedHierarchy)
+                                                  : nullptr;
+                bool const        valid       = parentBones != nullptr && cachedBoneIndex >= 0
                                 && static_cast<size_t>(cachedBoneIndex) < parentBones->size()
                                 && *(*parentBones)[static_cast<size_t>(cachedBoneIndex)].mName == *bone.mName;
                 if (valid) continue;
@@ -279,22 +277,14 @@ void repairAttachableBoneBindings(AnimationComponent& parentAc, AttachableSlotIn
     }
 }
 
-void maybeRepairAttachables(
-    RenderParams&              renderParams,
-    Actor&                     actor,
-    AttachableSlotIndex const& attachableSlotIndex
-) {
+void maybeRepairAttachables(RenderParams& renderParams, Actor& actor, AttachableSlotIndex const& attachableSlotIndex) {
     AnimationComponent* parentAc = renderParams.mAnimationComponent;
     if (!parentAc) parentAc = renderParams.mRootAnimationComponent;
     if (!parentAc) parentAc = &actor.getAnimationComponent();
     if (parentAc) repairAttachableBoneBindings(*parentAc, attachableSlotIndex);
 }
 
-void onSetupAttachable(
-    RenderParams&              renderParams,
-    Actor&                     actor,
-    AttachableSlotIndex const& attachableSlotIndex
-) {
+void onSetupAttachable(RenderParams& renderParams, Actor& actor, AttachableSlotIndex const& attachableSlotIndex) {
     if (Playback::getInstance().getMode() == PlaybackMode::Replay) {
         maybeRepairAttachables(renderParams, actor, attachableSlotIndex);
     }

@@ -239,7 +239,8 @@ struct FfmpegVideoWriter::Impl {
         command += L" -framerate ";
         command += std::to_wstring(frameRateNumerator) + L"/" + std::to_wstring(frameRateDenominator);
         command += L" -i pipe:0 -an";
-        for (auto const& arg : encodeArgs) command += L" " + utils::quoteWindowsArg(std::wstring(arg.begin(), arg.end()));
+        for (auto const& arg : encodeArgs)
+            command += L" " + utils::quoteWindowsArg(std::wstring(arg.begin(), arg.end()));
         command += L" " + utils::quoteWindowsArg(temporary.wstring());
         std::vector<wchar_t> commandLine(command.begin(), command.end());
         commandLine.push_back(L'\0');
@@ -278,7 +279,11 @@ struct FfmpegVideoWriter::Impl {
             stdinWrite = writeHandle.release();
             if (state == FrameWriterState::Cancelling) TerminateProcess(process, 0xC000013A);
         }
-        ports::logDebug("FFmpeg process started: pid={}, output={}", processInfo.dwProcessId, core::util::pathToUtf8(temporary));
+        ports::logDebug(
+            "FFmpeg process started: pid={}, output={}",
+            processInfo.dwProcessId,
+            core::util::pathToUtf8(temporary)
+        );
         return true;
     }
 

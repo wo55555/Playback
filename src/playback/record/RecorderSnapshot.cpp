@@ -158,8 +158,7 @@ std::unique_ptr<AddPlayerPacket> createSnapshotAddPlayerPacket(Player& player) {
         packet = std::make_unique<AddPlayerPacket>(player);
     }
     if (*packet->mUuid == mce::UUID{}) {
-        if (auto const* userId =
-                player.getEntityContext().tryGetComponent<UserEntityIdentifierComponent>().as_ptr()) {
+        if (auto const* userId = player.getEntityContext().tryGetComponent<UserEntityIdentifierComponent>().as_ptr()) {
             packet->mUuid        = *userId->mClientUUID;
             packet->mSenderSubId = userId->mClientSubId;
         }
@@ -763,8 +762,8 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         auto const& levelData = level.getLevelData();
 
         if (auto rulesPacket = MinecraftPackets::createPacket(MinecraftPacketIds::GameRulesChanged)) {
-            auto&       rulesOut       = static_cast<GameRulesChangedPacket&>(*rulesPacket);
-            auto const& gameRules      = level.getGameRules();
+            auto&       rulesOut  = static_cast<GameRulesChangedPacket&>(*rulesPacket);
+            auto const& gameRules = level.getGameRules();
             // Always Day / LockTime keep the raw dodaylightcycle rule true even while world time is frozen.
             bool const  daylightLocked = game::compat::isDaylightCycleLocked(levelData);
             bool        anyRule        = false;
@@ -996,11 +995,9 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
 
         // The observer's HUD state: a seek restores it from the snapshot instead of waiting for the next change.
         for (int slot = 0; slot < detail::HudHotbarSlots; ++slot) {
-            appendEntityPacket(*detail::makeHudSlotPacket(
-                ContainerID::Inventory,
-                slot,
-                finalPlayer->getInventory().getItem(slot)
-            ));
+            appendEntityPacket(
+                *detail::makeHudSlotPacket(ContainerID::Inventory, slot, finalPlayer->getInventory().getItem(slot))
+            );
         }
         for (int slot = 0; slot < detail::HudArmorSlots; ++slot) {
             appendEntityPacket(*detail::makeHudSlotPacket(

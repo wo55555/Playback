@@ -83,8 +83,8 @@ void drawPresetChips(
     std::vector<float>       textWidths(count);
     float                    sumTextW = 0.0f;
     for (size_t i = 0; i < count; ++i) {
-        labels[i]        = formatLabel(presets[i]);
-        float const tw   = ImGui::CalcTextSize(labels[i].c_str()).x;
+        labels[i]       = formatLabel(presets[i]);
+        float const tw  = ImGui::CalcTextSize(labels[i].c_str()).x;
         textWidths[i]   = tw;
         sumTextW       += tw;
     }

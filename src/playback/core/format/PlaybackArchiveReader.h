@@ -45,11 +45,8 @@ public:
     PlaybackArchiveReader()  = default;
     ~PlaybackArchiveReader() = default;
 
-    [[nodiscard]] bool open(
-        ports::IZipArchive&          zip,
-        std::filesystem::path const& filePath,
-        std::string*                 error = nullptr
-    );
+    [[nodiscard]] bool
+         open(ports::IZipArchive& zip, std::filesystem::path const& filePath, std::string* error = nullptr);
     void close();
 
     [[nodiscard]] bool                           isOpen() const noexcept { return mIsOpen; }
@@ -98,25 +95,21 @@ private:
         std::string&         outPayload,
         std::string*         error
     );
-    [[nodiscard]] bool loadNextCacheSlice(
-        char const*          directoryName,
-        CacheDirectoryState& state,
-        bool&                outNotFound,
-        std::string*         error
-    );
+    [[nodiscard]] bool
+    loadNextCacheSlice(char const* directoryName, CacheDirectoryState& state, bool& outNotFound, std::string* error);
 
-    bool                    mIsOpen{false};
-    ports::IZipArchive const* mZip{nullptr};
-    std::filesystem::path   mFilePath;
-    PlaybackMeta            mMeta{};
-    PlaybackSnapshotContext mInitialContext{};
+    bool                         mIsOpen{false};
+    ports::IZipArchive const*    mZip{nullptr};
+    std::filesystem::path        mFilePath;
+    PlaybackMeta                 mMeta{};
+    PlaybackSnapshotContext      mInitialContext{};
     std::vector<ChunkDescriptor> mChunks;
-    int                     mCurrentChunkIndex{-1};
-    int                     mCurrentTick{0};
-    int                     mTotalTicks{0};
-    PlaybackChunkReader     mChunkReader;
-    CacheDirectoryState     mLevelChunkCache;
-    CacheDirectoryState     mSubChunkCache;
+    int                          mCurrentChunkIndex{-1};
+    int                          mCurrentTick{0};
+    int                          mTotalTicks{0};
+    PlaybackChunkReader          mChunkReader;
+    CacheDirectoryState          mLevelChunkCache;
+    CacheDirectoryState          mSubChunkCache;
 };
 
 } // namespace playback::core::format

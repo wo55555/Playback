@@ -555,12 +555,12 @@ void ExportPage::updateReadiness(PanelContext const& ctx) {
         }
     }
 
-    bool const        isPngOnly = s.container == ex::ExportContainer::PngSequence || !supportsVideo;
-    std::string const softwareSummaryLabel =
-        isPngOnly ? std::string{}
-                  : (mCaps ? export_page_detail::trKey(ex::summarySoftwareLangKey())
-                           : "playback.refactorEditor.export.encoderDetectingShort"_tr());
-    mReadiness = ex::exportReadiness(
+    bool const        isPngOnly            = s.container == ex::ExportContainer::PngSequence || !supportsVideo;
+    std::string const softwareSummaryLabel = isPngOnly
+                                               ? std::string{}
+                                               : (mCaps ? export_page_detail::trKey(ex::summarySoftwareLangKey())
+                                                        : "playback.refactorEditor.export.encoderDetectingShort"_tr());
+    mReadiness                             = ex::exportReadiness(
         base,
         mCaps,
         hasExternalTracks && traits.supportsExternalAudio,
@@ -569,12 +569,11 @@ void ExportPage::updateReadiness(PanelContext const& ctx) {
     );
     if (mReadiness.ready) {
         bool const formatAvailable = s.container == ex::ExportContainer::PngSequence || supportsVideo;
-        bool const validCapture =
-            s.resolutionX >= export_page_detail::kMinExportDimension
-            && s.resolutionY >= export_page_detail::kMinExportDimension
-            && ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)
-            && s.warmupFrames <= static_cast<uint32_t>(export_page_detail::kMaxWarmupFrames)
-            && s.extraRenders <= ex::MaxExportExtraRenders;
+        bool const validCapture    = s.resolutionX >= export_page_detail::kMinExportDimension
+                               && s.resolutionY >= export_page_detail::kMinExportDimension
+                               && ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)
+                               && s.warmupFrames <= static_cast<uint32_t>(export_page_detail::kMaxWarmupFrames)
+                               && s.extraRenders <= ex::MaxExportExtraRenders;
         char const* problem = nullptr;
         if (!state.capabilities.videoExport || !formatAvailable) {
             problem = "playback.refactorEditor.export.ffmpegUnavailable";
@@ -729,7 +728,7 @@ void ExportPage::drawFooter(PanelContext const& ctx) {
             double const durationSec = static_cast<double>(mFrameCount) / static_cast<double>(std::max(1, fps()));
             line = "playback.refactorEditor.export.rangeDuration"_tr(durationSec, mFrameCount) + " · "
                  + "playback.refactorEditor.export.estimateApprox"_tr(
-                     ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats))
+                       ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats))
                  );
         } else {
             line = "playback.refactorEditor.export.estimateApprox"_tr(
@@ -852,9 +851,9 @@ void ExportPage::drawFormatTable(float panelLeftX) {
 
     // Leader line from the popover's edge to the button that opened it.
     // Runs just above the format row and drops onto the "?" button, so it crosses no label or control.
-    auto* const  drawList = ImGui::GetForegroundDrawList();
-    float const  lineY    = std::clamp(mFormatButtonMin.y - 4.0f * scale, winMin.y + 8.0f * scale, winMax.y - 8.0f * scale);
-    float const  buttonX  = std::round((mFormatButtonMin.x + mFormatButtonMax.x) * 0.5f);
+    auto* const drawList = ImGui::GetForegroundDrawList();
+    float const lineY = std::clamp(mFormatButtonMin.y - 4.0f * scale, winMin.y + 8.0f * scale, winMax.y - 8.0f * scale);
+    float const buttonX   = std::round((mFormatButtonMin.x + mFormatButtonMax.x) * 0.5f);
     ImVec2 const points[] = {
         {winMax.x, lineY             },
         {buttonX,  lineY             },

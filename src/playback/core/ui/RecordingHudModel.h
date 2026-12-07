@@ -23,11 +23,8 @@ struct RecordingHudSnapshot {
     bool                       actionBarHidden{false};
 };
 
-[[nodiscard]] RecordUiState computeRecordUiState(
-    bool replayOrExportActive,
-    bool recordingActive,
-    bool recordingPaused
-) noexcept;
+[[nodiscard]] RecordUiState
+computeRecordUiState(bool replayOrExportActive, bool recordingActive, bool recordingPaused) noexcept;
 
 [[nodiscard]] bool isRecordingActiveState(RecordUiState state) noexcept;
 

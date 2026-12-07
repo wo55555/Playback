@@ -48,11 +48,7 @@ bool searchBar(char const* id, std::string& query, SearchBarProps const& props) 
     core::ui::Rgba8 const iconCol      = props.enabled
                                            ? colors.onSurfaceVariant
                                            : colors.onSurfaceVariant.withAlpha(core::ui::Palette::kDisabledFgAlpha);
-    draw->AddText(
-        {barRect.x + padX, barRect.y + (height - searchIconSz.y) * 0.5f},
-        toImU32(iconCol),
-        ICON_SEARCH
-    );
+    draw->AddText({barRect.x + padX, barRect.y + (height - searchIconSz.y) * 0.5f}, toImU32(iconCol), ICON_SEARCH);
 
     bool const  showClear    = props.clearable && !query.empty();
     float const clearBtnSize = std::max(1.0f, height - 6.0f * u);
@@ -89,8 +85,7 @@ bool searchBar(char const* id, std::string& query, SearchBarProps const& props) 
     ImGui::SetCursorScreenPos({inputX, barRect.y});
     ImGui::SetNextItemWidth(inputW);
 
-    ImGuiInputTextFlags const flags =
-        ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_EscapeClearsAll;
+    ImGuiInputTextFlags const flags = ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_EscapeClearsAll;
 
     if (ImGui::InputTextWithHint(
             "##search-input",
@@ -154,8 +149,7 @@ bool searchBar(char const* id, std::string& query, SearchBarProps const& props) 
 
         ImVec2 const closeSz = ImGui::CalcTextSize(ICON_CLOSE);
         draw->AddText(
-            {clearRect.x + (clearRect.w - closeSz.x) * 0.5f,
-             clearRect.y + (clearRect.h - closeSz.y) * 0.5f},
+            {clearRect.x + (clearRect.w - closeSz.x) * 0.5f, clearRect.y + (clearRect.h - closeSz.y) * 0.5f},
             toImU32(clearFg),
             ICON_CLOSE
         );

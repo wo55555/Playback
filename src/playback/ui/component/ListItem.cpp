@@ -109,22 +109,15 @@ void paintLabelContent(core::ui::RectF contentRect, LabelContent const& content,
 
     float curX = contentRect.x;
     if (content.leadingIcon != nullptr && content.leadingIcon[0] != '\0') {
-        core::ui::Rgba8 const iconCol = selected
-                                          ? colors.onPrimaryContainer
-                                          : resolveColorRole(colors, content.leadingTint);
-        ImVec2 const          iconSz  = ImGui::CalcTextSize(content.leadingIcon);
-        draw->AddText(
-            {curX, contentRect.y + (contentRect.h - iconSz.y) * 0.5f},
-            toImU32(iconCol),
-            content.leadingIcon
-        );
+        core::ui::Rgba8 const iconCol =
+            selected ? colors.onPrimaryContainer : resolveColorRole(colors, content.leadingTint);
+        ImVec2 const iconSz = ImGui::CalcTextSize(content.leadingIcon);
+        draw->AddText({curX, contentRect.y + (contentRect.h - iconSz.y) * 0.5f}, toImU32(iconCol), content.leadingIcon);
         curX += iconSz.x + theme.dimens.spaceSm;
     }
 
     core::ui::Rgba8 const titleCol = selected ? colors.onPrimaryContainer : colors.onSurface;
-    core::ui::Rgba8 const subCol   = selected
-                                       ? colors.onPrimaryContainer.withAlpha(0.80f)
-                                       : colors.onSurfaceVariant;
+    core::ui::Rgba8 const subCol   = selected ? colors.onPrimaryContainer.withAlpha(0.80f) : colors.onSurfaceVariant;
 
     ImVec2 const titleSz = measureTextView(content.title);
     if (content.subtitle.empty()) {
@@ -172,18 +165,13 @@ void paintPropertyContent(core::ui::RectF contentRect, PropertyContent const& co
     ImDrawList* const draw = ImGui::GetWindowDrawList();
     draw->PushClipRect({contentRect.x, contentRect.y}, {contentRect.right(), contentRect.bottom()}, true);
 
-    core::ui::Rgba8 const labelCol = selected
-                                       ? colors.onPrimaryContainer.withAlpha(0.8f)
-                                       : colors.onSurfaceVariant;
+    core::ui::Rgba8 const labelCol = selected ? colors.onPrimaryContainer.withAlpha(0.8f) : colors.onSurfaceVariant;
     core::ui::Rgba8 const valueCol = selected ? colors.onPrimaryContainer : colors.onSurface;
 
     ImVec2 const labelSz = measureTextView(content.label);
     ImVec2 const valueSz = measureTextView(content.value);
 
-    float const valueX = std::max(
-        contentRect.x + labelSz.x + theme.dimens.spaceSm,
-        contentRect.right() - valueSz.x
-    );
+    float const valueX = std::max(contentRect.x + labelSz.x + theme.dimens.spaceSm, contentRect.right() - valueSz.x);
 
     if (!content.label.empty()) {
         float const maxLabelRight = std::max(contentRect.x, valueX - theme.dimens.spaceSm);

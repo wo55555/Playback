@@ -229,7 +229,7 @@ public:
         mTimer.mTimeScale                   = mTimeScale;
         mTimer.mPassedTime                  = mPassedTime;
         mTimer.mFrameStepAlignmentRemainder = mFrameStepAlignmentRemainder;
-        auto restoreLastTime = [&](auto& timer) {
+        auto restoreLastTime                = [&](auto& timer) {
             if constexpr (requires { timer.mLastTimeMs; }) {
                 timer.mLastTimeMs = mLastTimeMs;
             } else {
@@ -517,7 +517,8 @@ bool hookOfflineRenderClock(bool enable) {
         bool const tickGrantInstalled = state.tickGrant;
         bool const rolledBack         = removeAll();
         ports::logError(
-            "Unable to install export-scoped render hooks (updateGraphics={}, gameFrame={}, advanceTime={}, rollback={})",
+            "Unable to install export-scoped render hooks (updateGraphics={}, gameFrame={}, advanceTime={}, "
+            "rollback={})",
             clockInstalled,
             gameFrameInstalled,
             tickGrantInstalled,

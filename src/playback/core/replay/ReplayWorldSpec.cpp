@@ -55,13 +55,9 @@ enum class NbtTag : uint8_t {
 
 class LeNbtWriter {
 public:
-    void beginCompound(std::string_view name) {
-        writeTagHeader(NbtTag::Compound, name);
-    }
+    void beginCompound(std::string_view name) { writeTagHeader(NbtTag::Compound, name); }
 
-    void endCompound() {
-        mBuffer.push_back(static_cast<uint8_t>(NbtTag::End));
-    }
+    void endCompound() { mBuffer.push_back(static_cast<uint8_t>(NbtTag::End)); }
 
     void writeByte(std::string_view name, uint8_t value) {
         writeTagHeader(NbtTag::Byte, name);
@@ -97,9 +93,7 @@ public:
         }
     }
 
-    [[nodiscard]] std::vector<uint8_t> takeBytes() {
-        return std::move(mBuffer);
-    }
+    [[nodiscard]] std::vector<uint8_t> takeBytes() { return std::move(mBuffer); }
 
 private:
     void writeTagHeader(NbtTag tag, std::string_view name) {
@@ -108,9 +102,8 @@ private:
     }
 
     void writeNbtStringPayload(std::string_view text) {
-        auto const clampedLen = static_cast<uint16_t>(
-            std::min<std::size_t>(text.size(), std::numeric_limits<uint16_t>::max())
-        );
+        auto const clampedLen =
+            static_cast<uint16_t>(std::min<std::size_t>(text.size(), std::numeric_limits<uint16_t>::max()));
         writeU16(clampedLen);
         mBuffer.insert(mBuffer.end(), text.data(), text.data() + clampedLen);
     }
@@ -171,8 +164,8 @@ void appendLe32(std::vector<uint8_t>& out, uint32_t value) {
     std::size_t                  size,
     std::string&                 outError
 ) {
-    std::filesystem::path tempPath = targetPath;
-    tempPath += ".tmp";
+    std::filesystem::path tempPath  = targetPath;
+    tempPath                       += ".tmp";
 
     {
         std::ofstream stream(tempPath, std::ios::binary | std::ios::trunc);
@@ -205,9 +198,7 @@ void appendLe32(std::vector<uint8_t>& out, uint32_t value) {
 
 } // namespace
 
-std::string_view replayWorldIdPrefix() noexcept {
-    return kReplayWorldIdPrefix;
-}
+std::string_view replayWorldIdPrefix() noexcept { return kReplayWorldIdPrefix; }
 
 bool isReplayWorldId(std::string_view levelId) noexcept {
     if (!levelId.starts_with(kReplayWorldIdPrefix)) return false;
@@ -223,16 +214,14 @@ std::string createReplayWorldId() {
         std::seed_seq               seq(seeds.begin(), seeds.end());
         return std::mt19937(seq);
     }());
-    auto const id = uuids::uuid_random_generator(generator)();
+    auto const                id = uuids::uuid_random_generator(generator)();
     return std::string(kReplayWorldIdPrefix) + uuids::to_string(id);
 }
 
 std::vector<uint8_t> buildReplayLevelDatBytes(ReplayWorldSpec const& spec) {
     std::string_view const levelName = spec.levelName.empty() ? kDefaultLevelName : std::string_view(spec.levelName);
-    auto const             nowSecs = std::chrono::duration_cast<std::chrono::seconds>(
-                                         std::chrono::system_clock::now().time_since_epoch()
-    )
-                                         .count();
+    auto const             nowSecs =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 
     LeNbtWriter nbt;
     nbt.beginCompound("");
@@ -426,10 +415,8 @@ bool createReplayWorldDirectory(
     return true;
 }
 
-std::vector<std::string> findStaleReplayWorldIds(
-    std::filesystem::path const& worldsRoot,
-    std::string_view             activeLevelId
-) {
+std::vector<std::string>
+findStaleReplayWorldIds(std::filesystem::path const& worldsRoot, std::string_view activeLevelId) {
     std::vector<std::string> staleIds;
     if (worldsRoot.empty()) return staleIds;
 
@@ -438,11 +425,7 @@ std::vector<std::string> findStaleReplayWorldIds(
         return staleIds;
     }
 
-    std::filesystem::directory_iterator it(
-        worldsRoot,
-        std::filesystem::directory_options::skip_permission_denied,
-        ec
-    );
+    std::filesystem::directory_iterator it(worldsRoot, std::filesystem::directory_options::skip_permission_denied, ec);
     if (ec) return staleIds;
 
     for (auto const& entry : it) {

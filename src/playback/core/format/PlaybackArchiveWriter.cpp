@@ -65,7 +65,7 @@ bool appendCompressedCacheSlices(
     std::string*                       error
 ) {
     for (std::size_t offset = 0, sliceIndex = 0; offset < cache.size(); offset += kChunkCacheSize, ++sliceIndex) {
-        std::size_t const end = std::min(offset + kChunkCacheSize, cache.size());
+        std::size_t const        end = std::min(offset + kChunkCacheSize, cache.size());
         std::vector<std::string> slice(
             cache.begin() + static_cast<std::ptrdiff_t>(offset),
             cache.begin() + static_cast<std::ptrdiff_t>(end)
@@ -99,10 +99,7 @@ std::vector<uint8_t> toByteVector(std::string_view text) {
 
 } // namespace
 
-void PlaybackArchiveWriter::begin(
-    PlaybackArchiveWriteOptions    options,
-    PlaybackSnapshotContext const& initialContext
-) {
+void PlaybackArchiveWriter::begin(PlaybackArchiveWriteOptions options, PlaybackSnapshotContext const& initialContext) {
     mOptions = std::move(options);
     if (mOptions.ticksPerChunk <= 0) {
         mOptions.ticksPerChunk = kDefaultTicksPerChunk;
@@ -268,9 +265,7 @@ void PlaybackArchiveWriter::recordTick() {
     }
 }
 
-void PlaybackArchiveWriter::setThumbnailPng(std::vector<uint8_t> pngBytes) {
-    mThumbnailPng = std::move(pngBytes);
-}
+void PlaybackArchiveWriter::setThumbnailPng(std::vector<uint8_t> pngBytes) { mThumbnailPng = std::move(pngBytes); }
 
 bool PlaybackArchiveWriter::finishAndSave(
     ports::IZipArchive&          zip,

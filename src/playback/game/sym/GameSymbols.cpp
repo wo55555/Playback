@@ -60,9 +60,9 @@ std::wstring utf8ToWide(std::string_view utf8) {
 #endif
     static constexpr char kHexDigits[] = "0123456789abcdef";
 
-    auto const* noteBytes = reinterpret_cast<uint8_t const*>(base + static_cast<uintptr_t>(phdr.p_vaddr));
-    size_t const noteSize = static_cast<size_t>(phdr.p_memsz);
-    size_t       offset   = 0;
+    auto const*  noteBytes = reinterpret_cast<uint8_t const*>(base + static_cast<uintptr_t>(phdr.p_vaddr));
+    size_t const noteSize  = static_cast<size_t>(phdr.p_memsz);
+    size_t       offset    = 0;
 
     while (offset + sizeof(ElfW(Nhdr)) <= noteSize) {
         ElfW(Nhdr) nhdr{};
@@ -80,8 +80,8 @@ std::wstring utf8ToWide(std::string_view utf8) {
         offset += nameAligned;
 
         if (descSize > noteSize - offset) break;
-        uint8_t const* const descPtr = noteBytes + offset;
-        offset += std::min(descAligned, noteSize - offset);
+        uint8_t const* const descPtr  = noteBytes + offset;
+        offset                       += std::min(descAligned, noteSize - offset);
 
         if (nhdr.n_type == kNtGnuBuildId && nameSize == 4 && std::memcmp(namePtr, "GNU\0", 4) == 0 && descSize > 0) {
             std::string hex;

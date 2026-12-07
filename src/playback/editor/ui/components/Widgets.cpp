@@ -203,9 +203,7 @@ ButtonFrame squareButton(char const* id, bool enabled, bool active) {
         drawList->AddRectFilled(frame.origin, maxPos, fill, rounding);
     }
     if (!active && enabled) {
-        playback::ui::paintStateOverlay(
-            drawList, res.visualRect, res.state, core::ui::Palette::kTextPrimary, rounding
-        );
+        playback::ui::paintStateOverlay(drawList, res.visualRect, res.state, core::ui::Palette::kTextPrimary, rounding);
     }
     if ((border & IM_COL32_A_MASK) != 0) {
         drawList->AddRect(frame.origin, maxPos, border, rounding, 0, 1.0f);
@@ -604,9 +602,8 @@ bool dropdownChip(char const* id, char const* label, char const* tooltip, bool e
                          : held     ? IM_COL32(0xff, 0xff, 0xff, 0x21)
                          : hovered  ? IM_COL32(0xff, 0xff, 0xff, 0x17)
                                     : IM_COL32(0xff, 0xff, 0xff, 0x0a);
-    ImU32 const border   = (enabled && (hovered || held))
-                             ? IM_COL32(0xff, 0xff, 0xff, 0x29)
-                             : IM_COL32(0xff, 0xff, 0xff, 0x12);
+    ImU32 const border =
+        (enabled && (hovered || held)) ? IM_COL32(0xff, 0xff, 0xff, 0x29) : IM_COL32(0xff, 0xff, 0xff, 0x12);
     float const rounding = theme::kButtonRounding * metrics::scale();
     drawList->AddRectFilled(origin, {origin.x + width, origin.y + height}, fill, rounding);
     drawList->AddRect(origin, {origin.x + width, origin.y + height}, border, rounding, 0, 1.0f);

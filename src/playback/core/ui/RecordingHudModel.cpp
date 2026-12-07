@@ -19,11 +19,7 @@ bool isRecordingActiveState(RecordUiState state) noexcept {
     return state == RecordUiState::Recording || state == RecordUiState::Paused;
 }
 
-bool isRecordingIndicatorVisible(
-    RecordUiState              state,
-    RecordingIndicatorPosition pos,
-    bool                       thumbnailPending
-) noexcept {
+bool isRecordingIndicatorVisible(RecordUiState state, RecordingIndicatorPosition pos, bool thumbnailPending) noexcept {
     return isRecordingActiveState(state) && pos != RecordingIndicatorPosition::Hidden && !thumbnailPending;
 }
 
@@ -36,9 +32,7 @@ bool isRecordingIndicatorVisibleAt(
     return isRecordingIndicatorVisible(state, pos, thumbnailPending) && pos == targetPos;
 }
 
-int recordedSecondsFromTicks(int ticks) noexcept {
-    return std::max(0, ticks) / 20;
-}
+int recordedSecondsFromTicks(int ticks) noexcept { return std::max(0, ticks) / 20; }
 
 std::string formatRecordedDuration(int ticks) {
     int const totalSec = recordedSecondsFromTicks(ticks);
@@ -63,8 +57,7 @@ int64_t computeRecordingHudSignature(
     if (!isRecordingIndicatorVisible(state, pos, thumbnailPending)) {
         return 0;
     }
-    return int64_t{recordedSecondsFromTicks(recordedTicks)} * 16 + static_cast<int>(state) * 4
-         + static_cast<int>(pos);
+    return int64_t{recordedSecondsFromTicks(recordedTicks)} * 16 + static_cast<int>(state) * 4 + static_cast<int>(pos);
 }
 
 } // namespace playback::core::ui

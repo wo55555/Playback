@@ -111,9 +111,7 @@ bool OfflineRenderBoundary::open(
     }
     mReplay.setExportCameraViewpoint(cameraViewpoint);
     if (!cameraSample && cameraViewpoint) {
-        ports::logDebug(
-            "Export camera timeline has no sample at the start tick; using the observer viewpoint"
-        );
+        ports::logDebug("Export camera timeline has no sample at the start tick; using the observer viewpoint");
     }
     bool const keyframeTimelapse = keyframe::hasActiveTimelapseTrack(project);
     if (!mReplay.beginExportTimeline(static_cast<int>([&]() -> int64_t {

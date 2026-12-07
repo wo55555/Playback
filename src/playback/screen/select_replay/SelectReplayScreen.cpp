@@ -76,9 +76,7 @@ constexpr ImU32 kDotBroken            = IM_COL32(0xef, 0x44, 0x44, 0xff);
 }
 
 [[nodiscard]] std::string_view trimView(std::string_view text) noexcept {
-    auto isSpace = [](char ch) noexcept {
-        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
-    };
+    auto isSpace = [](char ch) noexcept { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; };
     while (!text.empty() && isSpace(text.front())) text.remove_prefix(1);
     while (!text.empty() && isSpace(text.back())) text.remove_suffix(1);
     return text;
@@ -138,10 +136,10 @@ constexpr ImU32 kDotBroken            = IM_COL32(0xef, 0x44, 0x44, 0xff);
 [[nodiscard]] std::string formatDurationCompact(playback::state::ReplayBrowserEntry const& replay) {
     int const rawTicks = replay.totalTicks > 0 ? replay.totalTicks : replay.durationTicks;
     if (!replay.canOpen && rawTicks <= 0) return "--:--";
-    int const totalSeconds = std::max(0, rawTicks / 20);
-    int const hours        = totalSeconds / 3600;
-    int const minutes      = (totalSeconds % 3600) / 60;
-    int const seconds      = totalSeconds % 60;
+    int const            totalSeconds = std::max(0, rawTicks / 20);
+    int const            hours        = totalSeconds / 3600;
+    int const            minutes      = (totalSeconds % 3600) / 60;
+    int const            seconds      = totalSeconds % 60;
     std::array<char, 32> buf{};
     if (hours > 0) {
         std::snprintf(buf.data(), buf.size(), "%d:%02d:%02d", hours, minutes, seconds);
@@ -364,11 +362,11 @@ void drawDotPill(
     float            dotGap,
     float            maxWidth = 0.0f
 ) {
-    ImVec2 const rawSz   = measureDotPill(text, padX, padY, dotDiameter, dotGap);
-    float const  pillW   = (maxWidth > 0.0f) ? std::min(rawSz.x, maxWidth) : rawSz.x;
-    float const  pillH   = rawSz.y;
-    float const  pillR   = pillH * 0.5f;
-    ImVec2 const pMin    = topLeft;
+    ImVec2 const rawSz = measureDotPill(text, padX, padY, dotDiameter, dotGap);
+    float const  pillW = (maxWidth > 0.0f) ? std::min(rawSz.x, maxWidth) : rawSz.x;
+    float const  pillH = rawSz.y;
+    float const  pillR = pillH * 0.5f;
+    ImVec2 const pMin  = topLeft;
     ImVec2 const pMax{topLeft.x + pillW, topLeft.y + pillH};
 
     draw->AddRectFilled(pMin, pMax, bgColor, pillR);
@@ -376,14 +374,14 @@ void drawDotPill(
         draw->AddRect(pMin, pMax, borderColor, pillR, 0, 1.0f);
     }
 
-    float const dotR = dotDiameter * 0.5f;
+    float const  dotR = dotDiameter * 0.5f;
     ImVec2 const dotCenter{pMin.x + padX + dotR, pMin.y + pillH * 0.5f};
     draw->AddCircleFilled(dotCenter, dotR, dotColor, 16);
 
-    float const textX   = pMin.x + padX + dotDiameter + dotGap;
-    float const clipR   = pMax.x - padX;
-    ImVec2 const ts     = ImGui::CalcTextSize(text.data(), text.data() + text.size());
-    float const textY   = pMin.y + (pillH - ts.y) * 0.5f + textOpticalOffsetY();
+    float const  textX = pMin.x + padX + dotDiameter + dotGap;
+    float const  clipR = pMax.x - padX;
+    ImVec2 const ts    = ImGui::CalcTextSize(text.data(), text.data() + text.size());
+    float const  textY = pMin.y + (pillH - ts.y) * 0.5f + textOpticalOffsetY();
     if (clipR > textX) {
         drawEllipsizedText(text, {textX, textY}, clipR, textColor);
     }
@@ -552,9 +550,10 @@ bool beginAnchoredPopup(
     constexpr float popupGap = 4.0f;
     float const     maxW     = std::max(1.0f, safeRect.w - 8.0f);
     float const     popupW   = std::min(std::max(buttonMax.x - buttonMin.x, minWidth), maxW);
-    float const     x        = std::clamp(buttonMin.x, safeRect.x + 4.0f, std::max(safeRect.x + 4.0f, safeRect.right() - popupW - 4.0f));
-    float const     y        = buttonMax.y + popupGap;
-    float const     maxH     = std::max(minItemHeight * 2.0f, safeRect.bottom() - y - popupGap);
+    float const     x =
+        std::clamp(buttonMin.x, safeRect.x + 4.0f, std::max(safeRect.x + 4.0f, safeRect.right() - popupW - 4.0f));
+    float const y    = buttonMax.y + popupGap;
+    float const maxH = std::max(minItemHeight * 2.0f, safeRect.bottom() - y - popupGap);
 
     ImGui::SetNextWindowPos({x, y}, ImGuiCond_Always);
     ImGui::SetNextWindowSizeConstraints({popupW, 0.0f}, {popupW, maxH});
@@ -572,7 +571,8 @@ bool beginAnchoredPopup(
 bool popupIconMenuItem(char const* id, char const* icon, std::string_view text, float itemHeight, float iconGap) {
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, theme::kSurfaceHover);
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, theme::kSurfaceActive);
-    bool const clicked = ImGui::Selectable(id, false, ImGuiSelectableFlags_None, {ImGui::GetContentRegionAvail().x, itemHeight});
+    bool const clicked =
+        ImGui::Selectable(id, false, ImGuiSelectableFlags_None, {ImGui::GetContentRegionAvail().x, itemHeight});
     ImGui::PopStyleColor(2);
 
     ImVec2 const pMin  = ImGui::GetItemRectMin();
@@ -580,12 +580,19 @@ bool popupIconMenuItem(char const* id, char const* icon, std::string_view text, 
     float const  padX  = std::round(ImGui::GetFontSize() * 0.45f);
     ImDrawList*  draw  = ImGui::GetWindowDrawList();
     float const  iconY = sharedIconBaselineY(pMin.y, pMax.y);
-    draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), {iconDrawX(icon, pMin.x + padX), iconY}, theme::kTextSecondary, icon);
+    draw->AddText(
+        ImGui::GetFont(),
+        ImGui::GetFontSize(),
+        {iconDrawX(icon, pMin.x + padX), iconY},
+        theme::kTextSecondary,
+        icon
+    );
     ImVec2 const ts = ImGui::CalcTextSize(text.data(), text.data() + text.size());
     draw->AddText(
         ImGui::GetFont(),
         ImGui::GetFontSize(),
-        {pMin.x + padX + iconVisualWidth(icon) + iconGap, pMin.y + (pMax.y - pMin.y - ts.y) * 0.5f + textOpticalOffsetY()},
+        {pMin.x + padX + iconVisualWidth(icon) + iconGap,
+         pMin.y + (pMax.y - pMin.y - ts.y) * 0.5f + textOpticalOffsetY()},
         theme::kText,
         text.data(),
         text.data() + text.size()
@@ -644,16 +651,16 @@ struct ListColumnLayout {
 };
 
 [[nodiscard]] ListColumnLayout computeListColumns(float rowW, float scale) {
-    float const rowPadX   = std::round(12.0f * scale);
-    float const thumbW    = std::round(72.0f * scale);
-    float const thumbH    = std::round(40.0f * scale);
-    float const colGap    = std::round(16.0f * scale);
-    float const moreVis   = std::round(28.0f * scale);
-    float const durW      = std::round(74.0f * scale);
-    float const sizeW     = std::round(84.0f * scale);
-    float const verW      = std::round(124.0f * scale);
-    float const modW      = std::round(140.0f * scale);
-    float const minNameW  = std::round(160.0f * scale);
+    float const rowPadX  = std::round(12.0f * scale);
+    float const thumbW   = std::round(72.0f * scale);
+    float const thumbH   = std::round(40.0f * scale);
+    float const colGap   = std::round(16.0f * scale);
+    float const moreVis  = std::round(28.0f * scale);
+    float const durW     = std::round(74.0f * scale);
+    float const sizeW    = std::round(84.0f * scale);
+    float const verW     = std::round(124.0f * scale);
+    float const modW     = std::round(140.0f * scale);
+    float const minNameW = std::round(160.0f * scale);
 
     float const nameX     = rowPadX + thumbW + colGap;
     float const moreRight = rowW - rowPadX;
@@ -863,7 +870,7 @@ void SelectReplayScreen::importReplay() {
 
 void SelectReplayScreen::handleKeyboardShortcuts(
     core::ui::ListLayoutSolution const& solution,
-    core::ui::UiMetrics const&           uiMetrics
+    core::ui::UiMetrics const&          uiMetrics
 ) {
     if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
 
@@ -903,7 +910,7 @@ void SelectReplayScreen::handleKeyboardShortcuts(
 
     if (overlayActive || mVisible.empty()) return;
 
-    int const cols = (solution.fullBleed || mViewMode == ViewMode::Grid) ? std::max(1, solution.gridColumns) : 1;
+    int const cols  = (solution.fullBleed || mViewMode == ViewMode::Grid) ? std::max(1, solution.gridColumns) : 1;
     int       delta = 0;
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) delta = -1;
     else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) delta = 1;
@@ -969,7 +976,7 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     auto solveCurrentLayout = [&]() {
         core::ui::ListLayoutInput layoutInput{};
         layoutInput.displayMetrics = dm;
-        layoutInput.uiMetrics         = uiMetrics;
+        layoutInput.uiMetrics      = uiMetrics;
         layoutInput.previousClass  = mLastLayoutClass;
         layoutInput.detailOpen     = mDetailDrawerOpen;
         return core::ui::solveListLayout(layoutInput);
@@ -1048,7 +1055,7 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
 void SelectReplayScreen::drawTopBar(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiMetrics const&           uiMetrics,
+    core::ui::UiMetrics const&          uiMetrics,
     bool                                overlayActive
 ) {
     if (solution.topBarRect.empty()) return;
@@ -1071,9 +1078,8 @@ void SelectReplayScreen::drawTopBar(
     // Preserve >= 44dp touch ergonomics while keeping pointer controls sleek (~30-32dp).
     float const desiredH = isCompact ? std::max(44.0f * dp, uiMetrics.controlHeightPx)
                                      : std::max(std::round(30.0f * scale), uiMetrics.controlHeightPx);
-    float const controlH = isCompact
-                             ? std::min(desiredH, std::max(34.0f * dp, barH - std::round(10.0f * dp)))
-                             : std::min(desiredH, std::max(24.0f, barH - std::round(10.0f * scale)));
+    float const controlH = isCompact ? std::min(desiredH, std::max(34.0f * dp, barH - std::round(10.0f * dp)))
+                                     : std::min(desiredH, std::max(24.0f, barH - std::round(10.0f * scale)));
     float const iconW    = controlH;
     float const ctrlY    = std::floor((barH - controlH) * 0.5f);
 
@@ -1089,7 +1095,12 @@ void SelectReplayScreen::drawTopBar(
 
     ImVec2 const      barPos = ImGui::GetWindowPos();
     ImDrawList* const draw   = ImGui::GetWindowDrawList();
-    draw->AddLine({barPos.x, barPos.y + barH - 1.0f}, {barPos.x + barW, barPos.y + barH - 1.0f}, theme::kBorderSubtle, 1.0f);
+    draw->AddLine(
+        {barPos.x, barPos.y + barH - 1.0f},
+        {barPos.x + barW, barPos.y + barH - 1.0f},
+        theme::kBorderSubtle,
+        1.0f
+    );
 
     std::string const backShort     = "playback.replayBrowser.navigation.backShort"_tr();
     std::string const title         = "playback.replayBrowser.title"_tr();
@@ -1229,8 +1240,9 @@ void SelectReplayScreen::drawTopBar(
     if (showCountBadge) {
         x += gap;
         ImGui::SetWindowFontScale(kFontScaleBadge);
-        std::string_view const badgeText = useVerboseCount ? std::string_view{countVerbose} : std::string_view{countShort};
-        ImVec2 const           badgeSize = useVerboseCount ? countFullSize : countShortSize;
+        std::string_view const badgeText =
+            useVerboseCount ? std::string_view{countVerbose} : std::string_view{countShort};
+        ImVec2 const badgeSize = useVerboseCount ? countFullSize : countShortSize;
         drawCornerPill(
             draw,
             {barPos.x + x, barPos.y + std::floor((barH - badgeSize.y) * 0.5f)},
@@ -1296,7 +1308,14 @@ void SelectReplayScreen::drawTopBar(
             ImGui::OpenPopup("##rb-search-popup");
         }
         tooltip(searchHint.c_str());
-        if (beginAnchoredPopup("##rb-search-popup", sMin, sMax, solution.safeRect, std::round(220.0f * scale), controlH)) {
+        if (beginAnchoredPopup(
+                "##rb-search-popup",
+                sMin,
+                sMax,
+                solution.safeRect,
+                std::round(220.0f * scale),
+                controlH
+            )) {
             float const popW = ImGui::GetContentRegionAvail().x;
             if (playback::ui::searchBar(
                     "##rb-search-pop-input",
@@ -1326,12 +1345,12 @@ void SelectReplayScreen::drawTopBar(
     bool const        sortClicked = playback::ui::button(
         "##rb-sort",
         playback::ui::ButtonProps{
-            .label            = sortBtnLabel,
-            .icon             = ICON_SORT,
-            .trailingIcon     = sortTrail,
-            .variant          = playback::ui::ButtonVariant::Ghost,
-            .explicitWidthPx  = sortW,
-            .explicitHeightPx = controlH,
+                   .label            = sortBtnLabel,
+                   .icon             = ICON_SORT,
+                   .trailingIcon     = sortTrail,
+                   .variant          = playback::ui::ButtonVariant::Ghost,
+                   .explicitWidthPx  = sortW,
+                   .explicitHeightPx = controlH,
         }
     );
     ImVec2 const sortMin        = ImGui::GetItemRectMin();
@@ -1345,8 +1364,16 @@ void SelectReplayScreen::drawTopBar(
         ImGui::OpenPopup("##rb-sort-menu");
     }
     tooltip(sortFilterTx.c_str());
-    float const popItemH = uiMetrics.isTouch() ? std::max(44.0f * dp, uiMetrics.minHitSizePx) : std::round(28.0f * scale);
-    if (beginAnchoredPopup("##rb-sort-menu", sortMin, sortMax, solution.safeRect, std::round(190.0f * scale), popItemH)) {
+    float const popItemH =
+        uiMetrics.isTouch() ? std::max(44.0f * dp, uiMetrics.minHitSizePx) : std::round(28.0f * scale);
+    if (beginAnchoredPopup(
+            "##rb-sort-menu",
+            sortMin,
+            sortMax,
+            solution.safeRect,
+            std::round(190.0f * scale),
+            popItemH
+        )) {
         ImGui::TextDisabled("%s", filterLabelTx.c_str());
         for (auto filter : {ReplayFilter::All, ReplayFilter::Playable, ReplayFilter::Broken}) {
             if (ImGui::MenuItem(filterLabel(filter).c_str(), nullptr, mFilter == filter)) {
@@ -1441,7 +1468,7 @@ void SelectReplayScreen::drawTopBar(
         tooltip("playback.replayBrowser.navigation.disableServerResourcePacksHint"_tr().c_str());
         ImGui::Separator();
         ImGui::TextDisabled("%s", "playback.recordControls.indicatorPosition"_tr().c_str());
-        using IndicatorPos    = configuration::RecordingIndicatorPosition;
+        using IndicatorPos          = configuration::RecordingIndicatorPosition;
         auto const currentPos = screen::recordingIndicatorPosition();
         std::array const indicatorOptions{
             std::pair{IndicatorPos::TopRight, "playback.recordControls.indicatorTopRight"_tr()},
@@ -1493,7 +1520,8 @@ void SelectReplayScreen::drawTopBar(
                 draw->AddText(
                     ImGui::GetFont(),
                     ImGui::GetFontSize(),
-                    {gx + iconVisualWidth(icon) + iconGap, pMin.y + (pMax.y - pMin.y - ts.y) * 0.5f + textOpticalOffsetY()},
+                    {gx + iconVisualWidth(icon) + iconGap,
+                     pMin.y + (pMax.y - pMin.y - ts.y) * 0.5f + textOpticalOffsetY()},
                     fg,
                     label.data(),
                     label.data() + label.size()
@@ -1519,7 +1547,13 @@ void SelectReplayScreen::drawTopBar(
         }
         tooltip("playback.replayBrowser.navigation.switchToOverview"_tr().c_str());
 
-        if (drawSeg("##rb-view-list", ICON_LIST, listLabelTx, rx + troughInset + viewSegW, mViewMode == ViewMode::Details)) {
+        if (drawSeg(
+                "##rb-view-list",
+                ICON_LIST,
+                listLabelTx,
+                rx + troughInset + viewSegW,
+                mViewMode == ViewMode::Details
+            )) {
             cancelPendingDetailOpen();
             if (mViewMode != ViewMode::Details) {
                 mViewMode       = ViewMode::Details;
@@ -1535,7 +1569,7 @@ void SelectReplayScreen::drawTopBar(
 void SelectReplayScreen::drawContentArea(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiMetrics const&           uiMetrics,
+    core::ui::UiMetrics const&          uiMetrics,
     bool                                overlayActive
 ) {
     if (solution.gridRect.empty()) return;
@@ -1581,14 +1615,16 @@ void SelectReplayScreen::drawContentArea(
         ImGui::TextDisabled("%s", ICON_FILE_VIDEO);
         ImGui::SetWindowFontScale(kFontScaleBody);
 
-        ImGui::SetCursorPos({std::max(0.0f, (availW - labelSz.x) * 0.5f), centerY + iconSz.y + std::round(10.0f * scale)});
+        ImGui::SetCursorPos(
+            {std::max(0.0f, (availW - labelSz.x) * 0.5f), centerY + iconSz.y + std::round(10.0f * scale)}
+        );
         ImGui::TextDisabled("%s", emptyLabel.c_str());
 
         if (ports::platformHost().traits().supportsFilePicker && mSearch.empty() && mFilter == ReplayFilter::All) {
             std::string const importFirst = "playback.replayBrowser.importFirst"_tr();
-            float const       btnH        = uiMetrics.isTouch() ? std::max(44.0f * dm.effectiveDpi(), uiMetrics.controlHeightPx)
-                                                             : std::round(34.0f * scale);
-            float const       btnW        = measureButtonWidth(
+            float const btnH = uiMetrics.isTouch() ? std::max(44.0f * dm.effectiveDpi(), uiMetrics.controlHeightPx)
+                                                   : std::round(34.0f * scale);
+            float const btnW = measureButtonWidth(
                 ICON_EXPORT,
                 importFirst,
                 std::round(14.0f * scale),
@@ -1701,7 +1737,7 @@ void SelectReplayScreen::drawContentArea(
 void SelectReplayScreen::drawMultiSelectBar(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiMetrics const&           uiMetrics
+    core::ui::UiMetrics const&          uiMetrics
 ) {
     if (solution.gridRect.empty() || mSelectedIds.size() <= 1) return;
 
@@ -1725,7 +1761,8 @@ void SelectReplayScreen::drawMultiSelectBar(
     float const gap     = std::round(10.0f * unit);
     float const btnPadX = std::round(12.0f * unit);
     float const iconGap = std::round(6.0f * unit);
-    float const btnH    = isCompact ? std::max(std::round(36.0f * dp), uiMetrics.controlHeightPx) : std::round(30.0f * scale);
+    float const btnH =
+        isCompact ? std::max(std::round(36.0f * dp), uiMetrics.controlHeightPx) : std::round(30.0f * scale);
 
     ImGui::SetWindowFontScale(kFontScaleBody);
     float const delW     = measureButtonWidth(ICON_DELETE, deleteLabel, btnPadX, iconGap, std::round(96.0f * unit));
@@ -1741,7 +1778,8 @@ void SelectReplayScreen::drawMultiSelectBar(
     float const footerH = isCompact ? 0.0f : std::round(30.0f * scale);
     float const bottomM = std::round(18.0f * unit);
     float const pillX   = solution.gridRect.x + std::floor((solution.gridRect.w - pillW) * 0.5f);
-    float const pillY   = std::max(solution.gridRect.y + std::round(8.0f * unit), solution.gridRect.bottom() - footerH - bottomM - pillH);
+    float const pillY =
+        std::max(solution.gridRect.y + std::round(8.0f * unit), solution.gridRect.bottom() - footerH - bottomM - pillH);
 
     // Soft ambient drop shadow cast by the floating pill onto the grid canvas.
     ImDrawList* const parentDraw = ImGui::GetWindowDrawList();
@@ -1753,11 +1791,13 @@ void SelectReplayScreen::drawMultiSelectBar(
         float offsetY;
         int   alpha;
     };
-    constexpr std::array<PillShadowPass, 3> shadowPasses{{
-        {3.0f,  2.0f, 0x2c},
-        {8.0f,  4.0f, 0x1a},
-        {16.0f, 7.0f, 0x0c},
-    }};
+    constexpr std::array<PillShadowPass, 3> shadowPasses{
+        {
+         {3.0f, 2.0f, 0x2c},
+         {8.0f, 4.0f, 0x1a},
+         {16.0f, 7.0f, 0x0c},
+         }
+    };
     for (auto const& pass : shadowPasses) {
         float const s  = std::round(pass.spread * unit);
         float const oy = std::round(pass.offsetY * unit);
@@ -1836,7 +1876,7 @@ void SelectReplayScreen::drawMultiSelectBar(
 void SelectReplayScreen::drawGrid(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiMetrics const&           uiMetrics,
+    core::ui::UiMetrics const&          uiMetrics,
     bool                                overlayActive
 ) {
     float const scale   = uiScaleFor(uiMetrics);
@@ -1847,7 +1887,8 @@ void SelectReplayScreen::drawGrid(
     int const   columns = std::max(1, solution.gridColumns);
 
     float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x - padX * 2.0f);
-    float const cardW  = std::max(120.0f, std::floor((availW - gap * static_cast<float>(columns - 1)) / static_cast<float>(columns)));
+    float const cardW =
+        std::max(120.0f, std::floor((availW - gap * static_cast<float>(columns - 1)) / static_cast<float>(columns)));
 
     float const baseFont = ImGui::GetFontSize();
     float const thumbH   = std::round(cardW * 9.0f / 16.0f);
@@ -1858,7 +1899,8 @@ void SelectReplayScreen::drawGrid(
     float const footerH  = footPadY * 2.0f + titleH + lineGap + metaH;
     float const cardH    = thumbH + footerH;
 
-    int const   rowCount  = static_cast<int>((mVisible.size() + static_cast<std::size_t>(columns) - 1) / static_cast<std::size_t>(columns));
+    int const rowCount =
+        static_cast<int>((mVisible.size() + static_cast<std::size_t>(columns) - 1) / static_cast<std::size_t>(columns));
     float const rowStride = cardH + gap;
 
     ImGui::SetCursorPos({padX, padY});
@@ -1888,7 +1930,7 @@ void SelectReplayScreen::drawCard(
     float                                      width,
     core::ui::ListLayoutSolution const&        solution,
     core::ui::DisplayMetrics const&            dm,
-    core::ui::UiMetrics const&                  uiMetrics,
+    core::ui::UiMetrics const&                 uiMetrics,
     bool                                       overlayActive
 ) {
     float const scale     = uiScaleFor(uiMetrics);
@@ -1911,7 +1953,7 @@ void SelectReplayScreen::drawCard(
 
     // Draw soft outer accent glow in the parent scroll draw list so it is never clipped by the card child.
     if (selectedAmt > 0.01f) {
-        ImVec2 const      outerMin   = ImGui::GetCursorScreenPos();
+        ImVec2 const      outerMin = ImGui::GetCursorScreenPos();
         ImVec2 const      outerMax{outerMin.x + width, outerMin.y + height};
         ImDrawList* const parentDraw = ImGui::GetWindowDrawList();
         int const         glowAlpha  = static_cast<int>(std::lround(selectedAmt * 46.0f)); // ~0.18
@@ -1929,7 +1971,12 @@ void SelectReplayScreen::drawCard(
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, rounding);
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
-    ImGui::BeginChild("##card", {width, height}, false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::BeginChild(
+        "##card",
+        {width, height},
+        false,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
+    );
     ImGui::PopStyleVar(3);
     ImGui::PopStyleColor();
     ImGui::SetWindowFontScale(kFontScaleBody);
@@ -1937,12 +1984,12 @@ void SelectReplayScreen::drawCard(
     ImVec2 const cardMin = ImGui::GetWindowPos();
     ImVec2 const cardMax{cardMin.x + width, cardMin.y + height};
     bool const   cardHovered = !overlayActive && ImGui::IsMouseHoveringRect(cardMin, cardMax)
-                            && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+                          && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
     float const hoverAmt = mAnimator.animate("card-hov", replay.replayId, cardHovered ? 1.0f : 0.0f, true);
 
-    ImDrawList* const draw = ImGui::GetWindowDrawList();
-    ImU32 const baseFill   = playback::editor::ui::lerpColor(kSurfaceCard, kSurfaceCardHover, hoverAmt);
-    ImU32 const cardFill   = playback::editor::ui::lerpColor(baseFill, kSurfaceCardSelected, selectedAmt);
+    ImDrawList* const draw     = ImGui::GetWindowDrawList();
+    ImU32 const       baseFill = playback::editor::ui::lerpColor(kSurfaceCard, kSurfaceCardHover, hoverAmt);
+    ImU32 const       cardFill = playback::editor::ui::lerpColor(baseFill, kSurfaceCardSelected, selectedAmt);
     draw->AddRectFilled(cardMin, cardMax, cardFill, rounding);
 
     // Flush edge-to-edge 16:9 top thumbnail clipped cleanly to top card corners.
@@ -2008,10 +2055,9 @@ void SelectReplayScreen::drawCard(
     ImGui::SetWindowFontScale(kFontScaleBody);
 
     // Pointer hover-only play affordance centered on thumbnail (never permanently stamped when selected).
-    float const playVis =
-        (replay.canOpen && !touchLike)
-            ? mAnimator.animate("card-play", replay.replayId, cardHovered ? 1.0f : 0.0f, true)
-            : 0.0f;
+    float const  playVis = (replay.canOpen && !touchLike)
+                             ? mAnimator.animate("card-play", replay.replayId, cardHovered ? 1.0f : 0.0f, true)
+                             : 0.0f;
     ImVec2 const playCenter{(thumbMin.x + thumbMax.x) * 0.5f, (thumbMin.y + thumbMax.y) * 0.5f};
     float const  playRadius = std::clamp(thumbH * 0.17f, 15.0f * scale, 21.0f * scale);
 
@@ -2019,9 +2065,8 @@ void SelectReplayScreen::drawCard(
     ImGui::SetCursorPos({0.0f, 0.0f});
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##card-hit", {width, height});
-    bool const cardDoubleClicked =
-        !overlayActive && ImGui::IsMouseClicked(ImGuiMouseButton_Left)
-        && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && ImGui::IsItemHovered();
+    bool const cardDoubleClicked = !overlayActive && ImGui::IsMouseClicked(ImGuiMouseButton_Left)
+                                && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && ImGui::IsItemHovered();
     bool const cardLeftClicked  = !overlayActive && ImGui::IsItemClicked(ImGuiMouseButton_Left);
     bool const cardRightClicked = !overlayActive && ImGui::IsItemClicked(ImGuiMouseButton_Right);
 
@@ -2036,9 +2081,9 @@ void SelectReplayScreen::drawCard(
     if (playVis > 0.01f) {
         bool const playHovered = !overlayActive
                               && ImGui::IsMouseHoveringRect(
-                                     {playCenter.x - playRadius, playCenter.y - playRadius},
-                                     {playCenter.x + playRadius, playCenter.y + playRadius}
-                                 );
+                                  {playCenter.x - playRadius, playCenter.y - playRadius},
+                                  {playCenter.x + playRadius, playCenter.y + playRadius}
+                              );
         drawPlayCircleOverlay(draw, playCenter, playRadius, playVis, playHovered);
     }
 
@@ -2060,7 +2105,7 @@ void SelectReplayScreen::drawCard(
             .explicitWidthPx  = moreVisSize,
             .explicitHeightPx = moreVisSize,
             .hitClipBounds    = core::ui::RectF{cardMin.x, cardMin.y, width, height},
-        }
+    }
     );
     bool const moreHovered = !overlayActive && ImGui::IsItemHovered();
     struct {
@@ -2148,15 +2193,15 @@ void SelectReplayScreen::drawCard(
 void SelectReplayScreen::drawList(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiMetrics const&           uiMetrics,
+    core::ui::UiMetrics const&          uiMetrics,
     bool                                overlayActive
 ) {
-    float const scale      = uiScaleFor(uiMetrics);
-    float const dp         = dm.effectiveDpi();
-    float const padX       = solution.horizontalMarginPx;
-    float const padY       = std::round(10.0f * scale);
-    float const rowH       = uiMetrics.isTouch() ? std::max(64.0f * dp, std::round(64.0f * scale))
-                                              : std::round(58.0f * scale);
+    float const scale = uiScaleFor(uiMetrics);
+    float const dp    = dm.effectiveDpi();
+    float const padX  = solution.horizontalMarginPx;
+    float const padY  = std::round(10.0f * scale);
+    float const rowH =
+        uiMetrics.isTouch() ? std::max(64.0f * dp, std::round(64.0f * scale)) : std::round(58.0f * scale);
     float const rowW       = std::max(120.0f, ImGui::GetContentRegionAvail().x - padX * 2.0f);
     auto const  cols       = computeListColumns(rowW, scale);
     bool const  showHeader = rowW >= 520.0f * scale;
@@ -2166,8 +2211,8 @@ void SelectReplayScreen::drawList(
 
     // Subtle table column header strip on Medium / Expanded / Studio.
     if (showHeader) {
-        float const headerH = std::round(26.0f * scale);
-        ImVec2 const hMin   = ImGui::GetCursorScreenPos();
+        float const  headerH = std::round(26.0f * scale);
+        ImVec2 const hMin    = ImGui::GetCursorScreenPos();
         ImVec2 const hMax{hMin.x + rowW, hMin.y + headerH};
         ImGui::Dummy({rowW, headerH});
 
@@ -2238,7 +2283,7 @@ void SelectReplayScreen::drawListRow(
     float                                      rowHeight,
     core::ui::ListLayoutSolution const&        solution,
     core::ui::DisplayMetrics const&            dm,
-    core::ui::UiMetrics const&                  uiMetrics,
+    core::ui::UiMetrics const&                 uiMetrics,
     bool                                       overlayActive
 ) {
     float const scale     = uiScaleFor(uiMetrics);
@@ -2253,7 +2298,12 @@ void SelectReplayScreen::drawListRow(
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
-    ImGui::BeginChild("##list-row", {width, rowHeight}, false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::BeginChild(
+        "##list-row",
+        {width, rowHeight},
+        false,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
+    );
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
     ImGui::SetWindowFontScale(kFontScaleBody);
@@ -2261,7 +2311,7 @@ void SelectReplayScreen::drawListRow(
     ImVec2 const rMin = ImGui::GetWindowPos();
     ImVec2 const rMax{rMin.x + width, rMin.y + rowHeight};
     bool const   hovered = !overlayActive && ImGui::IsMouseHoveringRect(rMin, rMax)
-                        && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+                      && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
     float const hoverAmt = mAnimator.animate("row-hov", replay.replayId, hovered ? 1.0f : 0.0f, true);
 
     ImDrawList* const draw = ImGui::GetWindowDrawList();
@@ -2269,7 +2319,8 @@ void SelectReplayScreen::drawListRow(
     if (selectedAmt > 0.01f || hoverAmt > 0.01f) {
         ImU32 const hoverFill = theme::withAlpha(kRowHoverFill, static_cast<int>(std::lround(hoverAmt * 11.0f)));
         ImU32 const selFill   = theme::withAlpha(kRowSelectedFill, static_cast<int>(std::lround(selectedAmt * 31.0f)));
-        ImU32 const rowFill   = selectedAmt > 0.01f ? playback::editor::ui::lerpColor(hoverFill, selFill, selectedAmt) : hoverFill;
+        ImU32 const rowFill =
+            selectedAmt > 0.01f ? playback::editor::ui::lerpColor(hoverFill, selFill, selectedAmt) : hoverFill;
         draw->AddRectFilled({rMin.x, rMin.y + 1.0f}, {rMax.x, rMax.y - 1.0f}, rowFill, rounding);
     }
     if (selectedAmt > 0.01f) {
@@ -2315,7 +2366,7 @@ void SelectReplayScreen::drawListRow(
             .explicitWidthPx  = cols.moreVisualSize,
             .explicitHeightPx = cols.moreVisualSize,
             .hitClipBounds    = core::ui::RectF{rMin.x, rMin.y, width, rowHeight},
-        }
+    }
     );
     bool const moreHovered = !overlayActive && ImGui::IsItemHovered();
     struct {
@@ -2365,7 +2416,12 @@ void SelectReplayScreen::drawListRow(
         ImGui::SetWindowFontScale(kFontScaleBody);
         drawEllipsizedText(replay.displayName(), {nameLeft, blockTop + textOpticalOffsetY()}, nameRight, theme::kText);
         ImGui::SetWindowFontScale(kFontScaleMeta);
-        drawEllipsizedText(trimView(replay.worldName), {nameLeft, blockTop + titleH + gapY + textOpticalOffsetY()}, nameRight, theme::kTextDim);
+        drawEllipsizedText(
+            trimView(replay.worldName),
+            {nameLeft, blockTop + titleH + gapY + textOpticalOffsetY()},
+            nameRight,
+            theme::kTextDim
+        );
     } else {
         ImGui::SetWindowFontScale(kFontScaleBody);
         float const titleY = rMin.y + (rowHeight - ImGui::GetFontSize()) * 0.5f + textOpticalOffsetY();
@@ -2496,7 +2552,7 @@ void SelectReplayScreen::drawItemContextMenu(
 void SelectReplayScreen::drawDetailSurface(
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
-    core::ui::UiMetrics const&           uiMetrics
+    core::ui::UiMetrics const&          uiMetrics
 ) {
     using playback::core::ui::SurfacePresentation;
     if (solution.detailPresentation == SurfacePresentation::Hidden || solution.detailRect.empty()) return;
@@ -2564,12 +2620,14 @@ void SelectReplayScreen::drawDetailSurface(
             float offsetY;
             int   alpha;
         };
-        constexpr std::array<ModalShadowPass, 4> shadowPasses{{
-            {4.0f,  2.0f,  0x30},
-            {10.0f, 5.0f,  0x20},
-            {18.0f, 8.0f,  0x12},
-            {28.0f, 12.0f, 0x08},
-        }};
+        constexpr std::array<ModalShadowPass, 4> shadowPasses{
+            {
+             {4.0f, 2.0f, 0x30},
+             {10.0f, 5.0f, 0x20},
+             {18.0f, 8.0f, 0x12},
+             {28.0f, 12.0f, 0x08},
+             }
+        };
         for (auto const& pass : shadowPasses) {
             float const s  = std::round(pass.spread * unit);
             float const oy = std::round(pass.offsetY * unit);
@@ -2624,14 +2682,7 @@ void SelectReplayScreen::drawDetailSurface(
     if (isModal) {
         draw->AddRectFilled(pMin, pMax, kSurfaceModalSheet, modalR);
         drawTopHighlight(draw, pMin, pMax, modalR, theme::kTopHighlight);
-        draw->AddRect(
-            {pMin.x + 0.5f, pMin.y + 0.5f},
-            {pMax.x - 0.5f, pMax.y - 0.5f},
-            theme::kBorder,
-            modalR,
-            0,
-            1.0f
-        );
+        draw->AddRect({pMin.x + 0.5f, pMin.y + 0.5f}, {pMax.x - 0.5f, pMax.y - 0.5f}, theme::kBorder, modalR, 0, 1.0f);
     } else if (isBottomSheet) {
         draw->AddRectFilled(pMin, pMax, kSurfaceOverlaySheet, sheetXlR, ImDrawFlags_RoundCornersTop);
         draw->AddRect(
@@ -2688,7 +2739,7 @@ void SelectReplayScreen::drawDetailSurface(
                     .explicitWidthPx  = closeVisSz,
                     .explicitHeightPx = closeVisSz,
                     .hitClipBounds    = core::ui::RectF{pMin.x, pMin.y + handleAreaH, solution.detailRect.w, headerH},
-                }
+        }
             )) {
             cancelPendingDetailOpen();
             mDetailDrawerOpen = false;
@@ -2739,7 +2790,7 @@ void SelectReplayScreen::drawDetailSurface(
 void SelectReplayScreen::drawDetailContent(
     core::ui::ListLayoutSolution const&,
     core::ui::DisplayMetrics const& dm,
-    core::ui::UiMetrics const&       uiMetrics,
+    core::ui::UiMetrics const&      uiMetrics,
     bool                            isCompact
 ) {
     float const scale   = uiScaleFor(uiMetrics);
@@ -2774,10 +2825,16 @@ void SelectReplayScreen::drawDetailContent(
         y += ImGui::GetFontSize() + std::round(14.0f * unit);
         ImGui::SetWindowFontScale(kFontScaleBody);
 
-        draw->AddLine({origin.x + padX, origin.y + y}, {origin.x + padX + innerW, origin.y + y}, theme::kBorderSubtle, 1.0f);
+        draw->AddLine(
+            {origin.x + padX, origin.y + y},
+            {origin.x + padX + innerW, origin.y + y},
+            theme::kBorderSubtle,
+            1.0f
+        );
         y += std::round(14.0f * unit);
 
-        float const delBtnH = isCompact ? std::max(std::round(44.0f * dp), uiMetrics.minHitSizePx) : std::round(36.0f * scale);
+        float const delBtnH =
+            isCompact ? std::max(std::round(44.0f * dp), uiMetrics.minHitSizePx) : std::round(36.0f * scale);
         ImGui::SetCursorPos({padX, y});
         std::string const delLabel = "playback.replayBrowser.action.deleteSelected"_tr(mSelectedIds.size());
         if (playback::ui::button(
@@ -2818,10 +2875,11 @@ void SelectReplayScreen::drawDetailContent(
     auto const& replay         = **selectedOpt;
     bool const  supportsReveal = ports::platformHost().traits().supportsRevealPath;
     auto const  status         = replayStatusInfo(replay);
-    float const primaryH       = isCompact ? std::max(std::round(44.0f * dp), uiMetrics.minHitSizePx) : std::round(36.0f * scale);
-    float const secondaryH     = isCompact ? std::round(36.0f * dp) : std::round(32.0f * scale);
-    float const actionGap      = std::round(isCompact ? (6.0f * dp) : (8.0f * scale));
-    float const prevR     = std::round(8.0f * unit);
+    float const primaryH =
+        isCompact ? std::max(std::round(44.0f * dp), uiMetrics.minHitSizePx) : std::round(36.0f * scale);
+    float const secondaryH = isCompact ? std::round(36.0f * dp) : std::round(32.0f * scale);
+    float const actionGap  = std::round(isCompact ? (6.0f * dp) : (8.0f * scale));
+    float const prevR      = std::round(8.0f * unit);
 
     auto drawHeroPreview = [&](ImVec2 localPos, float prevW, float prevH) {
         ImGui::SetCursorPos(localPos);
@@ -3089,12 +3147,12 @@ void SelectReplayScreen::drawDetailContent(
             if (fittedRename != renameLabel) tooltip(renameLabel.c_str());
 
             ImGui::SetCursorPos({xLocal + thirdW + actionGap, secY});
-            std::string const folderLabel       = "playback.replayBrowser.action.showInFolder"_tr();
-            bool const        showFolderWithIco = iconLabelWidth(ICON_FOLDER_OPEN, folderLabel, iconGap) + fitPad <= thirdW;
-            bool const        showFolderText    = !showFolderWithIco && (textWidth(folderLabel) + fitPad <= thirdW);
-            char const* const folderIcon        = showFolderText ? nullptr : ICON_FOLDER_OPEN;
-            std::string_view const folderText   = (showFolderWithIco || showFolderText) ? std::string_view{folderLabel}
-                                                                                        : std::string_view{};
+            std::string const folderLabel = "playback.replayBrowser.action.showInFolder"_tr();
+            bool const showFolderWithIco  = iconLabelWidth(ICON_FOLDER_OPEN, folderLabel, iconGap) + fitPad <= thirdW;
+            bool const showFolderText     = !showFolderWithIco && (textWidth(folderLabel) + fitPad <= thirdW);
+            char const* const      folderIcon = showFolderText ? nullptr : ICON_FOLDER_OPEN;
+            std::string_view const folderText =
+                (showFolderWithIco || showFolderText) ? std::string_view{folderLabel} : std::string_view{};
             if (playback::ui::button(
                     "##rb-folder",
                     playback::ui::ButtonProps{
@@ -3112,7 +3170,7 @@ void SelectReplayScreen::drawDetailContent(
             tooltip(folderLabel.c_str());
 
             ImGui::SetCursorPos({xLocal + (thirdW + actionGap) * 2.0f, secY});
-            bool const showDeleteIcon = iconLabelWidth(ICON_DELETE, deleteLabel, iconGap) + fitPad <= lastW;
+            bool const        showDeleteIcon = iconLabelWidth(ICON_DELETE, deleteLabel, iconGap) + fitPad <= lastW;
             std::string const fittedDelete =
                 showDeleteIcon ? deleteLabel : ellipsizeText(deleteLabel, std::max(16.0f, lastW - fitPad));
             if (playback::ui::button(
@@ -3144,12 +3202,8 @@ void SelectReplayScreen::drawDetailContent(
         // Quiet vertical hairline separating hero preview column from metadata & actions column.
         ImVec2 const bodyPos = ImGui::GetWindowPos();
         float const  divX    = bodyPos.x + padX + leftW + std::floor(colGap * 0.5f);
-        ImGui::GetWindowDrawList()->AddLine(
-            {divX, bodyPos.y + padY},
-            {divX, bodyPos.y + padY + innerH},
-            theme::kBorderSubtle,
-            1.0f
-        );
+        ImGui::GetWindowDrawList()
+            ->AddLine({divX, bodyPos.y + padY}, {divX, bodyPos.y + padY + innerH}, theme::kBorderSubtle, 1.0f);
 
         // Left column: 16:9 hero preview + status dot/version pill + wrapped compatibility/error note.
         ImGui::SetCursorPos({padX, padY});
@@ -3224,7 +3278,7 @@ void SelectReplayScreen::drawDetailContent(
 
     drawHeroPreview({prevX, y}, prevW, prevH);
     y += prevH + std::round(10.0f * unit);
-    y = drawStatusBlock(padX, y, innerW) + std::round(4.0f * unit);
+    y  = drawStatusBlock(padX, y, innerW) + std::round(4.0f * unit);
 
     float const rowH = std::round(isCompact ? (30.0f * dp) : (29.0f * scale));
     y                = drawMetadataRows(padX, y, innerW, rowH, !isCompact && supportsReveal);
@@ -3298,9 +3352,9 @@ void SelectReplayScreen::drawPreview(
 
     // Subtle viewfinder corner frame brackets on medium/large previews.
     if (minDim >= 52.0f) {
-        float const ins        = std::clamp(minDim * 0.10f, 6.0f, 12.0f);
-        float const arm        = std::clamp(minDim * 0.11f, 6.0f, 11.0f);
-        ImU32 const bracketCol = isBroken ? IM_COL32(0xef, 0x44, 0x44, 0x1c) : IM_COL32(0xff, 0xff, 0xff, 0x0d);
+        float const  ins        = std::clamp(minDim * 0.10f, 6.0f, 12.0f);
+        float const  arm        = std::clamp(minDim * 0.11f, 6.0f, 11.0f);
+        ImU32 const  bracketCol = isBroken ? IM_COL32(0xef, 0x44, 0x44, 0x1c) : IM_COL32(0xff, 0xff, 0xff, 0x0d);
         ImVec2 const bMin{start.x + ins, start.y + ins};
         ImVec2 const bMax{end.x - ins, end.y - ins};
         drawList->AddLine(bMin, {bMin.x + arm, bMin.y}, bracketCol, 1.0f);
@@ -3314,21 +3368,21 @@ void SelectReplayScreen::drawPreview(
     }
 
     // Track load wait for playable replays without thumbnails and show caption only when tall enough.
-    float captionAlpha = 0.0f;
-    bool const showCaption = !isBroken && size.y >= 88.0f * safeDp;
+    float      captionAlpha = 0.0f;
+    bool const showCaption  = !isBroken && size.y >= 88.0f * safeDp;
     if (!isBroken) {
-        auto& load = mPreviewLoads[replay.replayId];
-        load.wait += ImGui::GetIO().DeltaTime;
-        load.fade  = 0.0f;
+        auto& load  = mPreviewLoads[replay.replayId];
+        load.wait  += ImGui::GetIO().DeltaTime;
+        load.fade   = 0.0f;
         if (showCaption) {
             captionAlpha = std::clamp((load.wait - 0.45f) / 0.25f, 0.0f, 1.0f);
         }
     }
 
-    float const radius = std::clamp(minDim * 0.20f, 12.0f, 24.0f);
-    float const capGap = std::round(7.0f * safeDp);
-    float const capH   = ImGui::GetFontSize() * kFontScaleBadge;
-    float const yShift = (showCaption && captionAlpha > 0.01f) ? -((capGap + capH) * 0.45f * captionAlpha) : 0.0f;
+    float const  radius = std::clamp(minDim * 0.20f, 12.0f, 24.0f);
+    float const  capGap = std::round(7.0f * safeDp);
+    float const  capH   = ImGui::GetFontSize() * kFontScaleBadge;
+    float const  yShift = (showCaption && captionAlpha > 0.01f) ? -((capGap + capH) * 0.45f * captionAlpha) : 0.0f;
     ImVec2 const center{(start.x + end.x) * 0.5f, (start.y + end.y) * 0.5f + yShift};
 
     if (isBroken) {
@@ -3475,7 +3529,7 @@ void SelectReplayScreen::drawRenameDialog() {
     std::string const cancel = "playback.replayBrowser.dialog.cancel"_tr();
     std::string const save   = "playback.replayBrowser.dialog.rename.save"_tr();
     int const         choice = ui::dialogButtons({
-        ui::DialogButton{cancel, ui::DialogButtonKind::Secondary, false                        },
+        ui::DialogButton{cancel, ui::DialogButtonKind::Secondary, false                           },
         ui::DialogButton{save,   ui::DialogButtonKind::Primary,   mRenameBuffer.empty() || !replay},
     });
     if (choice == 1) {

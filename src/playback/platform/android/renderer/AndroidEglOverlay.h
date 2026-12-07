@@ -29,8 +29,8 @@ public:
 
     static AndroidEglOverlay& instance();
 
-    void setContext(state::EditorContext* context) override;
-    void requestReplayThumbnailCapture() override;
+    void                setContext(state::EditorContext* context) override;
+    void                requestReplayThumbnailCapture() override;
     [[nodiscard]] bool  saveReplayThumbnail(std::filesystem::path const& output) override;
     [[nodiscard]] void* acquireReplayThumbnailTexture(std::filesystem::path const& path) override;
 
@@ -57,12 +57,7 @@ public:
         int                   timeoutMs       = 2000,
         bool                  captureBeforeUi = true
     );
-    bool consumeCapturedReplayThumbnailRgba(
-        std::vector<uint8_t>& outRgba,
-        int&                  outW,
-        int&                  outH,
-        int                   waitMs = 0
-    );
+    bool consumeCapturedReplayThumbnailRgba(std::vector<uint8_t>& outRgba, int& outW, int& outH, int waitMs = 0);
 
     void onActivityPause();
     void onActivityResume();
@@ -90,14 +85,14 @@ private:
         std::vector<uint8_t> rgba;
     };
 
-    void ensureImGuiInitialized();
-    void renderImGuiFrame(int width, int height);
+    void                ensureImGuiInitialized();
+    void                renderImGuiFrame(int width, int height);
     [[nodiscard]] float resolveDisplayDensity(int width, int height) noexcept;
-    void refreshAndroidWindowMetrics(int width, int height) noexcept;
-    void serviceCaptureRequest(int width, int height, bool beforeUiStage);
-    void servicePendingThumbnail(int width, int height);
-    void evictOldestThumbnailIfNeeded();
-    void clearThumbnailTextures(bool deleteGlObjects);
+    void                refreshAndroidWindowMetrics(int width, int height) noexcept;
+    void                serviceCaptureRequest(int width, int height, bool beforeUiStage);
+    void                servicePendingThumbnail(int width, int height);
+    void                evictOldestThumbnailIfNeeded();
+    void                clearThumbnailTextures(bool deleteGlObjects);
 
     std::atomic<bool>     mHooked{false};
     std::atomic<bool>     mPaused{false};
@@ -160,9 +155,9 @@ private:
     std::vector<uint8_t>    mThumbnailCaptureRgba;
 
     // Decoded replay browser thumbnails & GL texture cache.
-    visuals::ReplayThumbnailLoader                  mThumbnailLoader;
+    visuals::ReplayThumbnailLoader                      mThumbnailLoader;
     std::unordered_map<std::string, GlThumbnailTexture> mThumbnailTextures;
-    unsigned int                                    mThumbnailUploadsThisFrame{0};
+    unsigned int                                        mThumbnailUploadsThisFrame{0};
 };
 
 } // namespace playback::platform::android

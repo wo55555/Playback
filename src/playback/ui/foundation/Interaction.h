@@ -10,8 +10,8 @@
 namespace playback::ui {
 
 struct InteractionOptions {
-    bool                           enabled{true};
-    float                          minHitSizePx{0.0f}; // 0 => auto: touch uses uiMetrics.minHitSizePx, pointer uses visualRect
+    bool  enabled{true};
+    float minHitSizePx{0.0f}; // 0 => auto: touch uses uiMetrics.minHitSizePx, pointer uses visualRect
     std::optional<core::ui::RectF> hitClipBounds{};
     bool                           allowRepeat{false};
     bool                           advanceCursor{true};
@@ -30,11 +30,8 @@ struct InteractionResult {
     ImGuiID                    imguiId{0};
 };
 
-[[nodiscard]] InteractionResult interact(
-    char const*               id,
-    core::ui::RectF           visualRect,
-    InteractionOptions const& opts = {}
-);
+[[nodiscard]] InteractionResult
+interact(char const* id, core::ui::RectF visualRect, InteractionOptions const& opts = {});
 
 [[nodiscard]] float animateFloat(ImGuiID id, float target, float durationSec = 0.16f) noexcept;
 

@@ -42,10 +42,10 @@ std::vector<std::unique_ptr<CardFrame>>& cardStack() {
 } // namespace
 
 bool beginCard(char const* id, CardProps const& props, core::ui::RectF* outHeaderTrailingRect) {
-    auto const& theme = ctx().theme;
-    float const u     = theme.unit();
-    float const pad   = theme.dimens.cardPadding;
-    float const cardW = std::max(ImGui::GetContentRegionAvail().x, pad * 2.0f + 1.0f);
+    auto const&  theme    = ctx().theme;
+    float const  u        = theme.unit();
+    float const  pad      = theme.dimens.cardPadding;
+    float const  cardW    = std::max(ImGui::GetContentRegionAvail().x, pad * 2.0f + 1.0f);
     ImVec2 const startPos = ImGui::GetCursorScreenPos();
 
     ImGui::PushID(id);
@@ -60,20 +60,20 @@ bool beginCard(char const* id, CardProps const& props, core::ui::RectF* outHeade
         }
     }
 
-    auto frame      = std::make_unique<CardFrame>();
-    frame->dl       = ImGui::GetWindowDrawList();
-    frame->surface  = props.surface;
-    frame->minPos   = startPos;
-    frame->width    = cardW;
-    frame->pad      = pad;
+    auto frame     = std::make_unique<CardFrame>();
+    frame->dl      = ImGui::GetWindowDrawList();
+    frame->surface = props.surface;
+    frame->minPos  = startPos;
+    frame->width   = cardW;
+    frame->pad     = pad;
     frame->splitter.Split(frame->dl, 2);
     frame->splitter.SetCurrentChannel(frame->dl, 1);
 
     ImGui::BeginGroup();
     ImGui::SetCursorScreenPos(ImVec2(startPos.x + pad, startPos.y + pad));
 
-    bool const hasHeader = !props.title.empty() || props.icon != nullptr || props.collapsible ||
-                           props.headerTrailingReservePx > 0.0f;
+    bool const hasHeader =
+        !props.title.empty() || props.icon != nullptr || props.collapsible || props.headerTrailingReservePx > 0.0f;
 
     if (hasHeader) {
         float const headerH = std::max(
@@ -86,8 +86,7 @@ bool beginCard(char const* id, CardProps const& props, core::ui::RectF* outHeade
         core::ui::RectF const headerRect{startPos.x + pad, startPos.y + pad, headerW, headerH};
         if (outHeaderTrailingRect != nullptr) {
             if (reserveW > 0.0f) {
-                *outHeaderTrailingRect =
-                    core::ui::RectF{headerRect.right(), headerRect.y, reserveW, headerH};
+                *outHeaderTrailingRect = core::ui::RectF{headerRect.right(), headerRect.y, reserveW, headerH};
             } else {
                 *outHeaderTrailingRect = core::ui::RectF{};
             }
@@ -99,11 +98,8 @@ bool beginCard(char const* id, CardProps const& props, core::ui::RectF* outHeade
             opts.advanceCursor = false;
             auto const res     = interact("##card_header", headerRect, opts);
             if (res.state != core::ui::InteractionState::None) {
-                auto const hoverCol = theme.colors.applyInteractionState(
-                    core::ui::Rgba8{0, 0, 0, 0},
-                    theme.colors.onSurface,
-                    res.state
-                );
+                auto const hoverCol =
+                    theme.colors.applyInteractionState(core::ui::Rgba8{0, 0, 0, 0}, theme.colors.onSurface, res.state);
                 frame->dl->AddRectFilled(
                     ImVec2(headerRect.x, headerRect.y),
                     ImVec2(headerRect.right(), headerRect.bottom()),
@@ -155,8 +151,7 @@ bool beginCard(char const* id, CardProps const& props, core::ui::RectF* outHeade
             );
         }
 
-        float const nextY =
-            headerRect.bottom() + (open ? theme.dimens.spaceSm : 0.0f);
+        float const nextY = headerRect.bottom() + (open ? theme.dimens.spaceSm : 0.0f);
         ImGui::SetCursorScreenPos(ImVec2(startPos.x + pad, nextY));
     } else if (outHeaderTrailingRect != nullptr) {
         *outHeaderTrailingRect = core::ui::RectF{};
@@ -186,7 +181,7 @@ void endCard() {
     auto frame = std::move(stack.back());
     stack.pop_back();
 
-    ImGuiWindow* const win = ImGui::GetCurrentWindow();
+    ImGuiWindow* const win       = ImGui::GetCurrentWindow();
     win->WorkRect.Max.x          = frame->prevWorkMaxX;
     win->ContentRegionRect.Max.x = frame->prevContentMaxX;
 
@@ -217,19 +212,12 @@ void endCard() {
     ImGui::PopID();
 }
 
-bool beginFrostedCapsule(
-    char const*         id,
-    ImVec2              pos,
-    ImVec2              pivot,
-    CapsuleProps const& props,
-    float*              outInnerRadiusPx
-) {
+bool beginFrostedCapsule(char const* id, ImVec2 pos, ImVec2 pivot, CapsuleProps const& props, float* outInnerRadiusPx) {
     auto const& theme  = ctx().theme;
     float const u      = theme.unit();
     float const pad    = props.paddingDp * u;
-    float const innerR = props.innerItemHeightPx > 0.0f
-                             ? (props.innerItemHeightPx * 0.5f)
-                             : (theme.dimens.buttonHeight(core::ui::ButtonSize::Sm) * 0.5f);
+    float const innerR = props.innerItemHeightPx > 0.0f ? (props.innerItemHeightPx * 0.5f)
+                                                        : (theme.dimens.buttonHeight(core::ui::ButtonSize::Sm) * 0.5f);
     float const outerR = core::ui::concentricOuterRadius(innerR, pad);
     if (outInnerRadiusPx != nullptr) {
         *outInnerRadiusPx = innerR;
@@ -242,8 +230,8 @@ bool beginFrostedCapsule(
     ImGui::PushStyleColor(ImGuiCol_WindowBg, toImVec4(theme.colors.surfaceColor(props.surface)));
     ImGui::PushStyleColor(ImGuiCol_Border, toImVec4(theme.colors.outlineVariant));
 
-    ImGuiWindowFlags const flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
+    ImGuiWindowFlags const flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize
+                                 | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
     return ImGui::Begin(id, nullptr, flags);
 }
 
@@ -265,13 +253,11 @@ bool drawModalScrim(char const* id, core::ui::RectF viewportRect, bool dismissOn
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, toImVec4(theme.colors.scrim));
 
-    ImGuiWindowFlags const flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                                   ImGuiWindowFlags_NoSavedSettings |
-                                   ImGuiWindowFlags_NoBringToFrontOnFocus;
+    ImGuiWindowFlags const flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove
+                                 | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus;
     bool clicked = false;
     if (ImGui::Begin(id, nullptr, flags)) {
-        if (ImGui::InvisibleButton("##scrim_hit", ImVec2(viewportRect.w, viewportRect.h)) &&
-            dismissOnClick) {
+        if (ImGui::InvisibleButton("##scrim_hit", ImVec2(viewportRect.w, viewportRect.h)) && dismissOnClick) {
             clicked = true;
         }
     }
@@ -295,9 +281,7 @@ bool beginSheet(
     auto const& theme = ctx().theme;
     float const u     = theme.unit();
     float const rounding =
-        (presentation == core::ui::SurfacePresentation::BottomSheet)
-            ? theme.shapes.extraLarge
-            : theme.shapes.large;
+        (presentation == core::ui::SurfacePresentation::BottomSheet) ? theme.shapes.extraLarge : theme.shapes.large;
 
     ImGui::SetNextWindowPos(ImVec2(rect.x, rect.y));
     ImGui::SetNextWindowSize(ImVec2(rect.w, rect.h));
@@ -316,11 +300,11 @@ bool beginSheet(
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (presentation == core::ui::SurfacePresentation::BottomSheet) {
-        float const handleW = 36.0f * u;
-        float const handleH = 4.0f * u;
-        ImVec2 const winPos = ImGui::GetWindowPos();
-        float const  hx     = winPos.x + (rect.w - handleW) * 0.5f;
-        float const  hy     = winPos.y + theme.dimens.spaceSm;
+        float const  handleW = 36.0f * u;
+        float const  handleH = 4.0f * u;
+        ImVec2 const winPos  = ImGui::GetWindowPos();
+        float const  hx      = winPos.x + (rect.w - handleW) * 0.5f;
+        float const  hy      = winPos.y + theme.dimens.spaceSm;
         dl->AddRectFilled(
             ImVec2(hx, hy),
             ImVec2(hx + handleW, hy + handleH),
@@ -330,10 +314,8 @@ bool beginSheet(
         ImGui::Dummy(ImVec2(0.0f, handleH + theme.dimens.spaceXs));
     }
 
-    float const headerH = std::max(
-        theme.dimens.buttonHeight(core::ui::ButtonSize::Sm),
-        ImGui::GetTextLineHeight() + 4.0f * u
-    );
+    float const headerH =
+        std::max(theme.dimens.buttonHeight(core::ui::ButtonSize::Sm), ImGui::GetTextLineHeight() + 4.0f * u);
     ImVec2 const headerPos = ImGui::GetCursorScreenPos();
     float const  availW    = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
     float const  closeBtnW = theme.dimens.buttonHeight(core::ui::ButtonSize::Sm);
@@ -357,10 +339,9 @@ bool beginSheet(
         );
     }
 
-    ImGui::SetCursorScreenPos(ImVec2(
-        headerPos.x + std::max(availW - closeBtnW, 0.0f),
-        headerPos.y + (headerH - closeBtnW) * 0.5f
-    ));
+    ImGui::SetCursorScreenPos(
+        ImVec2(headerPos.x + std::max(availW - closeBtnW, 0.0f), headerPos.y + (headerH - closeBtnW) * 0.5f)
+    );
     bool const closeClicked = iconButton("##sheet_close", ICON_CLOSE);
     if (outCloseClicked != nullptr) {
         *outCloseClicked = closeClicked;

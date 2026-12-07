@@ -23,6 +23,6 @@ void               clearBlockEntitiesInSubChunk(::LevelChunk& chunk, short absY,
 [[nodiscard]] bool subChunkNeedsAirReset(::SubChunk const& sc, ::Block const& airBlock);
 void               resetSubChunkToAir(::SubChunk* sc, ::Block const* airBlock);
 void               touchSubChunkDirtyTicks(::SubChunk& sc);
-void               fireBlockSourceAreaChanged(::BlockSource& region, ::BlockPos const& minPos, ::BlockPos const& maxPos);
+void fireBlockSourceAreaChanged(::BlockSource& region, ::BlockPos const& minPos, ::BlockPos const& maxPos);
 
 } // namespace playback::game::compat

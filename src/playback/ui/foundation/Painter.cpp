@@ -8,13 +8,9 @@ namespace playback::ui {
 
 namespace {
 
-ImDrawList* resolveDrawList(ImDrawList* dl) noexcept {
-    return (dl != nullptr) ? dl : ImGui::GetWindowDrawList();
-}
+ImDrawList* resolveDrawList(ImDrawList* dl) noexcept { return (dl != nullptr) ? dl : ImGui::GetWindowDrawList(); }
 
-bool hasText(char const* text) noexcept {
-    return text != nullptr && text[0] != '\0';
-}
+bool hasText(char const* text) noexcept { return text != nullptr && text[0] != '\0'; }
 
 float overlayAlphaForState(core::ui::InteractionState state) noexcept {
     switch (state) {
@@ -58,25 +54,14 @@ void paintSurface(
     }
 }
 
-void paintSurface(
-    ImDrawList*           dl,
-    core::ui::RectF       rect,
-    core::ui::SurfaceRole role,
-    float                 roundingPx,
-    bool                  withBorder
-) {
+void paintSurface(ImDrawList* dl, core::ui::RectF rect, core::ui::SurfaceRole role, float roundingPx, bool withBorder) {
     core::ui::ColorScheme const& colors = ctx().theme.colors;
     core::ui::Rgba8 const        fill   = colors.surfaceColor(role);
     core::ui::Rgba8 const        border = withBorder ? colors.outlineVariant : core::ui::Rgba8{0, 0, 0, 0};
     paintSurface(dl, rect, fill, roundingPx, border, 1.0f, 0);
 }
 
-void paintFrostedGlass(
-    ImDrawList*     dl,
-    core::ui::RectF rect,
-    float           roundingPx,
-    bool            elevated
-) {
+void paintFrostedGlass(ImDrawList* dl, core::ui::RectF rect, float roundingPx, bool elevated) {
     ImDrawList* target = resolveDrawList(dl);
     if (target == nullptr || rect.empty()) {
         return;
@@ -126,13 +111,7 @@ void paintStateOverlay(
     paintSurface(dl, rect, tint.withAlpha(alpha), roundingPx);
 }
 
-void paintStatusDot(
-    ImDrawList*     dl,
-    ImVec2          center,
-    float           radiusPx,
-    core::ui::Rgba8 color,
-    bool            glow
-) {
+void paintStatusDot(ImDrawList* dl, ImVec2 center, float radiusPx, core::ui::Rgba8 color, bool glow) {
     ImDrawList* target = resolveDrawList(dl);
     if (target == nullptr || radiusPx <= 0.0f) {
         return;

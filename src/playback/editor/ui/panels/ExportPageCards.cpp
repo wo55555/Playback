@@ -40,8 +40,8 @@ namespace ex = playback::exporting;
 namespace {
 
 // The export range colour from the timeline, used only for the range line's mark and the range bar.
-constexpr ImU32       kRangeGold      = IM_COL32(0xe0, 0xb0, 0x40, 0xff);
-constexpr auto const& kFpsPresets     = ex::ExportFpsChoices;
+constexpr ImU32       kRangeGold  = IM_COL32(0xe0, 0xb0, 0x40, 0xff);
+constexpr auto const& kFpsPresets = ex::ExportFpsChoices;
 // From this many scenes on, the scene chips get 全选 / 清空 buttons.
 constexpr std::size_t kManySceneChips = 3;
 
@@ -466,7 +466,8 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
             ImGui::PopStyleColor(4);
             mFormatButtonMin = ImGui::GetItemRectMin();
             mFormatButtonMax = ImGui::GetItemRectMax();
-            if (!mFormatTableOpen) widgets::itemTooltip("playback.refactorEditor.export.formatTableButton"_tr().c_str());
+            if (!mFormatTableOpen)
+                widgets::itemTooltip("playback.refactorEditor.export.formatTableButton"_tr().c_str());
             float const controlX = stacked ? startX : startX + labelColumn(avail);
             setControlRow(startX, controlX);
             if (!stacked) ImGui::SameLine(controlX);
@@ -526,7 +527,9 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
             }
         };
         drawNormalizeNotes(
-            {ex::NormalizeChange::VideoCodec, ex::NormalizeChange::AudioCodec, ex::NormalizeChange::TransparentBackground}
+            {ex::NormalizeChange::VideoCodec,
+             ex::NormalizeChange::AudioCodec,
+             ex::NormalizeChange::TransparentBackground}
         );
 
         rowLabel("playback.refactorEditor.export.encoder"_tr().c_str());
@@ -535,7 +538,9 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
                 kBackends,
                 s.encoder,
                 backendLabel,
-                [&](ex::ExportEncoderBackend backend) { return ex::backendDisabledReason(s.videoCodec, backend, mCaps); }
+                [&](ex::ExportEncoderBackend backend) {
+                    return ex::backendDisabledReason(s.videoCodec, backend, mCaps);
+                }
             )) {
             mState.codecChoice.encoder = s.encoder;
             settingsChanged();
@@ -576,7 +581,9 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
         } else if (std::ranges::any_of(kCodecs, [&](ex::ExportVideoCodec codec) {
                        return std::ranges::any_of(
                            ex::availableBackends(codec, *mCaps),
-                           [](ex::ExportEncoderBackend backend) { return backend != ex::ExportEncoderBackend::Software; }
+                           [](ex::ExportEncoderBackend backend) {
+                               return backend != ex::ExportEncoderBackend::Software;
+                           }
                        );
                    })) {
             drawWrappedHint(
@@ -628,7 +635,7 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
             if (kResolutionPresets[i].width == s.resolutionX && kResolutionPresets[i].height == s.resolutionY)
                 preset = i;
         }
-        bool const        custom  = preset == static_cast<int>(std::size(kResolutionPresets)) || mCustomResolution;
+        bool const        custom = preset == static_cast<int>(std::size(kResolutionPresets)) || mCustomResolution;
         std::string const preview =
             custom ? "playback.refactorEditor.export.custom"_tr() : std::string(kResolutionPresets[preset].label);
         if (widgets::beginCombo("##export-resolution", preview.c_str())) {
@@ -884,12 +891,11 @@ void ExportPage::drawOutputCard() {
     std::string const changeLabel        = "playback.refactorEditor.export.changeFolder"_tr();
     float const       buttonW = ImGui::CalcTextSize(changeLabel.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
     float const       gap     = 4.0f * scale;
-    bool const        stacked =
-        supportsFilePicker && ImGui::GetContentRegionAvail().x < buttonW + gap + 80.0f * scale;
-    std::string const folder = pathUtf8(s.outputDirectory);
-    float const       fieldW = !supportsFilePicker || stacked ? ImGui::GetContentRegionAvail().x
-                                                              : ImGui::GetContentRegionAvail().x - buttonW - gap;
-    std::string shown = ellipsizeMiddle(folder, std::max(1.0f, fieldW - ImGui::GetStyle().FramePadding.x * 2.0f));
+    bool const        stacked = supportsFilePicker && ImGui::GetContentRegionAvail().x < buttonW + gap + 80.0f * scale;
+    std::string const folder  = pathUtf8(s.outputDirectory);
+    float const       fieldW  = !supportsFilePicker || stacked ? ImGui::GetContentRegionAvail().x
+                                                               : ImGui::GetContentRegionAvail().x - buttonW - gap;
+    std::string       shown = ellipsizeMiddle(folder, std::max(1.0f, fieldW - ImGui::GetStyle().FramePadding.x * 2.0f));
     shown.resize(std::max<std::size_t>(shown.size() + 1, 2));
     ImGui::SetNextItemWidth(fieldW);
     ImGui::InputText("##export-folder", shown.data(), shown.size(), ImGuiInputTextFlags_ReadOnly);

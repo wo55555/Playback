@@ -10,9 +10,9 @@
 #include "playback/replay/ReplaySession.h"
 #include "playback/screen/RecordDialogs.h"
 
+#include "ll/api/memory/Hook.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/ui/RecordingHudModel.h"
-#include "ll/api/memory/Hook.h"
 
 #include "mc/client/gui/DirtyFlag.h"
 #include "mc/client/gui/ViewRequest.h"

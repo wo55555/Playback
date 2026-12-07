@@ -33,12 +33,10 @@ interpolateLegacySamples(std::vector<LegacyReplaySample> const& samples, double 
         return keyframe::CameraRenderState{s.x, s.y, s.z, s.yaw, s.pitch, 0.0f, s.fov};
     }
 
-    auto const it = std::lower_bound(
-        samples.begin(),
-        samples.end(),
-        tick,
-        [](LegacyReplaySample const& s, double target) { return static_cast<double>(s.tick) < target; }
-    );
+    auto const it =
+        std::lower_bound(samples.begin(), samples.end(), tick, [](LegacyReplaySample const& s, double target) {
+            return static_cast<double>(s.tick) < target;
+        });
     if (it == samples.begin()) {
         auto const& s = *it;
         return keyframe::CameraRenderState{s.x, s.y, s.z, s.yaw, s.pitch, 0.0f, s.fov};
@@ -132,25 +130,29 @@ void PacketReplaySession::enterLiveSession() {
             sEnd.tick = 600.0f;
             liveData.samples.push_back(sEnd);
 
-            liveData.players.push_back(ports::ReplayPlayerInfo{
-                .uuid     = {},
-                .name     = "Recorder",
-                .recorder = true,
-                .present  = true,
-            });
-            liveData.entities.push_back(ports::ReplayEntityInfo{
-                .choice   = {},
-                .label    = "Recorder",
-                .filter   = 0,
-                .x        = s0.x,
-                .y        = s0.y - 1.62f,
-                .z        = s0.z,
-                .height   = 1.8f,
-                .distance = 0.0f,
-                .recorder = true,
-                .player   = true,
-                .mob      = false,
-            });
+            liveData.players.push_back(
+                ports::ReplayPlayerInfo{
+                    .uuid     = {},
+                    .name     = "Recorder",
+                    .recorder = true,
+                    .present  = true,
+                }
+            );
+            liveData.entities.push_back(
+                ports::ReplayEntityInfo{
+                    .choice   = {},
+                    .label    = "Recorder",
+                    .filter   = 0,
+                    .x        = s0.x,
+                    .y        = s0.y - 1.62f,
+                    .z        = s0.z,
+                    .height   = 1.8f,
+                    .distance = 0.0f,
+                    .recorder = true,
+                    .player   = true,
+                    .mob      = false,
+                }
+            );
 
             mLegacyData    = std::move(liveData);
             mHasLegacyData = true;
@@ -216,11 +218,11 @@ bool PacketReplaySession::start(std::filesystem::path const& filePath) {
             auto const  seed = ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(mStreamer.initialCameraPose());
             totalTicks       = std::max(1, mStreamer.totalTicks());
 
-            spec.levelName =
-                meta.worldName.empty() ? (meta.name.empty() ? std::string("Playback Replay") : meta.name) : meta.worldName;
-            spec.spawnX           = seed.spawnX;
-            spec.spawnY           = seed.spawnY;
-            spec.spawnZ           = seed.spawnZ;
+            spec.levelName = meta.worldName.empty() ? (meta.name.empty() ? std::string("Playback Replay") : meta.name)
+                                                    : meta.worldName;
+            spec.spawnX    = seed.spawnX;
+            spec.spawnY    = seed.spawnY;
+            spec.spawnZ    = seed.spawnZ;
             spec.useVoidGenerator = true;
             spec.networkVersion   = runtimeProtoVer;
             spec.platformId       = platformId;
@@ -257,9 +259,8 @@ bool PacketReplaySession::start(std::filesystem::path const& filePath) {
             return false;
         }
 
-        totalTicks = std::max(0, legacyData.totalTicks);
-        spec.levelName =
-            legacyData.displayName.empty() ? std::string("Playback Replay") : legacyData.displayName;
+        totalTicks     = std::max(0, legacyData.totalTicks);
+        spec.levelName = legacyData.displayName.empty() ? std::string("Playback Replay") : legacyData.displayName;
         spec.useVoidGenerator = false;
         spec.networkVersion   = runtimeProtoVer;
         spec.platformId       = platformId;
@@ -303,8 +304,8 @@ bool PacketReplaySession::start(std::filesystem::path const& filePath) {
 
     {
         std::lock_guard lock(mMutex);
-        mReplayFilePath      = filePath;
-        mLiveSession         = false;
+        mReplayFilePath = filePath;
+        mLiveSession    = false;
         mLiveSessionAtomic.store(false, std::memory_order_release);
         mRecordedGameVersion = std::move(recordedVer);
         mCompatibilityReport = compatReport;
@@ -383,7 +384,7 @@ bool PacketReplaySession::requestReloadCurrentReplay(int restoreTick) {
     int const         runtimeProtoVer = ports::platformHost().currentProtocolVersion();
 
     if (wasPacketReplay) {
-        uint64_t const subChunkReqCount = mRuntime.subChunkRequestCount();
+        uint64_t const  subChunkReqCount = mRuntime.subChunkRequestCount();
         std::lock_guard lock(mMutex);
         std::string     openErr;
         if (!mStreamer.openArchive(targetPath, &openErr) || !mStreamer.isOpen()) {
@@ -418,8 +419,7 @@ bool PacketReplaySession::requestReloadCurrentReplay(int restoreTick) {
 
         mClock.setTotalTicks(totalTicks);
         mClock.setCurrentAndAppliedTick(clampedTick);
-        mRecordedGameVersion =
-            mStreamer.meta().gameVersion.empty() ? runtimeGameVer : mStreamer.meta().gameVersion;
+        mRecordedGameVersion = mStreamer.meta().gameVersion.empty() ? runtimeGameVer : mStreamer.meta().gameVersion;
         mCompatibilityReport = mStreamer.compatibilityReport(runtimeProtoVer);
 
         if (auto const pose = mStreamer.sampleEntityAnchor({})) {
@@ -547,8 +547,8 @@ void PacketReplaySession::tickFrame(float dtSeconds) {
         return;
     }
 
-    uint64_t const subChunkReqCount = mRuntime.subChunkRequestCount();
-    ports::LivePose const livePose  = mRuntime.readLivePose();
+    uint64_t const        subChunkReqCount = mRuntime.subChunkRequestCount();
+    ports::LivePose const livePose         = mRuntime.readLivePose();
 
     bool                                      dispatchPacketBatch = false;
     ReplayCameraController::FrameCameraOutput camOut{};
@@ -574,7 +574,7 @@ void PacketReplaySession::tickFrame(float dtSeconds) {
 
         syncAtomicsLocked();
 
-        auto const camSampleTime = mClock.cameraRenderSampleTime(true);
+        auto const                                 camSampleTime = mClock.cameraRenderSampleTime(true);
         std::optional<keyframe::CameraRenderState> followedAnchor;
         if (mCamera.isFollowingRecordedPlayer()) {
             auto const entSampleTime = mClock.entityRenderSampleTime(true);
@@ -820,7 +820,7 @@ std::optional<ports::CapturedCameraPose> PacketReplaySession::captureClientCamer
     ports::LivePose const livePose = mRuntime.readLivePose();
     bool const            joined   = hasJoinedReplayWorld();
 
-    std::lock_guard lock(mMutex);
+    std::lock_guard                            lock(mMutex);
     std::optional<keyframe::CameraRenderState> followedAnchor;
     if (mCamera.isFollowingRecordedPlayer()) {
         if (auto const sampleTime = mClock.entityRenderSampleTime(joined || mActive.load(std::memory_order_acquire))) {
@@ -875,13 +875,7 @@ void PacketReplaySession::adjustThirdPersonOrbit(float deltaYaw, float deltaPitc
     mCamera.adjustThirdPersonOrbit(deltaYaw, deltaPitch, deltaDistance);
 }
 
-void PacketReplaySession::adjustFreeCamera(
-    float forward,
-    float right,
-    float up,
-    float deltaYaw,
-    float deltaPitch
-) {
+void PacketReplaySession::adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) {
     std::lock_guard lock(mMutex);
     mCamera.adjustFreeCamera(forward, right, up, deltaYaw, deltaPitch);
 }
@@ -926,12 +920,14 @@ std::vector<ports::ReplayPlayerInfo> PacketReplaySession::replayPlayers() const 
             return existing.uuid == live.choice;
         });
         if (!exists) {
-            out.push_back(ports::ReplayPlayerInfo{
-                .uuid     = live.choice,
-                .name     = live.label,
-                .recorder = live.recorder,
-                .present  = true,
-            });
+            out.push_back(
+                ports::ReplayPlayerInfo{
+                    .uuid     = live.choice,
+                    .name     = live.label,
+                    .recorder = live.recorder,
+                    .present  = true,
+                }
+            );
         }
     }
     return out;
@@ -952,19 +948,21 @@ std::vector<ports::ReplayEntityInfo> PacketReplaySession::replayEntities() const
             return existing.choice == live.choice;
         });
         if (!exists) {
-            out.push_back(ports::ReplayEntityInfo{
-                .choice   = live.choice,
-                .label    = live.label,
-                .filter   = live.filter,
-                .x        = live.x,
-                .y        = live.y,
-                .z        = live.z,
-                .height   = live.height,
-                .distance = live.distance,
-                .recorder = live.recorder,
-                .player   = live.player,
-                .mob      = live.mob,
-            });
+            out.push_back(
+                ports::ReplayEntityInfo{
+                    .choice   = live.choice,
+                    .label    = live.label,
+                    .filter   = live.filter,
+                    .x        = live.x,
+                    .y        = live.y,
+                    .z        = live.z,
+                    .height   = live.height,
+                    .distance = live.distance,
+                    .recorder = live.recorder,
+                    .player   = live.player,
+                    .mob      = live.mob,
+                }
+            );
         }
     }
     return out;

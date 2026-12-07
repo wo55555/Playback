@@ -57,7 +57,7 @@ struct FollowedHudMirror {
     ::ItemStack                savedOffhand{};
     ::ItemStack                writtenOffhand{};
     // Recorded HUD packets arrive after the mirror has written, so they are kept here instead of applied.
-    size_t                     diverted{};
+    size_t diverted{};
     // The recorder's health, hunger and experience, put back on the observer when the mirror ends. AttributeData
     // cannot be copied (AttributeModifier's copy constructor is not exported), so only the values are kept.
     struct SavedAttribute {
@@ -71,7 +71,7 @@ struct FollowedHudMirror {
     };
     std::vector<SavedAttribute> savedAttributes;
     // Set when the mirror starts or the followed player changes, so every slot is written once.
-    bool                        forceWrite{};
+    bool forceWrite{};
 };
 
 namespace playback::replay::detail {
@@ -80,11 +80,8 @@ using PortLogger = playback::ports::PortLogger;
 
 [[nodiscard]] inline PortLogger const& getLogger() noexcept { return playback::ports::portLogger(); }
 
-[[nodiscard]] inline std::optional<std::string> readArchiveEntry(
-    zip_t*             archive,
-    std::string const& name,
-    size_t             maxBytes = 64u * 1024u * 1024u
-) {
+[[nodiscard]] inline std::optional<std::string>
+readArchiveEntry(zip_t* archive, std::string const& name, size_t maxBytes = 64u * 1024u * 1024u) {
     if (!archive) return std::nullopt;
     zip_stat_t stat;
     zip_stat_init(&stat);
@@ -113,7 +110,7 @@ inline constexpr std::string_view ReplayLevelIdPrefix       = "__playback_replay
 inline constexpr int32_t          kFirstCustomDimensionId   = 1000;
 inline constexpr auto             OuterChunkInjectionBudget = std::chrono::milliseconds(4);
 // Server teleport lands one eye height above the request; compensate so the feet agree.
-inline constexpr float            kServerEyeHeight          = 1.62f;
+inline constexpr float kServerEyeHeight = 1.62f;
 
 [[nodiscard]] inline bool isValidRecordedHeightRange(int32_t minimum, int32_t maximum) noexcept {
     auto const height = static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum);
@@ -204,8 +201,8 @@ bool isActorRiding(ActorT const& actor) {
 template <class MovePktT = MovePlayerPacket>
 void setMovePlayerTeleportData(MovePktT& move) {
     if constexpr (requires { move.mTeleportData; }) {
-        using OptT  = std::remove_cvref_t<decltype(*move.mTeleportData)>;
-        using DataT = typename OptT::value_type;
+        using OptT         = std::remove_cvref_t<decltype(*move.mTeleportData)>;
+        using DataT        = typename OptT::value_type;
         move.mTeleportData = DataT{0, -1};
     }
 }
@@ -234,10 +231,8 @@ AttributeInstanceRef mutableAttributeInstance(MapT& attributes, Attribute const&
 std::optional<visuals::EntityRenderKey> replayEntityRenderKey(Level const& level, ActorUniqueID id);
 visuals::EntityRenderPose               replayRenderPose(Actor const& actor);
 void syncReplayRenderTransform(Actor& actor, Vec3 const& position, Vec2 const& rotation);
-std::vector<visuals::EntityRenderTarget> collectEntityRenderTargets(
-    Level&                                                             level,
-    std::unordered_map<ActorUniqueID, visuals::EntityRenderKey> const& renderKeys
-);
+std::vector<visuals::EntityRenderTarget>
+collectEntityRenderTargets(Level& level, std::unordered_map<ActorUniqueID, visuals::EntityRenderKey> const& renderKeys);
 
 void lockReplayWorldRules(GameRules& gameRules);
 void resetReplayWalkAnimation(Actor& actor, std::optional<visuals::EntityRenderKey> renderKey = std::nullopt);
@@ -285,10 +280,10 @@ std::array<Attribute const*, 6> hudAttributes();
 bool                            isHudAttribute(HashedString const& name);
 bool                            isValidAttributeInstance(AttributeInstance const* ptr);
 void                            updateAttributeValue(
-    AttributeData const&          data,
-    AttributeInstanceRef          instance,
-    AttributeModificationContext& context
-);
+                               AttributeData const&          data,
+                               AttributeInstanceRef          instance,
+                               AttributeModificationContext& context
+                           );
 void applyHudAttribute(BaseAttributeMap& attributes, AttributeData const& data, AttributeInstanceRef instance);
 
 void forceFirstPersonCamera();

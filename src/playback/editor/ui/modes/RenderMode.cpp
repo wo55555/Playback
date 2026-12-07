@@ -174,9 +174,9 @@ void RenderMode::draw(PanelContext const& ctx) {
         bool const   running   = status.state == exporting::ExportState::Running;
         double const remaining = speed > 0.0 ? static_cast<double>(status.totalFrames - progressFrames) / speed : 0.0;
 
-        std::string const format = status.format == exporting::ExportFormat::Mp4Video
-                                     ? "playback.refactorEditor.export.mp4"_tr()
-                                     : "playback.refactorEditor.export.pngSequence"_tr();
+        std::string const format   = status.format == exporting::ExportFormat::Mp4Video
+                                       ? "playback.refactorEditor.export.mp4"_tr()
+                                       : "playback.refactorEditor.export.pngSequence"_tr();
         std::string const fileName = status.outputPath.empty() ? format : pathUtf8(status.outputPath.filename());
 
         // Header: tinted tile with the activity spinner, state as the title and the output file beneath it.
@@ -203,17 +203,17 @@ void RenderMode::draw(PanelContext const& ctx) {
                                                                   status.batchTotal
                                                               )
                                                             : exportStateLabel(status.state);
-            float const textX = origin.x + box + style.ItemSpacing.x * 3.0f;
-            float const lineH = ImGui::GetFontSize();
-            float const gap   = 3.0f * uiScale;
-            float const topY  = std::round(origin.y + (box - lineH) * 0.5f);
-            float const right = origin.x + ImGui::GetContentRegionAvail().x;
+            float const       textX = origin.x + box + style.ItemSpacing.x * 3.0f;
+            float const       lineH = ImGui::GetFontSize();
+            float const       gap   = 3.0f * uiScale;
+            float const       topY  = std::round(origin.y + (box - lineH) * 0.5f);
+            float const       right = origin.x + ImGui::GetContentRegionAvail().x;
             dl->PushClipRect({textX, origin.y}, {right, origin.y + box}, true);
             dl->AddText({textX, topY}, cancelling ? theme::kWarning : theme::kText, title.c_str());
             std::string const subtitle = (status.batchTotal > 1 && !status.batchLabel.empty())
                                            ? (status.batchLabel + " - " + fileName)
                                            : fileName;
-            float const fileX = textX + ImGui::CalcTextSize(title.c_str()).x + gap * 3.0f;
+            float const       fileX    = textX + ImGui::CalcTextSize(title.c_str()).x + gap * 3.0f;
             dl->AddText({fileX, topY}, SecondaryText, ellipsizeEnd(subtitle, std::max(0.0f, right - fileX)).c_str());
             dl->PopClipRect();
             ImGui::Dummy({0.0f, box});

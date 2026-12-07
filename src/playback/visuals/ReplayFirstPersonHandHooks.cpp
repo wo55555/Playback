@@ -419,7 +419,7 @@ public:
         mObserver.mAttackAnim  = mAttackAnim;
         mObserver.mOAttackAnim = mOAttackAnim;
         mObserver.mSwingTime   = mSwingTime;
-        auto restoreSwinging = [&](auto& obs) {
+        auto restoreSwinging   = [&](auto& obs) {
             if constexpr (requires { obs.mSwingingHand; }) {
                 obs.mSwingingHand = mSwingingHand;
             } else {
@@ -444,7 +444,7 @@ private:
     int                               mSwingTime{};
     bool                              mSwinging{};
 #if __has_include("mc/world/item/HandSlot.h")
-    std::optional<HandSlot>           mSwingingHand;
+    std::optional<HandSlot> mSwingingHand;
 #endif
     PlayerItemInUse                   mItemInUse;
     std::optional<ItemInUseComponent> mSavedUse;
@@ -509,7 +509,7 @@ public:
         if (!dispatcher) return;
 
         static HashedString const defaultPlayerRendererId{"minecraft:player"};
-        bool const                subjectHasRenderer = dispatcher->getRenderer(subject->getActorRendererId()) != nullptr;
+        bool const subjectHasRenderer = dispatcher->getRenderer(subject->getActorRendererId()) != nullptr;
         if (!subjectHasRenderer && dispatcher->getRenderer(player.getActorRendererId()) != nullptr) return;
 
         HashedString const targetRendererId =
@@ -936,13 +936,7 @@ LL_TYPE_STATIC_HOOK(
     origin(client);
 }
 
-LL_TYPE_INSTANCE_HOOK(
-    PlayerIsScopingHook,
-    ll::memory::HookPriority::High,
-    Player,
-    &Player::isScoping,
-    bool
-) {
+LL_TYPE_INSTANCE_HOOK(PlayerIsScopingHook, ll::memory::HookPriority::High, Player, &Player::isScoping, bool) {
     bool const scoping = origin();
     if (!isLocalPlayer()) return scoping;
     auto* subject = subjectPlayer();
@@ -1101,13 +1095,7 @@ struct ScopedOverlaySample {
 };
 
 // The flame quads call Actor::isOnFire on the camera actor. The observer is never burning; the subject is.
-LL_TYPE_INSTANCE_HOOK(
-    OverlayOnFireHook,
-    ll::memory::HookPriority::High,
-    Actor,
-    &Actor::$isOnFire,
-    bool
-) {
+LL_TYPE_INSTANCE_HOOK(OverlayOnFireHook, ll::memory::HookPriority::High, Actor, &Actor::$isOnFire, bool) {
     if (gOverlaySample && this == gOverlayLocal) {
         if (auto* subject = subjectPlayer(); subject && static_cast<Actor*>(subject) != this)
             return game::compat::isActorOnFire(*subject);

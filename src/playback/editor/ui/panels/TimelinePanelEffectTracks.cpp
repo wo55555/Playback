@@ -31,10 +31,10 @@ using namespace timeline_detail;
 
 namespace {
 
-constexpr ImU32 kFreezeDelayTint        = IM_COL32(150, 232, 255, 255);
-constexpr ImU32 kFreezeKeyFill          = IM_COL32(82, 205, 255, 255);
-constexpr ImU32 kFreezeUnfreezeFill     = IM_COL32(118, 214, 152, 255);
-constexpr ImU32 kFreezeUnfreezeOutline  = IM_COL32(236, 242, 248, 255);
+constexpr ImU32 kFreezeDelayTint         = IM_COL32(150, 232, 255, 255);
+constexpr ImU32 kFreezeKeyFill           = IM_COL32(82, 205, 255, 255);
+constexpr ImU32 kFreezeUnfreezeFill      = IM_COL32(118, 214, 152, 255);
+constexpr ImU32 kFreezeUnfreezeOutline   = IM_COL32(236, 242, 248, 255);
 constexpr ImU32 kTimelapseKeyFill        = IM_COL32(190, 136, 255, 255);
 constexpr ImU32 kTimelapseInvalidFill    = IM_COL32(220, 68, 68, 72);
 constexpr ImU32 kTimelapseInvalidEdge    = IM_COL32(235, 92, 82, 210);
@@ -153,8 +153,7 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
     float const plotTop      = blockTop + 1.0f * uiScale;
     float const plotBottom   = blockBot - 1.0f * uiScale;
     float const centerY      = speedToCurveY(1.0, plotTop, plotBottom);
-    bool const  mouseInRow =
-        allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
+    bool const  mouseInRow   = allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
 
     state::editing::model::SpeedTrack const* activeTrack = &speedTrack;
     state::editing::model::SpeedTrack        dragPreviewTrack;
@@ -188,7 +187,7 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
         char const*   oneX          = "1x";
         ImVec2 const  oneXSize      = labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, oneX);
         float const   oneXX         = layout.fullMax.x - oneXSize.x - 5.0f * uiScale;
-        float const oneXY = std::clamp(centerY - oneXSize.y - 1.0f * uiScale, plotTop, plotBottom - oneXSize.y);
+        float const   oneXY = std::clamp(centerY - oneXSize.y - 1.0f * uiScale, plotTop, plotBottom - oneXSize.y);
         drawList->AddText(
             labelFont,
             labelFontSize,
@@ -253,11 +252,9 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
                         p1.y < centerY ? fastFill : slowFill
                     );
                 } else if (p0.y < centerY - 0.5f || p1.y < centerY - 0.5f) {
-                    drawList
-                        ->AddQuadFilled({p0.x, centerY}, {p0.x, p0.y}, {p1.x, p1.y}, {p1.x, centerY}, fastFill);
+                    drawList->AddQuadFilled({p0.x, centerY}, {p0.x, p0.y}, {p1.x, p1.y}, {p1.x, centerY}, fastFill);
                 } else if (p0.y > centerY + 0.5f || p1.y > centerY + 0.5f) {
-                    drawList
-                        ->AddQuadFilled({p0.x, centerY}, {p0.x, p0.y}, {p1.x, p1.y}, {p1.x, centerY}, slowFill);
+                    drawList->AddQuadFilled({p0.x, centerY}, {p0.x, p0.y}, {p1.x, p1.y}, {p1.x, centerY}, slowFill);
                 }
 
                 double const midSpd = (p0.speed + p1.speed) * 0.5;
@@ -308,8 +305,8 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
                 keyIt != speedTrack.keysByTick.end()) {
                 char speedBuf[32]{};
                 std::snprintf(speedBuf, sizeof(speedBuf), "%.2fx", keyIt->second.speed);
-                std::string const tip = formatTick(*hoveredSpeedKeyTick) + " ("
-                                      + std::to_string(*hoveredSpeedKeyTick) + "t) · " + speedBuf + " · "
+                std::string const tip = formatTick(*hoveredSpeedKeyTick) + " (" + std::to_string(*hoveredSpeedKeyTick)
+                                      + "t) · " + speedBuf + " · "
                                       + interpolationTypeLabel(keyIt->second.interpolationType);
                 widgets::hoverTooltip(tip.c_str());
             }
@@ -324,8 +321,7 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
                 {hoveredSpeedKeyX - hoveredSpeedKeyRadius, hoveredSpeedKeyY - hoveredSpeedKeyRadius},
                 {hoveredSpeedKeyX + hoveredSpeedKeyRadius, hoveredSpeedKeyY + hoveredSpeedKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect
-                   && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredSpeedKeyTick;
             ctx.selection.selectSpeedKeyframe(keyTick);
@@ -342,10 +338,9 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
     }
 
     // 5) Pen preview / Ctrl+Click / double-click / context menu / seek on empty speed lane.
-    bool const penMode = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen =
-        mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
-    bool const         altBoxSelect = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+    bool const penMode       = mTool == TimelineTool::Pen;
+    bool const ctrlSelectPen = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
+    bool const altBoxSelect  = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
     std::optional<int> penPreviewTick;
     if (mouseInRow && !overSpeedKey && !trackLocked && (penMode || ctrlSelectPen)) {
         int penTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -400,10 +395,9 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
             }
             addTick = std::clamp(addTick, 0, state.totalTicks);
             if (!speedTrack.keysByTick.contains(addTick)) {
-                clickConsumed       = true;
-                float const sampled = static_cast<float>(
-                    keyframe::sampleSpeedTrackAt(speedTrack, static_cast<long double>(addTick))
-                );
+                clickConsumed = true;
+                float const sampled =
+                    static_cast<float>(keyframe::sampleSpeedTrackAt(speedTrack, static_cast<long double>(addTick)));
                 EditorAction action{EditorActionType::AddSpeedKeyframe};
                 action.tick       = addTick;
                 action.speedValue = sampled;
@@ -411,8 +405,7 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
                 queueSpeedKeyframeSelection(addTick);
                 ctx.commands.showSelectionInspector();
             }
-        } else if (mTool != TimelineTool::BoxSelect && !altBoxSelect
-                   && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (mTool != TimelineTool::BoxSelect && !altBoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed = true;
             ctx.selection.selectSpeedTrack();
             ctx.commands.showSelectionInspector();
@@ -432,9 +425,9 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
         bool const  lit      = selected || dragging;
         float const radius   = lit ? keyRadius + 1.0f : (hovered ? keyRadius + 0.5f : keyRadius);
         ImU32 const nodeBase =
-            !trackEnabled ? theme::kKeyframeDisabled
-                          : (key.speed > 1.005f ? theme::kSpeedFast
-                                                : (key.speed < 0.995f ? theme::kSpeedSlow : theme::kAccent));
+            !trackEnabled
+                ? theme::kKeyframeDisabled
+                : (key.speed > 1.005f ? theme::kSpeedFast : (key.speed < 0.995f ? theme::kSpeedSlow : theme::kAccent));
         ImU32 const fill    = lit ? theme::kKeyframeSelected : nodeBase;
         ImU32 const outline = lit ? theme::kIconHighlight : theme::kKeyframeOutline;
         drawKeyframeDiamond(drawList, kx, ky, radius, fill, outline);
@@ -468,8 +461,7 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
     float const bandBot      = blockBot - 3.0f * uiScale;
     float const bandCenterY  = (bandTop + bandBot) * 0.5f;
     float const bandRounding = 3.0f * uiScale;
-    bool const  mouseInRow =
-        allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
+    bool const  mouseInRow   = allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
 
     state::editing::model::FreezeTrack const* activeTrack = &freezeTrack;
     state::editing::model::FreezeTrack        dragPreviewTrack;
@@ -536,13 +528,8 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
                     {delayX1, bandBot},
                     theme::withAlpha(delayTint, trackEnabled ? 0x26 : 0x16)
                 );
-                drawList->AddQuadFilled(
-                    {delayX0, bandBot},
-                    {delayX0, y0},
-                    {delayX1, y1},
-                    {delayX1, bandBot},
-                    delayFill
-                );
+                drawList
+                    ->AddQuadFilled({delayX0, bandBot}, {delayX0, y0}, {delayX1, y1}, {delayX1, bandBot}, delayFill);
                 drawList->AddLine({delayX0, y0}, {delayX1, y1}, delayLine, 1.5f);
             }
         }
@@ -585,8 +572,8 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
         if (mDraggingFreezeKeyframeOriginTick < 0) {
             if (auto const keyIt = freezeTrack.keysByTick.find(*hoveredFreezeKeyTick);
                 keyIt != freezeTrack.keysByTick.end()) {
-                std::string tip = formatTick(*hoveredFreezeKeyTick) + " ("
-                                + std::to_string(*hoveredFreezeKeyTick) + "t) · "
+                std::string tip = formatTick(*hoveredFreezeKeyTick) + " (" + std::to_string(*hoveredFreezeKeyTick)
+                                + "t) · "
                                 + (keyIt->second.frozen ? "playback.refactorEditor.freeze.frozenState"_tr()
                                                         : "playback.refactorEditor.freeze.unfrozenState"_tr());
                 if (keyIt->second.frozen && keyIt->second.frozenDelay > 0) {
@@ -606,8 +593,7 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
                 {hoveredFreezeKeyX - hoveredFreezeKeyRadius, bandCenterY - hoveredFreezeKeyRadius},
                 {hoveredFreezeKeyX + hoveredFreezeKeyRadius, bandCenterY + hoveredFreezeKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect
-                   && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredFreezeKeyTick;
             ctx.selection.selectFreezeKeyframe(keyTick);
@@ -624,10 +610,9 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
     }
 
     // 4) Pen preview / Ctrl+Click / double-click / context menu / seek on empty freeze lane.
-    bool const penMode = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen =
-        mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
-    bool const         altBoxSelect = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+    bool const penMode       = mTool == TimelineTool::Pen;
+    bool const ctrlSelectPen = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
+    bool const altBoxSelect  = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
     std::optional<int> penPreviewTick;
     if (mouseInRow && !overFreezeKey && !trackLocked && (penMode || ctrlSelectPen)) {
         int penTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -678,8 +663,7 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
                 clickConsumed = true;
                 addFreezeKeyframeAt(ctx, addTick);
             }
-        } else if (mTool != TimelineTool::BoxSelect && !altBoxSelect
-                   && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (mTool != TimelineTool::BoxSelect && !altBoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed = true;
             ctx.selection.selectFreezeTrack();
             ctx.commands.showSelectionInspector();
@@ -732,8 +716,7 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
     float const bandBot        = blockBot - 3.0f * uiScale;
     float const bandCenterY    = (bandTop + bandBot) * 0.5f;
     float const bandRounding   = 3.0f * uiScale;
-    bool const  mouseInRow =
-        allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
+    bool const  mouseInRow     = allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
 
     state::editing::model::TimelapseTrack const* activeTrack = &timelapseTrack;
     state::editing::model::TimelapseTrack        dragPreviewTrack;
@@ -761,12 +744,12 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
         1.0f
     );
 
-    auto const    segments = keyframe::collectTimelapseSegments(*activeTrack);
-    ImU32 const   segBase  = trackEnabled ? kTimelapseAccent : theme::kTrackDisabled;
-    ImU32 const   segFill  = theme::withAlpha(segBase, trackEnabled ? 0x44 : 0x26);
-    ImU32 const   segEdge  = theme::withAlpha(segBase, trackEnabled ? 0xc0 : 0x6c);
-    ImU32 const   invFill  = trackEnabled ? kTimelapseInvalidFill : theme::withAlpha(kTimelapseInvalidFill, 36);
-    ImU32 const   invEdge  = trackEnabled ? kTimelapseInvalidEdge : theme::withAlpha(kTimelapseInvalidEdge, 96);
+    auto const    segments      = keyframe::collectTimelapseSegments(*activeTrack);
+    ImU32 const   segBase       = trackEnabled ? kTimelapseAccent : theme::kTrackDisabled;
+    ImU32 const   segFill       = theme::withAlpha(segBase, trackEnabled ? 0x44 : 0x26);
+    ImU32 const   segEdge       = theme::withAlpha(segBase, trackEnabled ? 0xc0 : 0x6c);
+    ImU32 const   invFill       = trackEnabled ? kTimelapseInvalidFill : theme::withAlpha(kTimelapseInvalidFill, 36);
+    ImU32 const   invEdge       = trackEnabled ? kTimelapseInvalidEdge : theme::withAlpha(kTimelapseInvalidEdge, 96);
     float const   labelFontSize = std::max(8.5f, std::round(metrics::font() * 0.58f));
     ImFont* const labelFont     = ImGui::GetFont();
 
@@ -787,22 +770,19 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
                 std::snprintf(speedBuf, sizeof(speedBuf), "%.1fx", seg.speed);
                 std::string const fullLabel = durStr + " (" + speedBuf + ")";
                 std::string       text;
-                ImVec2 const      fullSize =
-                    labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, fullLabel.c_str());
+                ImVec2 const      fullSize = labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, fullLabel.c_str());
                 if (fullSize.x <= availW) {
                     text = fullLabel;
                 } else {
-                    ImVec2 const durSize =
-                        labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, durStr.c_str());
+                    ImVec2 const durSize = labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, durStr.c_str());
                     if (durSize.x <= availW) {
                         text = durStr;
                     }
                 }
                 if (!text.empty()) {
-                    ImVec2 const textSize =
-                        labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, text.c_str());
-                    float const  tx = x0 + ((x1 - x0) - textSize.x) * 0.5f;
-                    float const  ty = std::floor(bandCenterY - textSize.y * 0.5f + 0.5f);
+                    ImVec2 const textSize = labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, text.c_str());
+                    float const  tx       = x0 + ((x1 - x0) - textSize.x) * 0.5f;
+                    float const  ty       = std::floor(bandCenterY - textSize.y * 0.5f + 0.5f);
                     ImVec4 const textClip{x0 + 2.0f, bandTop, x1 - 2.0f, bandBot};
                     drawList->AddText(
                         labelFont,
@@ -821,8 +801,7 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
             drawList->AddRect({x0, bandTop}, {x1, bandBot}, invEdge, bandRounding, 0, 1.0f);
             if (availW > 8.0f * uiScale) {
                 std::string const invalidLabel = "playback.refactorEditor.timelapse.invalidSegment"_tr();
-                ImVec2 const      textSize =
-                    labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, invalidLabel.c_str());
+                ImVec2 const textSize = labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, invalidLabel.c_str());
                 if (textSize.x <= availW) {
                     float const  tx = x0 + ((x1 - x0) - textSize.x) * 0.5f;
                     float const  ty = std::floor(bandCenterY - textSize.y * 0.5f + 0.5f);
@@ -878,9 +857,8 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
         if (mDraggingTimelapseKeyframeOriginTick < 0) {
             if (auto const keyIt = timelapseTrack.keysByTick.find(*hoveredTimelapseKeyTick);
                 keyIt != timelapseTrack.keysByTick.end()) {
-                std::string tip = formatTick(*hoveredTimelapseKeyTick) + " ("
-                                + std::to_string(*hoveredTimelapseKeyTick) + "t) -> "
-                                + "playback.refactorEditor.timelapse.outputTime"_tr() + " "
+                std::string tip = formatTick(*hoveredTimelapseKeyTick) + " (" + std::to_string(*hoveredTimelapseKeyTick)
+                                + "t) -> " + "playback.refactorEditor.timelapse.outputTime"_tr() + " "
                                 + formatTick(keyIt->second.outputTicks) + " ("
                                 + std::to_string(keyIt->second.outputTicks) + "t)";
                 if (timelapseTrack.keysByTick.size() == 1) {
@@ -903,8 +881,7 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
                 {hoveredTimelapseKeyX - hoveredTimelapseKeyRadius, bandCenterY - hoveredTimelapseKeyRadius},
                 {hoveredTimelapseKeyX + hoveredTimelapseKeyRadius, bandCenterY + hoveredTimelapseKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect
-                   && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredTimelapseKeyTick;
             ctx.selection.selectTimelapseKeyframe(keyTick);
@@ -921,10 +898,9 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
     }
 
     // 4) Pen preview / Ctrl+Click / double-click / context menu / seek on empty timelapse lane.
-    bool const penMode = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen =
-        mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
-    bool const         altBoxSelect = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+    bool const penMode       = mTool == TimelineTool::Pen;
+    bool const ctrlSelectPen = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
+    bool const altBoxSelect  = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
     std::optional<int> penPreviewTick;
     if (mouseInRow && !overTimelapseKey && !trackLocked && (penMode || ctrlSelectPen)) {
         int penTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -974,8 +950,7 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
                 clickConsumed = true;
                 addTimelapseKeyframeAt(ctx, addTick);
             }
-        } else if (mTool != TimelineTool::BoxSelect && !altBoxSelect
-                   && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (mTool != TimelineTool::BoxSelect && !altBoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed = true;
             ctx.selection.selectTimelapseTrack();
             ctx.commands.showSelectionInspector();
@@ -995,36 +970,35 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
         bool const  lit      = selected || dragging;
         float const radius   = lit ? keyRadius + 1.0f : (hovered ? keyRadius + 0.5f : keyRadius);
         auto const  activeIt = activeTrack->keysByTick.find(drawnTick);
-        bool const  conflict = activeIt != activeTrack->keysByTick.end()
-                           && activeIt != activeTrack->keysByTick.begin()
+        bool const  conflict = activeIt != activeTrack->keysByTick.end() && activeIt != activeTrack->keysByTick.begin()
                            && std::prev(activeIt)->second.outputTicks >= activeIt->second.outputTicks;
         bool const  isWarning = singleKey || conflict;
-        ImU32 const fill      = !trackEnabled ? theme::kKeyframeDisabled
-                                              : (isWarning ? kTimelapseInvalidKeyFill : kTimelapseKeyFill);
-        ImU32 const outline   = lit ? theme::kKeyframeSelected : theme::kKeyframeOutline;
+        ImU32 const fill =
+            !trackEnabled ? theme::kKeyframeDisabled : (isWarning ? kTimelapseInvalidKeyFill : kTimelapseKeyFill);
+        ImU32 const outline = lit ? theme::kKeyframeSelected : theme::kKeyframeOutline;
         drawKeyframeDiamond(drawList, kx, bandCenterY, radius, fill, outline);
     }
 }
 
 void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowMetrics) {
-    auto const&  ctx           = pass.ctx;
-    auto const&  state         = ctx.state;
-    auto const&  project       = state.project;
-    auto const&  layout        = pass.layout;
-    auto const&  scale         = pass.scale;
-    auto* const  drawList      = pass.drawList;
-    bool const   allowInput    = pass.allowInput;
-    float const  uiScale       = pass.uiScale;
-    ImVec2 const mouse         = pass.mouse;
-    bool const   shiftSnap     = pass.shiftSnap;
-    float const  keyRadius     = pass.keyRadius;
-    float const  keyHitRadius  = pass.keyHitRadius;
-    float const  keyHitExtra   = pass.keyHitExtra;
-    bool&        clickConsumed = pass.clickConsumed;
-    float const  y             = rowMetrics.rowTop;
-    float const  rowBottom     = rowMetrics.rowBottom;
-    float const  blockTop      = rowMetrics.blockTop;
-    float const  blockBot      = rowMetrics.blockBot;
+    auto const&  ctx              = pass.ctx;
+    auto const&  state            = ctx.state;
+    auto const&  project          = state.project;
+    auto const&  layout           = pass.layout;
+    auto const&  scale            = pass.scale;
+    auto* const  drawList         = pass.drawList;
+    bool const   allowInput       = pass.allowInput;
+    float const  uiScale          = pass.uiScale;
+    ImVec2 const mouse            = pass.mouse;
+    bool const   shiftSnap        = pass.shiftSnap;
+    float const  keyRadius        = pass.keyRadius;
+    float const  keyHitRadius     = pass.keyHitRadius;
+    float const  keyHitExtra      = pass.keyHitExtra;
+    bool&        clickConsumed    = pass.clickConsumed;
+    float const  y                = rowMetrics.rowTop;
+    float const  rowBottom        = rowMetrics.rowBottom;
+    float const  blockTop         = rowMetrics.blockTop;
+    float const  blockBot         = rowMetrics.blockBot;
     auto&        timeOfDayBoxHits = pass.timeOfDayBoxHits;
 
     auto const& timeOfDayTrack = project->timeOfDayTrack;
@@ -1032,8 +1006,7 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
     bool const  trackLocked    = timeOfDayTrack.locked;
     float const plotTop        = blockTop + 1.0f * uiScale;
     float const plotBottom     = blockBot - 1.0f * uiScale;
-    bool const  mouseInRow =
-        allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
+    bool const  mouseInRow     = allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
 
     auto const drawnTickForTodKey = [&](int keyTick, bool selected) {
         if (mTimeOfDayGroupDrag && selected) return keyTick + mTimeOfDayGroupDragDelta;
@@ -1057,8 +1030,7 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
             dragPreviewTrack.keysByTick.emplace(tick, std::move(key));
         }
         activeTrack = &dragPreviewTrack;
-    } else if (!mTimeOfDayGroupDrag && mDraggingTimeOfDayKeyframeOriginTick >= 0
-               && mDraggingTimeOfDayKeyframeTick >= 0
+    } else if (!mTimeOfDayGroupDrag && mDraggingTimeOfDayKeyframeOriginTick >= 0 && mDraggingTimeOfDayKeyframeTick >= 0
                && mDraggingTimeOfDayKeyframeTick != mDraggingTimeOfDayKeyframeOriginTick) {
         if (auto const it = timeOfDayTrack.keysByTick.find(mDraggingTimeOfDayKeyframeOriginTick);
             it != timeOfDayTrack.keysByTick.end()) {
@@ -1096,11 +1068,8 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
             float const stepPx = std::max(2.0f, 3.0f * uiScale);
             samples.reserve(static_cast<size_t>((visX1 - visX0) / stepPx) + 2);
             auto const appendSample = [&](float sx) {
-                double const tick = std::clamp(
-                    static_cast<double>(scale.tickAtExact(sx)),
-                    0.0,
-                    static_cast<double>(state.totalTicks)
-                );
+                double const tick =
+                    std::clamp(static_cast<double>(scale.tickAtExact(sx)), 0.0, static_cast<double>(state.totalTicks));
                 if (auto const val = keyframe::evaluateTimeOfDayAt(*evalTrack, tick)) {
                     maxTod = std::max(maxTod, *val);
                     samples.push_back({sx, *val});
@@ -1132,7 +1101,7 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
         char const*   midLabel      = "18:00";
         ImVec2 const  midSize       = labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, midLabel);
         float const   midX          = layout.fullMax.x - midSize.x - 5.0f * uiScale;
-        float const   midY = std::clamp(guideY - midSize.y - 1.0f * uiScale, plotTop, plotBottom - midSize.y);
+        float const   midY          = std::clamp(guideY - midSize.y - 1.0f * uiScale, plotTop, plotBottom - midSize.y);
         drawList->AddText(
             labelFont,
             labelFontSize,
@@ -1170,8 +1139,7 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
             int const   drawnTick = drawnTickForTodKey(keyTick, selected);
             float const kx        = scale.xAt(static_cast<float>(drawnTick));
             if (kx < layout.canvasLeft - keyHitRadius || kx > layout.fullMax.x + keyHitRadius) continue;
-            float const ky =
-                timeOfDayToCurveY(static_cast<double>(key.timeOfDay), minTod, maxTod, plotTop, plotBottom);
+            float const ky = timeOfDayToCurveY(static_cast<double>(key.timeOfDay), minTod, maxTod, plotTop, plotBottom);
             float const radius    = selected ? keyRadius + 1.0f : keyRadius;
             float const hitRadius = radius + keyHitExtra;
             float const dx        = std::abs(mouse.x - kx);
@@ -1197,9 +1165,8 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
         if (mDraggingTimeOfDayKeyframeOriginTick < 0) {
             if (auto const keyIt = timeOfDayTrack.keysByTick.find(*hoveredTodKeyTick);
                 keyIt != timeOfDayTrack.keysByTick.end()) {
-                std::string const tip = formatTick(*hoveredTodKeyTick) + " ("
-                                      + std::to_string(*hoveredTodKeyTick) + "t) · "
-                                      + std::to_string(keyIt->second.timeOfDay) + " ("
+                std::string const tip = formatTick(*hoveredTodKeyTick) + " (" + std::to_string(*hoveredTodKeyTick)
+                                      + "t) · " + std::to_string(keyIt->second.timeOfDay) + " ("
                                       + formatMinecraftClock(keyIt->second.timeOfDay) + ") · "
                                       + interpolationTypeLabel(keyIt->second.interpolationType);
                 widgets::hoverTooltip(tip.c_str());
@@ -1220,8 +1187,7 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
                 {hoveredTodKeyX - hoveredTodKeyRadius, hoveredTodKeyY - hoveredTodKeyRadius},
                 {hoveredTodKeyX + hoveredTodKeyRadius, hoveredTodKeyY + hoveredTodKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect
-                   && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredTodKeyTick;
             if (ImGui::GetIO().KeyCtrl && !trackLocked) {
@@ -1238,8 +1204,7 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
                     ctx.selection.selectTimeOfDayKeyframes(std::move(ticks));
                     ctx.commands.showSelectionInspector();
                 }
-            } else if (hoveredTodKeySelected && ctx.selection.selectedTimeOfDayKeyframes().size() > 1
-                       && !trackLocked) {
+            } else if (hoveredTodKeySelected && ctx.selection.selectedTimeOfDayKeyframes().size() > 1 && !trackLocked) {
                 mTimeOfDayGroupDrag                   = true;
                 mTimeOfDayGroupDragDelta              = 0;
                 mDraggingTimeOfDayKeyframeOriginTick  = keyTick;
@@ -1262,9 +1227,8 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
     }
 
     // 5) Pen preview / Ctrl+Click / Alt+Drag box select / double-click / context menu / seek.
-    bool const penMode = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen =
-        mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
+    bool const penMode            = mTool == TimelineTool::Pen;
+    bool const ctrlSelectPen      = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
     bool const altBoxSelect       = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
     auto const startTodBoxPending = [&](bool penAdd, int penTick) {
         mBoxPending          = true;
@@ -1363,9 +1327,8 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
         int const   drawnTick = drawnTickForTodKey(keyTick, selected);
         float const kx        = scale.xAt(static_cast<float>(drawnTick));
         if (kx < layout.canvasLeft - keyRadius || kx > layout.fullMax.x + keyRadius) continue;
-        float const ky =
-            timeOfDayToCurveY(static_cast<double>(key.timeOfDay), minTod, maxTod, plotTop, plotBottom);
-        bool const inBox = mBoxSelecting && !trackLocked && pass.boxContains(kx, ky);
+        float const ky    = timeOfDayToCurveY(static_cast<double>(key.timeOfDay), minTod, maxTod, plotTop, plotBottom);
+        bool const  inBox = mBoxSelecting && !trackLocked && pass.boxContains(kx, ky);
         if (inBox) timeOfDayBoxHits.push_back(keyTick);
         bool const  hovered = hoveredTodKeyTick && *hoveredTodKeyTick == keyTick;
         bool const  lit     = selected || dragging || inBox;
@@ -1378,24 +1341,24 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
 }
 
 void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMetrics) {
-    auto const&  ctx           = pass.ctx;
-    auto const&  state         = ctx.state;
-    auto const&  project       = state.project;
-    auto const&  layout        = pass.layout;
-    auto const&  scale         = pass.scale;
-    auto* const  drawList      = pass.drawList;
-    bool const   allowInput    = pass.allowInput;
-    float const  uiScale       = pass.uiScale;
-    ImVec2 const mouse         = pass.mouse;
-    bool const   shiftSnap     = pass.shiftSnap;
-    float const  keyRadius     = pass.keyRadius;
-    float const  keyHitRadius  = pass.keyHitRadius;
-    float const  keyHitExtra   = pass.keyHitExtra;
-    bool&        clickConsumed = pass.clickConsumed;
-    float const  y             = rowMetrics.rowTop;
-    float const  rowBottom     = rowMetrics.rowBottom;
-    float const  blockTop      = rowMetrics.blockTop;
-    float const  blockBot      = rowMetrics.blockBot;
+    auto const&  ctx            = pass.ctx;
+    auto const&  state          = ctx.state;
+    auto const&  project        = state.project;
+    auto const&  layout         = pass.layout;
+    auto const&  scale          = pass.scale;
+    auto* const  drawList       = pass.drawList;
+    bool const   allowInput     = pass.allowInput;
+    float const  uiScale        = pass.uiScale;
+    ImVec2 const mouse          = pass.mouse;
+    bool const   shiftSnap      = pass.shiftSnap;
+    float const  keyRadius      = pass.keyRadius;
+    float const  keyHitRadius   = pass.keyHitRadius;
+    float const  keyHitExtra    = pass.keyHitExtra;
+    bool&        clickConsumed  = pass.clickConsumed;
+    float const  y              = rowMetrics.rowTop;
+    float const  rowBottom      = rowMetrics.rowBottom;
+    float const  blockTop       = rowMetrics.blockTop;
+    float const  blockBot       = rowMetrics.blockBot;
     auto&        weatherBoxHits = pass.weatherBoxHits;
 
     auto const& weatherTrack = project->weatherTrack;
@@ -1405,8 +1368,7 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
     float const bandBot      = blockBot - 3.0f * uiScale;
     float const bandCenterY  = (bandTop + bandBot) * 0.5f;
     float const bandRounding = 3.0f * uiScale;
-    bool const  mouseInRow =
-        allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
+    bool const  mouseInRow   = allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
 
     auto const drawnTickForWeatherKey = [&](int keyTick, bool selected) {
         if (mWeatherGroupDrag && selected) return keyTick + mWeatherGroupDragDelta;
@@ -1430,8 +1392,7 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
             dragPreviewTrack.keysByTick.emplace(tick, std::move(key));
         }
         activeTrack = &dragPreviewTrack;
-    } else if (!mWeatherGroupDrag && mDraggingWeatherKeyframeOriginTick >= 0
-               && mDraggingWeatherKeyframeTick >= 0
+    } else if (!mWeatherGroupDrag && mDraggingWeatherKeyframeOriginTick >= 0 && mDraggingWeatherKeyframeTick >= 0
                && mDraggingWeatherKeyframeTick != mDraggingWeatherKeyframeOriginTick) {
         if (auto const it = weatherTrack.keysByTick.find(mDraggingWeatherKeyframeOriginTick);
             it != weatherTrack.keysByTick.end()) {
@@ -1491,12 +1452,10 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
             float const textX = contentLeft + iconSize + 4.0f * uiScale;
             if (contentRight - textX >= 8.0f * uiScale) {
                 std::string const modeText = weatherModeLabel(it->second.weather);
-                std::string const elided =
-                    elideTextToWidth(labelFont, labelFontSize, modeText, contentRight - textX);
+                std::string const elided   = elideTextToWidth(labelFont, labelFontSize, modeText, contentRight - textX);
                 if (!elided.empty()) {
-                    ImVec2 const textSize =
-                        labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, elided.c_str());
-                    float const ty = std::floor(bandCenterY - textSize.y * 0.5f + 0.5f);
+                    ImVec2 const textSize = labelFont->CalcTextSizeA(labelFontSize, FLT_MAX, 0.0f, elided.c_str());
+                    float const  ty       = std::floor(bandCenterY - textSize.y * 0.5f + 0.5f);
                     drawList->AddText(
                         labelFont,
                         labelFontSize,
@@ -1566,8 +1525,7 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
                 {hoveredWeatherKeyX - hoveredWeatherKeyRadius, bandCenterY - hoveredWeatherKeyRadius},
                 {hoveredWeatherKeyX + hoveredWeatherKeyRadius, bandCenterY + hoveredWeatherKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect
-                   && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredWeatherKeyTick;
             if (ImGui::GetIO().KeyShift && !trackLocked) {
@@ -1622,10 +1580,9 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
     }
 
     // 5) Pen preview / Ctrl+Click / Alt+Drag box select / double-click / context menu / seek.
-    bool const penMode = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen =
-        mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
-    bool const altBoxSelect           = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+    bool const penMode       = mTool == TimelineTool::Pen;
+    bool const ctrlSelectPen = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
+    bool const altBoxSelect  = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
     auto const startWeatherBoxPending = [&](bool penAdd, int penTick) {
         mBoxPending          = true;
         mBoxSelecting        = false;
@@ -1708,8 +1665,8 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
     // 6) Draw weather keyframe diamond nodes on top of the spans.
     for (auto const& [keyTick, key] : weatherTrack.keysByTick) {
         bool const selected = ctx.selection.isWeatherKeyframeSelected(keyTick);
-        bool const dragging = (mWeatherGroupDrag && selected)
-                           || (!mWeatherGroupDrag && mDraggingWeatherKeyframeOriginTick == keyTick);
+        bool const dragging =
+            (mWeatherGroupDrag && selected) || (!mWeatherGroupDrag && mDraggingWeatherKeyframeOriginTick == keyTick);
         int const   drawnTick = drawnTickForWeatherKey(keyTick, selected);
         float const kx        = scale.xAt(static_cast<float>(drawnTick));
         if (kx < layout.canvasLeft - keyRadius || kx > layout.fullMax.x + keyRadius) continue;

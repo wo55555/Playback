@@ -69,7 +69,7 @@ struct PersistentItemUpdateEntry {
     uint64_t               actorRuntimeId{0};
     PersistentItemSlotKind slot{PersistentItemSlotKind::MainHand};
     bool                   wasNonEmpty{false};
-    std::string            itemNbt; // Binary little-endian CompoundTag from ItemStackBase::save(...) -> toBinaryNbt(true)
+    std::string itemNbt; // Binary little-endian CompoundTag from ItemStackBase::save(...) -> toBinaryNbt(true)
 
     bool operator==(PersistentItemUpdateEntry const&) const = default;
 };

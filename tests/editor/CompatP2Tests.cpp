@@ -133,8 +133,13 @@ void testModDataCodecRoundTrip() {
 
     // ModData single entry round-trip.
     {
-        ModDataEntry const expected{7u, false, 987654321LL, {0x10, 0x20, 0x30, 0x40}};
-        ByteBuffer         buf;
+        ModDataEntry const expected{
+            7u,
+            false,
+            987654321LL,
+            {0x10, 0x20, 0x30, 0x40}
+        };
+        ByteBuffer buf;
         writeModData(buf, expected);
 
         ByteBuffer reader(buf.view());

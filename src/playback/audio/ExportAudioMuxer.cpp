@@ -78,8 +78,8 @@ bool muxAudioIntoVideo(
     std::filesystem::remove(muxed, ec);
 
     std::wstring arguments  = L"-hide_banner -loglevel error -nostdin -y";
-    arguments              += L" -i " + utils::quoteWindowsArg(videoPath.wstring());
-    arguments              += L" -i " + utils::quoteWindowsArg(sidecarWav.wstring());
+    arguments               += L" -i " + utils::quoteWindowsArg(videoPath.wstring());
+    arguments               += L" -i " + utils::quoteWindowsArg(sidecarWav.wstring());
     arguments              += L" -map 0:v:0 -map 1:a:0";
     for (auto const& arg : exporting::buildAudioMuxArgs(container, codec, bitrateKbps)) {
         arguments += L" " + utils::quoteWindowsArg(std::wstring(arg.begin(), arg.end()));

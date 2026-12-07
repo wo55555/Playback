@@ -24,9 +24,9 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
     auto const& style    = ImGui::GetStyle();
     float const scale    = metrics::scale();
     // The menu bar is the only always-visible chrome, so it runs a size up from the rest of the editor.
-    float const kMenuFontScale     = 1.12f;
-    float const kMenuHeight        = fontSize * kMenuFontScale + style.FramePadding.y * 2.0f + style.WindowBorderSize * 2.0f;
-    float const kStatusHeight      = metrics::statusBar();
+    float const kMenuFontScale = 1.12f;
+    float const kMenuHeight   = fontSize * kMenuFontScale + style.FramePadding.y * 2.0f + style.WindowBorderSize * 2.0f;
+    float const kStatusHeight = metrics::statusBar();
     float const kSplitterThickness = metrics::splitter();
     float const kDetailsMinWidth   = std::max(240.0f, fontSize * 14.0f + metrics::rail());
     float const kViewportMinWidth  = std::max(320.0f, fontSize * 22.0f);
@@ -176,34 +176,30 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
         float const minTimelineRatio = minTimelineH / contentHeight;
         float const maxTimelineRatio = maxTimelineH / contentHeight;
         float const activeTlRatio    = std::clamp(editor.mTimelineHeightRatio, minTimelineRatio, maxTimelineRatio);
-        float const solverTimelineH  = !solution.timelineRect.empty()
-                                         ? solution.timelineRect.h
-                                         : (contentHeight * activeTlRatio);
-        float const targetTimelineH  = (std::abs(editor.mTimelineHeightRatio - activeTlRatio) < 1e-4f)
-                                         ? (contentHeight * activeTlRatio)
-                                         : solverTimelineH;
-        float const timelineHeight   = std::clamp(std::round(targetTimelineH), minTimelineH, maxTimelineH);
-        float const viewportHeight   = std::max(1.0f, contentHeight - timelineHeight - kSplitterThickness);
+        float const solverTimelineH =
+            !solution.timelineRect.empty() ? solution.timelineRect.h : (contentHeight * activeTlRatio);
+        float const targetTimelineH = (std::abs(editor.mTimelineHeightRatio - activeTlRatio) < 1e-4f)
+                                        ? (contentHeight * activeTlRatio)
+                                        : solverTimelineH;
+        float const timelineHeight  = std::clamp(std::round(targetTimelineH), minTimelineH, maxTimelineH);
+        float const viewportHeight  = std::max(1.0f, contentHeight - timelineHeight - kSplitterThickness);
 
         float const drawerMarginY  = std::round(6.0f * scale);
         float const drawerGapRight = std::round(4.0f * scale);
         float const minDrawerW     = safeRect.w * 0.30f;
         float const maxDrawerW     = safeRect.w * 0.44f;
-        float const baseDrawerW    = !solution.inspectorRect.empty()
-                                       ? solution.inspectorRect.w
-                                       : std::clamp(310.0f * scale, minDrawerW, maxDrawerW);
-        float const drawerW        = std::min(
-            std::clamp(baseDrawerW, minDrawerW, maxDrawerW),
-            std::max(1.0f, workspaceW - drawerGapRight)
-        );
-        float const drawerX        = railX - drawerW - drawerGapRight;
-        float const drawerY        = workTop + drawerMarginY;
-        float const drawerH        = std::max(120.0f, contentHeight - drawerMarginY * 2.0f);
+        float const baseDrawerW    = !solution.inspectorRect.empty() ? solution.inspectorRect.w
+                                                                     : std::clamp(310.0f * scale, minDrawerW, maxDrawerW);
+        float const drawerW =
+            std::min(std::clamp(baseDrawerW, minDrawerW, maxDrawerW), std::max(1.0f, workspaceW - drawerGapRight));
+        float const drawerX = railX - drawerW - drawerGapRight;
+        float const drawerY = workTop + drawerMarginY;
+        float const drawerH = std::max(120.0f, contentHeight - drawerMarginY * 2.0f);
 
-        ImVec2 const           drawerMin{drawerX, drawerY};
-        ImVec2 const           drawerMax{drawerX + drawerW, drawerY + drawerH};
-        bool const             drawerOpen        = editor.mInspectorDrawerOpen;
-        bool const             pointerOverDrawer = drawerOpen && ImGui::IsMouseHoveringRect(drawerMin, drawerMax, false);
+        ImVec2 const drawerMin{drawerX, drawerY};
+        ImVec2 const drawerMax{drawerX + drawerW, drawerY + drawerH};
+        bool const   drawerOpen        = editor.mInspectorDrawerOpen;
+        bool const   pointerOverDrawer = drawerOpen && ImGui::IsMouseHoveringRect(drawerMin, drawerMax, false);
         ImGuiWindowFlags const underDrawerInputBlock =
             (popupOpen || pointerOverDrawer) ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
 
@@ -252,12 +248,9 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
                     | underDrawerInputBlock
             );
             float const prevTopShare = 1.0f - (timelineHeight / contentHeight);
-            float const nextTopShare = editor.mSplitter.drawHorizontalSplit(
-                prevTopShare,
-                workspaceArea,
-                1.0f - maxTimelineRatio,
-                1.0f - minTimelineRatio
-            );
+            float const nextTopShare =
+                editor.mSplitter
+                    .drawHorizontalSplit(prevTopShare, workspaceArea, 1.0f - maxTimelineRatio, 1.0f - minTimelineRatio);
             if (std::abs(nextTopShare - prevTopShare) > 1e-5f) {
                 editor.mTimelineHeightRatio = 1.0f - nextTopShare;
             }
@@ -298,10 +291,13 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
                 std::string   tooltip;
             };
             std::array const entries{
-                RailEntry{InspectorPage::Selection, ICON_PANEL_LEFT, "playback.refactorEditor.inspector.selection"_tr()},
-                RailEntry{InspectorPage::World,     ICON_WORLD,      "playback.refactorEditor.inspector.world"_tr()    },
-                RailEntry{InspectorPage::Export,    ICON_EXPORT,     "playback.refactorEditor.inspector.export"_tr()   },
-                RailEntry{InspectorPage::Settings,  ICON_SETTINGS,   "playback.refactorEditor.inspector.settings"_tr() },
+                RailEntry{
+                          InspectorPage::Selection,
+                          ICON_PANEL_LEFT,                         "playback.refactorEditor.inspector.selection"_tr()
+                },
+                RailEntry{InspectorPage::World,     ICON_WORLD,    "playback.refactorEditor.inspector.world"_tr()    },
+                RailEntry{InspectorPage::Export,    ICON_EXPORT,   "playback.refactorEditor.inspector.export"_tr()   },
+                RailEntry{InspectorPage::Settings,  ICON_SETTINGS, "playback.refactorEditor.inspector.settings"_tr() },
             };
 
             float const btnSize = std::min(std::max(metrics::iconButton(), 32.0f * scale), railW - 6.0f * scale);
@@ -316,8 +312,8 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
                 ImGui::SetCursorScreenPos(btnPos);
                 ImGui::PushID(static_cast<int>(entry.page));
                 playback::ui::ButtonProps props{};
-                props.variant          = active ? playback::ui::ButtonVariant::Tonal : playback::ui::ButtonVariant::Ghost;
-                props.selected         = active;
+                props.variant  = active ? playback::ui::ButtonVariant::Tonal : playback::ui::ButtonVariant::Ghost;
+                props.selected = active;
                 props.explicitWidthPx  = btnSize;
                 props.explicitHeightPx = btnSize;
                 props.tooltip          = entry.tooltip.c_str();
@@ -426,11 +422,11 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
     }
 
     // Expanded / Studio docked multi-pane workstation layout, respecting safeRect.
-    float const maxDetailsRatio  = std::min(0.50f, 1.0f - kViewportMinWidth / std::max(1.0f, safeRect.w));
-    float const minDetailsRatio  = std::min(kDetailsMinWidth / std::max(1.0f, safeRect.w), maxDetailsRatio);
-    editor.mDetailsWidthRatio    = std::clamp(editor.mDetailsWidthRatio, minDetailsRatio, maxDetailsRatio);
-    float const detailsWidth     = safeRect.w * editor.mDetailsWidthRatio;
-    float const leftWidth        = safeRect.w - detailsWidth;
+    float const maxDetailsRatio     = std::min(0.50f, 1.0f - kViewportMinWidth / std::max(1.0f, safeRect.w));
+    float const minDetailsRatio     = std::min(kDetailsMinWidth / std::max(1.0f, safeRect.w), maxDetailsRatio);
+    editor.mDetailsWidthRatio       = std::clamp(editor.mDetailsWidthRatio, minDetailsRatio, maxDetailsRatio);
+    float const detailsWidth        = safeRect.w * editor.mDetailsWidthRatio;
+    float const leftWidth           = safeRect.w - detailsWidth;
     float const maxTimelineRatio    = std::min(0.70f, 1.0f - kViewportMinHeight / contentHeight);
     float const minTimelineRatio    = std::min(kTimelineMinHeight / contentHeight, maxTimelineRatio);
     float const activeTimelineRatio = std::clamp(editor.mTimelineHeightRatio, minTimelineRatio, maxTimelineRatio);
@@ -526,12 +522,9 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
                 | inputBlock
         );
         float const prevTopShare = 1.0f - (timelineHeight / contentHeight);
-        float const nextTopShare = editor.mSplitter.drawHorizontalSplit(
-            prevTopShare,
-            leftArea,
-            1.0f - maxTimelineRatio,
-            1.0f - minTimelineRatio
-        );
+        float const nextTopShare =
+            editor.mSplitter
+                .drawHorizontalSplit(prevTopShare, leftArea, 1.0f - maxTimelineRatio, 1.0f - minTimelineRatio);
         if (std::abs(nextTopShare - prevTopShare) > 1e-5f) {
             editor.mTimelineHeightRatio = 1.0f - nextTopShare;
         }

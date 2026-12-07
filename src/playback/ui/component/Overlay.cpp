@@ -33,23 +33,18 @@ bool beginAnchoredPopup(char const* id, float minWidthPx) {
     ImGuiID const popupId = ImGui::GetID(id);
     auto const&   anchors = anchorMap();
     if (auto const it = anchors.find(popupId); it != anchors.end()) {
-        core::ui::RectF const& anchor   = it->second;
-        ImVec2 const           display  = ImGui::GetIO().DisplaySize;
-        float const            gap      = 4.0f * u;
-        bool const             placeUp  = (display.y > 0.0f) && (anchor.bottom() + 180.0f * u > display.y) &&
-                                          (anchor.y > display.y * 0.5f);
-        ImVec2 const           pos      = placeUp
-                                              ? ImVec2(anchor.x, anchor.y - gap)
-                                              : ImVec2(anchor.x, anchor.bottom() + gap);
-        ImVec2 const           pivot    = placeUp ? ImVec2(0.0f, 1.0f) : ImVec2(0.0f, 0.0f);
+        core::ui::RectF const& anchor  = it->second;
+        ImVec2 const           display = ImGui::GetIO().DisplaySize;
+        float const            gap     = 4.0f * u;
+        bool const             placeUp =
+            (display.y > 0.0f) && (anchor.bottom() + 180.0f * u > display.y) && (anchor.y > display.y * 0.5f);
+        ImVec2 const pos   = placeUp ? ImVec2(anchor.x, anchor.y - gap) : ImVec2(anchor.x, anchor.bottom() + gap);
+        ImVec2 const pivot = placeUp ? ImVec2(0.0f, 1.0f) : ImVec2(0.0f, 0.0f);
         ImGui::SetNextWindowPos(pos, ImGuiCond_Appearing, pivot);
     }
 
     if (minWidthPx > 0.0f) {
-        ImGui::SetNextWindowSizeConstraints(
-            ImVec2(minWidthPx, 0.0f),
-            ImVec2(FLT_MAX, FLT_MAX)
-        );
+        ImGui::SetNextWindowSizeConstraints(ImVec2(minWidthPx, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
     }
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(theme.dimens.spaceXs, theme.dimens.spaceXs));
@@ -58,8 +53,7 @@ bool beginAnchoredPopup(char const* id, float minWidthPx) {
     ImGui::PushStyleColor(ImGuiCol_PopupBg, toImVec4(theme.colors.surfaceContainerHigh));
     ImGui::PushStyleColor(ImGuiCol_Border, toImVec4(theme.colors.outlineVariant));
 
-    ImGuiWindowFlags const flags =
-        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings;
+    ImGuiWindowFlags const flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings;
     if (!ImGui::BeginPopup(id, flags)) {
         ImGui::PopStyleColor(2);
         ImGui::PopStyleVar(3);
@@ -93,10 +87,10 @@ bool menuItem(
     bool             danger,
     char const*      shortcut
 ) {
-    auto const& theme  = ctx().theme;
-    float const u      = theme.unit();
-    float const rowH   = theme.dimens.listItemHeight;
-    float const rowW   = std::max(ImGui::GetContentRegionAvail().x, 120.0f * u);
+    auto const&  theme = ctx().theme;
+    float const  u     = theme.unit();
+    float const  rowH  = theme.dimens.listItemHeight;
+    float const  rowW  = std::max(ImGui::GetContentRegionAvail().x, 120.0f * u);
     ImVec2 const pos   = ImGui::GetCursorScreenPos();
 
     core::ui::RectF const rowRect{pos.x, pos.y, rowW, rowH};
@@ -131,11 +125,7 @@ bool menuItem(
     float       cx   = rowRect.x + padX;
     if (icon != nullptr && icon[0] != '\0') {
         ImVec2 const iconSz = ImGui::CalcTextSize(icon);
-        dl->AddText(
-            ImVec2(cx, rowRect.y + (rowH - iconSz.y) * 0.5f),
-            toImU32(fg),
-            icon
-        );
+        dl->AddText(ImVec2(cx, rowRect.y + (rowH - iconSz.y) * 0.5f), toImU32(fg), icon);
         cx += iconSz.x + theme.dimens.spaceSm;
     }
 
@@ -143,11 +133,7 @@ bool menuItem(
     if (shortcut != nullptr && shortcut[0] != '\0') {
         ImVec2 const scSz = ImGui::CalcTextSize(shortcut);
         float const  scX  = rowRect.right() - padX - scSz.x;
-        dl->AddText(
-            ImVec2(scX, rowRect.y + (rowH - scSz.y) * 0.5f),
-            toImU32(sc),
-            shortcut
-        );
+        dl->AddText(ImVec2(scX, rowRect.y + (rowH - scSz.y) * 0.5f), toImU32(sc), shortcut);
         rightLimit = std::max(cx, scX - theme.dimens.spaceMd);
     }
 
@@ -185,14 +171,14 @@ void tooltip(char const* text) {
         return;
     }
 
-    auto const&  theme   = c.theme;
-    float const  u       = theme.unit();
-    float const  padX    = theme.dimens.spaceSm;
-    float const  padY    = theme.dimens.spaceXs;
-    ImVec2 const textSz  = ImGui::CalcTextSize(text);
-    float const  boxW    = textSz.x + padX * 2.0f;
-    float const  boxH    = textSz.y + padY * 2.0f;
-    float const  margin  = 8.0f * u;
+    auto const&  theme  = c.theme;
+    float const  u      = theme.unit();
+    float const  padX   = theme.dimens.spaceSm;
+    float const  padY   = theme.dimens.spaceXs;
+    ImVec2 const textSz = ImGui::CalcTextSize(text);
+    float const  boxW   = textSz.x + padX * 2.0f;
+    float const  boxH   = textSz.y + padY * 2.0f;
+    float const  margin = 8.0f * u;
 
     ImVec2 pos(mousePos.x + 12.0f * u, mousePos.y + 16.0f * u);
     if (display.x > boxW + margin * 2.0f) {
@@ -217,11 +203,7 @@ void tooltip(char const* text) {
         0,
         1.0f
     );
-    dl->AddText(
-        ImVec2(pos.x + padX, pos.y + padY),
-        toImU32(theme.colors.onSurface),
-        text
-    );
+    dl->AddText(ImVec2(pos.x + padX, pos.y + padY), toImU32(theme.colors.onSurface), text);
 }
 
 void drawToast(std::string_view text, core::ui::RectF viewportRect, float alpha01) {

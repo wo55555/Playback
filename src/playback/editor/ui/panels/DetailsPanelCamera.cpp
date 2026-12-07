@@ -584,7 +584,7 @@ bool DetailsPanel::drawClip(PanelContext const& ctx) {
             action.tick = playhead;
             ctx.submitAction(std::move(action));
         }
-        bool const canTrimIn = editable && minIn <= playhead && playhead < clip->outTick && playhead != clip->inTick;
+        bool const canTrimIn  = editable && minIn <= playhead && playhead < clip->outTick && playhead != clip->inTick;
         bool const canTrimOut = editable && clip->inTick < playhead && playhead <= maxOut && playhead != clip->outTick;
         std::string const trimInLabel  = "playback.refactorEditor.details.trimClipInToPlayhead"_tr();
         std::string const trimOutLabel = "playback.refactorEditor.details.trimClipOutToPlayhead"_tr();
@@ -669,8 +669,8 @@ bool DetailsPanel::drawClipCuts(PanelContext const& ctx) {
     }
     std::string const                badge = std::to_string(selection.clipCutCount());
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.badgeText   = badge;
-    headerOpts.badgeColor  = theme::kWarning;
+    headerOpts.badgeText  = badge;
+    headerOpts.badgeColor = theme::kWarning;
     property::beginInspector(title, subtitle, headerOpts);
 
     if (property::beginCard("##card-clip-cuts", "playback.refactorEditor.details.clipCutsSection"_tr().c_str())) {
@@ -1037,11 +1037,11 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
     std::optional<int>                              shared;
     bool                                            mixed = false;
     std::optional<int>                              sharedMode;
-    bool                                            mixedMode              = false;
-    bool                                            anyInterpolated        = false;
-    bool                                            anyPerson              = false;
-    bool                                            anyThirdPerson         = false;
-    bool                                            anyCustomThirdPerson   = false;
+    bool                                            mixedMode            = false;
+    bool                                            anyInterpolated      = false;
+    bool                                            anyPerson            = false;
+    bool                                            anyThirdPerson       = false;
+    bool                                            anyCustomThirdPerson = false;
     std::optional<bool>                             sharedThirdPersonCustom;
     bool                                            mixedThirdPersonCustom = false;
     bool                                            anyLookAtEnabled       = false;
@@ -1052,8 +1052,8 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
     std::optional<std::string>                      sharedSubject;
     bool                                            mixedSubject = false;
     std::optional<bool>                             sharedIgnore;
-    bool                                            mixedIgnore = false;
-    int                                             tracks      = 0;
+    bool                                            mixedIgnore      = false;
+    int                                             tracks           = 0;
     size_t                                          freeCount        = 0;
     size_t                                          firstPersonCount = 0;
     size_t                                          thirdPersonCount = 0;
@@ -1120,8 +1120,8 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
     std::string const cutBadge =
         cutCount > 0 ? "playback.refactorEditor.details.clipCutsSelected"_tr(cutCount) : std::string{};
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.badgeText   = cutBadge;
-    headerOpts.badgeColor  = theme::kWarning;
+    headerOpts.badgeText  = cutBadge;
+    headerOpts.badgeColor = theme::kWarning;
     property::beginInspector(title, subtitle, headerOpts);
 
     if (mixedMode) {
@@ -1648,7 +1648,8 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 "%.3f",
                 &posEnded
             );
-            if (posChanged && !posEnded && std::ranges::all_of(position, [](float value) { return std::isfinite(value); })) {
+            if (posChanged && !posEnded
+                && std::ranges::all_of(position, [](float value) { return std::isfinite(value); })) {
                 sPositionDraft.set(camera->id, originalTick, position);
             }
             if (posEnded) {
@@ -1685,7 +1686,8 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 &rotEnded
             );
             ImGui::EndDisabled();
-            if (rotChanged && !rotEnded && std::ranges::all_of(yawPitch, [](float value) { return std::isfinite(value); })) {
+            if (rotChanged && !rotEnded
+                && std::ranges::all_of(yawPitch, [](float value) { return std::isfinite(value); })) {
                 sRotationDraft.set(camera->id, originalTick, yawPitch);
             }
             if (rotEnded) {
@@ -1781,10 +1783,10 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
             ImGui::TextDisabled("%s", "playback.refactorEditor.details.lookAtRotationHint"_tr().c_str());
             ImGui::PopTextWrapPos();
 
-            float offsetY = (mLookAtOffsetDragging && mLookAtOffsetDragCameraId == camera->id
+            float offsetY       = (mLookAtOffsetDragging && mLookAtOffsetDragCameraId == camera->id
                              && mLookAtOffsetDragTick == originalTick)
-                              ? mLookAtOffsetDragValue
-                              : key->second.lookAtOffsetY;
+                                    ? mLookAtOffsetDragValue
+                                    : key->second.lookAtOffsetY;
             bool  offsetEnded   = false;
             bool  offsetChanged = property::numericSliderRow(
                 "##keyframe-lookat-offsety",

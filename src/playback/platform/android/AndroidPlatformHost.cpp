@@ -50,11 +50,10 @@ namespace {
         auto const spacePos = line.find(' ', dashPos + 1);
         if (spacePos == std::string::npos || spacePos + 4 > line.size()) continue;
 
-        uintptr_t startAddr = 0;
-        uintptr_t endAddr   = 0;
+        uintptr_t startAddr  = 0;
+        uintptr_t endAddr    = 0;
         auto const [p1, ec1] = std::from_chars(line.data(), line.data() + dashPos, startAddr, 16);
-        auto const [p2, ec2] =
-            std::from_chars(line.data() + dashPos + 1, line.data() + spacePos, endAddr, 16);
+        auto const [p2, ec2] = std::from_chars(line.data() + dashPos + 1, line.data() + spacePos, endAddr, 16);
         if (ec1 != std::errc{} || p1 != line.data() + dashPos || ec2 != std::errc{} || p2 != line.data() + spacePos) {
             continue;
         }
@@ -79,10 +78,10 @@ namespace {
 #if defined(PLAYBACK_ANDROID_PRELOADER)
 
 AndroidPlatformHost::AndroidPlatformHost(std::filesystem::path modDir, pl::log::Logger* logger)
-    : mModDir(std::move(modDir)),
-      mDataDir(mModDir / "data"),
-      mConfigDir(mModDir / "config"),
-      mLogger(logger) {
+: mModDir(std::move(modDir)),
+  mDataDir(mModDir / "data"),
+  mConfigDir(mModDir / "config"),
+  mLogger(logger) {
     ensureDirectories();
     if (!loadConfig()) {
         (void)saveConfig();
@@ -99,7 +98,7 @@ void AndroidPlatformHost::ensureDirectories() const {
 }
 
 bool AndroidPlatformHost::loadConfig() {
-    auto const path = mConfigDir / "config.json";
+    auto const    path = mConfigDir / "config.json";
     std::ifstream input(path);
     if (!input.is_open()) {
         return false;
@@ -134,10 +133,12 @@ bool AndroidPlatformHost::loadConfig() {
             mConfig.record.embedServerPacks = emb->get<bool>();
         }
         if (auto rate = recIt->find("localPlayerUpdatesPerSecond"); rate != recIt->end() && rate->is_number_integer()) {
-            mConfig.record.localPlayerUpdatesPerSecond = configuration::clampLocalPlayerUpdatesPerSecond(rate->get<int>());
+            mConfig.record.localPlayerUpdatesPerSecond =
+                configuration::clampLocalPlayerUpdatesPerSecond(rate->get<int>());
         }
         if (auto pos = recIt->find("indicatorPosition"); pos != recIt->end() && pos->is_string()) {
-            mConfig.record.indicatorPosition = configuration::recordingIndicatorPositionFromName(pos->get<std::string>());
+            mConfig.record.indicatorPosition =
+                configuration::recordingIndicatorPositionFromName(pos->get<std::string>());
         }
     }
     if (auto repIt = root.find("replay"); repIt != root.end() && repIt->is_object()) {
@@ -171,16 +172,17 @@ bool AndroidPlatformHost::saveConfig() const {
          }},
     };
     root["record"] = {
-        {"embedServerPacks", mConfig.record.embedServerPacks},
-        {"localPlayerUpdatesPerSecond", mConfig.record.localPlayerUpdatesPerSecond},
-        {"indicatorPosition", std::string(configuration::recordingIndicatorPositionName(mConfig.record.indicatorPosition))},
+        {"embedServerPacks",            mConfig.record.embedServerPacks                              },
+        {"localPlayerUpdatesPerSecond", mConfig.record.localPlayerUpdatesPerSecond                   },
+        {"indicatorPosition",
+         std::string(configuration::recordingIndicatorPositionName(mConfig.record.indicatorPosition))},
     };
     root["replay"] = {
         {"disableServerResourcePacks", mConfig.replay.disableServerResourcePacks},
-        {"ignoredCustomPackets", mConfig.replay.ignoredCustomPackets},
+        {"ignoredCustomPackets",       mConfig.replay.ignoredCustomPackets      },
     };
 
-    auto const path = mConfigDir / "config.json";
+    auto const    path = mConfigDir / "config.json";
     std::ofstream output(path, std::ios::trunc);
     if (!output.is_open()) {
         return false;

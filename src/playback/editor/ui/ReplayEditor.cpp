@@ -581,9 +581,9 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     std::string_view replayPath;
     if (state.project) replayPath = state.project->projectPath;
     syncTimelineViewPreferences(replayPath);
-    mFrameState                 = &state;
-    mSubmit                     = &submit;
-    mShellOverlayRect           = {};
+    mFrameState       = &state;
+    mSubmit           = &submit;
+    mShellOverlayRect = {};
     mThirdPersonOrbitModeActive =
         state.editorVisible && state.followingRecordedPlayer && state.followThirdPerson && !exportActive;
     // A reloaded or edited project can drop the selected object; without this the inspector shows "missing".
@@ -606,7 +606,7 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     auto        displayMetrics = currentDisplayMetrics();
     auto const& uiMetrics      = currentUiMetrics();
     if (displayMetrics.framebufferWidth <= 0.0f || displayMetrics.framebufferHeight <= 0.0f) {
-        ImVec2 const displaySize       = ImGui::GetIO().DisplaySize;
+        ImVec2 const displaySize         = ImGui::GetIO().DisplaySize;
         displayMetrics.framebufferWidth  = std::max(1.0f, displaySize.x);
         displayMetrics.framebufferHeight = std::max(1.0f, displaySize.y);
     }
@@ -627,13 +627,10 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
     bool const usesDrawer = usesOverlayInspectorDrawer(mEditorLayoutSolution.layoutClass);
     bool const popupOrTextOpen =
         ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
-    mEscapeConsumedByPopup = !exportActive && popupOrTextOpen;
-    bool const escapeConsumedByUi =
-        !exportActive
-        && (mViewportMaximized
-            || (usesDrawer && mInspectorDrawerOpen)
-            || (isCompact && mCompactTimelineExpanded)
-            || popupOrTextOpen);
+    mEscapeConsumedByPopup        = !exportActive && popupOrTextOpen;
+    bool const escapeConsumedByUi = !exportActive
+                                 && (mViewportMaximized || (usesDrawer && mInspectorDrawerOpen)
+                                     || (isCompact && mCompactTimelineExpanded) || popupOrTextOpen);
     if (!exportActive && state.editorVisible) widgets::closeTopPopupOnEscape();
 
     if (state.historyEvent.seq != mLastHistoryEventSeq) {
@@ -665,13 +662,16 @@ void ReplayEditor::draw(playback::state::EditorState const& state, SubmitAction 
             mDetailsPanel.setPage(InspectorPage::World);
             if (usesDrawer) mInspectorDrawerOpen = true;
         }
-        // Keep the live 3D preview running behind non-modal drawers while excluding the drawer rect from camera capture.
+        // Keep the live 3D preview running behind non-modal drawers while excluding the drawer rect from camera
+        // capture.
         if (mInspectorDrawerOpen && (mShellOverlayRect.GetWidth() <= 0.0f || mShellOverlayRect.GetHeight() <= 0.0f)) {
-            char const* const drawerWindow =
-                isCompact ? "##CompactDetailsDrawer" : "##MediumInspectorDrawer";
+            char const* const drawerWindow = isCompact ? "##CompactDetailsDrawer" : "##MediumInspectorDrawer";
             if (ImGuiWindow const* drawer = ImGui::FindWindowByName(drawerWindow);
                 drawer && drawer->Active && drawer->Size.x > 0.0f && drawer->Size.y > 0.0f) {
-                mShellOverlayRect = {drawer->Pos, {drawer->Pos.x + drawer->Size.x, drawer->Pos.y + drawer->Size.y}};
+                mShellOverlayRect = {
+                    drawer->Pos,
+                    {drawer->Pos.x + drawer->Size.x, drawer->Pos.y + drawer->Size.y}
+                };
             }
         }
     }

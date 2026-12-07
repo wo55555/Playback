@@ -5,11 +5,9 @@
 namespace playback::core::ui {
 
 InputModeTracker::InputModeTracker(ports::InputMode initialMode) noexcept
-    : mPrimaryPointer(
-          initialMode == ports::InputMode::Touch ? ports::PrimaryPointer::Touch : ports::PrimaryPointer::Mouse
-      ),
-      mHasKeyboard(initialMode == ports::InputMode::MouseKeyboard),
-      mHasGamepad(initialMode == ports::InputMode::Gamepad) {}
+: mPrimaryPointer(initialMode == ports::InputMode::Touch ? ports::PrimaryPointer::Touch : ports::PrimaryPointer::Mouse),
+  mHasKeyboard(initialMode == ports::InputMode::MouseKeyboard),
+  mHasGamepad(initialMode == ports::InputMode::Gamepad) {}
 
 void InputModeTracker::reset(ports::InputMode initialMode) {
     std::scoped_lock lock(mMutex);
@@ -90,8 +88,7 @@ void InputModeTracker::syncEngineInputMode(ports::InputMode engineMode, uint64_t
     if (mHasPointerInput && (nowMs < mLastPointerInputMs || (nowMs - mLastPointerInputMs) < kDefaultDebounceMs)) {
         return;
     }
-    if (mHasPointerSwitched
-        && (nowMs < mLastPointerSwitchMs || (nowMs - mLastPointerSwitchMs) < kDefaultDebounceMs)) {
+    if (mHasPointerSwitched && (nowMs < mLastPointerSwitchMs || (nowMs - mLastPointerSwitchMs) < kDefaultDebounceMs)) {
         return;
     }
     mPrimaryPointer      = targetPointer;
@@ -137,8 +134,7 @@ void InputModeTracker::applyPointerInputLocked(ports::PrimaryPointer targetPoint
     if (mHasPointerInput && (nowMs < mLastPointerInputMs || (nowMs - mLastPointerInputMs) < kDefaultDebounceMs)) {
         return;
     }
-    if (mHasPointerSwitched
-        && (nowMs < mLastPointerSwitchMs || (nowMs - mLastPointerSwitchMs) < kDefaultDebounceMs)) {
+    if (mHasPointerSwitched && (nowMs < mLastPointerSwitchMs || (nowMs - mLastPointerSwitchMs) < kDefaultDebounceMs)) {
         return;
     }
 

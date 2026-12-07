@@ -9,8 +9,8 @@
 #include "playback/ui/foundation/Context.h"
 
 #include "imgui.h"
-#include <imgui_internal.h>
 #include "playback/core/i18n/I18n.h"
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <cctype>

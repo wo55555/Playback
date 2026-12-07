@@ -13,12 +13,14 @@ struct GalleryState {
     bool                switchOff{false};
     bool                checkboxChecked{true};
     bool                checkboxUnchecked{false};
-    std::array<bool, 4> filterChips{{true, false, true, false}};
-    float               sliderValue{0.65f};
-    int                 selectedListRow{1};
-    bool                collapsibleCardOpen{true};
-    int                 capsuleActionIndex{0};
-    bool                capsuleExpanded{true};
+    std::array<bool, 4> filterChips{
+        {true, false, true, false}
+    };
+    float sliderValue{0.65f};
+    int   selectedListRow{1};
+    bool  collapsibleCardOpen{true};
+    int   capsuleActionIndex{0};
+    bool  capsuleExpanded{true};
 };
 
 void drawComponentGallery(GalleryState& state);

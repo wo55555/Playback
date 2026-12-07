@@ -85,9 +85,7 @@ struct MemberSret {
     struct Origin {
         Obj* self;
 
-        Ret operator()(FnPtr original, Args... args) const {
-            return original(self, std::forward<Args>(args)...);
-        }
+        Ret operator()(FnPtr original, Args... args) const { return original(self, std::forward<Args>(args)...); }
     };
 
     template <ReturnStorage (*Handler)(Obj*, Origin const&, Args...)>

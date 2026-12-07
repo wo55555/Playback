@@ -44,11 +44,8 @@ public:
     void recordTick();
     void setThumbnailPng(std::vector<uint8_t> pngBytes);
 
-    [[nodiscard]] bool finishAndSave(
-        ports::IZipArchive&          zip,
-        std::filesystem::path const& outputPath,
-        std::string*                 error = nullptr
-    );
+    [[nodiscard]] bool
+    finishAndSave(ports::IZipArchive& zip, std::filesystem::path const& outputPath, std::string* error = nullptr);
 
     [[nodiscard]] bool        isActive() const noexcept { return mActive; }
     [[nodiscard]] int         totalTicks() const noexcept { return mTotalTicks; }
@@ -80,29 +77,29 @@ private:
     void trackActiveLevelChunk(int32_t cacheIndex);
     void trackActiveSubChunk(int32_t cacheIndex);
 
-    bool                                   mActive{false};
-    bool                                   mHasOpenChunk{false};
-    bool                                   mHasEmittedCameraInChunk{false};
-    PlaybackArchiveWriteOptions            mOptions{};
-    PlaybackSnapshotContext                mLatestContext{};
-    EmittedCameraState                     mLastEmittedCamera{};
-    PlaybackChunkWriter                    mChunkWriter;
-    std::vector<SerializedPacket>          mConfigPackets;
-    std::unordered_map<uint16_t, size_t>   mConfigPacketIndices;
-    std::string                            mLocalPlayerPayload;
-    std::vector<std::string>               mLevelChunkCache;
-    std::unordered_map<uint64_t, int32_t>  mLevelChunkHashToIndex;
-    std::vector<int32_t>                   mActiveLevelChunkIndices;
-    std::unordered_set<int32_t>            mActiveLevelChunkSet;
-    std::vector<std::string>               mSubChunkCache;
-    std::unordered_map<uint64_t, int32_t>  mSubChunkHashToIndex;
-    std::vector<int32_t>                   mActiveSubChunkIndices;
-    std::unordered_set<int32_t>            mActiveSubChunkSet;
-    std::vector<FinalizedChunk>            mFinalizedChunks;
-    std::vector<uint8_t>                   mThumbnailPng;
-    int                                    mCurrentChunkTicks{0};
-    int                                    mTotalTicks{0};
-    std::size_t                            mRecordedPacketCount{0};
+    bool                                  mActive{false};
+    bool                                  mHasOpenChunk{false};
+    bool                                  mHasEmittedCameraInChunk{false};
+    PlaybackArchiveWriteOptions           mOptions{};
+    PlaybackSnapshotContext               mLatestContext{};
+    EmittedCameraState                    mLastEmittedCamera{};
+    PlaybackChunkWriter                   mChunkWriter;
+    std::vector<SerializedPacket>         mConfigPackets;
+    std::unordered_map<uint16_t, size_t>  mConfigPacketIndices;
+    std::string                           mLocalPlayerPayload;
+    std::vector<std::string>              mLevelChunkCache;
+    std::unordered_map<uint64_t, int32_t> mLevelChunkHashToIndex;
+    std::vector<int32_t>                  mActiveLevelChunkIndices;
+    std::unordered_set<int32_t>           mActiveLevelChunkSet;
+    std::vector<std::string>              mSubChunkCache;
+    std::unordered_map<uint64_t, int32_t> mSubChunkHashToIndex;
+    std::vector<int32_t>                  mActiveSubChunkIndices;
+    std::unordered_set<int32_t>           mActiveSubChunkSet;
+    std::vector<FinalizedChunk>           mFinalizedChunks;
+    std::vector<uint8_t>                  mThumbnailPng;
+    int                                   mCurrentChunkTicks{0};
+    int                                   mTotalTicks{0};
+    std::size_t                           mRecordedPacketCount{0};
 };
 
 } // namespace playback::core::format

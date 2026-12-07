@@ -46,8 +46,8 @@ struct PacketReadHooksCallbacks {
 // Cache resource pack removal helpers (ResourcePackRepository::_removePacksIf on 26.20-26.50,
 // forEachPack + removePacksLoadedFromCache on 26.10 and 26.60+).
 void inspectAndRemoveCachePacks(
-    ResourcePackRepository&                           repo,
-    std::function<bool(ResourcePack const&)> const&   predicate
+    ResourcePackRepository&                         repo,
+    std::function<bool(ResourcePack const&)> const& predicate
 );
 void finalizeCachePackRemoval(ResourcePackRepository& repo);
 
@@ -85,8 +85,7 @@ struct BlockVisualInjectItem {
     std::string const*               legacyTexture{};
 };
 
-[[nodiscard]] BlockVisualInjectCounts
-injectBlockVisualComponents(std::vector<BlockVisualInjectItem> const& items);
+[[nodiscard]] BlockVisualInjectCounts injectBlockVisualComponents(std::vector<BlockVisualInjectItem> const& items);
 
 // Locks DoDaylightCycle and DoWeatherCycle to false on the replay world's GameRules.
 void lockReplayWorldGameRules(GameRules& gameRules);

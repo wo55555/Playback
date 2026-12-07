@@ -28,7 +28,7 @@ public:
         return res;
     }
 
-    [[nodiscard]] bool has_value() const noexcept { return mValue.has_value(); }
+    [[nodiscard]] bool     has_value() const noexcept { return mValue.has_value(); }
     [[nodiscard]] explicit operator bool() const noexcept { return mValue.has_value(); }
 
     [[nodiscard]] T& value() & {
@@ -143,8 +143,8 @@ public:
         uint8_t     bytes[5];
         std::size_t count = 0;
         while ((value & ~0x7Fu) != 0) {
-            bytes[count++] = static_cast<uint8_t>((value & 0x7Fu) | 0x80u);
-            value >>= 7;
+            bytes[count++]   = static_cast<uint8_t>((value & 0x7Fu) | 0x80u);
+            value          >>= 7;
         }
         bytes[count++] = static_cast<uint8_t>(value);
         write(bytes, count);
@@ -154,8 +154,8 @@ public:
         uint8_t     bytes[10];
         std::size_t count = 0;
         while ((value & ~0x7Full) != 0) {
-            bytes[count++] = static_cast<uint8_t>((value & 0x7Full) | 0x80ull);
-            value >>= 7;
+            bytes[count++]   = static_cast<uint8_t>((value & 0x7Full) | 0x80ull);
+            value          >>= 7;
         }
         bytes[count++] = static_cast<uint8_t>(value);
         write(bytes, count);

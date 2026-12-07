@@ -126,7 +126,7 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
         }
     }
 
-    bool const disabled = ports::platformHost().config().replay.disableServerResourcePacks;
+    bool const disabled                    = ports::platformHost().config().replay.disableServerResourcePacks;
     mLoadedWithServerResourcePacksDisabled = disabled;
     if (disabled) {
         getLogger().debug(
@@ -519,12 +519,14 @@ size_t ReplaySession::injectRecordedBlockMaterialComponents(std::vector<Recorded
         auto const legacy = legacyTextures.find(name);
         if (!materialDescription && legacy == legacyTextures.end()) continue;
 
-        items.push_back(game::compat::BlockVisualInjectItem{
-            &const_cast<BlockType&>(*blockType),
-            materialDescription,
-            geometryDescription,
-            legacy != legacyTextures.end() ? &legacy->second : nullptr,
-        });
+        items.push_back(
+            game::compat::BlockVisualInjectItem{
+                &const_cast<BlockType&>(*blockType),
+                materialDescription,
+                geometryDescription,
+                legacy != legacyTextures.end() ? &legacy->second : nullptr,
+            }
+        );
     }
 
     // Init layer only: the engine's rendering pass skips blocks whose Rendering layer is already marked.

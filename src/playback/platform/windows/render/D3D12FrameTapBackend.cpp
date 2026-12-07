@@ -2,8 +2,8 @@
 
 #include "playback/platform/windows/render/D3D12Compat.h"
 
-#include "playback/platform/windows/render/D3D12Downsampler.h"
 #include "playback/exporting/FrameWorkerPool.h"
+#include "playback/platform/windows/render/D3D12Downsampler.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/FramePixelBufferPool.h"
 

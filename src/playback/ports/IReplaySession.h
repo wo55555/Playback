@@ -78,9 +78,9 @@ public:
     virtual ~IReplaySession() = default;
 
     // Lifecycle
-    [[nodiscard]] virtual bool                  start(std::filesystem::path const& filePath) = 0;
-    virtual void                                requestStop()                                = 0;
-    [[nodiscard]] virtual bool                  requestReloadCurrentReplay(int restoreTick) {
+    [[nodiscard]] virtual bool start(std::filesystem::path const& filePath) = 0;
+    virtual void               requestStop()                                = 0;
+    [[nodiscard]] virtual bool requestReloadCurrentReplay(int restoreTick) {
         (void)restoreTick;
         return false;
     }
@@ -91,26 +91,26 @@ public:
     [[nodiscard]] virtual std::filesystem::path getReplayFilePath() const = 0;
     [[nodiscard]] virtual bool                  replayHasServerResourcePacks() const noexcept { return false; }
     [[nodiscard]] virtual bool                  loadedWithServerResourcePacksDisabled() const noexcept { return false; }
-    [[nodiscard]] virtual std::string           recordedGameVersion() const = 0;
+    [[nodiscard]] virtual std::string           recordedGameVersion() const                   = 0;
     [[nodiscard]] virtual core::format::ReplayCompatibilityReport compatibilityReport() const = 0;
 
     // Playback clock & speed
-    [[nodiscard]] virtual bool             isPaused() const                     = 0;
-    [[nodiscard]] virtual bool             setPaused(bool paused)               = 0;
-    [[nodiscard]] virtual int              getCurrentTick() const               = 0;
-    [[nodiscard]] virtual int              getAppliedReplayTick() const         = 0;
-    [[nodiscard]] virtual int              getTotalTicks() const                = 0;
-    [[nodiscard]] virtual float            previewPartialTick() const noexcept  = 0;
-    [[nodiscard]] virtual bool             isSeekPending() const noexcept       = 0;
-    virtual void                           requestSeek(int tick)                = 0;
-    [[nodiscard]] virtual float            getPlaybackSpeed() const             = 0;
-    virtual void                           adjustPlaybackSpeed(int direction)   = 0;
-    virtual void                           setPlaybackSpeed(float speed)        = 0;
+    [[nodiscard]] virtual bool             isPaused() const                        = 0;
+    [[nodiscard]] virtual bool             setPaused(bool paused)                  = 0;
+    [[nodiscard]] virtual int              getCurrentTick() const                  = 0;
+    [[nodiscard]] virtual int              getAppliedReplayTick() const            = 0;
+    [[nodiscard]] virtual int              getTotalTicks() const                   = 0;
+    [[nodiscard]] virtual float            previewPartialTick() const noexcept     = 0;
+    [[nodiscard]] virtual bool             isSeekPending() const noexcept          = 0;
+    virtual void                           requestSeek(int tick)                   = 0;
+    [[nodiscard]] virtual float            getPlaybackSpeed() const                = 0;
+    virtual void                           adjustPlaybackSpeed(int direction)      = 0;
+    virtual void                           setPlaybackSpeed(float speed)           = 0;
     virtual void                           setClipSpeedScale(float scale) noexcept = 0;
-    [[nodiscard]] virtual std::vector<int> getDimensionTransitionTicks() const  = 0;
+    [[nodiscard]] virtual std::vector<int> getDimensionTransitionTicks() const     = 0;
 
     // Camera / subject / spatial
-    virtual void setPreviewFreezeTrack(state::editing::model::FreezeTrack const& track) = 0;
+    virtual void setPreviewFreezeTrack(state::editing::model::FreezeTrack const& track)                            = 0;
     [[nodiscard]] virtual std::optional<core::replay::ReplaySampleTime> getEntityRenderSampleTime() const noexcept = 0;
     [[nodiscard]] virtual std::optional<core::replay::ReplaySampleTime> getCameraRenderSampleTime() const noexcept = 0;
     [[nodiscard]] virtual std::optional<keyframe::CameraRenderState>
@@ -125,17 +125,17 @@ public:
         (void)choice;
         return std::nullopt;
     }
-    [[nodiscard]] virtual bool isFollowingRecordedPlayer() const noexcept                                       = 0;
-    virtual void               setFollowRecordedPlayer(bool follow)                                             = 0;
-    [[nodiscard]] virtual bool isFollowThirdPerson() const noexcept                                             = 0;
-    virtual void               setFollowThirdPerson(bool thirdPerson)                                           = 0;
-    virtual void               adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance)    = 0;
-    virtual void               adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) = 0;
-    virtual void               resetThirdPersonOrbit()                                                          = 0;
-    virtual void               requestParkObserver(keyframe::CameraRenderState const& pose)                     = 0;
-    virtual void               requestTeleportToRecordedPlayer()                                                = 0;
-    [[nodiscard]] virtual std::vector<ReplayPlayerInfo> replayPlayers() const                                   = 0;
-    [[nodiscard]] virtual std::vector<ReplayEntityInfo> replayEntities() const                                  = 0;
+    [[nodiscard]] virtual bool isFollowingRecordedPlayer() const noexcept                                    = 0;
+    virtual void               setFollowRecordedPlayer(bool follow)                                          = 0;
+    [[nodiscard]] virtual bool isFollowThirdPerson() const noexcept                                          = 0;
+    virtual void               setFollowThirdPerson(bool thirdPerson)                                        = 0;
+    virtual void               adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) = 0;
+    virtual void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch)    = 0;
+    virtual void resetThirdPersonOrbit()                                                                     = 0;
+    virtual void requestParkObserver(keyframe::CameraRenderState const& pose)                                = 0;
+    virtual void requestTeleportToRecordedPlayer()                                                           = 0;
+    [[nodiscard]] virtual std::vector<ReplayPlayerInfo> replayPlayers() const                                = 0;
+    [[nodiscard]] virtual std::vector<ReplayEntityInfo> replayEntities() const                               = 0;
 
     // World environment & entity visibility
     virtual void setTimeOfDayOverride(std::optional<double> ticks) noexcept { (void)ticks; }
@@ -147,10 +147,8 @@ public:
         (void)enabled;
         (void)color;
     }
-    virtual void applyEntityVisibility(
-        state::editing::model::SceneVisibility const& visibility,
-        uint64_t                                      subjectGeneration
-    ) {
+    virtual void
+    applyEntityVisibility(state::editing::model::SceneVisibility const& visibility, uint64_t subjectGeneration) {
         (void)visibility;
         (void)subjectGeneration;
     }
@@ -167,16 +165,16 @@ public:
     [[nodiscard]] virtual exporting::ExportStatus exportStatus() const { return {}; }
     virtual void                                  setExportRendererAvailable(bool available) { (void)available; }
     [[nodiscard]] virtual bool                    startExport(
-        exporting::ExportSettings                    settings,
-        state::editing::model::EditorStateExt const& project,
-        std::optional<std::string>                   cameraFallback = std::nullopt
-    ) {
+                           exporting::ExportSettings                    settings,
+                           state::editing::model::EditorStateExt const& project,
+                           std::optional<std::string>                   cameraFallback = std::nullopt
+                       ) {
         (void)settings;
         (void)project;
         (void)cameraFallback;
         return false;
     }
-    virtual void               failExport(exporting::ExportError error, std::string message) {
+    virtual void failExport(exporting::ExportError error, std::string message) {
         (void)error;
         (void)message;
     }
@@ -193,14 +191,14 @@ public:
     [[nodiscard]] virtual float previewAudioVolume() const noexcept { return 1.0f; }
     [[nodiscard]] virtual bool  isPreviewAudioMuted() const noexcept { return false; }
     virtual void                updateExternalAudioPreview(
-        state::editing::model::EditorStateExt const& project,
-        long double                                  replayTick,
-        bool                                         playing,
-        bool                                         seeking,
-        bool                                         exporting,
-        float                                        masterVolume,
-        bool                                         masterMuted
-    ) {
+                       state::editing::model::EditorStateExt const& project,
+                       long double                                  replayTick,
+                       bool                                         playing,
+                       bool                                         seeking,
+                       bool                                         exporting,
+                       float                                        masterVolume,
+                       bool                                         masterMuted
+                   ) {
         (void)project;
         (void)replayTick;
         (void)playing;

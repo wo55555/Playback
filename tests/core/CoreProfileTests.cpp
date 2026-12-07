@@ -15,13 +15,12 @@ static_assert(!playback::profiles::kActiveProfile.hasField("nonexistent.field"))
 namespace {
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2610_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2610Profile =
-    playback::profiles::kActiveProfile;
+inline constexpr playback::profiles::TargetProfile const& kAndroid2610Profile = playback::profiles::kActiveProfile;
 #else
 namespace android_2610_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
-using ::playback::profiles::TargetProfile;
 using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
 } // namespace android_2610_test::playback::profiles
 namespace android_2610_test {
 #include "playback/profiles/targets/android_arm64_2610.h"
@@ -31,13 +30,12 @@ inline constexpr playback::profiles::TargetProfile const& kAndroid2610Profile =
 #endif
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2620_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2620Profile =
-    playback::profiles::kActiveProfile;
+inline constexpr playback::profiles::TargetProfile const& kAndroid2620Profile = playback::profiles::kActiveProfile;
 #else
 namespace android_2620_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
-using ::playback::profiles::TargetProfile;
 using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
 } // namespace android_2620_test::playback::profiles
 namespace android_2620_test {
 #include "playback/profiles/targets/android_arm64_2620.h"
@@ -47,13 +45,12 @@ inline constexpr playback::profiles::TargetProfile const& kAndroid2620Profile =
 #endif
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2630_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2630Profile =
-    playback::profiles::kActiveProfile;
+inline constexpr playback::profiles::TargetProfile const& kAndroid2630Profile = playback::profiles::kActiveProfile;
 #else
 namespace android_2630_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
-using ::playback::profiles::TargetProfile;
 using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
 } // namespace android_2630_test::playback::profiles
 namespace android_2630_test {
 #include "playback/profiles/targets/android_arm64_2630.h"
@@ -63,13 +60,12 @@ inline constexpr playback::profiles::TargetProfile const& kAndroid2630Profile =
 #endif
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2640_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2640Profile =
-    playback::profiles::kActiveProfile;
+inline constexpr playback::profiles::TargetProfile const& kAndroid2640Profile = playback::profiles::kActiveProfile;
 #else
 namespace android_2640_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
-using ::playback::profiles::TargetProfile;
 using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
 } // namespace android_2640_test::playback::profiles
 namespace android_2640_test {
 #include "playback/profiles/targets/android_arm64_2640.h"
@@ -79,13 +75,12 @@ inline constexpr playback::profiles::TargetProfile const& kAndroid2640Profile =
 #endif
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2650_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2650Profile =
-    playback::profiles::kActiveProfile;
+inline constexpr playback::profiles::TargetProfile const& kAndroid2650Profile = playback::profiles::kActiveProfile;
 #else
 namespace android_2650_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
-using ::playback::profiles::TargetProfile;
 using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
 } // namespace android_2650_test::playback::profiles
 namespace android_2650_test {
 #include "playback/profiles/targets/android_arm64_2650.h"
@@ -95,13 +90,12 @@ inline constexpr playback::profiles::TargetProfile const& kAndroid2650Profile =
 #endif
 
 #ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2660_INCLUDED
-inline constexpr playback::profiles::TargetProfile const& kAndroid2660Profile =
-    playback::profiles::kActiveProfile;
+inline constexpr playback::profiles::TargetProfile const& kAndroid2660Profile = playback::profiles::kActiveProfile;
 #else
 namespace android_2660_test::playback::profiles {
 using ::playback::profiles::FieldBinding;
-using ::playback::profiles::TargetProfile;
 using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
 } // namespace android_2660_test::playback::profiles
 namespace android_2660_test {
 #include "playback/profiles/targets/android_arm64_2660.h"
@@ -154,18 +148,12 @@ struct AndroidProfileExpectation {
     playback::profiles::TargetProfile const& profile,
     AndroidProfileExpectation const&         expected
 ) noexcept {
-    return profile.targetId == expected.targetId
-        && profile.osName == "android"
-        && profile.archName == "arm64"
-        && profile.mcVersion == expected.mcVersion
-        && profile.mcCode == expected.mcCode
+    return profile.targetId == expected.targetId && profile.osName == "android" && profile.archName == "arm64"
+        && profile.mcVersion == expected.mcVersion && profile.mcCode == expected.mcCode
         && profile.fmodLibraryName == "libfmod.so"
         && profile.fingerprint.expectedBuildLabel == expected.expectedBuildLabel
-        && profile.fingerprint.elfBuildIdHex.empty()
-        && profile.symbols.empty()
-        && profile.signatures.empty()
-        && profile.fields.size() == 24
-        && checkField(profile, "android.ci.m_minecraft_game", expected.ciMinecraftGame)
+        && profile.fingerprint.elfBuildIdHex.empty() && profile.symbols.empty() && profile.signatures.empty()
+        && profile.fields.size() == 24 && checkField(profile, "android.ci.m_minecraft_game", expected.ciMinecraftGame)
         && checkField(profile, "android.ci.m_minecraft", expected.ciMinecraft)
         && checkField(profile, "android.ci.m_level_renderer", expected.ciLevelRenderer)
         && checkField(profile, "android.ci.m_camera_entity", expected.ciCameraEntity)
@@ -192,40 +180,184 @@ struct AndroidProfileExpectation {
 }
 
 inline constexpr AndroidProfileExpectation kExpect2610{
-    "android-arm64-26.10", "26.10", 2610, "android-arm64-26.1x",
-    0x178u, 0x180u, 0x190u, 0x2e0u, 0x308u, 0xb38u,
-    0xc8u, 1u, 0x208u, 0x218u, 0x400u, 0x6ccu, 0x6d8u,
-    25u, 32u, 171u, 176u, 188u, 117u, 124u, 125u, 45u, 89u, 40u,
+    "android-arm64-26.10",
+    "26.10",
+    2610,
+    "android-arm64-26.1x",
+    0x178u,
+    0x180u,
+    0x190u,
+    0x2e0u,
+    0x308u,
+    0xb38u,
+    0xc8u,
+    1u,
+    0x208u,
+    0x218u,
+    0x400u,
+    0x6ccu,
+    0x6d8u,
+    25u,
+    32u,
+    171u,
+    176u,
+    188u,
+    117u,
+    124u,
+    125u,
+    45u,
+    89u,
+    40u,
 };
 inline constexpr AndroidProfileExpectation kExpect2620{
-    "android-arm64-26.20", "26.20", 2620, "android-arm64-26.2x",
-    0x178u, 0x180u, 0x190u, 0x2e0u, 0x308u, 0xb68u,
-    0xc8u, 1u, 0x208u, 0x218u, 0x430u, 0x6ccu, 0x6d8u,
-    25u, 32u, 171u, 176u, 188u, 118u, 126u, 127u, 45u, 89u, 40u,
+    "android-arm64-26.20",
+    "26.20",
+    2620,
+    "android-arm64-26.2x",
+    0x178u,
+    0x180u,
+    0x190u,
+    0x2e0u,
+    0x308u,
+    0xb68u,
+    0xc8u,
+    1u,
+    0x208u,
+    0x218u,
+    0x430u,
+    0x6ccu,
+    0x6d8u,
+    25u,
+    32u,
+    171u,
+    176u,
+    188u,
+    118u,
+    126u,
+    127u,
+    45u,
+    89u,
+    40u,
 };
 inline constexpr AndroidProfileExpectation kExpect2630{
-    "android-arm64-26.30", "26.30", 2630, "android-arm64-26.3x",
-    0x178u, 0x180u, 0x190u, 0x2e0u, 0x308u, 0xb98u,
-    0xc8u, 1u, 0x208u, 0x218u, 0x430u, 0x61cu, 0x628u,
-    25u, 32u, 171u, 176u, 189u, 118u, 121u, 122u, 47u, 91u, 40u,
+    "android-arm64-26.30",
+    "26.30",
+    2630,
+    "android-arm64-26.3x",
+    0x178u,
+    0x180u,
+    0x190u,
+    0x2e0u,
+    0x308u,
+    0xb98u,
+    0xc8u,
+    1u,
+    0x208u,
+    0x218u,
+    0x430u,
+    0x61cu,
+    0x628u,
+    25u,
+    32u,
+    171u,
+    176u,
+    189u,
+    118u,
+    121u,
+    122u,
+    47u,
+    91u,
+    40u,
 };
 inline constexpr AndroidProfileExpectation kExpect2640{
-    "android-arm64-26.40", "26.40", 2640, "android-arm64-26.4x",
-    0x178u, 0x180u, 0x190u, 0x2e0u, 0x308u, 0xc80u,
-    0xd0u, 0u, 0x208u, 0x218u, 0x420u, 0x61cu, 0x628u,
-    25u, 32u, 168u, 174u, 187u, 120u, 119u, 120u, 47u, 91u, 40u,
+    "android-arm64-26.40",
+    "26.40",
+    2640,
+    "android-arm64-26.4x",
+    0x178u,
+    0x180u,
+    0x190u,
+    0x2e0u,
+    0x308u,
+    0xc80u,
+    0xd0u,
+    0u,
+    0x208u,
+    0x218u,
+    0x420u,
+    0x61cu,
+    0x628u,
+    25u,
+    32u,
+    168u,
+    174u,
+    187u,
+    120u,
+    119u,
+    120u,
+    47u,
+    91u,
+    40u,
 };
 inline constexpr AndroidProfileExpectation kExpect2650{
-    "android-arm64-26.50", "26.50", 2650, "android-arm64-26.5x",
-    0x188u, 0x190u, 0x1a0u, 0x2f0u, 0x318u, 0xd08u,
-    0xd8u, 0u, 0x208u, 0x218u, 0x420u, 0x61cu, 0x628u,
-    25u, 32u, 169u, 175u, 188u, 120u, 120u, 121u, 47u, 91u, 45u,
+    "android-arm64-26.50",
+    "26.50",
+    2650,
+    "android-arm64-26.5x",
+    0x188u,
+    0x190u,
+    0x1a0u,
+    0x2f0u,
+    0x318u,
+    0xd08u,
+    0xd8u,
+    0u,
+    0x208u,
+    0x218u,
+    0x420u,
+    0x61cu,
+    0x628u,
+    25u,
+    32u,
+    169u,
+    175u,
+    188u,
+    120u,
+    120u,
+    121u,
+    47u,
+    91u,
+    45u,
 };
 inline constexpr AndroidProfileExpectation kExpect2660{
-    "android-arm64-26.60", "26.60", 2660, "android-arm64-26.6x",
-    0x1a0u, 0x1a8u, 0x1b8u, 0x310u, 0x338u, 0xd08u,
-    0xe0u, 0u, 0x228u, 0x238u, 0x430u, 0x614u, 0x620u,
-    24u, 31u, 167u, 173u, 186u, 120u, 120u, 121u, 47u, 91u, 45u,
+    "android-arm64-26.60",
+    "26.60",
+    2660,
+    "android-arm64-26.6x",
+    0x1a0u,
+    0x1a8u,
+    0x1b8u,
+    0x310u,
+    0x338u,
+    0xd08u,
+    0xe0u,
+    0u,
+    0x228u,
+    0x238u,
+    0x430u,
+    0x614u,
+    0x620u,
+    24u,
+    31u,
+    167u,
+    173u,
+    186u,
+    120u,
+    120u,
+    121u,
+    47u,
+    91u,
+    45u,
 };
 
 static_assert(verifyAndroidProfile(kAndroid2610Profile, kExpect2610));
@@ -237,12 +369,12 @@ static_assert(verifyAndroidProfile(kAndroid2660Profile, kExpect2660));
 
 } // namespace
 
-#define PROFILE_CHECK(cond)                                                                                           \
-    do {                                                                                                              \
-        if (!(cond)) {                                                                                                \
-            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " condition failed: " #cond << "\n";            \
-            std::exit(EXIT_FAILURE);                                                                                  \
-        }                                                                                                             \
+#define PROFILE_CHECK(cond)                                                                                            \
+    do {                                                                                                               \
+        if (!(cond)) {                                                                                                 \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " condition failed: " #cond << "\n";              \
+            std::exit(EXIT_FAILURE);                                                                                   \
+        }                                                                                                              \
     } while (false)
 
 void runCoreProfileTests() {

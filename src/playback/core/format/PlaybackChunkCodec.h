@@ -77,7 +77,7 @@ struct EntityMoveSample {
     bool operator==(EntityMoveSample const&) const = default;
 };
 
-void writeSnapshotContext(ByteBuffer& out, PlaybackSnapshotContext const& context);
+void               writeSnapshotContext(ByteBuffer& out, PlaybackSnapshotContext const& context);
 [[nodiscard]] bool readSnapshotContext(ByteBuffer& in, PlaybackSnapshotContext& out, std::string* error = nullptr);
 
 class PlaybackChunkWriter {

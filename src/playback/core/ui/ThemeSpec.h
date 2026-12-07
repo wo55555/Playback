@@ -24,23 +24,21 @@ struct Rgba8 {
     constexpr bool operator==(Rgba8 const&) const noexcept = default;
 
     [[nodiscard]] constexpr uint32_t toAbgr32() const noexcept {
-        return (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) |
-               (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(r);
+        return (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(g) << 8)
+             | static_cast<uint32_t>(r);
     }
 
-    [[nodiscard]] constexpr Rgba8 withAlphaByte(uint8_t alpha) const noexcept {
-        return Rgba8{r, g, b, alpha};
-    }
+    [[nodiscard]] constexpr Rgba8 withAlphaByte(uint8_t alpha) const noexcept { return Rgba8{r, g, b, alpha}; }
 
     [[nodiscard]] constexpr Rgba8 withAlpha(float alpha01) const noexcept {
-        float const clamped = std::clamp(alpha01, 0.0f, 1.0f);
+        float const clamped   = std::clamp(alpha01, 0.0f, 1.0f);
         auto const  alphaByte = static_cast<uint8_t>(clamped * 255.0f + 0.5f);
         return Rgba8{r, g, b, alphaByte};
     }
 
     [[nodiscard]] static constexpr Rgba8 blendOver(Rgba8 fg, Rgba8 bg, float fgOpacity) noexcept {
-        float const t   = std::clamp(fgOpacity, 0.0f, 1.0f) * (static_cast<float>(fg.a) / 255.0f);
-        float const inv = 1.0f - t;
+        float const t    = std::clamp(fgOpacity, 0.0f, 1.0f) * (static_cast<float>(fg.a) / 255.0f);
+        float const inv  = 1.0f - t;
         auto const  outR = static_cast<uint8_t>(
             std::clamp(static_cast<float>(fg.r) * t + static_cast<float>(bg.r) * inv + 0.5f, 0.0f, 255.0f)
         );
@@ -50,62 +48,71 @@ struct Rgba8 {
         auto const outB = static_cast<uint8_t>(
             std::clamp(static_cast<float>(fg.b) * t + static_cast<float>(bg.b) * inv + 0.5f, 0.0f, 255.0f)
         );
-        auto const outA = static_cast<uint8_t>(
-            std::clamp(t * 255.0f + static_cast<float>(bg.a) * inv + 0.5f, 0.0f, 255.0f)
-        );
+        auto const outA =
+            static_cast<uint8_t>(std::clamp(t * 255.0f + static_cast<float>(bg.a) * inv + 0.5f, 0.0f, 255.0f));
         return Rgba8{outR, outG, outB, outA};
     }
 };
 
 enum class ShapeRole : uint8_t { None, Xs, Sm, Md, Lg, Xl, Pill, Circle };
 enum class SurfaceRole : uint8_t { Lowest, Low, Default, High, Highest, Glass, GlassElevated, Scrim };
-enum class ColorRole : uint8_t { None, Primary, Secondary, Tonal, Success, Warning, Danger, OnSurface, OnSurfaceVariant };
+enum class ColorRole : uint8_t {
+    None,
+    Primary,
+    Secondary,
+    Tonal,
+    Success,
+    Warning,
+    Danger,
+    OnSurface,
+    OnSurfaceVariant
+};
 enum class InteractionState : uint8_t { None, Hover, Focus, Pressed, Dragged };
 enum class ButtonSize : uint8_t { Xs, Sm, Md, Lg };
 
 struct Palette {
     // Obsidian Craft raw reference colors
-    static constexpr Rgba8 kSurfaceCanvas      {0x0d, 0x0f, 0x13, 0xff};
-    static constexpr Rgba8 kSurfaceBase        {0x13, 0x16, 0x1c, 0xff};
-    static constexpr Rgba8 kSurfaceRaised      {0x19, 0x1d, 0x25, 0xff};
-    static constexpr Rgba8 kSurfaceInteractive {0x20, 0x25, 0x2f, 0xff};
-    static constexpr Rgba8 kSurfaceHover       {0x28, 0x2f, 0x3c, 0xff};
-    static constexpr Rgba8 kSurfaceActive      {0x31, 0x39, 0x49, 0xff};
+    static constexpr Rgba8 kSurfaceCanvas{0x0d, 0x0f, 0x13, 0xff};
+    static constexpr Rgba8 kSurfaceBase{0x13, 0x16, 0x1c, 0xff};
+    static constexpr Rgba8 kSurfaceRaised{0x19, 0x1d, 0x25, 0xff};
+    static constexpr Rgba8 kSurfaceInteractive{0x20, 0x25, 0x2f, 0xff};
+    static constexpr Rgba8 kSurfaceHover{0x28, 0x2f, 0x3c, 0xff};
+    static constexpr Rgba8 kSurfaceActive{0x31, 0x39, 0x49, 0xff};
 
-    static constexpr Rgba8 kGlassSurface         {0x15, 0x19, 0x21, 0xec};
-    static constexpr Rgba8 kGlassSurfaceElevated {0x1c, 0x21, 0x2b, 0xfa};
-    static constexpr Rgba8 kScrim                {0x05, 0x07, 0x0a, 0xaa};
+    static constexpr Rgba8 kGlassSurface{0x15, 0x19, 0x21, 0xec};
+    static constexpr Rgba8 kGlassSurfaceElevated{0x1c, 0x21, 0x2b, 0xfa};
+    static constexpr Rgba8 kScrim{0x05, 0x07, 0x0a, 0xaa};
 
-    static constexpr Rgba8 kTextPrimary   {0xee, 0xf1, 0xf6, 0xff};
-    static constexpr Rgba8 kTextSecondary {0xa4, 0xad, 0xbd, 0xff};
-    static constexpr Rgba8 kTextMuted     {0x70, 0x79, 0x8a, 0xff};
+    static constexpr Rgba8 kTextPrimary{0xee, 0xf1, 0xf6, 0xff};
+    static constexpr Rgba8 kTextSecondary{0xa4, 0xad, 0xbd, 0xff};
+    static constexpr Rgba8 kTextMuted{0x70, 0x79, 0x8a, 0xff};
 
-    static constexpr Rgba8 kPrimary            {0x3b, 0x82, 0xf6, 0xff};
-    static constexpr Rgba8 kOnPrimary          {0xff, 0xff, 0xff, 0xff};
-    static constexpr Rgba8 kPrimaryContainer   {0x1d, 0x3b, 0x6e, 0xff};
-    static constexpr Rgba8 kOnPrimaryContainer {0xdb, 0xea, 0xfe, 0xff};
+    static constexpr Rgba8 kPrimary{0x3b, 0x82, 0xf6, 0xff};
+    static constexpr Rgba8 kOnPrimary{0xff, 0xff, 0xff, 0xff};
+    static constexpr Rgba8 kPrimaryContainer{0x1d, 0x3b, 0x6e, 0xff};
+    static constexpr Rgba8 kOnPrimaryContainer{0xdb, 0xea, 0xfe, 0xff};
 
-    static constexpr Rgba8 kSecondary            {0x60, 0xa5, 0xfa, 0xff};
-    static constexpr Rgba8 kOnSecondary          {0x0d, 0x0f, 0x13, 0xff};
-    static constexpr Rgba8 kSecondaryContainer   {0x20, 0x25, 0x2f, 0xff};
-    static constexpr Rgba8 kOnSecondaryContainer {0xee, 0xf1, 0xf6, 0xff};
+    static constexpr Rgba8 kSecondary{0x60, 0xa5, 0xfa, 0xff};
+    static constexpr Rgba8 kOnSecondary{0x0d, 0x0f, 0x13, 0xff};
+    static constexpr Rgba8 kSecondaryContainer{0x20, 0x25, 0x2f, 0xff};
+    static constexpr Rgba8 kOnSecondaryContainer{0xee, 0xf1, 0xf6, 0xff};
 
-    static constexpr Rgba8 kSuccess   {0x66, 0xc8, 0x7a, 0xff};
-    static constexpr Rgba8 kOnSuccess {0x0d, 0x0f, 0x13, 0xff};
+    static constexpr Rgba8 kSuccess{0x66, 0xc8, 0x7a, 0xff};
+    static constexpr Rgba8 kOnSuccess{0x0d, 0x0f, 0x13, 0xff};
 
-    static constexpr Rgba8 kWarning            {0xf2, 0xa3, 0x3c, 0xff};
-    static constexpr Rgba8 kOnWarning          {0x0d, 0x0f, 0x13, 0xff};
-    static constexpr Rgba8 kWarningContainer   {0x3d, 0x29, 0x0e, 0xff};
-    static constexpr Rgba8 kOnWarningContainer {0xf6, 0xc1, 0x67, 0xff};
+    static constexpr Rgba8 kWarning{0xf2, 0xa3, 0x3c, 0xff};
+    static constexpr Rgba8 kOnWarning{0x0d, 0x0f, 0x13, 0xff};
+    static constexpr Rgba8 kWarningContainer{0x3d, 0x29, 0x0e, 0xff};
+    static constexpr Rgba8 kOnWarningContainer{0xf6, 0xc1, 0x67, 0xff};
 
-    static constexpr Rgba8 kDanger            {0xf0, 0x60, 0x5c, 0xff};
-    static constexpr Rgba8 kOnDanger          {0xff, 0xff, 0xff, 0xff};
-    static constexpr Rgba8 kDangerContainer   {0x3c, 0x16, 0x18, 0xff};
-    static constexpr Rgba8 kOnDangerContainer {0xf4, 0x7b, 0x7b, 0xff};
+    static constexpr Rgba8 kDanger{0xf0, 0x60, 0x5c, 0xff};
+    static constexpr Rgba8 kOnDanger{0xff, 0xff, 0xff, 0xff};
+    static constexpr Rgba8 kDangerContainer{0x3c, 0x16, 0x18, 0xff};
+    static constexpr Rgba8 kOnDangerContainer{0xf4, 0x7b, 0x7b, 0xff};
 
-    static constexpr Rgba8 kBorderSubtle {0xff, 0xff, 0xff, 0x0e};
-    static constexpr Rgba8 kBorder       {0xff, 0xff, 0xff, 0x16};
-    static constexpr Rgba8 kBorderStrong {0xff, 0xff, 0xff, 0x26};
+    static constexpr Rgba8 kBorderSubtle{0xff, 0xff, 0xff, 0x0e};
+    static constexpr Rgba8 kBorder{0xff, 0xff, 0xff, 0x16};
+    static constexpr Rgba8 kBorderStrong{0xff, 0xff, 0xff, 0x26};
 
     // 4dp / 8dp spacing constants
     static constexpr float kSpaceXs  = 4.0f;
@@ -199,9 +206,7 @@ struct ColorScheme {
         }
     }
 
-    [[nodiscard]] constexpr Rgba8 applyInteractionState(
-        Rgba8 base, Rgba8 tint, InteractionState state
-    ) const noexcept {
+    [[nodiscard]] constexpr Rgba8 applyInteractionState(Rgba8 base, Rgba8 tint, InteractionState state) const noexcept {
         switch (state) {
         case InteractionState::Hover:
             return Rgba8::blendOver(tint, base, Palette::kHoverOverlay);
@@ -293,9 +298,7 @@ struct ThemeSpec {
     Density     density{Density::Compact};
     bool        touch{false};
 
-    [[nodiscard]] constexpr float unit() const noexcept {
-        return touch ? dp : scale;
-    }
+    [[nodiscard]] constexpr float unit() const noexcept { return touch ? dp : scale; }
 };
 
 [[nodiscard]] constexpr ColorScheme obsidianDarkColorScheme() noexcept {
@@ -423,9 +426,8 @@ struct ThemeSpec {
     }
 }
 
-[[nodiscard]] constexpr RectF expandTouchHitbox(
-    RectF visualRect, float minHitSizePx, std::optional<RectF> clipBounds = std::nullopt
-) noexcept {
+[[nodiscard]] constexpr RectF
+expandTouchHitbox(RectF visualRect, float minHitSizePx, std::optional<RectF> clipBounds = std::nullopt) noexcept {
     if (visualRect.empty()) {
         return visualRect;
     }

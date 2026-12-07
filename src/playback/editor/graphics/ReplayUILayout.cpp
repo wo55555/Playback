@@ -8,12 +8,12 @@ namespace playback::editor::ui {
 namespace {
 
 // Read on the render thread, written from the UI thread when the preference changes.
-std::atomic<UiScaleTier>               gUiScaleTier{UiScaleTier::Auto};
+std::atomic<UiScaleTier>                gUiScaleTier{UiScaleTier::Auto};
 std::atomic<core::ui::LayoutPreference> gLayoutPreference{core::ui::LayoutPreference::Auto};
 
 std::mutex               gFrameUiStateMutex;
 core::ui::DisplayMetrics gDisplayMetrics{};
-core::ui::UiMetrics       gUiMetrics{};
+core::ui::UiMetrics      gUiMetrics{};
 core::ui::GestureOutput  gGestureOutput{};
 
 } // namespace

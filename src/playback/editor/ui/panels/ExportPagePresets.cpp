@@ -217,12 +217,12 @@ void ExportPage::drawPresetsCard() {
     // The chips use the whole card width so several fit on a line in a narrow inspector.
     ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetBuiltInLabel"_tr().c_str());
     {
-        constexpr float   chipPad       = 4.0f;
-        float const       lockGap       = metrics::iconTextGap();
-        float const       gap           = std::round(3.0f * scale);
-        float const       availW        = ImGui::GetContentRegionAvail().x;
-        float const       lockW         = ImGui::CalcTextSize(ICON_LOCK).x;
-        std::string const locked        = "playback.refactorEditor.export.presetBuiltInLocked"_tr();
+        constexpr float   chipPad = 4.0f;
+        float const       lockGap = metrics::iconTextGap();
+        float const       gap     = std::round(3.0f * scale);
+        float const       availW  = ImGui::GetContentRegionAvail().x;
+        float const       lockW   = ImGui::CalcTextSize(ICON_LOCK).x;
+        std::string const locked  = "playback.refactorEditor.export.presetBuiltInLocked"_tr();
         bool const        supportsVideo =
             export_page_detail::supportsVideoExport() && ports::platformHost().traits().supportsVideoEncoding;
         std::vector<ex::ExportPreset> const pngPresets =
@@ -334,7 +334,7 @@ void ExportPage::drawPresetPopups() {
     }
     mPresetMenuVisible = false;
     if (widgets::beginAnchoredPopup("##preset-menu", menuW)) {
-        mPresetMenuVisible = true;
+        mPresetMenuVisible    = true;
         auto const targetName = ex::withUserExportPresets([&](auto const& store) -> std::optional<std::string> {
             auto const* target = store.find(mPresetTargetId);
             return target ? std::optional<std::string>(target->name) : std::nullopt;

@@ -304,11 +304,11 @@ bool hookNetwork(bool enable) {
         return state.packetRead;
     };
     auto installAll = [&] {
-        bool const coreInstalled =
-            detail::installHookFlag<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo)
-            && detail::installHookFlag<PlaybackResourcePackStackHook>(state.resourcePackStack)
-            && detail::installHookFlag<PlaybackStartGameHook>(state.startGame)
-            && detail::installHookFlag<PlaybackRenderFinalizerHook>(state.renderFinalizer) && installPacketRead();
+        bool const coreInstalled = detail::installHookFlag<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo)
+                                && detail::installHookFlag<PlaybackResourcePackStackHook>(state.resourcePackStack)
+                                && detail::installHookFlag<PlaybackStartGameHook>(state.startGame)
+                                && detail::installHookFlag<PlaybackRenderFinalizerHook>(state.renderFinalizer)
+                                && installPacketRead();
         if (!coreInstalled) return false;
         state.clientWorld = detail::hookClientWorld(true);
         if (!state.clientWorld) return false;

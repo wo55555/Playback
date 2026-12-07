@@ -63,9 +63,8 @@ namespace detail {
 #endif
 
 // Locates ffmpeg.exe: checks extraSearchDir (if non-empty), then platformHost().modDir(), then PATH.
-[[nodiscard]] inline std::optional<std::filesystem::path> locateFfmpeg(
-    std::filesystem::path const& extraSearchDir = {}
-) {
+[[nodiscard]] inline std::optional<std::filesystem::path>
+locateFfmpeg(std::filesystem::path const& extraSearchDir = {}) {
 #if defined(_WIN32)
     if (auto found = detail::findFfmpegInDir(extraSearchDir)) return found;
     if (auto found = detail::findFfmpegInDir(ports::platformHost().modDir())) return found;

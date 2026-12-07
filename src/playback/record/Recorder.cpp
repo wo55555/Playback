@@ -863,7 +863,7 @@ void Recorder::recordMemorySound(
     if (mPendingMemorySounds.size() >= MaxPendingSounds) return;
 
     AsyncReplaySaver::MemorySoundEvent event;
-    event.contentHash          = hash;
+    event.contentHash = hash;
     event.soundName.assign(soundName);
     event.is3D                 = is3D;
     event.minDistance          = minDistance;

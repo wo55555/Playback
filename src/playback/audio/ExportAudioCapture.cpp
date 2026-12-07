@@ -622,7 +622,10 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
     if (queuedFrames() - gPadDebt < need) {
         ++gWin.stalledFrames;
         if (gTotalStalledFrames++ == 0)
-            ports::logWarn("Export audio capture: mixer produced no samples at frame {}; padding silence", gAcceptedFrames);
+            ports::logWarn(
+                "Export audio capture: mixer produced no samples at frame {}; padding silence",
+                gAcceptedFrames
+            );
     }
     writeSamplesLocked(need);
     gTotalPeak = std::max(gTotalPeak, gWin.peak);

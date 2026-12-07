@@ -496,7 +496,7 @@ std::string installDetour() {
     uintptr_t const base      = image.base;
     uintptr_t const imageSize = image.size;
     auto const*     dos       = reinterpret_cast<IMAGE_DOS_HEADER const*>(base);
-    auto const*     nt        = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + static_cast<uintptr_t>(dos->e_lfanew));
+    auto const*     nt = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(base + static_cast<uintptr_t>(dos->e_lfanew));
 
     auto const textOpt  = findSection(*nt, imageSize, ".text");
     auto const rdataOpt = findSection(*nt, imageSize, ".rdata");
@@ -906,17 +906,13 @@ void beginOfflineRenderTime() {
     if (!gParticleHookInstalled) {
         gParticleHookInstalled = OfflineRenderParticleSystemHook::hook() == 0;
         if (!gParticleHookInstalled) {
-            ports::logWarn(
-                "Export timing of particle systems is unavailable; they follow the wall clock"
-            );
+            ports::logWarn("Export timing of particle systems is unavailable; they follow the wall clock");
         }
     }
     if (!gScreenHookInstalled) {
         gScreenHookInstalled = OfflineRenderScreenAnimationHook::hook() == 0;
         if (!gScreenHookInstalled) {
-            ports::logWarn(
-                "Export timing of interface animations is unavailable; they follow the wall clock"
-            );
+            ports::logWarn("Export timing of interface animations is unavailable; they follow the wall clock");
         }
     }
 

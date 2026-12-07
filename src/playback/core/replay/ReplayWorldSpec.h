@@ -37,9 +37,7 @@ struct ReplayWorldSpec {
 
 // Lists existing directories in worldsRoot whose filename matches isReplayWorldId(...),
 // excluding activeLevelId if non-empty.
-[[nodiscard]] std::vector<std::string> findStaleReplayWorldIds(
-    std::filesystem::path const& worldsRoot,
-    std::string_view             activeLevelId = {}
-);
+[[nodiscard]] std::vector<std::string>
+findStaleReplayWorldIds(std::filesystem::path const& worldsRoot, std::string_view activeLevelId = {});
 
 } // namespace playback::core::replay

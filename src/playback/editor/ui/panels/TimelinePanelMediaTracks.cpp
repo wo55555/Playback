@@ -35,16 +35,24 @@ using namespace timeline_detail;
 
 namespace {
 
-constexpr ImU32 kAudioErrorEdge          = IM_COL32(235, 110, 82, 220);
-constexpr ImU32 kAudioErrorText          = IM_COL32(255, 140, 118, 255);
-constexpr ImU32 kClipStudioBase          = IM_COL32(0x17, 0x1c, 0x25, 0xe4);
-constexpr ImU32 kClipStudioBaseDisabled  = IM_COL32(0x16, 0x1a, 0x22, 0xc0);
-constexpr ImU32 kClipTopHighlight        = IM_COL32(255, 255, 255, 34);
-constexpr ImU32 kClipTopHighlightMuted   = IM_COL32(255, 255, 255, 18);
-constexpr ImU32 kClipRimRest             = IM_COL32(255, 255, 255, 41);
-constexpr ImU32 kClipRimDisabled         = IM_COL32(255, 255, 255, 26);
+constexpr ImU32 kAudioErrorEdge         = IM_COL32(235, 110, 82, 220);
+constexpr ImU32 kAudioErrorText         = IM_COL32(255, 140, 118, 255);
+constexpr ImU32 kClipStudioBase         = IM_COL32(0x17, 0x1c, 0x25, 0xe4);
+constexpr ImU32 kClipStudioBaseDisabled = IM_COL32(0x16, 0x1a, 0x22, 0xc0);
+constexpr ImU32 kClipTopHighlight       = IM_COL32(255, 255, 255, 34);
+constexpr ImU32 kClipTopHighlightMuted  = IM_COL32(255, 255, 255, 18);
+constexpr ImU32 kClipRimRest            = IM_COL32(255, 255, 255, 41);
+constexpr ImU32 kClipRimDisabled        = IM_COL32(255, 255, 255, 26);
 
-void drawClipTopSpecular(ImDrawList* drawList, float x0, float x1, float top, float bottom, float rounding, bool active) {
+void drawClipTopSpecular(
+    ImDrawList* drawList,
+    float       x0,
+    float       x1,
+    float       top,
+    float       bottom,
+    float       rounding,
+    bool        active
+) {
     if (x1 - x0 <= rounding + 2.0f || bottom - top <= 4.0f) return;
     drawList->PushClipRect({x0 + 1.0f, top}, {x1 - 1.0f, top + 2.0f}, true);
     drawList->AddLine(
@@ -100,11 +108,10 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
 
     auto const* audioTrack = state::editing::ClipOps::findAudioTrack(*project, row.id);
     if (audioTrack) {
-        bool const trackEnabled = audioTrack->enabled;
-        bool const trackMuted   = audioTrack->muted;
-        bool const trackLocked  = audioTrack->locked;
-        bool const mouseInRow =
-            allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
+        bool const    trackEnabled = audioTrack->enabled;
+        bool const    trackMuted   = audioTrack->muted;
+        bool const    trackLocked  = audioTrack->locked;
+        bool const    mouseInRow = allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
         auto const    selectedAudioClip = ctx.selection.selectedAudioClip();
         float const   rounding          = 5.0f * uiScale;
         float const   midY              = (blockTop + blockBot) * 0.5f;
@@ -120,21 +127,18 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
         double                                                    hoveredEndSec   = 0.0;
 
         for (auto const& clip : audioTrack->clips) {
-            bool const draggingThis =
-                mDraggingAudioTrackId == audioTrack->id && mDraggingAudioClipId == clip.id;
+            bool const   draggingThis   = mDraggingAudioTrackId == audioTrack->id && mDraggingAudioClipId == clip.id;
             int const    drawnStartTick = draggingThis ? mDraggingAudioDraftTick : clip.startTick;
             auto const   asset          = audio::external::getOrRequestAudioAsset(clip.filePath);
             double const effectiveDur =
                 std::max(0.0, audio::external::effectiveAudioClipDurationSeconds(clip, asset.get()));
             double const startOutSec =
-                audioTimeMapping
-                    ? (audioTimeMapping->unscaledTicksAt(static_cast<long double>(drawnStartTick)) / 20.0)
-                    : (static_cast<double>(drawnStartTick) / 20.0);
+                audioTimeMapping ? (audioTimeMapping->unscaledTicksAt(static_cast<long double>(drawnStartTick)) / 20.0)
+                                 : (static_cast<double>(drawnStartTick) / 20.0);
             double const endOutSec = startOutSec + effectiveDur;
             double const endReplayTick =
-                audioTimeMapping
-                    ? audioTimeMapping->replayTickForUnscaled(static_cast<long double>(endOutSec * 20.0))
-                    : (static_cast<double>(drawnStartTick) + effectiveDur * 20.0);
+                audioTimeMapping ? audioTimeMapping->replayTickForUnscaled(static_cast<long double>(endOutSec * 20.0))
+                                 : (static_cast<double>(drawnStartTick) + effectiveDur * 20.0);
 
             float const rawX0 = scale.xAt(static_cast<float>(drawnStartTick));
             float const rawX1 = std::max(rawX0 + 24.0f * uiScale, scale.xAt(static_cast<float>(endReplayTick)));
@@ -145,10 +149,10 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
             bool const clipSelected = selectedAudioClip && selectedAudioClip->trackId == audioTrack->id
                                    && selectedAudioClip->clipId == clip.id;
             bool const clipHovered = mouseInRow && contains({x0, blockTop}, {x1, blockBot}, mouse);
-            bool const isFailed   = asset && asset->state == audio::external::AudioLoadState::Failed;
-            bool const isPending  = !asset || asset->state == audio::external::AudioLoadState::Pending;
-            bool const isReady    = asset && asset->state == audio::external::AudioLoadState::Ready;
-            bool const activeClip = trackEnabled && !trackMuted && !clip.muted;
+            bool const isFailed    = asset && asset->state == audio::external::AudioLoadState::Failed;
+            bool const isPending   = !asset || asset->state == audio::external::AudioLoadState::Pending;
+            bool const isReady     = asset && asset->state == audio::external::AudioLoadState::Ready;
+            bool const activeClip  = trackEnabled && !trackMuted && !clip.muted;
 
             ImU32 const baseTint = activeClip ? kAudioAccent : theme::kTrackDisabled;
             int const   fillAlpha =
@@ -159,12 +163,7 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
                 activeClip ? kClipStudioBase : kClipStudioBaseDisabled,
                 rounding
             );
-            drawList->AddRectFilled(
-                {x0, blockTop},
-                {x1, blockBot},
-                theme::withAlpha(baseTint, fillAlpha),
-                rounding
-            );
+            drawList->AddRectFilled({x0, blockTop}, {x1, blockBot}, theme::withAlpha(baseTint, fillAlpha), rounding);
 
             if (isReady && !asset->peakEnvelope.empty() && effectiveDur > 0.0) {
                 drawList->AddLine(
@@ -173,10 +172,9 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
                     IM_COL32(255, 255, 255, activeClip ? 38 : 22),
                     1.0f
                 );
-                float const waveX0 = std::max(x0 + 1.0f, layout.canvasLeft);
-                float const waveX1 = std::min(x1 - 1.0f, layout.fullMax.x);
-                float const trackVol =
-                    std::isfinite(audioTrack->volume) ? std::max(0.0f, audioTrack->volume) : 1.0f;
+                float const  waveX0   = std::max(x0 + 1.0f, layout.canvasLeft);
+                float const  waveX1   = std::min(x1 - 1.0f, layout.fullMax.x);
+                float const  trackVol = std::isfinite(audioTrack->volume) ? std::max(0.0f, audioTrack->volume) : 1.0f;
                 float const  clipVol  = std::isfinite(clip.volume) ? std::max(0.0f, clip.volume) : 1.0f;
                 float const  volScale = std::clamp(clipVol * trackVol, 0.25f, 1.5f);
                 double const trimStart =
@@ -228,8 +226,7 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
                 );
                 rightEdge -= eyeIconSize + 2.0f * uiScale;
             }
-            if ((clip.muted || trackMuted)
-                && rightEdge - (x0 + 6.0f * uiScale) >= eyeIconSize + 6.0f * uiScale) {
+            if ((clip.muted || trackMuted) && rightEdge - (x0 + 6.0f * uiScale) >= eyeIconSize + 6.0f * uiScale) {
                 drawCompactIconAtCentre(
                     drawList,
                     ICON_MUTE,
@@ -249,23 +246,16 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
                 displayName += " (" + "playback.refactorEditor.audio.statusLoading"_tr() + ")";
             } else if (std::isfinite(clip.volume) && std::abs(clip.volume - 1.0f) >= 0.01f) {
                 char volBuf[24]{};
-                std::snprintf(
-                    volBuf,
-                    sizeof(volBuf),
-                    " (%d%%)",
-                    static_cast<int>(std::lround(clip.volume * 100.0f))
-                );
+                std::snprintf(volBuf, sizeof(volBuf), " (%d%%)", static_cast<int>(std::lround(clip.volume * 100.0f)));
                 displayName += volBuf;
             }
             float const textX = x0 + 5.0f * uiScale;
             if (!displayName.empty() && rightEdge > textX + 4.0f * uiScale) {
-                std::string const elided =
-                    elideTextToWidth(font, cornerFontSize, displayName, rightEdge - textX);
+                std::string const elided = elideTextToWidth(font, cornerFontSize, displayName, rightEdge - textX);
                 if (!elided.empty()) {
                     float const  textY = std::floor(cornerCenterY - cornerFontSize * 0.5f + 0.5f);
                     ImVec4 const labelClip{textX, blockTop, rightEdge, blockBot};
-                    ImU32 const  labelCol =
-                        isFailed ? kAudioErrorText : (activeClip ? theme::kText : theme::kTextDim);
+                    ImU32 const  labelCol = isFailed ? kAudioErrorText : (activeClip ? theme::kText : theme::kTextDim);
                     drawList->AddText(
                         font,
                         cornerFontSize,
@@ -418,8 +408,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
 
     auto const& camera     = project->cameras[row.cameraIndex];
     ImU32 const trackColor = theme::trackColor(row.cameraIndex);
-    bool const  mouseInRow =
-        allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
+    bool const  mouseInRow = allowInput && contains({layout.canvasLeft, y}, {layout.fullMax.x, rowBottom}, mouse);
 
     auto const drawnTickForKey = [&](int keyTick, bool selected) {
         bool const dragging = mDraggingKeyframeCameraId == camera.id && mDraggingKeyframeStartTick == keyTick;
@@ -428,11 +417,11 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
         return keyTick;
     };
     auto const startBoxPending = [&](std::string const& cameraId, bool penAdd, int penTick) {
-        mBoxPending          = true;
-        mBoxSelecting        = false;
-        mBoxAdditive         = ImGui::GetIO().KeyCtrl;
-        mBoxStart            = mouse;
-        mBoxClickCameraId    = cameraId;
+        mBoxPending       = true;
+        mBoxSelecting     = false;
+        mBoxAdditive      = ImGui::GetIO().KeyCtrl;
+        mBoxStart         = mouse;
+        mBoxClickCameraId = cameraId;
         mBoxClickClipId.clear();
         mBoxClickKeyTick     = -1;
         mBoxClickTimeOfDay   = false;
@@ -458,8 +447,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             float const radius    = selected ? keyRadius + 1.0f : keyRadius;
             float const hitRadius = radius + keyHitExtra;
             float const distX     = std::abs(mouse.x - x);
-            if (distX <= hitRadius + 4.0f && std::abs(mouse.y - keyCenterY) <= hitRadius + 5.0f
-                && distX < bestDist) {
+            if (distX <= hitRadius + 4.0f && std::abs(mouse.y - keyCenterY) <= hitRadius + 5.0f && distX < bestDist) {
                 bestDist           = distX;
                 hoveredKeyTick     = keyTick;
                 hoveredKeyX        = x;
@@ -552,8 +540,8 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
         clipIntervals.reserve(camera.clips.size());
         for (auto const& clip : camera.clips) {
             bool const draggingThis = mClipDragMode != 0 && mClipDragId == clip.id;
-            int const  cIn  = std::clamp(draggingThis ? mClipDragInTick : clip.inTick, 0, state.totalTicks);
-            int const  cOut = std::clamp(draggingThis ? mClipDragOutTick : clip.outTick, cIn, state.totalTicks);
+            int const  cIn          = std::clamp(draggingThis ? mClipDragInTick : clip.inTick, 0, state.totalTicks);
+            int const  cOut         = std::clamp(draggingThis ? mClipDragOutTick : clip.outTick, cIn, state.totalTicks);
             if (cIn < cOut) clipIntervals.emplace_back(cIn, cOut);
         }
         std::ranges::sort(clipIntervals);
@@ -580,9 +568,9 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     bool                               hoveredClipLeftEdge  = false;
     bool                               hoveredClipRightEdge = false;
     {
-        float const   rounding = 5.0f * uiScale;
-        float const   eyeBox   = cornerH + 2.0f * uiScale;
-        ImFont* const font     = ImGui::GetFont();
+        float const   rounding       = 5.0f * uiScale;
+        float const   eyeBox         = cornerH + 2.0f * uiScale;
+        ImFont* const font           = ImGui::GetFont();
         auto const    clipDrawnRange = [&](state::editing::model::Clip const& c) {
             bool const cDragging = mClipDragMode != 0 && mClipDragId == c.id;
             return std::pair<int, int>{
@@ -615,17 +603,14 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             float const drawX1 =
                 (hasRightSeam && rawX1 <= layout.fullMax.x && (x1 - x0) > 6.0f * uiScale) ? (x1 - seamGap) : x1;
 
-            bool const clipSelected = selectedClip && selectedClip->clipId == clip.id;
-            bool const overClip =
-                mouseInRow && !overAnyKeyOnRow && contains({x0, blockTop}, {x1, blockBot}, mouse);
-            bool const exportOff = !clip.exportEnabled;
-            bool const showEye =
-                (x1 - x0) >= 44.0f * uiScale || (overClip && (x1 - x0) >= eyeBox + 6.0f * uiScale);
-            float const eyeX = x1 - eyeBox - 4.0f * uiScale;
-            bool const  overEye =
-                showEye && overClip && mTool == TimelineTool::Select && !penPreviewTick.has_value()
-                && !altBoxSelect
-                && contains({eyeX - 2.0f, blockTop}, {x1, blockTop + eyeBox + 3.0f * uiScale}, mouse);
+            bool const  clipSelected = selectedClip && selectedClip->clipId == clip.id;
+            bool const  overClip  = mouseInRow && !overAnyKeyOnRow && contains({x0, blockTop}, {x1, blockBot}, mouse);
+            bool const  exportOff = !clip.exportEnabled;
+            bool const  showEye   = (x1 - x0) >= 44.0f * uiScale || (overClip && (x1 - x0) >= eyeBox + 6.0f * uiScale);
+            float const eyeX      = x1 - eyeBox - 4.0f * uiScale;
+            bool const  overEye   = showEye && overClip && mTool == TimelineTool::Select && !penPreviewTick.has_value()
+                              && !altBoxSelect
+                              && contains({eyeX - 2.0f, blockTop}, {x1, blockTop + eyeBox + 3.0f * uiScale}, mouse);
             float const edgeHitWidth = std::max(6.0f * uiScale, ctx.uiMetrics.clipEdgeHandlePx);
             float const handleReach  = std::min(edgeHitWidth, std::max(2.0f, (rawX1 - rawX0) * 0.25f));
             bool const  overLeftEdge = mTool == TimelineTool::Select && overClip && !overEye
@@ -652,12 +637,8 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 activeClip ? kClipStudioBase : kClipStudioBaseDisabled,
                 rounding
             );
-            drawList->AddRectFilled(
-                {drawX0, blockTop},
-                {drawX1, blockBot},
-                theme::withAlpha(swatch, fillAlpha),
-                rounding
-            );
+            drawList
+                ->AddRectFilled({drawX0, blockTop}, {drawX1, blockBot}, theme::withAlpha(swatch, fillAlpha), rounding);
             if (exportOff && drawX1 - drawX0 > 4.0f && blockBot - blockTop > 4.0f) {
                 drawDiagonalHatch(
                     drawList,
@@ -672,19 +653,12 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                                    : overClip     ? theme::kAccent
                                    : activeClip   ? kClipRimRest
                                                   : kClipRimDisabled;
-            drawList->AddRect(
-                {drawX0, blockTop},
-                {drawX1, blockBot},
-                clipRimCol,
-                rounding,
-                0,
-                clipSelected ? 1.5f : 1.0f
-            );
+            drawList
+                ->AddRect({drawX0, blockTop}, {drawX1, blockBot}, clipRimCol, rounding, 0, clipSelected ? 1.5f : 1.0f);
 
             bool const touchSelected = ctx.uiMetrics.isTouch() && clipSelected;
-            bool const showTrimGrips = (overClip || clipSelected || draggingThis)
-                                    && mTool == TimelineTool::Select && rawX1 - rawX0 >= 12.0f * uiScale
-                                    && !camera.locked && !clip.locked;
+            bool const showTrimGrips = (overClip || clipSelected || draggingThis) && mTool == TimelineTool::Select
+                                    && rawX1 - rawX0 >= 12.0f * uiScale && !camera.locked && !clip.locked;
             float const gripW =
                 touchSelected ? std::max(4.5f * uiScale, 4.0f * ctx.uiMetrics.dpiScale) : 2.75f * uiScale;
             float const gripInset = 2.5f * uiScale;
@@ -720,8 +694,8 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             }
 
             if (showEye) {
-                ImU32 const eyeCol = overEye ? theme::kIconHighlight
-                                             : (clip.exportEnabled ? theme::kIconActive : theme::kTextDim);
+                ImU32 const eyeCol =
+                    overEye ? theme::kIconHighlight : (clip.exportEnabled ? theme::kIconActive : theme::kTextDim);
                 drawCompactIconAtCentre(
                     drawList,
                     clip.exportEnabled ? ICON_EYE : ICON_HIDE,
@@ -748,18 +722,16 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
 
             float const borderInset      = clipSelected ? 1.5f : 0.75f;
             bool const  shiftForLeftGrip = showTrimGrips && rawX0 >= layout.canvasLeft - 1.0f;
-            float const leftGripOffset =
-                touchSelected ? (gripInset + gripW + 2.0f * uiScale) : (6.5f * uiScale);
-            float const contentLeft = shiftForLeftGrip ? (x0 + leftGripOffset) : (x0 + borderInset);
+            float const leftGripOffset   = touchSelected ? (gripInset + gripW + 2.0f * uiScale) : (6.5f * uiScale);
+            float const contentLeft      = shiftForLeftGrip ? (x0 + leftGripOffset) : (x0 + borderInset);
 
             if (exportOff && (x1 - x0) >= 84.0f * uiScale) {
                 std::string const skippedLabel = "playback.refactorEditor.timeline.clipExportSkipped"_tr();
                 float const       tagFontSize  = std::max(9.5f, std::round(cornerFontSize * 0.90f));
-                ImVec2 const      tagTextSize =
-                    font->CalcTextSizeA(tagFontSize, FLT_MAX, 0.0f, skippedLabel.c_str());
-                float const tagPadX = 4.0f * uiScale;
-                float const tagW    = tagTextSize.x + tagPadX * 2.0f;
-                float const tagH    = cornerFontSize + 1.0f * uiScale;
+                ImVec2 const      tagTextSize  = font->CalcTextSizeA(tagFontSize, FLT_MAX, 0.0f, skippedLabel.c_str());
+                float const       tagPadX      = 4.0f * uiScale;
+                float const       tagW         = tagTextSize.x + tagPadX * 2.0f;
+                float const       tagH         = cornerFontSize + 1.0f * uiScale;
                 if (rightEdge - contentLeft >= tagW + 6.0f * uiScale) {
                     float const tagX0  = rightEdge - tagW;
                     float const tagTop = cornerCenterY - tagH * 0.5f;
@@ -797,7 +769,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             if (mBoxSelecting && !camera.locked && blockBot >= boxMin.y && blockTop <= boxMax.y) {
                 if (cut.isSeam()) {
                     float const seamX = scale.xAt(static_cast<float>(cut.startTick));
-                    inBox = seamX + 4.0f * uiScale >= boxMin.x && seamX - 4.0f * uiScale <= boxMax.x;
+                    inBox             = seamX + 4.0f * uiScale >= boxMin.x && seamX - 4.0f * uiScale <= boxMax.x;
                 } else if (cut.isGap()) {
                     float const gx0 = scale.xAt(static_cast<float>(cut.startTick));
                     float const gx1 = scale.xAt(static_cast<float>(cut.endTick));
@@ -805,8 +777,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 }
             }
             if (inBox) cutBoxHits.push_back(cut);
-            bool const selected =
-                inBox || ctx.selection.isClipCutSelected(camera.id, cut.startTick, cut.endTick);
+            bool const selected = inBox || ctx.selection.isClipCutSelected(camera.id, cut.startTick, cut.endTick);
             if (cut.isSeam()) {
                 float const seamX       = scale.xAt(static_cast<float>(cut.startTick));
                 bool const  seamHovered = !selected && !camera.locked && mouseInRow && !overAnyKeyOnRow
@@ -836,17 +807,15 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                     float const     stroke     = (selected ? 1.75f : 1.35f) * uiScale;
                     float const     halfStroke = stroke * 0.5f;
                     float const     arcR       = std::max(1.0f, r - halfStroke);
-                    ImU32 const     strokeCol =
-                        selected ? theme::kSelected : theme::withAlpha(theme::kSelected, 0x88);
-                    float const leftEdgeX  = seamX - (leftW > 6.0f * uiScale ? seamGap : 0.0f);
-                    float const rightEdgeX = seamX + (rightW > 6.0f * uiScale ? seamGap : 0.0f);
-                    float const cyTop      = blockTop + r;
-                    float const cyBot      = blockBot - r;
+                    ImU32 const     strokeCol  = selected ? theme::kSelected : theme::withAlpha(theme::kSelected, 0x88);
+                    float const     leftEdgeX  = seamX - (leftW > 6.0f * uiScale ? seamGap : 0.0f);
+                    float const     rightEdgeX = seamX + (rightW > 6.0f * uiScale ? seamGap : 0.0f);
+                    float const     cyTop      = blockTop + r;
+                    float const     cyBot      = blockBot - r;
 
                     if (rightEdgeX + r + 3.0f * uiScale >= layout.canvasLeft
                         && leftEdgeX - r - 3.0f * uiScale <= layout.fullMax.x) {
-                        drawList
-                            ->PushClipRect({layout.canvasLeft, blockTop}, {layout.fullMax.x, blockBot}, true);
+                        drawList->PushClipRect({layout.canvasLeft, blockTop}, {layout.fullMax.x, blockBot}, true);
                         if (leftW >= 2.0f * uiScale) {
                             float const cxL = leftEdgeX - r;
                             drawList->PathClear();
@@ -875,8 +844,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                         theme::withAlpha(theme::kSelected, 0x38),
                         gapRounding
                     );
-                    drawList
-                        ->AddRect({gx0, blockTop}, {gx1, blockBot}, theme::kSelected, gapRounding, 0, 1.75f);
+                    drawList->AddRect({gx0, blockTop}, {gx1, blockBot}, theme::kSelected, gapRounding, 0, 1.75f);
                 }
             }
         }
@@ -959,10 +927,9 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 belowColor    = theme::kKeyframeThirdPerson;
                 labelPriority = 2;
             } else if (key.lookAtEnabled) {
-                bool const samePrevAim = it != camera.keysByTick.begin()
-                                      && std::prev(it)->second.mode == Mode::Interpolated
-                                      && std::prev(it)->second.lookAtEnabled
-                                      && std::prev(it)->second.lookAtTarget == key.lookAtTarget;
+                bool const samePrevAim =
+                    it != camera.keysByTick.begin() && std::prev(it)->second.mode == Mode::Interpolated
+                    && std::prev(it)->second.lookAtEnabled && std::prev(it)->second.lookAtTarget == key.lookAtTarget;
                 if (!samePrevAim) {
                     belowText     = "Aim";
                     belowColor    = theme::kKeyframe;
@@ -1000,9 +967,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 float const lx1 = lx0 + sz.x;
                 if (fitsClip && lx0 >= layout.canvasLeft + 2.0f && lx1 <= layout.fullMax.x - 2.0f
                     && std::abs((lx0 + lx1) * 0.5f - x) <= sz.x + 6.0f * uiScale) {
-                    belowLabels.push_back(
-                        {keyTick, lx0, lx1, belowText, belowColor, labelPriority, lit, inActiveClip}
-                    );
+                    belowLabels.push_back({keyTick, lx0, lx1, belowText, belowColor, labelPriority, lit, inActiveClip});
                 }
             }
         }
@@ -1010,11 +975,9 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
         std::ranges::sort(belowLabels, [](BelowKeyLabel const& a, BelowKeyLabel const& b) {
             return a.priority != b.priority ? a.priority > b.priority : a.tick < b.tick;
         });
-        float const minGap     = 4.0f * uiScale;
-        float const belowTextY = std::min(
-            blockBot - belowFontSize - 1.75f * uiScale,
-            std::floor(keyCenterY + keyRadius + 0.5f * uiScale)
-        );
+        float const minGap = 4.0f * uiScale;
+        float const belowTextY =
+            std::min(blockBot - belowFontSize - 1.75f * uiScale, std::floor(keyCenterY + keyRadius + 0.5f * uiScale));
         std::vector<std::pair<float, float>> placed;
         placed.reserve(belowLabels.size());
         for (auto const& lbl : belowLabels) {
@@ -1029,12 +992,10 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             placed.emplace_back(lbl.x0, lbl.x1);
             ImU32 const shadowCol = IM_COL32(0x10, 0x12, 0x18, (lbl.inActiveClip || lbl.lit) ? 0xd8 : 0x60);
             ImU32 const textCol =
-                lbl.lit
-                    ? theme::kKeyframeSelected
-                    : (!camera.enabled ? theme::kTextDim
-                                       : (lbl.inActiveClip ? lbl.color : theme::withAlpha(lbl.color, 0x68)));
-            drawList
-                ->AddText(belowFont, belowFontSize, {lbl.x0 + 0.75f, belowTextY + 0.75f}, shadowCol, lbl.text);
+                lbl.lit ? theme::kKeyframeSelected
+                        : (!camera.enabled ? theme::kTextDim
+                                           : (lbl.inActiveClip ? lbl.color : theme::withAlpha(lbl.color, 0x68)));
+            drawList->AddText(belowFont, belowFontSize, {lbl.x0 + 0.75f, belowTextY + 0.75f}, shadowCol, lbl.text);
             drawList->AddText(belowFont, belowFontSize, {lbl.x0, belowTextY}, textCol, lbl.text);
         }
     }
@@ -1044,8 +1005,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
         && !hoveredClipPtr->locked && hoveredClipPtr->outTick - hoveredClipPtr->inTick >= 2) {
         int cutTick = scale.tickAt(mouse.x);
         if (shiftSnap) {
-            cutTick =
-                snapToEditPoints(ctx, cutTick, scale.pixelsPerTick, true, true, {}, {}, hoveredClipPtr->id);
+            cutTick = snapToEditPoints(ctx, cutTick, scale.pixelsPerTick, true, true, {}, {}, hoveredClipPtr->id);
         } else if (mSnapEnabled) {
             cutTick = snapTick(cutTick, state.totalTicks);
         }
@@ -1145,11 +1105,9 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 auto const [minIn, maxOut] = clipBoundsOnCamera(camera, *hoveredClipPtr, state.totalTicks);
                 canSlideClip               = hoveredClipPtr->inTick > minIn || hoveredClipPtr->outTick < maxOut;
             }
-            if (clipEditable && mClipDragMode == 0
-                && (hoveredClipLeftEdge || hoveredClipRightEdge || canSlideClip)) {
+            if (clipEditable && mClipDragMode == 0 && (hoveredClipLeftEdge || hoveredClipRightEdge || canSlideClip)) {
                 ImGui::SetMouseCursor(
-                    (hoveredClipLeftEdge || hoveredClipRightEdge) ? ImGuiMouseCursor_ResizeEW
-                                                                  : theme::kCursorGrab
+                    (hoveredClipLeftEdge || hoveredClipRightEdge) ? ImGuiMouseCursor_ResizeEW : theme::kCursorGrab
                 );
             }
             if (!clickConsumed && !hoveredClipLeftEdge && !hoveredClipRightEdge
@@ -1162,8 +1120,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 ctx.selection.select(state::editing::model::SelectedClip{hoveredClipPtr->id});
                 ctx.commands.showSelectionInspector();
                 mClipMenuClipId = hoveredClipPtr->id;
-                mClipMenuTick =
-                    std::clamp(scale.tickAt(mouse.x), hoveredClipPtr->inTick, hoveredClipPtr->outTick);
+                mClipMenuTick   = std::clamp(scale.tickAt(mouse.x), hoveredClipPtr->inTick, hoveredClipPtr->outTick);
                 mClipRenameId.clear();
                 mFocusClipRename = true;
                 // At the cursor: an anchored menu is at least as wide as its anchor, and a clip can span the whole
@@ -1194,10 +1151,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                         mBoxClickClipId = hoveredClipPtr->id;
                     }
                 } else {
-                    submitSeek(
-                        ctx,
-                        std::clamp(scale.tickAt(mouse.x), hoveredClipPtr->inTick, hoveredClipPtr->outTick)
-                    );
+                    submitSeek(ctx, std::clamp(scale.tickAt(mouse.x), hoveredClipPtr->inTick, hoveredClipPtr->outTick));
                 }
             }
         }

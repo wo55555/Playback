@@ -30,15 +30,17 @@ void GestureRecognizer::onTouchDown(int32_t id, float x, float y, uint64_t nowMs
         it->maxDistSqPx = 0.0f;
         it->downMs      = nowMs;
     } else {
-        mTouches.push_back(TrackedTouch{
-            .id          = id,
-            .x           = x,
-            .y           = y,
-            .startX      = x,
-            .startY      = y,
-            .maxDistSqPx = 0.0f,
-            .downMs      = nowMs,
-        });
+        mTouches.push_back(
+            TrackedTouch{
+                .id          = id,
+                .x           = x,
+                .y           = y,
+                .startX      = x,
+                .startY      = y,
+                .maxDistSqPx = 0.0f,
+                .downMs      = nowMs,
+            }
+        );
     }
 
     if (mTouches.size() == 1 && !mSuppressSinglePointer) {
@@ -133,15 +135,15 @@ GestureOutput GestureRecognizer::endFrame(uint64_t nowMs, float dpiScale) noexce
     }
 
     if (mTouches.size() >= 2) {
-        TrackedTouch const& p0   = mTouches[0];
-        TrackedTouch const& p1   = mTouches[1];
-        out.pinchActive          = true;
-        out.pinchScaleDelta      = mFramePinchScaleDelta;
-        out.pinchCenterX         = 0.5f * (p0.x + p1.x);
-        out.pinchCenterY         = 0.5f * (p0.y + p1.y);
-        out.twoFingerPanActive   = true;
-        out.panDeltaX            = mFramePanDeltaX;
-        out.panDeltaY            = mFramePanDeltaY;
+        TrackedTouch const& p0    = mTouches[0];
+        TrackedTouch const& p1    = mTouches[1];
+        out.pinchActive           = true;
+        out.pinchScaleDelta       = mFramePinchScaleDelta;
+        out.pinchCenterX          = 0.5f * (p0.x + p1.x);
+        out.pinchCenterY          = 0.5f * (p0.y + p1.y);
+        out.twoFingerPanActive    = true;
+        out.panDeltaX             = mFramePanDeltaX;
+        out.panDeltaY             = mFramePanDeltaY;
         out.suppressSinglePointer = true;
     } else if (mSuppressSinglePointer || mHadMultiTouchThisFrame) {
         out.suppressSinglePointer = true;

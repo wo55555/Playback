@@ -16,13 +16,13 @@
 #include "playback/io/ReplayLibrary.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
-#include "playback/platform/common/LibzipArchive.h"
-#include "playback/platform/common/StbImageCodec.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
 #include "playback/platform/android/runtime/AndroidReplayStore.h"
+#include "playback/platform/common/LibzipArchive.h"
+#include "playback/platform/common/StbImageCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
@@ -125,9 +125,7 @@ std::atomic<bool>              gHudHiddenForExport{false};
 std::atomic<bool>              gHudContextActive{false};
 std::atomic<ReplayWeatherMode> gWeatherOverride{ReplayWeatherMode::Recorded};
 
-[[nodiscard]] constexpr size_t hudElementIndex(HudElement element) noexcept {
-    return static_cast<size_t>(element);
-}
+[[nodiscard]] constexpr size_t hudElementIndex(HudElement element) noexcept { return static_cast<size_t>(element); }
 
 } // namespace
 
@@ -211,7 +209,7 @@ namespace playback::screen {
 
 namespace {
 
-std::atomic<RecordDialog> gActiveRecordDialog{RecordDialog::None};
+std::atomic<RecordDialog>                              gActiveRecordDialog{RecordDialog::None};
 std::atomic<configuration::RecordingIndicatorPosition> gIndicatorPos{
     configuration::RecordingIndicatorPosition::TopRight
 };
@@ -360,16 +358,16 @@ void setHudContextActiveFromState(state::EditorState const& state) noexcept {
 }
 
 void drawFloatingGlassPill(
-    int                                 surfaceW,
-    int                                 surfaceH,
-    float                               dpiScale,
-    bool                                recording,
-    int                                 recordedTicks,
-    bool                                inWorld,
-    core::ui::FloatingPillState&        pill,
-    core::recording::RecordingEngine&   recordingEngine,
-    core::replay::PacketReplaySession&  replaySession,
-    state::EditorController&            controller
+    int                                surfaceW,
+    int                                surfaceH,
+    float                              dpiScale,
+    bool                               recording,
+    int                                recordedTicks,
+    bool                               inWorld,
+    core::ui::FloatingPillState&       pill,
+    core::recording::RecordingEngine&  recordingEngine,
+    core::replay::PacketReplaySession& replaySession,
+    state::EditorController&           controller
 ) {
     core::ui::FloatingPillInput const input{
         .surfaceW      = surfaceW,
@@ -386,9 +384,8 @@ void drawFloatingGlassPill(
         return;
     }
 
-    std::string const recText = recording
-                                  ? core::ui::formatFloatingPillDuration(recordedTicks)
-                                  : localizedHudLabel("android.hud.rec", "REC");
+    std::string const recText =
+        recording ? core::ui::formatFloatingPillDuration(recordedTicks) : localizedHudLabel("android.hud.rec", "REC");
 
     // Context-aware default placement when not manually dragged:
     // - On menus: top-center (symmetric above the title logo, clear of top-right Social button).
@@ -402,10 +399,9 @@ void drawFloatingGlassPill(
     auto const& themeColors = playback::ui::ctx().theme.colors;
     float const pulse =
         (inWorld && recording) ? (0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f)) : 0.0f;
-    ImVec4 const winBgCol =
-        (inWorld && recording)
-            ? ImGui::ColorConvertU32ToFloat4(IM_COL32(62, 18, 26, static_cast<int>(205 + 22 * pulse)))
-            : playback::ui::toImVec4(themeColors.glassSurfaceElevated);
+    ImVec4 const winBgCol = (inWorld && recording)
+                              ? ImGui::ColorConvertU32ToFloat4(IM_COL32(62, 18, 26, static_cast<int>(205 + 22 * pulse)))
+                              : playback::ui::toImVec4(themeColors.glassSurfaceElevated);
     ImVec4 const borderCol =
         (inWorld && recording)
             ? ImGui::ColorConvertU32ToFloat4(IM_COL32(248, 92, 100, static_cast<int>(165 + 75 * pulse)))
@@ -428,29 +424,28 @@ void drawFloatingGlassPill(
             static bool   sChipDragging = false;
             static ImVec2 sChipDragOrigin{};
 
-            bool const chipClicked = (inWorld && recording)
-                                       ? playback::ui::button(
-                                             "##expand_pill",
-                                             playback::ui::ButtonProps{
-                                                 .label            = recText,
-                                                 .icon             = ICON_VIDEO,
-                                                 .variant          = playback::ui::ButtonVariant::Danger,
-                                                 .size             = core::ui::ButtonSize::Sm,
-                                                 .shape            = core::ui::ShapeRole::Pill,
-                                                 .selected         = true,
-                                                 .explicitHeightPx = layout.visualButtonHeightPx,
-                                             }
-                                         )
-                                       : playback::ui::iconButton(
-                                             "##expand_pill",
-                                             inWorld ? ICON_PLAY : ICON_FOLDER_OPEN,
-                                             playback::ui::ButtonProps{
-                                                 .variant          = playback::ui::ButtonVariant::Glass,
-                                                 .size             = core::ui::ButtonSize::Sm,
-                                                 .shape            = core::ui::ShapeRole::Circle,
-                                                 .explicitHeightPx = layout.visualButtonHeightPx,
-                                             }
-                                         );
+            bool const chipClicked = (inWorld && recording) ? playback::ui::button(
+                                                                  "##expand_pill",
+                                                                  playback::ui::ButtonProps{
+                                                                      .label    = recText,
+                                                                      .icon     = ICON_VIDEO,
+                                                                      .variant  = playback::ui::ButtonVariant::Danger,
+                                                                      .size     = core::ui::ButtonSize::Sm,
+                                                                      .shape    = core::ui::ShapeRole::Pill,
+                                                                      .selected = true,
+                                                                      .explicitHeightPx = layout.visualButtonHeightPx,
+                                                                  }
+                                                              )
+                                                            : playback::ui::iconButton(
+                                                                  "##expand_pill",
+                                                                  inWorld ? ICON_PLAY : ICON_FOLDER_OPEN,
+                                                                  playback::ui::ButtonProps{
+                                                                      .variant = playback::ui::ButtonVariant::Glass,
+                                                                      .size    = core::ui::ButtonSize::Sm,
+                                                                      .shape   = core::ui::ShapeRole::Circle,
+                                                                      .explicitHeightPx = layout.visualButtonHeightPx,
+                                                                  }
+                                                              );
             if (ImGui::IsItemActivated()) {
                 sChipDragging   = false;
                 sChipDragOrigin = ImGui::GetWindowPos();
@@ -571,13 +566,7 @@ void drawFloatingGlassPill(
         bool const userDragging = !layout.shouldAutoAnchor && ImGui::IsMouseDown(ImGuiMouseButton_Left);
         core::ui::registerFloatingPillPosition(pill, clamped.x, clamped.y, userDragging, layout.dragSlopPx);
 
-        AndroidInputBridge::instance().setHudPillRect(
-            clamped.x,
-            clamped.y,
-            clamped.right(),
-            clamped.bottom(),
-            true
-        );
+        AndroidInputBridge::instance().setHudPillRect(clamped.x, clamped.y, clamped.right(), clamped.bottom(), true);
     } else {
         AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
     }
@@ -587,12 +576,7 @@ void drawFloatingGlassPill(
     ImGui::PopStyleVar(4);
 }
 
-void drawReplayWorldTransitionToast(
-    int                surfaceW,
-    int                surfaceH,
-    float              dpiScale,
-    std::string const& banner
-) {
+void drawReplayWorldTransitionToast(int surfaceW, int surfaceH, float dpiScale, std::string const& banner) {
     if (banner.empty() || surfaceW <= 0 || surfaceH <= 0) {
         return;
     }
@@ -613,11 +597,10 @@ void drawReplayWorldTransitionToast(
     ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(96, 165, 250, 140));
     ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(240, 244, 250, 255));
 
-    constexpr ImGuiWindowFlags kToastFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
-                                           | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
-                                           | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse
-                                           | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
-                                           | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs;
+    constexpr ImGuiWindowFlags kToastFlags =
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
+        | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings
+        | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs;
 
     if (ImGui::Begin("##playback_replay_world_toast", nullptr, kToastFlags)) {
         ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(96, 165, 250, 255));
@@ -707,12 +690,8 @@ public:
             std::vector<uint8_t> rgba;
             int                  w = 0;
             int                  h = 0;
-            bool                 gotFrame = AndroidEglOverlay::instance().consumeCapturedReplayThumbnailRgba(
-                rgba,
-                w,
-                h,
-                onRenderThread ? 0 : 400
-            );
+            bool                 gotFrame =
+                AndroidEglOverlay::instance().consumeCapturedReplayThumbnailRgba(rgba, w, h, onRenderThread ? 0 : 400);
             if (!gotFrame && !onRenderThread) {
                 gotFrame = AndroidEglOverlay::instance().captureNextFrameRgba(rgba, w, h, 600, true);
             }
@@ -779,10 +758,9 @@ public:
         };
         uiCallbacks.querySnapshot = [this]() -> NativeUiSnapshot {
             NativeUiSnapshot snap{};
-            bool const       exportingNow = mExportingActive.load(std::memory_order_acquire);
-            bool const       replayOrExportActive = !mReplaySession || !mRecordingEngine
-                                                   || mReplaySession->isActive()
-                                                   || mReplaySession->isReplayWorldTransitioning() || exportingNow;
+            bool const       exportingNow         = mExportingActive.load(std::memory_order_acquire);
+            bool const       replayOrExportActive = !mReplaySession || !mRecordingEngine || mReplaySession->isActive()
+                                           || mReplaySession->isReplayWorldTransitioning() || exportingNow;
             snap.recordState = core::ui::computeRecordUiState(
                 replayOrExportActive,
                 mRecordingEngine ? mRecordingEngine->isRecording() : false,
@@ -802,10 +780,10 @@ public:
                 break;
             }
 
-            snap.recordedTicks = mRecordingEngine ? mRecordingEngine->recordedTicks() : 0;
-            snap.statusText    = (snap.recordState == NativeRecordUiState::Paused)
-                                   ? localizedHudLabel("playback.recordControls.paused", "Paused")
-                                   : localizedHudLabel("playback.recordControls.recording", "Recording");
+            snap.recordedTicks    = mRecordingEngine ? mRecordingEngine->recordedTicks() : 0;
+            snap.statusText       = (snap.recordState == NativeRecordUiState::Paused)
+                                      ? localizedHudLabel("playback.recordControls.paused", "Paused")
+                                      : localizedHudLabel("playback.recordControls.recording", "Recording");
             snap.timeText         = core::ui::formatRecordedDuration(snap.recordedTicks);
             snap.wholeHudHidden   = exportingNow || visuals::isWholeHudHiddenNow();
             snap.chatHidden       = visuals::isHudElementHiddenNow(visuals::HudElement::Chat);
@@ -888,7 +866,8 @@ public:
         AndroidGameRuntime::instance().shutdown();
         AndroidGameRuntime::instance().waitForActiveDetours(1000);
 
-        // Destroy controller before replay session and runtime port so CameraTimelineRegistry never holds a dangling session ref.
+        // Destroy controller before replay session and runtime port so CameraTimelineRegistry never holds a dangling
+        // session ref.
         mEditorController.reset();
         if (mEditorContext) {
             mEditorContext->reset();
@@ -919,13 +898,10 @@ public:
 
 private:
     void onRenderFrame(int surfaceW, int surfaceH, float dpiScale) {
-        mRenderThreadIdHash.store(
-            std::hash<std::thread::id>{}(std::this_thread::get_id()),
-            std::memory_order_release
-        );
+        mRenderThreadIdHash.store(std::hash<std::thread::id>{}(std::this_thread::get_id()), std::memory_order_release);
 
-        auto const  now = std::chrono::steady_clock::now();
-        float const dt  = std::clamp(std::chrono::duration<float>(now - mLastRenderFrame).count(), 0.0f, 0.25f);
+        auto const  now  = std::chrono::steady_clock::now();
+        float const dt   = std::clamp(std::chrono::duration<float>(now - mLastRenderFrame).count(), 0.0f, 0.25f);
         mLastRenderFrame = now;
 
         if (!mRuntimePort || !mRecordingEngine || !mReplaySession || !mEditorController || !mEditorContext) {
@@ -933,8 +909,7 @@ private:
         }
 
         mReplaySession->tickFrame(dt);
-        bool const replaySuppressesCapture =
-            mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning();
+        bool const replaySuppressesCapture = mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning();
         mRecordingEngine->syncPassiveCapture(
             mRuntimePort->isInWorld() || mRuntimePort->isInServer(),
             replaySuppressesCapture
@@ -943,16 +918,13 @@ private:
         bool const recordingNow = mRecordingEngine->isRecording();
         if (!recordingNow) {
             mThumbnailRequestedForRecording = false;
-        } else if (
-            !mThumbnailRequestedForRecording && !mRecordingEngine->isPaused()
-            && mRecordingEngine->recordedTicks() >= 10
-        ) {
+        } else if (!mThumbnailRequestedForRecording && !mRecordingEngine->isPaused()
+                   && mRecordingEngine->recordedTicks() >= 10) {
             AndroidEglOverlay::instance().requestReplayThumbnailCapture();
             mThumbnailRequestedForRecording = true;
         }
 
-        bool const hudVisible =
-            !mReplaySession->isReplayWorldTransitioning() && mReplaySession->isReplayWorldReady();
+        bool const hudVisible = !mReplaySession->isReplayWorldTransitioning() && mReplaySession->isReplayWorldReady();
         mEditorController->tick(hudVisible);
 
         auto const state = mEditorContext->snapshot();
@@ -961,7 +933,7 @@ private:
         bool const transitioning = mReplaySession->isReplayWorldTransitioning();
         bool const exportingNow  = exporting::isExportActive(state.exportStatus.state);
         mExportingActive.store(exportingNow, std::memory_order_release);
-        bool const cameraNow     = (!transitioning && state.editorVisible) || exportingNow;
+        bool const cameraNow = (!transitioning && state.editorVisible) || exportingNow;
         if (!cameraNow && mHadCameraActive.exchange(false, std::memory_order_acq_rel)) {
             AndroidGameRuntime::instance().clearCameraOverride();
         } else if (cameraNow) {
@@ -1000,13 +972,8 @@ private:
                 AndroidInputBridge::instance().setOverlayConsumeAll(false);
                 auto const fsBar = editorUi.viewportOverlayRect();
                 if (fsBar.GetWidth() > 0.0f && fsBar.GetHeight() > 0.0f) {
-                    AndroidInputBridge::instance().setHudPillRect(
-                        fsBar.min.x,
-                        fsBar.min.y,
-                        fsBar.max.x,
-                        fsBar.max.y,
-                        true
-                    );
+                    AndroidInputBridge::instance()
+                        .setHudPillRect(fsBar.min.x, fsBar.min.y, fsBar.max.x, fsBar.max.y, true);
                 } else {
                     AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
                 }
@@ -1017,20 +984,16 @@ private:
                 editorUi.draw(state, submit);
                 auto const videoRect = editorUi.viewportVideoRect();
                 if (videoRect.GetWidth() > 0.0f && videoRect.GetHeight() > 0.0f) {
-                    AndroidInputBridge::instance().setViewportLookRect(
-                        videoRect.min.x,
-                        videoRect.min.y,
-                        videoRect.max.x,
-                        videoRect.max.y
-                    );
+                    AndroidInputBridge::instance()
+                        .setViewportLookRect(videoRect.min.x, videoRect.min.y, videoRect.max.x, videoRect.max.y);
                 } else {
                     AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
                 }
             }
         } else {
             AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
-            bool const nativeUiActive =
-                mNativeUiPackPresent.load(std::memory_order_acquire) && AndroidGameRuntime::instance().isNativeUiHooked();
+            bool const nativeUiActive = mNativeUiPackPresent.load(std::memory_order_acquire)
+                                     && AndroidGameRuntime::instance().isNativeUiHooked();
             if (!nativeUiActive && !recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)) {
                 drawFloatingGlassPill(
                     surfaceW,
@@ -1062,14 +1025,14 @@ private:
     std::unique_ptr<core::replay::PacketReplaySession> mReplaySession;
     std::unique_ptr<state::EditorController>           mEditorController;
     std::atomic<std::size_t>                           mRenderThreadIdHash{0};
-    std::atomic<bool>                            mEnabled{false};
-    std::atomic<bool>                            mStudioPillEnabled{true};
-    std::atomic<bool>                            mNativeUiPackPresent{false};
-    std::atomic<bool>                            mExportingActive{false};
-    core::ui::FloatingPillState                  mStudioPill{};
-    std::atomic<bool>                            mHadCameraActive{false};
-    bool                                         mThumbnailRequestedForRecording{false};
-    std::chrono::steady_clock::time_point        mLastRenderFrame{};
+    std::atomic<bool>                                  mEnabled{false};
+    std::atomic<bool>                                  mStudioPillEnabled{true};
+    std::atomic<bool>                                  mNativeUiPackPresent{false};
+    std::atomic<bool>                                  mExportingActive{false};
+    core::ui::FloatingPillState                        mStudioPill{};
+    std::atomic<bool>                                  mHadCameraActive{false};
+    bool                                               mThumbnailRequestedForRecording{false};
+    std::chrono::steady_clock::time_point              mLastRenderFrame{};
 };
 
 } // namespace playback::platform::android
