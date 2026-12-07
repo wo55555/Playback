@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report the active export camera mode, followed actor, HUD visibility, and running export state accurately through the compatibility API during video export.
 - Reloading a replay at the current tick after toggling server resource packs now automatically returns past the Play menu and reopens the replay at the saved tick instead of getting stuck on the Play menu.
 
 ## [0.4.3-mc26.10] - 2026-12-04
