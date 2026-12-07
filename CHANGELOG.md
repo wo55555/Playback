@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed local singleplayer recording forwarding integrated server chunk loads into client chunk tracking.
 - Fixed a crash when scrubbing the replay timeline or right-clicking the viewport with a custom third-person block-colliding camera active.
 - Campfire smoke, torch and candle flames, end rod sparkles, drips, portal particles, and other continuous block particles now keep appearing after seeking on the timeline instead of stopping for the rest of the session.
 - MP4 exports with audio now keep their index at the start of the file after the audio is added, so they start playing right away when streamed or opened before fully loading.

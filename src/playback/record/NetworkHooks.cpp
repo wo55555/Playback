@@ -400,6 +400,8 @@ LL_TYPE_INSTANCE_HOOK(
     auto const& pos = *levelChunk.mPosition;
     // `this` points at the LevelListener base here, so the chunk's own back-reference is the usable Dimension.
     Dimension const& dimension = levelChunk.mDimension;
+    // Integrated server dimensions share this hook in local worlds; only client chunks belong to recorder/replay state.
+    if (!dimension.mLevel.isClientSide()) return;
     try {
         Recorder::getInstance().recordCompletedChunk(pos, dimension);
     } catch (std::exception const& exception) {
