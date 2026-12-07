@@ -447,7 +447,8 @@ std::optional<CameraRenderState> CameraTimelineEvaluator::sampleCustomThirdPerso
     visuals::ReplaySampleTime const& time,
     bool                             clamp,
     bool                             allowBeforeFirst,
-    CameraKeyframe const*            activeKey
+    CameraKeyframe const*            activeKey,
+    std::string*                     outSubject
 ) const {
     if (!mEntityPoseSampler) return std::nullopt;
     auto const tracks = mCustomThirdPersonTracks.find(camera.id);
@@ -506,6 +507,7 @@ std::optional<CameraRenderState> CameraTimelineEvaluator::sampleCustomThirdPerso
         result.camera.z    = clipped.z;
     }
     applyRotationShake(result.camera, camera.shake.value_or(state::editing::model::CameraShake{}), mappedTick);
+    if (outSubject) *outSubject = subject;
     return result.camera;
 }
 
@@ -523,14 +525,20 @@ CameraTimelineEvaluator::sampleTrack(CameraEntity const& camera, visuals::Replay
         return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated};
     }
     if (key->mode == CameraKeyframeMode::ThirdPerson && key->thirdPersonCustom) {
-        auto state = sampleCustomThirdPerson(camera, time, true, false, key);
+        std::string resolvedSubject;
+        auto        state = sampleCustomThirdPerson(camera, time, true, false, key, &resolvedSubject);
         if (!state) return std::nullopt;
-        return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::ThirdPerson};
+        return CameraTimelineEvaluation{
+            *state,
+            camera.id,
+            CameraKeyframeMode::ThirdPerson,
+            std::move(resolvedSubject)
+        };
     }
     if (!mSubjectSampler) return std::nullopt;
     auto state = mSubjectSampler(time, key->subject, key->mode == CameraKeyframeMode::ThirdPerson);
     if (!state) return std::nullopt;
-    return CameraTimelineEvaluation{*state, camera.id, key->mode};
+    return CameraTimelineEvaluation{*state, camera.id, key->mode, key->subject};
 }
 
 CameraShot CameraTimelineEvaluator::shotAt(int64_t tick) const {
@@ -581,8 +589,14 @@ std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sample(visuals:
         if (auto state = sampleKeyframes(camera, time.value(), true, true, &time)) {
             return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated};
         }
-        if (auto state = sampleCustomThirdPerson(camera, time, true, true, nullptr)) {
-            return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::ThirdPerson};
+        std::string resolvedSubject;
+        if (auto state = sampleCustomThirdPerson(camera, time, true, true, nullptr, &resolvedSubject)) {
+            return CameraTimelineEvaluation{
+                *state,
+                camera.id,
+                CameraKeyframeMode::ThirdPerson,
+                std::move(resolvedSubject)
+            };
         }
     }
     for (auto const& camera : mProject.cameras) {
@@ -590,8 +604,14 @@ std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sample(visuals:
         if (auto state = sampleKeyframes(camera, time.value(), true, true, &time)) {
             return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::Interpolated};
         }
-        if (auto state = sampleCustomThirdPerson(camera, time, true, true, nullptr)) {
-            return CameraTimelineEvaluation{*state, camera.id, CameraKeyframeMode::ThirdPerson};
+        std::string resolvedSubject;
+        if (auto state = sampleCustomThirdPerson(camera, time, true, true, nullptr, &resolvedSubject)) {
+            return CameraTimelineEvaluation{
+                *state,
+                camera.id,
+                CameraKeyframeMode::ThirdPerson,
+                std::move(resolvedSubject)
+            };
         }
     }
     return std::nullopt;
@@ -623,15 +643,27 @@ CameraTimelineEvaluator::sampleCameraById(std::string_view cameraId, visuals::Re
     auto const [keyTick, key] = keyEntryAtOrBefore(*camera, time.floorTick());
     (void)keyTick;
     if (key && key->mode == CameraKeyframeMode::ThirdPerson && key->thirdPersonCustom) {
-        if (auto state = sampleCustomThirdPerson(*camera, time, true, true, key)) {
-            return CameraTimelineEvaluation{*state, camera->id, CameraKeyframeMode::ThirdPerson};
+        std::string resolvedSubject;
+        if (auto state = sampleCustomThirdPerson(*camera, time, true, true, key, &resolvedSubject)) {
+            return CameraTimelineEvaluation{
+                *state,
+                camera->id,
+                CameraKeyframeMode::ThirdPerson,
+                std::move(resolvedSubject)
+            };
         }
     }
     if (auto state = sampleKeyframes(*camera, time.value(), true, true, &time)) {
         return CameraTimelineEvaluation{*state, camera->id, CameraKeyframeMode::Interpolated};
     }
-    if (auto state = sampleCustomThirdPerson(*camera, time, true, true, nullptr)) {
-        return CameraTimelineEvaluation{*state, camera->id, CameraKeyframeMode::ThirdPerson};
+    std::string resolvedSubject;
+    if (auto state = sampleCustomThirdPerson(*camera, time, true, true, nullptr, &resolvedSubject)) {
+        return CameraTimelineEvaluation{
+            *state,
+            camera->id,
+            CameraKeyframeMode::ThirdPerson,
+            std::move(resolvedSubject)
+        };
     }
     return std::nullopt;
 }

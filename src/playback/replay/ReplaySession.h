@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataCodec.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/record/Recorder.h"
@@ -307,6 +308,13 @@ private:
     std::optional<keyframe::CameraRenderState>  mPendingObserverPark;
     std::optional<keyframe::CameraRenderState>  mFollowHeldPose;
     bool                                        mFollowExitParkPending{false};
+    mutable std::mutex                          mCompatShotMutex;
+    state::editing::model::CameraKeyframeMode   mExportShotMode{
+        state::editing::model::CameraKeyframeMode::Interpolated
+    };
+    std::optional<std::string>                  mExportShotSubject;
+    bool                                        mPreviewCustomThirdPerson{false};
+    std::string                                 mPreviewCustomThirdPersonSubject;
 
     struct ThirdPersonOrbitState {
         bool                        initialized{false};
@@ -746,7 +754,6 @@ private:
     void refreshReplayPlayerRoster();
     void restoreObserverSkin();
     void applyObserverSkin(::SerializedSkinRef const& skin);
-    void syncFollowedPlayerHud();
     void restoreFollowedPlayerHud();
     void rebindReplaySubject();
     void refreshReplaySubjectBinding();
@@ -760,8 +767,12 @@ private:
     // Game-thread snapshot of the actors the editor can pick, read by the UI under its own mutex.
     void refreshReplayEntityList();
     // Reads the followed actor's flags once per replay tick. snap drops the smoothed eye offset immediately.
-    void updateReplaySubjectPosture(bool snap);
-    void allowServerSubTicks(int count = 2) noexcept;
+    void                                                updateReplaySubjectPosture(bool snap);
+    void                                                allowServerSubTicks(int count = 2) noexcept;
+    [[nodiscard]] integration::CompatCameraResolveResult resolveEffectiveCompatCamera() const;
+    [[nodiscard]] int64_t                                resolveFollowedActorRuntimeId(
+        std::optional<std::string> const& subjectChoice
+    ) const noexcept;
 
 public:
     bool start(std::filesystem::path filePath);
@@ -983,7 +994,12 @@ public:
     [[nodiscard]] double  getCompatReplayTimeSeconds() const noexcept;
     [[nodiscard]] int64_t getRecordedPlayerRuntimeId() const noexcept;
     [[nodiscard]] int64_t getFollowedActorRuntimeId() const noexcept;
+    void                  setExportCompatCamera(
+        state::editing::model::CameraKeyframeMode mode,
+        std::optional<std::string>                subject
+    );
     void                  publishCompatSnapshot() const;
+    void                  syncFollowedPlayerHud();
 
     [[nodiscard]] std::vector<int> const& getDimensionTransitionTicks() const noexcept {
         return mDimensionTransitionTicks;
