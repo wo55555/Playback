@@ -273,6 +273,7 @@ struct ImGuiRenderer::Impl {
     std::optional<visuals::FrameTapSession> captureSession;
     uint32_t                                exportCaptureCapacity{};
     uint32_t                                exportCaptureDownsample{1};
+    std::optional<uint32_t>                 exportCaptureAlphaKey;
     uint32_t                                exportCaptureReopenCapacity{};
     EditorContext*                          editorContext{};
     // Set by renderInternal (render thread) so the D3D11/D3D12 draw paths below see it.
@@ -1108,7 +1109,7 @@ struct ImGuiRenderer::Impl {
         std::scoped_lock lock(captureMutex);
         if (exportCaptureReopenCapacity == 0 || captureSession) return;
         visuals::FrameTapSession session;
-        if (frameTap.open({exportCaptureReopenCapacity, exportCaptureDownsample, false}, session)
+        if (frameTap.open({exportCaptureReopenCapacity, exportCaptureDownsample, false, exportCaptureAlphaKey}, session)
             != visuals::FrameTapOpenResult::Opened) {
             return;
         }
@@ -1380,20 +1381,25 @@ bool ImGuiRenderer::saveReplayThumbnail(std::filesystem::path const& output) {
     return saved;
 }
 
-bool ImGuiRenderer::openExportCapture(uint32_t capacity, uint32_t downsample) {
+bool ImGuiRenderer::openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t> alphaKey) {
     if (capacity == 0 || downsample == 0) return false;
     std::scoped_lock lock(mImpl->captureMutex);
+    mImpl->exportCaptureReopenCapacity = 0;
+    mImpl->exportCaptureCapacity       = 0;
+    mImpl->exportCaptureDownsample     = 1;
+    mImpl->exportCaptureAlphaKey.reset();
     if (mImpl->captureSession) {
         mImpl->frameTap.cancel(*mImpl->captureSession);
         mImpl->frameTap.close(*mImpl->captureSession);
         mImpl->captureSession.reset();
     }
     visuals::FrameTapSession session;
-    if (mImpl->frameTap.open({capacity, downsample, false}, session) != visuals::FrameTapOpenResult::Opened)
+    if (mImpl->frameTap.open({capacity, downsample, false, alphaKey}, session) != visuals::FrameTapOpenResult::Opened)
         return false;
     mImpl->captureSession          = session;
     mImpl->exportCaptureCapacity   = capacity;
     mImpl->exportCaptureDownsample = downsample;
+    mImpl->exportCaptureAlphaKey   = alphaKey;
     return true;
 }
 
@@ -1402,6 +1408,7 @@ void ImGuiRenderer::closeExportCapture() {
     mImpl->exportCaptureReopenCapacity = 0;
     mImpl->exportCaptureCapacity       = 0;
     mImpl->exportCaptureDownsample     = 1;
+    mImpl->exportCaptureAlphaKey.reset();
     if (!mImpl->captureSession) return;
     mImpl->frameTap.cancel(*mImpl->captureSession);
     mImpl->frameTap.close(*mImpl->captureSession);

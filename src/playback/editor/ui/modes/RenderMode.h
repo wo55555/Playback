@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/editor/ui/PanelContext.h"
+#include "playback/exporting/ExportPauseClock.h"
 
 #include <chrono>
 #include <cstdint>
@@ -16,11 +17,12 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
 
-    Clock::time_point mStartedAt{Clock::now()};
-    Clock::time_point mFirstFrameAt{};
-    uint64_t          mFirstFrameCount{};
-    bool              mHasFirstFrame{false};
-    uint32_t          mLastBatchIndex{0};
+    exporting::ExportPauseClock mClock{Clock::now()};
+    // Unpaused time already spent when the first frame arrived.
+    Clock::duration mFirstFrameActive{};
+    uint64_t        mFirstFrameCount{};
+    bool            mHasFirstFrame{false};
+    uint32_t        mLastBatchIndex{0};
 };
 
 } // namespace playback::editor::ui

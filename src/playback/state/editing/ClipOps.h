@@ -101,6 +101,18 @@ selectedCamera(model::EditorStateExt const& state, model::SelectionModel const& 
 [[nodiscard]] std::string
 resolveKeyframeTargetCamera(model::EditorStateExt const& state, model::SelectionModel const& selection);
 
+enum class CameraKeyframeBlock { None, NoCamera, SelectedCameraLocked, KeyframeExists };
+
+struct CameraKeyframeTarget {
+    std::string         cameraId; // empty unless block is None
+    CameraKeyframeBlock block{CameraKeyframeBlock::NoCamera};
+};
+
+// Camera track a camera keyframe at `tick` goes on, whatever non-camera track is selected: the selected camera, else
+// the first enabled unlocked camera, else the first unlocked one. Blocked when that track already has a key at `tick`.
+[[nodiscard]] CameraKeyframeTarget
+resolveCameraKeyframeTarget(model::EditorStateExt const& state, model::SelectionModel const& selection, int tick);
+
 [[nodiscard]] ClipWithCamera resolveExportToggleClip(
     model::EditorStateExt const& state,
     model::SelectionModel const& selection,

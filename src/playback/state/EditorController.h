@@ -2,6 +2,7 @@
 
 #include "playback/exporting/ExportCoordinator.h"
 #include "playback/exporting/ReplayExportDriver.h"
+#include "playback/replay/EntityVisibilitySync.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/editing/commands/CommandStack.h"
 #include "playback/state/editing/models/SelectionModel.h"
@@ -28,6 +29,9 @@ public:
     void tickExportBeforeClientUpdate();
     void tickExportDuringGraphics();
     void tick(bool hudVisible);
+
+    // World name of the replay that is open, from the browser list; empty when unknown.
+    [[nodiscard]] std::string activeReplayWorldName() const;
 
 private:
     void               publishState(bool hudVisible);
@@ -65,6 +69,9 @@ private:
     std::unique_ptr<exporting::ReplayExportDriver> mExportDriver;
     std::string                                    mActiveReplayPath;
     std::optional<std::string>                     mPreviewCameraId;
+    // View-only: the preview shows the free camera even inside a clip, until a camera is chosen or playback starts.
+    bool                                           mPreviewFreeView{false};
+    replay::EntityVisibilitySync                   mEntityVisibility;
     int                                            mProjectTotalTicks{-1};
     bool                                           mExportTickedBeforeClientUpdate{};
     bool                                           mExportTickReentered{};
@@ -73,6 +80,7 @@ private:
     std::string                           mProjectError;
     EditorHistoryEvent                    mLastHistoryEvent;
     std::chrono::steady_clock::time_point mLastAutosave{};
+    std::chrono::system_clock::time_point mLastSavedAt{};
     bool                                  mEditorVisibleLogged{};
     bool                                  mEditorReadyLatched{};
     bool                                  mResumePlaybackAfterSeek{};
@@ -81,6 +89,7 @@ private:
     std::uint32_t               mExportBatchIndex{0};
     std::uint32_t               mExportBatchTotal{0};
     std::string                 mExportBatchLabel;
+    std::optional<int>          mPreExportTick;
 };
 
 } // namespace playback::state

@@ -282,6 +282,8 @@ void testProjectSerializerRoundTrip() {
     project.daytimeOverrideEnabled = true;
     project.daytimeOverrideTicks   = 12000;
     project.weatherOverride        = WeatherOverride::Overcast;
+    project.skyMode                = SkyMode::Solid;
+    project.skyColor               = 0xFF00FF;
     ClipOps::syncActiveSceneFromWorking(project);
 
     Scene scene2;
@@ -311,6 +313,9 @@ void testProjectSerializerRoundTrip() {
     CHECK(loaded.daytimeOverrideEnabled);
     CHECK(loaded.daytimeOverrideTicks == 12000);
     CHECK(loaded.weatherOverride == WeatherOverride::Overcast);
+    CHECK(loaded.skyMode == SkyMode::Solid);
+    CHECK(loaded.skyColor == 0xFF00FF);
+    CHECK(loaded.scenes[1].skyMode == SkyMode::Vanilla);
 
     CHECK(loaded.scenes[1].daytimeOverrideEnabled);
     CHECK(loaded.scenes[1].daytimeOverrideTicks == 18000);
@@ -337,6 +342,8 @@ void testProjectSerializerRoundTrip() {
     CHECK(legacyLoaded.daytimeOverrideEnabled);
     CHECK(legacyLoaded.daytimeOverrideTicks == 13000);
     CHECK(legacyLoaded.weatherOverride == WeatherOverride::Thunder);
+    CHECK(legacyLoaded.skyMode == SkyMode::Vanilla);
+    CHECK(legacyLoaded.skyColor == DefaultSkyColor);
     CHECK(legacyLoaded.timeOfDayTrack.keysByTick.size() == 1);
     CHECK(legacyLoaded.timeOfDayTrack.keysByTick.at(10).timeOfDay == 6000);
 }

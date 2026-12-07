@@ -3,9 +3,11 @@
 #include "playback/Playback.h"
 
 #include "ll/api/memory/Hook.h"
+#include "ll/api/memory/Signature.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/gui/screens/ScreenContext.h"
+#include "mc/client/options/IOptionRegistry.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/client/renderer/chunks/RenderChunkBuilder.h"
 #include "mc/client/renderer/chunks/RenderChunkCoordinator.h"
@@ -18,14 +20,15 @@
 #include "mc/common/SubClientId.h"
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/minecraft_renderer/objects/SkyRenderObject.h"
+#include "mc/deps/minecraft_renderer/objects/ViewRenderData.h"
 #include "mc/deps/minecraft_renderer/objects/ViewRenderObject.h"
 #include "mc/deps/minecraft_renderer/objects/WeatherRenderObject.h"
 #include "mc/deps/minecraft_renderer/renderer/Mesh.h"
-#include "mc/world/level/SubChunkPos.h"
 #include "mc/world/level/BlockPos.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/ChunkBlockPos.h"
 #include "mc/world/level/Level.h"
+#include "mc/world/level/SubChunkPos.h"
 #include "mc/world/level/Weather.h"
 #include "mc/world/level/WeatherHelpers.h"
 #include "mc/world/level/biome/Biome.h"
@@ -46,6 +49,8 @@ namespace playback::visuals {
 
 namespace {
 
+using ll::memory_literals::operator""_sig;
+
 std::atomic<bool>    gActive{false};
 std::atomic<bool>    gRecordedTimeValid{false};
 std::atomic<int>     gRecordedTimeTicks{0};
@@ -54,6 +59,11 @@ std::atomic<float>   gPartialTick{0.0f};
 std::atomic<bool>    gTimeOverrideEnabled{false};
 std::atomic<double>  gTimeOverrideTicks{0.0};
 std::atomic<uint8_t> gWeatherMode{static_cast<uint8_t>(ReplayWeatherMode::Recorded)};
+std::atomic<bool>     gSolidSky{false};
+std::atomic<uint32_t> gSolidSkyColor{0x00FF00};
+std::atomic<bool>     gSolidSkyApplied{false};
+std::atomic<uint8_t>  gSolidSkyReason{static_cast<uint8_t>(ReplaySkyInactiveReason::None)};
+std::atomic<uint8_t>  gSolidSkyBlocker{static_cast<uint8_t>(ReplaySkyInactiveReason::None)};
 
 thread_local bool         tInTickRain        = false;
 thread_local Biome const* tRainFallbackBiome = nullptr;
@@ -69,6 +79,13 @@ thread_local Biome const* tRainFallbackBiome = nullptr;
 [[nodiscard]] float targetFogLevelForMode(ReplayWeatherMode mode) noexcept {
     return mode == ReplayWeatherMode::Clear ? 0.0f : 1.0f;
 }
+
+// bgfx packs clear colors as 0xRRGGBBAA.
+[[nodiscard]] uint32_t solidSkyClearRgba() noexcept {
+    return ((gSolidSkyColor.load(std::memory_order_relaxed) & 0xFFFFFF) << 8) | 0xFF;
+}
+
+[[nodiscard]] bool solidSkyApplied() noexcept { return gSolidSkyApplied.load(std::memory_order_acquire); }
 
 [[nodiscard]] Biome const* findRainCapableBiome(Level const& level) noexcept {
     auto const& registry = level.getBiomeRegistry();
@@ -298,6 +315,29 @@ LL_TYPE_INSTANCE_HOOK(
     return state;
 }
 
+void applySolidSky(::ViewRenderObject& view, ::Dimension const* dim, bool active) noexcept {
+    auto reason = ReplaySkyInactiveReason::None;
+    bool apply  = active && gSolidSky.load(std::memory_order_acquire);
+    if (active && !isReplaySolidSkyRendererSupported()) {
+        reason = ReplaySkyInactiveReason::Renderer;
+    } else if (active
+               && (dim == nullptr || dim->getDimensionId() != DimensionType{0} || view.mViewData->mIsEndDimension)) {
+        reason = ReplaySkyInactiveReason::Dimension;
+    } else if (active && view.mViewData->mCameraUnderLiquid) {
+        reason = ReplaySkyInactiveReason::UnderLiquid;
+    }
+    if (reason != ReplaySkyInactiveReason::None) apply = false;
+    // Recorded even while the solid sky is off, so an export can tell beforehand whether it would apply.
+    gSolidSkyBlocker.store(static_cast<uint8_t>(reason), std::memory_order_relaxed);
+    gSolidSkyReason.store(static_cast<uint8_t>(reason), std::memory_order_relaxed);
+    gSolidSkyApplied.store(apply, std::memory_order_release);
+    if (!apply) return;
+
+    view.mViewData->mSunriseColor->a = 0.0f;
+    view.mViewData->mDrawClouds      = false;
+    view.mSkyState->mStarBrightness  = 0.0f;
+}
+
 // Adjusts extracted view weather densities, occlusion texture, and sky fog level for the active override mode.
 LL_TYPE_INSTANCE_HOOK(
     LevelRendererPlayerCreateViewHook,
@@ -361,7 +401,40 @@ LL_TYPE_INSTANCE_HOOK(
             break;
         }
     }
+    applySolidSky(view, this->mDimension, active);
     return view;
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    LevelRendererCameraRenderSkyHook,
+    ll::memory::HookPriority::Normal,
+    LevelRendererCamera,
+    &LevelRendererCamera::renderSky,
+    void,
+    ::ScreenContext&                             screenContext,
+    ::ViewRenderObject const&                    renderObj,
+    ::BaseSceneDirectionalLightRenderData const& sceneDirectionalLightRenderData
+) {
+    if (solidSkyApplied()) return;
+    origin(screenContext, renderObj, sceneDirectionalLightRenderData);
+}
+
+LL_TYPE_STATIC_HOOK(
+    LevelRendererCameraRenderCloudsHook,
+    ll::memory::HookPriority::Normal,
+    LevelRendererCamera,
+    "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8 05 00 00 48 8D AC 24 80 00 00 00 48 C7 85 30 05 00 00 FE FF FF FF 4C"_sig,
+    void,
+    void* camera,
+    void* a1,
+    void* a2,
+    void* a3,
+    void* a4,
+    void* a5,
+    float renderDistance
+) {
+    if (solidSkyApplied()) return;
+    origin(camera, a1, a2, a3, a4, a5, renderDistance);
 }
 
 [[nodiscard]] bool isBuiltMeshEmptyOrInvalid(::RenderChunkBuilder const& builder, bool isBuilding) {
@@ -449,6 +522,27 @@ LL_TYPE_INSTANCE_HOOK(
         evictStaleInstancedIfSharedEmpty(*this);
     }
 }
+struct ReplaySceneClearHookTag {};
+
+// The scene pass clears to a color copied out during frame extraction; uncovered sky pixels show it.
+LL_TYPE_STATIC_HOOK(
+    ReplaySceneClearPassHook,
+    ll::memory::HookPriority::Normal,
+    ReplaySceneClearHookTag,
+    "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC E8 02 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 50 02 00 00 48 C7 85 48 02 00 00 FE FF FF FF 4C 89 CF 4D 89 C6 48 89 D3 48 89 CE 4C 8B BD D0 02 00 00 45 8B 61 08"_sig,
+    void*,
+    void*              graph,
+    std::string const* name,
+    void*              arg2,
+    uint32_t*          clearTargetColor,
+    void*              depthStencil
+) {
+    if (clearTargetColor != nullptr && name != nullptr && solidSkyApplied() && *name == "[ClearColorDepth][Scene]") {
+        clearTargetColor[2] = solidSkyClearRgba();
+    }
+    return origin(graph, name, arg2, clearTargetColor, depthStencil);
+}
+
 struct HookSlot {
     char const* name;
     bool (*hook)();
@@ -480,8 +574,11 @@ bool hookReplayWorldEnv(bool enable) {
             makeSlot<LevelRendererPlayerTickRainHook>("LevelRendererPlayer::$tickRain"),
             makeSlot<LevelRendererCameraDoRainUpdateHook>("LevelRendererCamera::doRainUpdate"),
             makeSlot<LevelRendererPlayerCreateViewHook>("LevelRendererPlayer::createViewRenderObject"),
+            makeSlot<LevelRendererCameraRenderSkyHook>("LevelRendererCamera::renderSky"),
+            makeSlot<LevelRendererCameraRenderCloudsHook>("LevelRendererCamera::renderClouds"),
             makeSlot<RenderChunkGeometryEndRebuildHook>("RenderChunkGeometry::endRebuild"),
             makeSlot<RenderChunkInstancedPromoteHook>("RenderChunkInstanced::promoteSortedGeometry"),
+            makeSlot<ReplaySceneClearPassHook>("scene clear pass"),
         };
         complete = true;
         for (auto& slot : slots) {
@@ -520,6 +617,10 @@ void setReplayWorldEnvActive(bool active) noexcept {
         gRecordedTimeValid.store(false, std::memory_order_release);
         gTimeOverrideEnabled.store(false, std::memory_order_release);
         gWeatherMode.store(static_cast<uint8_t>(ReplayWeatherMode::Recorded), std::memory_order_release);
+        gSolidSky.store(false, std::memory_order_release);
+        gSolidSkyApplied.store(false, std::memory_order_release);
+        gSolidSkyReason.store(static_cast<uint8_t>(ReplaySkyInactiveReason::None), std::memory_order_release);
+        gSolidSkyBlocker.store(static_cast<uint8_t>(ReplaySkyInactiveReason::None), std::memory_order_release);
         return;
     }
     gActive.store(true, std::memory_order_release);
@@ -547,6 +648,37 @@ void setReplayWeatherOverride(ReplayWeatherMode mode) noexcept {
 
 ReplayWeatherMode getReplayWeatherOverride() noexcept {
     return static_cast<ReplayWeatherMode>(gWeatherMode.load(std::memory_order_acquire));
+}
+
+void setReplaySolidSky(bool enabled, uint32_t color) noexcept {
+    gSolidSkyColor.store(color & 0xFFFFFF, std::memory_order_relaxed);
+    gSolidSky.store(enabled, std::memory_order_release);
+    if (!enabled) gSolidSkyApplied.store(false, std::memory_order_release);
+}
+
+bool isReplaySolidSkyRendererSupported() noexcept {
+    auto client = ll::service::getClientInstance();
+    if (!client) return true;
+    auto const& options = client->getOptions();
+    return !options.isVibrantVisualsEnabledAndSupported() && !options.getRayTracing();
+}
+
+ReplaySkyStatus getReplaySkyStatus() noexcept {
+    ReplaySkyStatus status;
+    status.solid  = gSolidSky.load(std::memory_order_acquire);
+    status.color  = gSolidSkyColor.load(std::memory_order_relaxed);
+    status.active = status.solid && gSolidSkyApplied.load(std::memory_order_acquire);
+    if (status.solid && !status.active) {
+        status.reason = isReplaySolidSkyRendererSupported()
+                          ? static_cast<ReplaySkyInactiveReason>(gSolidSkyReason.load(std::memory_order_relaxed))
+                          : ReplaySkyInactiveReason::Renderer;
+    }
+    return status;
+}
+
+ReplaySkyInactiveReason getReplaySolidSkyBlocker() noexcept {
+    if (!isReplaySolidSkyRendererSupported()) return ReplaySkyInactiveReason::Renderer;
+    return static_cast<ReplaySkyInactiveReason>(gSolidSkyBlocker.load(std::memory_order_relaxed));
 }
 
 } // namespace playback::visuals
