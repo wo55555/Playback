@@ -304,7 +304,8 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
 
 void ViewportPanel::pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse) {
     mPickedCoords.clear();
-    mPickedCoordsIsBlock = false;
+    mPickedCoordsIsBlock   = false;
+    mPendingBlockPickToken = 0;
     // The eye of the matrix the frame was drawn with; the renderer pose is only a fallback.
     std::optional<entity_menu::Vec3> eye;
     if (ctx.cameraProjection) eye = entity_menu::eyeFromViewProjection(ctx.cameraProjection->viewProjection);
@@ -313,6 +314,7 @@ void ViewportPanel::pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse) {
             eye = entity_menu::Vec3{camera->x, camera->y, camera->z};
     }
     if (!eye) return;
+    mPickedCoords = entity_menu::formatCameraCoords(eye->x, eye->y, eye->z);
     if (ctx.cameraProjection) {
         auto const [ndcX, ndcY] = entity_menu::screenToNdc(
             mouse.x,
@@ -323,15 +325,11 @@ void ViewportPanel::pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse) {
             mVideoRect.GetHeight()
         );
         if (auto const direction = entity_menu::unprojectDirection(ctx.cameraProjection->viewProjection, ndcX, ndcY)) {
-            if (auto const block =
-                    replay::ReplaySession::getInstance().pickBlock(*eye, *direction, kPickBlockDistance)) {
-                mPickedCoords        = entity_menu::formatBlockCoords((*block)[0], (*block)[1], (*block)[2]);
-                mPickedCoordsIsBlock = true;
-                return;
-            }
+            // Dispatch the raycast to the main thread; the popup polls the token on subsequent frames.
+            mPendingBlockPickToken =
+                replay::ReplaySession::getInstance().requestBlockPick(*eye, *direction, kPickBlockDistance);
         }
     }
-    mPickedCoords = entity_menu::formatCameraCoords(eye->x, eye->y, eye->z);
 }
 
 void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
@@ -343,7 +341,10 @@ void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
     bool const open = ImGui::BeginPopup("##viewport-entity-menu");
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
-    if (!open) return;
+    if (!open) {
+        mPendingBlockPickToken = 0;
+        return;
+    }
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10.0f * scale, 8.0f * scale});
     auto&      session   = replay::ReplaySession::getInstance();
     bool const exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
@@ -456,6 +457,16 @@ void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
         }
         if (!copyId.text.empty()) widgets::itemTooltip(copyId.text.c_str());
     } else {
+        if (mPendingBlockPickToken != 0) {
+            if (auto const result = session.pollBlockPick(mPendingBlockPickToken); result.ready) {
+                mPendingBlockPickToken = 0;
+                if (result.block) {
+                    mPickedCoords =
+                        entity_menu::formatBlockCoords((*result.block)[0], (*result.block)[1], (*result.block)[2]);
+                    mPickedCoordsIsBlock = true;
+                }
+            }
+        }
         std::string const            blocked = ctx.commands.addCameraKeyframeBlockedReason();
         entity_menu::ItemState const addState{blocked.empty(), {}};
         if (item("playback.refactorEditor.viewport.menuAddKeyframeHere"_tr() + "##pick-add-key", addState)) {
@@ -537,7 +548,11 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
         && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).x == 0.0f
         && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).y == 0.0f) {
         mPickedEntity = pickEntityAt(ctx, ImGui::GetMousePos());
-        if (!mPickedEntity) pickCoordsAt(ctx, ImGui::GetMousePos());
+        if (mPickedEntity) {
+            mPendingBlockPickToken = 0;
+        } else {
+            pickCoordsAt(ctx, ImGui::GetMousePos());
+        }
         ImGui::OpenPopup("##viewport-entity-menu");
     }
     drawEntityPickMenu(ctx);
@@ -870,12 +885,16 @@ void ViewportPanel::drawCompositionGuides(ImDrawList* drawList) const {
 }
 
 void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const {
-    // The timeline sample when the preview draws one, otherwise the pose the frame was drawn with. The view-projection
-    // comes first: the renderer pose keeps the camera's FOV field, not the projection the frame used.
+    // Read the main-thread-published camera state instead of sampling the timeline on the render thread.
+    // Otherwise fall back to the pose the frame was drawn with; the view-projection comes first because the renderer
+    // pose keeps the camera's FOV field rather than the projection the frame used.
     std::optional<keyframe::CameraRenderState> drawn;
-    if (auto const& timeline = ctx.state.cameraTimeline; timeline && !ctx.state.followingRecordedPlayer) {
-        visuals::ReplaySampleTime const time{std::max(0, ctx.state.currentTick), 1};
-        if (auto const sample = timeline->sample(time)) drawn = sample->state;
+    if (ctx.state.cameraTimeline && !ctx.state.followingRecordedPlayer && !ctx.state.previewFreeView) {
+        if (!ctx.state.paused && ctx.cameraProjection && ctx.cameraProjection->sampledState) {
+            drawn = ctx.cameraProjection->sampledState;
+        } else if (ctx.state.sampledCameraState) {
+            drawn = ctx.state.sampledCameraState;
+        }
     }
     if (!drawn && ctx.cameraProjection)
         drawn = entity_menu::poseFromViewProjection(ctx.cameraProjection->viewProjection);

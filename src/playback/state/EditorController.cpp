@@ -1345,6 +1345,18 @@ void EditorController::publishState(bool hudVisible) {
     state.cameraTimeline             = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview);
     state.activeCameraId =
         keyframe::resolveActiveCameraId(state.followingRecordedPlayer, state.cameraTimeline.get(), state.currentTick);
+    if (state.cameraTimeline) {
+        auto const shot = state.cameraTimeline->shotAt(state.currentTick);
+        if (!state.followingRecordedPlayer || (state.paused && shot && shot.isEvaluatorDriven())) {
+            // Sample on the client main thread so UI overlays never touch BlockSource or Player from the render thread.
+            auto const fallbackTime = visuals::ReplaySampleTime{std::max(0, state.currentTick), 1};
+            auto const sampleTime =
+                session.isSeekPending() ? fallbackTime : session.getCameraRenderSampleTime().value_or(fallbackTime);
+            if (auto const sample = state.cameraTimeline->sample(sampleTime)) {
+                state.sampledCameraState = sample->state;
+            }
+        }
+    }
     state.previewFreeView               = mPreviewFreeView;
     state.canUndo                    = mCommandStack.canUndo();
     state.canRedo                    = mCommandStack.canRedo();
