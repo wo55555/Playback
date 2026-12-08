@@ -976,6 +976,11 @@ void AndroidGameRuntime::shutdown() {
     }
 
     {
+        std::lock_guard wlock(mWorldExitCallbackMutex);
+        mWorldExitCallback = {};
+    }
+
+    {
         std::lock_guard nlock(mNativeUiCallbacksMutex);
         mNativeUiCallbacks = {};
     }
@@ -1048,6 +1053,11 @@ void AndroidGameRuntime::setTickCallback(TickCallback cb) {
 void AndroidGameRuntime::setPacketRecordCallback(PacketRecordCallback cb) {
     std::lock_guard lock(mPacketRecordCallbackMutex);
     mPacketRecordCallback = std::move(cb);
+}
+
+void AndroidGameRuntime::setWorldExitCallback(WorldExitCallback cb) {
+    std::lock_guard lock(mWorldExitCallbackMutex);
+    mWorldExitCallback = std::move(cb);
 }
 
 void AndroidGameRuntime::setRecordingPacketsActive(bool active) {
@@ -1938,13 +1948,32 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     bool const inServer = isAnyServerActive(mg, anchors);
     mInServer.store(inServer, std::memory_order_release);
 
-    if ((prevInWorld || prevInServer) && !inGame && !inServer) {
-        clearCapturedNetworkState();
+    bool const prevLeaveDone = mIsLeaveGameDone.load(std::memory_order_relaxed);
+    bool       leaveDoneNow  = prevLeaveDone;
+    if (isCodePtrInImage(anchors.ciIsLeaveGameDoneVa, anchors)) {
+        leaveDoneNow = reinterpret_cast<CiBoolFn>(stripTag(anchors.ciIsLeaveGameDoneVa))(ci);
+        mIsLeaveGameDone.store(leaveDoneNow, std::memory_order_release);
     }
 
-    if (isCodePtrInImage(anchors.ciIsLeaveGameDoneVa, anchors)) {
-        bool const leaveDone = reinterpret_cast<CiBoolFn>(stripTag(anchors.ciIsLeaveGameDoneVa))(ci);
-        mIsLeaveGameDone.store(leaveDone, std::memory_order_release);
+    bool const exitedWorldOrServer = (prevInWorld || prevInServer) && !inGame && !inServer;
+    bool const leaveFinishedEdge   = !prevLeaveDone && leaveDoneNow && !inGame && !inServer;
+    if (exitedWorldOrServer || leaveFinishedEdge) {
+        if (exitedWorldOrServer) {
+            clearCapturedNetworkState();
+        }
+        ports::logInfo(
+            "AndroidGameRuntime: detected world exit (prevInWorld={} prevInServer={})",
+            prevInWorld ? 1 : 0,
+            prevInServer ? 1 : 0
+        );
+        WorldExitCallback exitCb;
+        {
+            std::lock_guard lock(mWorldExitCallbackMutex);
+            exitCb = mWorldExitCallback;
+        }
+        if (exitCb) {
+            exitCb();
+        }
     }
 
     if (!mWorldsPathCaptured.load(std::memory_order_acquire) && (tick % 15u) == 1u && isSanePtr(mg)) {
@@ -2372,8 +2401,8 @@ bool AndroidGameRuntime::onScreenControllerBind4(
 uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
     DetourDepthGuard depthGuard(mActiveDetours);
     captureScreenModelFromController(ctrl, "hudTick");
-    auto             orig  = reinterpret_cast<MscTickFn>(loadOrigPtr(mOrigHscTick));
-    uint32_t         dirty = orig ? orig(ctrl) : 0u;
+    auto     orig  = reinterpret_cast<MscTickFn>(loadOrigPtr(mOrigHscTick));
+    uint32_t dirty = orig ? orig(ctrl) : 0u;
 
     if (!mStopping.load(std::memory_order_acquire)) {
         std::function<NativeUiSnapshot()> queryFn;

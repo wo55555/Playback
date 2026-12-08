@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace playback::core::recording {
@@ -37,7 +38,15 @@ public:
     [[nodiscard]] bool startRecording(std::string* error = nullptr);
     [[nodiscard]] bool togglePause();
     [[nodiscard]] bool stopAndSave(std::filesystem::path* outSavedPath = nullptr, std::string* error = nullptr);
+    bool               finishToPending(std::string* error = nullptr);
     [[nodiscard]] bool discard();
+    bool               savePendingRecording(
+                      std::string_view       customName,
+                      std::filesystem::path* outSavedPath = nullptr,
+                      std::string*           error        = nullptr
+                  );
+    bool discardPendingRecording();
+    void onWorldExited();
 
     void onObservedPacket(uint16_t packetId, std::string payload);
     void onGameTick(int tickDelta, uint32_t packetsThisTick);
@@ -45,14 +54,22 @@ public:
 
     [[nodiscard]] bool                  isRecording() const noexcept;
     [[nodiscard]] bool                  isPaused() const noexcept;
+    [[nodiscard]] bool                  hasPendingRecording() const noexcept;
+    [[nodiscard]] std::string           pendingRecordingName() const;
     [[nodiscard]] int                   recordedTicks() const noexcept;
     [[nodiscard]] uint64_t              recordedPacketCount() const noexcept;
     [[nodiscard]] std::filesystem::path lastSavedPath() const;
     [[nodiscard]] std::string           currentDisplayName() const;
 
 private:
+    bool stopAndFinalizeArchive(bool asPending, std::filesystem::path* outPath, std::string* error);
+    bool savePendingRecordingImpl(std::string_view customName, std::filesystem::path* outSavedPath, std::string* error);
+    void restorePassiveCaptureState();
+    void clearPendingStateLocked();
+
     ports::IGameRuntime&                mRuntime;
     std::shared_ptr<std::atomic<bool>>  mAlive;
+    mutable std::mutex                  mOpMutex;
     mutable std::mutex                  mMutex;
     std::filesystem::path               mReplaysDirOverride;
     ThumbnailPngCaptureFn               mThumbnailCaptureFn;
@@ -60,6 +77,9 @@ private:
     core::format::PlaybackArchiveWriter mArchiveWriter;
     std::string                         mCurrentDisplayName;
     std::filesystem::path               mLastSavedPath;
+    std::filesystem::path               mPendingRecordPath;
+    std::string                         mPendingRecordingName;
+    std::atomic<bool>                   mHasPendingRecording{false};
     std::atomic<bool>                   mRecording{false};
     std::atomic<bool>                   mPaused{false};
     std::atomic<bool>                   mSaving{false};

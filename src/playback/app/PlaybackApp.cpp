@@ -29,6 +29,7 @@
 #include "playback/runtime/command/Command.h"
 #include "playback/screen/MainMenuHooks.h"
 #include "playback/screen/RecordControlsHooks.h"
+#include "playback/screen/RecordDialogs.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
@@ -223,7 +224,7 @@ bool PlaybackApp::hook() {
             auto& replaySession = replay::ReplaySession::getInstance();
             replaySession.onLevelExit();
             auto& recorder = record::Recorder::getInstance();
-            if (recorder.isActive()) recorder.stop();
+            if (recorder.isActive() || recorder.hasPendingRecording()) recorder.stop();
             record::ChunkMutationBarrier::setActiveLevel(nullptr);
             mLevelId.clear();
             mMode.store(PlaybackMode::Unknown);
@@ -446,7 +447,20 @@ bool PlaybackApp::enable() {
     registerPlatformPorts(mPlatformBundle);
     ports::logDebug("Recording replays for Minecraft {}", record::PlaybackMeta::currentGameVersion());
     logStartupDiagnostics();
+    screen::setRecordDialogBackend(
+        screen::RecordDialogBackend{
+            .isReplayMode         = []() { return Playback::getInstance().isReplayMode(); },
+            .isActive             = []() { return record::Recorder::getInstance().isActive(); },
+            .hasPendingRecording  = []() { return record::Recorder::getInstance().hasPendingRecording(); },
+            .pendingRecordingName = []() { return record::Recorder::getInstance().pendingRecordingName(); },
+            .savePendingRecording =
+                [](std::string_view name) { return record::Recorder::getInstance().savePendingRecording(name); },
+            .discard                 = []() { record::Recorder::getInstance().discard(); },
+            .discardPendingRecording = []() { record::Recorder::getInstance().discardPendingRecording(); },
+        }
+    );
     if (!hook()) {
+        screen::resetRecordDialogBackend();
         ports::logError("Playback cannot enable because its required runtime hooks are unavailable");
         return false;
     }
@@ -476,6 +490,8 @@ bool PlaybackApp::disable() {
         ports::logError("Playback cannot disable because its runtime hooks could not be removed safely");
         return false;
     }
+
+    screen::resetRecordDialogBackend();
 
     // Reverse-order teardown: UI hooks and editor runtime were detached in unhook().
     // Keep mPlatformBundle owned until ~PlaybackApp() so a subsequent disable() -> enable() cycle

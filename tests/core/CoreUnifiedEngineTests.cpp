@@ -332,6 +332,118 @@ void testPassiveWorldCacheAndRecordingEngine() {
     std::filesystem::remove_all(tempRoot, ec);
 }
 
+void testRecordingPendingAndWorldExit() {
+    using namespace playback::core;
+    using namespace playback::core::recording;
+
+    auto const      tempRoot   = std::filesystem::temp_directory_path() / "pb_u5_recording_pending_exit_test";
+    auto const      replaysDir = tempRoot / "replays";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(replaysDir, ec);
+
+    auto findStagingFiles = [&]() {
+        std::vector<std::filesystem::path> files;
+        for (auto const& entry : std::filesystem::directory_iterator(replaysDir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            auto const fname = entry.path().filename().string();
+            if (fname.rfind(".pending_", 0) == 0 && entry.path().extension() == ".playback") {
+                files.push_back(entry.path());
+            }
+        }
+        return files;
+    };
+
+    ScopedUnifiedHost host(tempRoot);
+    MockGameRuntime   runtime;
+    runtime.inWorld = true;
+    RecordingEngine engine(runtime, replaysDir);
+    engine.attachPacketObserver();
+
+    std::string err;
+
+    // 1. finishToPending() creates hidden staging file and enters pending state
+    UNIFIED_CHECK(engine.startRecording(&err));
+    runtime.emitInboundPacket(protocol::PacketIds::SetTime, "set_time_pending_1");
+    engine.onGameTick(3, 1);
+    UNIFIED_CHECK(engine.finishToPending(&err));
+    UNIFIED_CHECK(!engine.isRecording());
+    UNIFIED_CHECK(engine.hasPendingRecording());
+    std::string const defaultName1 = engine.pendingRecordingName();
+    UNIFIED_CHECK(!defaultName1.empty());
+    auto const stagingAfterFinish = findStagingFiles();
+    UNIFIED_CHECK(stagingAfterFinish.size() == 1);
+    std::filesystem::path const stagingPath1 = stagingAfterFinish.front();
+    UNIFIED_CHECK(std::filesystem::is_regular_file(stagingPath1));
+
+    // 2. savePendingRecording("My Custom Replay") updates metadata.json, moves file, removes staging, clears pending
+    std::filesystem::path savedCustomPath;
+    UNIFIED_CHECK(engine.savePendingRecording("  My Custom Replay  ", &savedCustomPath, &err));
+    UNIFIED_CHECK(!engine.hasPendingRecording());
+    UNIFIED_CHECK(engine.pendingRecordingName().empty());
+    UNIFIED_CHECK(!std::filesystem::exists(stagingPath1, ec));
+    UNIFIED_CHECK(savedCustomPath.filename() == "My Custom Replay.playback");
+    UNIFIED_CHECK(std::filesystem::is_regular_file(savedCustomPath));
+    {
+        format::PlaybackArchiveReader reader;
+        UNIFIED_CHECK(reader.open(playback::ports::zipArchive(), savedCustomPath, &err));
+        UNIFIED_CHECK(reader.meta().name == "My Custom Replay");
+        UNIFIED_CHECK(reader.meta().totalTicks == 3);
+    }
+
+    // 3. finishToPending() -> discardPendingRecording() deletes staging file and clears pending
+    UNIFIED_CHECK(engine.startRecording(&err));
+    engine.onGameTick(2, 0);
+    UNIFIED_CHECK(engine.finishToPending(&err));
+    UNIFIED_CHECK(engine.hasPendingRecording());
+    auto const stagingBeforeDiscard = findStagingFiles();
+    UNIFIED_CHECK(stagingBeforeDiscard.size() == 1);
+    UNIFIED_CHECK(engine.discardPendingRecording());
+    UNIFIED_CHECK(!engine.hasPendingRecording());
+    UNIFIED_CHECK(!std::filesystem::exists(stagingBeforeDiscard.front(), ec));
+    UNIFIED_CHECK(findStagingFiles().empty());
+
+    // 4. onWorldExited() while recording auto-saves a .playback archive and clears isRecording()
+    UNIFIED_CHECK(engine.startRecording(&err));
+    engine.onGameTick(4, 0);
+    runtime.inWorld = false;
+    engine.onWorldExited();
+    UNIFIED_CHECK(!engine.isRecording());
+    UNIFIED_CHECK(!engine.hasPendingRecording());
+    std::filesystem::path const autoSavedActive = engine.lastSavedPath();
+    UNIFIED_CHECK(!autoSavedActive.empty());
+    UNIFIED_CHECK(std::filesystem::is_regular_file(autoSavedActive));
+    {
+        format::PlaybackArchiveReader reader;
+        UNIFIED_CHECK(reader.open(playback::ports::zipArchive(), autoSavedActive, &err));
+        UNIFIED_CHECK(reader.meta().totalTicks == 4);
+    }
+
+    // 5. onWorldExited() while pending auto-saves under default timestamp name and clears hasPendingRecording()
+    runtime.inWorld = true;
+    UNIFIED_CHECK(engine.startRecording(&err));
+    engine.onGameTick(6, 0);
+    UNIFIED_CHECK(engine.finishToPending(&err));
+    std::string const defaultName5 = engine.pendingRecordingName();
+    UNIFIED_CHECK(engine.hasPendingRecording());
+    runtime.inWorld = false;
+    engine.onWorldExited();
+    UNIFIED_CHECK(!engine.hasPendingRecording());
+    UNIFIED_CHECK(findStagingFiles().empty());
+    std::filesystem::path const autoSavedPending = engine.lastSavedPath();
+    UNIFIED_CHECK(!autoSavedPending.empty());
+    UNIFIED_CHECK(std::filesystem::is_regular_file(autoSavedPending));
+    {
+        format::PlaybackArchiveReader reader;
+        UNIFIED_CHECK(reader.open(playback::ports::zipArchive(), autoSavedPending, &err));
+        UNIFIED_CHECK(reader.meta().name == defaultName5);
+        UNIFIED_CHECK(reader.meta().totalTicks == 6);
+    }
+
+    engine.detachPacketObserver();
+    std::filesystem::remove_all(tempRoot, ec);
+}
+
 void testReplayClockAndCamera() {
     using namespace playback::core::replay;
 
@@ -555,6 +667,7 @@ void runCoreUnifiedEngineTests() {
     testRecordingHudModel();
     testReplayWorldSpec();
     testPassiveWorldCacheAndRecordingEngine();
+    testRecordingPendingAndWorldExit();
     testReplayClockAndCamera();
     testReplayWorldLifecycleAndPacketSession();
     if (gUnifiedFailureCount != 0) {

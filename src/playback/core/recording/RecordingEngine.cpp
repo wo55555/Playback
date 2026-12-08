@@ -1,6 +1,7 @@
 #include "playback/core/recording/RecordingEngine.h"
 
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -49,6 +50,67 @@ makeUniquePlaybackPath(std::filesystem::path const& dir, std::string const& base
         }
     }
     return dir / core::util::utf8ToPath(safeBase + ".playback");
+}
+
+[[nodiscard]] std::filesystem::path makeUniquePendingPath(std::filesystem::path const& dir) {
+    std::string const base = ".pending_" + makeRecordingName();
+    std::error_code   ec;
+    auto              candidate = dir / core::util::utf8ToPath(base + ".playback");
+    if (!std::filesystem::exists(candidate, ec)) {
+        return candidate;
+    }
+    for (int suffix = 2; suffix < 1000; ++suffix) {
+        candidate = dir / core::util::utf8ToPath(base + "_" + std::to_string(suffix) + ".playback");
+        ec.clear();
+        if (!std::filesystem::exists(candidate, ec)) {
+            return candidate;
+        }
+    }
+    return candidate;
+}
+
+[[nodiscard]] std::string sanitizePendingReplayName(std::string_view input) {
+    auto const first = input.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    auto const             last    = input.find_last_not_of(" \t\r\n");
+    std::string_view const trimmed = input.substr(first, last - first + 1);
+
+    std::string result;
+    result.reserve(trimmed.size());
+    for (char ch : trimmed) {
+        auto const byte = static_cast<unsigned char>(ch);
+        if (byte < 32 || byte == 127) {
+            continue;
+        }
+        switch (ch) {
+        case '/':
+        case '\\':
+        case ':':
+        case '*':
+        case '?':
+        case '"':
+        case '<':
+        case '>':
+        case '|':
+            continue;
+        default:
+            result.push_back(ch);
+            break;
+        }
+    }
+    while (!result.empty() && (result.back() == '.' || result.back() == ' ')) {
+        result.pop_back();
+    }
+    auto const lead = result.find_first_not_of(" \t.");
+    if (lead == std::string::npos) {
+        return {};
+    }
+    if (lead > 0) {
+        result.erase(0, lead);
+    }
+    return result;
 }
 
 void setOptionalError(std::string* error, std::string message) {
@@ -102,6 +164,16 @@ void RecordingEngine::detachPacketObserver() {
 }
 
 bool RecordingEngine::startRecording(std::string* error) {
+    std::lock_guard opLock(mOpMutex);
+    if (mHasPendingRecording.load(std::memory_order_acquire)) {
+        std::string pendingErr;
+        if (!savePendingRecordingImpl({}, nullptr, &pendingErr)) {
+            ports::logError("RecordingEngine: failed to auto-save pending recording before start: {}", pendingErr);
+            std::lock_guard lock(mMutex);
+            clearPendingStateLocked();
+        }
+    }
+
     if (!mRuntime.capabilities().packetCapture) {
         setOptionalError(error, "Packet capture is not supported by runtime");
         return false;
@@ -199,6 +271,78 @@ bool RecordingEngine::togglePause() {
 }
 
 bool RecordingEngine::stopAndSave(std::filesystem::path* outSavedPath, std::string* error) {
+    std::lock_guard opLock(mOpMutex);
+    return stopAndFinalizeArchive(false, outSavedPath, error);
+}
+
+bool RecordingEngine::finishToPending(std::string* error) {
+    std::lock_guard opLock(mOpMutex);
+    if (mHasPendingRecording.load(std::memory_order_acquire)) {
+        setOptionalError(error, "A pending recording is already waiting");
+        return false;
+    }
+    return stopAndFinalizeArchive(true, nullptr, error);
+}
+
+bool RecordingEngine::savePendingRecording(
+    std::string_view       customName,
+    std::filesystem::path* outSavedPath,
+    std::string*           error
+) {
+    std::lock_guard opLock(mOpMutex);
+    return savePendingRecordingImpl(customName, outSavedPath, error);
+}
+
+bool RecordingEngine::discardPendingRecording() {
+    std::lock_guard       opLock(mOpMutex);
+    std::filesystem::path pendingPath;
+    {
+        std::lock_guard lock(mMutex);
+        if (!mHasPendingRecording.load(std::memory_order_acquire) || mPendingRecordPath.empty()) {
+            clearPendingStateLocked();
+            return false;
+        }
+        pendingPath = mPendingRecordPath;
+        clearPendingStateLocked();
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(pendingPath, ec);
+    if (ec) {
+        ports::logWarn(
+            "RecordingEngine: failed to delete discarded pending recording {}: {}",
+            core::util::pathToUtf8(pendingPath),
+            ec.message()
+        );
+    } else {
+        ports::logInfo("RecordingEngine: discarded pending recording path={}", core::util::pathToUtf8(pendingPath));
+    }
+    return true;
+}
+
+void RecordingEngine::onWorldExited() {
+    std::lock_guard opLock(mOpMutex);
+    if (mHasPendingRecording.load(std::memory_order_acquire)) {
+        std::string saveErr;
+        if (!savePendingRecordingImpl({}, nullptr, &saveErr)) {
+            ports::logError("RecordingEngine: failed to auto-save pending recording on world exit: {}", saveErr);
+            std::lock_guard lock(mMutex);
+            clearPendingStateLocked();
+        }
+    }
+    if (mRecording.load(std::memory_order_acquire)) {
+        std::string saveErr;
+        (void)stopAndFinalizeArchive(false, nullptr, &saveErr);
+    }
+    {
+        std::lock_guard lock(mMutex);
+        mPassiveCache.clear();
+        mPassiveCacheNonEmpty.store(false, std::memory_order_release);
+    }
+    restorePassiveCaptureState();
+}
+
+bool RecordingEngine::stopAndFinalizeArchive(bool asPending, std::filesystem::path* outPath, std::string* error) {
     ThumbnailPngCaptureFn thumbnailFn;
     std::string           displayName;
     std::filesystem::path outDir;
@@ -206,6 +350,10 @@ bool RecordingEngine::stopAndSave(std::filesystem::path* outSavedPath, std::stri
         std::lock_guard lock(mMutex);
         if (!mRecording.load(std::memory_order_acquire) || mSaving.load(std::memory_order_acquire)) {
             setOptionalError(error, "No active recording");
+            return false;
+        }
+        if (asPending && mHasPendingRecording.load(std::memory_order_acquire)) {
+            setOptionalError(error, "A pending recording is already waiting");
             return false;
         }
         mRecording.store(false, std::memory_order_release);
@@ -226,7 +374,9 @@ bool RecordingEngine::stopAndSave(std::filesystem::path* outSavedPath, std::stri
     }
     std::error_code ec;
     std::filesystem::create_directories(outDir, ec);
-    std::filesystem::path const outputPath = makeUniquePlaybackPath(outDir, displayName);
+    std::string const           resolvedName = displayName.empty() ? makeRecordingName() : displayName;
+    std::filesystem::path const outputPath =
+        asPending ? makeUniquePendingPath(outDir) : makeUniquePlaybackPath(outDir, resolvedName);
 
     std::string saveErr;
     bool        saved       = false;
@@ -250,17 +400,18 @@ bool RecordingEngine::stopAndSave(std::filesystem::path* outSavedPath, std::stri
         mRecordedTicks.store(0, std::memory_order_release);
         mRecordedPacketCount.store(0, std::memory_order_release);
         if (saved) {
-            mLastSavedPath = outputPath;
+            if (asPending) {
+                mPendingRecordPath    = outputPath;
+                mPendingRecordingName = resolvedName;
+                mHasPendingRecording.store(true, std::memory_order_release);
+            } else {
+                mLastSavedPath = outputPath;
+            }
         }
         mSaving.store(false, std::memory_order_release);
     }
 
-    bool const wantCapture = mRuntime.capabilities().packetCapture && (mRuntime.isInWorld() || mRuntime.isInServer())
-                          && !mSuppressPassiveCapture.load(std::memory_order_acquire);
-    if (wantCapture != mPacketCaptureEnabled.load(std::memory_order_acquire)) {
-        mRuntime.setPacketCaptureEnabled(wantCapture);
-        mPacketCaptureEnabled.store(wantCapture, std::memory_order_release);
-    }
+    restorePassiveCaptureState();
 
     if (!saved) {
         std::string const errText = saveErr.empty() ? "Failed to save .playback archive" : std::move(saveErr);
@@ -274,21 +425,148 @@ bool RecordingEngine::stopAndSave(std::filesystem::path* outSavedPath, std::stri
     }
 
     ports::logInfo(
-        "RecordingEngine: saved .playback path={} ticks={} packets={} levelChunks={} subChunks={}",
+        "RecordingEngine: {} .playback path={} ticks={} packets={} levelChunks={} subChunks={}",
+        asPending ? "staged pending" : "saved",
         core::util::pathToUtf8(outputPath),
         ticks,
         static_cast<unsigned long long>(packets),
         levelChunks,
         subChunks
     );
-    if (outSavedPath != nullptr) {
-        *outSavedPath = outputPath;
+    if (outPath != nullptr) {
+        *outPath = outputPath;
     }
     return true;
 }
 
+bool RecordingEngine::savePendingRecordingImpl(
+    std::string_view       customName,
+    std::filesystem::path* outSavedPath,
+    std::string*           error
+) {
+    std::filesystem::path pendingPath;
+    std::string           defaultName;
+    {
+        std::lock_guard lock(mMutex);
+        if (!mHasPendingRecording.load(std::memory_order_acquire) || mPendingRecordPath.empty()) {
+            setOptionalError(error, "No pending recording");
+            return false;
+        }
+        pendingPath = mPendingRecordPath;
+        defaultName = mPendingRecordingName;
+    }
+
+    std::string finalName = sanitizePendingReplayName(customName);
+    if (finalName.empty()) {
+        finalName = defaultName.empty() ? makeRecordingName() : defaultName;
+    }
+
+    std::string readErr;
+    auto const  originalMetaJson = ports::zipArchive().readEntry(pendingPath, "metadata.json", 1024 * 1024, &readErr);
+    if (!originalMetaJson.has_value()) {
+        std::string const errText = readErr.empty() ? "Failed to read pending metadata.json" : readErr;
+        ports::logError(
+            "RecordingEngine: failed to read pending metadata path={}: {}",
+            core::util::pathToUtf8(pendingPath),
+            errText
+        );
+        setOptionalError(error, errText);
+        return false;
+    }
+
+    bool metadataUpdated = false;
+    try {
+        auto meta = core::format::PlaybackMeta::fromJson(*originalMetaJson);
+        if (meta.name != finalName) {
+            meta.name                     = finalName;
+            std::string const updatedJson = meta.toJson();
+            std::string       zipErr;
+            if (!ports::zipArchive().replaceEntry(pendingPath, "metadata.json", updatedJson, zipErr)) {
+                std::string const errText = zipErr.empty() ? "Failed to update pending metadata.json" : zipErr;
+                ports::logError(
+                    "RecordingEngine: failed to update pending metadata path={}: {}",
+                    core::util::pathToUtf8(pendingPath),
+                    errText
+                );
+                setOptionalError(error, errText);
+                return false;
+            }
+            metadataUpdated = true;
+        }
+    } catch (std::exception const& e) {
+        ports::logError(
+            "RecordingEngine: failed to parse pending metadata path={}: {}",
+            core::util::pathToUtf8(pendingPath),
+            e.what()
+        );
+        setOptionalError(error, e.what());
+        return false;
+    }
+
+    std::filesystem::path const pendingDir = pendingPath.parent_path();
+    std::filesystem::path const finalPath  = makeUniquePlaybackPath(pendingDir, finalName);
+
+    std::error_code ec;
+    std::filesystem::rename(pendingPath, finalPath, ec);
+    if (ec) {
+        std::error_code copyEc;
+        std::filesystem::copy_file(pendingPath, finalPath, std::filesystem::copy_options::overwrite_existing, copyEc);
+        if (!copyEc) {
+            std::error_code removeEc;
+            std::filesystem::remove(pendingPath, removeEc);
+            ec.clear();
+        } else {
+            std::error_code cleanupEc;
+            std::filesystem::remove(finalPath, cleanupEc);
+        }
+    }
+    if (ec) {
+        if (metadataUpdated) {
+            std::string rollbackErr;
+            (void)ports::zipArchive().replaceEntry(pendingPath, "metadata.json", *originalMetaJson, rollbackErr);
+        }
+        std::string const errText = ec.message();
+        ports::logError(
+            "RecordingEngine: failed to move pending recording {} -> {}: {}",
+            core::util::pathToUtf8(pendingPath),
+            core::util::pathToUtf8(finalPath),
+            errText
+        );
+        setOptionalError(error, errText);
+        return false;
+    }
+
+    {
+        std::lock_guard lock(mMutex);
+        mLastSavedPath = finalPath;
+        clearPendingStateLocked();
+    }
+
+    ports::logInfo("RecordingEngine: saved pending .playback path={}", core::util::pathToUtf8(finalPath));
+    if (outSavedPath != nullptr) {
+        *outSavedPath = finalPath;
+    }
+    return true;
+}
+
+void RecordingEngine::restorePassiveCaptureState() {
+    bool const wantCapture = mRuntime.capabilities().packetCapture && (mRuntime.isInWorld() || mRuntime.isInServer())
+                          && !mSuppressPassiveCapture.load(std::memory_order_acquire);
+    if (wantCapture != mPacketCaptureEnabled.load(std::memory_order_acquire)) {
+        mRuntime.setPacketCaptureEnabled(wantCapture);
+        mPacketCaptureEnabled.store(wantCapture, std::memory_order_release);
+    }
+}
+
+void RecordingEngine::clearPendingStateLocked() {
+    mPendingRecordPath.clear();
+    mPendingRecordingName.clear();
+    mHasPendingRecording.store(false, std::memory_order_release);
+}
+
 bool RecordingEngine::discard() {
-    int ticks = 0;
+    std::lock_guard opLock(mOpMutex);
+    int             ticks = 0;
     {
         std::lock_guard lock(mMutex);
         if (!mRecording.load(std::memory_order_acquire) || mSaving.load(std::memory_order_acquire)) {
@@ -303,12 +581,7 @@ bool RecordingEngine::discard() {
         mRecordedPacketCount.store(0, std::memory_order_release);
     }
 
-    bool const wantCapture = mRuntime.capabilities().packetCapture && (mRuntime.isInWorld() || mRuntime.isInServer())
-                          && !mSuppressPassiveCapture.load(std::memory_order_acquire);
-    if (wantCapture != mPacketCaptureEnabled.load(std::memory_order_acquire)) {
-        mRuntime.setPacketCaptureEnabled(wantCapture);
-        mPacketCaptureEnabled.store(wantCapture, std::memory_order_release);
-    }
+    restorePassiveCaptureState();
 
     ports::logInfo("RecordingEngine: discarded recording (ticks={})", ticks);
     return true;
@@ -382,6 +655,10 @@ void RecordingEngine::onGameTick(int tickDelta, uint32_t packetsThisTick) {
 }
 
 void RecordingEngine::syncPassiveCapture(bool inWorld, bool replayActive) {
+    if (replayActive && (isRecording() || hasPendingRecording())) {
+        onWorldExited();
+    }
+
     mSuppressPassiveCapture.store(replayActive, std::memory_order_release);
 
     bool const captureReady               = mRuntime.capabilities().packetCapture;
@@ -426,6 +703,15 @@ bool RecordingEngine::isRecording() const noexcept { return mRecording.load(std:
 
 bool RecordingEngine::isPaused() const noexcept {
     return mRecording.load(std::memory_order_acquire) && mPaused.load(std::memory_order_acquire);
+}
+
+bool RecordingEngine::hasPendingRecording() const noexcept {
+    return mHasPendingRecording.load(std::memory_order_acquire);
+}
+
+std::string RecordingEngine::pendingRecordingName() const {
+    std::lock_guard lock(mMutex);
+    return mPendingRecordingName;
 }
 
 int RecordingEngine::recordedTicks() const noexcept { return mRecordedTicks.load(std::memory_order_acquire); }

@@ -34,5 +34,23 @@
         }
       }
     ]
+  },
+  "stacked_row": {
+    "$playback_stacked_row_size|default": [ "100%", 32 ],
+    "variables": [
+      {
+        "requires": "($pocket_screen)",
+        "$playback_stacked_row_size": [ "100%", 26 ]
+      }
+    ],
+    "size": "$playback_stacked_row_size"
+  },
+  "main_buttons_stack_panel": {
+    "variables": [
+      {
+        "requires": "($pocket_screen)",
+        "$title_offset_padding": [ "100%", "7%" ]
+      }
+    ]
   }
 }

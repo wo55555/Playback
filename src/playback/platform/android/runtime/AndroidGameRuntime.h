@@ -73,6 +73,7 @@ class AndroidGameRuntime {
 public:
     using TickCallback         = std::function<void(int tickDelta, uint32_t packetsDelta)>;
     using PacketRecordCallback = std::function<void(uint16_t packetId, std::string payload)>;
+    using WorldExitCallback    = std::function<void()>;
 
     // Matches libc++ std::shared_ptr<void> layout (16 bytes) with a non-trivial destructor
     // so AAPCS64 returns via x8 without mutating reference counts in packet creation detours.
@@ -106,6 +107,7 @@ public:
 
     void setTickCallback(TickCallback cb);
     void setPacketRecordCallback(PacketRecordCallback cb);
+    void setWorldExitCallback(WorldExitCallback cb);
     void setRecordingPacketsActive(bool active);
     void setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick);
 
@@ -301,6 +303,9 @@ private:
 
     std::mutex           mPacketRecordCallbackMutex;
     PacketRecordCallback mPacketRecordCallback;
+
+    std::mutex        mWorldExitCallbackMutex;
+    WorldExitCallback mWorldExitCallback;
 
     mutable std::mutex mNativeUiCallbacksMutex;
     NativeUiCallbacks  mNativeUiCallbacks{};

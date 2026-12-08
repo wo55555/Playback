@@ -1,14 +1,11 @@
 #include "RecordDialogs.h"
 
-#include "playback/Playback.h"
+#include "playback/core/i18n/I18n.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/MessageDialog.h"
 #include "playback/editor/ui/iconfont.h"
-#include "playback/record/Recorder.h"
-
-#include "playback/core/i18n/I18n.h"
 
 #include "imgui.h"
 
@@ -16,8 +13,10 @@
 #include <array>
 #include <atomic>
 #include <cfloat>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace playback::screen {
 
@@ -36,6 +35,9 @@ public:
     RecordDialogEscapeGuard& operator=(RecordDialogEscapeGuard const&) = delete;
 };
 
+std::mutex          gBackendMutex;
+RecordDialogBackend gBackend;
+
 std::atomic<RecordDialog> gDialog{RecordDialog::None};
 std::atomic_bool          gOpened{false};
 
@@ -43,23 +45,29 @@ enum class Choice : int { None, Save, Delete, Confirm, Keep, Close };
 
 std::atomic<Choice> gChoice{Choice::None};
 
+std::mutex       gSaveNameMutex;
 std::string      gSaveNameBuffer;
 std::atomic_bool gSaveNameInitialized{false};
+
+[[nodiscard]] RecordDialogBackend copyBackend() {
+    std::lock_guard lock(gBackendMutex);
+    return gBackend;
+}
 
 [[nodiscard]] RecordDialog currentDialog() { return gDialog.load(std::memory_order_acquire); }
 
 // Escape picks the first secondary button; the save dialog offers none so it cannot drop the pending recording.
 
 // ConfirmCancel runs with an active recording.
-[[nodiscard]] bool expectActiveRecording() {
-    if (Playback::getInstance().isReplayMode()) return false;
-    return record::Recorder::getInstance().isActive();
+[[nodiscard]] bool expectActiveRecording(RecordDialogBackend const& backend) {
+    if (backend.isReplayMode && backend.isReplayMode()) return false;
+    return backend.isActive && backend.isActive();
 }
 
 // SaveName and ConfirmDelete run with a finished recording waiting for a name.
-[[nodiscard]] bool expectPendingRecording() {
-    if (Playback::getInstance().isReplayMode()) return false;
-    return record::Recorder::getInstance().hasPendingRecording();
+[[nodiscard]] bool expectPendingRecording(RecordDialogBackend const& backend) {
+    if (backend.isReplayMode && backend.isReplayMode()) return false;
+    return backend.hasPendingRecording && backend.hasPendingRecording();
 }
 
 void closeDialog() { gDialog.store(RecordDialog::None, std::memory_order_release); }
@@ -86,7 +94,10 @@ void drawConfirmCancelDialog() {
 
 void drawSaveNameDialog() {
     if (!gSaveNameInitialized.exchange(true, std::memory_order_acq_rel)) {
-        gSaveNameBuffer = record::Recorder::getInstance().pendingRecordingName();
+        auto const      backend     = copyBackend();
+        std::string     initialName = backend.pendingRecordingName ? backend.pendingRecordingName() : std::string{};
+        std::lock_guard lock(gSaveNameMutex);
+        gSaveNameBuffer = std::move(initialName);
     }
     std::string const id = "playback.recordControls.dialog.saveTitle"_tr();
     if (!editor::ui::beginMessageDialog(
@@ -100,19 +111,26 @@ void drawSaveNameDialog() {
     editor::ui::dialogText("playback.recordControls.dialog.saveDescription"_tr(), true);
 
     std::array<char, 256> buffer{};
-    std::copy_n(gSaveNameBuffer.data(), std::min(gSaveNameBuffer.size(), buffer.size() - 1), buffer.data());
+    {
+        std::lock_guard lock(gSaveNameMutex);
+        std::copy_n(gSaveNameBuffer.data(), std::min(gSaveNameBuffer.size(), buffer.size() - 1), buffer.data());
+    }
     ImGui::PushStyleColor(ImGuiCol_FrameBg, editor::ui::theme::kButton);
     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, editor::ui::theme::kButtonHover);
     ImGui::PushStyleColor(ImGuiCol_FrameBgActive, editor::ui::theme::kButtonActive);
     ImGui::PushStyleColor(ImGuiCol_Text, editor::ui::theme::kText);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {12.0f, 10.0f});
+    float const font = ImGui::GetFontSize();
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {font * 0.7f, font * 0.55f});
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
     ImGui::SetNextItemWidth(-FLT_MIN);
     bool const edited =
         ImGui::InputText("##record-save-name", buffer.data(), buffer.size(), ImGuiInputTextFlags_AutoSelectAll);
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(4);
-    if (edited) gSaveNameBuffer = buffer.data();
+    if (edited) {
+        std::lock_guard lock(gSaveNameMutex);
+        gSaveNameBuffer = buffer.data();
+    }
 
     int const choice = editor::ui::dialogButtons({
         {"playback.recordControls.dialog.delete"_tr(), editor::ui::DialogButtonKind::Danger },
@@ -144,6 +162,24 @@ void drawConfirmDeleteDialog() {
 }
 
 } // namespace
+
+void setRecordDialogBackend(RecordDialogBackend backend) {
+    std::lock_guard lock(gBackendMutex);
+    gBackend = std::move(backend);
+}
+
+void resetRecordDialogBackend() {
+    {
+        std::lock_guard lock(gBackendMutex);
+        gBackend = {};
+    }
+    gChoice.store(Choice::None, std::memory_order_release);
+    gDialog.store(RecordDialog::None, std::memory_order_release);
+    gOpened.store(false, std::memory_order_release);
+    gSaveNameInitialized.store(false, std::memory_order_release);
+    std::lock_guard lock(gSaveNameMutex);
+    gSaveNameBuffer.clear();
+}
 
 void openRecordDialog(RecordDialog dialog) {
     // Each finished recording starts from its own timestamp name.
@@ -195,22 +231,31 @@ void tickRecordDialogs() {
     auto const dialog = currentDialog();
     if (dialog == RecordDialog::None) return;
 
+    auto const backend = copyBackend();
+
     // The recording these dialogs act on is gone (level exit, /record stop or discard): drop them.
-    bool const stale = (dialog == RecordDialog::ConfirmCancel && !expectActiveRecording())
-                    || (dialog == RecordDialog::ConfirmDelete && !expectPendingRecording())
-                    || (dialog == RecordDialog::SaveName && !expectPendingRecording());
+    bool const stale = (dialog == RecordDialog::ConfirmCancel && !expectActiveRecording(backend))
+                    || (dialog == RecordDialog::ConfirmDelete && !expectPendingRecording(backend))
+                    || (dialog == RecordDialog::SaveName && !expectPendingRecording(backend));
     if (stale) {
         closeDialog();
         return;
     }
 
-    auto& recorder = record::Recorder::getInstance();
     switch (gChoice.exchange(Choice::None, std::memory_order_acq_rel)) {
-    case Choice::Save:
-        if (recorder.savePendingRecording(gSaveNameBuffer)) closeDialog();
+    case Choice::Save: {
+        std::string saveName;
+        {
+            std::lock_guard lock(gSaveNameMutex);
+            saveName = gSaveNameBuffer;
+        }
+        if (backend.savePendingRecording && backend.savePendingRecording(saveName)) {
+            closeDialog();
+        }
         break;
+    }
     case Choice::Delete:
-        if (recorder.hasPendingRecording()) {
+        if (expectPendingRecording(backend)) {
             gDialog.store(RecordDialog::ConfirmDelete, std::memory_order_release);
             gOpened.store(true, std::memory_order_release);
         } else {
@@ -218,8 +263,11 @@ void tickRecordDialogs() {
         }
         break;
     case Choice::Confirm:
-        if (dialog == RecordDialog::ConfirmCancel) recorder.discard();
-        else recorder.discardPendingRecording();
+        if (dialog == RecordDialog::ConfirmCancel) {
+            if (backend.discard) backend.discard();
+        } else {
+            if (backend.discardPendingRecording) backend.discardPendingRecording();
+        }
         closeDialog();
         break;
     case Choice::Keep:

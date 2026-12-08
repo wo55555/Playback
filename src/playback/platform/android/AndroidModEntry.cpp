@@ -209,7 +209,6 @@ namespace playback::screen {
 
 namespace {
 
-std::atomic<RecordDialog>                              gActiveRecordDialog{RecordDialog::None};
 std::atomic<configuration::RecordingIndicatorPosition> gIndicatorPos{
     configuration::RecordingIndicatorPosition::TopRight
 };
@@ -218,20 +217,6 @@ std::atomic<configuration::RecordingIndicatorPosition> gLastVisibleIndicatorPos{
 };
 
 } // namespace
-
-void openRecordDialog(RecordDialog dialog) { gActiveRecordDialog.store(dialog, std::memory_order_release); }
-
-bool isRecordDialogVisible() { return gActiveRecordDialog.load(std::memory_order_acquire) != RecordDialog::None; }
-
-void drawRecordDialogs() {
-    if (gActiveRecordDialog.load(std::memory_order_acquire) == RecordDialog::None) {
-        return;
-    }
-    // Android recording currently saves directly on stop without a blocking modal.
-    gActiveRecordDialog.store(RecordDialog::None, std::memory_order_release);
-}
-
-void tickRecordDialogs() {}
 
 void hookRecordControls(bool enable) { (void)enable; }
 
@@ -533,7 +518,9 @@ void drawFloatingGlassPill(
                         }
                     )) {
                     if (recording) {
-                        (void)recordingEngine.stopAndSave();
+                        if (recordingEngine.finishToPending()) {
+                            screen::openRecordDialog(screen::RecordDialog::SaveName);
+                        }
                     } else {
                         (void)recordingEngine.startRecording();
                     }
@@ -746,14 +733,45 @@ public:
                 (void)mRecordingEngine->togglePause();
             }
         };
+        screen::setRecordDialogBackend(
+            screen::RecordDialogBackend{
+                .isReplayMode =
+                    [this]() {
+                        return !mReplaySession || mReplaySession->isActive()
+                            || mReplaySession->isReplayWorldTransitioning();
+                    },
+                .isActive            = [this]() { return mRecordingEngine && mRecordingEngine->isRecording(); },
+                .hasPendingRecording = [this]() { return mRecordingEngine && mRecordingEngine->hasPendingRecording(); },
+                .pendingRecordingName =
+                    [this]() { return mRecordingEngine ? mRecordingEngine->pendingRecordingName() : std::string{}; },
+                .savePendingRecording = [this](
+                                            std::string_view name
+                                        ) { return mRecordingEngine && mRecordingEngine->savePendingRecording(name); },
+                .discard =
+                    [this]() {
+                        if (mRecordingEngine) {
+                            (void)mRecordingEngine->discard();
+                        }
+                    },
+                .discardPendingRecording =
+                    [this]() {
+                        if (mRecordingEngine) {
+                            (void)mRecordingEngine->discardPendingRecording();
+                        }
+                    },
+            }
+        );
+
         uiCallbacks.onRecordFinish = [this]() {
             if (mRecordingEngine && mRecordingEngine->isRecording()) {
-                (void)mRecordingEngine->stopAndSave();
+                if (mRecordingEngine->finishToPending()) {
+                    screen::openRecordDialog(screen::RecordDialog::SaveName);
+                }
             }
         };
         uiCallbacks.onRecordCancel = [this]() {
             if (mRecordingEngine && mRecordingEngine->isRecording()) {
-                (void)mRecordingEngine->discard();
+                screen::openRecordDialog(screen::RecordDialog::ConfirmCancel);
             }
         };
         uiCallbacks.querySnapshot = [this]() -> NativeUiSnapshot {
@@ -798,6 +816,11 @@ public:
         AndroidGameRuntime::instance().setTickCallback([this](int tickDelta, uint32_t packetsDelta) {
             if (mRecordingEngine) {
                 mRecordingEngine->onGameTick(tickDelta, packetsDelta);
+            }
+        });
+        AndroidGameRuntime::instance().setWorldExitCallback([this]() {
+            if (mRecordingEngine) {
+                mRecordingEngine->onWorldExited();
             }
         });
 
@@ -846,13 +869,16 @@ public:
         AndroidEglOverlay::instance().setFrameRenderCallback({});
         AndroidGameRuntime::instance().setTickCallback({});
         AndroidGameRuntime::instance().setPacketRecordCallback({});
+        AndroidGameRuntime::instance().setWorldExitCallback({});
         AndroidGameRuntime::instance().setNativeUiCallbacks({});
         AndroidGameRuntime::instance().setRecordingPacketsActive(false);
         AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
+        screen::resetRecordDialogBackend();
         if (mReplaySession) {
             mReplaySession->requestStop();
         }
         if (mRecordingEngine) {
+            mRecordingEngine->onWorldExited();
             mRecordingEngine->detachPacketObserver();
         }
         if (mEditorController) {
@@ -940,6 +966,7 @@ private:
             mHadCameraActive.store(true, std::memory_order_release);
         }
 
+        screen::tickRecordDialogs();
         bool const browserOpen  = !transitioning && state.browser.visible;
         bool const editorOpen   = !transitioning && state.editorVisible;
         bool const recordDialog = !transitioning && screen::isRecordDialogVisible();
