@@ -396,7 +396,8 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
     out.showInspectorRail      = true;
     out.showOverviewMinimap    = false;
     out.useFixedCenterPlayhead = false;
-    out.showVirtualCameraRig   = false;
+    out.showVirtualCameraRig =
+        input.uiMetrics.isTouch() && input.uiMetrics.showVirtualJoystick && !input.focusCleanMode;
 
     float const menuBarH   = std::min(std::round(28.0f * scale), safeH);
     float const statusBarH = std::min(std::round(24.0f * scale), std::max(0.0f, safeH - menuBarH));

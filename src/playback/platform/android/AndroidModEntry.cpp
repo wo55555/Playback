@@ -705,6 +705,12 @@ public:
         mReplaySession->setLegacyReplayLoader(&AndroidReplayStore::loadLegacyReplay);
         mReplaySession->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });
         mReplaySession->sweepOrphanWorldsIfIdle();
+        AndroidGameRuntime::instance().setWorldEntitiesProvider([this]() -> std::vector<ports::WorldEntitySnapshot> {
+            if (!mEnabled.load(std::memory_order_acquire) || !mReplaySession || !mReplaySession->isActive()) {
+                return {};
+            }
+            return mReplaySession->snapshotReplayWorldEntities();
+        });
 
         mEditorController = std::make_unique<state::EditorController>(*mEditorContext, *mReplaySession);
 
@@ -870,6 +876,7 @@ public:
         AndroidGameRuntime::instance().setTickCallback({});
         AndroidGameRuntime::instance().setPacketRecordCallback({});
         AndroidGameRuntime::instance().setWorldExitCallback({});
+        AndroidGameRuntime::instance().setWorldEntitiesProvider({});
         AndroidGameRuntime::instance().setNativeUiCallbacks({});
         AndroidGameRuntime::instance().setRecordingPacketsActive(false);
         AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
@@ -983,6 +990,15 @@ private:
         editor::input::setUiVisible(uiActive && !editorFullscreen);
         AndroidInputBridge::instance().setOverlayConsumeAll(uiActive && !editorFullscreen);
 
+        auto const secondaryLook = AndroidInputBridge::instance().consumeSecondaryLookDelta();
+        if (!transitioning && editorOpen && !editorFullscreen && mReplaySession->isActive()
+            && !mReplaySession->isFollowingRecordedPlayer()
+            && (std::abs(secondaryLook.dx) > 1e-4f || std::abs(secondaryLook.dy) > 1e-4f)) {
+            float const degPerPx = 0.22f / std::max(1.0f, dpiScale);
+            mReplaySession
+                ->adjustFreeCamera(0.0f, 0.0f, 0.0f, secondaryLook.dx * degPerPx, secondaryLook.dy * degPerPx);
+        }
+
         auto submit = [this](state::EditorAction action) { mEditorContext->submit(std::move(action)); };
 
         if (transitioning) {
@@ -1010,7 +1026,8 @@ private:
                 AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
                 editorUi.draw(state, submit);
                 auto const videoRect = editorUi.viewportVideoRect();
-                if (videoRect.GetWidth() > 0.0f && videoRect.GetHeight() > 0.0f) {
+                if (!mReplaySession->isFollowingRecordedPlayer() && videoRect.GetWidth() > 0.0f
+                    && videoRect.GetHeight() > 0.0f) {
                     AndroidInputBridge::instance()
                         .setViewportLookRect(videoRect.min.x, videoRect.min.y, videoRect.max.x, videoRect.max.y);
                 } else {

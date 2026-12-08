@@ -1,5 +1,6 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -49,6 +50,8 @@ using ServerLevelSubTickFn     = void (*)(void* serverLevel);
 using LoopbackSendFn           = void (*)(void* sender, void* packet);
 using OptionsSetViewPerspFn    = void (*)(void* options, int perspective);
 using OptionsGetBoolFn         = bool (*)(void* options);
+using LrcCameraPosUpdaterFn    = void (*)(void* lrc, void* camState);
+using LrpGetFovFn              = float (*)(void* lrp, float alpha, bool applyEffects);
 using McBoolFn                 = bool (*)(void* mc);
 using McSetSimTimePauseFn      = void (*)(void* mc, bool paused);
 using McSetSimTimeScaleFn      = void (*)(void* mc, float scale);
@@ -579,6 +582,14 @@ uint32_t hudScreenControllerTickDetour(void* ctrl) {
     return AndroidGameRuntime::instance().onHudScreenControllerTick(ctrl);
 }
 
+void lrcCameraPosUpdaterDetour(void* lrc, void* camState) {
+    AndroidGameRuntime::instance().onLrcCameraPosUpdater(lrc, camState);
+}
+
+float lrpGetFovDetour(void* lrp, float alpha, bool applyEffects) {
+    return AndroidGameRuntime::instance().onLrpGetFov(lrp, alpha, applyEffects);
+}
+
 void proxyDispatcherDtor(void*) noexcept {}
 
 void proxyDispatcherHandle(
@@ -612,6 +623,8 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle scHandleEventHook;
     pl::memory::HookHandle scBind4Hook;
     pl::memory::HookHandle hscTickHook;
+    pl::memory::HookHandle lrcCameraPosUpdaterHook;
+    pl::memory::HookHandle lrpGetFovHook;
 #endif
 };
 
@@ -905,6 +918,52 @@ bool AndroidGameRuntime::initialize() {
         );
     }
 
+    if (isCodePtrInImage(mDetourAnchors.lrcCameraPosUpdaterVa, mDetourAnchors)) {
+        clearOrigPtr(mOrigLrcCameraPosUpdater);
+        pl::memory::HookHandle handle(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.lrcCameraPosUpdaterVa)),
+            reinterpret_cast<pl::memory::FuncPtr>(&lrcCameraPosUpdaterDetour),
+            &mOrigLrcCameraPosUpdater,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && loadOrigPtr(mOrigLrcCameraPosUpdater) != nullptr) {
+            mHookOwner->lrcCameraPosUpdaterHook = std::move(handle);
+            mLrcCameraPosUpdaterHooked.store(true, std::memory_order_release);
+            ports::logInfo(
+                "AndroidGameRuntime: hooked LevelRendererCamera pos updater (posOff={} fwdOff={})",
+                mDetourAnchors.lrcCameraPosOff,
+                mDetourAnchors.lrcCameraForwardOff
+            );
+        } else {
+            handle.reset();
+            clearOrigPtr(mOrigLrcCameraPosUpdater);
+            ports::logWarn("AndroidGameRuntime: failed to hook LevelRendererCamera pos updater");
+        }
+    } else {
+        ports::logWarn("AndroidGameRuntime: LevelRendererCamera pos updater anchor unresolved; hook skipped");
+    }
+
+    if (isCodePtrInImage(mDetourAnchors.lrpGetFovVa, mDetourAnchors)) {
+        clearOrigPtr(mOrigLrpGetFov);
+        pl::memory::HookHandle handle(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.lrpGetFovVa)),
+            reinterpret_cast<pl::memory::FuncPtr>(&lrpGetFovDetour),
+            &mOrigLrpGetFov,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && loadOrigPtr(mOrigLrpGetFov) != nullptr) {
+            mHookOwner->lrpGetFovHook = std::move(handle);
+            mLrpGetFovHooked.store(true, std::memory_order_release);
+            ports::logInfo("AndroidGameRuntime: hooked LevelRendererPlayer::getFov");
+        } else {
+            handle.reset();
+            clearOrigPtr(mOrigLrpGetFov);
+            ports::logWarn("AndroidGameRuntime: failed to hook LevelRendererPlayer::getFov");
+        }
+    } else {
+        ports::logWarn("AndroidGameRuntime: LevelRendererPlayer::getFov anchor unresolved; FOV hook skipped");
+    }
+
     mHasWorldLaunchHooks.store(mAnchors.hasWorldLaunchHooks(), std::memory_order_release);
     mHasPacketReplayHooks.store(mAnchors.hasPacketReplayHooks(), std::memory_order_release);
 #else
@@ -927,6 +986,8 @@ void AndroidGameRuntime::shutdown() {
         std::lock_guard lock(mLifecycleMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
+            mHookOwner->lrpGetFovHook.reset();
+            mHookOwner->lrcCameraPosUpdaterHook.reset();
             mHookOwner->hscTickHook.reset();
             mHookOwner->scBind4Hook.reset();
             mHookOwner->scHandleEventHook.reset();
@@ -951,6 +1012,8 @@ void AndroidGameRuntime::shutdown() {
         mScHandleEventHooked.store(false, std::memory_order_release);
         mScBindHooked.store(false, std::memory_order_release);
         mHscTickHooked.store(false, std::memory_order_release);
+        mLrcCameraPosUpdaterHooked.store(false, std::memory_order_release);
+        mLrpGetFovHooked.store(false, std::memory_order_release);
         mNativeUiHooked.store(false, std::memory_order_release);
         mHasWorldLaunchHooks.store(false, std::memory_order_release);
         mHasPacketReplayHooks.store(false, std::memory_order_release);
@@ -981,6 +1044,11 @@ void AndroidGameRuntime::shutdown() {
     }
 
     {
+        std::lock_guard elock(mWorldEntitiesProviderMutex);
+        mWorldEntitiesProvider = {};
+    }
+
+    {
         std::lock_guard nlock(mNativeUiCallbacksMutex);
         mNativeUiCallbacks = {};
     }
@@ -1000,6 +1068,8 @@ void AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigScHandleEvent);
             clearOrigPtr(mOrigScBind4);
             clearOrigPtr(mOrigHscTick);
+            clearOrigPtr(mOrigLrcCameraPosUpdater);
+            clearOrigPtr(mOrigLrpGetFov);
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
             mGameThreadId.store(std::thread::id{}, std::memory_order_release);
@@ -1058,6 +1128,11 @@ void AndroidGameRuntime::setPacketRecordCallback(PacketRecordCallback cb) {
 void AndroidGameRuntime::setWorldExitCallback(WorldExitCallback cb) {
     std::lock_guard lock(mWorldExitCallbackMutex);
     mWorldExitCallback = std::move(cb);
+}
+
+void AndroidGameRuntime::setWorldEntitiesProvider(WorldEntitiesProvider provider) {
+    std::lock_guard lock(mWorldEntitiesProviderMutex);
+    mWorldEntitiesProvider = std::move(provider);
 }
 
 void AndroidGameRuntime::setRecordingPacketsActive(bool active) {
@@ -1641,6 +1716,35 @@ void AndroidGameRuntime::setSimTimeScale(float scale) {
 }
 
 std::vector<state::ViewportEntityView> AndroidGameRuntime::queryWorldEntities() const {
+    WorldEntitiesProvider provider;
+    {
+        std::lock_guard lock(mWorldEntitiesProviderMutex);
+        provider = mWorldEntitiesProvider;
+    }
+    if (provider) {
+        auto provided = provider();
+        if (!provided.empty()) {
+            std::vector<state::ViewportEntityView> out;
+            out.reserve(provided.size());
+            for (auto& snap : provided) {
+                state::ViewportEntityView view{};
+                view.choice   = std::move(snap.choice);
+                view.label    = std::move(snap.label);
+                view.x        = snap.x;
+                view.y        = snap.y;
+                view.z        = snap.z;
+                view.height   = snap.height;
+                view.distance = snap.distance;
+                view.recorder = snap.recorder;
+                view.player   = snap.player;
+                view.mob      = snap.mob;
+                view.filter   = snap.filter;
+                out.push_back(std::move(view));
+            }
+            return out;
+        }
+    }
+
     if (!isInWorld()) {
         return {};
     }
@@ -1864,49 +1968,37 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
     }
 
     if (!beforeUpdate) {
+        ActorRotationData rot{};
+        rot.pitch     = ov.pitch;
+        rot.yaw       = ov.yaw;
+        rot.prevPitch = ov.pitch;
+        rot.prevYaw   = ov.yaw;
+        writeField<ActorRotationData>(rotComp, 0, rot);
         return;
     }
 
-    ActorRotationData const curRot        = readField<ActorRotationData>(rotComp, 0);
-    bool const              resetOccurred = !mTurnTrackValid || (curResetSeq != mTurnTrackLastResetSeq);
-    bool                    useQueuedRef  = false;
-    if (!resetOccurred) {
-        if (curLevelTick == mTurnTrackLevelTick) {
-            // Same sim tick as the queued turn: only emit incremental target changes.
-            useQueuedRef = true;
-        } else if (curLevelTick > mTurnTrackLevelTick && (curLevelTick - mTurnTrackLevelTick) <= 2u) {
-            bool const rotMoved = std::fabs(wrapDegrees(curRot.yaw - mTurnTrackSentFromYaw)) > 0.01f
-                               || std::fabs(curRot.pitch - mTurnTrackSentFromPitch) > 0.01f;
-            if (!rotMoved) {
-                useQueuedRef = true;
-            }
+    bool const resetOccurred = !mTurnTrackValid || (curResetSeq != mTurnTrackLastResetSeq);
+    if (resetOccurred) {
+        ActorRotationData const curRot = readField<ActorRotationData>(rotComp, 0);
+        float const             dYaw   = wrapDegrees(ov.yaw - curRot.yaw);
+        float const             dPitch = ov.pitch - curRot.pitch;
+        if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
+            Vec2Data const delta{-dPitch, dYaw};
+            reinterpret_cast<LpApplyTurnDeltaFn>(stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
         }
-    }
-
-    float const refYaw   = useQueuedRef ? mTurnTrackTargetYaw : curRot.yaw;
-    float const refPitch = useQueuedRef ? mTurnTrackTargetPitch : curRot.pitch;
-    float const dYaw     = wrapDegrees(ov.yaw - refYaw);
-    float const dPitch   = ov.pitch - refPitch;
-
-    if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
-        Vec2Data const delta{-dPitch, dYaw};
-        reinterpret_cast<LpApplyTurnDeltaFn>(stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
-
-        mTurnTrackValid         = true;
-        mTurnTrackLastResetSeq  = curResetSeq;
-        mTurnTrackLevelTick     = curLevelTick;
-        mTurnTrackSentFromYaw   = curRot.yaw;
-        mTurnTrackSentFromPitch = curRot.pitch;
-        mTurnTrackTargetYaw     = ov.yaw;
-        mTurnTrackTargetPitch   = ov.pitch;
-    } else if (resetOccurred) {
-        mTurnTrackValid         = true;
-        mTurnTrackLastResetSeq  = curResetSeq;
-        mTurnTrackLevelTick     = curLevelTick;
-        mTurnTrackSentFromYaw   = curRot.yaw;
-        mTurnTrackSentFromPitch = curRot.pitch;
-        mTurnTrackTargetYaw     = ov.yaw;
-        mTurnTrackTargetPitch   = ov.pitch;
+        mTurnTrackValid        = true;
+        mTurnTrackLastResetSeq = curResetSeq;
+        mTurnTrackTargetYaw    = ov.yaw;
+        mTurnTrackTargetPitch  = ov.pitch;
+    } else {
+        float const dYaw   = wrapDegrees(ov.yaw - mTurnTrackTargetYaw);
+        float const dPitch = ov.pitch - mTurnTrackTargetPitch;
+        if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
+            Vec2Data const delta{-dPitch, dYaw};
+            reinterpret_cast<LpApplyTurnDeltaFn>(stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
+            mTurnTrackTargetYaw   = ov.yaw;
+            mTurnTrackTargetPitch = ov.pitch;
+        }
     }
 }
 
@@ -2609,6 +2701,69 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
     }
 
     forward();
+}
+
+void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
+    DetourDepthGuard          depthGuard(mActiveDetours);
+    auto                      orig    = reinterpret_cast<LrcCameraPosUpdaterFn>(loadOrigPtr(mOrigLrcCameraPosUpdater));
+    AndroidGameAnchors const& anchors = mDetourAnchors;
+
+    if (!mStopping.load(std::memory_order_acquire) && mCameraOverrideActive.load(std::memory_order_acquire)
+        && isSanePtr(lrc)) {
+        CameraOverrideState ov{};
+        {
+            std::lock_guard lock(mOverrideMutex);
+            ov = mCameraOverride;
+        }
+        keyframe::CameraRenderState const renderState{ov.x, ov.y, ov.z, ov.yaw, ov.pitch, 0.0f, ov.fov};
+        if (ov.active && core::camera::isFiniteCameraState(renderState)) {
+            auto const     basis = core::camera::basisFromState(renderState);
+            Vec3Data const pos{ov.x, ov.y, ov.z};
+            Vec3Data const fwd{basis.forward.x, basis.forward.y, basis.forward.z};
+            if (isSanePtr(camState)) {
+                Vec3Data const origPos = readField<Vec3Data>(camState, 0x08);
+                Vec3Data const origFwd = readField<Vec3Data>(camState, 0x14);
+                writeField<Vec3Data>(camState, 0x08, pos);
+                writeField<Vec3Data>(camState, 0x14, fwd);
+                if (orig) {
+                    orig(lrc, camState);
+                }
+                writeField<Vec3Data>(camState, 0x08, origPos);
+                writeField<Vec3Data>(camState, 0x14, origFwd);
+            } else if (orig) {
+                orig(lrc, camState);
+            }
+            if (anchors.lrcCameraPosOff >= 0) {
+                writeField<Vec3Data>(lrc, anchors.lrcCameraPosOff, pos);
+            }
+            if (anchors.lrcCameraForwardOff >= 0) {
+                writeField<Vec3Data>(lrc, anchors.lrcCameraForwardOff, fwd);
+            }
+            return;
+        }
+    }
+
+    if (orig) {
+        orig(lrc, camState);
+    }
+}
+
+float AndroidGameRuntime::onLrpGetFov(void* lrp, float alpha, bool applyEffects) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire) && mCameraOverrideActive.load(std::memory_order_acquire)) {
+        CameraOverrideState ov{};
+        {
+            std::lock_guard lock(mOverrideMutex);
+            ov = mCameraOverride;
+        }
+        if (ov.active && std::isfinite(ov.fov) && ov.fov >= 5.0f && ov.fov <= 130.0f) {
+            return std::clamp(ov.fov, 5.0f, 130.0f);
+        }
+    }
+
+    auto orig = reinterpret_cast<LrpGetFovFn>(loadOrigPtr(mOrigLrpGetFov));
+    return orig ? orig(lrp, alpha, applyEffects) : 70.0f;
 }
 
 } // namespace playback::platform::android

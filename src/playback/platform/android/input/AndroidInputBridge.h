@@ -46,6 +46,11 @@ struct ScreenRect {
     float maxY{};
 };
 
+struct TouchLookDelta {
+    float dx{0.0f};
+    float dy{0.0f};
+};
+
 class AndroidInputBridge {
 public:
     static AndroidInputBridge& instance();
@@ -59,10 +64,11 @@ public:
     void setHudPillRect(float minX, float minY, float maxX, float maxY, bool visible) noexcept;
     void setViewportLookRect(float minX, float minY, float maxX, float maxY) noexcept;
 
-    [[nodiscard]] bool       overlayConsumeAll() const noexcept;
-    [[nodiscard]] ScreenRect viewportLookRect() const noexcept;
-    [[nodiscard]] uint64_t   touchEventCount() const noexcept;
-    [[nodiscard]] uint64_t   keyEventCount() const noexcept;
+    [[nodiscard]] bool           overlayConsumeAll() const noexcept;
+    [[nodiscard]] ScreenRect     viewportLookRect() const noexcept;
+    [[nodiscard]] TouchLookDelta consumeSecondaryLookDelta() noexcept;
+    [[nodiscard]] uint64_t       touchEventCount() const noexcept;
+    [[nodiscard]] uint64_t       keyEventCount() const noexcept;
 
     void drainFrameToImGui(ImGuiIO& io, float surfaceWidth, float surfaceHeight, float dpiScale, uint64_t nowMs);
 
@@ -89,6 +95,7 @@ private:
     [[nodiscard]] bool ensureMotionEventJni(void* env);
     [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 2000) const noexcept;
     [[nodiscard]] bool hitTestPill(float x, float y) const noexcept;
+    [[nodiscard]] bool hitTestViewportLook(float x, float y) const noexcept;
     void               clearQueuesAndPointers();
 
     std::atomic<bool>     mInstalled{false};
@@ -135,6 +142,12 @@ private:
     core::ui::GestureRecognizer mGesture;
     std::vector<int>            mActivePointers;
     std::optional<int>          mPrimaryPointerId;
+    std::optional<int>          mSecondaryPointerId;
+    float                       mSecondaryLastX{0.0f};
+    float                       mSecondaryLastY{0.0f};
+    mutable std::mutex          mSecondaryLookMutex;
+    float                       mSecondaryLookDx{0.0f};
+    float                       mSecondaryLookDy{0.0f};
     bool                        mParkCursorNextFrame{false};
     bool                        mHasDrainedMousePos{false};
     float                       mLastDrainedMouseX{0.0f};

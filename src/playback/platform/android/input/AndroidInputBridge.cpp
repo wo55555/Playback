@@ -374,6 +374,14 @@ ScreenRect AndroidInputBridge::viewportLookRect() const noexcept {
     };
 }
 
+TouchLookDelta AndroidInputBridge::consumeSecondaryLookDelta() noexcept {
+    std::lock_guard      lock(mSecondaryLookMutex);
+    TouchLookDelta const out{mSecondaryLookDx, mSecondaryLookDy};
+    mSecondaryLookDx = 0.0f;
+    mSecondaryLookDy = 0.0f;
+    return out;
+}
+
 uint64_t AndroidInputBridge::touchEventCount() const noexcept {
     return mTouchEventCount.load(std::memory_order_relaxed);
 }
@@ -388,6 +396,17 @@ bool AndroidInputBridge::hitTestPill(float x, float y) const noexcept {
     float const minY = mPillMinY.load(std::memory_order_relaxed);
     float const maxX = mPillMaxX.load(std::memory_order_relaxed);
     float const maxY = mPillMaxY.load(std::memory_order_relaxed);
+    return x >= minX && x <= maxX && y >= minY && y <= maxY;
+}
+
+bool AndroidInputBridge::hitTestViewportLook(float x, float y) const noexcept {
+    float const minX = mViewportMinX.load(std::memory_order_relaxed);
+    float const minY = mViewportMinY.load(std::memory_order_relaxed);
+    float const maxX = mViewportMaxX.load(std::memory_order_relaxed);
+    float const maxY = mViewportMaxY.load(std::memory_order_relaxed);
+    if (maxX <= minX || maxY <= minY) {
+        return false;
+    }
     return x >= minX && x <= maxX && y >= minY && y <= maxY;
 }
 
@@ -795,6 +814,14 @@ void AndroidInputBridge::clearQueuesAndPointers() {
     mGesture.reset();
     mActivePointers.clear();
     mPrimaryPointerId.reset();
+    mSecondaryPointerId.reset();
+    mSecondaryLastX = 0.0f;
+    mSecondaryLastY = 0.0f;
+    {
+        std::lock_guard lock(mSecondaryLookMutex);
+        mSecondaryLookDx = 0.0f;
+        mSecondaryLookDy = 0.0f;
+    }
     mParkCursorNextFrame = false;
     mHasDrainedMousePos  = false;
     mLastDrainedMouseX   = 0.0f;
@@ -813,6 +840,12 @@ void AndroidInputBridge::releaseAllForPause() {
     mLastFallbackMouseButtonMask.store(0, std::memory_order_release);
     int const      heldButtons = mOverlayMouseButtonMask.exchange(0, std::memory_order_acq_rel);
     uint64_t const nowMs       = monotonicNowMs();
+
+    {
+        std::lock_guard lock(mSecondaryLookMutex);
+        mSecondaryLookDx = 0.0f;
+        mSecondaryLookDy = 0.0f;
+    }
 
     std::lock_guard lock(mQueueMutex);
     mTouchQueue.clear();
@@ -908,37 +941,59 @@ void AndroidInputBridge::drainFrameToImGui(
         case kActionDown:
         case kActionPointerDown:
             addOrUpdatePointer(ev.pointerId);
-            mGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
             if (!mPrimaryPointerId.has_value()) {
+                mGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
                 mPrimaryPointerId    = ev.pointerId;
                 mParkCursorNextFrame = false;
                 io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
                 io.AddMousePosEvent(ev.x, ev.y);
                 io.AddMouseButtonEvent(0, true);
+            } else if (masked == kActionPointerDown && ev.pointerId != *mPrimaryPointerId
+                       && !mSecondaryPointerId.has_value() && hitTestViewportLook(ev.x, ev.y)) {
+                mSecondaryPointerId = ev.pointerId;
+                mSecondaryLastX     = ev.x;
+                mSecondaryLastY     = ev.y;
+            } else {
+                mGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
             }
             break;
         case kActionMove:
-            mGesture.onTouchMove(ev.pointerId, ev.x, ev.y, ev.timeMs);
-            if (mPrimaryPointerId.has_value() && *mPrimaryPointerId == ev.pointerId) {
-                io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-                io.AddMousePosEvent(ev.x, ev.y);
+            if (mSecondaryPointerId.has_value() && ev.pointerId == *mSecondaryPointerId) {
+                {
+                    std::lock_guard lock(mSecondaryLookMutex);
+                    mSecondaryLookDx += (ev.x - mSecondaryLastX);
+                    mSecondaryLookDy += (ev.y - mSecondaryLastY);
+                }
+                mSecondaryLastX = ev.x;
+                mSecondaryLastY = ev.y;
+            } else {
+                mGesture.onTouchMove(ev.pointerId, ev.x, ev.y, ev.timeMs);
+                if (mPrimaryPointerId.has_value() && *mPrimaryPointerId == ev.pointerId) {
+                    io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+                    io.AddMousePosEvent(ev.x, ev.y);
+                }
             }
             break;
         case kActionUp:
         case kActionPointerUp:
             removePointer(ev.pointerId);
-            mGesture.onTouchUp(ev.pointerId, ev.timeMs);
-            if (mPrimaryPointerId.has_value() && *mPrimaryPointerId == ev.pointerId) {
-                io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-                io.AddMousePosEvent(ev.x, ev.y);
-                io.AddMouseButtonEvent(0, false);
-                mPrimaryPointerId.reset();
-                mParkCursorNextFrame = true;
+            if (mSecondaryPointerId.has_value() && ev.pointerId == *mSecondaryPointerId) {
+                mSecondaryPointerId.reset();
+            } else {
+                mGesture.onTouchUp(ev.pointerId, ev.timeMs);
+                if (mPrimaryPointerId.has_value() && *mPrimaryPointerId == ev.pointerId) {
+                    io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+                    io.AddMousePosEvent(ev.x, ev.y);
+                    io.AddMouseButtonEvent(0, false);
+                    mPrimaryPointerId.reset();
+                    mParkCursorNextFrame = true;
+                }
             }
             break;
         case kActionCancel:
             mActivePointers.clear();
             mGesture.onTouchCancel();
+            mSecondaryPointerId.reset();
             if (mPrimaryPointerId.has_value()) {
                 io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
                 if (ev.x != 0.0f || ev.y != 0.0f) {

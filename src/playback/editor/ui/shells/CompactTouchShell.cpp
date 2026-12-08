@@ -6,7 +6,6 @@
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/core/ui/EditorCommandSpec.h"
 #include "playback/core/ui/ThemeSpec.h"
-#include "playback/core/ui/TouchJoystickModel.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/ReplayEditor.h"
 #include "playback/editor/ui/components/Widgets.h"
@@ -41,7 +40,6 @@ namespace {
 constexpr float kPi                = 3.14159265358979323846f;
 constexpr float kTwoPi             = 6.28318530717958647692f;
 constexpr float kDegToRad          = kPi / 180.0f;
-constexpr float kBaseFlySpeed      = 10.0f; // blocks per second at 1.0x
 constexpr float kFixedStripMinZoom = 0.35f;
 constexpr float kFixedStripMaxZoom = 8.0f;
 
@@ -49,7 +47,6 @@ constexpr float kFixedStripMaxZoom = 8.0f;
 constexpr ImU32 kGlassBg       = IM_COL32(15, 18, 25, 224);        // obsidian glass
 constexpr ImU32 kGlassBgSheet  = IM_COL32(15, 18, 25, 242);        // bottom sheet obsidian
 constexpr ImU32 kSideSheetBg   = IM_COL32(16, 19, 26, 238);        // side sheet obsidian
-constexpr ImU32 kGlassRigBg    = IM_COL32(15, 18, 25, 188);        // translucent virtual camera rig
 constexpr ImU32 kTrackWellBg   = IM_COL32(12, 15, 21, 224);        // recessed track well
 constexpr ImU32 kGlassBorder   = IM_COL32(255, 255, 255, 24);      // crisp 1px hairline border
 constexpr ImU32 kGlassBorderHi = IM_COL32(255, 255, 255, 56);      // hover/active hairline
@@ -70,27 +67,9 @@ constexpr ImU32 kStepIconRest  = IM_COL32(0xdc, 0xe3, 0xee, 0xff); // #DCE3EE ba
     };
 }
 
-[[nodiscard]] float flySpeedMultiplier(int tier) noexcept {
-    switch (tier) {
-    case 0:
-        return 0.5f;
-    case 2:
-        return 2.0f;
-    case 1:
-    default:
-        return 1.0f;
-    }
-}
-
 [[nodiscard]] std::string formatSpeedTag(float speed) {
     char buf[16]{};
     std::snprintf(buf, sizeof(buf), "%gx", static_cast<double>(speed));
-    return std::string(buf);
-}
-
-[[nodiscard]] std::string formatFlySpeedTag(int tier) {
-    char buf[16]{};
-    std::snprintf(buf, sizeof(buf), "%.1fx", static_cast<double>(flySpeedMultiplier(tier)));
     return std::string(buf);
 }
 
@@ -222,20 +201,6 @@ void drawChevronGlyph(ImDrawList* drawList, ImVec2 center, float size, bool poin
         {center.x + halfW, center.y - dir * halfH},
     };
     drawList->AddPolyline(pts, 3, color, ImDrawFlags_None, std::max(1.4f, 1.6f * dp));
-}
-
-void drawArrowGlyph(ImDrawList* drawList, ImVec2 center, float size, bool pointUp, ImU32 color, float dp) {
-    float const dir    = pointUp ? -1.0f : 1.0f;
-    float const stemH  = size * 0.28f;
-    float const headW  = size * 0.22f;
-    float const stroke = std::max(1.6f, 1.8f * dp);
-    drawList->AddLine({center.x, center.y - stemH}, {center.x, center.y + stemH}, color, stroke);
-    ImVec2 const head[3]{
-        {center.x - headW, center.y + dir * (stemH - headW)},
-        {center.x,         center.y + dir * stemH          },
-        {center.x + headW, center.y + dir * (stemH - headW)},
-    };
-    drawList->AddPolyline(head, 3, color, ImDrawFlags_None, stroke);
 }
 
 void drawJogIcon(ImDrawList* drawList, ImVec2 center, float radius, ImU32 color, float dp) {
@@ -937,6 +902,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     // 4. Focus / Native Fly-Cam Mode: hide all chrome/dock/rig and show only a compact top-right capsule.
     if (mFocusCleanMode) {
+        mTouchCameraRig.reset();
         bool const  isTouch       = ctx.uiMetrics.isTouch();
         float const margin        = 10.0f * dp;
         float const pad           = 5.0f * dp;
@@ -1696,230 +1662,34 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     float const rigBottomLimit = scrubDockTop - stripDockGap - contextStripH - std::round(10.0f * dp);
 
     // 6. Layer 3: Live Thumb-Zone 3D Camera Rig (hidden automatically on keyboard/mouse or gamepad).
-    if (solution.showVirtualCameraRig && !exportActive) {
-        if (!ctx.state.followingRecordedPlayer && ctx.commands.isTouchVirtualJoystickEnabled()) {
-            float const speed = kBaseFlySpeed * flySpeedMultiplier(mFlySpeedTier);
-            float const dt    = std::clamp(io.DeltaTime, 0.0f, 0.1f);
+    mTouchCameraRig.draw(ctx, solution, solution.viewportRect, exportActive);
+    if (solution.showVirtualCameraRig && !exportActive && ctx.state.followingRecordedPlayer
+        && ctx.state.followThirdPerson) {
+        // Single clean frosted [Reset Orbit] pill at the right thumb edge during 3P follow.
+        std::string const resetLabel = "playback.refactorEditor.compactShell.resetOrbit"_tr();
+        float const       pillH      = std::clamp(40.0f * dp, 36.0f * dp, 44.0f * dp);
+        float const       pillW      = measureGlassButtonWidth(resetLabel.c_str(), minHit, true, dp);
+        float const       rightLimit = showJogWheel ? (jogAreaTop - 10.0f * dp) : rigBottomLimit;
+        float const       pillX      = std::max(safeRect.x + 12.0f * dp, safeRect.right() - 14.0f * dp - pillW);
+        float const       pillY      = std::max(workTop + 8.0f * dp, rightLimit - pillH);
 
-            // 6a. Lower-Left Virtual Thumbstick
-            {
-                float const availH   = std::max(80.0f * dp, rigBottomLimit - workTop);
-                float const stickR   = std::clamp(50.0f * dp, 34.0f * dp, availH * 0.44f);
-                float const diameter = stickR * 2.0f;
-                float const stickX   = safeRect.x + 14.0f * dp;
-                float const idealY   = workTop + (rigBottomLimit - workTop - diameter) * 0.64f;
-                float const stickY =
-                    std::clamp(idealY, workTop + 8.0f * dp, std::max(workTop + 8.0f * dp, rigBottomLimit - diameter));
-
-                ImGui::SetNextWindowPos({stickX, stickY});
-                ImGui::SetNextWindowSize({diameter, diameter});
-                ImGui::Begin("##CompactVirtualJoystick", nullptr, overlayFlags | inputBlock);
-
-                ImVec2 const winOrigin = ImGui::GetWindowPos();
-                ImVec2 const center{winOrigin.x + stickR, winOrigin.y + stickR};
-                ImGui::SetCursorPos({0.0f, 0.0f});
-                ImGui::InvisibleButton("##compact-move-stick", {diameter, diameter});
-                bool const active  = ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
-                bool const hovered = ImGui::IsItemHovered();
-
-                core::ui::JoystickOutput joyOut{};
-                float const              maxThumbR = stickR * 0.62f;
-                if (active) {
-                    float const dx = io.MousePos.x - center.x;
-                    float const dy = io.MousePos.y - center.y;
-                    joyOut         = core::ui::evaluateVirtualJoystick(dx, dy, maxThumbR);
-                    if (joyOut.magnitude > 0.0f && dt > 0.0f) {
-                        ctx.commands
-                            .adjustFreeCamera(joyOut.forward * speed * dt, joyOut.right * speed * dt, 0.0f, 0.0f, 0.0f);
-                    }
-                }
-
-                ImDrawList* dl = ImGui::GetWindowDrawList();
-                dl->AddCircleFilled(center, stickR, kGlassRigBg, 40);
-                dl->PathClear();
-                dl->PathArcTo(center, std::max(1.0f, stickR - 1.0f), -kPi * 0.78f, -kPi * 0.22f, 18);
-                dl->PathStroke(kGlassTopSheen, ImDrawFlags_None, 1.0f);
-                dl->AddCircle(
-                    center,
-                    stickR,
-                    active    ? theme::withAlpha(theme::kAccent, 0xe0)
-                    : hovered ? kGlassBorderHi
-                              : kGlassBorder,
-                    40,
-                    active ? 1.5f : 1.0f
-                );
-                dl->AddCircle(center, stickR * 0.56f, IM_COL32(0xff, 0xff, 0xff, 0x20), 32, 1.0f);
-
-                // 4 subtle cardinal ticks.
-                float const tickInner = stickR * 0.78f;
-                float const tickOuter = stickR * 0.90f;
-                for (int i = 0; i < 4; ++i) {
-                    float const a = static_cast<float>(i) * (kPi * 0.5f);
-                    dl->AddLine(
-                        {center.x + std::cos(a) * tickInner, center.y + std::sin(a) * tickInner},
-                        {center.x + std::cos(a) * tickOuter, center.y + std::sin(a) * tickOuter},
-                        IM_COL32(0xff, 0xff, 0xff, 0x48),
-                        1.4f
-                    );
-                }
-
-                if (!active) {
-                    std::string const stickLabel = "playback.refactorEditor.compactShell.moveStick"_tr();
-                    ImVec2 const      labelSize  = ImGui::CalcTextSize(stickLabel.c_str());
-                    dl->AddText(
-                        {center.x - labelSize.x * 0.5f, winOrigin.y + diameter - labelSize.y - 6.0f * dp},
-                        IM_COL32(0xe6, 0xec, 0xf5, 0xc8),
-                        stickLabel.c_str()
-                    );
-                }
-
-                // Glowing blue inner thumb knob.
-                ImVec2 const knobPos{center.x + joyOut.thumbOffsetX, center.y + joyOut.thumbOffsetY};
-                float const  knobR = stickR * 0.34f;
-                dl->AddCircleFilled(
-                    knobPos,
-                    knobR + (active ? 6.0f : 3.5f) * dp,
-                    theme::withAlpha(theme::kAccent, active ? 0x58 : 0x30),
-                    28
-                );
-                dl->AddCircleFilled(knobPos, knobR, active ? theme::kButtonPrimaryHover : theme::kAccent, 28);
-                dl->AddCircle(knobPos, knobR, IM_COL32(0xff, 0xff, 0xff, active ? 0xee : 0xa8), 28, 1.4f);
-
-                ImGui::End();
-            }
-
-            // 6b. Right Thumb-Edge Vertical Stack: [Up] [Down] [0.5x / 1.0x / 2.0x]
-            {
-                float const btnD       = std::clamp(44.0f * dp, 38.0f * dp, 48.0f * dp);
-                float const stackGap   = 8.0f * dp;
-                float const stackH     = btnD * 3.0f + stackGap * 2.0f;
-                float const rightLimit = showJogWheel ? (jogAreaTop - 8.0f * dp) : rigBottomLimit;
-
-                if (rightLimit - workTop >= stackH + 8.0f * dp) {
-                    float const stackX = safeRect.right() - 14.0f * dp - btnD;
-                    float const idealY = workTop + (rightLimit - workTop - stackH) * 0.65f;
-                    float const stackY =
-                        std::clamp(idealY, workTop + 6.0f * dp, std::max(workTop + 6.0f * dp, rightLimit - stackH));
-
-                    ImGui::SetNextWindowPos({stackX, stackY});
-                    ImGui::SetNextWindowSize({btnD, stackH});
-                    ImGui::Begin("##CompactAltitudeStack", nullptr, overlayFlags | inputBlock);
-                    ImDrawList* dl = ImGui::GetWindowDrawList();
-
-                    auto drawCircleRigButton = [&](char const* id, float localY, bool accent, auto&& drawContent) {
-                        ImGui::SetCursorPos({0.0f, localY});
-                        ImVec2 const pos = ImGui::GetCursorScreenPos();
-                        auto const   res = playback::ui::interact(
-                            id,
-                            core::ui::RectF{pos.x, pos.y, btnD, btnD},
-                            playback::ui::InteractionOptions{.advanceCursor = true}
-                        );
-                        bool const   clicked = res.clicked;
-                        bool const   hovered = res.hovered;
-                        bool const   held    = res.held;
-                        ImVec2 const centre{pos.x + btnD * 0.5f, pos.y + btnD * 0.5f};
-                        float const  r = btnD * 0.5f;
-
-                        ImU32 const fill = held    ? theme::withAlpha(theme::kAccent, 0x62)
-                                         : accent  ? theme::withAlpha(theme::kAccent, 0x38)
-                                         : hovered ? IM_COL32(22, 27, 37, 230)
-                                                   : kGlassBg;
-                        ImU32 const rim  = (held || accent) ? theme::withAlpha(theme::kAccent, 0xd8)
-                                         : hovered          ? kGlassBorderHi
-                                                            : kGlassBorder;
-                        dl->AddCircleFilled(centre, r, fill, 28);
-                        dl->PathClear();
-                        dl->PathArcTo(centre, std::max(1.0f, r - 1.0f), -kPi * 0.78f, -kPi * 0.22f, 14);
-                        dl->PathStroke(kGlassTopSheen, ImDrawFlags_None, 1.0f);
-                        dl->AddCircle(centre, r, rim, 28, (held || accent) ? 1.25f : 1.0f);
-                        drawContent(centre, held || hovered || accent);
-                        return std::pair<bool, bool>{clicked, held};
-                    };
-
-                    // [Up] Ascend
-                    auto const [ascClicked, ascHeld] =
-                        drawCircleRigButton("##rig-ascend", 0.0f, false, [&](ImVec2 centre, bool lit) {
-                            drawArrowGlyph(
-                                dl,
-                                centre,
-                                btnD * 0.58f,
-                                true,
-                                lit ? theme::kIconHighlight : theme::kIconActive,
-                                dp
-                            );
-                        });
-                    (void)ascClicked;
-                    if (ascHeld && dt > 0.0f) {
-                        ctx.commands.adjustFreeCamera(0.0f, 0.0f, speed * dt, 0.0f, 0.0f);
-                    }
-
-                    // [Down] Descend
-                    auto const [descClicked, descHeld] =
-                        drawCircleRigButton("##rig-descend", btnD + stackGap, false, [&](ImVec2 centre, bool lit) {
-                            drawArrowGlyph(
-                                dl,
-                                centre,
-                                btnD * 0.58f,
-                                false,
-                                lit ? theme::kIconHighlight : theme::kIconActive,
-                                dp
-                            );
-                        });
-                    (void)descClicked;
-                    if (descHeld && dt > 0.0f) {
-                        ctx.commands.adjustFreeCamera(0.0f, 0.0f, -speed * dt, 0.0f, 0.0f);
-                    }
-
-                    // [0.5x / 1.0x / 2.0x] Fly speed tier cycle
-                    std::string const tierLabel        = formatFlySpeedTag(mFlySpeedTier);
-                    auto const [tierClicked, tierHeld] = drawCircleRigButton(
-                        "##rig-fly-speed",
-                        (btnD + stackGap) * 2.0f,
-                        mFlySpeedTier != 1,
-                        [&](ImVec2 centre, bool lit) {
-                            ImVec2 const ts = ImGui::CalcTextSize(tierLabel.c_str());
-                            dl->AddText(
-                                {centre.x - ts.x * 0.5f, widgets::textYForCentre(centre.y, tierLabel.c_str())},
-                                lit ? theme::kIconHighlight : theme::kText,
-                                tierLabel.c_str()
-                            );
-                        }
-                    );
-                    (void)tierHeld;
-                    if (tierClicked) {
-                        mFlySpeedTier = (mFlySpeedTier + 1) % 3;
-                    }
-
-                    ImGui::End();
-                }
-            }
-        } else if (ctx.state.followingRecordedPlayer && ctx.state.followThirdPerson) {
-            // Single clean frosted [Reset Orbit] pill at the right thumb edge during 3P follow.
-            std::string const resetLabel = "playback.refactorEditor.compactShell.resetOrbit"_tr();
-            float const       pillH      = std::clamp(40.0f * dp, 36.0f * dp, 44.0f * dp);
-            float const       pillW      = measureGlassButtonWidth(resetLabel.c_str(), minHit, true, dp);
-            float const       rightLimit = showJogWheel ? (jogAreaTop - 10.0f * dp) : rigBottomLimit;
-            float const       pillX      = std::max(safeRect.x + 12.0f * dp, safeRect.right() - 14.0f * dp - pillW);
-            float const       pillY      = std::max(workTop + 8.0f * dp, rightLimit - pillH);
-
-            ImGui::SetNextWindowPos({pillX, pillY});
-            ImGui::SetNextWindowSize({pillW, pillH});
-            ImGui::Begin("##CompactResetOrbitPill", nullptr, overlayFlags | inputBlock);
-            ImGui::SetCursorPos({0.0f, 0.0f});
-            if (glassButton(
-                    "##rig-reset-orbit",
-                    resetLabel.c_str(),
-                    {pillW, pillH},
-                    {.pillShape = true},
-                    dp,
-                    ICON_RESET,
-                    resetLabel.c_str(),
-                    allowTooltips
-                )) {
-                ctx.commands.resetThirdPersonOrbit();
-            }
-            ImGui::End();
+        ImGui::SetNextWindowPos({pillX, pillY});
+        ImGui::SetNextWindowSize({pillW, pillH});
+        ImGui::Begin("##CompactResetOrbitPill", nullptr, overlayFlags | inputBlock);
+        ImGui::SetCursorPos({0.0f, 0.0f});
+        if (glassButton(
+                "##rig-reset-orbit",
+                resetLabel.c_str(),
+                {pillW, pillH},
+                {.pillShape = true},
+                dp,
+                ICON_RESET,
+                resetLabel.c_str(),
+                allowTooltips
+            )) {
+            ctx.commands.resetThirdPersonOrbit();
         }
+        ImGui::End();
     }
 
     // 7. Layer 4: Bottom Thumb-Zone Precision Timeline Dock (!mMultiTrackOpen && !mFocusCleanMode).

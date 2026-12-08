@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/configuration/Config.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
@@ -49,22 +49,22 @@ public:
     state::editing::model::SelectionModel&                     selection() { return mSelection; }
     void                                                       submitAction(playback::state::EditorAction action) const;
 
-    void               seekTo(int tick) override;
-    void               seekRelative(int tickDelta) override;
+    void                       seekTo(int tick) override;
+    void                       seekRelative(int tickDelta) override;
     void                       undo(std::size_t steps = 1) override;
     void                       redo(std::size_t steps = 1) override;
-    void               toggleViewportMaximized() override { mViewportMaximized = !mViewportMaximized; }
-    [[nodiscard]] bool isViewportMaximized() const override { return mViewportMaximized; }
-    void               toggleCameraPath() override;
-    [[nodiscard]] bool isCameraPathVisible() const override { return mCameraPathVisible; }
-    bool               deleteSelection() override;
-    bool               addKeyframeAtPlayhead() override;
+    void                       toggleViewportMaximized() override { mViewportMaximized = !mViewportMaximized; }
+    [[nodiscard]] bool         isViewportMaximized() const override { return mViewportMaximized; }
+    void                       toggleCameraPath() override;
+    [[nodiscard]] bool         isCameraPathVisible() const override { return mCameraPathVisible; }
+    bool                       deleteSelection() override;
+    bool                       addKeyframeAtPlayhead() override;
     bool                       addCameraKeyframeAtPlayhead() override;
     [[nodiscard]] std::string  addCameraKeyframeBlockedReason() override;
-    bool               selectAllKeyframes() override;
-    bool               copySelection() override;
-    bool               pasteAtPlayhead() override;
-    bool               addMarkerAtPlayhead() override;
+    bool                       selectAllKeyframes() override;
+    bool                       copySelection() override;
+    bool                       pasteAtPlayhead() override;
+    bool                       addMarkerAtPlayhead() override;
     bool                       canSplitClipAtPlayhead() override;
     bool                       splitClipAtPlayhead() override;
     bool                       canTrimClipAtPlayhead(bool trimIn) override;
@@ -82,11 +82,11 @@ public:
     void                           setCompositionGuides(guides::GuideSet set) override;
     [[nodiscard]] bool             isSnapEnabled() const override { return mTimelinePanel.isSnapEnabled(); }
     void                           setSnapEnabled(bool enabled) override;
-    [[nodiscard]] float videoAspectRatio() const override { return mVideoAspectRatio; }
-    void                setVideoAspectRatio(float ratio) override;
-    void                openExportDialog() override;
-    void                      openExportSingleClip(std::string const& clipId) override;
-    void                      openExportScene(std::string const& sceneId) override;
+    [[nodiscard]] float            videoAspectRatio() const override { return mVideoAspectRatio; }
+    void                           setVideoAspectRatio(float ratio) override;
+    void                           openExportDialog() override;
+    void                           openExportSingleClip(std::string const& clipId) override;
+    void                           openExportScene(std::string const& sceneId) override;
     [[nodiscard]] int              exportStartTick() const override;
     [[nodiscard]] int              exportEndTick() const override;
     [[nodiscard]] int              exportFps() const override { return mDetailsPanel.exportPage().fps(); }
@@ -204,10 +204,10 @@ private:
 
     float                                mDetailsWidthRatio{0.235f};
     float                                mTimelineHeightRatio{0.26f};
-    float                    mVideoAspectRatio{16.0f / 9.0f};
-    UiScaleTier              mUiScaleTier{UiScaleTier::Auto};
-    ShortcutKeyframeLensMode mShortcutKeyframeLensMode{ShortcutKeyframeLensMode::MatchPreview};
-    bool                     mThirdPersonOrbitModeActive{false};
+    float                                mVideoAspectRatio{16.0f / 9.0f};
+    UiScaleTier                          mUiScaleTier{UiScaleTier::Auto};
+    ShortcutKeyframeLensMode             mShortcutKeyframeLensMode{ShortcutKeyframeLensMode::MatchPreview};
+    bool                                 mThirdPersonOrbitModeActive{false};
     Rect                                 mShellOverlayRect{};
     core::ui::LayoutPreference           mLayoutPreference{core::ui::LayoutPreference::Auto};
     std::optional<core::ui::LayoutClass> mLastEditorLayoutClass{};
@@ -215,7 +215,7 @@ private:
     std::optional<ports::InputMode>      mSimulatedInputMode{};
     bool                                 mInspectorDrawerOpen{false};
     bool                                 mCompactTimelineExpanded{false};
-    bool                                 mShowTouchVirtualJoystick{false};
+    bool                                 mShowTouchVirtualJoystick{true};
     BlockPickerFn                        mBlockPicker;
     BlockPickRequesterFn                 mBlockPickRequester;
     BlockPickPollerFn                    mBlockPickPoller;

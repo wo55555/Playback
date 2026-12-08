@@ -2,6 +2,7 @@
 
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/components/TouchCameraRig.h"
 
 namespace playback::editor::ui {
 
@@ -22,8 +23,8 @@ private:
     bool mRestoreAutoPreviewOnExit{false};
     bool mUserToggledPreviewInFocus{false};
 
-    int   mFlySpeedTier{1}; // 0: 0.5x, 1: 1.0x, 2: 2.0x
-    float mFixedStripZoom{1.0f};
+    TouchCameraRig mTouchCameraRig;
+    float          mFixedStripZoom{1.0f};
 
     // Fixed-center-playhead strip drag state.
     bool  mScrubbingFixedStrip{false};

@@ -2,6 +2,7 @@
 
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
+#include "playback/ports/IGameRuntime.h"
 #include "playback/state/EditorState.h"
 
 #include <array>
@@ -71,9 +72,10 @@ struct NativeUiCallbacks {
 // Manages live Android ARM64 runtime hooks against libminecraftpe.so using resolved anchors.
 class AndroidGameRuntime {
 public:
-    using TickCallback         = std::function<void(int tickDelta, uint32_t packetsDelta)>;
-    using PacketRecordCallback = std::function<void(uint16_t packetId, std::string payload)>;
-    using WorldExitCallback    = std::function<void()>;
+    using TickCallback          = std::function<void(int tickDelta, uint32_t packetsDelta)>;
+    using PacketRecordCallback  = std::function<void(uint16_t packetId, std::string payload)>;
+    using WorldExitCallback     = std::function<void()>;
+    using WorldEntitiesProvider = std::function<std::vector<ports::WorldEntitySnapshot>()>;
 
     // Matches libc++ std::shared_ptr<void> layout (16 bytes) with a non-trivial destructor
     // so AAPCS64 returns via x8 without mutating reference counts in packet creation detours.
@@ -108,6 +110,7 @@ public:
     void setTickCallback(TickCallback cb);
     void setPacketRecordCallback(PacketRecordCallback cb);
     void setWorldExitCallback(WorldExitCallback cb);
+    void setWorldEntitiesProvider(WorldEntitiesProvider provider);
     void setRecordingPacketsActive(bool active);
     void setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick);
 
@@ -173,6 +176,8 @@ public:
                 void*       bag
             );
     uint32_t onHudScreenControllerTick(void* ctrl);
+    void     onLrcCameraPosUpdater(void* lrc, void* camState);
+    float    onLrpGetFov(void* lrp, float alpha, bool applyEffects);
 
 private:
     AndroidGameRuntime();
@@ -226,6 +231,8 @@ private:
     std::atomic<bool>            mScHandleEventHooked{false};
     std::atomic<bool>            mScBindHooked{false};
     std::atomic<bool>            mHscTickHooked{false};
+    std::atomic<bool>            mLrcCameraPosUpdaterHooked{false};
+    std::atomic<bool>            mLrpGetFovHooked{false};
     std::atomic<bool>            mNativeUiHooked{false};
     std::atomic<bool>            mForceHideHud{false};
     std::atomic<bool>            mHasWorldLaunchHooks{false};
@@ -254,6 +261,8 @@ private:
     void*                        mOrigScHandleEvent{nullptr};
     void*                        mOrigScBind4{nullptr};
     void*                        mOrigHscTick{nullptr};
+    void*                        mOrigLrcCameraPosUpdater{nullptr};
+    void*                        mOrigLrpGetFov{nullptr};
     std::atomic<void*>           mMcDeleteFn{nullptr};
     std::atomic<std::thread::id> mGameThreadId{};
     std::atomic<uint64_t>        mUpdateTicks{0};
@@ -278,11 +287,8 @@ private:
     bool     mTurnTickWatchActive{false};
     bool     mTurnTrackValid{false};
     uint64_t mTurnTrackLastResetSeq{0};
-    uint64_t mTurnTrackLevelTick{0};
     uint64_t mTurnLastSeenLevelTick{0};
     uint32_t mTurnFramesWithoutLevelTick{0};
-    float    mTurnTrackSentFromYaw{0.0f};
-    float    mTurnTrackSentFromPitch{0.0f};
     float    mTurnTrackTargetYaw{0.0f};
     float    mTurnTrackTargetPitch{0.0f};
 
@@ -306,6 +312,9 @@ private:
 
     std::mutex        mWorldExitCallbackMutex;
     WorldExitCallback mWorldExitCallback;
+
+    mutable std::mutex    mWorldEntitiesProviderMutex;
+    WorldEntitiesProvider mWorldEntitiesProvider;
 
     mutable std::mutex mNativeUiCallbacksMutex;
     NativeUiCallbacks  mNativeUiCallbacks{};

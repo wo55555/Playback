@@ -6,6 +6,7 @@
 #include "playback/editor/ui/ReplayEditor.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/exporting/ExportTypes.h"
 #include "playback/ui/component/Button.h"
 #include "playback/ui/foundation/Context.h"
 
@@ -82,10 +83,22 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
     float const workBottom    = safeRect.bottom() - statusHeight;
     float const contentHeight = std::max(1.0f, workBottom - workTop);
 
-    bool const             popupOpen  = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
-    ImGuiWindowFlags const inputBlock = popupOpen ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
+    bool const             popupOpen    = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    bool const             exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
+    ImGuiWindowFlags const inputBlock   = popupOpen ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
     // Splitter bands overlap the panel edges, so a clicked panel must not rise above them.
     ImGuiWindowFlags const panelLayer = ImGuiWindowFlags_NoBringToFrontOnFocus;
+
+    auto intersectRect = [](core::ui::RectF a, core::ui::RectF b) noexcept -> core::ui::RectF {
+        if (a.empty()) return b;
+        if (b.empty()) return a;
+        float const x0 = std::max(a.x, b.x);
+        float const y0 = std::max(a.y, b.y);
+        float const x1 = std::min(a.right(), b.right());
+        float const y1 = std::min(a.bottom(), b.bottom());
+        if (x1 <= x0 || y1 <= y0) return core::ui::RectF{};
+        return core::ui::RectF{x0, y0, x1 - x0, y1 - y0};
+    };
 
     auto drawMenuBar = [&] {
         ImGui::SetNextWindowPos(ImVec2(safeRect.x, safeRect.y));
@@ -153,6 +166,7 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
         editor.mViewportPanel.draw(ctx, true);
         ImGui::End();
 
+        mTouchCameraRig.draw(ctx, solution, solution.viewportRect, exportActive);
         drawStatusBar();
         ImGui::PopStyleVar();
         drawMenuBar();
@@ -410,6 +424,10 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
             mLastMediumPage = editor.mDetailsPanel.activePage();
         }
 
+        core::ui::RectF const actualViewportRect{workspaceX, workTop, workspaceW, viewportHeight};
+        core::ui::RectF const rigViewportRect = intersectRect(solution.viewportRect, actualViewportRect);
+        mTouchCameraRig.draw(ctx, solution, rigViewportRect, exportActive);
+
         drawStatusBar();
         ImGui::PopStyleVar();
         drawMenuBar();
@@ -527,6 +545,10 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) 
         ImGui::End();
     }
     ImGui::PopStyleVar(2);
+
+    core::ui::RectF const actualViewportRect{safeRect.x, workTop, workspaceWidth, viewportHeight};
+    core::ui::RectF const rigViewportRect = intersectRect(solution.viewportRect, actualViewportRect);
+    mTouchCameraRig.draw(ctx, solution, rigViewportRect, exportActive);
 
     drawStatusBar();
     ImGui::PopStyleVar();

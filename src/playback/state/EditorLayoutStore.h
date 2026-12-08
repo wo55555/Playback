@@ -30,7 +30,7 @@ struct EditorLayoutPreferences {
     core::ui::LayoutPreference                     layoutPreference{core::ui::LayoutPreference::Auto};
     std::optional<ports::InputMode>                simulatedInputMode{};
     bool                                           compactTimelineExpanded{false};
-    bool                                           showTouchVirtualJoystick{false};
+    bool                                           showTouchVirtualJoystick{true};
     bool                                           shortcutKeyframeLensFreeCamera{false};
     float                                          trackListWidthRatio{0.18f};
     std::map<std::string, TimelineViewPreferences> timelineViews;

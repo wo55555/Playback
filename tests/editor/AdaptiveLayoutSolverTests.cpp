@@ -3,11 +3,13 @@
 #include "playback/core/ui/EditorCommandSpec.h"
 #include "playback/core/ui/TouchDisambiguator.h"
 #include "playback/core/ui/UiMetrics.h"
+#include "playback/state/EditorLayoutStore.h"
 
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <tuple>
 
 namespace {
 
@@ -557,6 +559,7 @@ void testEditorLayoutSolver() {
         auto const sol = solveEditorLayout(in);
         CHECK(sol.layoutClass == LayoutClass::Medium);
         CHECK(near(sol.inspectorRailRect.w, 56.0f));
+        CHECK(sol.showVirtualCameraRig);
     }
 
     // Compact 2780x1264@3.5: full-bleed viewport, 16:9 guide, FloatingPill / BottomSheet / SideSheet / FocusClean /
@@ -836,6 +839,54 @@ void testSafeAreaBoundsAcrossAllTiers() {
     }
 }
 
+void testVirtualCameraRigAndDefaults() {
+    // Medium & Expanded touch devices show the virtual camera rig when joystick is enabled and not in focus-clean mode.
+    for (auto const& [w, h, expectedClass] : {
+             std::tuple<float, float, LayoutClass>{760.0f,  640.0f, LayoutClass::Medium  },
+             std::tuple<float, float, LayoutClass>{1024.0f, 768.0f, LayoutClass::Expanded},
+    }) {
+        auto const        dm = makeMetrics(w, h, 1.0f, playback::ports::InputMode::Touch);
+        EditorLayoutInput in{};
+        in.displayMetrics = dm;
+        in.uiMetrics      = buildUiMetrics(dm);
+        CHECK(in.uiMetrics.isTouch());
+        CHECK(in.uiMetrics.showVirtualJoystick);
+
+        auto const sol = solveEditorLayout(in);
+        CHECK(sol.layoutClass == expectedClass);
+        CHECK(sol.showVirtualCameraRig);
+
+        EditorLayoutInput cleanIn = in;
+        cleanIn.focusCleanMode    = true;
+        CHECK(!solveEditorLayout(cleanIn).showVirtualCameraRig);
+
+        EditorLayoutInput hiddenRigIn             = in;
+        hiddenRigIn.uiMetrics.showVirtualJoystick = false;
+        CHECK(!solveEditorLayout(hiddenRigIn).showVirtualCameraRig);
+    }
+
+    // Desktop (MouseKeyboard) keeps virtual camera rig hidden across Medium / Expanded / Large / ExtraLarge.
+    for (auto const& [w, h, expectedClass] : {
+             std::tuple<float, float, LayoutClass>{760.0f,  640.0f, LayoutClass::Medium    },
+             std::tuple<float, float, LayoutClass>{1024.0f, 768.0f, LayoutClass::Expanded  },
+             std::tuple<float, float, LayoutClass>{1280.0f, 800.0f, LayoutClass::Large     },
+             std::tuple<float, float, LayoutClass>{1600.0f, 900.0f, LayoutClass::ExtraLarge},
+    }) {
+        auto const        dm = makeMetrics(w, h, 1.0f, playback::ports::InputMode::MouseKeyboard);
+        EditorLayoutInput in{};
+        in.displayMetrics = dm;
+        in.uiMetrics      = buildUiMetrics(dm);
+        CHECK(!in.uiMetrics.isTouch());
+
+        auto const sol = solveEditorLayout(in);
+        CHECK(sol.layoutClass == expectedClass);
+        CHECK(!sol.showVirtualCameraRig);
+    }
+
+    // EditorLayoutPreferences defaults to touch virtual joystick enabled.
+    CHECK(playback::state::EditorLayoutPreferences{}.showTouchVirtualJoystick);
+}
+
 } // namespace
 
 void runAdaptiveLayoutSolverTests() {
@@ -849,6 +900,7 @@ void runAdaptiveLayoutSolverTests() {
     testTouchDisambiguator();
     testEditorCommandSpec();
     testSafeAreaBoundsAcrossAllTiers();
+    testVirtualCameraRigAndDefaults();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " AdaptiveLayoutSolver test(s) failed\n";
         std::exit(EXIT_FAILURE);
