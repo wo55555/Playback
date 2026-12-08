@@ -1,7 +1,5 @@
 #include "ReplaySessionInternal.h"
 
-#include "playback/action/Action.h"
-#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/compat/SubChunkCompat.h"
@@ -56,7 +54,6 @@
 #include <vector>
 
 namespace playback::replay {
-using namespace playback::action;
 using namespace playback::packet;
 using namespace playback::record;
 using namespace detail;
@@ -1276,120 +1273,6 @@ void ReplaySession::enqueueCachedChunkPacket(int index, bool levelChunk) {
     else mPendingSubChunkIndices.emplace_back(index);
     mChunkInjectionPending      = true;
     mChunkInjectionPlanPrepared = false;
-}
-
-void ReplaySession::handleLevelChunkCached(int index) {
-    if (isCrossVersionMode() && mUsingPersistentChunks) return;
-    enqueueCachedChunkPacket(index, true);
-}
-
-void ReplaySession::handleSubChunkCached(int index) {
-    if (isCrossVersionMode() && mUsingPersistentChunks) return;
-    enqueueCachedChunkPacket(index, false);
-}
-
-void ReplaySession::handlePersistentChunkCached(PlaybackBuffer& data) {
-    int const index = data.getVarInt().value();
-    if (!isCrossVersionMode()) return;
-
-    if (index < 0 || static_cast<size_t>(index) >= mChunkPackets.size()) {
-        recordDroppedFrames();
-        return;
-    }
-
-    try {
-        auto col = core::format::decodePersistentChunkColumn(mChunkPackets[static_cast<size_t>(index)]);
-        if (!col) {
-            recordDroppedFrames();
-            return;
-        }
-
-        auto levelBase = MinecraftPackets::createPacket(MinecraftPacketIds::FullChunkData);
-        if (!levelBase || levelBase->getId() != MinecraftPacketIds::FullChunkData) {
-            recordDroppedFrames();
-            return;
-        }
-        auto& level           = static_cast<LevelChunkPacket&>(*levelBase);
-        level.mPos            = ChunkPos{col->chunkX, col->chunkZ};
-        level.mDimensionId    = DimensionType{col->dimensionId};
-        level.mCacheEnabled   = false;
-        level.mSubChunksCount = 0;
-        [](auto& pkt) {
-            if constexpr (requires { pkt.mClientNeedsToRequestSubchunks; }) {
-                pkt.mClientNeedsToRequestSubchunks = true;
-            }
-        }(level);
-        level.mClientRequestSubChunkLimit = -1;
-        level.mCacheMetadata->clear();
-        level.mSerializedChunk = col->biomesAndBorders;
-
-        BinaryStream levelStream;
-        level.write(levelStream);
-        int const levelIndex =
-            cacheInlineChunkPacket(MinecraftPacketIds::FullChunkData, std::move(levelStream.mBuffer));
-        enqueueCachedChunkPacket(levelIndex, true);
-
-        if (!col->subChunks.empty()) {
-            auto subBase = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
-            if (!subBase || subBase->getId() != MinecraftPacketIds::SubChunkPacket) {
-                recordDroppedFrames();
-                return;
-            }
-            auto& subChunkPacket          = static_cast<SubChunkPacket&>(*subBase);
-            subChunkPacket.mCacheEnabled  = false;
-            subChunkPacket.mDimensionType = DimensionType{col->dimensionId};
-            subChunkPacket.mCenterPos     = SubChunkPos{col->chunkX, col->minimumSubChunkY, col->chunkZ};
-            subChunkPacket.mSubChunkData->clear();
-            subChunkPacket.mSubChunkData->reserve(col->subChunks.size());
-
-            for (auto const& persistentSub : col->subChunks) {
-                SubChunkPacket::SubChunkPosOffset offset{};
-                offset.mX         = static_cast<schar>(persistentSub.offsetX);
-                offset.mY         = static_cast<schar>(persistentSub.offsetY);
-                offset.mZ         = static_cast<schar>(persistentSub.offsetZ);
-                auto const result = persistentSub.allAir ? SubChunkPacket::SubChunkRequestResult::SuccessAllAir
-                                                         : SubChunkPacket::SubChunkRequestResult::Success;
-                subChunkPacket.mSubChunkData->emplace_back(offset, result);
-                auto& entry               = subChunkPacket.mSubChunkData->back();
-                entry.mSerializedSubChunk = persistentSub.serializedSubChunk;
-                [](auto& d) {
-                    if constexpr (requires { d.mBlobId->reset(); }) {
-                        d.mBlobId = std::nullopt;
-                    } else {
-                        d.mBlobId = 0;
-                    }
-                }(entry);
-
-                auto& hm                = *entry.mHeightMapData;
-                hm.mRenderHeightMapType = SubChunkPacket::HeightMapDataType::NoData;
-                if (persistentSub.heightMapType == 1 && persistentSub.heightMapBytes.size() == 256) {
-                    hm.mHeightMapType = SubChunkPacket::HeightMapDataType::HasData;
-                    std::array<std::array<schar, 16>, 16> hmArray{};
-                    std::memcpy(hmArray.data(), persistentSub.heightMapBytes.data(), 256);
-                    hm.mSubchunkHeightMap = hmArray;
-                } else {
-                    hm.mHeightMapType = static_cast<SubChunkPacket::HeightMapDataType>(persistentSub.heightMapType);
-                    [](auto& mapField) {
-                        if constexpr (requires { mapField->reset(); }) {
-                            mapField->reset();
-                        }
-                    }(hm.mSubchunkHeightMap);
-                }
-            }
-
-            BinaryStream subChunkStream;
-            subChunkPacket.write(subChunkStream);
-            int const subIndex =
-                cacheInlineChunkPacket(MinecraftPacketIds::SubChunkPacket, std::move(subChunkStream.mBuffer));
-            enqueueCachedChunkPacket(subIndex, false);
-        }
-    } catch (std::exception const& exception) {
-        getLogger().warn("Dropping persistent chunk {} in cross-version mode: {}", index, exception.what());
-        recordDroppedFrames();
-    } catch (...) {
-        getLogger().warn("Dropping persistent chunk {} in cross-version mode", index);
-        recordDroppedFrames();
-    }
 }
 
 // Each timeline batch stops catch-up until the client finishes loading it, and a seek crosses many batches that

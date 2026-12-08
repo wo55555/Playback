@@ -61,13 +61,14 @@ void ReplayEditor::shutdown() {
     mActiveReplayPath.clear();
     mViewportMaximized   = false;
     mInspectorDrawerOpen = false;
+    mTouchCameraRig.reset();
     mViewportPanel.clearCameraPath();
     mFrameState = nullptr;
     mSubmit     = nullptr;
     mSelection.clear();
     mLastExportState = exporting::ExportState::Idle;
     mToast.clear();
-    mLastHistoryEventSeq = 0;
+    mLastHistoryEventSeq        = 0;
     mExitHoldSeconds            = 0.0f;
     mExitHoldBlocked            = false;
     mLastTouchBackTimeSec       = -10.0;
@@ -387,8 +388,8 @@ void ReplayEditor::markExportPoint(bool isIn) {
     auto const ctx  = frameContext();
     int const  tick = std::clamp(mTimelinePanel.displayTick(ctx), 0, totalTicks);
     mTimelinePanel.flushDebouncedSeek(ctx);
-    int       start = exportStartTick() < 0 ? 0 : std::clamp(exportStartTick(), 0, totalTicks);
-    int       end   = exportEndTick() < 0 ? totalTicks : std::clamp(exportEndTick(), 0, totalTicks);
+    int start = exportStartTick() < 0 ? 0 : std::clamp(exportStartTick(), 0, totalTicks);
+    int end   = exportEndTick() < 0 ? totalTicks : std::clamp(exportEndTick(), 0, totalTicks);
     if (isIn) {
         if (tick >= end) end = totalTicks;
         start = tick;

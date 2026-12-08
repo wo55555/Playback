@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,8 +24,12 @@ struct PlaybackArchiveWriteOptions {
 
 class PlaybackArchiveWriter {
 public:
-    PlaybackArchiveWriter()  = default;
-    ~PlaybackArchiveWriter() = default;
+    PlaybackArchiveWriter()                                        = default;
+    ~PlaybackArchiveWriter()                                       = default;
+    PlaybackArchiveWriter(PlaybackArchiveWriter const&)            = default;
+    PlaybackArchiveWriter& operator=(PlaybackArchiveWriter const&) = default;
+    PlaybackArchiveWriter(PlaybackArchiveWriter&&)                 = default;
+    PlaybackArchiveWriter& operator=(PlaybackArchiveWriter&&)      = default;
 
     void begin(PlaybackArchiveWriteOptions options, PlaybackSnapshotContext const& initialContext);
 
@@ -78,6 +83,7 @@ private:
     void finalizeCurrentChunk();
     void trackActiveLevelChunk(int32_t cacheIndex);
     void trackActiveSubChunk(int32_t cacheIndex);
+    void trackSnapshotGamePacket(uint16_t packetId, std::string payload);
 
     bool                                  mActive{false};
     bool                                  mHasOpenChunk{false};

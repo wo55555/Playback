@@ -41,7 +41,7 @@ public:
     [[nodiscard]] bool startRecording(std::string* error = nullptr);
     [[nodiscard]] bool togglePause();
     [[nodiscard]] bool stopAndSave(std::filesystem::path* outSavedPath = nullptr, std::string* error = nullptr);
-    bool               finishToPending(std::string* error = nullptr);
+    [[nodiscard]] bool finishToPending(std::string* error = nullptr);
     [[nodiscard]] bool discard();
     bool               savePendingRecording(
                       std::string_view       customName,
@@ -62,12 +62,12 @@ public:
     [[nodiscard]] int                   recordedTicks() const noexcept;
     [[nodiscard]] uint64_t              recordedPacketCount() const noexcept;
     [[nodiscard]] std::filesystem::path lastSavedPath() const;
-    [[nodiscard]] std::string           currentDisplayName() const;
 
 private:
     bool stopAndFinalizeArchive(bool asPending, std::filesystem::path* outPath, std::string* error);
     bool savePendingRecordingImpl(std::string_view customName, std::filesystem::path* outSavedPath, std::string* error);
     void restorePassiveCaptureState();
+    void applyPacketCaptureEnabled(bool enabled, bool force = false);
     void clearPendingStateLocked();
     void resetActiveRecordingStateLocked();
 
@@ -75,6 +75,7 @@ private:
     std::shared_ptr<std::atomic<bool>>     mAlive;
     mutable std::mutex                     mOpMutex;
     mutable std::mutex                     mMutex;
+    mutable std::mutex                     mCaptureStateMutex;
     std::filesystem::path                  mReplaysDirOverride;
     ThumbnailPngCaptureFn                  mThumbnailCaptureFn;
     PassiveWorldCache                      mPassiveCache;

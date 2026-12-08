@@ -53,7 +53,7 @@ enum class UiScaleTier : uint8_t { Auto = 0, Small, Medium, Large, Huge };
 }
 
 // Large (150%) covers 1080p/1200p; Medium (125%) covers <=720p; Huge (175%) covers >=1440p (1440p/1600p/2160p).
-[[nodiscard]] constexpr UiScaleTier resolveAutoTier(float displayHeight) {
+[[nodiscard]] constexpr UiScaleTier resolveAutoTier(float displayHeight) noexcept {
     if (displayHeight <= 0.0f) return UiScaleTier::Large;
     if (displayHeight < 900.0f) return UiScaleTier::Medium;
     if (displayHeight < 1300.0f) return UiScaleTier::Large;

@@ -282,6 +282,7 @@ target_compile_options(imgui PRIVATE
 
 # Core domain static library (matches xmake.lua playback_core_files)
 set(PLAYBACK_CORE_SOURCES
+    "${PLAYBACK_ROOT}/src/playback/core/action/ActionRegistry.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/ChunkCacheCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/ModDataCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackArchiveReader.cpp"

@@ -5,7 +5,6 @@
 #include <glm/mat4x4.hpp>
 #include <glm/vec3.hpp>
 
-#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -15,6 +14,10 @@ namespace playback::core::camera {
 inline constexpr float kPlayerEyeHeight     = 1.62f;
 inline constexpr float kDefaultMobEyeHeight = 1.50f;
 inline constexpr float kRadiansPerDegree    = std::numbers::pi_v<float> / 180.0f;
+
+[[nodiscard]] constexpr float touchLookDegreesPerPixel(float dpiScale) noexcept {
+    return 0.28f / (dpiScale > 1.0f ? dpiScale : 1.0f);
+}
 
 struct CameraBasis {
     glm::vec3 right{};

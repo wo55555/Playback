@@ -1,14 +1,14 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 
+#include <format>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace playback::core::format {
 
 namespace {
-
-constexpr uint64_t kMaxStringLength = 65536;
 
 void setError(std::string* error, std::string message) {
     if (error != nullptr) {
@@ -42,11 +42,11 @@ bool decodeCachedIndexPayload(std::string_view payload, int32_t& outIndex, char 
     ByteBuffer buf(payload);
     auto const indexRes = buf.getVarInt();
     if (!indexRes) {
-        setError(error, std::string("PlaybackChunkReader: ") + name + ": " + indexRes.error());
+        setError(error, std::format("PlaybackChunkReader: {}: {}", name, indexRes.error()));
         return false;
     }
     if (buf.mReadPointer != buf.view().size()) {
-        setError(error, std::string("PlaybackChunkReader: ") + name + " action was not fully read");
+        setError(error, std::format("PlaybackChunkReader: {} action was not fully read", name));
         return false;
     }
     outIndex = indexRes.value();
@@ -63,15 +63,12 @@ bool decodePacketPayload(
     ByteBuffer buf(payload);
     auto const idRes = buf.getVarInt();
     if (!idRes) {
-        setError(error, std::string("PlaybackChunkReader: ") + name + ": " + idRes.error());
+        setError(error, std::format("PlaybackChunkReader: {}: {}", name, idRes.error()));
         return false;
     }
     int32_t const rawId = idRes.value();
     if (rawId < 0 || rawId > 0xFFFF) {
-        setError(
-            error,
-            std::string("PlaybackChunkReader: ") + name + " packetId out of range: " + std::to_string(rawId)
-        );
+        setError(error, std::format("PlaybackChunkReader: {} packetId out of range: {}", name, rawId));
         return false;
     }
     outPacketId      = static_cast<uint16_t>(rawId);
@@ -160,7 +157,7 @@ bool decodeMoveEntitiesPayload(
     ByteBuffer buf(payload);
     auto const markerRes = buf.getVarInt();
     if (!markerRes) {
-        setError(error, "PlaybackChunkReader: MoveEntities: " + markerRes.error());
+        setError(error, std::format("PlaybackChunkReader: MoveEntities: {}", markerRes.error()));
         return false;
     }
 
@@ -168,7 +165,7 @@ bool decodeMoveEntitiesPayload(
     if (markerOrCount == 0) {
         auto const countRes = buf.getVarInt();
         if (!countRes) {
-            setError(error, "PlaybackChunkReader: MoveEntities count: " + countRes.error());
+            setError(error, std::format("PlaybackChunkReader: MoveEntities count: {}", countRes.error()));
             return false;
         }
         int32_t const count = countRes.value();
@@ -273,6 +270,236 @@ bool decodeMoveEntitiesPayload(
     return true;
 }
 
+ChunkDecodeContext* requireDecodeContext(core::action::IActionContext& ctx) {
+    auto* decodeCtx = dynamic_cast<ChunkDecodeContext*>(&ctx);
+    if (decodeCtx == nullptr) {
+        ctx.fail("Chunk decoder requires a ChunkDecodeContext");
+    }
+    return decodeCtx;
+}
+
+std::string_view consumePayload(ByteBuffer& data) noexcept {
+    auto const             offset = static_cast<std::size_t>(data.mReadPointer);
+    std::string_view const view   = data.view();
+    data.mReadPointer             = view.size();
+    if (offset >= view.size()) {
+        return {};
+    }
+    return view.substr(offset);
+}
+
+class NextTickDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override { return core::action::ActionNames::NextTick; }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        if (!consumePayload(data).empty()) {
+            decodeCtx->fail("PlaybackChunkReader: NextTick action must have empty payload");
+            return;
+        }
+        decodeCtx->sink().onNextTick();
+    }
+};
+
+class SnapshotContextDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override { return core::action::ActionNames::SnapshotContext; }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        PlaybackSnapshotContext snapshotCtx;
+        std::string             error;
+        if (!decodeSnapshotContextPayload(consumePayload(data), snapshotCtx, &error)) {
+            decodeCtx->fail(std::move(error));
+            return;
+        }
+        decodeCtx->sink().onSnapshotContext(snapshotCtx);
+    }
+};
+
+class CreateLocalPlayerDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override {
+        return core::action::ActionNames::CreateLocalPlayer;
+    }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        decodeCtx->sink().onCreateLocalPlayer(consumePayload(data));
+    }
+};
+
+class CachedIndexDecoderHandler final : public core::action::IActionHandler {
+public:
+    using Callback = void (IPlaybackActionSink::*)(int32_t);
+
+    CachedIndexDecoderHandler(std::string_view actionName, char const* label, Callback callback)
+    : mActionName(actionName),
+      mLabel(label),
+      mCallback(callback) {}
+
+    [[nodiscard]] std::string_view name() const noexcept override { return mActionName; }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        int32_t     cacheIndex = 0;
+        std::string error;
+        if (!decodeCachedIndexPayload(consumePayload(data), cacheIndex, mLabel, &error)) {
+            decodeCtx->fail(std::move(error));
+            return;
+        }
+        (decodeCtx->sink().*mCallback)(cacheIndex);
+    }
+
+private:
+    std::string_view mActionName;
+    char const*      mLabel;
+    Callback         mCallback;
+};
+
+class PacketDecoderHandler final : public core::action::IActionHandler {
+public:
+    using Callback = void (IPlaybackActionSink::*)(uint16_t, std::string_view);
+
+    PacketDecoderHandler(std::string_view actionName, char const* label, Callback callback)
+    : mActionName(actionName),
+      mLabel(label),
+      mCallback(callback) {}
+
+    [[nodiscard]] std::string_view name() const noexcept override { return mActionName; }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        uint16_t         packetId = 0;
+        std::string_view packetPayload;
+        std::string      error;
+        if (!decodePacketPayload(consumePayload(data), packetId, packetPayload, mLabel, &error)) {
+            decodeCtx->fail(std::move(error));
+            return;
+        }
+        (decodeCtx->sink().*mCallback)(packetId, packetPayload);
+    }
+
+private:
+    std::string_view mActionName;
+    char const*      mLabel;
+    Callback         mCallback;
+};
+
+class MoveEntitiesDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override { return core::action::ActionNames::MoveEntities; }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        std::vector<EntityMoveSample> samples;
+        std::string                   error;
+        if (!decodeMoveEntitiesPayload(consumePayload(data), samples, &error)) {
+            decodeCtx->fail(std::move(error));
+            return;
+        }
+        decodeCtx->sink().onMoveEntities(samples);
+    }
+};
+
+class LocalCameraOffsetDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override {
+        return core::action::ActionNames::LocalCameraOffset;
+    }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        float       x         = 0.0f;
+        float       y         = 0.0f;
+        float       z         = 0.0f;
+        float       fov       = 0.0f;
+        bool        hasView   = false;
+        float       viewX     = 0.0f;
+        float       viewY     = 0.0f;
+        float       viewZ     = 0.0f;
+        float       viewYaw   = 0.0f;
+        float       viewPitch = 0.0f;
+        std::string error;
+        if (!decodeLocalCameraOffsetPayload(
+                consumePayload(data),
+                x,
+                y,
+                z,
+                fov,
+                hasView,
+                viewX,
+                viewY,
+                viewZ,
+                viewYaw,
+                viewPitch,
+                &error
+            )) {
+            decodeCtx->fail(std::move(error));
+            return;
+        }
+        decodeCtx->sink().onLocalCameraPose(x, y, z, fov, hasView, viewX, viewY, viewZ, viewYaw, viewPitch);
+    }
+};
+
+void registerChunkActionDecoders(PlaybackChunkReader::ActionRegistry& registry) {
+    (void)registry.registerHandler(std::make_unique<NextTickDecoderHandler>());
+    (void)registry.registerHandler(std::make_unique<SnapshotContextDecoderHandler>());
+    (void)registry.registerHandler(std::make_unique<CreateLocalPlayerDecoderHandler>());
+    (void)registry.registerHandler(
+        std::make_unique<CachedIndexDecoderHandler>(
+            core::action::ActionNames::LevelChunkCached,
+            "LevelChunkCached",
+            &IPlaybackActionSink::onLevelChunkCached
+        )
+    );
+    (void)registry.registerHandler(
+        std::make_unique<CachedIndexDecoderHandler>(
+            core::action::ActionNames::SubChunkCached,
+            "SubChunkCached",
+            &IPlaybackActionSink::onSubChunkCached
+        )
+    );
+    (void)registry.registerHandler(
+        std::make_unique<PacketDecoderHandler>(
+            core::action::ActionNames::ConfigurationPacket,
+            "ConfigurationPacket",
+            &IPlaybackActionSink::onConfigurationPacket
+        )
+    );
+    (void)registry.registerHandler(
+        std::make_unique<PacketDecoderHandler>(
+            core::action::ActionNames::GamePacket,
+            "GamePacket",
+            &IPlaybackActionSink::onGamePacket
+        )
+    );
+    (void)registry.registerHandler(std::make_unique<MoveEntitiesDecoderHandler>());
+    (void)registry.registerHandler(std::make_unique<LocalCameraOffsetDecoderHandler>());
+}
+
 } // namespace
 
 void writeSnapshotContext(ByteBuffer& out, PlaybackSnapshotContext const& context) {
@@ -305,7 +532,7 @@ bool readSnapshotContext(ByteBuffer& in, PlaybackSnapshotContext& out, std::stri
         return false;
     }
     if (versionRes.value() != PlaybackSnapshotContext::FormatVersion) {
-        setError(error, "Unsupported replay snapshot context version: " + std::to_string(versionRes.value()));
+        setError(error, std::format("Unsupported replay snapshot context version: {}", versionRes.value()));
         return false;
     }
 
@@ -360,8 +587,7 @@ bool readSnapshotContext(ByteBuffer& in, PlaybackSnapshotContext& out, std::stri
 
 void PlaybackChunkWriter::writeHeader() {
     mStream.clear();
-    mStream.writeVarInt(kPlaybackMagic);
-
+    mActionTable.clear();
     mSnapshotSizePos = -1;
     mActionSizePos   = -1;
     mWritingAction.reset();
@@ -399,7 +625,10 @@ void PlaybackChunkWriter::endSnapshot() {
     writeUnsignedIntAt(mStream, static_cast<uint64_t>(mSnapshotSizePos), snapshotSize);
 }
 
-void PlaybackChunkWriter::startAndFinishAction(action::ActionId action) {
+void PlaybackChunkWriter::startAndFinishAction(std::string_view actionName) {
+    if (actionName.empty()) {
+        throw std::invalid_argument("startAndFinishAction() called with empty action name");
+    }
     if (mWritingAction.has_value()) {
         throw std::runtime_error("startAndFinishAction() called while still writing an action");
     }
@@ -407,30 +636,36 @@ void PlaybackChunkWriter::startAndFinishAction(action::ActionId action) {
         writeHeader();
     }
 
-    mStream.writeByte(static_cast<uint8_t>(action));
+    uint32_t const localId = mActionTable.intern(actionName);
+    mStream.writeUnsignedVarInt(localId);
     mStream.writeUnsignedInt(0);
     mActionSizePos = -1;
 }
 
-void PlaybackChunkWriter::startAction(action::ActionId action) {
+void PlaybackChunkWriter::startAction(std::string_view actionName) {
+    if (actionName.empty()) {
+        throw std::invalid_argument("startAction() called with empty action name");
+    }
     if (mWritingAction.has_value()) {
         throw std::runtime_error("startAction() called while still writing an action");
     }
     if (!mHeaderWritten) {
         writeHeader();
     }
-    mWritingAction = action;
 
-    mStream.writeByte(static_cast<uint8_t>(action));
+    uint32_t const localId = mActionTable.intern(actionName);
+    mWritingAction         = std::string(actionName);
+
+    mStream.writeUnsignedVarInt(localId);
     mActionSizePos = static_cast<int64_t>(mStream.getWritePointer());
     mStream.writeUnsignedInt(0);
 }
 
-void PlaybackChunkWriter::finishAction(action::ActionId action) {
+void PlaybackChunkWriter::finishAction(std::string_view actionName) {
     if (!mWritingAction.has_value()) {
         throw std::runtime_error("finishAction() called before startAction()");
     }
-    if (*mWritingAction != action) {
+    if (*mWritingAction != actionName) {
         throw std::runtime_error("finishAction() called with mismatched action");
     }
     mWritingAction.reset();
@@ -446,22 +681,22 @@ void PlaybackChunkWriter::finishAction(action::ActionId action) {
 }
 
 void PlaybackChunkWriter::writeSnapshotContext(PlaybackSnapshotContext const& context) {
-    startAction(action::ActionId::SnapshotContext);
+    startAction(core::action::ActionNames::SnapshotContext);
     format::writeSnapshotContext(mStream, context);
-    finishAction(action::ActionId::SnapshotContext);
+    finishAction(core::action::ActionNames::SnapshotContext);
 }
 
 void PlaybackChunkWriter::writeCreateLocalPlayer(std::string_view rawAddPlayerPayload) {
-    startAction(action::ActionId::CreateLocalPlayer);
+    startAction(core::action::ActionNames::CreateLocalPlayer);
     mStream.write(rawAddPlayerPayload.data(), rawAddPlayerPayload.size());
-    finishAction(action::ActionId::CreateLocalPlayer);
+    finishAction(core::action::ActionNames::CreateLocalPlayer);
 }
 
 void PlaybackChunkWriter::writeConfigurationPacket(uint16_t packetId, std::string_view payload) {
-    startAction(action::ActionId::ConfigurationPacket);
+    startAction(core::action::ActionNames::ConfigurationPacket);
     mStream.writeVarInt(static_cast<int32_t>(packetId));
     mStream.write(payload.data(), payload.size());
-    finishAction(action::ActionId::ConfigurationPacket);
+    finishAction(core::action::ActionNames::ConfigurationPacket);
 }
 
 void PlaybackChunkWriter::writeConfigurationPacket(SerializedPacket const& packet) {
@@ -469,22 +704,22 @@ void PlaybackChunkWriter::writeConfigurationPacket(SerializedPacket const& packe
 }
 
 void PlaybackChunkWriter::writeLevelChunkCached(int32_t cacheIndex) {
-    startAction(action::ActionId::LevelChunkCached);
+    startAction(core::action::ActionNames::LevelChunkCached);
     mStream.writeVarInt(cacheIndex);
-    finishAction(action::ActionId::LevelChunkCached);
+    finishAction(core::action::ActionNames::LevelChunkCached);
 }
 
 void PlaybackChunkWriter::writeSubChunkCached(int32_t cacheIndex) {
-    startAction(action::ActionId::SubChunkCached);
+    startAction(core::action::ActionNames::SubChunkCached);
     mStream.writeVarInt(cacheIndex);
-    finishAction(action::ActionId::SubChunkCached);
+    finishAction(core::action::ActionNames::SubChunkCached);
 }
 
 void PlaybackChunkWriter::writeGamePacket(uint16_t packetId, std::string_view payload) {
-    startAction(action::ActionId::GamePacket);
+    startAction(core::action::ActionNames::GamePacket);
     mStream.writeVarInt(static_cast<int32_t>(packetId));
     mStream.write(payload.data(), payload.size());
-    finishAction(action::ActionId::GamePacket);
+    finishAction(core::action::ActionNames::GamePacket);
 }
 
 void PlaybackChunkWriter::writeGamePacket(SerializedPacket const& packet) {
@@ -495,7 +730,7 @@ void PlaybackChunkWriter::writeMoveEntities(std::span<EntityMoveSample const> sa
     if (samples.empty()) {
         return;
     }
-    startAction(action::ActionId::MoveEntities);
+    startAction(core::action::ActionNames::MoveEntities);
     mStream.writeVarInt(0);
     mStream.writeVarInt(static_cast<int32_t>(samples.size()));
     for (EntityMoveSample const& s : samples) {
@@ -509,7 +744,7 @@ void PlaybackChunkWriter::writeMoveEntities(std::span<EntityMoveSample const> sa
         mStream.writeFloat(s.bodyYaw);
         mStream.writeBool(s.onGround);
     }
-    finishAction(action::ActionId::MoveEntities);
+    finishAction(core::action::ActionNames::MoveEntities);
 }
 
 void PlaybackChunkWriter::writeLocalCameraOffset(
@@ -524,7 +759,7 @@ void PlaybackChunkWriter::writeLocalCameraOffset(
     float viewYaw,
     float viewPitch
 ) {
-    startAction(action::ActionId::LocalCameraOffset);
+    startAction(core::action::ActionNames::LocalCameraOffset);
     mStream.writeFloat(offsetX);
     mStream.writeFloat(offsetY);
     mStream.writeFloat(offsetZ);
@@ -535,10 +770,10 @@ void PlaybackChunkWriter::writeLocalCameraOffset(
     mStream.writeFloat(viewZ);
     mStream.writeFloat(viewYaw);
     mStream.writeFloat(viewPitch);
-    finishAction(action::ActionId::LocalCameraOffset);
+    finishAction(core::action::ActionNames::LocalCameraOffset);
 }
 
-void PlaybackChunkWriter::writeNextTick() { startAndFinishAction(action::ActionId::NextTick); }
+void PlaybackChunkWriter::writeNextTick() { startAndFinishAction(core::action::ActionNames::NextTick); }
 
 std::string PlaybackChunkWriter::popBuffer() {
     if (mWritingAction.has_value()) {
@@ -548,22 +783,38 @@ std::string PlaybackChunkWriter::popBuffer() {
         throw std::runtime_error("Cannot save a replay chunk without a completed snapshot");
     }
 
-    std::string data = std::move(mStream.mBuffer);
-    mStream.clear();
+    ByteBuffer header;
+    header.writeVarInt(kPlaybackMagic);
+    auto const& actionNames = mActionTable.names();
+    header.writeUnsignedVarInt(static_cast<uint32_t>(actionNames.size()));
+    for (std::string const& actionName : actionNames) {
+        header.writeString(actionName);
+    }
+
+    std::string chunkData;
+    chunkData.reserve(header.mBuffer.size() + mStream.mBuffer.size());
+    chunkData.append(header.mBuffer);
+    chunkData.append(mStream.mBuffer);
+
     writeHeader();
-    return data;
+    return chunkData;
 }
+
+PlaybackChunkReader::PlaybackChunkReader() { registerChunkActionDecoders(mActionRegistry); }
 
 bool PlaybackChunkReader::open(std::string_view chunkBytes, std::string* error) {
     mIsOpen         = false;
     mSnapshotSize   = 0;
     mSnapshotOffset = 0;
     mActionsOffset  = 0;
+    mNextTickLocalId.reset();
+    mActionTable.clear();
+    mBoundActions.clear();
     mStream.resetFromSlice(chunkBytes.data(), chunkBytes.size());
 
     auto const magicRes = mStream.getVarInt();
     if (!magicRes) {
-        setError(error, "PlaybackChunkReader: failed to read magic number: " + magicRes.error());
+        setError(error, std::format("PlaybackChunkReader: failed to read magic number: {}", magicRes.error()));
         return false;
     }
     if (magicRes.value() != kPlaybackMagic) {
@@ -571,9 +822,46 @@ bool PlaybackChunkReader::open(std::string_view chunkBytes, std::string* error) 
         return false;
     }
 
+    auto const actionCountRes = mStream.getUnsignedVarInt();
+    if (!actionCountRes) {
+        setError(
+            error,
+            std::format("PlaybackChunkReader: failed to read action table count: {}", actionCountRes.error())
+        );
+        return false;
+    }
+    uint32_t const actionCount = actionCountRes.value();
+    if (actionCount > kMaxChunkActionNames) {
+        setError(error, "PlaybackChunkReader: action table count exceeds limit");
+        return false;
+    }
+
+    std::vector<std::string> actionNames;
+    actionNames.reserve(actionCount);
+    for (uint32_t index = 0; index < actionCount; ++index) {
+        auto nameRes = mStream.getString(kMaxActionNameLength);
+        if (!nameRes) {
+            setError(error, std::format("PlaybackChunkReader: failed to read action name: {}", nameRes.error()));
+            return false;
+        }
+        actionNames.push_back(std::move(nameRes.value()));
+    }
+    if (!mActionTable.reset(std::move(actionNames), error)) {
+        return false;
+    }
+    mBoundActions = mActionRegistry.bindTable(mActionTable.names());
+
+    auto const& tableNames = mActionTable.names();
+    for (uint32_t index = 0; index < tableNames.size(); ++index) {
+        if (tableNames[index] == core::action::ActionNames::NextTick) {
+            mNextTickLocalId = index;
+            break;
+        }
+    }
+
     auto const snapSizeRes = mStream.getUnsignedInt();
     if (!snapSizeRes) {
-        setError(error, "PlaybackChunkReader: failed to read snapshot size: " + snapSizeRes.error());
+        setError(error, std::format("PlaybackChunkReader: failed to read snapshot size: {}", snapSizeRes.error()));
         return false;
     }
 
@@ -598,8 +886,8 @@ bool PlaybackChunkReader::readSnapshotContextOnly(PlaybackSnapshotContext& outCt
     }
 
     ByteBuffer snapBuf(mStream.view().substr(static_cast<std::size_t>(mSnapshotOffset), mSnapshotSize));
-    auto const actionIdRes = snapBuf.getByte();
-    if (!actionIdRes || actionIdRes.value() != static_cast<uint8_t>(action::ActionId::SnapshotContext)) {
+    auto const localIdRes = snapBuf.getUnsignedVarInt();
+    if (!localIdRes || mActionTable.nameAt(localIdRes.value()) != core::action::ActionNames::SnapshotContext) {
         return false;
     }
 
@@ -634,26 +922,6 @@ bool PlaybackChunkReader::readSnapshot(IPlaybackActionSink& sink, std::string* e
     return true;
 }
 
-bool PlaybackChunkReader::readNextAction(IPlaybackActionSink& sink, bool& reachedEnd, std::string* error) {
-    reachedEnd = false;
-    if (!mIsOpen) {
-        setError(error, "PlaybackChunkReader: chunk is not open");
-        return false;
-    }
-
-    if (mStream.mReadPointer < mActionsOffset) {
-        mStream.mReadPointer = mActionsOffset;
-    }
-
-    uint64_t const totalSize = mStream.view().size();
-    if (mStream.mReadPointer >= totalSize) {
-        reachedEnd = true;
-        return true;
-    }
-
-    return dispatchFrame(totalSize, "chunk", sink, nullptr, error);
-}
-
 bool PlaybackChunkReader::readUntilNextTick(IPlaybackActionSink& sink, bool& reachedEnd, std::string* error) {
     reachedEnd = false;
     if (!mIsOpen) {
@@ -672,11 +940,11 @@ bool PlaybackChunkReader::readUntilNextTick(IPlaybackActionSink& sink, bool& rea
     }
 
     while (mStream.mReadPointer < totalSize) {
-        uint8_t actionId = 0;
-        if (!dispatchFrame(totalSize, "chunk", sink, &actionId, error)) {
+        uint32_t localActionId = 0;
+        if (!dispatchFrame(totalSize, "chunk", sink, &localActionId, error)) {
             return false;
         }
-        if (actionId == static_cast<uint8_t>(action::ActionId::NextTick)) {
+        if (mNextTickLocalId.has_value() && localActionId == *mNextTickLocalId) {
             break;
         }
     }
@@ -693,134 +961,51 @@ bool PlaybackChunkReader::dispatchFrame(
     uint64_t             limitOffset,
     char const*          regionName,
     IPlaybackActionSink& sink,
-    uint8_t*             outActionId,
+    uint32_t*            outLocalActionId,
     std::string*         error
 ) {
-    auto const rawIdRes = mStream.getByte();
-    if (!rawIdRes) {
-        setError(error, std::string("PlaybackChunkReader: failed to read action id in ") + regionName);
+    auto const localIdRes = mStream.getUnsignedVarInt();
+    if (!localIdRes) {
+        setError(error, std::format("PlaybackChunkReader: failed to read action id in {}", regionName));
         return false;
     }
-    uint8_t const rawId = rawIdRes.value();
-    if (outActionId != nullptr) {
-        *outActionId = rawId;
+    uint32_t const localId = localIdRes.value();
+    if (!mActionTable.contains(localId)) {
+        setError(error, std::format("PlaybackChunkReader: action local id {} out of range in {}", localId, regionName));
+        return false;
+    }
+    if (outLocalActionId != nullptr) {
+        *outLocalActionId = localId;
     }
 
     auto const sizeRes = mStream.getUnsignedInt();
     if (!sizeRes) {
-        setError(error, std::string("PlaybackChunkReader: failed to read action size in ") + regionName);
+        setError(error, std::format("PlaybackChunkReader: failed to read action size in {}", regionName));
         return false;
     }
     uint32_t const dataSize = sizeRes.value();
     if (mStream.mReadPointer > limitOffset || dataSize > limitOffset - mStream.mReadPointer) {
         setError(
             error,
-            std::string("PlaybackChunkReader: action ") + std::to_string(rawId) + " extends beyond replay " + regionName
+            std::format(
+                "PlaybackChunkReader: action '{}' extends beyond replay {}",
+                mActionTable.nameAt(localId),
+                regionName
+            )
         );
         return false;
     }
 
-    std::string_view const payload  = mStream.view().substr(static_cast<std::size_t>(mStream.mReadPointer), dataSize);
-    mStream.mReadPointer           += dataSize;
+    std::string_view payload  = mStream.view().substr(static_cast<std::size_t>(mStream.mReadPointer), dataSize);
+    mStream.mReadPointer     += dataSize;
 
-    switch (static_cast<action::ActionId>(rawId)) {
-    case action::ActionId::NextTick: {
-        if (!payload.empty()) {
-            setError(error, "PlaybackChunkReader: NextTick action must have empty payload");
-            return false;
-        }
-        sink.onNextTick();
+    ByteBuffer         payloadBuffer(payload);
+    ChunkDecodeContext decodeCtx(sink, error);
+    if (!mBoundActions.tryDispatch(localId, decodeCtx, payloadBuffer)) {
+        sink.onUnknownAction(mActionTable.nameAt(localId), payload);
         return true;
     }
-    case action::ActionId::SnapshotContext: {
-        PlaybackSnapshotContext ctx;
-        if (!decodeSnapshotContextPayload(payload, ctx, error)) {
-            return false;
-        }
-        sink.onSnapshotContext(ctx);
-        return true;
-    }
-    case action::ActionId::CreateLocalPlayer: {
-        sink.onCreateLocalPlayer(payload);
-        return true;
-    }
-    case action::ActionId::LevelChunkCached: {
-        int32_t cacheIndex = 0;
-        if (!decodeCachedIndexPayload(payload, cacheIndex, "LevelChunkCached", error)) {
-            return false;
-        }
-        sink.onLevelChunkCached(cacheIndex);
-        return true;
-    }
-    case action::ActionId::SubChunkCached: {
-        int32_t cacheIndex = 0;
-        if (!decodeCachedIndexPayload(payload, cacheIndex, "SubChunkCached", error)) {
-            return false;
-        }
-        sink.onSubChunkCached(cacheIndex);
-        return true;
-    }
-    case action::ActionId::ConfigurationPacket: {
-        uint16_t         packetId = 0;
-        std::string_view packetPayload;
-        if (!decodePacketPayload(payload, packetId, packetPayload, "ConfigurationPacket", error)) {
-            return false;
-        }
-        sink.onConfigurationPacket(packetId, packetPayload);
-        return true;
-    }
-    case action::ActionId::GamePacket: {
-        uint16_t         packetId = 0;
-        std::string_view packetPayload;
-        if (!decodePacketPayload(payload, packetId, packetPayload, "GamePacket", error)) {
-            return false;
-        }
-        sink.onGamePacket(packetId, packetPayload);
-        return true;
-    }
-    case action::ActionId::MoveEntities: {
-        std::vector<EntityMoveSample> samples;
-        if (!decodeMoveEntitiesPayload(payload, samples, error)) {
-            return false;
-        }
-        sink.onMoveEntities(samples);
-        return true;
-    }
-    case action::ActionId::LocalCameraOffset: {
-        float x         = 0.0f;
-        float y         = 0.0f;
-        float z         = 0.0f;
-        float fov       = 0.0f;
-        bool  hasView   = false;
-        float viewX     = 0.0f;
-        float viewY     = 0.0f;
-        float viewZ     = 0.0f;
-        float viewYaw   = 0.0f;
-        float viewPitch = 0.0f;
-        if (!decodeLocalCameraOffsetPayload(
-                payload,
-                x,
-                y,
-                z,
-                fov,
-                hasView,
-                viewX,
-                viewY,
-                viewZ,
-                viewYaw,
-                viewPitch,
-                error
-            )) {
-            return false;
-        }
-        sink.onLocalCameraOffset(x, y, z, fov);
-        sink.onLocalCameraPose(x, y, z, fov, hasView, viewX, viewY, viewZ, viewYaw, viewPitch);
-        return true;
-    }
-    default:
-        sink.onUnknownAction(rawId, payload);
-        return true;
-    }
+    return !decodeCtx.failed();
 }
 
 } // namespace playback::core::format

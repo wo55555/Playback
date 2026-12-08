@@ -17,6 +17,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <chrono>
 #include <initializer_list>
@@ -361,6 +362,11 @@ void AndroidInputBridge::setViewportLookRect(float minX, float minY, float maxX,
     mViewportMaxY.store(maxY, std::memory_order_relaxed);
 }
 
+void AndroidInputBridge::setSecondaryLookExclusionRects(std::span<core::ui::RectF const> rects) {
+    std::lock_guard lock(mSecondaryLookExcludeMutex);
+    mSecondaryLookExcludeRects.assign(rects.begin(), rects.end());
+}
+
 bool AndroidInputBridge::overlayConsumeAll() const noexcept {
     return mOverlayConsumeAll.load(std::memory_order_acquire);
 }
@@ -407,7 +413,16 @@ bool AndroidInputBridge::hitTestViewportLook(float x, float y) const noexcept {
     if (maxX <= minX || maxY <= minY) {
         return false;
     }
-    return x >= minX && x <= maxX && y >= minY && y <= maxY;
+    if (x < minX || x > maxX || y < minY || y > maxY) {
+        return false;
+    }
+    std::lock_guard lock(mSecondaryLookExcludeMutex);
+    for (core::ui::RectF const& ex : mSecondaryLookExcludeRects) {
+        if (ex.contains(x, y)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool AndroidInputBridge::ensureMotionEventJni(void* envPtr) {
@@ -846,6 +861,7 @@ void AndroidInputBridge::releaseAllForPause() {
         mSecondaryLookDx = 0.0f;
         mSecondaryLookDy = 0.0f;
     }
+    mPendingPointerReset.store(true, std::memory_order_release);
 
     std::lock_guard lock(mQueueMutex);
     mTouchQueue.clear();
@@ -882,6 +898,23 @@ void AndroidInputBridge::drainFrameToImGui(
         touches.swap(mTouchQueue);
         keys.swap(mKeyQueue);
         mice.swap(mMouseQueue);
+    }
+
+    if (mPendingPointerReset.exchange(false, std::memory_order_acq_rel)) {
+        if (mPrimaryPointerId.has_value()) {
+            io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+            io.AddMouseButtonEvent(0, false);
+            mPrimaryPointerId.reset();
+            mParkCursorNextFrame = true;
+        }
+        mSecondaryPointerId.reset();
+        mActivePointers.clear();
+        mGesture.reset();
+        {
+            std::lock_guard lock(mSecondaryLookMutex);
+            mSecondaryLookDx = 0.0f;
+            mSecondaryLookDy = 0.0f;
+        }
     }
 
     auto& tracker = core::ui::globalInputModeTracker();
@@ -939,6 +972,22 @@ void AndroidInputBridge::drainFrameToImGui(
         int const masked = ev.action & 0xFF;
         switch (masked) {
         case kActionDown:
+            mSecondaryPointerId.reset();
+            if (mPrimaryPointerId.has_value()) {
+                io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+                io.AddMouseButtonEvent(0, false);
+                mPrimaryPointerId.reset();
+            }
+            mActivePointers.clear();
+            mGesture.onTouchCancel();
+            addOrUpdatePointer(ev.pointerId);
+            mGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
+            mPrimaryPointerId    = ev.pointerId;
+            mParkCursorNextFrame = false;
+            io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+            io.AddMousePosEvent(ev.x, ev.y);
+            io.AddMouseButtonEvent(0, true);
+            break;
         case kActionPointerDown:
             addOrUpdatePointer(ev.pointerId);
             if (!mPrimaryPointerId.has_value()) {
@@ -948,8 +997,8 @@ void AndroidInputBridge::drainFrameToImGui(
                 io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
                 io.AddMousePosEvent(ev.x, ev.y);
                 io.AddMouseButtonEvent(0, true);
-            } else if (masked == kActionPointerDown && ev.pointerId != *mPrimaryPointerId
-                       && !mSecondaryPointerId.has_value() && hitTestViewportLook(ev.x, ev.y)) {
+            } else if (ev.pointerId != *mPrimaryPointerId && !mSecondaryPointerId.has_value()
+                       && hitTestViewportLook(ev.x, ev.y)) {
                 mSecondaryPointerId = ev.pointerId;
                 mSecondaryLastX     = ev.x;
                 mSecondaryLastY     = ev.y;
@@ -988,6 +1037,9 @@ void AndroidInputBridge::drainFrameToImGui(
                     mPrimaryPointerId.reset();
                     mParkCursorNextFrame = true;
                 }
+            }
+            if (masked == kActionUp && mActivePointers.empty()) {
+                mSecondaryPointerId.reset();
             }
             break;
         case kActionCancel:

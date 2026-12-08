@@ -15,6 +15,7 @@
 #include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -66,6 +67,7 @@ public:
     computeSafeSpawnAndInitialCamera(std::optional<format::PlaybackSnapshotContext> const& pose) noexcept;
 
     // Archive lifecycle
+    void               setTargetGameVersion(std::string_view gameVersion) noexcept;
     [[nodiscard]] bool openArchive(std::filesystem::path const& filePath, std::string* outError = nullptr);
     void               close() noexcept;
     [[nodiscard]] bool isOpen() const noexcept;
@@ -93,7 +95,6 @@ public:
     [[nodiscard]] bool                                       isInitialSnapshotDrained() const noexcept;
     [[nodiscard]] int                                        appliedTick() const noexcept;
     [[nodiscard]] int                                        totalTicks() const noexcept;
-    [[nodiscard]] int                                        injectInFlightCount() const noexcept;
     [[nodiscard]] uint64_t                                   injectedOkCount() const noexcept;
     [[nodiscard]] uint64_t                                   injectedFailCount() const noexcept;
     [[nodiscard]] std::optional<keyframe::CameraRenderState> sampleEntityAnchor(std::string_view subject) const;
@@ -126,7 +127,12 @@ private:
         bool                                          isInitialSnapshot,
         bool                                          deferSubChunks
     );
-    void enqueueEntityMoves(std::vector<format::EntityMoveSample> const& moves, int tick, bool isInitialSnapshot);
+    void enqueueEntityMoves(
+        std::vector<format::EntityMoveSample> const& moves,
+        int                                          tick,
+        bool                                         isInitialSnapshot,
+        bool                                         snapTeleport
+    );
 
     std::shared_ptr<std::atomic<bool>> mAlive;
     std::shared_ptr<std::atomic<bool>> mStreamActive;
@@ -151,8 +157,11 @@ private:
     bool                                           mHasLatestPose{false};
     keyframe::CameraRenderState                    mLatestPose{};
     std::unordered_map<int64_t, TrackedEntityPose> mEntityPoses;
-    ReplayEntityRoster                             mEntityRoster;
-    std::unordered_map<std::string, int64_t>       mPlayerUuidChoices;
+    mutable std::mutex                             mRosterMutex;
+    // Guarded by mRosterMutex; callers must also synchronize stream state externally via PacketReplaySession::mMutex.
+    ReplayEntityRoster                       mEntityRoster;
+    std::unordered_map<std::string, int64_t> mPlayerUuidChoices;
+    bool                                     mUseOptionalMovePlayerTeleportData{true};
 };
 
 } // namespace playback::core::replay

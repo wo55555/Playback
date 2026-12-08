@@ -26,7 +26,7 @@ class ReplayArchiveExporter {
 public:
     [[nodiscard]] static std::optional<format::PlaybackMeta> tryReadMeta(std::filesystem::path const& file);
 
-    static bool exportReplay(
+    [[nodiscard]] static bool exportReplay(
         std::filesystem::path const&      recordDir,
         std::filesystem::path const&      outputFile,
         std::string_view                  name,

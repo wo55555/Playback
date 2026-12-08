@@ -143,6 +143,10 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
         );
         if (isStartGame) {
             mStartGameIdentity = std::move(parsedStart);
+            if (mStartGameIdentity.has_value() && mLocalPlayerCandidate.has_value()
+                && mLocalPlayerCandidate->uniqueId != mStartGameIdentity->entityUniqueId) {
+                mLocalPlayerCandidate.reset();
+            }
         }
         return;
     }
@@ -152,7 +156,7 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
         if (!entries.empty() && !entries[0].isRemove) {
             bool const matchesStartGame =
                 mStartGameIdentity.has_value() && entries[0].uniqueId == mStartGameIdentity->entityUniqueId;
-            if (matchesStartGame || !mLocalPlayerCandidate.has_value()) {
+            if (matchesStartGame || (!mStartGameIdentity.has_value() && !mLocalPlayerCandidate.has_value())) {
                 mLocalPlayerCandidate = std::move(entries[0]);
             }
         }
@@ -226,7 +230,8 @@ void PassiveWorldCache::seedWriter(
         sourceUniqueId = mLocalPlayerCandidate->uniqueId;
     }
     std::optional<std::array<uint8_t, 16>> sourceUuid;
-    if (mLocalPlayerCandidate.has_value()) {
+    if (mLocalPlayerCandidate.has_value()
+        && (!mStartGameIdentity.has_value() || mLocalPlayerCandidate->uniqueId == mStartGameIdentity->entityUniqueId)) {
         sourceUuid = mLocalPlayerCandidate->uuid;
     }
 

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/core/ui/UiMetrics.h"
 
@@ -24,6 +24,12 @@ constexpr ImU32 kSurfaceActive      = IM_COL32(0x31, 0x39, 0x49, 0xff);
 constexpr ImU32 kBorderSubtle       = IM_COL32(0xff, 0xff, 0xff, 0x0e); // ~5.5% hairline
 constexpr ImU32 kBorderStrong       = IM_COL32(0xff, 0xff, 0xff, 0x26); // ~15% hover/focus rim
 constexpr ImU32 kTopHighlight       = IM_COL32(0xff, 0xff, 0xff, 0x12); // ~7% ambient top sheen
+
+// Translucent obsidian glass palette shared by full-bleed touch overlays and camera rig.
+constexpr ImU32 kGlassBg       = IM_COL32(15, 18, 25, 224);   // obsidian glass
+constexpr ImU32 kGlassBorder   = IM_COL32(255, 255, 255, 24); // crisp 1px hairline border
+constexpr ImU32 kGlassBorderHi = IM_COL32(255, 255, 255, 56); // hover/active hairline
+constexpr ImU32 kGlassTopSheen = IM_COL32(255, 255, 255, 26); // clipped 1px top specular sheen
 
 constexpr ImU32 kBgPanel         = kSurfaceBase;
 constexpr ImU32 kBgHeader        = kSurfaceRaised;
@@ -98,11 +104,11 @@ constexpr ImU32 kKeyframe            = IM_COL32(0x46, 0xc8, 0xa0, 0xff);
 constexpr ImU32 kKeyframeFirstPerson = IM_COL32(0x4f, 0xc3, 0xf7, 0xff);
 constexpr ImU32 kKeyframeThirdPerson = IM_COL32(0xb8, 0x86, 0xf8, 0xff);
 constexpr ImU32 kKeyframeSelected    = IM_COL32(0xff, 0xd2, 0x3c, 0xff);
-constexpr ImU32 kKeyframeDisabled  = IM_COL32(0x6a, 0x6a, 0x6a, 0xff);
+constexpr ImU32 kKeyframeDisabled    = IM_COL32(0x6a, 0x6a, 0x6a, 0xff);
 constexpr ImU32 kKeyframeOutline     = kSurfaceCanvas;
-constexpr ImU32 kPlayhead          = IM_COL32(0xf2, 0xa3, 0x3c, 0xff);
-constexpr ImU32 kPlayheadLabel     = IM_COL32(0x11, 0x11, 0x11, 0xff);
-constexpr ImU32 kExportRange       = withAlpha(kAccent, 0x59);
+constexpr ImU32 kPlayhead            = IM_COL32(0xf2, 0xa3, 0x3c, 0xff);
+constexpr ImU32 kPlayheadLabel       = IM_COL32(0x11, 0x11, 0x11, 0xff);
+constexpr ImU32 kExportRange         = withAlpha(kAccent, 0x59);
 // In/out markers, drawn in the ruler band.
 constexpr ImU32 kExportBracket = IM_COL32(0xf0, 0xf2, 0xf5, 0xff);
 constexpr ImU32 kExportBand    = IM_COL32(0xff, 0xaa, 0x00, 0x60);

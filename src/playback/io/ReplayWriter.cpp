@@ -1,4 +1,4 @@
-﻿#include "AsyncReplaySaver.h"
+#include "AsyncReplaySaver.h"
 
 #include "playback/action/Action.h"
 
@@ -10,7 +10,8 @@
 namespace playback::io {
 
 void ReplayWriter::writeHeader() {
-    mStream.writeVarInt(MAGIC_NUMBER, nullptr, nullptr);
+    mStream.clear();
+    mActionTable.clear();
 
     mSnapshotSizePos = -1;
     mActionSizePos   = -1;
@@ -42,43 +43,44 @@ void ReplayWriter::endSnapshot() {
     mStream.writeAt(mSnapshotSizePos, snapshotSize);
 }
 
-void ReplayWriter::startAndFinishAction(action::ActionId action) {
+void ReplayWriter::startAndFinishAction(std::string_view actionName) {
+    if (actionName.empty()) {
+        throw std::invalid_argument("startAndFinishAction() called with empty action name");
+    }
     if (mWritingAction.has_value()) {
-        throw std::runtime_error(
-            std::format("startAndFinishAction() called while still writing {}", action::actionIdName(*mWritingAction))
-        );
+        throw std::runtime_error(std::format("startAndFinishAction() called while still writing {}", *mWritingAction));
     }
 
-    mStream.writeByte(static_cast<uint8_t>(action));
+    uint32_t const localId = mActionTable.intern(actionName);
+    mStream.writeUnsignedVarInt(localId, nullptr, nullptr);
     mStream.writeUnsignedInt(0, nullptr, nullptr);
 
     mActionSizePos = -1;
 }
 
-void ReplayWriter::startAction(action::ActionId action) {
-    if (mWritingAction.has_value()) {
-        throw std::runtime_error(
-            std::format("startAction() called while still writing {}", action::actionIdName(*mWritingAction))
-        );
+void ReplayWriter::startAction(std::string_view actionName) {
+    if (actionName.empty()) {
+        throw std::invalid_argument("startAction() called with empty action name");
     }
-    mWritingAction = action;
+    if (mWritingAction.has_value()) {
+        throw std::runtime_error(std::format("startAction() called while still writing {}", *mWritingAction));
+    }
 
-    mStream.writeByte(static_cast<uint8_t>(action));
+    uint32_t const localId = mActionTable.intern(actionName);
+    mWritingAction         = std::string(actionName);
+
+    mStream.writeUnsignedVarInt(localId, nullptr, nullptr);
     mActionSizePos = static_cast<int32_t>(mStream.getWritePointer());
     mStream.writeUnsignedInt(0, nullptr, nullptr);
 }
 
-void ReplayWriter::finishAction(action::ActionId action) {
+void ReplayWriter::finishAction(std::string_view actionName) {
     if (!mWritingAction.has_value()) {
         throw std::runtime_error("finishAction() called before startAction()");
     }
-    if (*mWritingAction != action) {
+    if (*mWritingAction != actionName) {
         throw std::runtime_error(
-            std::format(
-                "finishAction() called with wrong action, expected {} got {}",
-                action::actionIdName(*mWritingAction),
-                action::actionIdName(action)
-            )
+            std::format("finishAction() called with wrong action, expected {} got {}", *mWritingAction, actionName)
         );
     }
     mWritingAction.reset();
@@ -95,16 +97,24 @@ void ReplayWriter::finishAction(action::ActionId action) {
 
 std::string ReplayWriter::popBuffer() {
     if (mWritingAction.has_value()) {
-        throw std::runtime_error(
-            std::format("popBuffer() called while still writing action {}", action::actionIdName(*mWritingAction))
-        );
+        throw std::runtime_error(std::format("popBuffer() called while still writing action {}", *mWritingAction));
     }
     if (mState != STATE_WRITING_DATA) {
         throw std::runtime_error("Cannot save a replay chunk without a completed snapshot");
     }
 
-    std::string data = std::move(mStream.mBuffer);
-    mStream.clear();
+    PlaybackBuffer header;
+    header.writeVarInt(MAGIC_NUMBER, nullptr, nullptr);
+    auto const& actionNames = mActionTable.names();
+    header.writeUnsignedVarInt(static_cast<uint32_t>(actionNames.size()), nullptr, nullptr);
+    for (std::string const& actionName : actionNames) {
+        header.writeString(actionName, nullptr, nullptr);
+    }
+
+    std::string data;
+    data.reserve(header.mBuffer.size() + mStream.mBuffer.size());
+    data.append(header.mBuffer);
+    data.append(mStream.mBuffer);
 
     writeHeader();
 

@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -608,6 +609,39 @@ alignas(8) void const* const kProxyDispatcherVtable[4] = {
     nullptr,
 };
 
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+bool installDetour(
+    uintptr_t                 targetVa,
+    AndroidGameAnchors const& anchors,
+    pl::memory::FuncPtr       detourFn,
+    void*&                    origSlot,
+    pl::memory::HookHandle&   hookSlot,
+    std::atomic<bool>&        hookedFlag,
+    std::string_view          name
+) {
+    if (!isCodePtrInImage(targetVa, anchors)) {
+        ports::logWarn("AndroidGameRuntime: {} anchor unresolved; hook skipped", name);
+        return false;
+    }
+    clearOrigPtr(origSlot);
+    pl::memory::HookHandle handle(
+        reinterpret_cast<pl::memory::FuncPtr>(stripTag(targetVa)),
+        detourFn,
+        &origSlot,
+        pl::memory::HookPriority::Normal
+    );
+    if (handle.installed() && loadOrigPtr(origSlot) != nullptr) {
+        hookSlot = std::move(handle);
+        hookedFlag.store(true, std::memory_order_release);
+        return true;
+    }
+    handle.reset();
+    clearOrigPtr(origSlot);
+    ports::logWarn("AndroidGameRuntime: failed to hook {}", name);
+    return false;
+}
+#endif
+
 } // namespace
 
 struct AndroidGameRuntime::HookOwner {
@@ -918,50 +952,32 @@ bool AndroidGameRuntime::initialize() {
         );
     }
 
-    if (isCodePtrInImage(mDetourAnchors.lrcCameraPosUpdaterVa, mDetourAnchors)) {
-        clearOrigPtr(mOrigLrcCameraPosUpdater);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.lrcCameraPosUpdaterVa)),
+    if (installDetour(
+            mDetourAnchors.lrcCameraPosUpdaterVa,
+            mDetourAnchors,
             reinterpret_cast<pl::memory::FuncPtr>(&lrcCameraPosUpdaterDetour),
-            &mOrigLrcCameraPosUpdater,
-            pl::memory::HookPriority::Normal
+            mOrigLrcCameraPosUpdater,
+            mHookOwner->lrcCameraPosUpdaterHook,
+            mLrcCameraPosUpdaterHooked,
+            "LevelRendererCamera pos updater"
+        )) {
+        ports::logInfo(
+            "AndroidGameRuntime: hooked LevelRendererCamera pos updater (posOff={} fwdOff={})",
+            mDetourAnchors.lrcCameraPosOff,
+            mDetourAnchors.lrcCameraForwardOff
         );
-        if (handle.installed() && loadOrigPtr(mOrigLrcCameraPosUpdater) != nullptr) {
-            mHookOwner->lrcCameraPosUpdaterHook = std::move(handle);
-            mLrcCameraPosUpdaterHooked.store(true, std::memory_order_release);
-            ports::logInfo(
-                "AndroidGameRuntime: hooked LevelRendererCamera pos updater (posOff={} fwdOff={})",
-                mDetourAnchors.lrcCameraPosOff,
-                mDetourAnchors.lrcCameraForwardOff
-            );
-        } else {
-            handle.reset();
-            clearOrigPtr(mOrigLrcCameraPosUpdater);
-            ports::logWarn("AndroidGameRuntime: failed to hook LevelRendererCamera pos updater");
-        }
-    } else {
-        ports::logWarn("AndroidGameRuntime: LevelRendererCamera pos updater anchor unresolved; hook skipped");
     }
 
-    if (isCodePtrInImage(mDetourAnchors.lrpGetFovVa, mDetourAnchors)) {
-        clearOrigPtr(mOrigLrpGetFov);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.lrpGetFovVa)),
+    if (installDetour(
+            mDetourAnchors.lrpGetFovVa,
+            mDetourAnchors,
             reinterpret_cast<pl::memory::FuncPtr>(&lrpGetFovDetour),
-            &mOrigLrpGetFov,
-            pl::memory::HookPriority::Normal
-        );
-        if (handle.installed() && loadOrigPtr(mOrigLrpGetFov) != nullptr) {
-            mHookOwner->lrpGetFovHook = std::move(handle);
-            mLrpGetFovHooked.store(true, std::memory_order_release);
-            ports::logInfo("AndroidGameRuntime: hooked LevelRendererPlayer::getFov");
-        } else {
-            handle.reset();
-            clearOrigPtr(mOrigLrpGetFov);
-            ports::logWarn("AndroidGameRuntime: failed to hook LevelRendererPlayer::getFov");
-        }
-    } else {
-        ports::logWarn("AndroidGameRuntime: LevelRendererPlayer::getFov anchor unresolved; FOV hook skipped");
+            mOrigLrpGetFov,
+            mHookOwner->lrpGetFovHook,
+            mLrpGetFovHooked,
+            "LevelRendererPlayer::getFov"
+        )) {
+        ports::logInfo("AndroidGameRuntime: hooked LevelRendererPlayer::getFov");
     }
 
     mHasWorldLaunchHooks.store(mAnchors.hasWorldLaunchHooks(), std::memory_order_release);
@@ -1722,11 +1738,10 @@ std::vector<state::ViewportEntityView> AndroidGameRuntime::queryWorldEntities() 
         provider = mWorldEntitiesProvider;
     }
     if (provider) {
-        auto provided = provider();
-        if (!provided.empty()) {
+        if (auto provided = provider(); provided.has_value()) {
             std::vector<state::ViewportEntityView> out;
-            out.reserve(provided.size());
-            for (auto& snap : provided) {
+            out.reserve(provided->size());
+            for (auto& snap : *provided) {
                 state::ViewportEntityView view{};
                 view.choice   = std::move(snap.choice);
                 view.label    = std::move(snap.label);
@@ -2708,6 +2723,10 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
     auto                      orig    = reinterpret_cast<LrcCameraPosUpdaterFn>(loadOrigPtr(mOrigLrcCameraPosUpdater));
     AndroidGameAnchors const& anchors = mDetourAnchors;
 
+    if (orig) {
+        orig(lrc, camState);
+    }
+
     if (!mStopping.load(std::memory_order_acquire) && mCameraOverrideActive.load(std::memory_order_acquire)
         && isSanePtr(lrc)) {
         CameraOverrideState ov{};
@@ -2715,36 +2734,20 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
             std::lock_guard lock(mOverrideMutex);
             ov = mCameraOverride;
         }
-        keyframe::CameraRenderState const renderState{ov.x, ov.y, ov.z, ov.yaw, ov.pitch, 0.0f, ov.fov};
-        if (ov.active && core::camera::isFiniteCameraState(renderState)) {
-            auto const     basis = core::camera::basisFromState(renderState);
-            Vec3Data const pos{ov.x, ov.y, ov.z};
-            Vec3Data const fwd{basis.forward.x, basis.forward.y, basis.forward.z};
-            if (isSanePtr(camState)) {
-                Vec3Data const origPos = readField<Vec3Data>(camState, 0x08);
-                Vec3Data const origFwd = readField<Vec3Data>(camState, 0x14);
-                writeField<Vec3Data>(camState, 0x08, pos);
-                writeField<Vec3Data>(camState, 0x14, fwd);
-                if (orig) {
-                    orig(lrc, camState);
-                }
-                writeField<Vec3Data>(camState, 0x08, origPos);
-                writeField<Vec3Data>(camState, 0x14, origFwd);
-            } else if (orig) {
-                orig(lrc, camState);
-            }
+        bool const poseFinite = std::isfinite(ov.x) && std::isfinite(ov.y) && std::isfinite(ov.z)
+                             && std::isfinite(ov.yaw) && std::isfinite(ov.pitch);
+        if (ov.active && poseFinite) {
+            keyframe::CameraRenderState const renderState{ov.x, ov.y, ov.z, ov.yaw, ov.pitch, 0.0f, 70.0f};
+            auto const                        basis = core::camera::basisFromState(renderState);
+            Vec3Data const                    pos{ov.x, ov.y, ov.z};
+            Vec3Data const                    fwd{basis.forward.x, basis.forward.y, basis.forward.z};
             if (anchors.lrcCameraPosOff >= 0) {
                 writeField<Vec3Data>(lrc, anchors.lrcCameraPosOff, pos);
             }
             if (anchors.lrcCameraForwardOff >= 0) {
                 writeField<Vec3Data>(lrc, anchors.lrcCameraForwardOff, fwd);
             }
-            return;
         }
-    }
-
-    if (orig) {
-        orig(lrc, camState);
     }
 }
 
@@ -2757,7 +2760,7 @@ float AndroidGameRuntime::onLrpGetFov(void* lrp, float alpha, bool applyEffects)
             std::lock_guard lock(mOverrideMutex);
             ov = mCameraOverride;
         }
-        if (ov.active && std::isfinite(ov.fov) && ov.fov >= 5.0f && ov.fov <= 130.0f) {
+        if (ov.active && std::isfinite(ov.fov) && ov.fov > 0.0f) {
             return std::clamp(ov.fov, 5.0f, 130.0f);
         }
     }

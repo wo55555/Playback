@@ -297,8 +297,8 @@ std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& spec) {
     buf.writeUnsignedInt(0x000fffffu);                 // abilitiesSet
     buf.writeUnsignedInt(0u);                          // abilityValues
     buf.writeFloat(0.05f);                             // flySpeed
-    buf.writeFloat(1.0f);                              // walkSpeed
-    buf.writeFloat(0.1f);                              // verticalFlySpeed
+    buf.writeFloat(1.0f);                              // verticalFlySpeed
+    buf.writeFloat(0.1f);                              // walkSpeed
     // 13. links
     buf.writeUnsignedVarInt(0);
     // 14. optional PassengerOfBlockArguments (1.26.60+)
@@ -411,9 +411,12 @@ std::optional<std::string> remapPlayerListFirstEntry(
     }
 
     bool matched = false;
-    if (matchUniqueId.has_value() || matchUuid.has_value()) {
-        matched = (matchUniqueId.has_value() && addMeta->summary.uniqueId == *matchUniqueId)
-               || (matchUuid.has_value() && addMeta->summary.uuid == *matchUuid);
+    if (matchUniqueId.has_value() && matchUuid.has_value()) {
+        matched = (addMeta->summary.uniqueId == *matchUniqueId) && (addMeta->summary.uuid == *matchUuid);
+    } else if (matchUniqueId.has_value()) {
+        matched = (addMeta->summary.uniqueId == *matchUniqueId);
+    } else if (matchUuid.has_value()) {
+        matched = (addMeta->summary.uuid == *matchUuid);
     } else {
         matched = (addMeta->count == 1u);
     }
@@ -440,7 +443,8 @@ std::string encodeMovePlayer(
     float    headYaw,
     bool     onGround,
     uint64_t tick,
-    bool     teleport
+    bool     teleport,
+    bool     includeTeleportDataOptional
 ) {
     format::ByteBuffer buf;
     buf.writeUnsignedVarInt64(runtimeId);
@@ -453,7 +457,13 @@ std::string encodeMovePlayer(
     buf.writeByte(teleport ? uint8_t{2} : uint8_t{0});
     buf.writeBool(onGround);
     buf.writeUnsignedVarInt64(0); // ridingRuntimeId
-    if (teleport) {
+    if (includeTeleportDataOptional) {
+        buf.writeBool(teleport);
+        if (teleport) {
+            buf.writeUnsignedInt(0); // teleportCause
+            buf.writeUnsignedInt(0); // sourceEntityType
+        }
+    } else if (teleport) {
         buf.writeUnsignedInt(0); // teleportCause
         buf.writeUnsignedInt(0); // sourceEntityType
     }

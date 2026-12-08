@@ -1,4 +1,4 @@
-﻿#include "AsyncReplaySaver.h"
+#include "AsyncReplaySaver.h"
 
 #include "playback/action/Action.h"
 #include "playback/io/cache/CachedChunkPacket.h"
@@ -209,10 +209,10 @@ bool AsyncReplaySaver::writeConfigurationPackets(std::vector<PlaybackSerializedG
 
         return submit([packets = std::move(sharedPackets)](ReplayWriter& writer) {
             for (auto const& packet : *packets) {
-                writer.startAction(ActionId::ConfigurationPacket);
+                writer.startAction(ActionNames::ConfigurationPacket);
                 writer.mStream.writeVarInt(packet.mPacketId, nullptr, nullptr);
                 writer.mStream.write(packet.mPayload.data(), packet.mPayload.size());
-                writer.finishAction(ActionId::ConfigurationPacket);
+                writer.finishAction(ActionNames::ConfigurationPacket);
             }
         });
     } catch (std::exception const& exception) {
@@ -284,25 +284,25 @@ bool AsyncReplaySaver::writeGamePackets(std::vector<GamePacket> packets) {
                     payload                      = serializedPacket.mPayload;
                 }
 
-                std::optional<ActionId> action;
-                auto const              minecraftPacketId = static_cast<MinecraftPacketIds>(packetId);
+                std::string_view actionName;
+                auto const       minecraftPacketId = static_cast<MinecraftPacketIds>(packetId);
                 if (minecraftPacketId == MinecraftPacketIds::FullChunkData) {
-                    action = ActionId::LevelChunkCached;
+                    actionName = ActionNames::LevelChunkCached;
                 } else if (minecraftPacketId == MinecraftPacketIds::SubChunkPacket) {
-                    action = ActionId::SubChunkCached;
+                    actionName = ActionNames::SubChunkCached;
                 }
-                if (!action.has_value()) {
-                    writer.startAction(ActionId::GamePacket);
+                if (actionName.empty()) {
+                    writer.startAction(ActionNames::GamePacket);
                     writer.mStream.writeVarInt(packetId, nullptr, nullptr);
                     writer.mStream.write(payload.data(), payload.size());
-                    writer.finishAction(ActionId::GamePacket);
+                    writer.finishAction(ActionNames::GamePacket);
                     continue;
                 }
 
                 int const index = cacheChunkPayload(packetId, payload);
-                writer.startAction(*action);
+                writer.startAction(actionName);
                 writer.mStream.writeVarInt(index, nullptr, nullptr);
-                writer.finishAction(*action);
+                writer.finishAction(actionName);
             }
         });
     } catch (std::exception const& exception) {
@@ -348,7 +348,7 @@ bool AsyncReplaySaver::writeMemorySounds(std::vector<MemorySoundEvent> sounds) {
                     }
                 }
 
-                writer.startAction(ActionId::MemorySound);
+                writer.startAction(ActionNames::MemorySound);
                 writer.mStream.writeUnsignedInt64(sound.contentHash, nullptr, nullptr);
                 writer.mStream.writeString(sound.soundName, nullptr, nullptr);
                 writer.mStream.writeBool(sound.is3D, nullptr, nullptr);
@@ -358,7 +358,7 @@ bool AsyncReplaySaver::writeMemorySounds(std::vector<MemorySoundEvent> sounds) {
                 writer.mStream.writeFloat(sound.pitch, nullptr, nullptr);
                 writer.mStream.writeBool(sound.useLegacyMaxDistance, nullptr, nullptr);
                 writer.mStream.writeBool(sound.isTTS, nullptr, nullptr);
-                writer.finishAction(ActionId::MemorySound);
+                writer.finishAction(ActionNames::MemorySound);
             }
         });
     } catch (std::exception const& exception) {
@@ -380,14 +380,14 @@ bool AsyncReplaySaver::writeModData(
 
         return submit([dict = std::move(sharedDict), records = std::move(sharedRecords)](ReplayWriter& writer) {
             if (!dict->empty()) {
-                writer.startAction(ActionId::ModChannelDict);
+                writer.startAction(ActionNames::ModChannelDict);
                 core::format::writeModChannelDict(writer.mStream, *dict);
-                writer.finishAction(ActionId::ModChannelDict);
+                writer.finishAction(ActionNames::ModChannelDict);
             }
             for (auto const& entry : *records) {
-                writer.startAction(ActionId::ModData);
+                writer.startAction(ActionNames::ModData);
                 core::format::writeModData(writer.mStream, entry);
-                writer.finishAction(ActionId::ModData);
+                writer.finishAction(ActionNames::ModData);
             }
         });
     } catch (std::exception const& exception) {
@@ -405,12 +405,12 @@ void AsyncReplaySaver::writePersistentChunks(std::vector<std::string> persistent
         auto sharedChunks = std::make_shared<std::vector<std::string>>(std::move(persistentChunks));
 
         submit([chunks = std::move(sharedChunks), this](ReplayWriter& writer) {
-            constexpr int32_t PersistentChunkCacheKeyId = -static_cast<int32_t>(ActionId::PersistentChunkCached);
+            constexpr int32_t PersistentChunkCacheKeyId = -11;
             for (auto const& payload : *chunks) {
                 int const index = cacheChunkPayload(PersistentChunkCacheKeyId, payload);
-                writer.startAction(ActionId::PersistentChunkCached);
+                writer.startAction(ActionNames::PersistentChunkCached);
                 writer.mStream.writeVarInt(index, nullptr, nullptr);
-                writer.finishAction(ActionId::PersistentChunkCached);
+                writer.finishAction(ActionNames::PersistentChunkCached);
             }
         });
     } catch (std::exception const& exception) {
@@ -425,9 +425,9 @@ void AsyncReplaySaver::writePersistentBlockUpdates(core::format::PersistentBlock
         auto sharedUpdates = std::make_shared<core::format::PersistentBlockUpdates>(std::move(updates));
 
         submit([updates = std::move(sharedUpdates)](ReplayWriter& writer) {
-            writer.startAction(ActionId::PersistentBlockUpdate);
+            writer.startAction(ActionNames::PersistentBlockUpdate);
             core::format::writePersistentBlockUpdates(writer.mStream, *updates);
-            writer.finishAction(ActionId::PersistentBlockUpdate);
+            writer.finishAction(ActionNames::PersistentBlockUpdate);
         });
     } catch (std::exception const& exception) {
         recordError("Failed to prepare persistent block updates for writing: " + std::string(exception.what()));
@@ -441,9 +441,9 @@ void AsyncReplaySaver::writePersistentItemUpdates(core::format::PersistentItemUp
         auto sharedUpdates = std::make_shared<core::format::PersistentItemUpdates>(std::move(updates));
 
         submit([updates = std::move(sharedUpdates)](ReplayWriter& writer) {
-            writer.startAction(ActionId::PersistentItemUpdate);
+            writer.startAction(ActionNames::PersistentItemUpdate);
             core::format::writePersistentItemUpdates(writer.mStream, *updates);
-            writer.finishAction(ActionId::PersistentItemUpdate);
+            writer.finishAction(ActionNames::PersistentItemUpdate);
         });
     } catch (std::exception const& exception) {
         recordError("Failed to prepare persistent item updates for writing: " + std::string(exception.what()));

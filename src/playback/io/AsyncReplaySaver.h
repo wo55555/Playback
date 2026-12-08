@@ -1,9 +1,10 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/action/Action.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/ReplayCompatibility.h"
 
 #include <atomic>
@@ -44,52 +45,16 @@ struct PlaybackSerializedGamePacket {
     std::string mPayload;
 };
 
-struct PlaybackSnapshotContext {
-    static constexpr int32_t FormatVersion = 1;
-
-    int32_t dimensionId{};
-    int32_t dimensionMinHeight{};
-    int32_t dimensionMaxHeight{};
-    float   x{};
-    float   y{};
-    float   z{};
-    float   yaw{};
-    float   pitch{};
-    // Camera position minus entity position, and the rendered FOV in degrees, at the snapshot tick.
-    float cameraOffsetX{};
-    float cameraOffsetY{};
-    float cameraOffsetZ{};
-    float fov{};
-    // Absolute game camera pose, only present while the vanilla camera is detached from the entity (sleeping).
-    bool  hasView{};
-    float viewX{};
-    float viewY{};
-    float viewZ{};
-    float viewYaw{};
-    float viewPitch{};
-    // Custom dimensions have ids outside VanillaDimensions, so the name is the only way to resolve them.
-    std::string dimensionName;
-
-    bool operator==(PlaybackSnapshotContext const&) const = default;
-};
+using PlaybackSnapshotContext = core::format::PlaybackSnapshotContext;
 
 class PlaybackBuffer : public core::format::ByteBuffer {
 public:
     using ByteBuffer::ByteBuffer;
-
-    void resetFromSlice(char const* ptr, size_t size) {
-        clear();
-        if (size > 0) {
-            mBuffer.assign(ptr, size);
-        }
-        mView        = mBuffer;
-        mReadPointer = 0;
-    }
 };
 
-void writeSnapshotContext(PlaybackBuffer& buffer, PlaybackSnapshotContext const& context);
+using core::format::writeSnapshotContext;
 
-[[nodiscard]] PlaybackSnapshotContext readSnapshotContext(PlaybackBuffer& buffer);
+[[nodiscard]] PlaybackSnapshotContext readSnapshotContext(core::format::ByteBuffer& buffer);
 
 class ReplayWriter {
 private:
@@ -100,7 +65,8 @@ private:
     int32_t mSnapshotSizePos = -1;
     int32_t mActionSizePos   = -1;
 
-    std::optional<action::ActionId> mWritingAction;
+    std::optional<std::string> mWritingAction;
+    action::ChunkActionTable   mActionTable;
 
 public:
     ReplayWriter()  = default;
@@ -115,11 +81,11 @@ public:
 
     void endSnapshot();
 
-    void startAndFinishAction(action::ActionId action);
+    void startAndFinishAction(std::string_view actionName);
 
-    void startAction(action::ActionId action);
+    void startAction(std::string_view actionName);
 
-    void finishAction(action::ActionId action);
+    void finishAction(std::string_view actionName);
 
     std::string popBuffer();
 };
@@ -128,16 +94,22 @@ class ReplayReader {
 private:
     std::string    mBuffer;
     PlaybackBuffer mStream{mBuffer};
-    PlaybackBuffer mActionBuffer;
-    bool           mActionBufferInUse = false;
-    uint32_t       mSnapshotSize      = 0;
-    uint64_t       mSnapshotOffset    = 0;
-    uint64_t       mActionsOffset     = 0;
+    uint32_t       mSnapshotSize   = 0;
+    uint64_t       mSnapshotOffset = 0;
+    uint64_t       mActionsOffset  = 0;
+
+    action::ChunkActionTable                mActionTable;
+    std::optional<action::BoundActionTable> mBoundActions;
+    ReplaySession const*                    mBoundSession{nullptr};
 
     core::format::UnknownFramePolicy mUnknownFramePolicy{core::format::UnknownFramePolicy::StrictError};
     uint32_t                         mDroppedUnknownFrames{0};
 
-    std::string mLastActionName;
+    std::optional<uint32_t> mLastActionId;
+
+    [[nodiscard]] std::string_view lastActionName() const noexcept {
+        return mLastActionId.has_value() ? mActionTable.nameAt(*mLastActionId) : std::string_view{};
+    }
 
     void dispatchActionFrame(uint64_t limitOffset, char const* regionName, ReplaySession& session);
 

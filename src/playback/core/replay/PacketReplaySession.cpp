@@ -34,8 +34,8 @@ interpolateLegacySamples(std::vector<LegacyReplaySample> const& samples, double 
     }
 
     auto const it =
-        std::lower_bound(samples.begin(), samples.end(), tick, [](LegacyReplaySample const& s, double target) {
-            return static_cast<double>(s.tick) < target;
+        std::ranges::lower_bound(samples, tick, std::ranges::less{}, [](LegacyReplaySample const& s) noexcept {
+            return static_cast<double>(s.tick);
         });
     if (it == samples.begin()) {
         auto const& s = *it;
@@ -64,7 +64,9 @@ interpolateLegacySamples(std::vector<LegacyReplaySample> const& samples, double 
 
 } // namespace
 
-PacketReplaySession::PacketReplaySession(ports::IGameRuntime& runtime) : mRuntime(runtime) {}
+PacketReplaySession::PacketReplaySession(ports::IGameRuntime& runtime) : mRuntime(runtime) {
+    mStreamer.setTargetGameVersion(ports::platformHost().currentGameVersion());
+}
 
 PacketReplaySession::~PacketReplaySession() {
     mActive.store(false, std::memory_order_release);
@@ -212,6 +214,7 @@ bool PacketReplaySession::start(std::filesystem::path const& filePath) {
 
     {
         std::lock_guard lock(mMutex);
+        mStreamer.setTargetGameVersion(runtimeGameVer);
         archiveOpened = mStreamer.openArchive(filePath, &archiveErr) && mStreamer.isOpen();
         if (archiveOpened) {
             auto const& meta = mStreamer.meta();
@@ -386,7 +389,8 @@ bool PacketReplaySession::requestReloadCurrentReplay(int restoreTick) {
     if (wasPacketReplay) {
         uint64_t const  subChunkReqCount = mRuntime.subChunkRequestCount();
         std::lock_guard lock(mMutex);
-        std::string     openErr;
+        mStreamer.setTargetGameVersion(runtimeGameVer);
+        std::string openErr;
         if (!mStreamer.openArchive(targetPath, &openErr) || !mStreamer.isOpen()) {
             ports::logWarn(
                 "PacketReplaySession: archive reload failed for {}: {}",
@@ -929,7 +933,7 @@ std::vector<ports::ReplayPlayerInfo> PacketReplaySession::replayPlayers() const 
             if (!snap.player) {
                 continue;
             }
-            bool const exists = std::any_of(out.begin(), out.end(), [&](ports::ReplayPlayerInfo const& existing) {
+            bool const exists = std::ranges::any_of(out, [&](ports::ReplayPlayerInfo const& existing) {
                 return (snap.recorder && existing.recorder) || (!snap.recorder && existing.uuid == snap.choice);
             });
             if (!exists) {
@@ -951,7 +955,7 @@ std::vector<ports::ReplayPlayerInfo> PacketReplaySession::replayPlayers() const 
         if (!live.player) {
             continue;
         }
-        bool const exists = std::any_of(out.begin(), out.end(), [&](ports::ReplayPlayerInfo const& existing) {
+        bool const exists = std::ranges::any_of(out, [&](ports::ReplayPlayerInfo const& existing) {
             return existing.uuid == live.choice;
         });
         if (!exists) {
@@ -975,7 +979,7 @@ std::vector<ports::ReplayEntityInfo> PacketReplaySession::replayEntities() const
     if (mStreamer.isOpen()) {
         out = mStreamer.replayEntities(cam.x, cam.y, cam.z);
         for (auto const& snap : mStreamer.snapshotWorldEntities()) {
-            bool const exists = std::any_of(out.begin(), out.end(), [&](ports::ReplayEntityInfo const& existing) {
+            bool const exists = std::ranges::any_of(out, [&](ports::ReplayEntityInfo const& existing) {
                 return (snap.recorder && existing.recorder) || (!snap.recorder && existing.choice == snap.choice);
             });
             if (!exists) {
@@ -1005,7 +1009,7 @@ std::vector<ports::ReplayEntityInfo> PacketReplaySession::replayEntities() const
     }
 
     for (auto const& live : mCachedLiveEntities) {
-        bool const exists = std::any_of(out.begin(), out.end(), [&](ports::ReplayEntityInfo const& existing) {
+        bool const exists = std::ranges::any_of(out, [&](ports::ReplayEntityInfo const& existing) {
             return existing.choice == live.choice;
         });
         if (!exists) {

@@ -2,6 +2,7 @@
 
 #include "EntityMenuModel.h"
 
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/KeyMap.h"
 #include "playback/editor/ui/EditorTheme.h"
@@ -263,8 +264,8 @@ bool toolbarControl(ToolbarControl const& control) {
 std::optional<state::ViewportEntityView>
 ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const {
     if (!ctx.cameraProjection) return std::nullopt;
-    auto const&  matrix = ctx.cameraProjection->viewProjection;
-    double const nearW  = std::max(0.001, static_cast<double>(ctx.cameraProjection->nearClipW));
+    auto const&  matrix  = ctx.cameraProjection->viewProjection;
+    double const nearW   = std::max(0.001, static_cast<double>(ctx.cameraProjection->nearClipW));
     auto const   project = [&](double x, double y, double z) -> std::optional<std::pair<ImVec2, double>> {
         ::glm::dvec4 const clip = matrix * ::glm::dvec4{x, y, z, 1.0};
         if (!std::isfinite(clip.w) || clip.w < nearW) return std::nullopt;
@@ -273,9 +274,9 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
         if (!std::isfinite(ndcX) || !std::isfinite(ndcY)) return std::nullopt;
         return std::pair{
             ImVec2{
-                mVideoRect.min.x + static_cast<float>(ndcX * 0.5 + 0.5) * mVideoRect.GetWidth(),
-                mVideoRect.min.y + static_cast<float>(0.5 - ndcY * 0.5) * mVideoRect.GetHeight(),
-            },
+                   mVideoRect.min.x + static_cast<float>(ndcX * 0.5 + 0.5) * mVideoRect.GetWidth(),
+                   mVideoRect.min.y + static_cast<float>(0.5 - ndcY * 0.5) * mVideoRect.GetHeight(),
+                   },
             clip.w,
         };
     };
@@ -332,9 +333,9 @@ void ViewportPanel::pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse) {
 }
 
 void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
-    float const scale = metrics::scale();
-    ImVec4      bg    = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
-    bg.w *= 0.86f;
+    float const scale  = metrics::scale();
+    ImVec4      bg     = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
+    bg.w              *= 0.86f;
     ImGui::PushStyleColor(ImGuiCol_PopupBg, bg);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {14.0f * scale, 10.0f * scale});
     bool const open = ImGui::BeginPopup("##viewport-entity-menu");
@@ -608,14 +609,9 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
         && !ctx.gesture.pinchActive && !ctx.gesture.twoFingerPanActive) {
         ImVec2 const delta = ImGui::GetIO().MouseDelta;
         if (delta.x != 0.0f || delta.y != 0.0f) {
-            constexpr float kTouchLookDegreesPerPixel = 0.28f;
-            ctx.commands.adjustFreeCamera(
-                0.0f,
-                0.0f,
-                0.0f,
-                delta.x * kTouchLookDegreesPerPixel,
-                delta.y * kTouchLookDegreesPerPixel
-            );
+            float const degPerPx =
+                core::camera::touchLookDegreesPerPixel(ctx.uiMetrics.isTouch() ? ctx.uiMetrics.dpiScale : 1.0f);
+            ctx.commands.adjustFreeCamera(0.0f, 0.0f, 0.0f, delta.x * degPerPx, delta.y * degPerPx);
         }
     }
     // Left click hands the mouse to the game (or orbits in 3P follow mode); a right click without a drag or a touch
@@ -646,14 +642,14 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
 }
 
 void ViewportPanel::drawToolbar(PanelContext const& ctx) {
-    auto const&  state    = ctx.state;
-    auto const   project  = state.project;
-    bool const   compact  = ctx.uiMetrics.isCompact();
-    float const  scale    = metrics::scale();
-    float const  control  = metrics::control();
-    float const  height =
+    auto const& state   = ctx.state;
+    auto const  project = state.project;
+    bool const  compact = ctx.uiMetrics.isCompact();
+    float const scale   = metrics::scale();
+    float const control = metrics::control();
+    float const height =
         compact ? (std::max(control, 34.0f * scale) + std::round(6.0f * scale)) : (control + std::round(8.0f * scale));
-    float const  controlY = std::round((height - control) * 0.5f);
+    float const  controlY           = std::round((height - control) * 0.5f);
     bool const   overlayPassthrough = !mGameTexture && ports::platformHost().traits().usesOverlayViewport;
     ImVec2 const origin             = ImGui::GetCursorScreenPos();
     float const  width              = ImGui::GetContentRegionAvail().x;
@@ -708,12 +704,10 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     // The camera the chip names; the dropdown checks the same one.
     state::editing::model::CameraEntity const* chipCamera = activeCamera;
     if (activeCamera) {
-        cameraLabel = activeCamera->name;
-        auto const activeMode =
-            state.cameraTimeline
-                ? state.cameraTimeline->shotAt(state.currentTick).mode
-                : state::editing::model::CameraKeyframeMode::Interpolated;
-        cameraIcon = modeIcon(activeMode);
+        cameraLabel           = activeCamera->name;
+        auto const activeMode = state.cameraTimeline ? state.cameraTimeline->shotAt(state.currentTick).mode
+                                                     : state::editing::model::CameraKeyframeMode::Interpolated;
+        cameraIcon            = modeIcon(activeMode);
     } else if (following) {
         auto const subject = playerSubjectLabel(state.replayPlayers, state.replayEntities, state.replaySubjectChoice);
         cameraLabel        = state.followThirdPerson ? "playback.refactorEditor.viewport.followSubjectThird"_tr(subject)

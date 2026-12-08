@@ -17,6 +17,7 @@
 #include "panels/ViewportPanel.h"
 #include "playback/editor/ui/components/EditorToast.h"
 #include "playback/editor/ui/components/Splitter.h"
+#include "playback/editor/ui/components/TouchCameraRig.h"
 #include "playback/editor/ui/menus/EditorMenuBar.h"
 #include "playback/editor/ui/modes/ModeManager.h"
 
@@ -165,7 +166,11 @@ public:
         if (mShellOverlayRect.GetWidth() > 0.0f && mShellOverlayRect.GetHeight() > 0.0f) return mShellOverlayRect;
         return mViewportPanel.overlayRect();
     }
-    [[nodiscard]] bool thirdPersonOrbitModeActive() const { return mThirdPersonOrbitModeActive; }
+    [[nodiscard]] bool                 thirdPersonOrbitModeActive() const { return mThirdPersonOrbitModeActive; }
+    [[nodiscard]] TouchCameraRigBounds lastTouchCameraRigBounds() const noexcept {
+        return mTouchCameraRig.lastDrawnBounds();
+    }
+    void clearTouchCameraRigBounds() noexcept { mTouchCameraRig.clearLastDrawnBounds(); }
 
 private:
     // Presets the inspector export page and shows it; false when an export cannot start now.
@@ -177,9 +182,10 @@ private:
     bool mViewportMaximized{false};
     bool mCameraPathVisible{true};
 
-    ModeManager&  mModeManager{ModeManager::getInstance()};
-    EditorMenuBar mMenuBar;
-    Splitter      mSplitter;
+    ModeManager&   mModeManager{ModeManager::getInstance()};
+    EditorMenuBar  mMenuBar;
+    Splitter       mSplitter;
+    TouchCameraRig mTouchCameraRig;
 
     ViewportPanel mViewportPanel;
     DetailsPanel  mDetailsPanel;

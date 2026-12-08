@@ -2,15 +2,15 @@
 
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/PanelContext.h"
-#include "playback/editor/ui/components/TouchCameraRig.h"
 
 namespace playback::editor::ui {
 
 class ReplayEditor;
+class TouchCameraRig;
 
 class CompactTouchShell {
 public:
-    void draw(ReplayEditor& editor, PanelContext const& ctx);
+    void draw(ReplayEditor& editor, PanelContext const& ctx, TouchCameraRig& touchCameraRig);
 
 private:
     bool mMultiTrackOpen{false};
@@ -23,8 +23,7 @@ private:
     bool mRestoreAutoPreviewOnExit{false};
     bool mUserToggledPreviewInFocus{false};
 
-    TouchCameraRig mTouchCameraRig;
-    float          mFixedStripZoom{1.0f};
+    float mFixedStripZoom{1.0f};
 
     // Fixed-center-playhead strip drag state.
     bool  mScrubbingFixedStrip{false};

@@ -19,7 +19,8 @@ namespace playback::core::format {
 
 namespace {
 
-constexpr int kDefaultTicksPerChunk = 6000;
+constexpr int         kDefaultTicksPerChunk          = 6000;
+constexpr std::size_t kMaxSnapshotPlayerPacketsPerId = 128u;
 
 void setWriterError(std::string* error, std::string message) {
     if (error != nullptr) {
@@ -198,6 +199,10 @@ void PlaybackArchiveWriter::recordPacket(uint16_t packetId, std::string payload)
 
     ensureChunkStarted();
     mChunkWriter.writeGamePacket(packetId, payload);
+    if (packetId == protocol::PacketIds::SetTime || packetId == protocol::PacketIds::PlayerList
+        || packetId == protocol::PacketIds::PlayerSkin) {
+        trackSnapshotGamePacket(packetId, std::move(payload));
+    }
 }
 
 void PlaybackArchiveWriter::recordSnapshotPacket(uint16_t packetId, std::string payload) {
@@ -217,12 +222,22 @@ void PlaybackArchiveWriter::recordSnapshotPacket(uint16_t packetId, std::string 
     }
 
     ++mRecordedPacketCount;
+    bool const isLiveSnapshotState = packetId == protocol::PacketIds::SetTime
+                                  || packetId == protocol::PacketIds::PlayerList
+                                  || packetId == protocol::PacketIds::PlayerSkin;
     if (!mHasOpenChunk) {
-        mSnapshotGamePackets.push_back(SerializedPacket{packetId, std::move(payload)});
+        if (isLiveSnapshotState) {
+            trackSnapshotGamePacket(packetId, std::move(payload));
+        } else {
+            mSnapshotGamePackets.push_back(SerializedPacket{packetId, std::move(payload)});
+        }
         return;
     }
 
     mChunkWriter.writeGamePacket(packetId, payload);
+    if (isLiveSnapshotState) {
+        trackSnapshotGamePacket(packetId, std::move(payload));
+    }
 }
 
 void PlaybackArchiveWriter::recordCreateLocalPlayer(std::string addPlayerPayload) {
@@ -377,11 +392,11 @@ void PlaybackArchiveWriter::ensureChunkStarted() {
     for (int32_t const cacheIndex : mActiveSubChunkIndices) {
         mChunkWriter.writeSubChunkCached(cacheIndex);
     }
-    if (!mLocalPlayerPayload.empty()) {
-        mChunkWriter.writeCreateLocalPlayer(mLocalPlayerPayload);
-    }
     for (auto const& snapshotPacket : mSnapshotGamePackets) {
         mChunkWriter.writeGamePacket(snapshotPacket.packetId, snapshotPacket.payload);
+    }
+    if (!mLocalPlayerPayload.empty()) {
+        mChunkWriter.writeCreateLocalPlayer(mLocalPlayerPayload);
     }
     mChunkWriter.endSnapshot();
 
@@ -411,6 +426,44 @@ void PlaybackArchiveWriter::trackActiveSubChunk(int32_t cacheIndex) {
     if (mActiveSubChunkSet.insert(cacheIndex).second) {
         mActiveSubChunkIndices.push_back(cacheIndex);
     }
+}
+
+void PlaybackArchiveWriter::trackSnapshotGamePacket(uint16_t packetId, std::string payload) {
+    if (packetId == protocol::PacketIds::SetTime) {
+        for (auto& existing : mSnapshotGamePackets) {
+            if (existing.packetId == protocol::PacketIds::SetTime) {
+                existing.payload = std::move(payload);
+                return;
+            }
+        }
+        mSnapshotGamePackets.push_back(SerializedPacket{packetId, std::move(payload)});
+        return;
+    }
+
+    if (packetId == protocol::PacketIds::PlayerList || packetId == protocol::PacketIds::PlayerSkin) {
+        std::size_t count = 0;
+        for (auto const& existing : mSnapshotGamePackets) {
+            if (existing.packetId == packetId) {
+                ++count;
+            }
+        }
+        while (count >= kMaxSnapshotPlayerPacketsPerId) {
+            auto const it = std::find_if(
+                mSnapshotGamePackets.begin(),
+                mSnapshotGamePackets.end(),
+                [packetId](SerializedPacket const& entry) { return entry.packetId == packetId; }
+            );
+            if (it == mSnapshotGamePackets.end()) {
+                break;
+            }
+            mSnapshotGamePackets.erase(it);
+            --count;
+        }
+        mSnapshotGamePackets.push_back(SerializedPacket{packetId, std::move(payload)});
+        return;
+    }
+
+    mSnapshotGamePackets.push_back(SerializedPacket{packetId, std::move(payload)});
 }
 
 } // namespace playback::core::format

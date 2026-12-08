@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/core/ui/GestureRecognizer.h"
 
 #include <atomic>
@@ -7,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <vector>
 
 struct ImGuiIO;
@@ -63,6 +65,7 @@ public:
     void setOverlayConsumeAll(bool consume) noexcept;
     void setHudPillRect(float minX, float minY, float maxX, float maxY, bool visible) noexcept;
     void setViewportLookRect(float minX, float minY, float maxX, float maxY) noexcept;
+    void setSecondaryLookExclusionRects(std::span<core::ui::RectF const> rects);
 
     [[nodiscard]] bool           overlayConsumeAll() const noexcept;
     [[nodiscard]] ScreenRect     viewportLookRect() const noexcept;
@@ -139,25 +142,28 @@ private:
     std::vector<QueuedMouse> mMouseQueue;
 
     // EGL render thread state for ImGui pointer and gesture tracking.
-    core::ui::GestureRecognizer mGesture;
-    std::vector<int>            mActivePointers;
-    std::optional<int>          mPrimaryPointerId;
-    std::optional<int>          mSecondaryPointerId;
-    float                       mSecondaryLastX{0.0f};
-    float                       mSecondaryLastY{0.0f};
-    mutable std::mutex          mSecondaryLookMutex;
-    float                       mSecondaryLookDx{0.0f};
-    float                       mSecondaryLookDy{0.0f};
-    bool                        mParkCursorNextFrame{false};
-    bool                        mHasDrainedMousePos{false};
-    float                       mLastDrainedMouseX{0.0f};
-    float                       mLastDrainedMouseY{0.0f};
-    bool                        mCtrlLeftDown{false};
-    bool                        mCtrlRightDown{false};
-    bool                        mShiftLeftDown{false};
-    bool                        mShiftRightDown{false};
-    bool                        mAltLeftDown{false};
-    bool                        mAltRightDown{false};
+    core::ui::GestureRecognizer  mGesture;
+    std::vector<int>             mActivePointers;
+    std::optional<int>           mPrimaryPointerId;
+    std::optional<int>           mSecondaryPointerId;
+    float                        mSecondaryLastX{0.0f};
+    float                        mSecondaryLastY{0.0f};
+    mutable std::mutex           mSecondaryLookMutex;
+    float                        mSecondaryLookDx{0.0f};
+    float                        mSecondaryLookDy{0.0f};
+    mutable std::mutex           mSecondaryLookExcludeMutex;
+    std::vector<core::ui::RectF> mSecondaryLookExcludeRects;
+    std::atomic<bool>            mPendingPointerReset{false};
+    bool                         mParkCursorNextFrame{false};
+    bool                         mHasDrainedMousePos{false};
+    float                        mLastDrainedMouseX{0.0f};
+    float                        mLastDrainedMouseY{0.0f};
+    bool                         mCtrlLeftDown{false};
+    bool                         mCtrlRightDown{false};
+    bool                         mShiftLeftDown{false};
+    bool                         mShiftRightDown{false};
+    bool                         mAltLeftDown{false};
+    bool                         mAltRightDown{false};
 };
 
 } // namespace playback::platform::android

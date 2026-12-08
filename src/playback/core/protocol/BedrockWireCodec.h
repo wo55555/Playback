@@ -95,8 +95,9 @@ struct PlayerListEntrySummary {
     float    yaw,
     float    headYaw,
     bool     onGround,
-    uint64_t tick     = 0,
-    bool     teleport = true
+    uint64_t tick                        = 0,
+    bool     teleport                    = true,
+    bool     includeTeleportDataOptional = true
 );
 
 [[nodiscard]] std::string encodeMoveAbsoluteActor(

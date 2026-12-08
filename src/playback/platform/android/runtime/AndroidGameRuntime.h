@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <string_view>
@@ -75,7 +76,7 @@ public:
     using TickCallback          = std::function<void(int tickDelta, uint32_t packetsDelta)>;
     using PacketRecordCallback  = std::function<void(uint16_t packetId, std::string payload)>;
     using WorldExitCallback     = std::function<void()>;
-    using WorldEntitiesProvider = std::function<std::vector<ports::WorldEntitySnapshot>()>;
+    using WorldEntitiesProvider = std::function<std::optional<std::vector<ports::WorldEntitySnapshot>>()>;
 
     // Matches libc++ std::shared_ptr<void> layout (16 bytes) with a non-trivial destructor
     // so AAPCS64 returns via x8 without mutating reference counts in packet creation detours.

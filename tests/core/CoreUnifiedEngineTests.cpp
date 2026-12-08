@@ -1,6 +1,9 @@
+#include "playback/core/action/ActionRegistry.h"
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PlaybackArchiveReader.h"
+#include "playback/core/format/PlaybackArchiveWriter.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -943,6 +946,25 @@ void testBedrockWireCodecAndRoster() {
                 std::string_view(*remapped).substr(static_cast<std::size_t>(checkBuf.mReadPointer));
             UNIFIED_CHECK(actualTail == skinTail);
         }
+
+        std::array<uint8_t, 16> otherUuid  = aliceUuid;
+        otherUuid[0]                      ^= 0xffu;
+        UNIFIED_CHECK(!remapPlayerListFirstEntry(
+                           plBuf.view(),
+                           int64_t{-555},
+                           otherUuid,
+                           kRecordedPlayerUniqueId,
+                           kSyntheticRecordedPlayerUuid
+        )
+                           .has_value());
+        UNIFIED_CHECK(!remapPlayerListFirstEntry(
+                           plBuf.view(),
+                           int64_t{-999},
+                           aliceUuid,
+                           kRecordedPlayerUniqueId,
+                           kSyntheticRecordedPlayerUuid
+        )
+                           .has_value());
     };
     verifyPlayerListAddAndRemap(true, 1u);
     verifyPlayerListAddAndRemap(true, 2u);
@@ -975,19 +997,20 @@ void testBedrockWireCodecAndRoster() {
         std::string const movePlayerBytes =
             encodeMovePlayer(kRecordedPlayerRuntimeId, 1.0f, 65.5f, -3.0f, 10.0f, 90.0f, 95.0f, true, 42ULL, true);
         format::ByteBuffer mpBuf(movePlayerBytes);
-        auto const         ridRes  = mpBuf.getUnsignedVarInt64();
-        auto const         pxRes   = mpBuf.getFloat();
-        auto const         pyRes   = mpBuf.getFloat();
-        auto const         pzRes   = mpBuf.getFloat();
-        auto const         ptRes   = mpBuf.getFloat();
-        auto const         ywRes   = mpBuf.getFloat();
-        auto const         hyRes   = mpBuf.getFloat();
-        auto const         modeRes = mpBuf.getByte();
-        auto const         ogRes   = mpBuf.getBool();
-        auto const         rideRes = mpBuf.getUnsignedVarInt64();
-        auto const         cause   = mpBuf.getUnsignedInt();
-        auto const         srcType = mpBuf.getUnsignedInt();
-        auto const         tickRes = mpBuf.getUnsignedVarInt64();
+        auto const         ridRes    = mpBuf.getUnsignedVarInt64();
+        auto const         pxRes     = mpBuf.getFloat();
+        auto const         pyRes     = mpBuf.getFloat();
+        auto const         pzRes     = mpBuf.getFloat();
+        auto const         ptRes     = mpBuf.getFloat();
+        auto const         ywRes     = mpBuf.getFloat();
+        auto const         hyRes     = mpBuf.getFloat();
+        auto const         modeRes   = mpBuf.getByte();
+        auto const         ogRes     = mpBuf.getBool();
+        auto const         rideRes   = mpBuf.getUnsignedVarInt64();
+        auto const         hasTpData = mpBuf.getBool();
+        auto const         cause     = mpBuf.getUnsignedInt();
+        auto const         srcType   = mpBuf.getUnsignedInt();
+        auto const         tickRes   = mpBuf.getUnsignedVarInt64();
         UNIFIED_CHECK(ridRes && ridRes.value() == kRecordedPlayerRuntimeId);
         UNIFIED_CHECK(
             pxRes && approx(pxRes.value(), 1.0f) && pyRes && approx(pyRes.value(), 65.5f) && pzRes
@@ -999,10 +1022,83 @@ void testBedrockWireCodecAndRoster() {
         );
         UNIFIED_CHECK(modeRes && modeRes.value() == 2u && ogRes && ogRes.value());
         UNIFIED_CHECK(
-            rideRes && rideRes.value() == 0ULL && cause && cause.value() == 0u && srcType && srcType.value() == 0u
+            rideRes && rideRes.value() == 0ULL && hasTpData && hasTpData.value() && cause && cause.value() == 0u
+            && srcType && srcType.value() == 0u
         );
         UNIFIED_CHECK(tickRes && tickRes.value() == 42ULL);
         UNIFIED_CHECK(mpBuf.mReadPointer == movePlayerBytes.size());
+
+        // includeTeleportDataOptional=true with teleport=false emits 0x00 presence byte before tick
+        std::string const moveNoTpOpt = encodeMovePlayer(
+            kRecordedPlayerRuntimeId,
+            1.0f,
+            65.5f,
+            -3.0f,
+            10.0f,
+            90.0f,
+            95.0f,
+            true,
+            42ULL,
+            false,
+            true
+        );
+        {
+            format::ByteBuffer buf(moveNoTpOpt);
+            (void)buf.getUnsignedVarInt64();
+            for (int i = 0; i < 6; ++i) (void)buf.getFloat();
+            auto const mode  = buf.getByte();
+            auto const og    = buf.getBool();
+            auto const ride  = buf.getUnsignedVarInt64();
+            auto const tpOpt = buf.getBool();
+            auto const tick  = buf.getUnsignedVarInt64();
+            UNIFIED_CHECK(mode && mode.value() == 0u && og && og.value() && ride && ride.value() == 0ULL);
+            UNIFIED_CHECK(tpOpt && !tpOpt.value());
+            UNIFIED_CHECK(tick && tick.value() == 42ULL);
+            UNIFIED_CHECK(buf.mReadPointer == moveNoTpOpt.size());
+        }
+
+        // includeTeleportDataOptional=false (<= 1.26.30) omits presence byte
+        std::string const moveNoTpLegacy = encodeMovePlayer(
+            kRecordedPlayerRuntimeId,
+            1.0f,
+            65.5f,
+            -3.0f,
+            10.0f,
+            90.0f,
+            95.0f,
+            true,
+            42ULL,
+            false,
+            false
+        );
+        UNIFIED_CHECK(moveNoTpLegacy.size() + 1u == moveNoTpOpt.size());
+        {
+            format::ByteBuffer buf(moveNoTpLegacy);
+            (void)buf.getUnsignedVarInt64();
+            for (int i = 0; i < 6; ++i) (void)buf.getFloat();
+            auto const mode = buf.getByte();
+            auto const og   = buf.getBool();
+            auto const ride = buf.getUnsignedVarInt64();
+            auto const tick = buf.getUnsignedVarInt64();
+            UNIFIED_CHECK(mode && mode.value() == 0u && og && og.value() && ride && ride.value() == 0ULL);
+            UNIFIED_CHECK(tick && tick.value() == 42ULL);
+            UNIFIED_CHECK(buf.mReadPointer == moveNoTpLegacy.size());
+        }
+
+        std::string const moveTpLegacy = encodeMovePlayer(
+            kRecordedPlayerRuntimeId,
+            1.0f,
+            65.5f,
+            -3.0f,
+            10.0f,
+            90.0f,
+            95.0f,
+            true,
+            42ULL,
+            true,
+            false
+        );
+        UNIFIED_CHECK(moveTpLegacy.size() + 1u == movePlayerBytes.size());
 
         std::string const moveActorBytes =
             encodeMoveAbsoluteActor(6001ULL, 4.0f, 68.0f, 9.0f, 0.0f, 90.0f, 180.0f, true, false);
@@ -1147,7 +1243,10 @@ void testBedrockWireCodecAndRoster() {
             UNIFIED_CHECK(snaps[0].recorder && snaps[0].player && snaps[0].label == "Recorder");
             UNIFIED_CHECK(!snaps[1].recorder && snaps[1].player && snaps[1].label == "Alice");
             UNIFIED_CHECK(snaps[1].choice == formatUuidString(aliceUuid));
-            UNIFIED_CHECK(approx(snaps[1].x, 12.0f) && approx(snaps[1].y, 66.0f) && approx(snaps[1].z, 22.0f));
+            UNIFIED_CHECK(
+                approx(snaps[1].x, 12.0f) && approx(snaps[1].y, 66.0f - camera::kPlayerEyeHeight)
+                && approx(snaps[1].z, 22.0f)
+            );
             UNIFIED_CHECK(!snaps[2].player && snaps[2].mob && snaps[2].label == "minecraft:pig");
             UNIFIED_CHECK(snaps[2].choice == "entity:-3001");
             UNIFIED_CHECK(approx(snaps[2].x, 8.0f) && approx(snaps[2].y, 64.0f) && approx(snaps[2].z, 9.0f));
@@ -1281,6 +1380,7 @@ void testRecordingAndReplayPlayerPipeline() {
             if (apHeader) {
                 UNIFIED_CHECK(apHeader->runtimeId == kRecordedPlayerRuntimeId);
                 UNIFIED_CHECK(apHeader->name == "HeroSteve");
+                UNIFIED_CHECK(approx(apHeader->y, 70.0f - camera::kPlayerEyeHeight));
             }
         }
     }
@@ -1312,20 +1412,451 @@ void testRecordingAndReplayPlayerPipeline() {
     auto const anchorAfterStep = streamer.sampleEntityAnchor("");
     UNIFIED_CHECK(anchorAfterStep.has_value() && approx(anchorAfterStep->y, 71.5f));
 
-    // 4. snapshotWorldEntities() contains the recorded player
+    // 4. snapshotWorldEntities() contains the recorded player at feet-Y
     auto const worldEntities = streamer.snapshotWorldEntities();
     bool       hasRecorder   = false;
     for (auto const& ent : worldEntities) {
         if (ent.recorder && ent.player) {
             hasRecorder = true;
             UNIFIED_CHECK(ent.label == "HeroSteve");
-            UNIFIED_CHECK(approx(ent.x, 15.0f) && approx(ent.y, 71.5f) && approx(ent.z, -4.0f));
+            UNIFIED_CHECK(
+                approx(ent.x, 15.0f) && approx(ent.y, 71.5f - camera::kPlayerEyeHeight) && approx(ent.z, -4.0f)
+            );
+            UNIFIED_CHECK(approx(ent.height, 1.8f));
         }
     }
     UNIFIED_CHECK(hasRecorder);
 
+    // 5. Version-aware MovePlayer optional teleport byte across 1.26.x and CalVer 26.x targets
+    auto verifyMovePlayerWireFormat = [&](std::string_view version, bool expectOptionalTeleportByte) {
+        streamer.setTargetGameVersion(version);
+        UNIFIED_CHECK(streamer.seekToTick(1, 0, &err));
+        UNIFIED_CHECK(streamer.stepTicks(1, false, 0) == 2);
+        auto const batch    = streamer.popNextInjectBatch();
+        bool       sawMoved = false;
+        for (auto const& pkt : batch) {
+            if (pkt.packetId != PacketIds::MovePlayer) {
+                continue;
+            }
+            format::ByteBuffer mpBuf(pkt.payload);
+            auto const         rid = mpBuf.getUnsignedVarInt64();
+            for (int i = 0; i < 6; ++i) (void)mpBuf.getFloat();
+            auto const mode = mpBuf.getByte();
+            auto const og   = mpBuf.getBool();
+            auto const ride = mpBuf.getUnsignedVarInt64();
+            if (mode && mode.value() == 0u) {
+                bool optOk = !expectOptionalTeleportByte;
+                if (expectOptionalTeleportByte) {
+                    auto const tpRes = mpBuf.getBool();
+                    optOk            = tpRes && !tpRes.value();
+                }
+                auto const tick = mpBuf.getUnsignedVarInt64();
+                if (rid && rid.value() == kRecordedPlayerRuntimeId && og && ride && optOk && tick
+                    && mpBuf.mReadPointer == pkt.payload.size()) {
+                    sawMoved = true;
+                }
+            }
+        }
+        UNIFIED_CHECK(sawMoved);
+    };
+    verifyMovePlayerWireFormat("1.26.20", false);
+    verifyMovePlayerWireFormat("26.20", false);
+    verifyMovePlayerWireFormat("1.26.40.05", true);
+    verifyMovePlayerWireFormat("26.66", true);
+    verifyMovePlayerWireFormat("", true);
+
     streamer.close();
     std::filesystem::remove_all(tempRoot, ec);
+}
+
+void testPassiveCacheRemotePlayerAndChunkRollover() {
+    using namespace playback::core;
+    using namespace playback::core::format;
+    using namespace playback::core::protocol;
+    using namespace playback::core::recording;
+
+    auto const      tempRoot = std::filesystem::temp_directory_path() / "pb_stage4_2_cache_rollover_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempRoot, ec);
+    std::filesystem::create_directories(tempRoot, ec);
+    ScopedUnifiedHost host(tempRoot);
+
+    std::array<uint8_t, 16> const remoteUuid{
+        0x31,
+        0x32,
+        0x33,
+        0x34,
+        0x35,
+        0x36,
+        0x47,
+        0x38,
+        0x89,
+        0x3a,
+        0x3b,
+        0x3c,
+        0x3d,
+        0x3e,
+        0x3f,
+        0x40,
+    };
+
+    auto makePlayerListAdd = [&](int64_t uid, std::array<uint8_t, 16> const& uuid, std::string_view name) {
+        ByteBuffer plBuf;
+        plBuf.writeUnsignedVarInt(1u);
+        plBuf.writeByte(1u);
+        plBuf.writeByte(0u);
+        plBuf.write(uuid.data(), uuid.size());
+        plBuf.writeVarInt64(uid);
+        plBuf.writeString(name);
+        plBuf.write("\xaa\xbb\xcc\xdd", 4);
+        return std::move(plBuf.mBuffer);
+    };
+
+    // 1. PassiveWorldCache ignores remote PlayerList entry 0 when StartGameIdentity is already known
+    {
+        PassiveWorldCache cache;
+        ByteBuffer        sgBuf;
+        sgBuf.writeVarInt64(-101);
+        sgBuf.writeUnsignedVarInt64(101ULL);
+        sgBuf.writeVarInt(0);
+        sgBuf.writeFloat(0.0f);
+        sgBuf.writeFloat(70.0f);
+        sgBuf.writeFloat(0.0f);
+        sgBuf.writeFloat(0.0f);
+        sgBuf.writeFloat(0.0f);
+        cache.observePacket(PacketIds::StartGame, std::move(sgBuf.mBuffer));
+        cache.observePacket(PacketIds::PlayerList, makePlayerListAdd(-202, remoteUuid, "RemoteBob"));
+
+        UNIFIED_CHECK(!cache.localPlayerIdentity().has_value());
+
+        PlaybackArchiveWriteOptions opts;
+        opts.displayName = "RemotePlayerPreserve";
+        PlaybackSnapshotContext ctx{};
+        PlaybackArchiveWriter   writer;
+        writer.begin(opts, ctx);
+        cache.seedWriter(writer);
+        writer.recordTick();
+        std::string                 err;
+        std::filesystem::path const outPath = tempRoot / "remote_preserve.playback";
+        UNIFIED_CHECK(writer.finishAndSave(playback::ports::zipArchive(), outPath, &err));
+
+        PlaybackArchiveReader          reader;
+        std::vector<ReplayPacketEvent> snapPkts;
+        UNIFIED_CHECK(reader.open(playback::ports::zipArchive(), outPath, &err));
+        UNIFIED_CHECK(reader.loadChunkSnapshot(0, snapPkts, nullptr, &err));
+        bool sawUnremappedRemote = false;
+        for (auto const& pkt : snapPkts) {
+            if (pkt.packetId != PacketIds::PlayerList) {
+                continue;
+            }
+            auto const entries = parsePlayerListHeaderEntries(pkt.payload);
+            if (entries.size() == 1 && entries[0].uniqueId == -202 && entries[0].uuid == remoteUuid
+                && entries[0].name == "RemoteBob") {
+                sawUnremappedRemote = true;
+            }
+        }
+        UNIFIED_CHECK(sawUnremappedRemote);
+    }
+
+    // 2. PlaybackArchiveWriter chunk rollover emits PlayerList before CreateLocalPlayer (AddPlayer)
+    {
+        PlaybackArchiveWriteOptions opts;
+        opts.displayName   = "RolloverOrder";
+        opts.ticksPerChunk = 2;
+        PlaybackSnapshotContext ctx{};
+        PlaybackArchiveWriter   writer;
+        writer.begin(opts, ctx);
+
+        std::array<uint8_t, 16> const localUuid{
+            0x41,
+            0x42,
+            0x43,
+            0x44,
+            0x45,
+            0x46,
+            0x47,
+            0x48,
+            0x89,
+            0x4a,
+            0x4b,
+            0x4c,
+            0x4d,
+            0x4e,
+            0x4f,
+            0x50,
+        };
+        writer.recordPacket(
+            PacketIds::PlayerList,
+            makePlayerListAdd(kRecordedPlayerUniqueId, kSyntheticRecordedPlayerUuid, "LocalHero")
+        );
+        MinimalAddPlayerSpec spec;
+        spec.uuid = localUuid;
+        spec.name = "LocalHero";
+        writer.recordCreateLocalPlayer(encodeMinimalAddPlayer(spec));
+
+        writer.recordTick();
+        writer.recordTick(); // finalizes chunk 0
+        writer.recordTick(); // opens chunk 1 with snapshot
+
+        std::string                 err;
+        std::filesystem::path const rolloverPath = tempRoot / "rollover.playback";
+        UNIFIED_CHECK(writer.finishAndSave(playback::ports::zipArchive(), rolloverPath, &err));
+
+        PlaybackArchiveReader          reader;
+        std::vector<ReplayPacketEvent> chunk1Pkts;
+        UNIFIED_CHECK(reader.open(playback::ports::zipArchive(), rolloverPath, &err));
+        UNIFIED_CHECK(reader.loadChunkSnapshot(1, chunk1Pkts, nullptr, &err));
+
+        int plIdx = -1;
+        int apIdx = -1;
+        for (int i = 0; i < static_cast<int>(chunk1Pkts.size()); ++i) {
+            auto const pid = chunk1Pkts[static_cast<std::size_t>(i)].packetId;
+            if (pid == PacketIds::PlayerList && plIdx < 0) plIdx = i;
+            if (pid == PacketIds::AddPlayer && apIdx < 0) apIdx = i;
+        }
+        UNIFIED_CHECK(plIdx >= 0);
+        UNIFIED_CHECK(apIdx >= 0);
+        UNIFIED_CHECK(plIdx < apIdx);
+    }
+
+    std::filesystem::remove_all(tempRoot, ec);
+}
+
+void testDynamicActionRegistryAndSelfDescribingChunks() {
+    using namespace playback::core::action;
+    using namespace playback::core::format;
+
+    // 1. ActionHandlerRegistry: handler registration, duplicate/empty rejection, find, bindTable, dispatch, resetAll
+    {
+        struct TestActionContext final : public IActionContext {
+            int         score{0};
+            std::string lastError;
+            bool        hasFailed{false};
+
+            void fail(std::string error) override {
+                hasFailed = true;
+                lastError = std::move(error);
+            }
+
+            [[nodiscard]] bool failed() const noexcept override { return hasFailed; }
+        };
+
+        struct CustomAlphaHandler final : public IActionHandler {
+            std::string actionName;
+            int&        hits;
+
+            CustomAlphaHandler(std::string nameValue, int& hitCount)
+            : actionName(std::move(nameValue)),
+              hits(hitCount) {}
+
+            [[nodiscard]] std::string_view name() const noexcept override { return actionName; }
+
+            void handle(IActionContext& ctx, ByteBuffer& data) override {
+                static_cast<TestActionContext&>(ctx).score += 100;
+                auto const remaining  = data.view().substr(static_cast<std::size_t>(data.mReadPointer));
+                hits                 += static_cast<int>(remaining.size());
+                data.mReadPointer     = data.getWritePointer();
+            }
+        };
+
+        struct CustomResetHandler final : public IActionHandler {
+            int& resetCount;
+            int& callCount;
+
+            CustomResetHandler(int& resets, int& calls) : resetCount(resets), callCount(calls) {}
+
+            [[nodiscard]] std::string_view name() const noexcept override { return "custom:reset_probe"; }
+
+            void handle(IActionContext& ctx, ByteBuffer& data) override {
+                auto const remaining = data.view().substr(static_cast<std::size_t>(data.mReadPointer));
+                static_cast<TestActionContext&>(ctx).score += static_cast<int>(remaining.size());
+                data.mReadPointer                           = data.getWritePointer();
+                ++callCount;
+            }
+
+            void onReset() override { ++resetCount; }
+        };
+
+        ActionHandlerRegistry registry;
+        int                   alphaHits  = 0;
+        int                   dupHits    = 0;
+        int                   resetCount = 0;
+        int                   probeCalls = 0;
+
+        UNIFIED_CHECK(!registry.registerHandler(nullptr));
+        UNIFIED_CHECK(!registry.registerHandler(std::make_unique<CustomAlphaHandler>("", dupHits)));
+        UNIFIED_CHECK(registry.registerHandler(std::make_unique<CustomAlphaHandler>("custom:alpha", alphaHits)));
+        UNIFIED_CHECK(!registry.registerHandler(std::make_unique<CustomAlphaHandler>("custom:alpha", dupHits)));
+        UNIFIED_CHECK(registry.registerHandler(std::make_unique<CustomResetHandler>(resetCount, probeCalls)));
+        UNIFIED_CHECK(registry.find("custom:alpha") != nullptr);
+        UNIFIED_CHECK(registry.find("custom:reset_probe") != nullptr);
+        UNIFIED_CHECK(registry.find("custom:missing") == nullptr);
+
+        ChunkActionTable table;
+        uint32_t const   idAlpha = table.intern("custom:alpha");
+        uint32_t const   idProbe = table.intern("custom:reset_probe");
+        uint32_t const   idMiss  = table.intern("custom:missing");
+        UNIFIED_CHECK(idAlpha == 0 && idProbe == 1 && idMiss == 2);
+        UNIFIED_CHECK(table.intern("custom:alpha") == 0);
+        UNIFIED_CHECK(table.size() == 3);
+
+        auto const bound = registry.bindTable(table.names());
+        UNIFIED_CHECK(bound.size() == 3);
+        UNIFIED_CHECK(table.nameAt(idAlpha) == "custom:alpha");
+        UNIFIED_CHECK(table.nameAt(idMiss) == "custom:missing");
+        UNIFIED_CHECK(bound.hasHandler(idAlpha));
+        UNIFIED_CHECK(bound.hasHandler(idProbe));
+        UNIFIED_CHECK(!bound.hasHandler(idMiss));
+
+        TestActionContext ctx;
+        ByteBuffer        alphaBuf(std::string_view("abcd"));
+        ByteBuffer        probeBuf(std::string_view("abcd"));
+        ByteBuffer        directAlphaBuf(std::string_view("xy"));
+        ByteBuffer        missBuf(std::string_view("abcd"));
+        UNIFIED_CHECK(bound.tryDispatch(idAlpha, ctx, alphaBuf));
+        bound.dispatch(idProbe, ctx, probeBuf);
+        UNIFIED_CHECK(!bound.tryDispatch(idMiss, ctx, missBuf));
+        registry.dispatch("custom:alpha", ctx, directAlphaBuf);
+
+        // Default IActionContext throws on unhandled actions; non-throwing contexts record failure via fail().
+        IActionContext throwingCtx;
+        bool           threwOnRegistryUnknown = false;
+        try {
+            registry.dispatch("custom:missing", throwingCtx, missBuf);
+        } catch (std::runtime_error const&) {
+            threwOnRegistryUnknown = true;
+        }
+        UNIFIED_CHECK(threwOnRegistryUnknown);
+
+        bool threwOnBoundUnknown = false;
+        try {
+            bound.dispatch(idMiss, throwingCtx, missBuf);
+        } catch (std::runtime_error const&) {
+            threwOnBoundUnknown = true;
+        }
+        UNIFIED_CHECK(threwOnBoundUnknown);
+
+        UNIFIED_CHECK(ctx.score == 204);
+        UNIFIED_CHECK(alphaHits == 6 && dupHits == 0 && probeCalls == 1);
+        UNIFIED_CHECK(!ctx.failed());
+
+        registry.dispatch("custom:missing", ctx, missBuf);
+        UNIFIED_CHECK(ctx.failed() && !ctx.lastError.empty());
+
+        TestActionContext boundFailCtx;
+        bound.dispatch(idMiss, boundFailCtx, missBuf);
+        UNIFIED_CHECK(boundFailCtx.failed() && !boundFailCtx.lastError.empty());
+
+        // Verify ByteBuffer move/copy rebinds mView for SSO-sized owned buffers.
+        {
+            ByteBuffer owned;
+            owned.write("hello", 5);
+            ByteBuffer copied(owned);
+            UNIFIED_CHECK(copied.view() == "hello");
+            UNIFIED_CHECK(copied.mView.data() == copied.mBuffer.data());
+
+            ByteBuffer moved(std::move(owned));
+            UNIFIED_CHECK(moved.view() == "hello");
+            UNIFIED_CHECK(moved.mView.data() == moved.mBuffer.data());
+        }
+
+        registry.resetAll();
+        UNIFIED_CHECK(resetCount == 1);
+
+        ChunkActionTable badTable;
+        std::string      tableErr;
+        UNIFIED_CHECK(!badTable.reset({"dup", "dup"}, &tableErr));
+        UNIFIED_CHECK(!badTable.reset({""}, &tableErr));
+        UNIFIED_CHECK(badTable.reset({"one", "two"}, &tableErr));
+        UNIFIED_CHECK(badTable.contains(0) && badTable.contains(1) && !badTable.contains(2));
+        UNIFIED_CHECK(badTable.nameAt(1) == "two");
+    }
+
+    // 2. PlaybackChunkWriter + PlaybackChunkReader self-describing chunk with custom + unknown actions
+    {
+        struct CustomMarkerPulseHandler final : public IActionHandler {
+            std::string& observedPulse;
+            int&         pulseCalls;
+
+            CustomMarkerPulseHandler(std::string& pulse, int& calls) : observedPulse(pulse), pulseCalls(calls) {}
+
+            [[nodiscard]] std::string_view name() const noexcept override { return "custom:marker_pulse"; }
+
+            void handle(IActionContext& ctx, ByteBuffer& data) override {
+                (void)ctx;
+                auto const remaining = data.view().substr(static_cast<std::size_t>(data.mReadPointer));
+                observedPulse.assign(remaining);
+                data.mReadPointer = data.getWritePointer();
+                ++pulseCalls;
+            }
+        };
+
+        struct CustomChunkSink final : public IPlaybackActionSink {
+            int                                              snapshotBegins = 0;
+            int                                              snapshotEnds   = 0;
+            std::vector<PlaybackSnapshotContext>             contexts;
+            int                                              nextTicks = 0;
+            std::vector<std::pair<std::string, std::string>> unknownActions;
+
+            void onSnapshotBegin() override { ++snapshotBegins; }
+            void onSnapshotEnd() override { ++snapshotEnds; }
+            void onSnapshotContext(PlaybackSnapshotContext const& ctx) override { contexts.push_back(ctx); }
+            void onNextTick() override { ++nextTicks; }
+            void onUnknownAction(std::string_view actionName, std::string_view payload) override {
+                unknownActions.emplace_back(std::string(actionName), std::string(payload));
+            }
+        };
+
+        PlaybackSnapshotContext expectedCtx{};
+        expectedCtx.dimensionId   = 0;
+        expectedCtx.x             = 12.0f;
+        expectedCtx.y             = 64.0f;
+        expectedCtx.z             = -4.0f;
+        expectedCtx.dimensionName = "minecraft:overworld";
+
+        PlaybackChunkWriter writer;
+        writer.writeHeader();
+        writer.startSnapshot();
+        writer.writeSnapshotContext(expectedCtx);
+        writer.endSnapshot();
+
+        writer.startAction("custom:marker_pulse");
+        writer.stream().write("pulse_payload_123", 17);
+        writer.finishAction("custom:marker_pulse");
+
+        writer.startAction("custom:unhandled_future");
+        writer.stream().write("future_bytes", 12);
+        writer.finishAction("custom:unhandled_future");
+
+        writer.writeNextTick();
+        std::string const chunkBytes = writer.popBuffer();
+
+        PlaybackChunkReader reader;
+        std::string         observedPulse;
+        int                 pulseCalls = 0;
+        UNIFIED_CHECK(reader.actionRegistry().registerHandler(
+            std::make_unique<CustomMarkerPulseHandler>(observedPulse, pulseCalls)
+        ));
+
+        std::string err;
+        UNIFIED_CHECK(reader.open(chunkBytes, &err));
+        UNIFIED_CHECK(reader.actionTable().size() == 4);
+
+        CustomChunkSink sink;
+        UNIFIED_CHECK(reader.readSnapshot(sink, &err));
+        UNIFIED_CHECK(sink.snapshotBegins == 1 && sink.snapshotEnds == 1);
+        UNIFIED_CHECK(sink.contexts.size() == 1 && sink.contexts[0] == expectedCtx);
+
+        bool reachedEnd = false;
+        UNIFIED_CHECK(reader.readUntilNextTick(sink, reachedEnd, &err));
+        UNIFIED_CHECK(!reachedEnd);
+        UNIFIED_CHECK(pulseCalls == 1);
+        UNIFIED_CHECK(observedPulse == "pulse_payload_123");
+        UNIFIED_CHECK(sink.unknownActions.size() == 1);
+        UNIFIED_CHECK(sink.unknownActions[0].first == "custom:unhandled_future");
+        UNIFIED_CHECK(sink.unknownActions[0].second == "future_bytes");
+        UNIFIED_CHECK(sink.nextTicks == 1);
+    }
 }
 
 } // namespace
@@ -1342,6 +1873,8 @@ void runCoreUnifiedEngineTests() {
     testEntityVisibilityDiff();
     testBedrockWireCodecAndRoster();
     testRecordingAndReplayPlayerPipeline();
+    testPassiveCacheRemotePlayerAndChunkRollover();
+    testDynamicActionRegistryAndSelfDescribingChunks();
     if (gUnifiedFailureCount != 0) {
         std::cerr << gUnifiedFailureCount << " CoreUnifiedEngineTests failure(s)\n";
         std::exit(1);

@@ -13,10 +13,50 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace playback::core::recording {
 
 namespace {
+
+class ScopedZipArchive {
+public:
+    explicit ScopedZipArchive(zip_t* zip = nullptr) noexcept : mZip(zip) {}
+
+    ~ScopedZipArchive() {
+        if (mZip != nullptr) {
+            zip_discard(mZip);
+        }
+    }
+
+    ScopedZipArchive(ScopedZipArchive const&)            = delete;
+    ScopedZipArchive& operator=(ScopedZipArchive const&) = delete;
+    ScopedZipArchive(ScopedZipArchive&&)                 = delete;
+    ScopedZipArchive& operator=(ScopedZipArchive&&)      = delete;
+
+    [[nodiscard]] zip_t*   get() const noexcept { return mZip; }
+    [[nodiscard]] explicit operator bool() const noexcept { return mZip != nullptr; }
+
+    [[nodiscard]] bool close() noexcept {
+        if (mZip == nullptr) {
+            return true;
+        }
+        zip_t* const zip = mZip;
+        if (zip_close(zip) < 0) {
+            ports::logError("Exception exporting replay: {}", zip_strerror(zip));
+            zip_discard(zip);
+            mZip = nullptr;
+            return false;
+        }
+        mZip = nullptr;
+        return true;
+    }
+
+    [[nodiscard]] zip_t* release() noexcept { return std::exchange(mZip, nullptr); }
+
+private:
+    zip_t* mZip{nullptr};
+};
 
 std::string toZipPath(std::filesystem::path const& path) { return path.generic_string(); }
 
@@ -74,11 +114,16 @@ bool writeFileEntry(zip_t* zip, std::filesystem::path const& file, std::string c
 }
 
 bool writeDirectoryEntries(zip_t* zip, std::filesystem::path const& directory, std::string_view archivePrefix) {
-    if (!std::filesystem::exists(directory) || !std::filesystem::is_directory(directory)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(directory, ec) || ec || !std::filesystem::is_directory(directory, ec) || ec) {
         return true;
     }
-    for (auto const& entry : std::filesystem::directory_iterator(directory)) {
-        if (!entry.is_regular_file()) continue;
+    for (auto const& entry : std::filesystem::directory_iterator(directory, ec)) {
+        if (ec) {
+            ports::logError("Unable to iterate directory {}: {}", core::util::pathToUtf8(directory), ec.message());
+            return false;
+        }
+        if (!entry.is_regular_file(ec) || ec) continue;
         auto const entryName = toZipPath(std::filesystem::path(archivePrefix) / entry.path().filename());
         if (!writeFileEntry(zip, entry.path(), entryName)) {
             return false;
@@ -106,11 +151,13 @@ bool ReplayArchiveExporter::exportReplay(
 
     if (!name.empty()) meta->name = name;
 
+    std::error_code ec;
     for (auto it = meta->chunks.begin(); it != meta->chunks.end();) {
         auto const& chunkName = it->first;
         auto const  chunkPath = recordDir / chunkName;
 
-        if (!std::filesystem::exists(chunkPath)) {
+        ec.clear();
+        if (!std::filesystem::exists(chunkPath, ec) || ec) {
             ports::logWarn("Cannot find chunk path: {}, skipping", core::util::pathToUtf8(chunkPath));
             it = meta->chunks.erase(it);
         } else {
@@ -123,18 +170,18 @@ bool ReplayArchiveExporter::exportReplay(
         return false;
     }
 
-    std::error_code ec;
     if (!outputFile.parent_path().empty()) {
+        ec.clear();
         std::filesystem::create_directories(outputFile.parent_path(), ec);
         if (ec) {
             ports::logError("Unable to create parent directories: {}", ec.message());
         }
     }
 
-    auto const outputPath = core::util::pathToUtf8(outputFile);
-    int        zipError   = 0;
-    auto*      zip        = zip_open(outputPath.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
-    if (zip == nullptr) {
+    auto const       outputPath = core::util::pathToUtf8(outputFile);
+    int              zipError   = 0;
+    ScopedZipArchive archive(zip_open(outputPath.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError));
+    if (!archive) {
         zip_error_t error;
         zip_error_init_with_code(&error, zipError);
         ports::logError("Exception exporting replay: {}", zip_error_strerror(&error));
@@ -145,29 +192,31 @@ bool ReplayArchiveExporter::exportReplay(
     bool closeZip = true;
 
     std::string const metadataJson = meta->toJson();
-    if (!writeBufferEntry(zip, "metadata.json", metadataJson)) {
+    if (!writeBufferEntry(archive.get(), "metadata.json", metadataJson)) {
         closeZip = false;
     }
 
     if (closeZip) {
-        closeZip = writeDirectoryEntries(zip, recordDir / "level_chunk_caches", "level_chunk_caches");
+        closeZip = writeDirectoryEntries(archive.get(), recordDir / "level_chunk_caches", "level_chunk_caches");
     }
     if (closeZip) {
-        closeZip = writeDirectoryEntries(zip, recordDir / "sounds", "sounds");
+        closeZip = writeDirectoryEntries(archive.get(), recordDir / "sounds", "sounds");
     }
 
     auto const levelChunkCachePath = recordDir / "level_chunk_cache";
-    if (closeZip && std::filesystem::exists(levelChunkCachePath)) {
-        closeZip = writeFileEntry(zip, levelChunkCachePath, "level_chunk_cache");
+    ec.clear();
+    if (closeZip && std::filesystem::exists(levelChunkCachePath, ec) && !ec) {
+        closeZip = writeFileEntry(archive.get(), levelChunkCachePath, "level_chunk_cache");
     }
 
     auto const iconPath = recordDir / "icon.png";
-    if (closeZip && std::filesystem::exists(iconPath)) {
-        closeZip = writeFileEntry(zip, iconPath, "icon.png");
+    ec.clear();
+    if (closeZip && std::filesystem::exists(iconPath, ec) && !ec) {
+        closeZip = writeFileEntry(archive.get(), iconPath, "icon.png");
     }
 
     if (closeZip && writeResourcePacks) {
-        auto const stats = writeResourcePacks(zip, recordDir);
+        auto const stats = writeResourcePacks(archive.get(), recordDir);
         if (stats.packs > 0) {
             ports::logDebug(
                 "Added {} resource packs ({} files, {} bytes) to the replay",
@@ -181,21 +230,14 @@ bool ReplayArchiveExporter::exportReplay(
     if (closeZip) {
         for (auto const& [chunkName, _] : meta->chunks) {
             auto const chunkPath = recordDir / chunkName;
-            if (!writeFileEntry(zip, chunkPath, chunkName)) {
+            if (!writeFileEntry(archive.get(), chunkPath, chunkName)) {
                 closeZip = false;
                 break;
             }
         }
     }
 
-    if (closeZip) {
-        if (zip_close(zip) < 0) {
-            ports::logError("Exception exporting replay: {}", zip_strerror(zip));
-            zip_discard(zip);
-            return false;
-        }
-    } else {
-        zip_discard(zip);
+    if (!closeZip || !archive.close()) {
         return false;
     }
 

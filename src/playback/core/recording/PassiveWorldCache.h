@@ -51,8 +51,7 @@ public:
     [[nodiscard]] std::optional<protocol::PlayerListEntrySummary> const& localPlayerIdentity() const noexcept {
         return mLocalPlayerCandidate;
     }
-    [[nodiscard]] std::size_t playerListCount() const noexcept { return mPlayerListPackets.size(); }
-    [[nodiscard]] bool        empty() const noexcept {
+    [[nodiscard]] bool empty() const noexcept {
         return mConfigPackets.empty() && mFullChunks.empty() && mSubChunks.empty() && !mSetTimePacket.has_value()
             && mPlayerListPackets.empty() && mPlayerSkinPackets.empty() && !mStartGameIdentity.has_value();
     }

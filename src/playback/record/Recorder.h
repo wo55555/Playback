@@ -232,7 +232,7 @@ private:
     std::unordered_map<int32_t, std::unordered_set<ChunkPos>> mPendingPortableChunks;
     std::mutex                                                mPendingPortableChunksMutex;
     std::unordered_map<int32_t, uint64_t>                     mRecordedGamePacketCounts;
-    // Position, pitch, yaw, head yaw, body yaw, in the order ActionId::MoveEntities writes them.
+    // Position, pitch, yaw, head yaw, body yaw, in the order move_entities action writes them.
     struct EntityMovementState {
         std::array<float, 7> values{};
         bool                 onGround{};

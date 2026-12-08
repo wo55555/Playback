@@ -214,7 +214,7 @@ void ageReplayParticles() {
 
 } // namespace
 
-ReplaySession::ReplaySession() = default;
+ReplaySession::ReplaySession() { action::registerBuiltinReplayActions(mActionRegistry); }
 
 ReplaySession::~ReplaySession() = default;
 
@@ -444,10 +444,10 @@ void ReplaySession::clearReplayData() {
         std::scoped_lock lock(mPreviewFreezeMutex);
         mPreviewFreezeTrack = {};
     }
-    mReaderIndex             = 0;
-    mSeekTargetTick          = -1;
-    mExportSeekRequested     = false;
-    mSnapMovementDuringSeek  = false;
+    mReaderIndex               = 0;
+    mSeekTargetTick            = -1;
+    mExportSeekRequested       = false;
+    mSnapMovementDuringSeek    = false;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Inactive;
     mExportTargetTick          = -1;
     mExportForceSnapshotOnSeek = false;
@@ -466,8 +466,8 @@ void ReplaySession::clearReplayData() {
     mPausedPreviewPose.reset();
     clearPreviewShot();
     setFollowRecordedPlayer(false);
-    mFollowExitParkPending       = false;
-    mTeleportToSubjectPending    = false;
+    mFollowExitParkPending    = false;
+    mTeleportToSubjectPending = false;
     mPendingObserverPark.reset();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
@@ -581,6 +581,7 @@ void ReplaySession::clearReplayData() {
     mChunkInjectionStartedAt    = {};
     mChunkInjectionDurationsMs.clear();
     mChunkPlanPreparationMs = 0.0;
+    mActionRegistry.resetAll();
 }
 
 void ReplaySession::finishWorldCleanup() {
@@ -2172,7 +2173,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
         }
     }
 
-    mReplayFilePath            = std::move(filePath);
+    mReplayFilePath = std::move(filePath);
     mClientThreadId.store(std::thread::id{}, std::memory_order_release);
     clearBlockPickState();
     mCurrentTick               = 0;
@@ -2268,6 +2269,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mChunkInjectionStartedAt    = {};
     mChunkInjectionDurationsMs.clear();
     mChunkPlanPreparationMs = 0.0;
+    mActionRegistry.resetAll();
     clearNetworkContext();
     return true;
 }

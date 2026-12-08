@@ -8,6 +8,7 @@
 #include "playback/core/ui/ThemeSpec.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/ReplayEditor.h"
+#include "playback/editor/ui/components/TouchCameraRig.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportTypes.h"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <ranges>
 #include <string>
@@ -37,26 +39,26 @@ using namespace playback::i18n::literals;
 
 namespace {
 
-constexpr float kPi                = 3.14159265358979323846f;
-constexpr float kTwoPi             = 6.28318530717958647692f;
+constexpr float kPi                = std::numbers::pi_v<float>;
+constexpr float kTwoPi             = 2.0f * std::numbers::pi_v<float>;
 constexpr float kDegToRad          = kPi / 180.0f;
 constexpr float kFixedStripMinZoom = 0.35f;
 constexpr float kFixedStripMaxZoom = 8.0f;
 
 // Translucent obsidian glass palette matched to compact full-bleed surfaces.
-constexpr ImU32 kGlassBg       = IM_COL32(15, 18, 25, 224);        // obsidian glass
-constexpr ImU32 kGlassBgSheet  = IM_COL32(15, 18, 25, 242);        // bottom sheet obsidian
-constexpr ImU32 kSideSheetBg   = IM_COL32(16, 19, 26, 238);        // side sheet obsidian
-constexpr ImU32 kTrackWellBg   = IM_COL32(12, 15, 21, 224);        // recessed track well
-constexpr ImU32 kGlassBorder   = IM_COL32(255, 255, 255, 24);      // crisp 1px hairline border
-constexpr ImU32 kGlassBorderHi = IM_COL32(255, 255, 255, 56);      // hover/active hairline
-constexpr ImU32 kGlassTopSheen = IM_COL32(255, 255, 255, 26);      // clipped 1px top specular sheen
-constexpr ImU32 kSheetTopEdge  = IM_COL32(0x3d, 0x43, 0x52, 0xff); // #3D4352
-constexpr ImU32 kOrangeAccent  = IM_COL32(0xff, 0x8a, 0x3d, 0xff); // #FF8A3D cinema playhead/jog accent
-constexpr ImU32 kOrangeHover   = IM_COL32(0xff, 0xa8, 0x66, 0xff);
-constexpr ImU32 kStepBtnHover  = IM_COL32(255, 255, 255, 20); // rgba(255,255,255,0.08)
-constexpr ImU32 kStepBtnDown   = IM_COL32(255, 255, 255, 34);
-constexpr ImU32 kStepIconRest  = IM_COL32(0xdc, 0xe3, 0xee, 0xff); // #DCE3EE balanced transport glyph
+using theme::kGlassBg;
+using theme::kGlassBorder;
+using theme::kGlassBorderHi;
+using theme::kGlassTopSheen;
+constexpr ImU32 kGlassBgSheet = IM_COL32(15, 18, 25, 242);        // bottom sheet obsidian
+constexpr ImU32 kSideSheetBg  = IM_COL32(16, 19, 26, 238);        // side sheet obsidian
+constexpr ImU32 kTrackWellBg  = IM_COL32(12, 15, 21, 224);        // recessed track well
+constexpr ImU32 kSheetTopEdge = IM_COL32(0x3d, 0x43, 0x52, 0xff); // #3D4352
+constexpr ImU32 kOrangeAccent = IM_COL32(0xff, 0x8a, 0x3d, 0xff); // #FF8A3D cinema playhead/jog accent
+constexpr ImU32 kOrangeHover  = IM_COL32(0xff, 0xa8, 0x66, 0xff);
+constexpr ImU32 kStepBtnHover = IM_COL32(255, 255, 255, 20); // rgba(255,255,255,0.08)
+constexpr ImU32 kStepBtnDown  = IM_COL32(255, 255, 255, 34);
+constexpr ImU32 kStepIconRest = IM_COL32(0xdc, 0xe3, 0xee, 0xff); // #DCE3EE balanced transport glyph
 
 [[nodiscard]] constexpr core::ui::Rgba8 rgbaFromImU32(ImU32 col) noexcept {
     return core::ui::Rgba8{
@@ -701,7 +703,7 @@ findNearestKeyframeTick(state::editing::model::EditorStateExt const* project, in
 
 } // namespace
 
-void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
+void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx, TouchCameraRig& touchCameraRig) {
     ImGuiIO const& io          = ImGui::GetIO();
     ImVec2 const   displaySize = io.DisplaySize;
     if (displaySize.x <= 1.0f || displaySize.y <= 1.0f) return;
@@ -902,7 +904,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     // 4. Focus / Native Fly-Cam Mode: hide all chrome/dock/rig and show only a compact top-right capsule.
     if (mFocusCleanMode) {
-        mTouchCameraRig.reset();
+        touchCameraRig.reset();
         bool const  isTouch       = ctx.uiMetrics.isTouch();
         float const margin        = 10.0f * dp;
         float const pad           = 5.0f * dp;
@@ -1662,7 +1664,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     float const rigBottomLimit = scrubDockTop - stripDockGap - contextStripH - std::round(10.0f * dp);
 
     // 6. Layer 3: Live Thumb-Zone 3D Camera Rig (hidden automatically on keyboard/mouse or gamepad).
-    mTouchCameraRig.draw(ctx, solution, solution.viewportRect, exportActive);
+    touchCameraRig.draw(ctx, solution, solution.viewportRect, exportActive);
     if (solution.showVirtualCameraRig && !exportActive && ctx.state.followingRecordedPlayer
         && ctx.state.followThirdPerson) {
         // Single clean frosted [Reset Orbit] pill at the right thumb edge during 3P follow.

@@ -69,7 +69,47 @@ public:
     std::string_view mView;
     uint64_t         mReadPointer{0};
 
-    ByteBuffer() = default;
+    ByteBuffer()  = default;
+    ~ByteBuffer() = default;
+
+    ByteBuffer(ByteBuffer const& other)
+    : mBuffer(other.mBuffer),
+      mView(other.mReadOnlyView ? other.mView : std::string_view(mBuffer)),
+      mReadPointer(other.mReadPointer),
+      mReadOnlyView(other.mReadOnlyView) {}
+
+    ByteBuffer& operator=(ByteBuffer const& other) {
+        if (this == &other) return *this;
+        mBuffer       = other.mBuffer;
+        mReadOnlyView = other.mReadOnlyView;
+        mView         = mReadOnlyView ? other.mView : std::string_view(mBuffer);
+        mReadPointer  = other.mReadPointer;
+        return *this;
+    }
+
+    ByteBuffer(ByteBuffer&& other) noexcept
+    : mBuffer(std::move(other.mBuffer)),
+      mView(other.mReadOnlyView ? other.mView : std::string_view(mBuffer)),
+      mReadPointer(other.mReadPointer),
+      mReadOnlyView(other.mReadOnlyView) {
+        other.mBuffer.clear();
+        other.mView         = {};
+        other.mReadPointer  = 0;
+        other.mReadOnlyView = false;
+    }
+
+    ByteBuffer& operator=(ByteBuffer&& other) noexcept {
+        if (this == &other) return *this;
+        mBuffer       = std::move(other.mBuffer);
+        mReadOnlyView = other.mReadOnlyView;
+        mView         = mReadOnlyView ? other.mView : std::string_view(mBuffer);
+        mReadPointer  = other.mReadPointer;
+        other.mBuffer.clear();
+        other.mView         = {};
+        other.mReadPointer  = 0;
+        other.mReadOnlyView = false;
+        return *this;
+    }
 
     explicit ByteBuffer(std::string_view data) noexcept : mView(data), mReadPointer(0), mReadOnlyView(true) {}
 

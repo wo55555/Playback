@@ -48,15 +48,6 @@ void setOptionalError(std::string* outError, std::string message) {
     return std::isfinite(dist) ? dist : 0.0f;
 }
 
-[[nodiscard]] bool isNonZeroUuid(std::array<uint8_t, 16> const& uuid) noexcept {
-    for (uint8_t const b : uuid) {
-        if (b != 0u) {
-            return true;
-        }
-    }
-    return false;
-}
-
 } // namespace
 
 ReplayPacketStreamer::ReplayPacketStreamer()
@@ -135,6 +126,10 @@ ReplayPacketStreamer::SpawnAndCameraSeed ReplayPacketStreamer::computeSafeSpawnA
     return seed;
 }
 
+void ReplayPacketStreamer::setTargetGameVersion(std::string_view gameVersion) noexcept {
+    mUseOptionalMovePlayerTeleportData = protocol::isGameVersionAtLeast(gameVersion, 40);
+}
+
 bool ReplayPacketStreamer::openArchive(std::filesystem::path const& filePath, std::string* outError) {
     close();
     if (filePath.empty()) {
@@ -177,7 +172,10 @@ void ReplayPacketStreamer::close() noexcept {
     mHasLatestPose         = false;
     mLatestPose            = {};
     mEntityPoses.clear();
-    mEntityRoster.clear();
+    {
+        std::lock_guard rosterLock(mRosterMutex);
+        mEntityRoster.clear();
+    }
     mPlayerUuidChoices.clear();
     mInjectedOkCount.store(0, std::memory_order_release);
     mInjectedFailCount.store(0, std::memory_order_release);
@@ -226,7 +224,10 @@ bool ReplayPacketStreamer::primeInitialSnapshot(uint64_t currentSubChunkReqCount
     mSnapshotOrSeekPrimed  = true;
     mPhase1DoneLogged      = false;
     mEntityPoses.clear();
-    mEntityRoster.clear();
+    {
+        std::lock_guard rosterLock(mRosterMutex);
+        mEntityRoster.clear();
+    }
     mPlayerUuidChoices.clear();
     mInjectedOkCount.store(0, std::memory_order_release);
     mInjectedFailCount.store(0, std::memory_order_release);
@@ -266,7 +267,10 @@ bool ReplayPacketStreamer::seekToTick(int targetTick, uint64_t currentSubChunkRe
     resetSubChunkWaveState(currentSubChunkReqCount);
     mSnapshotOrSeekPrimed = true;
     mEntityPoses.clear();
-    mEntityRoster.clear();
+    {
+        std::lock_guard rosterLock(mRosterMutex);
+        mEntityRoster.clear();
+    }
     mPlayerUuidChoices.clear();
 
     std::vector<format::ReplayPacketEvent> catchupPkts;
@@ -292,8 +296,11 @@ bool ReplayPacketStreamer::seekToTick(int targetTick, uint64_t currentSubChunkRe
         recMove.onGround      = true;
         recMove.isPlayer      = true;
         std::vector<format::EntityMoveSample> singleMove{recMove};
-        mEntityRoster.observeEntityMoves(singleMove);
-        enqueueEntityMoves(singleMove, mAppliedTick, /*isInitialSnapshot=*/false);
+        {
+            std::lock_guard rosterLock(mRosterMutex);
+            mEntityRoster.observeEntityMoves(singleMove);
+        }
+        enqueueEntityMoves(singleMove, mAppliedTick, /*isInitialSnapshot=*/false, /*snapTeleport=*/true);
     }
     return true;
 }
@@ -340,7 +347,12 @@ int ReplayPacketStreamer::stepTicks(int steps, bool wrappedToStart, uint64_t cur
         lastMoveTick = tickBatch.tickIndex;
 
         if (clampedSteps == 1) {
-            enqueueEntityMoves(tickBatch.entityMoves, tickBatch.tickIndex, /*isInitialSnapshot=*/false);
+            enqueueEntityMoves(
+                tickBatch.entityMoves,
+                tickBatch.tickIndex,
+                /*isInitialSnapshot=*/false,
+                /*snapTeleport=*/false
+            );
         } else {
             for (auto const& move : tickBatch.entityMoves) {
                 if (auto const it = latestMoveIndexByActor.find(move.actorUniqueId);
@@ -355,7 +367,7 @@ int ReplayPacketStreamer::stepTicks(int steps, bool wrappedToStart, uint64_t cur
     }
 
     if (clampedSteps > 1 && !latestMoves.empty()) {
-        enqueueEntityMoves(latestMoves, lastMoveTick, /*isInitialSnapshot=*/false);
+        enqueueEntityMoves(latestMoves, lastMoveTick, /*isInitialSnapshot=*/false, /*snapTeleport=*/true);
     }
 
     return mAppliedTick;
@@ -522,10 +534,6 @@ int ReplayPacketStreamer::appliedTick() const noexcept { return mAppliedTick; }
 
 int ReplayPacketStreamer::totalTicks() const noexcept { return mArchiveReader.totalTicks(); }
 
-int ReplayPacketStreamer::injectInFlightCount() const noexcept {
-    return mInjectInFlight->load(std::memory_order_acquire);
-}
-
 uint64_t ReplayPacketStreamer::injectedOkCount() const noexcept {
     return mInjectedOkCount.load(std::memory_order_acquire);
 }
@@ -551,10 +559,14 @@ std::optional<keyframe::CameraRenderState> ReplayPacketStreamer::sampleEntityAnc
         }
     }
 
-    auto const worldEntities = mEntityRoster.toWorldEntities();
+    std::vector<ports::WorldEntitySnapshot> worldEntities;
+    {
+        std::lock_guard rosterLock(mRosterMutex);
+        worldEntities = mEntityRoster.toWorldEntities();
+    }
     for (auto const& snap : worldEntities) {
         if (subject.empty() ? snap.recorder : (snap.choice == subject)) {
-            float const eyeOffset = snap.player ? 0.0f : core::camera::kDefaultMobEyeHeight;
+            float const eyeOffset = snap.player ? core::camera::kPlayerEyeHeight : core::camera::kDefaultMobEyeHeight;
             return keyframe::CameraRenderState{
                 snap.x,
                 snap.y + eyeOffset,
@@ -591,6 +603,7 @@ std::optional<int64_t> ReplayPacketStreamer::resolveSubjectRawId(std::string_vie
 }
 
 std::vector<ports::WorldEntitySnapshot> ReplayPacketStreamer::snapshotWorldEntities() const {
+    std::lock_guard rosterLock(mRosterMutex);
     return mEntityRoster.toWorldEntities();
 }
 
@@ -600,7 +613,11 @@ std::vector<ports::ReplayPlayerInfo> ReplayPacketStreamer::replayPlayers() const
         return out;
     }
 
-    auto const                           worldEntities = mEntityRoster.toWorldEntities();
+    std::vector<ports::WorldEntitySnapshot> worldEntities;
+    {
+        std::lock_guard rosterLock(mRosterMutex);
+        worldEntities = mEntityRoster.toWorldEntities();
+    }
     std::unordered_set<int64_t>          seenIds;
     bool                                 hasRecorder = false;
     std::vector<ports::ReplayPlayerInfo> others;
@@ -673,7 +690,11 @@ std::vector<ports::ReplayEntityInfo> ReplayPacketStreamer::replayEntities(float 
         return out;
     }
 
-    auto const                  worldEntities = mEntityRoster.toWorldEntities();
+    std::vector<ports::WorldEntitySnapshot> worldEntities;
+    {
+        std::lock_guard rosterLock(mRosterMutex);
+        worldEntities = mEntityRoster.toWorldEntities();
+    }
     std::unordered_set<int64_t> seenIds;
     bool                        hasRecorder = false;
 
@@ -685,7 +706,7 @@ std::vector<ports::ReplayEntityInfo> ReplayPacketStreamer::replayEntities(float 
         } else if (auto const rawId = resolveSubjectRawId(snap.choice)) {
             seenIds.insert(*rawId);
         }
-        float const y = snap.player ? (snap.y - core::camera::kPlayerEyeHeight) : snap.y;
+        float const y = snap.y;
         out.push_back(
             ports::ReplayEntityInfo{
                 .choice   = snap.choice,
@@ -797,6 +818,7 @@ void ReplayPacketStreamer::applyTickPose(format::ReplayTickBatch const& batch) {
         mHasLatestPose = true;
     }
 
+    std::lock_guard rosterLock(mRosterMutex);
     mEntityRoster.observeEntityMoves(batch.entityMoves);
     for (auto const& move : batch.entityMoves) {
         if (!std::isfinite(move.x) || !std::isfinite(move.y) || !std::isfinite(move.z)) {
@@ -844,11 +866,14 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
     bool                                          deferSubChunks
 ) {
     auto enqueueOne = [&](format::ReplayPacketEvent const& evt) {
-        mEntityRoster.observePacket(evt.packetId, evt.payload, evt.isLocalPlayer);
+        {
+            std::lock_guard rosterLock(mRosterMutex);
+            mEntityRoster.observePacket(evt.packetId, evt.payload, evt.isLocalPlayer);
+        }
         if (evt.packetId == protocol::PacketIds::PlayerList) {
             auto const entries = protocol::parsePlayerListHeaderEntries(evt.payload);
             for (auto const& entry : entries) {
-                if (!isNonZeroUuid(entry.uuid)) {
+                if (!protocol::isNonZeroUuid(entry.uuid)) {
                     continue;
                 }
                 auto uuidStr = protocol::formatUuidString(entry.uuid);
@@ -860,12 +885,12 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
             }
         } else if (evt.packetId == protocol::PacketIds::AddPlayer) {
             if (auto const header = protocol::parseAddPlayerHeader(evt.payload)) {
-                if (isNonZeroUuid(header->uuid)) {
+                if (protocol::isNonZeroUuid(header->uuid)) {
                     auto uuidStr = protocol::formatUuidString(header->uuid);
                     if (evt.isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId) {
                         mPlayerUuidChoices.insert_or_assign(std::move(uuidStr), protocol::kRecordedPlayerUniqueId);
-                    } else if (mPlayerUuidChoices.find(uuidStr) == mPlayerUuidChoices.end()) {
-                        mPlayerUuidChoices.emplace(std::move(uuidStr), static_cast<int64_t>(header->runtimeId));
+                    } else {
+                        mPlayerUuidChoices.try_emplace(std::move(uuidStr), static_cast<int64_t>(header->runtimeId));
                     }
                 }
             }
@@ -894,48 +919,46 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
         }
     };
 
-    if (isInitialSnapshot) {
-        if (deferSubChunks) {
-            for (auto const& evt : events) {
-                if (isChunkPacketId(evt.packetId)) {
-                    enqueueOne(evt);
-                }
-            }
-        }
+    bool const hasSnapshot = isInitialSnapshot || std::ranges::any_of(events, [](format::ReplayPacketEvent const& evt) {
+                                 return evt.isSnapshot;
+                             });
+
+    if (!hasSnapshot && !deferSubChunks) {
         for (auto const& evt : events) {
-            if ((!deferSubChunks || !isChunkPacketId(evt.packetId)) && !isEntitySpawnPacketId(evt.packetId)) {
-                enqueueOne(evt);
-            }
+            enqueueOne(evt);
         }
-        for (auto const& evt : events) {
-            if ((!deferSubChunks || !isChunkPacketId(evt.packetId)) && isEntitySpawnPacketId(evt.packetId)) {
-                enqueueOne(evt);
-            }
-        }
-    } else if (deferSubChunks) {
+        return;
+    }
+
+    if (deferSubChunks) {
         for (auto const& evt : events) {
             if (isChunkPacketId(evt.packetId)) {
                 enqueueOne(evt);
             }
         }
-        for (auto const& evt : events) {
-            if (evt.isSnapshot && !isChunkPacketId(evt.packetId) && !isEntitySpawnPacketId(evt.packetId)) {
-                enqueueOne(evt);
-            }
-        }
-        for (auto const& evt : events) {
-            if (evt.isSnapshot && !isChunkPacketId(evt.packetId) && isEntitySpawnPacketId(evt.packetId)) {
-                enqueueOne(evt);
-            }
-        }
-        for (auto const& evt : events) {
-            if (!evt.isSnapshot && !isChunkPacketId(evt.packetId)) {
-                enqueueOne(evt);
-            }
-        }
-    } else {
-        for (auto const& evt : events) {
+    }
+
+    auto const isDeferredChunk = [deferSubChunks](format::ReplayPacketEvent const& evt) {
+        return deferSubChunks && isChunkPacketId(evt.packetId);
+    };
+
+    for (auto const& evt : events) {
+        bool const isSnap = isInitialSnapshot || evt.isSnapshot;
+        if (isSnap && !isDeferredChunk(evt) && !isEntitySpawnPacketId(evt.packetId)) {
             enqueueOne(evt);
+        }
+    }
+    for (auto const& evt : events) {
+        bool const isSnap = isInitialSnapshot || evt.isSnapshot;
+        if (isSnap && !isDeferredChunk(evt) && isEntitySpawnPacketId(evt.packetId)) {
+            enqueueOne(evt);
+        }
+    }
+    if (!isInitialSnapshot) {
+        for (auto const& evt : events) {
+            if (!evt.isSnapshot && !isDeferredChunk(evt)) {
+                enqueueOne(evt);
+            }
         }
     }
 }
@@ -943,9 +966,12 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
 void ReplayPacketStreamer::enqueueEntityMoves(
     std::vector<format::EntityMoveSample> const& moves,
     int                                          tick,
-    bool                                         isInitialSnapshot
+    bool                                         isInitialSnapshot,
+    bool                                         snapTeleport
 ) {
-    uint64_t const tickU64 = static_cast<uint64_t>(std::max(0, tick));
+    uint64_t const  tickU64  = static_cast<uint64_t>(std::max(0, tick));
+    bool const      teleport = snapTeleport || isInitialSnapshot;
+    std::lock_guard rosterLock(mRosterMutex);
     for (auto const& move : moves) {
         if (!std::isfinite(move.x) || !std::isfinite(move.y) || !std::isfinite(move.z)) {
             continue;
@@ -965,7 +991,8 @@ void ReplayPacketStreamer::enqueueEntityMoves(
                                              sanitizeAngle(move.headYaw),
                                              move.onGround,
                                              tickU64,
-                                             /*teleport=*/true
+                                             teleport,
+                                             mUseOptionalMovePlayerTeleportData
                                          )
                                         : protocol::encodeMoveAbsoluteActor(
                                              *runtimeId,
@@ -976,7 +1003,7 @@ void ReplayPacketStreamer::enqueueEntityMoves(
                                              sanitizeAngle(move.yaw),
                                              sanitizeAngle(move.headYaw),
                                              move.onGround,
-                                             /*teleport=*/true
+                                             teleport
                                          );
 
         mPendingInjectQueue.push_back(

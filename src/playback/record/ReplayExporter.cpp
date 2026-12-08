@@ -3,6 +3,8 @@
 #include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/io/ReplayResourcePacks.h"
 
+#include <zip.h>
+
 #include <filesystem>
 #include <optional>
 #include <string_view>
@@ -18,7 +20,7 @@ bool ReplayExporter::exportReplay(
         recordDir,
         outputFile,
         name,
-        [](struct zip* archive, std::filesystem::path const& dir) {
+        [](zip_t* archive, std::filesystem::path const& dir) {
             auto const stats = playback::io::packs::writeReplayResourcePacks(archive, dir);
             return core::recording::ReplayResourcePackStats{stats.packs, stats.entries, stats.bytes};
         }

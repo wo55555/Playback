@@ -2,7 +2,6 @@
 
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/state/editing/models/SceneVisibility.h"
-#include "playback/visuals/ReplayEntityVisibility.h"
 
 #include <cstddef>
 

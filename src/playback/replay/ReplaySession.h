@@ -1,5 +1,7 @@
-﻿#pragma once
+#pragma once
 
+#include "playback/action/Action.h"
+#include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/replay/ReplayTypes.h"
@@ -64,7 +66,6 @@ enum class MinecraftPacketIds : int;
 
 namespace playback::replay {
 using playback::io::AsyncReplaySaver;
-using playback::io::PlaybackBuffer;
 using playback::io::PlaybackSerializedGamePacket;
 using playback::io::PlaybackSnapshotContext;
 using playback::io::ReplayReader;
@@ -93,7 +94,12 @@ struct ReplayCameraViewpoint {
     float fov{70.0f};
 };
 
-class ReplaySession {
+struct ReplaySessionActionAccess;
+
+class ReplaySession : public action::IActionContext {
+    friend struct ReplaySessionActionAccess;
+    friend class playback::io::ReplayReader;
+
 private:
     // Interactive seeks wait on their batch, so they inject every column without this limit.
     static constexpr size_t MAX_LEVEL_CHUNKS_IN_FLIGHT          = 64;
@@ -303,28 +309,26 @@ private:
     int                                  mPreviewPlayheadTick{0};
     bool                                 mResumeAfterFreezeSeek{false};
 
-    bool                                        mObserverPreviewInRange{false};
-    std::optional<keyframe::CameraRenderState>  mPausedPreviewPose;
-    uint64_t                                    mPausedPreviewSeekCount{};
-    std::atomic<bool>                           mFollowRecordedPlayer{false};
-    std::atomic<bool>                           mFollowThirdPerson{false};
+    bool                                       mObserverPreviewInRange{false};
+    std::optional<keyframe::CameraRenderState> mPausedPreviewPose;
+    uint64_t                                   mPausedPreviewSeekCount{};
+    std::atomic<bool>                          mFollowRecordedPlayer{false};
+    std::atomic<bool>                          mFollowThirdPerson{false};
     // The camera track the preview is on: a keyframe track suspends the user's follow, a person track follows its
     // subject in its place.
-    std::atomic<PreviewShotMode>                mPreviewShotMode{PreviewShotMode::None};
-    std::atomic<bool>                           mShotThirdPerson{false};
-    bool                                        mFollowViewApplied{false};
-    bool                                        mFollowViewThirdApplied{false};
-    bool                                        mTeleportToSubjectPending{false};
-    std::optional<keyframe::CameraRenderState>  mPendingObserverPark;
-    std::optional<keyframe::CameraRenderState>  mFollowHeldPose;
-    bool                                        mFollowExitParkPending{false};
-    mutable std::mutex                          mCompatShotMutex;
-    state::editing::model::CameraKeyframeMode   mExportShotMode{
-        state::editing::model::CameraKeyframeMode::Interpolated
-    };
-    std::optional<std::string>                  mExportShotSubject;
-    bool                                        mPreviewCustomThirdPerson{false};
-    std::string                                 mPreviewCustomThirdPersonSubject;
+    std::atomic<PreviewShotMode>               mPreviewShotMode{PreviewShotMode::None};
+    std::atomic<bool>                          mShotThirdPerson{false};
+    bool                                       mFollowViewApplied{false};
+    bool                                       mFollowViewThirdApplied{false};
+    bool                                       mTeleportToSubjectPending{false};
+    std::optional<keyframe::CameraRenderState> mPendingObserverPark;
+    std::optional<keyframe::CameraRenderState> mFollowHeldPose;
+    bool                                       mFollowExitParkPending{false};
+    mutable std::mutex                         mCompatShotMutex;
+    state::editing::model::CameraKeyframeMode  mExportShotMode{state::editing::model::CameraKeyframeMode::Interpolated};
+    std::optional<std::string>                 mExportShotSubject;
+    bool                                       mPreviewCustomThirdPerson{false};
+    std::string                                mPreviewCustomThirdPersonSubject;
 
     struct ThirdPersonOrbitState {
         bool                        initialized{false};
@@ -370,8 +374,8 @@ private:
     double                                mChunkPlanPreparationMs{};
 
     std::atomic<CleanupState> mCleanupState{CleanupState::None};
-    int          mCleanupWaitTicks          = 0;
-    bool         mOrphanReplayWorldsScanned = false;
+    int                       mCleanupWaitTicks          = 0;
+    bool                      mOrphanReplayWorldsScanned = false;
 
     std::filesystem::path                                      mReplayFilePath;
     std::string                                                mReplayLevelId;
@@ -385,10 +389,10 @@ private:
     std::string                             mRecordedGameVersion;
     bool                                    mUsingPersistentChunks{false};
 
-    std::vector<std::unique_ptr<ReplayReader>>                  mReaders;
-    std::vector<PlaybackSnapshotContext>                        mSnapshotContexts;
-    std::vector<int>                                            mDimensionTransitionTicks;
-    std::vector<std::string>                                    mChunkPackets;
+    std::vector<std::unique_ptr<ReplayReader>> mReaders;
+    std::vector<PlaybackSnapshotContext>       mSnapshotContexts;
+    std::vector<int>                           mDimensionTransitionTicks;
+    std::vector<std::string>                   mChunkPackets;
     struct SubChunkEntryMeta {
         ChunkPos column;
         int      subChunk{};
@@ -404,28 +408,28 @@ private:
         size_t                         totalSubChunkEntries{};
         std::vector<SubChunkEntryMeta> subChunkEntries;
     };
-    std::vector<ChunkPacketMeta>                                mChunkPacketMetaCache;
-    std::unordered_map<size_t, std::vector<int>>                mInlineLevelChunkPacketIndices;
-    std::unordered_map<size_t, std::vector<int>>                mInlineSubChunkPacketIndices;
-    std::mutex                                                  mPendingLevelChunksMutex;
-    std::unordered_multiset<ChunkPos>                           mPendingLevelChunks;
-    std::unordered_set<ChunkPos>                                mCompletedLevelChunkPositions;
+    std::vector<ChunkPacketMeta>                 mChunkPacketMetaCache;
+    std::unordered_map<size_t, std::vector<int>> mInlineLevelChunkPacketIndices;
+    std::unordered_map<size_t, std::vector<int>> mInlineSubChunkPacketIndices;
+    std::mutex                                   mPendingLevelChunksMutex;
+    std::unordered_multiset<ChunkPos>            mPendingLevelChunks;
+    std::unordered_set<ChunkPos>                 mCompletedLevelChunkPositions;
     // Guarded by mPendingLevelChunksMutex; positions newly added to mCompletedLevelChunkPositions, not yet applied to
     // the SubChunk readiness below.
-    std::vector<ChunkPos>                                       mNewlyCompletedLevelChunkPositions;
-    std::vector<int>                                            mPendingLevelChunkIndices;
-    std::unordered_set<ChunkPos>                                mSnapshotChunks;
-    std::unordered_set<ChunkPos>                                mApplyingSnapshotChunks;
-    std::optional<DimensionType>                                mChunkIsolationDimension;
-    std::unordered_map<ChunkPos, SnapshotColumnIdentity>        mAppliedSnapshotColumns;
-    std::unordered_map<ChunkPos, SnapshotColumnIdentity>        mPendingSnapshotColumns;
-    std::unordered_set<ChunkPos>                                mDirtySnapshotColumns;
-    std::unordered_set<ChunkPos>                                mReusableSnapshotColumns;
-    std::unordered_set<ChunkPos>                                mDirectSnapshotColumns;
-    std::unordered_set<ChunkPos>                                mDirectSubChunkColumns;
-    std::unordered_set<int>                                     mDirectLevelChunkIndices;
-    std::vector<int>                                            mPendingSubChunkIndices;
-    std::vector<PendingSubChunkPacket>                          mPendingSubChunkPackets;
+    std::vector<ChunkPos>                                mNewlyCompletedLevelChunkPositions;
+    std::vector<int>                                     mPendingLevelChunkIndices;
+    std::unordered_set<ChunkPos>                         mSnapshotChunks;
+    std::unordered_set<ChunkPos>                         mApplyingSnapshotChunks;
+    std::optional<DimensionType>                         mChunkIsolationDimension;
+    std::unordered_map<ChunkPos, SnapshotColumnIdentity> mAppliedSnapshotColumns;
+    std::unordered_map<ChunkPos, SnapshotColumnIdentity> mPendingSnapshotColumns;
+    std::unordered_set<ChunkPos>                         mDirtySnapshotColumns;
+    std::unordered_set<ChunkPos>                         mReusableSnapshotColumns;
+    std::unordered_set<ChunkPos>                         mDirectSnapshotColumns;
+    std::unordered_set<ChunkPos>                         mDirectSubChunkColumns;
+    std::unordered_set<int>                              mDirectLevelChunkIndices;
+    std::vector<int>                                     mPendingSubChunkIndices;
+    std::vector<PendingSubChunkPacket>                   mPendingSubChunkPackets;
     // Indices into mPendingSubChunkPackets: those with every dependency completed, and those still waiting per column.
     std::priority_queue<size_t, std::vector<size_t>, std::greater<>> mReadySubChunkPackets;
     std::unordered_map<ChunkPos, std::vector<size_t>>                mSubChunkPacketsAwaitingColumn;
@@ -442,28 +446,28 @@ private:
     uint8_t                                                          mMemorySoundSlot{0};
     std::unordered_set<ActorUniqueID>                                mRecordedEntityIds;
     std::unordered_set<ActorUniqueID>                                mRecordedPlayerIds;
-    std::optional<ActorUniqueID>                                mRecordedLocalPlayerId;
+    std::optional<ActorUniqueID>                                     mRecordedLocalPlayerId;
     struct ReplayPlayerRecord {
         ActorUniqueID id;
         std::string   name;
         bool          recorder{};
         // False means the identity is known but no player actor is in the current dimension.
-        bool          present{};
+        bool present{};
     };
     // Copied before the first observer skin swap and restored when the follow binding drops.
-    std::unique_ptr<::SerializedSkinRef> mObserverOriginalSkin;
-    bool                                mObserverSkinApplied{false};
+    std::unique_ptr<::SerializedSkinRef>                mObserverOriginalSkin;
+    bool                                                mObserverSkinApplied{false};
     mutable std::mutex                                  mReplayPlayersMutex;
     std::unordered_map<std::string, ReplayPlayerRecord> mReplayPlayers;
     std::string                                         mReplaySubjectChoice;
     // The subject a person camera track names; overrides the user's choice while set.
-    std::optional<std::string>                          mShotSubject;
+    std::optional<std::string> mShotSubject;
     // Choice that already logged "not in this snapshot", so a missing player does not spam every tick.
-    std::string                                         mReplaySubjectGapChoice;
+    std::string mReplaySubjectGapChoice;
     // Played ticks an entity choice has had no actor. A removed entity hands the view back to the
     // recorder after a short grace; a re-add with the same id inside it binds again.
-    int                                                 mReplaySubjectEntityMissingTicks{0};
-    int                                                 mReplaySubjectEntityMissingLastTick{-1};
+    int                                                         mReplaySubjectEntityMissingTicks{0};
+    int                                                         mReplaySubjectEntityMissingLastTick{-1};
     std::unordered_map<ActorUniqueID, visuals::EntityRenderKey> mEntityRenderKeys;
     bool                                                        mLevelSimFrozen{false};
     // Item-use duration each recorded player had after the last replay tick; the client ticks it between ticks too.
@@ -475,8 +479,8 @@ private:
     std::unordered_set<std::string>                mReplayObjectiveNames;
     std::unordered_set<ChunkPos>                   mCenterChunkPositions;
     // Last replay-chunk-center log signature, so identical plans do not log again.
-    std::string                                    mChunkCenterLogKey;
-    std::unordered_map<ChunkPos, size_t>           mRemainingSubChunkPacketsByColumn;
+    std::string                          mChunkCenterLogKey;
+    std::unordered_map<ChunkPos, size_t> mRemainingSubChunkPacketsByColumn;
 
     std::unordered_map<ChunkPos, std::shared_ptr<LevelChunk>> mRetainedReplayChunks;
 
@@ -540,6 +544,7 @@ private:
     std::unique_ptr<FollowedHudMirror> mFollowedHudMirror;
 
     std::unordered_map<uint16_t, core::format::ModChannelDictEntry> mChunkModChannels;
+    action::ActionHandlerRegistry                                   mActionRegistry;
 
     // Client main thread owning the live Level, Player, and BlockSource for raycasts.
     std::atomic<std::thread::id> mClientThreadId{};
@@ -817,9 +822,7 @@ private:
     void                                                 updateReplaySubjectPosture(bool snap);
     void                                                 allowServerSubTicks(int count = 2) noexcept;
     [[nodiscard]] integration::CompatCameraResolveResult resolveEffectiveCompatCamera() const;
-    [[nodiscard]] int64_t                                resolveFollowedActorRuntimeId(
-        std::optional<std::string> const& subjectChoice
-    ) const noexcept;
+    [[nodiscard]] int64_t resolveFollowedActorRuntimeId(std::optional<std::string> const& subjectChoice) const noexcept;
 
     [[nodiscard]] bool isOnClientThread() const;
     void               processPendingBlockPick();
@@ -882,9 +885,9 @@ public:
     }
     [[nodiscard]] core::format::ReplayCompatibilityReport compatibilityReport() const;
     [[nodiscard]] std::string                             recordedGameVersion() const;
-    [[nodiscard]] std::filesystem::path const& getReplayFilePath() const noexcept { return mReplayFilePath; }
-    [[nodiscard]] bool                         hasPendingReload() const noexcept { return mPendingReload.has_value(); }
-    bool                                       requestReloadCurrentReplay(int restoreTick);
+    [[nodiscard]] std::filesystem::path const&            getReplayFilePath() const noexcept { return mReplayFilePath; }
+    [[nodiscard]] bool hasPendingReload() const noexcept { return mPendingReload.has_value(); }
+    bool               requestReloadCurrentReplay(int restoreTick);
 
     void teleportReplayPlayer(::Vec3 const& feetPosition, ::Vec2 const& rotation);
 
@@ -1070,12 +1073,9 @@ public:
     [[nodiscard]] double  getCompatReplayTimeSeconds() const noexcept;
     [[nodiscard]] int64_t getRecordedPlayerRuntimeId() const noexcept;
     [[nodiscard]] int64_t getFollowedActorRuntimeId() const noexcept;
-    void                  setExportCompatCamera(
-        state::editing::model::CameraKeyframeMode mode,
-        std::optional<std::string>                subject
-    );
-    void                  publishCompatSnapshot() const;
-    void                  syncFollowedPlayerHud();
+    void setExportCompatCamera(state::editing::model::CameraKeyframeMode mode, std::optional<std::string> subject);
+    void publishCompatSnapshot() const;
+    void syncFollowedPlayerHud();
 
     [[nodiscard]] std::vector<int> const& getDimensionTransitionTicks() const noexcept {
         return mDimensionTransitionTicks;
@@ -1169,34 +1169,12 @@ public:
 
     void onLevelChunkHandled(ChunkPos const& pos, Dimension const& dimension);
 
-    void handleNextTick();
-
-    void handleSnapshotContext(PlaybackSnapshotContext const& context);
-
-    void handleCreateLocalPlayer(PlaybackBuffer& data);
+    [[nodiscard]] action::ActionHandlerRegistry&       actionRegistry() noexcept { return mActionRegistry; }
+    [[nodiscard]] action::ActionHandlerRegistry const& actionRegistry() const noexcept { return mActionRegistry; }
 
     bool sendRecordedTickPacket();
 
-    void handleLevelChunkCached(int index);
-
-    void handleSubChunkCached(int index);
-
     [[nodiscard]] int cacheInlineChunkPacket(MinecraftPacketIds packetId, std::string payload);
-
-    void handleConfigurationPacket(PlaybackBuffer& data);
-
-    void handleGamePacket(PlaybackBuffer& data);
-
-    void handleMoveEntities(PlaybackBuffer& data);
-    void handleLocalCameraOffset(PlaybackBuffer& data);
-    void handleLocalViewSamples(PlaybackBuffer& data);
-    void handleMemorySound(PlaybackBuffer& data);
-    void handlePersistentChunkCached(PlaybackBuffer& data);
-    void handlePersistentBlockUpdate(PlaybackBuffer& data);
-    void handlePersistentItemUpdate(PlaybackBuffer& data);
-    void handleModChannelDict(PlaybackBuffer& data);
-    void handleModStateBaseline(PlaybackBuffer& data);
-    void handleModData(PlaybackBuffer& data);
 
 private:
     struct CompatSnapshotGuard {
@@ -1207,7 +1185,7 @@ private:
     };
 
     ReplaySession();
-    ~ReplaySession();
+    ~ReplaySession() override;
 
     struct EntityAnchorMeta {
         std::optional<visuals::EntityRenderKey> renderKey;

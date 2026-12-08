@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/action/Action.h"
+#include "playback/core/action/ActionRegistry.h"
 #include "playback/core/format/ByteBuffer.h"
 
 #include <cstddef>
@@ -12,8 +12,12 @@
 
 namespace playback::core::format {
 
-inline constexpr int32_t     kPlaybackMagic  = 0x4C4C5042; // "LLPB"
-inline constexpr std::size_t kChunkCacheSize = 2000;
+inline constexpr int32_t     kPlaybackMagic       = 0x4C4C5042; // "LLPB"
+inline constexpr int32_t     kChunkFormatVersion  = 1;
+inline constexpr std::size_t kChunkCacheSize      = 2000;
+inline constexpr uint64_t    kMaxStringLength     = 65536;
+inline constexpr uint32_t    kMaxChunkActionNames = 4096;
+inline constexpr uint64_t    kMaxActionNameLength = 256;
 
 class PlaybackBuffer : public ByteBuffer {
 public:
@@ -89,9 +93,9 @@ public:
     void startSnapshot();
     void endSnapshot();
 
-    void startAndFinishAction(action::ActionId action);
-    void startAction(action::ActionId action);
-    void finishAction(action::ActionId action);
+    void startAndFinishAction(std::string_view actionName);
+    void startAction(std::string_view actionName);
+    void finishAction(std::string_view actionName);
 
     void writeSnapshotContext(PlaybackSnapshotContext const& context);
     void writeCreateLocalPlayer(std::string_view rawAddPlayerPayload);
@@ -118,18 +122,20 @@ public:
 
     [[nodiscard]] std::string popBuffer();
 
-    [[nodiscard]] PlaybackBuffer&       stream() noexcept { return mStream; }
-    [[nodiscard]] PlaybackBuffer const& stream() const noexcept { return mStream; }
+    [[nodiscard]] core::action::ChunkActionTable const& actionTable() const noexcept { return mActionTable; }
+    [[nodiscard]] PlaybackBuffer&                       stream() noexcept { return mStream; }
+    [[nodiscard]] PlaybackBuffer const&                 stream() const noexcept { return mStream; }
 
 private:
     enum class State { Empty, WritingSnapshot, WritingData };
 
-    State                           mState{State::Empty};
-    bool                            mHeaderWritten{false};
-    int64_t                         mSnapshotSizePos{-1};
-    int64_t                         mActionSizePos{-1};
-    std::optional<action::ActionId> mWritingAction;
-    PlaybackBuffer                  mStream;
+    State                          mState{State::Empty};
+    bool                           mHeaderWritten{false};
+    int64_t                        mSnapshotSizePos{-1};
+    int64_t                        mActionSizePos{-1};
+    std::optional<std::string>     mWritingAction;
+    core::action::ChunkActionTable mActionTable;
+    PlaybackBuffer                 mStream;
 };
 
 struct IPlaybackActionSink {
@@ -144,7 +150,6 @@ struct IPlaybackActionSink {
     virtual void onConfigurationPacket(uint16_t /*packetId*/, std::string_view /*payload*/) {}
     virtual void onGamePacket(uint16_t /*packetId*/, std::string_view /*payload*/) {}
     virtual void onMoveEntities(std::span<EntityMoveSample const> /*samples*/) {}
-    virtual void onLocalCameraOffset(float /*x*/, float /*y*/, float /*z*/, float /*fov*/) {}
     virtual void onLocalCameraPose(
         float /*offsetX*/,
         float /*offsetY*/,
@@ -158,19 +163,50 @@ struct IPlaybackActionSink {
         float /*viewPitch*/
     ) {}
     virtual void onNextTick() {}
-    virtual void onUnknownAction(uint8_t /*actionId*/, std::string_view /*payload*/) {}
+    virtual void onUnknownAction(std::string_view /*actionName*/, std::string_view /*payload*/) {}
+};
+
+class ChunkDecodeContext final : public core::action::IActionContext {
+public:
+    ChunkDecodeContext(IPlaybackActionSink& sink, std::string* error = nullptr) noexcept : mSink(sink), mError(error) {}
+
+    [[nodiscard]] IPlaybackActionSink& sink() const noexcept { return mSink; }
+    [[nodiscard]] std::string*         error() const noexcept { return mError; }
+    [[nodiscard]] bool                 failed() const noexcept override { return !mOk; }
+
+    void fail(std::string message) override {
+        if (mError != nullptr) {
+            *mError = std::move(message);
+        }
+        mOk = false;
+    }
+
+private:
+    IPlaybackActionSink& mSink;
+    std::string*         mError{nullptr};
+    bool                 mOk{true};
 };
 
 class PlaybackChunkReader {
 public:
-    PlaybackChunkReader()  = default;
-    ~PlaybackChunkReader() = default;
+    using ActionRegistry = core::action::ActionHandlerRegistry;
+    using BoundActions   = core::action::BoundActionTable;
 
-    bool open(std::string_view chunkBytes, std::string* error = nullptr);
-    bool readSnapshot(IPlaybackActionSink& sink, std::string* error = nullptr);
-    bool readNextAction(IPlaybackActionSink& sink, bool& reachedEnd, std::string* error = nullptr);
-    bool readUntilNextTick(IPlaybackActionSink& sink, bool& reachedEnd, std::string* error = nullptr);
-    void rewindTimeline();
+    PlaybackChunkReader();
+    ~PlaybackChunkReader()                                         = default;
+    PlaybackChunkReader(PlaybackChunkReader const&)                = delete;
+    PlaybackChunkReader& operator=(PlaybackChunkReader const&)     = delete;
+    PlaybackChunkReader(PlaybackChunkReader&&) noexcept            = default;
+    PlaybackChunkReader& operator=(PlaybackChunkReader&&) noexcept = default;
+
+    [[nodiscard]] ActionRegistry&                       actionRegistry() noexcept { return mActionRegistry; }
+    [[nodiscard]] ActionRegistry const&                 actionRegistry() const noexcept { return mActionRegistry; }
+    [[nodiscard]] core::action::ChunkActionTable const& actionTable() const noexcept { return mActionTable; }
+
+    [[nodiscard]] bool open(std::string_view chunkBytes, std::string* error = nullptr);
+    [[nodiscard]] bool readSnapshot(IPlaybackActionSink& sink, std::string* error = nullptr);
+    [[nodiscard]] bool readUntilNextTick(IPlaybackActionSink& sink, bool& reachedEnd, std::string* error = nullptr);
+    void               rewindTimeline();
 
     [[nodiscard]] bool     readSnapshotContextOnly(PlaybackSnapshotContext& outCtx) const;
     [[nodiscard]] bool     isOpen() const noexcept { return mIsOpen; }
@@ -181,15 +217,19 @@ private:
         uint64_t             limitOffset,
         char const*          regionName,
         IPlaybackActionSink& sink,
-        uint8_t*             outActionId,
+        uint32_t*            outLocalActionId,
         std::string*         error
     );
 
-    PlaybackBuffer mStream;
-    bool           mIsOpen{false};
-    uint32_t       mSnapshotSize{0};
-    uint64_t       mSnapshotOffset{0};
-    uint64_t       mActionsOffset{0};
+    ActionRegistry                 mActionRegistry;
+    core::action::ChunkActionTable mActionTable;
+    BoundActions                   mBoundActions;
+    PlaybackBuffer                 mStream;
+    std::optional<uint32_t>        mNextTickLocalId;
+    bool                           mIsOpen{false};
+    uint32_t                       mSnapshotSize{0};
+    uint64_t                       mSnapshotOffset{0};
+    uint64_t                       mActionsOffset{0};
 };
 
 } // namespace playback::core::format

@@ -41,7 +41,6 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
-#include <numbers>
 #include <optional>
 #include <utility>
 #include <vector>

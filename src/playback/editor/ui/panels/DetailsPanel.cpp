@@ -738,8 +738,8 @@ void DetailsPanel::drawOverview(PanelContext const& ctx) {
 
     std::string const                totalText = formatTick(project->totalTicks);
     property::InspectorHeaderOptions headerOpts{};
-    headerOpts.badgeText   = totalText;
-    headerOpts.badgeColor  = theme::kAccent;
+    headerOpts.badgeText  = totalText;
+    headerOpts.badgeColor = theme::kAccent;
     property::beginInspector(
         "playback.refactorEditor.details.overview"_tr(),
         activeScene ? activeScene->name : "playback.refactorEditor.details.selectionHint"_tr(),
@@ -1074,33 +1074,47 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
             "playback.recordControls.indicatorPosition"_tr().c_str()
         )) {
         using IndicatorPos = configuration::RecordingIndicatorPosition;
-        struct Option {
-            IndicatorPos pos;
-            std::string  label;
+        struct OptionSpec {
+            IndicatorPos     pos;
+            std::string_view labelKey;
         };
+        static constexpr std::array<OptionSpec, 3> kOptions{
+            {
+             {IndicatorPos::TopRight, "playback.recordControls.indicatorTopRight"},
+             {IndicatorPos::TopLeft, "playback.recordControls.indicatorTopLeft"},
+             {IndicatorPos::Hidden, "playback.recordControls.indicatorHidden"},
+             }
+        };
+        struct LabelCache {
+            std::string                locale;
+            std::array<std::string, 3> labels;
+        };
+        static auto& cache = *new LabelCache();
+        if (std::string const activeLocale = i18n::Catalog::instance().activeLocale();
+            cache.locale != activeLocale || cache.labels[0].empty() || cache.labels[0] == kOptions[0].labelKey) {
+            cache.locale = activeLocale;
+            for (size_t i = 0; i < kOptions.size(); ++i) {
+                cache.labels[i] = i18n::tr(kOptions[i].labelKey);
+            }
+        }
         float const        scale   = metrics::scale();
         IndicatorPos const current = screen::recordingIndicatorPosition();
-        std::array const   options{
-            Option{IndicatorPos::TopRight, "playback.recordControls.indicatorTopRight"_tr()},
-            Option{IndicatorPos::TopLeft,  "playback.recordControls.indicatorTopLeft"_tr() },
-            Option{IndicatorPos::Hidden,   "playback.recordControls.indicatorHidden"_tr()  },
-        };
-        float const gap    = 4.0f * scale;
-        float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-        float const cellW  = (availW - gap * 2.0f) / 3.0f;
-        bool        fits3  = true;
-        for (auto const& entry : options) {
-            if (ImGui::CalcTextSize(entry.label.c_str()).x + 12.0f * scale > cellW) {
+        float const        gap     = 4.0f * scale;
+        float const        availW  = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        float const        cellW   = (availW - gap * 2.0f) / 3.0f;
+        bool               fits3   = true;
+        for (auto const& label : cache.labels) {
+            if (ImGui::CalcTextSize(label.c_str()).x + 12.0f * scale > cellW) {
                 fits3 = false;
                 break;
             }
         }
-        for (size_t i = 0; i < options.size(); ++i) {
-            auto const& entry = options[i];
+        for (size_t i = 0; i < kOptions.size(); ++i) {
+            auto const& entry = kOptions[i];
             if (fits3 && i > 0) ImGui::SameLine(0.0f, gap);
-            float const w = !fits3 ? -1.0f : (i == options.size() - 1 ? -1.0f : std::floor(cellW));
+            float const w = !fits3 ? -1.0f : (i == kOptions.size() - 1 ? -1.0f : std::floor(cellW));
             ImGui::PushID(static_cast<int>(entry.pos));
-            if (property::choiceChip(entry.label.c_str(), current == entry.pos, w, theme::kTextDim)) {
+            if (property::choiceChip(cache.labels[i].c_str(), current == entry.pos, w, theme::kTextDim)) {
                 screen::setRecordingIndicatorPosition(entry.pos);
                 playback::state::saveRecordingIndicatorPreference(entry.pos);
             }

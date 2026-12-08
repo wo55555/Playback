@@ -1,5 +1,6 @@
 #include "playback/core/recording/RecordingEngine.h"
 
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
@@ -12,7 +13,6 @@
 #include "playback/utils/PathUtils.h"
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -124,48 +124,6 @@ void setOptionalError(std::string* error, std::string message) {
     }
 }
 
-[[nodiscard]] bool isGameVersionAtLeast26_60(std::string_view version) noexcept {
-    if (version.empty()) {
-        return true;
-    }
-    auto parsePart = [](std::string_view& sv, int& out) noexcept {
-        if (sv.empty()) {
-            return false;
-        }
-        auto const dotPos = sv.find('.');
-        auto const token  = (dotPos == std::string_view::npos) ? sv : sv.substr(0, dotPos);
-        if (token.empty()) {
-            return false;
-        }
-        auto const* begin    = token.data();
-        auto const* end      = begin + token.size();
-        auto const [ptr, ec] = std::from_chars(begin, end, out);
-        if (ec != std::errc{} || ptr != end) {
-            return false;
-        }
-        if (dotPos == std::string_view::npos) {
-            sv = {};
-        } else {
-            sv.remove_prefix(dotPos + 1);
-        }
-        return true;
-    };
-
-    int major = 0;
-    int minor = 0;
-    int patch = 0;
-    if (!parsePart(version, major) || !parsePart(version, minor) || !parsePart(version, patch)) {
-        return true;
-    }
-    if (major != 1) {
-        return major > 1;
-    }
-    if (minor != 26) {
-        return minor > 26;
-    }
-    return patch >= 60;
-}
-
 } // namespace
 
 RecordingEngine::RecordingEngine(ports::IGameRuntime& runtime, std::filesystem::path replaysDirOverride)
@@ -198,16 +156,13 @@ void RecordingEngine::attachPacketObserver() {
     bool const inWorld      = mRuntime.isInWorld() || mRuntime.isInServer();
     bool const suppressed   = mSuppressPassiveCapture.load(std::memory_order_acquire);
     if (captureReady && inWorld && !suppressed) {
-        mRuntime.setPacketCaptureEnabled(true);
-        mPacketCaptureEnabled.store(true, std::memory_order_release);
+        applyPacketCaptureEnabled(true, true);
     }
 }
 
 void RecordingEngine::detachPacketObserver() {
     mRuntime.setInboundPacketObserver({});
-    if (mPacketCaptureEnabled.exchange(false, std::memory_order_acq_rel)) {
-        mRuntime.setPacketCaptureEnabled(false);
-    }
+    applyPacketCaptureEnabled(false);
 }
 
 bool RecordingEngine::startRecording(std::string* error) {
@@ -215,9 +170,17 @@ bool RecordingEngine::startRecording(std::string* error) {
     if (mHasPendingRecording.load(std::memory_order_acquire)) {
         std::string pendingErr;
         if (!savePendingRecordingImpl({}, nullptr, &pendingErr)) {
-            ports::logError("RecordingEngine: failed to auto-save pending recording before start: {}", pendingErr);
-            std::lock_guard lock(mMutex);
-            clearPendingStateLocked();
+            std::filesystem::path pendingPath;
+            {
+                std::lock_guard lock(mMutex);
+                pendingPath = mPendingRecordPath;
+                clearPendingStateLocked();
+            }
+            ports::logError(
+                "RecordingEngine: failed to auto-save pending recording before start (kept at {}): {}",
+                core::util::pathToUtf8(pendingPath),
+                pendingErr
+            );
         }
     }
 
@@ -296,13 +259,13 @@ bool RecordingEngine::startRecording(std::string* error) {
         spec.runtimeId = core::protocol::kRecordedPlayerRuntimeId;
         spec.uniqueId  = core::protocol::kRecordedPlayerUniqueId;
         spec.x         = poseX;
-        spec.y         = poseY;
+        spec.y         = poseY - core::camera::kPlayerEyeHeight;
         spec.z         = poseZ;
         spec.pitch     = posePitch;
         spec.yaw       = poseYaw;
         spec.headYaw   = poseYaw;
         spec.gameType  = startGame.has_value() ? startGame->gameType : 0;
-        spec.includePassengerOfBlockOptional = isGameVersionAtLeast26_60(gameVersion);
+        spec.includePassengerOfBlockOptional = core::protocol::isGameVersionAtLeast(gameVersion, 60);
         mArchiveWriter.recordCreateLocalPlayer(core::protocol::encodeMinimalAddPlayer(spec));
 
         mHasLastRecordedMove        = false;
@@ -320,8 +283,7 @@ bool RecordingEngine::startRecording(std::string* error) {
         mRecording.store(true, std::memory_order_release);
     }
 
-    mRuntime.setPacketCaptureEnabled(true);
-    mPacketCaptureEnabled.store(true, std::memory_order_release);
+    applyPacketCaptureEnabled(true, true);
 
     ports::logInfo(
         "RecordingEngine: started recording name={} seeded_configs={} seeded_full={} seeded_sub={}",
@@ -344,8 +306,7 @@ bool RecordingEngine::togglePause() {
         mPaused.store(nextPaused, std::memory_order_release);
     }
 
-    mRuntime.setPacketCaptureEnabled(!nextPaused);
-    mPacketCaptureEnabled.store(!nextPaused, std::memory_order_release);
+    applyPacketCaptureEnabled(!nextPaused, true);
     return true;
 }
 
@@ -404,9 +365,17 @@ void RecordingEngine::onWorldExited() {
     if (mHasPendingRecording.load(std::memory_order_acquire)) {
         std::string saveErr;
         if (!savePendingRecordingImpl({}, nullptr, &saveErr)) {
-            ports::logError("RecordingEngine: failed to auto-save pending recording on world exit: {}", saveErr);
-            std::lock_guard lock(mMutex);
-            clearPendingStateLocked();
+            std::filesystem::path pendingPath;
+            {
+                std::lock_guard lock(mMutex);
+                pendingPath = mPendingRecordPath;
+                clearPendingStateLocked();
+            }
+            ports::logError(
+                "RecordingEngine: failed to auto-save pending recording on world exit (kept at {}): {}",
+                core::util::pathToUtf8(pendingPath),
+                saveErr
+            );
         }
     }
     if (mRecording.load(std::memory_order_acquire)) {
@@ -457,24 +426,25 @@ bool RecordingEngine::stopAndFinalizeArchive(bool asPending, std::filesystem::pa
     std::filesystem::path const outputPath =
         asPending ? makeUniquePendingPath(outDir) : makeUniquePlaybackPath(outDir, resolvedName);
 
-    std::string saveErr;
-    bool        saved       = false;
-    int         ticks       = 0;
-    uint64_t    packets     = 0;
-    std::size_t levelChunks = 0;
-    std::size_t subChunks   = 0;
+    core::format::PlaybackArchiveWriter writerToSave;
     {
         std::lock_guard lock(mMutex);
-        if (!thumbnailPng.empty()) {
-            mArchiveWriter.setThumbnailPng(std::move(thumbnailPng));
-        }
-        saved       = mArchiveWriter.finishAndSave(ports::zipArchive(), outputPath, &saveErr);
-        ticks       = mArchiveWriter.totalTicks();
-        packets     = static_cast<uint64_t>(mArchiveWriter.recordedPacketCount());
-        levelChunks = mArchiveWriter.levelChunkCacheCount();
-        subChunks   = mArchiveWriter.subChunkCacheCount();
-
+        writerToSave = std::move(mArchiveWriter);
         resetActiveRecordingStateLocked();
+    }
+
+    if (!thumbnailPng.empty()) {
+        writerToSave.setThumbnailPng(std::move(thumbnailPng));
+    }
+    std::string       saveErr;
+    bool const        saved       = writerToSave.finishAndSave(ports::zipArchive(), outputPath, &saveErr);
+    int const         ticks       = writerToSave.totalTicks();
+    uint64_t const    packets     = static_cast<uint64_t>(writerToSave.recordedPacketCount());
+    std::size_t const levelChunks = writerToSave.levelChunkCacheCount();
+    std::size_t const subChunks   = writerToSave.subChunkCacheCount();
+
+    {
+        std::lock_guard lock(mMutex);
         if (saved) {
             if (asPending) {
                 mPendingRecordPath    = outputPath;
@@ -628,10 +598,16 @@ bool RecordingEngine::savePendingRecordingImpl(
 void RecordingEngine::restorePassiveCaptureState() {
     bool const wantCapture = mRuntime.capabilities().packetCapture && (mRuntime.isInWorld() || mRuntime.isInServer())
                           && !mSuppressPassiveCapture.load(std::memory_order_acquire);
-    if (wantCapture != mPacketCaptureEnabled.load(std::memory_order_acquire)) {
-        mRuntime.setPacketCaptureEnabled(wantCapture);
-        mPacketCaptureEnabled.store(wantCapture, std::memory_order_release);
+    applyPacketCaptureEnabled(wantCapture);
+}
+
+void RecordingEngine::applyPacketCaptureEnabled(bool enabled, bool force) {
+    std::lock_guard lock(mCaptureStateMutex);
+    if (!force && mPacketCaptureEnabled.load(std::memory_order_acquire) == enabled) {
+        return;
     }
+    mRuntime.setPacketCaptureEnabled(enabled);
+    mPacketCaptureEnabled.store(enabled, std::memory_order_release);
 }
 
 void RecordingEngine::clearPendingStateLocked() {
@@ -788,31 +764,13 @@ void RecordingEngine::syncPassiveCapture(bool inWorld, bool replayActive) {
 
     mSuppressPassiveCapture.store(replayActive, std::memory_order_release);
 
-    bool const captureReady               = mRuntime.capabilities().packetCapture;
-    bool const recordingNow               = mRecording.load(std::memory_order_acquire);
-    bool       shouldUpdatePacketCapture  = false;
-    bool       desiredPacketCaptureActive = false;
-    bool       shouldClearPassiveCache    = false;
-
-    if (replayActive) {
-        if (mPacketCaptureEnabled.load(std::memory_order_acquire)) {
-            shouldUpdatePacketCapture  = true;
-            desiredPacketCaptureActive = false;
-        }
-        if (mPassiveCacheNonEmpty.load(std::memory_order_acquire)) {
-            shouldClearPassiveCache = true;
-        }
-    } else {
-        bool const pausedNow   = recordingNow && mPaused.load(std::memory_order_acquire);
-        bool const wantCapture = captureReady && !pausedNow && (inWorld || recordingNow);
-        if (wantCapture != mPacketCaptureEnabled.load(std::memory_order_acquire)) {
-            shouldUpdatePacketCapture  = true;
-            desiredPacketCaptureActive = wantCapture;
-        }
-        if (!recordingNow && !inWorld && mPassiveCacheNonEmpty.load(std::memory_order_acquire)) {
-            shouldClearPassiveCache = true;
-        }
-    }
+    bool const captureReady = mRuntime.capabilities().packetCapture;
+    bool const recordingNow = mRecording.load(std::memory_order_acquire);
+    bool const pausedNow    = recordingNow && mPaused.load(std::memory_order_acquire);
+    bool const wantCapture  = !replayActive && captureReady && !pausedNow && (inWorld || recordingNow);
+    bool const shouldClearPassiveCache =
+        (replayActive && mPassiveCacheNonEmpty.load(std::memory_order_acquire))
+        || (!replayActive && !recordingNow && !inWorld && mPassiveCacheNonEmpty.load(std::memory_order_acquire));
 
     if (shouldClearPassiveCache) {
         std::lock_guard lock(mMutex);
@@ -820,10 +778,7 @@ void RecordingEngine::syncPassiveCapture(bool inWorld, bool replayActive) {
         mPassiveCacheNonEmpty.store(false, std::memory_order_release);
     }
 
-    if (shouldUpdatePacketCapture) {
-        mRuntime.setPacketCaptureEnabled(desiredPacketCaptureActive);
-        mPacketCaptureEnabled.store(desiredPacketCaptureActive, std::memory_order_release);
-    }
+    applyPacketCaptureEnabled(wantCapture);
 }
 
 bool RecordingEngine::isRecording() const noexcept { return mRecording.load(std::memory_order_acquire); }
@@ -850,11 +805,6 @@ uint64_t RecordingEngine::recordedPacketCount() const noexcept {
 std::filesystem::path RecordingEngine::lastSavedPath() const {
     std::lock_guard lock(mMutex);
     return mLastSavedPath;
-}
-
-std::string RecordingEngine::currentDisplayName() const {
-    std::lock_guard lock(mMutex);
-    return mCurrentDisplayName;
 }
 
 } // namespace playback::core::recording

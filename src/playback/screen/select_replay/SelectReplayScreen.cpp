@@ -107,6 +107,11 @@ constexpr ImU32 kDotBroken            = IM_COL32(0xef, 0x44, 0x44, 0xff);
     return (std::isfinite(uiMetrics.scale) && uiMetrics.scale > 0.25f) ? uiMetrics.scale : 1.0f;
 }
 
+[[nodiscard]] float footerHeight(core::ui::ListLayoutSolution const& solution, float scale) noexcept {
+    if (solution.fullBleed) return 0.0f;
+    return std::min(std::round(32.0f * scale), solution.gridRect.h);
+}
+
 [[nodiscard]] core::ui::RectF
 applyFloatingPanelLayout(core::ui::ListLayoutSolution& solution, core::ui::UiMetrics const& uiMetrics) {
     if (solution.fullBleed || solution.safeRect.empty()) {
@@ -1091,6 +1096,8 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     }
 
     ImDrawList* const rootDraw = ImGui::GetWindowDrawList();
+    float const       scale    = uiScaleFor(uiMetrics);
+    float const       panelR   = std::round(12.0f * scale);
     if (solution.fullBleed) {
         rootDraw->AddRectFilled({0.0f, 0.0f}, io.DisplaySize, theme::kSurfaceCanvas);
         if (!solution.topBarRect.empty()) {
@@ -1101,9 +1108,7 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
             );
         }
     } else {
-        float const scale   = uiScaleFor(uiMetrics);
-        float const panelR  = std::round(12.0f * scale);
-        float const footerH = std::min(std::round(32.0f * scale), solution.gridRect.h);
+        float const footerH = footerHeight(solution, scale);
 
         // Light translucent scrim so the live game panorama stays clearly visible around the panel.
         rootDraw->AddRectFilled({0.0f, 0.0f}, io.DisplaySize, IM_COL32(0x06, 0x08, 0x0c, 0x58));
@@ -1159,8 +1164,6 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     drawTopBar(solution, dm, uiMetrics, overlayActive);
     drawContentArea(solution, dm, uiMetrics, overlayActive);
     if (!solution.fullBleed) {
-        float const scale  = uiScaleFor(uiMetrics);
-        float const panelR = std::round(12.0f * scale);
         rootDraw->AddRect(
             {panelRect.x, panelRect.y},
             {panelRect.right(), panelRect.bottom()},
@@ -1610,7 +1613,7 @@ void SelectReplayScreen::drawTopBar(
         ImGui::Separator();
         ImGui::TextDisabled("%s", "playback.recordControls.indicatorPosition"_tr().c_str());
         using IndicatorPos          = configuration::RecordingIndicatorPosition;
-        auto const currentPos = screen::recordingIndicatorPosition();
+        auto const       currentPos = screen::recordingIndicatorPosition();
         std::array const indicatorOptions{
             std::pair{IndicatorPos::TopRight, "playback.recordControls.indicatorTopRight"_tr()},
             std::pair{IndicatorPos::TopLeft,  "playback.recordControls.indicatorTopLeft"_tr() },
@@ -1716,8 +1719,8 @@ void SelectReplayScreen::drawContentArea(
     if (solution.gridRect.empty()) return;
 
     float const scale      = uiScaleFor(uiMetrics);
-    bool const  showFooter = !solution.fullBleed;
-    float const footerH    = showFooter ? std::round(32.0f * scale) : 0.0f;
+    float const footerH    = footerHeight(solution, scale);
+    bool const  showFooter = footerH > 0.0f;
     float const bodyH      = std::max(0.0f, solution.gridRect.h - footerH);
 
     ImGui::SetCursorPos({solution.gridRect.x, solution.gridRect.y});
@@ -1916,7 +1919,7 @@ void SelectReplayScreen::drawMultiSelectBar(
     float const pillH    = btnH + padY * 2.0f;
     float const pillR    = std::round(12.0f * unit);
 
-    float const footerH = isCompact ? 0.0f : std::round(30.0f * scale);
+    float const footerH = footerHeight(solution, scale);
     float const bottomM = std::round(18.0f * unit);
     float const pillX   = solution.gridRect.x + std::floor((solution.gridRect.w - pillW) * 0.5f);
     float const pillY =

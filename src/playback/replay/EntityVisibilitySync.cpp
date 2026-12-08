@@ -1,6 +1,7 @@
 #include "EntityVisibilitySync.h"
 
 #include "playback/replay/ReplaySession.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 
 #include <string>
 #include <string_view>

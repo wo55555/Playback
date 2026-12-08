@@ -299,6 +299,7 @@ local function apply_matrix_defines(target, active_target)
 end
 
 local playback_core_files = {
+    "src/playback/core/action/ActionRegistry.cpp",
     "src/playback/core/format/ChunkCacheCodec.cpp",
     "src/playback/core/format/ModDataCodec.cpp",
     "src/playback/core/format/PlaybackArchiveReader.cpp",

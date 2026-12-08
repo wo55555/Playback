@@ -1,10 +1,12 @@
 #include "playback/core/replay/ReplayEntityRoster.h"
 
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 
 #include <algorithm>
-#include <cstring>
+#include <array>
+#include <bit>
 #include <utility>
 
 namespace playback::core::replay {
@@ -14,24 +16,12 @@ namespace {
 constexpr uint8_t kFilterPlayers = 0;
 constexpr uint8_t kFilterOther   = 6;
 
-[[nodiscard]] bool isNonZeroUuid(std::array<uint8_t, 16> const& uuid) noexcept {
-    for (uint8_t const b : uuid) {
-        if (b != 0u) {
-            return true;
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] std::string makeEntityChoice(int64_t uniqueId) { return "entity:" + std::to_string(uniqueId); }
 
 } // namespace
 
 std::size_t ReplayEntityRoster::UuidHash::operator()(std::array<uint8_t, 16> const& uuid) const noexcept {
-    uint64_t lo = 0;
-    uint64_t hi = 0;
-    std::memcpy(&lo, uuid.data(), sizeof(lo));
-    std::memcpy(&hi, uuid.data() + sizeof(lo), sizeof(hi));
+    auto const [lo, hi]  = std::bit_cast<std::array<uint64_t, 2>>(uuid);
     uint64_t const mixed = lo ^ (hi * 0x9e3779b97f4a7c15ull);
     return static_cast<std::size_t>(mixed ^ (mixed >> 32));
 }
@@ -93,7 +83,7 @@ void ReplayEntityRoster::handleStartGame(std::string_view payload, bool isLocalP
 void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
     auto entries = protocol::parsePlayerListHeaderEntries(payload);
     for (auto& summary : entries) {
-        if (!isNonZeroUuid(summary.uuid)) {
+        if (!protocol::isNonZeroUuid(summary.uuid)) {
             continue;
         }
         if (summary.isRemove) {
@@ -166,7 +156,7 @@ void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalP
         uniqueId  = protocol::kRecordedPlayerUniqueId;
         runtimeId = protocol::kRecordedPlayerRuntimeId;
         resolved  = true;
-    } else if (isNonZeroUuid(header->uuid)) {
+    } else if (protocol::isNonZeroUuid(header->uuid)) {
         if (auto const it = mUuidToUniqueId.find(header->uuid); it != mUuidToUniqueId.end()) {
             uniqueId = it->second;
             resolved = true;
@@ -182,7 +172,7 @@ void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalP
     entry.runtimeId = runtimeId;
     entry.uuid      = header->uuid;
     entry.name      = std::move(header->name);
-    if (entry.name.empty() && isNonZeroUuid(entry.uuid)) {
+    if (entry.name.empty() && protocol::isNonZeroUuid(entry.uuid)) {
         if (auto const plIt = mPlayerListByUuid.find(entry.uuid); plIt != mPlayerListByUuid.end()) {
             entry.name = plIt->second.name;
         }
@@ -199,7 +189,7 @@ void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalP
     entry.hasResolvedUniqueId   = resolved;
     entry.hasPosition           = true;
 
-    if (local && isNonZeroUuid(entry.uuid)) {
+    if (local && protocol::isNonZeroUuid(entry.uuid)) {
         mUuidToUniqueId.insert_or_assign(entry.uuid, uniqueId);
     }
 }
@@ -252,14 +242,15 @@ void ReplayEntityRoster::observeEntityMoves(std::span<format::EntityMoveSample c
             it                          = mEntities.find(sample.actorUniqueId);
         }
 
-        auto& entry       = it->second;
-        entry.x           = sample.x;
-        entry.y           = sample.y;
-        entry.z           = sample.z;
-        entry.pitch       = sample.pitch;
-        entry.yaw         = sample.yaw;
-        entry.headYaw     = sample.headYaw;
-        entry.hasPosition = true;
+        auto&      entry    = it->second;
+        bool const isPlayer = sample.isPlayer || entry.isPlayer || isKnownPlayer(sample.actorUniqueId);
+        entry.x             = sample.x;
+        entry.y             = isPlayer ? (sample.y - core::camera::kPlayerEyeHeight) : sample.y;
+        entry.z             = sample.z;
+        entry.pitch         = sample.pitch;
+        entry.yaw           = sample.yaw;
+        entry.headYaw       = sample.headYaw;
+        entry.hasPosition   = true;
         if (sample.isPlayer) {
             entry.isPlayer = true;
             entry.height   = 1.8f;
@@ -314,8 +305,8 @@ std::vector<ports::WorldEntitySnapshot> ReplayEntityRoster::toWorldEntities() co
             snap.choice = "";
             snap.label  = !entry->name.empty() ? entry->name : "Recorder";
         } else if (entry->isPlayer) {
-            snap.choice = isNonZeroUuid(entry->uuid) ? protocol::formatUuidString(entry->uuid)
-                                                     : makeEntityChoice(entry->uniqueId);
+            snap.choice = protocol::isNonZeroUuid(entry->uuid) ? protocol::formatUuidString(entry->uuid)
+                                                               : makeEntityChoice(entry->uniqueId);
             snap.label  = !entry->name.empty() ? entry->name : ("Player #" + std::to_string(entry->uniqueId));
         } else {
             snap.choice = makeEntityChoice(entry->uniqueId);
