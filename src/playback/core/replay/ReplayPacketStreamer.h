@@ -78,6 +78,22 @@ public:
     [[nodiscard]] format::ReplayCompatibilityReport              compatibilityReport(int currentProtocolVersion) const;
     [[nodiscard]] std::optional<format::PlaybackSnapshotContext> initialCameraPose() const noexcept;
 
+    // External push-mode lifecycle (used when an external dispatcher feeds snapshots, packets, and entity moves)
+    void               beginExternalStream() noexcept;
+    void               endExternalStream() noexcept;
+    [[nodiscard]] bool hasActiveStream() const noexcept;
+    void beginExternalSnapshot(uint64_t currentSubChunkReqCount, format::PlaybackSnapshotContext const& ctx);
+    void pushExternalPacket(
+        uint16_t         packetId,
+        std::string_view payload,
+        bool             isConfiguration,
+        bool             isLocalPlayer,
+        bool             bulkSeek
+    );
+    void endExternalSnapshot();
+    void pushExternalEntityMoves(std::span<format::EntityMoveSample const> moves, int tick, bool snapTeleport);
+    void setExternalAppliedTick(int tick) noexcept;
+
     // Snapshot, seek, tick stepping, and two-phase Void terrain streaming
     [[nodiscard]] bool primeInitialSnapshot(uint64_t currentSubChunkReqCount, std::string* outError = nullptr);
     [[nodiscard]] bool seekToTick(int targetTick, uint64_t currentSubChunkReqCount, std::string* outError = nullptr);
@@ -127,6 +143,7 @@ private:
         bool                        isPlayer{false};
     };
 
+    void resetStreamState(bool streamActive) noexcept;
     void resetSubChunkWaveState(uint64_t currentSubChunkReqCount) noexcept;
     void applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
     void applyTickPose(format::ReplayTickBatch const& batch);
@@ -136,10 +153,10 @@ private:
         bool                                          deferSubChunks
     );
     void enqueueEntityMoves(
-        std::vector<format::EntityMoveSample> const& moves,
-        int                                          tick,
-        bool                                         isInitialSnapshot,
-        bool                                         snapTeleport
+        std::span<format::EntityMoveSample const> moves,
+        int                                       tick,
+        bool                                      isInitialSnapshot,
+        bool                                      snapTeleport
     );
 
     std::shared_ptr<std::atomic<bool>> mAlive;
@@ -174,6 +191,10 @@ private:
     ReplayEntityRoster                       mEntityRoster;
     std::unordered_map<std::string, int64_t> mPlayerUuidChoices;
     bool                                     mUseOptionalMovePlayerTeleportData{true};
+    bool                                     mExternalStreamActive{false};
+    bool                                     mInExternalSnapshot{false};
+    bool                                     mFirstExternalSnapshotDone{false};
+    std::vector<format::ReplayPacketEvent>   mExternalSnapshotBuffer;
 };
 
 } // namespace playback::core::replay

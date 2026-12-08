@@ -1771,9 +1771,7 @@ void Recorder::flushDeferredTerrainBeforeTick(
     }
 }
 
-void Recorder::collectPendingPacketsDelta(ports::RecordingTickDelta& out) {
-    flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
-
+void Recorder::drainPendingPersistentUpdates(ports::RecordingTickDelta& out) {
     std::vector<core::format::PersistentBlockUpdateEntry> persistentBlockUpdates;
     std::optional<int32_t>                                persistentBlockDimension;
     std::vector<core::format::PersistentItemUpdateEntry>  persistentItemUpdates;
@@ -1801,6 +1799,37 @@ void Recorder::collectPendingPacketsDelta(ports::RecordingTickDelta& out) {
             out.persistentItemUpdates.push_back(std::move(entry));
         }
     }
+}
+
+void Recorder::appendLocalPersistentItemUpdates(
+    Packet const&                                         packet,
+    std::vector<core::format::PersistentItemUpdateEntry>& out
+) {
+    try {
+        auto  clientInstance = playback::game::clientInstance();
+        auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
+        auto  level          = playback::game::clientLevel();
+        auto* levelPtr       = level ? &*level : (localPlayer ? &localPlayer->getLevel() : nullptr);
+        if (!levelPtr) return;
+        appendPersistentItemUpdates(
+            packet,
+            *levelPtr,
+            localPlayer,
+            mRecordedLocalPlayerId,
+            mRecordedLocalPlayerRuntimeId,
+            out
+        );
+    } catch (std::exception const& exception) {
+        detail::getRecorderLogger()
+            .warn("Unable to capture persistent update for {}: {}", packet.getName(), exception.what());
+    } catch (...) {
+        detail::getRecorderLogger().warn("Unable to capture persistent update for {}", packet.getName());
+    }
+}
+
+void Recorder::collectPendingPacketsDelta(ports::RecordingTickDelta& out) {
+    flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
+    drainPendingPersistentUpdates(out);
 }
 
 } // namespace playback::record

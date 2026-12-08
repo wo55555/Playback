@@ -4,22 +4,15 @@
 #include "playback/ports/PlatformHost.h"
 
 #include <cmath>
-#include <utility>
 #include <vector>
 
 namespace playback::core::replay {
 
-GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime)
-: mRuntime(runtime),
-  mAlive(std::make_shared<std::atomic<bool>>(true)) {
+GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime) : mRuntime(runtime) {
     mStreamer.setTargetGameVersion(ports::platformHost().currentGameVersion());
 }
 
-GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
-    if (mAlive) {
-        mAlive->store(false, std::memory_order_release);
-    }
-}
+GameRuntimeReplayBackend::~GameRuntimeReplayBackend() = default;
 
 void GameRuntimeReplayBackend::setWorldPlatformId(int32_t platformId) noexcept {
     mWorldPlatformId.store(platformId, std::memory_order_release);
@@ -68,13 +61,17 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
         effectiveSpec.platformId = mWorldPlatformId.load(std::memory_order_acquire);
     }
 
+    mStreamer.beginExternalStream();
     auto const outcome = mLifecycle.beginReplayWorld(mRuntime, effectiveSpec);
     if (!outcome.ok) {
+        mStreamer.endExternalStream();
         if (error != nullptr) {
             *error = outcome.error;
         }
         return false;
     }
+    mBulkSeekMode = false;
+    mCurrentTick  = 0;
 
     if (error != nullptr) {
         error->clear();
@@ -83,7 +80,9 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
 }
 
 void GameRuntimeReplayBackend::leaveReplayWorld() {
-    clearPendingDispatches();
+    mStreamer.endExternalStream();
+    mBulkSeekMode = false;
+    mCurrentTick  = 0;
     mRuntime.clearCameraOverride();
     mLifecycle.beginStop(mRuntime);
 }
@@ -91,11 +90,13 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
 void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     auto const outcome = mLifecycle.tick(mRuntime, dtSeconds);
     if (outcome.launchFailed || outcome.justFinishedCleanup) {
-        clearPendingDispatches();
+        mStreamer.endExternalStream();
+        mBulkSeekMode = false;
+        mCurrentTick  = 0;
         mRuntime.clearCameraOverride();
     }
 
-    if (!mLifecycle.hasJoinedReplayWorld() || !mStreamer.isOpen()) {
+    if (!mLifecycle.hasJoinedReplayWorld() || !mStreamer.hasActiveStream()) {
         return;
     }
 
@@ -126,29 +127,48 @@ ports::ReplayWorldState GameRuntimeReplayBackend::worldState() const {
 
 void GameRuntimeReplayBackend::sweepOrphanWorldsIfIdle() { mLifecycle.sweepOrphanWorldsIfIdle(mRuntime); }
 
+void GameRuntimeReplayBackend::beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) {
+    (void)chunkIndex;
+    mStreamer.beginExternalSnapshot(mRuntime.subChunkRequestCount(), ctx);
+}
+
+void GameRuntimeReplayBackend::endSnapshot(int32_t chunkIndex) {
+    (void)chunkIndex;
+    mStreamer.endExternalSnapshot();
+}
+
 void GameRuntimeReplayBackend::applyConfigurationPacket(uint16_t packetId, std::string_view payload) {
-    if (!ReplayPacketStreamer::shouldInjectReplayPacket(packetId, true)) {
-        return;
-    }
-    injectPacketAsync(packetId, payload);
+    mStreamer.pushExternalPacket(packetId, payload, /*isConfiguration=*/true, /*isLocalPlayer=*/false, mBulkSeekMode);
 }
 
 void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_view payload) {
-    if (!ReplayPacketStreamer::shouldInjectReplayPacket(packetId)) {
-        return;
-    }
-    injectPacketAsync(packetId, payload);
+    mStreamer.pushExternalPacket(packetId, payload, /*isConfiguration=*/false, /*isLocalPlayer=*/false, mBulkSeekMode);
 }
 
 void GameRuntimeReplayBackend::applyLocalPlayerPayload(std::string_view payload) {
     if (payload.empty()) {
         return;
     }
-    if (!ReplayPacketStreamer::shouldInjectReplayPacket(protocol::PacketIds::AddPlayer, true)) {
-        return;
-    }
-    injectPacketAsync(protocol::PacketIds::AddPlayer, payload);
+    mStreamer.pushExternalPacket(
+        protocol::PacketIds::AddPlayer,
+        payload,
+        /*isConfiguration=*/false,
+        /*isLocalPlayer=*/true,
+        mBulkSeekMode
+    );
 }
+
+void GameRuntimeReplayBackend::applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) {
+    mStreamer.pushExternalEntityMoves(moves, mCurrentTick, mBulkSeekMode);
+}
+
+void GameRuntimeReplayBackend::onTickAdvanced(int32_t currentTick, bool bulkSeek) {
+    (void)bulkSeek;
+    mCurrentTick = currentTick;
+    mStreamer.setExternalAppliedTick(currentTick);
+}
+
+void GameRuntimeReplayBackend::setBulkSeekMode(bool active) { mBulkSeekMode = active; }
 
 void GameRuntimeReplayBackend::clearPendingDispatches() { mStreamer.clearPendingQueues(); }
 
@@ -171,16 +191,6 @@ std::optional<ports::CapturedCameraPose> GameRuntimeReplayBackend::captureClient
         .roll  = 0.0f,
         .fov   = (std::isfinite(pose.fov) && pose.fov > 1.0f) ? pose.fov : 70.0f,
     };
-}
-
-void GameRuntimeReplayBackend::injectPacketAsync(uint16_t packetId, std::string_view payload) {
-    auto alive = mAlive;
-    mRuntime.enqueueGameThread([this, alive = std::move(alive), packetId, body = std::string(payload)]() {
-        if (!alive->load(std::memory_order_acquire)) {
-            return;
-        }
-        (void)mRuntime.injectPacketOnGameThread(packetId, body);
-    });
 }
 
 } // namespace playback::core::replay

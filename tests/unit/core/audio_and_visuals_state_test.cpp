@@ -2,6 +2,7 @@
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
@@ -13,6 +14,10 @@
 #include <vector>
 
 #include "testing/test_framework.h"
+
+namespace playback::exporting {
+void applyExportEcoMode(bool active) noexcept { (void)active; }
+} // namespace playback::exporting
 
 namespace {
 
@@ -29,6 +34,7 @@ struct HudVisibilityStateGuard {
             auto const elem = static_cast<playback::visuals::HudElement>(i);
             prevShown[i]    = playback::visuals::isHudElementShown(elem);
         }
+        playback::exporting::setExportActivityActive(false);
     }
 
     ~HudVisibilityStateGuard() {
@@ -37,6 +43,7 @@ struct HudVisibilityStateGuard {
             playback::visuals::setHudElementShown(elem, prevShown[i]);
         }
         playback::visuals::setHudHiddenForExport(false);
+        playback::exporting::setExportActivityActive(false);
         playback::visuals::setReplayHudContextActive(false);
         playback::visuals::setReplayHudContextProbe(nullptr);
     }
@@ -200,8 +207,38 @@ TEST(ReplayHudVisibilityStateTest, RespectsContextToggleProbeAndExportHide) {
 
     vis::setReplayHudContextProbe(&probeTrue);
     vis::setHudHiddenForExport(true);
+    playback::exporting::setExportActivityActive(false);
+    EXPECT_FALSE(vis::isWholeHudHiddenNow());
+
+    playback::exporting::setExportActivityActive(true);
     EXPECT_TRUE(vis::isWholeHudHiddenNow());
+
+    vis::setHudHiddenForExport(false);
+    EXPECT_FALSE(vis::isWholeHudHiddenNow());
+
+    vis::setHudHiddenForExport(true);
+    playback::exporting::setExportActivityActive(false);
+    EXPECT_FALSE(vis::isWholeHudHiddenNow());
     EXPECT_FALSE(vis::isNameTagHiddenNow(false));
+}
+
+TEST(PreviewAudioStateTest, ResetPlaybackStatePreservesUserPreferences) {
+    PreviewAudioStateGuard guard;
+    namespace preview = playback::audio::preview;
+
+    preview::setMuted(true);
+    preview::setClipMuted(true);
+    preview::setVolume(0.35f);
+    preview::setSilentWhilePaused(false);
+    preview::setShouldDropNewSounds(true);
+
+    preview::resetPlaybackState();
+
+    EXPECT_FALSE(preview::isClipMuted());
+    EXPECT_FALSE(preview::shouldDropNewSounds());
+    EXPECT_TRUE(preview::isMuted());
+    EXPECT_NEAR(preview::volume(), 0.35f, 1e-6f);
+    EXPECT_FALSE(preview::isSilentWhilePaused());
 }
 
 TEST(ReplayWorldEnvCoreTest, ResolvesRecordedAndOverrideTimeWeatherAndSolidSky) {

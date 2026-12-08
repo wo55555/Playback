@@ -271,6 +271,8 @@ void Recorder::clearTickStateCaches() {
 }
 
 void Recorder::collectTickStateDelta(ports::RecordingTickDelta& out) {
+    drainPendingPersistentUpdates(out);
+
     auto  clientInstance = playback::game::clientInstance();
     auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
     if (!localPlayer) return;
@@ -400,7 +402,9 @@ void Recorder::collectTickStateDelta(ports::RecordingTickDelta& out) {
     auto        equipmentPackets    = equipment.createPackets(previousEquipment);
     mLastLocalPlayerEquipmentPacket = std::move(equipment);
     for (auto const& packet : equipmentPackets) {
-        if (packet) appendPacket(*packet);
+        if (!packet) continue;
+        appendPacket(*packet);
+        appendLocalPersistentItemUpdates(*packet, out.persistentItemUpdates);
     }
 
     // The replay observer's HUD reads its own hotbar, armor, attributes and game mode, so they are recorded as well.

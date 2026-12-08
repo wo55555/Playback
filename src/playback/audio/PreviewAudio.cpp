@@ -115,7 +115,7 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
 }
 
 void reset() {
-    resetState();
+    resetPlaybackState();
     gGain.store(1.0f, std::memory_order_relaxed);
     detach(hooks::fmodApi());
     gAttachFailed = false;

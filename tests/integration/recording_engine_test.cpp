@@ -30,6 +30,9 @@ namespace {
 
 using core::format::ByteBuffer;
 using core::format::EntityMoveSample;
+using core::format::PersistentBlockUpdateEntry;
+using core::format::PersistentItemSlotKind;
+using core::format::PersistentItemUpdateEntry;
 using core::format::PlaybackArchiveReader;
 using core::format::PlaybackSnapshotContext;
 using core::format::ReplayPacketEvent;
@@ -209,6 +212,23 @@ public:
             }
             queuedEntityMoves.clear();
         }
+        if (!queuedPersistentBlockUpdates.empty() && queuedPersistentBlockDimension) {
+            if (out.persistentBlockDimension && *out.persistentBlockDimension != *queuedPersistentBlockDimension) {
+                out.persistentBlockUpdates.clear();
+            }
+            out.persistentBlockDimension = *queuedPersistentBlockDimension;
+            for (auto& entry : queuedPersistentBlockUpdates) {
+                out.persistentBlockUpdates.push_back(std::move(entry));
+            }
+            queuedPersistentBlockUpdates.clear();
+            queuedPersistentBlockDimension.reset();
+        }
+        if (!queuedPersistentItemUpdates.empty()) {
+            for (auto& entry : queuedPersistentItemUpdates) {
+                out.persistentItemUpdates.push_back(std::move(entry));
+            }
+            queuedPersistentItemUpdates.clear();
+        }
     }
 
     void emitPacket(uint16_t packetId, std::string payload) {
@@ -243,8 +263,11 @@ public:
     int                                 beginRotationCalls{0};
     int                                 rotationSnapshotCalls{0};
 
-    std::vector<SerializedPacket> queuedPackets;
-    std::vector<EntityMoveSample> queuedEntityMoves;
+    std::vector<SerializedPacket>           queuedPackets;
+    std::vector<EntityMoveSample>           queuedEntityMoves;
+    std::optional<int32_t>                  queuedPersistentBlockDimension;
+    std::vector<PersistentBlockUpdateEntry> queuedPersistentBlockUpdates;
+    std::vector<PersistentItemUpdateEntry>  queuedPersistentItemUpdates;
 
 private:
     [[nodiscard]] RecordingSnapshotBundle buildBundleForCurrentDimension() const {
@@ -568,6 +591,63 @@ TEST(RecordingEngineTest, PassiveCacheBackendSeedsAndSavesAcrossWorldExit) {
     ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
     EXPECT_FALSE(reachedEnd);
     EXPECT_EQ(batch.tickIndex, 0);
+}
+
+TEST(RecordingEngineIntegrationTest, FlushesPersistentBlockAndItemUpdatesOnNormalTicks) {
+    ScopedTempDir    temp("live_persistent_updates");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+    std::filesystem::create_directories(replaysDir);
+
+    FakeRecordingBackend backend;
+    RecordingEngine      engine(backend, replaysDir);
+    engine.attachPacketObserver();
+
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+
+    PersistentBlockUpdateEntry const expectedBlock{
+        .x        = 12,
+        .y        = 65,
+        .z        = -34,
+        .layer    = 0u,
+        .blockNbt = "fake_block_nbt_payload",
+    };
+    PersistentItemUpdateEntry const expectedItem{
+        .actorUniqueId  = 101,
+        .actorRuntimeId = 202u,
+        .slot           = PersistentItemSlotKind::MainHand,
+        .wasNonEmpty    = true,
+        .itemNbt        = "fake_item_nbt_payload",
+    };
+
+    backend.queuedPersistentBlockDimension = 0;
+    backend.queuedPersistentBlockUpdates.push_back(expectedBlock);
+    backend.queuedPersistentItemUpdates.push_back(expectedItem);
+    engine.onGameTick(1, 1);
+
+    std::filesystem::path savedPath;
+    ASSERT_TRUE(engine.stopAndSave(&savedPath, &err)) << err;
+    engine.detachPacketObserver();
+    ASSERT_TRUE(std::filesystem::is_regular_file(savedPath));
+
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), savedPath, &err)) << err;
+    ASSERT_GE(reader.totalTicks(), 1);
+
+    ReplayTickBatch batch;
+    bool            reachedEnd = false;
+    ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    ASSERT_EQ(batch.persistentBlockUpdates.size(), 1u);
+    EXPECT_EQ(batch.persistentBlockUpdates[0], expectedBlock);
+    ASSERT_EQ(batch.persistentItemUpdates.size(), 1u);
+    EXPECT_EQ(batch.persistentItemUpdates[0], expectedItem);
 }
 
 } // namespace

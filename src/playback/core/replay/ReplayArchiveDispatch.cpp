@@ -412,8 +412,12 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
     }
 
     if (pkt.isConfiguration) {
-        if (mConfigFilter.evaluate(pkt.packetId, pkt.payload) == ConfigPacketDecision::Apply) {
+        auto const decision = mConfigFilter.evaluate(pkt.packetId, pkt.payload);
+        if (decision == ConfigPacketDecision::Apply) {
             backend.applyConfigurationPacket(pkt.packetId, pkt.payload);
+            mConfigFilter.recordApplied(pkt.packetId, pkt.payload);
+        } else if (decision == ConfigPacketDecision::SkipNonConfig) {
+            (void)mConfigFilter.markUnknownSeen(pkt.packetId);
         }
     } else if (pkt.isLocalPlayer) {
         backend.applyLocalPlayerPayload(pkt.payload);

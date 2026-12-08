@@ -1,5 +1,6 @@
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
@@ -809,6 +810,101 @@ TEST(ReplayReloadStateTest, EvaluatesBlockingScreenStartMenuAndTimeouts) {
         in.elapsedMs        = kPendingReloadTimeoutMs + 1;
         EXPECT_EQ(evaluatePendingReload(in), PendingReloadAction::AbortTimeout);
     }
+}
+
+// --- GameRuntimeReplayBackend tests ---
+
+TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+
+    FakeGameRuntime runtime;
+    runtime.caps.worldLaunch  = true;
+    runtime.caps.packetReplay = true;
+    runtime.inWorld           = true;
+
+    GameRuntimeReplayBackend backend(runtime);
+
+    ReplayWorldSpec spec{};
+    spec.levelName        = "Backend Push Test";
+    spec.useVoidGenerator = true;
+    spec.platformId       = 7;
+
+    std::string err;
+    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+    EXPECT_TRUE(backend.streamer().hasActiveStream());
+
+    PlaybackSnapshotContext ctx{};
+    ctx.dimensionId   = 0;
+    ctx.x             = 12.5f;
+    ctx.y             = 70.0f;
+    ctx.z             = -8.25f;
+    ctx.yaw           = 45.0f;
+    ctx.pitch         = -10.0f;
+    ctx.fov           = 75.0f;
+    ctx.dimensionName = "overworld";
+
+    MinimalAddPlayerSpec localSpec;
+    localSpec.x    = 12.5f;
+    localSpec.y    = 70.0f;
+    localSpec.z    = -8.25f;
+    localSpec.name = "Recorder";
+
+    backend.beginSnapshot(0, ctx);
+    backend.applyLocalPlayerPayload(encodeMinimalAddPlayer(localSpec));
+    backend.applyGamePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, "\x09\x00\x01\x02"));
+    backend.endSnapshot(0);
+
+    EXPECT_GT(backend.streamer().pendingNormalCount(), 0u);
+    EXPECT_EQ(backend.streamer().deferredSnapshotSubChunkCount(), 1u);
+
+    backend.clearPendingDispatches();
+    EXPECT_EQ(backend.streamer().pendingNormalCount(), 0u);
+
+    // Apply entity moves for both the recorded player and a spawned mob.
+    std::array<EntityMoveSample, 2> const moves{
+        {
+         EntityMoveSample{
+                .actorUniqueId = kRecordedPlayerUniqueId,
+                .x             = 15.0f,
+                .y             = 71.0f,
+                .z             = -6.0f,
+                .pitch         = 0.0f,
+                .yaw           = 90.0f,
+                .headYaw       = 90.0f,
+                .onGround      = true,
+            }, EntityMoveSample{
+                .actorUniqueId = 9001,
+                .x             = 20.0f,
+                .y             = 70.0f,
+                .z             = -4.0f,
+                .pitch         = 0.0f,
+                .yaw           = 180.0f,
+                .headYaw       = 180.0f,
+                .onGround      = true,
+            }, }
+    };
+    backend.applyEntityMoves(moves);
+    EXPECT_GT(backend.streamer().pendingNormalCount(), 0u);
+
+    backend.clearPendingDispatches();
+
+    // Bulk seek mode drops transient sound packets; normal mode allows them.
+    constexpr uint16_t kPlaySoundPacketId = 86;
+    backend.setBulkSeekMode(true);
+    backend.applyGamePacket(kPlaySoundPacketId, "sound_drop");
+    backend.applyGamePacket(PacketIds::LevelSoundEvent, "level_sound_drop");
+    EXPECT_EQ(backend.streamer().pendingNormalCount(), 0u);
+
+    backend.setBulkSeekMode(false);
+    backend.applyGamePacket(kPlaySoundPacketId, "sound_keep");
+    EXPECT_EQ(backend.streamer().pendingNormalCount(), 1u);
+
+    backend.leaveReplayWorld();
+    EXPECT_FALSE(backend.streamer().hasActiveStream());
+    EXPECT_EQ(backend.streamer().pendingNormalCount(), 0u);
 }
 
 } // namespace

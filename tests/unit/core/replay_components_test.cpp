@@ -189,17 +189,22 @@ TEST(ReplayConfigPacketFilterTest, DeduplicatesConfigPacketsSuppressesSnapshotTr
     constexpr uint16_t       kConfigId2   = protocol::PacketIds::CreativeContent;
     constexpr uint16_t       kNonConfigId = 0xFFFFu;
 
-    // Act & Assert initial config apply and deduplication
+    // Act & Assert initial config apply, failed apply retry, and deduplication
     EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v1"), ConfigPacketDecision::Apply);
+    EXPECT_EQ(filter.appliedCount(), 0u);
+    EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v1"), ConfigPacketDecision::Apply);
+    filter.recordApplied(kConfigId1, "biome-payload-v1");
     EXPECT_EQ(filter.appliedCount(), 1u);
 
     EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v1"), ConfigPacketDecision::SkipDuplicate);
     EXPECT_EQ(filter.appliedCount(), 1u);
 
     EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v2"), ConfigPacketDecision::Apply);
+    filter.recordApplied(kConfigId1, "biome-payload-v2");
     EXPECT_EQ(filter.appliedCount(), 1u);
 
     EXPECT_EQ(filter.evaluate(kConfigId2, "creative-payload"), ConfigPacketDecision::Apply);
+    filter.recordApplied(kConfigId2, "creative-payload");
     EXPECT_EQ(filter.appliedCount(), 2u);
 
     // Per-packet invalidation clears only the targeted packet ID
@@ -207,6 +212,7 @@ TEST(ReplayConfigPacketFilterTest, DeduplicatesConfigPacketsSuppressesSnapshotTr
     EXPECT_EQ(filter.appliedCount(), 1u);
     EXPECT_EQ(filter.evaluate(kConfigId2, "creative-payload"), ConfigPacketDecision::SkipDuplicate);
     EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v2"), ConfigPacketDecision::Apply);
+    filter.recordApplied(kConfigId1, "biome-payload-v2");
     EXPECT_EQ(filter.appliedCount(), 2u);
 
     // Snapshot suppression
@@ -218,7 +224,10 @@ TEST(ReplayConfigPacketFilterTest, DeduplicatesConfigPacketsSuppressesSnapshotTr
     filter.setSkipCurrentSnapshotConfig(false);
     EXPECT_FALSE(filter.skipCurrentSnapshotConfig());
     EXPECT_EQ(filter.evaluate(kNonConfigId, "unknown"), ConfigPacketDecision::SkipNonConfig);
+    EXPECT_TRUE(filter.unknownPacketIds().empty());
+    EXPECT_TRUE(filter.markUnknownSeen(kNonConfigId));
     EXPECT_EQ(filter.evaluate(kNonConfigId, "unknown-again"), ConfigPacketDecision::SkipNonConfig);
+    EXPECT_FALSE(filter.markUnknownSeen(kNonConfigId));
     ASSERT_EQ(filter.unknownPacketIds().size(), 1u);
     EXPECT_EQ(filter.unknownPacketIds()[0], kNonConfigId);
 
@@ -228,6 +237,7 @@ TEST(ReplayConfigPacketFilterTest, DeduplicatesConfigPacketsSuppressesSnapshotTr
     EXPECT_TRUE(filter.unknownPacketIds().empty());
     EXPECT_FALSE(filter.skipCurrentSnapshotConfig());
     EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v2"), ConfigPacketDecision::Apply);
+    filter.recordApplied(kConfigId1, "biome-payload-v2");
     EXPECT_EQ(filter.appliedCount(), 1u);
 
     // Seed applied hash directly and track unknown packet IDs

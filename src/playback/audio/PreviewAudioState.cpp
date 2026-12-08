@@ -43,6 +43,11 @@ bool shouldDropNewSounds() {
 
 void setShouldDropNewSounds(bool drop) { gDropNewSounds.store(drop, std::memory_order_relaxed); }
 
+void resetPlaybackState() {
+    gClipMuted.store(false, std::memory_order_relaxed);
+    gDropNewSounds.store(false, std::memory_order_relaxed);
+}
+
 void resetState() {
     gMuted.store(false, std::memory_order_relaxed);
     gClipMuted.store(false, std::memory_order_relaxed);

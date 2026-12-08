@@ -1,4 +1,5 @@
 #include "ReplayHudVisibility.h"
+#include "playback/exporting/ExportActivity.h"
 
 #include <atomic>
 #include <cstdint>
@@ -29,7 +30,9 @@ bool isHudElementShown(HudElement element) { return (gShownMask.load(std::memory
 
 void setHudHiddenForExport(bool hidden) { gHiddenForExport.store(hidden, std::memory_order_release); }
 
-bool isWholeHudHiddenNow() { return gHiddenForExport.load(std::memory_order_acquire); }
+bool isWholeHudHiddenNow() {
+    return gHiddenForExport.load(std::memory_order_acquire) && exporting::isExportActivityActive();
+}
 
 void setReplayHudContextProbe(ReplayHudContextProbe probe) noexcept {
     gHudContextProbe.store(probe, std::memory_order_release);

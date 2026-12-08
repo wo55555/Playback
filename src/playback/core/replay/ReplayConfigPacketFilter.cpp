@@ -25,9 +25,6 @@ ConfigPacketDecision ReplayConfigPacketFilter::evaluate(uint16_t packetId, std::
     // A newer recorder may classify as configuration a packet this build still treats as timeline; skip it.
     auto const semantics = packet::describePacketLifecycle(packetId);
     if (!semantics.isConfiguration()) {
-        if (mUnknownPacketIdSet.insert(packetId).second) {
-            mUnknownPacketIds.push_back(packetId);
-        }
         return ConfigPacketDecision::SkipNonConfig;
     }
 
@@ -38,7 +35,6 @@ ConfigPacketDecision ReplayConfigPacketFilter::evaluate(uint16_t packetId, std::
         return ConfigPacketDecision::SkipDuplicate;
     }
 
-    mAppliedHashes.insert_or_assign(packetId, payloadHash);
     return ConfigPacketDecision::Apply;
 }
 

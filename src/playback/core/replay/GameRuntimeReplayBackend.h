@@ -7,8 +7,8 @@
 
 #include <atomic>
 #include <cstdint>
-#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -46,23 +46,27 @@ public:
     void                                  sweepOrphanWorldsIfIdle() override;
 
     // Packet & camera dispatch
+    void beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
+    void endSnapshot(int32_t chunkIndex) override;
     void applyConfigurationPacket(uint16_t packetId, std::string_view payload) override;
     void applyGamePacket(uint16_t packetId, std::string_view payload) override;
     void applyLocalPlayerPayload(std::string_view payload) override;
+    void applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
+    void onTickAdvanced(int32_t currentTick, bool bulkSeek) override;
+    void setBulkSeekMode(bool active) override;
     void clearPendingDispatches() override;
 
     void setObserverPose(keyframe::CameraRenderState const& pose) override;
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
 
 private:
-    void injectPacketAsync(uint16_t packetId, std::string_view payload);
-
-    ports::IGameRuntime&               mRuntime;
-    ReplayWorldLifecycle               mLifecycle;
-    ReplayPacketStreamer               mStreamer;
-    std::shared_ptr<std::atomic<bool>> mAlive;
-    std::atomic<bool>                  mHasWorldPlatformId{false};
-    std::atomic<int32_t>               mWorldPlatformId{2};
+    ports::IGameRuntime& mRuntime;
+    ReplayWorldLifecycle mLifecycle;
+    ReplayPacketStreamer mStreamer;
+    std::atomic<bool>    mHasWorldPlatformId{false};
+    std::atomic<int32_t> mWorldPlatformId{2};
+    bool                 mBulkSeekMode{false};
+    int32_t              mCurrentTick{0};
 };
 
 } // namespace playback::core::replay

@@ -161,8 +161,28 @@ bool ReplayPacketStreamer::openArchive(std::filesystem::path const& filePath, st
 }
 
 void ReplayPacketStreamer::close() noexcept {
-    mStreamActive->store(false, std::memory_order_release);
+    mExternalStreamActive = false;
     mArchiveReader.close();
+    resetStreamState(false);
+}
+
+bool ReplayPacketStreamer::isOpen() const noexcept { return mArchiveReader.isOpen(); }
+
+void ReplayPacketStreamer::beginExternalStream() noexcept {
+    mExternalStreamActive = true;
+    resetStreamState(true);
+}
+
+void ReplayPacketStreamer::endExternalStream() noexcept {
+    mExternalStreamActive = false;
+    resetStreamState(mArchiveReader.isOpen());
+}
+
+void ReplayPacketStreamer::resetStreamState(bool streamActive) noexcept {
+    mInExternalSnapshot        = false;
+    mFirstExternalSnapshotDone = false;
+    mExternalSnapshotBuffer.clear();
+    mStreamActive->store(streamActive, std::memory_order_release);
     clearPendingQueues();
     resetSubChunkWaveState(0);
     mInitialSnapshotQueued = false;
@@ -181,7 +201,118 @@ void ReplayPacketStreamer::close() noexcept {
     mInjectedFailCount.store(0, std::memory_order_release);
 }
 
-bool ReplayPacketStreamer::isOpen() const noexcept { return mArchiveReader.isOpen(); }
+bool ReplayPacketStreamer::hasActiveStream() const noexcept { return isOpen() || mExternalStreamActive; }
+
+void ReplayPacketStreamer::beginExternalSnapshot(
+    uint64_t                               currentSubChunkReqCount,
+    format::PlaybackSnapshotContext const& ctx
+) {
+    mInExternalSnapshot = true;
+    mExternalSnapshotBuffer.clear();
+    clearPendingQueues();
+    resetSubChunkWaveState(currentSubChunkReqCount);
+    mSnapshotOrSeekPrimed = true;
+    mPhase1DoneLogged     = false;
+    if (!mFirstExternalSnapshotDone) {
+        mInitialSnapshotQueued = false;
+        mInjectedOkCount.store(0, std::memory_order_release);
+        mInjectedFailCount.store(0, std::memory_order_release);
+    }
+    applySnapshotContext(ctx);
+    mEntityPoses.clear();
+    {
+        std::lock_guard rosterLock(mRosterMutex);
+        mEntityRoster.clear();
+    }
+    mPlayerUuidChoices.clear();
+}
+
+void ReplayPacketStreamer::pushExternalPacket(
+    uint16_t         packetId,
+    std::string_view payload,
+    bool             isConfiguration,
+    bool             isLocalPlayer,
+    bool             bulkSeek
+) {
+    if (mInExternalSnapshot) {
+        mExternalSnapshotBuffer.push_back(
+            format::ReplayPacketEvent{
+                .packetId        = packetId,
+                .payload         = std::string(payload),
+                .isSnapshot      = true,
+                .isLocalPlayer   = isLocalPlayer,
+                .isConfiguration = isConfiguration,
+            }
+        );
+        return;
+    }
+
+    if (bulkSeek) {
+        constexpr uint16_t kPlaySound           = 86;
+        constexpr uint16_t kStopSound           = 87;
+        constexpr uint16_t kSpawnParticleEffect = 118;
+        constexpr uint16_t kCameraShake         = 159;
+        switch (packetId) {
+        case protocol::PacketIds::LevelSoundEvent:
+        case kPlaySound:
+        case kStopSound:
+        case kSpawnParticleEffect:
+        case kCameraShake:
+            return;
+        default:
+            break;
+        }
+    }
+
+    std::vector<format::ReplayPacketEvent> singleEvent;
+    singleEvent.push_back(
+        format::ReplayPacketEvent{
+            .packetId        = packetId,
+            .payload         = std::string(payload),
+            .isSnapshot      = false,
+            .isLocalPlayer   = isLocalPlayer,
+            .isConfiguration = isConfiguration,
+        }
+    );
+    enqueueFilteredPackets(singleEvent, /*isInitialSnapshot=*/false, /*deferSubChunks=*/false);
+}
+
+void ReplayPacketStreamer::endExternalSnapshot() {
+    if (!mInExternalSnapshot) {
+        return;
+    }
+    bool const isFirst = !mFirstExternalSnapshotDone;
+    enqueueFilteredPackets(mExternalSnapshotBuffer, isFirst, /*deferSubChunks=*/true);
+    if (isFirst) {
+        mInitialSnapshotQueued = true;
+    }
+    mFirstExternalSnapshotDone = true;
+    mInExternalSnapshot        = false;
+    mExternalSnapshotBuffer.clear();
+    ports::logInfo(
+        "ReplayPacketStreamer: queued external snapshot packets count={} deferred_subchunks={} indexed_subchunks={}",
+        mPendingInjectQueue.size(),
+        mSnapshotSubChunks.size(),
+        mSubChunkIndex.size()
+    );
+}
+
+void ReplayPacketStreamer::pushExternalEntityMoves(
+    std::span<format::EntityMoveSample const> moves,
+    int                                       tick,
+    bool                                      snapTeleport
+) {
+    if (moves.empty()) {
+        return;
+    }
+    {
+        std::lock_guard rosterLock(mRosterMutex);
+        mEntityRoster.observeEntityMoves(moves);
+    }
+    enqueueEntityMoves(moves, tick, /*isInitialSnapshot=*/false, snapTeleport);
+}
+
+void ReplayPacketStreamer::setExternalAppliedTick(int tick) noexcept { mAppliedTick = tick; }
 
 format::PlaybackMeta const& ReplayPacketStreamer::meta() const noexcept { return mArchiveReader.meta(); }
 
@@ -381,7 +512,7 @@ void ReplayPacketStreamer::tickSubChunkWaves(
     uint64_t                     currentSubChunkReqCount,
     std::span<std::string const> pendingSubChunkRequests
 ) {
-    if (!mArchiveReader.isOpen()) {
+    if (!hasActiveStream()) {
         return;
     }
 
@@ -394,7 +525,7 @@ void ReplayPacketStreamer::tickSubChunkWaves(
     }
 
     // Phase 1 completion: all LevelChunk and non-SubChunk snapshot packets drained.
-    if (mSnapshotOrSeekPrimed && !mSnapshotLevelChunksDone && mPendingInjectQueue.empty()
+    if (!mInExternalSnapshot && mSnapshotOrSeekPrimed && !mSnapshotLevelChunksDone && mPendingInjectQueue.empty()
         && mInjectInFlight->load(std::memory_order_acquire) == 0) {
         mSnapshotLevelChunksDone = true;
         if (!mPhase1DoneLogged) {
@@ -551,7 +682,7 @@ ReplayPacketStreamer::popNextInjectBatch(std::size_t maxNormal, std::size_t maxS
 }
 
 void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, bool canInject) {
-    if (!canInject || !mArchiveReader.isOpen()) {
+    if (!canInject || !hasActiveStream()) {
         return;
     }
     if (mInjectInFlight->load(std::memory_order_acquire) >= kMaxInjectInFlight) {
@@ -666,7 +797,7 @@ std::optional<keyframe::CameraRenderState> ReplayPacketStreamer::sampleEntityAnc
 
 std::optional<int64_t> ReplayPacketStreamer::resolveSubjectRawId(std::string_view choice) const {
     if (choice.empty()) {
-        if (mArchiveReader.isOpen()) {
+        if (hasActiveStream()) {
             return protocol::kRecordedPlayerUniqueId;
         }
         return std::nullopt;
@@ -692,7 +823,7 @@ std::vector<ports::WorldEntitySnapshot> ReplayPacketStreamer::snapshotWorldEntit
 
 std::vector<ports::ReplayPlayerInfo> ReplayPacketStreamer::replayPlayers() const {
     std::vector<ports::ReplayPlayerInfo> out;
-    if (!mArchiveReader.isOpen()) {
+    if (!hasActiveStream()) {
         return out;
     }
 
@@ -769,7 +900,7 @@ std::vector<ports::ReplayPlayerInfo> ReplayPacketStreamer::replayPlayers() const
 
 std::vector<ports::ReplayEntityInfo> ReplayPacketStreamer::replayEntities(float camX, float camY, float camZ) const {
     std::vector<ports::ReplayEntityInfo> out;
-    if (!mArchiveReader.isOpen()) {
+    if (!hasActiveStream()) {
         return out;
     }
 
@@ -1105,10 +1236,10 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
 }
 
 void ReplayPacketStreamer::enqueueEntityMoves(
-    std::vector<format::EntityMoveSample> const& moves,
-    int                                          tick,
-    bool                                         isInitialSnapshot,
-    bool                                         snapTeleport
+    std::span<format::EntityMoveSample const> moves,
+    int                                       tick,
+    bool                                      isInitialSnapshot,
+    bool                                      snapTeleport
 ) {
     uint64_t const  tickU64  = static_cast<uint64_t>(std::max(0, tick));
     bool const      teleport = snapTeleport || isInitialSnapshot;

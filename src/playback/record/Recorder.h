@@ -377,6 +377,11 @@ private:
         SubChunkPacket const&   subChunkPacket
     );
 
+    void drainPendingPersistentUpdates(ports::RecordingTickDelta& out);
+
+    void
+    appendLocalPersistentItemUpdates(Packet const& packet, std::vector<core::format::PersistentItemUpdateEntry>& out);
+
 public:
     Recorder();
     ~Recorder() override;

@@ -124,7 +124,7 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
     (void)exporting;
 }
 
-void reset() { resetState(); }
+void reset() { resetPlaybackState(); }
 
 } // namespace playback::audio::preview
 
