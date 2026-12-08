@@ -6,16 +6,14 @@
 #include "playback/platform/windows/render/D3D12FrameTapBackend.h"
 #include "playback/platform/windows/render/D3D12Hooks.h"
 
+#include "playback/app/PlaybackUiHost.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/editor/input/EditorInput.h"
-#include "playback/editor/ui/EditorRootView.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/screen/RecordDialogs.h"
-#include "playback/screen/select_replay/SelectReplayScreen.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/browser/ReplayBrowserViewModel.h"
 #include "playback/state/editor/EditorViewModel.h"
@@ -285,14 +283,10 @@ struct ImGuiRenderer::Impl {
     uint32_t                                exportCaptureDownsample{1};
     std::optional<uint32_t>                 exportCaptureAlphaKey;
     uint32_t                                exportCaptureReopenCapacity{};
-    EditorContext*                                      editorContext{};
-    state::browser::ReplayBrowserViewModel*             browserViewModel{};
-    state::recording::RecordingViewModel*               recordingViewModel{};
-    state::editor::EditorViewModel*                     editorViewModel{};
-    ui::EditorRootView                                  editorRootView;
-    playback::screen::select_replay::SelectReplayScreen replayBrowserScreen;
+    EditorContext*               editorContext{};
+    playback::app::PlaybackUiHost uiHost;
     // Set by renderInternal (render thread) so the D3D11/D3D12 draw paths below see it.
-    bool                                                recordDialogActive{};
+    bool                         recordDialogActive{};
     IDXGISwapChain*                      swapChain{};
     ComPtr<IDXGISwapChain3>              swapChain3;
     ComPtr<ID3D12Device>                 device;
@@ -478,6 +472,41 @@ struct ImGuiRenderer::Impl {
             d3d12ThumbnailTextures.erase(oldest);
         }
         return true;
+    }
+
+    void drawOverlayUiFrame(
+        EditorState const& state,
+        float              dtSeconds,
+        bool               allowEditor,
+        ImTextureID        gameTexture
+    ) {
+        playback::ui::FrameScope uiFrame(ui::currentDisplayMetrics(), ui::currentUiMetrics());
+        beginThumbnailFrame();
+        if (!state.browser.visible && allowEditor) {
+            uiHost.setGameTexture(gameTexture);
+        }
+        auto const active = uiHost.drawFrame(
+            state,
+            dtSeconds,
+            /*allowBrowser=*/true,
+            allowEditor,
+            /*drawRecordingDialogs=*/true
+        );
+        if (active == playback::app::ActiveUiSurface::Editor) {
+            bool const exportActive = exporting::isExportActive(state.exportStatus.state);
+            if (exportActive) {
+                setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
+                setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
+            } else {
+                auto const viewport = uiHost.viewportVideoRect();
+                setReplayGameViewport(viewport.min.x, viewport.min.y, viewport.max.x, viewport.max.y);
+                auto const overlay = uiHost.viewportOverlayRect();
+                setReplayGameViewportExclusion(overlay.min.x, overlay.min.y, overlay.max.x, overlay.max.y);
+            }
+            setReplayThirdPersonOrbitMode(exportActive ? false : uiHost.thirdPersonOrbitModeActive());
+        } else {
+            setReplayThirdPersonOrbitMode(false);
+        }
     }
 
     void beginThumbnailFrame() {
@@ -845,40 +874,12 @@ struct ImGuiRenderer::Impl {
         beginReplayMouseFrame(io.DisplaySize.x, io.DisplaySize.y, blockGameInput);
         ImGui::NewFrame();
         {
-            playback::ui::FrameScope uiFrame(ui::currentDisplayMetrics(), ui::currentUiMetrics());
-            beginThumbnailFrame();
-            if (state.browser.visible) {
-                setReplayThirdPersonOrbitMode(false);
-                if (browserViewModel) {
-                    browserViewModel->syncDomainState(state.browser);
-                    replayBrowserScreen.draw(*browserViewModel);
-                }
-            } else if ((state.editorVisible || exportFrame) && editorViewModel) {
-                editorViewModel->syncDomainState(state, io.DeltaTime);
-                editorRootView.setGameTexture(
-                    static_cast<ImTextureID>(reinterpret_cast<intptr_t>(d3d11GameSrv.Get()))
-                );
-                editorRootView.draw(*editorViewModel);
-                bool const exportActive = exporting::isExportActive(state.exportStatus.state);
-                if (exportActive) {
-                    setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
-                    setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
-                } else {
-                    auto const& ui       = editorViewModel->uiState();
-                    auto        viewport = editorRootView.viewportVideoRect(ui);
-                    setReplayGameViewport(viewport.min.x, viewport.min.y, viewport.max.x, viewport.max.y);
-                    auto overlay = editorRootView.viewportOverlayRect();
-                    setReplayGameViewportExclusion(overlay.min.x, overlay.min.y, overlay.max.x, overlay.max.y);
-                }
-                setReplayThirdPersonOrbitMode(
-                    exportActive ? false : editorViewModel->uiState().thirdPersonOrbitModeActive
-                );
-            } else {
-                setReplayThirdPersonOrbitMode(false);
-            }
-            if (recordingViewModel) {
-                playback::screen::drawRecordingDialogs(*recordingViewModel);
-            }
+            drawOverlayUiFrame(
+                state,
+                io.DeltaTime,
+                state.editorVisible || exportFrame,
+                static_cast<ImTextureID>(reinterpret_cast<intptr_t>(d3d11GameSrv.Get()))
+            );
         }
         endReplayMouseFrame(getSwapChainWindow(sc));
         ImGui::Render();
@@ -1370,14 +1371,7 @@ void ImGuiRenderer::setViewModels(
     state::editor::EditorViewModel*         editorVm
 ) {
     std::scoped_lock lock(mImpl->mutex);
-    mImpl->browserViewModel   = browserVm;
-    mImpl->recordingViewModel = recordingVm;
-    mImpl->editorViewModel    = editorVm;
-    if (editorVm) {
-        mImpl->editorRootView.initializeInput();
-    } else {
-        mImpl->editorRootView.resetVisualState();
-    }
+    mImpl->uiHost.bind({browserVm, recordingVm, editorVm});
 }
 
 void ImGuiRenderer::requestReplayThumbnailCapture() {
@@ -1584,7 +1578,7 @@ bool ImGuiRenderer::renderInternal(
     bool const browserOpen   = allowUi && state.browser.visible;
     bool const exportOverlay = allowUi && exporting::isExportActive(state.exportStatus.state);
     bool const editorOpen    = allowUi && state.editorVisible;
-    bool const recordDialog  = allowUi && p.recordingViewModel && p.recordingViewModel->isDialogVisible();
+    bool const recordDialog  = allowUi && p.uiHost.isRecordingDialogVisible();
     bool const uiActive      = browserOpen || editorOpen || recordDialog || (forceExportOverlay && exportOverlay);
     // A pass without UI only captures, between two Presents, so it leaves what the UI owns as the last Present set it.
     if (allowUi) {
@@ -1742,43 +1736,15 @@ bool ImGuiRenderer::renderInternal(
         beginReplayMouseFrame(io.DisplaySize.x, io.DisplaySize.y, blockGameInput);
         ImGui::NewFrame();
         {
-            playback::ui::FrameScope uiFrame(ui::currentDisplayMetrics(), ui::currentUiMetrics());
-            p.beginThumbnailFrame();
-            if (state.browser.visible) {
-                setReplayThirdPersonOrbitMode(false);
-                if (p.browserViewModel) {
-                    p.browserViewModel->syncDomainState(state.browser);
-                    p.replayBrowserScreen.draw(*p.browserViewModel);
-                }
-            } else if ((state.editorVisible || exportOverlay) && p.editorViewModel) {
-                // During export only captured frames refresh the copy, so show the latest one instead of this slot.
-                auto const textureIndex =
-                    exportOverlay || seekFrozen ? p.lastGameTextureIndex : std::optional<UINT>{fi};
-                p.editorViewModel->syncDomainState(state, io.DeltaTime);
-                p.editorRootView.setGameTexture(
-                    textureIndex ? static_cast<ImTextureID>(p.frames[*textureIndex].gameSrvGpu.ptr) : ImTextureID{}
-                );
-                p.editorRootView.draw(*p.editorViewModel);
-                bool const exportActive = exporting::isExportActive(state.exportStatus.state);
-                if (exportActive) {
-                    setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
-                    setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
-                } else {
-                    auto const& ui       = p.editorViewModel->uiState();
-                    auto        viewport = p.editorRootView.viewportVideoRect(ui);
-                    setReplayGameViewport(viewport.min.x, viewport.min.y, viewport.max.x, viewport.max.y);
-                    auto overlay = p.editorRootView.viewportOverlayRect();
-                    setReplayGameViewportExclusion(overlay.min.x, overlay.min.y, overlay.max.x, overlay.max.y);
-                }
-                setReplayThirdPersonOrbitMode(
-                    exportActive ? false : p.editorViewModel->uiState().thirdPersonOrbitModeActive
-                );
-            } else {
-                setReplayThirdPersonOrbitMode(false);
-            }
-            if (p.recordingViewModel) {
-                playback::screen::drawRecordingDialogs(*p.recordingViewModel);
-            }
+            // During export only captured frames refresh the copy, so show the latest one instead of this slot.
+            auto const textureIndex =
+                exportOverlay || seekFrozen ? p.lastGameTextureIndex : std::optional<UINT>{fi};
+            p.drawOverlayUiFrame(
+                state,
+                io.DeltaTime,
+                state.editorVisible || exportOverlay,
+                textureIndex ? static_cast<ImTextureID>(p.frames[*textureIndex].gameSrvGpu.ptr) : ImTextureID{}
+            );
         }
         endReplayMouseFrame(getSwapChainWindow(swapChain));
         ImGui::Render();
@@ -2004,7 +1970,7 @@ void ImGuiRenderer::onDeviceLost(IDXGISwapChain* sc, long result) {
 
 bool ImGuiRenderer::shutdown() {
     std::scoped_lock lk(mImpl->mutex);
-    mImpl->editorRootView.resetVisualState();
+    mImpl->uiHost.reset();
     if (!mImpl->shutdown()) return false;
     mImpl->thumbnailLoader.stop();
     mImpl->initFailed      = false;

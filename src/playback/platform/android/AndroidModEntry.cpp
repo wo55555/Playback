@@ -1,5 +1,6 @@
 #if defined(PLAYBACK_ANDROID_PRELOADER)
 
+#include "playback/app/PlaybackUiHost.h"
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/configuration/Config.h"
@@ -28,8 +29,6 @@
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/screen/RecordControlsHooks.h"
-#include "playback/screen/RecordDialogs.h"
-#include "playback/screen/select_replay/SelectReplayScreen.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
@@ -834,7 +833,7 @@ public:
             }
         });
         mEditorViewModel.initialize();
-        mEditorRootView.initializeInput();
+        mUiHost.bind({&mBrowserViewModel, &mRecordingViewModel, &mEditorViewModel});
 
         uiCallbacks.onRecordFinish = [this]() {
             if (mRecordingEngine && mRecordingEngine->isRecording()) {
@@ -956,7 +955,8 @@ public:
         mBrowserViewModel.setDomainSubmitter({});
         mEditorViewModel.resetSession();
         mEditorViewModel.setDomainSubmitter({});
-        mEditorRootView.resetVisualState();
+        mUiHost.bind({});
+        mUiHost.reset();
         mRecordingSession.reset();
         if (mReplaySession) {
             mReplaySession->requestStop();
@@ -1053,11 +1053,10 @@ private:
         mRecordingViewModel.tick();
         bool const browserOpen  = !transitioning && state.browser.visible;
         bool const editorOpen   = !transitioning && state.editorVisible;
-        bool const recordDialog = !transitioning && mRecordingViewModel.isDialogVisible();
+        bool const recordDialog = !transitioning && mUiHost.isRecordingDialogVisible();
 
-        mEditorViewModel.syncDomainState(state, ImGui::GetIO().DeltaTime);
         bool const nativeEditControl = editorOpen && !exportingNow && !browserOpen && !recordDialog;
-        bool const suppressPreview   = nativeEditControl && !mEditorViewModel.uiState().autoPreviewEnabled;
+        bool const suppressPreview   = nativeEditControl && !mUiHost.autoPreviewEnabled();
         mReplaySession->setFullscreenNativeControl(nativeEditControl, suppressPreview);
 
         bool const hideNativeHud = exportingNow;
@@ -1065,12 +1064,15 @@ private:
 
         if (transitioning) {
             drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, mReplaySession->replayWorldStatusBanner());
-        } else if (browserOpen) {
-            mBrowserViewModel.syncDomainState(state.browser);
-            mReplayBrowserScreen.draw(mBrowserViewModel);
-        } else if (editorOpen) {
-            mEditorRootView.draw(mEditorViewModel);
-        } else {
+        }
+        auto const active = mUiHost.drawFrame(
+            state,
+            ImGui::GetIO().DeltaTime,
+            /*allowBrowser=*/browserOpen,
+            /*allowEditor=*/editorOpen,
+            /*drawRecordingDialogs=*/true
+        );
+        if (!transitioning && active == app::ActiveUiSurface::None) {
             bool const nativeUiActive = mNativeUiPackPresent.load(std::memory_order_acquire)
                                      && AndroidGameRuntime::instance().isNativeUiHooked();
             if (!nativeUiActive && !recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)) {
@@ -1089,8 +1091,6 @@ private:
                 );
             }
         }
-
-        screen::drawRecordingDialogs(mRecordingViewModel);
 
         std::vector<core::ui::RectF> hitRects;
         if (ImGuiContext const* g = GImGui) {
@@ -1117,8 +1117,8 @@ private:
                 hitRects.push_back(core::ui::RectF{win->Pos.x, win->Pos.y, win->Size.x, win->Size.y});
             }
         }
-        if (editorOpen) {
-            if (auto const ovRect = mEditorRootView.viewportOverlayRect();
+        if (active == app::ActiveUiSurface::Editor) {
+            if (auto const ovRect = mUiHost.viewportOverlayRect();
                 ovRect.GetWidth() > 0.0f && ovRect.GetHeight() > 0.0f) {
                 hitRects.push_back(
                     core::ui::RectF{ovRect.min.x, ovRect.min.y, ovRect.GetWidth(), ovRect.GetHeight()}
@@ -1147,10 +1147,9 @@ private:
     std::unique_ptr<AndroidRecordingSessionAdapter>    mRecordingSession;
     state::recording::RecordingViewModel               mRecordingViewModel;
     state::browser::ReplayBrowserViewModel             mBrowserViewModel;
-    screen::select_replay::SelectReplayScreen          mReplayBrowserScreen;
     state::FilePreferencesStore                        mPreferencesStore;
     state::editor::EditorViewModel                     mEditorViewModel;
-    editor::ui::EditorRootView                         mEditorRootView;
+    app::PlaybackUiHost                                mUiHost;
     std::atomic<std::size_t>                           mRenderThreadIdHash{0};
     std::atomic<bool>                                  mEnabled{false};
     std::shared_ptr<std::atomic<bool>>                 mAlive;

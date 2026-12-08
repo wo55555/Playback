@@ -630,8 +630,10 @@ target("ui-preview")
     add_includedirs("include", "src")
     add_syslinks("d3d11", "dxgi", "user32", "gdi32")
     add_files(
+        "src/playback/app/PlaybackUiHost.cpp",
         "src/playback/ui/gallery/ComponentGallery.cpp",
         "src/playback/editor/ui/**.cpp",
+        "src/playback/screen/RecordDialogs.cpp",
         "src/playback/screen/select_replay/SelectReplayScreen.cpp",
         "src/playback/editor/graphics/ReplayUILayout.cpp",
         "src/playback/state/EditorLayoutStore.cpp",

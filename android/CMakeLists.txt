@@ -422,6 +422,7 @@ set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportPlanCompiler.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/TransparentBackground.cpp"
     "${PLAYBACK_ROOT}/src/playback/editor/graphics/ReplayUILayout.cpp"
+    "${PLAYBACK_ROOT}/src/playback/app/PlaybackUiHost.cpp"
     "${PLAYBACK_ROOT}/src/playback/screen/select_replay/SelectReplayScreen.cpp"
     "${PLAYBACK_ROOT}/src/playback/screen/RecordDialogs.cpp"
     ${PLAYBACK_EDITOR_UI_SOURCES}

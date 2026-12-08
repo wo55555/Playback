@@ -17,6 +17,7 @@
 #include "imgui_internal.h"
 #include <cfloat>
 
+#include "playback/app/PlaybackUiHost.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/core/ui/DisplayMetrics.h"
@@ -30,7 +31,6 @@
 #include "playback/ports/IPreferencesStore.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/screen/select_replay/SelectReplayScreen.h"
 #include "playback/state/EditorAction.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/ReplayBrowserState.h"
@@ -1142,10 +1142,9 @@ struct PreviewApp {
     std::vector<ComPtr<ID3D11ShaderResourceView>>                     ownedTextures;
     ID3D11ShaderResourceView*                                         viewportSrv{nullptr};
     playback::state::browser::ReplayBrowserViewModel                  browserViewModel;
-    playback::screen::select_replay::SelectReplayScreen               replayBrowserScreen;
     PreviewPreferencesStore                                           editorPreferences;
     playback::state::editor::EditorViewModel                          editorViewModel;
-    playback::editor::ui::EditorRootView                              editorRootView;
+    playback::app::PlaybackUiHost                                     uiHost;
 
     bool initTextures(std::filesystem::path const& backdropPath) {
         std::unordered_map<std::string, void*> perPathSrvs;
@@ -1177,7 +1176,7 @@ struct PreviewApp {
         }
 
         ui_preview::setPreviewThumbnailTextures(viewportSrv, std::move(perPathSrvs));
-        editorRootView.setGameTexture(reinterpret_cast<ImTextureID>(viewportSrv));
+        uiHost.setGameTexture(reinterpret_cast<ImTextureID>(viewportSrv));
         return true;
     }
 
@@ -1199,7 +1198,24 @@ struct PreviewApp {
             }
         });
         editorViewModel.initialize();
-        editorRootView.initializeInput();
+        uiHost.bind({&browserViewModel, nullptr, &editorViewModel});
+    }
+
+    void drawPreviewScreen(PreviewScreen screen, float dt) {
+        playback::ui::FrameScope uiFrame(styleTracker.lastDisplayMetrics, styleTracker.lastUiMetrics);
+        if (screen == PreviewScreen::ComponentGallery) {
+            playback::ui::applyTheme(playback::ui::ctx().theme);
+            playback::ui::gallery::drawComponentGallery(galleryState);
+            return;
+        }
+        mock.editorState.browser.visible = (screen == PreviewScreen::ReplayBrowser);
+        uiHost.drawFrame(
+            mock.editorState,
+            dt,
+            /*allowBrowser=*/screen == PreviewScreen::ReplayBrowser,
+            /*allowEditor=*/screen == PreviewScreen::ReplayEditor,
+            /*drawRecordingDialogs=*/false
+        );
     }
 
     void runFrame(
@@ -1217,16 +1233,7 @@ struct PreviewApp {
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
 
-        {
-            playback::ui::FrameScope uiFrame(styleTracker.lastDisplayMetrics, styleTracker.lastUiMetrics);
-            if (screen == PreviewScreen::ReplayBrowser) {
-                browserViewModel.syncDomainState(mock.browserState);
-                replayBrowserScreen.draw(browserViewModel);
-            } else {
-                editorViewModel.syncDomainState(mock.editorState, dt);
-                editorRootView.draw(editorViewModel);
-            }
-        }
+        drawPreviewScreen(screen, dt);
 
         ImGui::Render();
         d3d.renderImGuiDrawData(ImGui::GetDrawData());
@@ -2000,19 +2007,7 @@ int runInteractiveMode(PreviewApp& app, CliOptions const& opts) {
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
 
-        {
-            playback::ui::FrameScope uiFrame(app.styleTracker.lastDisplayMetrics, app.styleTracker.lastUiMetrics);
-            if (state.screen == PreviewScreen::ReplayBrowser) {
-                app.browserViewModel.syncDomainState(app.mock.browserState);
-                app.replayBrowserScreen.draw(app.browserViewModel);
-            } else if (state.screen == PreviewScreen::ReplayEditor) {
-                app.editorViewModel.syncDomainState(app.mock.editorState, dt);
-                app.editorRootView.draw(app.editorViewModel);
-            } else {
-                playback::ui::applyTheme(playback::ui::ctx().theme);
-                playback::ui::gallery::drawComponentGallery(app.galleryState);
-            }
-        }
+        app.drawPreviewScreen(state.screen, dt);
 
         bool const doCapture   = state.captureRequested;
         state.captureRequested = false;
@@ -2133,7 +2128,8 @@ int main(int argc, char** argv) {
 
     app.editorViewModel.resetSession();
     app.editorViewModel.setDomainSubmitter({});
-    app.editorRootView.resetVisualState();
+    app.uiHost.bind({});
+    app.uiHost.reset();
     ImGui::DestroyContext();
     std::filesystem::remove_all(tempRoot, ec);
     return exitCode;

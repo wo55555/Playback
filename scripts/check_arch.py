@@ -54,7 +54,10 @@ FORBIDDEN_EDITOR_D3D_INCLUDES = re.compile(
     re.IGNORECASE,
 )
 FORBIDDEN_D3D_TYPES = re.compile(r'\b(IDXGISwapChain\w*|ID3D12\w*|ID3D11\w*)\b')
-FORBIDDEN_STATE_UI_INCLUDES = re.compile(r'^\s*#\s*include\s*[<"]playback/editor/ui/')
+FORBIDDEN_STATE_UI_INCLUDES = re.compile(
+    r'^\s*#\s*include\s*[<"](playback/editor/ui/|imgui\.h|imgui_internal\.h|mc/|ll/|Windows\.h|d3d11\.h|d3d12\.h|dxgi\.h|jni\.h)',
+    re.IGNORECASE,
+)
 FORBIDDEN_UI_SESSION_INCLUDES = re.compile(r'^\s*#\s*include\s*[<"]playback/(replay|record)/')
 FORBIDDEN_EXPORTING_RENDER_INCLUDES = re.compile(
     r'^\s*#\s*include\s*[<"]playback/(platform/windows/|editor/graphics/ImGuiRenderer\.h)'
@@ -462,7 +465,7 @@ def check_state_ui_isolation() -> list[str]:
             if FORBIDDEN_STATE_UI_INCLUDES.search(line):
                 errors.append(
                     f"[state-ui-isolation] {rel}:{lineno}: state layer must not include "
-                    f"playback/editor/ui/: {line.strip()}"
+                    f"UI/screen/platform/game headers: {line.strip()}"
                 )
     return errors
 
@@ -738,6 +741,67 @@ def check_no_platform_macros_in_shared() -> list[str]:
 FORBIDDEN_LEGACY_UI_TOKENS = re.compile(
     r'\b(UiTokens|buildUiTokens|currentUiTokens|setCurrentUiTokens|activeTokens|setActiveTokens|DesignTokens)\b'
 )
+FORBIDDEN_UI_GET_INSTANCE = re.compile(r'\bgetInstance\s*\(')
+FORBIDDEN_SCREEN_SINGLETON_DEF = re.compile(r'\bstatic\s+[^;]*\bgetInstance\s*\(')
+FORBIDDEN_LEGACY_UI_GOD_CLASSES = re.compile(
+    r'(?<!PreviewScreen::)(?<!")\b(ReplayEditor|PanelContext|EditorCommands|ModeManager|ErrorDialog|EditorToast|CompactLayoutModel|RecordDialogBackend)\b'
+)
+
+
+def check_no_ui_singletons() -> list[str]:
+    errors: list[str] = []
+    ui_dir = ROOT / "src" / "playback" / "editor" / "ui"
+    if ui_dir.exists():
+        for file_path in sorted(ui_dir.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(cleaned.splitlines(), 1):
+                if FORBIDDEN_UI_GET_INSTANCE.search(line):
+                    errors.append(
+                        f"[no-ui-singletons] {rel}:{lineno}: getInstance() is forbidden in "
+                        f"src/playback/editor/ui/: {line.strip()}"
+                    )
+
+    screen_dir = ROOT / "src" / "playback" / "screen"
+    if screen_dir.exists():
+        for file_path in sorted(screen_dir.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(cleaned.splitlines(), 1):
+                if FORBIDDEN_SCREEN_SINGLETON_DEF.search(line):
+                    errors.append(
+                        f"[no-ui-singletons] {rel}:{lineno}: static getInstance() definition is "
+                        f"forbidden in src/playback/screen/: {line.strip()}"
+                    )
+    return errors
+
+
+def check_no_legacy_ui_god_classes() -> list[str]:
+    errors: list[str] = []
+    scan_dirs = ("src/playback", "tools/ui_preview", "tests")
+    for rel_dir in scan_dirs:
+        base = ROOT / rel_dir
+        if not base.exists():
+            continue
+        for file_path in sorted(base.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(cleaned.splitlines(), 1):
+                if "enum class PreviewScreen" in line:
+                    continue
+                match = FORBIDDEN_LEGACY_UI_GOD_CLASSES.search(line)
+                if match:
+                    errors.append(
+                        f"[legacy-ui-god-classes] {rel}:{lineno}: banned legacy UI god class "
+                        f"'{match.group(1)}': {line.strip()}"
+                    )
+    return errors
 
 
 def check_no_legacy_ui_tokens() -> list[str]:
@@ -782,6 +846,8 @@ def main() -> int:
     errors.extend(check_windows_only_files())
     errors.extend(check_no_platform_macros_in_shared())
     errors.extend(check_no_legacy_ui_tokens())
+    errors.extend(check_no_ui_singletons())
+    errors.extend(check_no_legacy_ui_god_classes())
     errors.extend(check_android_cmake_sync())
     errors.extend(check_matrix_and_tooth())
     errors.extend(check_static_symbols())
