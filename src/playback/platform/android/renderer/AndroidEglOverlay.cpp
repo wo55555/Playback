@@ -1317,30 +1317,8 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     float const w             = static_cast<float>(width);
     float const h             = static_cast<float>(height);
     float const nativeDensity = resolveDisplayDensity(width, height);
-    float const rawDpiScale =
-        (nativeDensity > 0.0f) ? nativeDensity : std::clamp(std::min(w / 800.0f, h / 380.0f), 1.0f, 3.5f);
-    float const dpiScale = std::clamp(rawDpiScale, 1.0f, 4.5f);
-
-    float tierFactor = 1.0f;
-    switch (editor::ui::currentUiScaleTier()) {
-    case core::ui::UiScaleTier::Small:
-        tierFactor = 0.85f;
-        break;
-    case core::ui::UiScaleTier::Medium:
-        tierFactor = 1.0f;
-        break;
-    case core::ui::UiScaleTier::Large:
-        tierFactor = 1.15f;
-        break;
-    case core::ui::UiScaleTier::Huge:
-        tierFactor = 1.30f;
-        break;
-    case core::ui::UiScaleTier::Auto:
-    default:
-        tierFactor = 1.0f;
-        break;
-    }
-    float const uiScale = std::clamp(dpiScale * tierFactor, 0.85f, 5.5f);
+    float const dpiScale      = editor::ui::resolveDisplayDpiScale(nativeDensity, w, h);
+    float const uiScale       = editor::ui::calculateDensityUiScale(editor::ui::currentUiScaleTier(), dpiScale);
 
     auto& io                   = ImGui::GetIO();
     io.DisplaySize             = ImVec2(w, h);

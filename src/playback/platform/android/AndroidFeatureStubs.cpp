@@ -7,7 +7,7 @@
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayMouseHook.h"
 #include "playback/editor/input/EditorInput.h"
-#include "playback/editor/input/KeyMap.h"
+#include "playback/editor/input/EditorInputState.h"
 #endif
 #include "playback/exporting/EcoModeJournal.h"
 #include "playback/exporting/EncoderDetection.h"
@@ -111,17 +111,9 @@ namespace playback::editor::input {
 
 void syncFrame() {}
 
-void setUiVisible(bool visible) { (void)visible; }
+void setUiVisible(bool visible) { detail::storeUiVisible(visible); }
 
-bool isUiVisible() { return false; }
-
-void setGameInputCaptured(bool captured) { (void)captured; }
-
-bool isGameInputCaptured() { return false; }
-
-void setUiKeyboardCaptured(bool captured) { (void)captured; }
-
-bool isUiKeyboardCaptured() { return false; }
+void setGameInputCaptured(bool captured) { (void)detail::exchangeGameInputCaptured(captured); }
 
 bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
     (void)keyCode;
@@ -132,29 +124,7 @@ bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
 
 void releaseKeysForFocusLoss() {}
 
-void resetInputState() {}
-
-bool shouldMCBEConsumeMouse() { return false; }
-
-// --- KeyMap.h ---
-
-void KeyMap::initialize() {}
-
-bool KeyMap::pressed(EditorKeybind binding, bool repeat) {
-    (void)binding;
-    (void)repeat;
-    return false;
-}
-
-std::string KeyMap::displayString(std::string const& actionName) {
-    (void)actionName;
-    return {};
-}
-
-std::string KeyMap::displayString(EditorKeybind binding) {
-    (void)binding;
-    return {};
-}
+void resetInputState() { detail::resetVisibilityAtomics(); }
 
 } // namespace playback::editor::input
 

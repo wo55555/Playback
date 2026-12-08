@@ -17,6 +17,8 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/util/PathUtf8.h"
+#include "playback/editor/input/EditorInputState.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/profiles/ProfileBase.h"
 #include "playback/profiles/TargetProfile.h"
@@ -798,6 +800,51 @@ TEST(TouchAndInputCoreTest, VerifiesActiveAndAndroidTargetProfileMetadata) {
     EXPECT_TRUE(verifyAndroidProfile(kAndroid2640Profile, kExpect2640));
     EXPECT_TRUE(verifyAndroidProfile(kAndroid2650Profile, kExpect2650));
     EXPECT_TRUE(verifyAndroidProfile(kAndroid2660Profile, kExpect2660));
+}
+
+TEST(EditorInputStateTest, TracksVisibilityCaptureAndExportMouseBlocking) {
+    struct StateGuard {
+        ~StateGuard() {
+            playback::exporting::setExportActivityActive(false);
+            playback::editor::input::detail::resetVisibilityAtomics();
+        }
+    } guard;
+
+    playback::exporting::setExportActivityActive(false);
+    playback::editor::input::detail::resetVisibilityAtomics();
+
+    EXPECT_FALSE(playback::editor::input::isUiVisible());
+    EXPECT_FALSE(playback::editor::input::isGameInputCaptured());
+    EXPECT_FALSE(playback::editor::input::isUiKeyboardCaptured());
+    EXPECT_TRUE(playback::editor::input::shouldMCBEConsumeMouse());
+
+    playback::editor::input::detail::storeUiVisible(true);
+    playback::editor::input::setUiKeyboardCaptured(true);
+    EXPECT_TRUE(playback::editor::input::isUiVisible());
+    EXPECT_TRUE(playback::editor::input::isUiKeyboardCaptured());
+    EXPECT_FALSE(playback::editor::input::shouldMCBEConsumeMouse());
+
+    EXPECT_TRUE(playback::editor::input::detail::exchangeGameInputCaptured(true));
+    EXPECT_FALSE(playback::editor::input::detail::exchangeGameInputCaptured(true));
+    EXPECT_TRUE(playback::editor::input::isGameInputCaptured());
+    EXPECT_TRUE(playback::editor::input::shouldMCBEConsumeMouse());
+
+    playback::exporting::setExportActivityActive(true);
+    EXPECT_FALSE(playback::editor::input::shouldMCBEConsumeMouse());
+    playback::exporting::setExportActivityActive(false);
+    EXPECT_TRUE(playback::editor::input::shouldMCBEConsumeMouse());
+
+    EXPECT_TRUE(playback::editor::input::detail::exchangeGameInputCaptured(false));
+    EXPECT_FALSE(playback::editor::input::isGameInputCaptured());
+    EXPECT_FALSE(playback::editor::input::shouldMCBEConsumeMouse());
+
+    playback::editor::input::detail::storeUiVisible(false);
+    EXPECT_FALSE(playback::editor::input::isUiVisible());
+    EXPECT_FALSE(playback::editor::input::isUiKeyboardCaptured());
+    EXPECT_TRUE(playback::editor::input::shouldMCBEConsumeMouse());
+
+    playback::exporting::setExportActivityActive(true);
+    EXPECT_FALSE(playback::editor::input::shouldMCBEConsumeMouse());
 }
 
 } // namespace

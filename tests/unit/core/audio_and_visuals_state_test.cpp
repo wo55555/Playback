@@ -347,4 +347,30 @@ TEST(RecordIndicatorAndUiLayoutTest, RestoresLastVisibleIndicatorPositionAndTrac
     EXPECT_FLOAT_EQ(eui::currentGestureOutput().pinchScaleDelta, 1.15f);
 }
 
+TEST(ReplayUILayoutTest, ComputesDensityDpiAndUiScaleAcrossTiers) {
+    namespace ui  = playback::core::ui;
+    namespace eui = playback::editor::ui;
+
+    // Native density takes precedence and clamps to [1.0, 4.5].
+    EXPECT_FLOAT_EQ(eui::resolveDisplayDpiScale(2.5f, 1920.0f, 1080.0f), 2.5f);
+    EXPECT_FLOAT_EQ(eui::resolveDisplayDpiScale(0.5f, 1920.0f, 1080.0f), 1.0f);
+    EXPECT_FLOAT_EQ(eui::resolveDisplayDpiScale(6.0f, 1920.0f, 1080.0f), 4.5f);
+
+    // Fallback when native density <= 0 uses min(w/800, h/380) clamped to [1.0, 3.5].
+    EXPECT_FLOAT_EQ(eui::resolveDisplayDpiScale(0.0f, 400.0f, 200.0f), 1.0f);
+    EXPECT_FLOAT_EQ(eui::resolveDisplayDpiScale(0.0f, 1600.0f, 760.0f), 2.0f);
+    EXPECT_FLOAT_EQ(eui::resolveDisplayDpiScale(-1.0f, 4000.0f, 2000.0f), 3.5f);
+
+    // All 5 UiScaleTier values at dpiScale = 2.0f.
+    EXPECT_FLOAT_EQ(eui::calculateDensityUiScale(ui::UiScaleTier::Auto, 2.0f), 2.0f);
+    EXPECT_FLOAT_EQ(eui::calculateDensityUiScale(ui::UiScaleTier::Small, 2.0f), 1.70f);
+    EXPECT_FLOAT_EQ(eui::calculateDensityUiScale(ui::UiScaleTier::Medium, 2.0f), 2.0f);
+    EXPECT_FLOAT_EQ(eui::calculateDensityUiScale(ui::UiScaleTier::Large, 2.0f), 2.30f);
+    EXPECT_FLOAT_EQ(eui::calculateDensityUiScale(ui::UiScaleTier::Huge, 2.0f), 2.60f);
+
+    // Min/max clamp boundaries: 0.85f lower bound and 5.5f upper bound.
+    EXPECT_FLOAT_EQ(eui::calculateDensityUiScale(ui::UiScaleTier::Small, 0.25f), 0.85f);
+    EXPECT_FLOAT_EQ(eui::calculateDensityUiScale(ui::UiScaleTier::Huge, 4.5f), 5.5f);
+}
+
 } // namespace

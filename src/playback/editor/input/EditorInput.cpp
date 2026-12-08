@@ -1,11 +1,10 @@
 ﻿#include "EditorInput.h"
-#include "playback/exporting/ExportActivity.h"
+#include "playback/editor/input/EditorInputState.h"
 
 #include "imgui.h"
 #include "mc/deps/input/Keyboard.h"
 
 #include <Windows.h>
-#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -25,9 +24,6 @@ constexpr std::size_t MaxQueuedKeyEvents = 256;
 
 std::deque<KeyEvent> gKeyQueue;
 std::mutex           gKeyMutex;
-std::atomic<bool>    gUiVisible{};
-std::atomic<bool>    gGameInputCaptured{};
-std::atomic<bool>    gUiKeyboardCaptured{};
 
 std::unordered_set<uint32_t> gImGuiPressedKeys;
 std::unordered_set<uint32_t> gPendingImGuiReleases;
@@ -263,7 +259,7 @@ bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
     else gPhysicalPressedKeys.erase(keyCode);
 
     // Checked before any game-ownership branch, including while the mouse is captured.
-    if (isEditorOwnedEscape(keyCode) && gUiVisible.load(std::memory_order_acquire)) {
+    if (isEditorOwnedEscape(keyCode) && isUiVisible()) {
         gGamePressedKeys.erase(keyCode);
         queueUiEventLocked(keyCode, down);
         return false;
@@ -284,14 +280,13 @@ bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
         return false;
     }
 
-    bool const uiExclusive = forceUi || gUiKeyboardCaptured.load(std::memory_order_acquire);
+    bool const uiExclusive = forceUi || isUiKeyboardCaptured();
     if (uiExclusive) {
         queueUiEventLocked(keyCode, down);
         return false;
     }
 
-    bool const gameOwnsInput =
-        !gUiVisible.load(std::memory_order_acquire) || gGameInputCaptured.load(std::memory_order_acquire);
+    bool const gameOwnsInput = !isUiVisible() || isGameInputCaptured();
     if (gameOwnsInput) {
         if (down) gGamePressedKeys.insert(keyCode);
         return true;
@@ -304,26 +299,15 @@ bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
 
 void setUiVisible(bool visible) {
     std::scoped_lock lock(gKeyMutex);
-    gUiVisible.store(visible, std::memory_order_release);
-    if (!visible) {
-        gUiKeyboardCaptured.store(false, std::memory_order_release);
-        releaseEditorKeysLocked();
-    }
+    detail::storeUiVisible(visible);
+    if (!visible) releaseEditorKeysLocked();
 }
-
-bool isUiVisible() { return gUiVisible.load(std::memory_order_acquire); }
 
 void setGameInputCaptured(bool captured) {
     std::scoped_lock lock(gKeyMutex);
-    bool const       changed = gGameInputCaptured.exchange(captured, std::memory_order_acq_rel) != captured;
+    bool const       changed = detail::exchangeGameInputCaptured(captured);
     if (captured && changed) releaseEditorKeysLocked();
 }
-
-bool isGameInputCaptured() { return gGameInputCaptured.load(std::memory_order_acquire); }
-
-void setUiKeyboardCaptured(bool captured) { gUiKeyboardCaptured.store(captured, std::memory_order_release); }
-
-bool isUiKeyboardCaptured() { return gUiKeyboardCaptured.load(std::memory_order_acquire); }
 
 void releaseKeysForFocusLoss() {
     std::scoped_lock lock(gKeyMutex);
@@ -334,19 +318,13 @@ void releaseKeysForFocusLoss() {
 
 void resetInputState() {
     std::scoped_lock lock(gKeyMutex);
-    gUiVisible.store(false, std::memory_order_release);
-    gGameInputCaptured.store(false, std::memory_order_release);
-    gUiKeyboardCaptured.store(false, std::memory_order_release);
+    detail::resetVisibilityAtomics();
     gKeyQueue.clear();
     gImGuiPressedKeys.clear();
     gPendingImGuiReleases.clear();
     gGamePressedKeys.clear();
     gRoutedPressedKeys.clear();
     gPhysicalPressedKeys.clear();
-}
-
-bool shouldMCBEConsumeMouse() {
-    return !exporting::isExportActivityActive() && (!isUiVisible() || isGameInputCaptured());
 }
 
 } // namespace playback::editor::input

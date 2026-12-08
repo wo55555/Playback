@@ -36,6 +36,32 @@ inline constexpr float kBaseFontSize = 14.0f;
     return uiScaleTierFactor(tier == core::ui::UiScaleTier::Auto ? resolveAutoTier(displayHeight) : tier);
 }
 
+[[nodiscard]] constexpr float densityUiScaleTierFactor(core::ui::UiScaleTier tier) noexcept {
+    switch (tier) {
+    case core::ui::UiScaleTier::Small:
+        return 0.85f;
+    case core::ui::UiScaleTier::Large:
+        return 1.15f;
+    case core::ui::UiScaleTier::Huge:
+        return 1.30f;
+    case core::ui::UiScaleTier::Medium:
+    case core::ui::UiScaleTier::Auto:
+    default:
+        return 1.0f;
+    }
+}
+
+[[nodiscard]] constexpr float resolveDisplayDpiScale(float nativeDensity, float width, float height) noexcept {
+    float const rawDpiScale =
+        (nativeDensity > 0.0f) ? nativeDensity : std::clamp(std::min(width / 800.0f, height / 380.0f), 1.0f, 3.5f);
+    return std::clamp(rawDpiScale, 1.0f, 4.5f);
+}
+
+[[nodiscard]] constexpr float calculateDensityUiScale(core::ui::UiScaleTier tier, float dpiScale) noexcept {
+    float const clampedDpi = std::clamp(dpiScale, 1.0f, 4.5f);
+    return std::clamp(clampedDpi * densityUiScaleTierFactor(tier), 0.85f, 5.5f);
+}
+
 // Auto resolves to its concrete tier first, so stepping from Auto moves relative to what is on screen.
 [[nodiscard]] constexpr core::ui::UiScaleTier steppedUiScaleTier(
     core::ui::UiScaleTier tier,

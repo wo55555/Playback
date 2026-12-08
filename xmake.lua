@@ -401,6 +401,7 @@ local playback_core_files = {
     "src/playback/exporting/ExportPlanCompiler.cpp",
     "src/playback/exporting/TransparentBackground.cpp",
     "src/playback/editor/graphics/ReplayUILayout.cpp",
+    "src/playback/editor/input/EditorInputState.cpp",
 }
 
 local function add_core_header_deps(target, project)
@@ -441,6 +442,7 @@ local playback_ui_files = {
     "src/playback/ui/foundation/Interaction.cpp",
     "src/playback/ui/foundation/Painter.cpp",
     "src/playback/ui/theme/Theme.cpp",
+    "src/playback/editor/input/KeyMap.cpp",
 }
 
 target("playback_ui")
@@ -501,7 +503,6 @@ target("playback")
             "src/playback/exporting/EcoModeJournal.cpp",
             "src/playback/visuals/ReplayContainerKeepOpenHook.cpp",
             "src/playback/editor/input/EditorInput.cpp",
-            "src/playback/editor/input/KeyMap.cpp",
         }
         remove_files(table.unpack(windows_only_files))
     else

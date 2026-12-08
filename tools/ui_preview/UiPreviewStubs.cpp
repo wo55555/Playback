@@ -8,7 +8,7 @@
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayMouseHook.h"
 #include "playback/editor/input/EditorInput.h"
-#include "playback/editor/input/KeyMap.h"
+#include "playback/editor/input/EditorInputState.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportEcoMode.h"
@@ -328,17 +328,9 @@ namespace playback::editor::input {
 
 void syncFrame() {}
 
-void setUiVisible(bool visible) { (void)visible; }
+void setUiVisible(bool visible) { detail::storeUiVisible(visible); }
 
-bool isUiVisible() { return true; }
-
-void setGameInputCaptured(bool captured) { (void)captured; }
-
-bool isGameInputCaptured() { return false; }
-
-void setUiKeyboardCaptured(bool captured) { (void)captured; }
-
-bool isUiKeyboardCaptured() { return false; }
+void setGameInputCaptured(bool captured) { (void)detail::exchangeGameInputCaptured(captured); }
 
 bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
     (void)keyCode;
@@ -349,49 +341,7 @@ bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
 
 void releaseKeysForFocusLoss() {}
 
-void resetInputState() {}
-
-bool shouldMCBEConsumeMouse() { return false; }
-
-void KeyMap::initialize() {}
-
-bool KeyMap::pressed(EditorKeybind binding, bool repeat) {
-    (void)binding;
-    (void)repeat;
-    return false;
-}
-
-std::string KeyMap::displayString(std::string const& actionName) {
-    (void)actionName;
-    return {};
-}
-
-std::string KeyMap::displayString(EditorKeybind binding) {
-    switch (binding) {
-    case EditorKeybind::TogglePlayback:
-        return "Space";
-    case EditorKeybind::AddKeyframe:
-        return "K";
-    case EditorKeybind::Undo:
-        return "Ctrl+Z";
-    case EditorKeybind::Redo:
-        return "Ctrl+Y";
-    case EditorKeybind::OpenExport:
-        return "Ctrl+E";
-    case EditorKeybind::SaveProject:
-        return "Ctrl+S";
-    case EditorKeybind::DeleteSelection:
-        return "Del";
-    case EditorKeybind::SelectTool:
-        return "V";
-    case EditorKeybind::RazorTool:
-        return "C";
-    case EditorKeybind::PenTool:
-        return "P";
-    default:
-        return {};
-    }
-}
+void resetInputState() { detail::resetVisibilityAtomics(); }
 
 } // namespace playback::editor::input
 
