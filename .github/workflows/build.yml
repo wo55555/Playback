@@ -53,6 +53,10 @@ jobs:
               "src/playback/screen/",
               "src/playback/state/",
               "src/playback/ports/",
+              "tests/testing/",
+              "tests/unit/",
+              "tests/integration/",
+              "tests/platform/android/",
           )
           ANDROID_EXACT_PATHS = {
               "targets/matrix.json",
@@ -203,10 +207,12 @@ jobs:
         env:
           XMAKE_PKG_CACHEDIR: ${{ runner.temp }}/xmake-package-cache-${{ github.run_id }}
 
-      - name: Run core & editor unit tests
+      - name: Run unit & integration tests
         run: |
-          xmake build editor-unit-tests
-          xmake run editor-unit-tests
+          xmake build playback_unit_tests
+          xmake build playback_integration_tests
+          xmake run playback_unit_tests
+          xmake run playback_integration_tests
 
       - run: |
           xmake -v -y
@@ -282,11 +288,12 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-26 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DPLAYBACK_STRIP_LEVIPACK=ON
+            -DPLAYBACK_STRIP_LEVIPACK=ON \
+            -DPLAYBACK_BUILD_TESTS=ON
 
       - name: Build Android ARM64
         run: |
-          cmake --build build-android --target playback_android playback_android_levipack -j
+          cmake --build build-android --target playback_android playback_android_levipack playback_android_unit_tests playback_android_integration_tests -j
 
       - name: Verify Android .levipack
         run: |

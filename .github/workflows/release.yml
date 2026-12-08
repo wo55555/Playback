@@ -148,10 +148,12 @@ jobs:
           git diff --exit-code -- tooth.json
           if ($LASTEXITCODE) { throw "tooth.json at the tag is out of sync with targets/matrix.json; run xmake f and commit it" }
 
-      - name: Run core & editor unit tests
+      - name: Run unit & integration tests
         run: |
-          xmake build editor-unit-tests
-          xmake run editor-unit-tests
+          xmake build playback_unit_tests
+          xmake build playback_integration_tests
+          xmake run playback_unit_tests
+          xmake run playback_integration_tests
 
       - run: |
           xmake -w -y
@@ -228,7 +230,8 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-26 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DPLAYBACK_STRIP_LEVIPACK=ON
+            -DPLAYBACK_STRIP_LEVIPACK=ON \
+            -DPLAYBACK_BUILD_TESTS=OFF
 
       - name: Build Android ARM64
         run: |

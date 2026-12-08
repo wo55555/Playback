@@ -1,0 +1,804 @@
+#include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/ui/GestureRecognizer.h"
+#include "playback/core/ui/InputModeTracker.h"
+#include "playback/core/ui/TouchDisambiguator.h"
+#include "playback/core/ui/UiMetrics.h"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/i18n/I18n.h"
+#include "playback/core/util/PathUtf8.h"
+#include "playback/profiles/ActiveProfile.h"
+#include "playback/profiles/ProfileBase.h"
+#include "playback/profiles/TargetProfile.h"
+#include "testing/test_framework.h"
+
+namespace playback::core::ui {
+namespace {
+
+using playback::i18n::literals::operator""_tr;
+
+#ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2610_INCLUDED
+inline constexpr playback::profiles::TargetProfile const& kAndroid2610Profile = playback::profiles::kActiveProfile;
+#else
+namespace android_2610_test::playback::profiles {
+using ::playback::profiles::FieldBinding;
+using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
+} // namespace android_2610_test::playback::profiles
+namespace android_2610_test {
+#include "playback/profiles/targets/android_arm64_2610.h"
+}
+inline constexpr playback::profiles::TargetProfile const& kAndroid2610Profile =
+    android_2610_test::playback::profiles::detail::kTargetProfile;
+#endif
+
+#ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2620_INCLUDED
+inline constexpr playback::profiles::TargetProfile const& kAndroid2620Profile = playback::profiles::kActiveProfile;
+#else
+namespace android_2620_test::playback::profiles {
+using ::playback::profiles::FieldBinding;
+using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
+} // namespace android_2620_test::playback::profiles
+namespace android_2620_test {
+#include "playback/profiles/targets/android_arm64_2620.h"
+}
+inline constexpr playback::profiles::TargetProfile const& kAndroid2620Profile =
+    android_2620_test::playback::profiles::detail::kTargetProfile;
+#endif
+
+#ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2630_INCLUDED
+inline constexpr playback::profiles::TargetProfile const& kAndroid2630Profile = playback::profiles::kActiveProfile;
+#else
+namespace android_2630_test::playback::profiles {
+using ::playback::profiles::FieldBinding;
+using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
+} // namespace android_2630_test::playback::profiles
+namespace android_2630_test {
+#include "playback/profiles/targets/android_arm64_2630.h"
+}
+inline constexpr playback::profiles::TargetProfile const& kAndroid2630Profile =
+    android_2630_test::playback::profiles::detail::kTargetProfile;
+#endif
+
+#ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2640_INCLUDED
+inline constexpr playback::profiles::TargetProfile const& kAndroid2640Profile = playback::profiles::kActiveProfile;
+#else
+namespace android_2640_test::playback::profiles {
+using ::playback::profiles::FieldBinding;
+using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
+} // namespace android_2640_test::playback::profiles
+namespace android_2640_test {
+#include "playback/profiles/targets/android_arm64_2640.h"
+}
+inline constexpr playback::profiles::TargetProfile const& kAndroid2640Profile =
+    android_2640_test::playback::profiles::detail::kTargetProfile;
+#endif
+
+#ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2650_INCLUDED
+inline constexpr playback::profiles::TargetProfile const& kAndroid2650Profile = playback::profiles::kActiveProfile;
+#else
+namespace android_2650_test::playback::profiles {
+using ::playback::profiles::FieldBinding;
+using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
+} // namespace android_2650_test::playback::profiles
+namespace android_2650_test {
+#include "playback/profiles/targets/android_arm64_2650.h"
+}
+inline constexpr playback::profiles::TargetProfile const& kAndroid2650Profile =
+    android_2650_test::playback::profiles::detail::kTargetProfile;
+#endif
+
+#ifdef PLAYBACK_PROFILE_ANDROID_ARM64_2660_INCLUDED
+inline constexpr playback::profiles::TargetProfile const& kAndroid2660Profile = playback::profiles::kActiveProfile;
+#else
+namespace android_2660_test::playback::profiles {
+using ::playback::profiles::FieldBinding;
+using ::playback::profiles::makeAndroidArm64ProfileBase;
+using ::playback::profiles::TargetProfile;
+} // namespace android_2660_test::playback::profiles
+namespace android_2660_test {
+#include "playback/profiles/targets/android_arm64_2660.h"
+}
+inline constexpr playback::profiles::TargetProfile const& kAndroid2660Profile =
+    android_2660_test::playback::profiles::detail::kTargetProfile;
+#endif
+
+struct AndroidProfileExpectation {
+    std::string_view targetId;
+    std::string_view mcVersion;
+    int              mcCode;
+    std::string_view expectedBuildLabel;
+    std::size_t      ciMinecraftGame;
+    std::size_t      ciMinecraft;
+    std::size_t      ciLevelRenderer;
+    std::size_t      ciCameraEntity;
+    std::size_t      ciCameraTargetEntity;
+    std::size_t      ciOptions;
+    std::size_t      mcSimTimer;
+    std::size_t      mcTimerInlined;
+    std::size_t      actorStateVector;
+    std::size_t      actorRotation;
+    std::size_t      lrLevelRendererPlayer;
+    std::size_t      lrcCameraPos;
+    std::size_t      lrcCameraForward;
+    std::size_t      slotCiUpdate;
+    std::size_t      slotCiGetLocalPlayer;
+    std::size_t      slotCiGetLevel;
+    std::size_t      slotCiGetOptions;
+    std::size_t      slotCiGetLevelRenderer;
+    std::size_t      slotLevelTick;
+    std::size_t      slotOptionsSetPerspective;
+    std::size_t      slotOptionsGetPerspective;
+    std::size_t      slotNecMovePlayer;
+    std::size_t      slotNecLevelChunk;
+    std::size_t      slotSceneStackTopScreen;
+};
+
+[[nodiscard]] constexpr bool checkField(
+    playback::profiles::TargetProfile const& profile,
+    std::string_view                         key,
+    std::size_t                              expectedOffset
+) noexcept {
+    auto const* binding = profile.findField(key);
+    return binding != nullptr && binding->offset == expectedOffset;
+}
+
+[[nodiscard]] constexpr bool verifyAndroidProfile(
+    playback::profiles::TargetProfile const& profile,
+    AndroidProfileExpectation const&         expected
+) noexcept {
+    return profile.targetId == expected.targetId && profile.osName == "android" && profile.archName == "arm64"
+        && profile.mcVersion == expected.mcVersion && profile.mcCode == expected.mcCode
+        && profile.fmodLibraryName == "libfmod.so"
+        && profile.fingerprint.expectedBuildLabel == expected.expectedBuildLabel
+        && profile.fingerprint.elfBuildIdHex.empty() && profile.symbols.empty() && profile.signatures.empty()
+        && profile.fields.size() == 24 && checkField(profile, "android.ci.m_minecraft_game", expected.ciMinecraftGame)
+        && checkField(profile, "android.ci.m_minecraft", expected.ciMinecraft)
+        && checkField(profile, "android.ci.m_level_renderer", expected.ciLevelRenderer)
+        && checkField(profile, "android.ci.m_camera_entity", expected.ciCameraEntity)
+        && checkField(profile, "android.ci.m_camera_target_entity", expected.ciCameraTargetEntity)
+        && checkField(profile, "android.ci.m_options", expected.ciOptions)
+        && checkField(profile, "android.mc.m_sim_timer", expected.mcSimTimer)
+        && checkField(profile, "android.mc.timer_inlined", expected.mcTimerInlined)
+        && checkField(profile, "android.actor.m_state_vector", expected.actorStateVector)
+        && checkField(profile, "android.actor.m_rotation", expected.actorRotation)
+        && checkField(profile, "android.lr.m_level_renderer_player", expected.lrLevelRendererPlayer)
+        && checkField(profile, "android.lrc.m_camera_pos", expected.lrcCameraPos)
+        && checkField(profile, "android.lrc.m_camera_forward", expected.lrcCameraForward)
+        && checkField(profile, "android.slot.ci_update", expected.slotCiUpdate)
+        && checkField(profile, "android.slot.ci_get_local_player", expected.slotCiGetLocalPlayer)
+        && checkField(profile, "android.slot.ci_get_level", expected.slotCiGetLevel)
+        && checkField(profile, "android.slot.ci_get_options", expected.slotCiGetOptions)
+        && checkField(profile, "android.slot.ci_get_level_renderer", expected.slotCiGetLevelRenderer)
+        && checkField(profile, "android.slot.level_tick", expected.slotLevelTick)
+        && checkField(profile, "android.slot.options_set_perspective", expected.slotOptionsSetPerspective)
+        && checkField(profile, "android.slot.options_get_perspective", expected.slotOptionsGetPerspective)
+        && checkField(profile, "android.slot.nec_move_player", expected.slotNecMovePlayer)
+        && checkField(profile, "android.slot.nec_level_chunk", expected.slotNecLevelChunk)
+        && checkField(profile, "android.slot.scenestack_top_screen", expected.slotSceneStackTopScreen);
+}
+
+inline constexpr AndroidProfileExpectation kExpect2610{
+    "android-arm64-26.10",
+    "26.10",
+    2610,
+    "android-arm64-26.1x",
+    0x178u,
+    0x180u,
+    0x190u,
+    0x2e0u,
+    0x308u,
+    0xb38u,
+    0xc8u,
+    1u,
+    0x208u,
+    0x218u,
+    0x400u,
+    0x6ccu,
+    0x6d8u,
+    25u,
+    32u,
+    171u,
+    176u,
+    188u,
+    117u,
+    124u,
+    125u,
+    45u,
+    89u,
+    40u,
+};
+inline constexpr AndroidProfileExpectation kExpect2620{
+    "android-arm64-26.20",
+    "26.20",
+    2620,
+    "android-arm64-26.2x",
+    0x178u,
+    0x180u,
+    0x190u,
+    0x2e0u,
+    0x308u,
+    0xb68u,
+    0xc8u,
+    1u,
+    0x208u,
+    0x218u,
+    0x430u,
+    0x6ccu,
+    0x6d8u,
+    25u,
+    32u,
+    171u,
+    176u,
+    188u,
+    118u,
+    126u,
+    127u,
+    45u,
+    89u,
+    40u,
+};
+inline constexpr AndroidProfileExpectation kExpect2630{
+    "android-arm64-26.30",
+    "26.30",
+    2630,
+    "android-arm64-26.3x",
+    0x178u,
+    0x180u,
+    0x190u,
+    0x2e0u,
+    0x308u,
+    0xb98u,
+    0xc8u,
+    1u,
+    0x208u,
+    0x218u,
+    0x430u,
+    0x61cu,
+    0x628u,
+    25u,
+    32u,
+    171u,
+    176u,
+    189u,
+    118u,
+    121u,
+    122u,
+    47u,
+    91u,
+    40u,
+};
+inline constexpr AndroidProfileExpectation kExpect2640{
+    "android-arm64-26.40",
+    "26.40",
+    2640,
+    "android-arm64-26.4x",
+    0x178u,
+    0x180u,
+    0x190u,
+    0x2e0u,
+    0x308u,
+    0xc80u,
+    0xd0u,
+    0u,
+    0x208u,
+    0x218u,
+    0x420u,
+    0x61cu,
+    0x628u,
+    25u,
+    32u,
+    168u,
+    174u,
+    187u,
+    120u,
+    119u,
+    120u,
+    47u,
+    91u,
+    40u,
+};
+inline constexpr AndroidProfileExpectation kExpect2650{
+    "android-arm64-26.50",
+    "26.50",
+    2650,
+    "android-arm64-26.5x",
+    0x188u,
+    0x190u,
+    0x1a0u,
+    0x2f0u,
+    0x318u,
+    0xd08u,
+    0xd8u,
+    0u,
+    0x208u,
+    0x218u,
+    0x420u,
+    0x61cu,
+    0x628u,
+    25u,
+    32u,
+    169u,
+    175u,
+    188u,
+    120u,
+    120u,
+    121u,
+    47u,
+    91u,
+    45u,
+};
+inline constexpr AndroidProfileExpectation kExpect2660{
+    "android-arm64-26.60",
+    "26.60",
+    2660,
+    "android-arm64-26.6x",
+    0x1a0u,
+    0x1a8u,
+    0x1b8u,
+    0x310u,
+    0x338u,
+    0xd08u,
+    0xe0u,
+    0u,
+    0x228u,
+    0x238u,
+    0x430u,
+    0x614u,
+    0x620u,
+    24u,
+    31u,
+    167u,
+    173u,
+    186u,
+    120u,
+    120u,
+    121u,
+    47u,
+    91u,
+    45u,
+};
+
+static_assert(playback::profiles::kActiveProfile.mcCode >= 2610);
+static_assert(!playback::profiles::kActiveProfile.hasSymbol("nonexistent.symbol"));
+static_assert(!playback::profiles::kActiveProfile.hasSignature("nonexistent.signature"));
+static_assert(!playback::profiles::kActiveProfile.hasField("nonexistent.field"));
+static_assert(verifyAndroidProfile(kAndroid2610Profile, kExpect2610));
+static_assert(verifyAndroidProfile(kAndroid2620Profile, kExpect2620));
+static_assert(verifyAndroidProfile(kAndroid2630Profile, kExpect2630));
+static_assert(verifyAndroidProfile(kAndroid2640Profile, kExpect2640));
+static_assert(verifyAndroidProfile(kAndroid2650Profile, kExpect2650));
+static_assert(verifyAndroidProfile(kAndroid2660Profile, kExpect2660));
+
+TEST(TouchAndInputCoreTest, DisambiguatesTapScrollHoldDragAndLongPress) {
+    TouchDisambiguator td;
+    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
+
+    // Quick tap (< 8dp, up at 60ms).
+    EXPECT_EQ(td.onDown(100.0f, 100.0f, 1000, true), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::Pending);
+    EXPECT_EQ(td.onMove(104.0f, 103.0f, 1040, 1.0f), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.onUp(1060), TouchDisambiguationEvent::Tap);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
+
+    // Tap held past kHoldDragMs (140ms) but lifted before kLongPressMs (400ms) without exceeding slop -> Tap.
+    EXPECT_EQ(td.onDown(50.0f, 50.0f, 2000, true), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.update(2200), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::Pending);
+    EXPECT_EQ(td.onUp(2250), TouchDisambiguationEvent::Tap);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
+
+    // Quick swipe in scrollable region (< 140ms, > 8dp) -> ScrollBegin / ScrollMove / Ended.
+    EXPECT_EQ(td.onDown(100.0f, 100.0f, 3000, true), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.onMove(112.0f, 100.0f, 3050, 1.0f), TouchDisambiguationEvent::ScrollBegin);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::Scrolling);
+    EXPECT_EQ(td.onMove(130.0f, 102.0f, 3080, 1.0f), TouchDisambiguationEvent::ScrollMove);
+    EXPECT_NEAR(td.deltaX(), 18.0f, 1e-2f);
+    EXPECT_NEAR(td.totalDeltaX(), 30.0f, 1e-2f);
+    EXPECT_EQ(td.onUp(3100), TouchDisambiguationEvent::Ended);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
+
+    // Quick drag outside scrollable region -> HoldDragBegin immediately after slop.
+    EXPECT_EQ(td.onDown(100.0f, 100.0f, 4000, false), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.onMove(115.0f, 100.0f, 4040, 1.0f), TouchDisambiguationEvent::HoldDragBegin);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::HoldDragging);
+    EXPECT_EQ(td.onMove(125.0f, 105.0f, 4070, 1.0f), TouchDisambiguationEvent::HoldDragMove);
+    EXPECT_EQ(td.onUp(4100), TouchDisambiguationEvent::Ended);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
+
+    // Hold >= 140ms in scrollable region, then move > 8dp -> HoldDragBegin.
+    EXPECT_EQ(td.onDown(200.0f, 200.0f, 5000, true), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.update(5140), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.onMove(215.0f, 200.0f, 5180, 1.0f), TouchDisambiguationEvent::HoldDragBegin);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::HoldDragging);
+    EXPECT_EQ(td.onMove(230.0f, 200.0f, 5210, 1.0f), TouchDisambiguationEvent::HoldDragMove);
+    EXPECT_EQ(td.onUp(5250), TouchDisambiguationEvent::Ended);
+
+    // Long press at 400ms within slop (dpiScale=3.0 -> 24px slop).
+    EXPECT_EQ(td.onDown(300.0f, 300.0f, 6000, true), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.onMove(320.0f, 300.0f, 6100, 3.0f), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.update(6399), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.update(6400), TouchDisambiguationEvent::LongPress);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::LongPressed);
+    EXPECT_EQ(td.update(6500), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.onMove(360.0f, 300.0f, 6520, 3.0f), TouchDisambiguationEvent::None);
+    EXPECT_EQ(td.onUp(6600), TouchDisambiguationEvent::Ended);
+    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
+
+    // Reset clears active state.
+    (void)td.onDown(10.0f, 10.0f, 7000, true);
+    td.reset();
+    EXPECT_EQ(td.state(), TouchDisambiguationState::Idle);
+    EXPECT_EQ(td.onUp(7050), TouchDisambiguationEvent::None);
+}
+
+TEST(TouchAndInputCoreTest, RecognizesLongPressPinchAndTwoFingerPanGestures) {
+    GestureRecognizer gr;
+    EXPECT_EQ(gr.activeTouchCount(), 0u);
+
+    // Single touch long press fires once at 400ms within slop.
+    gr.onTouchDown(1, 100.0f, 100.0f, 1000);
+    EXPECT_EQ(gr.activeTouchCount(), 1u);
+    gr.onTouchMove(1, 104.0f, 104.0f, 1200);
+    auto const beforeLong = gr.endFrame(1399, 1.0f);
+    EXPECT_FALSE(beforeLong.longPressTriggered);
+
+    auto const atLong = gr.endFrame(1400, 1.0f);
+    EXPECT_TRUE(atLong.longPressTriggered);
+    EXPECT_NEAR(atLong.longPressX, 104.0f, 1e-2f);
+    EXPECT_NEAR(atLong.longPressY, 104.0f, 1e-2f);
+
+    auto const afterLong = gr.endFrame(1500, 1.0f);
+    EXPECT_FALSE(afterLong.longPressTriggered);
+    gr.onTouchUp(1, 1550);
+    EXPECT_EQ(gr.activeTouchCount(), 0u);
+
+    // Slop exceeded cancels long press.
+    gr.onTouchDown(1, 100.0f, 100.0f, 2000);
+    gr.onTouchMove(1, 120.0f, 100.0f, 2100);
+    EXPECT_FALSE(gr.endFrame(2500, 1.0f).longPressTriggered);
+    gr.onTouchUp(1, 2550);
+
+    // Two-finger pinch + pan accumulates per frame and suppresses single pointer until all lift.
+    gr.onTouchDown(10, 100.0f, 100.0f, 3000);
+    gr.onTouchDown(11, 200.0f, 100.0f, 3010);
+    EXPECT_EQ(gr.activeTouchCount(), 2u);
+    gr.onTouchMove(10, 60.0f, 120.0f, 3020);
+    gr.onTouchMove(11, 260.0f, 120.0f, 3020);
+
+    auto const multi = gr.endFrame(3030, 1.0f);
+    EXPECT_TRUE(multi.pinchActive);
+    EXPECT_TRUE(multi.twoFingerPanActive);
+    EXPECT_TRUE(multi.suppressSinglePointer);
+    EXPECT_NEAR(multi.pinchScaleDelta, 2.0f, 1e-2f);
+    EXPECT_NEAR(multi.panDeltaX, 10.0f, 1e-2f);
+    EXPECT_NEAR(multi.panDeltaY, 20.0f, 1e-2f);
+
+    // Next idle frame resets frame deltas.
+    auto const idleMulti = gr.endFrame(3050, 1.0f);
+    EXPECT_TRUE(idleMulti.pinchActive);
+    EXPECT_NEAR(idleMulti.pinchScaleDelta, 1.0f, 1e-4f);
+    EXPECT_NEAR(idleMulti.panDeltaX, 0.0f, 1e-4f);
+
+    // Lifting one finger keeps suppressSinglePointer active until the last finger lifts.
+    gr.onTouchUp(10, 3060);
+    EXPECT_TRUE(gr.endFrame(3070, 1.0f).suppressSinglePointer);
+    gr.onTouchUp(11, 3080);
+    EXPECT_FALSE(gr.endFrame(3090, 1.0f).suppressSinglePointer);
+
+    gr.onTouchDown(12, 10.0f, 10.0f, 4000);
+    gr.onTouchCancel();
+    EXPECT_EQ(gr.activeTouchCount(), 0u);
+}
+
+TEST(TouchAndInputCoreTest, TracksOrthogonalInputCapabilitiesAndSimulatedOverrides) {
+    using playback::ports::InputCapabilities;
+    using playback::ports::InputMode;
+    using playback::ports::PrimaryPointer;
+
+    InputModeTracker tracker(InputMode::Touch);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, false}));
+    EXPECT_EQ(tracker.activeMode(), InputMode::Touch);
+
+    tracker.onKeyboardKey(100);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, true, false}));
+    EXPECT_EQ(tracker.activeMode(), InputMode::Touch);
+
+    // Pointer move below deadzone does not flip primaryPointer.
+    tracker.onPointerMove(2.0f, 2.0f, 200);
+    EXPECT_EQ(tracker.capabilities().primaryPointer, PrimaryPointer::Touch);
+
+    // Touch reinforces current pointer; mouse move within debounce window is ignored.
+    tracker.onTouchEvent(200);
+    tracker.onPointerMove(4.0f, 0.0f, 300);
+    EXPECT_EQ(tracker.capabilities().primaryPointer, PrimaryPointer::Touch);
+
+    // Mouse move >= deadzone after debounce flips primaryPointer to Mouse and keeps hasKeyboard.
+    tracker.onPointerMove(4.0f, 0.0f, 500);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Mouse, true, false}));
+    EXPECT_EQ(tracker.activeMode(), InputMode::MouseKeyboard);
+
+    // Touch after debounce flips primaryPointer back to Touch while preserving hasKeyboard.
+    tracker.onTouchEvent(800);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, true, false}));
+    EXPECT_EQ(tracker.activeMode(), InputMode::Touch);
+
+    tracker.onGamepadInput(900);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, true, true}));
+    tracker.setHasKeyboard(false);
+    tracker.setHasGamepad(false);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, false}));
+
+    tracker.syncEngineInputMode(InputMode::Gamepad, 950);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, true}));
+    tracker.syncEngineInputMode(InputMode::MouseKeyboard, 1100);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Mouse, false, true}));
+
+    // Simulated mode overrides capabilities() while preserving detectedCapabilities().
+    tracker.setSimulatedInputMode(InputMode::Touch);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, false}));
+    EXPECT_TRUE((tracker.detectedCapabilities() == InputCapabilities{PrimaryPointer::Mouse, false, true}));
+    tracker.setSimulatedInputMode(InputMode::Gamepad);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Touch, false, true}));
+    tracker.setSimulatedInputMode(InputMode::MouseKeyboard);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Mouse, true, false}));
+    tracker.setSimulatedInputMode(std::nullopt);
+    EXPECT_TRUE((tracker.capabilities() == InputCapabilities{PrimaryPointer::Mouse, false, true}));
+}
+
+TEST(TouchAndInputCoreTest, DerivesDisplayAndUiMetricsFromInputCapabilities) {
+    using playback::ports::InputCapabilities;
+    using playback::ports::InputMode;
+    using playback::ports::PrimaryPointer;
+
+    {
+        DisplayMetrics dm{};
+        dm.framebufferWidth  = 800.0f;
+        dm.framebufferHeight = 450.0f;
+        dm.dpiScale          = 1.0f;
+        dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Touch, false, false});
+        EXPECT_EQ(dm.activeInput, InputMode::Touch);
+        EXPECT_EQ(dm.resolveLayoutClass(), LayoutClass::Compact);
+        EXPECT_EQ(dm.resolveProfile(), LayoutProfile::CompactTouch);
+
+        auto const metrics = buildUiMetrics(dm);
+        EXPECT_TRUE(metrics.isTouch());
+        EXPECT_FALSE(metrics.isMouse());
+        EXPECT_EQ(metrics.density, Density::Touch);
+        EXPECT_NEAR(metrics.minHitSizePx, 48.0f, 1e-2f);
+        EXPECT_NEAR(metrics.rowHeightPx, 48.0f, 1e-2f);
+        EXPECT_NEAR(metrics.controlHeightPx, 44.0f, 1e-2f);
+        EXPECT_NEAR(metrics.iconRailWidthPx, 56.0f, 1e-2f);
+        EXPECT_TRUE(metrics.autoSoftKeyboard);
+        EXPECT_FALSE(metrics.showCustomCursor);
+        EXPECT_FALSE(metrics.enableHoverTooltips);
+        EXPECT_TRUE(metrics.showVirtualJoystick);
+    }
+    {
+        DisplayMetrics dm{};
+        dm.framebufferWidth  = 1280.0f;
+        dm.framebufferHeight = 800.0f;
+        dm.dpiScale          = 1.0f;
+        dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Touch, true, false});
+        auto const metrics = buildUiMetrics(dm);
+        EXPECT_TRUE(metrics.isTouch());
+        EXPECT_TRUE(metrics.hasKeyboard);
+        EXPECT_FALSE(metrics.autoSoftKeyboard);
+        EXPECT_TRUE(metrics.showVirtualJoystick);
+    }
+    {
+        DisplayMetrics dm{};
+        dm.framebufferWidth  = 1280.0f;
+        dm.framebufferHeight = 800.0f;
+        dm.dpiScale          = 1.0f;
+        dm.setInputCapabilities(InputCapabilities{PrimaryPointer::Mouse, true, false});
+        auto const metrics = buildUiMetrics(dm);
+        EXPECT_TRUE(metrics.isMouse());
+        EXPECT_NEAR(metrics.minHitSizePx, 26.0f, 1e-2f);
+        EXPECT_TRUE(metrics.showCustomCursor);
+        EXPECT_TRUE(metrics.enableHoverTooltips);
+        EXPECT_FALSE(metrics.autoSoftKeyboard);
+        EXPECT_FALSE(metrics.showVirtualJoystick);
+    }
+}
+
+TEST(TouchAndInputCoreTest, EvaluatesCameraBasisMathAndFreeCameraSteps) {
+    // FreeCameraPose steps across cardinal yaw angles and pitch/yaw clamping.
+    auto const p0 = camera::applyFreeCameraStep(
+        camera::FreeCameraPose{0.0f, 10.0f, 0.0f, 0.0f, 0.0f},
+        2.0f,
+        3.0f,
+        1.5f,
+        0.0f,
+        0.0f
+    );
+    EXPECT_NEAR(p0.x, -3.0f, 1e-3f);
+    EXPECT_NEAR(p0.y, 11.5f, 1e-3f);
+    EXPECT_NEAR(p0.z, 2.0f, 1e-3f);
+
+    auto const p90 = camera::applyFreeCameraStep(
+        camera::FreeCameraPose{0.0f, 0.0f, 0.0f, 90.0f, 0.0f},
+        2.0f,
+        3.0f,
+        0.0f,
+        0.0f,
+        0.0f
+    );
+    EXPECT_NEAR(p90.x, -2.0f, 1e-3f);
+    EXPECT_NEAR(p90.z, -3.0f, 1e-3f);
+
+    auto const p180 = camera::applyFreeCameraStep(
+        camera::FreeCameraPose{0.0f, 0.0f, 0.0f, 180.0f, 0.0f},
+        2.0f,
+        3.0f,
+        0.0f,
+        0.0f,
+        0.0f
+    );
+    EXPECT_NEAR(p180.x, 3.0f, 1e-3f);
+    EXPECT_NEAR(p180.z, -2.0f, 1e-3f);
+
+    auto const pNeg90 = camera::applyFreeCameraStep(
+        camera::FreeCameraPose{0.0f, 0.0f, 0.0f, -90.0f, 0.0f},
+        2.0f,
+        3.0f,
+        0.0f,
+        0.0f,
+        0.0f
+    );
+    EXPECT_NEAR(pNeg90.x, 2.0f, 1e-3f);
+    EXPECT_NEAR(pNeg90.z, 3.0f, 1e-3f);
+
+    auto const clamped = camera::applyFreeCameraStep(
+        camera::FreeCameraPose{0.0f, 0.0f, 0.0f, 170.0f, 80.0f},
+        0.0f,
+        0.0f,
+        0.0f,
+        20.0f,
+        50.0f
+    );
+    EXPECT_NEAR(clamped.yawDeg, -170.0f, 1e-3f);
+    EXPECT_NEAR(clamped.pitchDeg, 89.0f, 1e-3f);
+
+    auto const clampedLow = camera::applyFreeCameraStep(
+        camera::FreeCameraPose{0.0f, 0.0f, 0.0f, -170.0f, -80.0f},
+        0.0f,
+        0.0f,
+        0.0f,
+        -20.0f,
+        -50.0f
+    );
+    EXPECT_NEAR(clampedLow.yawDeg, 170.0f, 1e-3f);
+    EXPECT_NEAR(clampedLow.pitchDeg, -89.0f, 1e-3f);
+
+    EXPECT_NEAR(std::fabs(camera::wrapDegrees180(540.0f)), 180.0f, 1e-3f);
+    EXPECT_NEAR(camera::wrapDegrees180(-360.0f), 0.0f, 1e-3f);
+
+    // CameraBasis + viewMatrix orthonormality and finite checks.
+    playback::keyframe::CameraRenderState state{};
+    state.x   = 10.0f;
+    state.y   = 70.0f;
+    state.z   = -20.0f;
+    state.fov = 70.0f;
+    EXPECT_TRUE(camera::isFiniteCameraState(state));
+
+    auto const b0 = camera::basisFromState(state);
+    EXPECT_NEAR(b0.forward.z, 1.0f, 1e-4f);
+    EXPECT_NEAR(b0.right.x, -1.0f, 1e-4f);
+    EXPECT_NEAR(b0.up.y, 1.0f, 1e-4f);
+
+    state.yaw         = 35.0f;
+    state.pitch       = 45.0f;
+    state.roll        = 30.0f;
+    auto const bCombo = camera::basisFromState(state);
+    EXPECT_NEAR(camera::dotVec3(bCombo.right, bCombo.right), 1.0f, 1e-4f);
+    EXPECT_NEAR(camera::dotVec3(bCombo.up, bCombo.up), 1.0f, 1e-4f);
+    EXPECT_NEAR(camera::dotVec3(bCombo.forward, bCombo.forward), 1.0f, 1e-4f);
+    EXPECT_NEAR(camera::dotVec3(bCombo.right, bCombo.up), 0.0f, 1e-4f);
+    EXPECT_NEAR(camera::dotVec3(bCombo.right, bCombo.forward), 0.0f, 1e-4f);
+    EXPECT_NEAR(camera::dotVec3(bCombo.up, bCombo.forward), 0.0f, 1e-4f);
+
+    glm::vec3 const pos{state.x, state.y, state.z};
+    auto const      vm   = camera::viewMatrix(pos, bCombo);
+    glm::vec4 const eyeV = vm * glm::vec4{pos.x, pos.y, pos.z, 1.0f};
+    EXPECT_NEAR(eyeV.x, 0.0f, 1e-4f);
+    EXPECT_NEAR(eyeV.y, 0.0f, 1e-4f);
+    EXPECT_NEAR(eyeV.z, 0.0f, 1e-4f);
+    EXPECT_NEAR(eyeV.w, 1.0f, 1e-4f);
+
+    auto badFov = state;
+    badFov.fov  = 180.0f;
+    EXPECT_FALSE(camera::isFiniteCameraState(badFov));
+    auto nanState = state;
+    nanState.x    = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(camera::isFiniteCameraState(nanState));
+    EXPECT_FALSE(camera::isFiniteVec3(glm::vec3{0.0f, std::numeric_limits<float>::infinity(), 0.0f}));
+    auto const zeroNorm = camera::normalizeVec3(glm::vec3{0.0f, 0.0f, 0.0f});
+    EXPECT_NEAR(zeroNorm.x, 0.0f, 1e-6f);
+    EXPECT_NEAR(zeroNorm.y, 0.0f, 1e-6f);
+    EXPECT_NEAR(zeroNorm.z, 0.0f, 1e-6f);
+}
+
+TEST(TouchAndInputCoreTest, RoundTripsPathUtf8AndInMemoryI18nCatalog) {
+    std::string const utf8Name = "replays/中文录像_2026/bgm_测试.mp3";
+    auto const        p        = util::utf8ToPath(utf8Name);
+    EXPECT_EQ(util::normalizeForwardSlashes(util::pathToUtf8(p)), utf8Name);
+    EXPECT_EQ(util::normalizeForwardSlashes("a\\b\\c.wav"), "a/b/c.wav");
+
+    auto& catalog = playback::i18n::Catalog::instance();
+    catalog.clear();
+
+    EXPECT_TRUE(catalog.loadLocaleJson(
+        "en_US",
+        R"({
+            "playback": {
+                "greeting": "Hello {}!",
+                "mixed": "Selected {0} keys and {1} cuts",
+                "speed": "{:.2f} fps",
+                "onlyEn": "English Fallback",
+                "broken": "Bad {format"
+            }
+        })"
+    ));
+    EXPECT_TRUE(catalog.loadLocaleJson(
+        "zh-CN",
+        "\xEF\xBB\xBF"
+        R"({
+            "playback": {
+                "greeting": "你好 {}！",
+                "speed": "{:.2f} 帧/秒"
+            }
+        })"
+    ));
+
+    catalog.setActiveLocale("zh_CN.UTF-8");
+    EXPECT_EQ(catalog.activeLocale(), "zh_cn");
+    EXPECT_EQ("playback.greeting"_tr("Alex"), "你好 Alex！");
+    EXPECT_EQ("playback.speed"_tr(59.946), "59.95 帧/秒");
+    EXPECT_EQ("playback.onlyEn"_tr(), "English Fallback");
+    EXPECT_EQ("playback.mixed"_tr(3, 2), "Selected 3 keys and 2 cuts");
+    EXPECT_EQ(catalog.lookup("playback.greeting", "zh_TW"), "你好 {}！");
+    EXPECT_EQ("playback.broken"_tr(123), "Bad {format");
+    EXPECT_EQ("playback.missing.key"_tr(), "playback.missing.key");
+
+    catalog.clear();
+}
+
+TEST(TouchAndInputCoreTest, VerifiesActiveAndAndroidTargetProfileMetadata) {
+    auto const& profile = playback::profiles::activeTargetProfile();
+    EXPECT_EQ(&profile, &playback::profiles::kActiveProfile);
+    EXPECT_FALSE(profile.targetId.empty());
+    EXPECT_EQ(profile.targetId, PLAYBACK_TARGET_ID);
+    EXPECT_EQ(profile.mcVersion, PLAYBACK_MC_VERSION);
+    EXPECT_GE(profile.mcCode, 2610);
+    EXPECT_FALSE(profile.osName.empty());
+    EXPECT_FALSE(profile.archName.empty());
+    EXPECT_FALSE(profile.fmodLibraryName.empty());
+    EXPECT_EQ(profile.findSymbol("nonexistent.symbol"), nullptr);
+    EXPECT_EQ(profile.findSignature("nonexistent.signature"), nullptr);
+    EXPECT_EQ(profile.findField("nonexistent.field"), nullptr);
+
+    EXPECT_TRUE(verifyAndroidProfile(kAndroid2610Profile, kExpect2610));
+    EXPECT_TRUE(verifyAndroidProfile(kAndroid2620Profile, kExpect2620));
+    EXPECT_TRUE(verifyAndroidProfile(kAndroid2630Profile, kExpect2630));
+    EXPECT_TRUE(verifyAndroidProfile(kAndroid2640Profile, kExpect2640));
+    EXPECT_TRUE(verifyAndroidProfile(kAndroid2650Profile, kExpect2650));
+    EXPECT_TRUE(verifyAndroidProfile(kAndroid2660Profile, kExpect2660));
+}
+
+} // namespace
+} // namespace playback::core::ui

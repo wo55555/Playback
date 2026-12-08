@@ -1,0 +1,523 @@
+#include "playback/core/format/PlaybackArchiveReader.h"
+#include "playback/core/format/PlaybackArchiveWriter.h"
+#include "playback/core/recording/RecordingEngine.h"
+#include "playback/core/recording/ReplayArchiveExporter.h"
+#include "playback/core/replay/PacketReplaySession.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/format/PlaybackMeta.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/protocol/PacketIds.h"
+#include "playback/platform/io/LibzipArchive.h"
+#include "playback/ports/PlatformHost.h"
+#include "playback/ports/ZipArchive.h"
+
+#include "testing/fakes/fake_game_runtime.h"
+#include "testing/fakes/fake_platform_host.h"
+#include "testing/scoped_temp_dir.h"
+#include "testing/test_framework.h"
+
+namespace playback {
+namespace {
+
+using core::format::ByteBuffer;
+using core::format::PlaybackArchiveReader;
+using core::format::PlaybackArchiveWriteOptions;
+using core::format::PlaybackArchiveWriter;
+using core::format::PlaybackChunkMeta;
+using core::format::PlaybackChunkWriter;
+using core::format::PlaybackMeta;
+using core::format::PlaybackSnapshotContext;
+using core::format::ReplayPacketEvent;
+using core::format::ReplayTickBatch;
+using core::protocol::MinimalAddPlayerSpec;
+namespace PacketIds = core::protocol::PacketIds;
+using core::protocol::encodeMinimalAddPlayer;
+using core::recording::RecordingEngine;
+using core::recording::ReplayArchiveExporter;
+using core::replay::PacketReplaySession;
+using platform::io::LibzipArchive;
+using ports::IZipArchive;
+using ports::LivePose;
+using ports::ReplayPlayerInfo;
+using ports::RuntimeCapabilities;
+using testing::ScopedTempDir;
+using testing::fakes::FakeGameRuntime;
+using testing::fakes::FakePlatformHost;
+using testing::fakes::ScopedFakePlatformHost;
+
+class ScopedLibzipPort {
+public:
+    ScopedLibzipPort() noexcept
+    : mHadPrevious(ports::hasZipArchive()),
+      mPrevious(mHadPrevious ? &ports::zipArchive() : nullptr) {
+        ports::setZipArchive(&mArchive);
+    }
+
+    ~ScopedLibzipPort() { ports::setZipArchive(mHadPrevious ? mPrevious : nullptr); }
+
+    ScopedLibzipPort(ScopedLibzipPort const&)            = delete;
+    ScopedLibzipPort& operator=(ScopedLibzipPort const&) = delete;
+
+    [[nodiscard]] LibzipArchive& get() noexcept { return mArchive; }
+
+private:
+    LibzipArchive mArchive;
+    bool          mHadPrevious{false};
+    IZipArchive*  mPrevious{nullptr};
+};
+
+[[nodiscard]] std::string buildSingleEntrySubChunkPacket(
+    int32_t          dimension,
+    int32_t          cx,
+    int32_t          cy,
+    int32_t          cz,
+    std::string_view serializedBytes
+) {
+    ByteBuffer buf;
+    buf.writeByte(0u);
+    buf.writeVarInt(dimension);
+    buf.writeUnsignedInt(static_cast<uint32_t>(cx));
+    buf.writeUnsignedInt(static_cast<uint32_t>(cy));
+    buf.writeUnsignedInt(static_cast<uint32_t>(cz));
+    buf.writeUnsignedVarInt(1u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeByte(1u); // Success
+    buf.writeByte(1u); // hasSerialized
+    buf.writeString(serializedBytes);
+    buf.writeByte(0u); // heightMapType
+    buf.writeByte(0u); // hasHeightMap
+    buf.writeByte(0u); // renderHeightMapType
+    buf.writeByte(0u); // hasRenderHeightMap
+    buf.writeByte(0u); // hasBlobId
+    return std::string(buf.view());
+}
+
+[[nodiscard]] std::string buildSubChunkRequestPacket(int32_t dimension, int32_t cx, int32_t cy, int32_t cz) {
+    ByteBuffer buf;
+    buf.writeVarInt(dimension);
+    buf.writeUnsignedInt(static_cast<uint32_t>(cx));
+    buf.writeUnsignedInt(static_cast<uint32_t>(cy));
+    buf.writeUnsignedInt(static_cast<uint32_t>(cz));
+    buf.writeUnsignedVarInt(1u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    return std::string(buf.view());
+}
+
+void writeFileBytes(std::filesystem::path const& path, std::string_view bytes) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.flush();
+}
+
+[[nodiscard]] PlaybackSnapshotContext makeInitialSnapshotContext() {
+    PlaybackSnapshotContext ctx{};
+    ctx.dimensionId        = 0;
+    ctx.dimensionMinHeight = -64;
+    ctx.dimensionMaxHeight = 320;
+    ctx.x                  = 10.0f;
+    ctx.y                  = 70.0f;
+    ctx.z                  = -20.0f;
+    ctx.yaw                = 45.0f;
+    ctx.pitch              = 10.0f;
+    ctx.cameraOffsetY      = 1.5f;
+    ctx.fov                = 75.0f;
+    ctx.hasView            = true;
+    ctx.viewX              = 10.0f;
+    ctx.viewY              = 70.0f;
+    ctx.viewZ              = -20.0f;
+    ctx.viewYaw            = 45.0f;
+    ctx.viewPitch          = 10.0f;
+    ctx.dimensionName      = "overworld";
+    return ctx;
+}
+
+void writeSampleArchiveWithWriter(
+    LibzipArchive&               zip,
+    std::filesystem::path const& archivePath,
+    std::vector<uint8_t> const&  fakePng,
+    bool                         verifyCacheCounts
+) {
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "Integration Archive",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 5,
+        },
+        makeInitialSnapshotContext()
+    );
+    ASSERT_TRUE(writer.isActive());
+
+    writer.recordPacket(PacketIds::ItemRegistryPacket, "item_registry_v1");
+    writer.recordPacket(PacketIds::ItemRegistryPacket, "item_registry_v2");
+    writer.recordPacket(PacketIds::UpdateSoftEnum, "soft_enum_old");
+    writer.recordPacket(PacketIds::AvailableCommands, "available_commands_new");
+    writer.recordPacket(PacketIds::CraftingData, "crafting_seq_1");
+    writer.recordPacket(PacketIds::CraftingData, "crafting_seq_2");
+
+    writer.recordPacket(PacketIds::FullChunkData, "level_chunk_alpha");
+    writer.recordPacket(PacketIds::FullChunkData, "level_chunk_alpha");
+    writer.recordPacket(PacketIds::FullChunkData, "level_chunk_beta");
+    writer.recordPacket(PacketIds::SubChunkPacket, "sub_chunk_one");
+    writer.recordPacket(PacketIds::SubChunkPacket, "sub_chunk_one");
+    writer.recordPacket(PacketIds::SubChunkPacket, "sub_chunk_two");
+    if (verifyCacheCounts) {
+        EXPECT_EQ(writer.levelChunkCacheCount(), 2u);
+        EXPECT_EQ(writer.subChunkCacheCount(), 2u);
+    }
+
+    writer.recordCreateLocalPlayer("local_player_payload");
+    writer.setThumbnailPng(fakePng);
+
+    for (int tick = 0; tick < 12; ++tick) {
+        writer.recordPacket(PacketIds::UpdateBlock, "block_tick_" + std::to_string(tick));
+        writer.updatePlayerPose(
+            10.0f + static_cast<float>(tick),
+            70.0f,
+            -20.0f,
+            45.0f + static_cast<float>(tick),
+            10.0f,
+            75.0f + static_cast<float>(tick) * 0.5f,
+            0.0f,
+            1.5f,
+            0.0f
+        );
+        writer.recordTick();
+    }
+
+    std::string err;
+    ASSERT_TRUE(writer.finishAndSave(zip, archivePath, &err)) << err;
+    EXPECT_FALSE(writer.isActive());
+}
+
+void recordSampleSessionArchive(
+    FakeGameRuntime&             runtime,
+    std::filesystem::path const& replaysDir,
+    std::filesystem::path&       outSavedPath
+) {
+    RecordingEngine recorder(runtime, replaysDir);
+    recorder.attachPacketObserver();
+    EXPECT_TRUE(runtime.packetCaptureEnabled);
+
+    // Passive baseline capture before recording begins.
+    runtime.emitInboundPacket(PacketIds::StartGame, "sg_payload");
+    runtime.emitInboundPacket(PacketIds::FullChunkData, "chunk_0_payload");
+    runtime.emitInboundPacket(
+        PacketIds::SubChunkPacket,
+        buildSingleEntrySubChunkPacket(0, 0, 4, 0, std::string_view("\x09\x00\x01\x02", 4))
+    );
+
+    std::string err;
+    ASSERT_TRUE(recorder.startRecording(&err)) << err;
+
+    // Emit a remote player AddPlayer so entity roster contains both Recorder and Alice.
+    MinimalAddPlayerSpec aliceSpec{};
+    aliceSpec.uuid = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x46, 0x17, 0x88, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+    aliceSpec.name = "Alice";
+    aliceSpec.runtimeId                       = 7777ULL;
+    aliceSpec.uniqueId                        = -7777;
+    aliceSpec.x                               = 18.0f;
+    aliceSpec.y                               = 64.0f;
+    aliceSpec.z                               = -4.0f;
+    aliceSpec.includePassengerOfBlockOptional = true;
+    runtime.emitInboundPacket(PacketIds::AddPlayer, encodeMinimalAddPlayer(aliceSpec));
+    runtime.emitInboundPacket(PacketIds::SetTime, "set_time_active");
+    runtime.emitInboundPacket(PacketIds::UpdateBlock, "block_update_tick_0");
+
+    recorder.onGameTick(20, 3);
+    runtime.livePose.x = 16.0f;
+    recorder.onGameTick(20, 0);
+
+    ASSERT_TRUE(recorder.stopAndSave(&outSavedPath, &err)) << err;
+    recorder.detachPacketObserver();
+    ASSERT_TRUE(std::filesystem::is_regular_file(outSavedPath));
+}
+
+TEST(ArchiveRoundtripTest, WriterAndReaderRoundtripChunksMetadataAndCaches) {
+    ScopedTempDir               temp("archive_writer_reader");
+    LibzipArchive               zip;
+    std::filesystem::path const archivePath = temp.child("writer_roundtrip.playback");
+    std::vector<uint8_t> const  fakePng{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01};
+
+    writeSampleArchiveWithWriter(zip, archivePath, fakePng, true);
+
+    // Simulate mod-data companion entry inside the ZIP alongside replay chunks.
+    std::string err;
+    ASSERT_TRUE(zip.replaceEntry(archivePath, "mods/custom_mod_data.json", "{\"mod\":\"camera_sync\"}", err)) << err;
+    auto const modEntry = zip.readEntry(archivePath, "mods/custom_mod_data.json", 4096, &err);
+    ASSERT_TRUE(modEntry.has_value()) << err;
+    EXPECT_EQ(*modEntry, "{\"mod\":\"camera_sync\"}");
+
+    auto const thumbEntry = zip.readEntry(archivePath, "icon.png", 4096, &err);
+    ASSERT_TRUE(thumbEntry.has_value()) << err;
+    EXPECT_EQ(std::vector<uint8_t>(thumbEntry->begin(), thumbEntry->end()), fakePng);
+
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zip, archivePath, &err)) << err;
+    EXPECT_EQ(reader.meta().name, "Integration Archive");
+    EXPECT_EQ(reader.meta().gameVersion, "1.26.60");
+    EXPECT_EQ(reader.meta().protocolVersion, 944);
+    EXPECT_EQ(reader.totalTicks(), 12);
+    ASSERT_EQ(reader.meta().chunks.size(), 3u);
+
+    std::vector<ReplayPacketEvent> snapPackets;
+    PlaybackSnapshotContext        snapCtx{};
+    ASSERT_TRUE(reader.loadChunkSnapshot(0, snapPackets, &snapCtx, &err)) << err;
+    EXPECT_EQ(snapCtx.dimensionName, "overworld");
+
+    bool                     sawItemRegV2   = false;
+    bool                     sawItemRegV1   = false;
+    bool                     sawSoftEnum    = false;
+    bool                     sawLocalPlayer = false;
+    std::vector<std::string> levelChunks;
+    std::vector<std::string> subChunks;
+    for (auto const& pkt : snapPackets) {
+        if (pkt.isLocalPlayer && pkt.payload == "local_player_payload") sawLocalPlayer = true;
+        if (pkt.packetId == PacketIds::ItemRegistryPacket && pkt.payload == "item_registry_v2") sawItemRegV2 = true;
+        if (pkt.packetId == PacketIds::ItemRegistryPacket && pkt.payload == "item_registry_v1") sawItemRegV1 = true;
+        if (pkt.packetId == PacketIds::UpdateSoftEnum) sawSoftEnum = true;
+        if (pkt.packetId == PacketIds::FullChunkData) levelChunks.push_back(pkt.payload);
+        if (pkt.packetId == PacketIds::SubChunkPacket) subChunks.push_back(pkt.payload);
+    }
+    EXPECT_TRUE(sawLocalPlayer);
+    EXPECT_TRUE(sawItemRegV2);
+    EXPECT_FALSE(sawItemRegV1);
+    EXPECT_FALSE(sawSoftEnum);
+    EXPECT_EQ(levelChunks, (std::vector<std::string>{"level_chunk_alpha", "level_chunk_beta"}));
+    EXPECT_EQ(subChunks, (std::vector<std::string>{"sub_chunk_one", "sub_chunk_two"}));
+
+    for (int expectedTick = 0; expectedTick < 12; ++expectedTick) {
+        SCOPED_TRACE(expectedTick);
+        ReplayTickBatch batch;
+        bool            reachedEnd = false;
+        ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+        ASSERT_FALSE(reachedEnd);
+        EXPECT_EQ(batch.tickIndex, expectedTick);
+        ASSERT_FALSE(batch.packets.empty());
+        EXPECT_EQ(batch.packets[0].payload, "block_tick_" + std::to_string(expectedTick));
+    }
+}
+
+TEST(ArchiveRoundtripTest, ReaderSeeksForwardAndBackwardAcrossChunks) {
+    ScopedTempDir               temp("archive_reader_seek");
+    LibzipArchive               zip;
+    std::filesystem::path const archivePath = temp.child("seek_roundtrip.playback");
+    std::vector<uint8_t> const  fakePng{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01};
+
+    writeSampleArchiveWithWriter(zip, archivePath, fakePng, false);
+
+    std::string           err;
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zip, archivePath, &err)) << err;
+
+    std::vector<ReplayPacketEvent> seekPackets;
+    PlaybackSnapshotContext        snapCtx{};
+    ASSERT_TRUE(reader.seekToTick(7, seekPackets, &snapCtx, &err)) << err;
+    EXPECT_EQ(reader.currentTick(), 7);
+    ReplayTickBatch tick7;
+    bool            reachedEnd = false;
+    ASSERT_TRUE(reader.readNextTick(tick7, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    EXPECT_EQ(tick7.tickIndex, 7);
+
+    ASSERT_TRUE(reader.seekToTick(2, seekPackets, &snapCtx, &err)) << err;
+    EXPECT_EQ(reader.currentTick(), 2);
+    ReplayTickBatch tick2;
+    ASSERT_TRUE(reader.readNextTick(tick2, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    EXPECT_EQ(tick2.tickIndex, 2);
+}
+
+TEST(ArchiveRoundtripTest, ExporterPackagesStagedDirectoryIntoMcprArchive) {
+    ScopedTempDir          temp("archive_exporter_mcpr");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const stagedDir = temp.child("staging/recording_01");
+    std::filesystem::path const mcprPath  = temp.child("exports/exported_replay.mcpr");
+
+    PlaybackChunkWriter chunkWriter;
+    chunkWriter.writeHeader();
+    chunkWriter.startSnapshot();
+    PlaybackSnapshotContext ctx{};
+    ctx.x             = 5.0f;
+    ctx.y             = 68.0f;
+    ctx.z             = -12.0f;
+    ctx.dimensionName = "overworld";
+    chunkWriter.writeSnapshotContext(ctx);
+    chunkWriter.endSnapshot();
+    chunkWriter.writeGamePacket(PacketIds::UpdateBlock, "exported_block_0");
+    chunkWriter.writeNextTick();
+    std::string const chunkBytes = chunkWriter.popBuffer();
+
+    PlaybackMeta meta;
+    meta.schemaVersion   = PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "11111111-2222-4333-8444-555555555555";
+    meta.name            = "Initial Staging Name";
+    meta.worldName       = "ExportedWorld";
+    meta.totalTicks      = 1;
+    meta.gameVersion     = "1.26.60";
+    meta.protocolVersion = 944;
+    meta.chunks.insert_or_assign("chunk_0.bin", PlaybackChunkMeta{1, false});
+
+    writeFileBytes(stagedDir / "metadata.json", meta.toJson());
+    writeFileBytes(stagedDir / "chunk_0.bin", chunkBytes);
+    writeFileBytes(stagedDir / "icon.png", "PNG_STUB");
+
+    auto const readBackMeta = ReplayArchiveExporter::tryReadMeta(stagedDir / "metadata.json");
+    ASSERT_TRUE(readBackMeta.has_value());
+    EXPECT_EQ(readBackMeta->worldName, "ExportedWorld");
+
+    ASSERT_TRUE(ReplayArchiveExporter::exportReplay(stagedDir, mcprPath, "Exported MCPR Replay"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(mcprPath));
+    EXPECT_FALSE(std::filesystem::exists(stagedDir));
+
+    std::string           err;
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), mcprPath, &err)) << err;
+    EXPECT_EQ(reader.meta().name, "Exported MCPR Replay");
+    EXPECT_EQ(reader.meta().worldName, "ExportedWorld");
+    EXPECT_EQ(reader.totalTicks(), 1);
+
+    ReplayTickBatch batch;
+    bool            reachedEnd = false;
+    ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+    ASSERT_FALSE(reachedEnd);
+    ASSERT_EQ(batch.packets.size(), 1u);
+    EXPECT_EQ(batch.packets[0].packetId, PacketIds::UpdateBlock);
+    EXPECT_EQ(batch.packets[0].payload, "exported_block_0");
+}
+
+TEST(ArchiveRoundtripTest, RecordingEngineCapturesBaselineAndActivePacketsToArchive) {
+    ScopedTempDir    temp("engine_capture");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    FakeGameRuntime runtime;
+    runtime.caps       = RuntimeCapabilities{true, true, true, true};
+    runtime.worldsRoot = temp.child("worlds");
+    runtime.inWorld    = true;
+    runtime.livePose   = LivePose{12.5f, 70.0f, -8.25f, 45.0f, -10.0f, 70.0f, true};
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+    std::filesystem::create_directories(replaysDir);
+    std::filesystem::create_directories(runtime.worldsRoot);
+
+    std::filesystem::path savedPath;
+    recordSampleSessionArchive(runtime, replaysDir, savedPath);
+
+    std::string           err;
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), savedPath, &err)) << err;
+    EXPECT_GT(reader.totalTicks(), 0);
+}
+
+TEST(ArchiveRoundtripTest, PacketReplaySessionPlaysBackRecordedEntitiesAndChunks) {
+    ScopedTempDir    temp("engine_to_session");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    FakeGameRuntime runtime;
+    runtime.caps       = RuntimeCapabilities{true, true, true, true};
+    runtime.worldsRoot = temp.child("worlds");
+    runtime.inWorld    = true;
+    runtime.livePose   = LivePose{12.5f, 70.0f, -8.25f, 45.0f, -10.0f, 70.0f, true};
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+    std::filesystem::create_directories(replaysDir);
+    std::filesystem::create_directories(runtime.worldsRoot);
+
+    std::filesystem::path savedPath;
+    recordSampleSessionArchive(runtime, replaysDir, savedPath);
+
+    PacketReplaySession session(runtime);
+    ASSERT_TRUE(session.start(savedPath));
+    EXPECT_TRUE(session.isActive());
+    EXPECT_TRUE(session.isReplayWorldTransitioning());
+    EXPECT_EQ(runtime.leaveWorldCalls, 1);
+
+    runtime.inWorld        = false;
+    runtime.leaveWorldDone = true;
+    for (int i = 0; i < 20 && !session.hasJoinedReplayWorld(); ++i) {
+        session.tickFrame(0.1f);
+        if (!runtime.launchedWorlds.empty()) {
+            runtime.inWorld = true;
+        }
+    }
+    ASSERT_TRUE(session.hasJoinedReplayWorld());
+    EXPECT_EQ(runtime.launchedWorlds.size(), 1u);
+    EXPECT_TRUE(runtime.replayIsolationActive);
+    EXPECT_TRUE(runtime.replayWorldJoined);
+    EXPECT_TRUE(runtime.suppressServerSubTick);
+
+    runtime.pushSubChunkRequest(buildSubChunkRequestPacket(0, 0, 4, 0));
+    EXPECT_TRUE(session.setPaused(false));
+    for (int i = 0; i < 5; ++i) {
+        session.tickFrame(0.1f);
+    }
+
+    auto const players = session.replayPlayers();
+    EXPECT_TRUE(std::any_of(players.begin(), players.end(), [](ReplayPlayerInfo const& p) { return p.recorder; }));
+    EXPECT_TRUE(std::any_of(players.begin(), players.end(), [](ReplayPlayerInfo const& p) {
+        return p.name == "Alice";
+    }));
+    auto const entities = session.replayEntities();
+    EXPECT_GE(entities.size(), 2u);
+
+    bool sawFullChunk = false;
+    bool sawSubChunk  = false;
+    bool sawSetTime   = false;
+    for (auto const& [packetId, payload] : runtime.injectedPackets) {
+        (void)payload;
+        if (packetId == PacketIds::FullChunkData) sawFullChunk = true;
+        if (packetId == PacketIds::SubChunkPacket) sawSubChunk = true;
+        if (packetId == PacketIds::SetTime) sawSetTime = true;
+    }
+    EXPECT_TRUE(sawFullChunk);
+    EXPECT_TRUE(sawSubChunk);
+    EXPECT_TRUE(sawSetTime);
+    EXPECT_TRUE(runtime.cameraOverride.has_value());
+
+    session.requestSeek(15);
+    EXPECT_EQ(session.getCurrentTick(), 15);
+    session.tickFrame(0.1f);
+
+    session.requestStop();
+    runtime.inWorld        = false;
+    runtime.leaveWorldDone = true;
+    EXPECT_FALSE(session.hasJoinedReplayWorld());
+    for (int i = 0; i < 25 && session.isActive(); ++i) {
+        session.tickFrame(0.1f);
+    }
+    EXPECT_FALSE(session.isActive());
+    EXPECT_EQ(runtime.deletedWorlds.size(), 1u);
+}
+
+} // namespace
+} // namespace playback

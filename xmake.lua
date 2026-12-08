@@ -573,42 +573,62 @@ target("playback")
         end
     end)
 
-target("editor-unit-tests")
+local playback_unit_test_files = {
+    "tests/unit/core/action_registry_test.cpp",
+    "tests/unit/core/adaptive_ui_core_test.cpp",
+    "tests/unit/core/byte_buffer_test.cpp",
+    "tests/unit/core/format_codec_test.cpp",
+    "tests/unit/core/protocol_codec_test.cpp",
+    "tests/unit/core/replay_engine_core_test.cpp",
+    "tests/unit/core/touch_and_input_core_test.cpp",
+    "tests/unit/exporting/editor_presentation_helpers_test.cpp",
+    "tests/unit/exporting/export_page_model_test.cpp",
+    "tests/unit/exporting/export_pause_and_transparency_test.cpp",
+    "tests/unit/exporting/export_pipeline_config_test.cpp",
+    "tests/unit/keyframe/keyframe_evaluators_test.cpp",
+    "tests/unit/state/editing_commands_test.cpp",
+    "tests/unit/state/editor_view_model_test.cpp",
+    "tests/unit/state/recording_view_model_test.cpp",
+    "tests/unit/state/replay_browser_view_model_test.cpp",
+    "tests/unit/state/state_primitives_test.cpp",
+}
+
+local playback_integration_test_files = {
+    "tests/integration/archive_roundtrip_test.cpp",
+    "tests/integration/contracts/platform_host_contract_test.cpp",
+    "tests/integration/contracts/preferences_store_contract_test.cpp",
+    "tests/integration/contracts/zip_archive_contract_test.cpp",
+    "tests/integration/project_persistence_test.cpp",
+    "tests/integration/replay_library_test.cpp",
+}
+
+target("playback_unit_tests")
     set_default(false)
     set_kind("binary")
     apply_common_target_flags()
     add_deps("playback_core")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
-    add_includedirs("include")
-    add_files(
-        "tests/core/CoreByteBufferTests.cpp",
-        "tests/core/CoreI18nAndPathTests.cpp",
-        "tests/core/CorePlatformHostTests.cpp",
-        "tests/core/CoreProfileTests.cpp",
-        "tests/core/CoreUnifiedEngineTests.cpp",
-        "tests/core/ThemeSpecAndPillTests.cpp",
-        "tests/core/PlaybackProtocolCodecTests.cpp",
-        "tests/editor/AdaptiveLayoutSolverTests.cpp",
-        "tests/editor/CompatP2Tests.cpp",
-        "tests/editor/CompactTouchLayoutTests.cpp",
-        "tests/editor/CompositionGuideTests.cpp",
-        "tests/editor/EditorCommandsAndNavTests.cpp",
-        "tests/editor/EditorViewModelTests.cpp",
-        "tests/editor/EntityMenuTests.cpp",
-        "tests/editor/ExportEncoderTests.cpp",
-        "tests/editor/ExportPageModelTests.cpp",
-        "tests/editor/ExportPauseTests.cpp",
-        "tests/editor/ExportPresetTests.cpp",
-        "tests/editor/ReplayReloadStateTests.cpp",
-        "tests/editor/SceneVisibilityTests.cpp",
-        "tests/editor/StatusBarTextTests.cpp",
-        "tests/editor/TextWrapTests.cpp",
-        "tests/editor/TimeOfDayTests.cpp",
-        "tests/editor/TimelineToolbarLayoutTests.cpp",
-        "tests/editor/TransparentExportTests.cpp"
-    )
+    add_includedirs("include", "src", "tests")
+    add_files("tests/testing/test_main.cpp")
+    add_files(table.unpack(playback_unit_test_files))
+    on_load(function (target)
+        import("core.base.json")
+        import("core.project.config")
+        local _, active_target = resolve_active_target(io, os, path, json, config)
+        apply_matrix_defines(target, active_target)
+    end)
+
+target("playback_integration_tests")
+    set_default(false)
+    set_kind("binary")
+    apply_common_target_flags()
+    add_deps("playback_core")
+    add_packages("snappy", "libzip", "stduuid", "xxhash")
+    add_includedirs("include", "src", "tests")
+    add_files("tests/testing/test_main.cpp")
+    add_files(table.unpack(playback_integration_test_files))
     if is_plat("windows") then
-        add_files("tests/editor/DownsampleShaderTests.cpp")
+        add_files("tests/platform/windows/downsample_shader_test.cpp")
         add_syslinks("d3d11", "d3dcompiler")
     end
     on_load(function (target)

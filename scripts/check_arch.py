@@ -826,6 +826,120 @@ def check_no_legacy_ui_tokens() -> list[str]:
     return errors
 
 
+def check_test_architecture() -> list[str]:
+    errors: list[str] = []
+
+    for legacy_dir in ("core", "editor", "support"):
+        if (ROOT / "tests" / legacy_dir).exists():
+            errors.append(
+                f"[test-arch] legacy directory tests/{legacy_dir} is forbidden; "
+                "use tests/{testing,unit,integration,platform}/"
+            )
+
+    errors.extend(_check_xmake_cmake_list_sync("playback_unit_test_files", "PLAYBACK_UNIT_TEST_SOURCES"))
+    errors.extend(
+        _check_xmake_cmake_list_sync("playback_integration_test_files", "PLAYBACK_INTEGRATION_TEST_SOURCES")
+    )
+
+    forbidden_cross_platform_include = re.compile(
+        r'^\s*#\s*include\s*[<"]'
+        r"(Windows\.h|windows\.h|d3d11\.h|d3d12\.h|d3dcompiler\.h|dxgi[^>\"']*\.h|wrl/|jni\.h|"
+        r"imgui\.h|imgui_internal\.h|mc/|ll/|playback/platform/windows/|playback/platform/android/)",
+        re.IGNORECASE,
+    )
+    for rel_dir in ("tests/testing", "tests/unit", "tests/integration"):
+        base = ROOT / rel_dir
+        if not base.exists():
+            continue
+        for file_path in sorted(base.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(cleaned.splitlines(), 1):
+                match = forbidden_cross_platform_include.search(line)
+                if match:
+                    errors.append(
+                        f"[test-arch] {rel}:{lineno}: platform/UI/game include '{match.group(1)}' "
+                        f"forbidden in cross-platform tests: {line.strip()}"
+                    )
+
+    forbidden_unit_io_include = re.compile(
+        r'^\s*#\s*include\s*[<"](testing/scoped_temp_dir\.h|playback/platform/io/LibzipArchive\.h)'
+    )
+    unit_base = ROOT / "tests" / "unit"
+    if unit_base.exists():
+        for file_path in sorted(unit_base.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(cleaned.splitlines(), 1):
+                match = forbidden_unit_io_include.search(line)
+                if match:
+                    errors.append(
+                        f"[test-arch] {rel}:{lineno}: disk/ZIP include '{match.group(1)}' "
+                        f"belongs in tests/integration/: {line.strip()}"
+                    )
+
+    test_cpp_name_re = re.compile(r"^[a-z][a-z0-9_]*_test\.cpp$")
+    for rel_dir in ("tests/unit", "tests/integration", "tests/platform"):
+        base = ROOT / rel_dir
+        if not base.exists():
+            continue
+        for file_path in sorted(base.rglob("*.cpp")):
+            if not test_cpp_name_re.match(file_path.name):
+                rel = file_path.relative_to(ROOT).as_posix()
+                errors.append(
+                    f"[test-arch] {rel}: test source filename must match snake_case '*_test.cpp'"
+                )
+
+    testing_file_name_re = re.compile(r"^[a-z][a-z0-9_]*\.(h|hpp|cpp)$")
+    testing_base = ROOT / "tests" / "testing"
+    if testing_base.exists():
+        for file_path in sorted(testing_base.rglob("*")):
+            if not file_path.is_file():
+                continue
+            if not testing_file_name_re.match(file_path.name):
+                rel = file_path.relative_to(ROOT).as_posix()
+                errors.append(
+                    f"[test-arch] {rel}: testing helper filename must be lowercase snake_case"
+                )
+
+    using_namespace_re = re.compile(r"\busing\s+namespace\b")
+    fixture_name_re = re.compile(r"\b(?:class|struct)\s+(\w+Fixture)\s*:\s*(?:public\s+)?(?:::)?testing::Test\b")
+    test_macro_re = re.compile(r"\bTEST(?:_F)?\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)")
+
+    tests_base = ROOT / "tests"
+    if tests_base.exists():
+        for file_path in sorted(tests_base.rglob("*")):
+            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
+            for lineno, line in enumerate(cleaned.splitlines(), 1):
+                if using_namespace_re.search(line):
+                    errors.append(
+                        f"[test-arch] {rel}:{lineno}: 'using namespace' is forbidden in tests/: {line.strip()}"
+                    )
+                fixture_match = fixture_name_re.search(line)
+                if fixture_match:
+                    errors.append(
+                        f"[test-arch] {rel}:{lineno}: test fixture '{fixture_match.group(1)}' must "
+                        "use '<Subject>Test' fixture naming instead of '*Fixture'"
+                    )
+                test_match = test_macro_re.search(line)
+                if test_match:
+                    suite_name, case_name = test_match.group(1), test_match.group(2)
+                    if "_" in suite_name or "_" in case_name:
+                        errors.append(
+                            f"[test-arch] {rel}:{lineno}: TEST/TEST_F identifiers must not contain '_' "
+                            f"('{suite_name}', '{case_name}')"
+                        )
+
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
@@ -849,6 +963,7 @@ def main() -> int:
     errors.extend(check_no_ui_singletons())
     errors.extend(check_no_legacy_ui_god_classes())
     errors.extend(check_android_cmake_sync())
+    errors.extend(check_test_architecture())
     errors.extend(check_matrix_and_tooth())
     errors.extend(check_static_symbols())
 

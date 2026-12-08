@@ -13,6 +13,7 @@ set(PLAYBACK_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 
 option(PLAYBACK_ANDROID_ENABLE_FREETYPE "Enable FreeType for Dear ImGui CJK font rendering" ON)
 option(PLAYBACK_STRIP_LEVIPACK "Strip debug symbols from libplayback_android.so when packaging .levipack" ON)
+option(PLAYBACK_BUILD_TESTS "Build Android ARM64 unit and integration test binaries" ON)
 
 set(PLAYBACK_OFFLINE_DEPS_DIR "$ENV{PLAYBACK_OFFLINE_DEPS_DIR}" CACHE PATH
     "Optional directory containing cached Android FetchContent source dependencies")
@@ -520,3 +521,64 @@ add_custom_command(
 )
 
 add_custom_target(playback_android_levipack ALL DEPENDS "${PLAYBACK_LEVIPACK_OUTPUT}")
+
+set(PLAYBACK_UNIT_TEST_SOURCES
+    "${PLAYBACK_ROOT}/tests/unit/core/action_registry_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/adaptive_ui_core_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/byte_buffer_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/format_codec_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/protocol_codec_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/replay_engine_core_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/touch_and_input_core_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/exporting/editor_presentation_helpers_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/exporting/export_page_model_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/exporting/export_pause_and_transparency_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/exporting/export_pipeline_config_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/keyframe/keyframe_evaluators_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/state/editing_commands_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/state/editor_view_model_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/state/recording_view_model_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/state/replay_browser_view_model_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/state/state_primitives_test.cpp"
+)
+
+set(PLAYBACK_INTEGRATION_TEST_SOURCES
+    "${PLAYBACK_ROOT}/tests/integration/archive_roundtrip_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/contracts/platform_host_contract_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/contracts/preferences_store_contract_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/contracts/zip_archive_contract_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/project_persistence_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/replay_library_test.cpp"
+)
+
+if(PLAYBACK_BUILD_TESTS)
+    add_executable(playback_android_unit_tests
+        "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
+        ${PLAYBACK_UNIT_TEST_SOURCES}
+    )
+    target_include_directories(playback_android_unit_tests PRIVATE
+        "${PLAYBACK_ROOT}/include"
+        "${PLAYBACK_ROOT}/src"
+        "${PLAYBACK_ROOT}/tests"
+    )
+    target_compile_definitions(playback_android_unit_tests PRIVATE ${PLAYBACK_ANDROID_COMMON_DEFINES})
+    target_link_libraries(playback_android_unit_tests PRIVATE playback_core z dl log)
+    target_compile_options(playback_android_unit_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_options(playback_android_unit_tests PRIVATE -static-libstdc++)
+
+    add_executable(playback_android_integration_tests
+        "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
+        ${PLAYBACK_INTEGRATION_TEST_SOURCES}
+        "${PLAYBACK_ROOT}/tests/platform/android/android_replay_store_test.cpp"
+        "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidReplayStore.cpp"
+    )
+    target_include_directories(playback_android_integration_tests PRIVATE
+        "${PLAYBACK_ROOT}/include"
+        "${PLAYBACK_ROOT}/src"
+        "${PLAYBACK_ROOT}/tests"
+    )
+    target_compile_definitions(playback_android_integration_tests PRIVATE ${PLAYBACK_ANDROID_COMMON_DEFINES})
+    target_link_libraries(playback_android_integration_tests PRIVATE playback_core z dl log)
+    target_compile_options(playback_android_integration_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_options(playback_android_integration_tests PRIVATE -static-libstdc++)
+endif()

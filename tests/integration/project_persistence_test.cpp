@@ -1,0 +1,279 @@
+#include "playback/exporting/ExportPresets.h"
+#include "playback/state/editing/ProjectStore.h"
+#include "playback/utils/PathUtils.h"
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include "playback/core/util/PathUtf8.h"
+#include "playback/ports/PlatformHost.h"
+#include "playback/state/editing/models/EditorStateExt.h"
+
+#include "testing/builders/test_data_builders.h"
+#include "testing/fakes/fake_platform_host.h"
+#include "testing/scoped_temp_dir.h"
+#include "testing/test_framework.h"
+
+namespace playback {
+namespace {
+
+using core::util::utf8ToPath;
+using exporting::ExportContainer;
+using exporting::ExportPreset;
+using exporting::ExportPresetStore;
+using exporting::ExportVideoCodec;
+using state::editing::ProjectStore;
+using state::editing::model::CameraEntity;
+using state::editing::model::CameraInterpolationType;
+using state::editing::model::Clip;
+using state::editing::model::EditorStateExt;
+using state::editing::model::SkyMode;
+using state::editing::model::TimeOfDayKeyframe;
+using state::editing::model::WeatherKeyframe;
+using state::editing::model::WeatherOverride;
+using testing::ScopedTempDir;
+using testing::builders::makeSampleCameraKeyframe;
+using testing::fakes::FakePlatformHost;
+using testing::fakes::ScopedFakePlatformHost;
+using utils::PathUtils;
+
+void writeRawFile(std::filesystem::path const& path, std::string_view content) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+}
+
+[[nodiscard]] EditorStateExt makeSampleProject() {
+    EditorStateExt project;
+    project.projectName            = "Cinematic_\xE6\xB5\x8B\xE8\xAF\x95";
+    project.totalTicks             = 480;
+    project.currentTick            = 120;
+    project.fps                    = 60.0f;
+    project.exportInTick           = 20;
+    project.exportOutTick          = 360;
+    project.daytimeOverrideEnabled = true;
+    project.daytimeOverrideTicks   = 13000;
+    project.weatherOverride        = WeatherOverride::Rain;
+    project.skyMode                = SkyMode::Solid;
+    project.skyColor               = 0x112233;
+
+    project.visibility.setHidden("player-uuid-1", true);
+    project.visibility.setHidden("entity:42", true);
+    project.visibility.hideHostileMobs = true;
+    project.visibility.hideParticles   = true;
+
+    CameraEntity cam;
+    cam.id      = "cam_main";
+    cam.name    = "Main Camera";
+    cam.enabled = true;
+
+    auto kf0 = makeSampleCameraKeyframe(0, 10.0f, 70.0f, -5.0f, 30.0f, -5.0f, 70.0f);
+    auto kf1 = makeSampleCameraKeyframe(120, 40.0f, 82.0f, 25.0f, 110.0f, 12.0f, 55.0f);
+    cam.keysByTick.insert(kf0);
+    cam.keysByTick.insert(kf1);
+
+    Clip clip;
+    clip.id            = "clip_1";
+    clip.replayFile    = "sample.playback";
+    clip.inTick        = 0;
+    clip.outTick       = 240;
+    clip.trackTick     = 0;
+    clip.name          = "Opening Shot";
+    clip.exportEnabled = true;
+    cam.clips.push_back(clip);
+    project.cameras.push_back(cam);
+
+    project.timeOfDayTrack.present         = true;
+    project.timeOfDayTrack.keysByTick[0]   = TimeOfDayKeyframe{6000, CameraInterpolationType::Linear};
+    project.timeOfDayTrack.keysByTick[120] = TimeOfDayKeyframe{18000, CameraInterpolationType::Smooth};
+
+    project.weatherTrack.present        = true;
+    project.weatherTrack.keysByTick[60] = WeatherKeyframe{WeatherOverride::Thunder};
+    return project;
+}
+
+TEST(ProjectPersistenceTest, ProjectStoreSaveAndLoadRoundtripsFullProjectState) {
+    ScopedTempDir               temp("project_store_roundtrip");
+    EditorStateExt const        project     = makeSampleProject();
+    std::filesystem::path const projectPath = temp.child("project.pbproj");
+
+    std::string err;
+    ASSERT_TRUE(ProjectStore::save(project, projectPath, err)) << err;
+    EXPECT_TRUE(ProjectStore::exists(projectPath));
+
+    EditorStateExt loaded;
+    ASSERT_TRUE(ProjectStore::load(projectPath, loaded, err)) << err;
+    EXPECT_EQ(loaded.projectName, project.projectName);
+    EXPECT_EQ(loaded.totalTicks, 480);
+    EXPECT_EQ(loaded.currentTick, 120);
+    EXPECT_EQ(loaded.exportInTick, 20);
+    EXPECT_EQ(loaded.exportOutTick, 360);
+    EXPECT_TRUE(loaded.daytimeOverrideEnabled);
+    EXPECT_EQ(loaded.daytimeOverrideTicks, 13000);
+    EXPECT_EQ(loaded.weatherOverride, WeatherOverride::Rain);
+    EXPECT_EQ(loaded.skyMode, SkyMode::Solid);
+    EXPECT_EQ(loaded.skyColor, 0x112233);
+
+    EXPECT_TRUE(loaded.visibility.isHidden("player-uuid-1"));
+    EXPECT_TRUE(loaded.visibility.isHidden("entity:42"));
+    EXPECT_TRUE(loaded.visibility.hideHostileMobs);
+    EXPECT_TRUE(loaded.visibility.hideParticles);
+
+    ASSERT_EQ(loaded.cameras.size(), 1u);
+    EXPECT_EQ(loaded.cameras[0].id, "cam_main");
+    ASSERT_EQ(loaded.cameras[0].keysByTick.size(), 2u);
+    EXPECT_NEAR(loaded.cameras[0].keysByTick.at(120).position.x, 40.0f, 1e-4f);
+    EXPECT_NEAR(loaded.cameras[0].keysByTick.at(120).fov, 55.0f, 1e-4f);
+    ASSERT_EQ(loaded.cameras[0].clips.size(), 1u);
+    EXPECT_EQ(loaded.cameras[0].clips[0].name, "Opening Shot");
+
+    ASSERT_EQ(loaded.timeOfDayTrack.keysByTick.size(), 2u);
+    EXPECT_EQ(loaded.timeOfDayTrack.keysByTick.at(120).timeOfDay, 18000);
+    ASSERT_EQ(loaded.weatherTrack.keysByTick.size(), 1u);
+    EXPECT_EQ(loaded.weatherTrack.keysByTick.at(60).weather, WeatherOverride::Thunder);
+}
+
+TEST(ProjectPersistenceTest, ProjectStoreHandlesUtf8PathsAndCreatesOldBackup) {
+    ScopedTempDir               temp("project_store_utf8_backup");
+    EditorStateExt              project = makeSampleProject();
+    std::filesystem::path const projectPath =
+        temp.child(utf8ToPath("\xE5\xB7\xA5\xE7\xA8\x8B_\xE7\x9B\xAE\xE5\xBD\x95/\xE9\xA1\xB9\xE7\x9B\xAE.pbproj"));
+
+    std::string err;
+    ASSERT_TRUE(ProjectStore::save(project, projectPath, err)) << err;
+    EXPECT_TRUE(ProjectStore::exists(projectPath));
+
+    EditorStateExt loaded;
+    ASSERT_TRUE(ProjectStore::load(projectPath, loaded, err)) << err;
+    EXPECT_EQ(loaded.projectName, project.projectName);
+    EXPECT_EQ(loaded.totalTicks, 480);
+
+    // Second save creates .old backup alongside primary.
+    project.totalTicks = 600;
+    ASSERT_TRUE(ProjectStore::save(project, projectPath, err)) << err;
+    EXPECT_TRUE(ProjectStore::exists(ProjectStore::backupPathFor(projectPath)));
+}
+
+TEST(ProjectPersistenceTest, ProjectStoreRecoversFromBackupAndFailsCleanlyWhenCorrupt) {
+    ScopedTempDir               temp("project_store_errors");
+    std::filesystem::path const missingPath = temp.child("does_not_exist.pbproj");
+
+    EXPECT_FALSE(ProjectStore::exists(missingPath));
+    EditorStateExt loaded;
+    std::string    err;
+    EXPECT_FALSE(ProjectStore::load(missingPath, loaded, err));
+    EXPECT_FALSE(err.empty());
+
+    // Corrupt primary without backup fails cleanly.
+    std::filesystem::path const corruptOnly = temp.child("corrupt_only.pbproj");
+    writeRawFile(corruptOnly, "{not valid json");
+    err.clear();
+    EXPECT_FALSE(ProjectStore::load(corruptOnly, loaded, err));
+    EXPECT_FALSE(err.empty());
+
+    // Corrupt primary WITH valid .old backup recovers automatically from backup.
+    std::filesystem::path const recoverablePath = temp.child("recoverable.pbproj");
+    EditorStateExt              v1;
+    v1.projectName = "BackupVersion";
+    v1.totalTicks  = 111;
+    ASSERT_TRUE(ProjectStore::save(v1, recoverablePath, err)) << err;
+
+    EditorStateExt v2;
+    v2.projectName = "PrimaryVersion";
+    v2.totalTicks  = 222;
+    ASSERT_TRUE(ProjectStore::save(v2, recoverablePath, err)) << err;
+    ASSERT_TRUE(ProjectStore::exists(ProjectStore::backupPathFor(recoverablePath)));
+
+    writeRawFile(recoverablePath, "{corrupted primary");
+    EditorStateExt recovered;
+    ASSERT_TRUE(ProjectStore::load(recoverablePath, recovered, err)) << err;
+    EXPECT_EQ(recovered.projectName, "BackupVersion");
+    EXPECT_EQ(recovered.totalTicks, 111);
+}
+
+TEST(ProjectPersistenceTest, ExportPresetStoreSaveLoadDeleteAndCorruptFile) {
+    ScopedTempDir               temp("export_preset_store");
+    std::filesystem::path const presetFile = temp.child("config/export-presets.json");
+    std::vector<std::string>    warnings;
+
+    ExportPresetStore store(presetFile, [&](std::string const& msg) { warnings.push_back(msg); });
+    ASSERT_TRUE(store.load());
+    EXPECT_TRUE(store.presets().empty());
+
+    ExportPreset first;
+    first.name                 = "Cinematic 4K";
+    first.container            = ExportContainer::Mov;
+    first.videoCodec           = ExportVideoCodec::H265;
+    first.resolutionX          = 3840;
+    first.resolutionY          = 2160;
+    first.frameRate            = {60, 1};
+    std::string const added1Id = store.add(first).id;
+
+    ExportPreset second;
+    second.name        = "Cinematic 4K";
+    second.resolutionX = 1280;
+    second.resolutionY = 720;
+    auto const added2  = store.add(second);
+    EXPECT_EQ(added2.name, "Cinematic 4K (2)");
+
+    EXPECT_TRUE(store.rename(added2.id, "Draft 720p"));
+    store.recordThroughput(120'000'000.0);
+    ASSERT_TRUE(store.save());
+
+    // Reload from disk into a fresh store instance.
+    ExportPresetStore reloaded(presetFile);
+    ASSERT_TRUE(reloaded.load());
+    ASSERT_EQ(reloaded.presets().size(), 2u);
+    auto const* foundFirst = reloaded.find(added1Id);
+    ASSERT_TRUE(foundFirst != nullptr);
+    EXPECT_EQ(foundFirst->name, "Cinematic 4K");
+    EXPECT_EQ(foundFirst->container, ExportContainer::Mov);
+    EXPECT_EQ(foundFirst->videoCodec, ExportVideoCodec::H265);
+    EXPECT_EQ(foundFirst->resolutionX, 3840u);
+    EXPECT_EQ(foundFirst->resolutionY, 2160u);
+    ASSERT_TRUE(reloaded.stats().pixelsPerSecond.has_value());
+    EXPECT_NEAR(*reloaded.stats().pixelsPerSecond, 120'000'000.0, 1.0);
+
+    // Delete one preset and verify persistence.
+    ASSERT_TRUE(reloaded.remove(added1Id));
+    ASSERT_TRUE(reloaded.save());
+
+    ExportPresetStore afterDelete(presetFile);
+    ASSERT_TRUE(afterDelete.load());
+    ASSERT_EQ(afterDelete.presets().size(), 1u);
+    EXPECT_EQ(afterDelete.presets()[0].name, "Draft 720p");
+
+    // Corrupt preset file creates .bad copy, emits warning, and returns false.
+    writeRawFile(presetFile, "{corrupt presets");
+    ExportPresetStore corruptStore(presetFile, [&](std::string const& msg) { warnings.push_back(msg); });
+    EXPECT_FALSE(corruptStore.load());
+    EXPECT_TRUE(corruptStore.presets().empty());
+    EXPECT_TRUE(std::filesystem::is_regular_file(std::filesystem::path(presetFile).concat(".bad")));
+    EXPECT_FALSE(warnings.empty());
+}
+
+TEST(ProjectPersistenceTest, PathUtilsResolvesDirectoriesWithFakePlatformHost) {
+    ScopedTempDir          temp("path_utils_host");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+
+    EXPECT_EQ(PathUtils::getReplaysDir(), temp.child("data/replays"));
+    EXPECT_EQ(PathUtils::getProjectsDir(), temp.child("data/projects"));
+    EXPECT_EQ(PathUtils::getSharedTempDir(), temp.child("data/temp"));
+
+    auto const tempJobDir = PathUtils::createTemp("export-job-1");
+    EXPECT_EQ(tempJobDir, temp.child("data/temp/export-job-1"));
+    EXPECT_TRUE(std::filesystem::is_directory(tempJobDir));
+
+    auto const defaultProj = ProjectStore::defaultProjectPath("my_replay.playback");
+    EXPECT_EQ(defaultProj, temp.child("data/projects/my_replay.pbproj").lexically_normal());
+}
+
+} // namespace
+} // namespace playback

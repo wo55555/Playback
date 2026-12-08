@@ -1,0 +1,179 @@
+#include "playback/ports/PlatformHost.h"
+
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <utility>
+
+#include "testing/fakes/fake_platform_host.h"
+#include "testing/scoped_temp_dir.h"
+#include "testing/test_framework.h"
+
+namespace playback::ports {
+namespace {
+
+using playback::testing::ScopedTempDir;
+using playback::testing::fakes::FakePlatformHost;
+using playback::testing::fakes::ScopedFakePlatformHost;
+
+class ScopedPlatformHostRestore {
+public:
+    ScopedPlatformHostRestore() noexcept : mPrevious(tryPlatformHost()) {}
+    ~ScopedPlatformHostRestore() { setPlatformHost(mPrevious); }
+
+    ScopedPlatformHostRestore(ScopedPlatformHostRestore const&)            = delete;
+    ScopedPlatformHostRestore& operator=(ScopedPlatformHostRestore const&) = delete;
+
+private:
+    IPlatformHost* mPrevious{nullptr};
+};
+
+int sampleSlotTargetA(int v) { return v + 1; }
+int sampleSlotTargetB(int v) { return v + 2; }
+
+TEST(PlatformHostContractTest, GlobalPortRegistrationScopedRestoreAndFallbackStub) {
+    ScopedPlatformHostRestore restoreGuard;
+    ScopedTempDir             temp("platform_host_port");
+
+    // Fallback stub when no host is registered.
+    setPlatformHost(nullptr);
+    EXPECT_EQ(tryPlatformHost(), nullptr);
+
+    auto& fallback = platformHost();
+    EXPECT_FALSE(fallback.patchVtableSlot(nullptr, nullptr, nullptr));
+    EXPECT_FALSE(fallback.revealPath(temp.path()));
+    EXPECT_FALSE(fallback.requestDeferredWindowClose(nullptr));
+    EXPECT_EQ(fallback.currentProtocolVersion(), 0);
+    EXPECT_TRUE(fallback.currentGameVersion().empty());
+
+    bool                                 callbackInvoked = false;
+    std::optional<std::filesystem::path> pickedPath      = temp.child("sentinel");
+    fallback.requestFilePick({}, [&](std::optional<std::filesystem::path> path) {
+        callbackInvoked = true;
+        pickedPath      = path;
+    });
+    EXPECT_TRUE(callbackInvoked);
+    EXPECT_FALSE(pickedPath.has_value());
+
+    // ScopedFakePlatformHost nests and restores previous host cleanly.
+    FakePlatformHost outerHost(temp.child("outer"));
+    FakePlatformHost innerHost(temp.child("inner"));
+
+    {
+        ScopedFakePlatformHost scopedOuter(outerHost);
+        EXPECT_EQ(tryPlatformHost(), &outerHost);
+        EXPECT_EQ(&platformHost(), &outerHost);
+
+        {
+            ScopedFakePlatformHost scopedInner(innerHost);
+            EXPECT_EQ(tryPlatformHost(), &innerHost);
+            EXPECT_EQ(&platformHost(), &innerHost);
+        }
+
+        EXPECT_EQ(tryPlatformHost(), &outerHost);
+        EXPECT_EQ(&platformHost(), &outerHost);
+    }
+
+    EXPECT_EQ(tryPlatformHost(), nullptr);
+}
+
+TEST(PlatformHostContractTest, FakeHostDirectoriesConfigLoggingAndTraits) {
+    ScopedPlatformHostRestore restoreGuard;
+    ScopedTempDir             temp("platform_host_dirs");
+    FakePlatformHost          host(temp.path());
+    host.gameVersion                    = "1.26.60";
+    host.protocolVersion                = 944;
+    host.hostTraits.defaultInputMode    = InputMode::Touch;
+    host.hostTraits.hasDesktopWindow    = false;
+    host.hostTraits.usesOverlayViewport = true;
+    host.fontPaths.iconFont             = temp.child("fonts/icons.ttf");
+    host.fontPaths.cjkFonts.push_back(temp.child("fonts/cjk.ttf"));
+
+    ScopedFakePlatformHost scopedHost(host);
+
+    EXPECT_EQ(platformHost().modDir(), temp.path());
+    EXPECT_EQ(platformHost().dataDir(), temp.child("data"));
+    EXPECT_EQ(platformHost().configDir(), temp.child("config"));
+    EXPECT_EQ(platformHost().currentGameVersion(), "1.26.60");
+    EXPECT_EQ(platformHost().currentProtocolVersion(), 944);
+
+    auto const traits = platformHost().traits();
+    EXPECT_EQ(traits.defaultInputMode, InputMode::Touch);
+    EXPECT_FALSE(traits.hasDesktopWindow);
+    EXPECT_TRUE(traits.usesOverlayViewport);
+
+    auto const fonts = platformHost().uiFontPaths();
+    EXPECT_EQ(fonts.iconFont, temp.child("fonts/icons.ttf"));
+    ASSERT_EQ(fonts.cjkFonts.size(), 1u);
+    EXPECT_EQ(fonts.cjkFonts[0], temp.child("fonts/cjk.ttf"));
+
+    platformHost().config().record.localPlayerUpdatesPerSecond = 120;
+    EXPECT_EQ(host.hostConfig.record.localPlayerUpdatesPerSecond, 120);
+
+    logMessage(LogLevel::Info, "plain message");
+    logDebug("debug {}", 1);
+    logWarn("warn {}", "alpha");
+    logError("err {}", 99);
+
+    ASSERT_EQ(host.logs.size(), 4u);
+    EXPECT_EQ(host.logs[0].first, LogLevel::Info);
+    EXPECT_EQ(host.logs[0].second, "plain message");
+    EXPECT_EQ(host.logs[1].first, LogLevel::Debug);
+    EXPECT_EQ(host.logs[1].second, "debug 1");
+    EXPECT_EQ(host.logs[2].first, LogLevel::Warn);
+    EXPECT_EQ(host.logs[2].second, "warn alpha");
+    EXPECT_EQ(host.logs[3].first, LogLevel::Error);
+    EXPECT_EQ(host.logs[3].second, "err 99");
+}
+
+TEST(PlatformHostContractTest, FilePickerRevealDeferredCloseAndVtablePatch) {
+    ScopedPlatformHostRestore restoreGuard;
+    ScopedTempDir             temp("platform_host_ops");
+    FakePlatformHost          host(temp.path());
+    ScopedFakePlatformHost    scopedHost(host);
+
+    // File picker records request and delivers configured selection.
+    host.nextFilePickResult = temp.child("picked/sample.playback");
+    std::optional<std::filesystem::path> received;
+    platformHost().requestFilePick(
+        FilePickRequest{
+            .mode       = FilePickMode::OpenFile,
+            .title      = "Choose Replay",
+            .initialDir = temp.path(),
+            .filters    = {FileFilter{"Replay", {".playback"}}},
+        },
+        [&](std::optional<std::filesystem::path> chosen) { received = std::move(chosen); }
+    );
+    ASSERT_EQ(host.filePickRequests.size(), 1u);
+    EXPECT_EQ(host.filePickRequests[0].title, "Choose Replay");
+    ASSERT_TRUE(received.has_value());
+    EXPECT_EQ(*received, temp.child("picked/sample.playback"));
+
+    // Reveal path and deferred window close capture arguments and return configured flags.
+    host.revealResult        = true;
+    host.deferredCloseResult = false;
+    int   dummyWindow        = 0;
+    void* nativeWindow       = &dummyWindow;
+    EXPECT_TRUE(platformHost().revealPath(temp.child("data/replays")));
+    EXPECT_FALSE(platformHost().requestDeferredWindowClose(nativeWindow));
+    ASSERT_EQ(host.revealedPaths.size(), 1u);
+    EXPECT_EQ(host.revealedPaths[0], temp.child("data/replays"));
+    ASSERT_EQ(host.deferredCloseWindows.size(), 1u);
+    EXPECT_EQ(host.deferredCloseWindows[0], nativeWindow);
+
+    // Vtable slot patching rejects nullptr and swaps non-null slots.
+    EXPECT_FALSE(platformHost().patchVtableSlot(nullptr, nullptr, nullptr));
+
+    void* slot   = reinterpret_cast<void*>(&sampleSlotTargetA);
+    void* oldOut = nullptr;
+    ASSERT_TRUE(platformHost().patchVtableSlot(&slot, reinterpret_cast<void*>(&sampleSlotTargetB), &oldOut));
+    EXPECT_EQ(oldOut, reinterpret_cast<void*>(&sampleSlotTargetA));
+    EXPECT_EQ(slot, reinterpret_cast<void*>(&sampleSlotTargetB));
+    ASSERT_EQ(host.vtablePatches.size(), 1u);
+    EXPECT_EQ(host.vtablePatches[0].slot, &slot);
+    EXPECT_EQ(host.vtablePatches[0].oldFn, reinterpret_cast<void*>(&sampleSlotTargetA));
+    EXPECT_EQ(host.vtablePatches[0].newFn, reinterpret_cast<void*>(&sampleSlotTargetB));
+}
+
+} // namespace
+} // namespace playback::ports

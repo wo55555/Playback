@@ -1,0 +1,249 @@
+#include "playback/io/ReplayLibrary.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include "playback/core/format/PlaybackMeta.h"
+#include "playback/core/util/PathUtf8.h"
+#include "playback/platform/io/LibzipArchive.h"
+#include "playback/ports/PlatformHost.h"
+#include "playback/ports/ZipArchive.h"
+#include "playback/utils/PathUtils.h"
+
+#include "testing/builders/test_data_builders.h"
+#include "testing/fakes/fake_platform_host.h"
+#include "testing/scoped_temp_dir.h"
+#include "testing/test_framework.h"
+
+namespace playback {
+namespace {
+
+using core::format::PlaybackMeta;
+using core::format::ReplayCompatibilityMode;
+using core::util::utf8ToPath;
+using io::ReplayLibrary;
+using io::ReplaySort;
+using io::ReplaySummary;
+using platform::io::LibzipArchive;
+using ports::IZipArchive;
+using ports::ZipWriteEntry;
+using testing::ScopedTempDir;
+using testing::builders::makeSampleMeta;
+using testing::fakes::FakePlatformHost;
+using testing::fakes::ScopedFakePlatformHost;
+using utils::PathUtils;
+
+class ScopedLibzipPort {
+public:
+    ScopedLibzipPort() noexcept
+    : mHadPrevious(ports::hasZipArchive()),
+      mPrevious(mHadPrevious ? &ports::zipArchive() : nullptr) {
+        ports::setZipArchive(&mArchive);
+    }
+
+    ~ScopedLibzipPort() { ports::setZipArchive(mHadPrevious ? mPrevious : nullptr); }
+
+    ScopedLibzipPort(ScopedLibzipPort const&)            = delete;
+    ScopedLibzipPort& operator=(ScopedLibzipPort const&) = delete;
+
+    [[nodiscard]] LibzipArchive& get() noexcept { return mArchive; }
+
+private:
+    LibzipArchive mArchive;
+    bool          mHadPrevious{false};
+    IZipArchive*  mPrevious{nullptr};
+};
+
+[[nodiscard]] std::vector<uint8_t> toBytes(std::string_view text) {
+    return {reinterpret_cast<uint8_t const*>(text.data()), reinterpret_cast<uint8_t const*>(text.data()) + text.size()};
+}
+
+void writePlaybackArchive(
+    IZipArchive const&           zip,
+    std::filesystem::path const& path,
+    PlaybackMeta const&          meta,
+    std::vector<uint8_t> const&  iconPng = {}
+) {
+    std::vector<ZipWriteEntry> entries;
+    entries.push_back(ZipWriteEntry{"metadata.json", toBytes(meta.toJson())});
+    entries.push_back(ZipWriteEntry{"chunk_0.bin", toBytes("stub_chunk")});
+    if (!iconPng.empty()) {
+        entries.push_back(ZipWriteEntry{"icon.png", iconPng});
+    }
+    std::string err;
+    ASSERT_TRUE(zip.writeArchive(path, entries, err)) << err;
+}
+
+void writeRawBytes(std::filesystem::path const& path, std::string_view content) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+}
+
+TEST(ReplayLibraryTest, LoadReplaysListsMultipleValidArchivesWithMetadataAndThumbnail) {
+    ScopedTempDir    temp("replay_library_list");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir = PathUtils::getReplaysDir();
+    std::vector<uint8_t> const  fakePng{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x42};
+
+    auto metaA       = makeSampleMeta("Alpha Run", "1.26.60", 944);
+    metaA.worldName  = "Survival Base";
+    metaA.totalTicks = 400;
+    writePlaybackArchive(zipPort.get(), replaysDir / "alpha_run.playback", metaA, fakePng);
+
+    auto metaB       = makeSampleMeta("Beta Castle", "1.26.60", 944);
+    metaB.worldName  = "Creative Citadel";
+    metaB.totalTicks = 1200;
+    writePlaybackArchive(zipPort.get(), replaysDir / "beta_castle.playback", metaB);
+
+    auto replays = ReplayLibrary::loadReplays();
+    ASSERT_EQ(replays.size(), 2u);
+
+    ReplayLibrary::sortReplays(replays, ReplaySort::ReplayName, false);
+    EXPECT_EQ(replays[0].replayName, "Alpha Run");
+    EXPECT_EQ(replays[0].worldName, "Survival Base");
+    EXPECT_EQ(replays[0].totalTicks, 400);
+    EXPECT_EQ(replays[0].compatibilityMode, ReplayCompatibilityMode::SameProtocol);
+    EXPECT_TRUE(replays[0].canOpen);
+    EXPECT_TRUE(replays[0].problem.empty());
+
+    std::string const loadedThumb = ReplayLibrary::readThumbnailPng(replays[0].path);
+    EXPECT_EQ(std::vector<uint8_t>(loadedThumb.begin(), loadedThumb.end()), fakePng);
+
+    EXPECT_EQ(replays[1].replayName, "Beta Castle");
+    EXPECT_TRUE(replays[1].canOpen);
+
+    ReplayLibrary::sortReplays(replays, ReplaySort::Duration, true);
+    EXPECT_EQ(replays[0].replayName, "Beta Castle");
+
+    auto const filtered = ReplayLibrary::filterReplays(replays, "citadel");
+    ASSERT_EQ(filtered.size(), 1u);
+    EXPECT_EQ(filtered[0].replayName, "Beta Castle");
+}
+
+TEST(ReplayLibraryTest, HandlesUtf8CjkFilenamesAndFlagsCorruptArchives) {
+    ScopedTempDir    temp("replay_library_cjk_corrupt");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+
+    // Valid CJK filename & metadata.
+    auto cjkMeta      = makeSampleMeta("\xE7\xB2\xBE\xE5\xBD\xA9\xE5\x9B\x9E\xE6\x94\xBE", "1.26.60", 944);
+    cjkMeta.worldName = "\xE4\xB8\xBB\xE4\xB8\x96\xE7\x95\x8C_\xE6\xB5\x8B\xE8\xAF\x95";
+    writePlaybackArchive(
+        zipPort.get(),
+        replaysDir / utf8ToPath("\xE7\xB2\xBE\xE5\xBD\xA9\xE5\x9B\x9E\xE6\x94\xBE.playback"),
+        cjkMeta
+    );
+
+    // Corrupt non-ZIP file with .playback extension.
+    writeRawBytes(replaysDir / "corrupt_non_zip.playback", "not a valid zip stream");
+
+    // Valid ZIP missing metadata.json.
+    std::string err;
+    ASSERT_TRUE(zipPort.get().writeArchive(
+        replaysDir / "missing_meta.playback",
+        {
+            ZipWriteEntry{"chunk_0.bin", toBytes("data")}
+    },
+        err
+    )) << err;
+
+    // Incompatible protocolVersion (0).
+    auto badVerMeta = makeSampleMeta("Incompatible Replay", "1.20.0", 0);
+    writePlaybackArchive(zipPort.get(), replaysDir / "incompatible.playback", badVerMeta);
+
+    // Non-.playback file must be ignored.
+    writeRawBytes(replaysDir / "notes.txt", "ignore me");
+
+    auto replays = ReplayLibrary::loadReplays(replaysDir);
+    ASSERT_EQ(replays.size(), 4u);
+
+    auto const findById = [&](std::string_view id) -> ReplaySummary const* {
+        for (auto const& r : replays) {
+            if (r.replayId == id) return &r;
+        }
+        return nullptr;
+    };
+
+    auto const* validCjk = findById("\xE7\xB2\xBE\xE5\xBD\xA9\xE5\x9B\x9E\xE6\x94\xBE.playback");
+    ASSERT_TRUE(validCjk != nullptr);
+    EXPECT_TRUE(validCjk->canOpen);
+    EXPECT_EQ(validCjk->worldName, "\xE4\xB8\xBB\xE4\xB8\x96\xE7\x95\x8C_\xE6\xB5\x8B\xE8\xAF\x95");
+    EXPECT_TRUE(validCjk->problem.empty());
+
+    auto const* corrupt = findById("corrupt_non_zip.playback");
+    ASSERT_TRUE(corrupt != nullptr);
+    EXPECT_FALSE(corrupt->canOpen);
+    EXPECT_FALSE(corrupt->problem.empty());
+
+    auto const* missingMeta = findById("missing_meta.playback");
+    ASSERT_TRUE(missingMeta != nullptr);
+    EXPECT_FALSE(missingMeta->canOpen);
+    EXPECT_FALSE(missingMeta->problem.empty());
+
+    auto const* incompatible = findById("incompatible.playback");
+    ASSERT_TRUE(incompatible != nullptr);
+    EXPECT_FALSE(incompatible->canOpen);
+    EXPECT_FALSE(incompatible->problem.empty());
+}
+
+TEST(ReplayLibraryTest, RenameImportAndDeleteThroughPublicApi) {
+    ScopedTempDir    temp("replay_library_mutations");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir   = PathUtils::getReplaysDir();
+    std::filesystem::path const originalPath = replaysDir / "original_clip.playback";
+    auto const                  meta         = makeSampleMeta("Original Clip", "1.26.60", 944);
+    writePlaybackArchive(zipPort.get(), originalPath, meta);
+
+    auto const found = ReplayLibrary::findReplay("original_clip");
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->replayName, "Original Clip");
+
+    // Rename updates metadata.json and renames file on disk.
+    std::string err;
+    ASSERT_TRUE(ReplayLibrary::renameReplay(*found, "Renamed_\xE5\x9B\x9E\xE6\x94\xBE", err)) << err;
+    EXPECT_FALSE(std::filesystem::exists(originalPath));
+    std::filesystem::path const renamedPath = replaysDir / utf8ToPath("Renamed_\xE5\x9B\x9E\xE6\x94\xBE.playback");
+    EXPECT_TRUE(std::filesystem::is_regular_file(renamedPath));
+
+    auto const reloaded = ReplayLibrary::findReplay("Renamed_\xE5\x9B\x9E\xE6\x94\xBE.playback");
+    ASSERT_TRUE(reloaded.has_value());
+    EXPECT_EQ(reloaded->replayName, "Renamed_\xE5\x9B\x9E\xE6\x94\xBE");
+
+    // Import an external .playback into replaysDir.
+    std::filesystem::path const externalSource = temp.child("external/imported_clip.playback");
+    writePlaybackArchive(zipPort.get(), externalSource, makeSampleMeta("Imported Clip", "1.26.60", 944));
+    ASSERT_TRUE(ReplayLibrary::importReplay(externalSource, err)) << err;
+    EXPECT_TRUE(std::filesystem::is_regular_file(replaysDir / "imported_clip.playback"));
+
+    // Delete removes the replay file; repeating delete returns false with error.
+    ASSERT_TRUE(ReplayLibrary::deleteReplay(*reloaded, err)) << err;
+    EXPECT_FALSE(std::filesystem::exists(renamedPath));
+    EXPECT_FALSE(ReplayLibrary::deleteReplay(*reloaded, err));
+    EXPECT_FALSE(err.empty());
+}
+
+} // namespace
+} // namespace playback
