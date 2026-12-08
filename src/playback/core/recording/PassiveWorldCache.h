@@ -18,6 +18,14 @@ class PlaybackArchiveWriter;
 
 namespace playback::core::recording {
 
+struct PassiveWorldSnapshot {
+    std::vector<core::format::SerializedPacket> configurationPackets;
+    std::vector<core::format::SerializedPacket> chunkPackets;
+    std::vector<core::format::SerializedPacket> snapshotGamePackets;
+    std::size_t                                 fullChunkCount{0};
+    std::size_t                                 subChunkCount{0};
+};
+
 // Bounded passive cache of configuration, time, and chunk packets observed while in a live world.
 // Used to seed a PlaybackArchiveWriter snapshot when recording starts mid-session.
 class PassiveWorldCache {
@@ -32,6 +40,8 @@ public:
     void clear() noexcept;
 
     void observePacket(uint16_t packetId, std::string payload);
+
+    [[nodiscard]] PassiveWorldSnapshot collectSnapshot() const;
 
     void seedWriter(
         core::format::PlaybackArchiveWriter& writer,

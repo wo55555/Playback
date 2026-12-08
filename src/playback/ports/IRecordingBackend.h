@@ -1,0 +1,207 @@
+#pragma once
+
+#include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/recording/ReplayArchiveExporter.h"
+#include "playback/ports/IGameRuntime.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace playback::ports {
+
+struct RecordingBackendCapabilities {
+    bool packetCapture{false};
+    bool liveWorldSnapshot{false};
+    bool supportsPersistentCrossVersion{false};
+    bool supportsResourcePackEmbed{false};
+    bool supportsAsyncExport{false};
+};
+
+struct RecordingDimensionInfo {
+    int32_t     dimensionId{0};
+    int32_t     minHeight{-64};
+    int32_t     maxHeight{320};
+    std::string name{"minecraft:overworld"};
+    bool        valid{false};
+};
+
+struct RecordingCameraSample {
+    float offsetX{};
+    float offsetY{};
+    float offsetZ{};
+    float fov{70.0f};
+    bool  hasView{false};
+    float viewX{};
+    float viewY{};
+    float viewZ{};
+    float viewYaw{};
+    float viewPitch{};
+};
+
+struct RecordingLocalViewFrame {
+    float fraction{};
+    float pitch{};
+    float yaw{};
+};
+
+struct RecordingViewRotation {
+    float pitch{};
+    float yaw{};
+    bool  valid{false};
+};
+
+struct RecordingSnapshotBundle {
+    core::format::PlaybackSnapshotContext       context{};
+    std::vector<core::format::SerializedPacket> configurationPackets;
+    std::vector<core::format::SerializedPacket> levelChunkPackets;
+    std::vector<core::format::SerializedPacket> subChunkPackets;
+    std::vector<std::string>                    persistentChunks;
+    std::vector<core::format::SerializedPacket> entityPackets;
+    std::optional<std::string>                  localPlayerPayload;
+    int32_t                                     dimensionId{0};
+};
+
+enum class RecordingSnapshotStatus : uint8_t {
+    Ready,
+    Pending,
+    NotReady,
+    Failed,
+};
+
+struct RecordingTickDelta {
+    std::vector<core::format::SerializedPacket>           packets;
+    std::vector<core::format::EntityMoveSample>           entityMoves;
+    std::optional<RecordingCameraSample>                  cameraSample;
+    std::vector<std::string>                              persistentChunks;
+    std::vector<core::format::PersistentBlockUpdateEntry> persistentBlockUpdates;
+    std::optional<int32_t>                                persistentBlockDimension;
+    std::vector<core::format::PersistentItemUpdateEntry>  persistentItemUpdates;
+};
+
+struct RecordingPackExportJob {
+    std::function<void(std::filesystem::path const& stagingDir)> finalizeStagedPacks;
+    core::recording::ReplayResourcePackWriterFn                  writeResourcePacks;
+};
+
+// SDK-agnostic recording backend port decoupling RecordingEngine from platform-specific
+// live-world snapshot capture, packet observation, and thumbnail/pack export hooks.
+class IRecordingBackend {
+public:
+    virtual ~IRecordingBackend() = default;
+
+    [[nodiscard]] virtual RecordingBackendCapabilities capabilities() const noexcept = 0;
+    [[nodiscard]] virtual bool                         isReplayMode() const noexcept { return false; }
+    [[nodiscard]] virtual bool                         isInWorld() const noexcept = 0;
+    [[nodiscard]] virtual bool                         isInWorldForThumbnail() const noexcept { return isInWorld(); }
+    [[nodiscard]] virtual std::string                  currentWorldName() const { return {}; }
+    [[nodiscard]] virtual RecordingDimensionInfo       currentDimension() const { return {}; }
+    [[nodiscard]] virtual int64_t                      currentLocalPlayerRuntimeId() const { return 0; }
+    [[nodiscard]] virtual LivePose                     readLivePose() const { return {}; }
+    [[nodiscard]] virtual RecordingViewRotation        readLocalViewRotation() const {
+        auto const pose = readLivePose();
+        return RecordingViewRotation{pose.pitch, pose.yaw, pose.valid};
+    }
+    [[nodiscard]] virtual int localViewSampleRate() const noexcept { return 20; }
+
+    virtual void setInboundPacketObserver(IGameRuntime::InboundPacketObserver observer) { (void)observer; }
+    virtual void setPacketCaptureEnabled(bool enabled) = 0;
+
+    // Thumbnail hooks
+    [[nodiscard]] virtual bool hasThumbnailProvider() const noexcept { return false; }
+    virtual void               requestThumbnailCapture() {}
+    [[nodiscard]] virtual bool saveCapturedThumbnailPng(std::filesystem::path const& outPath) {
+        (void)outPath;
+        return false;
+    }
+
+    // Lifecycle & snapshot/tick hooks
+    virtual void onRecordingStarted(std::filesystem::path const& stagingDir) { (void)stagingDir; }
+    virtual void onRecordingStopped() {}
+    virtual void onRecordingAborted() {}
+    virtual void onRecordingFailed(std::string_view reason) { (void)reason; }
+    virtual void onPendingRecordingDiscarded() { onRecordingAborted(); }
+    virtual void onSnapshotConfigurationPackets(std::vector<core::format::SerializedPacket> const& packets) {
+        (void)packets;
+    }
+
+    [[nodiscard]] virtual RecordingSnapshotStatus
+    captureInitialSnapshot(RecordingSnapshotBundle& out, std::string* error) {
+        (void)out;
+        (void)error;
+        return RecordingSnapshotStatus::NotReady;
+    }
+
+    [[nodiscard]] virtual RecordingSnapshotStatus stepInitialSnapshot(
+        RecordingSnapshotBundle& out,
+        bool                     finishNow,
+        bool                     pendingDimensionSnapshot,
+        std::string*             error
+    ) {
+        (void)finishNow;
+        (void)pendingDimensionSnapshot;
+        return captureInitialSnapshot(out, error);
+    }
+
+    [[nodiscard]] virtual bool beginRotationSnapshot(std::string* error) {
+        (void)error;
+        return false;
+    }
+
+    [[nodiscard]] virtual RecordingSnapshotStatus
+    stepRotationSnapshot(RecordingSnapshotBundle& out, bool finalPass, std::string* error) {
+        (void)out;
+        (void)finalPass;
+        (void)error;
+        return RecordingSnapshotStatus::NotReady;
+    }
+
+    virtual void discardRotationSnapshot() {}
+
+    [[nodiscard]] virtual bool isDimensionLoading() const { return false; }
+
+    [[nodiscard]] virtual std::optional<int32_t>
+    extractPacketDimension(uint16_t packetId, std::string_view payload) const {
+        (void)packetId;
+        (void)payload;
+        return std::nullopt;
+    }
+
+    virtual void partitionDimensionTransition(int32_t oldDimensionId, int32_t newDimensionId, bool keepOldPackets) {
+        (void)oldDimensionId;
+        (void)newDimensionId;
+        (void)keepOldPackets;
+    }
+
+    virtual void commitDimensionTransition(int32_t newDimensionId) { (void)newDimensionId; }
+
+    virtual void onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId) {
+        (void)oldDimensionId;
+        (void)newDimensionId;
+    }
+
+    virtual void flushDeferredTerrainBeforeTick(
+        std::vector<core::format::SerializedPacket>& packets,
+        std::vector<std::string>&                    persistentChunks
+    ) {
+        (void)packets;
+        (void)persistentChunks;
+    }
+
+    virtual void collectPendingPacketsDelta(RecordingTickDelta& out) {
+        flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
+    }
+
+    virtual void collectTickStateDelta(RecordingTickDelta& out) { (void)out; }
+    virtual void clearTickStateCaches() {}
+
+    [[nodiscard]] virtual RecordingPackExportJob takePackExportJob() { return {}; }
+    virtual void                                 releaseWorkerPool() {}
+};
+
+} // namespace playback::ports

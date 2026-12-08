@@ -203,24 +203,29 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
     );
 }
 
-void PassiveWorldCache::seedWriter(
-    core::format::PlaybackArchiveWriter& writer,
-    std::size_t*                         outConfigs,
-    std::size_t*                         outFullChunks,
-    std::size_t*                         outSubChunks
-) const {
-    // Seed configuration and chunk entries before timeline packets so the writer places them in chunk 0's snapshot.
-    for (auto const& cfg : mConfigPackets) {
-        writer.recordPacket(cfg.packetId, cfg.payload);
-    }
+PassiveWorldSnapshot PassiveWorldCache::collectSnapshot() const {
+    PassiveWorldSnapshot snapshot;
+    snapshot.configurationPackets = mConfigPackets;
+    snapshot.fullChunkCount       = mFullChunks.size();
+    snapshot.subChunkCount        = mSubChunks.size();
+
+    snapshot.chunkPackets.reserve(mFullChunks.size() + mSubChunks.size());
     for (auto const& entry : mFullChunks) {
-        writer.recordPacket(core::protocol::PacketIds::FullChunkData, entry.payload);
+        snapshot.chunkPackets.push_back(
+            core::format::SerializedPacket{core::protocol::PacketIds::FullChunkData, entry.payload}
+        );
     }
     for (auto const& entry : mSubChunks) {
-        writer.recordPacket(core::protocol::PacketIds::SubChunkPacket, entry.payload);
+        snapshot.chunkPackets.push_back(
+            core::format::SerializedPacket{core::protocol::PacketIds::SubChunkPacket, entry.payload}
+        );
     }
+
+    snapshot.snapshotGamePackets.reserve(
+        (mSetTimePacket.has_value() ? 1u : 0u) + mPlayerListPackets.size() + mPlayerSkinPackets.size()
+    );
     if (mSetTimePacket.has_value()) {
-        writer.recordSnapshotPacket(mSetTimePacket->packetId, mSetTimePacket->payload);
+        snapshot.snapshotGamePackets.push_back(*mSetTimePacket);
     }
 
     std::optional<int64_t> sourceUniqueId;
@@ -243,23 +248,44 @@ void PassiveWorldCache::seedWriter(
                 core::protocol::kRecordedPlayerUniqueId,
                 core::protocol::kSyntheticRecordedPlayerUuid
             )) {
-            writer.recordSnapshotPacket(pkt.packetId, std::move(*remapped));
+            snapshot.snapshotGamePackets.push_back(core::format::SerializedPacket{pkt.packetId, std::move(*remapped)});
         } else {
-            writer.recordSnapshotPacket(pkt.packetId, pkt.payload);
+            snapshot.snapshotGamePackets.push_back(pkt);
         }
     }
     for (auto const& pkt : mPlayerSkinPackets) {
-        writer.recordSnapshotPacket(pkt.packetId, pkt.payload);
+        snapshot.snapshotGamePackets.push_back(pkt);
+    }
+
+    return snapshot;
+}
+
+void PassiveWorldCache::seedWriter(
+    core::format::PlaybackArchiveWriter& writer,
+    std::size_t*                         outConfigs,
+    std::size_t*                         outFullChunks,
+    std::size_t*                         outSubChunks
+) const {
+    PassiveWorldSnapshot snapshot = collectSnapshot();
+    // Seed configuration and chunk entries before timeline packets so the writer places them in chunk 0's snapshot.
+    for (auto& cfg : snapshot.configurationPackets) {
+        writer.recordPacket(cfg.packetId, std::move(cfg.payload));
+    }
+    for (auto& chunk : snapshot.chunkPackets) {
+        writer.recordPacket(chunk.packetId, std::move(chunk.payload));
+    }
+    for (auto& pkt : snapshot.snapshotGamePackets) {
+        writer.recordSnapshotPacket(pkt.packetId, std::move(pkt.payload));
     }
 
     if (outConfigs != nullptr) {
-        *outConfigs = mConfigPackets.size();
+        *outConfigs = snapshot.configurationPackets.size();
     }
     if (outFullChunks != nullptr) {
-        *outFullChunks = mFullChunks.size();
+        *outFullChunks = snapshot.fullChunkCount;
     }
     if (outSubChunks != nullptr) {
-        *outSubChunks = mSubChunks.size();
+        *outSubChunks = snapshot.subChunkCount;
     }
 }
 

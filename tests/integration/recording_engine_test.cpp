@@ -1,0 +1,574 @@
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PlaybackArchiveReader.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/format/PlaybackMeta.h"
+#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/recording/RecordingEngine.h"
+#include "playback/platform/io/LibzipArchive.h"
+#include "playback/ports/IGameRuntime.h"
+#include "playback/ports/IRecordingBackend.h"
+#include "playback/ports/PlatformHost.h"
+#include "playback/ports/ZipArchive.h"
+
+#include "testing/fakes/fake_game_runtime.h"
+#include "testing/fakes/fake_platform_host.h"
+#include "testing/scoped_temp_dir.h"
+#include "testing/test_framework.h"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace playback {
+namespace {
+
+using core::format::ByteBuffer;
+using core::format::EntityMoveSample;
+using core::format::PlaybackArchiveReader;
+using core::format::PlaybackSnapshotContext;
+using core::format::ReplayPacketEvent;
+using core::format::ReplayTickBatch;
+using core::format::SerializedPacket;
+namespace PacketIds = core::protocol::PacketIds;
+using core::recording::RecordingEngine;
+using platform::io::LibzipArchive;
+using ports::IGameRuntime;
+using ports::IRecordingBackend;
+using ports::IZipArchive;
+using ports::LivePose;
+using ports::RecordingBackendCapabilities;
+using ports::RecordingDimensionInfo;
+using ports::RecordingSnapshotBundle;
+using ports::RecordingSnapshotStatus;
+using ports::RecordingTickDelta;
+using ports::RecordingViewRotation;
+using ports::RuntimeCapabilities;
+using testing::ScopedTempDir;
+using testing::fakes::FakeGameRuntime;
+using testing::fakes::FakePlatformHost;
+using testing::fakes::ScopedFakePlatformHost;
+
+class ScopedLibzipPort {
+public:
+    ScopedLibzipPort() noexcept
+    : mHadPrevious(ports::hasZipArchive()),
+      mPrevious(mHadPrevious ? &ports::zipArchive() : nullptr) {
+        ports::setZipArchive(&mArchive);
+    }
+
+    ~ScopedLibzipPort() { ports::setZipArchive(mHadPrevious ? mPrevious : nullptr); }
+
+    ScopedLibzipPort(ScopedLibzipPort const&)            = delete;
+    ScopedLibzipPort& operator=(ScopedLibzipPort const&) = delete;
+
+    [[nodiscard]] LibzipArchive& get() noexcept { return mArchive; }
+
+private:
+    LibzipArchive mArchive;
+    bool          mHadPrevious{false};
+    IZipArchive*  mPrevious{nullptr};
+};
+
+[[nodiscard]] std::string buildSingleEntrySubChunkPacket(
+    int32_t          dimension,
+    int32_t          cx,
+    int32_t          cy,
+    int32_t          cz,
+    std::string_view serializedBytes
+) {
+    ByteBuffer buf;
+    buf.writeByte(0u);
+    buf.writeVarInt(dimension);
+    buf.writeUnsignedInt(static_cast<uint32_t>(cx));
+    buf.writeUnsignedInt(static_cast<uint32_t>(cy));
+    buf.writeUnsignedInt(static_cast<uint32_t>(cz));
+    buf.writeUnsignedVarInt(1u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeByte(1u);
+    buf.writeByte(1u);
+    buf.writeString(serializedBytes);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    return std::string(buf.view());
+}
+
+[[nodiscard]] PlaybackSnapshotContext makeSnapshotContext(int32_t dimensionId, std::string dimensionName) {
+    PlaybackSnapshotContext ctx{};
+    ctx.dimensionId        = dimensionId;
+    ctx.dimensionMinHeight = (dimensionId == 1) ? 0 : -64;
+    ctx.dimensionMaxHeight = (dimensionId == 1) ? 128 : 320;
+    ctx.x                  = 10.0f;
+    ctx.y                  = 70.0f;
+    ctx.z                  = -20.0f;
+    ctx.yaw                = 45.0f;
+    ctx.pitch              = 10.0f;
+    ctx.cameraOffsetY      = 1.5f;
+    ctx.fov                = 75.0f;
+    ctx.hasView            = true;
+    ctx.viewX              = 10.0f;
+    ctx.viewY              = 70.0f;
+    ctx.viewZ              = -20.0f;
+    ctx.viewYaw            = 45.0f;
+    ctx.viewPitch          = 10.0f;
+    ctx.dimensionName      = std::move(dimensionName);
+    return ctx;
+}
+
+class FakeRecordingBackend final : public IRecordingBackend {
+public:
+    [[nodiscard]] RecordingBackendCapabilities capabilities() const noexcept override { return caps; }
+
+    [[nodiscard]] bool isInWorld() const noexcept override { return inWorld; }
+
+    [[nodiscard]] std::string currentWorldName() const override { return worldName; }
+
+    [[nodiscard]] RecordingDimensionInfo currentDimension() const override { return dimensionInfo; }
+
+    [[nodiscard]] int64_t currentLocalPlayerRuntimeId() const override { return localPlayerRuntimeId; }
+
+    [[nodiscard]] LivePose readLivePose() const override { return livePose; }
+
+    [[nodiscard]] RecordingViewRotation readLocalViewRotation() const override {
+        return RecordingViewRotation{livePose.pitch, livePose.yaw, livePose.valid};
+    }
+
+    [[nodiscard]] int localViewSampleRate() const noexcept override { return viewSampleRate; }
+
+    void setInboundPacketObserver(IGameRuntime::InboundPacketObserver observer) override {
+        inboundObserver = std::move(observer);
+    }
+
+    void setPacketCaptureEnabled(bool enabled) override { packetCaptureEnabled = enabled; }
+
+    void onRecordingStarted(std::filesystem::path const& stagingDir) override {
+        lastStagingDir = stagingDir;
+        ++recordingStartedCalls;
+    }
+
+    void onRecordingStopped() override { ++recordingStoppedCalls; }
+
+    void onRecordingAborted() override { ++recordingAbortedCalls; }
+
+    void onPendingRecordingDiscarded() override { ++pendingDiscardedCalls; }
+
+    [[nodiscard]] RecordingSnapshotStatus stepInitialSnapshot(
+        RecordingSnapshotBundle& out,
+        bool                     finishNow,
+        bool                     pendingDimensionSnapshot,
+        std::string*             error
+    ) override {
+        (void)finishNow;
+        (void)pendingDimensionSnapshot;
+        (void)error;
+        out = buildBundleForCurrentDimension();
+        ++initialSnapshotCalls;
+        return RecordingSnapshotStatus::Ready;
+    }
+
+    [[nodiscard]] bool beginRotationSnapshot(std::string* error) override {
+        (void)error;
+        ++beginRotationCalls;
+        rotationPending = true;
+        return true;
+    }
+
+    [[nodiscard]] RecordingSnapshotStatus
+    stepRotationSnapshot(RecordingSnapshotBundle& out, bool finalPass, std::string* error) override {
+        (void)finalPass;
+        (void)error;
+        if (!rotationPending) {
+            return RecordingSnapshotStatus::NotReady;
+        }
+        rotationPending = false;
+        out             = buildBundleForCurrentDimension();
+        ++rotationSnapshotCalls;
+        return RecordingSnapshotStatus::Ready;
+    }
+
+    void collectTickStateDelta(RecordingTickDelta& out) override {
+        if (!queuedPackets.empty()) {
+            for (auto& pkt : queuedPackets) {
+                out.packets.push_back(std::move(pkt));
+            }
+            queuedPackets.clear();
+        }
+        if (!queuedEntityMoves.empty()) {
+            for (auto const& move : queuedEntityMoves) {
+                out.entityMoves.push_back(move);
+            }
+            queuedEntityMoves.clear();
+        }
+    }
+
+    void emitPacket(uint16_t packetId, std::string payload) {
+        if (inboundObserver) {
+            inboundObserver(packetId, std::move(payload));
+        }
+    }
+
+    RecordingBackendCapabilities caps{
+        .packetCapture                  = true,
+        .liveWorldSnapshot              = true,
+        .supportsPersistentCrossVersion = true,
+        .supportsResourcePackEmbed      = false,
+        .supportsAsyncExport            = false,
+    };
+    bool                   inWorld{true};
+    std::string            worldName{"FakeLiveWorld"};
+    RecordingDimensionInfo dimensionInfo{0, -64, 320, "minecraft:overworld", true};
+    int64_t                localPlayerRuntimeId{101};
+    LivePose               livePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 75.0f, true};
+    int                    viewSampleRate{20};
+
+    IGameRuntime::InboundPacketObserver inboundObserver;
+    bool                                packetCaptureEnabled{false};
+    bool                                rotationPending{false};
+    std::filesystem::path               lastStagingDir;
+    int                                 recordingStartedCalls{0};
+    int                                 recordingStoppedCalls{0};
+    int                                 recordingAbortedCalls{0};
+    int                                 pendingDiscardedCalls{0};
+    int                                 initialSnapshotCalls{0};
+    int                                 beginRotationCalls{0};
+    int                                 rotationSnapshotCalls{0};
+
+    std::vector<SerializedPacket> queuedPackets;
+    std::vector<EntityMoveSample> queuedEntityMoves;
+
+private:
+    [[nodiscard]] RecordingSnapshotBundle buildBundleForCurrentDimension() const {
+        RecordingSnapshotBundle bundle;
+        bundle.dimensionId = dimensionInfo.dimensionId;
+        bundle.context     = makeSnapshotContext(dimensionInfo.dimensionId, dimensionInfo.name);
+        bundle.configurationPackets.push_back(SerializedPacket{PacketIds::StartGame, "config_start_game"});
+        bundle.levelChunkPackets.push_back(
+            SerializedPacket{
+                PacketIds::FullChunkData,
+                "level_chunk_dim_" + std::to_string(dimensionInfo.dimensionId),
+            }
+        );
+        bundle.subChunkPackets.push_back(
+            SerializedPacket{
+                PacketIds::SubChunkPacket,
+                buildSingleEntrySubChunkPacket(
+                    dimensionInfo.dimensionId,
+                    0,
+                    4,
+                    0,
+                    std::string_view("\x09\x00\x01\x02", 4)
+                ),
+            }
+        );
+        bundle.localPlayerPayload = "local_player_snapshot_payload";
+        return bundle;
+    }
+};
+
+TEST(RecordingEngineTest, LiveSnapshotBackendRecordsRotatesAndExportsValidArchive) {
+    ScopedTempDir    temp("live_snapshot_rotate");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+    std::filesystem::create_directories(replaysDir);
+
+    FakeRecordingBackend backend;
+    RecordingEngine      engine(backend, replaysDir);
+    engine.setChunkDurationTicks(3);
+    engine.attachPacketObserver();
+
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    EXPECT_TRUE(engine.isRecording());
+
+    std::array<uint8_t, 4> const soundBytes{0x52, 0x49, 0x46, 0x46};
+    std::array<uint8_t, 3> const modPayload{0x01, 0x02, 0x03};
+
+    for (int tick = 0; tick < 5; ++tick) {
+        backend.livePose.x   += 1.5f;
+        backend.livePose.yaw += 5.0f;
+        backend.queuedPackets.push_back(
+            SerializedPacket{PacketIds::UpdateBlock, "live_block_tick_" + std::to_string(tick)}
+        );
+        backend.queuedEntityMoves.push_back(
+            EntityMoveSample{
+                .actorUniqueId = 5001,
+                .x             = 20.0f + static_cast<float>(tick),
+                .y             = 64.0f,
+                .z             = -5.0f,
+                .pitch         = 0.0f,
+                .yaw           = static_cast<float>(tick) * 10.0f,
+                .headYaw       = static_cast<float>(tick) * 10.0f,
+                .bodyYaw       = static_cast<float>(tick) * 10.0f,
+                .onGround      = true,
+                .isPlayer      = false,
+            }
+        );
+
+        engine.recordMemorySound(
+            "custom.sound.hit",
+            reinterpret_cast<char const*>(soundBytes.data()),
+            soundBytes.size(),
+            true,
+            1.0f,
+            16.0f,
+            1.0f,
+            1.0f,
+            false,
+            false
+        );
+        EXPECT_TRUE(engine.recordModData("test_mod:state", 0u, 1u, 5001, modPayload));
+        engine.recordLocalViewFrame(0.5f);
+        engine.onGameTick(1, 1);
+    }
+
+    EXPECT_GE(backend.beginRotationCalls, 1);
+    EXPECT_GE(backend.rotationSnapshotCalls, 1);
+
+    std::filesystem::path savedPath;
+    ASSERT_TRUE(engine.stopAndSave(&savedPath, &err)) << err;
+    engine.detachPacketObserver();
+    ASSERT_TRUE(std::filesystem::is_regular_file(savedPath));
+
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), savedPath, &err)) << err;
+    EXPECT_GE(reader.meta().chunks.size(), 2u);
+    EXPECT_EQ(reader.meta().storageVersion, 1);
+    EXPECT_GE(reader.totalTicks(), 5);
+
+    std::vector<ReplayPacketEvent> snapPackets;
+    PlaybackSnapshotContext        snapCtx{};
+    ASSERT_TRUE(reader.loadChunkSnapshot(0, snapPackets, &snapCtx, &err)) << err;
+
+    bool sawConfig     = false;
+    bool sawLevelChunk = false;
+    bool sawSubChunk   = false;
+    bool sawLocal      = false;
+    for (auto const& pkt : snapPackets) {
+        if (pkt.packetId == PacketIds::StartGame && pkt.payload == "config_start_game") {
+            sawConfig = true;
+        }
+        if (pkt.packetId == PacketIds::FullChunkData && pkt.payload == "level_chunk_dim_0") {
+            sawLevelChunk = true;
+        }
+        if (pkt.packetId == PacketIds::SubChunkPacket) {
+            sawSubChunk = true;
+        }
+        if (pkt.isLocalPlayer && pkt.payload == "local_player_snapshot_payload") {
+            sawLocal = true;
+        }
+    }
+    EXPECT_TRUE(sawConfig);
+    EXPECT_TRUE(sawLevelChunk);
+    EXPECT_TRUE(sawSubChunk);
+    EXPECT_TRUE(sawLocal);
+
+    int readTicks       = 0;
+    int sawUpdateBlocks = 0;
+    int sawEntityMoves  = 0;
+    while (true) {
+        ReplayTickBatch batch;
+        bool            reachedEnd = false;
+        ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+        if (reachedEnd) {
+            break;
+        }
+        ++readTicks;
+        for (auto const& pkt : batch.packets) {
+            if (pkt.packetId == PacketIds::UpdateBlock) {
+                ++sawUpdateBlocks;
+            }
+        }
+        sawEntityMoves += static_cast<int>(batch.entityMoves.size());
+    }
+    EXPECT_EQ(readTicks, reader.totalTicks());
+    EXPECT_GE(sawUpdateBlocks, 5);
+    EXPECT_GE(sawEntityMoves, 5);
+}
+
+TEST(RecordingEngineTest, LiveSnapshotBackendPendingSaveAndDiscardLifecycle) {
+    ScopedTempDir    temp("live_pending_lifecycle");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+    std::filesystem::create_directories(replaysDir);
+
+    FakeRecordingBackend backend;
+    RecordingEngine      engine(backend, replaysDir);
+    engine.attachPacketObserver();
+
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    engine.onGameTick(1, 0);
+    ASSERT_TRUE(engine.finishToPending(&err)) << err;
+    EXPECT_TRUE(engine.hasPendingRecording());
+
+    std::filesystem::path savedPath;
+    ASSERT_TRUE(engine.savePendingRecording("Custom Clip", &savedPath, &err)) << err;
+    EXPECT_FALSE(engine.hasPendingRecording());
+    EXPECT_TRUE(std::filesystem::is_regular_file(savedPath));
+    EXPECT_EQ(savedPath.filename().string(), "Custom Clip.playback");
+
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    std::filesystem::path const secondStagingDir = backend.lastStagingDir;
+    EXPECT_FALSE(secondStagingDir.empty());
+    EXPECT_TRUE(std::filesystem::exists(secondStagingDir));
+
+    engine.onGameTick(1, 0);
+    ASSERT_TRUE(engine.finishToPending(&err)) << err;
+    EXPECT_TRUE(engine.hasPendingRecording());
+
+    engine.discardPendingRecording();
+    EXPECT_FALSE(engine.hasPendingRecording());
+    EXPECT_FALSE(std::filesystem::exists(secondStagingDir));
+    EXPECT_EQ(backend.pendingDiscardedCalls, 1);
+
+    engine.detachPacketObserver();
+}
+
+TEST(RecordingEngineTest, LiveSnapshotBackendDimensionTransitionSplitsChunk) {
+    ScopedTempDir    temp("live_dimension_split");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+    std::filesystem::create_directories(replaysDir);
+
+    FakeRecordingBackend backend;
+    RecordingEngine      engine(backend, replaysDir);
+    engine.attachPacketObserver();
+
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+
+    engine.onGameTick(1, 0);
+    engine.onGameTick(1, 0);
+
+    backend.dimensionInfo = RecordingDimensionInfo{1, 0, 128, "minecraft:nether", true};
+    engine.onGameTick(1, 0);
+    engine.onGameTick(1, 0);
+
+    std::filesystem::path savedPath;
+    ASSERT_TRUE(engine.stopAndSave(&savedPath, &err)) << err;
+    engine.detachPacketObserver();
+
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), savedPath, &err)) << err;
+    ASSERT_GE(reader.meta().chunks.size(), 2u);
+
+    std::vector<core::format::PlaybackChunkMeta> chunkMetas;
+    for (auto const& [chunkName, chunkMeta] : reader.meta().chunks) {
+        (void)chunkName;
+        chunkMetas.push_back(chunkMeta);
+    }
+    ASSERT_GE(chunkMetas.size(), 2u);
+    EXPECT_TRUE(chunkMetas[1].forcePlaySnapshot);
+
+    std::vector<ReplayPacketEvent> dim1SnapPackets;
+    PlaybackSnapshotContext        dim1Ctx{};
+    ASSERT_TRUE(reader.loadChunkSnapshot(1, dim1SnapPackets, &dim1Ctx, &err)) << err;
+    EXPECT_EQ(dim1Ctx.dimensionId, 1);
+}
+
+TEST(RecordingEngineTest, PassiveCacheBackendSeedsAndSavesAcrossWorldExit) {
+    ScopedTempDir    temp("passive_cache_save");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+    std::filesystem::create_directories(replaysDir);
+
+    FakeGameRuntime runtime;
+    runtime.caps       = RuntimeCapabilities{true, true, true, true};
+    runtime.worldsRoot = temp.child("worlds");
+    runtime.inWorld    = true;
+    runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 70.0f, true};
+
+    RecordingEngine engine(runtime, replaysDir);
+    engine.attachPacketObserver();
+    EXPECT_TRUE(runtime.packetCaptureEnabled);
+
+    runtime.emitInboundPacket(PacketIds::StartGame, "passive_start_game");
+    runtime.emitInboundPacket(PacketIds::FullChunkData, "passive_level_chunk_0");
+    runtime.emitInboundPacket(
+        PacketIds::SubChunkPacket,
+        buildSingleEntrySubChunkPacket(0, 0, 4, 0, std::string_view("\x09\x00\x01\x02", 4))
+    );
+
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+
+    for (int tick = 0; tick < 3; ++tick) {
+        runtime.livePose.x += 2.0f;
+        runtime.emitInboundPacket(PacketIds::UpdateBlock, "passive_block_" + std::to_string(tick));
+        engine.onGameTick(20, 1);
+    }
+
+    ASSERT_TRUE(engine.finishToPending(&err)) << err;
+    EXPECT_TRUE(engine.hasPendingRecording());
+
+    std::filesystem::path savedPath;
+    ASSERT_TRUE(engine.savePendingRecording("Passive Clip", &savedPath, &err)) << err;
+    EXPECT_FALSE(engine.hasPendingRecording());
+    engine.detachPacketObserver();
+    ASSERT_TRUE(std::filesystem::is_regular_file(savedPath));
+
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), savedPath, &err)) << err;
+    EXPECT_GE(reader.totalTicks(), 3);
+
+    std::vector<ReplayPacketEvent> snapPackets;
+    PlaybackSnapshotContext        snapCtx{};
+    ASSERT_TRUE(reader.loadChunkSnapshot(0, snapPackets, &snapCtx, &err)) << err;
+
+    bool sawStartGame  = false;
+    bool sawLevelChunk = false;
+    bool sawSubChunk   = false;
+    for (auto const& pkt : snapPackets) {
+        if (pkt.packetId == PacketIds::StartGame && pkt.payload == "passive_start_game") {
+            sawStartGame = true;
+        }
+        if (pkt.packetId == PacketIds::FullChunkData && pkt.payload == "passive_level_chunk_0") {
+            sawLevelChunk = true;
+        }
+        if (pkt.packetId == PacketIds::SubChunkPacket) {
+            sawSubChunk = true;
+        }
+    }
+    EXPECT_TRUE(sawStartGame);
+    EXPECT_TRUE(sawLevelChunk);
+    EXPECT_TRUE(sawSubChunk);
+
+    ReplayTickBatch batch;
+    bool            reachedEnd = false;
+    ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    EXPECT_EQ(batch.tickIndex, 0);
+}
+
+} // namespace
+} // namespace playback
