@@ -634,6 +634,23 @@ bool PacketReplaySession::isReplayWorldTransitioning() const noexcept { return m
 
 std::string PacketReplaySession::replayWorldStatusBanner() const { return mLifecycle.statusBanner(); }
 
+std::vector<ports::WorldEntitySnapshot> PacketReplaySession::snapshotReplayWorldEntities() const {
+    std::lock_guard lock(mMutex);
+    if (mStreamer.isOpen()) {
+        auto       entities = mStreamer.snapshotWorldEntities();
+        auto const cam      = mCamera.freeCamera();
+        for (auto& ent : entities) {
+            float const dx   = cam.x - ent.x;
+            float const dy   = cam.y - ent.y;
+            float const dz   = cam.z - ent.z;
+            float const dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            ent.distance     = std::isfinite(dist) ? dist : 0.0f;
+        }
+        return entities;
+    }
+    return mCachedLiveEntities;
+}
+
 bool PacketReplaySession::isActive() const noexcept {
     return mActive.load(std::memory_order_acquire) || mLifecycle.phase() != ReplayWorldPhase::Idle;
 }
@@ -908,6 +925,24 @@ std::vector<ports::ReplayPlayerInfo> PacketReplaySession::replayPlayers() const 
     std::vector<ports::ReplayPlayerInfo> out;
     if (mStreamer.isOpen()) {
         out = mStreamer.replayPlayers();
+        for (auto const& snap : mStreamer.snapshotWorldEntities()) {
+            if (!snap.player) {
+                continue;
+            }
+            bool const exists = std::any_of(out.begin(), out.end(), [&](ports::ReplayPlayerInfo const& existing) {
+                return (snap.recorder && existing.recorder) || (!snap.recorder && existing.uuid == snap.choice);
+            });
+            if (!exists) {
+                out.push_back(
+                    ports::ReplayPlayerInfo{
+                        .uuid     = snap.choice,
+                        .name     = snap.label,
+                        .recorder = snap.recorder,
+                        .present  = true,
+                    }
+                );
+            }
+        }
     } else if (mHasLegacyData) {
         out = mLegacyData.players;
     }
@@ -939,6 +974,32 @@ std::vector<ports::ReplayEntityInfo> PacketReplaySession::replayEntities() const
     std::vector<ports::ReplayEntityInfo> out;
     if (mStreamer.isOpen()) {
         out = mStreamer.replayEntities(cam.x, cam.y, cam.z);
+        for (auto const& snap : mStreamer.snapshotWorldEntities()) {
+            bool const exists = std::any_of(out.begin(), out.end(), [&](ports::ReplayEntityInfo const& existing) {
+                return (snap.recorder && existing.recorder) || (!snap.recorder && existing.choice == snap.choice);
+            });
+            if (!exists) {
+                float const dx   = cam.x - snap.x;
+                float const dy   = cam.y - snap.y;
+                float const dz   = cam.z - snap.z;
+                float const dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                out.push_back(
+                    ports::ReplayEntityInfo{
+                        .choice   = snap.choice,
+                        .label    = snap.label,
+                        .filter   = snap.filter,
+                        .x        = snap.x,
+                        .y        = snap.y,
+                        .z        = snap.z,
+                        .height   = snap.height,
+                        .distance = std::isfinite(dist) ? dist : 0.0f,
+                        .recorder = snap.recorder,
+                        .player   = snap.player,
+                        .mob      = snap.mob,
+                    }
+                );
+            }
+        }
     } else if (mHasLegacyData) {
         out = mLegacyData.entities;
     }

@@ -2,10 +2,12 @@
 
 #include "playback/core/format/PlaybackArchiveWriter.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/packet/PacketLifecycle.h"
 
 #include <xxhash.h>
 
+#include <array>
 #include <utility>
 #include <vector>
 
@@ -67,6 +69,10 @@ void PassiveWorldCache::clear() noexcept {
     mSubChunks.clear();
     mSubChunkHashes.clear();
     mSubChunkBytes = 0;
+    mStartGameIdentity.reset();
+    mPlayerListPackets.clear();
+    mPlayerSkinPackets.clear();
+    mLocalPlayerCandidate.reset();
 }
 
 void PassiveWorldCache::observeConfigurationPacket(
@@ -109,12 +115,14 @@ void PassiveWorldCache::observeConfigurationPacket(
 }
 
 void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
-    bool const isFullChunk = (packetId == core::protocol::PacketIds::FullChunkData);
-    bool const isSubChunk  = (packetId == core::protocol::PacketIds::SubChunkPacket);
-    bool const isSetTime   = (packetId == core::protocol::PacketIds::SetTime);
-    auto const semantics   = packet::describePacketLifecycle(packetId);
-    bool const isConfig    = semantics.isConfiguration();
-    if (!isFullChunk && !isSubChunk && !isSetTime && !isConfig) {
+    bool const isFullChunk  = (packetId == core::protocol::PacketIds::FullChunkData);
+    bool const isSubChunk   = (packetId == core::protocol::PacketIds::SubChunkPacket);
+    bool const isSetTime    = (packetId == core::protocol::PacketIds::SetTime);
+    bool const isPlayerList = (packetId == core::protocol::PacketIds::PlayerList);
+    bool const isPlayerSkin = (packetId == core::protocol::PacketIds::PlayerSkin);
+    auto const semantics    = packet::describePacketLifecycle(packetId);
+    bool const isConfig     = semantics.isConfiguration();
+    if (!isFullChunk && !isSubChunk && !isSetTime && !isPlayerList && !isPlayerSkin && !isConfig) {
         return;
     }
 
@@ -124,6 +132,8 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
     }
 
     if (isConfig) {
+        bool const isStartGame = (packetId == core::protocol::PacketIds::StartGame);
+        auto       parsedStart = isStartGame ? core::protocol::parseStartGameIdentity(payload) : std::nullopt;
         observeConfigurationPacket(
             packetId,
             std::move(payload),
@@ -131,6 +141,33 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
             semantics.supersedes,
             semantics.keepsSequence()
         );
+        if (isStartGame) {
+            mStartGameIdentity = std::move(parsedStart);
+        }
+        return;
+    }
+
+    if (isPlayerList) {
+        auto entries = core::protocol::parsePlayerListHeaderEntries(payload);
+        if (!entries.empty() && !entries[0].isRemove) {
+            bool const matchesStartGame =
+                mStartGameIdentity.has_value() && entries[0].uniqueId == mStartGameIdentity->entityUniqueId;
+            if (matchesStartGame || !mLocalPlayerCandidate.has_value()) {
+                mLocalPlayerCandidate = std::move(entries[0]);
+            }
+        }
+        if (mPlayerListPackets.size() >= kMaxPlayerListPackets) {
+            mPlayerListPackets.pop_front();
+        }
+        mPlayerListPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
+        return;
+    }
+
+    if (isPlayerSkin) {
+        if (mPlayerSkinPackets.size() >= kMaxPlayerSkinPackets) {
+            mPlayerSkinPackets.pop_front();
+        }
+        mPlayerSkinPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
         return;
     }
 
@@ -179,7 +216,35 @@ void PassiveWorldCache::seedWriter(
         writer.recordPacket(core::protocol::PacketIds::SubChunkPacket, entry.payload);
     }
     if (mSetTimePacket.has_value()) {
-        writer.recordPacket(mSetTimePacket->packetId, mSetTimePacket->payload);
+        writer.recordSnapshotPacket(mSetTimePacket->packetId, mSetTimePacket->payload);
+    }
+
+    std::optional<int64_t> sourceUniqueId;
+    if (mStartGameIdentity.has_value()) {
+        sourceUniqueId = mStartGameIdentity->entityUniqueId;
+    } else if (mLocalPlayerCandidate.has_value()) {
+        sourceUniqueId = mLocalPlayerCandidate->uniqueId;
+    }
+    std::optional<std::array<uint8_t, 16>> sourceUuid;
+    if (mLocalPlayerCandidate.has_value()) {
+        sourceUuid = mLocalPlayerCandidate->uuid;
+    }
+
+    for (auto const& pkt : mPlayerListPackets) {
+        if (auto remapped = core::protocol::remapPlayerListFirstEntry(
+                pkt.payload,
+                sourceUniqueId,
+                sourceUuid,
+                core::protocol::kRecordedPlayerUniqueId,
+                core::protocol::kSyntheticRecordedPlayerUuid
+            )) {
+            writer.recordSnapshotPacket(pkt.packetId, std::move(*remapped));
+        } else {
+            writer.recordSnapshotPacket(pkt.packetId, pkt.payload);
+        }
+    }
+    for (auto const& pkt : mPlayerSkinPackets) {
+        writer.recordSnapshotPacket(pkt.packetId, pkt.payload);
     }
 
     if (outConfigs != nullptr) {

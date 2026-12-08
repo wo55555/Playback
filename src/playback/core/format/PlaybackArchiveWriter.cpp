@@ -112,6 +112,7 @@ void PlaybackArchiveWriter::begin(PlaybackArchiveWriteOptions options, PlaybackS
     mHasEmittedCameraInChunk = false;
     mConfigPackets.clear();
     mConfigPacketIndices.clear();
+    mSnapshotGamePackets.clear();
     mLocalPlayerPayload.clear();
     mLevelChunkCache.clear();
     mLevelChunkHashToIndex.clear();
@@ -199,6 +200,31 @@ void PlaybackArchiveWriter::recordPacket(uint16_t packetId, std::string payload)
     mChunkWriter.writeGamePacket(packetId, payload);
 }
 
+void PlaybackArchiveWriter::recordSnapshotPacket(uint16_t packetId, std::string payload) {
+    if (!mActive) {
+        return;
+    }
+
+    auto const semantics = packet::describePacketLifecycle(packetId);
+    if (semantics.lifecycle == packet::PacketLifecycle::Ignore) {
+        return;
+    }
+
+    if (semantics.isConfiguration() || packetId == protocol::PacketIds::FullChunkData
+        || packetId == protocol::PacketIds::SubChunkPacket) {
+        recordPacket(packetId, std::move(payload));
+        return;
+    }
+
+    ++mRecordedPacketCount;
+    if (!mHasOpenChunk) {
+        mSnapshotGamePackets.push_back(SerializedPacket{packetId, std::move(payload)});
+        return;
+    }
+
+    mChunkWriter.writeGamePacket(packetId, payload);
+}
+
 void PlaybackArchiveWriter::recordCreateLocalPlayer(std::string addPlayerPayload) {
     if (!mActive) {
         return;
@@ -207,6 +233,14 @@ void PlaybackArchiveWriter::recordCreateLocalPlayer(std::string addPlayerPayload
     if (mHasOpenChunk && !mLocalPlayerPayload.empty()) {
         mChunkWriter.writeCreateLocalPlayer(mLocalPlayerPayload);
     }
+}
+
+void PlaybackArchiveWriter::recordMoveEntities(std::span<EntityMoveSample const> samples) {
+    if (!mActive || samples.empty()) {
+        return;
+    }
+    ensureChunkStarted();
+    mChunkWriter.writeMoveEntities(samples);
 }
 
 void PlaybackArchiveWriter::updatePlayerPose(
@@ -345,6 +379,9 @@ void PlaybackArchiveWriter::ensureChunkStarted() {
     }
     if (!mLocalPlayerPayload.empty()) {
         mChunkWriter.writeCreateLocalPlayer(mLocalPlayerPayload);
+    }
+    for (auto const& snapshotPacket : mSnapshotGamePackets) {
+        mChunkWriter.writeGamePacket(snapshotPacket.packetId, snapshotPacket.payload);
     }
     mChunkWriter.endSnapshot();
 

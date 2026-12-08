@@ -1,15 +1,18 @@
 #pragma once
 
 #include "playback/core/format/PlaybackArchiveWriter.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/ports/IGameRuntime.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -66,28 +69,34 @@ private:
     bool savePendingRecordingImpl(std::string_view customName, std::filesystem::path* outSavedPath, std::string* error);
     void restorePassiveCaptureState();
     void clearPendingStateLocked();
+    void resetActiveRecordingStateLocked();
 
-    ports::IGameRuntime&                mRuntime;
-    std::shared_ptr<std::atomic<bool>>  mAlive;
-    mutable std::mutex                  mOpMutex;
-    mutable std::mutex                  mMutex;
-    std::filesystem::path               mReplaysDirOverride;
-    ThumbnailPngCaptureFn               mThumbnailCaptureFn;
-    PassiveWorldCache                   mPassiveCache;
-    core::format::PlaybackArchiveWriter mArchiveWriter;
-    std::string                         mCurrentDisplayName;
-    std::filesystem::path               mLastSavedPath;
-    std::filesystem::path               mPendingRecordPath;
-    std::string                         mPendingRecordingName;
-    std::atomic<bool>                   mHasPendingRecording{false};
-    std::atomic<bool>                   mRecording{false};
-    std::atomic<bool>                   mPaused{false};
-    std::atomic<bool>                   mSaving{false};
-    std::atomic<bool>                   mSuppressPassiveCapture{false};
-    std::atomic<bool>                   mPacketCaptureEnabled{false};
-    std::atomic<bool>                   mPassiveCacheNonEmpty{false};
-    std::atomic<int>                    mRecordedTicks{0};
-    std::atomic<uint64_t>               mRecordedPacketCount{0};
+    ports::IGameRuntime&                   mRuntime;
+    std::shared_ptr<std::atomic<bool>>     mAlive;
+    mutable std::mutex                     mOpMutex;
+    mutable std::mutex                     mMutex;
+    std::filesystem::path                  mReplaysDirOverride;
+    ThumbnailPngCaptureFn                  mThumbnailCaptureFn;
+    PassiveWorldCache                      mPassiveCache;
+    core::format::PlaybackArchiveWriter    mArchiveWriter;
+    std::string                            mCurrentDisplayName;
+    std::filesystem::path                  mLastSavedPath;
+    std::filesystem::path                  mPendingRecordPath;
+    std::string                            mPendingRecordingName;
+    std::atomic<bool>                      mHasPendingRecording{false};
+    std::atomic<bool>                      mRecording{false};
+    std::atomic<bool>                      mPaused{false};
+    std::atomic<bool>                      mSaving{false};
+    std::atomic<bool>                      mSuppressPassiveCapture{false};
+    std::atomic<bool>                      mPacketCaptureEnabled{false};
+    std::atomic<bool>                      mPassiveCacheNonEmpty{false};
+    std::atomic<int>                       mRecordedTicks{0};
+    std::atomic<uint64_t>                  mRecordedPacketCount{0};
+    std::optional<int64_t>                 mLocalSourceUniqueId;
+    std::optional<std::array<uint8_t, 16>> mLocalSourceUuid;
+    bool                                   mHasLastRecordedMove{false};
+    core::format::EntityMoveSample         mLastRecordedMove{};
+    int                                    mTicksSinceLastRecordedMove{0};
 };
 
 } // namespace playback::core::recording

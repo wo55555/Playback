@@ -491,6 +491,27 @@ void PlaybackChunkWriter::writeGamePacket(SerializedPacket const& packet) {
     writeGamePacket(packet.packetId, packet.payload);
 }
 
+void PlaybackChunkWriter::writeMoveEntities(std::span<EntityMoveSample const> samples) {
+    if (samples.empty()) {
+        return;
+    }
+    startAction(action::ActionId::MoveEntities);
+    mStream.writeVarInt(0);
+    mStream.writeVarInt(static_cast<int32_t>(samples.size()));
+    for (EntityMoveSample const& s : samples) {
+        mStream.writeVarInt64(s.actorUniqueId);
+        mStream.writeFloat(s.x);
+        mStream.writeFloat(s.y);
+        mStream.writeFloat(s.z);
+        mStream.writeFloat(s.pitch);
+        mStream.writeFloat(s.yaw);
+        mStream.writeFloat(s.headYaw);
+        mStream.writeFloat(s.bodyYaw);
+        mStream.writeBool(s.onGround);
+    }
+    finishAction(action::ActionId::MoveEntities);
+}
+
 void PlaybackChunkWriter::writeLocalCameraOffset(
     float offsetX,
     float offsetY,

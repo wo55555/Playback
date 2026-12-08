@@ -4,6 +4,7 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplaySession.h"
@@ -60,6 +61,7 @@ public:
     [[nodiscard]] static bool shouldInjectReplayPacket(uint16_t packetId) noexcept;
     [[nodiscard]] static bool shouldInjectReplayPacket(uint16_t packetId, bool isSnapshot) noexcept;
     [[nodiscard]] static bool isChunkPacketId(uint16_t packetId) noexcept;
+    [[nodiscard]] static bool isEntitySpawnPacketId(uint16_t packetId) noexcept;
     [[nodiscard]] static SpawnAndCameraSeed
     computeSafeSpawnAndInitialCamera(std::optional<format::PlaybackSnapshotContext> const& pose) noexcept;
 
@@ -98,6 +100,8 @@ public:
     [[nodiscard]] std::optional<int64_t>                     resolveSubjectRawId(std::string_view choice) const;
     [[nodiscard]] std::vector<ports::ReplayPlayerInfo>       replayPlayers() const;
     [[nodiscard]] std::vector<ports::ReplayEntityInfo>       replayEntities(float camX, float camY, float camZ) const;
+    [[nodiscard]] ReplayEntityRoster const&                  entityRoster() const noexcept { return mEntityRoster; }
+    [[nodiscard]] std::vector<ports::WorldEntitySnapshot>    snapshotWorldEntities() const;
 
 private:
     struct InternalQueuedPacket {
@@ -122,6 +126,7 @@ private:
         bool                                          isInitialSnapshot,
         bool                                          deferSubChunks
     );
+    void enqueueEntityMoves(std::vector<format::EntityMoveSample> const& moves, int tick, bool isInitialSnapshot);
 
     std::shared_ptr<std::atomic<bool>> mAlive;
     std::shared_ptr<std::atomic<bool>> mStreamActive;
@@ -146,6 +151,8 @@ private:
     bool                                           mHasLatestPose{false};
     keyframe::CameraRenderState                    mLatestPose{};
     std::unordered_map<int64_t, TrackedEntityPose> mEntityPoses;
+    ReplayEntityRoster                             mEntityRoster;
+    std::unordered_map<std::string, int64_t>       mPlayerUuidChoices;
 };
 
 } // namespace playback::core::replay

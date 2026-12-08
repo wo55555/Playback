@@ -2,7 +2,9 @@
 
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
@@ -10,9 +12,12 @@
 #include "playback/utils/PathUtils.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <iomanip>
+#include <span>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -117,6 +122,48 @@ void setOptionalError(std::string* error, std::string message) {
     if (error != nullptr) {
         *error = std::move(message);
     }
+}
+
+[[nodiscard]] bool isGameVersionAtLeast26_60(std::string_view version) noexcept {
+    if (version.empty()) {
+        return true;
+    }
+    auto parsePart = [](std::string_view& sv, int& out) noexcept {
+        if (sv.empty()) {
+            return false;
+        }
+        auto const dotPos = sv.find('.');
+        auto const token  = (dotPos == std::string_view::npos) ? sv : sv.substr(0, dotPos);
+        if (token.empty()) {
+            return false;
+        }
+        auto const* begin    = token.data();
+        auto const* end      = begin + token.size();
+        auto const [ptr, ec] = std::from_chars(begin, end, out);
+        if (ec != std::errc{} || ptr != end) {
+            return false;
+        }
+        if (dotPos == std::string_view::npos) {
+            sv = {};
+        } else {
+            sv.remove_prefix(dotPos + 1);
+        }
+        return true;
+    };
+
+    int major = 0;
+    int minor = 0;
+    int patch = 0;
+    if (!parsePart(version, major) || !parsePart(version, minor) || !parsePart(version, patch)) {
+        return true;
+    }
+    if (major != 1) {
+        return major > 1;
+    }
+    if (minor != 26) {
+        return minor > 26;
+    }
+    return patch >= 60;
 }
 
 } // namespace
@@ -230,6 +277,38 @@ bool RecordingEngine::startRecording(std::string* error) {
 
         mArchiveWriter.begin(std::move(opts), initialCtx);
         mPassiveCache.seedWriter(mArchiveWriter, &seededConfigs, &seededFull, &seededSub);
+
+        auto const& startGame     = mPassiveCache.startGameIdentity();
+        auto const& localIdentity = mPassiveCache.localPlayerIdentity();
+        if (startGame.has_value()) {
+            mLocalSourceUniqueId = startGame->entityUniqueId;
+        } else if (localIdentity.has_value()) {
+            mLocalSourceUniqueId = localIdentity->uniqueId;
+        } else {
+            mLocalSourceUniqueId.reset();
+        }
+        mLocalSourceUuid =
+            localIdentity.has_value() ? std::optional<std::array<uint8_t, 16>>{localIdentity->uuid} : std::nullopt;
+
+        core::protocol::MinimalAddPlayerSpec spec;
+        spec.uuid      = core::protocol::kSyntheticRecordedPlayerUuid;
+        spec.name      = (localIdentity.has_value() && !localIdentity->name.empty()) ? localIdentity->name : "Player";
+        spec.runtimeId = core::protocol::kRecordedPlayerRuntimeId;
+        spec.uniqueId  = core::protocol::kRecordedPlayerUniqueId;
+        spec.x         = poseX;
+        spec.y         = poseY;
+        spec.z         = poseZ;
+        spec.pitch     = posePitch;
+        spec.yaw       = poseYaw;
+        spec.headYaw   = poseYaw;
+        spec.gameType  = startGame.has_value() ? startGame->gameType : 0;
+        spec.includePassengerOfBlockOptional = isGameVersionAtLeast26_60(gameVersion);
+        mArchiveWriter.recordCreateLocalPlayer(core::protocol::encodeMinimalAddPlayer(spec));
+
+        mHasLastRecordedMove        = false;
+        mLastRecordedMove           = {};
+        mTicksSinceLastRecordedMove = 0;
+
         mArchiveWriter.updatePlayerPose(poseX, poseY, poseZ, poseYaw, posePitch, poseFov);
         mCurrentDisplayName = displayName;
         mRecordedTicks.store(0, std::memory_order_release);
@@ -395,10 +474,7 @@ bool RecordingEngine::stopAndFinalizeArchive(bool asPending, std::filesystem::pa
         levelChunks = mArchiveWriter.levelChunkCacheCount();
         subChunks   = mArchiveWriter.subChunkCacheCount();
 
-        mArchiveWriter = core::format::PlaybackArchiveWriter{};
-        mCurrentDisplayName.clear();
-        mRecordedTicks.store(0, std::memory_order_release);
-        mRecordedPacketCount.store(0, std::memory_order_release);
+        resetActiveRecordingStateLocked();
         if (saved) {
             if (asPending) {
                 mPendingRecordPath    = outputPath;
@@ -564,6 +640,18 @@ void RecordingEngine::clearPendingStateLocked() {
     mHasPendingRecording.store(false, std::memory_order_release);
 }
 
+void RecordingEngine::resetActiveRecordingStateLocked() {
+    mArchiveWriter = core::format::PlaybackArchiveWriter{};
+    mCurrentDisplayName.clear();
+    mLocalSourceUniqueId.reset();
+    mLocalSourceUuid.reset();
+    mHasLastRecordedMove        = false;
+    mLastRecordedMove           = {};
+    mTicksSinceLastRecordedMove = 0;
+    mRecordedTicks.store(0, std::memory_order_release);
+    mRecordedPacketCount.store(0, std::memory_order_release);
+}
+
 bool RecordingEngine::discard() {
     std::lock_guard opLock(mOpMutex);
     int             ticks = 0;
@@ -575,10 +663,7 @@ bool RecordingEngine::discard() {
         ticks = mRecordedTicks.load(std::memory_order_acquire);
         mRecording.store(false, std::memory_order_release);
         mPaused.store(false, std::memory_order_release);
-        mArchiveWriter = core::format::PlaybackArchiveWriter{};
-        mCurrentDisplayName.clear();
-        mRecordedTicks.store(0, std::memory_order_release);
-        mRecordedPacketCount.store(0, std::memory_order_release);
+        resetActiveRecordingStateLocked();
     }
 
     restorePassiveCaptureState();
@@ -594,12 +679,14 @@ void RecordingEngine::onObservedPacket(uint16_t packetId, std::string payload) {
             return;
         }
 
-        bool const isFullChunk = (packetId == core::protocol::PacketIds::FullChunkData);
-        bool const isSubChunk  = (packetId == core::protocol::PacketIds::SubChunkPacket);
-        bool const isSetTime   = (packetId == core::protocol::PacketIds::SetTime);
-        auto const semantics   = packet::describePacketLifecycle(packetId);
-        bool const isConfig    = semantics.isConfiguration();
-        if (!isFullChunk && !isSubChunk && !isSetTime && !isConfig) {
+        bool const isFullChunk  = (packetId == core::protocol::PacketIds::FullChunkData);
+        bool const isSubChunk   = (packetId == core::protocol::PacketIds::SubChunkPacket);
+        bool const isSetTime    = (packetId == core::protocol::PacketIds::SetTime);
+        bool const isPlayerList = (packetId == core::protocol::PacketIds::PlayerList);
+        bool const isPlayerSkin = (packetId == core::protocol::PacketIds::PlayerSkin);
+        auto const semantics    = packet::describePacketLifecycle(packetId);
+        bool const isConfig     = semantics.isConfiguration();
+        if (!isFullChunk && !isSubChunk && !isSetTime && !isPlayerList && !isPlayerSkin && !isConfig) {
             return;
         }
 
@@ -622,6 +709,17 @@ void RecordingEngine::onObservedPacket(uint16_t packetId, std::string payload) {
         || !mArchiveWriter.isActive()) {
         return;
     }
+    if (packetId == core::protocol::PacketIds::PlayerList) {
+        if (auto remapped = core::protocol::remapPlayerListFirstEntry(
+                payload,
+                mLocalSourceUniqueId,
+                mLocalSourceUuid,
+                core::protocol::kRecordedPlayerUniqueId,
+                core::protocol::kSyntheticRecordedPlayerUuid
+            )) {
+            payload = std::move(*remapped);
+        }
+    }
     mArchiveWriter.recordPacket(packetId, std::move(payload));
     mRecordedPacketCount.store(static_cast<uint64_t>(mArchiveWriter.recordedPacketCount()), std::memory_order_release);
 }
@@ -643,6 +741,35 @@ void RecordingEngine::onGameTick(int tickDelta, uint32_t packetsThisTick) {
     if (pose.valid) {
         float const fov = pose.fov > 1.0f ? pose.fov : 70.0f;
         mArchiveWriter.updatePlayerPose(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, fov);
+
+        core::format::EntityMoveSample const sample{
+            .actorUniqueId = core::protocol::kRecordedPlayerUniqueId,
+            .x             = pose.x,
+            .y             = pose.y,
+            .z             = pose.z,
+            .pitch         = pose.pitch,
+            .yaw           = pose.yaw,
+            .headYaw       = pose.yaw,
+            .bodyYaw       = pose.yaw,
+            .onGround      = true,
+            .isPlayer      = true,
+        };
+
+        bool const movedOrRotated = !mHasLastRecordedMove || std::abs(sample.x - mLastRecordedMove.x) > 1e-4f
+                                 || std::abs(sample.y - mLastRecordedMove.y) > 1e-4f
+                                 || std::abs(sample.z - mLastRecordedMove.z) > 1e-4f
+                                 || std::abs(sample.pitch - mLastRecordedMove.pitch) > 1e-4f
+                                 || std::abs(sample.yaw - mLastRecordedMove.yaw) > 1e-4f
+                                 || std::abs(sample.headYaw - mLastRecordedMove.headYaw) > 1e-4f
+                                 || std::abs(sample.bodyYaw - mLastRecordedMove.bodyYaw) > 1e-4f;
+        if (movedOrRotated || mTicksSinceLastRecordedMove >= 20) {
+            mArchiveWriter.recordMoveEntities(std::span<core::format::EntityMoveSample const>{&sample, 1});
+            mLastRecordedMove           = sample;
+            mHasLastRecordedMove        = true;
+            mTicksSinceLastRecordedMove = 0;
+        } else {
+            ++mTicksSinceLastRecordedMove;
+        }
     }
 
     int const clampedDelta = std::clamp(tickDelta, 1, 20);

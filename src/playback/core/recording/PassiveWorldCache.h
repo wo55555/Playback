@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,10 +22,12 @@ namespace playback::core::recording {
 // Used to seed a PlaybackArchiveWriter snapshot when recording starts mid-session.
 class PassiveWorldCache {
 public:
-    static constexpr std::size_t kMaxConfigPackets = 512u;
-    static constexpr std::size_t kMaxFullChunks    = 4096u;
-    static constexpr std::size_t kMaxSubChunks     = 8192u;
-    static constexpr std::size_t kMaxChunkBytes    = 24u * 1024u * 1024u;
+    static constexpr std::size_t kMaxConfigPackets     = 512u;
+    static constexpr std::size_t kMaxFullChunks        = 4096u;
+    static constexpr std::size_t kMaxSubChunks         = 8192u;
+    static constexpr std::size_t kMaxChunkBytes        = 24u * 1024u * 1024u;
+    static constexpr std::size_t kMaxPlayerListPackets = 128u;
+    static constexpr std::size_t kMaxPlayerSkinPackets = 64u;
 
     void clear() noexcept;
 
@@ -42,8 +45,16 @@ public:
     [[nodiscard]] std::size_t subChunkCount() const noexcept { return mSubChunks.size(); }
     [[nodiscard]] std::size_t chunkBytes() const noexcept { return mFullChunkBytes + mSubChunkBytes; }
     [[nodiscard]] bool        hasSetTime() const noexcept { return mSetTimePacket.has_value(); }
+    [[nodiscard]] std::optional<protocol::StartGameIdentity> const& startGameIdentity() const noexcept {
+        return mStartGameIdentity;
+    }
+    [[nodiscard]] std::optional<protocol::PlayerListEntrySummary> const& localPlayerIdentity() const noexcept {
+        return mLocalPlayerCandidate;
+    }
+    [[nodiscard]] std::size_t playerListCount() const noexcept { return mPlayerListPackets.size(); }
     [[nodiscard]] bool        empty() const noexcept {
-        return mConfigPackets.empty() && mFullChunks.empty() && mSubChunks.empty() && !mSetTimePacket.has_value();
+        return mConfigPackets.empty() && mFullChunks.empty() && mSubChunks.empty() && !mSetTimePacket.has_value()
+            && mPlayerListPackets.empty() && mPlayerSkinPackets.empty() && !mStartGameIdentity.has_value();
     }
 
 private:
@@ -60,15 +71,19 @@ private:
         bool                    keepsSequence
     );
 
-    std::vector<core::format::SerializedPacket>   mConfigPackets;
-    std::unordered_map<uint16_t, std::size_t>     mConfigPacketIndices;
-    std::optional<core::format::SerializedPacket> mSetTimePacket;
-    std::deque<ChunkEntry>                        mFullChunks;
-    std::unordered_set<uint64_t>                  mFullChunkHashes;
-    std::size_t                                   mFullChunkBytes{0};
-    std::deque<ChunkEntry>                        mSubChunks;
-    std::unordered_set<uint64_t>                  mSubChunkHashes;
-    std::size_t                                   mSubChunkBytes{0};
+    std::vector<core::format::SerializedPacket>     mConfigPackets;
+    std::unordered_map<uint16_t, std::size_t>       mConfigPacketIndices;
+    std::optional<core::format::SerializedPacket>   mSetTimePacket;
+    std::deque<ChunkEntry>                          mFullChunks;
+    std::unordered_set<uint64_t>                    mFullChunkHashes;
+    std::size_t                                     mFullChunkBytes{0};
+    std::deque<ChunkEntry>                          mSubChunks;
+    std::unordered_set<uint64_t>                    mSubChunkHashes;
+    std::size_t                                     mSubChunkBytes{0};
+    std::optional<protocol::StartGameIdentity>      mStartGameIdentity;
+    std::deque<core::format::SerializedPacket>      mPlayerListPackets;
+    std::deque<core::format::SerializedPacket>      mPlayerSkinPackets;
+    std::optional<protocol::PlayerListEntrySummary> mLocalPlayerCandidate;
 };
 
 } // namespace playback::core::recording

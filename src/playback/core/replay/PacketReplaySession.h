@@ -75,8 +75,9 @@ public:
     void tickFrame(float dtSeconds);
     void setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview = false) noexcept;
 
-    [[nodiscard]] bool        isReplayWorldTransitioning() const noexcept;
-    [[nodiscard]] std::string replayWorldStatusBanner() const;
+    [[nodiscard]] bool                                    isReplayWorldTransitioning() const noexcept;
+    [[nodiscard]] std::string                             replayWorldStatusBanner() const;
+    [[nodiscard]] std::vector<ports::WorldEntitySnapshot> snapshotReplayWorldEntities() const;
 
     // ports::IReplaySession: Lifecycle
     [[nodiscard]] bool                              start(std::filesystem::path const& filePath) override;

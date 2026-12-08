@@ -101,6 +101,7 @@ public:
     void writeSubChunkCached(int32_t cacheIndex);
     void writeGamePacket(uint16_t packetId, std::string_view payload);
     void writeGamePacket(SerializedPacket const& packet);
+    void writeMoveEntities(std::span<EntityMoveSample const> samples);
     void writeLocalCameraOffset(
         float offsetX,
         float offsetY,

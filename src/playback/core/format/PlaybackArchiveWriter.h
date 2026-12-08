@@ -29,7 +29,9 @@ public:
     void begin(PlaybackArchiveWriteOptions options, PlaybackSnapshotContext const& initialContext);
 
     void recordPacket(uint16_t packetId, std::string payload);
+    void recordSnapshotPacket(uint16_t packetId, std::string payload);
     void recordCreateLocalPlayer(std::string addPlayerPayload);
+    void recordMoveEntities(std::span<EntityMoveSample const> samples);
     void updatePlayerPose(
         float x,
         float y,
@@ -86,6 +88,7 @@ private:
     PlaybackChunkWriter                   mChunkWriter;
     std::vector<SerializedPacket>         mConfigPackets;
     std::unordered_map<uint16_t, size_t>  mConfigPacketIndices;
+    std::vector<SerializedPacket>         mSnapshotGamePackets;
     std::string                           mLocalPlayerPayload;
     std::vector<std::string>              mLevelChunkCache;
     std::unordered_map<uint64_t, int32_t> mLevelChunkHashToIndex;
