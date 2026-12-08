@@ -14,7 +14,6 @@
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/record/Recorder.h"
 #include "playback/replay/ReplaySession.h"
-#include "playback/screen/RecordDialogs.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -196,7 +195,7 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
                   && !self.isShowingWorldProgressScreen();
     }
     editor::tickReplayUI(hudVisible);
-    screen::tickRecordDialogs();
+    editor::tickRecordingDialogs();
     replay.tryFinalizeWorldCleanup();
     advanceWindowClose();
 }

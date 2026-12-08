@@ -10,6 +10,8 @@
 #include "playback/replay/ReplaySession.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
+#include "playback/state/browser/ReplayBrowserViewModel.h"
+#include "playback/state/recording/RecordingViewModel.h"
 
 #include <atomic>
 #include <utility>
@@ -18,14 +20,23 @@ namespace playback::editor {
 using namespace playback::state;
 
 namespace {
-EditorContext*    gContext    = nullptr;
-EditorController* gController = nullptr;
-std::atomic_bool  gUiHooked{false};
+EditorContext*                   gContext     = nullptr;
+EditorController*                gController  = nullptr;
+browser::ReplayBrowserViewModel* gBrowserVm   = nullptr;
+recording::RecordingViewModel*   gRecordingVm = nullptr;
+std::atomic_bool                 gUiHooked{false};
 } // namespace
 
-void bindEditorApp(EditorContext* context, EditorController* controller) {
-    gContext    = context;
-    gController = controller;
+void bindEditorApp(
+    EditorContext*                   context,
+    EditorController*                controller,
+    browser::ReplayBrowserViewModel* browserVm,
+    recording::RecordingViewModel*   recordingVm
+) {
+    gContext     = context;
+    gController  = controller;
+    gBrowserVm   = browserVm;
+    gRecordingVm = recordingVm;
 }
 
 bool hookReplayUIRendererInit(bool enable) { return editor::graphics::hookRendererInit(enable); }
@@ -42,6 +53,7 @@ bool hookReplayUI(bool enable) {
         ui::ReplayEditor::getInstance().setBlockPicker({});
         ui::ReplayEditor::getInstance().setBlockPickRequester({});
         ui::ReplayEditor::getInstance().setBlockPickPoller({});
+        editor::graphics::overlayRenderer().setViewModels(nullptr, nullptr);
         editor::graphics::overlayRenderer().setContext(nullptr);
         if (gController) gController->reset();
         if (gContext) gContext->reset();
@@ -56,6 +68,7 @@ bool hookReplayUI(bool enable) {
         gController->reset();
         gContext->reset();
         editor::graphics::overlayRenderer().setContext(gContext);
+        editor::graphics::overlayRenderer().setViewModels(gBrowserVm, gRecordingVm);
         gController->setRendererAvailable(true);
         record::Recorder::getInstance().setThumbnailCaptureProvider(&editor::graphics::overlayRenderer());
         editor::graphics::setReplayUIActive(true);
@@ -125,6 +138,7 @@ bool hookReplayUI(bool enable) {
     ui::ReplayEditor::getInstance().setBlockPicker({});
     ui::ReplayEditor::getInstance().setBlockPickRequester({});
     ui::ReplayEditor::getInstance().setBlockPickPoller({});
+    editor::graphics::overlayRenderer().setViewModels(nullptr, nullptr);
     editor::graphics::overlayRenderer().setContext(nullptr);
     if (gController) gController->reset();
     if (gContext) gContext->reset();
@@ -148,6 +162,14 @@ void tickReplayUI(bool hudVisible) {
 
 void submitEditorAction(EditorAction action) {
     if (gContext) gContext->submit(std::move(action));
+}
+
+void openRecordingDialog(recording::RecordDialogKind kind) {
+    if (gRecordingVm) gRecordingVm->openDialog(kind);
+}
+
+void tickRecordingDialogs() {
+    if (gRecordingVm) gRecordingVm->tick();
 }
 
 } // namespace playback::editor

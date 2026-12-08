@@ -18,6 +18,7 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/ports/IRecordingSession.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
@@ -29,10 +30,11 @@
 #include "playback/runtime/command/Command.h"
 #include "playback/screen/MainMenuHooks.h"
 #include "playback/screen/RecordControlsHooks.h"
-#include "playback/screen/RecordDialogs.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
+#include "playback/state/browser/ReplayBrowserViewModel.h"
+#include "playback/state/recording/RecordingViewModel.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
@@ -101,6 +103,29 @@ void unregisterPlatformPorts(platform::PlatformBundle const& bundle) {
     }
 }
 
+class WindowsRecordingSession final : public ports::IRecordingSession {
+public:
+    [[nodiscard]] bool isReplayMode() const override { return Playback::getInstance().isReplayMode(); }
+
+    [[nodiscard]] bool isActive() const override { return record::Recorder::getInstance().isActive(); }
+
+    [[nodiscard]] bool hasPendingRecording() const override {
+        return record::Recorder::getInstance().hasPendingRecording();
+    }
+
+    [[nodiscard]] std::string pendingRecordingName() const override {
+        return record::Recorder::getInstance().pendingRecordingName();
+    }
+
+    bool savePendingRecording(std::string_view name) override {
+        return record::Recorder::getInstance().savePendingRecording(name);
+    }
+
+    void discard() override { record::Recorder::getInstance().discard(); }
+
+    void discardPendingRecording() override { record::Recorder::getInstance().discardPendingRecording(); }
+};
+
 } // namespace
 
 PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundle)
@@ -112,7 +137,7 @@ PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundl
 PlaybackApp::~PlaybackApp() {
     if (mShutDown) return;
 
-    editor::bindEditorApp(nullptr, nullptr);
+    editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr);
 
     // CRITICAL Windows exit-safety:
     // During normal disable()/unhook(), mEditorController and mEditorContext are explicitly destroyed in
@@ -122,10 +147,16 @@ PlaybackApp::~PlaybackApp() {
     // potentially live export or session in that state can deadlock or touch dead statics, so release()
     // intentionally preserves the exit-safety guarantee when mActiveRuntime is still true.
     if (mActiveRuntime) {
+        (void)mBrowserViewModel.release();
+        (void)mRecordingViewModel.release();
+        (void)mRecordingSession.release();
         (void)mEditorController.release();
         (void)mReplaySessionAdapter.release();
         (void)mEditorContext.release();
     } else {
+        mBrowserViewModel.reset();
+        mRecordingViewModel.reset();
+        mRecordingSession.reset();
         mEditorController.reset();
         mReplaySessionAdapter.reset();
         mEditorContext.reset();
@@ -391,12 +422,40 @@ void PlaybackApp::attachEditorRuntime() {
     if (!mEditorController && mReplaySessionAdapter) {
         mEditorController = std::make_unique<state::EditorController>(*mEditorContext, *mReplaySessionAdapter);
     }
-    editor::bindEditorApp(mEditorContext.get(), mEditorController.get());
+    if (!mRecordingSession) {
+        mRecordingSession = std::make_unique<WindowsRecordingSession>();
+    }
+    if (!mRecordingViewModel) {
+        mRecordingViewModel = std::make_unique<state::recording::RecordingViewModel>(mRecordingSession.get());
+    } else {
+        mRecordingViewModel->setSession(mRecordingSession.get());
+    }
+    if (!mBrowserViewModel) {
+        mBrowserViewModel = std::make_unique<state::browser::ReplayBrowserViewModel>();
+    }
+    mBrowserViewModel->setDomainSubmitter([ctx = mEditorContext.get()](state::EditorAction action) {
+        if (ctx) ctx->submit(std::move(action));
+    });
+    editor::bindEditorApp(
+        mEditorContext.get(),
+        mEditorController.get(),
+        mBrowserViewModel.get(),
+        mRecordingViewModel.get()
+    );
     mActiveRuntime = true;
 }
 
 void PlaybackApp::detachEditorRuntime() {
-    editor::bindEditorApp(nullptr, nullptr);
+    editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr);
+    if (mBrowserViewModel) {
+        mBrowserViewModel->setDomainSubmitter({});
+    }
+    if (mRecordingViewModel) {
+        mRecordingViewModel->setSession(nullptr);
+    }
+    mBrowserViewModel.reset();
+    mRecordingViewModel.reset();
+    mRecordingSession.reset();
     // Destroy controller before session adapter and context because EditorController holds references to both.
     mEditorController.reset();
     mReplaySessionAdapter.reset();
@@ -447,20 +506,10 @@ bool PlaybackApp::enable() {
     registerPlatformPorts(mPlatformBundle);
     ports::logDebug("Recording replays for Minecraft {}", record::PlaybackMeta::currentGameVersion());
     logStartupDiagnostics();
-    screen::setRecordDialogBackend(
-        screen::RecordDialogBackend{
-            .isReplayMode         = []() { return Playback::getInstance().isReplayMode(); },
-            .isActive             = []() { return record::Recorder::getInstance().isActive(); },
-            .hasPendingRecording  = []() { return record::Recorder::getInstance().hasPendingRecording(); },
-            .pendingRecordingName = []() { return record::Recorder::getInstance().pendingRecordingName(); },
-            .savePendingRecording =
-                [](std::string_view name) { return record::Recorder::getInstance().savePendingRecording(name); },
-            .discard                 = []() { record::Recorder::getInstance().discard(); },
-            .discardPendingRecording = []() { record::Recorder::getInstance().discardPendingRecording(); },
-        }
-    );
     if (!hook()) {
-        screen::resetRecordDialogBackend();
+        if (mRecordingViewModel) {
+            mRecordingViewModel->setSession(nullptr);
+        }
         ports::logError("Playback cannot enable because its required runtime hooks are unavailable");
         return false;
     }
@@ -490,8 +539,6 @@ bool PlaybackApp::disable() {
         ports::logError("Playback cannot disable because its runtime hooks could not be removed safely");
         return false;
     }
-
-    screen::resetRecordDialogBackend();
 
     // Reverse-order teardown: UI hooks and editor runtime were detached in unhook().
     // Keep mPlatformBundle owned until ~PlaybackApp() so a subsequent disable() -> enable() cycle

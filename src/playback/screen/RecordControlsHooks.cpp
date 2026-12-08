@@ -8,7 +8,7 @@
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/record/Recorder.h"
 #include "playback/replay/ReplaySession.h"
-#include "playback/screen/RecordDialogs.h"
+#include "playback/state/recording/RecordingViewModel.h"
 
 #include "ll/api/memory/Hook.h"
 #include "playback/core/i18n/I18n.h"
@@ -156,14 +156,14 @@ void registerPauseControls(PauseScreenController& ctrl) {
             recorder.stop();
             return closePauseScreen(*controller);
         }
-        if (recorder.finishToPending()) openRecordDialog(RecordDialog::SaveName);
+        if (recorder.finishToPending()) editor::openRecordingDialog(state::recording::RecordDialogKind::SaveName);
         return closePauseScreen(*controller);
     });
     ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonCancel)), [controller](UIPropertyBag*) {
         auto& recorder = record::Recorder::getInstance();
         if (!recorder.isActive()) return ::ui::ViewRequest::ConsumeEvent;
         if (recordDialogsAvailable()) {
-            openRecordDialog(RecordDialog::ConfirmCancel);
+            editor::openRecordingDialog(state::recording::RecordDialogKind::ConfirmCancel);
         } else {
             recorder.discard();
         }

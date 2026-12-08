@@ -2,14 +2,28 @@
 
 #include "playback/state/EditorAction.h"
 
+#include <cstdint>
+
 namespace playback::state {
 class EditorContext;
 class EditorController;
+namespace browser {
+class ReplayBrowserViewModel;
+} // namespace browser
+namespace recording {
+class RecordingViewModel;
+enum class RecordDialogKind : std::uint8_t;
+} // namespace recording
 } // namespace playback::state
 
 namespace playback::editor {
 
-void bindEditorApp(state::EditorContext* context, state::EditorController* controller);
+void bindEditorApp(
+    state::EditorContext*                   context,
+    state::EditorController*                controller,
+    state::browser::ReplayBrowserViewModel* browserVm   = nullptr,
+    state::recording::RecordingViewModel*   recordingVm = nullptr
+);
 
 [[nodiscard]] bool hookReplayUIRendererInit(bool enable);
 
@@ -26,5 +40,8 @@ void tickReplayExportDuringGraphics();
 void tickReplayUI(bool hudVisible);
 
 void submitEditorAction(state::EditorAction action);
+
+void openRecordingDialog(state::recording::RecordDialogKind kind);
+void tickRecordingDialogs();
 
 } // namespace playback::editor

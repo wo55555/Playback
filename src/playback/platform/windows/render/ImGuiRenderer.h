@@ -17,7 +17,12 @@ struct ID3D12Resource;
 
 namespace playback::state {
 class EditorContext;
-
+namespace browser {
+class ReplayBrowserViewModel;
+} // namespace browser
+namespace recording {
+class RecordingViewModel;
+} // namespace recording
 } // namespace playback::state
 
 namespace playback::editor::graphics {
@@ -27,7 +32,11 @@ public:
     ImGuiRenderer();
     ~ImGuiRenderer() override;
 
-    void               setContext(state::EditorContext* context) override;
+    void setContext(state::EditorContext* context) override;
+    void setViewModels(
+        state::browser::ReplayBrowserViewModel* browserVm,
+        state::recording::RecordingViewModel*   recordingVm
+    ) override;
     void               requestReplayThumbnailCapture() override;
     [[nodiscard]] bool saveReplayThumbnail(std::filesystem::path const& output) override;
 

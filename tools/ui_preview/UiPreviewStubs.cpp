@@ -15,7 +15,6 @@
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/screen/RecordControlsHooks.h"
-#include "playback/screen/RecordDialogs.h"
 #include "playback/utils/FfmpegProcess.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ExportFrameCapture.h"
@@ -555,7 +554,6 @@ namespace playback::screen {
 
 namespace {
 
-std::atomic<RecordDialog>                              gActiveRecordDialog{RecordDialog::None};
 std::atomic<configuration::RecordingIndicatorPosition> gIndicatorPos{
     configuration::RecordingIndicatorPosition::TopRight
 };
@@ -564,14 +562,6 @@ std::atomic<configuration::RecordingIndicatorPosition> gLastVisibleIndicatorPos{
 };
 
 } // namespace
-
-void openRecordDialog(RecordDialog dialog) { gActiveRecordDialog.store(dialog, std::memory_order_release); }
-
-bool isRecordDialogVisible() { return gActiveRecordDialog.load(std::memory_order_acquire) != RecordDialog::None; }
-
-void drawRecordDialogs() { gActiveRecordDialog.store(RecordDialog::None, std::memory_order_release); }
-
-void tickRecordDialogs() {}
 
 void hookRecordControls(bool enable) { (void)enable; }
 

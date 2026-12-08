@@ -33,6 +33,7 @@
 #include "playback/state/EditorAction.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/ReplayBrowserState.h"
+#include "playback/state/browser/ReplayBrowserViewModel.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/gallery/ComponentGallery.h"
 #include "playback/ui/theme/Theme.h"
@@ -1119,7 +1120,8 @@ struct PreviewApp {
     playback::ui::gallery::GalleryState                               galleryState;
     std::vector<ComPtr<ID3D11ShaderResourceView>>                     ownedTextures;
     ID3D11ShaderResourceView*                                         viewportSrv{nullptr};
-    playback::screen::select_replay::SelectReplayScreen::SubmitAction browserSubmit;
+    playback::state::browser::ReplayBrowserViewModel                  browserViewModel;
+    playback::screen::select_replay::SelectReplayScreen               replayBrowserScreen;
     playback::editor::ui::SubmitAction                                editorSubmit;
 
     bool initTextures(std::filesystem::path const& backdropPath) {
@@ -1157,8 +1159,8 @@ struct PreviewApp {
     }
 
     void setupMockCallbacks() {
-        browserSubmit = [](playback::state::EditorAction action) { (void)action; };
-        editorSubmit  = [this](playback::state::EditorAction action) {
+        browserViewModel.setDomainSubmitter([](playback::state::EditorAction action) { (void)action; });
+        editorSubmit = [this](playback::state::EditorAction action) {
             using playback::state::EditorActionType;
             switch (action.type) {
             case EditorActionType::TogglePause:
@@ -1191,10 +1193,8 @@ struct PreviewApp {
         {
             playback::ui::FrameScope uiFrame(styleTracker.lastDisplayMetrics, styleTracker.lastUiMetrics);
             if (screen == PreviewScreen::ReplayBrowser) {
-                playback::screen::select_replay::SelectReplayScreen::getInstance().draw(
-                    mock.browserState,
-                    browserSubmit
-                );
+                browserViewModel.syncDomainState(mock.browserState);
+                replayBrowserScreen.draw(browserViewModel);
             } else {
                 playback::editor::ui::ReplayEditor::getInstance().draw(mock.editorState, editorSubmit);
             }
@@ -1975,10 +1975,8 @@ int runInteractiveMode(PreviewApp& app, CliOptions const& opts) {
         {
             playback::ui::FrameScope uiFrame(app.styleTracker.lastDisplayMetrics, app.styleTracker.lastUiMetrics);
             if (state.screen == PreviewScreen::ReplayBrowser) {
-                playback::screen::select_replay::SelectReplayScreen::getInstance().draw(
-                    app.mock.browserState,
-                    app.browserSubmit
-                );
+                app.browserViewModel.syncDomainState(app.mock.browserState);
+                app.replayBrowserScreen.draw(app.browserViewModel);
             } else if (state.screen == PreviewScreen::ReplayEditor) {
                 playback::editor::ui::ReplayEditor::getInstance().draw(app.mock.editorState, app.editorSubmit);
             } else {

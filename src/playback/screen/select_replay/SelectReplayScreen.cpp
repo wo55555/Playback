@@ -28,12 +28,14 @@
 #include <iomanip>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 namespace playback::screen::select_replay {
 
 using namespace playback::i18n::literals;
-namespace theme = playback::editor::ui::theme;
+namespace browser = playback::state::browser;
+namespace theme   = playback::editor::ui::theme;
 
 namespace {
 
@@ -68,12 +70,6 @@ constexpr ImU32 kGlassDurationText    = IM_COL32(0xf2, 0xf4, 0xf8, 0xff);
 constexpr ImU32 kDotPlayable          = IM_COL32(0x34, 0xd3, 0x99, 0xff);
 constexpr ImU32 kDotCrossVersion      = IM_COL32(0xf5, 0x9e, 0x0b, 0xff);
 constexpr ImU32 kDotBroken            = IM_COL32(0xef, 0x44, 0x44, 0xff);
-
-[[nodiscard]] playback::state::EditorAction makeAction(playback::state::EditorActionType type) {
-    playback::state::EditorAction action{};
-    action.type = type;
-    return action;
-}
 
 [[nodiscard]] std::string_view trimView(std::string_view text) noexcept {
     auto isSpace = [](char ch) noexcept { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; };
@@ -472,41 +468,26 @@ void tooltip(char const* text) {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", text);
 }
 
-[[nodiscard]] std::string sortLabel(BrowserSort sort) {
+[[nodiscard]] std::string sortLabel(browser::BrowserSort sort) {
     switch (sort) {
-    case BrowserSort::ReplayName:
+    case browser::BrowserSort::ReplayName:
         return "playback.replayBrowser.sort.name"_tr();
-    case BrowserSort::WorldName:
+    case browser::BrowserSort::WorldName:
         return "playback.replayBrowser.sort.world"_tr();
-    case BrowserSort::Duration:
+    case browser::BrowserSort::Duration:
         return "playback.replayBrowser.sort.duration"_tr();
-    case BrowserSort::FileSize:
+    case browser::BrowserSort::FileSize:
         return "playback.replayBrowser.sort.size"_tr();
     default:
         return "playback.replayBrowser.sort.date"_tr();
     }
 }
 
-[[nodiscard]] int compareText(std::string_view left, std::string_view right) {
-    auto lower = [](std::string_view value) {
-        std::string result(value);
-        std::transform(result.begin(), result.end(), result.begin(), [](unsigned char ch) {
-            return static_cast<char>(std::tolower(ch));
-        });
-        return result;
-    };
-    auto const normalizedLeft  = lower(left);
-    auto const normalizedRight = lower(right);
-    if (normalizedLeft < normalizedRight) return -1;
-    if (normalizedLeft > normalizedRight) return 1;
-    return 0;
-}
-
-[[nodiscard]] std::string filterLabel(ReplayFilter filter) {
+[[nodiscard]] std::string filterLabel(browser::ReplayFilter filter) {
     switch (filter) {
-    case ReplayFilter::Playable:
+    case browser::ReplayFilter::Playable:
         return "playback.replayBrowser.filter.playable"_tr();
-    case ReplayFilter::Broken:
+    case browser::ReplayFilter::Broken:
         return "playback.replayBrowser.filter.broken"_tr();
     default:
         return "playback.replayBrowser.filter.all"_tr();
@@ -814,79 +795,6 @@ struct ListColumnLayout {
 
 } // namespace
 
-SelectReplayScreen& SelectReplayScreen::getInstance() {
-    static SelectReplayScreen instance;
-    return instance;
-}
-
-std::vector<playback::state::ReplayBrowserEntry> const& SelectReplayScreen::replays() const {
-    static std::vector<playback::state::ReplayBrowserEntry> const empty;
-    return mState && mState->snapshot ? mState->snapshot->replays : empty;
-}
-
-void SelectReplayScreen::submit(playback::state::EditorAction action) const {
-    if (mSubmit) (*mSubmit)(std::move(action));
-}
-
-void SelectReplayScreen::syncSnapshot() {
-    auto const revision = mState && mState->snapshot ? mState->snapshot->revision : 0;
-    if (revision == mSnapshotRevision) return;
-    mSnapshotRevision = revision;
-    cancelPendingDetailOpen();
-    // Only drop state for replays that left the library so remaining selections stay intact.
-    std::unordered_set<std::string_view> present;
-    for (auto const& replay : replays()) present.insert(replay.replayId);
-    std::erase_if(mSelectedIds, [&](auto const& id) { return !present.contains(id); });
-    std::erase_if(mPreviewLoads, [&](auto const& entry) { return !present.contains(entry.first); });
-    mSelectionAnchor.reset();
-    mShowDeleteDialog = false;
-    if (mSelectedIds.size() != 1) mDetailDrawerOpen = false;
-    rebuildVisible();
-}
-
-void SelectReplayScreen::rebuildVisible() {
-    auto const& items = replays();
-    mVisible.clear();
-    mVisible.reserve(items.size());
-    for (std::size_t index = 0; index < items.size(); ++index) {
-        auto const& replay = items[index];
-        bool        pass   = replay.matches(mSearch);
-        if (pass && mFilter == ReplayFilter::Playable) pass = replay.canOpen;
-        if (pass && mFilter == ReplayFilter::Broken) pass = !replay.canOpen;
-        if (pass) mVisible.push_back(index);
-    }
-
-    auto less = [&](std::size_t leftIndex, std::size_t rightIndex) {
-        auto const& left  = items[leftIndex];
-        auto const& right = items[rightIndex];
-        int         result{};
-        switch (mSort) {
-        case BrowserSort::ReplayName:
-            result = compareText(left.displayName(), right.displayName());
-            break;
-        case BrowserSort::WorldName:
-            result = compareText(left.worldName, right.worldName);
-            break;
-        case BrowserSort::Duration: {
-            auto const leftTicks  = left.totalTicks > 0 ? left.totalTicks : left.durationTicks;
-            auto const rightTicks = right.totalTicks > 0 ? right.totalTicks : right.durationTicks;
-            result                = leftTicks < rightTicks ? -1 : leftTicks > rightTicks ? 1 : 0;
-            break;
-        }
-        case BrowserSort::FileSize:
-            result = left.fileSize < right.fileSize ? -1 : left.fileSize > right.fileSize ? 1 : 0;
-            break;
-        case BrowserSort::LastModified:
-        default:
-            result = left.lastModified < right.lastModified ? -1 : left.lastModified > right.lastModified ? 1 : 0;
-            break;
-        }
-        if (result == 0) result = compareText(left.replayId, right.replayId);
-        return mDescending ? result > 0 : result < 0;
-    };
-    std::stable_sort(mVisible.begin(), mVisible.end(), less);
-}
-
 void SelectReplayScreen::cancelPendingDetailOpen() {
     mPendingDetailReplayId.clear();
     mPendingDetailTimer = 0.0f;
@@ -895,40 +803,6 @@ void SelectReplayScreen::cancelPendingDetailOpen() {
 void SelectReplayScreen::armPendingDetailOpen(std::string_view replayId) {
     mPendingDetailReplayId = std::string(replayId);
     mPendingDetailTimer    = std::clamp(ImGui::GetIO().MouseDoubleClickTime * 0.72f, 0.16f, 0.24f);
-}
-
-void SelectReplayScreen::select(std::string_view replayId, std::size_t visibleIndex, bool toggle, bool range) {
-    if (range && mSelectionAnchor && *mSelectionAnchor < mVisible.size()) {
-        auto const first = std::min(*mSelectionAnchor, visibleIndex);
-        auto const last  = std::max(*mSelectionAnchor, visibleIndex);
-        for (auto index = first; index <= last; ++index) mSelectedIds.insert(replays()[mVisible[index]].replayId);
-    } else if (toggle) {
-        if (!mSelectedIds.erase(std::string(replayId))) mSelectedIds.insert(std::string(replayId));
-        mSelectionAnchor = visibleIndex;
-    } else {
-        mSelectedIds     = {std::string(replayId)};
-        mSelectionAnchor = visibleIndex;
-    }
-}
-
-std::optional<playback::state::ReplayBrowserEntry const*> SelectReplayScreen::selectedReplay() const {
-    if (mSelectedIds.size() != 1) return std::nullopt;
-    auto const& items = replays();
-    auto        it    = std::find_if(items.begin(), items.end(), [&](auto const& replay) {
-        return mSelectedIds.contains(replay.replayId);
-    });
-    return it == items.end() ? std::nullopt : std::optional<playback::state::ReplayBrowserEntry const*>{&*it};
-}
-
-void SelectReplayScreen::openSelected() {
-    auto replay = selectedReplay();
-    if (!replay || !(*replay)->canOpen) return;
-    cancelPendingDetailOpen();
-    mDetailDrawerOpen = false;
-    auto action       = makeAction(playback::state::EditorActionType::OpenReplay);
-    action.path       = (*replay)->path;
-    action.replayId   = (*replay)->replayId;
-    submit(std::move(action));
 }
 
 void SelectReplayScreen::importReplay() {
@@ -942,49 +816,52 @@ void SelectReplayScreen::importReplay() {
 }
 
 void SelectReplayScreen::handleKeyboardShortcuts(
+    browser::ReplayBrowserViewModel&    vm,
     core::ui::ListLayoutSolution const& solution,
     core::ui::UiMetrics const&          uiMetrics
 ) {
     if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
 
-    bool const overlayActive = solution.detailPresentation != core::ui::SurfacePresentation::Hidden;
+    auto const& ui            = vm.uiState();
+    bool const  overlayActive = solution.detailPresentation != core::ui::SurfacePresentation::Hidden;
 
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         cancelPendingDetailOpen();
-        if (mDetailDrawerOpen && overlayActive) {
-            mDetailDrawerOpen = false;
+        if (ui.detailDrawerOpen && overlayActive) {
+            vm.dispatch(browser::actions::SetDetailDrawerOpen{false});
             return;
         }
-        submit(makeAction(playback::state::EditorActionType::CloseReplayBrowser));
+        vm.dispatch(browser::actions::Close{});
         return;
     }
 
     if (!uiMetrics.hasKeyboard || ImGui::GetIO().WantTextInput) return;
 
     if ((ImGui::IsKeyPressed(ImGuiKey_Space, false) || ImGui::IsKeyPressed(ImGuiKey_I, false))
-        && selectedReplay().has_value()) {
+        && ui.selectedReplay().has_value()) {
         cancelPendingDetailOpen();
-        mDetailDrawerOpen = !mDetailDrawerOpen;
+        vm.dispatch(browser::actions::SetDetailDrawerOpen{!ui.detailDrawerOpen});
         return;
     }
 
     if ((ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))
-        && selectedReplay().has_value()) {
+        && ui.selectedReplay().has_value()) {
         cancelPendingDetailOpen();
-        openSelected();
+        vm.dispatch(browser::actions::OpenSelected{});
         return;
     }
 
-    if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) && !mSelectedIds.empty()) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) && !ui.selectedIds.empty()) {
         cancelPendingDetailOpen();
-        mShowDeleteDialog = true;
+        vm.dispatch(browser::actions::OpenDeleteDialog{});
         return;
     }
 
-    if (overlayActive || mVisible.empty()) return;
+    if (overlayActive || ui.visibleIndices.empty()) return;
 
-    int const cols  = (solution.fullBleed || mViewMode == ViewMode::Grid) ? std::max(1, solution.gridColumns) : 1;
-    int       delta = 0;
+    int const cols =
+        (solution.fullBleed || ui.viewMode == browser::BrowserViewMode::Grid) ? std::max(1, solution.gridColumns) : 1;
+    int delta = 0;
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) delta = -1;
     else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) delta = 1;
     else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) delta = -cols;
@@ -992,47 +869,53 @@ void SelectReplayScreen::handleKeyboardShortcuts(
 
     if (delta != 0) {
         cancelPendingDetailOpen();
-        std::size_t next = 0;
-        if (!mSelectedIds.empty()) {
+        std::size_t next  = 0;
+        auto const& items = ui.replays();
+        if (!ui.selectedIds.empty()) {
             std::size_t current = 0;
-            if (mSelectionAnchor && *mSelectionAnchor < mVisible.size()) {
-                current = *mSelectionAnchor;
-            } else if (auto sel = selectedReplay()) {
-                auto const& items = replays();
-                for (std::size_t i = 0; i < mVisible.size(); ++i) {
-                    if (items[mVisible[i]].replayId == (*sel)->replayId) {
+            if (ui.selectionAnchor && *ui.selectionAnchor < ui.visibleIndices.size()) {
+                current = *ui.selectionAnchor;
+            } else if (auto sel = ui.selectedReplay()) {
+                for (std::size_t i = 0; i < ui.visibleIndices.size(); ++i) {
+                    if (items[ui.visibleIndices[i]].replayId == (*sel)->replayId) {
                         current = i;
                         break;
                     }
                 }
             }
-            int const nextIdx = std::clamp(static_cast<int>(current) + delta, 0, static_cast<int>(mVisible.size()) - 1);
-            next              = static_cast<std::size_t>(nextIdx);
+            int const nextIdx =
+                std::clamp(static_cast<int>(current) + delta, 0, static_cast<int>(ui.visibleIndices.size()) - 1);
+            next = static_cast<std::size_t>(nextIdx);
         }
-        select(replays()[mVisible[next]].replayId, next, false, false);
+        vm.dispatch(browser::actions::SelectItem{items[ui.visibleIndices[next]].replayId, next, false, false});
     }
 }
 
-void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, SubmitAction const& submitAction) {
+void SelectReplayScreen::draw(browser::ReplayBrowserViewModel& vm) {
     std::optional<std::filesystem::path> pendingImport;
     {
         std::lock_guard lock(mPendingImport->mutex);
         pendingImport = std::move(mPendingImport->path);
         mPendingImport->path.reset();
     }
-    if (!state.visible) {
+    if (!vm.uiState().domain.visible) {
         cancelPendingDetailOpen();
-        mDetailDrawerOpen = false;
+        if (vm.uiState().detailDrawerOpen) {
+            vm.dispatch(browser::actions::SetDetailDrawerOpen{false});
+        }
         return;
     }
-    mState  = &state;
-    mSubmit = &submitAction;
     if (pendingImport) {
-        auto action = makeAction(playback::state::EditorActionType::ImportReplay);
-        action.path = std::move(*pendingImport);
-        submit(std::move(action));
+        vm.dispatch(browser::actions::ImportReplayPath{std::move(*pendingImport)});
     }
-    syncSnapshot();
+    if (vm.uiState().snapshotRevision != mLastPrunedRevision) {
+        mLastPrunedRevision = vm.uiState().snapshotRevision;
+        cancelPendingDetailOpen();
+        std::unordered_set<std::string_view> present;
+        for (auto const& replay : vm.uiState().replays()) present.insert(replay.replayId);
+        std::erase_if(mPreviewLoads, [&](auto const& entry) { return !present.contains(entry.first); });
+    }
+
     mAnimator.beginFrame();
     theme::apply();
 
@@ -1044,14 +927,12 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     }
     auto const uiMetrics = playback::editor::ui::currentUiMetrics();
 
-    if (mSelectedIds.size() != 1) mDetailDrawerOpen = false;
-
     auto solveCurrentLayout = [&]() {
         core::ui::ListLayoutInput layoutInput{};
         layoutInput.displayMetrics = dm;
         layoutInput.uiMetrics      = uiMetrics;
         layoutInput.previousClass  = mLastLayoutClass;
-        layoutInput.detailOpen     = mDetailDrawerOpen;
+        layoutInput.detailOpen     = vm.uiState().detailDrawerOpen;
         return core::ui::solveListLayout(layoutInput);
     };
     auto solution    = solveCurrentLayout();
@@ -1072,25 +953,25 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     ImGui::PopStyleVar(2);
     ImGui::SetWindowFontScale(kFontScaleBody);
 
-    bool const detailWasOpen = mDetailDrawerOpen;
-    handleKeyboardShortcuts(solution, uiMetrics);
+    bool const detailWasOpen = vm.uiState().detailDrawerOpen;
+    handleKeyboardShortcuts(vm, solution, uiMetrics);
 
     // Advance desktop single-click detail timer after shortcuts so double-clicks never flash the modal.
     if (!mPendingDetailReplayId.empty()) {
-        if (mDetailDrawerOpen || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) || mShowDeleteDialog
-            || mRenameDialogOpen || mSelectedIds.size() != 1 || !mSelectedIds.contains(mPendingDetailReplayId)) {
+        auto const& ui = vm.uiState();
+        if (ui.detailDrawerOpen || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) || ui.deleteDialogOpen
+            || ui.renameDialogOpen || ui.selectedIds.size() != 1 || !ui.isSelected(mPendingDetailReplayId)) {
             cancelPendingDetailOpen();
         } else {
             mPendingDetailTimer -= io.DeltaTime;
             if (mPendingDetailTimer <= 0.0f) {
                 cancelPendingDetailOpen();
-                mDetailDrawerOpen = true;
+                vm.dispatch(browser::actions::SetDetailDrawerOpen{true});
             }
         }
     }
 
-    if (mSelectedIds.size() != 1) mDetailDrawerOpen = false;
-    if (mDetailDrawerOpen != detailWasOpen) {
+    if (vm.uiState().detailDrawerOpen != detailWasOpen) {
         solution  = solveCurrentLayout();
         panelRect = applyFloatingPanelLayout(solution, uiMetrics);
     }
@@ -1153,16 +1034,16 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
     bool const overlayActive = solution.detailPresentation != core::ui::SurfacePresentation::Hidden;
 
     // Delay dimming brief operations so quick deletes do not flash the screen grey.
-    mBusyTime           = state.busy() ? mBusyTime + io.DeltaTime : 0.0f;
+    mBusyTime           = vm.uiState().domain.busy() ? mBusyTime + io.DeltaTime : 0.0f;
     float const busyDim = std::clamp((mBusyTime - 0.3f) / 0.2f, 0.0f, 1.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 1.0f - (1.0f - ImGui::GetStyle().DisabledAlpha) * busyDim);
-    ImGui::BeginDisabled(state.busy());
+    ImGui::BeginDisabled(vm.uiState().domain.busy());
     ImGui::PopStyleVar();
 
     mViewTransition = playback::editor::ui::advanceAnimation(mViewTransition, 1.0f, io.DeltaTime);
 
-    drawTopBar(solution, dm, uiMetrics, overlayActive);
-    drawContentArea(solution, dm, uiMetrics, overlayActive);
+    drawTopBar(vm, solution, dm, uiMetrics, overlayActive);
+    drawContentArea(vm, solution, dm, uiMetrics, overlayActive);
     if (!solution.fullBleed) {
         rootDraw->AddRect(
             {panelRect.x, panelRect.y},
@@ -1180,23 +1061,22 @@ void SelectReplayScreen::draw(playback::state::ReplayBrowserState const& state, 
             theme::kTopHighlight
         );
     }
-    if (mSelectedIds.size() > 1 && !overlayActive) {
-        drawMultiSelectBar(solution, dm, uiMetrics);
+    if (vm.uiState().selectedIds.size() > 1 && !overlayActive) {
+        drawMultiSelectBar(vm, solution, dm, uiMetrics);
     }
-    drawDetailSurface(solution, dm, uiMetrics);
+    drawDetailSurface(vm, solution, dm, uiMetrics);
 
     ImGui::EndDisabled();
 
     ImGui::SetWindowFontScale(kFontScaleBody);
-    drawDeleteDialog();
-    drawRenameDialog();
+    drawDeleteDialog(vm);
+    drawRenameDialog(vm);
 
     ImGui::End();
-    mState  = nullptr;
-    mSubmit = nullptr;
 }
 
 void SelectReplayScreen::drawTopBar(
+    browser::ReplayBrowserViewModel&    vm,
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
     core::ui::UiMetrics const&          uiMetrics,
@@ -1248,8 +1128,8 @@ void SelectReplayScreen::drawTopBar(
 
     std::string const backShort     = "playback.replayBrowser.navigation.backShort"_tr();
     std::string const title         = "playback.replayBrowser.title"_tr();
-    std::string const countShort    = std::to_string(mVisible.size());
-    std::string const countVerbose  = "playback.replayBrowser.visibleCount"_tr(mVisible.size());
+    std::string const countShort    = std::to_string(vm.uiState().visibleIndices.size());
+    std::string const countVerbose  = "playback.replayBrowser.visibleCount"_tr(vm.uiState().visibleIndices.size());
     std::string const searchHint    = "playback.replayBrowser.navigation.search"_tr();
     std::string const filterLabelTx = "playback.replayBrowser.navigation.filter"_tr();
     std::string const sortLabelTx   = "playback.replayBrowser.navigation.sort"_tr();
@@ -1362,7 +1242,7 @@ void SelectReplayScreen::drawTopBar(
             }
         )) {
         cancelPendingDetailOpen();
-        submit(makeAction(playback::state::EditorActionType::CloseReplayBrowser));
+        vm.dispatch(browser::actions::Close{});
     }
     tooltip("playback.replayBrowser.navigation.back"_tr().c_str());
     x += backW;
@@ -1415,9 +1295,10 @@ void SelectReplayScreen::drawTopBar(
 
     if (inlineSearch && searchW >= 48.0f) {
         ImGui::SetCursorPos({rx, ctrlY});
+        std::string searchBuf = vm.uiState().searchQuery;
         if (playback::ui::searchBar(
                 "##rb-search",
-                mSearch,
+                searchBuf,
                 playback::ui::SearchBarProps{
                     .hint      = searchHint,
                     .widthPx   = searchW,
@@ -1427,7 +1308,7 @@ void SelectReplayScreen::drawTopBar(
                 }
             )) {
             cancelPendingDetailOpen();
-            rebuildVisible();
+            vm.dispatch(browser::actions::SetSearch{std::move(searchBuf)});
         }
         rx += searchW + gap;
     } else {
@@ -1444,7 +1325,7 @@ void SelectReplayScreen::drawTopBar(
         );
         ImVec2 const sMin = ImGui::GetItemRectMin();
         ImVec2 const sMax = ImGui::GetItemRectMax();
-        if (!mSearch.empty()) {
+        if (!vm.uiState().searchQuery.empty()) {
             drawActivityDot(draw, sMax, sMin.y, scale, theme::kSurfaceBase);
         }
         if (searchClicked) {
@@ -1460,10 +1341,11 @@ void SelectReplayScreen::drawTopBar(
                 std::round(220.0f * scale),
                 controlH
             )) {
-            float const popW = ImGui::GetContentRegionAvail().x;
+            float const popW      = ImGui::GetContentRegionAvail().x;
+            std::string searchBuf = vm.uiState().searchQuery;
             if (playback::ui::searchBar(
                     "##rb-search-pop-input",
-                    mSearch,
+                    searchBuf,
                     playback::ui::SearchBarProps{
                         .hint      = searchHint,
                         .widthPx   = popW,
@@ -1473,7 +1355,7 @@ void SelectReplayScreen::drawTopBar(
                     }
                 )) {
                 cancelPendingDetailOpen();
-                rebuildVisible();
+                vm.dispatch(browser::actions::SetSearch{std::move(searchBuf)});
             }
             ImGui::EndPopup();
         }
@@ -1497,9 +1379,12 @@ void SelectReplayScreen::drawTopBar(
                    .explicitHeightPx = controlH,
         }
     );
-    ImVec2 const sortMin        = ImGui::GetItemRectMin();
-    ImVec2 const sortMax        = ImGui::GetItemRectMax();
-    bool const   hasCustomQuery = mFilter != ReplayFilter::All || mSort != BrowserSort::LastModified || !mDescending;
+    ImVec2 const sortMin = ImGui::GetItemRectMin();
+    ImVec2 const sortMax = ImGui::GetItemRectMax();
+    auto const&  uiState = vm.uiState();
+    bool const   hasCustomQuery =
+        uiState.filter != browser::ReplayFilter::All || uiState.sortBy != browser::BrowserSort::LastModified
+        || !uiState.sortDescending;
     if (hasCustomQuery) {
         drawActivityDot(draw, sortMax, sortMin.y, scale, theme::kSurfaceBase);
     }
@@ -1519,33 +1404,30 @@ void SelectReplayScreen::drawTopBar(
             popItemH
         )) {
         ImGui::TextDisabled("%s", filterLabelTx.c_str());
-        for (auto filter : {ReplayFilter::All, ReplayFilter::Playable, ReplayFilter::Broken}) {
-            if (ImGui::MenuItem(filterLabel(filter).c_str(), nullptr, mFilter == filter)) {
-                mFilter = filter;
-                rebuildVisible();
+        for (auto filter :
+             {browser::ReplayFilter::All, browser::ReplayFilter::Playable, browser::ReplayFilter::Broken}) {
+            if (ImGui::MenuItem(filterLabel(filter).c_str(), nullptr, uiState.filter == filter)) {
+                vm.dispatch(browser::actions::SetFilter{filter});
             }
         }
         ImGui::Separator();
         ImGui::TextDisabled("%s", sortLabelTx.c_str());
         for (auto sort :
-             {BrowserSort::LastModified,
-              BrowserSort::ReplayName,
-              BrowserSort::WorldName,
-              BrowserSort::Duration,
-              BrowserSort::FileSize}) {
-            if (ImGui::MenuItem(sortLabel(sort).c_str(), nullptr, mSort == sort)) {
-                mSort = sort;
-                rebuildVisible();
+             {browser::BrowserSort::LastModified,
+              browser::BrowserSort::ReplayName,
+              browser::BrowserSort::WorldName,
+              browser::BrowserSort::Duration,
+              browser::BrowserSort::FileSize}) {
+            if (ImGui::MenuItem(sortLabel(sort).c_str(), nullptr, uiState.sortBy == sort)) {
+                vm.dispatch(browser::actions::SetSort{sort, uiState.sortDescending});
             }
         }
         ImGui::Separator();
-        if (ImGui::MenuItem("playback.replayBrowser.sort.ascending"_tr().c_str(), nullptr, !mDescending)) {
-            mDescending = false;
-            rebuildVisible();
+        if (ImGui::MenuItem("playback.replayBrowser.sort.ascending"_tr().c_str(), nullptr, !uiState.sortDescending)) {
+            vm.dispatch(browser::actions::SetSort{uiState.sortBy, false});
         }
-        if (ImGui::MenuItem("playback.replayBrowser.sort.descending"_tr().c_str(), nullptr, mDescending)) {
-            mDescending = true;
-            rebuildVisible();
+        if (ImGui::MenuItem("playback.replayBrowser.sort.descending"_tr().c_str(), nullptr, uiState.sortDescending)) {
+            vm.dispatch(browser::actions::SetSort{uiState.sortBy, true});
         }
         ImGui::EndPopup();
     }
@@ -1599,15 +1481,13 @@ void SelectReplayScreen::drawTopBar(
     if (beginAnchoredPopup("##rb-settings-menu", setMin, setMax, solution.safeRect, settingsMinW, popItemH)) {
         std::string const refreshLabel = "playback.replayBrowser.navigation.refresh"_tr();
         if (popupIconMenuItem("##rb-refresh", ICON_REFRESH, refreshLabel, popItemH, iconGap)) {
-            submit(makeAction(playback::state::EditorActionType::RefreshReplayBrowser));
+            vm.dispatch(browser::actions::Refresh{});
         }
         ImGui::Separator();
         bool disabled = ports::platformHost().config().replay.disableServerResourcePacks;
         if (ImGui::Checkbox(disablePacksLabel.c_str(), &disabled)) {
             ports::platformHost().config().replay.disableServerResourcePacks = disabled;
-            auto action  = makeAction(playback::state::EditorActionType::SetDisableServerResourcePacks);
-            action.value = disabled;
-            submit(std::move(action));
+            vm.dispatch(browser::actions::SetDisableServerResourcePacks{disabled});
         }
         tooltip("playback.replayBrowser.navigation.disableServerResourcePacksHint"_tr().c_str());
         ImGui::Separator();
@@ -1682,10 +1562,16 @@ void SelectReplayScreen::drawTopBar(
             return clicked;
         };
 
-        if (drawSeg("##rb-view-grid", ICON_GRID, gridLabelTx, rx + troughInset, mViewMode == ViewMode::Grid)) {
+        if (drawSeg(
+                "##rb-view-grid",
+                ICON_GRID,
+                gridLabelTx,
+                rx + troughInset,
+                uiState.viewMode == browser::BrowserViewMode::Grid
+            )) {
             cancelPendingDetailOpen();
-            if (mViewMode != ViewMode::Grid) {
-                mViewMode       = ViewMode::Grid;
+            if (uiState.viewMode != browser::BrowserViewMode::Grid) {
+                vm.dispatch(browser::actions::SetViewMode{browser::BrowserViewMode::Grid});
                 mViewTransition = 0.0f;
             }
         }
@@ -1696,11 +1582,11 @@ void SelectReplayScreen::drawTopBar(
                 ICON_LIST,
                 listLabelTx,
                 rx + troughInset + viewSegW,
-                mViewMode == ViewMode::Details
+                uiState.viewMode == browser::BrowserViewMode::Details
             )) {
             cancelPendingDetailOpen();
-            if (mViewMode != ViewMode::Details) {
-                mViewMode       = ViewMode::Details;
+            if (uiState.viewMode != browser::BrowserViewMode::Details) {
+                vm.dispatch(browser::actions::SetViewMode{browser::BrowserViewMode::Details});
                 mViewTransition = 0.0f;
             }
         }
@@ -1711,6 +1597,7 @@ void SelectReplayScreen::drawTopBar(
 }
 
 void SelectReplayScreen::drawContentArea(
+    browser::ReplayBrowserViewModel&    vm,
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
     core::ui::UiMetrics const&          uiMetrics,
@@ -1744,7 +1631,8 @@ void SelectReplayScreen::drawContentArea(
     ImGui::PopStyleVar(2);
     ImGui::SetWindowFontScale(kFontScaleBody);
 
-    if (mVisible.empty()) {
+    auto const& ui = vm.uiState();
+    if (ui.visibleIndices.empty()) {
         float const availW = ImGui::GetContentRegionAvail().x;
         float const availH = ImGui::GetContentRegionAvail().y;
         ImGui::SetWindowFontScale(kFontScaleEmptyIcon);
@@ -1764,7 +1652,8 @@ void SelectReplayScreen::drawContentArea(
         );
         ImGui::TextDisabled("%s", emptyLabel.c_str());
 
-        if (ports::platformHost().traits().supportsFilePicker && mSearch.empty() && mFilter == ReplayFilter::All) {
+        if (ports::platformHost().traits().supportsFilePicker && ui.searchQuery.empty()
+            && ui.filter == browser::ReplayFilter::All) {
             std::string const importFirst = "playback.replayBrowser.importFirst"_tr();
             float const btnH = uiMetrics.isTouch() ? std::max(44.0f * dm.effectiveDpi(), uiMetrics.controlHeightPx)
                                                    : std::round(34.0f * scale);
@@ -1792,19 +1681,17 @@ void SelectReplayScreen::drawContentArea(
                 importReplay();
             }
         }
-    } else if (solution.fullBleed || mViewMode == ViewMode::Grid) {
-        drawGrid(solution, dm, uiMetrics, overlayActive);
+    } else if (solution.fullBleed || ui.viewMode == browser::BrowserViewMode::Grid) {
+        drawGrid(vm, solution, dm, uiMetrics, overlayActive);
     } else {
-        drawList(solution, dm, uiMetrics, overlayActive);
+        drawList(vm, solution, dm, uiMetrics, overlayActive);
     }
 
     // Clicking empty grid canvas clears selection and closes any pending detail open.
-    if (!overlayActive && !mSelectedIds.empty() && ImGui::IsWindowHovered()
+    if (!overlayActive && !ui.selectedIds.empty() && ImGui::IsWindowHovered()
         && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemHovered()) {
         cancelPendingDetailOpen();
-        mSelectedIds.clear();
-        mSelectionAnchor.reset();
-        mDetailDrawerOpen = false;
+        vm.dispatch(browser::actions::ClearSelection{});
     }
 
     ImGui::EndChild();
@@ -1827,9 +1714,9 @@ void SelectReplayScreen::drawContentArea(
         ImGui::GetWindowDrawList()->AddLine(fPos, {fPos.x + solution.gridRect.w, fPos.y}, theme::kBorderSubtle, 1.0f);
 
         std::uintmax_t totalBytes{};
-        auto const&    items = replays();
-        for (std::size_t idx : mVisible) totalBytes += items[idx].fileSize;
-        std::string const summaryText = formatSize(totalBytes) + " · " + sortLabel(mSort);
+        auto const&    items = ui.replays();
+        for (std::size_t idx : ui.visibleIndices) totalBytes += items[idx].fileSize;
+        std::string const summaryText = formatSize(totalBytes) + " · " + sortLabel(ui.sortBy);
         float const       summaryW    = textWidth(summaryText);
         float const       summaryX    = std::max(fPos.x + fPadX, fPos.x + solution.gridRect.w - fPadX - summaryW);
         float const       textY       = fPos.y + (footerH - ImGui::GetFontSize()) * 0.5f;
@@ -1879,11 +1766,13 @@ void SelectReplayScreen::drawContentArea(
 }
 
 void SelectReplayScreen::drawMultiSelectBar(
+    browser::ReplayBrowserViewModel&    vm,
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
     core::ui::UiMetrics const&          uiMetrics
 ) {
-    if (solution.gridRect.empty() || mSelectedIds.size() <= 1) return;
+    auto const& ui = vm.uiState();
+    if (solution.gridRect.empty() || ui.selectedIds.size() <= 1) return;
 
     float const scale     = uiScaleFor(uiMetrics);
     float const dp        = dm.effectiveDpi();
@@ -1891,13 +1780,13 @@ void SelectReplayScreen::drawMultiSelectBar(
     float const unit      = isCompact ? dp : scale;
 
     std::uintmax_t selectedBytes{};
-    for (auto const& item : replays()) {
-        if (mSelectedIds.contains(item.replayId)) selectedBytes += item.fileSize;
+    for (auto const& item : ui.replays()) {
+        if (ui.isSelected(item.replayId)) selectedBytes += item.fileSize;
     }
 
     std::string const summaryText =
-        "playback.replayBrowser.selectedCount"_tr(mSelectedIds.size()) + " · " + formatSize(selectedBytes);
-    std::string const deleteLabel = "playback.replayBrowser.action.deleteSelected"_tr(mSelectedIds.size());
+        "playback.replayBrowser.selectedCount"_tr(ui.selectedIds.size()) + " · " + formatSize(selectedBytes);
+    std::string const deleteLabel = "playback.replayBrowser.action.deleteSelected"_tr(ui.selectedIds.size());
     std::string const clearLabel  = "playback.replayBrowser.action.clearSelection"_tr();
 
     float const padX    = std::round(14.0f * unit);
@@ -1995,7 +1884,7 @@ void SelectReplayScreen::drawMultiSelectBar(
             }
         )) {
         cancelPendingDetailOpen();
-        mShowDeleteDialog = true;
+        vm.dispatch(browser::actions::OpenDeleteDialog{});
     }
 
     ImGui::SetCursorPos({std::max(padX, clrX), padY});
@@ -2009,15 +1898,14 @@ void SelectReplayScreen::drawMultiSelectBar(
             }
         )) {
         cancelPendingDetailOpen();
-        mSelectedIds.clear();
-        mSelectionAnchor.reset();
-        mDetailDrawerOpen = false;
+        vm.dispatch(browser::actions::ClearSelection{});
     }
 
     ImGui::EndChild();
 }
 
 void SelectReplayScreen::drawGrid(
+    browser::ReplayBrowserViewModel&    vm,
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
     core::ui::UiMetrics const&          uiMetrics,
@@ -2043,14 +1931,16 @@ void SelectReplayScreen::drawGrid(
     float const footerH  = footPadY * 2.0f + titleH + lineGap + metaH;
     float const cardH    = thumbH + footerH;
 
-    int const rowCount =
-        static_cast<int>((mVisible.size() + static_cast<std::size_t>(columns) - 1) / static_cast<std::size_t>(columns));
+    auto const& ui       = vm.uiState();
+    int const   rowCount = static_cast<int>(
+        (ui.visibleIndices.size() + static_cast<std::size_t>(columns) - 1) / static_cast<std::size_t>(columns)
+    );
     float const rowStride = cardH + gap;
 
     ImGui::SetCursorPos({padX, padY});
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {gap, gap});
 
-    auto const&      items = replays();
+    auto const&      items = ui.replays();
     ImGuiListClipper clipper;
     clipper.Begin(rowCount, rowStride);
     while (clipper.Step()) {
@@ -2058,9 +1948,18 @@ void SelectReplayScreen::drawGrid(
             ImGui::SetCursorPosX(padX);
             for (int col = 0; col < columns; ++col) {
                 std::size_t const visibleIdx = static_cast<std::size_t>(row * columns + col);
-                if (visibleIdx >= mVisible.size()) break;
+                if (visibleIdx >= ui.visibleIndices.size()) break;
                 if (col > 0) ImGui::SameLine(0.0f, gap);
-                drawCard(items[mVisible[visibleIdx]], visibleIdx, cardW, solution, dm, uiMetrics, overlayActive);
+                drawCard(
+                    vm,
+                    items[ui.visibleIndices[visibleIdx]],
+                    visibleIdx,
+                    cardW,
+                    solution,
+                    dm,
+                    uiMetrics,
+                    overlayActive
+                );
             }
         }
     }
@@ -2069,6 +1968,7 @@ void SelectReplayScreen::drawGrid(
 }
 
 void SelectReplayScreen::drawCard(
+    browser::ReplayBrowserViewModel&           vm,
     playback::state::ReplayBrowserEntry const& replay,
     std::size_t                                visibleIndex,
     float                                      width,
@@ -2079,7 +1979,7 @@ void SelectReplayScreen::drawCard(
 ) {
     float const scale     = uiScaleFor(uiMetrics);
     float const dp        = dm.effectiveDpi();
-    bool const  selected  = mSelectedIds.contains(replay.replayId);
+    bool const  selected  = vm.uiState().isSelected(replay.replayId);
     bool const  touchLike = uiMetrics.isTouch() || solution.fullBleed;
     float const rounding  = std::round(theme::kCardRounding * scale);
     float const baseFont  = ImGui::GetFontSize();
@@ -2216,10 +2116,10 @@ void SelectReplayScreen::drawCard(
 
     if (cardRightClicked && !touchLike) {
         cancelPendingDetailOpen();
-        if (!selected) select(replay.replayId, visibleIndex, false, false);
+        if (!selected) vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
     }
     if (!touchLike) {
-        drawItemContextMenu("##card-ctx", replay, solution.safeRect);
+        drawItemContextMenu(vm, "##card-ctx", replay, solution.safeRect);
     }
 
     if (playVis > 0.01f) {
@@ -2284,24 +2184,24 @@ void SelectReplayScreen::drawCard(
     if (moreBtn.clicked) {
         cancelPendingDetailOpen();
         if (touchLike || solution.showExplicitCardOverflow) {
-            select(replay.replayId, visibleIndex, false, false);
-            mDetailDrawerOpen = true;
+            vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+            vm.dispatch(browser::actions::SetDetailDrawerOpen{true});
         } else {
-            if (!selected) select(replay.replayId, visibleIndex, false, false);
+            if (!selected) vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
             ImGui::OpenPopup("##card-ctx");
         }
     } else if (!moreBtn.hovered && cardDoubleClicked && !touchLike) {
         cancelPendingDetailOpen();
-        select(replay.replayId, visibleIndex, false, false);
-        openSelected();
+        vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+        vm.dispatch(browser::actions::OpenSelected{});
     } else if (!moreBtn.hovered && cardLeftClicked) {
         if (touchLike) {
             cancelPendingDetailOpen();
-            select(replay.replayId, visibleIndex, false, false);
-            mDetailDrawerOpen = true;
+            vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+            vm.dispatch(browser::actions::SetDetailDrawerOpen{true});
         } else {
             auto const& io = ImGui::GetIO();
-            select(replay.replayId, visibleIndex, io.KeyCtrl, io.KeyShift);
+            vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, io.KeyCtrl, io.KeyShift});
             if (!io.KeyCtrl && !io.KeyShift) {
                 armPendingDetailOpen(replay.replayId);
             } else {
@@ -2335,6 +2235,7 @@ void SelectReplayScreen::drawCard(
 }
 
 void SelectReplayScreen::drawList(
+    browser::ReplayBrowserViewModel&    vm,
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
     core::ui::UiMetrics const&          uiMetrics,
@@ -2406,14 +2307,25 @@ void SelectReplayScreen::drawList(
         draw->AddLine({hMin.x, hMax.y - 1.0f}, {hMax.x, hMax.y - 1.0f}, theme::kBorderSubtle, 1.0f);
     }
 
-    auto const&      items = replays();
+    auto const&      ui    = vm.uiState();
+    auto const&      items = ui.replays();
     ImGuiListClipper clipper;
-    clipper.Begin(static_cast<int>(mVisible.size()), rowH);
+    clipper.Begin(static_cast<int>(ui.visibleIndices.size()), rowH);
     while (clipper.Step()) {
         for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
             auto const visibleIdx = static_cast<std::size_t>(i);
             ImGui::SetCursorPosX(padX);
-            drawListRow(items[mVisible[visibleIdx]], visibleIdx, rowW, rowH, solution, dm, uiMetrics, overlayActive);
+            drawListRow(
+                vm,
+                items[ui.visibleIndices[visibleIdx]],
+                visibleIdx,
+                rowW,
+                rowH,
+                solution,
+                dm,
+                uiMetrics,
+                overlayActive
+            );
         }
     }
     ImGui::Dummy({0.0f, padY});
@@ -2421,6 +2333,7 @@ void SelectReplayScreen::drawList(
 }
 
 void SelectReplayScreen::drawListRow(
+    browser::ReplayBrowserViewModel&           vm,
     playback::state::ReplayBrowserEntry const& replay,
     std::size_t                                visibleIndex,
     float                                      width,
@@ -2432,7 +2345,7 @@ void SelectReplayScreen::drawListRow(
 ) {
     float const scale     = uiScaleFor(uiMetrics);
     float const dp        = dm.effectiveDpi();
-    bool const  selected  = mSelectedIds.contains(replay.replayId);
+    bool const  selected  = vm.uiState().isSelected(replay.replayId);
     bool const  touchLike = uiMetrics.isTouch() || solution.fullBleed;
     float const rounding  = std::round(6.0f * scale);
     auto const  cols      = computeListColumns(width, scale);
@@ -2494,9 +2407,9 @@ void SelectReplayScreen::drawListRow(
 
     if (rClick) {
         cancelPendingDetailOpen();
-        if (!selected) select(replay.replayId, visibleIndex, false, false);
+        if (!selected) vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
     }
-    drawItemContextMenu("##row-ctx", replay, solution.safeRect);
+    drawItemContextMenu(vm, "##row-ctx", replay, solution.safeRect);
 
     // Trailing quiet borderless [⋮] button.
     ImGui::SetCursorPos({cols.moreCenterX - cols.moreVisualSize * 0.5f, (rowHeight - cols.moreVisualSize) * 0.5f});
@@ -2521,24 +2434,24 @@ void SelectReplayScreen::drawListRow(
     if (moreBtn.clicked) {
         cancelPendingDetailOpen();
         if (touchLike || solution.showExplicitCardOverflow) {
-            select(replay.replayId, visibleIndex, false, false);
-            mDetailDrawerOpen = true;
+            vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+            vm.dispatch(browser::actions::SetDetailDrawerOpen{true});
         } else {
-            if (!selected) select(replay.replayId, visibleIndex, false, false);
+            if (!selected) vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
             ImGui::OpenPopup("##row-ctx");
         }
     } else if (!moreBtn.hovered && dblClick && !touchLike) {
         cancelPendingDetailOpen();
-        select(replay.replayId, visibleIndex, false, false);
-        openSelected();
+        vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+        vm.dispatch(browser::actions::OpenSelected{});
     } else if (!moreBtn.hovered && lClick) {
         if (touchLike) {
             cancelPendingDetailOpen();
-            select(replay.replayId, visibleIndex, false, false);
-            mDetailDrawerOpen = true;
+            vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+            vm.dispatch(browser::actions::SetDetailDrawerOpen{true});
         } else {
             auto const& io = ImGui::GetIO();
-            select(replay.replayId, visibleIndex, io.KeyCtrl, io.KeyShift);
+            vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, io.KeyCtrl, io.KeyShift});
             if (!io.KeyCtrl && !io.KeyShift) {
                 armPendingDetailOpen(replay.replayId);
             } else {
@@ -2644,6 +2557,7 @@ void SelectReplayScreen::drawListRow(
 }
 
 void SelectReplayScreen::drawItemContextMenu(
+    browser::ReplayBrowserViewModel&           vm,
     char const*                                popupId,
     playback::state::ReplayBrowserEntry const& replay,
     core::ui::RectF const&
@@ -2660,17 +2574,17 @@ void SelectReplayScreen::drawItemContextMenu(
     ImGui::BeginDisabled(!replay.canOpen);
     if (ImGui::MenuItem("playback.replayBrowser.action.openEditor"_tr().c_str())) {
         cancelPendingDetailOpen();
-        openSelected();
+        vm.dispatch(browser::actions::OpenSelected{});
     }
     ImGui::EndDisabled();
     if (ImGui::MenuItem("playback.replayBrowser.action.viewDetails"_tr().c_str())) {
         cancelPendingDetailOpen();
-        mDetailDrawerOpen = true;
+        vm.dispatch(browser::actions::SetDetailDrawerOpen{true});
     }
     ImGui::BeginDisabled(!replay.canOpen);
     if (ImGui::MenuItem("playback.replayBrowser.action.rename"_tr().c_str())) {
         cancelPendingDetailOpen();
-        openRenameDialog();
+        vm.dispatch(browser::actions::OpenRenameDialog{});
     }
     ImGui::EndDisabled();
     ImGui::Separator();
@@ -2679,21 +2593,20 @@ void SelectReplayScreen::drawItemContextMenu(
     }
     if (ports::platformHost().traits().supportsRevealPath
         && ImGui::MenuItem("playback.replayBrowser.action.showInFolder"_tr().c_str())) {
-        auto action     = makeAction(playback::state::EditorActionType::ShowReplayInFolder);
-        action.replayId = replay.replayId;
-        submit(std::move(action));
+        vm.dispatch(browser::actions::ShowInFolder{replay.path});
     }
     ImGui::Separator();
     ImGui::PushStyleColor(ImGuiCol_Text, theme::kButtonDangerText);
     if (ImGui::MenuItem("playback.replayBrowser.action.delete"_tr().c_str())) {
         cancelPendingDetailOpen();
-        mShowDeleteDialog = true;
+        vm.dispatch(browser::actions::OpenDeleteDialog{});
     }
     ImGui::PopStyleColor();
     ImGui::EndPopup();
 }
 
 void SelectReplayScreen::drawDetailSurface(
+    browser::ReplayBrowserViewModel&    vm,
     core::ui::ListLayoutSolution const& solution,
     core::ui::DisplayMetrics const&     dm,
     core::ui::UiMetrics const&          uiMetrics
@@ -2744,7 +2657,7 @@ void SelectReplayScreen::drawDetailSurface(
             ImGui::SetCursorPos(pos);
             if (ImGui::InvisibleButton(id, size)) {
                 cancelPendingDetailOpen();
-                mDetailDrawerOpen = false;
+                vm.dispatch(browser::actions::SetDetailDrawerOpen{false});
             }
         };
         drawDismissStrip("##rb-scrim-top", {0.0f, 0.0f}, {dispW, detailTop});
@@ -2800,7 +2713,7 @@ void SelectReplayScreen::drawDetailSurface(
             ImGui::PopStyleColor();
             if (ImGui::InvisibleButton("##rb-scrim-dismiss", {scrimW, solution.gridRect.h})) {
                 cancelPendingDetailOpen();
-                mDetailDrawerOpen = false;
+                vm.dispatch(browser::actions::SetDetailDrawerOpen{false});
             }
             ImGui::EndChild();
         }
@@ -2865,7 +2778,7 @@ void SelectReplayScreen::drawDetailSurface(
     float const handleAreaH = isBottomSheet ? std::round(16.0f * dp) : 0.0f;
     float const headerH     = std::round(48.0f * unit);
 
-    auto const        singleSel   = selectedReplay();
+    auto const        singleSel   = vm.uiState().selectedReplay();
     std::string const headerTitle = singleSel ? (*singleSel)->displayName() : "playback.replayBrowser.detailTitle"_tr();
 
     float const titleLeft  = pMin.x + padX;
@@ -2886,7 +2799,7 @@ void SelectReplayScreen::drawDetailSurface(
         }
             )) {
             cancelPendingDetailOpen();
-            mDetailDrawerOpen = false;
+            vm.dispatch(browser::actions::SetDetailDrawerOpen{false});
         }
         titleRight = pMin.x + (closeCenterX - closeVisSz * 0.5f) - std::round(8.0f * unit);
     }
@@ -2922,7 +2835,7 @@ void SelectReplayScreen::drawDetailSurface(
     ImGui::PopStyleColor();
     ImGui::SetWindowFontScale(kFontScaleBody);
 
-    drawDetailContent(solution, dm, uiMetrics, isCompact);
+    drawDetailContent(vm, solution, dm, uiMetrics, isCompact);
 
     ImGui::EndChild();
     ImGui::EndChild();
@@ -2932,6 +2845,7 @@ void SelectReplayScreen::drawDetailSurface(
 }
 
 void SelectReplayScreen::drawDetailContent(
+    browser::ReplayBrowserViewModel& vm,
     core::ui::ListLayoutSolution const&,
     core::ui::DisplayMetrics const& dm,
     core::ui::UiMetrics const&      uiMetrics,
@@ -2946,14 +2860,15 @@ void SelectReplayScreen::drawDetailContent(
     float const padY    = std::round(isCompact ? (14.0f * dp) : (20.0f * scale));
     float const innerW  = std::max(1.0f, panelW - padX * 2.0f);
     float const iconGap = std::round(6.0f * unit);
+    auto const& ui      = vm.uiState();
 
     // Defensive multi-selection summary fallback if modal is ever shown with > 1 selected.
-    if (mSelectedIds.size() > 1) {
+    if (ui.selectedIds.size() > 1) {
         std::uintmax_t selectedBytes{};
-        for (auto const& item : replays()) {
-            if (mSelectedIds.contains(item.replayId)) selectedBytes += item.fileSize;
+        for (auto const& item : ui.replays()) {
+            if (ui.isSelected(item.replayId)) selectedBytes += item.fileSize;
         }
-        std::string const countText = "playback.replayBrowser.selectedCount"_tr(mSelectedIds.size());
+        std::string const countText = "playback.replayBrowser.selectedCount"_tr(ui.selectedIds.size());
         std::string const sizeText  = formatSize(selectedBytes);
 
         ImVec2 const origin = ImGui::GetWindowPos();
@@ -2980,7 +2895,7 @@ void SelectReplayScreen::drawDetailContent(
         float const delBtnH =
             isCompact ? std::max(std::round(44.0f * dp), uiMetrics.minHitSizePx) : std::round(36.0f * scale);
         ImGui::SetCursorPos({padX, y});
-        std::string const delLabel = "playback.replayBrowser.action.deleteSelected"_tr(mSelectedIds.size());
+        std::string const delLabel = "playback.replayBrowser.action.deleteSelected"_tr(ui.selectedIds.size());
         if (playback::ui::button(
                 "##rb-del-multi",
                 playback::ui::ButtonProps{
@@ -2992,12 +2907,12 @@ void SelectReplayScreen::drawDetailContent(
                 }
             )) {
             cancelPendingDetailOpen();
-            mShowDeleteDialog = true;
+            vm.dispatch(browser::actions::OpenDeleteDialog{});
         }
         return;
     }
 
-    auto const selectedOpt = selectedReplay();
+    auto const selectedOpt = ui.selectedReplay();
     if (!selectedOpt) {
         ImGui::SetWindowFontScale(kFontScaleEmptyIcon);
         ImVec2 const iconSz = ImGui::CalcTextSize(ICON_FILE_VIDEO);
@@ -3041,7 +2956,10 @@ void SelectReplayScreen::drawDetailContent(
         if (prevHovered && replay.canOpen && !uiMetrics.isTouch()) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
-        if (prevClicked && replay.canOpen) openSelected();
+        if (prevClicked && replay.canOpen) {
+            cancelPendingDetailOpen();
+            vm.dispatch(browser::actions::OpenSelected{});
+        }
 
         float const detailPlayVis =
             (replay.canOpen && !uiMetrics.isTouch())
@@ -3224,7 +3142,8 @@ void SelectReplayScreen::drawDetailContent(
                     .explicitHeightPx = primaryH,
                 }
             )) {
-            openSelected();
+            cancelPendingDetailOpen();
+            vm.dispatch(browser::actions::OpenSelected{});
         }
 
         float const       secY        = yStart + primaryH + actionGap;
@@ -3248,7 +3167,8 @@ void SelectReplayScreen::drawDetailContent(
                         .explicitHeightPx = secondaryH,
                     }
                 )) {
-                openRenameDialog();
+                cancelPendingDetailOpen();
+                vm.dispatch(browser::actions::OpenRenameDialog{});
             }
             if (fittedRename != renameLabel) tooltip(renameLabel.c_str());
 
@@ -3267,7 +3187,7 @@ void SelectReplayScreen::drawDetailContent(
                     }
                 )) {
                 cancelPendingDetailOpen();
-                mShowDeleteDialog = true;
+                vm.dispatch(browser::actions::OpenDeleteDialog{});
             }
             if (fittedDelete != deleteLabel) tooltip(deleteLabel.c_str());
         } else {
@@ -3286,7 +3206,8 @@ void SelectReplayScreen::drawDetailContent(
                         .explicitHeightPx = secondaryH,
                     }
                 )) {
-                openRenameDialog();
+                cancelPendingDetailOpen();
+                vm.dispatch(browser::actions::OpenRenameDialog{});
             }
             if (fittedRename != renameLabel) tooltip(renameLabel.c_str());
 
@@ -3307,9 +3228,7 @@ void SelectReplayScreen::drawDetailContent(
                         .explicitHeightPx = secondaryH,
                     }
                 )) {
-                auto action     = makeAction(playback::state::EditorActionType::ShowReplayInFolder);
-                action.replayId = replay.replayId;
-                submit(std::move(action));
+                vm.dispatch(browser::actions::ShowInFolder{replay.path});
             }
             tooltip(folderLabel.c_str());
 
@@ -3328,7 +3247,7 @@ void SelectReplayScreen::drawDetailContent(
                     }
                 )) {
                 cancelPendingDetailOpen();
-                mShowDeleteDialog = true;
+                vm.dispatch(browser::actions::OpenDeleteDialog{});
             }
             if (fittedDelete != deleteLabel) tooltip(deleteLabel.c_str());
         }
@@ -3573,10 +3492,11 @@ void SelectReplayScreen::drawPreview(
     ImGui::Dummy(size);
 }
 
-void SelectReplayScreen::drawDeleteDialog() {
+void SelectReplayScreen::drawDeleteDialog(browser::ReplayBrowserViewModel& vm) {
     namespace ui                   = playback::editor::ui;
+    auto const&           uiState  = vm.uiState();
     constexpr char const* deleteId = "##delete-replay";
-    if (mShowDeleteDialog) ImGui::OpenPopup(deleteId);
+    if (uiState.deleteDialogOpen) ImGui::OpenPopup(deleteId);
     if (ui::beginMessageDialog(
             deleteId,
             ICON_DELETE,
@@ -3584,6 +3504,11 @@ void SelectReplayScreen::drawDeleteDialog() {
             "playback.replayBrowser.dialog.delete.title"_tr(),
             kFontScaleBody
         )) {
+        if (!uiState.deleteDialogOpen) {
+            ImGui::CloseCurrentPopup();
+            ui::endMessageDialog();
+            return;
+        }
         ui::dialogText("playback.replayBrowser.dialog.delete.confirm"_tr());
         ui::dialogText("playback.replayBrowser.dialog.delete.irreversible"_tr(), true);
         std::string const cancel        = "playback.replayBrowser.dialog.cancel"_tr();
@@ -3593,18 +3518,15 @@ void SelectReplayScreen::drawDeleteDialog() {
             ui::DialogButton{confirmDelete, ui::DialogButtonKind::Danger,    false},
         });
         if (choice == 1) {
-            auto action = makeAction(playback::state::EditorActionType::DeleteReplays);
-            action.replayIds.assign(mSelectedIds.begin(), mSelectedIds.end());
-            submit(std::move(action));
-            mDetailDrawerOpen = false;
-        }
-        if (choice >= 0) {
-            mShowDeleteDialog = false;
+            vm.dispatch(browser::actions::ConfirmDelete{});
+            ImGui::CloseCurrentPopup();
+        } else if (choice == 0) {
+            vm.dispatch(browser::actions::CancelDelete{});
             ImGui::CloseCurrentPopup();
         }
         ui::endMessageDialog();
     }
-    if (mState && !mState->error.empty()) {
+    if (!uiState.domain.error.empty()) {
         constexpr char const* errorId = "##replay-operation-failed";
         ImGui::OpenPopup(errorId);
         if (ui::beginMessageDialog(
@@ -3614,13 +3536,13 @@ void SelectReplayScreen::drawDeleteDialog() {
                 "playback.replayBrowser.dialog.operationFailed"_tr(),
                 kFontScaleBody
             )) {
-            ui::dialogText(mState->error, true);
+            ui::dialogText(uiState.domain.error, true);
             std::string const ok = "playback.replayBrowser.dialog.ok"_tr();
             if (ui::dialogButtons({
                     ui::DialogButton{ok, ui::DialogButtonKind::Primary, false},
             })
                 == 0) {
-                submit(makeAction(playback::state::EditorActionType::ClearReplayBrowserError));
+                vm.dispatch(browser::actions::ClearError{});
                 ImGui::CloseCurrentPopup();
             }
             ui::endMessageDialog();
@@ -3628,20 +3550,12 @@ void SelectReplayScreen::drawDeleteDialog() {
     }
 }
 
-void SelectReplayScreen::openRenameDialog() {
-    auto replay = selectedReplay();
-    if (!replay || !(*replay)->canOpen) return;
-    cancelPendingDetailOpen();
-    mRenameBuffer     = (*replay)->displayName();
-    mRenameDialogOpen = true;
-}
-
-void SelectReplayScreen::drawRenameDialog() {
-    auto              replay      = selectedReplay();
+void SelectReplayScreen::drawRenameDialog(browser::ReplayBrowserViewModel& vm) {
+    auto const&       uiState     = vm.uiState();
+    auto              replay      = uiState.selectedReplay();
     std::string const renameTitle = "playback.replayBrowser.dialog.rename.title"_tr() + "###rename-replay";
-    if (mRenameDialogOpen) {
+    if (uiState.renameDialogOpen) {
         ImGui::OpenPopup(renameTitle.c_str());
-        mRenameDialogOpen = false;
     }
     namespace ui = playback::editor::ui;
     if (!ui::beginMessageDialog(
@@ -3653,10 +3567,16 @@ void SelectReplayScreen::drawRenameDialog() {
         ))
         return;
 
+    if (!uiState.renameDialogOpen) {
+        ImGui::CloseCurrentPopup();
+        ui::endMessageDialog();
+        return;
+    }
+
     ui::dialogText("playback.replayBrowser.dialog.rename.description"_tr(), true);
 
     std::array<char, 256> buffer{};
-    std::copy_n(mRenameBuffer.data(), std::min(mRenameBuffer.size(), buffer.size() - 1), buffer.data());
+    std::copy_n(uiState.renameBuffer.data(), std::min(uiState.renameBuffer.size(), buffer.size() - 1), buffer.data());
     ImGui::PushStyleColor(ImGuiCol_FrameBg, theme::kInputBg);
     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, theme::kInputBgHover);
     ImGui::PushStyleColor(ImGuiCol_FrameBgActive, theme::kInputBgActive);
@@ -3668,21 +3588,24 @@ void SelectReplayScreen::drawRenameDialog() {
         ImGui::InputText("##rename-input", buffer.data(), buffer.size(), ImGuiInputTextFlags_AutoSelectAll);
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(4);
-    if (edited) mRenameBuffer = buffer.data();
+    if (edited) {
+        vm.dispatch(browser::actions::SetRenameBuffer{std::string(buffer.data())});
+    }
 
-    std::string const cancel = "playback.replayBrowser.dialog.cancel"_tr();
-    std::string const save   = "playback.replayBrowser.dialog.rename.save"_tr();
-    int const         choice = ui::dialogButtons({
-        ui::DialogButton{cancel, ui::DialogButtonKind::Secondary, false                           },
-        ui::DialogButton{save,   ui::DialogButtonKind::Primary,   mRenameBuffer.empty() || !replay},
+    std::string const cancel    = "playback.replayBrowser.dialog.cancel"_tr();
+    std::string const save      = "playback.replayBrowser.dialog.rename.save"_tr();
+    bool const        emptyName = trimView(vm.uiState().renameBuffer).empty();
+    int const         choice    = ui::dialogButtons({
+        ui::DialogButton{cancel, ui::DialogButtonKind::Secondary, false              },
+        ui::DialogButton{save,   ui::DialogButtonKind::Primary,   emptyName || !replay},
     });
     if (choice == 1) {
-        auto action     = makeAction(playback::state::EditorActionType::RenameReplay);
-        action.replayId = (*replay)->replayId;
-        action.name     = mRenameBuffer;
-        submit(std::move(action));
+        vm.dispatch(browser::actions::ConfirmRename{});
+        ImGui::CloseCurrentPopup();
+    } else if (choice == 0) {
+        vm.dispatch(browser::actions::CancelRename{});
+        ImGui::CloseCurrentPopup();
     }
-    if (choice >= 0) ImGui::CloseCurrentPopup();
 
     ui::endMessageDialog();
 }

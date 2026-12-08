@@ -345,6 +345,8 @@ local playback_core_files = {
     "src/playback/keyframe/TimeOfDayTimelineEvaluator.cpp",
     "src/playback/keyframe/WeatherTimelineEvaluator.cpp",
     "src/playback/state/EditorContext.cpp",
+    "src/playback/state/browser/ReplayBrowserViewModel.cpp",
+    "src/playback/state/recording/RecordingViewModel.cpp",
     "src/playback/state/editing/CameraBindingOps.cpp",
     "src/playback/state/editing/ClipOps.cpp",
     "src/playback/state/editing/ProjectSerializer.cpp",

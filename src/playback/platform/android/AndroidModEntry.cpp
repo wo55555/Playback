@@ -23,6 +23,7 @@
 #include "playback/platform/android/runtime/AndroidReplayStore.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/platform/io/StbImageCodec.h"
+#include "playback/ports/IRecordingSession.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
@@ -32,6 +33,8 @@
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
+#include "playback/state/browser/ReplayBrowserViewModel.h"
+#include "playback/state/recording/RecordingViewModel.h"
 #include "playback/ui/component/Button.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/visuals/ClientCameraCapture.h"
@@ -332,16 +335,17 @@ void setHudContextActiveFromState(state::EditorState const& state) noexcept {
 }
 
 void drawFloatingGlassPill(
-    int                                surfaceW,
-    int                                surfaceH,
-    float                              dpiScale,
-    bool                               recording,
-    int                                recordedTicks,
-    bool                               inWorld,
-    core::ui::FloatingPillState&       pill,
-    core::recording::RecordingEngine&  recordingEngine,
-    core::replay::PacketReplaySession& replaySession,
-    state::EditorController&           controller
+    int                                  surfaceW,
+    int                                  surfaceH,
+    float                                dpiScale,
+    bool                                 recording,
+    int                                  recordedTicks,
+    bool                                 inWorld,
+    core::ui::FloatingPillState&         pill,
+    core::recording::RecordingEngine&    recordingEngine,
+    core::replay::PacketReplaySession&   replaySession,
+    state::EditorController&             controller,
+    state::recording::RecordingViewModel& recordingVm
 ) {
     core::ui::FloatingPillInput const input{
         .surfaceW      = surfaceW,
@@ -507,7 +511,7 @@ void drawFloatingGlassPill(
                     )) {
                     if (recording) {
                         if (recordingEngine.finishToPending()) {
-                            screen::openRecordDialog(screen::RecordDialog::SaveName);
+                            recordingVm.openDialog(state::recording::RecordDialogKind::SaveName);
                         }
                     } else {
                         (void)recordingEngine.startRecording();
@@ -585,6 +589,83 @@ void drawReplayWorldTransitionToast(int surfaceW, int surfaceH, float dpiScale, 
     ImGui::PopStyleColor(3);
     ImGui::PopStyleVar(3);
 }
+
+class AndroidRecordingSessionAdapter final : public playback::ports::IRecordingSession {
+public:
+    AndroidRecordingSessionAdapter(
+        std::weak_ptr<std::atomic<bool>>   alive,
+        core::recording::RecordingEngine*  recordingEngine,
+        core::replay::PacketReplaySession* replaySession
+    )
+        : mAlive(std::move(alive))
+        , mRecordingEngine(recordingEngine)
+        , mReplaySession(replaySession) {}
+
+    [[nodiscard]] bool isReplayMode() const override {
+        auto const alive = mAlive.lock();
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return true;
+        }
+        return !mReplaySession || mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning();
+    }
+
+    [[nodiscard]] bool isActive() const override {
+        auto const alive = mAlive.lock();
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return false;
+        }
+        return mRecordingEngine && mRecordingEngine->isRecording();
+    }
+
+    [[nodiscard]] bool hasPendingRecording() const override {
+        auto const alive = mAlive.lock();
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return false;
+        }
+        return mRecordingEngine && mRecordingEngine->hasPendingRecording();
+    }
+
+    [[nodiscard]] std::string pendingRecordingName() const override {
+        auto const alive = mAlive.lock();
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return {};
+        }
+        return mRecordingEngine ? mRecordingEngine->pendingRecordingName() : std::string{};
+    }
+
+    bool savePendingRecording(std::string_view name) override {
+        auto const alive = mAlive.lock();
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return false;
+        }
+        return mRecordingEngine && mRecordingEngine->savePendingRecording(name);
+    }
+
+    void discard() override {
+        auto const alive = mAlive.lock();
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        if (mRecordingEngine) {
+            (void)mRecordingEngine->discard();
+        }
+    }
+
+    void discardPendingRecording() override {
+        auto const alive = mAlive.lock();
+        if (!alive || !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        if (mRecordingEngine) {
+            (void)mRecordingEngine->discardPendingRecording();
+        }
+    }
+
+private:
+    std::weak_ptr<std::atomic<bool>>   mAlive;
+    core::recording::RecordingEngine*  mRecordingEngine{nullptr};
+    core::replay::PacketReplaySession* mReplaySession{nullptr};
+};
 
 } // namespace
 
@@ -733,68 +814,28 @@ public:
                 (void)mRecordingEngine->togglePause();
             }
         };
-        screen::setRecordDialogBackend(
-            screen::RecordDialogBackend{
-                .isReplayMode =
-                    [this, weakAlive]() {
-                        auto const alive = weakAlive.lock();
-                        if (!alive || !alive->load(std::memory_order_acquire)) return true;
-                        return !mReplaySession || mReplaySession->isActive()
-                            || mReplaySession->isReplayWorldTransitioning();
-                    },
-                .isActive =
-                    [this, weakAlive]() {
-                        auto const alive = weakAlive.lock();
-                        if (!alive || !alive->load(std::memory_order_acquire)) return false;
-                        return mRecordingEngine && mRecordingEngine->isRecording();
-                    },
-                .hasPendingRecording =
-                    [this, weakAlive]() {
-                        auto const alive = weakAlive.lock();
-                        if (!alive || !alive->load(std::memory_order_acquire)) return false;
-                        return mRecordingEngine && mRecordingEngine->hasPendingRecording();
-                    },
-                .pendingRecordingName =
-                    [this, weakAlive]() {
-                        auto const alive = weakAlive.lock();
-                        if (!alive || !alive->load(std::memory_order_acquire)) return std::string{};
-                        return mRecordingEngine ? mRecordingEngine->pendingRecordingName() : std::string{};
-                    },
-                .savePendingRecording =
-                    [this, weakAlive](std::string_view name) {
-                        auto const alive = weakAlive.lock();
-                        if (!alive || !alive->load(std::memory_order_acquire)) return false;
-                        return mRecordingEngine && mRecordingEngine->savePendingRecording(name);
-                    },
-                .discard =
-                    [this, weakAlive]() {
-                        auto const alive = weakAlive.lock();
-                        if (!alive || !alive->load(std::memory_order_acquire)) return;
-                        if (mRecordingEngine) {
-                            (void)mRecordingEngine->discard();
-                        }
-                    },
-                .discardPendingRecording =
-                    [this, weakAlive]() {
-                        auto const alive = weakAlive.lock();
-                        if (!alive || !alive->load(std::memory_order_acquire)) return;
-                        if (mRecordingEngine) {
-                            (void)mRecordingEngine->discardPendingRecording();
-                        }
-                    },
-            }
+        mRecordingSession = std::make_unique<AndroidRecordingSessionAdapter>(
+            weakAlive,
+            mRecordingEngine.get(),
+            mReplaySession.get()
         );
+        mRecordingViewModel.setSession(mRecordingSession.get());
+        mBrowserViewModel.setDomainSubmitter([this](state::EditorAction action) {
+            if (mEditorContext) {
+                mEditorContext->submit(std::move(action));
+            }
+        });
 
         uiCallbacks.onRecordFinish = [this]() {
             if (mRecordingEngine && mRecordingEngine->isRecording()) {
                 if (mRecordingEngine->finishToPending()) {
-                    screen::openRecordDialog(screen::RecordDialog::SaveName);
+                    mRecordingViewModel.openDialog(state::recording::RecordDialogKind::SaveName);
                 }
             }
         };
         uiCallbacks.onRecordCancel = [this]() {
             if (mRecordingEngine && mRecordingEngine->isRecording()) {
-                screen::openRecordDialog(screen::RecordDialog::ConfirmCancel);
+                mRecordingViewModel.openDialog(state::recording::RecordDialogKind::ConfirmCancel);
             }
         };
         uiCallbacks.querySnapshot = [this]() -> NativeUiSnapshot {
@@ -901,7 +942,9 @@ public:
         AndroidGameRuntime::instance().setNativeUiCallbacks({});
         AndroidGameRuntime::instance().setRecordingPacketsActive(false);
         AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
-        screen::resetRecordDialogBackend();
+        mRecordingViewModel.setSession(nullptr);
+        mBrowserViewModel.setDomainSubmitter({});
+        mRecordingSession.reset();
         if (mReplaySession) {
             mReplaySession->requestStop();
         }
@@ -994,10 +1037,10 @@ private:
             mHadCameraActive.store(true, std::memory_order_release);
         }
 
-        screen::tickRecordDialogs();
+        mRecordingViewModel.tick();
         bool const browserOpen  = !transitioning && state.browser.visible;
         bool const editorOpen   = !transitioning && state.editorVisible;
-        bool const recordDialog = !transitioning && screen::isRecordDialogVisible();
+        bool const recordDialog = !transitioning && mRecordingViewModel.isDialogVisible();
 
         auto&      editorUi          = editor::ui::ReplayEditor::getInstance();
         bool const nativeEditControl = editorOpen && !exportingNow && !browserOpen && !recordDialog;
@@ -1012,7 +1055,8 @@ private:
         if (transitioning) {
             drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, mReplaySession->replayWorldStatusBanner());
         } else if (browserOpen) {
-            screen::select_replay::SelectReplayScreen::getInstance().draw(state.browser, submit);
+            mBrowserViewModel.syncDomainState(state.browser);
+            mReplayBrowserScreen.draw(mBrowserViewModel);
         } else if (editorOpen) {
             editorUi.draw(state, submit);
         } else {
@@ -1029,12 +1073,13 @@ private:
                     mStudioPill,
                     *mRecordingEngine,
                     *mReplaySession,
-                    *mEditorController
+                    *mEditorController,
+                    mRecordingViewModel
                 );
             }
         }
 
-        screen::drawRecordDialogs();
+        screen::drawRecordingDialogs(mRecordingViewModel);
 
         std::vector<core::ui::RectF> hitRects;
         if (ImGuiContext const* g = GImGui) {
@@ -1088,6 +1133,10 @@ private:
     std::unique_ptr<core::recording::RecordingEngine>  mRecordingEngine;
     std::shared_ptr<core::replay::PacketReplaySession> mReplaySession;
     std::unique_ptr<state::EditorController>           mEditorController;
+    std::unique_ptr<AndroidRecordingSessionAdapter>    mRecordingSession;
+    state::recording::RecordingViewModel               mRecordingViewModel;
+    state::browser::ReplayBrowserViewModel             mBrowserViewModel;
+    screen::select_replay::SelectReplayScreen          mReplayBrowserScreen;
     std::atomic<std::size_t>                           mRenderThreadIdHash{0};
     std::atomic<bool>                                  mEnabled{false};
     std::shared_ptr<std::atomic<bool>>                 mAlive;

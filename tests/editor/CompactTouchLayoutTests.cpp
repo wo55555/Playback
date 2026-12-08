@@ -3,12 +3,16 @@
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/UiMetrics.h"
 #include "playback/core/util/StateStore.h"
+#include "playback/state/browser/ReplayBrowserViewModel.h"
 #include "playback/state/feedback/FeedbackQueue.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <vector>
 
 namespace {
 
@@ -347,6 +351,230 @@ void testFeedbackQueue() {
     CHECK(queue.store().version() == 7);
 }
 
+void testReplayBrowserViewModel() {
+    using namespace playback::state;
+    using namespace playback::state::browser;
+
+    auto makeEntry = [](std::string id,
+                        std::string name,
+                        std::string world,
+                        int         ticks,
+                        std::uintmax_t size,
+                        std::int64_t ageSec,
+                        bool        playable) {
+        ReplayBrowserEntry entry{};
+        entry.path          = std::filesystem::path{"replays"} / id;
+        entry.replayId      = std::move(id);
+        entry.replayName    = std::move(name);
+        entry.worldName     = std::move(world);
+        entry.totalTicks    = ticks;
+        entry.durationTicks = ticks;
+        entry.fileSize      = size;
+        entry.lastModified  = std::filesystem::file_time_type{} + std::chrono::seconds(ageSec);
+        entry.canOpen       = playable;
+        return entry;
+    };
+
+    auto snap0      = std::make_shared<ReplayBrowserSnapshot>();
+    snap0->revision = 0;
+    snap0->replays  = {
+        makeEntry("a.playback", "Alpha Run", "Overworld", 400, 300, 100, true),
+        makeEntry("b.playback", "Beta Build", "Nether", 200, 100, 300, true),
+        makeEntry("c.playback", "Corrupted", "End", 900, 500, 200, false),
+    };
+
+    std::vector<EditorAction> emitted;
+    ReplayBrowserViewModel    vm;
+    std::uint64_t             observedVersionInSubmitter = 0;
+    vm.setDomainSubmitter([&](EditorAction act) {
+        observedVersionInSubmitter = vm.store().version();
+        emitted.push_back(std::move(act));
+    });
+
+    ReplayBrowserState domain{};
+    domain.visible  = true;
+    domain.snapshot = snap0;
+
+    // First sync builds visibleIndices even when snapshot revision == 0; duplicate sync is a no-op.
+    vm.syncDomainState(domain);
+    CHECK(vm.store().version() == 1);
+    CHECK(vm.uiState().replays().size() == 3);
+    CHECK(vm.uiState().visibleIndices.size() == 3);
+    // Default sort: LastModified descending -> b (300), c (200), a (100).
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[0]].replayId == "b.playback");
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[1]].replayId == "c.playback");
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[2]].replayId == "a.playback");
+
+    vm.syncDomainState(domain);
+    CHECK(vm.store().version() == 1);
+
+    // Filtering & search & sorting.
+    vm.dispatch(actions::SetFilter{ReplayFilter::Playable});
+    CHECK(vm.uiState().visibleIndices.size() == 2);
+    vm.dispatch(actions::SetFilter{ReplayFilter::Broken});
+    CHECK(vm.uiState().visibleIndices.size() == 1);
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[0]].replayId == "c.playback");
+
+    vm.dispatch(actions::SetFilter{ReplayFilter::All});
+    vm.dispatch(actions::SetSearch{"nether"});
+    CHECK(vm.uiState().visibleIndices.size() == 1);
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[0]].replayId == "b.playback");
+
+    vm.dispatch(actions::SetSearch{""});
+    vm.dispatch(actions::SetSort{BrowserSort::ReplayName, false});
+    CHECK(vm.uiState().visibleIndices.size() == 3);
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[0]].replayId == "a.playback");
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[1]].replayId == "b.playback");
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[2]].replayId == "c.playback");
+
+    vm.dispatch(actions::SetSort{BrowserSort::FileSize, true});
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[0]].replayId == "c.playback");
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[1]].replayId == "a.playback");
+    CHECK(vm.uiState().replays()[vm.uiState().visibleIndices[2]].replayId == "b.playback");
+
+    vm.dispatch(actions::SetViewMode{BrowserViewMode::Details});
+    CHECK(vm.uiState().viewMode == BrowserViewMode::Details);
+
+    // Selection, drawer, range selection, and SelectAll.
+    vm.dispatch(actions::SelectItem{"c.playback", 0, false, false});
+    CHECK(vm.uiState().isSelected("c.playback"));
+    CHECK(vm.uiState().selectedReplay().has_value());
+    CHECK((*vm.uiState().selectedReplay())->replayId == "c.playback");
+    vm.dispatch(actions::SetDetailDrawerOpen{true});
+    CHECK(vm.uiState().detailDrawerOpen);
+
+    // Broken replay cannot open rename dialog or OpenSelected.
+    vm.dispatch(actions::OpenRenameDialog{});
+    CHECK(!vm.uiState().renameDialogOpen);
+    vm.dispatch(actions::OpenSelected{});
+    CHECK(emitted.empty());
+
+    // Range selection [0..1] closes detail drawer because count > 1.
+    vm.dispatch(actions::SelectItem{"a.playback", 1, false, true});
+    CHECK(vm.uiState().selectedIds.size() == 2);
+    CHECK(vm.uiState().isSelected("c.playback"));
+    CHECK(vm.uiState().isSelected("a.playback"));
+    CHECK(!vm.uiState().detailDrawerOpen);
+    CHECK(!vm.uiState().selectedReplay().has_value());
+    CHECK(vm.uiState().selectedPaths().size() == 2);
+
+    // Toggle off c.playback leaves a.playback as single selection.
+    vm.dispatch(actions::SelectItem{"c.playback", 0, true, false});
+    CHECK(vm.uiState().selectedIds.size() == 1);
+    CHECK(vm.uiState().isSelected("a.playback"));
+
+    // Rename workflow trims name and emits RenameReplay after store update.
+    vm.dispatch(actions::OpenRenameDialog{});
+    CHECK(vm.uiState().renameDialogOpen);
+    CHECK(vm.uiState().renameBuffer == "Alpha Run");
+    vm.dispatch(actions::SetRenameBuffer{"  Alpha Renamed  "});
+    auto const versionBeforeRename = vm.store().version();
+    vm.dispatch(actions::ConfirmRename{});
+    CHECK(!vm.uiState().renameDialogOpen);
+    CHECK(emitted.size() == 1);
+    CHECK(observedVersionInSubmitter == versionBeforeRename + 1);
+    CHECK(emitted.back().type == EditorActionType::RenameReplay);
+    CHECK(emitted.back().replayId == "a.playback");
+    CHECK(emitted.back().path == (std::filesystem::path{"replays"} / "a.playback"));
+    CHECK(emitted.back().name == "Alpha Renamed");
+
+    // Blank rename emits nothing and closes dialog.
+    vm.dispatch(actions::OpenRenameDialog{});
+    vm.dispatch(actions::SetRenameBuffer{"   \t "});
+    vm.dispatch(actions::ConfirmRename{});
+    CHECK(!vm.uiState().renameDialogOpen);
+    CHECK(emitted.size() == 1);
+
+    vm.dispatch(actions::OpenRenameDialog{});
+    vm.dispatch(actions::CancelRename{});
+    CHECK(!vm.uiState().renameDialogOpen);
+
+    // Delete workflow: single & multi-select.
+    vm.dispatch(actions::SelectAll{});
+    CHECK(vm.uiState().selectedIds.size() == 3);
+    vm.dispatch(actions::OpenDeleteDialog{});
+    CHECK(vm.uiState().deleteDialogOpen);
+    vm.dispatch(actions::CancelDelete{});
+    CHECK(!vm.uiState().deleteDialogOpen);
+
+    vm.dispatch(actions::OpenDeleteDialog{});
+    vm.dispatch(actions::ConfirmDelete{});
+    CHECK(!vm.uiState().deleteDialogOpen);
+    CHECK(emitted.size() == 2);
+    CHECK(emitted.back().type == EditorActionType::DeleteReplays);
+    CHECK(emitted.back().replayIds.size() == 3);
+    CHECK(emitted.back().path.empty());
+
+    // Single selection delete sets both replayIds and path.
+    vm.dispatch(actions::SelectItem{"b.playback", 2, false, false});
+    vm.dispatch(actions::SetDetailDrawerOpen{true});
+    vm.dispatch(actions::OpenDeleteDialog{});
+    vm.dispatch(actions::ConfirmDelete{});
+    CHECK(!vm.uiState().detailDrawerOpen);
+    CHECK(emitted.size() == 3);
+    CHECK(emitted.back().type == EditorActionType::DeleteReplays);
+    CHECK(emitted.back().replayIds == std::vector<std::string>{"b.playback"});
+    CHECK(emitted.back().path == (std::filesystem::path{"replays"} / "b.playback"));
+
+    // OpenSelected, OpenReplay, ShowInFolder, ImportReplayPath, Refresh, ClearError, SetDisableServerResourcePacks, Close.
+    vm.dispatch(actions::OpenSelected{});
+    CHECK(emitted.back().type == EditorActionType::OpenReplay);
+    CHECK(emitted.back().replayId == "b.playback");
+
+    vm.dispatch(actions::OpenReplay{std::filesystem::path{"replays"} / "a.playback"});
+    CHECK(emitted.back().type == EditorActionType::OpenReplay);
+    CHECK(emitted.back().replayId == "a.playback");
+
+    vm.dispatch(actions::ShowInFolder{std::filesystem::path{"replays"} / "a.playback"});
+    CHECK(emitted.back().type == EditorActionType::ShowReplayInFolder);
+    CHECK(emitted.back().replayId == "a.playback");
+
+    vm.dispatch(actions::ImportReplayPath{std::filesystem::path{"incoming/test.playback"}});
+    CHECK(emitted.back().type == EditorActionType::ImportReplay);
+    CHECK(emitted.back().path == std::filesystem::path{"incoming/test.playback"});
+
+    vm.dispatch(actions::Refresh{});
+    CHECK(emitted.back().type == EditorActionType::RefreshReplayBrowser);
+
+    vm.dispatch(actions::ClearError{});
+    CHECK(emitted.back().type == EditorActionType::ClearReplayBrowserError);
+
+    vm.dispatch(actions::SetDisableServerResourcePacks{true});
+    CHECK(emitted.back().type == EditorActionType::SetDisableServerResourcePacks);
+    CHECK(emitted.back().value == true);
+
+    vm.dispatch(actions::SetDetailDrawerOpen{true});
+    vm.dispatch(actions::Close{});
+    CHECK(!vm.uiState().detailDrawerOpen);
+    CHECK(emitted.back().type == EditorActionType::CloseReplayBrowser);
+
+    // Snapshot update preserves surviving selections and prunes removed entries.
+    vm.dispatch(actions::SelectItem{"a.playback", 1, false, false});
+    vm.dispatch(actions::SelectItem{"b.playback", 2, true, false});
+    auto snap1      = std::make_shared<ReplayBrowserSnapshot>();
+    snap1->revision = 2;
+    snap1->replays  = {
+        makeEntry("a.playback", "Alpha Run", "Overworld", 400, 300, 100, true),
+    };
+    domain.snapshot = snap1;
+    vm.syncDomainState(domain);
+    CHECK(vm.uiState().snapshotRevision == 2);
+    CHECK(vm.uiState().selectedIds.size() == 1);
+    CHECK(vm.uiState().isSelected("a.playback"));
+    CHECK(!vm.uiState().isSelected("b.playback"));
+
+    vm.dispatch(actions::ClearSelection{});
+    CHECK(vm.uiState().selectedIds.empty());
+
+    // Hiding domain closes detail drawer.
+    vm.dispatch(actions::SelectItem{"a.playback", 0, false, false});
+    vm.dispatch(actions::SetDetailDrawerOpen{true});
+    CHECK(vm.uiState().detailDrawerOpen);
+    domain.visible = false;
+    vm.syncDomainState(domain);
+    CHECK(!vm.uiState().detailDrawerOpen);
+}
+
 } // namespace
 
 void runCompactTouchLayoutTests() {
@@ -356,6 +584,7 @@ void runCompactTouchLayoutTests() {
     testDisplayMetricsAndUiMetrics();
     testStateStore();
     testFeedbackQueue();
+    testReplayBrowserViewModel();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " CompactTouchLayout test(s) failed\n";
         std::exit(EXIT_FAILURE);

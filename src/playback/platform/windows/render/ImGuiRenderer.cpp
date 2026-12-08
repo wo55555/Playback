@@ -17,6 +17,8 @@
 #include "playback/screen/RecordDialogs.h"
 #include "playback/screen/select_replay/SelectReplayScreen.h"
 #include "playback/state/EditorContext.h"
+#include "playback/state/browser/ReplayBrowserViewModel.h"
+#include "playback/state/recording/RecordingViewModel.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
@@ -282,9 +284,12 @@ struct ImGuiRenderer::Impl {
     uint32_t                                exportCaptureDownsample{1};
     std::optional<uint32_t>                 exportCaptureAlphaKey;
     uint32_t                                exportCaptureReopenCapacity{};
-    EditorContext*                          editorContext{};
+    EditorContext*                                      editorContext{};
+    state::browser::ReplayBrowserViewModel*             browserViewModel{};
+    state::recording::RecordingViewModel*               recordingViewModel{};
+    playback::screen::select_replay::SelectReplayScreen replayBrowserScreen;
     // Set by renderInternal (render thread) so the D3D11/D3D12 draw paths below see it.
-    bool                                 recordDialogActive{};
+    bool                                                recordDialogActive{};
     IDXGISwapChain*                      swapChain{};
     ComPtr<IDXGISwapChain3>              swapChain3;
     ComPtr<ID3D12Device>                 device;
@@ -842,11 +847,13 @@ struct ImGuiRenderer::Impl {
             auto submit = [this](EditorAction action) {
                 if (editorContext) editorContext->submit(std::move(action));
             };
-            auto& replayBrowser = playback::screen::select_replay::SelectReplayScreen::getInstance();
-            auto& replayEditor  = ui::ReplayEditor::getInstance();
+            auto& replayEditor = ui::ReplayEditor::getInstance();
             if (state.browser.visible) {
                 setReplayThirdPersonOrbitMode(false);
-                replayBrowser.draw(state.browser, submit);
+                if (browserViewModel) {
+                    browserViewModel->syncDomainState(state.browser);
+                    replayBrowserScreen.draw(*browserViewModel);
+                }
             } else if (state.editorVisible || exportFrame) {
                 replayEditor.setGameTexture(static_cast<ImTextureID>(reinterpret_cast<intptr_t>(d3d11GameSrv.Get())));
                 replayEditor.draw(state, submit);
@@ -864,7 +871,9 @@ struct ImGuiRenderer::Impl {
             } else {
                 setReplayThirdPersonOrbitMode(false);
             }
-            playback::screen::drawRecordDialogs();
+            if (recordingViewModel) {
+                playback::screen::drawRecordingDialogs(*recordingViewModel);
+            }
         }
         endReplayMouseFrame(getSwapChainWindow(sc));
         ImGui::Render();
@@ -1350,6 +1359,15 @@ void ImGuiRenderer::setContext(EditorContext* context) {
     }
 }
 
+void ImGuiRenderer::setViewModels(
+    state::browser::ReplayBrowserViewModel* browserVm,
+    state::recording::RecordingViewModel*   recordingVm
+) {
+    std::scoped_lock lock(mImpl->mutex);
+    mImpl->browserViewModel   = browserVm;
+    mImpl->recordingViewModel = recordingVm;
+}
+
 void ImGuiRenderer::requestReplayThumbnailCapture() {
     std::scoped_lock lock(mImpl->captureMutex);
     // Thumbnails and export share one frame tap session, so a thumbnail must never displace a running export.
@@ -1554,7 +1572,7 @@ bool ImGuiRenderer::renderInternal(
     bool const browserOpen   = allowUi && state.browser.visible;
     bool const exportOverlay = allowUi && exporting::isExportActive(state.exportStatus.state);
     bool const editorOpen    = allowUi && state.editorVisible;
-    bool const recordDialog  = allowUi && playback::screen::isRecordDialogVisible();
+    bool const recordDialog  = allowUi && p.recordingViewModel && p.recordingViewModel->isDialogVisible();
     bool const uiActive      = browserOpen || editorOpen || recordDialog || (forceExportOverlay && exportOverlay);
     // A pass without UI only captures, between two Presents, so it leaves what the UI owns as the last Present set it.
     if (allowUi) {
@@ -1717,11 +1735,13 @@ bool ImGuiRenderer::renderInternal(
             auto submit = [&p](EditorAction action) {
                 if (p.editorContext) p.editorContext->submit(std::move(action));
             };
-            auto& replayBrowser = playback::screen::select_replay::SelectReplayScreen::getInstance();
-            auto& replayEditor  = ui::ReplayEditor::getInstance();
+            auto& replayEditor = ui::ReplayEditor::getInstance();
             if (state.browser.visible) {
                 setReplayThirdPersonOrbitMode(false);
-                replayBrowser.draw(state.browser, submit);
+                if (p.browserViewModel) {
+                    p.browserViewModel->syncDomainState(state.browser);
+                    p.replayBrowserScreen.draw(*p.browserViewModel);
+                }
             } else if (state.editorVisible || exportOverlay) {
                 // During export only captured frames refresh the copy, so show the latest one instead of this slot.
                 auto const textureIndex =
@@ -1744,7 +1764,9 @@ bool ImGuiRenderer::renderInternal(
             } else {
                 setReplayThirdPersonOrbitMode(false);
             }
-            playback::screen::drawRecordDialogs();
+            if (p.recordingViewModel) {
+                playback::screen::drawRecordingDialogs(*p.recordingViewModel);
+            }
         }
         endReplayMouseFrame(getSwapChainWindow(swapChain));
         ImGui::Render();

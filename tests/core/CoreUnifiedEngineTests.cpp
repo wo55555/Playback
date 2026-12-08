@@ -22,8 +22,10 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/ports/IGameRuntime.h"
+#include "playback/ports/IRecordingSession.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
+#include "playback/state/recording/RecordingViewModel.h"
 
 #include <glm/vec4.hpp>
 
@@ -34,6 +36,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -2040,6 +2043,226 @@ void testDynamicActionRegistryAndSelfDescribingChunks() {
     }
 }
 
+void testRecordingViewModel() {
+    using namespace playback::state::recording;
+
+    class FakeRecordingSession final : public playback::ports::IRecordingSession {
+    public:
+        bool        replayMode{false};
+        bool        active{false};
+        bool        pending{false};
+        std::string pendingName{"2026-12-08_00-00-00"};
+        bool        saveResult{true};
+        int         saveCalls{0};
+        int         discardCalls{0};
+        int         discardPendingCalls{0};
+        std::string lastSavedName;
+
+        [[nodiscard]] bool        isReplayMode() const override { return replayMode; }
+        [[nodiscard]] bool        isActive() const override { return active; }
+        [[nodiscard]] bool        hasPendingRecording() const override { return pending; }
+        [[nodiscard]] std::string pendingRecordingName() const override { return pendingName; }
+
+        bool savePendingRecording(std::string_view name) override {
+            ++saveCalls;
+            lastSavedName.assign(name);
+            if (saveResult) {
+                pending = false;
+            }
+            return saveResult;
+        }
+
+        void discard() override {
+            ++discardCalls;
+            active = false;
+        }
+
+        void discardPendingRecording() override {
+            ++discardPendingCalls;
+            pending = false;
+        }
+    };
+
+    // 1. ConfirmCancel -> ConfirmCancelOrDelete calls discard() and closes dialog
+    {
+        FakeRecordingSession session;
+        session.active = true;
+        RecordingViewModel vm(&session);
+
+        UNIFIED_CHECK(!vm.isDialogVisible());
+        UNIFIED_CHECK(vm.snapshotState().activeDialog == RecordDialogKind::None);
+
+        vm.openDialog(RecordDialogKind::ConfirmCancel);
+        UNIFIED_CHECK(vm.isDialogVisible());
+        auto ui = vm.snapshotState();
+        UNIFIED_CHECK(ui.isVisible());
+        UNIFIED_CHECK(ui.activeDialog == RecordDialogKind::ConfirmCancel);
+        UNIFIED_CHECK(ui.openPopupPending);
+
+        vm.dispatch(actions::MarkPopupOpened{});
+        UNIFIED_CHECK(!vm.snapshotState().openPopupPending);
+
+        vm.dispatch(actions::ConfirmCancelOrDelete{});
+        UNIFIED_CHECK(session.discardCalls == 0);
+        vm.tick();
+        UNIFIED_CHECK(session.discardCalls == 1);
+        UNIFIED_CHECK(!vm.isDialogVisible());
+        UNIFIED_CHECK(vm.snapshotState().activeDialog == RecordDialogKind::None);
+    }
+
+    // 2. ConfirmCancel -> Dismiss closes without calling discard()
+    {
+        FakeRecordingSession session;
+        session.active = true;
+        RecordingViewModel vm(&session);
+        vm.openDialog(RecordDialogKind::ConfirmCancel);
+        vm.dispatch(actions::Dismiss{});
+        vm.tick();
+        UNIFIED_CHECK(session.discardCalls == 0);
+        UNIFIED_CHECK(!vm.isDialogVisible());
+    }
+
+    // 3. SaveName loads pendingRecordingName(), UpdateSaveName + ConfirmSave reopens on failure and closes on success
+    {
+        FakeRecordingSession session;
+        session.pending     = true;
+        session.pendingName = "AutoClip_01";
+        session.saveResult  = false;
+        RecordingViewModel vm(&session);
+
+        vm.openDialog(RecordDialogKind::SaveName);
+        auto ui = vm.snapshotState();
+        UNIFIED_CHECK(ui.activeDialog == RecordDialogKind::SaveName);
+        UNIFIED_CHECK(ui.openPopupPending);
+        UNIFIED_CHECK(ui.saveName == "AutoClip_01");
+
+        vm.dispatch(actions::MarkPopupOpened{});
+        UNIFIED_CHECK(!vm.snapshotState().openPopupPending);
+
+        vm.dispatch(actions::UpdateSaveName{"RenamedClip"});
+        UNIFIED_CHECK(vm.snapshotState().saveName == "RenamedClip");
+        vm.dispatch(actions::ConfirmSave{});
+        vm.tick();
+
+        // Save failed -> stays on SaveName with openPopupPending == true
+        UNIFIED_CHECK(session.saveCalls == 1);
+        UNIFIED_CHECK(session.lastSavedName == "RenamedClip");
+        UNIFIED_CHECK(vm.isDialogVisible());
+        ui = vm.snapshotState();
+        UNIFIED_CHECK(ui.activeDialog == RecordDialogKind::SaveName);
+        UNIFIED_CHECK(ui.openPopupPending);
+        UNIFIED_CHECK(ui.saveName == "RenamedClip");
+
+        // Retry with success -> closes dialog
+        vm.dispatch(actions::MarkPopupOpened{});
+        session.saveResult = true;
+        vm.dispatch(actions::UpdateSaveName{"FinalClip"});
+        vm.dispatch(actions::ConfirmSave{});
+        vm.tick();
+
+        UNIFIED_CHECK(session.saveCalls == 2);
+        UNIFIED_CHECK(session.lastSavedName == "FinalClip");
+        UNIFIED_CHECK(!vm.isDialogVisible());
+        UNIFIED_CHECK(vm.snapshotState().activeDialog == RecordDialogKind::None);
+    }
+
+    // 4. SaveName -> RequestDeletePending -> ConfirmDelete -> KeepPending -> SaveName -> ConfirmDelete -> Discard
+    {
+        FakeRecordingSession session;
+        session.pending     = true;
+        session.pendingName = "DefaultName";
+        RecordingViewModel vm(&session);
+
+        vm.dispatch(actions::OpenDialog{RecordDialogKind::SaveName});
+        vm.tick();
+        UNIFIED_CHECK(vm.snapshotState().activeDialog == RecordDialogKind::SaveName);
+        UNIFIED_CHECK(vm.snapshotState().saveName == "DefaultName");
+
+        vm.dispatch(actions::UpdateSaveName{"EditedBeforeDelete"});
+        vm.dispatch(actions::MarkPopupOpened{});
+        vm.dispatch(actions::RequestDeletePending{});
+        vm.tick();
+
+        auto ui = vm.snapshotState();
+        UNIFIED_CHECK(ui.activeDialog == RecordDialogKind::ConfirmDelete);
+        UNIFIED_CHECK(ui.openPopupPending);
+
+        vm.dispatch(actions::MarkPopupOpened{});
+        vm.dispatch(actions::KeepPending{});
+        vm.tick();
+
+        ui = vm.snapshotState();
+        UNIFIED_CHECK(ui.activeDialog == RecordDialogKind::SaveName);
+        UNIFIED_CHECK(ui.openPopupPending);
+        UNIFIED_CHECK(ui.saveName == "EditedBeforeDelete");
+
+        vm.dispatch(actions::RequestDeletePending{});
+        vm.tick();
+        UNIFIED_CHECK(vm.snapshotState().activeDialog == RecordDialogKind::ConfirmDelete);
+
+        vm.dispatch(actions::ConfirmCancelOrDelete{});
+        vm.tick();
+        UNIFIED_CHECK(session.discardPendingCalls == 1);
+        UNIFIED_CHECK(!vm.isDialogVisible());
+        UNIFIED_CHECK(vm.snapshotState().activeDialog == RecordDialogKind::None);
+    }
+
+    // 5. Stale recording, replay mode, and setSession(nullptr) close open dialogs cleanly
+    {
+        FakeRecordingSession session;
+        session.active = true;
+        RecordingViewModel vm(&session);
+
+        // ConfirmCancel closed when !isActive() without executing queued discard
+        vm.openDialog(RecordDialogKind::ConfirmCancel);
+        session.active = false;
+        vm.dispatch(actions::ConfirmCancelOrDelete{});
+        vm.tick();
+        UNIFIED_CHECK(session.discardCalls == 0);
+        UNIFIED_CHECK(!vm.isDialogVisible());
+
+        // SaveName closed when !hasPendingRecording() without executing queued save
+        session.pending = true;
+        vm.openDialog(RecordDialogKind::SaveName);
+        session.pending = false;
+        vm.dispatch(actions::ConfirmSave{});
+        vm.tick();
+        UNIFIED_CHECK(session.saveCalls == 0);
+        UNIFIED_CHECK(!vm.isDialogVisible());
+
+        // ConfirmDelete closed when !hasPendingRecording()
+        session.pending = true;
+        vm.openDialog(RecordDialogKind::SaveName);
+        vm.dispatch(actions::RequestDeletePending{});
+        vm.tick();
+        UNIFIED_CHECK(vm.snapshotState().activeDialog == RecordDialogKind::ConfirmDelete);
+        session.pending = false;
+        vm.tick();
+        UNIFIED_CHECK(!vm.isDialogVisible());
+
+        // Replay mode closes active dialog
+        session.pending    = true;
+        session.replayMode = false;
+        vm.openDialog(RecordDialogKind::SaveName);
+        UNIFIED_CHECK(vm.isDialogVisible());
+        session.replayMode = true;
+        vm.tick();
+        UNIFIED_CHECK(!vm.isDialogVisible());
+
+        // setSession(nullptr) clears open dialog and pending actions
+        session.replayMode = false;
+        session.active     = true;
+        vm.openDialog(RecordDialogKind::ConfirmCancel);
+        vm.dispatch(actions::ConfirmCancelOrDelete{});
+        vm.setSession(nullptr);
+        UNIFIED_CHECK(!vm.isDialogVisible());
+        UNIFIED_CHECK(vm.snapshotState().activeDialog == RecordDialogKind::None);
+        vm.setSession(&session);
+        vm.tick();
+        UNIFIED_CHECK(session.discardCalls == 0);
+    }
+}
+
 } // namespace
 
 void runCoreUnifiedEngineTests() {
@@ -2056,6 +2279,7 @@ void runCoreUnifiedEngineTests() {
     testRecordingAndReplayPlayerPipeline();
     testPassiveCacheRemotePlayerAndChunkRollover();
     testDynamicActionRegistryAndSelfDescribingChunks();
+    testRecordingViewModel();
     if (gUnifiedFailureCount != 0) {
         std::cerr << gUnifiedFailureCount << " CoreUnifiedEngineTests failure(s)\n";
         std::exit(1);

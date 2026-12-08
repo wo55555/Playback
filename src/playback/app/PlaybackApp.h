@@ -14,12 +14,19 @@
 class Level;
 
 namespace playback::ports {
+class IRecordingSession;
 class IReplaySession;
 } // namespace playback::ports
 
 namespace playback::state {
 class EditorContext;
 class EditorController;
+namespace browser {
+class ReplayBrowserViewModel;
+} // namespace browser
+namespace recording {
+class RecordingViewModel;
+} // namespace recording
 } // namespace playback::state
 
 namespace playback::app {
@@ -61,9 +68,12 @@ private:
     Playback&                                mOwner;
     configuration::Config                    mConfig;
     platform::PlatformBundle                 mPlatformBundle;
-    std::unique_ptr<state::EditorContext>    mEditorContext;
-    std::unique_ptr<ports::IReplaySession>   mReplaySessionAdapter;
-    std::unique_ptr<state::EditorController> mEditorController;
+    std::unique_ptr<state::EditorContext>                   mEditorContext;
+    std::unique_ptr<ports::IReplaySession>                  mReplaySessionAdapter;
+    std::unique_ptr<state::EditorController>                mEditorController;
+    std::unique_ptr<ports::IRecordingSession>               mRecordingSession;
+    std::unique_ptr<state::recording::RecordingViewModel>   mRecordingViewModel;
+    std::unique_ptr<state::browser::ReplayBrowserViewModel> mBrowserViewModel;
     std::set<ll::event::ListenerPtr>         mEventListeners;
     std::atomic<PlaybackMode>                mMode{PlaybackMode::Unknown};
     std::string                              mLevelId;
