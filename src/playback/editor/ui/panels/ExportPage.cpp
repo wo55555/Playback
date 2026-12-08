@@ -367,7 +367,7 @@ void ExportPage::settingsChanged() {
     mState.normalizeNote.show(std::move(changes), mState.settings);
 }
 
-void ExportPage::updateReadiness(PanelContext const& ctx) {
+void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
     auto const& state = ctx.state;
     if (!state.project) return;
     auto const& project       = *state.project;
@@ -410,8 +410,8 @@ void ExportPage::updateReadiness(PanelContext const& ctx) {
         mState.singleClipId = orderedClips.front().clip->id;
     }
     int const  totalTicks = std::max(0, state.totalTicks);
-    int const  inTick     = ctx.commands.exportStartTick();
-    int const  outTick    = ctx.commands.exportEndTick();
+    int const  inTick     = ctx.ui.exportUi.startTick.value_or(-1);
+    int const  outTick    = ctx.ui.exportUi.endTick.value_or(-1);
     bool const hasRange   = inTick >= 0 && outTick > inTick && outTick <= totalTicks;
     s.startTick           = hasRange ? inTick : 0;
     s.endTick             = hasRange ? outTick : totalTicks;
@@ -591,7 +591,7 @@ void ExportPage::updateReadiness(PanelContext const& ctx) {
     }
 }
 
-void ExportPage::draw(PanelContext const& ctx) {
+void ExportPage::draw(EditorFrameContext const& ctx) {
     auto const& state = ctx.state;
     if (!state.project) return;
     // Back after another page or an export (whose progress screen replaces the editor, so this page is not drawn):
@@ -705,7 +705,7 @@ void ExportPage::draw(PanelContext const& ctx) {
     ImGui::PopStyleVar(3);
 }
 
-void ExportPage::drawFooter(PanelContext const& ctx) {
+void ExportPage::drawFooter(EditorFrameContext const& ctx) {
     auto const& state         = ctx.state;
     auto const& status        = state.exportStatus;
     bool const  exportActive  = ex::isExportActive(status.state);

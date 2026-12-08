@@ -20,6 +20,9 @@ class EditorContext;
 namespace browser {
 class ReplayBrowserViewModel;
 } // namespace browser
+namespace editor {
+class EditorViewModel;
+} // namespace editor
 namespace recording {
 class RecordingViewModel;
 } // namespace recording
@@ -35,7 +38,8 @@ public:
     void setContext(state::EditorContext* context) override;
     void setViewModels(
         state::browser::ReplayBrowserViewModel* browserVm,
-        state::recording::RecordingViewModel*   recordingVm
+        state::recording::RecordingViewModel*   recordingVm,
+        state::editor::EditorViewModel*         editorVm = nullptr
     ) override;
     void               requestReplayThumbnailCapture() override;
     [[nodiscard]] bool saveReplayThumbnail(std::filesystem::path const& output) override;

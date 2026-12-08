@@ -137,12 +137,12 @@ struct ShortcutColumn {
 
 } // namespace
 
-void EditorMenuBar::draw(PanelContext const& ctx) {
+void EditorMenuBar::draw(EditorFrameContext const& ctx) {
     drawMenus(ctx);
     drawShortcutDialog();
 }
 
-void EditorMenuBar::drawMenus(PanelContext const& ctx) {
+void EditorMenuBar::drawMenus(EditorFrameContext const& ctx) {
     auto const& state          = ctx.state;
     auto const& capabilities   = state.capabilities;
     auto const  exportActive   = exporting::isExportActive(state.exportStatus.state);
@@ -177,7 +177,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                     false,
                     capabilities.videoExport && !exportActive && state.totalTicks > 0
                 )) {
-                ctx.commands.openExportDialog();
+                ctx.dispatch(state::editor::actions::OpenExportDialog{});
             }
             ImGui::Separator();
             if (ImGui::MenuItem(
@@ -196,7 +196,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                        + "###menu-undo")
                     : ("playback.refactorEditor.menu.undo"_tr() + "###menu-undo");
             if (ImGui::MenuItem(undoText.c_str(), undoShortcut.c_str(), false, state.canUndo && !exportActive)) {
-                ctx.commands.undo();
+                ctx.dispatch(state::editor::actions::Undo{});
             }
             std::string const redoText =
                 (state.canRedo && !state.redoLabel.empty())
@@ -204,7 +204,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                        + "###menu-redo")
                     : ("playback.refactorEditor.menu.redo"_tr() + "###menu-redo");
             if (ImGui::MenuItem(redoText.c_str(), redoShortcut.c_str(), false, state.canRedo && !exportActive)) {
-                ctx.commands.redo();
+                ctx.dispatch(state::editor::actions::Redo{});
             }
             if (widgets::beginMenu("playback.refactorEditor.menu.history"_tr().c_str())) {
                 if ((!state.canUndo && !state.canRedo) || (state.undoHistory.empty() && state.redoHistory.empty())) {
@@ -222,7 +222,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                                                         + translateHistoryLabel(state.undoHistory[i])
                                                         + "##history-undo-" + std::to_string(i);
                             if (ImGui::MenuItem(itemLabel.c_str(), nullptr, false, !exportActive)) {
-                                ctx.commands.undo(i + 1);
+                                ctx.dispatch(state::editor::actions::Undo{i + 1});
                             }
                         }
                     }
@@ -241,7 +241,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                                                         + translateHistoryLabel(state.redoHistory[i])
                                                         + "##history-redo-" + std::to_string(i);
                             if (ImGui::MenuItem(itemLabel.c_str(), nullptr, false, !exportActive)) {
-                                ctx.commands.redo(i + 1);
+                                ctx.dispatch(state::editor::actions::Redo{i + 1});
                             }
                         }
                     }
@@ -255,7 +255,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                     false,
                     ctx.selection.hasSelection()
                 )) {
-                (void)ctx.commands.deleteSelection();
+                ctx.dispatch(state::editor::actions::DeleteSelection{});
             }
             if (ImGui::MenuItem(
                     "playback.refactorEditor.menu.selectAll"_tr().c_str(),
@@ -263,7 +263,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                     false,
                     state.project != nullptr
                 )) {
-                (void)ctx.commands.selectAllKeyframes();
+                ctx.dispatch(state::editor::actions::SelectAllKeyframes{});
             }
             if (ImGui::MenuItem(
                     "playback.refactorEditor.menu.copy"_tr().c_str(),
@@ -271,7 +271,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                     false,
                     ctx.selection.keyframeCount() > 0
                 )) {
-                (void)ctx.commands.copySelection();
+                ctx.dispatch(state::editor::actions::CopySelection{});
             }
             if (ImGui::MenuItem(
                     "playback.refactorEditor.menu.paste"_tr().c_str(),
@@ -279,7 +279,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                     false,
                     state.project != nullptr
                 )) {
-                (void)ctx.commands.pasteAtPlayhead();
+                ctx.dispatch(state::editor::actions::PasteAtPlayhead{});
             }
             ImGui::Separator();
             if (ImGui::MenuItem(
@@ -288,32 +288,32 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                     false,
                     state.project != nullptr
                 )) {
-                (void)ctx.commands.addMarkerAtPlayhead();
+                ctx.dispatch(state::editor::actions::AddMarkerAtPlayhead{});
             }
             ImGui::Separator();
             if (ImGui::MenuItem(
                     "playback.refactorEditor.timeline.splitClip"_tr().c_str(),
                     input::KeyMap::displayString(input::EditorKeybind::SplitClip).c_str(),
                     false,
-                    ctx.commands.canSplitClipAtPlayhead()
+                    ctx.ui.timelineCapabilities.canSplitClipAtPlayhead
                 )) {
-                (void)ctx.commands.splitClipAtPlayhead();
+                ctx.dispatch(state::editor::actions::SplitClipAtPlayhead{});
             }
             if (ImGui::MenuItem(
                     "playback.refactorEditor.timeline.trimClipInToPlayhead"_tr().c_str(),
                     input::KeyMap::displayString(input::EditorKeybind::TrimClipInToPlayhead).c_str(),
                     false,
-                    ctx.commands.canTrimClipAtPlayhead(true)
+                    ctx.ui.timelineCapabilities.canTrimClipInAtPlayhead
                 )) {
-                (void)ctx.commands.trimClipAtPlayhead(true);
+                ctx.dispatch(state::editor::actions::TrimClipAtPlayhead{true});
             }
             if (ImGui::MenuItem(
                     "playback.refactorEditor.timeline.trimClipOutToPlayhead"_tr().c_str(),
                     input::KeyMap::displayString(input::EditorKeybind::TrimClipOutToPlayhead).c_str(),
                     false,
-                    ctx.commands.canTrimClipAtPlayhead(false)
+                    ctx.ui.timelineCapabilities.canTrimClipOutAtPlayhead
                 )) {
-                (void)ctx.commands.trimClipAtPlayhead(false);
+                ctx.dispatch(state::editor::actions::TrimClipAtPlayhead{false});
             }
             {
                 state::editing::ClipOps::ClipWithCamera hit{};
@@ -336,7 +336,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                         hit && hit.clip->exportEnabled,
                         canToggle
                     )) {
-                    (void)ctx.commands.toggleSelectedClipExport();
+                    ctx.dispatch(state::editor::actions::ToggleSelectedClipExport{});
                 }
             }
             if (ImGui::MenuItem(
@@ -348,16 +348,14 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
                 ctx.submitAction({EditorActionType::AddScene});
             }
             {
-                bool const ranged =
-                    ctx.commands.exportStartTick() > 0
-                    || (ctx.commands.exportEndTick() >= 0 && ctx.commands.exportEndTick() < state.totalTicks);
+                bool const ranged = ctx.ui.exportUi.startTick.has_value() || ctx.ui.exportUi.endTick.has_value();
                 if (ImGui::MenuItem(
                         "playback.refactorEditor.timeline.clearExportRange"_tr().c_str(),
                         input::KeyMap::displayString(input::EditorKeybind::ClearExportRange).c_str(),
                         false,
                         ranged
                     )) {
-                    ctx.commands.clearExportRange();
+                    ctx.dispatch(state::editor::actions::ClearExportRange{});
                 }
             }
             widgets::endMenu();
@@ -368,43 +366,43 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
             if (ImGui::MenuItem(
                     "playback.refactorEditor.menu.cameraPath"_tr().c_str(),
                     nullptr,
-                    ctx.commands.isCameraPathVisible(),
+                    ctx.ui.cameraPathVisible,
                     viewEnabled
                 )) {
-                ctx.commands.toggleCameraPath();
+                ctx.dispatch(state::editor::actions::ToggleCameraPath{});
             }
             if (ImGui::MenuItem(
                     "playback.refactorEditor.viewport.infoOverlay"_tr().c_str(),
                     nullptr,
-                    ctx.commands.isInfoOverlayVisible(),
+                    ctx.ui.infoOverlayVisible,
                     viewEnabled
                 )) {
-                ctx.commands.setInfoOverlayVisible(!ctx.commands.isInfoOverlayVisible());
+                ctx.dispatch(state::editor::actions::SetInfoOverlayVisible{!ctx.ui.infoOverlayVisible});
             }
             if (ImGui::MenuItem(
                     "playback.refactorEditor.viewport.autoPreview"_tr().c_str(),
                     nullptr,
-                    ctx.commands.isAutoPreviewEnabled(),
+                    ctx.ui.autoPreviewEnabled,
                     viewEnabled
                 )) {
-                ctx.commands.setAutoPreviewEnabled(!ctx.commands.isAutoPreviewEnabled());
+                ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{!ctx.ui.autoPreviewEnabled});
             }
             if (ImGui::MenuItem(
                     "playback.refactorEditor.timeline.snap"_tr().c_str(),
                     nullptr,
-                    ctx.commands.isSnapEnabled(),
+                    ctx.ui.snapEnabled,
                     viewEnabled
                 )) {
-                ctx.commands.setSnapEnabled(!ctx.commands.isSnapEnabled());
+                ctx.dispatch(state::editor::actions::SetSnapEnabled{!ctx.ui.snapEnabled});
             }
             ImGui::Separator();
             if (ImGui::MenuItem(
                     "playback.refactorEditor.menu.maximizeViewport"_tr().c_str(),
                     input::KeyMap::displayString(input::EditorKeybind::ToggleViewportMaximized).c_str(),
-                    ctx.commands.isViewportMaximized(),
+                    ctx.ui.viewportMaximized,
                     viewEnabled
                 )) {
-                ctx.commands.toggleViewportMaximized();
+                ctx.dispatch(state::editor::actions::ToggleViewportMaximized{});
             }
             widgets::endMenu();
         }
@@ -421,7 +419,7 @@ void EditorMenuBar::drawMenus(PanelContext const& ctx) {
 }
 
 // Pinned to the bar's right end: the save state indicator.
-void EditorMenuBar::drawSaveIndicator(PanelContext const& ctx) {
+void EditorMenuBar::drawSaveIndicator(EditorFrameContext const& ctx) {
     auto const& state = ctx.state;
 
     float const       scale     = metrics::scale();

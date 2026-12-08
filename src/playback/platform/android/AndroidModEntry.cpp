@@ -11,7 +11,7 @@
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
-#include "playback/editor/ui/ReplayEditor.h"
+#include "playback/editor/ui/EditorRootView.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/io/ReplayLibrary.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -34,6 +34,7 @@
 #include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
 #include "playback/state/browser/ReplayBrowserViewModel.h"
+#include "playback/state/editor/EditorViewModel.h"
 #include "playback/state/recording/RecordingViewModel.h"
 #include "playback/ui/component/Button.h"
 #include "playback/ui/foundation/Context.h"
@@ -825,6 +826,15 @@ public:
                 mEditorContext->submit(std::move(action));
             }
         });
+        mEditorViewModel.setPreferencesStore(&mPreferencesStore);
+        mEditorViewModel.setRuntimeCallbacks(editor::ui::EditorRootView::makeDefaultRuntimeCallbacks());
+        mEditorViewModel.setDomainSubmitter([this](state::EditorAction action) {
+            if (mEditorContext) {
+                mEditorContext->submit(std::move(action));
+            }
+        });
+        mEditorViewModel.initialize();
+        mEditorRootView.initializeInput();
 
         uiCallbacks.onRecordFinish = [this]() {
             if (mRecordingEngine && mRecordingEngine->isRecording()) {
@@ -944,6 +954,9 @@ public:
         AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
         mRecordingViewModel.setSession(nullptr);
         mBrowserViewModel.setDomainSubmitter({});
+        mEditorViewModel.resetSession();
+        mEditorViewModel.setDomainSubmitter({});
+        mEditorRootView.resetVisualState();
         mRecordingSession.reset();
         if (mReplaySession) {
             mReplaySession->requestStop();
@@ -1042,15 +1055,13 @@ private:
         bool const editorOpen   = !transitioning && state.editorVisible;
         bool const recordDialog = !transitioning && mRecordingViewModel.isDialogVisible();
 
-        auto&      editorUi          = editor::ui::ReplayEditor::getInstance();
+        mEditorViewModel.syncDomainState(state, ImGui::GetIO().DeltaTime);
         bool const nativeEditControl = editorOpen && !exportingNow && !browserOpen && !recordDialog;
-        bool const suppressPreview   = nativeEditControl && !editorUi.isAutoPreviewEnabled();
+        bool const suppressPreview   = nativeEditControl && !mEditorViewModel.uiState().autoPreviewEnabled;
         mReplaySession->setFullscreenNativeControl(nativeEditControl, suppressPreview);
 
         bool const hideNativeHud = exportingNow;
         AndroidGameRuntime::instance().setForceHideHud(hideNativeHud);
-
-        auto submit = [this](state::EditorAction action) { mEditorContext->submit(std::move(action)); };
 
         if (transitioning) {
             drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, mReplaySession->replayWorldStatusBanner());
@@ -1058,7 +1069,7 @@ private:
             mBrowserViewModel.syncDomainState(state.browser);
             mReplayBrowserScreen.draw(mBrowserViewModel);
         } else if (editorOpen) {
-            editorUi.draw(state, submit);
+            mEditorRootView.draw(mEditorViewModel);
         } else {
             bool const nativeUiActive = mNativeUiPackPresent.load(std::memory_order_acquire)
                                      && AndroidGameRuntime::instance().isNativeUiHooked();
@@ -1107,7 +1118,7 @@ private:
             }
         }
         if (editorOpen) {
-            if (auto const ovRect = editorUi.viewportOverlayRect();
+            if (auto const ovRect = mEditorRootView.viewportOverlayRect();
                 ovRect.GetWidth() > 0.0f && ovRect.GetHeight() > 0.0f) {
                 hitRects.push_back(
                     core::ui::RectF{ovRect.min.x, ovRect.min.y, ovRect.GetWidth(), ovRect.GetHeight()}
@@ -1137,6 +1148,9 @@ private:
     state::recording::RecordingViewModel               mRecordingViewModel;
     state::browser::ReplayBrowserViewModel             mBrowserViewModel;
     screen::select_replay::SelectReplayScreen          mReplayBrowserScreen;
+    state::FilePreferencesStore                        mPreferencesStore;
+    state::editor::EditorViewModel                     mEditorViewModel;
+    editor::ui::EditorRootView                         mEditorRootView;
     std::atomic<std::size_t>                           mRenderThreadIdHash{0};
     std::atomic<bool>                                  mEnabled{false};
     std::shared_ptr<std::atomic<bool>>                 mAlive;

@@ -197,7 +197,7 @@ bool drawTargetDropdownButton(char const* id, char const* label, char const* ico
 template <typename OnPickFn>
 void drawCompactSubjectPicker(
     char const*         idPrefix,
-    PanelContext const& ctx,
+    EditorFrameContext const& ctx,
     char const*         label,
     std::string const&  currentUuid,
     bool                mixed,
@@ -309,7 +309,7 @@ void clearTransformDrafts() noexcept {
 }
 
 void drawMixedCutsFooter(
-    PanelContext const&                                    ctx,
+    EditorFrameContext const&                                    ctx,
     std::vector<state::editing::model::KeyframeRef> const& refs,
     size_t                                                 keyframeCount,
     bool                                                   anySelectedKeyframeUnlocked
@@ -413,7 +413,7 @@ void drawDirectLensButtons(char const* idPrefix, char const* hintText, OnClickFn
 
 } // namespace
 
-bool DetailsPanel::drawClip(PanelContext const& ctx) {
+bool DetailsPanel::drawClip(EditorFrameContext const& ctx) {
     auto const* selected = ctx.selection.getAs<state::editing::model::SelectedClip>();
     if (!selected) return false;
 
@@ -614,7 +614,7 @@ bool DetailsPanel::drawClip(PanelContext const& ctx) {
                 property::ButtonVariant::Primary,
                 ICON_EXPORT
             )) {
-            ctx.commands.openExportSingleClip(clip->id);
+            ctx.dispatch(state::editor::actions::OpenExportSingleClip{clip->id});
         }
         property::endCard();
     }
@@ -644,7 +644,7 @@ bool DetailsPanel::drawClip(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawClipCuts(PanelContext const& ctx) {
+bool DetailsPanel::drawClipCuts(EditorFrameContext const& ctx) {
     auto const& selection = ctx.selection;
     if (selection.clipCutCount() == 0) return false;
 
@@ -715,7 +715,7 @@ bool DetailsPanel::drawClipCuts(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawCamera(PanelContext const& ctx) {
+bool DetailsPanel::drawCamera(EditorFrameContext const& ctx) {
     auto const  project   = ctx.state.project;
     auto const& selection = ctx.selection;
     auto const  submit    = [&ctx](EditorAction action) { ctx.submitAction(std::move(action)); };
@@ -827,7 +827,7 @@ bool DetailsPanel::drawCamera(PanelContext const& ctx) {
             action.id   = camera->id;
             action.tick = playheadTick;
             submit(std::move(action));
-            ctx.commands.focusCameraKeyframe(camera->id, playheadTick);
+            ctx.dispatch(state::editor::actions::FocusCameraKeyframe{camera->id, playheadTick});
         }
 
         std::string const directLabel = hasKeyAtPlayhead
@@ -848,7 +848,7 @@ bool DetailsPanel::drawCamera(PanelContext const& ctx) {
             action.value = true;
             action.kind  = modeIndex;
             submit(std::move(action));
-            ctx.commands.focusCameraKeyframe(camera->id, playheadTick);
+            ctx.dispatch(state::editor::actions::FocusCameraKeyframe{camera->id, playheadTick});
         });
         ImGui::EndDisabled();
         property::endCard();
@@ -1028,7 +1028,7 @@ bool DetailsPanel::drawCamera(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
+bool DetailsPanel::drawKeyframes(EditorFrameContext const& ctx) {
     auto const& selection = ctx.selection;
     if (selection.keyframeCount() <= 1) return false;
     auto const project = ctx.state.project;
@@ -1354,7 +1354,7 @@ bool DetailsPanel::drawKeyframes(PanelContext const& ctx) {
 }
 
 void DetailsPanel::drawKeyframeInterpolationRows(
-    PanelContext const&                          ctx,
+    EditorFrameContext const&                          ctx,
     state::editing::model::CameraEntity const&   camera,
     int                                          originalTick,
     state::editing::model::CameraKeyframe const& keyframe
@@ -1410,7 +1410,7 @@ void DetailsPanel::drawKeyframeInterpolationRows(
     }
 }
 
-bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
+bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
     auto const  project            = ctx.state.project;
     auto const& selection          = ctx.selection;
     auto const  submit             = [&ctx](EditorAction action) { ctx.submitAction(std::move(action)); };
@@ -1479,7 +1479,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                 "playback.refactorEditor.details.seekToKeyframeTip"_tr().c_str(),
                 ctx.state.currentTick != originalTick
             )) {
-            ctx.commands.seekTo(originalTick);
+            ctx.dispatch(state::editor::actions::SeekTo{originalTick});
         }
     };
     property::beginInspector("playback.refactorEditor.details.cameraKeyframe"_tr(), camera->name, headerOpts);
@@ -1556,7 +1556,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
                         action.tick          = originalTick;
                         action.secondaryTick = tick;
                         submit(std::move(action));
-                        ctx.commands.focusCameraKeyframe(camera->id, tick);
+                        ctx.dispatch(state::editor::actions::FocusCameraKeyframe{camera->id, tick});
                     }
                 }
             });
@@ -2100,7 +2100,7 @@ bool DetailsPanel::drawKeyframe(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawMarker(PanelContext const& ctx) {
+bool DetailsPanel::drawMarker(EditorFrameContext const& ctx) {
     auto const  project   = ctx.state.project;
     auto const& selection = ctx.selection;
 

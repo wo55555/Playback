@@ -202,7 +202,7 @@ std::string weatherModeLabel(state::editing::model::WeatherOverride mode) {
     return "playback.refactorEditor.worldEnv.weatherRecorded"_tr();
 }
 
-std::vector<state::editing::model::KeyframeRef> selectedKeyframeRefs(PanelContext const& ctx) {
+std::vector<state::editing::model::KeyframeRef> selectedKeyframeRefs(EditorFrameContext const& ctx) {
     std::vector<state::editing::model::KeyframeRef> refs;
     refs.reserve(ctx.selection.keyframeCount());
     for (auto const& key : ctx.selection.keyframes()) refs.push_back({key.trackId, key.tick, std::nullopt});
@@ -308,9 +308,9 @@ int TimelinePanel::snapTick(int tick, int totalTicks) const {
     return std::clamp(static_cast<int>(std::round(static_cast<float>(tick) / GridTicks) * GridTicks), 0, totalTicks);
 }
 
-void TimelinePanel::draw(PanelContext const& ctx, bool allowInput) { draw(ctx, allowInput, DisplayOptions{}); }
+void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput) { draw(ctx, allowInput, DisplayOptions{}); }
 
-void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOptions const& options) {
+void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, DisplayOptions const& options) {
     std::optional<PendingAudioPick::Result> pendingAudioPick;
     {
         std::lock_guard lock(mPendingAudioPick->mutex);
@@ -595,7 +595,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
         if (!hoveredMarker.empty()) {
             auto const marker = std::ranges::find(project->markers, hoveredMarker, &state::editing::model::Marker::id);
             ctx.selection.select(state::editing::model::SelectedMarker{hoveredMarker});
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             mMarkerMenuId = hoveredMarker;
             mMarkerRenameId.clear();
             float const x = scale.xAt(static_cast<float>(marker->tick));
@@ -609,7 +609,7 @@ void TimelinePanel::draw(PanelContext const& ctx, bool allowInput, DisplayOption
     if (allowInput && ImGui::IsItemClicked(ImGuiMouseButton_Left) && !hoveredMarker.empty()) {
         auto const marker = std::ranges::find(project->markers, hoveredMarker, &state::editing::model::Marker::id);
         ctx.selection.select(state::editing::model::SelectedMarker{hoveredMarker});
-        ctx.commands.showSelectionInspector();
+        ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
         mMarkerDragId     = hoveredMarker;
         mMarkerDragStartX = ImGui::GetMousePos().x;
         mMarkerDragTick   = marker->tick;

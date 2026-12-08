@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/EditorFrameContext.h"
 #include "playback/editor/ui/panels/ExportPage.h"
 
 #include <array>
@@ -15,67 +15,65 @@
 
 namespace playback::editor::ui {
 
-enum class InspectorPage { Selection, World, Export, Settings };
-
 class DetailsPanel {
 public:
     enum class ChromeMode : uint8_t { VerticalRail, CompactTabs, DrawerHeader };
 
-    void draw(PanelContext const& ctx);
-    void draw(PanelContext const& ctx, ChromeMode chrome, bool* closeRequested = nullptr);
+    void draw(EditorFrameContext const& ctx);
+    void draw(EditorFrameContext const& ctx, ChromeMode chrome, bool* closeRequested = nullptr);
 
-    [[nodiscard]] InspectorPage     page() const { return mPage; }
-    void                            setPage(InspectorPage page) { mPage = page; }
-    [[nodiscard]] InspectorPage     activePage() const { return mPage; }
-    void                            setActivePage(InspectorPage page) { mPage = page; }
-    [[nodiscard]] ExportPage&       exportPage() { return mExportPage; }
-    [[nodiscard]] ExportPage const& exportPage() const { return mExportPage; }
+    [[nodiscard]] state::editor::InspectorPage page() const { return mPage; }
+    void                                       setPage(state::editor::InspectorPage page) { mPage = page; }
+    [[nodiscard]] state::editor::InspectorPage activePage() const { return mPage; }
+    void                                       setActivePage(state::editor::InspectorPage page) { mPage = page; }
+    [[nodiscard]] ExportPage&                  exportPage() { return mExportPage; }
+    [[nodiscard]] ExportPage const&            exportPage() const { return mExportPage; }
 
 private:
-    void drawRail(float width, float height);
-    void drawCompactHeader(PanelContext const& ctx, float width, float height, bool* closeRequested);
-    void drawDrawerHeader(PanelContext const& ctx, float width, float height, bool* closeRequested);
-    void drawSelectionPage(PanelContext const& ctx);
-    void drawWorldPage(PanelContext const& ctx);
-    void drawWorldEntitiesCard(PanelContext const& ctx);
-    void drawWorldRenderFilterCard(PanelContext const& ctx);
-    void drawWorldEnvironmentCard(PanelContext const& ctx);
-    void drawWorldHudCard(PanelContext const& ctx);
-    void drawSettingsPage(PanelContext const& ctx);
+    void drawRail(EditorFrameContext const& ctx, float width, float height);
+    void drawCompactHeader(EditorFrameContext const& ctx, float width, float height, bool* closeRequested);
+    void drawDrawerHeader(EditorFrameContext const& ctx, float width, float height, bool* closeRequested);
+    void drawSelectionPage(EditorFrameContext const& ctx);
+    void drawWorldPage(EditorFrameContext const& ctx);
+    void drawWorldEntitiesCard(EditorFrameContext const& ctx);
+    void drawWorldRenderFilterCard(EditorFrameContext const& ctx);
+    void drawWorldEnvironmentCard(EditorFrameContext const& ctx);
+    void drawWorldHudCard(EditorFrameContext const& ctx);
+    void drawSettingsPage(EditorFrameContext const& ctx);
     void resetAudioDrafts();
     void resetSelectionDrafts();
 
     // Each returns true when it owns the current selection and has drawn it.
-    bool drawClip(PanelContext const& ctx);
-    bool drawClipCuts(PanelContext const& ctx);
-    bool drawCamera(PanelContext const& ctx);
-    bool drawKeyframes(PanelContext const& ctx);
-    bool drawKeyframe(PanelContext const& ctx);
-    bool drawMarker(PanelContext const& ctx);
-    bool drawSpeedKeyframe(PanelContext const& ctx);
-    bool drawSpeedTrack(PanelContext const& ctx);
-    bool drawFreezeKeyframe(PanelContext const& ctx);
-    bool drawFreezeTrack(PanelContext const& ctx);
-    bool drawTimelapseKeyframe(PanelContext const& ctx);
-    bool drawTimelapseTrack(PanelContext const& ctx);
-    bool drawTimeOfDayKeyframes(PanelContext const& ctx);
-    bool drawTimeOfDayKeyframe(PanelContext const& ctx);
-    bool drawTimeOfDayTrack(PanelContext const& ctx);
-    bool drawWeatherKeyframes(PanelContext const& ctx);
-    bool drawWeatherKeyframe(PanelContext const& ctx);
-    bool drawWeatherTrack(PanelContext const& ctx);
-    bool drawAudioTrack(PanelContext const& ctx);
-    bool drawAudioClip(PanelContext const& ctx);
-    void drawOverview(PanelContext const& ctx);
+    bool drawClip(EditorFrameContext const& ctx);
+    bool drawClipCuts(EditorFrameContext const& ctx);
+    bool drawCamera(EditorFrameContext const& ctx);
+    bool drawKeyframes(EditorFrameContext const& ctx);
+    bool drawKeyframe(EditorFrameContext const& ctx);
+    bool drawMarker(EditorFrameContext const& ctx);
+    bool drawSpeedKeyframe(EditorFrameContext const& ctx);
+    bool drawSpeedTrack(EditorFrameContext const& ctx);
+    bool drawFreezeKeyframe(EditorFrameContext const& ctx);
+    bool drawFreezeTrack(EditorFrameContext const& ctx);
+    bool drawTimelapseKeyframe(EditorFrameContext const& ctx);
+    bool drawTimelapseTrack(EditorFrameContext const& ctx);
+    bool drawTimeOfDayKeyframes(EditorFrameContext const& ctx);
+    bool drawTimeOfDayKeyframe(EditorFrameContext const& ctx);
+    bool drawTimeOfDayTrack(EditorFrameContext const& ctx);
+    bool drawWeatherKeyframes(EditorFrameContext const& ctx);
+    bool drawWeatherKeyframe(EditorFrameContext const& ctx);
+    bool drawWeatherTrack(EditorFrameContext const& ctx);
+    bool drawAudioTrack(EditorFrameContext const& ctx);
+    bool drawAudioClip(EditorFrameContext const& ctx);
+    void drawOverview(EditorFrameContext const& ctx);
     void drawKeyframeInterpolationRows(
-        PanelContext const&                          ctx,
+        EditorFrameContext const&                          ctx,
         state::editing::model::CameraEntity const&   camera,
         int                                          originalTick,
         state::editing::model::CameraKeyframe const& keyframe
     );
 
-    InspectorPage        mPage{InspectorPage::Selection};
-    InspectorPage        mLastDrawnPage{InspectorPage::Selection};
+    state::editor::InspectorPage mPage{state::editor::InspectorPage::Selection};
+    state::editor::InspectorPage mLastDrawnPage{state::editor::InspectorPage::Selection};
     std::string          mLastSelectionKey;
     // Local label buffer so typing is not overwritten by project state each frame.
     std::string                 mMarkerLabelId;

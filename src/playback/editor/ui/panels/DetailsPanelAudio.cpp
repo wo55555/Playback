@@ -113,7 +113,7 @@ void drawAudioVolumeControl(
 
 } // namespace
 
-bool DetailsPanel::drawAudioTrack(PanelContext const& ctx) {
+bool DetailsPanel::drawAudioTrack(EditorFrameContext const& ctx) {
     auto const selectedTrackId = ctx.selection.selectedAudioTrackId();
     if (!selectedTrackId) {
         mAudioTrackNameId.clear();
@@ -330,7 +330,7 @@ bool DetailsPanel::drawAudioTrack(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawAudioClip(PanelContext const& ctx) {
+bool DetailsPanel::drawAudioClip(EditorFrameContext const& ctx) {
     auto const selected = ctx.selection.selectedAudioClip();
     if (!selected) {
         mAudioClipPathId.clear();

@@ -65,7 +65,7 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                         std::ranges::find(project->markers, hitMarker, &state::editing::model::Marker::id);
                     if (marker != project->markers.end()) {
                         ctx.selection.select(state::editing::model::SelectedMarker{hitMarker});
-                        ctx.commands.showSelectionInspector();
+                        ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                         mMarkerMenuId = hitMarker;
                         mMarkerRenameId.clear();
                         float const x = scale.xAt(static_cast<float>(marker->tick));
@@ -122,7 +122,7 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                                         ctx.selection.select(
                                             state::editing::model::SelectedKeyframe{camera.id, *hitKeyTick}
                                         );
-                                        ctx.commands.showSelectionInspector();
+                                        ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                                     }
                                     widgets::openAnchoredPopup(
                                         "##timeline-keyframe-menu",
@@ -147,7 +147,7 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                                     }
                                     if (hitClip) {
                                         ctx.selection.select(state::editing::model::SelectedClip{hitClip->id});
-                                        ctx.commands.showSelectionInspector();
+                                        ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                                         mClipMenuClipId = hitClip->id;
                                         mClipMenuTick =
                                             std::clamp(scale.tickAt(lpPos.x), hitClip->inTick, hitClip->outTick);
@@ -174,7 +174,7 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                         case TrackRowKind::Speed:
                             mSpeedLaneMenuTick = tick;
                             ctx.selection.selectSpeedTrack();
-                            ctx.commands.showSelectionInspector();
+                            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                             widgets::openAnchoredPopup(
                                 "##timeline-speed-menu",
                                 {anchorX, lpBlockTop},
@@ -184,7 +184,7 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                         case TrackRowKind::Freeze:
                             mFreezeLaneMenuTick = tick;
                             ctx.selection.selectFreezeTrack();
-                            ctx.commands.showSelectionInspector();
+                            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                             widgets::openAnchoredPopup(
                                 "##timeline-freeze-menu",
                                 {anchorX, lpBlockTop},
@@ -194,7 +194,7 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                         case TrackRowKind::Timelapse:
                             mTimelapseLaneMenuTick = tick;
                             ctx.selection.selectTimelapseTrack();
-                            ctx.commands.showSelectionInspector();
+                            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                             widgets::openAnchoredPopup(
                                 "##timeline-timelapse-menu",
                                 {anchorX, lpBlockTop},
@@ -204,7 +204,7 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                         case TrackRowKind::TimeOfDay:
                             mTimeOfDayLaneMenuTick = tick;
                             ctx.selection.selectTimeOfDayTrack();
-                            ctx.commands.showSelectionInspector();
+                            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                             widgets::openAnchoredPopup(
                                 "##timeline-time-of-day-menu",
                                 {anchorX, lpBlockTop},
@@ -214,7 +214,7 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                         case TrackRowKind::Weather:
                             mWeatherLaneMenuTick = tick;
                             ctx.selection.selectWeatherTrack();
-                            ctx.commands.showSelectionInspector();
+                            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                             widgets::openAnchoredPopup(
                                 "##weather-lane-menu",
                                 {anchorX, lpBlockTop},
@@ -225,7 +225,7 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                             mAudioTrackMenuId  = row.id;
                             mAudioLaneMenuTick = tick;
                             ctx.selection.selectAudioTrack(row.id);
-                            ctx.commands.showSelectionInspector();
+                            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                             widgets::openAnchoredPopup(
                                 "##timeline-audio-menu",
                                 {anchorX, lpBlockTop},
@@ -331,7 +331,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                 ctx.selection.select(
                     state::editing::model::SelectedKeyframe{mDraggingKeyframeCameraId, mDraggingKeyframeStartTick}
                 );
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 submitSeek(ctx, mDraggingKeyframeStartTick);
             }
             mGroupDrag      = false;
@@ -632,7 +632,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                     queueTimeOfDayKeyframesSelection(std::move(moved));
                 } else if (!mDraggingTimeOfDayKeyframeMoved) {
                     ctx.selection.selectTimeOfDayKeyframe(mDraggingTimeOfDayKeyframeOriginTick);
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                     submitSeek(ctx, mDraggingTimeOfDayKeyframeOriginTick);
                 }
                 mTimeOfDayGroupDrag                  = false;
@@ -778,7 +778,7 @@ void TimelinePanel::updateActiveDrags(DrawPass& pass) {
                     queueWeatherKeyframesSelection(std::move(moved));
                 } else if (!mDraggingWeatherKeyframeMoved) {
                     ctx.selection.selectWeatherKeyframe(mDraggingWeatherKeyframeOriginTick);
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                     submitSeek(ctx, mDraggingWeatherKeyframeOriginTick);
                 }
                 mWeatherGroupDrag                  = false;
@@ -1049,7 +1049,7 @@ void TimelinePanel::updatePlayheadAndBoxSelect(DrawPass& pass) {
     if (allowInput && !clickConsumed && ImGui::IsMouseClicked(ImGuiMouseButton_Left)
         && ImGui::GetMousePos().x >= layout.canvasLeft && ImGui::GetMousePos().x <= layout.fullMax.x
         && ImGui::GetMousePos().y >= layout.camerasTop && ImGui::GetMousePos().y < layout.bodyBottom) {
-        if (mTool == TimelineTool::Select || mTool == TimelineTool::BoxSelect) {
+        if (mTool == state::editor::TimelineTool::Select || mTool == state::editor::TimelineTool::BoxSelect) {
             mBoxPending          = true;
             mBoxSelecting        = false;
             mBoxAdditive         = ImGui::GetIO().KeyCtrl;
@@ -1084,13 +1084,13 @@ void TimelinePanel::updatePlayheadAndBoxSelect(DrawPass& pass) {
                     if (ticks.empty()) return;
                     if (ticks.size() == 1) ctx.selection.selectTimeOfDayKeyframe(ticks.front());
                     else ctx.selection.selectTimeOfDayKeyframes(std::move(ticks));
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 };
                 auto const selectWeatherHits = [&](std::vector<int> ticks) {
                     if (ticks.empty()) return;
                     if (ticks.size() == 1) ctx.selection.selectWeatherKeyframe(ticks.front());
                     else ctx.selection.selectWeatherKeyframes(std::move(ticks));
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 };
                 if (mBoxAdditive) {
                     if (!weatherBoxHits.empty()
@@ -1121,7 +1121,7 @@ void TimelinePanel::updatePlayheadAndBoxSelect(DrawPass& pass) {
                         }
                         ctx.selection.setBoxSelection(std::move(mergedKeys), std::move(mergedCuts));
                         if (!boxHits.empty() || !cutBoxHits.empty()) {
-                            ctx.commands.showSelectionInspector();
+                            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                         }
                     }
                 } else if (mBoxClickWeather && !weatherBoxHits.empty()) {
@@ -1130,7 +1130,7 @@ void TimelinePanel::updatePlayheadAndBoxSelect(DrawPass& pass) {
                     selectTimeOfDayHits(std::move(timeOfDayBoxHits));
                 } else if (!boxHits.empty() || !cutBoxHits.empty()) {
                     ctx.selection.setBoxSelection(std::move(boxHits), std::move(cutBoxHits));
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 } else if (!timeOfDayBoxHits.empty()) {
                     selectTimeOfDayHits(std::move(timeOfDayBoxHits));
                 } else if (!weatherBoxHits.empty()) {
@@ -1149,24 +1149,24 @@ void TimelinePanel::updatePlayheadAndBoxSelect(DrawPass& pass) {
                 action.tick = mPenPendingTick;
                 ctx.submitAction(std::move(action));
                 queueCameraKeyframeSelection(mBoxClickCameraId, mPenPendingTick);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             } else if (!mBoxClickClipId.empty()) {
                 submitSeek(ctx, std::clamp(scale.tickAt(mBoxStart.x), 0, state.totalTicks));
             } else if (mBoxAdditive) {
                 // A Ctrl+click that never became a box leaves the selection alone.
             } else if (mBoxClickWeather) {
                 ctx.selection.selectWeatherTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 submitSeek(ctx, std::clamp(scale.tickAt(mBoxStart.x), 0, state.totalTicks));
             } else if (mBoxClickTimeOfDay) {
                 ctx.selection.selectTimeOfDayTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 submitSeek(ctx, std::clamp(scale.tickAt(mBoxStart.x), 0, state.totalTicks));
-            } else if (mTool == TimelineTool::BoxSelect && !mBoxClickCameraId.empty()) {
+            } else if (mTool == state::editor::TimelineTool::BoxSelect && !mBoxClickCameraId.empty()) {
                 bool handled = false;
                 if (mBoxClickKeyTick >= 0) {
                     ctx.selection.select(state::editing::model::SelectedKeyframe{mBoxClickCameraId, mBoxClickKeyTick});
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                     handled = true;
                 } else if (state.totalTicks > 0) {
                     auto const camIt = std::ranges::find(
@@ -1203,7 +1203,7 @@ void TimelinePanel::updatePlayheadAndBoxSelect(DrawPass& pass) {
                         }
                         if (hitCut) {
                             ctx.selection.setClipCuts({*hitCut});
-                            ctx.commands.showSelectionInspector();
+                            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                             handled = true;
                         }
                     }
@@ -1213,8 +1213,8 @@ void TimelinePanel::updatePlayheadAndBoxSelect(DrawPass& pass) {
                 }
             } else if (!mBoxClickCameraId.empty()) {
                 ctx.selection.select(state::editing::model::SelectedCamera{mBoxClickCameraId});
-                ctx.commands.showSelectionInspector();
-                if (ctx.commands.isAutoPreviewEnabled()) {
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+                if (ctx.ui.autoPreviewEnabled) {
                     EditorAction action{EditorActionType::SetPreviewCamera};
                     action.id = mBoxClickCameraId;
                     ctx.submitAction(std::move(action));

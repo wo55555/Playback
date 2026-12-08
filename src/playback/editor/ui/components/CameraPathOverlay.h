@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/EditorFrameContext.h"
 #include "playback/editor/ui/components/Splitter.h"
 #include "playback/keyframe/CameraRenderState.h"
 
@@ -15,7 +15,7 @@ namespace playback::editor::ui {
 
 class CameraPathOverlay {
 public:
-    void               draw(PanelContext const& ctx, Rect const& videoRect, ImDrawList* drawList);
+    void               draw(EditorFrameContext const& ctx, Rect const& videoRect, ImDrawList* drawList);
     void               clear();
     [[nodiscard]] bool isBuilding() const { return mNextLine < mPolylines.size(); }
 

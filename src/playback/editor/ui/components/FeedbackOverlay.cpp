@@ -1,12 +1,17 @@
-#include "EditorToast.h"
+#include "playback/editor/ui/components/FeedbackOverlay.h"
 
+#include "playback/core/i18n/I18n.h"
 #include "playback/editor/ui/EditorTheme.h"
+#include "playback/editor/ui/components/MessageDialog.h"
+#include "playback/editor/ui/iconfont.h"
 
 #include <algorithm>
 #include <cmath>
-#include <utility>
+#include <string>
 
 namespace playback::editor::ui {
+
+using namespace playback::i18n::literals;
 
 namespace {
 
@@ -22,36 +27,12 @@ constexpr float kFadeOutSeconds = 0.35f;
 
 } // namespace
 
-void EditorToast::show(std::string message, float durationSeconds) {
-    if (message.empty() || durationSeconds <= 0.0f) {
-        clear();
-        return;
-    }
-    mMessage  = std::move(message);
-    mElapsed  = 0.0f;
-    mDuration = durationSeconds;
-    mVisible  = true;
-}
+void drawFeedbackToast(state::feedback::ToastState const& toast, ImVec2 viewportPos, ImVec2 viewportSize) {
+    if (!toast.visible || toast.message.empty() || toast.durationSec <= 0.0f) return;
+    if (toast.elapsedSec >= toast.durationSec) return;
 
-void EditorToast::clear() {
-    mMessage.clear();
-    mElapsed  = 0.0f;
-    mDuration = 0.0f;
-    mVisible  = false;
-}
-
-void EditorToast::draw(ImVec2 viewportPos, ImVec2 viewportSize, float dt) {
-    if (!mVisible || mMessage.empty() || mDuration <= 0.0f) return;
-
-    float const stepDt  = dt < 0.0f ? std::max(0.0f, ImGui::GetIO().DeltaTime) : std::max(0.0f, dt);
-    mElapsed           += stepDt;
-    if (mElapsed >= mDuration) {
-        clear();
-        return;
-    }
-
-    float const fadeInAlpha  = mElapsed < kFadeInSeconds ? (mElapsed / kFadeInSeconds) : 1.0f;
-    float const remaining    = mDuration - mElapsed;
+    float const fadeInAlpha  = toast.elapsedSec < kFadeInSeconds ? (toast.elapsedSec / kFadeInSeconds) : 1.0f;
+    float const remaining    = toast.durationSec - toast.elapsedSec;
     float const fadeOutAlpha = remaining < kFadeOutSeconds ? (remaining / kFadeOutSeconds) : 1.0f;
     float const alpha        = std::clamp(std::min(fadeInAlpha, fadeOutAlpha), 0.0f, 1.0f);
     if (alpha <= 0.001f) return;
@@ -71,7 +52,7 @@ void EditorToast::draw(ImVec2 viewportPos, ImVec2 viewportSize, float dt) {
     float const  bottomMargin = 28.0f * scale;
     float const  maxTextWidth = std::max(60.0f * scale, viewportSize.x - 32.0f * scale - padX * 2.0f);
     ImVec2 const textSize =
-        ImGui::CalcTextSize(mMessage.c_str(), mMessage.c_str() + mMessage.size(), false, maxTextWidth);
+        ImGui::CalcTextSize(toast.message.c_str(), toast.message.c_str() + toast.message.size(), false, maxTextWidth);
     ImVec2 const pillSize{textSize.x + padX * 2.0f, textSize.y + padY * 2.0f};
     ImVec2 const pillMin{
         std::round(viewportPos.x + (viewportSize.x - pillSize.x) * 0.5f),
@@ -94,10 +75,31 @@ void EditorToast::draw(ImVec2 viewportPos, ImVec2 viewportSize, float dt) {
         fontSize,
         {pillMin.x + padX, pillMin.y + padY},
         scaleAlpha(theme::kText, alpha),
-        mMessage.c_str(),
-        mMessage.c_str() + mMessage.size(),
+        toast.message.c_str(),
+        toast.message.c_str() + toast.message.size(),
         maxTextWidth
     );
+}
+
+void drawFeedbackErrorDialog(state::feedback::ErrorDialogState const& error, std::function<void()> const& onDismiss) {
+    if (!error.open) return;
+
+    constexpr char const* id = "##editor-error";
+    ImGui::OpenPopup(id);
+    std::string const title = error.title.empty() ? "playback.refactorEditor.error.exportFailed"_tr() : error.title;
+    if (beginMessageDialog(id, ICON_WARNING, theme::kError, title)) {
+        if (!error.message.empty()) dialogText(error.message);
+        dialogText("playback.refactorEditor.error.detailsInConsole"_tr(), true);
+        std::string const ok = "playback.refactorEditor.common.ok"_tr();
+        if (dialogButtons({
+                {ok, DialogButtonKind::Primary}
+        })
+            == 0) {
+            ImGui::CloseCurrentPopup();
+            if (onDismiss) onDismiss();
+        }
+        endMessageDialog();
+    }
 }
 
 } // namespace playback::editor::ui

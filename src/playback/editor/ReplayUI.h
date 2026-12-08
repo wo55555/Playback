@@ -10,6 +10,9 @@ class EditorController;
 namespace browser {
 class ReplayBrowserViewModel;
 } // namespace browser
+namespace editor {
+class EditorViewModel;
+} // namespace editor
 namespace recording {
 class RecordingViewModel;
 enum class RecordDialogKind : std::uint8_t;
@@ -22,7 +25,8 @@ void bindEditorApp(
     state::EditorContext*                   context,
     state::EditorController*                controller,
     state::browser::ReplayBrowserViewModel* browserVm   = nullptr,
-    state::recording::RecordingViewModel*   recordingVm = nullptr
+    state::recording::RecordingViewModel*   recordingVm = nullptr,
+    state::editor::EditorViewModel*         editorVm    = nullptr
 );
 
 [[nodiscard]] bool hookReplayUIRendererInit(bool enable);

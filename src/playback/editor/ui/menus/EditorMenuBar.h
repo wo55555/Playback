@@ -1,16 +1,16 @@
 ﻿#pragma once
 
-#include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/EditorFrameContext.h"
 
 namespace playback::editor::ui {
 
 class EditorMenuBar {
 public:
-    void draw(PanelContext const& ctx);
+    void draw(EditorFrameContext const& ctx);
 
 private:
-    void drawMenus(PanelContext const& ctx);
-    void drawSaveIndicator(PanelContext const& ctx);
+    void drawMenus(EditorFrameContext const& ctx);
+    void drawSaveIndicator(EditorFrameContext const& ctx);
     void drawShortcutDialog();
 
     bool mShortcutDialogOpen{false};

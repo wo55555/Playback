@@ -14,6 +14,7 @@
 class Level;
 
 namespace playback::ports {
+class IPreferencesStore;
 class IRecordingSession;
 class IReplaySession;
 } // namespace playback::ports
@@ -24,6 +25,9 @@ class EditorController;
 namespace browser {
 class ReplayBrowserViewModel;
 } // namespace browser
+namespace editor {
+class EditorViewModel;
+} // namespace editor
 namespace recording {
 class RecordingViewModel;
 } // namespace recording
@@ -73,6 +77,8 @@ private:
     std::unique_ptr<state::EditorController>                mEditorController;
     std::unique_ptr<ports::IRecordingSession>               mRecordingSession;
     std::unique_ptr<state::recording::RecordingViewModel>   mRecordingViewModel;
+    std::unique_ptr<ports::IPreferencesStore>               mPreferencesStore;
+    std::unique_ptr<state::editor::EditorViewModel>         mEditorViewModel;
     std::unique_ptr<state::browser::ReplayBrowserViewModel> mBrowserViewModel;
     std::set<ll::event::ListenerPtr>         mEventListeners;
     std::atomic<PlaybackMode>                mMode{PlaybackMode::Unknown};

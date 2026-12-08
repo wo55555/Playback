@@ -88,7 +88,7 @@ bool speedTrackEquals(state::editing::model::SpeedTrack const& a, state::editing
 } // namespace
 
 std::string
-TimelinePanel::markerAt(PanelContext const& ctx, Layout const& layout, TimelineScale const& scale, ImVec2 mouse) const {
+TimelinePanel::markerAt(EditorFrameContext const& ctx, Layout const& layout, TimelineScale const& scale, ImVec2 mouse) const {
     auto const project = ctx.state.project;
     if (!project || mouse.y < layout.rulerTop || mouse.y > layout.bodyTop || mouse.x < layout.canvasLeft
         || mouse.x > layout.fullMax.x) {
@@ -107,7 +107,7 @@ TimelinePanel::markerAt(PanelContext const& ctx, Layout const& layout, TimelineS
     return best;
 }
 
-void TimelinePanel::drawMarkers(PanelContext const& ctx, Layout const& layout, TimelineScale const& scale) {
+void TimelinePanel::drawMarkers(EditorFrameContext const& ctx, Layout const& layout, TimelineScale const& scale) {
     auto const project = ctx.state.project;
     if (!project || project->markers.empty()) return;
     auto*       drawList = ImGui::GetWindowDrawList();
@@ -152,7 +152,7 @@ constexpr int   kToolbarDisabledAlpha = 0x66;
 
 float toolbarPadX() { return std::round(8.0f * metrics::scale()); }
 
-float toolbarEdgePad(PanelContext const& ctx) {
+float toolbarEdgePad(EditorFrameContext const& ctx) {
     return ctx.uiMetrics.isCompact() ? metrics::gutter() : std::round(12.0f * metrics::scale());
 }
 
@@ -280,7 +280,7 @@ bool toolbarChip(char const* id, char const* label, float width, char const* too
 
 } // namespace
 
-float TimelinePanel::drawTimecodeReadout(PanelContext const& ctx, float height, int displayTick, bool showTotal) {
+float TimelinePanel::drawTimecodeReadout(EditorFrameContext const& ctx, float height, int displayTick, bool showTotal) {
     float const       x        = toolbarEdgePad(ctx);
     std::string const curStr   = formatTick(displayTick);
     std::string const totalStr = showTotal ? "  /  " + formatTick(ctx.state.totalTicks) : std::string{};
@@ -294,7 +294,7 @@ float TimelinePanel::drawTimecodeReadout(PanelContext const& ctx, float height, 
     return x + curW + totalW;
 }
 
-void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, float startX) {
+void TimelinePanel::drawTransportGroup(EditorFrameContext const& ctx, float height, float startX) {
     auto const& state = ctx.state;
     float const unit  = metrics::control();
     float const rowY  = std::max(0.0f, std::round((height - unit) * 0.5f));
@@ -386,7 +386,7 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
         widgets::endAnchoredPopup();
     }
 
-    bool const        maximized   = ctx.commands.isViewportMaximized();
+    bool const        maximized   = ctx.ui.viewportMaximized;
     std::string const fullTooltip = maximized
                                       ? "playback.refactorEditor.viewport.exitFullscreen"_tr()
                                       : "playback.refactorEditor.viewport.fullscreen"_tr(
@@ -400,16 +400,16 @@ void TimelinePanel::drawTransportGroup(PanelContext const& ctx, float height, fl
             true,
             maximized
         )) {
-        ctx.commands.toggleViewportMaximized();
+        ctx.dispatch(state::editor::actions::ToggleViewportMaximized{});
     }
 }
 
-void TimelinePanel::drawExportRangeGroup(PanelContext const& ctx, float rowY, float startX) {
+void TimelinePanel::drawExportRangeGroup(EditorFrameContext const& ctx, float rowY, float startX) {
     auto const& state     = ctx.state;
     float const gap       = kToolbarButtonGap;
     int const   total     = std::max(0, state.totalTicks);
-    int const   exportIn  = ctx.commands.exportStartTick();
-    int const   exportOut = ctx.commands.exportEndTick();
+    int const   exportIn  = ctx.ui.exportUi.startTick.value_or(-1);
+    int const   exportOut = ctx.ui.exportUi.endTick.value_or(-1);
     bool const  hasIn     = total > 0 && exportIn > 0 && (exportOut < 0 || exportIn < exportOut);
     bool const  hasOut    = total > 0 && exportOut >= 0 && exportOut < total && (exportIn < 0 || exportOut > exportIn);
     bool const  ranged    = hasIn || hasOut;
@@ -437,7 +437,7 @@ void TimelinePanel::drawExportRangeGroup(PanelContext const& ctx, float rowY, fl
         if (ImGui::GetIO().KeyShift) {
             seekTo(ctx, state::editing::TimelineNavigation::resolveExportPointTick(total, exportIn, exportOut, false));
         } else {
-            ctx.commands.markExportPoint(true);
+            ctx.dispatch(state::editor::actions::MarkExportPoint{true, displayTick(ctx)});
         }
     }
     if (total > 0 && ImGui::IsItemClicked(ImGuiMouseButton_Right)) widgets::openAnchoredPopup("##transport-io-menu");
@@ -446,7 +446,7 @@ void TimelinePanel::drawExportRangeGroup(PanelContext const& ctx, float rowY, fl
         if (ImGui::GetIO().KeyShift) {
             seekTo(ctx, state::editing::TimelineNavigation::resolveExportPointTick(total, exportIn, exportOut, true));
         } else {
-            ctx.commands.markExportPoint(false);
+            ctx.dispatch(state::editor::actions::MarkExportPoint{false, displayTick(ctx)});
         }
     }
     if (total > 0 && ImGui::IsItemClicked(ImGuiMouseButton_Right)) widgets::openAnchoredPopup("##transport-io-menu");
@@ -458,7 +458,7 @@ void TimelinePanel::drawExportRangeGroup(PanelContext const& ctx, float rowY, fl
                 false,
                 total > 0
             )) {
-            ctx.commands.markExportPoint(true);
+            ctx.dispatch(state::editor::actions::MarkExportPoint{true, displayTick(ctx)});
         }
         if (ImGui::MenuItem(
                 "playback.refactorEditor.timeline.setOutPoint"_tr().c_str(),
@@ -466,7 +466,7 @@ void TimelinePanel::drawExportRangeGroup(PanelContext const& ctx, float rowY, fl
                 false,
                 total > 0
             )) {
-            ctx.commands.markExportPoint(false);
+            ctx.dispatch(state::editor::actions::MarkExportPoint{false, displayTick(ctx)});
         }
         ImGui::Separator();
         if (ImGui::MenuItem(
@@ -492,13 +492,13 @@ void TimelinePanel::drawExportRangeGroup(PanelContext const& ctx, float rowY, fl
                 false,
                 ranged
             )) {
-            ctx.commands.clearExportRange();
+            ctx.dispatch(state::editor::actions::ClearExportRange{});
         }
         widgets::endAnchoredPopup();
     }
 }
 
-timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(PanelContext const& ctx) const {
+timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(EditorFrameContext const& ctx) const {
     float const unit = metrics::control();
     float const gap  = kToolbarButtonGap;
     if (ctx.uiMetrics.isCompact()) {
@@ -530,7 +530,7 @@ timeline_toolbar::GroupWidths TimelinePanel::toolbarWidths(PanelContext const& c
     return w;
 }
 
-float TimelinePanel::toolbarHeight(PanelContext const& ctx, float width) const {
+float TimelinePanel::toolbarHeight(EditorFrameContext const& ctx, float width) const {
     if (ctx.uiMetrics.isCompact()) {
         if (ctx.uiMetrics.isTouch()) {
             float const uiScale     = metrics::scale();
@@ -546,7 +546,7 @@ float TimelinePanel::toolbarHeight(PanelContext const& ctx, float width) const {
     return rowH * static_cast<float>(timeline_toolbar::fit(width, toolbarWidths(ctx)).rows);
 }
 
-void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, int displayTick) {
+void TimelinePanel::drawTitleRow(EditorFrameContext const& ctx, Layout const& layout, int displayTick) {
     float const height = layout.titleBottom - layout.fullMin.y;
     if (height <= 0.5f) return;
     float const width    = layout.fullMax.x - layout.fullMin.x;
@@ -575,9 +575,9 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
         // to single-row editing actions so tracks keep maximum vertical space on small screens.
         bool const        hasProject      = ctx.state.project != nullptr;
         std::string const exportingReason = "playback.refactorEditor.timeline.whyExporting"_tr();
-        std::string const addKeyBlocked   = ctx.commands.addCameraKeyframeBlockedReason();
+        std::string const addKeyBlocked   = ctx.ui.timelineCapabilities.addCameraKeyframeBlockedReason;
         bool const        canAddKey       = hasProject && !exportActive && addKeyBlocked.empty();
-        bool const        canSplit        = hasProject && !exportActive && ctx.commands.canSplitClipAtPlayhead();
+        bool const        canSplit        = hasProject && !exportActive && ctx.ui.timelineCapabilities.canSplitClipAtPlayhead;
         bool const        canAddMarker    = hasProject && !exportActive;
         bool const        canDelete       = hasProject && !exportActive && ctx.selection.hasSelection();
         float const compactGap = std::max(gap, std::round((ctx.uiMetrics.isTouch() ? 6.0f : 4.0f) * metrics::scale()));
@@ -594,22 +594,22 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
         float cursorX = divGap;
         ImGui::SetCursorPos({cursorX, rowY});
         if (toolbarButton("timeline-compact-add-key", {ICON_ADD_KEYFRAME}, addKeyTooltip.c_str(), canAddKey)) {
-            (void)ctx.commands.addCameraKeyframeAtPlayhead();
+            ctx.dispatch(state::editor::actions::AddCameraKeyframeAtPlayhead{});
         }
         cursorX += unit + compactGap;
         ImGui::SetCursorPos({cursorX, rowY});
         if (toolbarButton("timeline-compact-split", {ICON_SPLIT}, splitTooltip.c_str(), canSplit)) {
-            (void)ctx.commands.splitClipAtPlayhead();
+            ctx.dispatch(state::editor::actions::SplitClipAtPlayhead{});
         }
         cursorX += unit + compactGap;
         ImGui::SetCursorPos({cursorX, rowY});
         if (toolbarButton("timeline-compact-marker", {ICON_ADD_MARKER}, markerTooltip.c_str(), canAddMarker)) {
-            (void)ctx.commands.addMarkerAtPlayhead();
+            ctx.dispatch(state::editor::actions::AddMarkerAtPlayhead{});
         }
         cursorX += unit + compactGap;
         ImGui::SetCursorPos({cursorX, rowY});
         if (toolbarButton("timeline-compact-delete", {ICON_DELETE}, "", canDelete)) {
-            (void)ctx.commands.deleteSelection();
+            ctx.dispatch(state::editor::actions::DeleteSelection{});
         }
         cursorX += unit;
 
@@ -628,7 +628,8 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
                 true,
                 mSnapEnabled
             )) {
-            ctx.commands.setSnapEnabled(!mSnapEnabled);
+            mSnapEnabled = !mSnapEnabled;
+            ctx.dispatch(state::editor::actions::SetSnapEnabled{mSnapEnabled});
         }
         cursorX += unit + compactGap;
         ImGui::SetCursorPos({cursorX, rowY});
@@ -680,11 +681,11 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
     separator(rightX + w.inOut + sepHalf, rightRowY);
     ImGui::SetCursorPos({historyX, rightRowY + rowY});
     if (toolbarButton("timeline-undo", {ICON_UNDO}, undoTooltip.c_str(), canUndo)) {
-        ctx.commands.undo();
+        ctx.dispatch(state::editor::actions::Undo{});
     }
     ImGui::SameLine(0.0f, gap);
     if (toolbarButton("timeline-redo", {ICON_REDO}, redoTooltip.c_str(), canRedo)) {
-        ctx.commands.redo();
+        ctx.dispatch(state::editor::actions::Redo{});
     }
 
     float const snapX = historyX + w.history + w.separator;
@@ -697,13 +698,14 @@ void TimelinePanel::drawTitleRow(PanelContext const& ctx, Layout const& layout, 
             true,
             mSnapEnabled
         )) {
-        ctx.commands.setSnapEnabled(!mSnapEnabled);
+        mSnapEnabled = !mSnapEnabled;
+        ctx.dispatch(state::editor::actions::SetSnapEnabled{mSnapEnabled});
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
 }
 
-void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout, bool allowInput) {
+void TimelinePanel::drawSceneTabs(EditorFrameContext const& ctx, Layout const& layout, bool allowInput) {
     auto const project = ctx.state.project;
     if (!project) return;
 
@@ -931,7 +933,7 @@ void TimelinePanel::drawSceneTabs(PanelContext const& ctx, Layout const& layout,
     }
 }
 
-void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout, bool allowInput) {
+void TimelinePanel::drawToolStrip(EditorFrameContext const& ctx, Layout const& layout, bool allowInput) {
     bool const  touch    = ctx.uiMetrics.isTouch();
     auto*       drawList = ImGui::GetWindowDrawList();
     float const scale    = metrics::scale();
@@ -1003,53 +1005,57 @@ void TimelinePanel::drawToolStrip(PanelContext const& ctx, Layout const& layout,
     if (toolStripButton(
             "timeline-tool-select",
             {padX, padTop},
-            mTool == TimelineTool::Select,
+            mTool == state::editor::TimelineTool::Select,
             selectTip.c_str(),
             [&](ImVec2 const& centre, ImU32 col) {
                 widgets::drawVectorIcon(stripDrawList, centre, btnSize * 0.92f, col, widgets::VectorIcon::SelectCursor);
             }
         )) {
-        mTool = TimelineTool::Select;
+        mTool = state::editor::TimelineTool::Select;
+        ctx.dispatch(state::editor::actions::SetTimelineTool{mTool});
     }
     if (toolStripButton(
             "timeline-tool-box-select",
             {padX, padTop + stepY},
-            mTool == TimelineTool::BoxSelect,
+            mTool == state::editor::TimelineTool::BoxSelect,
             boxSelectTip.c_str(),
             [&](ImVec2 const& centre, ImU32 col) {
                 widgets::drawVectorIcon(stripDrawList, centre, btnSize * 0.92f, col, widgets::VectorIcon::BoxSelect);
             }
         )) {
-        mTool = TimelineTool::BoxSelect;
+        mTool = state::editor::TimelineTool::BoxSelect;
+        ctx.dispatch(state::editor::actions::SetTimelineTool{mTool});
     }
     if (toolStripButton(
             "timeline-tool-razor",
             {padX, padTop + stepY * 2.0f},
-            mTool == TimelineTool::Razor,
+            mTool == state::editor::TimelineTool::Razor,
             razorTip.c_str(),
             [&](ImVec2 const& centre, ImU32 col) {
                 float const iconSz = std::min(std::round(metrics::font() * 1.05f), std::round(btnSize * 0.80f));
                 drawCompactIconAtCentre(stripDrawList, ICON_SPLIT, centre, iconSz, col);
             }
         )) {
-        mTool = TimelineTool::Razor;
+        mTool = state::editor::TimelineTool::Razor;
+        ctx.dispatch(state::editor::actions::SetTimelineTool{mTool});
     }
     if (toolStripButton(
             "timeline-tool-pen",
             {padX, padTop + stepY * 3.0f},
-            mTool == TimelineTool::Pen,
+            mTool == state::editor::TimelineTool::Pen,
             penTip.c_str(),
             [&](ImVec2 const& centre, ImU32 col) {
                 widgets::drawVectorIcon(stripDrawList, centre, btnSize * 0.92f, col, widgets::VectorIcon::PenTool);
             }
         )) {
-        mTool = TimelineTool::Pen;
+        mTool = state::editor::TimelineTool::Pen;
+        ctx.dispatch(state::editor::actions::SetTimelineTool{mTool});
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
 }
 
-void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layout, bool allowInput) {
+void TimelinePanel::drawTrackHeaders(EditorFrameContext const& ctx, Layout const& layout, bool allowInput) {
     auto const  project  = ctx.state.project;
     auto*       drawList = ImGui::GetWindowDrawList();
     float const scale    = metrics::scale();
@@ -1388,7 +1394,7 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
                 action.speedValue = sampled;
                 ctx.submitAction(std::move(action));
                 queueSpeedKeyframeSelection(playheadTick);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             } else if (isFreezeRow) {
                 addFreezeKeyframeAt(ctx, playheadTick);
             } else if (isTimelapseRow) {
@@ -1518,10 +1524,10 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         if (isSpeedRow) {
             if (clicked && mouse.x < controlsLeft) {
                 ctx.selection.selectSpeedTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             } else if (rowRightClicked && mouse.x < controlsLeft && mTrackDragCameraId.empty()) {
                 ctx.selection.selectSpeedTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 mSpeedLaneMenuTick = -1;
                 speedMenuMin       = ImGui::GetItemRectMin();
                 speedMenuMax       = ImGui::GetItemRectMax();
@@ -1530,10 +1536,10 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         } else if (isFreezeRow) {
             if (clicked && mouse.x < controlsLeft) {
                 ctx.selection.selectFreezeTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             } else if (rowRightClicked && mouse.x < controlsLeft && mTrackDragCameraId.empty()) {
                 ctx.selection.selectFreezeTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 mFreezeLaneMenuTick = -1;
                 freezeMenuMin       = ImGui::GetItemRectMin();
                 freezeMenuMax       = ImGui::GetItemRectMax();
@@ -1542,10 +1548,10 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         } else if (isTimelapseRow) {
             if (clicked && mouse.x < controlsLeft) {
                 ctx.selection.selectTimelapseTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             } else if (rowRightClicked && mouse.x < controlsLeft && mTrackDragCameraId.empty()) {
                 ctx.selection.selectTimelapseTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 mTimelapseLaneMenuTick = -1;
                 timelapseMenuMin       = ImGui::GetItemRectMin();
                 timelapseMenuMax       = ImGui::GetItemRectMax();
@@ -1554,10 +1560,10 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         } else if (isTimeOfDayRow) {
             if (clicked && mouse.x < controlsLeft) {
                 ctx.selection.selectTimeOfDayTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             } else if (rowRightClicked && mouse.x < controlsLeft && mTrackDragCameraId.empty()) {
                 ctx.selection.selectTimeOfDayTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 mTimeOfDayLaneMenuTick = -1;
                 timeOfDayMenuMin       = ImGui::GetItemRectMin();
                 timeOfDayMenuMax       = ImGui::GetItemRectMax();
@@ -1566,10 +1572,10 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         } else if (isWeatherRow) {
             if (clicked && mouse.x < controlsLeft) {
                 ctx.selection.selectWeatherTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             } else if (rowRightClicked && mouse.x < controlsLeft && mTrackDragCameraId.empty()) {
                 ctx.selection.selectWeatherTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 mWeatherLaneMenuTick = -1;
                 weatherMenuMin       = ImGui::GetItemRectMin();
                 weatherMenuMax       = ImGui::GetItemRectMax();
@@ -1578,10 +1584,10 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
         } else if (isAudioRow) {
             if (clicked && mouse.x < controlsLeft) {
                 ctx.selection.selectAudioTrack(row.id);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             } else if (rowRightClicked && mouse.x < controlsLeft && mTrackDragCameraId.empty()) {
                 ctx.selection.selectAudioTrack(row.id);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 mAudioTrackMenuId  = row.id;
                 mAudioLaneMenuTick = -1;
                 audioMenuMin       = ImGui::GetItemRectMin();
@@ -1601,15 +1607,15 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
             }
             if (clicked && mouse.x < controlsLeft) {
                 ctx.selection.select(state::editing::model::SelectedCamera{row.cameraId});
-                ctx.commands.showSelectionInspector();
-                if (ctx.commands.isAutoPreviewEnabled()) {
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+                if (ctx.ui.autoPreviewEnabled) {
                     EditorAction action{EditorActionType::SetPreviewCamera};
                     action.id = row.cameraId;
                     ctx.submitAction(std::move(action));
                 }
             } else if (rowRightClicked && mouse.x < controlsLeft && mTrackDragCameraId.empty()) {
                 ctx.selection.select(state::editing::model::SelectedCamera{row.cameraId});
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 mTrackMenuCameraId = row.cameraId;
                 trackMenuMin       = ImGui::GetItemRectMin();
                 trackMenuMax       = ImGui::GetItemRectMax();
@@ -1710,7 +1716,7 @@ void TimelinePanel::drawTrackHeaders(PanelContext const& ctx, Layout const& layo
 }
 
 void TimelinePanel::drawRuler(
-    PanelContext const&  ctx,
+    EditorFrameContext const&  ctx,
     Layout const&        layout,
     TimelineScale const& scale,
     int                  displayTick
@@ -1768,7 +1774,7 @@ void TimelinePanel::drawRuler(
     }
 }
 
-void TimelinePanel::drawTrackGrid(PanelContext const& ctx, Layout const& layout, TimelineScale const& scale) {
+void TimelinePanel::drawTrackGrid(EditorFrameContext const& ctx, Layout const& layout, TimelineScale const& scale) {
     auto const& state         = ctx.state;
     auto*       drawList      = ImGui::GetWindowDrawList();
     float const labelFontSize = std::max(10.5f, std::round(metrics::font() * 0.76f));
@@ -1781,7 +1787,7 @@ void TimelinePanel::drawTrackGrid(PanelContext const& ctx, Layout const& layout,
 }
 
 void TimelinePanel::drawExportRange(
-    PanelContext const&  ctx,
+    EditorFrameContext const&  ctx,
     Layout const&        layout,
     TimelineScale const& scale,
     bool                 allowInput
@@ -1789,8 +1795,8 @@ void TimelinePanel::drawExportRange(
     int const total = ctx.state.totalTicks;
     if (total <= 0) return;
     // Unset means "whole replay", so nothing is drawn until the user marks a point.
-    int const storedIn  = ctx.commands.exportStartTick();
-    int const storedOut = ctx.commands.exportEndTick();
+    int const storedIn  = ctx.ui.exportUi.startTick.value_or(-1);
+    int const storedOut = ctx.ui.exportUi.endTick.value_or(-1);
     int const inTick    = mExportMarkerDrag != 0 ? mExportDragInTick : storedIn;
     int const outTick   = mExportMarkerDrag != 0 ? mExportDragOutTick : storedOut;
     if (inTick < 0 || outTick < 0) return;
@@ -1847,9 +1853,9 @@ void TimelinePanel::drawExportRange(
             seekTo(ctx, mode == 1 ? finalIn : finalOut);
         } else if (moved) {
             if (finalIn <= 0 && finalOut >= total) {
-                ctx.commands.clearExportRange();
+                ctx.dispatch(state::editor::actions::ClearExportRange{});
             } else if (finalIn < finalOut && (finalIn != storedIn || finalOut != storedOut)) {
-                ctx.commands.setExportRange(finalIn, finalOut);
+                ctx.dispatch(state::editor::actions::SetExportRange{finalIn, finalOut});
             }
         }
         return;
@@ -1867,7 +1873,7 @@ void TimelinePanel::drawExportRange(
     else mExportDragOutTick = std::max(dragged, std::min(total, mExportDragInTick + 1));
 }
 
-void TimelinePanel::drawRangeBar(PanelContext const& ctx, Layout const& layout, bool allowInput) {
+void TimelinePanel::drawRangeBar(EditorFrameContext const& ctx, Layout const& layout, bool allowInput) {
     auto const& state     = ctx.state;
     auto*       drawList  = ImGui::GetWindowDrawList();
     float const barTop    = layout.bodyBottom;

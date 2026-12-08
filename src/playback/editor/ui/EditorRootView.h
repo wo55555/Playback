@@ -1,0 +1,88 @@
+#pragma once
+
+#include "playback/core/ui/AdaptiveLayoutSolver.h"
+#include "playback/editor/ui/EditorFrameContext.h"
+#include "playback/editor/ui/components/Splitter.h"
+#include "playback/editor/ui/menus/EditorMenuBar.h"
+#include "playback/editor/ui/panels/DetailsPanel.h"
+#include "playback/editor/ui/panels/StatusPanel.h"
+#include "playback/editor/ui/panels/TimelinePanel.h"
+#include "playback/editor/ui/panels/ViewportPanel.h"
+#include "playback/editor/ui/shells/CompactTouchShell.h"
+#include "playback/editor/ui/shells/DesktopWorkspaceShell.h"
+#include "playback/exporting/ExportPauseClock.h"
+#include "playback/state/editor/EditorUiState.h"
+#include "playback/state/editor/EditorViewModel.h"
+
+#include "imgui.h"
+
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace playback::editor::ui {
+
+class EditorRootView {
+public:
+    EditorRootView() = default;
+    EditorRootView(EditorRootView const&) = delete;
+    EditorRootView& operator=(EditorRootView const&) = delete;
+    EditorRootView(EditorRootView&&) = delete;
+    EditorRootView& operator=(EditorRootView&&) = delete;
+
+    void initializeInput();
+    void resetVisualState();
+
+    void                      setGameTexture(ImTextureID texture);
+    [[nodiscard]] ImTextureID gameTexture() const noexcept { return mViewportPanel.gameTexture(); }
+    [[nodiscard]] bool        hasGameTexture() const noexcept { return mViewportPanel.hasGameTexture(); }
+
+    [[nodiscard]] Rect viewportVideoRect(state::editor::EditorUiState const& ui) const;
+    [[nodiscard]] Rect viewportOverlayRect() const;
+
+    void draw(state::editor::EditorViewModel& vm);
+
+    [[nodiscard]] static state::editor::EditorViewModel::RuntimeCallbacks makeDefaultRuntimeCallbacks();
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    void resetExportClock();
+    void consumePendingRequests(state::editor::EditorUiState const& ui, bool exportActive);
+    void drawExportModal(EditorFrameContext const& ctx);
+    void updateExitHold(EditorFrameContext const& ctx, bool escapeConsumedByUi);
+    void updateFollowExitTap(EditorFrameContext const& ctx);
+    void handleKeyboardShortcuts(EditorFrameContext const& ctx);
+
+    EditorMenuBar         mMenuBar;
+    Splitter              mSplitter;
+    ViewportPanel         mViewportPanel;
+    DetailsPanel          mDetailsPanel;
+    TimelinePanel         mTimelinePanel;
+    StatusPanel           mStatusPanel;
+    DesktopWorkspaceShell mDesktopShell;
+    CompactTouchShell     mCompactTouchShell;
+
+    core::ui::EditorLayoutSolution       mEditorLayoutSolution{};
+    std::optional<core::ui::LayoutClass> mLastEditorLayoutClass;
+    Rect                                 mShellOverlayRect{};
+
+    exporting::ExportPauseClock mExportClock{Clock::now()};
+    Clock::duration             mFirstFrameActive{};
+    std::uint64_t               mFirstFrameCount{0};
+    bool                        mHasFirstFrame{false};
+    std::uint32_t               mLastBatchIndex{0};
+    bool                        mExportModeWasActive{false};
+
+    bool          mFollowExitTapArmed{false};
+    bool          mExitHoldBlocked{false};
+    float         mExitHoldSeconds{0.0f};
+    double        mLastTouchBackTimeSec{-10.0};
+    bool          mEscapeConsumedByPopup{false};
+    std::uint64_t mLastFocusSeq{0};
+    std::uint64_t mLastExportPresetSeq{0};
+    std::string   mLastActiveReplayPath;
+};
+
+} // namespace playback::editor::ui

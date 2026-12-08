@@ -278,10 +278,10 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
             }
         }
 
-        bool const altBoxSelect = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+        bool const altBoxSelect = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyAlt;
         if (hoveredAudioClip) {
             if (mDraggingAudioClipId.empty()) {
-                if (!trackLocked && mTool != TimelineTool::BoxSelect) ImGui::SetMouseCursor(theme::kCursorGrab);
+                if (!trackLocked && mTool != state::editor::TimelineTool::BoxSelect) ImGui::SetMouseCursor(theme::kCursorGrab);
                 std::string baseName = hoveredAudioClip->filePath;
                 if (auto const sep = baseName.find_last_of("/\\"); sep != std::string::npos) {
                     baseName = baseName.substr(sep + 1);
@@ -325,7 +325,7 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
             if (!clickConsumed && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
                 clickConsumed = true;
                 ctx.selection.selectAudioClip(audioTrack->id, hoveredAudioClip->id);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 mAudioClipMenuTrackId = audioTrack->id;
                 mAudioClipMenuClipId  = hoveredAudioClip->id;
                 // At the cursor: an anchored menu is at least as wide as its anchor, and a clip can span the whole
@@ -335,11 +335,11 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
                     {ImGui::GetMousePos().x, blockTop},
                     {ImGui::GetMousePos().x, blockBot}
                 );
-            } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && !altBoxSelect
+            } else if (!clickConsumed && mTool != state::editor::TimelineTool::BoxSelect && !altBoxSelect
                        && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 clickConsumed = true;
                 ctx.selection.selectAudioClip(audioTrack->id, hoveredAudioClip->id);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 if (!trackLocked) {
                     mDraggingAudioTrackId     = audioTrack->id;
                     mDraggingAudioClipId      = hoveredAudioClip->id;
@@ -360,13 +360,13 @@ void TimelinePanel::drawAudioTrackRow(DrawPass& pass, TrackTreeRow const& row, R
                 mAudioLaneMenuTick  = tick;
                 float const anchorX = scale.xAt(static_cast<float>(tick));
                 ctx.selection.selectAudioTrack(audioTrack->id);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 widgets::openAnchoredPopup("##timeline-audio-menu", {anchorX, blockTop}, {anchorX, blockBot});
-            } else if (mTool != TimelineTool::BoxSelect && !altBoxSelect
+            } else if (mTool != state::editor::TimelineTool::BoxSelect && !altBoxSelect
                        && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 clickConsumed = true;
                 ctx.selection.selectAudioTrack(audioTrack->id);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 submitSeek(ctx, std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks));
             }
         }
@@ -456,9 +456,9 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             }
         }
     }
-    bool const overAnyKeyOnRow = hoveredKeyTick.has_value() && mTool != TimelineTool::Razor;
+    bool const overAnyKeyOnRow = hoveredKeyTick.has_value() && mTool != state::editor::TimelineTool::Razor;
     if (hoveredKeyTick.has_value()) {
-        if (mTool != TimelineTool::Razor && mTool != TimelineTool::BoxSelect) {
+        if (mTool != state::editor::TimelineTool::Razor && mTool != state::editor::TimelineTool::BoxSelect) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
         if (!clickConsumed && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
@@ -471,21 +471,21 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             mKeyframeMenuGroup = hoveredKeySelected && ctx.selection.keyframeCount() > 1;
             if (!mKeyframeMenuGroup) {
                 ctx.selection.select(state::editing::model::SelectedKeyframe{camera.id, keyTick});
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             }
             widgets::openAnchoredPopup(
                 "##timeline-keyframe-menu",
                 {hoveredKeyX - hoveredKeyRadius, keyCenterY - hoveredKeyRadius},
                 {hoveredKeyX + hoveredKeyRadius, keyCenterY + hoveredKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::Razor && mTool != TimelineTool::BoxSelect
+        } else if (!clickConsumed && mTool != state::editor::TimelineTool::Razor && mTool != state::editor::TimelineTool::BoxSelect
                    && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredKeyTick;
             if (ImGui::GetIO().KeyCtrl && !camera.locked) {
                 ctx.selection.toggleKeyframe({camera.id, keyTick});
                 if (ctx.selection.hasSelection()) {
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 }
             } else if (hoveredKeySelected && ctx.selection.keyframeCount() > 1) {
                 // Grabbing a member of the set moves the set; a click without movement narrows to this key.
@@ -498,8 +498,8 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 mDraggingKeyframeMoved       = false;
             } else {
                 ctx.selection.select(state::editing::model::SelectedKeyframe{camera.id, keyTick});
-                ctx.commands.showSelectionInspector();
-                if (ctx.commands.isAutoPreviewEnabled()) {
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+                if (ctx.ui.autoPreviewEnabled) {
                     EditorAction previewAction{EditorActionType::SetPreviewCamera};
                     previewAction.id = camera.id;
                     ctx.submitAction(std::move(previewAction));
@@ -517,10 +517,10 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
         }
     }
 
-    bool const penMode       = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt
+    bool const penMode       = mTool == state::editor::TimelineTool::Pen;
+    bool const ctrlSelectPen = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt
                             && std::abs(mouse.y - keyCenterY) <= keyHitRadius + 6.0f;
-    bool const altBoxSelect = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+    bool const altBoxSelect = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyAlt;
 
     std::optional<int> penPreviewTick;
     if (mouseInRow && !overAnyKeyOnRow && !camera.locked && (penMode || ctrlSelectPen)) {
@@ -608,15 +608,15 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             bool const  exportOff = !clip.exportEnabled;
             bool const  showEye   = (x1 - x0) >= 44.0f * uiScale || (overClip && (x1 - x0) >= eyeBox + 6.0f * uiScale);
             float const eyeX      = x1 - eyeBox - 4.0f * uiScale;
-            bool const  overEye   = showEye && overClip && mTool == TimelineTool::Select && !penPreviewTick.has_value()
+            bool const  overEye   = showEye && overClip && mTool == state::editor::TimelineTool::Select && !penPreviewTick.has_value()
                               && !altBoxSelect
                               && contains({eyeX - 2.0f, blockTop}, {x1, blockTop + eyeBox + 3.0f * uiScale}, mouse);
             float const edgeHitWidth = std::max(6.0f * uiScale, ctx.uiMetrics.clipEdgeHandlePx);
             float const handleReach  = std::min(edgeHitWidth, std::max(2.0f, (rawX1 - rawX0) * 0.25f));
-            bool const  overLeftEdge = mTool == TimelineTool::Select && overClip && !overEye
+            bool const  overLeftEdge = mTool == state::editor::TimelineTool::Select && overClip && !overEye
                                    && !penPreviewTick.has_value() && !altBoxSelect
                                    && std::abs(mouse.x - rawX0) <= handleReach;
-            bool const overRightEdge = mTool == TimelineTool::Select && overClip && !overEye
+            bool const overRightEdge = mTool == state::editor::TimelineTool::Select && overClip && !overEye
                                     && !penPreviewTick.has_value() && !altBoxSelect && !overLeftEdge
                                     && std::abs(mouse.x - rawX1) <= handleReach;
 
@@ -657,7 +657,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 ->AddRect({drawX0, blockTop}, {drawX1, blockBot}, clipRimCol, rounding, 0, clipSelected ? 1.5f : 1.0f);
 
             bool const touchSelected = ctx.uiMetrics.isTouch() && clipSelected;
-            bool const showTrimGrips = (overClip || clipSelected || draggingThis) && mTool == TimelineTool::Select
+            bool const showTrimGrips = (overClip || clipSelected || draggingThis) && mTool == state::editor::TimelineTool::Select
                                     && rawX1 - rawX0 >= 12.0f * uiScale && !camera.locked && !clip.locked;
             float const gripW =
                 touchSelected ? std::max(4.5f * uiScale, 4.0f * ctx.uiMetrics.dpiScale) : 2.75f * uiScale;
@@ -781,7 +781,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             if (cut.isSeam()) {
                 float const seamX       = scale.xAt(static_cast<float>(cut.startTick));
                 bool const  seamHovered = !selected && !camera.locked && mouseInRow && !overAnyKeyOnRow
-                                      && (mTool == TimelineTool::BoxSelect || altBoxSelect)
+                                      && (mTool == state::editor::TimelineTool::BoxSelect || altBoxSelect)
                                       && std::abs(mouse.x - seamX) <= 6.0f * uiScale;
                 if ((selected || seamHovered) && blockBot > blockTop) {
                     float leftW  = 0.0f;
@@ -1001,7 +1001,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     }
 
     // Priority 2: Razor tool cuts unlocked clips across the full row height.
-    if (mouseInRow && !overAnyKeyOnRow && mTool == TimelineTool::Razor && hoveredClipPtr && !camera.locked
+    if (mouseInRow && !overAnyKeyOnRow && mTool == state::editor::TimelineTool::Razor && hoveredClipPtr && !camera.locked
         && !hoveredClipPtr->locked && hoveredClipPtr->outTick - hoveredClipPtr->inTick >= 2) {
         int cutTick = scale.tickAt(mouse.x);
         if (shiftSnap) {
@@ -1016,7 +1016,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
         if (!clickConsumed && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed = true;
             ctx.selection.select(state::editing::model::SelectedClip{hoveredClipPtr->id});
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             EditorAction action{EditorActionType::SplitClip};
             action.id   = hoveredClipPtr->id;
             action.tick = cutTick;
@@ -1048,7 +1048,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 action.tick = *penPreviewTick;
                 ctx.submitAction(std::move(action));
                 queueCameraKeyframeSelection(camera.id, *penPreviewTick);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             }
         }
     } else if (mouseInRow && !overAnyKeyOnRow && penMode && !clickConsumed
@@ -1068,7 +1068,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     if (hoveredClipPtr && !clickConsumed && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
         clickConsumed = true;
         ctx.selection.select(state::editing::model::SelectedClip{hoveredClipPtr->id});
-        ctx.commands.showSelectionInspector();
+        ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
         mClipMenuClipId = hoveredClipPtr->id;
         mClipMenuTick   = std::clamp(scale.tickAt(mouse.x), hoveredClipPtr->inTick, hoveredClipPtr->outTick);
         mClipRenameId.clear();
@@ -1079,7 +1079,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     }
 
     // BoxSelect tool: left-drag anywhere on the camera row starts marquee selection.
-    if (mouseInRow && !clickConsumed && mTool == TimelineTool::BoxSelect
+    if (mouseInRow && !clickConsumed && mTool == state::editor::TimelineTool::BoxSelect
         && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         clickConsumed = true;
         startBoxPending(camera.id, false, -1);
@@ -1087,7 +1087,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     }
 
     // Priority 5 & 6: inline export eye, trim edges, and clip body in Select mode.
-    if (hoveredClipPtr && mTool == TimelineTool::Select && !overAnyKeyOnRow && !penPreviewTick.has_value()
+    if (hoveredClipPtr && mTool == state::editor::TimelineTool::Select && !overAnyKeyOnRow && !penPreviewTick.has_value()
         && !altBoxSelect) {
         if (hoveredClipEye && !camera.locked) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1118,7 +1118,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 mClipDragId.clear();
                 mClipDragMoved = false;
                 ctx.selection.select(state::editing::model::SelectedClip{hoveredClipPtr->id});
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 mClipMenuClipId = hoveredClipPtr->id;
                 mClipMenuTick   = std::clamp(scale.tickAt(mouse.x), hoveredClipPtr->inTick, hoveredClipPtr->outTick);
                 mClipRenameId.clear();
@@ -1129,8 +1129,8 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             } else if (!clickConsumed && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 clickConsumed = true;
                 ctx.selection.select(state::editing::model::SelectedClip{hoveredClipPtr->id});
-                ctx.commands.showSelectionInspector();
-                if (ctx.commands.isAutoPreviewEnabled()) {
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+                if (ctx.ui.autoPreviewEnabled) {
                     EditorAction previewAction{EditorActionType::SetPreviewCamera};
                     previewAction.id = camera.id;
                     ctx.submitAction(std::move(previewAction));
@@ -1175,11 +1175,11 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             widgets::openAnchoredPopup("##timeline-lane-menu", {anchorX, blockTop}, {anchorX, blockBot});
         } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed = true;
-            if (mTool == TimelineTool::Select) {
+            if (mTool == state::editor::TimelineTool::Select) {
                 startBoxPending(camera.id, false, -1);
             } else {
                 ctx.selection.select(state::editing::model::SelectedCamera{camera.id});
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 submitSeek(ctx, std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks));
             }
         }

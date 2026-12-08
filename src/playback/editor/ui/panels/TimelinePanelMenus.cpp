@@ -38,7 +38,7 @@ bool canResetCameraTrackClips(state::editing::model::CameraEntity const& camera,
 
 } // namespace
 
-void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
+void TimelinePanel::drawContextMenus(EditorFrameContext const& ctx) {
     auto const project            = ctx.state.project;
     using CameraInterpolationType = state::editing::model::CameraInterpolationType;
 
@@ -281,7 +281,7 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
             action.tick = tick;
             ctx.submitAction(std::move(action));
             queueCameraKeyframeSelection(camera.id, tick);
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
         }
         if (ImGui::MenuItem(
                 mKeyframeClipboard.size() > 1
@@ -598,7 +598,7 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                     false,
                     canExport
                 )) {
-                ctx.commands.openExportScene(scene->id);
+                ctx.dispatch(state::editor::actions::OpenExportScene{scene->id});
             }
             ImGui::Separator();
             if (ImGui::MenuItem(
@@ -744,7 +744,7 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                     false,
                     canExport
                 )) {
-                ctx.commands.openExportSingleClip(clip->id);
+                ctx.dispatch(state::editor::actions::OpenExportSingleClip{clip->id});
             }
             ImGui::Separator();
             if (ImGui::MenuItem(
@@ -779,22 +779,22 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
         ImGui::Separator();
         if (ImGui::MenuItem("playback.refactorEditor.timeline.setInPoint"_tr().c_str(), nullptr, false, total > 0)) {
             int const tick = std::clamp(mRulerMenuTick, 0, std::max(0, total - 1));
-            int       out  = ctx.commands.exportEndTick();
+            int       out  = ctx.ui.exportUi.endTick.value_or(-1);
             if (out <= tick) out = total;
             if (tick <= 0 && out >= total) {
-                ctx.commands.clearExportRange();
+                ctx.dispatch(state::editor::actions::ClearExportRange{});
             } else {
-                ctx.commands.setExportRange(tick, out);
+                ctx.dispatch(state::editor::actions::SetExportRange{tick, out});
             }
         }
         if (ImGui::MenuItem("playback.refactorEditor.timeline.setOutPoint"_tr().c_str(), nullptr, false, total > 0)) {
             int const tick = std::clamp(mRulerMenuTick, std::min(1, total), total);
-            int       in   = ctx.commands.exportStartTick();
+            int       in   = ctx.ui.exportUi.startTick.value_or(-1);
             if (in < 0 || in >= tick) in = 0;
             if (in <= 0 && tick >= total) {
-                ctx.commands.clearExportRange();
+                ctx.dispatch(state::editor::actions::ClearExportRange{});
             } else {
-                ctx.commands.setExportRange(in, tick);
+                ctx.dispatch(state::editor::actions::SetExportRange{in, tick});
             }
         }
         if (ImGui::MenuItem(
@@ -807,8 +807,8 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                 ctx,
                 state::editing::TimelineNavigation::resolveExportPointTick(
                     total,
-                    ctx.commands.exportStartTick(),
-                    ctx.commands.exportEndTick(),
+                    ctx.ui.exportUi.startTick.value_or(-1),
+                    ctx.ui.exportUi.endTick.value_or(-1),
                     false
                 )
             );
@@ -823,21 +823,21 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                 ctx,
                 state::editing::TimelineNavigation::resolveExportPointTick(
                     total,
-                    ctx.commands.exportStartTick(),
-                    ctx.commands.exportEndTick(),
+                    ctx.ui.exportUi.startTick.value_or(-1),
+                    ctx.ui.exportUi.endTick.value_or(-1),
                     true
                 )
             );
         }
-        bool const ranged = ctx.commands.exportStartTick() > 0
-                         || (ctx.commands.exportEndTick() >= 0 && ctx.commands.exportEndTick() < total);
+        bool const ranged = ctx.ui.exportUi.startTick.value_or(-1) > 0
+                         || (ctx.ui.exportUi.endTick.value_or(-1) >= 0 && ctx.ui.exportUi.endTick.value_or(-1) < total);
         if (ImGui::MenuItem(
                 "playback.refactorEditor.timeline.clearExportRange"_tr().c_str(),
                 input::KeyMap::displayString(input::EditorKeybind::ClearExportRange).c_str(),
                 false,
                 ranged
             )) {
-            ctx.commands.clearExportRange();
+            ctx.dispatch(state::editor::actions::ClearExportRange{});
         }
         widgets::endAnchoredPopup();
     }
@@ -1033,7 +1033,7 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                 action.speedValue = sampled;
                 ctx.submitAction(std::move(action));
                 queueSpeedKeyframeSelection(playheadTick);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             }
             if (mSpeedLaneMenuTick >= 0 && mSpeedLaneMenuTick != playheadTick) {
                 bool const hasKeyAtMenu = project->speedTrack.keysByTick.contains(mSpeedLaneMenuTick);
@@ -1051,7 +1051,7 @@ void TimelinePanel::drawContextMenus(PanelContext const& ctx) {
                     action.speedValue = sampled;
                     ctx.submitAction(std::move(action));
                     queueSpeedKeyframeSelection(mSpeedLaneMenuTick);
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 }
             }
             ImGui::Separator();

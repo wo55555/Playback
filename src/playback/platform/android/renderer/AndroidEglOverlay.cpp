@@ -7,7 +7,6 @@
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorTheme.h"
-#include "playback/editor/ui/ReplayEditor.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ui/foundation/Context.h"
@@ -1214,8 +1213,7 @@ void AndroidEglOverlay::ensureImGuiInitialized() {
         mBaseStyle            = ImGui::GetStyle();
         mHasBaseStyle         = true;
         mHasAppliedStyleScale = false;
-        editor::ui::ReplayEditor::getInstance().initialize();
-        mLastFrameTime = std::chrono::steady_clock::now();
+        mLastFrameTime        = std::chrono::steady_clock::now();
     } else {
         ImGui::SetCurrentContext(mImguiContext);
     }

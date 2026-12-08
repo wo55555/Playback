@@ -227,7 +227,7 @@ void drawPlayheadActionCard(
 
 } // namespace
 
-bool DetailsPanel::drawSpeedKeyframe(PanelContext const& ctx) {
+bool DetailsPanel::drawSpeedKeyframe(EditorFrameContext const& ctx) {
     auto const selectedTick = ctx.selection.selectedSpeedKeyframe();
     if (!selectedTick) {
         mSpeedKeyDragging      = false;
@@ -472,7 +472,7 @@ bool DetailsPanel::drawSpeedKeyframe(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawSpeedTrack(PanelContext const& ctx) {
+bool DetailsPanel::drawSpeedTrack(EditorFrameContext const& ctx) {
     if (!ctx.selection.isSpeedTrackSelected()) return false;
 
     auto const  project = ctx.state.project;
@@ -556,7 +556,7 @@ bool DetailsPanel::drawSpeedTrack(PanelContext const& ctx) {
             action.tick       = playheadTick;
             action.speedValue = state::editing::model::clampSpeedKeyframeValue(sampled);
             ctx.submitAction(std::move(action));
-            ctx.commands.focusSpeedKeyframe(playheadTick);
+            ctx.dispatch(state::editor::actions::FocusSpeedKeyframe{playheadTick});
         }
     );
 
@@ -584,7 +584,7 @@ bool DetailsPanel::drawSpeedTrack(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawFreezeKeyframe(PanelContext const& ctx) {
+bool DetailsPanel::drawFreezeKeyframe(EditorFrameContext const& ctx) {
     auto const selectedTick = ctx.selection.selectedFreezeKeyframe();
     if (!selectedTick) {
         mFreezeDelayDragging = false;
@@ -755,7 +755,7 @@ bool DetailsPanel::drawFreezeKeyframe(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawFreezeTrack(PanelContext const& ctx) {
+bool DetailsPanel::drawFreezeTrack(EditorFrameContext const& ctx) {
     if (!ctx.selection.isFreezeTrackSelected()) return false;
 
     auto const  project = ctx.state.project;
@@ -817,7 +817,7 @@ bool DetailsPanel::drawFreezeTrack(PanelContext const& ctx) {
             action.value = !prevFrozen;
             action.kind  = 0;
             ctx.submitAction(std::move(action));
-            ctx.commands.focusFreezeKeyframe(playheadTick);
+            ctx.dispatch(state::editor::actions::FocusFreezeKeyframe{playheadTick});
         }
     );
 
@@ -845,7 +845,7 @@ bool DetailsPanel::drawFreezeTrack(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawTimelapseKeyframe(PanelContext const& ctx) {
+bool DetailsPanel::drawTimelapseKeyframe(EditorFrameContext const& ctx) {
     auto const selectedTick = ctx.selection.selectedTimelapseKeyframe();
     if (!selectedTick) {
         mTimelapseTextTick.reset();
@@ -1066,7 +1066,7 @@ bool DetailsPanel::drawTimelapseKeyframe(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawTimelapseTrack(PanelContext const& ctx) {
+bool DetailsPanel::drawTimelapseTrack(EditorFrameContext const& ctx) {
     if (!ctx.selection.isTimelapseTrackSelected()) return false;
 
     auto const  project = ctx.state.project;
@@ -1141,7 +1141,7 @@ bool DetailsPanel::drawTimelapseTrack(PanelContext const& ctx) {
             action.tick          = playheadTick;
             action.secondaryTick = keyframe::suggestTimelapseOutputTicks(track, playheadTick);
             ctx.submitAction(std::move(action));
-            ctx.commands.focusTimelapseKeyframe(playheadTick);
+            ctx.dispatch(state::editor::actions::FocusTimelapseKeyframe{playheadTick});
         }
     );
 
@@ -1169,7 +1169,7 @@ bool DetailsPanel::drawTimelapseTrack(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawTimeOfDayKeyframes(PanelContext const& ctx) {
+bool DetailsPanel::drawTimeOfDayKeyframes(EditorFrameContext const& ctx) {
     auto const ticks = ctx.selection.selectedTimeOfDayKeyframes();
     if (ticks.size() <= 1) return false;
 
@@ -1281,7 +1281,7 @@ bool DetailsPanel::drawTimeOfDayKeyframes(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawTimeOfDayKeyframe(PanelContext const& ctx) {
+bool DetailsPanel::drawTimeOfDayKeyframe(EditorFrameContext const& ctx) {
     auto const selectedTick = ctx.selection.selectedTimeOfDayKeyframe();
     if (!selectedTick) {
         mTimeOfDayKeyDragging      = false;
@@ -1535,7 +1535,7 @@ bool DetailsPanel::drawTimeOfDayKeyframe(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawTimeOfDayTrack(PanelContext const& ctx) {
+bool DetailsPanel::drawTimeOfDayTrack(EditorFrameContext const& ctx) {
     if (!ctx.selection.isTimeOfDayTrackSelected()) return false;
 
     auto const  project = ctx.state.project;
@@ -1605,7 +1605,7 @@ bool DetailsPanel::drawTimeOfDayTrack(PanelContext const& ctx) {
             action.kind          = hasKeyAtPlayhead ? static_cast<int>(existingIt->second.interpolationType)
                                                     : static_cast<int>(state::editing::model::CameraInterpolationType::Linear);
             ctx.submitAction(std::move(action));
-            ctx.commands.focusTimeOfDayKeyframe(playheadTick);
+            ctx.dispatch(state::editor::actions::FocusTimeOfDayKeyframe{playheadTick});
         }
     );
 
@@ -1633,7 +1633,7 @@ bool DetailsPanel::drawTimeOfDayTrack(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawWeatherKeyframes(PanelContext const& ctx) {
+bool DetailsPanel::drawWeatherKeyframes(EditorFrameContext const& ctx) {
     auto const ticks = ctx.selection.selectedWeatherKeyframes();
     if (ticks.size() <= 1) return false;
 
@@ -1710,7 +1710,7 @@ bool DetailsPanel::drawWeatherKeyframes(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawWeatherKeyframe(PanelContext const& ctx) {
+bool DetailsPanel::drawWeatherKeyframe(EditorFrameContext const& ctx) {
     auto const selectedTick = ctx.selection.selectedWeatherKeyframe();
     if (!selectedTick) return false;
 
@@ -1810,7 +1810,7 @@ bool DetailsPanel::drawWeatherKeyframe(PanelContext const& ctx) {
     return true;
 }
 
-bool DetailsPanel::drawWeatherTrack(PanelContext const& ctx) {
+bool DetailsPanel::drawWeatherTrack(EditorFrameContext const& ctx) {
     if (!ctx.selection.isWeatherTrackSelected()) return false;
 
     auto const  project = ctx.state.project;
@@ -1882,7 +1882,7 @@ bool DetailsPanel::drawWeatherTrack(PanelContext const& ctx) {
                 action.kind = static_cast<int>(defaultWeather);
                 ctx.submitAction(std::move(action));
             }
-            ctx.commands.focusWeatherKeyframe(playheadTick);
+            ctx.dispatch(state::editor::actions::FocusWeatherKeyframe{playheadTick});
         }
     );
 

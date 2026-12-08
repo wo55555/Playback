@@ -27,7 +27,8 @@ std::string trKey(char const* key) {
     return playback::i18n::lookup(key);
 }
 
-char const* toolHintLangKey(TimelineTool tool) {
+char const* toolHintLangKey(state::editor::TimelineTool tool) {
+    using state::editor::TimelineTool;
     switch (tool) {
     case TimelineTool::BoxSelect:
         return "playback.refactorEditor.timeline.toolHintBoxSelect";
@@ -64,7 +65,7 @@ std::string pathText(std::filesystem::path const& path) {
 
 } // namespace
 
-void StatusPanel::draw(PanelContext const& ctx) {
+void StatusPanel::draw(EditorFrameContext const& ctx) {
     auto const& state        = ctx.state;
     auto const& exportStatus = state.exportStatus;
 
@@ -76,7 +77,7 @@ void StatusPanel::draw(PanelContext const& ctx) {
     }
     bool const canOpenExport = state.capabilities.videoExport && state.totalTicks > 0;
     auto const status =
-        sb::exportStatusText(exportStatus.state, percent, canOpenExport, ctx.commands.exportReadiness());
+        sb::exportStatusText(exportStatus.state, percent, canOpenExport, ctx.ui.exportUi.readiness);
     std::string rightText;
     std::string rightTooltip;
     switch (status.kind) {
@@ -101,7 +102,7 @@ void StatusPanel::draw(PanelContext const& ctx) {
         break;
     }
 
-    std::string const        leftText = trKey(toolHintLangKey(ctx.commands.timelineTool()));
+    std::string const        leftText = trKey(toolHintLangKey(ctx.ui.timelineTool));
     std::vector<std::string> parts;
     for (auto const& part : sb::selectionSummary(sb::countSelection(ctx.selection))) {
         std::string text = trKey(part.langKey);
@@ -152,7 +153,7 @@ void StatusPanel::draw(PanelContext const& ctx) {
     bool const hovered = ImGui::IsItemHovered();
     if (status.opensExportPage) {
         if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) ctx.commands.openExportDialog();
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) ctx.dispatch(state::editor::actions::OpenExportDialog{});
     }
     ImU32 const color = hovered && status.opensExportPage ? theme::kIconHighlight : toneColor(status.tone);
     drawList->AddText({rightX, textY}, color, right.c_str());

@@ -46,7 +46,7 @@ constexpr size_t kNearbyEntityLimit = 30;
 // Farthest block the empty-space menu reports under the cursor.
 constexpr float kPickBlockDistance = 256.0f;
 
-void submitFollow(PanelContext const& ctx, std::string choice) {
+void submitFollow(EditorFrameContext const& ctx, std::string choice) {
     EditorAction action{EditorActionType::SetFollowRecordedPlayer};
     action.value = true;
     action.id    = std::move(choice);
@@ -64,7 +64,7 @@ struct SubjectSelectionInfo {
     bool                                     allSameSubject{true};
 };
 
-SubjectSelectionInfo collectSelectedPersonKeyframes(PanelContext const& ctx, std::string_view choice) {
+SubjectSelectionInfo collectSelectedPersonKeyframes(EditorFrameContext const& ctx, std::string_view choice) {
     SubjectSelectionInfo info;
     auto const           project = ctx.state.project;
     if (!project) return info;
@@ -89,7 +89,7 @@ struct LookAtSelectionInfo {
     float                                    firstOffsetY{0.0f};
 };
 
-LookAtSelectionInfo collectSelectedFreeKeyframes(PanelContext const& ctx, std::string_view choice) {
+LookAtSelectionInfo collectSelectedFreeKeyframes(EditorFrameContext const& ctx, std::string_view choice) {
     LookAtSelectionInfo info;
     auto const          project = ctx.state.project;
     if (!project) return info;
@@ -262,7 +262,7 @@ bool toolbarControl(ToolbarControl const& control) {
 } // namespace
 
 std::optional<state::ViewportEntityView>
-ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const {
+ViewportPanel::pickEntityAt(EditorFrameContext const& ctx, ImVec2 const& mouse) const {
     if (!ctx.cameraProjection) return std::nullopt;
     auto const&  matrix  = ctx.cameraProjection->viewProjection;
     double const nearW   = std::max(0.001, static_cast<double>(ctx.cameraProjection->nearClipW));
@@ -303,7 +303,7 @@ ViewportPanel::pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const 
     return best;
 }
 
-void ViewportPanel::pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse) {
+void ViewportPanel::pickCoordsAt(EditorFrameContext const& ctx, ImVec2 const& mouse) {
     mPickedCoords.clear();
     mPickedCoordsIsBlock   = false;
     mPendingBlockPickToken = 0;
@@ -327,12 +327,16 @@ void ViewportPanel::pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse) {
         );
         if (auto const direction = entity_menu::unprojectDirection(ctx.cameraProjection->viewProjection, ndcX, ndcY)) {
             // Dispatch the raycast to the main thread; the popup polls the token on subsequent frames.
-            mPendingBlockPickToken = ctx.commands.requestBlockPick(*eye, *direction, kPickBlockDistance);
+            mPendingBlockPickToken = ctx.vm.requestBlockPick(
+                {eye->x, eye->y, eye->z},
+                {static_cast<float>(direction->x), static_cast<float>(direction->y), static_cast<float>(direction->z)},
+                kPickBlockDistance
+            );
         }
     }
 }
 
-void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
+void ViewportPanel::drawEntityPickMenu(EditorFrameContext const& ctx) {
     float const scale  = metrics::scale();
     ImVec4      bg     = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
     bg.w              *= 0.86f;
@@ -457,19 +461,23 @@ void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
         if (!copyId.text.empty()) widgets::itemTooltip(copyId.text.c_str());
     } else {
         if (mPendingBlockPickToken != 0) {
-            if (auto const result = ctx.commands.pollBlockPick(mPendingBlockPickToken); result.ready) {
+            auto const result = ctx.vm.pollBlockPick(mPendingBlockPickToken);
+            if (result.state != ports::BlockPickState::Pending) {
                 mPendingBlockPickToken = 0;
-                if (result.block) {
-                    mPickedCoords =
-                        entity_menu::formatBlockCoords((*result.block)[0], (*result.block)[1], (*result.block)[2]);
+                if (result.state == ports::BlockPickState::Hit) {
+                    mPickedCoords = entity_menu::formatBlockCoords(
+                        result.blockPos[0],
+                        result.blockPos[1],
+                        result.blockPos[2]
+                    );
                     mPickedCoordsIsBlock = true;
                 }
             }
         }
-        std::string const            blocked = ctx.commands.addCameraKeyframeBlockedReason();
+        std::string const&           blocked = ctx.ui.timelineCapabilities.addCameraKeyframeBlockedReason;
         entity_menu::ItemState const addState{blocked.empty(), {}};
         if (item("playback.refactorEditor.viewport.menuAddKeyframeHere"_tr() + "##pick-add-key", addState)) {
-            (void)ctx.commands.addCameraKeyframeAtPlayhead();
+            ctx.dispatch(state::editor::actions::AddCameraKeyframeAtPlayhead{});
         }
         if (!blocked.empty()) widgets::itemTooltip(blocked.c_str());
         std::string const            coordsLabel = mPickedCoordsIsBlock
@@ -483,7 +491,7 @@ void ViewportPanel::drawEntityPickMenu(PanelContext const& ctx) {
     ImGui::EndPopup();
 }
 
-void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
+void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
     bool const compact = ctx.uiMetrics.isCompact();
     if (!compact) drawToolbar(ctx);
 
@@ -498,7 +506,7 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
             {sceneMin.x, sceneMin.y},
             {sceneMax.x, sceneMax.y}
     },
-        mVideoAspectRatio
+        ctx.ui.videoAspectRatio
     );
     ImVec2 const videoMin(frame.min.x, frame.min.y);
     ImVec2 const videoMax(frame.max.x, frame.max.y);
@@ -533,7 +541,7 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
         mCameraPath.draw(ctx, mVideoRect, drawList);
         // Guides live only on this window's draw list, which the export capture never sees; while an export runs they
         // are skipped as well so the preview matches the frames being written.
-        if (mGuides.any() && !exportActive) drawCompositionGuides(drawList);
+        if (ctx.ui.compositionGuides.any() && !exportActive) drawCompositionGuides(drawList, ctx.ui.compositionGuides);
     } else {
         mCameraPath.clear();
     }
@@ -584,23 +592,30 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
             ImVec2 const delta = ImGui::GetIO().MouseDelta;
             if (delta.x != 0.0f || delta.y != 0.0f) {
                 constexpr float kOrbitDegreesPerPixel = 0.35f;
-                ctx.commands
-                    .adjustThirdPersonOrbit(delta.x * kOrbitDegreesPerPixel, delta.y * kOrbitDegreesPerPixel, 0.0f);
+                ctx.dispatch(
+                    state::editor::actions::AdjustThirdPersonOrbit{
+                        delta.x * kOrbitDegreesPerPixel,
+                        delta.y * kOrbitDegreesPerPixel,
+                        0.0f
+                    }
+                );
             }
         }
         if (ImGui::IsItemHovered()) {
             float const wheel = ImGui::GetIO().MouseWheel;
             if (wheel != 0.0f) {
-                ctx.commands.adjustThirdPersonOrbit(0.0f, 0.0f, -wheel * 0.5f);
+                ctx.dispatch(state::editor::actions::AdjustThirdPersonOrbit{0.0f, 0.0f, -wheel * 0.5f});
             }
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
-                ctx.commands.resetThirdPersonOrbit();
+                ctx.dispatch(state::editor::actions::ResetThirdPersonOrbit{});
             }
         }
         if (ctx.gesture.pinchActive && ctx.gesture.pinchCenterX >= mVideoRect.min.x
             && ctx.gesture.pinchCenterX <= mVideoRect.max.x && ctx.gesture.pinchCenterY >= mVideoRect.min.y
             && ctx.gesture.pinchCenterY <= mVideoRect.max.y) {
-            ctx.commands.adjustThirdPersonOrbit(0.0f, 0.0f, (1.0f - ctx.gesture.pinchScaleDelta) * 5.0f);
+            ctx.dispatch(
+                state::editor::actions::AdjustThirdPersonOrbit{0.0f, 0.0f, (1.0f - ctx.gesture.pinchScaleDelta) * 5.0f}
+            );
         }
     }
     bool const dragFreeCamLookActive = ctx.uiMetrics.isTouch() && !overlayPassthrough
@@ -611,7 +626,9 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
         if (delta.x != 0.0f || delta.y != 0.0f) {
             float const degPerPx =
                 core::camera::touchLookDegreesPerPixel(ctx.uiMetrics.isTouch() ? ctx.uiMetrics.dpiScale : 1.0f);
-            ctx.commands.adjustFreeCamera(0.0f, 0.0f, 0.0f, delta.x * degPerPx, delta.y * degPerPx);
+            ctx.dispatch(
+                state::editor::actions::AdjustFreeCamera{0.0f, 0.0f, 0.0f, delta.x * degPerPx, delta.y * degPerPx}
+            );
         }
     }
     // Left click hands the mouse to the game (or orbits in 3P follow mode); a right click without a drag or a touch
@@ -637,11 +654,11 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
     drawEntityPickMenu(ctx);
 
     mOverlayRect = {};
-    if (mInfoOverlayVisible) drawInfoOverlay(ctx, videoMin, drawList);
+    if (ctx.ui.infoOverlayVisible) drawInfoOverlay(ctx, videoMin, drawList);
     if (maximized) drawFloatingTransport(ctx, sceneMin, sceneMax);
 }
 
-void ViewportPanel::drawToolbar(PanelContext const& ctx) {
+void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
     auto const& state   = ctx.state;
     auto const  project = state.project;
     bool const  compact = ctx.uiMetrics.isCompact();
@@ -722,9 +739,9 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         }
     }
     char aspectText[32]{};
-    if (char const* label = widgets::aspectPresetLabel(mVideoAspectRatio))
+    if (char const* label = widgets::aspectPresetLabel(ctx.ui.videoAspectRatio))
         std::snprintf(aspectText, sizeof(aspectText), "%s", label);
-    else std::snprintf(aspectText, sizeof(aspectText), "%.2f:1", mVideoAspectRatio);
+    else std::snprintf(aspectText, sizeof(aspectText), "%.2f:1", ctx.ui.videoAspectRatio);
 
     std::string const cameraTooltip = project ? "playback.refactorEditor.viewport.cameraTooltip"_tr()
                                               : "playback.refactorEditor.viewport.cameraDisabled"_tr();
@@ -753,7 +770,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         .id      = "##viewport-auto-preview",
         .label   = autoLabel.c_str(),
         .tooltip = autoTooltip.c_str(),
-        .active  = mAutoPreview,
+        .active  = ctx.ui.autoPreviewEnabled,
         .dot     = true,
         .framed  = false,
     };
@@ -762,14 +779,14 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         .icon    = ICON_GRID,
         .tooltip = guidesTooltip.c_str(),
         .caret   = true,
-        .active  = mGuides.any(),
+        .active  = ctx.ui.compositionGuides.any(),
         .framed  = false,
     };
     ToolbarControl const infoControl{
         .id      = "##viewport-info",
         .icon    = ICON_INFO,
         .tooltip = infoTooltip.c_str(),
-        .active  = mInfoOverlayVisible,
+        .active  = ctx.ui.infoOverlayVisible,
         .framed  = false,
     };
     std::string const    cameraPathTooltip = "playback.refactorEditor.menu.cameraPath"_tr();
@@ -777,7 +794,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         .id      = "##viewport-camera-path",
         .icon    = ICON_KEYFRAME,
         .tooltip = cameraPathTooltip.c_str(),
-        .active  = ctx.commands.isCameraPathVisible(),
+        .active  = ctx.ui.cameraPathVisible,
         .framed  = false,
     };
 
@@ -838,7 +855,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
                     std::string const label   = camera.name + "##cam-" + camera.id;
                     if (ImGui::MenuItem(label.c_str(), nullptr, current)) {
                         ctx.selection.select(state::editing::model::SelectedCamera{camera.id});
-                        ctx.commands.showSelectionInspector();
+                        ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                         EditorAction action{EditorActionType::SetPreviewCamera};
                         action.id = camera.id;
                         ctx.submitAction(std::move(action));
@@ -941,47 +958,55 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
     if (toolbarControl(aspectControl)) widgets::openAnchoredPopup("##viewport-aspect-menu");
     if (widgets::beginAnchoredPopup("##viewport-aspect-menu")) {
         for (auto const& preset : widgets::kAspectPresets) {
-            bool const current = std::abs(preset.ratio - mVideoAspectRatio) < 0.01f;
-            // Routed through the editor so the choice reaches the persisted layout preferences.
-            if (ImGui::MenuItem(preset.label, nullptr, current)) ctx.commands.setVideoAspectRatio(preset.ratio);
+            bool const current = std::abs(preset.ratio - ctx.ui.videoAspectRatio) < 0.01f;
+            // Routed through the ViewModel so the choice reaches the persisted layout preferences.
+            if (ImGui::MenuItem(preset.label, nullptr, current)) {
+                ctx.dispatch(state::editor::actions::SetVideoAspectRatio{preset.ratio});
+            }
         }
         widgets::endAnchoredPopup();
     }
 
     divider();
-    if (toolbarControl(autoControl)) ctx.commands.setAutoPreviewEnabled(!mAutoPreview);
+    if (toolbarControl(autoControl)) {
+        ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{!ctx.ui.autoPreviewEnabled});
+    }
 
     divider();
     if (compact) {
-        if (toolbarControl(cameraPathControl)) ctx.commands.toggleCameraPath();
+        if (toolbarControl(cameraPathControl)) ctx.dispatch(state::editor::actions::ToggleCameraPath{});
         next();
     } else {
         if (toolbarControl(guidesControl)) widgets::openAnchoredPopup("##viewport-guides-menu");
         if (widgets::beginAnchoredPopup("##viewport-guides-menu")) {
             // Several guides can be on at once, so ticking one keeps the menu open.
             ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
-            core::ui::guides::GuideSet set = mGuides;
+            core::ui::guides::GuideSet set = ctx.ui.compositionGuides;
             ImGui::MenuItem("playback.refactorEditor.viewport.guideThirds"_tr().c_str(), nullptr, &set.thirds);
             ImGui::MenuItem("playback.refactorEditor.viewport.guideCentre"_tr().c_str(), nullptr, &set.centre);
             ImGui::MenuItem("playback.refactorEditor.viewport.guideSafe"_tr().c_str(), nullptr, &set.safe);
             ImGui::PopItemFlag();
-            if (!(set == mGuides)) ctx.commands.setCompositionGuides(set);
+            if (!(set == ctx.ui.compositionGuides)) {
+                ctx.dispatch(state::editor::actions::SetCompositionGuides{set});
+            }
             widgets::endAnchoredPopup();
         }
         next();
     }
-    if (toolbarControl(infoControl)) ctx.commands.setInfoOverlayVisible(!mInfoOverlayVisible);
+    if (toolbarControl(infoControl)) {
+        ctx.dispatch(state::editor::actions::SetInfoOverlayVisible{!ctx.ui.infoOverlayVisible});
+    }
 
     ImGui::EndChild();
     ImGui::PopStyleVar();
 }
 
-void ViewportPanel::drawCompositionGuides(ImDrawList* drawList) const {
+void ViewportPanel::drawCompositionGuides(ImDrawList* drawList, core::ui::guides::GuideSet const& guides) const {
     core::ui::guides::Box const frame{
         {mVideoRect.min.x, mVideoRect.min.y},
         {mVideoRect.max.x, mVideoRect.max.y}
     };
-    auto const geometry = core::ui::guides::buildGuides(frame, mGuides);
+    auto const geometry = core::ui::guides::buildGuides(frame, guides);
     // Thin white over a wider dark stroke so the guides read on both bright and dark scenes.
     float const line   = std::max(1.0f, std::round(metrics::scale()));
     float const halo   = line + 2.0f;
@@ -1004,13 +1029,13 @@ void ViewportPanel::drawCompositionGuides(ImDrawList* drawList) const {
     drawList->PopClipRect();
 }
 
-void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const {
+void ViewportPanel::drawInfoOverlay(EditorFrameContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const {
     // Read the main-thread-published camera state instead of sampling the timeline on the render thread.
     // Otherwise fall back to the pose the frame was drawn with; the view-projection comes first because the renderer
     // pose keeps the camera's FOV field rather than the projection the frame used.
     std::optional<keyframe::CameraRenderState> drawn;
     bool const                                 useTimelineSample =
-        keyframe::wasPreviewCameraApplied() && !(ctx.commands.isViewportMaximized() && !mAutoPreview);
+        keyframe::wasPreviewCameraApplied() && !(ctx.ui.viewportMaximized && !ctx.ui.autoPreviewEnabled);
     if (ctx.state.cameraTimeline && !ctx.state.followingRecordedPlayer && !ctx.state.previewFreeView
         && useTimelineSample) {
         if (!ctx.state.paused && ctx.cameraProjection && ctx.cameraProjection->sampledState) {
@@ -1086,7 +1111,7 @@ void ViewportPanel::drawInfoOverlay(PanelContext const& ctx, ImVec2 const& video
     drawList->AddText({boxMin.x + padX, boxMin.y + padY + lineY * 2.0f}, theme::kTextDim, lens);
 }
 
-void ViewportPanel::drawFloatingTransport(PanelContext const& ctx, ImVec2 const& sceneMin, ImVec2 const& sceneMax) {
+void ViewportPanel::drawFloatingTransport(EditorFrameContext const& ctx, ImVec2 const& sceneMin, ImVec2 const& sceneMax) {
     auto const&       state    = ctx.state;
     float const       unit     = metrics::iconButton();
     constexpr int     kButtons = 6;
@@ -1122,18 +1147,21 @@ void ViewportPanel::drawFloatingTransport(PanelContext const& ctx, ImVec2 const&
     };
 
     if (button("##fv-start", 0, VectorIcon::SkipStart, "playback.refactorEditor.timeline.skipToStart"_tr())) {
-        ctx.commands.seekTo(
-            state::editing::TimelineNavigation::resolveSmartEdgeTick(
-                state.currentTick,
-                state.totalTicks,
-                ctx.commands.exportStartTick(),
-                ctx.commands.exportEndTick(),
-                false
-            )
+        ctx.dispatch(
+            state::editor::actions::SeekTo{
+                state::editing::TimelineNavigation::resolveSmartEdgeTick(
+                    state.currentTick,
+                    state.totalTicks,
+                    ctx.ui.exportUi.startTick.value_or(-1),
+                    ctx.ui.exportUi.endTick.value_or(-1),
+                    false
+                )
+            }
         );
     }
-    if (button("##fv-back", 1, VectorIcon::StepBack, "playback.refactorEditor.timeline.previousTick"_tr()))
-        ctx.commands.seekRelative(-1);
+    if (button("##fv-back", 1, VectorIcon::StepBack, "playback.refactorEditor.timeline.previousTick"_tr())) {
+        ctx.dispatch(state::editor::actions::SeekRelative{-1});
+    }
     if (button(
             "##fv-play",
             2,
@@ -1141,25 +1169,27 @@ void ViewportPanel::drawFloatingTransport(PanelContext const& ctx, ImVec2 const&
             state.paused ? "playback.refactorEditor.timeline.play"_tr() : "playback.refactorEditor.timeline.pause"_tr()
         ))
         ctx.submitAction({EditorActionType::TogglePause});
-    if (button("##fv-forward", 3, VectorIcon::StepForward, "playback.refactorEditor.timeline.nextTick"_tr()))
-        ctx.commands.seekRelative(1);
+    if (button("##fv-forward", 3, VectorIcon::StepForward, "playback.refactorEditor.timeline.nextTick"_tr())) {
+        ctx.dispatch(state::editor::actions::SeekRelative{1});
+    }
     if (button("##fv-end", 4, VectorIcon::SkipEnd, "playback.refactorEditor.timeline.skipToEnd"_tr())) {
-        ctx.commands.seekTo(
-            state::editing::TimelineNavigation::resolveSmartEdgeTick(
-                state.currentTick,
-                state.totalTicks,
-                ctx.commands.exportStartTick(),
-                ctx.commands.exportEndTick(),
-                true
-            )
+        ctx.dispatch(
+            state::editor::actions::SeekTo{
+                state::editing::TimelineNavigation::resolveSmartEdgeTick(
+                    state.currentTick,
+                    state.totalTicks,
+                    ctx.ui.exportUi.startTick.value_or(-1),
+                    ctx.ui.exportUi.endTick.value_or(-1),
+                    true
+                )
+            }
         );
     }
-    if (button("##fv-restore", 5, VectorIcon::Restore, "playback.refactorEditor.timeline.restore"_tr()))
-        ctx.commands.toggleViewportMaximized();
+    if (button("##fv-restore", 5, VectorIcon::Restore, "playback.refactorEditor.timeline.restore"_tr())) {
+        ctx.dispatch(state::editor::actions::ToggleViewportMaximized{});
+    }
 }
 
 void ViewportPanel::setGameTexture(ImTextureID texture) { mGameTexture = texture; }
-
-void ViewportPanel::setVideoAspectRatio(float aspectRatio) { mVideoAspectRatio = std::max(0.1f, aspectRatio); }
 
 } // namespace playback::editor::ui

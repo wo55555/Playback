@@ -201,11 +201,11 @@ void TimelinePanel::setViewPreferences(float trackListWidthRatio, float zoomScal
     mExportDragOutTick = -1;
 }
 
-bool TimelinePanel::isSeekInFlight(PanelContext const& ctx) const {
+bool TimelinePanel::isSeekInFlight(EditorFrameContext const& ctx) const {
     return ctx.state.seekPending || mSubmittedSeekTick >= 0;
 }
 
-void TimelinePanel::syncSeekState(PanelContext const& ctx) {
+void TimelinePanel::syncSeekState(EditorFrameContext const& ctx) {
     if (exporting::isExportActive(ctx.state.exportStatus.state) || !ctx.state.project) {
         mPendingSeekTick       = -1;
         mSubmittedSeekTick     = -1;
@@ -260,7 +260,7 @@ void TimelinePanel::syncSeekState(PanelContext const& ctx) {
     }
 }
 
-void TimelinePanel::submitSeekNow(PanelContext const& ctx, int tick) {
+void TimelinePanel::submitSeekNow(EditorFrameContext const& ctx, int tick) {
     int const clamped      = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
     mPendingSeekTick       = clamped;
     mSubmittedSeekTick     = clamped;
@@ -274,7 +274,7 @@ void TimelinePanel::submitSeekNow(PanelContext const& ctx, int tick) {
     ctx.submitAction(std::move(action));
 }
 
-void TimelinePanel::flushDebouncedSeek(PanelContext const& ctx) {
+void TimelinePanel::flushDebouncedSeek(EditorFrameContext const& ctx) {
     if (!mHasDebouncedSeek) return;
     mHasDebouncedSeek = false;
     if (mPendingSeekTick < 0 || !ctx.state.project || exporting::isExportActive(ctx.state.exportStatus.state)
@@ -294,7 +294,7 @@ void TimelinePanel::flushDebouncedSeek(PanelContext const& ctx) {
     submitSeekNow(ctx, clamped);
 }
 
-int TimelinePanel::displayTick(PanelContext const& ctx) const {
+int TimelinePanel::displayTick(EditorFrameContext const& ctx) const {
     return std::clamp(
         mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
         0,
@@ -302,14 +302,14 @@ int TimelinePanel::displayTick(PanelContext const& ctx) const {
     );
 }
 
-void TimelinePanel::updatePendingSeek(PanelContext const& ctx) {
+void TimelinePanel::updatePendingSeek(EditorFrameContext const& ctx) {
     syncSeekState(ctx);
     if (mHasDebouncedSeek && std::chrono::steady_clock::now() >= mDebouncedSeekDeadline) {
         flushDebouncedSeek(ctx);
     }
 }
 
-void TimelinePanel::submitSeek(PanelContext const& ctx, int tick) {
+void TimelinePanel::submitSeek(EditorFrameContext const& ctx, int tick) {
     syncSeekState(ctx);
     int const  clamped      = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
     bool const seekInFlight = isSeekInFlight(ctx);
@@ -325,9 +325,9 @@ void TimelinePanel::submitSeek(PanelContext const& ctx, int tick) {
     submitSeekNow(ctx, clamped);
 }
 
-void TimelinePanel::seekTo(PanelContext const& ctx, int tick) { submitSeek(ctx, tick); }
+void TimelinePanel::seekTo(EditorFrameContext const& ctx, int tick) { submitSeek(ctx, tick); }
 
-void TimelinePanel::seekRelative(PanelContext const& ctx, int tickDelta) {
+void TimelinePanel::seekRelative(EditorFrameContext const& ctx, int tickDelta) {
     syncSeekState(ctx);
     int const total    = std::max(0, ctx.state.totalTicks);
     int const baseTick = mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick;
@@ -351,21 +351,21 @@ void TimelinePanel::seekRelative(PanelContext const& ctx, int tickDelta) {
     mDebouncedSeekDeadline = now + kSeekDebounceWindow;
 }
 
-void TimelinePanel::seekSmartEdge(PanelContext const& ctx, bool toEnd) {
+void TimelinePanel::seekSmartEdge(EditorFrameContext const& ctx, bool toEnd) {
     int const baseTick = mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick;
     seekTo(
         ctx,
         state::editing::TimelineNavigation::resolveSmartEdgeTick(
             baseTick,
             ctx.state.totalTicks,
-            ctx.commands.exportStartTick(),
-            ctx.commands.exportEndTick(),
+            ctx.ui.exportUi.startTick.value_or(-1),
+            ctx.ui.exportUi.endTick.value_or(-1),
             toEnd
         )
     );
 }
 
-void TimelinePanel::seekAdjacentEditPoint(PanelContext const& ctx, bool forward) {
+void TimelinePanel::seekAdjacentEditPoint(EditorFrameContext const& ctx, bool forward) {
     auto const& state   = ctx.state;
     auto const  project = state.project;
     if (!project) return;
@@ -383,8 +383,8 @@ void TimelinePanel::seekAdjacentEditPoint(PanelContext const& ctx, bool forward)
 
     consider(0);
     consider(state.totalTicks);
-    int const exportIn  = ctx.commands.exportStartTick();
-    int const exportOut = ctx.commands.exportEndTick();
+    int const exportIn  = ctx.ui.exportUi.startTick.value_or(-1);
+    int const exportOut = ctx.ui.exportUi.endTick.value_or(-1);
     if (exportIn > 0 && exportIn < state.totalTicks) consider(exportIn);
     if (exportOut > 0 && exportOut < state.totalTicks) consider(exportOut);
     for (auto const& camera : project->cameras) {
@@ -406,7 +406,7 @@ void TimelinePanel::seekAdjacentEditPoint(PanelContext const& ctx, bool forward)
     submitSeek(ctx, target);
 }
 
-bool TimelinePanel::addKeyframeAtPlayhead(PanelContext const& ctx) {
+bool TimelinePanel::addKeyframeAtPlayhead(EditorFrameContext const& ctx) {
     auto const project = ctx.state.project;
     if (project && (ctx.selection.isSpeedTrackSelected() || ctx.selection.selectedSpeedKeyframe().has_value())) {
         if (project->speedTrack.locked) return false;
@@ -423,7 +423,7 @@ bool TimelinePanel::addKeyframeAtPlayhead(PanelContext const& ctx) {
         action.speedValue = sampled;
         ctx.submitAction(std::move(action));
         queueSpeedKeyframeSelection(tick);
-        ctx.commands.showSelectionInspector();
+        ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
         return true;
     }
     if (project && (ctx.selection.isFreezeTrackSelected() || ctx.selection.selectedFreezeKeyframe().has_value())) {
@@ -471,17 +471,17 @@ bool TimelinePanel::addKeyframeAtPlayhead(PanelContext const& ctx) {
     EditorAction action{EditorActionType::AddCameraKeyframe};
     action.id   = cameraId;
     action.tick = tick;
-    if (ctx.commands.shortcutKeyframeLensMode() == ShortcutKeyframeLensMode::FreeCamera) {
+    if (ctx.ui.shortcutKeyframeLensMode == state::editor::ShortcutKeyframeLensMode::FreeCamera) {
         action.value = true;
         action.kind  = static_cast<int>(state::editing::model::CameraKeyframeMode::Interpolated);
     }
     ctx.submitAction(std::move(action));
     queueCameraKeyframeSelection(std::move(cameraId), tick);
-    ctx.commands.showSelectionInspector();
+    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
-bool TimelinePanel::addCameraKeyframeAtPlayhead(PanelContext const& ctx) {
+bool TimelinePanel::addCameraKeyframeAtPlayhead(EditorFrameContext const& ctx) {
     if (!addCameraKeyframeBlockedReason(ctx).empty()) return false;
     int const tick = std::clamp(
         mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick,
@@ -492,17 +492,17 @@ bool TimelinePanel::addCameraKeyframeAtPlayhead(PanelContext const& ctx) {
     EditorAction action{EditorActionType::AddCameraKeyframe};
     action.id   = target.cameraId;
     action.tick = tick;
-    if (ctx.commands.shortcutKeyframeLensMode() == ShortcutKeyframeLensMode::FreeCamera) {
+    if (ctx.ui.shortcutKeyframeLensMode == state::editor::ShortcutKeyframeLensMode::FreeCamera) {
         action.value = true;
         action.kind  = static_cast<int>(state::editing::model::CameraKeyframeMode::Interpolated);
     }
     ctx.submitAction(std::move(action));
     queueCameraKeyframeSelection(std::move(target.cameraId), tick);
-    ctx.commands.showSelectionInspector();
+    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
-std::string TimelinePanel::addCameraKeyframeBlockedReason(PanelContext const& ctx) const {
+std::string TimelinePanel::addCameraKeyframeBlockedReason(EditorFrameContext const& ctx) const {
     if (exporting::isExportActive(ctx.state.exportStatus.state)) {
         return "playback.refactorEditor.timeline.whyExporting"_tr();
     }
@@ -528,12 +528,12 @@ std::string TimelinePanel::addCameraKeyframeBlockedReason(PanelContext const& ct
 }
 
 // Resolves a target track so the shortcut works without a prior selection.
-std::string TimelinePanel::resolveKeyframeTargetCamera(PanelContext const& ctx) const {
+std::string TimelinePanel::resolveKeyframeTargetCamera(EditorFrameContext const& ctx) const {
     if (!ctx.state.project) return {};
     return state::editing::ClipOps::resolveKeyframeTargetCamera(*ctx.state.project, ctx.selection);
 }
 
-bool TimelinePanel::deleteSelection(PanelContext const& ctx) {
+bool TimelinePanel::deleteSelection(EditorFrameContext const& ctx) {
     auto const project = ctx.state.project;
     if (!project) return false;
 
@@ -636,7 +636,7 @@ bool TimelinePanel::deleteSelection(PanelContext const& ctx) {
     return true;
 }
 
-bool TimelinePanel::selectAllKeyframes(PanelContext const& ctx) {
+bool TimelinePanel::selectAllKeyframes(EditorFrameContext const& ctx) {
     auto const project = ctx.state.project;
     if (!project) return false;
     if ((ctx.selection.isTimeOfDayTrackSelected() || !ctx.selection.selectedTimeOfDayKeyframes().empty())
@@ -668,7 +668,7 @@ bool TimelinePanel::selectAllKeyframes(PanelContext const& ctx) {
     return true;
 }
 
-bool TimelinePanel::copySelection(PanelContext const& ctx) {
+bool TimelinePanel::copySelection(EditorFrameContext const& ctx) {
     auto const project = ctx.state.project;
     if (!project || ctx.selection.keyframeCount() == 0) return false;
 
@@ -689,14 +689,14 @@ bool TimelinePanel::copySelection(PanelContext const& ctx) {
     return true;
 }
 
-bool TimelinePanel::pasteAtPlayhead(PanelContext const& ctx) {
+bool TimelinePanel::pasteAtPlayhead(EditorFrameContext const& ctx) {
     int const         tick   = mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick;
     std::string const target = resolveKeyframeTargetCamera(ctx);
     if (target.empty()) return false;
     return pasteKeyframes(ctx, tick, target);
 }
 
-bool TimelinePanel::pasteKeyframes(PanelContext const& ctx, int anchorTick, std::string const& targetCameraId) {
+bool TimelinePanel::pasteKeyframes(EditorFrameContext const& ctx, int anchorTick, std::string const& targetCameraId) {
     auto const project = ctx.state.project;
     if (!project || mKeyframeClipboard.empty()) return false;
 
@@ -720,15 +720,15 @@ bool TimelinePanel::pasteKeyframes(PanelContext const& ctx, int anchorTick, std:
     action.keyframeRefs = std::move(refs);
     ctx.submitAction(std::move(action));
     queueKeyframeSelection(std::move(landed));
-    ctx.commands.showSelectionInspector();
+    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
-bool TimelinePanel::addMarkerAtPlayhead(PanelContext const& ctx) {
+bool TimelinePanel::addMarkerAtPlayhead(EditorFrameContext const& ctx) {
     return addMarkerAt(ctx, mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick);
 }
 
-bool TimelinePanel::addMarkerAt(PanelContext const& ctx, int tick) {
+bool TimelinePanel::addMarkerAt(EditorFrameContext const& ctx, int tick) {
     auto const project = ctx.state.project;
     if (!project) return false;
     tick = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
@@ -748,7 +748,7 @@ bool TimelinePanel::addMarkerAt(PanelContext const& ctx, int tick) {
     return true;
 }
 
-bool TimelinePanel::addFreezeKeyframeAt(PanelContext const& ctx, int tick) {
+bool TimelinePanel::addFreezeKeyframeAt(EditorFrameContext const& ctx, int tick) {
     auto const project = ctx.state.project;
     if (!project || project->freezeTrack.locked) return false;
     tick = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
@@ -759,11 +759,11 @@ bool TimelinePanel::addFreezeKeyframeAt(PanelContext const& ctx, int tick) {
     action.kind  = 0;
     ctx.submitAction(std::move(action));
     queueFreezeKeyframeSelection(tick);
-    ctx.commands.showSelectionInspector();
+    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
-bool TimelinePanel::addTimelapseKeyframeAt(PanelContext const& ctx, int tick) {
+bool TimelinePanel::addTimelapseKeyframeAt(EditorFrameContext const& ctx, int tick) {
     auto const project = ctx.state.project;
     if (!project || project->timelapseTrack.locked) return false;
     tick = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
@@ -774,11 +774,11 @@ bool TimelinePanel::addTimelapseKeyframeAt(PanelContext const& ctx, int tick) {
     action.secondaryTick = suggested;
     ctx.submitAction(std::move(action));
     queueTimelapseKeyframeSelection(tick);
-    ctx.commands.showSelectionInspector();
+    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
-bool TimelinePanel::addTimeOfDayKeyframeAt(PanelContext const& ctx, int tick) {
+bool TimelinePanel::addTimeOfDayKeyframeAt(EditorFrameContext const& ctx, int tick) {
     auto const project = ctx.state.project;
     if (!project || project->timeOfDayTrack.locked) return false;
     tick = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
@@ -803,11 +803,11 @@ bool TimelinePanel::addTimeOfDayKeyframeAt(PanelContext const& ctx, int tick) {
     action.kind          = static_cast<int>(state::editing::model::CameraInterpolationType::Linear);
     ctx.submitAction(std::move(action));
     queueTimeOfDayKeyframeSelection(tick);
-    ctx.commands.showSelectionInspector();
+    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
-bool TimelinePanel::addWeatherKeyframeAt(PanelContext const& ctx, int tick) {
+bool TimelinePanel::addWeatherKeyframeAt(EditorFrameContext const& ctx, int tick) {
     auto const project = ctx.state.project;
     if (!project || project->weatherTrack.locked) return false;
     tick = std::clamp(tick, 0, std::max(0, ctx.state.totalTicks));
@@ -833,11 +833,11 @@ bool TimelinePanel::addWeatherKeyframeAt(PanelContext const& ctx, int tick) {
     action.kind = static_cast<int>(weather);
     ctx.submitAction(std::move(action));
     queueWeatherKeyframeSelection(tick);
-    ctx.commands.showSelectionInspector();
+    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
     return true;
 }
 
-bool TimelinePanel::promptAndAddAudioClip(PanelContext const& ctx, std::string const& trackId, int tick) {
+bool TimelinePanel::promptAndAddAudioClip(EditorFrameContext const& ctx, std::string const& trackId, int tick) {
     auto const project = ctx.state.project;
     if (!project) return false;
     auto const* track = state::editing::ClipOps::findAudioTrack(*project, trackId);
@@ -853,14 +853,14 @@ bool TimelinePanel::promptAndAddAudioClip(PanelContext const& ctx, std::string c
     return true;
 }
 
-bool TimelinePanel::canSplitClipAtPlayhead(PanelContext const& ctx) const {
+bool TimelinePanel::canSplitClipAtPlayhead(EditorFrameContext const& ctx) const {
     auto const project = ctx.state.project;
     if (!project) return false;
     int const tick = mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick;
     return findSplittableClip(*project, ctx.selection, tick).has_value();
 }
 
-bool TimelinePanel::splitClipAtPlayhead(PanelContext const& ctx) {
+bool TimelinePanel::splitClipAtPlayhead(EditorFrameContext const& ctx) {
     auto const project = ctx.state.project;
     if (!project) return false;
     int const  tick  = mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick;
@@ -874,14 +874,14 @@ bool TimelinePanel::splitClipAtPlayhead(PanelContext const& ctx) {
     return true;
 }
 
-bool TimelinePanel::canTrimClipAtPlayhead(PanelContext const& ctx, bool trimIn) const {
+bool TimelinePanel::canTrimClipAtPlayhead(EditorFrameContext const& ctx, bool trimIn) const {
     auto const project = ctx.state.project;
     if (!project) return false;
     int const tick = mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick;
     return findTrimmableClip(*project, ctx.selection, tick, ctx.state.totalTicks, trimIn).has_value();
 }
 
-bool TimelinePanel::trimClipAtPlayhead(PanelContext const& ctx, bool trimIn) {
+bool TimelinePanel::trimClipAtPlayhead(EditorFrameContext const& ctx, bool trimIn) {
     auto const project = ctx.state.project;
     if (!project) return false;
     int const  tick  = mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick;
@@ -896,7 +896,7 @@ bool TimelinePanel::trimClipAtPlayhead(PanelContext const& ctx, bool trimIn) {
     return true;
 }
 
-void TimelinePanel::seekAdjacentMarker(PanelContext const& ctx, bool forward) {
+void TimelinePanel::seekAdjacentMarker(EditorFrameContext const& ctx, bool forward) {
     auto const project = ctx.state.project;
     if (!project) return;
     int const baseTick = mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick;
@@ -909,7 +909,7 @@ void TimelinePanel::seekAdjacentMarker(PanelContext const& ctx, bool forward) {
 }
 
 int TimelinePanel::snapToEditPoints(
-    PanelContext const&                                 ctx,
+    EditorFrameContext const&                                 ctx,
     int                                                 tick,
     float                                               pixelsPerTick,
     bool                                                includePlayhead,
@@ -980,8 +980,8 @@ int TimelinePanel::snapToEditPoints(
     }
     if (includePlayhead) consider(mPendingSeekTick >= 0 ? mPendingSeekTick : ctx.state.currentTick);
     if (includeExportRange) {
-        consider(ctx.commands.exportStartTick());
-        consider(ctx.commands.exportEndTick());
+        consider(ctx.ui.exportUi.startTick.value_or(-1));
+        consider(ctx.ui.exportUi.endTick.value_or(-1));
     }
     if (best < 0) return tick;
     mSnapGuideTick = best;
@@ -1112,7 +1112,7 @@ void TimelinePanel::queueAudioClipSelection(std::string trackId, std::string cli
     mPendingSelectionFrames  = kPendingSelectionFrames;
 }
 
-void TimelinePanel::applyPendingSelection(PanelContext const& ctx) {
+void TimelinePanel::applyPendingSelection(EditorFrameContext const& ctx) {
     updatePendingSeek(ctx);
     if (mPendingSelectionFrames <= 0) return;
     auto const project = ctx.state.project;

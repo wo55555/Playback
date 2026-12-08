@@ -200,7 +200,7 @@ void drawEyeToggle(ImVec2 min, float size, bool hidden, bool hovered, bool disab
 
 } // namespace
 
-void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
+void DetailsPanel::drawWorldPage(EditorFrameContext const& ctx) {
     auto const*                      scene    = state::editing::ClipOps::activeScene(*ctx.state.project);
     std::string const                affects  = "playback.refactorEditor.world.affects"_tr();
     std::string const                subtitle = scene && !scene->name.empty() ? scene->name + " · " + affects : affects;
@@ -233,12 +233,12 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
 
     std::string const audioTitle = "playback.refactorEditor.inspector.previewAudio"_tr();
     if (beginCollapsibleCard({"##card-world-audio", audioTitle.c_str()}, mWorldAudioOpen)) {
-        bool muted = ctx.commands.isPreviewAudioMuted();
+        bool muted = ctx.ui.previewAudio.muted;
         if (ImGui::Checkbox(("playback.refactorEditor.inspector.previewMute"_tr() + "##set-mute").c_str(), &muted))
-            ctx.commands.setPreviewAudioMuted(muted);
+            ctx.dispatch(state::editor::actions::SetPreviewAudioMuted{muted});
 
         ImGui::BeginDisabled(muted);
-        float percent     = ctx.commands.previewAudioVolume() * 100.0f;
+        float percent     = ctx.ui.previewAudio.volume * 100.0f;
         bool  volumeEnded = false;
         if (property::numericSliderRow(
                 "##set-preview-volume",
@@ -252,18 +252,18 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
                 ctx.uiMetrics.enableAntiDriftNumeric,
                 &volumeEnded
             )) {
-            ctx.commands.setPreviewAudioVolume(percent / 100.0f, volumeEnded);
+            ctx.dispatch(state::editor::actions::SetPreviewAudioVolume{percent / 100.0f, volumeEnded});
         } else if (volumeEnded) {
-            ctx.commands.setPreviewAudioVolume(percent / 100.0f, true);
+            ctx.dispatch(state::editor::actions::SetPreviewAudioVolume{percent / 100.0f, true});
         }
         ImGui::EndDisabled();
 
-        bool silent = ctx.commands.isPreviewSilentWhilePaused();
+        bool silent = ctx.ui.previewAudio.silentWhilePaused;
         if (ImGui::Checkbox(
                 ("playback.refactorEditor.inspector.previewSilentPaused"_tr() + "##set-silent-paused").c_str(),
                 &silent
             ))
-            ctx.commands.setPreviewSilentWhilePaused(silent);
+            ctx.dispatch(state::editor::actions::SetPreviewSilentWhilePaused{silent});
         widgets::itemTooltip("playback.refactorEditor.inspector.previewSilentPausedHint"_tr().c_str());
         drawWrappedHint("playback.refactorEditor.inspector.previewAudioHint"_tr());
         endCollapsibleCard();
@@ -272,7 +272,7 @@ void DetailsPanel::drawWorldPage(PanelContext const& ctx) {
     ImGui::EndDisabled();
 }
 
-void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
+void DetailsPanel::drawWorldEntitiesCard(EditorFrameContext const& ctx) {
     auto const& visibility = ctx.state.project->visibility;
     auto const  rows =
         buildWorldEntityRows(ctx.state.replayPlayers, ctx.state.replayEntities, visibility, mSeenEntities);
@@ -624,7 +624,7 @@ void DetailsPanel::drawWorldEntitiesCard(PanelContext const& ctx) {
     endCollapsibleCard();
 }
 
-void DetailsPanel::drawWorldRenderFilterCard(PanelContext const& ctx) {
+void DetailsPanel::drawWorldRenderFilterCard(EditorFrameContext const& ctx) {
     using Visibility = state::editing::model::SceneVisibility;
     struct Pill {
         bool Visibility::* flag;
@@ -709,7 +709,7 @@ void DetailsPanel::drawWorldRenderFilterCard(PanelContext const& ctx) {
     endCollapsibleCard();
 }
 
-void DetailsPanel::drawWorldHudCard(PanelContext const& ctx) {
+void DetailsPanel::drawWorldHudCard(EditorFrameContext const& ctx) {
     static constexpr std::array kElements{
         visuals::HudElement::Chat,
         visuals::HudElement::BossBar,
@@ -721,7 +721,7 @@ void DetailsPanel::drawWorldHudCard(PanelContext const& ctx) {
         visuals::HudElement::MobNameTags,
     };
     auto const                shownCount = std::ranges::count_if(kElements, [&](visuals::HudElement element) {
-        return ctx.commands.isHudElementShown(element);
+        return ctx.ui.isHudElementShown(element);
     });
     std::string const         title      = "playback.refactorEditor.world.hudNameTags"_tr();
     CollapsibleCardSpec const spec{
@@ -752,10 +752,10 @@ void DetailsPanel::drawWorldHudCard(PanelContext const& ctx) {
             if (ImGui::BeginTable("##hud-grid", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) {
                 for (auto const& toggle : toggles) {
                     ImGui::TableNextColumn();
-                    bool shown = ctx.commands.isHudElementShown(toggle.element);
+                    bool shown = ctx.ui.isHudElementShown(toggle.element);
                     ImGui::PushID(static_cast<int>(toggle.element));
                     if (ImGui::Checkbox((toggle.label + "##set-hud").c_str(), &shown))
-                        ctx.commands.setHudElementShown(toggle.element, shown);
+                        ctx.dispatch(state::editor::actions::SetHudElementShown{toggle.element, shown});
                     ImGui::PopID();
                     if (toggle.element == visuals::HudElement::Hotbar)
                         widgets::itemTooltip("playback.refactorEditor.inspector.hudHotbarHint"_tr().c_str());
@@ -765,10 +765,10 @@ void DetailsPanel::drawWorldHudCard(PanelContext const& ctx) {
             ImGui::PopStyleVar();
         } else {
             for (auto const& toggle : toggles) {
-                bool shown = ctx.commands.isHudElementShown(toggle.element);
+                bool shown = ctx.ui.isHudElementShown(toggle.element);
                 ImGui::PushID(static_cast<int>(toggle.element));
                 if (ImGui::Checkbox((toggle.label + "##set-hud").c_str(), &shown))
-                    ctx.commands.setHudElementShown(toggle.element, shown);
+                    ctx.dispatch(state::editor::actions::SetHudElementShown{toggle.element, shown});
                 ImGui::PopID();
                 if (toggle.element == visuals::HudElement::Hotbar)
                     widgets::itemTooltip("playback.refactorEditor.inspector.hudHotbarHint"_tr().c_str());
@@ -799,10 +799,10 @@ void DetailsPanel::drawWorldHudCard(PanelContext const& ctx) {
                 )) {
                 for (auto const& toggle : toggles) {
                     ImGui::TableNextColumn();
-                    bool shown = ctx.commands.isHudElementShown(toggle.element);
+                    bool shown = ctx.ui.isHudElementShown(toggle.element);
                     ImGui::PushID(static_cast<int>(toggle.element));
                     if (ImGui::Checkbox((toggle.label + "##set-nametag").c_str(), &shown))
-                        ctx.commands.setHudElementShown(toggle.element, shown);
+                        ctx.dispatch(state::editor::actions::SetHudElementShown{toggle.element, shown});
                     ImGui::PopID();
                 }
                 ImGui::EndTable();
@@ -810,10 +810,10 @@ void DetailsPanel::drawWorldHudCard(PanelContext const& ctx) {
             ImGui::PopStyleVar();
         } else {
             for (auto const& toggle : toggles) {
-                bool shown = ctx.commands.isHudElementShown(toggle.element);
+                bool shown = ctx.ui.isHudElementShown(toggle.element);
                 ImGui::PushID(static_cast<int>(toggle.element));
                 if (ImGui::Checkbox((toggle.label + "##set-nametag").c_str(), &shown))
-                    ctx.commands.setHudElementShown(toggle.element, shown);
+                    ctx.dispatch(state::editor::actions::SetHudElementShown{toggle.element, shown});
                 ImGui::PopID();
             }
         }
@@ -822,7 +822,7 @@ void DetailsPanel::drawWorldHudCard(PanelContext const& ctx) {
     endCollapsibleCard();
 }
 
-void DetailsPanel::drawWorldEnvironmentCard(PanelContext const& ctx) {
+void DetailsPanel::drawWorldEnvironmentCard(EditorFrameContext const& ctx) {
     std::string const title = "playback.refactorEditor.world.environment"_tr();
     if (!beginCollapsibleCard({"##card-world-env", title.c_str()}, mWorldEnvironmentOpen)) {
         mDaytimeOverrideDragging = false;

@@ -38,7 +38,7 @@ bool vectorInput2(char const* id, float (&values)[2], std::array<char const*, 2>
 
 [[nodiscard]] std::string weatherModeLabel(state::editing::model::WeatherOverride mode);
 
-void drawSeekHeaderSlot(PanelContext const& ctx, int tick);
+void drawSeekHeaderSlot(EditorFrameContext const& ctx, int tick);
 
 void drawLockedHint();
 

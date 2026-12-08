@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/EditorFrameContext.h"
 #include "playback/editor/ui/components/TimelineScale.h"
 #include "playback/editor/ui/components/Widgets.h"
 
@@ -112,6 +112,6 @@ void drawDashedHorizontalLine(
 
 [[nodiscard]] std::string weatherModeLabel(state::editing::model::WeatherOverride mode);
 
-[[nodiscard]] std::vector<state::editing::model::KeyframeRef> selectedKeyframeRefs(PanelContext const& ctx);
+[[nodiscard]] std::vector<state::editing::model::KeyframeRef> selectedKeyframeRefs(EditorFrameContext const& ctx);
 
 } // namespace playback::editor::ui::timeline_detail

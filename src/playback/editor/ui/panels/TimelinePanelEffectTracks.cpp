@@ -270,7 +270,7 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
     float              hoveredSpeedKeyX      = 0.0f;
     float              hoveredSpeedKeyY      = centerY;
     float              hoveredSpeedKeyRadius = keyRadius;
-    if (mouseInRow && mTool != TimelineTool::Razor) {
+    if (mouseInRow && mTool != state::editor::TimelineTool::Razor) {
         float bestDist = std::numeric_limits<float>::max();
         for (auto const& [keyTick, key] : speedTrack.keysByTick) {
             bool const  dragging  = mDraggingSpeedKeyframeOriginTick == keyTick;
@@ -299,7 +299,7 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
     // 4) Speed keyframe hover tooltip and mouse interaction.
     bool const overSpeedKey = hoveredSpeedKeyTick.has_value();
     if (overSpeedKey) {
-        if (mTool != TimelineTool::BoxSelect) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (mTool != state::editor::TimelineTool::BoxSelect) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         if (mDraggingSpeedKeyframeOriginTick < 0) {
             if (auto const keyIt = speedTrack.keysByTick.find(*hoveredSpeedKeyTick);
                 keyIt != speedTrack.keysByTick.end()) {
@@ -315,17 +315,17 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
             clickConsumed          = true;
             mSpeedKeyframeMenuTick = *hoveredSpeedKeyTick;
             ctx.selection.selectSpeedKeyframe(*hoveredSpeedKeyTick);
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             widgets::openAnchoredPopup(
                 "##timeline-speed-keyframe-menu",
                 {hoveredSpeedKeyX - hoveredSpeedKeyRadius, hoveredSpeedKeyY - hoveredSpeedKeyRadius},
                 {hoveredSpeedKeyX + hoveredSpeedKeyRadius, hoveredSpeedKeyY + hoveredSpeedKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (!clickConsumed && mTool != state::editor::TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredSpeedKeyTick;
             ctx.selection.selectSpeedKeyframe(keyTick);
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             if (trackLocked) {
                 submitSeek(ctx, keyTick);
             } else {
@@ -338,9 +338,9 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
     }
 
     // 5) Pen preview / Ctrl+Click / double-click / context menu / seek on empty speed lane.
-    bool const penMode       = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
-    bool const altBoxSelect  = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+    bool const penMode       = mTool == state::editor::TimelineTool::Pen;
+    bool const ctrlSelectPen = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
+    bool const altBoxSelect  = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyAlt;
     std::optional<int> penPreviewTick;
     if (mouseInRow && !overSpeedKey && !trackLocked && (penMode || ctrlSelectPen)) {
         int penTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -373,9 +373,9 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
             action.speedValue = static_cast<float>(previewSpeed);
             ctx.submitAction(std::move(action));
             queueSpeedKeyframeSelection(*penPreviewTick);
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
         }
-    } else if (mouseInRow && (!overSpeedKey || mTool == TimelineTool::BoxSelect) && !clickConsumed) {
+    } else if (mouseInRow && (!overSpeedKey || mTool == state::editor::TimelineTool::BoxSelect) && !clickConsumed) {
         if (!overSpeedKey && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             clickConsumed = true;
             int tick      = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -383,9 +383,9 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
             mSpeedLaneMenuTick  = tick;
             float const anchorX = scale.xAt(static_cast<float>(tick));
             ctx.selection.selectSpeedTrack();
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             widgets::openAnchoredPopup("##timeline-speed-menu", {anchorX, blockTop}, {anchorX, blockBot});
-        } else if (!overSpeedKey && !trackLocked && mTool == TimelineTool::Select
+        } else if (!overSpeedKey && !trackLocked && mTool == state::editor::TimelineTool::Select
                    && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             int addTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
             if (shiftSnap) {
@@ -403,12 +403,12 @@ void TimelinePanel::drawSpeedTrackRow(DrawPass& pass, RowMetrics const& rowMetri
                 action.speedValue = sampled;
                 ctx.submitAction(std::move(action));
                 queueSpeedKeyframeSelection(addTick);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             }
-        } else if (mTool != TimelineTool::BoxSelect && !altBoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (mTool != state::editor::TimelineTool::BoxSelect && !altBoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed = true;
             ctx.selection.selectSpeedTrack();
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             submitSeek(ctx, std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks));
         }
     }
@@ -541,7 +541,7 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
     std::optional<int> hoveredFreezeKeyTick;
     float              hoveredFreezeKeyX      = 0.0f;
     float              hoveredFreezeKeyRadius = keyRadius;
-    if (mouseInRow && mTool != TimelineTool::Razor) {
+    if (mouseInRow && mTool != state::editor::TimelineTool::Razor) {
         float bestDist = std::numeric_limits<float>::max();
         for (auto const& [keyTick, key] : freezeTrack.keysByTick) {
             bool const  dragging  = mDraggingFreezeKeyframeOriginTick == keyTick;
@@ -568,7 +568,7 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
     // 3) Freeze keyframe hover tooltip and mouse interaction.
     bool const overFreezeKey = hoveredFreezeKeyTick.has_value();
     if (overFreezeKey) {
-        if (mTool != TimelineTool::BoxSelect) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (mTool != state::editor::TimelineTool::BoxSelect) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         if (mDraggingFreezeKeyframeOriginTick < 0) {
             if (auto const keyIt = freezeTrack.keysByTick.find(*hoveredFreezeKeyTick);
                 keyIt != freezeTrack.keysByTick.end()) {
@@ -587,17 +587,17 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
             clickConsumed           = true;
             mFreezeKeyframeMenuTick = *hoveredFreezeKeyTick;
             ctx.selection.selectFreezeKeyframe(*hoveredFreezeKeyTick);
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             widgets::openAnchoredPopup(
                 "##timeline-freeze-keyframe-menu",
                 {hoveredFreezeKeyX - hoveredFreezeKeyRadius, bandCenterY - hoveredFreezeKeyRadius},
                 {hoveredFreezeKeyX + hoveredFreezeKeyRadius, bandCenterY + hoveredFreezeKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (!clickConsumed && mTool != state::editor::TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredFreezeKeyTick;
             ctx.selection.selectFreezeKeyframe(keyTick);
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             if (trackLocked) {
                 submitSeek(ctx, keyTick);
             } else {
@@ -610,9 +610,9 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
     }
 
     // 4) Pen preview / Ctrl+Click / double-click / context menu / seek on empty freeze lane.
-    bool const penMode       = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
-    bool const altBoxSelect  = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+    bool const penMode       = mTool == state::editor::TimelineTool::Pen;
+    bool const ctrlSelectPen = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
+    bool const altBoxSelect  = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyAlt;
     std::optional<int> penPreviewTick;
     if (mouseInRow && !overFreezeKey && !trackLocked && (penMode || ctrlSelectPen)) {
         int penTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -640,7 +640,7 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
             clickConsumed = true;
             addFreezeKeyframeAt(ctx, *penPreviewTick);
         }
-    } else if (mouseInRow && (!overFreezeKey || mTool == TimelineTool::BoxSelect) && !clickConsumed) {
+    } else if (mouseInRow && (!overFreezeKey || mTool == state::editor::TimelineTool::BoxSelect) && !clickConsumed) {
         if (!overFreezeKey && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             clickConsumed = true;
             int tick      = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -648,9 +648,9 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
             mFreezeLaneMenuTick = tick;
             float const anchorX = scale.xAt(static_cast<float>(tick));
             ctx.selection.selectFreezeTrack();
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             widgets::openAnchoredPopup("##timeline-freeze-menu", {anchorX, blockTop}, {anchorX, blockBot});
-        } else if (!overFreezeKey && !trackLocked && mTool == TimelineTool::Select
+        } else if (!overFreezeKey && !trackLocked && mTool == state::editor::TimelineTool::Select
                    && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             int addTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
             if (shiftSnap) {
@@ -663,10 +663,10 @@ void TimelinePanel::drawFreezeTrackRow(DrawPass& pass, RowMetrics const& rowMetr
                 clickConsumed = true;
                 addFreezeKeyframeAt(ctx, addTick);
             }
-        } else if (mTool != TimelineTool::BoxSelect && !altBoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (mTool != state::editor::TimelineTool::BoxSelect && !altBoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed = true;
             ctx.selection.selectFreezeTrack();
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             submitSeek(ctx, std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks));
         }
     }
@@ -826,7 +826,7 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
     std::optional<int> hoveredTimelapseKeyTick;
     float              hoveredTimelapseKeyX      = 0.0f;
     float              hoveredTimelapseKeyRadius = keyRadius;
-    if (mouseInRow && mTool != TimelineTool::Razor) {
+    if (mouseInRow && mTool != state::editor::TimelineTool::Razor) {
         float bestDist = std::numeric_limits<float>::max();
         for (auto const& [keyTick, _] : timelapseTrack.keysByTick) {
             bool const  dragging  = mDraggingTimelapseKeyframeOriginTick == keyTick;
@@ -853,7 +853,7 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
     // 3) Timelapse keyframe hover tooltip and mouse interaction.
     bool const overTimelapseKey = hoveredTimelapseKeyTick.has_value();
     if (overTimelapseKey) {
-        if (mTool != TimelineTool::BoxSelect) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (mTool != state::editor::TimelineTool::BoxSelect) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         if (mDraggingTimelapseKeyframeOriginTick < 0) {
             if (auto const keyIt = timelapseTrack.keysByTick.find(*hoveredTimelapseKeyTick);
                 keyIt != timelapseTrack.keysByTick.end()) {
@@ -875,17 +875,17 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
             clickConsumed              = true;
             mTimelapseKeyframeMenuTick = *hoveredTimelapseKeyTick;
             ctx.selection.selectTimelapseKeyframe(*hoveredTimelapseKeyTick);
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             widgets::openAnchoredPopup(
                 "##timeline-timelapse-keyframe-menu",
                 {hoveredTimelapseKeyX - hoveredTimelapseKeyRadius, bandCenterY - hoveredTimelapseKeyRadius},
                 {hoveredTimelapseKeyX + hoveredTimelapseKeyRadius, bandCenterY + hoveredTimelapseKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (!clickConsumed && mTool != state::editor::TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredTimelapseKeyTick;
             ctx.selection.selectTimelapseKeyframe(keyTick);
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             if (trackLocked) {
                 submitSeek(ctx, keyTick);
             } else {
@@ -898,9 +898,9 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
     }
 
     // 4) Pen preview / Ctrl+Click / double-click / context menu / seek on empty timelapse lane.
-    bool const penMode       = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
-    bool const altBoxSelect  = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+    bool const penMode       = mTool == state::editor::TimelineTool::Pen;
+    bool const ctrlSelectPen = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
+    bool const altBoxSelect  = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyAlt;
     std::optional<int> penPreviewTick;
     if (mouseInRow && !overTimelapseKey && !trackLocked && (penMode || ctrlSelectPen)) {
         int penTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -927,7 +927,7 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
             clickConsumed = true;
             addTimelapseKeyframeAt(ctx, *penPreviewTick);
         }
-    } else if (mouseInRow && (!overTimelapseKey || mTool == TimelineTool::BoxSelect) && !clickConsumed) {
+    } else if (mouseInRow && (!overTimelapseKey || mTool == state::editor::TimelineTool::BoxSelect) && !clickConsumed) {
         if (!overTimelapseKey && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             clickConsumed = true;
             int tick      = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -935,9 +935,9 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
             mTimelapseLaneMenuTick = tick;
             float const anchorX    = scale.xAt(static_cast<float>(tick));
             ctx.selection.selectTimelapseTrack();
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             widgets::openAnchoredPopup("##timeline-timelapse-menu", {anchorX, blockTop}, {anchorX, blockBot});
-        } else if (!overTimelapseKey && !trackLocked && mTool == TimelineTool::Select
+        } else if (!overTimelapseKey && !trackLocked && mTool == state::editor::TimelineTool::Select
                    && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             int addTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
             if (shiftSnap) {
@@ -950,10 +950,10 @@ void TimelinePanel::drawTimelapseTrackRow(DrawPass& pass, RowMetrics const& rowM
                 clickConsumed = true;
                 addTimelapseKeyframeAt(ctx, addTick);
             }
-        } else if (mTool != TimelineTool::BoxSelect && !altBoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (mTool != state::editor::TimelineTool::BoxSelect && !altBoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed = true;
             ctx.selection.selectTimelapseTrack();
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             submitSeek(ctx, std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks));
         }
     }
@@ -1132,7 +1132,7 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
     float              hoveredTodKeyY        = (plotTop + plotBottom) * 0.5f;
     float              hoveredTodKeyRadius   = keyRadius;
     bool               hoveredTodKeySelected = false;
-    if (mouseInRow && mTool != TimelineTool::Razor) {
+    if (mouseInRow && mTool != state::editor::TimelineTool::Razor) {
         float bestDist = std::numeric_limits<float>::max();
         for (auto const& [keyTick, key] : timeOfDayTrack.keysByTick) {
             bool const  selected  = ctx.selection.isTimeOfDayKeyframeSelected(keyTick);
@@ -1161,7 +1161,7 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
     // 4) Keyframe hover tooltip and mouse interaction.
     bool const overTodKey = hoveredTodKeyTick.has_value();
     if (overTodKey) {
-        if (mTool != TimelineTool::BoxSelect) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (mTool != state::editor::TimelineTool::BoxSelect) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         if (mDraggingTimeOfDayKeyframeOriginTick < 0) {
             if (auto const keyIt = timeOfDayTrack.keysByTick.find(*hoveredTodKeyTick);
                 keyIt != timeOfDayTrack.keysByTick.end()) {
@@ -1180,14 +1180,14 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
                 hoveredTodKeySelected && ctx.selection.selectedTimeOfDayKeyframes().size() > 1;
             if (!mTimeOfDayKeyframeMenuGroup) {
                 ctx.selection.selectTimeOfDayKeyframe(keyTick);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             }
             widgets::openAnchoredPopup(
                 "##timeline-time-of-day-keyframe-menu",
                 {hoveredTodKeyX - hoveredTodKeyRadius, hoveredTodKeyY - hoveredTodKeyRadius},
                 {hoveredTodKeyX + hoveredTodKeyRadius, hoveredTodKeyY + hoveredTodKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (!clickConsumed && mTool != state::editor::TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredTodKeyTick;
             if (ImGui::GetIO().KeyCtrl && !trackLocked) {
@@ -1199,10 +1199,10 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
                     ctx.selection.clear();
                 } else if (ticks.size() == 1) {
                     ctx.selection.selectTimeOfDayKeyframe(ticks.front());
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 } else {
                     ctx.selection.selectTimeOfDayKeyframes(std::move(ticks));
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 }
             } else if (hoveredTodKeySelected && ctx.selection.selectedTimeOfDayKeyframes().size() > 1 && !trackLocked) {
                 mTimeOfDayGroupDrag                   = true;
@@ -1213,7 +1213,7 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
                 mDraggingTimeOfDayKeyframeMoved       = false;
             } else {
                 ctx.selection.selectTimeOfDayKeyframe(keyTick);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 if (trackLocked) {
                     submitSeek(ctx, keyTick);
                 } else {
@@ -1227,9 +1227,9 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
     }
 
     // 5) Pen preview / Ctrl+Click / Alt+Drag box select / double-click / context menu / seek.
-    bool const penMode            = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen      = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
-    bool const altBoxSelect       = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+    bool const penMode            = mTool == state::editor::TimelineTool::Pen;
+    bool const ctrlSelectPen      = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
+    bool const altBoxSelect       = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyAlt;
     auto const startTodBoxPending = [&](bool penAdd, int penTick) {
         mBoxPending          = true;
         mBoxSelecting        = false;
@@ -1284,7 +1284,7 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
                 addTimeOfDayKeyframeAt(ctx, *penPreviewTick);
             }
         }
-    } else if (mouseInRow && (!overTodKey || mTool == TimelineTool::BoxSelect) && !clickConsumed) {
+    } else if (mouseInRow && (!overTodKey || mTool == state::editor::TimelineTool::BoxSelect) && !clickConsumed) {
         if (!overTodKey && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             clickConsumed = true;
             int tick      = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -1292,9 +1292,9 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
             mTimeOfDayLaneMenuTick = tick;
             float const anchorX    = scale.xAt(static_cast<float>(tick));
             ctx.selection.selectTimeOfDayTrack();
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             widgets::openAnchoredPopup("##timeline-time-of-day-menu", {anchorX, blockTop}, {anchorX, blockBot});
-        } else if (!overTodKey && !trackLocked && mTool == TimelineTool::Select
+        } else if (!overTodKey && !trackLocked && mTool == state::editor::TimelineTool::Select
                    && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             int addTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
             if (shiftSnap) {
@@ -1309,11 +1309,11 @@ void TimelinePanel::drawTimeOfDayTrackRow(DrawPass& pass, RowMetrics const& rowM
             }
         } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed = true;
-            if (penMode || altBoxSelect || mTool == TimelineTool::Select || mTool == TimelineTool::BoxSelect) {
+            if (penMode || altBoxSelect || mTool == state::editor::TimelineTool::Select || mTool == state::editor::TimelineTool::BoxSelect) {
                 startTodBoxPending(false, -1);
             } else {
                 ctx.selection.selectTimeOfDayTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 submitSeek(ctx, std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks));
             }
         }
@@ -1474,7 +1474,7 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
     float              hoveredWeatherKeyX        = 0.0f;
     float              hoveredWeatherKeyRadius   = keyRadius;
     bool               hoveredWeatherKeySelected = false;
-    if (mouseInRow && mTool != TimelineTool::Razor) {
+    if (mouseInRow && mTool != state::editor::TimelineTool::Razor) {
         float bestDist = std::numeric_limits<float>::max();
         for (auto const& [keyTick, _] : weatherTrack.keysByTick) {
             bool const  selected  = ctx.selection.isWeatherKeyframeSelected(keyTick);
@@ -1501,7 +1501,7 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
     // 4) Keyframe hover tooltip and mouse interaction.
     bool const overWeatherKey = hoveredWeatherKeyTick.has_value();
     if (overWeatherKey) {
-        if (mTool != TimelineTool::BoxSelect) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (mTool != state::editor::TimelineTool::BoxSelect) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         if (mDraggingWeatherKeyframeOriginTick < 0) {
             if (auto const keyIt = weatherTrack.keysByTick.find(*hoveredWeatherKeyTick);
                 keyIt != weatherTrack.keysByTick.end()) {
@@ -1518,14 +1518,14 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
                 hoveredWeatherKeySelected && ctx.selection.selectedWeatherKeyframes().size() > 1;
             if (!mWeatherKeyframeMenuGroup) {
                 ctx.selection.selectWeatherKeyframe(keyTick);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             }
             widgets::openAnchoredPopup(
                 "##weather-keyframe-menu",
                 {hoveredWeatherKeyX - hoveredWeatherKeyRadius, bandCenterY - hoveredWeatherKeyRadius},
                 {hoveredWeatherKeyX + hoveredWeatherKeyRadius, bandCenterY + hoveredWeatherKeyRadius}
             );
-        } else if (!clickConsumed && mTool != TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        } else if (!clickConsumed && mTool != state::editor::TimelineTool::BoxSelect && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed     = true;
             int const keyTick = *hoveredWeatherKeyTick;
             if (ImGui::GetIO().KeyShift && !trackLocked) {
@@ -1541,7 +1541,7 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
                 } else {
                     ctx.selection.selectWeatherKeyframe(keyTick);
                 }
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             } else if (ImGui::GetIO().KeyCtrl && !trackLocked) {
                 std::vector<int> ticks = ctx.selection.selectedWeatherKeyframes();
                 auto const       it    = std::ranges::find(ticks, keyTick);
@@ -1551,10 +1551,10 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
                     ctx.selection.clear();
                 } else if (ticks.size() == 1) {
                     ctx.selection.selectWeatherKeyframe(ticks.front());
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 } else {
                     ctx.selection.selectWeatherKeyframes(std::move(ticks));
-                    ctx.commands.showSelectionInspector();
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 }
             } else if (hoveredWeatherKeySelected && ctx.selection.selectedWeatherKeyframes().size() > 1
                        && !trackLocked) {
@@ -1566,7 +1566,7 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
                 mDraggingWeatherKeyframeMoved       = false;
             } else {
                 ctx.selection.selectWeatherKeyframe(keyTick);
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 if (trackLocked) {
                     submitSeek(ctx, keyTick);
                 } else {
@@ -1580,9 +1580,9 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
     }
 
     // 5) Pen preview / Ctrl+Click / Alt+Drag box select / double-click / context menu / seek.
-    bool const penMode       = mTool == TimelineTool::Pen;
-    bool const ctrlSelectPen = mTool == TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
-    bool const altBoxSelect  = mTool == TimelineTool::Select && ImGui::GetIO().KeyAlt;
+    bool const penMode       = mTool == state::editor::TimelineTool::Pen;
+    bool const ctrlSelectPen = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt;
+    bool const altBoxSelect  = mTool == state::editor::TimelineTool::Select && ImGui::GetIO().KeyAlt;
     auto const startWeatherBoxPending = [&](bool penAdd, int penTick) {
         mBoxPending          = true;
         mBoxSelecting        = false;
@@ -1627,7 +1627,7 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
                 addWeatherKeyframeAt(ctx, *penPreviewTick);
             }
         }
-    } else if (mouseInRow && (!overWeatherKey || mTool == TimelineTool::BoxSelect) && !clickConsumed) {
+    } else if (mouseInRow && (!overWeatherKey || mTool == state::editor::TimelineTool::BoxSelect) && !clickConsumed) {
         if (!overWeatherKey && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             clickConsumed = true;
             int tick      = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
@@ -1635,9 +1635,9 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
             mWeatherLaneMenuTick = tick;
             float const anchorX  = scale.xAt(static_cast<float>(tick));
             ctx.selection.selectWeatherTrack();
-            ctx.commands.showSelectionInspector();
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
             widgets::openAnchoredPopup("##weather-lane-menu", {anchorX, blockTop}, {anchorX, blockBot});
-        } else if (!overWeatherKey && !trackLocked && mTool == TimelineTool::Select
+        } else if (!overWeatherKey && !trackLocked && mTool == state::editor::TimelineTool::Select
                    && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             int addTick = std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks);
             if (shiftSnap) {
@@ -1652,11 +1652,11 @@ void TimelinePanel::drawWeatherTrackRow(DrawPass& pass, RowMetrics const& rowMet
             }
         } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             clickConsumed = true;
-            if (penMode || altBoxSelect || mTool == TimelineTool::Select || mTool == TimelineTool::BoxSelect) {
+            if (penMode || altBoxSelect || mTool == state::editor::TimelineTool::Select || mTool == state::editor::TimelineTool::BoxSelect) {
                 startWeatherBoxPending(false, -1);
             } else {
                 ctx.selection.selectWeatherTrack();
-                ctx.commands.showSelectionInspector();
+                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
                 submitSeek(ctx, std::clamp(scale.tickAt(mouse.x), 0, state.totalTicks));
             }
         }

@@ -439,9 +439,9 @@ void CameraPathOverlay::advanceBuild() {
     }
 }
 
-void CameraPathOverlay::draw(PanelContext const& ctx, Rect const& videoRect, ImDrawList* drawList) {
+void CameraPathOverlay::draw(EditorFrameContext const& ctx, Rect const& videoRect, ImDrawList* drawList) {
     auto const& timeline = ctx.state.cameraTimeline;
-    if (!ctx.state.editorVisible || !ctx.project() || !timeline || !ctx.commands.isCameraPathVisible()) {
+    if (!ctx.state.editorVisible || !ctx.project() || !timeline || !ctx.ui.cameraPathVisible) {
         clear();
         return;
     }

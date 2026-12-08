@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/EditorFrameContext.h"
 #include "playback/editor/ui/components/CameraPathOverlay.h"
 #include "playback/editor/ui/components/Splitter.h"
 
@@ -14,9 +14,8 @@ namespace playback::editor::ui {
 
 class ViewportPanel {
 public:
-    void               draw(PanelContext const& ctx, bool maximized = false);
+    void               draw(EditorFrameContext const& ctx, bool maximized = false);
     void               setGameTexture(ImTextureID texture);
-    void               setVideoAspectRatio(float aspectRatio);
     void               clearCameraPath() { mCameraPath.clear(); }
     [[nodiscard]] Rect videoRect() const { return mVideoRect; }
     // Floating transport capsule over the video; empty when the viewport is not maximized.
@@ -24,33 +23,21 @@ public:
     [[nodiscard]] ImTextureID gameTexture() const { return mGameTexture; }
     [[nodiscard]] bool        hasGameTexture() const { return mGameTexture != ImTextureID{}; }
 
-    [[nodiscard]] bool isInfoOverlayVisible() const { return mInfoOverlayVisible; }
-    void               setInfoOverlayVisible(bool visible) { mInfoOverlayVisible = visible; }
-    [[nodiscard]] bool isAutoPreviewEnabled() const { return mAutoPreview; }
-    void               setAutoPreviewEnabled(bool enabled) { mAutoPreview = enabled; }
-    [[nodiscard]] core::ui::guides::GuideSet compositionGuides() const { return mGuides; }
-    void                                     setCompositionGuides(core::ui::guides::GuideSet set) { mGuides = set; }
-    [[nodiscard]] core::ui::guides::GuideSet& guides() { return mGuides; }
-
 private:
-    void drawToolbar(PanelContext const& ctx);
-    void drawCompositionGuides(ImDrawList* drawList) const;
-    void drawInfoOverlay(PanelContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const;
-    void drawFloatingTransport(PanelContext const& ctx, ImVec2 const& sceneMin, ImVec2 const& sceneMax);
+    void drawToolbar(EditorFrameContext const& ctx);
+    void drawCompositionGuides(ImDrawList* drawList, core::ui::guides::GuideSet const& guides) const;
+    void drawInfoOverlay(EditorFrameContext const& ctx, ImVec2 const& videoMin, ImDrawList* drawList) const;
+    void drawFloatingTransport(EditorFrameContext const& ctx, ImVec2 const& sceneMin, ImVec2 const& sceneMax);
     // Nearest entity whose projected box covers the mouse in the last rendered view.
     [[nodiscard]] std::optional<state::ViewportEntityView>
-         pickEntityAt(PanelContext const& ctx, ImVec2 const& mouse) const;
-    void pickCoordsAt(PanelContext const& ctx, ImVec2 const& mouse);
-    void drawEntityPickMenu(PanelContext const& ctx);
+         pickEntityAt(EditorFrameContext const& ctx, ImVec2 const& mouse) const;
+    void pickCoordsAt(EditorFrameContext const& ctx, ImVec2 const& mouse);
+    void drawEntityPickMenu(EditorFrameContext const& ctx);
 
     ImTextureID       mGameTexture{};
-    float             mVideoAspectRatio{16.0f / 9.0f};
     Rect              mVideoRect{};
     Rect              mOverlayRect{};
     CameraPathOverlay mCameraPath;
-    bool              mInfoOverlayVisible{true};
-    bool              mAutoPreview{true};
-    core::ui::guides::GuideSet mGuides{};
     // Entity under the cursor when the viewport was right-clicked; the menu acts on it.
     std::optional<state::ViewportEntityView> mPickedEntity;
     // Empty-space menu: the block under the cursor, else the rendered camera position, as command-ready text.

@@ -134,14 +134,14 @@ std::string weatherModeLabel(state::editing::model::WeatherOverride mode) {
     return "playback.refactorEditor.worldEnv.weatherRecorded"_tr();
 }
 
-void drawSeekHeaderSlot(PanelContext const& ctx, int tick) {
+void drawSeekHeaderSlot(EditorFrameContext const& ctx, int tick) {
     if (widgets::iconButton(
             "##seek-keyframe",
             ICON_CLOCK,
             "playback.refactorEditor.details.seekToKeyframeTip"_tr().c_str(),
             ctx.state.currentTick != tick
         )) {
-        ctx.commands.seekTo(tick);
+        ctx.dispatch(state::editor::actions::SeekTo{tick});
     }
 }
 
@@ -239,11 +239,11 @@ void DetailsPanel::resetSelectionDrafts() {
     resetAudioDrafts();
 }
 
-void DetailsPanel::draw(PanelContext const& ctx) {
+void DetailsPanel::draw(EditorFrameContext const& ctx) {
     draw(ctx, ctx.uiMetrics.isCompact() ? ChromeMode::CompactTabs : ChromeMode::VerticalRail, nullptr);
 }
 
-void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeRequested) {
+void DetailsPanel::draw(EditorFrameContext const& ctx, ChromeMode chrome, bool* closeRequested) {
     std::optional<PendingAudioPick::Result> pendingAudioPick;
     {
         std::lock_guard lock(mPendingAudioPick->mutex);
@@ -319,7 +319,7 @@ void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeR
     case ChromeMode::VerticalRail:
     default: {
         float const railW = metrics::rail();
-        drawRail(railW, avail.y);
+        drawRail(ctx, railW, avail.y);
         bodyX = origin.x + railW;
         bodyW = std::max(1.0f, avail.x - railW);
         break;
@@ -341,7 +341,7 @@ void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeR
     ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonSubtleBorder);
     ImGui::BeginChild("##InspectorBody", {std::max(1.0f, bodyW), bodyH}, ImGuiChildFlags_AlwaysUseWindowPadding);
     std::string selectionKey;
-    if (mPage == InspectorPage::Selection) {
+    if (mPage == state::editor::InspectorPage::Selection) {
         if (!ctx.selection.hasSelection()) {
             selectionKey = "none";
         } else {
@@ -353,7 +353,7 @@ void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeR
             selectionKey += "#c" + std::to_string(ctx.selection.clipCutCount());
         }
     }
-    if (mPage != mLastDrawnPage || (mPage == InspectorPage::Selection && selectionKey != mLastSelectionKey)) {
+    if (mPage != mLastDrawnPage || (mPage == state::editor::InspectorPage::Selection && selectionKey != mLastSelectionKey)) {
         ImGui::SetScrollY(0.0f);
         mLastDrawnPage    = mPage;
         mLastSelectionKey = std::move(selectionKey);
@@ -365,28 +365,29 @@ void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeR
         mDaytimeOverrideDragging = false;
         widgets::noActiveProjectPlaceholder();
     } else {
-        if (mPage != InspectorPage::Selection) {
+        if (mPage != state::editor::InspectorPage::Selection) {
             resetSelectionDrafts();
         }
-        if (mPage != InspectorPage::World) {
+        if (mPage != state::editor::InspectorPage::World) {
             mDaytimeOverrideDragging = false;
         }
         switch (mPage) {
-        case InspectorPage::Selection:
+        case state::editor::InspectorPage::Selection:
             drawSelectionPage(ctx);
             break;
-        case InspectorPage::World:
+        case state::editor::InspectorPage::World:
             drawWorldPage(ctx);
             break;
-        case InspectorPage::Export:
+        case state::editor::InspectorPage::Export:
             mExportPage.draw(ctx);
             if (mExportPage.takeWorldPageRequest()) {
-                mPage                 = InspectorPage::World;
+                mPage = state::editor::InspectorPage::World;
+                ctx.dispatch(state::editor::actions::SetInspectorPage{state::editor::InspectorPage::World});
                 mWorldEnvironmentOpen = true;
                 mScrollToEnvironment  = 30;
             }
             break;
-        case InspectorPage::Settings:
+        case state::editor::InspectorPage::Settings:
             drawSettingsPage(ctx);
             break;
         }
@@ -396,7 +397,7 @@ void DetailsPanel::draw(PanelContext const& ctx, ChromeMode chrome, bool* closeR
     ImGui::PopStyleVar(7);
 }
 
-void DetailsPanel::drawRail(float width, float height) {
+void DetailsPanel::drawRail(EditorFrameContext const& ctx, float width, float height) {
     ImVec2 const origin   = ImGui::GetCursorScreenPos();
     auto*        drawList = ImGui::GetWindowDrawList();
     float const  scale    = metrics::scale();
@@ -409,16 +410,16 @@ void DetailsPanel::drawRail(float width, float height) {
     );
 
     struct Entry {
-        InspectorPage page;
+        state::editor::InspectorPage page;
         char const*   icon;
         std::string   tooltip;
         bool          enabled;
     };
     std::array const entries{
-        Entry{InspectorPage::Selection, ICON_PANEL_LEFT, "playback.refactorEditor.inspector.selection"_tr(), true},
-        Entry{InspectorPage::World,     ICON_WORLD,      "playback.refactorEditor.inspector.world"_tr(),     true},
-        Entry{InspectorPage::Export,    ICON_EXPORT,     "playback.refactorEditor.inspector.export"_tr(),    true},
-        Entry{InspectorPage::Settings,  ICON_SETTINGS,   "playback.refactorEditor.inspector.settings"_tr(),  true},
+        Entry{state::editor::InspectorPage::Selection, ICON_PANEL_LEFT, "playback.refactorEditor.inspector.selection"_tr(), true},
+        Entry{state::editor::InspectorPage::World,     ICON_WORLD,      "playback.refactorEditor.inspector.world"_tr(),     true},
+        Entry{state::editor::InspectorPage::Export,    ICON_EXPORT,     "playback.refactorEditor.inspector.export"_tr(),    true},
+        Entry{state::editor::InspectorPage::Settings,  ICON_SETTINGS,   "playback.refactorEditor.inspector.settings"_tr(),  true},
     };
 
     float const button = metrics::iconButton();
@@ -437,7 +438,10 @@ void DetailsPanel::drawRail(float width, float height) {
         ImGui::EndDisabled();
         widgets::itemTooltip(entry.tooltip.c_str());
         ImGui::PopID();
-        if (clicked && entry.enabled) mPage = entry.page;
+        if (clicked && entry.enabled) {
+            mPage = entry.page;
+            ctx.dispatch(state::editor::actions::SetInspectorPage{entry.page});
+        }
 
         ImU32 const iconCol =
             widgets::drawRailButtonChrome(drawList, btnMin, button, active, hovered, held, entry.enabled);
@@ -446,7 +450,7 @@ void DetailsPanel::drawRail(float width, float height) {
     }
 }
 
-void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float height, bool* closeRequested) {
+void DetailsPanel::drawCompactHeader(EditorFrameContext const& ctx, float width, float height, bool* closeRequested) {
     ImVec2 const origin   = ImGui::GetCursorScreenPos();
     auto*        drawList = ImGui::GetWindowDrawList();
     float const  scale    = metrics::scale();
@@ -458,29 +462,29 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
     );
 
     struct Entry {
-        InspectorPage page;
+        state::editor::InspectorPage page;
         char const*   icon;
         std::string   label;
         std::string   tooltip;
     };
     std::array const entries{
         Entry{
-              InspectorPage::Selection,
+              state::editor::InspectorPage::Selection,
               ICON_PANEL_LEFT,                                 "playback.refactorEditor.compactShell.tabSelection"_tr(),
               "playback.refactorEditor.inspector.selection"_tr(),
               },
         Entry{
-              InspectorPage::World,
+              state::editor::InspectorPage::World,
               ICON_WORLD,                                                              "playback.refactorEditor.compactShell.tabWorld"_tr(),
               "playback.refactorEditor.inspector.world"_tr(),
               },
         Entry{
-              InspectorPage::Export,
+              state::editor::InspectorPage::Export,
               ICON_EXPORT, "playback.refactorEditor.compactShell.tabExport"_tr(),
               "playback.refactorEditor.inspector.export"_tr(),
               },
         Entry{
-              InspectorPage::Settings,
+              state::editor::InspectorPage::Settings,
               ICON_SETTINGS,                                     "playback.refactorEditor.compactShell.tabSettings"_tr(),
               "playback.refactorEditor.inspector.settings"_tr(),
               },
@@ -533,7 +537,10 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
 
         ImGui::SetCursorScreenPos({pillMinX, origin.y});
         ImGui::PushID(static_cast<int>(entry.page));
-        if (ImGui::InvisibleButton("##compact-tab", {segW, height})) mPage = entry.page;
+        if (ImGui::InvisibleButton("##compact-tab", {segW, height})) {
+            mPage = entry.page;
+            ctx.dispatch(state::editor::actions::SetInspectorPage{entry.page});
+        }
         bool const hovered = ImGui::IsItemHovered();
         bool const held    = ImGui::IsItemActive();
         if (hovered) widgets::itemTooltip(entry.tooltip.c_str());
@@ -570,7 +577,7 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
     ImGui::SetCursorScreenPos(closeMin);
     if (ImGui::InvisibleButton("##compact-drawer-close", {closeW, height})) {
         if (closeRequested) *closeRequested = true;
-        else ctx.commands.setInspectorDrawerOpen(false);
+        else ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
     }
     bool const closeHovered = ImGui::IsItemHovered();
     bool const closeActive  = ImGui::IsItemActive();
@@ -578,7 +585,7 @@ void DetailsPanel::drawCompactHeader(PanelContext const& ctx, float width, float
     drawGhostCloseButton(drawList, closeMin, closeMax, scale, closeHovered, closeActive);
 }
 
-void DetailsPanel::drawDrawerHeader(PanelContext const& ctx, float width, float height, bool* closeRequested) {
+void DetailsPanel::drawDrawerHeader(EditorFrameContext const& ctx, float width, float height, bool* closeRequested) {
     ImVec2 const origin   = ImGui::GetCursorScreenPos();
     auto*        drawList = ImGui::GetWindowDrawList();
     float const  scale    = metrics::scale();
@@ -602,19 +609,19 @@ void DetailsPanel::drawDrawerHeader(PanelContext const& ctx, float width, float 
     char const* pageIcon = ICON_PANEL_LEFT;
     std::string pageTitle;
     switch (mPage) {
-    case InspectorPage::World:
+    case state::editor::InspectorPage::World:
         pageIcon  = ICON_WORLD;
         pageTitle = "playback.refactorEditor.inspector.world"_tr();
         break;
-    case InspectorPage::Export:
+    case state::editor::InspectorPage::Export:
         pageIcon  = ICON_EXPORT;
         pageTitle = "playback.refactorEditor.inspector.export"_tr();
         break;
-    case InspectorPage::Settings:
+    case state::editor::InspectorPage::Settings:
         pageIcon  = ICON_SETTINGS;
         pageTitle = "playback.refactorEditor.inspector.settings"_tr();
         break;
-    case InspectorPage::Selection:
+    case state::editor::InspectorPage::Selection:
     default:
         pageIcon  = ICON_PANEL_LEFT;
         pageTitle = "playback.refactorEditor.inspector.selection"_tr();
@@ -682,7 +689,7 @@ void DetailsPanel::drawDrawerHeader(PanelContext const& ctx, float width, float 
     ImGui::SetCursorScreenPos(closeMin);
     if (ImGui::InvisibleButton("##drawer-header-close", {closeW, height})) {
         if (closeRequested) *closeRequested = true;
-        else ctx.commands.setInspectorDrawerOpen(false);
+        else ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
     }
     bool const closeHovered = ImGui::IsItemHovered();
     bool const closeActive  = ImGui::IsItemActive();
@@ -690,7 +697,7 @@ void DetailsPanel::drawDrawerHeader(PanelContext const& ctx, float width, float 
     drawGhostCloseButton(drawList, closeMin, closeMax, scale, closeHovered, closeActive);
 }
 
-void DetailsPanel::drawSelectionPage(PanelContext const& ctx) {
+void DetailsPanel::drawSelectionPage(EditorFrameContext const& ctx) {
     auto const& selection = ctx.selection;
 
     if (drawClip(ctx)) return;
@@ -731,7 +738,7 @@ void DetailsPanel::drawSelectionPage(PanelContext const& ctx) {
     ImGui::TextDisabled("%s", "playback.refactorEditor.details.noSelection"_tr().c_str());
 }
 
-void DetailsPanel::drawOverview(PanelContext const& ctx) {
+void DetailsPanel::drawOverview(EditorFrameContext const& ctx) {
     auto const  project     = ctx.state.project;
     auto const  submit      = [&ctx](EditorAction action) { ctx.submitAction(std::move(action)); };
     auto const* activeScene = state::editing::ClipOps::activeScene(*project);
@@ -806,7 +813,7 @@ void DetailsPanel::drawOverview(PanelContext const& ctx) {
     property::endDangerFooter();
 }
 
-void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
+void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
     property::InspectorHeaderOptions headerOpts{};
     property::beginInspector(
         "playback.refactorEditor.inspector.settings"_tr(),
@@ -820,14 +827,14 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
             std::string           label;
         };
         float const                 scale   = metrics::scale();
-        core::ui::UiScaleTier const current = ctx.commands.uiScaleTier();
+        core::ui::UiScaleTier const current = ctx.ui.uiScaleTier;
         if (property::choiceChip(
                 ("playback.refactorEditor.inspector.uiScaleAuto"_tr() + "##ui-scale-auto").c_str(),
                 current == core::ui::UiScaleTier::Auto,
                 -1.0f,
                 theme::kTextDim
             )) {
-            ctx.commands.setUiScaleTier(core::ui::UiScaleTier::Auto);
+            ctx.dispatch(state::editor::actions::SetUiScaleTier{core::ui::UiScaleTier::Auto});
         }
         std::array const fixedTiers{
             Tier{core::ui::UiScaleTier::Small,  "playback.refactorEditor.inspector.uiScaleSmall"_tr() },
@@ -852,7 +859,7 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
             float const w = !fits2 ? -1.0f : (right ? -1.0f : std::floor(halfW));
             ImGui::PushID(static_cast<int>(entry.tier));
             if (property::choiceChip(entry.label.c_str(), current == entry.tier, w, theme::kTextDim)) {
-                ctx.commands.setUiScaleTier(entry.tier);
+                ctx.dispatch(state::editor::actions::SetUiScaleTier{entry.tier});
             }
             ImGui::PopID();
         }
@@ -909,13 +916,15 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
                         }
                     };
                 if (layoutDesc) {
-                    auto const currentPref = ctx.commands.layoutPreference();
+                    auto const currentPref = ctx.ui.layoutPreference;
                     ImGui::PushID("layout-pref");
                     renderChoices(
                         *layoutDesc,
                         [&](std::string_view val) { return currentPref == core::ui::layoutPreferenceFromName(val); },
                         [&](std::string_view val) {
-                            ctx.commands.setLayoutPreference(core::ui::layoutPreferenceFromName(val));
+                            ctx.dispatch(
+                                state::editor::actions::SetLayoutPreference{core::ui::layoutPreferenceFromName(val)}
+                            );
                         }
                     );
                     ImGui::PopID();
@@ -928,7 +937,7 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
                 }
                 if (inputDesc) {
                     ImGui::TextDisabled("%s", playback::i18n::tr(inputDesc->labelKey).c_str());
-                    auto const currentSim = ctx.commands.simulatedInputMode();
+                    auto const currentSim = ctx.ui.simulatedInputMode;
                     ImGui::PushID("sim-input");
                     renderChoices(
                         *inputDesc,
@@ -937,9 +946,9 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
                             return currentSim == core::ui::inputModeFromName(val);
                         },
                         [&](std::string_view val) {
-                            ctx.commands.setSimulatedInputMode(
+                            ctx.dispatch(state::editor::actions::SetSimulatedInputMode{
                                 val == "auto" ? std::nullopt : core::ui::inputModeFromName(val)
-                            );
+                            });
                         }
                     );
                     ImGui::PopID();
@@ -969,9 +978,9 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
     }
 
     if (property::beginCard("##card-settings-view", "playback.refactorEditor.inspector.viewSettings"_tr().c_str())) {
-        bool cameraPath = ctx.commands.isCameraPathVisible();
+        bool cameraPath = ctx.ui.cameraPathVisible;
         if (ImGui::Checkbox(("playback.refactorEditor.menu.cameraPath"_tr() + "##set-path").c_str(), &cameraPath))
-            ctx.commands.toggleCameraPath();
+            ctx.dispatch(state::editor::actions::ToggleCameraPath{});
         property::endCard();
     }
 
@@ -980,18 +989,18 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
             "playback.refactorEditor.inspector.shortcutKeyframeLens"_tr().c_str()
         )) {
         struct LensOption {
-            ShortcutKeyframeLensMode mode;
-            std::string              label;
+            state::editor::ShortcutKeyframeLensMode mode;
+            std::string                             label;
         };
-        float const                    scale   = metrics::scale();
-        ShortcutKeyframeLensMode const current = ctx.commands.shortcutKeyframeLensMode();
-        std::array const               options{
+        float const                                   scale   = metrics::scale();
+        state::editor::ShortcutKeyframeLensMode const current = ctx.ui.shortcutKeyframeLensMode;
+        std::array const                              options{
             LensOption{
-                       ShortcutKeyframeLensMode::MatchPreview,
+                       state::editor::ShortcutKeyframeLensMode::MatchPreview,
                        "playback.refactorEditor.inspector.shortcutKeyframeLensMatchPreview"_tr()
             },
             LensOption{
-                       ShortcutKeyframeLensMode::FreeCamera,
+                       state::editor::ShortcutKeyframeLensMode::FreeCamera,
                        "playback.refactorEditor.inspector.shortcutKeyframeLensFree"_tr()
             },
         };
@@ -1012,7 +1021,7 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
             float const w = !fits2 ? -1.0f : (right ? -1.0f : std::floor(halfW));
             ImGui::PushID(static_cast<int>(entry.mode));
             if (property::choiceChip(entry.label.c_str(), current == entry.mode, w, theme::kTextDim)) {
-                ctx.commands.setShortcutKeyframeLensMode(entry.mode);
+                ctx.dispatch(state::editor::actions::SetShortcutKeyframeLensMode{entry.mode});
             }
             ImGui::PopID();
         }

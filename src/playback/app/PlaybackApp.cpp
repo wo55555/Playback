@@ -9,7 +9,7 @@
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
-#include "playback/editor/ui/ReplayEditor.h"
+#include "playback/editor/ui/EditorRootView.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/GuiScaleHooks.h"
 #include "playback/exporting/IdleDetectionHooks.h"
@@ -18,6 +18,7 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/ports/IPreferencesStore.h"
 #include "playback/ports/IRecordingSession.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/ports/PlatformHost.h"
@@ -34,6 +35,7 @@
 #include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
 #include "playback/state/browser/ReplayBrowserViewModel.h"
+#include "playback/state/editor/EditorViewModel.h"
 #include "playback/state/recording/RecordingViewModel.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
@@ -137,7 +139,10 @@ PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundl
 PlaybackApp::~PlaybackApp() {
     if (mShutDown) return;
 
-    editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr);
+    editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr, nullptr);
+    if (mEditorViewModel) {
+        mEditorViewModel->setDomainSubmitter({});
+    }
 
     // CRITICAL Windows exit-safety:
     // During normal disable()/unhook(), mEditorController and mEditorContext are explicitly destroyed in
@@ -147,6 +152,8 @@ PlaybackApp::~PlaybackApp() {
     // potentially live export or session in that state can deadlock or touch dead statics, so release()
     // intentionally preserves the exit-safety guarantee when mActiveRuntime is still true.
     if (mActiveRuntime) {
+        (void)mEditorViewModel.release();
+        (void)mPreferencesStore.release();
         (void)mBrowserViewModel.release();
         (void)mRecordingViewModel.release();
         (void)mRecordingSession.release();
@@ -154,6 +161,8 @@ PlaybackApp::~PlaybackApp() {
         (void)mReplaySessionAdapter.release();
         (void)mEditorContext.release();
     } else {
+        mEditorViewModel.reset();
+        mPreferencesStore.reset();
         mBrowserViewModel.reset();
         mRecordingViewModel.reset();
         mRecordingSession.reset();
@@ -436,23 +445,42 @@ void PlaybackApp::attachEditorRuntime() {
     mBrowserViewModel->setDomainSubmitter([ctx = mEditorContext.get()](state::EditorAction action) {
         if (ctx) ctx->submit(std::move(action));
     });
+    if (!mPreferencesStore) {
+        mPreferencesStore = std::make_unique<state::FilePreferencesStore>();
+    }
+    if (!mEditorViewModel) {
+        mEditorViewModel = std::make_unique<state::editor::EditorViewModel>(mPreferencesStore.get());
+    } else {
+        mEditorViewModel->setPreferencesStore(mPreferencesStore.get());
+    }
+    mEditorViewModel->setRuntimeCallbacks(editor::ui::EditorRootView::makeDefaultRuntimeCallbacks());
+    mEditorViewModel->setDomainSubmitter([ctx = mEditorContext.get()](state::EditorAction action) {
+        if (ctx) ctx->submit(std::move(action));
+    });
     editor::bindEditorApp(
         mEditorContext.get(),
         mEditorController.get(),
         mBrowserViewModel.get(),
-        mRecordingViewModel.get()
+        mRecordingViewModel.get(),
+        mEditorViewModel.get()
     );
     mActiveRuntime = true;
 }
 
 void PlaybackApp::detachEditorRuntime() {
-    editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr);
+    editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr, nullptr);
+    if (mEditorViewModel) {
+        mEditorViewModel->setDomainSubmitter({});
+        mEditorViewModel->setRuntimeCallbacks({});
+    }
     if (mBrowserViewModel) {
         mBrowserViewModel->setDomainSubmitter({});
     }
     if (mRecordingViewModel) {
         mRecordingViewModel->setSession(nullptr);
     }
+    mEditorViewModel.reset();
+    mPreferencesStore.reset();
     mBrowserViewModel.reset();
     mRecordingViewModel.reset();
     mRecordingSession.reset();
@@ -481,7 +509,7 @@ void PlaybackApp::logStartupDiagnostics() {
 
 bool PlaybackApp::load() {
     configureLogLevel(mOwner);
-    editor::ui::loadIgnoredCustomPacketsPreference();
+    state::loadIgnoredCustomPacketsPreference();
     state::loadRecordingIndicatorPreference();
 
     if (auto result = playback::i18n::loadDirectory(mOwner.getSelf().getLangDir(), mConfig.locale); !result.ok) {

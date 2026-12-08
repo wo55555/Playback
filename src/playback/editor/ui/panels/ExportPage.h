@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/editor/ui/PanelContext.h"
+#include "playback/editor/ui/EditorFrameContext.h"
 #include "playback/editor/ui/panels/ExportPageLayout.h"
 #include "playback/exporting/ExportPageModel.h"
 
@@ -59,7 +59,7 @@ bool                segmented(
 // The inspector's export page. Owns every export setting; the open commands preset its range before showing it.
 class ExportPage {
 public:
-    void draw(PanelContext const& ctx);
+    void draw(EditorFrameContext const& ctx);
 
     // Range from the timeline's export points; a valid in/out pair starts on 入点到出点.
     void prepare(int totalTicks, bool ffmpegAvailable, int exportInTick, int exportOutTick);
@@ -78,7 +78,7 @@ public:
     // Brings the settings in line with the project and recomputes the summary and whether the export could start.
     // Runs every frame whether or not the page is shown; the timeline plans are compiled again only when the
     // project or the jobs change.
-    void                                            updateReadiness(PanelContext const& ctx);
+    void                                            updateReadiness(EditorFrameContext const& ctx);
     [[nodiscard]] exporting::ExportReadiness const& readiness() const { return mReadiness; }
     // True once after the 背景 card's link asked for the world page.
     [[nodiscard]] bool takeWorldPageRequest() { return std::exchange(mWorldPageRequested, false); }
@@ -96,13 +96,13 @@ private:
     void selectPreset(exporting::ExportPreset const& preset);
     void openPresetDialog(PresetDialog dialog, std::string targetId, std::string const& name);
     void savePresetStore();
-    void drawRangeCard(PanelContext const& ctx);
-    void drawVideoCard(PanelContext const& ctx);
-    void drawBackgroundCard(PanelContext const& ctx);
-    void drawAudioCard(PanelContext const& ctx);
+    void drawRangeCard(EditorFrameContext const& ctx);
+    void drawVideoCard(EditorFrameContext const& ctx);
+    void drawBackgroundCard(EditorFrameContext const& ctx);
+    void drawAudioCard(EditorFrameContext const& ctx);
     void drawOutputCard();
-    void drawAdvancedCard(PanelContext const& ctx);
-    void drawFooter(PanelContext const& ctx);
+    void drawAdvancedCard(EditorFrameContext const& ctx);
+    void drawFooter(EditorFrameContext const& ctx);
     void drawFormatTable(float panelLeftX);
     void settingsChanged();
     void ensureInitialized();

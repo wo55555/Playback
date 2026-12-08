@@ -24,9 +24,10 @@
 #include "playback/core/ui/UiMetrics.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
+#include "playback/editor/ui/EditorRootView.h"
 #include "playback/editor/ui/EditorTheme.h"
-#include "playback/editor/ui/ReplayEditor.h"
 #include "playback/platform/io/StbImageCodec.h"
+#include "playback/ports/IPreferencesStore.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/screen/select_replay/SelectReplayScreen.h"
@@ -34,6 +35,7 @@
 #include "playback/state/EditorState.h"
 #include "playback/state/ReplayBrowserState.h"
 #include "playback/state/browser/ReplayBrowserViewModel.h"
+#include "playback/state/editor/EditorViewModel.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/gallery/ComponentGallery.h"
 #include "playback/ui/theme/Theme.h"
@@ -1113,6 +1115,25 @@ ImGuiWindow* findActiveWindowContaining(char const* needle) {
     return nullptr;
 }
 
+class PreviewPreferencesStore final : public playback::ports::IPreferencesStore {
+public:
+    [[nodiscard]] playback::ports::EditorLayoutPreferences loadEditorLayout() override { return mLayout; }
+    void saveEditorLayout(playback::ports::EditorLayoutPreferences const& prefs) override { mLayout = prefs; }
+    [[nodiscard]] playback::configuration::RecordingIndicatorPosition loadRecordingIndicator() override {
+        return mRecordingIndicator;
+    }
+    void saveRecordingIndicator(playback::configuration::RecordingIndicatorPosition position) override {
+        mRecordingIndicator = position;
+    }
+    void loadIgnoredCustomPackets() override {}
+
+private:
+    playback::ports::EditorLayoutPreferences            mLayout{};
+    playback::configuration::RecordingIndicatorPosition mRecordingIndicator{
+        playback::configuration::RecordingIndicatorPosition::TopRight
+    };
+};
+
 struct PreviewApp {
     D3D11Context                                                      d3d;
     StyleTracker                                                      styleTracker;
@@ -1122,7 +1143,9 @@ struct PreviewApp {
     ID3D11ShaderResourceView*                                         viewportSrv{nullptr};
     playback::state::browser::ReplayBrowserViewModel                  browserViewModel;
     playback::screen::select_replay::SelectReplayScreen               replayBrowserScreen;
-    playback::editor::ui::SubmitAction                                editorSubmit;
+    PreviewPreferencesStore                                           editorPreferences;
+    playback::state::editor::EditorViewModel                          editorViewModel;
+    playback::editor::ui::EditorRootView                              editorRootView;
 
     bool initTextures(std::filesystem::path const& backdropPath) {
         std::unordered_map<std::string, void*> perPathSrvs;
@@ -1154,13 +1177,15 @@ struct PreviewApp {
         }
 
         ui_preview::setPreviewThumbnailTextures(viewportSrv, std::move(perPathSrvs));
-        playback::editor::ui::ReplayEditor::getInstance().setGameTexture(reinterpret_cast<ImTextureID>(viewportSrv));
+        editorRootView.setGameTexture(reinterpret_cast<ImTextureID>(viewportSrv));
         return true;
     }
 
     void setupMockCallbacks() {
         browserViewModel.setDomainSubmitter([](playback::state::EditorAction action) { (void)action; });
-        editorSubmit = [this](playback::state::EditorAction action) {
+        editorViewModel.setPreferencesStore(&editorPreferences);
+        editorViewModel.setRuntimeCallbacks(playback::editor::ui::EditorRootView::makeDefaultRuntimeCallbacks());
+        editorViewModel.setDomainSubmitter([this](playback::state::EditorAction action) {
             using playback::state::EditorActionType;
             switch (action.type) {
             case EditorActionType::TogglePause:
@@ -1172,7 +1197,9 @@ struct PreviewApp {
             default:
                 break;
             }
-        };
+        });
+        editorViewModel.initialize();
+        editorRootView.initializeInput();
     }
 
     void runFrame(
@@ -1196,7 +1223,8 @@ struct PreviewApp {
                 browserViewModel.syncDomainState(mock.browserState);
                 replayBrowserScreen.draw(browserViewModel);
             } else {
-                playback::editor::ui::ReplayEditor::getInstance().draw(mock.editorState, editorSubmit);
+                editorViewModel.syncDomainState(mock.editorState, dt);
+                editorRootView.draw(editorViewModel);
             }
         }
 
@@ -1260,9 +1288,9 @@ struct PreviewApp {
             return false;
         }
 
-        auto& editor = playback::editor::ui::ReplayEditor::getInstance();
-        editor.setUiScaleTier(playback::core::ui::UiScaleTier::Auto);
-        editor.setLayoutPreference(playback::core::ui::LayoutPreference::Auto);
+        namespace editor_actions = playback::state::editor::actions;
+        editorViewModel.dispatch(editor_actions::SetUiScaleTier{playback::core::ui::UiScaleTier::Auto});
+        editorViewModel.dispatch(editor_actions::SetLayoutPreference{playback::core::ui::LayoutPreference::Auto});
 
         auto& io = ImGui::GetIO();
         io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
@@ -1387,9 +1415,9 @@ struct PreviewApp {
             }
 
             // 05: PC Editor Expanded 1600x900
-            editor.selection().clear();
-            editor.setInspectorDrawerOpen(false);
-            editor.setCompactTimelineExpanded(false);
+            editorViewModel.selection().clear();
+            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
+            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
             if (!captureScene(
                     opts.outDir,
                     "05_pc_editor_expanded_1600x900.png",
@@ -1404,7 +1432,7 @@ struct PreviewApp {
             }
 
             // 06: PC Editor Keyframe Inspector 1600x900
-            editor.focusCameraKeyframe("cam-1", 80);
+            editorViewModel.dispatch(editor_actions::FocusCameraKeyframe{"cam-1", 80});
             if (!captureScene(
                     opts.outDir,
                     "06_pc_editor_kf_inspector_1600x900.png",
@@ -1419,8 +1447,8 @@ struct PreviewApp {
             }
 
             // 07: PC Editor Medium Rail 780x620
-            editor.setInspectorDrawerOpen(false);
-            editor.setCompactTimelineExpanded(false);
+            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
+            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
             if (!captureScene(
                     opts.outDir,
                     "07_pc_editor_medium_rail_780x620.png",
@@ -1435,8 +1463,8 @@ struct PreviewApp {
             }
 
             // 08: PC Editor Medium Drawer 780x620
-            editor.focusCameraKeyframe("cam-1", 80);
-            editor.setInspectorDrawerOpen(true);
+            editorViewModel.dispatch(editor_actions::FocusCameraKeyframe{"cam-1", 80});
+            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{true});
             if (!captureScene(
                     opts.outDir,
                     "08_pc_editor_medium_drawer_780x620.png",
@@ -1451,8 +1479,8 @@ struct PreviewApp {
             }
 
             // 09: PC Editor Compact 760x420
-            editor.setInspectorDrawerOpen(false);
-            editor.setCompactTimelineExpanded(false);
+            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
+            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
             if (!captureScene(
                     opts.outDir,
                     "09_pc_editor_compact_760x420.png",
@@ -1512,8 +1540,8 @@ struct PreviewApp {
             ensureBrowserModalClosed(1280, 720, 2.0f, true);
 
             // 12: Android Editor Main 1280x720 @2x Touch
-            editor.setInspectorDrawerOpen(false);
-            editor.setCompactTimelineExpanded(false);
+            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
+            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
             if (!captureScene(
                     opts.outDir,
                     "12_android_editor_main_1280x720.png",
@@ -1528,9 +1556,9 @@ struct PreviewApp {
             }
 
             // 13: Android Editor Right SideSheet 1280x720 @2x Touch
-            editor.focusCameraKeyframe("cam-1", 80);
-            editor.setInspectorDrawerOpen(true);
-            editor.setCompactTimelineExpanded(false);
+            editorViewModel.dispatch(editor_actions::FocusCameraKeyframe{"cam-1", 80});
+            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{true});
+            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
             if (!captureScene(
                     opts.outDir,
                     "13_android_editor_sidesheet_1280x720.png",
@@ -1545,8 +1573,8 @@ struct PreviewApp {
             }
 
             // 14: Android Editor Multi-Track BottomSheet 1280x720 @2x Touch
-            editor.setInspectorDrawerOpen(false);
-            editor.setCompactTimelineExpanded(true);
+            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
+            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{true});
             if (!captureScene(
                     opts.outDir,
                     "14_android_editor_multitrack_1280x720.png",
@@ -1561,8 +1589,8 @@ struct PreviewApp {
             }
 
             // 15: Android Editor Jog Wheel 1280x720 @2x Touch
-            editor.setInspectorDrawerOpen(false);
-            editor.setCompactTimelineExpanded(false);
+            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
+            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
             warmupFrames(PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true, 6);
             if (auto* scrubDock = ImGui::FindWindowByName("##CompactScrubDock"); scrubDock != nullptr) {
                 constexpr float kDp  = 2.0f;
@@ -1978,7 +2006,8 @@ int runInteractiveMode(PreviewApp& app, CliOptions const& opts) {
                 app.browserViewModel.syncDomainState(app.mock.browserState);
                 app.replayBrowserScreen.draw(app.browserViewModel);
             } else if (state.screen == PreviewScreen::ReplayEditor) {
-                playback::editor::ui::ReplayEditor::getInstance().draw(app.mock.editorState, app.editorSubmit);
+                app.editorViewModel.syncDomainState(app.mock.editorState, dt);
+                app.editorRootView.draw(app.editorViewModel);
             } else {
                 playback::ui::applyTheme(playback::ui::ctx().theme);
                 playback::ui::gallery::drawComponentGallery(app.galleryState);
@@ -2057,8 +2086,6 @@ int main(int argc, char** argv) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     ImGui::StyleColorsDark();
 
-    playback::editor::ui::ReplayEditor::getInstance().initialize();
-
     PreviewApp app;
     app.mock = buildMockData();
     app.setupMockCallbacks();
@@ -2104,7 +2131,9 @@ int main(int argc, char** argv) {
         exitCode = runInteractiveMode(app, opts);
     }
 
-    playback::editor::ui::ReplayEditor::getInstance().shutdown();
+    app.editorViewModel.resetSession();
+    app.editorViewModel.setDomainSubmitter({});
+    app.editorRootView.resetVisualState();
     ImGui::DestroyContext();
     std::filesystem::remove_all(tempRoot, ec);
     return exitCode;

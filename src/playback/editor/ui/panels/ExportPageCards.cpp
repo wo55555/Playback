@@ -201,7 +201,7 @@ std::optional<int> rangePreview(int start, int end, int current, int total, floa
 
 } // namespace
 
-void ExportPage::drawRangeCard(PanelContext const& ctx) {
+void ExportPage::drawRangeCard(EditorFrameContext const& ctx) {
     auto const&       state   = ctx.state;
     auto const&       project = *state.project;
     auto&             s       = mState.settings;
@@ -329,7 +329,7 @@ void ExportPage::drawRangeCard(PanelContext const& ctx) {
                 halfW,
                 theme::kTextDim
             )) {
-            ctx.commands.seekTo(start);
+            ctx.dispatch(state::editor::actions::SeekTo{start});
         }
         widgets::itemTooltip("playback.refactorEditor.timeline.jumpToInPoint"_tr().c_str());
         ImGui::SameLine(0.0f, gap);
@@ -339,7 +339,7 @@ void ExportPage::drawRangeCard(PanelContext const& ctx) {
                 -1.0f,
                 theme::kTextDim
             )) {
-            ctx.commands.seekTo(end);
+            ctx.dispatch(state::editor::actions::SeekTo{end});
         }
         widgets::itemTooltip("playback.refactorEditor.timeline.jumpToOutPoint"_tr().c_str());
 
@@ -371,15 +371,20 @@ void ExportPage::drawRangeCard(PanelContext const& ctx) {
             if (typed) draft = value;
             if (typed || left) {
                 if (auto const range = ex::editedTickRange({start, end}, totalTicks, isIn, draft, left)) {
-                    ctx.commands.setExportRange(range->in, range->out);
+                    ctx.dispatch(state::editor::actions::SetExportRange{
+                        range->in >= 0 ? std::optional<int>(range->in) : std::nullopt,
+                        range->out >= 0 ? std::optional<int>(range->out) : std::nullopt
+                    });
                 }
             }
             ImGui::SameLine(0.0f, gap);
             if (widgets::iconButton("##use-playhead", ICON_CLOCK, usePlayhead.c_str())) {
-                ctx.commands.markExportPoint(isIn);
+                ctx.dispatch(state::editor::actions::MarkExportPoint{isIn, ctx.state.currentTick});
             }
             ImGui::SameLine(0.0f, gap);
-            if (widgets::iconButton("##jump", ICON_EYE, jumpToFrame.c_str())) ctx.commands.seekTo(isIn ? start : end);
+            if (widgets::iconButton("##jump", ICON_EYE, jumpToFrame.c_str())) {
+                ctx.dispatch(state::editor::actions::SeekTo{isIn ? start : end});
+            }
             ImGui::PopID();
         };
         tickRow("playback.refactorEditor.export.startTick", "##export-start-tick", true);
@@ -428,7 +433,7 @@ void ExportPage::drawRangeCard(PanelContext const& ctx) {
                 stack ? avail : avail - chipW - gap,
                 mRangeDragTick
             )) {
-            ctx.commands.seekTo(*seekTick);
+            ctx.dispatch(state::editor::actions::SeekTo{*seekTick});
         }
         if (!stack) {
             ImGui::SameLine(0.0f, gap);
@@ -436,7 +441,7 @@ void ExportPage::drawRangeCard(PanelContext const& ctx) {
         }
         ImGui::BeginDisabled(isFull);
         if (property::choiceChip((full + "##export-full-range").c_str(), false, stack ? -1.0f : chipW)) {
-            ctx.commands.clearExportRange();
+            ctx.dispatch(state::editor::actions::ClearExportRange{});
         }
         ImGui::EndDisabled();
         if (isFull) widgets::itemTooltip("playback.refactorEditor.export.fullRangeActive"_tr().c_str());
@@ -444,7 +449,7 @@ void ExportPage::drawRangeCard(PanelContext const& ctx) {
     endCollapsibleCard();
 }
 
-void ExportPage::drawVideoCard(PanelContext const& ctx) {
+void ExportPage::drawVideoCard(EditorFrameContext const& ctx) {
     auto&             s     = mState.settings;
     std::string const title = "playback.refactorEditor.export.tabVideo"_tr();
     if (!beginCollapsibleCard({"##export-video", title.c_str()}, mVideoOpen)) return;
@@ -716,7 +721,7 @@ void ExportPage::drawVideoCard(PanelContext const& ctx) {
     endCollapsibleCard();
 }
 
-void ExportPage::drawBackgroundCard(PanelContext const& ctx) {
+void ExportPage::drawBackgroundCard(EditorFrameContext const& ctx) {
     auto&             s     = mState.settings;
     std::string const title = "playback.refactorEditor.export.cardBackground"_tr();
     if (!beginCollapsibleCard({"##export-background", title.c_str()}, mBackgroundOpen)) return;
@@ -783,7 +788,7 @@ void ExportPage::drawBackgroundCard(PanelContext const& ctx) {
     endCollapsibleCard();
 }
 
-void ExportPage::drawAudioCard(PanelContext const& ctx) {
+void ExportPage::drawAudioCard(EditorFrameContext const& ctx) {
     auto const traits                = ports::platformHost().traits();
     bool const supportsVideo         = ctx.state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
     bool const supportsExternalAudio = traits.supportsExternalAudio;
@@ -924,7 +929,7 @@ void ExportPage::drawOutputCard() {
     endCollapsibleCard();
 }
 
-void ExportPage::drawAdvancedCard(PanelContext const& ctx) {
+void ExportPage::drawAdvancedCard(EditorFrameContext const& ctx) {
     auto&             s     = mState.settings;
     std::string const title = "playback.refactorEditor.export.tabAdvanced"_tr();
     if (!beginCollapsibleCard({"##export-advanced", title.c_str()}, mState.advancedOpen)) return;

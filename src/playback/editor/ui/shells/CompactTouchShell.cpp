@@ -7,9 +7,12 @@
 #include "playback/core/ui/EditorCommandSpec.h"
 #include "playback/core/ui/ThemeSpec.h"
 #include "playback/editor/ui/EditorTheme.h"
-#include "playback/editor/ui/ReplayEditor.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/editor/ui/menus/EditorMenuBar.h"
+#include "playback/editor/ui/panels/DetailsPanel.h"
+#include "playback/editor/ui/panels/TimelinePanel.h"
+#include "playback/editor/ui/panels/ViewportPanel.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
@@ -449,7 +452,7 @@ bool circularTransportButton(
 }
 
 [[nodiscard]] std::optional<state::editing::model::CameraInterpolationType>
-selectedInterpolationType(PanelContext const& ctx) {
+selectedInterpolationType(EditorFrameContext const& ctx) {
     auto const project = ctx.state.project;
     if (!project) return std::nullopt;
     if (auto const* kf = ctx.selection.getAs<state::editing::model::SelectedKeyframe>()) {
@@ -473,7 +476,7 @@ selectedInterpolationType(PanelContext const& ctx) {
     return std::nullopt;
 }
 
-void applyInterpolationToSelection(PanelContext const& ctx, int kind) {
+void applyInterpolationToSelection(EditorFrameContext const& ctx, int kind) {
     using playback::state::EditorAction;
     using playback::state::EditorActionType;
     auto const project = ctx.state.project;
@@ -519,14 +522,14 @@ void applyInterpolationToSelection(PanelContext const& ctx, int kind) {
     }
 }
 
-void nudgeSelectionOrPlayhead(PanelContext const& ctx, int step, int totalTicks) {
+void nudgeSelectionOrPlayhead(EditorFrameContext const& ctx, int step, int totalTicks) {
     using playback::state::EditorAction;
     using playback::state::EditorActionType;
     if (step == 0 || totalTicks <= 0) return;
 
     auto const project = ctx.state.project;
     if (!project) {
-        ctx.commands.seekRelative(step);
+        ctx.dispatch(state::editor::actions::SeekRelative{step});
         return;
     }
 
@@ -554,7 +557,7 @@ void nudgeSelectionOrPlayhead(PanelContext const& ctx, int step, int totalTicks)
             action.tick = step;
             ctx.submitAction(std::move(action));
             ctx.selection.setKeyframes(std::move(moved));
-            ctx.commands.seekRelative(step);
+            ctx.dispatch(state::editor::actions::SeekRelative{step});
             return;
         }
     }
@@ -571,7 +574,7 @@ void nudgeSelectionOrPlayhead(PanelContext const& ctx, int step, int totalTicks)
                 action.secondaryTick = nextTick;
                 ctx.submitAction(std::move(action));
                 ctx.selection.select(state::editing::model::SelectedKeyframe{kf->trackId, nextTick});
-                ctx.commands.seekTo(nextTick);
+                ctx.dispatch(state::editor::actions::SeekTo{nextTick});
                 return;
             }
             return;
@@ -586,7 +589,7 @@ void nudgeSelectionOrPlayhead(PanelContext const& ctx, int step, int totalTicks)
             action.secondaryTick = nextTick;
             ctx.submitAction(std::move(action));
             ctx.selection.selectSpeedKeyframe(nextTick);
-            ctx.commands.seekTo(nextTick);
+            ctx.dispatch(state::editor::actions::SeekTo{nextTick});
         }
         return;
     }
@@ -599,7 +602,7 @@ void nudgeSelectionOrPlayhead(PanelContext const& ctx, int step, int totalTicks)
             action.secondaryTick = nextTick;
             ctx.submitAction(std::move(action));
             ctx.selection.selectFreezeKeyframe(nextTick);
-            ctx.commands.seekTo(nextTick);
+            ctx.dispatch(state::editor::actions::SeekTo{nextTick});
         }
         return;
     }
@@ -612,7 +615,7 @@ void nudgeSelectionOrPlayhead(PanelContext const& ctx, int step, int totalTicks)
             action.secondaryTick = nextTick;
             ctx.submitAction(std::move(action));
             ctx.selection.selectTimelapseKeyframe(nextTick);
-            ctx.commands.seekTo(nextTick);
+            ctx.dispatch(state::editor::actions::SeekTo{nextTick});
         }
         return;
     }
@@ -625,7 +628,7 @@ void nudgeSelectionOrPlayhead(PanelContext const& ctx, int step, int totalTicks)
             action.secondaryTick = nextTick;
             ctx.submitAction(std::move(action));
             ctx.selection.selectTimeOfDayKeyframe(nextTick);
-            ctx.commands.seekTo(nextTick);
+            ctx.dispatch(state::editor::actions::SeekTo{nextTick});
         }
         return;
     }
@@ -639,12 +642,12 @@ void nudgeSelectionOrPlayhead(PanelContext const& ctx, int step, int totalTicks)
             action.secondaryTick = nextTick;
             ctx.submitAction(std::move(action));
             ctx.selection.selectWeatherKeyframe(nextTick);
-            ctx.commands.seekTo(nextTick);
+            ctx.dispatch(state::editor::actions::SeekTo{nextTick});
         }
         return;
     }
 
-    ctx.commands.seekRelative(step);
+    ctx.dispatch(state::editor::actions::SeekRelative{step});
 }
 
 [[nodiscard]] std::optional<int>
@@ -702,27 +705,30 @@ findNearestKeyframeTick(state::editing::model::EditorStateExt const* project, in
 
 } // namespace
 
-void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
+void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const& ctx) {
     ImGuiIO const& io          = ImGui::GetIO();
     ImVec2 const   displaySize = io.DisplaySize;
     if (displaySize.x <= 1.0f || displaySize.y <= 1.0f) return;
 
+    if (panels.details.activePage() != ctx.ui.inspectorPage) {
+        panels.details.setActivePage(ctx.ui.inspectorPage);
+    }
+
     // 1. Bidirectional sync & mutual exclusivity between SideSheet, MultiTrack BottomSheet, Jog Wheel, and Focus Clean.
     auto setFocusCleanMode = [&](bool enabled) {
         if (enabled) {
-            bool const wasActive            = mFocusCleanMode;
-            mFocusCleanMode                 = true;
-            mMultiTrackOpen                 = false;
-            editor.mCompactTimelineExpanded = false;
-            mJogWheelOpen                   = false;
-            ctx.commands.setInspectorDrawerOpen(false);
-            if (!ctx.commands.isViewportMaximized()) ctx.commands.toggleViewportMaximized();
+            bool const wasActive = mFocusCleanMode;
+            mFocusCleanMode      = true;
+            mMultiTrackOpen      = false;
+            ctx.dispatch(state::editor::actions::SetCompactTimelineExpanded{false});
+            mJogWheelOpen = false;
+            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
+            if (!ctx.ui.viewportMaximized) ctx.dispatch(state::editor::actions::SetViewportMaximized{true});
             if (!wasActive) {
-                if (ctx.uiMetrics.isTouch() && !ctx.state.followingRecordedPlayer
-                    && ctx.commands.isAutoPreviewEnabled()) {
+                if (ctx.uiMetrics.isTouch() && !ctx.state.followingRecordedPlayer && ctx.ui.autoPreviewEnabled) {
                     mRestoreAutoPreviewOnExit  = true;
                     mUserToggledPreviewInFocus = false;
-                    ctx.commands.setAutoPreviewEnabled(false);
+                    ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{false});
                 } else {
                     mRestoreAutoPreviewOnExit  = false;
                     mUserToggledPreviewInFocus = false;
@@ -731,34 +737,34 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         } else {
             bool const wasActive = mFocusCleanMode;
             mFocusCleanMode      = false;
-            if (ctx.commands.isViewportMaximized()) ctx.commands.toggleViewportMaximized();
+            if (ctx.ui.viewportMaximized) ctx.dispatch(state::editor::actions::SetViewportMaximized{false});
             if (wasActive && mRestoreAutoPreviewOnExit && !mUserToggledPreviewInFocus) {
-                ctx.commands.setAutoPreviewEnabled(true);
+                ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{true});
             }
             mRestoreAutoPreviewOnExit  = false;
             mUserToggledPreviewInFocus = false;
         }
     };
 
-    bool const externalMaximized = ctx.commands.isViewportMaximized();
+    bool const externalMaximized = ctx.ui.viewportMaximized;
     if (externalMaximized && !mPrevExternalMaximized && !mFocusCleanMode) {
         setFocusCleanMode(true);
     } else if (!externalMaximized && mPrevExternalMaximized && mFocusCleanMode) {
         setFocusCleanMode(false);
     }
 
-    if (editor.mInspectorDrawerOpen && !mPrevInspectorOpen) {
+    if (ctx.ui.inspectorDrawerOpen && !mPrevInspectorOpen) {
         mMultiTrackOpen = false;
         mJogWheelOpen   = false;
         if (mFocusCleanMode) setFocusCleanMode(false);
     }
 
-    if (editor.mCompactTimelineExpanded && !mPrevTimelineExpanded) {
+    if (ctx.ui.compactTimelineExpanded && !mPrevTimelineExpanded) {
         if (mFocusCleanMode) setFocusCleanMode(false);
         mMultiTrackOpen = true;
         mJogWheelOpen   = false;
-        ctx.commands.setInspectorDrawerOpen(false);
-    } else if (!editor.mCompactTimelineExpanded && mPrevTimelineExpanded) {
+        ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
+    } else if (!ctx.ui.compactTimelineExpanded && mPrevTimelineExpanded) {
         mMultiTrackOpen = false;
     }
 
@@ -766,8 +772,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     if (mFocusCleanMode) {
         mMultiTrackOpen = false;
         mJogWheelOpen   = false;
-        if (editor.mInspectorDrawerOpen) ctx.commands.setInspectorDrawerOpen(false);
-    } else if (editor.mInspectorDrawerOpen) {
+        if (ctx.ui.inspectorDrawerOpen) ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
+    } else if (ctx.ui.inspectorDrawerOpen) {
         mMultiTrackOpen = false;
         mJogWheelOpen   = false;
     } else if (mMultiTrackOpen) {
@@ -782,8 +788,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         } else if (mJogWheelOpen) {
             mJogWheelOpen = false;
             widgets::consumeEscape();
-        } else if (editor.mInspectorDrawerOpen) {
-            ctx.commands.setInspectorDrawerOpen(false);
+        } else if (ctx.ui.inspectorDrawerOpen) {
+            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
             widgets::consumeEscape();
         } else if (mMultiTrackOpen) {
             mMultiTrackOpen = false;
@@ -791,29 +797,32 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         }
     }
 
-    editor.mCompactTimelineExpanded = mMultiTrackOpen;
+    if (ctx.ui.compactTimelineExpanded != mMultiTrackOpen) {
+        ctx.dispatch(state::editor::actions::SetCompactTimelineExpanded{mMultiTrackOpen});
+    }
 
-    auto openInspectorPage = [&](InspectorPage page) {
+    auto openInspectorPage = [&](state::editor::InspectorPage page) {
         if (mFocusCleanMode) setFocusCleanMode(false);
-        editor.mDetailsPanel.setActivePage(page);
-        ctx.commands.setInspectorDrawerOpen(true);
-        mMultiTrackOpen                 = false;
-        mJogWheelOpen                   = false;
-        editor.mCompactTimelineExpanded = false;
+        panels.details.setActivePage(page);
+        ctx.dispatch(state::editor::actions::SetInspectorPage{page});
+        ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{true});
+        mMultiTrackOpen = false;
+        mJogWheelOpen   = false;
+        ctx.dispatch(state::editor::actions::SetCompactTimelineExpanded{false});
     };
-    auto toggleInspectorPage = [&](InspectorPage page) {
-        if (editor.mInspectorDrawerOpen && editor.mDetailsPanel.activePage() == page) {
-            ctx.commands.setInspectorDrawerOpen(false);
+    auto toggleInspectorPage = [&](state::editor::InspectorPage page) {
+        if (ctx.ui.inspectorDrawerOpen && ctx.ui.inspectorPage == page) {
+            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
         } else {
             openInspectorPage(page);
         }
     };
     auto setMultiTrackOpen = [&](bool open) {
         if (open && mFocusCleanMode) setFocusCleanMode(false);
-        mMultiTrackOpen                 = open;
-        editor.mCompactTimelineExpanded = open;
+        mMultiTrackOpen = open;
+        ctx.dispatch(state::editor::actions::SetCompactTimelineExpanded{open});
         if (open) {
-            ctx.commands.setInspectorDrawerOpen(false);
+            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
             mJogWheelOpen = false;
         }
     };
@@ -821,9 +830,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         if (open && mFocusCleanMode) setFocusCleanMode(false);
         mJogWheelOpen = open;
         if (open) {
-            mMultiTrackOpen                 = false;
-            editor.mCompactTimelineExpanded = false;
-            ctx.commands.setInspectorDrawerOpen(false);
+            mMultiTrackOpen = false;
+            ctx.dispatch(state::editor::actions::SetCompactTimelineExpanded{false});
+            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
         }
     };
 
@@ -834,7 +843,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         dm.framebufferHeight = displaySize.y;
     }
 
-    bool const drawerOpen = editor.mInspectorDrawerOpen;
+    bool const drawerOpen = ctx.ui.inspectorDrawerOpen;
 
     core::ui::EditorLayoutInput layoutInput{};
     layoutInput.displayMetrics      = dm;
@@ -844,9 +853,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     layoutInput.multiTrackOpen      = mMultiTrackOpen;
     layoutInput.jogWheelOpen        = mJogWheelOpen;
     layoutInput.focusCleanMode      = mFocusCleanMode;
-    layoutInput.inspectorWidthRatio = editor.mDetailsWidthRatio;
-    layoutInput.timelineHeightRatio = editor.mTimelineHeightRatio;
-    layoutInput.targetAspectRatio   = ctx.commands.videoAspectRatio();
+    layoutInput.inspectorWidthRatio = ctx.ui.detailsWidthRatio;
+    layoutInput.timelineHeightRatio = ctx.ui.timelineHeightRatio;
+    layoutInput.targetAspectRatio   = ctx.ui.videoAspectRatio;
     layoutInput.hysteresisDp        = 20.0f;
 
     core::ui::EditorLayoutSolution const solution = core::ui::solveEditorLayout(layoutInput);
@@ -873,14 +882,15 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                         | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoFocusOnAppearing;
     ImGuiWindowFlags const inputBlock = popupOpen ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
 
-    editor.mShellOverlayRect = {};
+    panels.shellOverlayRect = {};
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
 
     // 3. Layer 1: Full-bleed 3D Viewport (0..displayW, 0..displayH).
     {
-        bool const overlayPassthrough = ports::platformHost().traits().usesOverlayViewport && !editor.hasGameTexture();
+        bool const overlayPassthrough =
+            ports::platformHost().traits().usesOverlayViewport && !panels.viewport.hasGameTexture();
         ImGui::SetNextWindowPos({0.0f, 0.0f});
         ImGui::SetNextWindowSize(displaySize);
         if (overlayPassthrough) {
@@ -893,12 +903,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 | (overlayPassthrough ? ImGuiWindowFlags_NoBackground : ImGuiWindowFlags_None)
                 | (mFocusCleanMode ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None)
         );
-        editor.mViewportPanel.draw(ctx, false);
+        panels.viewport.draw(ctx, false);
         ImGui::End();
 
         float const rightPreviewLimit =
             (drawerOpen && !solution.inspectorRect.empty()) ? solution.inspectorRect.x : displaySize.x;
-        editor.mDetailsPanel.exportPage().setPreviewArea({0.0f, 0.0f}, displaySize, rightPreviewLimit);
+        panels.details.exportPage().setPreviewArea({0.0f, 0.0f}, displaySize, rightPreviewLimit);
     }
 
     // 4. Focus / Native Fly-Cam Mode: hide all chrome/dock/rig and show only a compact top-right capsule.
@@ -911,13 +921,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         float const maxBtnForQuad = std::max(24.0f * dp, (maxCapW - pad * 2.0f - gap * 3.0f) * 0.25f);
         float const btnH =
             std::min(maxBtnForQuad, std::clamp(36.0f * dp, 32.0f * dp, std::min(44.0f * dp, safeRect.h * 0.25f)));
-        std::string const addKeyBlocked  = ctx.commands.addCameraKeyframeBlockedReason();
-        bool const        canAddKeyframe = total > 0 && addKeyBlocked.empty();
-        std::string const addKeyLabel    = "playback.refactorEditor.compactShell.keyframeShort"_tr();
-        std::string const addKeyTip      = (!canAddKeyframe && !addKeyBlocked.empty())
-                                             ? addKeyBlocked
-                                             : "playback.refactorEditor.compactShell.addKeyframeTooltip"_tr();
-        bool const        autoPrevOn     = ctx.commands.isAutoPreviewEnabled();
+        std::string const& addKeyBlocked  = ctx.ui.timelineCapabilities.addCameraKeyframeBlockedReason;
+        bool const         canAddKeyframe = total > 0 && addKeyBlocked.empty();
+        std::string const  addKeyLabel    = "playback.refactorEditor.compactShell.keyframeShort"_tr();
+        std::string const  addKeyTip      = (!canAddKeyframe && !addKeyBlocked.empty())
+                                              ? addKeyBlocked
+                                              : "playback.refactorEditor.compactShell.addKeyframeTooltip"_tr();
+        bool const         autoPrevOn     = ctx.ui.autoPreviewEnabled;
         std::string const previewLabel   = "playback.refactorEditor.compactShell.previewToggle"_tr();
         std::string const previewTip     = "playback.refactorEditor.compactShell.previewToggleTooltip"_tr();
         std::string const exitLabel      = isTouch ? "playback.refactorEditor.compactShell.exitFlyCam"_tr()
@@ -953,8 +963,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         ImGui::SetNextWindowPos({capX, capY});
         ImGui::SetNextWindowSize({capW, capH});
         ImGui::Begin("##CompactFocusCapsule", nullptr, overlayFlags | inputBlock);
-        ImVec2 const winOrigin   = ImGui::GetWindowPos();
-        editor.mShellOverlayRect = {
+        ImVec2 const winOrigin  = ImGui::GetWindowPos();
+        panels.shellOverlayRect = {
             {winOrigin.x,        winOrigin.y       },
             {winOrigin.x + capW, winOrigin.y + capH},
         };
@@ -993,7 +1003,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 addKeyTip.c_str(),
                 allowTooltips
             )) {
-            ctx.commands.addCameraKeyframeAtPlayhead();
+            ctx.dispatch(state::editor::actions::AddCameraKeyframeAtPlayhead{});
         }
         ImGui::SameLine(0.0f, gap);
         if (glassButton(
@@ -1007,7 +1017,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 allowTooltips
             )) {
             mUserToggledPreviewInFocus = true;
-            ctx.commands.setAutoPreviewEnabled(!autoPrevOn);
+            ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{!autoPrevOn});
         }
         ImGui::SameLine(0.0f, gap);
         if (glassButton(
@@ -1022,13 +1032,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             )) {
             setFocusCleanMode(false);
         }
-        editor.mMenuBar.draw(ctx);
+        panels.menuBar.draw(ctx);
         ImGui::End();
 
         ImGui::PopStyleVar(2);
-        mPrevInspectorOpen     = editor.mInspectorDrawerOpen;
-        mPrevTimelineExpanded  = editor.mCompactTimelineExpanded;
-        mPrevExternalMaximized = ctx.commands.isViewportMaximized();
+        mPrevInspectorOpen     = ctx.ui.inspectorDrawerOpen;
+        mPrevTimelineExpanded  = mMultiTrackOpen;
+        mPrevExternalMaximized = ctx.ui.viewportMaximized;
         return;
     }
 
@@ -1121,9 +1131,9 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         // Center capsule strings.
         std::string const curTcStr     = widgets::formatTick(currentTick);
         std::string const totalTcStr   = " / " + widgets::formatTick(total);
-        std::string const aspectStr    = " · " + formatAspectLabel(ctx.commands.videoAspectRatio());
+        std::string const aspectStr    = " · " + formatAspectLabel(ctx.ui.videoAspectRatio);
         std::string const autoPrevText = "playback.refactorEditor.viewport.autoPreview"_tr();
-        bool const        autoPrevOn   = ctx.commands.isAutoPreviewEnabled();
+        bool const        autoPrevOn   = ctx.ui.autoPreviewEnabled;
 
         float const curTcW     = ImGui::CalcTextSize(curTcStr.c_str()).x;
         float const totalTcW   = ImGui::CalcTextSize(totalTcStr.c_str()).x;
@@ -1208,7 +1218,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 undoLabel.c_str(),
                 allowTooltips
             )) {
-            ctx.commands.undo();
+            ctx.dispatch(state::editor::actions::Undo{});
         }
         ImGui::SameLine(0.0f, innerGap);
         if (glassButton(
@@ -1224,7 +1234,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 redoLabel.c_str(),
                 allowTooltips
             )) {
-            ctx.commands.redo();
+            ctx.dispatch(state::editor::actions::Redo{});
         }
         ImGui::SameLine(0.0f, innerGap);
         bool const        isDirty      = ctx.state.persistence.dirty;
@@ -1261,10 +1271,10 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         );
 
         bool const cameraPopupOpen = ImGui::IsPopupOpen("##compact-camera-menu");
-        bool const propsActive     = drawerOpen && editor.mDetailsPanel.activePage() == InspectorPage::Selection;
-        bool const worldActive     = drawerOpen && editor.mDetailsPanel.activePage() == InspectorPage::World;
-        bool const settingsActive  = drawerOpen && editor.mDetailsPanel.activePage() == InspectorPage::Settings;
-        bool const exportActiveCh  = drawerOpen && editor.mDetailsPanel.activePage() == InspectorPage::Export;
+        bool const propsActive     = drawerOpen && ctx.ui.inspectorPage == state::editor::InspectorPage::Selection;
+        bool const worldActive     = drawerOpen && ctx.ui.inspectorPage == state::editor::InspectorPage::World;
+        bool const settingsActive  = drawerOpen && ctx.ui.inspectorPage == state::editor::InspectorPage::Settings;
+        bool const exportActiveCh  = drawerOpen && ctx.ui.inspectorPage == state::editor::InspectorPage::Export;
         bool const canExport       = hasVideoExport && total > 0 && !exportActive;
 
         ImGui::SetCursorPos({rightIslandX + islandPadX, btnY});
@@ -1393,7 +1403,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 propsLabel.c_str(),
                 allowTooltips
             )) {
-            toggleInspectorPage(InspectorPage::Selection);
+            toggleInspectorPage(state::editor::InspectorPage::Selection);
         }
 
         ImGui::SameLine(0.0f, innerGap);
@@ -1407,7 +1417,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 worldLabel.c_str(),
                 allowTooltips
             )) {
-            toggleInspectorPage(InspectorPage::World);
+            toggleInspectorPage(state::editor::InspectorPage::World);
         }
 
         ImGui::SameLine(0.0f, innerGap);
@@ -1427,12 +1437,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     allowTooltips
                 )) {
                 if (exportActiveCh) {
-                    ctx.commands.setInspectorDrawerOpen(false);
+                    ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
                 } else {
-                    mMultiTrackOpen                 = false;
-                    editor.mCompactTimelineExpanded = false;
-                    mJogWheelOpen                   = false;
-                    ctx.commands.openExportDialog();
+                    mMultiTrackOpen = false;
+                    ctx.dispatch(state::editor::actions::SetCompactTimelineExpanded{false});
+                    mJogWheelOpen = false;
+                    ctx.dispatch(state::editor::actions::OpenExportDialog{});
                 }
             }
         } else {
@@ -1446,7 +1456,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     exportSlotLabel.c_str(),
                     allowTooltips
                 )) {
-                toggleInspectorPage(InspectorPage::Settings);
+                toggleInspectorPage(state::editor::InspectorPage::Settings);
             }
         }
 
@@ -1556,41 +1566,41 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
             if (widgets::beginAnchoredPopup("##compact-center-popover")) {
                 float const itemH       = std::max(ImGui::GetFrameHeight() + 6.0f * scale, minHit * 0.82f);
-                float const activeRatio = ctx.commands.videoAspectRatio();
+                float const activeRatio = ctx.ui.videoAspectRatio;
                 ImGui::TextDisabled("%s", "playback.refactorEditor.viewport.aspectTooltip"_tr().c_str());
                 for (auto const& preset : widgets::kAspectPresets) {
                     bool const selected = std::abs(activeRatio - preset.ratio) < 0.01f;
                     if (ImGui::Selectable(preset.label, selected, 0, {180.0f * dp, itemH})) {
-                        ctx.commands.setVideoAspectRatio(preset.ratio);
+                        ctx.dispatch(state::editor::actions::SetVideoAspectRatio{preset.ratio});
                     }
                 }
                 ImGui::Separator();
                 ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
-                bool autoPrev = ctx.commands.isAutoPreviewEnabled();
+                bool autoPrev = ctx.ui.autoPreviewEnabled;
                 if (ImGui::MenuItem("playback.refactorEditor.viewport.autoPreview"_tr().c_str(), nullptr, &autoPrev)) {
-                    ctx.commands.setAutoPreviewEnabled(autoPrev);
+                    ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{autoPrev});
                 }
-                bool infoOverlay = ctx.commands.isInfoOverlayVisible();
+                bool infoOverlay = ctx.ui.infoOverlayVisible;
                 if (ImGui::MenuItem(
                         "playback.refactorEditor.viewport.infoOverlay"_tr().c_str(),
                         nullptr,
                         &infoOverlay
                     )) {
-                    ctx.commands.setInfoOverlayVisible(infoOverlay);
+                    ctx.dispatch(state::editor::actions::SetInfoOverlayVisible{infoOverlay});
                 }
-                bool camPath = ctx.commands.isCameraPathVisible();
+                bool camPath = ctx.ui.cameraPathVisible;
                 if (ImGui::MenuItem("playback.refactorEditor.menu.cameraPath"_tr().c_str(), nullptr, &camPath)) {
-                    ctx.commands.toggleCameraPath();
+                    ctx.dispatch(state::editor::actions::ToggleCameraPath{});
                 }
                 ImGui::Separator();
                 ImGui::TextDisabled("%s", "playback.refactorEditor.compactShell.guides"_tr().c_str());
-                core::ui::guides::GuideSet const activeGuides = ctx.commands.compositionGuides();
+                core::ui::guides::GuideSet const activeGuides = ctx.ui.compositionGuides;
                 core::ui::guides::GuideSet       updated      = activeGuides;
                 ImGui::MenuItem("playback.refactorEditor.viewport.guideThirds"_tr().c_str(), nullptr, &updated.thirds);
                 ImGui::MenuItem("playback.refactorEditor.viewport.guideCentre"_tr().c_str(), nullptr, &updated.centre);
                 ImGui::MenuItem("playback.refactorEditor.viewport.guideSafe"_tr().c_str(), nullptr, &updated.safe);
                 if (!(updated == activeGuides)) {
-                    ctx.commands.setCompositionGuides(updated);
+                    ctx.dispatch(state::editor::actions::SetCompositionGuides{updated});
                 }
                 ImGui::PopItemFlag();
 
@@ -1616,7 +1626,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         }
 
         // Safely drive EditorMenuBar modals/dialogs without rendering a desktop menu strip.
-        editor.mMenuBar.draw(ctx);
+        panels.menuBar.draw(ctx);
         ImGui::End();
     }
 
@@ -1686,7 +1696,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 resetLabel.c_str(),
                 allowTooltips
             )) {
-            ctx.commands.resetThirdPersonOrbit();
+            ctx.dispatch(state::editor::actions::ResetThirdPersonOrbit{});
         }
         ImGui::End();
     }
@@ -1732,7 +1742,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         false,
                         dp
                     )) {
-                    ctx.commands.seekRelative(-1);
+                    ctx.dispatch(state::editor::actions::SeekRelative{-1});
                 }
                 ImGui::SetCursorPos({padX + stepD + gap, playY});
                 if (circularTransportButton(
@@ -1754,7 +1764,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         false,
                         dp
                     )) {
-                    ctx.commands.seekRelative(1);
+                    ctx.dispatch(state::editor::actions::SeekRelative{1});
                 }
 
                 std::string const tcStr   = widgets::formatTick(currentTick) + " / " + widgets::formatTick(total);
@@ -1772,7 +1782,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         mScrubbingMiniBar = scrubActive;
                         float const t     = std::clamp((io.MousePos.x - (winOrigin.x + trackX0)) / trackW, 0.0f, 1.0f);
                         int const   targetTick = static_cast<int>(std::lround(t * static_cast<float>(total)));
-                        if (targetTick != currentTick) ctx.commands.seekTo(targetTick);
+                        if (targetTick != currentTick) ctx.dispatch(state::editor::actions::SeekTo{targetTick});
                     } else if (!scrubActive) {
                         mScrubbingMiniBar = false;
                     }
@@ -1867,7 +1877,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     case core::ui::EditorCommandId::SplitClip:
                         item.label   = "playback.refactorEditor.compactShell.splitShort"_tr();
                         item.icon    = ICON_SPLIT;
-                        item.enabled = ctx.commands.canSplitClipAtPlayhead() && !exportActive;
+                        item.enabled = ctx.ui.timelineCapabilities.canSplitClipAtPlayhead && !exportActive;
                         break;
                     case core::ui::EditorCommandId::AddMarker:
                         item.label   = "playback.refactorEditor.compactShell.addMarker"_tr();
@@ -1919,12 +1929,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                     case core::ui::EditorCommandId::TrimIn:
                         item.label   = "playback.refactorEditor.compactShell.trimIn"_tr();
                         item.icon    = ICON_CHEVRONS_RIGHT;
-                        item.enabled = ctx.commands.canTrimClipAtPlayhead(true) && !exportActive;
+                        item.enabled = ctx.ui.timelineCapabilities.canTrimClipInAtPlayhead && !exportActive;
                         break;
                     case core::ui::EditorCommandId::TrimOut:
                         item.label   = "playback.refactorEditor.compactShell.trimOut"_tr();
                         item.icon    = ICON_CHEVRONS_LEFT;
-                        item.enabled = ctx.commands.canTrimClipAtPlayhead(false) && !exportActive;
+                        item.enabled = ctx.ui.timelineCapabilities.canTrimClipOutAtPlayhead && !exportActive;
                         break;
                     case core::ui::EditorCommandId::ToggleExport:
                         item.label   = "playback.refactorEditor.compactShell.clipExport"_tr();
@@ -2007,13 +2017,13 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         )) {
                         switch (item.id) {
                         case core::ui::EditorCommandId::AddKeyframe:
-                            ctx.commands.addCameraKeyframeAtPlayhead();
+                            ctx.dispatch(state::editor::actions::AddCameraKeyframeAtPlayhead{});
                             break;
                         case core::ui::EditorCommandId::SplitClip:
-                            ctx.commands.splitClipAtPlayhead();
+                            ctx.dispatch(state::editor::actions::SplitClipAtPlayhead{});
                             break;
                         case core::ui::EditorCommandId::AddMarker:
-                            ctx.commands.addMarkerAtPlayhead();
+                            ctx.dispatch(state::editor::actions::AddMarkerAtPlayhead{});
                             break;
                         case core::ui::EditorCommandId::SpeedTool:
                             widgets::openAnchoredPopup("##compact-speed-popup");
@@ -2030,29 +2040,29 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                 action.tick = kf->tick;
                                 ctx.submitAction(std::move(action));
                             } else {
-                                ctx.commands.addCameraKeyframeAtPlayhead();
+                                ctx.dispatch(state::editor::actions::AddCameraKeyframeAtPlayhead{});
                             }
                             break;
                         case core::ui::EditorCommandId::CycleEasing:
                             widgets::openAnchoredPopup("##compact-easing-popup");
                             break;
                         case core::ui::EditorCommandId::LookAtTarget:
-                            openInspectorPage(InspectorPage::Selection);
+                            openInspectorPage(state::editor::InspectorPage::Selection);
                             break;
                         case core::ui::EditorCommandId::Duplicate:
-                            ctx.commands.copySelection();
+                            ctx.dispatch(state::editor::actions::CopySelection{});
                             break;
                         case core::ui::EditorCommandId::Delete:
-                            ctx.commands.deleteSelection();
+                            ctx.dispatch(state::editor::actions::DeleteSelection{});
                             break;
                         case core::ui::EditorCommandId::TrimIn:
-                            ctx.commands.trimClipAtPlayhead(true);
+                            ctx.dispatch(state::editor::actions::TrimClipAtPlayhead{true});
                             break;
                         case core::ui::EditorCommandId::TrimOut:
-                            ctx.commands.trimClipAtPlayhead(false);
+                            ctx.dispatch(state::editor::actions::TrimClipAtPlayhead{false});
                             break;
                         case core::ui::EditorCommandId::ToggleExport:
-                            ctx.commands.toggleSelectedClipExport();
+                            ctx.dispatch(state::editor::actions::ToggleSelectedClipExport{});
                             break;
                         }
                     }
@@ -2100,7 +2110,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                 0,
                                 {190.0f * dp, itemH}
                             )) {
-                            openInspectorPage(InspectorPage::Settings);
+                            openInspectorPage(state::editor::InspectorPage::Settings);
                             ImGui::CloseCurrentPopup();
                         }
                         ImGui::Separator();
@@ -2110,7 +2120,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                 false,
                                 ctx.selection.hasSelection() && !exportActive
                             )) {
-                            ctx.commands.copySelection();
+                            ctx.dispatch(state::editor::actions::CopySelection{});
                         }
                         if (ImGui::MenuItem(
                                 "playback.refactorEditor.menu.paste"_tr().c_str(),
@@ -2118,7 +2128,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                 false,
                                 project != nullptr && !exportActive
                             )) {
-                            ctx.commands.pasteAtPlayhead();
+                            ctx.dispatch(state::editor::actions::PasteAtPlayhead{});
                         }
                         ImGui::Separator();
                         if (ImGui::MenuItem(
@@ -2130,26 +2140,26 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                             ctx.submitAction({playback::state::EditorActionType::AddScene});
                         }
                         bool const hasExportRange =
-                            ctx.commands.exportStartTick() >= 0 || ctx.commands.exportEndTick() >= 0;
+                            ctx.ui.exportUi.startTick.has_value() || ctx.ui.exportUi.endTick.has_value();
                         if (ImGui::MenuItem(
                                 "playback.refactorEditor.compactShell.clearExportRange"_tr().c_str(),
                                 nullptr,
                                 false,
                                 hasExportRange && !exportActive
                             )) {
-                            ctx.commands.clearExportRange();
+                            ctx.dispatch(state::editor::actions::ClearExportRange{});
                         }
                         ImGui::Separator();
                         ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
-                        bool snapOn = ctx.commands.isSnapEnabled();
+                        bool snapOn = ctx.ui.snapEnabled;
                         if (ImGui::MenuItem(
                                 "playback.refactorEditor.compactShell.snap"_tr().c_str(),
                                 nullptr,
                                 &snapOn
                             )) {
-                            ctx.commands.setSnapEnabled(snapOn);
+                            ctx.dispatch(state::editor::actions::SetSnapEnabled{snapOn});
                         }
-                        core::ui::guides::GuideSet const activeGuides = ctx.commands.compositionGuides();
+                        core::ui::guides::GuideSet const activeGuides = ctx.ui.compositionGuides;
                         core::ui::guides::GuideSet       updated      = activeGuides;
                         ImGui::MenuItem(
                             "playback.refactorEditor.viewport.guideThirds"_tr().c_str(),
@@ -2167,7 +2177,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                             &updated.safe
                         );
                         if (!(updated == activeGuides)) {
-                            ctx.commands.setCompositionGuides(updated);
+                            ctx.dispatch(state::editor::actions::SetCompositionGuides{updated});
                         }
                         ImGui::PopItemFlag();
                         widgets::endAnchoredPopup();
@@ -2233,7 +2243,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         "playback.refactorEditor.timeline.previousTick"_tr().c_str(),
                         allowTooltips
                     )) {
-                    ctx.commands.seekRelative(-1);
+                    ctx.dispatch(state::editor::actions::SeekRelative{-1});
                 }
                 curX += stepD + flankGap;
 
@@ -2267,7 +2277,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                         "playback.refactorEditor.timeline.nextTick"_tr().c_str(),
                         allowTooltips
                     )) {
-                    ctx.commands.seekRelative(1);
+                    ctx.dispatch(state::editor::actions::SeekRelative{1});
                 }
 
                 // Right flank: [Multi-track] [Jog Wheel]
@@ -2353,7 +2363,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                                             - static_cast<int>(std::lround(dragDeltaX / std::max(0.5f, pxPerTick)));
                         int targetTick     = std::clamp(rawTarget, 0, total);
                         mFixedStripSnapped = false;
-                        if (ctx.commands.isSnapEnabled()) {
+                        if (ctx.ui.snapEnabled) {
                             if (auto const nearest = findNearestKeyframeTick(project.get(), targetTick)) {
                                 float const distPx = std::abs(static_cast<float>(*nearest - targetTick)) * pxPerTick;
                                 if (distPx <= 8.0f * dp) {
@@ -2363,7 +2373,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                             }
                         }
                         if (targetTick != currentTick) {
-                            ctx.commands.seekTo(targetTick);
+                            ctx.dispatch(state::editor::actions::SeekTo{targetTick});
                         }
                     } else if (mScrubbingFixedStrip) {
                         // Tap near a diamond selects that camera keyframe so Context Strip switches immediately.
@@ -2846,7 +2856,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 if (mJogNudgeMode) {
                     nudgeSelectionOrPlayhead(ctx, step, total);
                 } else {
-                    ctx.commands.seekRelative(step);
+                    ctx.dispatch(state::editor::actions::SeekRelative{step});
                 }
                 mJogLastStepDelta   = step;
                 mJogLastStepTimeSec = ImGui::GetTime();
@@ -2976,7 +2986,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     // 9. Layer 6: Non-Modal 38% Floating Right SideSheet (Board 06 State A) - aligned with bottom dock baseline.
     if (showSideSheet) {
-        editor.mShellOverlayRect = {
+        panels.shellOverlayRect = {
             {sheetLeft,  sheetTop   },
             {sheetRight, sheetBottom}
         };
@@ -3021,7 +3031,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             if (sideGrabActive && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                 if ((io.MousePos.x - mSideSheetHandleStartX) > 36.0f * dp) {
                     mDraggingSideSheetHandle = false;
-                    ctx.commands.setInspectorDrawerOpen(false);
+                    ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
                 }
             } else {
                 mDraggingSideSheetHandle = false;
@@ -3040,7 +3050,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
             grabW * 0.5f
         );
 
-        editor.mDetailsPanel.exportPage().setPreviewArea({0.0f, 0.0f}, displaySize, sheetLeft);
+        panels.details.exportPage().setPreviewArea({0.0f, 0.0f}, displaySize, sheetLeft);
 
         float const sheetPadRight  = std::round(12.0f * dp);
         float const sheetPadTop    = std::round(2.0f * dp);
@@ -3057,12 +3067,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 ImGuiChildFlags_None,
                 ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground
             )) {
-            editor.mDetailsPanel.draw(ctx, DetailsPanel::ChromeMode::CompactTabs, &closeRequested);
+            panels.details.draw(ctx, DetailsPanel::ChromeMode::CompactTabs, &closeRequested);
         }
         ImGui::EndChild();
         ImGui::PopStyleColor();
         if (closeRequested) {
-            ctx.commands.setInspectorDrawerOpen(false);
+            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
         }
         ImGui::End();
     }
@@ -3070,7 +3080,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     // 10. Layer 7: Non-Modal 52% Multi-Track BottomSheet (Board 06 State C) - upper 48% viewport stays live.
     if (mMultiTrackOpen && !solution.timelineRect.empty()) {
         core::ui::RectF const& r = solution.timelineRect;
-        editor.mShellOverlayRect = {
+        panels.shellOverlayRect  = {
             {r.x,       r.y       },
             {r.right(), r.bottom()}
         };
@@ -3158,7 +3168,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
         drawList->AddLine({origin.x, origin.y + grabberH}, {origin.x + r.w, origin.y + grabberH}, kGlassBorder, 1.0f);
 
         ImGui::SetCursorPos({0.0f, grabberH});
-        editor.mTimelinePanel.draw(
+        panels.timeline.draw(
             ctx,
             !popupOpen,
             TimelinePanel::DisplayOptions{.compactSheetMode = true, .showOverviewMinimap = false}
@@ -3168,10 +3178,12 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
 
     ImGui::PopStyleVar(2);
 
-    editor.mCompactTimelineExpanded = mMultiTrackOpen;
-    mPrevInspectorOpen              = editor.mInspectorDrawerOpen;
-    mPrevTimelineExpanded           = editor.mCompactTimelineExpanded;
-    mPrevExternalMaximized          = ctx.commands.isViewportMaximized();
+    if (ctx.ui.compactTimelineExpanded != mMultiTrackOpen) {
+        ctx.dispatch(state::editor::actions::SetCompactTimelineExpanded{mMultiTrackOpen});
+    }
+    mPrevInspectorOpen     = ctx.ui.inspectorDrawerOpen;
+    mPrevTimelineExpanded  = mMultiTrackOpen;
+    mPrevExternalMaximized = ctx.ui.viewportMaximized;
 }
 
 } // namespace playback::editor::ui

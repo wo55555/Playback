@@ -1,19 +1,17 @@
 #pragma once
 
-#include "playback/editor/ui/PanelContext.h"
-#include "playback/editor/ui/panels/DetailsPanel.h"
+#include "playback/editor/ui/EditorFrameContext.h"
+#include "playback/editor/ui/shells/EditorShellPanels.h"
 
 namespace playback::editor::ui {
 
-class ReplayEditor;
-
 class DesktopWorkspaceShell {
 public:
-    void draw(ReplayEditor& editor, PanelContext const& ctx);
+    void draw(EditorShellPanels& panels, EditorFrameContext const& ctx);
 
 private:
-    bool          mWasMediumLayout{false};
-    InspectorPage mLastMediumPage{InspectorPage::Selection};
+    bool                        mWasMediumLayout{false};
+    state::editor::InspectorPage mLastMediumPage{state::editor::InspectorPage::Selection};
 };
 
 } // namespace playback::editor::ui
