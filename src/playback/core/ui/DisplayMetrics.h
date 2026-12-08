@@ -89,6 +89,32 @@ enum class LayoutPreference : uint8_t { Auto, ForceDesktop, ForceCompactTouch };
     return LayoutPreference::Auto;
 }
 
+enum class UiScaleTier : uint8_t { Auto = 0, Small, Medium, Large, Huge };
+
+[[nodiscard]] constexpr std::string_view uiScaleTierName(UiScaleTier tier) {
+    switch (tier) {
+    case UiScaleTier::Small:
+        return "small";
+    case UiScaleTier::Medium:
+        return "medium";
+    case UiScaleTier::Large:
+        return "large";
+    case UiScaleTier::Huge:
+        return "huge";
+    case UiScaleTier::Auto:
+    default:
+        return "auto";
+    }
+}
+
+[[nodiscard]] constexpr UiScaleTier uiScaleTierFromName(std::string_view name) {
+    if (name == "small") return UiScaleTier::Small;
+    if (name == "medium") return UiScaleTier::Medium;
+    if (name == "large") return UiScaleTier::Large;
+    if (name == "huge") return UiScaleTier::Huge;
+    return UiScaleTier::Auto;
+}
+
 [[nodiscard]] constexpr std::string_view inputModeName(ports::InputMode mode) noexcept {
     switch (mode) {
     case ports::InputMode::Touch:

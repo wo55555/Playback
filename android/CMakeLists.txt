@@ -329,6 +329,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/keyframe/WeatherTimelineEvaluator.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorContext.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/browser/ReplayBrowserViewModel.cpp"
+    "${PLAYBACK_ROOT}/src/playback/state/editor/EditorViewModel.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/recording/RecordingViewModel.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/editing/CameraBindingOps.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/editing/ClipOps.cpp"

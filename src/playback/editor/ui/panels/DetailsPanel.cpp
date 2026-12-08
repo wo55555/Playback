@@ -816,24 +816,24 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
 
     if (property::beginCard("##card-settings-ui-scale", "playback.refactorEditor.inspector.uiScale"_tr().c_str())) {
         struct Tier {
-            UiScaleTier tier;
-            std::string label;
+            core::ui::UiScaleTier tier;
+            std::string           label;
         };
-        float const       scale   = metrics::scale();
-        UiScaleTier const current = ctx.commands.uiScaleTier();
+        float const                 scale   = metrics::scale();
+        core::ui::UiScaleTier const current = ctx.commands.uiScaleTier();
         if (property::choiceChip(
                 ("playback.refactorEditor.inspector.uiScaleAuto"_tr() + "##ui-scale-auto").c_str(),
-                current == UiScaleTier::Auto,
+                current == core::ui::UiScaleTier::Auto,
                 -1.0f,
                 theme::kTextDim
             )) {
-            ctx.commands.setUiScaleTier(UiScaleTier::Auto);
+            ctx.commands.setUiScaleTier(core::ui::UiScaleTier::Auto);
         }
         std::array const fixedTiers{
-            Tier{UiScaleTier::Small,  "playback.refactorEditor.inspector.uiScaleSmall"_tr() },
-            Tier{UiScaleTier::Medium, "playback.refactorEditor.inspector.uiScaleMedium"_tr()},
-            Tier{UiScaleTier::Large,  "playback.refactorEditor.inspector.uiScaleLarge"_tr() },
-            Tier{UiScaleTier::Huge,   "playback.refactorEditor.inspector.uiScaleHuge"_tr()  },
+            Tier{core::ui::UiScaleTier::Small,  "playback.refactorEditor.inspector.uiScaleSmall"_tr() },
+            Tier{core::ui::UiScaleTier::Medium, "playback.refactorEditor.inspector.uiScaleMedium"_tr()},
+            Tier{core::ui::UiScaleTier::Large,  "playback.refactorEditor.inspector.uiScaleLarge"_tr() },
+            Tier{core::ui::UiScaleTier::Huge,   "playback.refactorEditor.inspector.uiScaleHuge"_tr()  },
         };
         float const gap    = 4.0f * scale;
         float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x);
@@ -856,7 +856,7 @@ void DetailsPanel::drawSettingsPage(PanelContext const& ctx) {
             }
             ImGui::PopID();
         }
-        if (current == UiScaleTier::Auto) {
+        if (current == core::ui::UiScaleTier::Auto) {
             drawWrappedHint(
                 "playback.refactorEditor.inspector.uiScaleAutoHint"_tr(
                     static_cast<int>(calculateReplayUIScale(current, ImGui::GetIO().DisplaySize.y) * 100.0f)

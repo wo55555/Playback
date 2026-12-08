@@ -78,8 +78,10 @@ public:
     void               setInfoOverlayVisible(bool visible) override;
     [[nodiscard]] bool isAutoPreviewEnabled() const override { return mViewportPanel.isAutoPreviewEnabled(); }
     void               setAutoPreviewEnabled(bool enabled) override;
-    [[nodiscard]] guides::GuideSet compositionGuides() const override { return mViewportPanel.compositionGuides(); }
-    void                           setCompositionGuides(guides::GuideSet set) override;
+    [[nodiscard]] core::ui::guides::GuideSet compositionGuides() const override {
+        return mViewportPanel.compositionGuides();
+    }
+    void setCompositionGuides(core::ui::guides::GuideSet set) override;
     [[nodiscard]] bool             isSnapEnabled() const override { return mTimelinePanel.isSnapEnabled(); }
     void                           setSnapEnabled(bool enabled) override;
     [[nodiscard]] float            videoAspectRatio() const override { return mVideoAspectRatio; }
@@ -96,8 +98,8 @@ public:
     void                      setExportRange(int inTick, int outTick) override;
     void                      markExportPoint(bool isIn) override;
     void                      clearExportRange() override;
-    [[nodiscard]] UiScaleTier uiScaleTier() const override { return mUiScaleTier; }
-    void                      setUiScaleTier(UiScaleTier tier) override;
+    [[nodiscard]] core::ui::UiScaleTier uiScaleTier() const override { return mUiScaleTier; }
+    void                                setUiScaleTier(core::ui::UiScaleTier tier) override;
 
     [[nodiscard]] core::ui::LayoutPreference      layoutPreference() const override { return mLayoutPreference; }
     void                                          setLayoutPreference(core::ui::LayoutPreference pref) override;
@@ -203,7 +205,7 @@ private:
     float                                mDetailsWidthRatio{0.235f};
     float                                mTimelineHeightRatio{0.26f};
     float                                mVideoAspectRatio{16.0f / 9.0f};
-    UiScaleTier                          mUiScaleTier{UiScaleTier::Auto};
+    core::ui::UiScaleTier                mUiScaleTier{core::ui::UiScaleTier::Auto};
     ShortcutKeyframeLensMode             mShortcutKeyframeLensMode{ShortcutKeyframeLensMode::MatchPreview};
     bool                                 mThirdPersonOrbitModeActive{false};
     Rect                                 mShellOverlayRect{};

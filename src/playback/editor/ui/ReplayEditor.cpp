@@ -96,7 +96,7 @@ void ReplayEditor::setAutoPreviewEnabled(bool enabled) {
     saveLayoutPreferences();
 }
 
-void ReplayEditor::setCompositionGuides(guides::GuideSet set) {
+void ReplayEditor::setCompositionGuides(core::ui::guides::GuideSet set) {
     mViewportPanel.setCompositionGuides(set);
     saveLayoutPreferences();
 }
@@ -106,7 +106,7 @@ void ReplayEditor::setSnapEnabled(bool enabled) {
     saveLayoutPreferences();
 }
 
-void ReplayEditor::setUiScaleTier(UiScaleTier tier) {
+void ReplayEditor::setUiScaleTier(core::ui::UiScaleTier tier) {
     mUiScaleTier = tier;
     setCurrentUiScaleTier(tier);
     saveLayoutPreferences();
@@ -230,7 +230,7 @@ void ReplayEditor::loadLayoutPreferences() {
     mTimelineHeightRatio      = prefs.timelineHeightRatio;
     mVideoAspectRatio         = prefs.videoAspectRatio;
     mCameraPathVisible        = prefs.cameraPathVisible;
-    mUiScaleTier              = uiScaleTierFromName(prefs.uiScaleTierName);
+    mUiScaleTier              = core::ui::uiScaleTierFromName(prefs.uiScaleTierName);
     mShortcutKeyframeLensMode = prefs.shortcutKeyframeLensFreeCamera ? ShortcutKeyframeLensMode::FreeCamera
                                                                      : ShortcutKeyframeLensMode::MatchPreview;
     mLayoutPreference         = prefs.layoutPreference;
@@ -272,7 +272,7 @@ void ReplayEditor::saveLayoutPreferences() const {
     prefs.compositionGuidesCentre        = guides.centre;
     prefs.compositionGuidesSafe          = guides.safe;
     prefs.snapEnabled                    = mTimelinePanel.isSnapEnabled();
-    prefs.uiScaleTierName                = std::string(uiScaleTierName(mUiScaleTier));
+    prefs.uiScaleTierName                = std::string(core::ui::uiScaleTierName(mUiScaleTier));
     prefs.layoutPreference               = mLayoutPreference;
     prefs.simulatedInputMode             = mSimulatedInputMode;
     prefs.compactTimelineExpanded        = mCompactTimelineExpanded;
@@ -1009,7 +1009,7 @@ void ReplayEditor::handleKeyboardShortcuts() {
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::ResetUiScale)) {
-        setUiScaleTier(UiScaleTier::Auto);
+        setUiScaleTier(core::ui::UiScaleTier::Auto);
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::TogglePlayback)) {

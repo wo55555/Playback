@@ -1,4 +1,4 @@
-#include "playback/editor/ui/CompositionGuides.h"
+#include "playback/core/ui/CompositionGuides.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -6,7 +6,7 @@
 
 namespace {
 
-using namespace playback::editor::ui::guides;
+using namespace playback::core::ui::guides;
 
 int gFailureCount = 0;
 

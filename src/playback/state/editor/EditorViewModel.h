@@ -1,0 +1,101 @@
+#pragma once
+
+#include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/util/StateStore.h"
+#include "playback/exporting/ExportTypes.h"
+#include "playback/ports/IPreferencesStore.h"
+#include "playback/ports/IWorldPicker.h"
+#include "playback/ports/PlatformHost.h"
+#include "playback/state/EditorAction.h"
+#include "playback/state/EditorState.h"
+#include "playback/state/editor/EditorUiAction.h"
+#include "playback/state/editor/EditorUiState.h"
+#include "playback/state/feedback/FeedbackQueue.h"
+#include "playback/visuals/ReplayHudVisibility.h"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+
+namespace playback::state::editor {
+
+class EditorViewModel {
+public:
+    using SubmitDomainAction    = std::function<void(state::EditorAction)>;
+    using TimelineActionHandler = std::function<void(TimelineIntent const&)>;
+
+    struct RuntimeCallbacks {
+        std::function<void(core::ui::UiScaleTier)>                  onUiScaleTierChanged;
+        std::function<void(core::ui::LayoutPreference)>             onLayoutPreferenceChanged;
+        std::function<void(std::optional<ports::InputMode>)>        onSimulatedInputModeChanged;
+        std::function<void(visuals::HudElement, bool)>              onHudElementShownChanged;
+        std::function<bool(visuals::HudElement)>                    queryHudElementShown;
+        std::function<void(bool)>                                   onPreviewAudioMutedChanged;
+        std::function<void(float)>                                  onPreviewAudioVolumeChanged;
+        std::function<void(bool)>                                   onPreviewAudioSilentWhilePausedChanged;
+        std::function<PreviewAudioUiState()>                        queryPreviewAudio;
+        std::function<void(std::optional<int>, std::optional<int>)> onExportRangeChanged;
+        std::function<void(bool, int)>                              onMarkExportPoint;
+        std::function<void()>                                       onClearExportRange;
+        std::function<std::string(state::EditorHistoryEvent const&)> formatHistoryToast;
+    };
+
+    explicit EditorViewModel(
+        ports::IPreferencesStore* prefsStore         = nullptr,
+        ports::IWorldPicker*      worldPicker        = nullptr,
+        SubmitDomainAction        submitDomainAction = {}
+    );
+
+    void setPreferencesStore(ports::IPreferencesStore* prefsStore);
+    void setWorldPicker(ports::IWorldPicker* worldPicker);
+    void setDomainSubmitter(SubmitDomainAction submitDomainAction);
+    void setTimelineActionHandler(TimelineActionHandler handler);
+    void setRuntimeCallbacks(RuntimeCallbacks callbacks);
+
+    void initialize();
+    void savePreferences();
+    void resetSession();
+
+    void syncDomainState(state::EditorState const& domain, float dtSeconds);
+    void dispatch(EditorUiAction const& action);
+
+    [[nodiscard]] EditorUiState const&                         uiState() const noexcept;
+    [[nodiscard]] core::util::StateStore<EditorUiState> const& store() const noexcept;
+
+    [[nodiscard]] state::editing::model::SelectionModel&       selection() noexcept;
+    [[nodiscard]] state::editing::model::SelectionModel const& selection() const noexcept;
+
+    [[nodiscard]] ports::IWorldPicker* worldPicker() const noexcept { return mWorldPicker; }
+
+    [[nodiscard]] std::optional<std::array<int, 3>> pickBlock(
+        std::array<float, 3> const& origin,
+        std::array<float, 3> const& direction,
+        float                       maxDistance
+    ) const;
+
+    [[nodiscard]] std::uint64_t requestBlockPick(
+        std::array<float, 3> const& origin,
+        std::array<float, 3> const& direction,
+        float                       maxDistance
+    );
+
+    [[nodiscard]] ports::BlockPickResult pollBlockPick(std::uint64_t token) const;
+
+private:
+    ports::IPreferencesStore*             mPreferencesStore{nullptr};
+    ports::IWorldPicker*                  mWorldPicker{nullptr};
+    SubmitDomainAction                    mSubmitDomainAction;
+    TimelineActionHandler                 mTimelineActionHandler;
+    RuntimeCallbacks                      mCallbacks{};
+    core::util::StateStore<EditorUiState> mStore{};
+    feedback::FeedbackQueue               mFeedback{};
+    exporting::ExportState                mLastExportState{exporting::ExportState::Idle};
+    std::uint64_t                         mLastHistoryEventSeq{0};
+    std::uint64_t                         mFocusSeq{0};
+    std::uint64_t                         mExportPresetSeq{0};
+    std::uint64_t                         mIntentSeq{0};
+};
+
+} // namespace playback::state::editor

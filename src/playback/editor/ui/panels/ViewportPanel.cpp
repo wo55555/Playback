@@ -493,7 +493,7 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
     ImVec2 const sceneMin           = ImGui::GetCursorScreenPos();
     ImVec2 const sceneMax{sceneMin.x + sceneSize.x, sceneMin.y + sceneSize.y};
 
-    guides::Box const frame = guides::fitAspect(
+    core::ui::guides::Box const frame = core::ui::guides::fitAspect(
         {
             {sceneMin.x, sceneMin.y},
             {sceneMax.x, sceneMax.y}
@@ -960,7 +960,7 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
         if (widgets::beginAnchoredPopup("##viewport-guides-menu")) {
             // Several guides can be on at once, so ticking one keeps the menu open.
             ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
-            guides::GuideSet set = mGuides;
+            core::ui::guides::GuideSet set = mGuides;
             ImGui::MenuItem("playback.refactorEditor.viewport.guideThirds"_tr().c_str(), nullptr, &set.thirds);
             ImGui::MenuItem("playback.refactorEditor.viewport.guideCentre"_tr().c_str(), nullptr, &set.centre);
             ImGui::MenuItem("playback.refactorEditor.viewport.guideSafe"_tr().c_str(), nullptr, &set.safe);
@@ -977,17 +977,19 @@ void ViewportPanel::drawToolbar(PanelContext const& ctx) {
 }
 
 void ViewportPanel::drawCompositionGuides(ImDrawList* drawList) const {
-    guides::Box const frame{
+    core::ui::guides::Box const frame{
         {mVideoRect.min.x, mVideoRect.min.y},
         {mVideoRect.max.x, mVideoRect.max.y}
     };
-    auto const geometry = guides::buildGuides(frame, mGuides);
+    auto const geometry = core::ui::guides::buildGuides(frame, mGuides);
     // Thin white over a wider dark stroke so the guides read on both bright and dark scenes.
     float const line   = std::max(1.0f, std::round(metrics::scale()));
     float const halo   = line + 2.0f;
     ImU32 const stroke = IM_COL32(0xff, 0xff, 0xff, 0x8c);
     ImU32 const shadow = IM_COL32(0x00, 0x00, 0x00, 0x66);
-    auto const  snap   = [](guides::Point p) { return ImVec2{std::floor(p.x) + 0.5f, std::floor(p.y) + 0.5f}; };
+    auto const  snap   = [](core::ui::guides::Point p) {
+        return ImVec2{std::floor(p.x) + 0.5f, std::floor(p.y) + 0.5f};
+    };
 
     drawList->PushClipRect(mVideoRect.min, mVideoRect.max, true);
     for (auto const [colour, thickness] : {

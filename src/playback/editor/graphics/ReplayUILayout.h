@@ -5,47 +5,19 @@
 #include "playback/core/ui/UiMetrics.h"
 
 #include <algorithm>
-#include <cstdint>
-#include <string_view>
 
 namespace playback::editor::ui {
 
 // Base rasterisation size; ImGui re-rasterises on style.FontScaleMain changes, so scaling stays sharp.
 inline constexpr float kBaseFontSize = 14.0f;
 
-enum class UiScaleTier : uint8_t { Auto = 0, Small, Medium, Large, Huge };
-
-[[nodiscard]] constexpr std::string_view uiScaleTierName(UiScaleTier tier) {
+[[nodiscard]] constexpr float uiScaleTierFactor(core::ui::UiScaleTier tier) {
     switch (tier) {
-    case UiScaleTier::Small:
-        return "small";
-    case UiScaleTier::Medium:
-        return "medium";
-    case UiScaleTier::Large:
-        return "large";
-    case UiScaleTier::Huge:
-        return "huge";
-    case UiScaleTier::Auto:
-    default:
-        return "auto";
-    }
-}
-
-[[nodiscard]] constexpr UiScaleTier uiScaleTierFromName(std::string_view name) {
-    if (name == "small") return UiScaleTier::Small;
-    if (name == "medium") return UiScaleTier::Medium;
-    if (name == "large") return UiScaleTier::Large;
-    if (name == "huge") return UiScaleTier::Huge;
-    return UiScaleTier::Auto;
-}
-
-[[nodiscard]] constexpr float uiScaleTierFactor(UiScaleTier tier) {
-    switch (tier) {
-    case UiScaleTier::Medium:
+    case core::ui::UiScaleTier::Medium:
         return 1.25f;
-    case UiScaleTier::Large:
+    case core::ui::UiScaleTier::Large:
         return 1.5f;
-    case UiScaleTier::Huge:
+    case core::ui::UiScaleTier::Huge:
         return 1.75f;
     default:
         return 1.0f;
@@ -53,31 +25,35 @@ enum class UiScaleTier : uint8_t { Auto = 0, Small, Medium, Large, Huge };
 }
 
 // Large (150%) covers 1080p/1200p; Medium (125%) covers <=720p; Huge (175%) covers >=1440p (1440p/1600p/2160p).
-[[nodiscard]] constexpr UiScaleTier resolveAutoTier(float displayHeight) noexcept {
-    if (displayHeight <= 0.0f) return UiScaleTier::Large;
-    if (displayHeight < 900.0f) return UiScaleTier::Medium;
-    if (displayHeight < 1300.0f) return UiScaleTier::Large;
-    return UiScaleTier::Huge;
+[[nodiscard]] constexpr core::ui::UiScaleTier resolveAutoTier(float displayHeight) noexcept {
+    if (displayHeight <= 0.0f) return core::ui::UiScaleTier::Large;
+    if (displayHeight < 900.0f) return core::ui::UiScaleTier::Medium;
+    if (displayHeight < 1300.0f) return core::ui::UiScaleTier::Large;
+    return core::ui::UiScaleTier::Huge;
 }
 
-[[nodiscard]] constexpr float calculateReplayUIScale(UiScaleTier tier, float displayHeight) {
-    return uiScaleTierFactor(tier == UiScaleTier::Auto ? resolveAutoTier(displayHeight) : tier);
+[[nodiscard]] constexpr float calculateReplayUIScale(core::ui::UiScaleTier tier, float displayHeight) {
+    return uiScaleTierFactor(tier == core::ui::UiScaleTier::Auto ? resolveAutoTier(displayHeight) : tier);
 }
 
 // Auto resolves to its concrete tier first, so stepping from Auto moves relative to what is on screen.
-[[nodiscard]] constexpr UiScaleTier steppedUiScaleTier(UiScaleTier tier, int delta, float displayHeight) {
-    auto const concrete = tier == UiScaleTier::Auto ? resolveAutoTier(displayHeight) : tier;
+[[nodiscard]] constexpr core::ui::UiScaleTier steppedUiScaleTier(
+    core::ui::UiScaleTier tier,
+    int                   delta,
+    float                 displayHeight
+) {
+    auto const concrete = tier == core::ui::UiScaleTier::Auto ? resolveAutoTier(displayHeight) : tier;
     int const  stepped  = std::clamp(
         static_cast<int>(concrete) + delta,
-        static_cast<int>(UiScaleTier::Small),
-        static_cast<int>(UiScaleTier::Huge)
+        static_cast<int>(core::ui::UiScaleTier::Small),
+        static_cast<int>(core::ui::UiScaleTier::Huge)
     );
-    return static_cast<UiScaleTier>(stepped);
+    return static_cast<core::ui::UiScaleTier>(stepped);
 }
 
 // Set by the editor from persisted preferences; read by whichever backend drives the frame.
-[[nodiscard]] UiScaleTier currentUiScaleTier() noexcept;
-void                      setCurrentUiScaleTier(UiScaleTier tier) noexcept;
+[[nodiscard]] core::ui::UiScaleTier currentUiScaleTier() noexcept;
+void                                setCurrentUiScaleTier(core::ui::UiScaleTier tier) noexcept;
 
 [[nodiscard]] core::ui::LayoutPreference currentLayoutPreference() noexcept;
 void                                     setCurrentLayoutPreference(core::ui::LayoutPreference pref) noexcept;

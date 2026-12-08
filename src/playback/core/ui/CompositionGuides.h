@@ -4,7 +4,7 @@
 #include <vector>
 
 // Composition guide geometry for the preview, kept free of ImGui so it can be unit-tested.
-namespace playback::editor::ui::guides {
+namespace playback::core::ui::guides {
 
 struct Point {
     float x{};
@@ -105,4 +105,4 @@ constexpr float kCentreArm = 0.04f;
     return out;
 }
 
-} // namespace playback::editor::ui::guides
+} // namespace playback::core::ui::guides

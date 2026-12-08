@@ -8,7 +8,7 @@ namespace playback::editor::ui {
 namespace {
 
 // Read on the render thread, written from the UI thread when the preference changes.
-std::atomic<UiScaleTier>                gUiScaleTier{UiScaleTier::Auto};
+std::atomic<core::ui::UiScaleTier>      gUiScaleTier{core::ui::UiScaleTier::Auto};
 std::atomic<core::ui::LayoutPreference> gLayoutPreference{core::ui::LayoutPreference::Auto};
 
 std::mutex               gFrameUiStateMutex;
@@ -18,9 +18,11 @@ core::ui::GestureOutput  gGestureOutput{};
 
 } // namespace
 
-UiScaleTier currentUiScaleTier() noexcept { return gUiScaleTier.load(std::memory_order_acquire); }
+core::ui::UiScaleTier currentUiScaleTier() noexcept { return gUiScaleTier.load(std::memory_order_acquire); }
 
-void setCurrentUiScaleTier(UiScaleTier tier) noexcept { gUiScaleTier.store(tier, std::memory_order_release); }
+void setCurrentUiScaleTier(core::ui::UiScaleTier tier) noexcept {
+    gUiScaleTier.store(tier, std::memory_order_release);
+}
 
 core::ui::LayoutPreference currentLayoutPreference() noexcept {
     return gLayoutPreference.load(std::memory_order_acquire);

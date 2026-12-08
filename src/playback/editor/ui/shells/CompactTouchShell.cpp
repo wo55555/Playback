@@ -1584,8 +1584,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                 }
                 ImGui::Separator();
                 ImGui::TextDisabled("%s", "playback.refactorEditor.compactShell.guides"_tr().c_str());
-                guides::GuideSet const activeGuides = ctx.commands.compositionGuides();
-                guides::GuideSet       updated      = activeGuides;
+                core::ui::guides::GuideSet const activeGuides = ctx.commands.compositionGuides();
+                core::ui::guides::GuideSet       updated      = activeGuides;
                 ImGui::MenuItem("playback.refactorEditor.viewport.guideThirds"_tr().c_str(), nullptr, &updated.thirds);
                 ImGui::MenuItem("playback.refactorEditor.viewport.guideCentre"_tr().c_str(), nullptr, &updated.centre);
                 ImGui::MenuItem("playback.refactorEditor.viewport.guideSafe"_tr().c_str(), nullptr, &updated.safe);
@@ -2149,8 +2149,8 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
                             )) {
                             ctx.commands.setSnapEnabled(snapOn);
                         }
-                        guides::GuideSet const activeGuides = ctx.commands.compositionGuides();
-                        guides::GuideSet       updated      = activeGuides;
+                        core::ui::guides::GuideSet const activeGuides = ctx.commands.compositionGuides();
+                        core::ui::guides::GuideSet       updated      = activeGuides;
                         ImGui::MenuItem(
                             "playback.refactorEditor.viewport.guideThirds"_tr().c_str(),
                             nullptr,

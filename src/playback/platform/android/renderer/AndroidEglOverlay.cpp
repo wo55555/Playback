@@ -1325,19 +1325,19 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
 
     float tierFactor = 1.0f;
     switch (editor::ui::currentUiScaleTier()) {
-    case editor::ui::UiScaleTier::Small:
+    case core::ui::UiScaleTier::Small:
         tierFactor = 0.85f;
         break;
-    case editor::ui::UiScaleTier::Medium:
+    case core::ui::UiScaleTier::Medium:
         tierFactor = 1.0f;
         break;
-    case editor::ui::UiScaleTier::Large:
+    case core::ui::UiScaleTier::Large:
         tierFactor = 1.15f;
         break;
-    case editor::ui::UiScaleTier::Huge:
+    case core::ui::UiScaleTier::Huge:
         tierFactor = 1.30f;
         break;
-    case editor::ui::UiScaleTier::Auto:
+    case core::ui::UiScaleTier::Auto:
     default:
         tierFactor = 1.0f;
         break;

@@ -28,9 +28,9 @@ public:
     void               setInfoOverlayVisible(bool visible) { mInfoOverlayVisible = visible; }
     [[nodiscard]] bool isAutoPreviewEnabled() const { return mAutoPreview; }
     void               setAutoPreviewEnabled(bool enabled) { mAutoPreview = enabled; }
-    [[nodiscard]] guides::GuideSet compositionGuides() const { return mGuides; }
-    void                           setCompositionGuides(guides::GuideSet set) { mGuides = set; }
-    [[nodiscard]] guides::GuideSet& guides() { return mGuides; }
+    [[nodiscard]] core::ui::guides::GuideSet compositionGuides() const { return mGuides; }
+    void                                     setCompositionGuides(core::ui::guides::GuideSet set) { mGuides = set; }
+    [[nodiscard]] core::ui::guides::GuideSet& guides() { return mGuides; }
 
 private:
     void drawToolbar(PanelContext const& ctx);
@@ -50,7 +50,7 @@ private:
     CameraPathOverlay mCameraPath;
     bool              mInfoOverlayVisible{true};
     bool              mAutoPreview{true};
-    guides::GuideSet  mGuides{};
+    core::ui::guides::GuideSet mGuides{};
     // Entity under the cursor when the viewport was right-clicked; the menu acts on it.
     std::optional<state::ViewportEntityView> mPickedEntity;
     // Empty-space menu: the block under the cursor, else the rendered camera position, as command-ready text.
