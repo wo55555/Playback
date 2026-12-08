@@ -42,6 +42,7 @@ public:
     void                   enqueueGameThread(GameThreadTask task) override;
     [[nodiscard]] bool     injectPacketOnGameThread(uint16_t packetId, std::string_view payload) override;
     [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override;
+    [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests() override;
 };
 
 } // namespace playback::platform::android

@@ -57,11 +57,16 @@ inline constexpr std::array<uint8_t, 16> kSyntheticRecordedPlayerUuid{
         if (token.empty()) {
             return false;
         }
-        auto const* begin    = token.data();
-        auto const* end      = begin + token.size();
+        bool const  wildcard = (token.size() >= 2 && (token.back() == 'x' || token.back() == 'X'));
+        auto const  numToken = wildcard ? token.substr(0, token.size() - 1) : token;
+        auto const* begin    = numToken.data();
+        auto const* end      = begin + numToken.size();
         auto const [ptr, ec] = std::from_chars(begin, end, out);
-        if (ec != std::errc{} || ptr != end) {
+        if (ec != std::errc{} || ptr != end || out < 0) {
             return false;
+        }
+        if (wildcard) {
+            out *= 10;
         }
         if (dotPos == std::string_view::npos) {
             sv = {};

@@ -50,27 +50,29 @@ void unifiedCheck(bool condition, char const* expr, int line) {
 
 class MockGameRuntime final : public playback::ports::IGameRuntime {
 public:
-    playback::ports::RuntimeCapabilities caps{true, true, true, true};
-    bool                                 inWorld{true};
-    bool                                 inServer{false};
-    bool                                 leaveDone{true};
-    std::filesystem::path                worldsRoot;
-    playback::ports::LivePose            livePose{12.5f, 70.0f, -8.25f, 45.0f, -10.0f, 70.0f, true};
-    bool                                 packetCaptureEnabled{false};
-    bool                                 cameraOverrideActive{false};
-    float                                camX{0.0f}, camY{0.0f}, camZ{0.0f};
-    bool                                 thirdPerson{false};
-    bool                                 simPaused{false};
-    float                                simTimeScale{1.0f};
-    bool                                 isolationActive{false};
-    bool                                 isolationJoined{false};
-    bool                                 suppressSubTick{false};
-    uint64_t                             subChunkReqCount{0};
-    int                                  launchCount{0};
-    int                                  leaveCount{0};
-    int                                  deleteCount{0};
-    std::vector<uint16_t>                injectedPacketIds;
-    InboundPacketObserver                observer;
+    playback::ports::RuntimeCapabilities          caps{true, true, true, true};
+    bool                                          inWorld{true};
+    bool                                          inServer{false};
+    bool                                          leaveDone{true};
+    std::filesystem::path                         worldsRoot;
+    playback::ports::LivePose                     livePose{12.5f, 70.0f, -8.25f, 45.0f, -10.0f, 70.0f, true};
+    bool                                          packetCaptureEnabled{false};
+    bool                                          cameraOverrideActive{false};
+    float                                         camX{0.0f}, camY{0.0f}, camZ{0.0f};
+    bool                                          thirdPerson{false};
+    bool                                          simPaused{false};
+    float                                         simTimeScale{1.0f};
+    bool                                          isolationActive{false};
+    bool                                          isolationJoined{false};
+    bool                                          suppressSubTick{false};
+    uint64_t                                      subChunkReqCount{0};
+    int                                           launchCount{0};
+    int                                           leaveCount{0};
+    int                                           deleteCount{0};
+    std::vector<uint16_t>                         injectedPacketIds;
+    std::vector<std::pair<uint16_t, std::string>> injectedPackets;
+    std::vector<std::string>                      pendingSubChunkRequests;
+    InboundPacketObserver                         observer;
 
     [[nodiscard]] playback::ports::RuntimeCapabilities capabilities() const noexcept override { return caps; }
     [[nodiscard]] bool                                 isInWorld() const noexcept override { return inWorld; }
@@ -119,11 +121,17 @@ public:
     void enqueueGameThread(GameThreadTask task) override {
         if (task) task();
     }
-    [[nodiscard]] bool injectPacketOnGameThread(uint16_t packetId, std::string_view) override {
+    [[nodiscard]] bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload) override {
         injectedPacketIds.push_back(packetId);
+        injectedPackets.emplace_back(packetId, std::string(payload));
         return true;
     }
-    [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override { return subChunkReqCount; }
+    [[nodiscard]] uint64_t                 subChunkRequestCount() const noexcept override { return subChunkReqCount; }
+    [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests() override {
+        std::vector<std::string> out;
+        out.swap(pendingSubChunkRequests);
+        return out;
+    }
 
     void emitInboundPacket(uint16_t packetId, std::string payload) {
         if (observer) observer(packetId, std::move(payload));
@@ -588,12 +596,31 @@ void testReplayWorldLifecycleAndPacketSession() {
     runtime.worldsRoot = tempRoot / "worlds";
     runtime.inWorld    = true;
 
-    // 1. Record a real .playback archive with RecordingEngine
+    // 1. Record a real .playback archive with RecordingEngine including a valid Cereal SubChunkPacket
     RecordingEngine recorder(runtime, tempRoot / "replays");
     recorder.attachPacketObserver();
     runtime.emitInboundPacket(protocol::PacketIds::StartGame, "sg_payload");
     runtime.emitInboundPacket(protocol::PacketIds::FullChunkData, "chunk_0");
-    runtime.emitInboundPacket(protocol::PacketIds::SubChunkPacket, "subchunk_0");
+
+    format::ByteBuffer recordedSubChunk;
+    recordedSubChunk.writeByte(0u);
+    recordedSubChunk.writeVarInt(0);
+    recordedSubChunk.writeUnsignedInt(static_cast<uint32_t>(int32_t{0}));
+    recordedSubChunk.writeUnsignedInt(static_cast<uint32_t>(int32_t{4}));
+    recordedSubChunk.writeUnsignedInt(static_cast<uint32_t>(int32_t{0}));
+    recordedSubChunk.writeUnsignedVarInt(1u);
+    recordedSubChunk.writeByte(static_cast<uint8_t>(int8_t{0}));
+    recordedSubChunk.writeByte(static_cast<uint8_t>(int8_t{0}));
+    recordedSubChunk.writeByte(static_cast<uint8_t>(int8_t{0}));
+    recordedSubChunk.writeByte(1u); // Success
+    recordedSubChunk.writeByte(1u); // hasSerialized
+    recordedSubChunk.writeString(std::string_view("\x09\x00\x01\x02", 4));
+    recordedSubChunk.writeByte(0u); // heightMapType
+    recordedSubChunk.writeByte(0u); // hasHeightMap
+    recordedSubChunk.writeByte(0u); // renderHeightMapType
+    recordedSubChunk.writeByte(0u); // hasRenderHeightMap
+    recordedSubChunk.writeByte(0u); // hasBlobId
+    runtime.emitInboundPacket(protocol::PacketIds::SubChunkPacket, std::string(recordedSubChunk.view()));
 
     std::string err;
     UNIFIED_CHECK(recorder.startRecording(&err));
@@ -619,19 +646,56 @@ void testReplayWorldLifecycleAndPacketSession() {
     UNIFIED_CHECK(runtime.launchCount == 1);
     UNIFIED_CHECK(runtime.isolationActive && runtime.isolationJoined && runtime.suppressSubTick);
 
-    // Phase 1 injects FullChunkData + SetTime; simulate SubChunkRequest delta to trigger Phase 2 SubChunkPacket wave
-    runtime.subChunkReqCount = 3;
-    for (int i = 0; i < 6; ++i) {
+    // Phase 1 injects FullChunkData + SetTime; then send a real Cereal SubChunkRequestPacket
+    format::ByteBuffer subReq;
+    subReq.writeVarInt(0);
+    subReq.writeUnsignedInt(static_cast<uint32_t>(int32_t{0}));
+    subReq.writeUnsignedInt(static_cast<uint32_t>(int32_t{4}));
+    subReq.writeUnsignedInt(static_cast<uint32_t>(int32_t{0}));
+    subReq.writeUnsignedVarInt(2u);
+    subReq.writeByte(static_cast<uint8_t>(int8_t{0}));
+    subReq.writeByte(static_cast<uint8_t>(int8_t{0}));
+    subReq.writeByte(static_cast<uint8_t>(int8_t{0}));
+    subReq.writeByte(static_cast<uint8_t>(int8_t{1}));
+    subReq.writeByte(static_cast<uint8_t>(int8_t{0}));
+    subReq.writeByte(static_cast<uint8_t>(int8_t{0}));
+
+    runtime.subChunkReqCount = 1;
+    runtime.pendingSubChunkRequests.push_back(std::string(subReq.view()));
+    for (int i = 0; i < 4; ++i) {
         session.tickFrame(0.1f);
     }
-    bool sawFullChunk = false;
-    bool sawSubChunk  = false;
-    for (uint16_t pid : runtime.injectedPacketIds) {
+    // Re-sending the exact same SubChunkRequestPacket must be ignored (once-per-subchunk guarantee)
+    runtime.subChunkReqCount = 2;
+    runtime.pendingSubChunkRequests.push_back(std::string(subReq.view()));
+    for (int i = 0; i < 4; ++i) {
+        session.tickFrame(0.1f);
+    }
+
+    bool        sawFullChunk  = false;
+    std::size_t subChunkCount = 0;
+    std::string subChunkReply;
+    for (auto const& [pid, payload] : runtime.injectedPackets) {
         if (pid == protocol::PacketIds::FullChunkData) sawFullChunk = true;
-        if (pid == protocol::PacketIds::SubChunkPacket) sawSubChunk = true;
+        if (pid == protocol::PacketIds::SubChunkPacket) {
+            ++subChunkCount;
+            subChunkReply = payload;
+        }
     }
     UNIFIED_CHECK(sawFullChunk);
-    UNIFIED_CHECK(sawSubChunk);
+    UNIFIED_CHECK(subChunkCount == 1u);
+    std::vector<protocol::IndexedSubChunkEntry> replyEntries;
+    UNIFIED_CHECK(protocol::parseSubChunkPacketEntries(subChunkReply, replyEntries));
+    UNIFIED_CHECK(replyEntries.size() == 2u);
+    if (replyEntries.size() == 2u) {
+        UNIFIED_CHECK((replyEntries[0].coord == protocol::SubChunkCoord{0, 0, 4, 0}));
+        UNIFIED_CHECK(
+            !replyEntries[0].rawTailAfterOffset.empty()
+            && static_cast<uint8_t>(replyEntries[0].rawTailAfterOffset[0]) == 1u
+        );
+        UNIFIED_CHECK((replyEntries[1].coord == protocol::SubChunkCoord{0, 1, 4, 0}));
+        UNIFIED_CHECK(replyEntries[1].rawTailAfterOffset == std::string("\x06\x00\x00\x00\x00\x00\x00", 7));
+    }
     UNIFIED_CHECK(runtime.cameraOverrideActive);
 
     // Seek + Stop + World cleanup
@@ -646,6 +710,89 @@ void testReplayWorldLifecycleAndPacketSession() {
     UNIFIED_CHECK(!session.isReplayWorldTransitioning());
     UNIFIED_CHECK(runtime.deleteCount == 1);
     UNIFIED_CHECK(findStaleReplayWorldIds(runtime.worldsRoot).empty());
+
+    // 2b. Delayed valid pose at startRecording must refresh create_local_player, and legacy origin AddPlayer gets
+    // teleported.
+    {
+        MockGameRuntime delayedRt;
+        delayedRt.worldsRoot = tempRoot / "worlds";
+        delayedRt.inWorld    = true;
+        delayedRt.livePose   = playback::ports::LivePose{0.0f, 72.0f, 0.0f, 0.0f, 0.0f, 70.0f, false};
+        RecordingEngine delayedRec(delayedRt, tempRoot / "replays");
+        delayedRec.attachPacketObserver();
+        UNIFIED_CHECK(delayedRec.startRecording(&err));
+        delayedRt.livePose = playback::ports::LivePose{-526.24f, 64.62f, -125.23f, 90.0f, 0.0f, 70.0f, true};
+        delayedRec.onGameTick(1, 0);
+        std::filesystem::path delayedPath;
+        UNIFIED_CHECK(delayedRec.stopAndSave(&delayedPath, &err));
+        delayedRec.detachPacketObserver();
+
+        ReplayPacketStreamer streamer;
+        UNIFIED_CHECK(streamer.openArchive(delayedPath, &err));
+        UNIFIED_CHECK(streamer.primeInitialSnapshot(0, &err));
+        auto const batch                  = streamer.popNextInjectBatch();
+        bool       sawPositionedAddPlayer = false;
+        for (auto const& pkt : batch) {
+            if (pkt.packetId == protocol::PacketIds::AddPlayer) {
+                auto const hdr = protocol::parseAddPlayerHeader(pkt.payload);
+                UNIFIED_CHECK(hdr.has_value());
+                if (hdr) {
+                    UNIFIED_CHECK(std::abs(hdr->x - (-526.24f)) < 1e-2f);
+                    UNIFIED_CHECK(std::abs(hdr->z - (-125.23f)) < 1e-2f);
+                    sawPositionedAddPlayer = true;
+                }
+            }
+        }
+        UNIFIED_CHECK(sawPositionedAddPlayer);
+        streamer.close();
+
+        // Legacy archive whose AddPlayer is at (0, 70.38, 0) while snapshot_context is at (-526.24, 64.62, -125.23)
+        format::PlaybackArchiveWriter       legacyWriter;
+        format::PlaybackArchiveWriteOptions legacyOpts;
+        legacyOpts.displayName     = "LegacyOriginPose";
+        legacyOpts.gameVersion     = "26.60";
+        legacyOpts.protocolVersion = 944;
+        format::PlaybackSnapshotContext legacyCtx{};
+        legacyCtx.x = -526.24f;
+        legacyCtx.y = 64.62f;
+        legacyCtx.z = -125.23f;
+        legacyWriter.begin(legacyOpts, legacyCtx);
+        protocol::MinimalAddPlayerSpec originSpec{};
+        originSpec.x = 0.0f;
+        originSpec.y = 70.38f;
+        originSpec.z = 0.0f;
+        legacyWriter.recordCreateLocalPlayer(protocol::encodeMinimalAddPlayer(originSpec));
+        legacyWriter.recordPacket(protocol::PacketIds::SubChunkPacket, "unparseable_legacy_subchunk");
+        legacyWriter.recordTick();
+        auto const legacyPath = tempRoot / "replays" / "legacy_origin.playback";
+        UNIFIED_CHECK(legacyWriter.finishAndSave(playback::ports::zipArchive(), legacyPath, &err));
+
+        ReplayPacketStreamer legacyStreamer;
+        UNIFIED_CHECK(legacyStreamer.openArchive(legacyPath, &err));
+        UNIFIED_CHECK(legacyStreamer.primeInitialSnapshot(0, &err));
+        UNIFIED_CHECK(legacyStreamer.indexedSubChunkCount() == 0u);
+        auto const legacyBatch        = legacyStreamer.popNextInjectBatch();
+        bool       sawOriginAddPlayer = false;
+        bool       sawTeleportMove    = false;
+        for (auto const& pkt : legacyBatch) {
+            if (pkt.packetId == protocol::PacketIds::AddPlayer) sawOriginAddPlayer = true;
+            if (pkt.packetId == protocol::PacketIds::MovePlayer) sawTeleportMove = true;
+        }
+        UNIFIED_CHECK(sawOriginAddPlayer);
+        UNIFIED_CHECK(sawTeleportMove);
+
+        // Unparseable SubChunk fallback waits >= 1.5s and dispatches ONCE (never re-blasting)
+        legacyStreamer.tickSubChunkWaves(0.5f, 1);
+        UNIFIED_CHECK(legacyStreamer.pendingSubChunkCount() == 0u);
+        legacyStreamer.tickSubChunkWaves(1.0f, 1);
+        UNIFIED_CHECK(legacyStreamer.pendingSubChunkCount() == 0u);
+        legacyStreamer.tickSubChunkWaves(0.6f, 1);
+        UNIFIED_CHECK(legacyStreamer.pendingSubChunkCount() == 1u);
+        (void)legacyStreamer.popNextInjectBatch();
+        legacyStreamer.tickSubChunkWaves(2.0f, 5);
+        UNIFIED_CHECK(legacyStreamer.pendingSubChunkCount() == 0u);
+        legacyStreamer.close();
+    }
 
     // 3. Live session fullscreen native control must unfreeze simulation while active and restore pause on exit.
     runtime.inWorld = true;
@@ -742,6 +889,10 @@ void testReplayIdentityConstants() {
     auto const uuidStr = formatUuidString(kSyntheticRecordedPlayerUuid);
     UNIFIED_CHECK(uuidStr.size() == 36);
     UNIFIED_CHECK(uuidStr == "50425245-4350-4c59-9245-5245434f5244");
+    UNIFIED_CHECK(isGameVersionAtLeast("26.6x", 60));
+    UNIFIED_CHECK(!isGameVersionAtLeast("26.5x", 60));
+    UNIFIED_CHECK(isGameVersionAtLeast("26.4x", 40));
+    UNIFIED_CHECK(!isGameVersionAtLeast("26.2x", 40));
 }
 
 void testEntityVisibilityDiff() {

@@ -250,6 +250,13 @@ void PlaybackArchiveWriter::recordCreateLocalPlayer(std::string addPlayerPayload
     }
 }
 
+void PlaybackArchiveWriter::updateSnapshotLocalPlayerPayload(std::string addPlayerPayload) {
+    if (!mActive || addPlayerPayload.empty()) {
+        return;
+    }
+    mLocalPlayerPayload = std::move(addPlayerPayload);
+}
+
 void PlaybackArchiveWriter::recordMoveEntities(std::span<EntityMoveSample const> samples) {
     if (!mActive || samples.empty()) {
         return;

@@ -138,12 +138,13 @@ void TouchCameraRig::draw(
         return;
     }
 
-    ImGuiIO const&         io        = ImGui::GetIO();
-    bool const             popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
-    ImGuiWindowFlags const overlayFlags =
-        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
-        | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground
-        | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    ImGuiIO const& io        = ImGui::GetIO();
+    bool const     popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    // Do NOT set NoBringToFrontOnFocus on floating overlay rigs: ImGui push_front's such windows behind the viewport.
+    ImGuiWindowFlags const overlayFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize
+                                        | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar
+                                        | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings
+                                        | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoFocusOnAppearing;
     ImGuiWindowFlags const inputBlock = popupOpen ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
 
     float const speed = kBaseFlySpeed * flySpeedMultiplier(mFlySpeedTier);

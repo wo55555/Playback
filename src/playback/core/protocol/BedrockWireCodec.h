@@ -3,10 +3,13 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace playback::core::protocol {
@@ -110,6 +113,52 @@ struct PlayerListEntrySummary {
     float    headYaw,
     bool     onGround,
     bool     teleport = true
+);
+
+struct SubChunkCoord {
+    int32_t dimension{0};
+    int32_t x{0};
+    int32_t y{0};
+    int32_t z{0};
+    bool    operator==(SubChunkCoord const&) const noexcept = default;
+};
+
+struct SubChunkCoordHash {
+    std::size_t operator()(SubChunkCoord const& c) const noexcept;
+};
+
+struct SubChunkRequestOffset {
+    int8_t dx{0};
+    int8_t dy{0};
+    int8_t dz{0};
+};
+
+struct DecodedSubChunkRequest {
+    int32_t                            dimension{0};
+    int32_t                            centerX{0};
+    int32_t                            centerY{0};
+    int32_t                            centerZ{0};
+    std::vector<SubChunkRequestOffset> offsets;
+};
+
+struct IndexedSubChunkEntry {
+    SubChunkCoord coord;
+    std::string   rawTailAfterOffset; // exact Cereal entry bytes starting at mResult
+};
+
+[[nodiscard]] bool parseSubChunkPacketEntries(std::string_view payload, std::vector<IndexedSubChunkEntry>& out);
+
+[[nodiscard]] std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_view payload) noexcept;
+
+[[nodiscard]] std::string encodeSubChunkResponsePacket(
+    int32_t                                                                  dimension,
+    int32_t                                                                  centerX,
+    int32_t                                                                  centerY,
+    int32_t                                                                  centerZ,
+    std::span<SubChunkRequestOffset const>                                   offsets,
+    std::unordered_map<SubChunkCoord, std::string, SubChunkCoordHash> const& index,
+    std::size_t*                                                             outMatchedCount = nullptr,
+    std::size_t*                                                             outAllAirCount  = nullptr
 );
 
 } // namespace playback::core::protocol

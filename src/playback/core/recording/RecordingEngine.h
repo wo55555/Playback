@@ -98,6 +98,9 @@ private:
     bool                                   mHasLastRecordedMove{false};
     core::format::EntityMoveSample         mLastRecordedMove{};
     int                                    mTicksSinceLastRecordedMove{0};
+    ports::LivePose                        mLastValidPose{};
+    bool                                   mPendingLocalPlayerPoseRefresh{false};
+    core::protocol::MinimalAddPlayerSpec   mLocalPlayerSpec{};
 };
 
 } // namespace playback::core::recording

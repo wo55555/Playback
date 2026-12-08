@@ -36,6 +36,7 @@ public:
     void recordPacket(uint16_t packetId, std::string payload);
     void recordSnapshotPacket(uint16_t packetId, std::string payload);
     void recordCreateLocalPlayer(std::string addPlayerPayload);
+    void updateSnapshotLocalPlayerPayload(std::string addPlayerPayload);
     void recordMoveEntities(std::span<EntityMoveSample const> samples);
     void updatePlayerPose(
         float x,

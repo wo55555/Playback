@@ -81,6 +81,7 @@ public:
     virtual void                   enqueueGameThread(GameThreadTask task)                                        = 0;
     [[nodiscard]] virtual bool     injectPacketOnGameThread(uint16_t packetId, std::string_view payload)         = 0;
     [[nodiscard]] virtual uint64_t subChunkRequestCount() const noexcept { return 0; }
+    [[nodiscard]] virtual std::vector<std::string> takePendingSubChunkRequests() { return {}; }
 };
 
 } // namespace playback::ports

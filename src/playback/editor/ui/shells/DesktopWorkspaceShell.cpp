@@ -162,7 +162,7 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx, 
             "##MaximizedViewport",
             nullptr,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
-                | ImGuiWindowFlags_NoScrollWithMouse | inputBlock
+                | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | inputBlock
         );
         editor.mViewportPanel.draw(ctx, true);
         ImGui::End();

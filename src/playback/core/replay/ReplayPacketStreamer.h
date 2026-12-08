@@ -4,6 +4,7 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IGameRuntime.h"
@@ -17,9 +18,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace playback::core::replay {
@@ -79,8 +82,12 @@ public:
     [[nodiscard]] bool primeInitialSnapshot(uint64_t currentSubChunkReqCount, std::string* outError = nullptr);
     [[nodiscard]] bool seekToTick(int targetTick, uint64_t currentSubChunkReqCount, std::string* outError = nullptr);
     [[nodiscard]] int  stepTicks(int steps, bool wrappedToStart, uint64_t currentSubChunkReqCount);
-    void               tickSubChunkWaves(float dtSeconds, uint64_t currentSubChunkReqCount);
-    void               clearPendingQueues() noexcept;
+    void               tickSubChunkWaves(
+                      float                        dtSeconds,
+                      uint64_t                     currentSubChunkReqCount,
+                      std::span<std::string const> pendingSubChunkRequests = {}
+                  );
+    void                                    clearPendingQueues() noexcept;
     [[nodiscard]] std::vector<QueuedPacket> popNextInjectBatch(
         std::size_t maxNormal   = kDefaultMaxNormalBatch,
         std::size_t maxSubChunk = kDefaultMaxSubChunkBatch
@@ -91,6 +98,7 @@ public:
     [[nodiscard]] std::size_t                                pendingNormalCount() const noexcept;
     [[nodiscard]] std::size_t                                pendingSubChunkCount() const noexcept;
     [[nodiscard]] std::size_t                                deferredSnapshotSubChunkCount() const noexcept;
+    [[nodiscard]] std::size_t                                indexedSubChunkCount() const noexcept;
     [[nodiscard]] int                                        subChunkWaveCount() const noexcept;
     [[nodiscard]] bool                                       isInitialSnapshotDrained() const noexcept;
     [[nodiscard]] int                                        appliedTick() const noexcept;
@@ -140,14 +148,17 @@ private:
     std::atomic<uint64_t>              mInjectedOkCount{0};
     std::atomic<uint64_t>              mInjectedFailCount{0};
 
-    format::PlaybackArchiveReader                  mArchiveReader;
-    std::deque<InternalQueuedPacket>               mPendingInjectQueue;
-    std::vector<std::string>                       mSnapshotSubChunks;
-    std::deque<std::string>                        mPendingSubChunkQueue;
-    uint64_t                                       mSubChunkLastReqCount{0};
-    int                                            mSubChunkWaveCount{0};
-    float                                          mSubChunkWaveCooldownSec{0.0f};
+    format::PlaybackArchiveReader                                                         mArchiveReader;
+    std::deque<InternalQueuedPacket>                                                      mPendingInjectQueue;
+    std::vector<std::string>                                                              mSnapshotSubChunks;
+    std::unordered_map<protocol::SubChunkCoord, std::string, protocol::SubChunkCoordHash> mSubChunkIndex;
+    std::unordered_set<protocol::SubChunkCoord, protocol::SubChunkCoordHash>              mAnsweredSubChunks;
+    std::deque<std::string>                                                               mQueuedSubChunkRequests;
+    std::deque<std::string>                                                               mPendingSubChunkQueue;
+    uint64_t                                                                              mSubChunkLastReqCount{0};
+    int                                                                                   mSubChunkWaveCount{0};
     float                                          mFallbackSubChunkTimerSec{0.0f};
+    bool                                           mFallbackSubChunkDispatched{false};
     bool                                           mSnapshotLevelChunksDone{false};
     bool                                           mSnapshotOrSeekPrimed{false};
     bool                                           mInitialSnapshotQueued{false};

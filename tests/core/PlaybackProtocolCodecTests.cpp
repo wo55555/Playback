@@ -1,8 +1,11 @@
+#include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/format/PlaybackArchiveWriter.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/common/LibzipArchive.h"
 
@@ -16,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -895,6 +899,194 @@ void testRealSamplePlaybackSmoke() {
               << ", seek80Packets=" << seekPackets.size() << '\n';
 }
 
+void testVersionWildcardAndBedrockWireSubChunkCodec() {
+    using namespace playback::core::format;
+    using namespace playback::core::protocol;
+
+    // 1. Wildcard minor version parsing ("26.Nx")
+    PC_CHECK(isGameVersionAtLeast("26.6x", 60));
+    PC_CHECK(!isGameVersionAtLeast("26.5x", 60));
+    PC_CHECK(isGameVersionAtLeast("26.4x", 40));
+    PC_CHECK(!isGameVersionAtLeast("26.2x", 40));
+    PC_CHECK(isGameVersionAtLeast("1.26.6x", 60));
+    PC_CHECK(!isGameVersionAtLeast("1.26.5x", 60));
+    PC_CHECK(isGameVersionAtLeast("26.60.1", 60));
+    PC_CHECK(!isGameVersionAtLeast("26.51.0", 60));
+
+    // 2. encodeMinimalAddPlayer 8-byte Cereal empty heldItem check ("Alex", total 119 bytes, bytes 67..74 == 0)
+    {
+        MinimalAddPlayerSpec spec;
+        spec.name                            = "Alex";
+        spec.runtimeId                       = kRecordedPlayerRuntimeId;
+        spec.uniqueId                        = kRecordedPlayerUniqueId;
+        spec.x                               = -526.24f;
+        spec.y                               = 63.0f;
+        spec.z                               = -125.23f;
+        spec.pitch                           = 5.0f;
+        spec.yaw                             = 120.0f;
+        spec.headYaw                         = 120.0f;
+        spec.gameType                        = 0;
+        spec.includePassengerOfBlockOptional = true;
+
+        std::string const encoded = encodeMinimalAddPlayer(spec);
+        PC_CHECK(encoded.size() == 119u);
+        if (encoded.size() >= 75u) {
+            for (std::size_t off = 67u; off <= 74u; ++off) {
+                PC_CHECK(static_cast<uint8_t>(encoded[off]) == 0x00u);
+            }
+        }
+        auto const header = parseAddPlayerHeader(encoded);
+        PC_CHECK(header.has_value());
+        if (header) {
+            PC_CHECK(header->name == "Alex");
+            PC_CHECK(header->runtimeId == kRecordedPlayerRuntimeId);
+            PC_CHECK(std::abs(header->x - (-526.24f)) < 1e-3f);
+            PC_CHECK(std::abs(header->y - 63.0f) < 1e-3f);
+            PC_CHECK(std::abs(header->z - (-125.23f)) < 1e-3f);
+        }
+    }
+
+    // 3. SubChunkPacket + SubChunkRequestPacket wire round-trip
+    {
+        // Build a synthetic CerealOnly SubChunkPacket with 2 entries:
+        // Entry 0: (dx=1, dy=-1, dz=2) with serialized data + 16-row heightMap + blobId
+        // Entry 1: (dx=0, dy=4, dz=-3) with serialized data only (no heightMap, no blobId)
+        ByteBuffer subPkt;
+        subPkt.writeByte(0u); // cacheEnabled = false
+        subPkt.writeVarInt(0);
+        subPkt.writeUnsignedInt(static_cast<uint32_t>(int32_t{-33}));
+        subPkt.writeUnsignedInt(static_cast<uint32_t>(int32_t{4}));
+        subPkt.writeUnsignedInt(static_cast<uint32_t>(int32_t{-8}));
+        subPkt.writeUnsignedVarInt(2u);
+
+        // Entry 0
+        subPkt.writeByte(static_cast<uint8_t>(int8_t{1}));
+        subPkt.writeByte(static_cast<uint8_t>(int8_t{-1}));
+        subPkt.writeByte(static_cast<uint8_t>(int8_t{2}));
+        std::size_t const tail0Start = static_cast<std::size_t>(subPkt.getWritePointer());
+        subPkt.writeByte(1u); // result = Success
+        subPkt.writeByte(1u); // hasSerialized = true
+        subPkt.writeString(std::string_view("\x09\x01\x02\x03\x04", 5));
+        subPkt.writeByte(1u); // heightMapType = HasData
+        subPkt.writeByte(1u); // hasHeightMap = true
+        for (int row = 0; row < 16; ++row) {
+            subPkt.writeString(std::string_view("\x10\x20", 2));
+        }
+        subPkt.writeByte(0u); // renderHeightMapType = NoData
+        subPkt.writeByte(0u); // hasRenderHeightMap = false
+        subPkt.writeByte(1u); // hasBlobId = true
+        subPkt.writeUnsignedInt64(0x1122334455667788ull);
+        std::size_t const tail0End = static_cast<std::size_t>(subPkt.getWritePointer());
+
+        // Entry 1
+        subPkt.writeByte(static_cast<uint8_t>(int8_t{0}));
+        subPkt.writeByte(static_cast<uint8_t>(int8_t{4}));
+        subPkt.writeByte(static_cast<uint8_t>(int8_t{-3}));
+        std::size_t const tail1Start = static_cast<std::size_t>(subPkt.getWritePointer());
+        subPkt.writeByte(1u); // result = Success
+        subPkt.writeByte(1u); // hasSerialized = true
+        subPkt.writeString(std::string_view("\xaa\xbb\xcc", 3));
+        subPkt.writeByte(0u); // heightMapType
+        subPkt.writeByte(0u); // hasHeightMap
+        subPkt.writeByte(0u); // renderHeightMapType
+        subPkt.writeByte(0u); // hasRenderHeightMap
+        subPkt.writeByte(0u); // hasBlobId
+        std::size_t const tail1End = static_cast<std::size_t>(subPkt.getWritePointer());
+
+        std::string const expectedTail0(subPkt.view().substr(tail0Start, tail0End - tail0Start));
+        std::string const expectedTail1(subPkt.view().substr(tail1Start, tail1End - tail1Start));
+
+        std::vector<IndexedSubChunkEntry> indexed;
+        PC_CHECK(parseSubChunkPacketEntries(subPkt.view(), indexed));
+        PC_CHECK(indexed.size() == 2u);
+        if (indexed.size() == 2u) {
+            PC_CHECK((indexed[0].coord == SubChunkCoord{0, -32, 3, -6}));
+            PC_CHECK(indexed[0].rawTailAfterOffset == expectedTail0);
+            PC_CHECK((indexed[1].coord == SubChunkCoord{0, -33, 8, -11}));
+            PC_CHECK(indexed[1].rawTailAfterOffset == expectedTail1);
+        }
+
+        // Truncated packet must fail cleanly without mutating output.
+        std::vector<IndexedSubChunkEntry> badOut;
+        PC_CHECK(!parseSubChunkPacketEntries(subPkt.view().substr(0, subPkt.view().size() - 1u), badOut));
+        PC_CHECK(badOut.empty());
+
+        std::unordered_map<SubChunkCoord, std::string, SubChunkCoordHash> index;
+        for (auto const& e : indexed) {
+            index.emplace(e.coord, e.rawTailAfterOffset);
+        }
+
+        // Decode CerealOnly SubChunkRequestPacket asking for 1 recorded coord + 1 unrecorded coord
+        ByteBuffer reqCereal;
+        reqCereal.writeVarInt(0);
+        reqCereal.writeUnsignedInt(static_cast<uint32_t>(int32_t{-32}));
+        reqCereal.writeUnsignedInt(static_cast<uint32_t>(int32_t{4}));
+        reqCereal.writeUnsignedInt(static_cast<uint32_t>(int32_t{-6}));
+        reqCereal.writeUnsignedVarInt(2u);
+        reqCereal.writeByte(static_cast<uint8_t>(int8_t{0})); // (-32, 3, -6) -> matched Entry 0
+        reqCereal.writeByte(static_cast<uint8_t>(int8_t{-1}));
+        reqCereal.writeByte(static_cast<uint8_t>(int8_t{0}));
+        reqCereal.writeByte(static_cast<uint8_t>(int8_t{5})); // (-27, 6, -6) -> missing -> SuccessAllAir
+        reqCereal.writeByte(static_cast<uint8_t>(int8_t{2}));
+        reqCereal.writeByte(static_cast<uint8_t>(int8_t{0}));
+
+        auto const decodedReq = decodeSubChunkRequestPacket(reqCereal.view());
+        PC_CHECK(decodedReq.has_value());
+        if (decodedReq) {
+            PC_CHECK(decodedReq->dimension == 0);
+            PC_CHECK(decodedReq->centerX == -32 && decodedReq->centerY == 4 && decodedReq->centerZ == -6);
+            PC_CHECK(decodedReq->offsets.size() == 2u);
+
+            std::size_t       matched  = 0;
+            std::size_t       allAir   = 0;
+            std::string const response = encodeSubChunkResponsePacket(
+                decodedReq->dimension,
+                decodedReq->centerX,
+                decodedReq->centerY,
+                decodedReq->centerZ,
+                decodedReq->offsets,
+                index,
+                &matched,
+                &allAir
+            );
+            PC_CHECK(matched == 1u && allAir == 1u);
+
+            std::vector<IndexedSubChunkEntry> reparsed;
+            PC_CHECK(parseSubChunkPacketEntries(response, reparsed));
+            PC_CHECK(reparsed.size() == 2u);
+            if (reparsed.size() == 2u) {
+                PC_CHECK((reparsed[0].coord == SubChunkCoord{0, -32, 3, -6}));
+                PC_CHECK(reparsed[0].rawTailAfterOffset == expectedTail0);
+                PC_CHECK((reparsed[1].coord == SubChunkCoord{0, -27, 6, -6}));
+                std::string const expectedAllAir("\x06\x00\x00\x00\x00\x00\x00", 7);
+                PC_CHECK(reparsed[1].rawTailAfterOffset == expectedAllAir);
+            }
+        }
+
+        // Decode legacy SubChunkRequestPacket layout too
+        ByteBuffer reqLegacy;
+        reqLegacy.writeVarInt(1);
+        reqLegacy.writeVarInt(10);
+        reqLegacy.writeVarInt(2);
+        reqLegacy.writeVarInt(-5);
+        reqLegacy.writeUnsignedInt(1u);
+        reqLegacy.writeByte(static_cast<uint8_t>(int8_t{-1}));
+        reqLegacy.writeByte(static_cast<uint8_t>(int8_t{3}));
+        reqLegacy.writeByte(static_cast<uint8_t>(int8_t{2}));
+        auto const decodedLegacy = decodeSubChunkRequestPacket(reqLegacy.view());
+        PC_CHECK(decodedLegacy.has_value());
+        if (decodedLegacy) {
+            PC_CHECK(decodedLegacy->dimension == 1);
+            PC_CHECK(decodedLegacy->centerX == 10 && decodedLegacy->centerY == 2 && decodedLegacy->centerZ == -5);
+            PC_CHECK(decodedLegacy->offsets.size() == 1u);
+            PC_CHECK(
+                decodedLegacy->offsets[0].dx == -1 && decodedLegacy->offsets[0].dy == 3
+                && decodedLegacy->offsets[0].dz == 2
+            );
+        }
+    }
+}
+
 } // namespace
 
 void runPlaybackProtocolCodecTests() {
@@ -904,6 +1096,7 @@ void runPlaybackProtocolCodecTests() {
     testMoveEntitiesV2Decode();
     testArchiveWriterReaderRoundTrip();
     testRealSamplePlaybackSmoke();
+    testVersionWildcardAndBedrockWireSubChunkCodec();
     if (gProtocolCodecFailureCount != 0) {
         std::cerr << gProtocolCodecFailureCount << " PlaybackProtocolCodecTests failure(s)\n";
         std::exit(EXIT_FAILURE);

@@ -246,8 +246,11 @@ bool ReplayPacketStreamer::primeInitialSnapshot(uint64_t currentSubChunkReqCount
     mInitialSnapshotQueued = true;
     mAppliedTick           = mArchiveReader.currentTick();
     ports::logInfo(
-        "ReplayPacketStreamer: queued phase1 snapshot packets count={} deferred_subchunks={} (filtered from {})",
+        "ReplayPacketStreamer: queued phase1 snapshot packets count={} deferred_subchunks={} indexed_subchunks={} "
+        "(from {} packets, filtered from {})",
         mPendingInjectQueue.size(),
+        mSnapshotSubChunks.size(),
+        mSubChunkIndex.size(),
         mSnapshotSubChunks.size(),
         snapshotPkts.size()
     );
@@ -373,53 +376,119 @@ int ReplayPacketStreamer::stepTicks(int steps, bool wrappedToStart, uint64_t cur
     return mAppliedTick;
 }
 
-void ReplayPacketStreamer::tickSubChunkWaves(float dtSeconds, uint64_t currentSubChunkReqCount) {
+void ReplayPacketStreamer::tickSubChunkWaves(
+    float                        dtSeconds,
+    uint64_t                     currentSubChunkReqCount,
+    std::span<std::string const> pendingSubChunkRequests
+) {
     if (!mArchiveReader.isOpen()) {
         return;
     }
 
     float const dt = std::isfinite(dtSeconds) ? std::max(0.0f, dtSeconds) : 0.0f;
 
+    for (auto const& rawReq : pendingSubChunkRequests) {
+        if (!rawReq.empty() && mQueuedSubChunkRequests.size() < 512u) {
+            mQueuedSubChunkRequests.push_back(rawReq);
+        }
+    }
+
     // Phase 1 completion: all LevelChunk and non-SubChunk snapshot packets drained.
     if (mSnapshotOrSeekPrimed && !mSnapshotLevelChunksDone && mPendingInjectQueue.empty()
         && mInjectInFlight->load(std::memory_order_acquire) == 0) {
         mSnapshotLevelChunksDone = true;
-        mSubChunkWaveCooldownSec = 0.12f;
         if (!mPhase1DoneLogged) {
             mPhase1DoneLogged = true;
             ports::logInfo(
-                "ReplayPacketStreamer: phase1 levelChunks/snapshot done ok={} fail={} (holding {} subChunk packets)",
+                "ReplayPacketStreamer: phase1 levelChunks/snapshot done ok={} fail={} (holding {} subChunk packets, "
+                "indexed_subchunks={})",
                 static_cast<unsigned long long>(mInjectedOkCount.load(std::memory_order_acquire)),
                 static_cast<unsigned long long>(mInjectedFailCount.load(std::memory_order_acquire)),
-                mSnapshotSubChunks.size()
+                mSnapshotSubChunks.size(),
+                mSubChunkIndex.size()
             );
         }
     }
 
-    // Phase 2: dispatch deferred SubChunkPacket waves after the client requests subchunks.
-    if (mSnapshotLevelChunksDone && !mSnapshotSubChunks.empty()) {
-        if (currentSubChunkReqCount < mSubChunkLastReqCount) {
-            mSubChunkLastReqCount = currentSubChunkReqCount;
-        }
-        mSubChunkWaveCooldownSec   = std::max(0.0f, mSubChunkWaveCooldownSec - dt);
-        mFallbackSubChunkTimerSec += dt;
+    if (!mSnapshotLevelChunksDone) {
+        return;
+    }
 
-        bool const waveByRequest =
-            (currentSubChunkReqCount != mSubChunkLastReqCount) && (mSubChunkWaveCooldownSec <= 0.0f);
-        bool const waveByFallback = (mSubChunkWaveCount == 0) && (mFallbackSubChunkTimerSec >= 0.8f);
+    // Phase 2A: Request-matched, once-per-subchunk response dispatch.
+    if (!mSubChunkIndex.empty()) {
+        while (!mQueuedSubChunkRequests.empty()) {
+            std::string rawReq = std::move(mQueuedSubChunkRequests.front());
+            mQueuedSubChunkRequests.pop_front();
+
+            auto const decoded = protocol::decodeSubChunkRequestPacket(rawReq);
+            if (!decoded || decoded->offsets.empty()) {
+                continue;
+            }
+
+            std::vector<protocol::SubChunkRequestOffset> filteredOffsets;
+            filteredOffsets.reserve(decoded->offsets.size());
+            for (auto const& off : decoded->offsets) {
+                protocol::SubChunkCoord const coord{
+                    .dimension = decoded->dimension,
+                    .x         = static_cast<int32_t>(static_cast<int64_t>(decoded->centerX) + off.dx),
+                    .y         = static_cast<int32_t>(static_cast<int64_t>(decoded->centerY) + off.dy),
+                    .z         = static_cast<int32_t>(static_cast<int64_t>(decoded->centerZ) + off.dz),
+                };
+                if (mAnsweredSubChunks.insert(coord).second) {
+                    filteredOffsets.push_back(off);
+                }
+            }
+            if (filteredOffsets.empty()) {
+                continue;
+            }
+
+            std::size_t matchedCount = 0;
+            std::size_t allAirCount  = 0;
+            std::string response     = protocol::encodeSubChunkResponsePacket(
+                decoded->dimension,
+                decoded->centerX,
+                decoded->centerY,
+                decoded->centerZ,
+                filteredOffsets,
+                mSubChunkIndex,
+                &matchedCount,
+                &allAirCount
+            );
+            mPendingSubChunkQueue.push_back(std::move(response));
+            ++mSubChunkWaveCount;
+            ports::logInfo(
+                "ReplayPacketStreamer: answered SubChunkRequest wave={} reqOffsets={} matched={} emptyAir={} "
+                "(totalAnswered={})",
+                mSubChunkWaveCount,
+                filteredOffsets.size(),
+                matchedCount,
+                allAirCount,
+                mAnsweredSubChunks.size()
+            );
+        }
+        return;
+    }
+
+    // Phase 2B: Fallback ONLY when subchunk packets could not be indexed (legacy/unparseable format).
+    // Wait >= 1.5s after requests stabilize, then inject deferred packets ONCE without re-blasting.
+    if (!mSnapshotSubChunks.empty() && !mFallbackSubChunkDispatched) {
+        mQueuedSubChunkRequests.clear();
+        if (currentSubChunkReqCount != mSubChunkLastReqCount) {
+            mSubChunkLastReqCount     = currentSubChunkReqCount;
+            mFallbackSubChunkTimerSec = 0.0f;
+        } else {
+            mFallbackSubChunkTimerSec += dt;
+        }
 
         if (mPendingInjectQueue.empty() && mPendingSubChunkQueue.empty()
-            && mInjectInFlight->load(std::memory_order_acquire) == 0 && mSubChunkWaveCount < kMaxSubChunkWaves
-            && (waveByRequest || waveByFallback)) {
-            mSubChunkLastReqCount = currentSubChunkReqCount;
+            && mInjectInFlight->load(std::memory_order_acquire) == 0 && mFallbackSubChunkTimerSec >= 1.5f) {
+            mFallbackSubChunkDispatched = true;
             ++mSubChunkWaveCount;
-            mSubChunkWaveCooldownSec = 0.25f;
             for (auto const& payload : mSnapshotSubChunks) {
                 mPendingSubChunkQueue.push_back(payload);
             }
             ports::logInfo(
-                "ReplayPacketStreamer: dispatching subChunk wave #{} (reqCount={}, packets={})",
-                mSubChunkWaveCount,
+                "ReplayPacketStreamer: fallback subChunk dispatch once (reqCount={}, packets={})",
                 static_cast<unsigned long long>(currentSubChunkReqCount),
                 mSnapshotSubChunks.size()
             );
@@ -523,6 +592,8 @@ std::size_t ReplayPacketStreamer::pendingNormalCount() const noexcept { return m
 std::size_t ReplayPacketStreamer::pendingSubChunkCount() const noexcept { return mPendingSubChunkQueue.size(); }
 
 std::size_t ReplayPacketStreamer::deferredSnapshotSubChunkCount() const noexcept { return mSnapshotSubChunks.size(); }
+
+std::size_t ReplayPacketStreamer::indexedSubChunkCount() const noexcept { return mSubChunkIndex.size(); }
 
 int ReplayPacketStreamer::subChunkWaveCount() const noexcept { return mSubChunkWaveCount; }
 
@@ -773,12 +844,15 @@ std::vector<ports::ReplayEntityInfo> ReplayPacketStreamer::replayEntities(float 
 
 void ReplayPacketStreamer::resetSubChunkWaveState(uint64_t currentSubChunkReqCount) noexcept {
     mSnapshotSubChunks.clear();
+    mSubChunkIndex.clear();
+    mAnsweredSubChunks.clear();
+    mQueuedSubChunkRequests.clear();
     mPendingSubChunkQueue.clear();
-    mSubChunkLastReqCount     = currentSubChunkReqCount;
-    mSubChunkWaveCount        = 0;
-    mSubChunkWaveCooldownSec  = 0.0f;
-    mFallbackSubChunkTimerSec = 0.0f;
-    mSnapshotLevelChunksDone  = false;
+    mSubChunkLastReqCount       = currentSubChunkReqCount;
+    mSubChunkWaveCount          = 0;
+    mFallbackSubChunkTimerSec   = 0.0f;
+    mFallbackSubChunkDispatched = false;
+    mSnapshotLevelChunksDone    = false;
 }
 
 void ReplayPacketStreamer::applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept {
@@ -870,6 +944,7 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
             std::lock_guard rosterLock(mRosterMutex);
             mEntityRoster.observePacket(evt.packetId, evt.payload, evt.isLocalPlayer);
         }
+        std::optional<uint64_t> teleportLocalRuntimeId;
         if (evt.packetId == protocol::PacketIds::PlayerList) {
             auto const entries = protocol::parsePlayerListHeaderEntries(evt.payload);
             for (auto const& entry : entries) {
@@ -885,13 +960,19 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
             }
         } else if (evt.packetId == protocol::PacketIds::AddPlayer) {
             if (auto const header = protocol::parseAddPlayerHeader(evt.payload)) {
+                bool const isRecordedLocal =
+                    evt.isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId;
                 if (protocol::isNonZeroUuid(header->uuid)) {
                     auto uuidStr = protocol::formatUuidString(header->uuid);
-                    if (evt.isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId) {
+                    if (isRecordedLocal) {
                         mPlayerUuidChoices.insert_or_assign(std::move(uuidStr), protocol::kRecordedPlayerUniqueId);
                     } else {
                         mPlayerUuidChoices.try_emplace(std::move(uuidStr), static_cast<int64_t>(header->runtimeId));
                     }
+                }
+                if (isRecordedLocal && mHasLatestPose && std::abs(header->x) < 1e-3f && std::abs(header->z) < 1e-3f
+                    && (std::abs(mLatestPose.x) > 1e-3f || std::abs(mLatestPose.z) > 1e-3f)) {
+                    teleportLocalRuntimeId = header->runtimeId;
                 }
             }
         } else if (evt.packetId == protocol::PacketIds::RemoveActor) {
@@ -903,9 +984,17 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
         if (!shouldInjectReplayPacket(evt.packetId, evt.isSnapshot)) {
             return;
         }
-        if (deferSubChunks && evt.packetId == protocol::PacketIds::SubChunkPacket) {
-            mSnapshotSubChunks.push_back(evt.payload);
-            return;
+        if (evt.packetId == protocol::PacketIds::SubChunkPacket) {
+            std::vector<protocol::IndexedSubChunkEntry> parsedEntries;
+            if (protocol::parseSubChunkPacketEntries(evt.payload, parsedEntries)) {
+                for (auto& entry : parsedEntries) {
+                    mSubChunkIndex.insert_or_assign(entry.coord, std::move(entry.rawTailAfterOffset));
+                }
+            }
+            if (deferSubChunks) {
+                mSnapshotSubChunks.push_back(evt.payload);
+                return;
+            }
         }
         mPendingInjectQueue.push_back(
             InternalQueuedPacket{
@@ -916,6 +1005,45 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
         );
         if (isInitialSnapshot) {
             ++mInitialSnapshotRemaining;
+        }
+        if (teleportLocalRuntimeId.has_value()) {
+            format::EntityMoveSample recMove{};
+            recMove.actorUniqueId = protocol::kRecordedPlayerUniqueId;
+            recMove.x             = mLatestPose.x;
+            recMove.y             = mLatestPose.y;
+            recMove.z             = mLatestPose.z;
+            recMove.pitch         = sanitizePitch(mLatestPose.pitch);
+            recMove.yaw           = sanitizeAngle(mLatestPose.yaw);
+            recMove.headYaw       = recMove.yaw;
+            recMove.bodyYaw       = recMove.yaw;
+            recMove.onGround      = true;
+            recMove.isPlayer      = true;
+            {
+                std::lock_guard rosterLock(mRosterMutex);
+                mEntityRoster.observeEntityMoves(std::span<format::EntityMoveSample const>{&recMove, 1});
+            }
+            mPendingInjectQueue.push_back(
+                InternalQueuedPacket{
+                    .packetId = protocol::PacketIds::MovePlayer,
+                    .payload  = protocol::encodeMovePlayer(
+                        *teleportLocalRuntimeId,
+                        recMove.x,
+                        recMove.y,
+                        recMove.z,
+                        recMove.pitch,
+                        recMove.yaw,
+                        recMove.headYaw,
+                        recMove.onGround,
+                        static_cast<uint64_t>(std::max(0, mAppliedTick)),
+                        /*teleport=*/true,
+                        mUseOptionalMovePlayerTeleportData
+                    ),
+                    .isInitialSnapshot = isInitialSnapshot,
+                }
+            );
+            if (isInitialSnapshot) {
+                ++mInitialSnapshotRemaining;
+            }
         }
     };
 

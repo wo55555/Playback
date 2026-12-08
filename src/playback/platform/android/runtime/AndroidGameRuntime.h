@@ -126,10 +126,11 @@ public:
     [[nodiscard]] uint64_t                  subChunkRequestCount() const noexcept {
         return mSubChunkRequestCount.load(std::memory_order_acquire);
     }
-    [[nodiscard]] std::filesystem::path worldsRootPath() const;
-    [[nodiscard]] AndroidLivePose       readLivePose() const noexcept;
-    [[nodiscard]] std::string           currentTopScreen() const;
-    [[nodiscard]] std::string           currentMajorLine() const;
+    [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests();
+    [[nodiscard]] std::filesystem::path    worldsRootPath() const;
+    [[nodiscard]] AndroidLivePose          readLivePose() const noexcept;
+    [[nodiscard]] std::string              currentTopScreen() const;
+    [[nodiscard]] std::string              currentMajorLine() const;
 
     void enqueueGameThreadCallback(std::function<void()> fn);
     bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload);
@@ -275,6 +276,10 @@ private:
     std::atomic<uint64_t>        mDroppedLocalFullChunkCount{0};
     std::atomic<bool>            mLoggedFirstInjectFullChunk{false};
     std::atomic<bool>            mLoggedFirstInjectSubChunk{false};
+    std::atomic<bool>            mLoggedFirstSubChunkReqBytes{false};
+
+    std::mutex               mPendingSubChunkRequestsMutex;
+    std::vector<std::string> mPendingSubChunkRequests;
 
     mutable std::mutex mPoseMutex;
     AndroidLivePose    mLivePose{};

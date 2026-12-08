@@ -278,8 +278,9 @@ std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& spec) {
     buf.writeFloat(spec.pitch);
     buf.writeFloat(spec.yaw);
     buf.writeFloat(spec.headYaw);
-    // 8. heldItem (empty NetworkItemStackDescriptor)
-    buf.writeVarInt(0);
+    // 8. heldItem (empty Cereal NetworkItemStackDescriptor: 8 zero bytes on 1.26.x)
+    static constexpr uint8_t kEmptyHeldItem[8]{};
+    buf.write(kEmptyHeldItem, sizeof(kEmptyHeldItem));
     // 9. gameType
     buf.writeVarInt(spec.gameType);
     // 10. entityData (empty SynchedActorData)
@@ -491,6 +492,288 @@ std::string encodeMoveAbsoluteActor(
     buf.writeByte(quantizeRotationByte(pitch));
     buf.writeByte(quantizeRotationByte(yaw));
     buf.writeByte(quantizeRotationByte(headYaw));
+    return std::move(buf.mBuffer);
+}
+
+std::size_t SubChunkCoordHash::operator()(SubChunkCoord const& c) const noexcept {
+    uint64_t h   = static_cast<uint64_t>(static_cast<uint32_t>(c.dimension));
+    auto     mix = [&h](int32_t v) noexcept {
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(v)) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    };
+    mix(c.x);
+    mix(c.y);
+    mix(c.z);
+    return static_cast<std::size_t>(h);
+}
+
+bool parseSubChunkPacketEntries(std::string_view payload, std::vector<IndexedSubChunkEntry>& out) {
+    format::ByteBuffer buf(payload);
+
+    if (!buf.getByte()) { // cacheEnabled
+        return false;
+    }
+    auto const dimRes = buf.getVarInt();
+    if (!dimRes) {
+        return false;
+    }
+    auto const cxRes = buf.getUnsignedInt();
+    auto const cyRes = buf.getUnsignedInt();
+    auto const czRes = buf.getUnsignedInt();
+    if (!cxRes || !cyRes || !czRes) {
+        return false;
+    }
+    auto const countRes = buf.getUnsignedVarInt();
+    if (!countRes || countRes.value() > 8192u) {
+        return false;
+    }
+
+    int32_t const  dimension = dimRes.value();
+    int32_t const  centerX   = static_cast<int32_t>(cxRes.value());
+    int32_t const  centerY   = static_cast<int32_t>(cyRes.value());
+    int32_t const  centerZ   = static_cast<int32_t>(czRes.value());
+    uint32_t const count     = countRes.value();
+
+    auto skipBytes = [&buf, payloadSize = payload.size()](uint64_t len) noexcept -> bool {
+        if (buf.mReadPointer > payloadSize || len > payloadSize - buf.mReadPointer) {
+            return false;
+        }
+        buf.mReadPointer += len;
+        return true;
+    };
+
+    auto skipHeightMapRows = [&buf, &skipBytes]() noexcept -> bool {
+        for (int row = 0; row < 16; ++row) {
+            auto const rowLenRes = buf.getUnsignedVarInt();
+            if (!rowLenRes || !skipBytes(rowLenRes.value())) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<IndexedSubChunkEntry> parsed;
+    parsed.reserve(count);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        auto const dxRes = buf.getByte();
+        auto const dyRes = buf.getByte();
+        auto const dzRes = buf.getByte();
+        if (!dxRes || !dyRes || !dzRes) {
+            return false;
+        }
+        auto const dx = static_cast<int8_t>(dxRes.value());
+        auto const dy = static_cast<int8_t>(dyRes.value());
+        auto const dz = static_cast<int8_t>(dzRes.value());
+
+        std::size_t const tailStart = static_cast<std::size_t>(buf.mReadPointer);
+
+        // 1. mResult
+        if (!buf.getByte()) {
+            return false;
+        }
+        // 2. hasSerialized + optional serialized subchunk data
+        auto const hasSerializedRes = buf.getByte();
+        if (!hasSerializedRes) {
+            return false;
+        }
+        if (hasSerializedRes.value() != 0u) {
+            auto const dataLenRes = buf.getUnsignedVarInt();
+            if (!dataLenRes || !skipBytes(dataLenRes.value())) {
+                return false;
+            }
+        }
+        // 3. heightMapType + hasHeightMap + optional 16 rows
+        if (!buf.getByte()) {
+            return false;
+        }
+        auto const hasHeightMapRes = buf.getByte();
+        if (!hasHeightMapRes) {
+            return false;
+        }
+        if (hasHeightMapRes.value() != 0u && !skipHeightMapRows()) {
+            return false;
+        }
+        // 4. renderHeightMapType + hasRenderHeightMap + optional 16 rows
+        if (!buf.getByte()) {
+            return false;
+        }
+        auto const hasRenderHeightMapRes = buf.getByte();
+        if (!hasRenderHeightMapRes) {
+            return false;
+        }
+        if (hasRenderHeightMapRes.value() != 0u && !skipHeightMapRows()) {
+            return false;
+        }
+        // 5. hasBlobId + optional uint64_t
+        auto const hasBlobIdRes = buf.getByte();
+        if (!hasBlobIdRes) {
+            return false;
+        }
+        if (hasBlobIdRes.value() != 0u && !buf.getUnsignedInt64()) {
+            return false;
+        }
+
+        std::size_t const tailEnd = static_cast<std::size_t>(buf.mReadPointer);
+        if (tailEnd < tailStart || tailEnd > payload.size()) {
+            return false;
+        }
+
+        parsed.push_back(
+            IndexedSubChunkEntry{
+                .coord =
+                    SubChunkCoord{
+                                  .dimension = dimension,
+                                  .x         = static_cast<int32_t>(static_cast<int64_t>(centerX) + dx),
+                                  .y         = static_cast<int32_t>(static_cast<int64_t>(centerY) + dy),
+                                  .z         = static_cast<int32_t>(static_cast<int64_t>(centerZ) + dz),
+                                  },
+                .rawTailAfterOffset = std::string(payload.substr(tailStart, tailEnd - tailStart)),
+        }
+        );
+    }
+
+    if (buf.mReadPointer != payload.size()) {
+        return false;
+    }
+
+    out.reserve(out.size() + parsed.size());
+    for (auto& entry : parsed) {
+        out.push_back(std::move(entry));
+    }
+    return true;
+}
+
+std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_view payload) noexcept {
+    constexpr uint32_t kMaxRequestOffsets = 4096u;
+
+    auto readOffsetsExact = [payload](
+                                format::ByteBuffer& buf,
+                                int32_t             dimension,
+                                int32_t             centerX,
+                                int32_t             centerY,
+                                int32_t             centerZ,
+                                uint32_t            count
+                            ) noexcept -> std::optional<DecodedSubChunkRequest> {
+        if (count > kMaxRequestOffsets || buf.mReadPointer > payload.size()) {
+            return std::nullopt;
+        }
+        uint64_t const remaining = payload.size() - buf.mReadPointer;
+        if (remaining != static_cast<uint64_t>(count) * 3ull) {
+            return std::nullopt;
+        }
+        DecodedSubChunkRequest out;
+        out.dimension = dimension;
+        out.centerX   = centerX;
+        out.centerY   = centerY;
+        out.centerZ   = centerZ;
+        out.offsets.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto const dx = buf.getByte();
+            auto const dy = buf.getByte();
+            auto const dz = buf.getByte();
+            if (!dx || !dy || !dz) {
+                return std::nullopt;
+            }
+            out.offsets.push_back(
+                SubChunkRequestOffset{
+                    .dx = static_cast<int8_t>(dx.value()),
+                    .dy = static_cast<int8_t>(dy.value()),
+                    .dz = static_cast<int8_t>(dz.value()),
+                }
+            );
+        }
+        return out;
+    };
+
+    // 1. CerealOnly layout (1.26.60+): [dim:varint32][center:3x int32 LE][count:varuint32][count x 3x int8]
+    {
+        format::ByteBuffer buf(payload);
+        auto const         dim = buf.getVarInt();
+        auto const         cx  = buf.getUnsignedInt();
+        auto const         cy  = buf.getUnsignedInt();
+        auto const         cz  = buf.getUnsignedInt();
+        auto const         cnt = buf.getUnsignedVarInt();
+        if (dim && cx && cy && cz && cnt) {
+            if (auto res = readOffsetsExact(
+                    buf,
+                    dim.value(),
+                    static_cast<int32_t>(cx.value()),
+                    static_cast<int32_t>(cy.value()),
+                    static_cast<int32_t>(cz.value()),
+                    cnt.value()
+                )) {
+                return res;
+            }
+        }
+    }
+
+    // 2. Legacy layout: [dim:varint32][center:3x varint32][count:uint32 LE][count x 3x int8]
+    {
+        format::ByteBuffer buf(payload);
+        auto const         dim = buf.getVarInt();
+        auto const         cx  = buf.getVarInt();
+        auto const         cy  = buf.getVarInt();
+        auto const         cz  = buf.getVarInt();
+        auto const         cnt = buf.getUnsignedInt();
+        if (dim && cx && cy && cz && cnt) {
+            if (auto res = readOffsetsExact(buf, dim.value(), cx.value(), cy.value(), cz.value(), cnt.value())) {
+                return res;
+            }
+        }
+    }
+
+    return std::nullopt;
+}
+
+std::string encodeSubChunkResponsePacket(
+    int32_t                                                                  dimension,
+    int32_t                                                                  centerX,
+    int32_t                                                                  centerY,
+    int32_t                                                                  centerZ,
+    std::span<SubChunkRequestOffset const>                                   offsets,
+    std::unordered_map<SubChunkCoord, std::string, SubChunkCoordHash> const& index,
+    std::size_t*                                                             outMatchedCount,
+    std::size_t*                                                             outAllAirCount
+) {
+    static constexpr uint8_t kSuccessAllAirTail[7]{0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+
+    format::ByteBuffer buf;
+    buf.writeByte(0u); // cacheEnabled = false
+    buf.writeVarInt(dimension);
+    buf.writeUnsignedInt(static_cast<uint32_t>(centerX));
+    buf.writeUnsignedInt(static_cast<uint32_t>(centerY));
+    buf.writeUnsignedInt(static_cast<uint32_t>(centerZ));
+    buf.writeUnsignedVarInt(static_cast<uint32_t>(offsets.size()));
+
+    std::size_t matched = 0;
+    std::size_t allAir  = 0;
+
+    for (auto const& off : offsets) {
+        buf.writeByte(static_cast<uint8_t>(off.dx));
+        buf.writeByte(static_cast<uint8_t>(off.dy));
+        buf.writeByte(static_cast<uint8_t>(off.dz));
+
+        SubChunkCoord const coord{
+            .dimension = dimension,
+            .x         = static_cast<int32_t>(static_cast<int64_t>(centerX) + off.dx),
+            .y         = static_cast<int32_t>(static_cast<int64_t>(centerY) + off.dy),
+            .z         = static_cast<int32_t>(static_cast<int64_t>(centerZ) + off.dz),
+        };
+        if (auto const it = index.find(coord); it != index.end() && !it->second.empty()) {
+            buf.write(it->second.data(), it->second.size());
+            ++matched;
+        } else {
+            buf.write(kSuccessAllAirTail, sizeof(kSuccessAllAirTail));
+            ++allAir;
+        }
+    }
+
+    if (outMatchedCount != nullptr) {
+        *outMatchedCount = matched;
+    }
+    if (outAllAirCount != nullptr) {
+        *outAllAirCount = allAir;
+    }
     return std::move(buf.mBuffer);
 }
 

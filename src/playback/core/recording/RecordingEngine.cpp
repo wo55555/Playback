@@ -203,31 +203,6 @@ bool RecordingEngine::startRecording(std::string* error) {
     opts.gameVersion     = gameVersion;
     opts.protocolVersion = static_cast<uint32_t>(std::max(0, protocolVersion));
 
-    float const poseX     = livePose.valid ? livePose.x : 0.0f;
-    float const poseY     = livePose.valid ? livePose.y : 72.0f;
-    float const poseZ     = livePose.valid ? livePose.z : 0.0f;
-    float const poseYaw   = livePose.valid ? livePose.yaw : 0.0f;
-    float const posePitch = livePose.valid ? livePose.pitch : 0.0f;
-    float const poseFov   = (livePose.valid && livePose.fov > 1.0f) ? livePose.fov : 70.0f;
-
-    core::format::PlaybackSnapshotContext initialCtx{};
-    initialCtx.dimensionId        = 0;
-    initialCtx.dimensionMinHeight = -64;
-    initialCtx.dimensionMaxHeight = 320;
-    initialCtx.dimensionName      = "Overworld";
-    initialCtx.x                  = poseX;
-    initialCtx.y                  = poseY;
-    initialCtx.z                  = poseZ;
-    initialCtx.yaw                = poseYaw;
-    initialCtx.pitch              = posePitch;
-    initialCtx.fov                = poseFov;
-    initialCtx.hasView            = livePose.valid;
-    initialCtx.viewX              = poseX;
-    initialCtx.viewY              = poseY;
-    initialCtx.viewZ              = poseZ;
-    initialCtx.viewYaw            = poseYaw;
-    initialCtx.viewPitch          = posePitch;
-
     std::size_t seededConfigs = 0;
     std::size_t seededFull    = 0;
     std::size_t seededSub     = 0;
@@ -238,11 +213,64 @@ bool RecordingEngine::startRecording(std::string* error) {
             return false;
         }
 
+        auto const& startGame     = mPassiveCache.startGameIdentity();
+        auto const& localIdentity = mPassiveCache.localPlayerIdentity();
+
+        bool  hasInitialPose = false;
+        float poseX          = 0.0f;
+        float poseY          = 72.0f;
+        float poseZ          = 0.0f;
+        float poseYaw        = 0.0f;
+        float posePitch      = 0.0f;
+        float poseFov        = 70.0f;
+
+        if (livePose.valid) {
+            mLastValidPose = livePose;
+            hasInitialPose = true;
+            poseX          = livePose.x;
+            poseY          = livePose.y;
+            poseZ          = livePose.z;
+            poseYaw        = livePose.yaw;
+            posePitch      = livePose.pitch;
+            poseFov        = livePose.fov > 1.0f ? livePose.fov : 70.0f;
+        } else if (mLastValidPose.valid) {
+            hasInitialPose = true;
+            poseX          = mLastValidPose.x;
+            poseY          = mLastValidPose.y;
+            poseZ          = mLastValidPose.z;
+            poseYaw        = mLastValidPose.yaw;
+            posePitch      = mLastValidPose.pitch;
+            poseFov        = mLastValidPose.fov > 1.0f ? mLastValidPose.fov : 70.0f;
+        } else if (startGame.has_value() && std::isfinite(startGame->x) && std::isfinite(startGame->y)
+                   && std::isfinite(startGame->z)) {
+            poseX     = startGame->x;
+            poseY     = startGame->y;
+            poseZ     = startGame->z;
+            poseYaw   = std::isfinite(startGame->yaw) ? startGame->yaw : 0.0f;
+            posePitch = std::isfinite(startGame->pitch) ? startGame->pitch : 0.0f;
+        }
+
+        core::format::PlaybackSnapshotContext initialCtx{};
+        initialCtx.dimensionId        = 0;
+        initialCtx.dimensionMinHeight = -64;
+        initialCtx.dimensionMaxHeight = 320;
+        initialCtx.dimensionName      = "Overworld";
+        initialCtx.x                  = poseX;
+        initialCtx.y                  = poseY;
+        initialCtx.z                  = poseZ;
+        initialCtx.yaw                = poseYaw;
+        initialCtx.pitch              = posePitch;
+        initialCtx.fov                = poseFov;
+        initialCtx.hasView            = hasInitialPose;
+        initialCtx.viewX              = poseX;
+        initialCtx.viewY              = poseY;
+        initialCtx.viewZ              = poseZ;
+        initialCtx.viewYaw            = poseYaw;
+        initialCtx.viewPitch          = posePitch;
+
         mArchiveWriter.begin(std::move(opts), initialCtx);
         mPassiveCache.seedWriter(mArchiveWriter, &seededConfigs, &seededFull, &seededSub);
 
-        auto const& startGame     = mPassiveCache.startGameIdentity();
-        auto const& localIdentity = mPassiveCache.localPlayerIdentity();
         if (startGame.has_value()) {
             mLocalSourceUniqueId = startGame->entityUniqueId;
         } else if (localIdentity.has_value()) {
@@ -266,6 +294,8 @@ bool RecordingEngine::startRecording(std::string* error) {
         spec.headYaw   = poseYaw;
         spec.gameType  = startGame.has_value() ? startGame->gameType : 0;
         spec.includePassengerOfBlockOptional = core::protocol::isGameVersionAtLeast(gameVersion, 60);
+        mLocalPlayerSpec                     = spec;
+        mPendingLocalPlayerPoseRefresh       = !livePose.valid;
         mArchiveWriter.recordCreateLocalPlayer(core::protocol::encodeMinimalAddPlayer(spec));
 
         mHasLastRecordedMove        = false;
@@ -621,9 +651,11 @@ void RecordingEngine::resetActiveRecordingStateLocked() {
     mCurrentDisplayName.clear();
     mLocalSourceUniqueId.reset();
     mLocalSourceUuid.reset();
-    mHasLastRecordedMove        = false;
-    mLastRecordedMove           = {};
-    mTicksSinceLastRecordedMove = 0;
+    mHasLastRecordedMove           = false;
+    mLastRecordedMove              = {};
+    mTicksSinceLastRecordedMove    = 0;
+    mPendingLocalPlayerPoseRefresh = false;
+    mLocalPlayerSpec               = {};
     mRecordedTicks.store(0, std::memory_order_release);
     mRecordedPacketCount.store(0, std::memory_order_release);
 }
@@ -715,8 +747,20 @@ void RecordingEngine::onGameTick(int tickDelta, uint32_t packetsThisTick) {
     }
 
     if (pose.valid) {
+        mLastValidPose  = pose;
         float const fov = pose.fov > 1.0f ? pose.fov : 70.0f;
         mArchiveWriter.updatePlayerPose(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, fov);
+
+        if (mPendingLocalPlayerPoseRefresh) {
+            mLocalPlayerSpec.x             = pose.x;
+            mLocalPlayerSpec.y             = pose.y - core::camera::kPlayerEyeHeight;
+            mLocalPlayerSpec.z             = pose.z;
+            mLocalPlayerSpec.pitch         = pose.pitch;
+            mLocalPlayerSpec.yaw           = pose.yaw;
+            mLocalPlayerSpec.headYaw       = pose.yaw;
+            mPendingLocalPlayerPoseRefresh = false;
+            mArchiveWriter.updateSnapshotLocalPlayerPayload(core::protocol::encodeMinimalAddPlayer(mLocalPlayerSpec));
+        }
 
         core::format::EntityMoveSample const sample{
             .actorUniqueId = core::protocol::kRecordedPlayerUniqueId,
@@ -775,6 +819,7 @@ void RecordingEngine::syncPassiveCapture(bool inWorld, bool replayActive) {
     if (shouldClearPassiveCache) {
         std::lock_guard lock(mMutex);
         mPassiveCache.clear();
+        mLastValidPose = {};
         mPassiveCacheNonEmpty.store(false, std::memory_order_release);
     }
 

@@ -123,4 +123,8 @@ uint64_t AndroidGameRuntimePort::subChunkRequestCount() const noexcept {
     return AndroidGameRuntime::instance().subChunkRequestCount();
 }
 
+std::vector<std::string> AndroidGameRuntimePort::takePendingSubChunkRequests() {
+    return AndroidGameRuntime::instance().takePendingSubChunkRequests();
+}
+
 } // namespace playback::platform::android

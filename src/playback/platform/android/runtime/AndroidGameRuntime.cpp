@@ -996,6 +996,11 @@ void AndroidGameRuntime::shutdown() {
     mReplayWorldJoined.store(false, std::memory_order_release);
     mSuppressServerSubTick.store(false, std::memory_order_release);
     mForceHideHud.store(false, std::memory_order_release);
+    mLoggedFirstSubChunkReqBytes.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(mPendingSubChunkRequestsMutex);
+        mPendingSubChunkRequests.clear();
+    }
     clearCameraOverride();
 
     {
@@ -1165,6 +1170,11 @@ void AndroidGameRuntime::setReplayIsolation(bool active, bool worldJoined, bool 
         mDroppedLocalFullChunkCount.store(0u, std::memory_order_release);
         mLoggedFirstInjectFullChunk.store(false, std::memory_order_release);
         mLoggedFirstInjectSubChunk.store(false, std::memory_order_release);
+        mLoggedFirstSubChunkReqBytes.store(false, std::memory_order_release);
+        {
+            std::lock_guard lock(mPendingSubChunkRequestsMutex);
+            mPendingSubChunkRequests.clear();
+        }
         return;
     }
     if (!wasActive) {
@@ -1172,10 +1182,22 @@ void AndroidGameRuntime::setReplayIsolation(bool active, bool worldJoined, bool 
         mDroppedLocalFullChunkCount.store(0u, std::memory_order_release);
         mLoggedFirstInjectFullChunk.store(false, std::memory_order_release);
         mLoggedFirstInjectSubChunk.store(false, std::memory_order_release);
+        mLoggedFirstSubChunkReqBytes.store(false, std::memory_order_release);
+        {
+            std::lock_guard lock(mPendingSubChunkRequestsMutex);
+            mPendingSubChunkRequests.clear();
+        }
     }
     mReplayWorldJoined.store(worldJoined, std::memory_order_release);
     mSuppressServerSubTick.store(suppressServerSubTick, std::memory_order_release);
     mReplayIsolationActive.store(true, std::memory_order_release);
+}
+
+std::vector<std::string> AndroidGameRuntime::takePendingSubChunkRequests() {
+    std::vector<std::string> out;
+    std::lock_guard          lock(mPendingSubChunkRequestsMutex);
+    out.swap(mPendingSubChunkRequests);
+    return out;
 }
 
 AndroidRuntimeStatus AndroidGameRuntime::status() const {
@@ -1347,8 +1369,9 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
             if (auto* host = ports::tryPlatformHost()) {
                 host->log(
                     ports::LogLevel::Warn,
-                    "AndroidGameRuntime: injectPacket read failed id=" + std::to_string(packetId) + " bytes="
-                        + std::to_string(payload.size()) + " overflow=" + (robs.mHasOverflowed ? "true" : "false")
+                    "AndroidGameRuntime: injectPacket read failed id=" + std::to_string(packetId)
+                        + " bytes=" + std::to_string(payload.size()) + " readPtr=" + std::to_string(robs.mReadPointer)
+                        + " overflow=" + (robs.mHasOverflowed ? "true" : "false")
                         + " count=" + std::to_string(failCount)
                 );
             }
@@ -2192,6 +2215,35 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                 auto const packetId = static_cast<uint16_t>(rawPacketId);
                 if (packetId == core::protocol::PacketIds::SubChunkRequestPacket) {
                     uint64_t const n = mSubChunkRequestCount.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                    std::string    payload =
+                        serializePacket(packet, mDetourAnchors, mMcDeleteFn.load(std::memory_order_acquire));
+                    if (!payload.empty()) {
+                        if (!mLoggedFirstSubChunkReqBytes.exchange(true, std::memory_order_acq_rel)) {
+                            static constexpr char kHex[]     = "0123456789abcdef";
+                            std::size_t const     previewLen = std::min<std::size_t>(payload.size(), 20u);
+                            std::string           hexPreview;
+                            hexPreview.reserve(previewLen * 3u);
+                            for (std::size_t i = 0; i < previewLen; ++i) {
+                                if (i > 0) {
+                                    hexPreview.push_back(' ');
+                                }
+                                auto const b = static_cast<uint8_t>(payload[i]);
+                                hexPreview.push_back(kHex[(b >> 4) & 0x0Fu]);
+                                hexPreview.push_back(kHex[b & 0x0Fu]);
+                            }
+                            if (auto* host = ports::tryPlatformHost()) {
+                                host->log(
+                                    ports::LogLevel::Info,
+                                    "AndroidGameRuntime: first SubChunkRequestPacket bytes="
+                                        + std::to_string(payload.size()) + " head=[" + hexPreview + "]"
+                                );
+                            }
+                        }
+                        std::lock_guard lock(mPendingSubChunkRequestsMutex);
+                        if (mPendingSubChunkRequests.size() < 256u) {
+                            mPendingSubChunkRequests.push_back(std::move(payload));
+                        }
+                    }
                     if (n <= 5u || (n % 25u) == 0u) {
                         if (auto* host = ports::tryPlatformHost()) {
                             host->log(

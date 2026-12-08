@@ -332,6 +332,7 @@ bool PacketReplaySession::start(std::filesystem::path const& filePath) {
     }
 
     if (worldOutcome.enteredImmediately && archiveOpened) {
+        (void)mRuntime.takePendingSubChunkRequests();
         uint64_t const subChunkReqCount = mRuntime.subChunkRequestCount();
         std::string    snapErr;
         bool           primed = false;
@@ -387,6 +388,7 @@ bool PacketReplaySession::requestReloadCurrentReplay(int restoreTick) {
     int const         runtimeProtoVer = ports::platformHost().currentProtocolVersion();
 
     if (wasPacketReplay) {
+        (void)mRuntime.takePendingSubChunkRequests();
         uint64_t const  subChunkReqCount = mRuntime.subChunkRequestCount();
         std::lock_guard lock(mMutex);
         mStreamer.setTargetGameVersion(runtimeGameVer);
@@ -508,6 +510,7 @@ void PacketReplaySession::tickFrame(float dtSeconds) {
     }
 
     if (lifecycleTick.justEnteredReplayWorld) {
+        (void)mRuntime.takePendingSubChunkRequests();
         uint64_t const subChunkReqCount = mRuntime.subChunkRequestCount();
         std::string    snapErr;
         bool           primed       = false;
@@ -551,8 +554,9 @@ void PacketReplaySession::tickFrame(float dtSeconds) {
         return;
     }
 
-    uint64_t const        subChunkReqCount = mRuntime.subChunkRequestCount();
-    ports::LivePose const livePose         = mRuntime.readLivePose();
+    uint64_t const           subChunkReqCount = mRuntime.subChunkRequestCount();
+    std::vector<std::string> subChunkRequests = mRuntime.takePendingSubChunkRequests();
+    ports::LivePose const    livePose         = mRuntime.readLivePose();
 
     bool                                      dispatchPacketBatch = false;
     ReplayCameraController::FrameCameraOutput camOut{};
@@ -563,7 +567,7 @@ void PacketReplaySession::tickFrame(float dtSeconds) {
         bool const      seekPending    = mSeekPending.load(std::memory_order_acquire);
 
         if (isPacketReplay) {
-            mStreamer.tickSubChunkWaves(dtSeconds, subChunkReqCount);
+            mStreamer.tickSubChunkWaves(dtSeconds, subChunkReqCount, subChunkRequests);
             if (mStreamer.isInitialSnapshotDrained() && !seekPending) {
                 auto const adv = mClock.advanceFrame(dtSeconds);
                 if (adv.steps > 0 || adv.wrappedToStart) {
@@ -727,7 +731,8 @@ float PacketReplaySession::previewPartialTick() const noexcept {
 bool PacketReplaySession::isSeekPending() const noexcept { return mSeekPending.load(std::memory_order_acquire); }
 
 void PacketReplaySession::requestSeek(int tick) {
-    bool const     joined           = hasJoinedReplayWorld();
+    bool const joined = hasJoinedReplayWorld();
+    (void)mRuntime.takePendingSubChunkRequests();
     uint64_t const subChunkReqCount = mRuntime.subChunkRequestCount();
 
     std::lock_guard lock(mMutex);
