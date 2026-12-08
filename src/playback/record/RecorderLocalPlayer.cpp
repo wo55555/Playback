@@ -1,11 +1,7 @@
 #include "RecorderInternal.h"
 
 #include "playback/CompatApi.h"
-#include "playback/action/Action.h"
-#include "playback/core/format/AsyncArchiveWriter.h"
 #include "playback/game/Services.h"
-#include "playback/game/compat/DimensionCompat.h"
-#include "playback/io/ReplayResourcePacks.h"
 #include "playback/utils/MapItemId.h"
 #include "playback/visuals/ClientCameraCapture.h"
 
@@ -27,11 +23,9 @@
 #if __has_include("mc/network/packet/InventorySlotPacketPayload.h")
 #include "mc/network/packet/InventorySlotPacketPayload.h"
 #endif
-#include "mc/network/packet/LevelChunkPacket.h"
 #include "mc/network/packet/PlayerHotbarPacket.h"
 #include "mc/network/packet/PlayerInputTick.h"
 #include "mc/network/packet/SetActorDataPacket.h"
-#include "mc/network/packet/SubChunkPacket.h"
 #include "mc/network/packet/UpdateAttributesPacket.h"
 #if __has_include("mc/network/packet/UpdateAttributesPacketPayload.h")
 #include "mc/network/packet/UpdateAttributesPacketPayload.h"
@@ -54,24 +48,19 @@
 #include "mc/world/level/Level.h"
 #include "mc/world/level/saveddata/maps/MapItemSavedData.h"
 
-#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace playback::record {
-using namespace playback::action;
-using namespace playback::io;
 
 namespace detail {
 
@@ -249,573 +238,169 @@ bool sameHudItem(ItemStack const& item, ItemStack const& previous) {
         && item.getAuxValue() == previous.getAuxValue() && item.hasSameUserData(previous);
 }
 
-// Frames buffered while no tick runs (single-player pause menu, a hitch); beyond it the tick's frames are discarded.
-constexpr size_t MaxBufferedLocalViewFrames = 512;
-// Degrees a frame must leave the straight line between the two ticks for that tick to store its frames.
-constexpr float LocalViewCurveThreshold = 0.01f;
-
 } // namespace
 
-bool Recorder::writeCreateLocalPlayer() {
-    if (!mArchiveWriter || !mSnapshotLocalPlayerPayload) {
-        failRecording("Recorded local player snapshot data is unavailable");
-        return false;
-    }
-
-    auto payload = *mSnapshotLocalPlayerPayload;
-    if (!mArchiveWriter->submit([payload = std::move(payload)](PlaybackChunkWriter& writer) {
-            writer.writeCreateLocalPlayer(payload);
-        })) {
-        auto error = mArchiveWriter->error();
-        failRecording(error.value_or("Unable to queue the recorded local player snapshot"));
-        return false;
-    }
-    return true;
-}
-
-bool Recorder::writeSnapshot() {
-    if (!mArchiveWriter) {
-        failRecording("Replay saver is not initialized while writing a snapshot");
-        return false;
-    }
-    if (!mSnapshotView || !mSnapshotCamera || !mSnapshotDimension) {
-        failRecording("Replay snapshot context is unavailable");
-        return false;
-    }
-
-    // NaN would never compare equal to its own copy when the replay re-reads the context.
-    auto const finiteOrZero = [](float value) { return std::isfinite(value) ? value : 0.0f; };
-
-    PlaybackSnapshotContext context;
-    context.dimensionId        = game::compat::dimensionIdValue(mSnapshotDimension->id);
-    context.dimensionMinHeight = mSnapshotDimension->minHeight;
-    context.dimensionMaxHeight = mSnapshotDimension->maxHeight;
-    context.x                  = mSnapshotView->x;
-    context.y                  = mSnapshotView->y;
-    context.z                  = mSnapshotView->z;
-    context.yaw                = mSnapshotView->yaw;
-    context.pitch              = mSnapshotView->pitch;
-    context.cameraOffsetX      = finiteOrZero(mSnapshotCamera->x);
-    context.cameraOffsetY      = finiteOrZero(mSnapshotCamera->y);
-    context.cameraOffsetZ      = finiteOrZero(mSnapshotCamera->z);
-    context.fov                = finiteOrZero(mSnapshotCamera->fov);
-    context.hasView            = mSnapshotCamera->hasView;
-    context.viewX              = finiteOrZero(mSnapshotCamera->viewX);
-    context.viewY              = finiteOrZero(mSnapshotCamera->viewY);
-    context.viewZ              = finiteOrZero(mSnapshotCamera->viewZ);
-    context.viewYaw            = finiteOrZero(mSnapshotCamera->viewYaw);
-    context.viewPitch          = finiteOrZero(mSnapshotCamera->viewPitch);
-    context.dimensionName      = mSnapshotDimension->name;
-    if (!mArchiveWriter->submit([context](PlaybackChunkWriter& writer) {
-            writer.startSnapshot();
-            writer.writeSnapshotContext(context);
-        })) {
-        auto error = mArchiveWriter->error();
-        failRecording(error.value_or("Unable to queue the replay snapshot context"));
-        return false;
-    }
-
-    // Packs are zipped on their own thread so the replay writer is not stalled by thousands of small files.
-    if (mPackWorker) {
-        auto packs = packs::collectServerPacks(mSnapshotConfigurationPackets);
-        if (!packs.announced.empty()) mPackWorker->submit(std::move(packs));
-    }
-
-    if (!mSnapshotConfigurationPackets.empty()) {
-        std::vector<core::format::SerializedPacket> configPackets;
-        configPackets.reserve(mSnapshotConfigurationPackets.size());
-        for (auto& packet : mSnapshotConfigurationPackets) {
-            configPackets.push_back({static_cast<uint16_t>(packet.mPacketId), std::move(packet.mPayload)});
-        }
-        mSnapshotConfigurationPackets.clear();
-        if (!mArchiveWriter->writeConfigurationPackets(std::move(configPackets))) {
-            auto error = mArchiveWriter->error();
-            failRecording(error.value_or("Unable to queue replay snapshot configuration packets"));
-            return false;
-        }
-    }
-
-    if (!writeCreateLocalPlayer()) return false;
-
-    if (!mSnapshotPersistentChunks.empty()) {
-        bool const queued = mArchiveWriter->writePersistentChunks(std::move(mSnapshotPersistentChunks));
-        mSnapshotPersistentChunks.clear();
-        if (!queued) {
-            auto error = mArchiveWriter->error();
-            failRecording(error.value_or("Unable to queue replay snapshot persistent chunks"));
-            return false;
-        }
-    }
-
-    std::vector<core::format::SerializedPacket> gamePackets;
-    gamePackets.reserve(mSnapshotLevelChunks.size() + mSnapshotSubChunks.size() + mSnapshotEntityPackets.size());
-
-    auto appendOwnedPacket = [&gamePackets](auto const& packet) {
-        if (!packet) return;
-        BinaryStream serialized;
-        packet->write(serialized);
-        gamePackets.push_back({static_cast<uint16_t>(packet->getId()), std::move(serialized.mBuffer)});
-    };
-    for (auto const& packet : mSnapshotLevelChunks) appendOwnedPacket(packet);
-    for (auto const& packet : mSnapshotSubChunks) appendOwnedPacket(packet);
-    for (auto& packet : mSnapshotEntityPackets) {
-        gamePackets.push_back({static_cast<uint16_t>(packet.mPacketId), std::move(packet.mPayload)});
-    }
-    mSnapshotEntityPackets.clear();
-
-    if (!mArchiveWriter->writeGamePackets(std::move(gamePackets))) {
-        auto error = mArchiveWriter->error();
-        failRecording(error.value_or("Unable to queue generated snapshot packets"));
-        return false;
-    }
-
-    std::vector<core::format::ModChannelDictEntry> modDictEntries;
-    std::vector<core::format::ModDataEntry>        modBaselineEntries;
-    {
-        std::scoped_lock lock(mModDataMutex);
-        mChunkModChannelIds.clear();
-        mNextChunkModChannelId = 1;
-
-        modBaselineEntries.reserve(mModStateBaselines.size());
-        for (auto const& [key, value] : mModStateBaselines) {
-            ModChannelKey channelKey{key.channelName, PLAYBACK_CHANNEL_STATE, value.version};
-            uint16_t      channelId = 0;
-            if (auto const it = mChunkModChannelIds.find(channelKey); it != mChunkModChannelIds.end()) {
-                channelId = it->second;
-            } else {
-                if (mChunkModChannelIds.size() >= core::format::MaxModChannelDictEntries
-                    || mNextChunkModChannelId == 0) {
-                    continue;
-                }
-                channelId = mNextChunkModChannelId++;
-                mChunkModChannelIds.emplace(channelKey, channelId);
-                modDictEntries.push_back(
-                    core::format::ModChannelDictEntry{
-                        channelId,
-                        static_cast<uint8_t>(PLAYBACK_CHANNEL_STATE),
-                        value.version,
-                        key.channelName
-                    }
-                );
-            }
-
-            core::format::ModDataEntry entry;
-            entry.channelId      = channelId;
-            entry.isLocalPlayer  = key.isLocalPlayer;
-            entry.actorRuntimeId = key.actorRuntimeId;
-            entry.payload        = value.payload;
-            modBaselineEntries.push_back(std::move(entry));
-        }
-    }
-
-    if (!modDictEntries.empty()) {
-        auto sharedDict = std::make_shared<std::vector<core::format::ModChannelDictEntry>>(std::move(modDictEntries));
-        auto sharedBaseline = std::make_shared<std::vector<core::format::ModDataEntry>>(std::move(modBaselineEntries));
-        if (!mArchiveWriter->submit([dict     = std::move(sharedDict),
-                                     baseline = std::move(sharedBaseline)](PlaybackChunkWriter& writer) {
-                writer.startAction(ActionNames::ModChannelDict);
-                core::format::writeModChannelDict(writer.stream(), *dict);
-                writer.finishAction(ActionNames::ModChannelDict);
-                if (!baseline->empty()) {
-                    writer.startAction(ActionNames::ModStateBaseline);
-                    core::format::writeModStateBaseline(writer.stream(), *baseline);
-                    writer.finishAction(ActionNames::ModStateBaseline);
-                }
-            })) {
-            auto error = mArchiveWriter->error();
-            failRecording(error.value_or("Unable to queue replay snapshot mod data"));
-            return false;
-        }
-    }
-
-    if (!mArchiveWriter->submit([](PlaybackChunkWriter& writer) { writer.endSnapshot(); })) {
-        auto error = mArchiveWriter->error();
-        failRecording(error.value_or("Unable to queue the replay snapshot footer"));
-        return false;
-    }
-    return true;
-}
-
-bool Recorder::writeTickBoundary() {
-    if (!mHasOpenChunk) {
-        failRecording("Cannot write a replay tick before its snapshot");
-        return false;
-    }
-    if (!mArchiveWriter) {
-        failRecording("Replay saver is not initialized while writing a tick boundary");
-        return false;
-    }
-
-    if (!mArchiveWriter->submit([](PlaybackChunkWriter& writer) { writer.writeNextTick(); })) {
-        auto error = mArchiveWriter->error();
-        failRecording(error.value_or("Unable to queue a replay tick boundary"));
-        return false;
-    }
-    mOpenChunkHasData = true;
-
-    ++mTicksInCurrentChunk;
-    int const writtenTicks = mWrittenTicks.fetch_add(1, std::memory_order_acq_rel) + 1;
-    if (!mThumbnailCaptureRequested && writtenTicks >= THUMBNAIL_CAPTURE_TICKS
-        && mState.load(std::memory_order_acquire) == State::Recording) {
-        auto clientInstance = playback::game::clientInstance();
-        if (clientInstance && clientInstance->isInWorldAndNotShowingAnyMenuScreens()) {
-            if (auto* provider = mThumbnailCaptureProvider.load(std::memory_order_acquire)) {
-                provider->requestReplayThumbnailCapture();
-                mThumbnailCaptureRequested = true;
-                mThumbnailRequestTick      = writtenTicks;
-            }
-        }
-    }
-    return true;
-}
-
-bool Recorder::flushGamePackets() {
-    if (!mArchiveWriter) {
-        failRecording("Replay saver is not initialized while writing game packets");
-        return false;
-    }
-
-    std::vector<PlaybackSerializedGamePacket> pending;
-    std::vector<DeferredCompletedChunk>       deferred;
-    {
-        std::scoped_lock lock(mPendingGamePacketsMutex);
-        pending.swap(mPendingGamePackets);
-        deferred.swap(mDeferredCompletedChunks);
-    }
-
-    if (!deferred.empty()) resolveDeferredCompletedChunks(pending, deferred);
-
-    std::vector<std::string>                              persistentChunks;
-    std::vector<core::format::PersistentBlockUpdateEntry> persistentBlockUpdates;
-    std::optional<int32_t>                                persistentBlockDimension;
-    std::vector<core::format::PersistentItemUpdateEntry>  persistentItemUpdates;
-    {
-        std::scoped_lock lock(mPendingGamePacketsMutex);
-        persistentChunks.swap(mPendingPersistentChunks);
-        persistentBlockUpdates.swap(mPendingPersistentBlockUpdates);
-        persistentBlockDimension = std::exchange(mPendingPersistentBlockDimension, std::nullopt);
-        persistentItemUpdates.swap(mPendingPersistentItemUpdates);
-    }
-
-    if (pending.empty() && persistentChunks.empty() && persistentBlockUpdates.empty()
-        && persistentItemUpdates.empty()) {
-        return true;
-    }
-
-    if (!persistentChunks.empty() && !mArchiveWriter->writePersistentChunks(std::move(persistentChunks))) {
-        auto error = mArchiveWriter->error();
-        failRecording(error.value_or("Unable to queue persistent chunks"));
-        return false;
-    }
-
-    if (!pending.empty()) {
-        std::vector<core::format::SerializedPacket> gamePackets;
-        gamePackets.reserve(pending.size());
-        for (auto& packet : pending) {
-            gamePackets.push_back({static_cast<uint16_t>(packet.mPacketId), std::move(packet.mPayload)});
-        }
-        if (!mArchiveWriter->writeGamePackets(std::move(gamePackets))) {
-            auto error = mArchiveWriter->error();
-            failRecording(error.value_or("Unable to queue game packets"));
-            return false;
-        }
-    }
-
-    if (!persistentBlockUpdates.empty() && persistentBlockDimension) {
-        core::format::PersistentBlockUpdates blockUpdates;
-        blockUpdates.dimensionId = *persistentBlockDimension;
-        blockUpdates.entries     = std::move(persistentBlockUpdates);
-        if (!mArchiveWriter->writePersistentBlockUpdates(std::move(blockUpdates))) {
-            auto error = mArchiveWriter->error();
-            failRecording(error.value_or("Unable to queue persistent block updates"));
-            return false;
-        }
-    }
-
-    if (!persistentItemUpdates.empty()) {
-        core::format::PersistentItemUpdates itemUpdates;
-        itemUpdates.entries = std::move(persistentItemUpdates);
-        if (!mArchiveWriter->writePersistentItemUpdates(std::move(itemUpdates))) {
-            auto error = mArchiveWriter->error();
-            failRecording(error.value_or("Unable to queue persistent item updates"));
-            return false;
-        }
-    }
-
-    if (auto error = mArchiveWriter->error()) {
-        failRecording(*error);
-        return false;
-    }
-    return true;
-}
-
-bool Recorder::writeEntityMovements() {
-    if (!mArchiveWriter) {
-        failRecording("Replay saver is not initialized while writing entity movements");
-        return false;
-    }
-
+ports::RecordingViewRotation Recorder::readLocalViewRotation() const {
     auto  clientInstance = playback::game::clientInstance();
     auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
-    if (!localPlayer) {
-        failRecording("The local player is not ready while writing entity movements");
-        return false;
-    }
+    if (!localPlayer) return {};
 
-    std::vector<core::format::EntityMoveSample> changed;
-    // Reuse last tick's buckets instead of rebuilding the map every tick.
-    auto& current = mCurrentEntityMovements;
-    current.clear();
-    auto&      level     = localPlayer->getLevel();
-    auto const dimension = localPlayer->getDimensionId();
-    auto       actors    = level.getRuntimeActorList();
-    changed.reserve(actors.size() + 1);
-    current.reserve(actors.size() + 1);
-
-    auto const recordActor = [&](Actor const* actor) {
-        auto const          transform = detail::readLiveActorTransform(*actor);
-        EntityMovementState state;
-        state.values = {
-            transform.position.x,
-            transform.position.y,
-            transform.position.z,
-            transform.rotation.x,
-            transform.rotation.y,
-            transform.headYaw,
-            transform.bodyYaw,
-        };
-        state.onGround = actor->isOnGround();
-
-        if (actor == localPlayer && !mRecordedLocalPlayerId) {
-            failRecording("The recorded local player identity is unavailable while writing entity movements");
-            return false;
-        }
-        auto const id       = actor == localPlayer ? *mRecordedLocalPlayerId : actor->getOrCreateUniqueID();
-        auto       it       = current.emplace(id, state).first;
-        auto       previous = mLastEntityMovements.find(id);
-        if (previous == mLastEntityMovements.end() || !previous->second.sameAs(it->second)) {
-            core::format::EntityMoveSample sample;
-            sample.actorUniqueId = id.rawID;
-            sample.x             = it->second.values[0];
-            sample.y             = it->second.values[1];
-            sample.z             = it->second.values[2];
-            sample.pitch         = it->second.values[3];
-            sample.yaw           = it->second.values[4];
-            sample.headYaw       = it->second.values[5];
-            sample.bodyYaw       = it->second.values[6];
-            sample.onGround      = it->second.onGround;
-            changed.push_back(sample);
-        }
-        return true;
-    };
-
-    // Keep the recording player's position through death and respawn, independently of the runtime actor list.
-    if (!recordActor(localPlayer)) return false;
-    for (auto const* actor : actors) {
-        if (!actor || actor == localPlayer || !actor->isAlive() || actor->getDimensionId() != dimension) {
-            continue;
-        }
-        if (!recordActor(actor)) return false;
-    }
-
-    // The runtime actor list only walks mRuntimeIdMap, which can lose player entries when a client-side entity
-    // allocates a colliding runtime ID and erases that key on despawn.
-    level.forEachPlayer([&](Player& player) {
-        if (&player == localPlayer || !player.isAlive() || player.getDimensionId() != dimension) return true;
-        if (current.contains(player.getOrCreateUniqueID())) return true;
-        recordActor(&player);
-        return true;
-    });
-    mLastEntityMovements.swap(current);
-
-    if (changed.empty()) return true;
-    if (!mArchiveWriter->submit([changed = std::move(changed)](PlaybackChunkWriter& writer) {
-            writer.writeMoveEntities(changed);
-        })) {
-        auto error = mArchiveWriter->error();
-        failRecording(error.value_or("Unable to queue entity movements"));
-        return false;
-    }
-    return true;
-}
-
-bool Recorder::writeLocalCameraOffset() {
-    if (!mArchiveWriter) {
-        failRecording("Replay saver is not initialized while writing the local camera offset");
-        return false;
-    }
-
-    auto  clientInstance = playback::game::clientInstance();
-    auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
-    if (!localPlayer) {
-        failRecording("The local player is not ready while writing the local camera offset");
-        return false;
-    }
-
-    auto const sample = detail::captureLocalCameraSample(*localPlayer);
-
-    if (!mArchiveWriter->submit([sample](PlaybackChunkWriter& writer) {
-            writer.writeLocalCameraOffset(
-                sample.x,
-                sample.y,
-                sample.z,
-                sample.fov,
-                sample.hasView,
-                sample.viewX,
-                sample.viewY,
-                sample.viewZ,
-                sample.viewYaw,
-                sample.viewPitch
-            );
-        })) {
-        auto error = mArchiveWriter->error();
-        failRecording(error.value_or("Unable to queue the local camera offset"));
-        return false;
-    }
-    return true;
-}
-
-void Recorder::recordLocalViewFrame(float alpha) {
-    if (mLocalViewRate <= 20 || mState.load(std::memory_order_acquire) != State::Recording) {
-        std::scoped_lock lock(mLocalViewMutex);
-        mLocalViewFrames.clear();
-        mLocalViewGap = true;
-        return;
-    }
-
-    auto             clientInstance = playback::game::clientInstance();
-    auto*            localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
-    std::scoped_lock lock(mLocalViewMutex);
-    if (!localPlayer || mLocalViewFrames.size() >= MaxBufferedLocalViewFrames) {
-        mLocalViewGap = true;
-        return;
-    }
     auto const rotation = localPlayer->getRotation();
-    if (!std::isfinite(alpha) || !std::isfinite(rotation.x) || !std::isfinite(rotation.y)) return;
-    mLocalViewFrames.push_back({alpha, rotation.x, rotation.y});
+    if (!std::isfinite(rotation.x) || !std::isfinite(rotation.y)) return {};
+    return ports::RecordingViewRotation{rotation.x, rotation.y, true};
 }
 
-void Recorder::discardLocalViewFrames() {
-    std::scoped_lock lock(mLocalViewMutex);
-    mLocalViewFrames.clear();
-    mLocalViewGap = true;
-    mLocalViewPrevious.reset();
-}
-
-bool Recorder::writeLocalViewSamples() {
-    if (!mArchiveWriter) {
-        failRecording("Replay saver is not initialized while writing the local view samples");
-        return false;
+void Recorder::clearTickStateCaches() {
+    mLastEntityMovements.clear();
+    mCurrentEntityMovements.clear();
+    mLastLocalPlayerDataPacket.reset();
+    mLocalPlayerDataScratch.clear();
+    mLastLocalPlayerEquipmentPacket.reset();
+    mLastLocalPlayerSwingTime.reset();
+    mLocalFormOpen = false;
+    mLastLocalHudPackets.fill(std::nullopt);
+    if (mLastLocalHudItems) {
+        mLastLocalHudItems->items.fill(ItemStack());
     }
+    mLastLocalSelectedSlot = -1;
+    mLastLocalAttributeValues.fill(0.0f);
+    mLastLocalAttributeValuesValid = false;
+    mLastLocalGameTypeValue        = -1;
+    mLastLocalGameTypePacket.reset();
+    mLastLocalHeldMapIds.fill(std::nullopt);
+}
 
+void Recorder::collectTickStateDelta(ports::RecordingTickDelta& out) {
     auto  clientInstance = playback::game::clientInstance();
     auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
-    if (!localPlayer || mLocalViewRate <= 20) {
-        discardLocalViewFrames();
-        return true;
-    }
+    if (!localPlayer) return;
 
-    std::vector<LocalViewFrame>   frames;
-    std::optional<LocalViewFrame> previous;
-    bool                          gap{};
-    auto const                    rotation = localPlayer->getRotation();
-    LocalViewFrame const          current{1.0f, rotation.x, rotation.y};
+    // Entity movement samples (recorded local player + live actors).
     {
-        std::scoped_lock lock(mLocalViewMutex);
-        frames.swap(mLocalViewFrames);
-        gap      = std::exchange(mLocalViewGap, false);
-        previous = std::exchange(mLocalViewPrevious, current);
-    }
-    if (gap || !previous || frames.empty()) return true;
+        // Reuse last tick's buckets instead of rebuilding the map every tick.
+        auto& current = mCurrentEntityMovements;
+        current.clear();
+        auto&      level     = localPlayer->getLevel();
+        auto const dimension = localPlayer->getDimensionId();
+        auto       actors    = level.getRuntimeActorList();
+        current.reserve(actors.size() + 1);
 
-    // A frame rendered exactly on a tick repeats that tick's pose.
-    std::erase_if(frames, [](LocalViewFrame const& frame) {
-        return !(frame.fraction > 0.0f && frame.fraction < 1.0f);
-    });
-    std::stable_sort(frames.begin(), frames.end(), [](auto const& a, auto const& b) {
-        return a.fraction < b.fraction;
-    });
-    frames.erase(
-        std::unique(
-            frames.begin(),
-            frames.end(),
-            [](auto const& a, auto const& b) { return a.fraction == b.fraction; }
-        ),
-        frames.end()
-    );
+        auto const recordActor = [&](Actor const* actor) {
+            if (actor == localPlayer && !mRecordedLocalPlayerId) return;
 
-    float const yawSpan = std::remainder(current.yaw - previous->yaw, 360.0f);
-    bool const  curved  = std::ranges::any_of(frames, [&](LocalViewFrame const& frame) {
-        float const lineYaw   = previous->yaw + yawSpan * frame.fraction;
-        float const linePitch = std::lerp(previous->pitch, current.pitch, frame.fraction);
-        return std::abs(std::remainder(frame.yaw - lineYaw, 360.0f)) > LocalViewCurveThreshold
-            || std::abs(frame.pitch - linePitch) > LocalViewCurveThreshold;
-    });
-    if (!curved) return true;
+            auto const          transform = detail::readLiveActorTransform(*actor);
+            EntityMovementState state;
+            state.values = {
+                transform.position.x,
+                transform.position.y,
+                transform.position.z,
+                transform.rotation.x,
+                transform.rotation.y,
+                transform.headYaw,
+                transform.bodyYaw,
+            };
+            state.onGround = actor->isOnGround();
 
-    // Keep the frame nearest each evenly spaced point inside the tick.
-    int const                   slots = mLocalViewRate / 20;
-    std::vector<LocalViewFrame> picked;
-    picked.reserve(static_cast<size_t>(slots - 1));
-    for (int slot = 1; slot < slots; ++slot) {
-        float const target  = static_cast<float>(slot) / static_cast<float>(slots);
-        auto const  nearest = std::ranges::min_element(frames, {}, [&](LocalViewFrame const& frame) {
-            return std::abs(frame.fraction - target);
-        });
-        if (picked.empty() || picked.back().fraction != nearest->fraction) picked.push_back(*nearest);
-    }
-    frames = std::move(picked);
-    ++mLocalViewTicks;
-    mLocalViewSamples += frames.size();
-
-    if (!mArchiveWriter->submit([frames = std::move(frames)](PlaybackChunkWriter& writer) {
-            writer.startAction(ActionNames::LocalViewSamples);
-            auto& stream = writer.stream();
-            stream.writeVarInt(static_cast<int>(frames.size()));
-            for (auto const& frame : frames) {
-                stream.writeFloat(frame.fraction);
-                stream.writeFloat(frame.pitch);
-                stream.writeFloat(frame.yaw);
+            auto const id       = actor == localPlayer ? *mRecordedLocalPlayerId : actor->getOrCreateUniqueID();
+            auto       it       = current.emplace(id, state).first;
+            auto       previous = mLastEntityMovements.find(id);
+            if (previous == mLastEntityMovements.end() || !previous->second.sameAs(it->second)) {
+                core::format::EntityMoveSample sample;
+                sample.actorUniqueId = id.rawID;
+                sample.x             = it->second.values[0];
+                sample.y             = it->second.values[1];
+                sample.z             = it->second.values[2];
+                sample.pitch         = it->second.values[3];
+                sample.yaw           = it->second.values[4];
+                sample.headYaw       = it->second.values[5];
+                sample.bodyYaw       = it->second.values[6];
+                sample.onGround      = it->second.onGround;
+                out.entityMoves.push_back(sample);
             }
-            writer.finishAction(ActionNames::LocalViewSamples);
-        })) {
-        auto error = mArchiveWriter->error();
-        failRecording(error.value_or("Unable to queue the local view samples"));
-        return false;
-    }
-    return true;
-}
+        };
 
-bool Recorder::writeLocalPlayerState() {
-    auto  clientInstance = playback::game::clientInstance();
-    auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
-    if (!localPlayer || !mRecordedLocalPlayerRuntimeId) {
-        failRecording("The local player is not ready while writing replayable player state");
-        return false;
+        // Keep the recording player's position through death and respawn, independently of the runtime actor list.
+        recordActor(localPlayer);
+        for (auto const* actor : actors) {
+            if (!actor || actor == localPlayer || !actor->isAlive() || actor->getDimensionId() != dimension) {
+                continue;
+            }
+            recordActor(actor);
+        }
+
+        // The runtime actor list only walks mRuntimeIdMap, which can lose player entries when a client-side entity
+        // allocates a colliding runtime ID and erases that key on despawn.
+        level.forEachPlayer([&](Player& player) {
+            if (&player == localPlayer || !player.isAlive() || player.getDimensionId() != dimension) return true;
+            if (current.contains(player.getOrCreateUniqueID())) return true;
+            recordActor(&player);
+            return true;
+        });
+        mLastEntityMovements.swap(current);
     }
 
-    auto recordChanged = [this](Packet const& packet, std::optional<std::string>& previous) {
+    // Local camera sample.
+    {
+        auto const sample = detail::captureLocalCameraSample(*localPlayer);
+        out.cameraSample  = ports::RecordingCameraSample{
+             .offsetX   = sample.x,
+             .offsetY   = sample.y,
+             .offsetZ   = sample.z,
+             .fov       = sample.fov,
+             .hasView   = sample.hasView,
+             .viewX     = sample.viewX,
+             .viewY     = sample.viewY,
+             .viewZ     = sample.viewZ,
+             .viewYaw   = sample.viewYaw,
+             .viewPitch = sample.viewPitch,
+        };
+    }
+
+    if (!mRecordedLocalPlayerRuntimeId) return;
+    if (!mLastLocalHudItems) mLastLocalHudItems = std::make_unique<HudItemCache>();
+
+    auto appendPacket = [&out](Packet const& packet) {
+        BinaryStream serialized;
+        packet.write(serialized);
+        out.packets.push_back(
+            core::format::SerializedPacket{
+                static_cast<uint16_t>(packet.getId()),
+                std::move(serialized.mBuffer),
+            }
+        );
+    };
+
+    auto recordChanged = [this, &out](Packet const& packet, std::optional<std::string>& previous) {
         // Reused every tick so the unchanged case does not allocate.
         mLocalPlayerDataScratch.clear();
         BinaryStream serialized(mLocalPlayerDataScratch);
         packet.write(serialized);
         if (previous && *previous == mLocalPlayerDataScratch) return false;
         previous = mLocalPlayerDataScratch;
-        recordGamePacket(packet);
+        out.packets.push_back(
+            core::format::SerializedPacket{
+                static_cast<uint16_t>(packet.getId()),
+                mLocalPlayerDataScratch,
+            }
+        );
         return true;
     };
 
     auto&              entityContext = localPlayer->getEntityContext();
     auto*              properties    = entityContext.tryGetComponent<PropertyComponent>().as_ptr();
-    SetActorDataPacket actorData(localPlayer->getRuntimeID(), *localPlayer->mEntityData, properties, 0, true);
+    SetActorDataPacket actorData(*mRecordedLocalPlayerRuntimeId, *localPlayer->mEntityData, properties, 0, true);
     recordChanged(actorData, mLastLocalPlayerDataPacket);
 
-    PlaybackSetEquipmentPacket equipment(*localPlayer, localPlayer->getRuntimeID(), localPlayer->getSelectedItemSlot());
+    PlaybackSetEquipmentPacket equipment(
+        *localPlayer,
+        *mRecordedLocalPlayerRuntimeId,
+        localPlayer->getSelectedItemSlot()
+    );
     auto const* previousEquipment   = mLastLocalPlayerEquipmentPacket ? &*mLastLocalPlayerEquipmentPacket : nullptr;
     auto        equipmentPackets    = equipment.createPackets(previousEquipment);
     mLastLocalPlayerEquipmentPacket = std::move(equipment);
     for (auto const& packet : equipmentPackets) {
-        recordGamePacket(*packet);
+        if (packet) appendPacket(*packet);
     }
 
     // The replay observer's HUD reads its own hotbar, armor, attributes and game mode, so they are recorded as well.
@@ -890,7 +475,7 @@ bool Recorder::writeLocalPlayerState() {
         if (mapId == mLastLocalHeldMapIds[hand]) continue;
         mLastLocalHeldMapIds[hand] = mapId;
         if (!mapId) continue;
-        if (auto mapPacket = detail::makeHeldMapPacket(*localPlayer, *mapId)) recordGamePacket(*mapPacket);
+        if (auto mapPacket = detail::makeHeldMapPacket(*localPlayer, *mapId)) appendPacket(*mapPacket);
     }
 
     bool const swinging = [](auto const& player) {
@@ -907,15 +492,15 @@ bool Recorder::writeLocalPlayerState() {
         if (!mLastLocalPlayerSwingTime || swingTime < *mLastLocalPlayerSwingTime) {
             auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::Animate);
             if (!packet) {
-                failRecording("Unable to create the local-player swing packet");
-                return false;
+                detail::getRecorderLogger().warn("Unable to create the local-player swing packet");
+            } else {
+                auto& animate        = static_cast<AnimatePacket&>(*packet);
+                animate.mRuntimeId   = *mRecordedLocalPlayerRuntimeId;
+                animate.mAction      = AnimatePacketPayload::Action::Swing;
+                animate.mData        = 0.0f;
+                animate.mSwingSource = ActorSwingSource::None;
+                appendPacket(animate);
             }
-            auto& animate        = static_cast<AnimatePacket&>(*packet);
-            animate.mRuntimeId   = localPlayer->getRuntimeID();
-            animate.mAction      = AnimatePacketPayload::Action::Swing;
-            animate.mData        = 0.0f;
-            animate.mSwingSource = ActorSwingSource::None;
-            recordGamePacket(animate);
         }
         mLastLocalPlayerSwingTime = swingTime;
     }
@@ -925,11 +510,10 @@ bool Recorder::writeLocalPlayerState() {
     bool const formOpen = clientInstance->getTopScreenName() == "third_party_server_screen";
     if (mLocalFormOpen && !formOpen) {
         if (auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::ClientboundCloseScreen)) {
-            recordGamePacket(*packet);
+            appendPacket(*packet);
         }
     }
     mLocalFormOpen = formOpen;
-    return true;
 }
 
 } // namespace playback::record

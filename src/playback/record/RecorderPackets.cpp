@@ -86,6 +86,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -94,6 +96,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -850,7 +853,7 @@ void Recorder::recordHandledPacket(Packet const& packet) {
 }
 
 void Recorder::recordSpawnedActor(ActorRuntimeID runtimeId, Packet const& fallbackPacket) {
-    if (!isActive()) return;
+    if (!isCapturingPackets()) return;
 
     auto  client      = playback::game::clientInstance();
     auto* localPlayer = client ? client->getLocalPlayer() : nullptr;
@@ -1006,7 +1009,7 @@ void Recorder::recordConfigurationPacket(
 }
 
 void Recorder::recordCompletedChunk(ChunkPos const& pos, Dimension const& dimension) {
-    if (mState.load(std::memory_order_acquire) != State::Recording) return;
+    if (!isActive() || isPaused()) return;
 
     auto const dimensionId = game::compat::dimensionIdValue(dimension.getDimensionId());
     {
@@ -1032,7 +1035,8 @@ void Recorder::recordCompletedChunk(ChunkPos const& pos, Dimension const& dimens
     }
 
     // This runs inside the engine's chunk-completion continuation on the main thread, once per column. Only the
-    // timeline slot is reserved here; flushGamePackets serializes every column completed this tick in parallel.
+    // timeline slot is reserved here; flushDeferredTerrainBeforeTick serializes every column completed this tick in
+    // parallel.
     {
         std::scoped_lock lock(mPendingGamePacketsMutex);
         mPendingGamePackets.push_back({DeferredChunkPacketId, {}});
@@ -1262,9 +1266,7 @@ void Recorder::resolveDeferredCompletedChunks(
     std::vector<std::string>                  persistentChunks;
     expanded.reserve(pending.size() + deferred.size());
     persistentChunks.reserve(deferred.size());
-    uint64_t levelChunkCount = 0;
-    uint64_t subChunkCount   = 0;
-    auto     append          = [&expanded](int32_t packetId, std::string&& payload) {
+    auto append = [&expanded](int32_t packetId, std::string&& payload) {
         for (auto const& [existingId, existingPayload] : expanded) {
             if (existingId == packetId && existingPayload == payload) return false;
         }
@@ -1288,12 +1290,9 @@ void Recorder::resolveDeferredCompletedChunks(
         if (nextDeferred >= results.size()) continue;
         auto& result = results[nextDeferred++];
         if (!result.ok) continue;
-        if (append(static_cast<int32_t>(MinecraftPacketIds::FullChunkData), std::move(result.levelChunk))) {
-            ++levelChunkCount;
-        }
-        if (!result.subChunk.empty()
-            && append(static_cast<int32_t>(MinecraftPacketIds::SubChunkPacket), std::move(result.subChunk))) {
-            ++subChunkCount;
+        append(static_cast<int32_t>(MinecraftPacketIds::FullChunkData), std::move(result.levelChunk));
+        if (!result.subChunk.empty()) {
+            append(static_cast<int32_t>(MinecraftPacketIds::SubChunkPacket), std::move(result.subChunk));
         }
         if (!result.persistentChunk.empty()) {
             persistentChunks.push_back(std::move(result.persistentChunk));
@@ -1302,16 +1301,13 @@ void Recorder::resolveDeferredCompletedChunks(
     pending = std::move(expanded);
 
     std::scoped_lock lock(mPendingGamePacketsMutex);
-    mRecordedGamePacketCounts[static_cast<int32_t>(MinecraftPacketIds::FullChunkData)]  += levelChunkCount;
-    mRecordedGamePacketCounts[static_cast<int32_t>(MinecraftPacketIds::SubChunkPacket)] += subChunkCount;
     for (auto& chunk : persistentChunks) {
         mPendingPersistentChunks.push_back(std::move(chunk));
     }
 }
 
 void Recorder::recordLevelChunkPacket(LevelChunkPacket const& packet, std::string_view payload) {
-    auto const state = mState.load(std::memory_order_acquire);
-    if (state != State::Recording && state != State::Closing) return;
+    if (!isCapturingPackets()) return;
 
     auto const& pos         = *packet.mPos;
     auto const  dimensionId = game::compat::dimensionIdValue(*packet.mDimensionId);
@@ -1406,7 +1402,7 @@ void Recorder::resetSnapshotColumnCache() {
 
 void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) {
     auto const packetId = packet.getId();
-    if (mState.load(std::memory_order_acquire) != State::Idle) markSnapshotColumnsDirty(packet);
+    if (mBackendSessionActive.load(std::memory_order_acquire)) markSnapshotColumnsDirty(packet);
     auto const semantics = describePacketLifecycle(packetId);
     switch (semantics.lifecycle) {
     case PacketLifecycle::Ignore:
@@ -1420,9 +1416,7 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
         break;
     }
 
-    auto const state             = mState.load(std::memory_order_acquire);
-    auto const recordingTimeline = state == State::Recording || state == State::Closing;
-    if (!recordingTimeline) return;
+    if (!isCapturingPackets()) return;
 
     try {
         auto hasNullEntityData = [](auto const& pkt) {
@@ -1482,11 +1476,7 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
 
         if (packetId == MinecraftPacketIds::ChangeDimension) {
             auto const& change = static_cast<ChangeDimensionPacket const&>(packet);
-            mDimensionTransitionTargetId.store(
-                game::compat::dimensionIdValue(*change.mDimensionId),
-                std::memory_order_release
-            );
-            mDimensionTransitionPending.store(true, std::memory_order_release);
+            mEngine.notifyDimensionTransitionPending(game::compat::dimensionIdValue(*change.mDimensionId));
         }
 
         auto  clientInstance = playback::game::clientInstance();
@@ -1591,8 +1581,6 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
 
         std::scoped_lock lock(mPendingGamePacketsMutex);
         mPendingGamePackets.push_back({static_cast<int32_t>(packetId), std::move(stream.mBuffer)});
-        auto& recordedCount = mRecordedGamePacketCounts[static_cast<int32_t>(packetId)];
-        ++recordedCount;
         if (!persistentBlockEntries.empty() && persistentBlockDimension) {
             if (mPendingPersistentBlockDimension && *mPendingPersistentBlockDimension != *persistentBlockDimension) {
                 mPendingPersistentBlockUpdates.clear();
@@ -1610,6 +1598,208 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
             .error("Unable to serialize incoming game packet {}: {}", packet.getName(), exception.what());
     } catch (...) {
         detail::getRecorderLogger().error("Unable to serialize incoming game packet {}", packet.getName());
+    }
+}
+
+void Recorder::partitionDimensionTransition(int32_t oldDimensionId, int32_t newDimensionId, bool keepOldPackets) {
+    (void)oldDimensionId;
+
+    // Destination chunks can arrive on the same tick as ChangeDimension; hold them for the new dimension instead
+    // of flushing them into the old chunk or dropping them with a superseded dimension.
+    std::vector<PlaybackSerializedGamePacket> newDimensionPackets;
+    std::vector<DeferredCompletedChunk>       newDimensionDeferred;
+    {
+        std::scoped_lock                          lock(mPendingGamePacketsMutex);
+        std::vector<PlaybackSerializedGamePacket> oldDimensionPackets;
+        std::vector<DeferredCompletedChunk>       oldDimensionDeferred;
+        if (keepOldPackets) {
+            oldDimensionPackets.reserve(mPendingGamePackets.size());
+        }
+        size_t deferredIndex             = 0;
+        bool   seenTargetChangeDimension = false;
+        for (auto& pending : mPendingGamePackets) {
+            bool belongsToNewDimension = seenTargetChangeDimension;
+            if (!seenTargetChangeDimension
+                && pending.mPacketId == static_cast<int32_t>(MinecraftPacketIds::ChangeDimension)) {
+                auto                 packet = MinecraftPackets::createPacket(MinecraftPacketIds::ChangeDimension);
+                ReadOnlyBinaryStream input(pending.mPayload, false);
+                if (packet && packet->read(input) && input.ensureReadCompleted()
+                    && game::compat::dimensionIdValue(*static_cast<ChangeDimensionPacket const&>(*packet).mDimensionId)
+                           == newDimensionId) {
+                    seenTargetChangeDimension = true;
+                    belongsToNewDimension     = true;
+                }
+            }
+            if (pending.mPacketId == DeferredChunkPacketId) {
+                if (deferredIndex < mDeferredCompletedChunks.size()) {
+                    auto& deferred = mDeferredCompletedChunks[deferredIndex];
+                    belongsToNewDimension =
+                        belongsToNewDimension || game::compat::dimensionIdValue(deferred.dimensionId) == newDimensionId;
+                    if (belongsToNewDimension) {
+                        newDimensionDeferred.push_back(std::move(deferred));
+                    } else if (keepOldPackets) {
+                        oldDimensionDeferred.push_back(std::move(deferred));
+                    }
+                }
+                ++deferredIndex;
+            } else if (!belongsToNewDimension
+                       && pending.mPacketId == static_cast<int32_t>(MinecraftPacketIds::FullChunkData)) {
+                auto                 packet = MinecraftPackets::createPacket(MinecraftPacketIds::FullChunkData);
+                ReadOnlyBinaryStream input(pending.mPayload, false);
+                if (packet && packet->read(input)) {
+                    belongsToNewDimension =
+                        game::compat::dimensionIdValue(*static_cast<LevelChunkPacket const&>(*packet).mDimensionId)
+                        == newDimensionId;
+                }
+            } else if (!belongsToNewDimension
+                       && pending.mPacketId == static_cast<int32_t>(MinecraftPacketIds::SubChunkPacket)) {
+                auto                 packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
+                ReadOnlyBinaryStream input(pending.mPayload, false);
+                if (packet && packet->read(input)) {
+                    belongsToNewDimension =
+                        game::compat::dimensionIdValue(*static_cast<SubChunkPacket const&>(*packet).mDimensionType)
+                        == newDimensionId;
+                }
+            }
+            if (belongsToNewDimension) {
+                newDimensionPackets.push_back(std::move(pending));
+            } else if (keepOldPackets) {
+                oldDimensionPackets.push_back(std::move(pending));
+            }
+        }
+        if (keepOldPackets) {
+            mPendingGamePackets      = std::move(oldDimensionPackets);
+            mDeferredCompletedChunks = std::move(oldDimensionDeferred);
+        } else {
+            mPendingGamePackets.clear();
+            mDeferredCompletedChunks.clear();
+            mPendingPersistentChunks.clear();
+            mPendingPersistentBlockUpdates.clear();
+            mPendingPersistentBlockDimension.reset();
+            mPendingPersistentItemUpdates.clear();
+        }
+    }
+
+    std::scoped_lock stashLock(mDimensionTransitionStashMutex);
+    mDimensionTransitionPackets  = std::move(newDimensionPackets);
+    mDimensionTransitionDeferred = std::move(newDimensionDeferred);
+}
+
+void Recorder::commitDimensionTransition(int32_t newDimensionId) {
+    std::vector<PlaybackSerializedGamePacket> stashedPackets;
+    std::vector<DeferredCompletedChunk>       stashedDeferred;
+    {
+        std::scoped_lock stashLock(mDimensionTransitionStashMutex);
+        stashedPackets  = std::move(mDimensionTransitionPackets);
+        stashedDeferred = std::move(mDimensionTransitionDeferred);
+        mDimensionTransitionPackets.clear();
+        mDimensionTransitionDeferred.clear();
+    }
+
+    if (!stashedPackets.empty() || !stashedDeferred.empty()) {
+        std::scoped_lock lock(mPendingGamePacketsMutex);
+        if (!stashedPackets.empty()) {
+            stashedPackets.insert(
+                stashedPackets.end(),
+                std::make_move_iterator(mPendingGamePackets.begin()),
+                std::make_move_iterator(mPendingGamePackets.end())
+            );
+            mPendingGamePackets = std::move(stashedPackets);
+        }
+        if (!stashedDeferred.empty()) {
+            stashedDeferred.insert(
+                stashedDeferred.end(),
+                std::make_move_iterator(mDeferredCompletedChunks.begin()),
+                std::make_move_iterator(mDeferredCompletedChunks.end())
+            );
+            mDeferredCompletedChunks = std::move(stashedDeferred);
+        }
+    }
+
+    mRecordingDimension = game::compat::makeDimensionType(newDimensionId);
+    mDimensionEnteredAt = std::chrono::steady_clock::now();
+}
+
+void Recorder::onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId) {
+    {
+        std::scoped_lock lock(mPendingPortableChunksMutex);
+        mPendingPortableChunks.erase(oldDimensionId);
+    }
+    mRecordingDimension = game::compat::makeDimensionType(newDimensionId);
+    mDimensionEnteredAt = std::chrono::steady_clock::now();
+}
+
+void Recorder::flushDeferredTerrainBeforeTick(
+    std::vector<core::format::SerializedPacket>& packets,
+    std::vector<std::string>&                    persistentChunks
+) {
+    std::vector<PlaybackSerializedGamePacket> pending;
+    std::vector<DeferredCompletedChunk>       deferred;
+    {
+        std::scoped_lock lock(mPendingGamePacketsMutex);
+        pending.swap(mPendingGamePackets);
+        deferred.swap(mDeferredCompletedChunks);
+    }
+
+    if (!deferred.empty()) {
+        resolveDeferredCompletedChunks(pending, deferred);
+    }
+
+    if (!pending.empty()) {
+        packets.reserve(packets.size() + pending.size());
+        for (auto& packet : pending) {
+            if (packet.mPacketId == DeferredChunkPacketId) continue;
+            packets.push_back(
+                core::format::SerializedPacket{
+                    static_cast<uint16_t>(packet.mPacketId),
+                    std::move(packet.mPayload),
+                }
+            );
+        }
+    }
+
+    std::vector<std::string> pendingPersistentChunks;
+    {
+        std::scoped_lock lock(mPendingGamePacketsMutex);
+        pendingPersistentChunks.swap(mPendingPersistentChunks);
+    }
+    if (!pendingPersistentChunks.empty()) {
+        persistentChunks.reserve(persistentChunks.size() + pendingPersistentChunks.size());
+        for (auto& chunk : pendingPersistentChunks) {
+            persistentChunks.push_back(std::move(chunk));
+        }
+    }
+}
+
+void Recorder::collectPendingPacketsDelta(ports::RecordingTickDelta& out) {
+    flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
+
+    std::vector<core::format::PersistentBlockUpdateEntry> persistentBlockUpdates;
+    std::optional<int32_t>                                persistentBlockDimension;
+    std::vector<core::format::PersistentItemUpdateEntry>  persistentItemUpdates;
+    {
+        std::scoped_lock lock(mPendingGamePacketsMutex);
+        persistentBlockUpdates.swap(mPendingPersistentBlockUpdates);
+        persistentBlockDimension = std::exchange(mPendingPersistentBlockDimension, std::nullopt);
+        persistentItemUpdates.swap(mPendingPersistentItemUpdates);
+    }
+
+    if (!persistentBlockUpdates.empty() && persistentBlockDimension) {
+        if (out.persistentBlockDimension && *out.persistentBlockDimension != *persistentBlockDimension) {
+            out.persistentBlockUpdates.clear();
+        }
+        out.persistentBlockDimension = *persistentBlockDimension;
+        out.persistentBlockUpdates.reserve(out.persistentBlockUpdates.size() + persistentBlockUpdates.size());
+        for (auto& entry : persistentBlockUpdates) {
+            out.persistentBlockUpdates.push_back(std::move(entry));
+        }
+    }
+
+    if (!persistentItemUpdates.empty()) {
+        out.persistentItemUpdates.reserve(out.persistentItemUpdates.size() + persistentItemUpdates.size());
+        for (auto& entry : persistentItemUpdates) {
+            out.persistentItemUpdates.push_back(std::move(entry));
+        }
     }
 }
 

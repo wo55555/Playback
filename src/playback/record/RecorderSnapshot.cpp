@@ -166,6 +166,92 @@ std::unique_ptr<AddPlayerPacket> createSnapshotAddPlayerPacket(Player& player) {
     return packet;
 }
 
+bool buildSnapshotBundle(
+    ports::RecordingSnapshotBundle&                 out,
+    PlaybackView const&                             view,
+    PlaybackCameraSample const&                     camera,
+    DimensionType                                   dimensionId,
+    int32_t                                         minHeight,
+    int32_t                                         maxHeight,
+    std::string const&                              dimensionName,
+    std::vector<PlaybackSerializedGamePacket>&      configurationPackets,
+    std::optional<std::string>&                     localPlayerPayload,
+    std::vector<std::string>&                       persistentChunks,
+    std::vector<std::shared_ptr<LevelChunkPacket>>& levelChunks,
+    std::vector<std::shared_ptr<SubChunkPacket>>&   subChunks,
+    std::vector<PlaybackSerializedGamePacket>&      entityPackets,
+    std::string*                                    error
+) {
+    if (!localPlayerPayload || localPlayerPayload->empty()) {
+        if (error) *error = "Recorded local player snapshot data is unavailable";
+        return false;
+    }
+
+    // NaN would never compare equal to its own copy when the replay re-reads the context.
+    auto const    finiteOrZero = [](float value) { return std::isfinite(value) ? value : 0.0f; };
+    int32_t const dimId        = game::compat::dimensionIdValue(dimensionId);
+
+    out.dimensionId                = dimId;
+    out.context                    = {};
+    out.context.dimensionId        = dimId;
+    out.context.dimensionMinHeight = minHeight;
+    out.context.dimensionMaxHeight = maxHeight;
+    out.context.x                  = view.x;
+    out.context.y                  = view.y;
+    out.context.z                  = view.z;
+    out.context.yaw                = view.yaw;
+    out.context.pitch              = view.pitch;
+    out.context.cameraOffsetX      = finiteOrZero(camera.x);
+    out.context.cameraOffsetY      = finiteOrZero(camera.y);
+    out.context.cameraOffsetZ      = finiteOrZero(camera.z);
+    out.context.fov                = finiteOrZero(camera.fov);
+    out.context.hasView            = camera.hasView;
+    out.context.viewX              = finiteOrZero(camera.viewX);
+    out.context.viewY              = finiteOrZero(camera.viewY);
+    out.context.viewZ              = finiteOrZero(camera.viewZ);
+    out.context.viewYaw            = finiteOrZero(camera.viewYaw);
+    out.context.viewPitch          = finiteOrZero(camera.viewPitch);
+    out.context.dimensionName      = dimensionName;
+
+    out.configurationPackets.clear();
+    out.configurationPackets.reserve(configurationPackets.size());
+    for (auto& packet : configurationPackets) {
+        out.configurationPackets.push_back({static_cast<uint16_t>(packet.mPacketId), std::move(packet.mPayload)});
+    }
+    configurationPackets.clear();
+
+    out.localPlayerPayload = std::move(localPlayerPayload);
+    localPlayerPayload.reset();
+
+    out.persistentChunks = std::move(persistentChunks);
+    persistentChunks.clear();
+
+    auto appendOwnedPacket = [](std::vector<core::format::SerializedPacket>& dst, auto const& packet) {
+        if (!packet) return;
+        BinaryStream serialized;
+        packet->write(serialized);
+        dst.push_back({static_cast<uint16_t>(packet->getId()), std::move(serialized.mBuffer)});
+    };
+    out.levelChunkPackets.clear();
+    out.levelChunkPackets.reserve(levelChunks.size());
+    for (auto const& packet : levelChunks) {
+        appendOwnedPacket(out.levelChunkPackets, packet);
+    }
+    out.subChunkPackets.clear();
+    out.subChunkPackets.reserve(subChunks.size());
+    for (auto const& packet : subChunks) {
+        appendOwnedPacket(out.subChunkPackets, packet);
+    }
+
+    out.entityPackets.clear();
+    out.entityPackets.reserve(entityPackets.size());
+    for (auto& packet : entityPackets) {
+        out.entityPackets.push_back({static_cast<uint16_t>(packet.mPacketId), std::move(packet.mPayload)});
+    }
+    entityPackets.clear();
+    return true;
+}
+
 } // namespace
 
 void Recorder::resetChunkSnapshot() {
@@ -640,7 +726,6 @@ Recorder::SnapshotCaptureResult Recorder::finishRotationSnapshot(std::chrono::st
     if (!mRotationJob->finalPass) {
         auto const begun = beginSnapshotFinalPass();
         if (begun != SnapshotCaptureResult::Success) return begun;
-        if (mPendingDimensionSnapshot) dropPendingSnapshotColumnPackets(*mRotationJob);
     }
 
     auto& job = *mRotationJob;
@@ -1180,9 +1265,6 @@ bool Recorder::commitChunkSnapshot(
     mSnapshotCamera.reset();
     mSnapshotDimension.reset();
     mLongestSnapshotStall = std::max(mLongestSnapshotStall, captureElapsed);
-    mNeedsInitialSnapshot = false;
-    mHasOpenChunk         = true;
-    mOpenChunkHasData     = true;
 
     auto elapsedMs = std::chrono::duration<double, std::milli>(captureElapsed).count();
     auto longestMs = std::chrono::duration<double, std::milli>(mLongestSnapshotStall).count();
@@ -1197,28 +1279,47 @@ bool Recorder::commitChunkSnapshot(
     return true;
 }
 
-bool Recorder::writeInitialSnapshotIfNeeded() {
-    if (!mNeedsInitialSnapshot.load()) return true;
+void Recorder::onSnapshotConfigurationPackets(std::vector<core::format::SerializedPacket> const& packets) {
+    // Packs are zipped on their own thread so the replay writer is not stalled by thousands of small files.
+    if (!mPackWorker || packets.empty()) return;
+    std::vector<PlaybackSerializedGamePacket> converted;
+    converted.reserve(packets.size());
+    for (auto const& packet : packets) {
+        converted.push_back({static_cast<int32_t>(packet.packetId), packet.payload});
+    }
+    auto packs = packs::collectServerPacks(converted);
+    if (!packs.announced.empty()) mPackWorker->submit(std::move(packs));
+}
 
+ports::RecordingSnapshotStatus Recorder::stepInitialSnapshot(
+    ports::RecordingSnapshotBundle& out,
+    bool                            finishNow,
+    bool                            pendingDimensionSnapshot,
+    std::string*                    error
+) {
     // Same 8 ms slices as chunk rotation. Ticks are not written until the snapshot commits, so the baseline matches
     // the world the following tick records. Closing drains whatever is left in this tick.
-    bool const finishNow = mState.load() == State::Closing;
     if (!mRotationJob) {
         // The terrain of a new dimension arrives behind the game's loading screen. The snapshot waits for that screen
         // to go, so it holds the terrain the player first saw and the replay has no ticks of the loading itself.
-        if (mPendingDimensionSnapshot && !finishNow && isDimensionLoading()) return false;
+        if (pendingDimensionSnapshot && !finishNow && isDimensionLoading()) {
+            return ports::RecordingSnapshotStatus::NotReady;
+        }
         auto const launched = launchRotationSnapshot(InitialSnapshotBarrierTimeout);
-        if (launched == SnapshotCaptureResult::NotReady) return false;
+        if (launched == SnapshotCaptureResult::NotReady) {
+            return ports::RecordingSnapshotStatus::NotReady;
+        }
         if (launched == SnapshotCaptureResult::Failed) {
             detail::getRecorderLogger().error("Initial snapshot launch failed: {}", mSnapshotFailure);
-            failRecording(
-                mSnapshotFailure.empty() ? "Unable to prepare the initial replay chunk snapshot" : mSnapshotFailure
-            );
-            return false;
+            if (error) {
+                *error =
+                    mSnapshotFailure.empty() ? "Unable to prepare the initial replay chunk snapshot" : mSnapshotFailure;
+            }
+            return ports::RecordingSnapshotStatus::Failed;
         }
         mRotationJob->initial = true;
-        if (mPendingDimensionSnapshot) dropPendingSnapshotColumnPackets(*mRotationJob);
-        if (!finishNow) return false;
+        if (pendingDimensionSnapshot) dropPendingSnapshotColumnPackets(*mRotationJob);
+        if (!finishNow) return ports::RecordingSnapshotStatus::Pending;
     }
 
     auto drainNow = [this](SnapshotColumnsJob& job) {
@@ -1232,48 +1333,204 @@ bool Recorder::writeInitialSnapshotIfNeeded() {
     bool const capped  = mRotationJob->slices >= ROTATION_JOB_MAX_SLICES;
     if (!mRotationJob->finalPass && (drained || finishNow) && !capped) {
         auto const begun = beginSnapshotFinalPass();
-        if (begun == SnapshotCaptureResult::NotReady) return false;
+        if (begun == SnapshotCaptureResult::NotReady) {
+            return ports::RecordingSnapshotStatus::NotReady;
+        }
         if (begun == SnapshotCaptureResult::Failed) {
             detail::getRecorderLogger().error("Initial snapshot final pass failed: {}", mSnapshotFailure);
-            failRecording(
-                mSnapshotFailure.empty() ? "Unable to prepare the initial replay chunk snapshot" : mSnapshotFailure
-            );
-            return false;
+            if (error) {
+                *error =
+                    mSnapshotFailure.empty() ? "Unable to prepare the initial replay chunk snapshot" : mSnapshotFailure;
+            }
+            discardRotationSnapshot();
+            return ports::RecordingSnapshotStatus::Failed;
         }
         // Columns that loaded during the slices are in the final pass as well.
-        if (mPendingDimensionSnapshot) dropPendingSnapshotColumnPackets(*mRotationJob);
-        if (!finishNow) return false;
+        if (pendingDimensionSnapshot) dropPendingSnapshotColumnPackets(*mRotationJob);
+        if (!finishNow) return ports::RecordingSnapshotStatus::Pending;
     }
     if (finishNow && mRotationJob->finalPass) drainNow(*mRotationJob);
-    if (!finishNow && !drained && !capped) return false;
+    if (!finishNow && !drained && !capped) return ports::RecordingSnapshotStatus::Pending;
+
+    if (!mRotationJob->finalPass) {
+        auto const begun = beginSnapshotFinalPass();
+        if (begun == SnapshotCaptureResult::NotReady) {
+            return ports::RecordingSnapshotStatus::NotReady;
+        }
+        if (begun == SnapshotCaptureResult::Failed) {
+            detail::getRecorderLogger().error("Initial snapshot final pass failed: {}", mSnapshotFailure);
+            if (error) {
+                *error =
+                    mSnapshotFailure.empty() ? "Unable to prepare the initial replay chunk snapshot" : mSnapshotFailure;
+            }
+            discardRotationSnapshot();
+            return ports::RecordingSnapshotStatus::Failed;
+        }
+        if (pendingDimensionSnapshot) dropPendingSnapshotColumnPackets(*mRotationJob);
+    }
 
     auto                                captureStart = std::chrono::steady_clock::now();
     std::chrono::steady_clock::duration barrierWait{};
     auto const                          captureResult = finishRotationSnapshot(barrierWait);
     auto const                          elapsed       = std::chrono::steady_clock::now() - captureStart;
 
-    if (captureResult == SnapshotCaptureResult::NotReady) return false;
+    if (captureResult == SnapshotCaptureResult::NotReady) {
+        return ports::RecordingSnapshotStatus::NotReady;
+    }
     if (captureResult == SnapshotCaptureResult::Failed) {
         detail::getRecorderLogger().error(
             "Initial snapshot capture failed after {:.3f} ms: {}",
             std::chrono::duration<double, std::milli>(elapsed).count(),
             mSnapshotFailure
         );
-        failRecording(
-            mSnapshotFailure.empty() ? "Unable to prepare the initial replay chunk snapshot" : mSnapshotFailure
-        );
-        return false;
+        if (error) {
+            *error =
+                mSnapshotFailure.empty() ? "Unable to prepare the initial replay chunk snapshot" : mSnapshotFailure;
+        }
+        discardRotationSnapshot();
+        return ports::RecordingSnapshotStatus::Failed;
     }
 
-    if (mPendingDimensionSnapshot) {
-        mCurrentChunkForcePlaySnapshot = true;
-        mPendingDimensionSnapshot      = false;
+    if (!mSnapshotView || !mSnapshotCamera || !mSnapshotDimension) {
+        if (error) *error = "Replay snapshot context is unavailable";
+        resetChunkSnapshot();
+        return ports::RecordingSnapshotStatus::Failed;
+    }
+    if (!buildSnapshotBundle(
+            out,
+            *mSnapshotView,
+            *mSnapshotCamera,
+            mSnapshotDimension->id,
+            mSnapshotDimension->minHeight,
+            mSnapshotDimension->maxHeight,
+            mSnapshotDimension->name,
+            mSnapshotConfigurationPackets,
+            mSnapshotLocalPlayerPayload,
+            mSnapshotPersistentChunks,
+            mSnapshotLevelChunks,
+            mSnapshotSubChunks,
+            mSnapshotEntityPackets,
+            error
+        )) {
+        resetChunkSnapshot();
+        return ports::RecordingSnapshotStatus::Failed;
     }
 
     // The packets queued while the snapshot was being taken are written after it.
     dropPendingSpawnPackets();
-    if (!writeSnapshot()) return false;
-    return commitChunkSnapshot(elapsed, barrierWait);
+    if (!commitChunkSnapshot(elapsed, barrierWait)) {
+        resetChunkSnapshot();
+        return ports::RecordingSnapshotStatus::Failed;
+    }
+    resetChunkSnapshot();
+    return ports::RecordingSnapshotStatus::Ready;
+}
+
+bool Recorder::beginRotationSnapshot(std::string* error) {
+    if (mRotationJob) discardRotationSnapshot();
+    auto const launched = launchRotationSnapshot(detail::ChunkRotationBarrierTimeout);
+    if (launched == SnapshotCaptureResult::Success) {
+        return true;
+    }
+    if (launched == SnapshotCaptureResult::NotReady) {
+        if (error) error->clear();
+        return false;
+    }
+    if (error) {
+        *error = mSnapshotFailure.empty() ? "Unable to launch the replay chunk snapshot" : mSnapshotFailure;
+    }
+    return false;
+}
+
+ports::RecordingSnapshotStatus
+Recorder::stepRotationSnapshot(ports::RecordingSnapshotBundle& out, bool finalPass, std::string* error) {
+    if (!mRotationJob) {
+        auto const launched = launchRotationSnapshot(detail::ChunkRotationBarrierTimeout);
+        if (launched == SnapshotCaptureResult::NotReady) {
+            return ports::RecordingSnapshotStatus::NotReady;
+        }
+        if (launched == SnapshotCaptureResult::Failed) {
+            if (error) {
+                *error = mSnapshotFailure.empty() ? "Unable to launch the replay chunk snapshot" : mSnapshotFailure;
+            }
+            return ports::RecordingSnapshotStatus::Failed;
+        }
+        if (!finalPass) return ports::RecordingSnapshotStatus::Pending;
+    }
+
+    auto drainNow = [this](SnapshotColumnsJob& job) {
+        if (job.next.load(std::memory_order_relaxed) >= job.columns.size()) return;
+        job.sliceDeadlineNs.store(0, std::memory_order_relaxed);
+        runSnapshotColumns(job);
+    };
+    if (finalPass && !mRotationJob->finalPass) drainNow(*mRotationJob);
+
+    bool const drained = mRotationJob->finalPass && finalPass ? true : runRotationSlice();
+    bool const capped  = mRotationJob->slices >= ROTATION_JOB_MAX_SLICES;
+    if (!mRotationJob->finalPass && (drained || finalPass) && !capped) {
+        auto const begun = beginSnapshotFinalPass();
+        if (begun == SnapshotCaptureResult::NotReady) {
+            return ports::RecordingSnapshotStatus::NotReady;
+        }
+        if (begun == SnapshotCaptureResult::Failed) {
+            if (error) {
+                *error = mSnapshotFailure.empty() ? "Unable to prepare the replay chunk snapshot" : mSnapshotFailure;
+            }
+            discardRotationSnapshot();
+            return ports::RecordingSnapshotStatus::Failed;
+        }
+        if (!finalPass) return ports::RecordingSnapshotStatus::Pending;
+    }
+    if (finalPass && mRotationJob->finalPass) drainNow(*mRotationJob);
+    if (!finalPass && !drained && !capped) return ports::RecordingSnapshotStatus::Pending;
+
+    auto                                captureStart = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::duration barrierWait{};
+    auto const                          captureResult = finishRotationSnapshot(barrierWait);
+    auto const                          elapsed       = std::chrono::steady_clock::now() - captureStart;
+
+    if (captureResult == SnapshotCaptureResult::NotReady) {
+        return ports::RecordingSnapshotStatus::NotReady;
+    }
+    if (captureResult == SnapshotCaptureResult::Failed) {
+        if (error) {
+            *error = mSnapshotFailure.empty() ? "Unable to prepare the replay chunk snapshot" : mSnapshotFailure;
+        }
+        discardRotationSnapshot();
+        return ports::RecordingSnapshotStatus::Failed;
+    }
+
+    if (!mSnapshotView || !mSnapshotCamera || !mSnapshotDimension) {
+        if (error) *error = "Replay snapshot context is unavailable";
+        resetChunkSnapshot();
+        return ports::RecordingSnapshotStatus::Failed;
+    }
+    if (!buildSnapshotBundle(
+            out,
+            *mSnapshotView,
+            *mSnapshotCamera,
+            mSnapshotDimension->id,
+            mSnapshotDimension->minHeight,
+            mSnapshotDimension->maxHeight,
+            mSnapshotDimension->name,
+            mSnapshotConfigurationPackets,
+            mSnapshotLocalPlayerPayload,
+            mSnapshotPersistentChunks,
+            mSnapshotLevelChunks,
+            mSnapshotSubChunks,
+            mSnapshotEntityPackets,
+            error
+        )) {
+        resetChunkSnapshot();
+        return ports::RecordingSnapshotStatus::Failed;
+    }
+
+    if (!commitChunkSnapshot(elapsed, barrierWait)) {
+        resetChunkSnapshot();
+        return ports::RecordingSnapshotStatus::Failed;
+    }
+    resetChunkSnapshot();
+    return ports::RecordingSnapshotStatus::Ready;
 }
 
 bool Recorder::isDimensionLoading() const {

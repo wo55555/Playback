@@ -1,15 +1,16 @@
 #pragma once
 
 #include "playback/core/format/AsyncArchiveWriter.h"
-#include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/recording/RecordingEngine.h"
 #include "playback/io/ReplayReader.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/packet/PlaybackSetEquipmentPacket.h"
-#include "playback/utils/container/LinkedHashMap.h"
+#include "playback/ports/IRecordingBackend.h"
+#include "playback/ports/IRecordingSession.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
 #include "playback/game/compat/DimensionCompat.h"
@@ -26,14 +27,12 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -99,17 +98,10 @@ using core::format::PlaybackMeta;
 // packet fields referencing the real local player's ActorUniqueID can be remapped consistently.
 inline constexpr ActorUniqueID RecordedPlayerUniqueId{core::protocol::kRecordedPlayerUniqueId};
 
-class Recorder {
+class Recorder final : public ports::IRecordingBackend {
 private:
     struct HudItemCache;
-    enum class State { Idle, Recording, Paused, Closing };
     enum class SnapshotCaptureResult { Success, NotReady, Failed };
-    // Local player view after one rendered frame; fraction is the frame's partial tick after the previous tick.
-    struct LocalViewFrame {
-        float fraction{};
-        float pitch{};
-        float yaw{};
-    };
     struct SnapshotDimension {
         DimensionType id{};
         int32_t       minHeight{};
@@ -194,7 +186,6 @@ private:
         SnapshotColumnsJob& operator=(SnapshotColumnsJob const&) = delete;
     };
 
-    std::unique_ptr<AsyncArchiveWriter>                   mArchiveWriter;
     std::unique_ptr<playback::io::packs::PackEmbedWorker> mPackWorker;
 
     std::vector<std::shared_ptr<LevelChunkPacket>> mSnapshotLevelChunks;
@@ -225,6 +216,9 @@ private:
     std::vector<PlaybackSerializedGamePacket> mPendingGamePackets;
     // One entry per DeferredChunkPacketId slot in mPendingGamePackets, in the same order.
     std::vector<DeferredCompletedChunk>                       mDeferredCompletedChunks;
+    std::vector<PlaybackSerializedGamePacket>                 mDimensionTransitionPackets;
+    std::vector<DeferredCompletedChunk>                       mDimensionTransitionDeferred;
+    std::mutex                                                mDimensionTransitionStashMutex;
     std::vector<std::string>                                  mPendingPersistentChunks;
     std::vector<core::format::PersistentBlockUpdateEntry>     mPendingPersistentBlockUpdates;
     std::optional<int32_t>                                    mPendingPersistentBlockDimension;
@@ -232,7 +226,6 @@ private:
     mutable std::mutex                                        mPendingGamePacketsMutex;
     std::unordered_map<int32_t, std::unordered_set<ChunkPos>> mPendingPortableChunks;
     std::mutex                                                mPendingPortableChunksMutex;
-    std::unordered_map<int32_t, uint64_t>                     mRecordedGamePacketCounts;
     // Position, pitch, yaw, head yaw, body yaw, in the order move_entities action writes them.
     struct EntityMovementState {
         std::array<float, 7> values{};
@@ -268,109 +261,30 @@ private:
     std::optional<PlaybackCameraSample>   mSnapshotCamera;
     std::optional<SnapshotDimension>      mSnapshotDimension;
 
-    // Frames rendered since the last tick; the view turns per frame while the rest of the pose moves per tick.
-    std::mutex                    mLocalViewMutex;
-    std::vector<LocalViewFrame>   mLocalViewFrames;
-    bool                          mLocalViewGap{true}; // frames were missed since the last tick
-    std::optional<LocalViewFrame> mLocalViewPrevious;  // view at the last tick
-    uint64_t                      mLocalViewTicks{};   // ticks that wrote samples
-    uint64_t                      mLocalViewSamples{};
-    int                           mLocalViewRate{20}; // samples per second, fixed when the recording starts
-
     std::optional<DimensionType>        mRecordingDimension;
     std::string                         mSnapshotFailure;
     std::chrono::steady_clock::duration mLongestSnapshotStall{};
 
-    PlaybackMeta mMetadata = PlaybackMeta();
-
-    std::atomic<State>                                    mState{State::Idle};
     std::atomic<visuals::ReplayThumbnailCaptureProvider*> mThumbnailCaptureProvider{};
-    std::atomic_bool                                      mNeedsInitialSnapshot       = true;
-    std::atomic_bool                                      mDimensionTransitionPending = false;
-    std::atomic<int>                                      mDimensionTransitionTargetId{0};
-
-    int              mChunkIndex          = 0;
-    int              mTicksInCurrentChunk = 0;
-    std::atomic<int> mWrittenTicks{0};
-    int              mThumbnailRequestTick = 0;
-
-    bool mHasOpenChunk                  = false;
-    bool mOpenChunkHasData              = false;
-    bool mCurrentChunkForcePlaySnapshot = false;
-    bool mThumbnailCaptureRequested     = false;
-    bool mPendingDimensionSnapshot      = false;
+    std::atomic<bool>                                     mBackendSessionActive{false};
     // When the recording player arrived in the dimension that snapshot is for.
     std::chrono::steady_clock::time_point mDimensionEnteredAt{};
-
-    std::filesystem::path mPendingRecordPath;
-    std::string           mPendingRecordingName;
-    std::atomic_bool      mHasPendingRecording = false;
 
     // Snapshot and chunk flush workers; created on first use, client thread only.
     std::unique_ptr<ll::thread::ThreadPoolExecutor> mWorkerPool;
 
-    std::mutex                                        mPendingMemorySoundsMutex;
-    std::vector<AsyncArchiveWriter::MemorySoundEvent> mPendingMemorySounds;
-    std::unordered_set<uint64_t>                    mSavedMemorySounds;
-
-    struct ModChannelKey {
-        std::string name;
-        uint32_t    kind{};
-        uint32_t    version{};
-
-        bool operator==(ModChannelKey const&) const = default;
-    };
-    struct ModChannelKeyHash {
-        [[nodiscard]] size_t operator()(ModChannelKey const& key) const noexcept {
-            size_t h  = std::hash<std::string>{}(key.name);
-            h        ^= std::hash<uint32_t>{}(key.kind) + 0x9e3779b9u + (h << 6) + (h >> 2);
-            h        ^= std::hash<uint32_t>{}(key.version) + 0x9e3779b9u + (h << 6) + (h >> 2);
-            return h;
-        }
-    };
-    struct ModStateBaselineKey {
-        std::string channelName;
-        bool        isLocalPlayer{};
-        int64_t     actorRuntimeId{};
-
-        bool operator==(ModStateBaselineKey const&) const = default;
-    };
-    struct ModStateBaselineKeyHash {
-        [[nodiscard]] size_t operator()(ModStateBaselineKey const& key) const noexcept {
-            size_t h  = std::hash<std::string>{}(key.channelName);
-            h        ^= std::hash<bool>{}(key.isLocalPlayer) + 0x9e3779b9u + (h << 6) + (h >> 2);
-            h        ^= std::hash<int64_t>{}(key.actorRuntimeId) + 0x9e3779b9u + (h << 6) + (h >> 2);
-            return h;
-        }
-    };
-    struct ModStateBaselineValue {
-        uint32_t             version{};
-        std::vector<uint8_t> payload;
-    };
-    struct PendingModRecord {
-        ModChannelKey        channel;
-        bool                 isLocalPlayer{};
-        int64_t              actorRuntimeId{};
-        std::vector<uint8_t> payload;
-    };
-
-    std::mutex                                                                              mModDataMutex;
-    std::unordered_map<ModStateBaselineKey, ModStateBaselineValue, ModStateBaselineKeyHash> mModStateBaselines;
-    std::unordered_map<ModChannelKey, uint16_t, ModChannelKeyHash>                          mChunkModChannelIds;
-    uint16_t                                                                                mNextChunkModChannelId{1};
-    std::vector<PendingModRecord>                                                           mPendingModRecords;
-
-    // Zips the finished recording off the client thread; embedded resource packs make this take tens of seconds.
-    // Declared last so it is joined before the rest of the recorder is destroyed.
-    std::jthread mExportThread;
+    // Declared last so ~RecordingEngine() runs before any backend state it calls into is destroyed.
+    core::recording::RecordingEngine mEngine;
 
 private:
-    static constexpr int RECORD_CHUNK_TICKS      = 20 * 60 * 5;
-    static constexpr int THUMBNAIL_CAPTURE_TICKS = 20;
-    // The armed capture takes the next presented frame; this leaves room for slow frames.
-    static constexpr int THUMBNAIL_SETTLE_TICKS = 10;
     // A rotation job still unfinished after this many slices finishes its remaining columns in one slice.
     static constexpr int ROTATION_JOB_MAX_SLICES = 100;
+
+    [[nodiscard]] bool isCapturingPackets() const noexcept {
+        return mBackendSessionActive.load(std::memory_order_acquire) && !mEngine.isPaused();
+    }
+
+    void resetBackendCaches(bool startingNewRecording);
 
     [[nodiscard]] SnapshotCaptureResult
     captureChunkSnapshot(std::chrono::steady_clock::duration& barrierWait, std::chrono::milliseconds barrierTimeout);
@@ -405,8 +319,6 @@ private:
 
     [[nodiscard]] SnapshotCaptureResult finishRotationSnapshot(std::chrono::steady_clock::duration& barrierWait);
 
-    void discardRotationSnapshot();
-
     void restoreSnapshotDirtyColumns(SnapshotColumnsJob& job);
 
     [[nodiscard]] bool commitChunkSnapshot(
@@ -414,62 +326,10 @@ private:
         std::chrono::steady_clock::duration barrierWait
     );
 
-    [[nodiscard]] bool writeInitialSnapshotIfNeeded();
-    // Whether the game still shows its loading screen for the dimension the player has just entered.
-    [[nodiscard]] bool isDimensionLoading() const;
     // Drops the queued column packets of the columns the job holds. Their subchunk packets stay queued.
     void dropPendingSnapshotColumnPackets(SnapshotColumnsJob const& job);
     // Drops the queued packets that spawn an actor. The snapshot being written has every actor alive right now.
     void dropPendingSpawnPackets();
-
-    [[nodiscard]] bool writeCreateLocalPlayer();
-
-    [[nodiscard]] bool writeSnapshot();
-
-    [[nodiscard]] bool writeTickBoundary();
-
-    [[nodiscard]] bool flushGamePackets();
-
-    [[nodiscard]] bool flushMemorySounds();
-
-    void clearMemorySounds();
-
-    [[nodiscard]] bool flushModData();
-
-    void clearModData();
-
-    [[nodiscard]] bool writeEntityMovements();
-    [[nodiscard]] bool writeLocalCameraOffset();
-    [[nodiscard]] bool writeLocalViewSamples();
-    // Ticks passed without writing the view, so the buffered frames no longer belong to the next tick.
-    void discardLocalViewFrames();
-
-    [[nodiscard]] bool writeLocalPlayerState();
-
-    [[nodiscard]] bool finishCurrentChunk(bool close);
-
-    void failRecording(std::string_view reason);
-
-    void cancelRecording(std::string_view reason);
-
-    void abortRecording();
-
-    // Ends the recording up to a finished temp folder; false when nothing usable was recorded.
-    [[nodiscard]] bool closeRecording();
-
-    [[nodiscard]] std::filesystem::path finishSaver();
-
-    [[nodiscard]] bool exportRecording(
-        std::filesystem::path const& replayPath,
-        std::string const&           fileBaseName,
-        std::string_view             metaName
-    );
-
-    void clearPendingRecording();
-
-    void logRecordedGamePacketSummary() const;
-
-    void resetStateForNewRecording();
 
     void resetChunkSnapshot();
 
@@ -515,28 +375,27 @@ private:
 
 public:
     Recorder();
-    ~Recorder();
+    ~Recorder() override;
 
-    [[nodiscard]] bool isActive() const {
-        auto const state = mState.load();
-        return state == State::Recording || state == State::Paused;
-    }
+    Recorder(Recorder const&)            = delete;
+    Recorder& operator=(Recorder const&) = delete;
+    Recorder(Recorder&&)                 = delete;
+    Recorder& operator=(Recorder&&)      = delete;
 
-    [[nodiscard]] bool isPaused() const { return mState.load() == State::Paused; }
+    [[nodiscard]] core::recording::RecordingEngine&       engine() noexcept { return mEngine; }
+    [[nodiscard]] core::recording::RecordingEngine const& engine() const noexcept { return mEngine; }
+    [[nodiscard]] ports::IRecordingSession&               recordingSession() noexcept { return mEngine; }
+    [[nodiscard]] ports::IRecordingSession const&         recordingSession() const noexcept { return mEngine; }
+
+    [[nodiscard]] bool isActive() const { return mEngine.isActive(); }
+
+    [[nodiscard]] bool isPaused() const { return mEngine.isPaused(); }
 
     // Client thread only; true until the recording thumbnail frame has been taken, so overlays can stay out of it.
-    [[nodiscard]] bool isThumbnailPending() const {
-        if (mState.load() != State::Recording || !mThumbnailCaptureProvider.load(std::memory_order_acquire)) {
-            return false;
-        }
-        return !mThumbnailCaptureRequested
-            || mWrittenTicks.load(std::memory_order_acquire) < mThumbnailRequestTick + THUMBNAIL_SETTLE_TICKS;
-    }
+    [[nodiscard]] bool isThumbnailPending() const { return mEngine.isThumbnailPending(); }
     // Stops advancing while paused.
-    [[nodiscard]] int     recordedTicks() const { return mWrittenTicks.load(std::memory_order_acquire); }
-    [[nodiscard]] int64_t getCurrentTick() const noexcept {
-        return static_cast<int64_t>(mWrittenTicks.load(std::memory_order_acquire));
-    }
+    [[nodiscard]] int     recordedTicks() const { return mEngine.recordedTicks(); }
+    [[nodiscard]] int64_t getCurrentTick() const noexcept { return mEngine.getCurrentTick(); }
 
     void start();
     void pause();
@@ -547,9 +406,9 @@ public:
 
     // Stops but keeps the data until savePendingRecording or discardPendingRecording.
     [[nodiscard]] bool finishToPending();
-    [[nodiscard]] bool hasPendingRecording() const { return mHasPendingRecording.load(std::memory_order_acquire); }
+    [[nodiscard]] bool hasPendingRecording() const { return mEngine.hasPendingRecording(); }
     // Client thread only.
-    [[nodiscard]] std::string const& pendingRecordingName() const { return mPendingRecordingName; }
+    [[nodiscard]] std::string pendingRecordingName() const { return mEngine.pendingRecordingName(); }
     // An empty name keeps the timestamp name; false keeps the data pending.
     [[nodiscard]] bool savePendingRecording(std::string_view name);
     void               discardPendingRecording();
@@ -557,12 +416,61 @@ public:
     // Blocks until the last stopped recording has been written to its replay file.
     void waitForExport();
 
-    // Joins the worker threads before the mod unloads; the next snapshot creates them again.
-    void releaseWorkerPool();
-
     void setThumbnailCaptureProvider(visuals::ReplayThumbnailCaptureProvider* provider) {
         mThumbnailCaptureProvider.store(provider, std::memory_order_release);
     }
+
+    // ports::IRecordingBackend overrides implemented in Recorder.cpp.
+    [[nodiscard]] ports::RecordingBackendCapabilities capabilities() const noexcept override;
+    [[nodiscard]] bool                                isReplayMode() const noexcept override;
+    [[nodiscard]] bool                                isInWorld() const noexcept override;
+    [[nodiscard]] bool                                isInWorldForThumbnail() const noexcept override;
+    [[nodiscard]] std::string                         currentWorldName() const override;
+    [[nodiscard]] ports::RecordingDimensionInfo       currentDimension() const override;
+    [[nodiscard]] int64_t                             currentLocalPlayerRuntimeId() const override;
+    [[nodiscard]] ports::LivePose                     readLivePose() const override;
+    [[nodiscard]] int                                 localViewSampleRate() const noexcept override;
+    void                                              setPacketCaptureEnabled(bool enabled) override;
+    [[nodiscard]] bool                                hasThumbnailProvider() const noexcept override;
+    void                                              requestThumbnailCapture() override;
+    [[nodiscard]] bool                          saveCapturedThumbnailPng(std::filesystem::path const& outPath) override;
+    void                                        onRecordingStarted(std::filesystem::path const& stagingDir) override;
+    void                                        onRecordingStopped() override;
+    void                                        onRecordingAborted() override;
+    void                                        onRecordingFailed(std::string_view reason) override;
+    void                                        onPendingRecordingDiscarded() override;
+    [[nodiscard]] ports::RecordingPackExportJob takePackExportJob() override;
+    // Joins the worker threads before the mod unloads; the next snapshot creates them again.
+    void releaseWorkerPool() override;
+
+    // ports::IRecordingBackend overrides for Wave 2 (RecorderSnapshot.cpp).
+    void onSnapshotConfigurationPackets(std::vector<core::format::SerializedPacket> const& packets) override;
+    [[nodiscard]] ports::RecordingSnapshotStatus stepInitialSnapshot(
+        ports::RecordingSnapshotBundle& out,
+        bool                            finishNow,
+        bool                            pendingDimensionSnapshot,
+        std::string*                    error
+    ) override;
+    [[nodiscard]] bool beginRotationSnapshot(std::string* error) override;
+    [[nodiscard]] ports::RecordingSnapshotStatus
+         stepRotationSnapshot(ports::RecordingSnapshotBundle& out, bool finalPass, std::string* error) override;
+    void discardRotationSnapshot() override;
+    [[nodiscard]] bool isDimensionLoading() const override;
+
+    // ports::IRecordingBackend overrides for Wave 2 (RecorderPackets.cpp).
+    void partitionDimensionTransition(int32_t oldDimensionId, int32_t newDimensionId, bool keepOldPackets) override;
+    void commitDimensionTransition(int32_t newDimensionId) override;
+    void onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId) override;
+    void flushDeferredTerrainBeforeTick(
+        std::vector<core::format::SerializedPacket>& packets,
+        std::vector<std::string>&                    persistentChunks
+    ) override;
+    void collectPendingPacketsDelta(ports::RecordingTickDelta& out) override;
+
+    // ports::IRecordingBackend overrides for Wave 2 (RecorderLocalPlayer.cpp).
+    [[nodiscard]] ports::RecordingViewRotation readLocalViewRotation() const override;
+    void                                       collectTickStateDelta(ports::RecordingTickDelta& out) override;
+    void                                       clearTickStateCaches() override;
 
     // Every packet the client handles, around its handler.
     void recordReceivedPacket(Packet const& packet, std::string_view payload);
