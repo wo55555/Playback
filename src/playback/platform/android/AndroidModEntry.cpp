@@ -1,7 +1,6 @@
 #if defined(PLAYBACK_ANDROID_PRELOADER)
 
 #include "playback/app/PlaybackUiHost.h"
-#include "playback/audio/ExternalAudioMixer.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/configuration/Config.h"
 #include "playback/core/i18n/I18n.h"
@@ -14,6 +13,7 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorRootView.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/integration/CompatClock.h"
 #include "playback/io/ReplayLibrary.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
@@ -100,170 +100,22 @@ std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept {
     };
 }
 
-namespace {
-
-static_assert(HudElementCount == 8, "Update gHudElementsShown initializers");
-std::array<std::atomic<bool>, HudElementCount> gHudElementsShown{
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-};
-std::atomic<bool>              gHudHiddenForExport{false};
-std::atomic<bool>              gHudContextActive{false};
-std::atomic<ReplayWeatherMode> gWeatherOverride{ReplayWeatherMode::Recorded};
-
-[[nodiscard]] constexpr size_t hudElementIndex(HudElement element) noexcept { return static_cast<size_t>(element); }
-
-} // namespace
-
 void hookReplayHudVisibility(bool enable) { (void)enable; }
-
-void setHudElementShown(HudElement element, bool shown) {
-    size_t const idx = hudElementIndex(element);
-    if (idx < gHudElementsShown.size()) {
-        gHudElementsShown[idx].store(shown, std::memory_order_release);
-    }
-}
-
-bool isHudElementShown(HudElement element) {
-    size_t const idx = hudElementIndex(element);
-    if (idx < gHudElementsShown.size()) {
-        return gHudElementsShown[idx].load(std::memory_order_acquire);
-    }
-    return true;
-}
-
-void setHudHiddenForExport(bool hidden) { gHudHiddenForExport.store(hidden, std::memory_order_release); }
-
-bool isWholeHudHiddenNow() { return gHudHiddenForExport.load(std::memory_order_acquire); }
-
-bool isReplayHudContextActive() { return gHudContextActive.load(std::memory_order_acquire); }
-
-bool isHudElementHiddenNow(HudElement element) {
-    return isWholeHudHiddenNow() || (isReplayHudContextActive() && !isHudElementShown(element));
-}
-
-bool isNameTagHiddenNow(bool isPlayer) noexcept {
-    if (!gHudContextActive.load(std::memory_order_acquire)) {
-        return false;
-    }
-    auto const element = isPlayer ? HudElement::PlayerNameTags : HudElement::MobNameTags;
-    return !gHudElementsShown[hudElementIndex(element)].load(std::memory_order_acquire);
-}
 
 bool hookReplayWorldEnv(bool enable) {
     (void)enable;
     return false;
 }
 
-void setReplayWorldEnvActive(bool active) noexcept { (void)active; }
-
-void setReplayWorldTimeState(int recordedTimeTicks, bool daylightCycleRunning, float partialTick) noexcept {
-    (void)recordedTimeTicks;
-    (void)daylightCycleRunning;
-    (void)partialTick;
-}
-
-void setReplayWorldTimeOverride(std::optional<double> overrideTimeTicks) noexcept { (void)overrideTimeTicks; }
-
-void setReplayWeatherOverride(ReplayWeatherMode mode) noexcept {
-    gWeatherOverride.store(mode, std::memory_order_release);
-}
-
-ReplayWeatherMode getReplayWeatherOverride() noexcept { return gWeatherOverride.load(std::memory_order_acquire); }
-
-void setReplaySolidSky(bool enabled, uint32_t color) noexcept {
-    (void)enabled;
-    (void)color;
-}
-
-bool isReplaySolidSkyRendererSupported() noexcept { return false; }
-
-ReplaySkyStatus getReplaySkyStatus() noexcept {
-    return ReplaySkyStatus{
-        .solid  = false,
-        .color  = 0x00FF00,
-        .active = false,
-        .reason = ReplaySkyInactiveReason::Renderer,
-    };
-}
-
-ReplaySkyInactiveReason getReplaySolidSkyBlocker() noexcept { return ReplaySkyInactiveReason::Renderer; }
-
 } // namespace playback::visuals
 
 namespace playback::screen {
 
-namespace {
-
-std::atomic<configuration::RecordingIndicatorPosition> gIndicatorPos{
-    configuration::RecordingIndicatorPosition::TopRight
-};
-std::atomic<configuration::RecordingIndicatorPosition> gLastVisibleIndicatorPos{
-    configuration::RecordingIndicatorPosition::TopRight
-};
-
-} // namespace
-
 void hookRecordControls(bool enable) { (void)enable; }
-
-void setRecordingIndicatorPosition(configuration::RecordingIndicatorPosition position) {
-    gIndicatorPos.store(position, std::memory_order_release);
-    if (position != configuration::RecordingIndicatorPosition::Hidden) {
-        gLastVisibleIndicatorPos.store(position, std::memory_order_release);
-    }
-}
-
-configuration::RecordingIndicatorPosition recordingIndicatorPosition() {
-    return gIndicatorPos.load(std::memory_order_acquire);
-}
-
-void setRecordingIndicatorEnabled(bool enabled) {
-    if (enabled) {
-        gIndicatorPos.store(gLastVisibleIndicatorPos.load(std::memory_order_acquire), std::memory_order_release);
-    } else {
-        gIndicatorPos.store(configuration::RecordingIndicatorPosition::Hidden, std::memory_order_release);
-    }
-}
-
-bool isRecordingIndicatorEnabled() {
-    return recordingIndicatorPosition() != configuration::RecordingIndicatorPosition::Hidden;
-}
 
 } // namespace playback::screen
 
 namespace playback::audio::preview {
-
-namespace {
-
-std::atomic<bool>  gMuted{false};
-std::atomic<bool>  gClipMuted{false};
-std::atomic<float> gVolume{1.0f};
-std::atomic<bool>  gSilentWhilePaused{true};
-
-} // namespace
-
-void setMuted(bool muted) { gMuted.store(muted, std::memory_order_release); }
-
-bool isMuted() { return gMuted.load(std::memory_order_acquire); }
-
-void setClipMuted(bool muted) { gClipMuted.store(muted, std::memory_order_release); }
-
-void setVolume(float volume) {
-    float const clamped = std::isfinite(volume) ? std::clamp(volume, 0.0f, 1.0f) : 1.0f;
-    gVolume.store(clamped, std::memory_order_release);
-}
-
-float volume() { return gVolume.load(std::memory_order_acquire); }
-
-void setSilentWhilePaused(bool silent) { gSilentWhilePaused.store(silent, std::memory_order_release); }
-
-bool isSilentWhilePaused() { return gSilentWhilePaused.load(std::memory_order_acquire); }
 
 void update(bool replayActive, bool replayPaused, bool replaySeeking, bool exporting) {
     (void)replayActive;
@@ -272,50 +124,9 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
     (void)exporting;
 }
 
-bool shouldDropNewSounds() { return false; }
-
-void reset() {
-    gMuted.store(false, std::memory_order_release);
-    gClipMuted.store(false, std::memory_order_release);
-    gVolume.store(1.0f, std::memory_order_release);
-    gSilentWhilePaused.store(true, std::memory_order_release);
-}
+void reset() { resetState(); }
 
 } // namespace playback::audio::preview
-
-namespace playback::audio::external {
-
-double effectiveAudioClipDurationSeconds(
-    state::editing::model::AudioClip const& clip,
-    DecodedAudioAsset const*                asset
-) noexcept {
-    double const requested = std::isfinite(clip.durationSeconds) ? std::max(0.0, clip.durationSeconds) : 0.0;
-    if (!asset || asset->state != AudioLoadState::Ready) {
-        return requested;
-    }
-    double const trimStart = std::isfinite(clip.trimStartSeconds) ? std::max(0.0, clip.trimStartSeconds) : 0.0;
-    double const remaining = std::max(0.0, asset->durationSeconds - trimStart);
-    if (requested > 0.0) {
-        return std::min(requested, remaining);
-    }
-    return remaining;
-}
-
-bool hasPlayableExternalAudio(std::vector<state::editing::model::AudioTrack> const& tracks) noexcept {
-    for (auto const& track : tracks) {
-        if (!track.enabled || track.muted || !std::isfinite(track.volume) || track.volume <= 0.0f) {
-            continue;
-        }
-        for (auto const& clip : track.clips) {
-            if (!clip.muted && std::isfinite(clip.volume) && clip.volume > 0.0f && !clip.filePath.empty()) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-} // namespace playback::audio::external
 
 namespace playback::platform::android {
 
@@ -323,7 +134,7 @@ namespace {
 
 void setHudContextActiveFromState(state::EditorState const& state) noexcept {
     bool const active = state.editorVisible || exporting::isExportActive(state.exportStatus.state);
-    visuals::gHudContextActive.store(active, std::memory_order_release);
+    visuals::setReplayHudContextActive(active);
 }
 
 [[nodiscard]] std::string localizedHudLabel(char const* key, char const* fallback) {
@@ -667,6 +478,30 @@ private:
     core::replay::ReplayEngine*        mReplaySession{nullptr};
 };
 
+class AndroidCompatRecorderSource final : public integration::ICompatRecorderSource {
+public:
+    explicit AndroidCompatRecorderSource(core::recording::RecordingEngine& engine) noexcept : mEngine(engine) {}
+
+    [[nodiscard]] bool isRecordingActive() const noexcept override { return mEngine.isActive(); }
+
+    [[nodiscard]] bool isRecordingPaused() const noexcept override { return mEngine.isPaused(); }
+
+    [[nodiscard]] int64_t recordingCurrentTick() const noexcept override { return mEngine.getCurrentTick(); }
+
+    bool recordModData(
+        std::string_view         name,
+        uint32_t                 kind,
+        uint32_t                 version,
+        int64_t                  actorRuntimeId,
+        std::span<uint8_t const> payload
+    ) override {
+        return mEngine.recordModData(name, kind, version, actorRuntimeId, payload);
+    }
+
+private:
+    core::recording::RecordingEngine& mEngine;
+};
+
 } // namespace
 
 class PlaybackAndroidMod {
@@ -769,6 +604,8 @@ public:
             return png;
         });
         mRecordingEngine->attachPacketObserver();
+        mCompatRecorderSource = std::make_unique<AndroidCompatRecorderSource>(*mRecordingEngine);
+        integration::setCompatRecorderSource(mCompatRecorderSource.get());
 
         mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mRuntimePort);
         mReplaySession->setWorldPlatformId(2);
@@ -962,6 +799,8 @@ public:
         mUiHost.bind({});
         mUiHost.reset();
         mRecordingSession.reset();
+        integration::setCompatRecorderSource(nullptr);
+        mCompatRecorderSource.reset();
         if (mReplaySession) {
             mReplaySession->requestStop();
         }
@@ -1146,6 +985,7 @@ private:
     std::unique_ptr<state::EditorContext>              mEditorContext;
     std::unique_ptr<AndroidGameRuntimePort>            mRuntimePort;
     std::unique_ptr<core::recording::RecordingEngine>  mRecordingEngine;
+    std::unique_ptr<AndroidCompatRecorderSource>       mCompatRecorderSource;
     std::shared_ptr<core::replay::ReplayEngine>        mReplaySession;
     std::unique_ptr<state::EditorController>           mEditorController;
     std::unique_ptr<AndroidRecordingSessionAdapter>    mRecordingSession;

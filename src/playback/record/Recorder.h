@@ -7,6 +7,7 @@
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/RecordingEngine.h"
+#include "playback/integration/CompatClock.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/packet/PlaybackSetEquipmentPacket.h"
 #include "playback/ports/IRecordingBackend.h"
@@ -101,7 +102,7 @@ using core::format::PlaybackMeta;
 // packet fields referencing the real local player's ActorUniqueID can be remapped consistently.
 inline constexpr ActorUniqueID RecordedPlayerUniqueId{core::protocol::kRecordedPlayerUniqueId};
 
-class Recorder final : public ports::IRecordingBackend {
+class Recorder final : public ports::IRecordingBackend, public integration::ICompatRecorderSource {
 private:
     struct HudItemCache;
     enum class SnapshotCaptureResult { Success, NotReady, Failed };
@@ -394,6 +395,11 @@ public:
 
     [[nodiscard]] bool isPaused() const { return mEngine.isPaused(); }
 
+    // integration::ICompatRecorderSource overrides.
+    [[nodiscard]] bool    isRecordingActive() const noexcept override { return isActive(); }
+    [[nodiscard]] bool    isRecordingPaused() const noexcept override { return isPaused(); }
+    [[nodiscard]] int64_t recordingCurrentTick() const noexcept override { return getCurrentTick(); }
+
     // Client thread only; true until the recording thumbnail frame has been taken, so overlays can stay out of it.
     [[nodiscard]] bool isThumbnailPending() const { return mEngine.isThumbnailPending(); }
     // Stops advancing while paused.
@@ -502,7 +508,7 @@ public:
         uint32_t                 version,
         int64_t                  actorRuntimeId,
         std::span<uint8_t const> payload
-    );
+    ) override;
 
     void recordCompletedChunk(ChunkPos const& pos, Dimension const& dimension);
 

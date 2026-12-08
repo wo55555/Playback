@@ -298,6 +298,10 @@ local function apply_matrix_defines(target, active_target)
 end
 
 local playback_core_files = {
+    "src/playback/audio/AudioWaveform.cpp",
+    "src/playback/audio/ExportAudioWav.cpp",
+    "src/playback/audio/ExternalAudioMixer.cpp",
+    "src/playback/audio/PreviewAudioState.cpp",
     "src/playback/core/action/ActionRegistry.cpp",
     "src/playback/core/format/AsyncArchiveWriter.cpp",
     "src/playback/core/format/ChunkCacheCodec.cpp",
@@ -339,6 +343,7 @@ local playback_core_files = {
     "src/playback/core/ui/RecordingHudModel.cpp",
     "src/playback/core/ui/SettingsSchema.cpp",
     "src/playback/core/ui/TouchDisambiguator.cpp",
+    "src/playback/integration/CompatApi.cpp",
     "src/playback/integration/ModDataRegistry.cpp",
     "src/playback/io/ReplayLibrary.cpp",
     "src/playback/packet/PacketLifecycle.cpp",
@@ -385,8 +390,14 @@ local playback_core_files = {
     "src/playback/exporting/ExportPageModel.cpp",
     "src/playback/exporting/ExportPresets.cpp",
     "src/playback/exporting/ExportSummary.cpp",
+    "src/playback/exporting/FrameWorkerPool.cpp",
     "src/playback/exporting/UserExportPresets.cpp",
     "src/playback/editor/ui/panels/StatusBarText.cpp",
+    "src/playback/screen/RecordIndicatorState.cpp",
+    "src/playback/visuals/FramePixelBufferPool.cpp",
+    "src/playback/visuals/FrameTap.cpp",
+    "src/playback/visuals/ReplayHudVisibilityState.cpp",
+    "src/playback/visuals/ReplayWorldEnvCore.cpp",
 }
 
 local function add_core_header_deps(target, project)

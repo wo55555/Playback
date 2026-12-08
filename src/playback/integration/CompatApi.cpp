@@ -4,7 +4,6 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
-#include "playback/record/Recorder.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include <algorithm>
@@ -18,6 +17,8 @@
 namespace playback::integration {
 
 namespace {
+
+std::atomic<ICompatRecorderSource*> gRecorderSource{nullptr};
 
 std::mutex            gClockWriteMutex;
 std::atomic<uint64_t> gClockSeq{0};
@@ -92,7 +93,7 @@ bool getStateImpl(PlaybackState* outState) {
     if (callerSize < minSize) return false;
     size_t const copySize = std::min(sizeof(PlaybackState), static_cast<size_t>(callerSize));
 
-    auto const& recorder = playback::record::Recorder::getInstance();
+    auto* recorder = compatRecorderSource();
 
     uint64_t seekGen       = 0;
     int64_t  clockTick     = 0;
@@ -123,8 +124,8 @@ bool getStateImpl(PlaybackState* outState) {
         snapshot.followedActorRuntimeId   = gSessionFollowedActorRuntimeId.load(std::memory_order_relaxed);
     });
 
-    bool const isRecording       = recorder.isActive();
-    bool const isRecordingPaused = recorder.isPaused();
+    bool const isRecording       = recorder != nullptr && recorder->isRecordingActive();
+    bool const isRecordingPaused = recorder != nullptr && recorder->isRecordingPaused();
     bool const replayActive      = snapshot.replayActive;
     bool const firstPersonFollow = replayActive && snapshot.firstPersonFollow;
     bool const thirdPersonFollow = replayActive && snapshot.thirdPersonFollow;
@@ -176,7 +177,7 @@ bool getStateImpl(PlaybackState* outState) {
             }
         }
     } else if (isRecording) {
-        state.currentTick = recorder.getCurrentTick();
+        state.currentTick = recorder->recordingCurrentTick();
     }
     state.flags                   = flags;
     state.followedActorRuntimeId  = replayActive ? static_cast<int64_t>(snapshot.followedActorRuntimeId) : 0;
@@ -202,15 +203,11 @@ bool writeRecordImpl(uint32_t channelHandle, int64_t actorRuntimeId, void const*
     }
     auto const info = ModDataRegistry::instance().lookupChannel(channelHandle);
     if (!info) return false;
+    auto* recorder = compatRecorderSource();
+    if (!recorder) return false;
     std::span<uint8_t const> const bytes =
         size > 0 ? std::span<uint8_t const>(static_cast<uint8_t const*>(data), size) : std::span<uint8_t const>{};
-    return playback::record::Recorder::getInstance().recordModData(
-        info->name,
-        info->kind,
-        info->version,
-        actorRuntimeId,
-        bytes
-    );
+    return recorder->recordModData(info->name, info->kind, info->version, actorRuntimeId, bytes);
 }
 
 PlaybackApiV1 const gApiV1{
@@ -223,6 +220,12 @@ PlaybackApiV1 const gApiV1{
 };
 
 } // namespace
+
+void setCompatRecorderSource(ICompatRecorderSource* source) noexcept {
+    gRecorderSource.store(source, std::memory_order_release);
+}
+
+ICompatRecorderSource* compatRecorderSource() noexcept { return gRecorderSource.load(std::memory_order_acquire); }
 
 void setCompatReplayClock(int64_t tick, bool jumped) noexcept {
     writeSeqlockTuple(gClockWriteMutex, gClockSeq, [&] {

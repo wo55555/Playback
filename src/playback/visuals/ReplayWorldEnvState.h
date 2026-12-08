@@ -17,6 +17,9 @@ void                            pinWeatherLevels(Weather& weather, ReplayWeather
 [[nodiscard]] bool         isInTickRain() noexcept;
 [[nodiscard]] Biome const* rainFallbackBiome() noexcept;
 
+using SolidSkySupportProbe = bool (*)() noexcept;
+void setReplaySolidSkySupportProbe(SolidSkySupportProbe probe) noexcept;
+
 void                   setReplaySolidSkyHooksReady(bool ready) noexcept;
 [[nodiscard]] bool     areReplaySolidSkyHooksReady() noexcept;
 [[nodiscard]] bool     isReplaySolidSkyEnabled() noexcept;

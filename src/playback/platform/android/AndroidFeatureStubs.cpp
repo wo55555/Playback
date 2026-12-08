@@ -275,12 +275,6 @@ namespace playback::audio::external {
 
 // --- ExternalAudioCache.h ---
 
-uint8_t DecodedAudioAsset::samplePeakRange(double startSec, double endSec) const noexcept {
-    (void)startSec;
-    (void)endSec;
-    return 0;
-}
-
 void setFfmpegSearchDirectory(std::filesystem::path directory) { (void)directory; }
 
 std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& utf8Path) {

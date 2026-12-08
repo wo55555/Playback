@@ -283,6 +283,10 @@ target_compile_options(imgui PRIVATE
 
 # Core domain static library (matches xmake.lua playback_core_files)
 set(PLAYBACK_CORE_SOURCES
+    "${PLAYBACK_ROOT}/src/playback/audio/AudioWaveform.cpp"
+    "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioWav.cpp"
+    "${PLAYBACK_ROOT}/src/playback/audio/ExternalAudioMixer.cpp"
+    "${PLAYBACK_ROOT}/src/playback/audio/PreviewAudioState.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/action/ActionRegistry.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/AsyncArchiveWriter.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/ChunkCacheCodec.cpp"
@@ -324,6 +328,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/ui/RecordingHudModel.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/SettingsSchema.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/TouchDisambiguator.cpp"
+    "${PLAYBACK_ROOT}/src/playback/integration/CompatApi.cpp"
     "${PLAYBACK_ROOT}/src/playback/integration/ModDataRegistry.cpp"
     "${PLAYBACK_ROOT}/src/playback/io/ReplayLibrary.cpp"
     "${PLAYBACK_ROOT}/src/playback/packet/PacketLifecycle.cpp"
@@ -370,8 +375,14 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportPageModel.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportPresets.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportSummary.cpp"
+    "${PLAYBACK_ROOT}/src/playback/exporting/FrameWorkerPool.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/UserExportPresets.cpp"
     "${PLAYBACK_ROOT}/src/playback/editor/ui/panels/StatusBarText.cpp"
+    "${PLAYBACK_ROOT}/src/playback/screen/RecordIndicatorState.cpp"
+    "${PLAYBACK_ROOT}/src/playback/visuals/FramePixelBufferPool.cpp"
+    "${PLAYBACK_ROOT}/src/playback/visuals/FrameTap.cpp"
+    "${PLAYBACK_ROOT}/src/playback/visuals/ReplayHudVisibilityState.cpp"
+    "${PLAYBACK_ROOT}/src/playback/visuals/ReplayWorldEnvCore.cpp"
 )
 
 add_library(playback_core STATIC ${PLAYBACK_CORE_SOURCES})

@@ -3,10 +3,8 @@
 #include "AudioHooks.h"
 #include "FmodMinimal.h"
 
-#include "playback/exporting/ExportActivity.h"
 #include "playback/ports/PlatformHost.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
@@ -18,14 +16,8 @@ namespace {
 
 using namespace playback::audio::fmod;
 
-std::atomic_bool   gMuted{false};
-std::atomic_bool   gClipMuted{false};
-std::atomic<float> gVolume{1.0f};
-std::atomic_bool   gSilentWhilePaused{true};
-
 // Read by the mixer thread.
 std::atomic<float> gGain{1.0f};
-std::atomic_bool   gDropNewSounds{false};
 
 // Main thread only.
 void* gDspSystem = nullptr;
@@ -92,26 +84,11 @@ void detach(CApi const& api) {
 
 } // namespace
 
-void setMuted(bool muted) { gMuted.store(muted, std::memory_order_relaxed); }
-
-bool isMuted() { return gMuted.load(std::memory_order_relaxed); }
-
-void setClipMuted(bool muted) { gClipMuted.store(muted, std::memory_order_relaxed); }
-
-void setVolume(float volume) { gVolume.store(std::clamp(volume, 0.0f, 1.0f), std::memory_order_relaxed); }
-
-float volume() { return gVolume.load(std::memory_order_relaxed); }
-
-void setSilentWhilePaused(bool silent) { gSilentWhilePaused.store(silent, std::memory_order_relaxed); }
-
-bool isSilentWhilePaused() { return gSilentWhilePaused.load(std::memory_order_relaxed); }
-
 void update(bool replayActive, bool replayPaused, bool replaySeeking, bool exporting) {
     bool const previewing = replayActive && !exporting;
-    bool const dropping =
-        previewing && (replayPaused || replaySeeking) && gSilentWhilePaused.load(std::memory_order_relaxed);
-    gDropNewSounds.store(dropping, std::memory_order_relaxed);
-    bool const  muted = gMuted.load(std::memory_order_relaxed) || gClipMuted.load(std::memory_order_relaxed);
+    bool const dropping   = previewing && (replayPaused || replaySeeking) && isSilentWhilePaused();
+    setShouldDropNewSounds(dropping);
+    bool const  muted = isMuted() || isClipMuted();
     float const gain  = !previewing ? 1.0f : muted ? 0.0f : volume();
     gGain.store(gain, std::memory_order_relaxed);
 
@@ -137,13 +114,8 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
     }
 }
 
-bool shouldDropNewSounds() {
-    return gDropNewSounds.load(std::memory_order_relaxed) && !exporting::isExportActivityActive();
-}
-
 void reset() {
-    gClipMuted.store(false, std::memory_order_relaxed);
-    gDropNewSounds.store(false, std::memory_order_relaxed);
+    resetState();
     gGain.store(1.0f, std::memory_order_relaxed);
     detach(hooks::fmodApi());
     gAttachFailed = false;

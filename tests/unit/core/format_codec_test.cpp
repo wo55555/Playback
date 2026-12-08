@@ -21,12 +21,12 @@
 #include <vector>
 
 #include "playback/CompatApi.h"
-#include "playback/audio/MemorySoundAttenuation.h"
 #include "playback/core/action/ActionRegistry.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/packet/CustomPacketFilter.h"
@@ -39,7 +39,7 @@
 namespace playback::core::format {
 namespace {
 
-using playback::audio::computeMemorySoundVolume;
+using playback::core::replay::computeMemorySoundVolume;
 namespace ActionNames = playback::core::action::ActionNames;
 using playback::core::protocol::MinimalAddPlayerSpec;
 namespace PacketIds = playback::core::protocol::PacketIds;

@@ -29,6 +29,9 @@ void setHudHiddenForExport(bool hidden);
 [[nodiscard]] bool isNameTagHiddenNow(bool isPlayer) noexcept;
 
 // True while replay mode, an active replay session, or export is running.
+using ReplayHudContextProbe = bool (*)() noexcept;
+void               setReplayHudContextProbe(ReplayHudContextProbe probe) noexcept;
+void               setReplayHudContextActive(bool active) noexcept;
 [[nodiscard]] bool isReplayHudContextActive();
 
 // True while export hides the entire HUD.

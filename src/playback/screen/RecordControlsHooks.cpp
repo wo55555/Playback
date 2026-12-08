@@ -40,10 +40,6 @@ constexpr std::string_view kButtonToggle = "button.playback_record_toggle";
 constexpr std::string_view kButtonFinish = "button.playback_record_finish";
 constexpr std::string_view kButtonCancel = "button.playback_record_cancel";
 
-std::atomic<uint8_t> gIndicatorPosition{static_cast<uint8_t>(configuration::RecordingIndicatorPosition::TopRight)};
-std::atomic<uint8_t> gLastVisibleIndicatorPosition{
-    static_cast<uint8_t>(configuration::RecordingIndicatorPosition::TopRight)
-};
 int64_t gLastHudSignature = -1;
 
 using core::ui::RecordUiState;
@@ -391,42 +387,6 @@ void hookRecordControls(bool enable) {
     if (hudHooked) hudHooked = !uninstallHudRegisterEventsHook();
     if (pauseHooked) pauseHooked = !uninstallPauseRegisterEventsHook();
     gLastHudSignature = -1;
-}
-
-void setRecordingIndicatorPosition(configuration::RecordingIndicatorPosition position) {
-    auto const raw = static_cast<uint8_t>(position);
-    gIndicatorPosition.store(raw, std::memory_order_relaxed);
-    if (position != configuration::RecordingIndicatorPosition::Hidden) {
-        gLastVisibleIndicatorPosition.store(raw, std::memory_order_relaxed);
-    }
-    if (auto* host = ports::tryPlatformHost()) {
-        host->config().record.indicatorPosition = position;
-    } else {
-        Playback::getInstance().getConfig().record.indicatorPosition = position;
-    }
-}
-
-configuration::RecordingIndicatorPosition recordingIndicatorPosition() {
-    return static_cast<configuration::RecordingIndicatorPosition>(gIndicatorPosition.load(std::memory_order_relaxed));
-}
-
-void setRecordingIndicatorEnabled(bool enabled) {
-    if (enabled) {
-        auto const fallback = static_cast<configuration::RecordingIndicatorPosition>(
-            gLastVisibleIndicatorPosition.load(std::memory_order_relaxed)
-        );
-        setRecordingIndicatorPosition(
-            fallback == configuration::RecordingIndicatorPosition::Hidden
-                ? configuration::RecordingIndicatorPosition::TopRight
-                : fallback
-        );
-        return;
-    }
-    setRecordingIndicatorPosition(configuration::RecordingIndicatorPosition::Hidden);
-}
-
-bool isRecordingIndicatorEnabled() {
-    return recordingIndicatorPosition() != configuration::RecordingIndicatorPosition::Hidden;
 }
 
 } // namespace playback::screen

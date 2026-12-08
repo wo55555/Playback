@@ -29,30 +29,40 @@ namespace playback::visuals {
 
 namespace {
 
-constexpr uint32_t bit(HudElement element) { return 1u << static_cast<uint32_t>(element); }
+constexpr uint32_t WholeHudBit = 1u << HudElementCount;
+constexpr uint32_t UnknownMask = ~0u;
 
-// A replay starts with the followed player's hotbar and entity name tags shown.
-constexpr uint32_t DefaultShownMask =
-    bit(HudElement::Hotbar) | bit(HudElement::PlayerNameTags) | bit(HudElement::MobNameTags);
-constexpr uint32_t HudScreenElementsMask = bit(HudElement::Chat) | bit(HudElement::BossBar) | bit(HudElement::Title)
-                                         | bit(HudElement::Scoreboard) | bit(HudElement::ActionBar)
-                                         | bit(HudElement::Hotbar);
-constexpr uint32_t AllElementsMask = (1u << HudElementCount) - 1;
-constexpr uint32_t WholeHudBit     = 1u << HudElementCount;
-constexpr uint32_t UnknownMask     = ~0u;
+constexpr HudElement kHudScreenElements[] = {
+    HudElement::Chat,
+    HudElement::BossBar,
+    HudElement::Title,
+    HudElement::Scoreboard,
+    HudElement::ActionBar,
+    HudElement::Hotbar,
+};
 
-std::atomic<uint32_t> gShownMask{DefaultShownMask};
-std::atomic_bool      gHiddenForExport{false};
 std::atomic<uint32_t> gLastHiddenMask{UnknownMask};
 
-[[nodiscard]] uint32_t hiddenMaskNow() {
+[[nodiscard]] uint32_t hudScreenHiddenMaskNow() {
     uint32_t mask = 0;
-    if (isReplayHudContextActive()) mask = ~gShownMask.load(std::memory_order_relaxed) & AllElementsMask;
+    for (auto elem : kHudScreenElements) {
+        if (isHudElementHiddenNow(elem)) mask |= 1u << static_cast<uint32_t>(elem);
+    }
     if (isWholeHudHiddenNow()) mask |= WholeHudBit;
     return mask;
 }
 
-[[nodiscard]] uint32_t hudScreenHiddenMaskNow() { return hiddenMaskNow() & (HudScreenElementsMask | WholeHudBit); }
+// The editor, its preview and the export all run inside the replay session.
+bool pcReplayHudContextActive() noexcept {
+    return Playback::getInstance().isReplayMode() || replay::ReplaySession::getInstance().isActive()
+        || exporting::isExportActivityActive();
+}
+
+struct ReplayHudContextProbeRegistrar {
+    ReplayHudContextProbeRegistrar() noexcept { setReplayHudContextProbe(&pcReplayHudContextActive); }
+};
+
+ReplayHudContextProbeRegistrar const gReplayHudContextProbeRegistrar{};
 
 // The pack negates these, so a binding that never got registered leaves the vanilla HUD untouched.
 void registerBindings(HudScreenController& ctrl) {
@@ -157,34 +167,8 @@ void hookReplayHudVisibility(bool enable) {
     if (nameTagHooked) nameTagHooked = !NameTagVisibilityHook::unhook();
     if (tickHooked) tickHooked = !HudVisibilityTickHook::unhook();
     if (bindHooked) bindHooked = !HudVisibilityBindHook::unhook();
-    gHiddenForExport.store(false, std::memory_order_relaxed);
+    setHudHiddenForExport(false);
     gLastHiddenMask.store(UnknownMask, std::memory_order_relaxed);
-}
-
-void setHudElementShown(HudElement element, bool shown) {
-    if (shown) gShownMask.fetch_or(bit(element), std::memory_order_relaxed);
-    else gShownMask.fetch_and(~bit(element), std::memory_order_relaxed);
-}
-
-bool isHudElementShown(HudElement element) { return (gShownMask.load(std::memory_order_relaxed) & bit(element)) != 0; }
-
-void setHudHiddenForExport(bool hidden) { gHiddenForExport.store(hidden, std::memory_order_relaxed); }
-
-bool isHudElementHiddenNow(HudElement element) { return (hiddenMaskNow() & bit(element)) != 0; }
-
-bool isNameTagHiddenNow(bool isPlayer) noexcept {
-    if (!isReplayHudContextActive()) return false;
-    return !isHudElementShown(isPlayer ? HudElement::PlayerNameTags : HudElement::MobNameTags);
-}
-
-// The editor, its preview and the export all run inside the replay session.
-bool isReplayHudContextActive() {
-    return Playback::getInstance().isReplayMode() || replay::ReplaySession::getInstance().isActive()
-        || exporting::isExportActivityActive();
-}
-
-bool isWholeHudHiddenNow() {
-    return gHiddenForExport.load(std::memory_order_relaxed) && exporting::isExportActivityActive();
 }
 
 } // namespace playback::visuals

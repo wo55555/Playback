@@ -6,6 +6,7 @@ namespace playback::audio::preview {
 void                setMuted(bool muted);
 [[nodiscard]] bool  isMuted();
 void                setClipMuted(bool muted);
+[[nodiscard]] bool  isClipMuted();
 void                setVolume(float volume);
 [[nodiscard]] float volume();
 void                setSilentWhilePaused(bool silent);
@@ -16,8 +17,10 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
 
 // Any thread: a world sound the game starts right now should be stopped at once.
 [[nodiscard]] bool shouldDropNewSounds();
+void               setShouldDropNewSounds(bool drop);
 
 // Takes the gain off the mixer again and returns to the pass-through state.
 void reset();
+void resetState();
 
 } // namespace playback::audio::preview

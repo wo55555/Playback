@@ -38,9 +38,15 @@ size_t workerPoolThreads() { return std::max(1u, std::thread::hardware_concurren
 
 } // namespace
 
-Recorder::Recorder() : mLastLocalHudItems(std::make_unique<HudItemCache>()), mEngine(*this) {}
+Recorder::Recorder() : mLastLocalHudItems(std::make_unique<HudItemCache>()), mEngine(*this) {
+    integration::setCompatRecorderSource(this);
+}
 
-Recorder::~Recorder() = default;
+Recorder::~Recorder() {
+    if (integration::compatRecorderSource() == this) {
+        integration::setCompatRecorderSource(nullptr);
+    }
+}
 
 void Recorder::start() {
     if (!isInWorld()) {
