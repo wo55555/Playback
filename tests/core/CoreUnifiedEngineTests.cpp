@@ -1,7 +1,10 @@
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/recording/RecordingEngine.h"
+#include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/PacketReplaySession.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
@@ -16,10 +19,13 @@
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
+#include <glm/vec4.hpp>
+
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -661,6 +667,126 @@ void testReplayWorldLifecycleAndPacketSession() {
     std::filesystem::remove_all(tempRoot, ec);
 }
 
+void testCameraBasisMath() {
+    using namespace playback::core::camera;
+
+    auto const approx = [](float a, float b, float eps = 1.0e-4f) { return std::fabs(a - b) <= eps; };
+    auto const dot    = [](glm::vec3 const& a, glm::vec3 const& b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+
+    playback::keyframe::CameraRenderState state{};
+    state.x   = 10.0f;
+    state.y   = 70.0f;
+    state.z   = -20.0f;
+    state.fov = 70.0f;
+    UNIFIED_CHECK(isFiniteCameraState(state));
+
+    // Yaw = 0 -> forward +Z, right -X, up +Y
+    auto const b0 = basisFromState(state);
+    UNIFIED_CHECK(approx(b0.forward.x, 0.0f) && approx(b0.forward.y, 0.0f) && approx(b0.forward.z, 1.0f));
+    UNIFIED_CHECK(approx(b0.right.x, -1.0f) && approx(b0.right.y, 0.0f) && approx(b0.right.z, 0.0f));
+    UNIFIED_CHECK(approx(b0.up.x, 0.0f) && approx(b0.up.y, 1.0f) && approx(b0.up.z, 0.0f));
+    UNIFIED_CHECK(approx(dot(b0.right, b0.up), 0.0f));
+    UNIFIED_CHECK(approx(dot(b0.right, b0.forward), 0.0f));
+    UNIFIED_CHECK(approx(dot(b0.up, b0.forward), 0.0f));
+
+    // Yaw = 90 -> forward -X; Yaw = -90 -> forward +X
+    state.yaw      = 90.0f;
+    auto const b90 = basisFromState(state);
+    UNIFIED_CHECK(approx(b90.forward.x, -1.0f) && approx(b90.forward.y, 0.0f) && approx(b90.forward.z, 0.0f));
+
+    state.yaw       = -90.0f;
+    auto const bm90 = basisFromState(state);
+    UNIFIED_CHECK(approx(bm90.forward.x, 1.0f) && approx(bm90.forward.y, 0.0f) && approx(bm90.forward.z, 0.0f));
+
+    // Pitch +45 and Roll +30 maintain orthonormality
+    state.yaw         = 35.0f;
+    state.pitch       = 45.0f;
+    state.roll        = 30.0f;
+    auto const bCombo = basisFromState(state);
+    UNIFIED_CHECK(approx(dot(bCombo.right, bCombo.right), 1.0f));
+    UNIFIED_CHECK(approx(dot(bCombo.up, bCombo.up), 1.0f));
+    UNIFIED_CHECK(approx(dot(bCombo.forward, bCombo.forward), 1.0f));
+    UNIFIED_CHECK(approx(dot(bCombo.right, bCombo.up), 0.0f));
+    UNIFIED_CHECK(approx(dot(bCombo.right, bCombo.forward), 0.0f));
+    UNIFIED_CHECK(approx(dot(bCombo.up, bCombo.forward), 0.0f));
+
+    // viewMatrix transforms camera world position to origin (0, 0, 0, 1)
+    glm::vec3 const pos{state.x, state.y, state.z};
+    auto const      vm   = viewMatrix(pos, bCombo);
+    glm::vec4 const eyeV = vm * glm::vec4{pos.x, pos.y, pos.z, 1.0f};
+    UNIFIED_CHECK(approx(eyeV.x, 0.0f) && approx(eyeV.y, 0.0f) && approx(eyeV.z, 0.0f) && approx(eyeV.w, 1.0f));
+
+    // Invalid FOV or NaN fails isFiniteCameraState
+    auto badFov = state;
+    badFov.fov  = 180.0f;
+    UNIFIED_CHECK(!isFiniteCameraState(badFov));
+    auto nanState = state;
+    nanState.x    = std::numeric_limits<float>::quiet_NaN();
+    UNIFIED_CHECK(!isFiniteCameraState(nanState));
+    UNIFIED_CHECK(!isFiniteVec3(glm::vec3{0.0f, std::numeric_limits<float>::infinity(), 0.0f}));
+    auto const zeroNorm = normalizeVec3(glm::vec3{0.0f, 0.0f, 0.0f});
+    UNIFIED_CHECK(zeroNorm.x == 0.0f && zeroNorm.y == 0.0f && zeroNorm.z == 0.0f);
+}
+
+void testReplayIdentityConstants() {
+    using namespace playback::core::protocol;
+
+    UNIFIED_CHECK(kRecordedPlayerRuntimeId == (uint64_t{1} << 62));
+    UNIFIED_CHECK(kRecordedPlayerUniqueId == std::numeric_limits<int64_t>::max() - 1024);
+    auto const uuidStr = formatUuidString(kSyntheticRecordedPlayerUuid);
+    UNIFIED_CHECK(uuidStr.size() == 36);
+    UNIFIED_CHECK(uuidStr == "50425245-4350-4c59-9245-5245434f5244");
+}
+
+void testEntityVisibilityDiff() {
+    using namespace playback::core::replay;
+    using playback::state::editing::model::SceneVisibility;
+
+    EntityVisibilityDiff diff;
+    SceneVisibility      vis;
+    vis.hidePlayers    = true;
+    vis.hiddenEntities = {"12345", "-42", "player-uuid-1"};
+
+    auto resolver = [](std::string_view key) -> std::optional<int64_t> {
+        if (key == "player-uuid-1") return int64_t{999};
+        return std::nullopt;
+    };
+
+    auto u1 = diff.computeUpdate(vis, 1, resolver);
+    UNIFIED_CHECK(u1.has_value());
+    UNIFIED_CHECK(u1->hidePlayers);
+    UNIFIED_CHECK(u1->hiddenUniqueIds.contains(12345));
+    UNIFIED_CHECK(u1->hiddenUniqueIds.contains(-42));
+    UNIFIED_CHECK(u1->hiddenUniqueIds.contains(999));
+
+    // Unchanged visibility + same generation deduplicates
+    auto u2 = diff.computeUpdate(vis, 1, resolver);
+    UNIFIED_CHECK(!u2.has_value());
+
+    // Generation bump with same resolved snapshot still deduplicates
+    auto u3 = diff.computeUpdate(vis, 2, resolver);
+    UNIFIED_CHECK(!u3.has_value());
+
+    // Generation bump when a previously unresolved key now resolves triggers update
+    vis.hiddenEntities.push_back("late-uuid");
+    auto u4 = diff.computeUpdate(vis, 2, resolver);
+    UNIFIED_CHECK(!u4.has_value()); // late-uuid unresolved, resolved set unchanged
+
+    auto lateResolver = [](std::string_view key) -> std::optional<int64_t> {
+        if (key == "player-uuid-1") return int64_t{999};
+        if (key == "late-uuid") return int64_t{777};
+        return std::nullopt;
+    };
+    auto u5 = diff.computeUpdate(vis, 3, lateResolver);
+    UNIFIED_CHECK(u5.has_value());
+    UNIFIED_CHECK(u5->hiddenUniqueIds.contains(777));
+
+    // Invalidate forces recomputation even with identical inputs
+    diff.invalidate();
+    auto u6 = diff.computeUpdate(vis, 3, lateResolver);
+    UNIFIED_CHECK(u6.has_value());
+}
+
 } // namespace
 
 void runCoreUnifiedEngineTests() {
@@ -670,6 +796,9 @@ void runCoreUnifiedEngineTests() {
     testRecordingPendingAndWorldExit();
     testReplayClockAndCamera();
     testReplayWorldLifecycleAndPacketSession();
+    testCameraBasisMath();
+    testReplayIdentityConstants();
+    testEntityVisibilityDiff();
     if (gUnifiedFailureCount != 0) {
         std::cerr << gUnifiedFailureCount << " CoreUnifiedEngineTests failure(s)\n";
         std::exit(1);

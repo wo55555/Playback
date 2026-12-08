@@ -1,9 +1,10 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/packet/PlaybackSetEquipmentPacket.h"
@@ -57,8 +58,8 @@ struct PacketLifecycleSemantics;
 namespace playback::record {
 
 // IDs every recording stores the local player under.
-inline constexpr uint64_t RecordedPlayerRuntimeIdValue = uint64_t{1} << 62;
-inline constexpr int64_t  RecordedPlayerUniqueIdValue  = std::numeric_limits<int64_t>::max() - 1024;
+inline constexpr uint64_t RecordedPlayerRuntimeIdValue = core::protocol::kRecordedPlayerRuntimeId;
+inline constexpr int64_t  RecordedPlayerUniqueIdValue  = core::protocol::kRecordedPlayerUniqueId;
 
 using playback::io::AsyncReplaySaver;
 using playback::io::PlaybackBuffer;
@@ -95,7 +96,7 @@ using core::format::PlaybackMeta;
 
 // Identity assigned to the synthetic recorded-local-player entity, shared with ReplaySession so
 // packet fields referencing the real local player's ActorUniqueID can be remapped consistently.
-inline constexpr ActorUniqueID RecordedPlayerUniqueId{std::numeric_limits<int64_t>::max() - 1024};
+inline constexpr ActorUniqueID RecordedPlayerUniqueId{core::protocol::kRecordedPlayerUniqueId};
 
 class Recorder {
 private:
@@ -255,11 +256,11 @@ private:
     std::array<std::optional<std::string>, 48> mLastLocalHudPackets;
     // Last item written for inventory slots 0-35, armor and the offhand. Unchanged slots skip serialization.
     std::unique_ptr<HudItemCache> mLastLocalHudItems;
-    int                        mLastLocalSelectedSlot{-1};
-    std::array<float, 18>      mLastLocalAttributeValues{};
-    bool                       mLastLocalAttributeValuesValid{};
-    int                        mLastLocalGameTypeValue{-1};
-    std::optional<std::string> mLastLocalGameTypePacket;
+    int                           mLastLocalSelectedSlot{-1};
+    std::array<float, 18>         mLastLocalAttributeValues{};
+    bool                          mLastLocalAttributeValuesValid{};
+    int                           mLastLocalGameTypeValue{-1};
+    std::optional<std::string>    mLastLocalGameTypePacket;
     // Map id whose full data was last written for the main hand and the offhand.
     std::array<std::optional<int64_t>, 2> mLastLocalHeldMapIds;
     std::optional<PlaybackView>           mSnapshotView;
@@ -287,8 +288,8 @@ private:
     std::atomic_bool                                      mDimensionTransitionPending = false;
     std::atomic<int>                                      mDimensionTransitionTargetId{0};
 
-    int              mChunkIndex           = 0;
-    int              mTicksInCurrentChunk  = 0;
+    int              mChunkIndex          = 0;
+    int              mTicksInCurrentChunk = 0;
     std::atomic<int> mWrittenTicks{0};
     int              mThumbnailRequestTick = 0;
 
@@ -320,9 +321,9 @@ private:
     };
     struct ModChannelKeyHash {
         [[nodiscard]] size_t operator()(ModChannelKey const& key) const noexcept {
-            size_t h = std::hash<std::string>{}(key.name);
-            h ^= std::hash<uint32_t>{}(key.kind) + 0x9e3779b9u + (h << 6) + (h >> 2);
-            h ^= std::hash<uint32_t>{}(key.version) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            size_t h  = std::hash<std::string>{}(key.name);
+            h        ^= std::hash<uint32_t>{}(key.kind) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h        ^= std::hash<uint32_t>{}(key.version) + 0x9e3779b9u + (h << 6) + (h >> 2);
             return h;
         }
     };
@@ -335,9 +336,9 @@ private:
     };
     struct ModStateBaselineKeyHash {
         [[nodiscard]] size_t operator()(ModStateBaselineKey const& key) const noexcept {
-            size_t h = std::hash<std::string>{}(key.channelName);
-            h ^= std::hash<bool>{}(key.isLocalPlayer) + 0x9e3779b9u + (h << 6) + (h >> 2);
-            h ^= std::hash<int64_t>{}(key.actorRuntimeId) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            size_t h  = std::hash<std::string>{}(key.channelName);
+            h        ^= std::hash<bool>{}(key.isLocalPlayer) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h        ^= std::hash<int64_t>{}(key.actorRuntimeId) + 0x9e3779b9u + (h << 6) + (h >> 2);
             return h;
         }
     };

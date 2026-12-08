@@ -308,6 +308,8 @@ local playback_core_files = {
     "src/playback/core/i18n/I18n.cpp",
     "src/playback/core/recording/PassiveWorldCache.cpp",
     "src/playback/core/recording/RecordingEngine.cpp",
+    "src/playback/core/recording/ReplayArchiveExporter.cpp",
+    "src/playback/core/replay/EntityVisibilityDiff.cpp",
     "src/playback/core/replay/PacketReplaySession.cpp",
     "src/playback/core/replay/ReplayCameraController.cpp",
     "src/playback/core/replay/ReplayClock.cpp",

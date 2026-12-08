@@ -1,10 +1,10 @@
 #pragma once
 
+#include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/state/editing/models/SceneVisibility.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 
 #include <cstddef>
-#include <optional>
 
 namespace playback::replay {
 
@@ -27,9 +27,7 @@ public:
     void clear();
 
 private:
-    std::optional<state::editing::model::SceneVisibility> mVisibility;
-    std::optional<visuals::EntityVisibilitySnapshot>      mPushed;
-    size_t                                                mSubjectGeneration{};
+    core::replay::EntityVisibilityDiff mDiff;
 };
 
 } // namespace playback::replay

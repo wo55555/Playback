@@ -2,65 +2,37 @@
 
 #include "playback/replay/ReplaySession.h"
 
-#include <charconv>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace playback::replay {
-namespace {
-
-std::optional<int64_t> resolveKey(ReplaySession const& session, std::string const& key) {
-    // Bare decimal ids are accepted alongside the "entity:" choice form.
-    if (!key.empty() && (key.front() == '-' || (key.front() >= '0' && key.front() <= '9'))) {
-        int64_t value{};
-        auto const [end, error] = std::from_chars(key.data(), key.data() + key.size(), value);
-        if (error == std::errc{} && end == key.data() + key.size()) return value;
-    }
-    return session.resolveReplaySubjectRawId(key);
-}
-
-bool sameSnapshot(visuals::EntityVisibilitySnapshot const& a, visuals::EntityVisibilitySnapshot const& b) {
-    return a.hiddenUniqueIds == b.hiddenUniqueIds && a.hidePlayers == b.hidePlayers
-        && a.hideSpectators == b.hideSpectators && a.hideHostileMobs == b.hideHostileMobs
-        && a.hidePassiveMobs == b.hidePassiveMobs && a.hideItemDrops == b.hideItemDrops && a.hideXpOrbs == b.hideXpOrbs
-        && a.hideProjectiles == b.hideProjectiles && a.hideOtherEntities == b.hideOtherEntities
-        && a.hideParticles == b.hideParticles;
-}
-
-} // namespace
 
 void EntityVisibilitySync::apply(
     ReplaySession const&                          session,
     state::editing::model::SceneVisibility const& visibility,
     size_t                                        subjectGeneration
 ) {
-    if (mPushed && mVisibility && *mVisibility == visibility && mSubjectGeneration == subjectGeneration) return;
+    auto update = mDiff.computeUpdate(visibility, subjectGeneration, [&session](std::string_view key) {
+        return session.resolveReplaySubjectRawId(std::string(key));
+    });
+    if (!update) return;
 
     visuals::EntityVisibilitySnapshot snapshot;
-    snapshot.hidePlayers       = visibility.hidePlayers;
-    snapshot.hideSpectators    = visibility.hideSpectators;
-    snapshot.hideHostileMobs   = visibility.hideHostileMobs;
-    snapshot.hidePassiveMobs   = visibility.hidePassiveMobs;
-    snapshot.hideItemDrops     = visibility.hideItemDrops;
-    snapshot.hideXpOrbs        = visibility.hideXpOrbs;
-    snapshot.hideProjectiles   = visibility.hideProjectiles;
-    snapshot.hideOtherEntities = visibility.hideOtherEntities;
-    snapshot.hideParticles     = visibility.hideParticles;
-    for (auto const& key : visibility.hiddenEntities) {
-        if (auto const raw = resolveKey(session, key)) snapshot.hiddenUniqueIds.insert(*raw);
-    }
-
-    mVisibility        = visibility;
-    mSubjectGeneration = subjectGeneration;
-    if (mPushed && sameSnapshot(*mPushed, snapshot)) return;
-
-    mPushed = snapshot;
+    snapshot.hiddenUniqueIds   = std::move(update->hiddenUniqueIds);
+    snapshot.hidePlayers       = update->hidePlayers;
+    snapshot.hideSpectators    = update->hideSpectators;
+    snapshot.hideHostileMobs   = update->hideHostileMobs;
+    snapshot.hidePassiveMobs   = update->hidePassiveMobs;
+    snapshot.hideItemDrops     = update->hideItemDrops;
+    snapshot.hideXpOrbs        = update->hideXpOrbs;
+    snapshot.hideProjectiles   = update->hideProjectiles;
+    snapshot.hideOtherEntities = update->hideOtherEntities;
+    snapshot.hideParticles     = update->hideParticles;
     visuals::setEntityVisibility(std::move(snapshot));
 }
 
-void EntityVisibilitySync::invalidate() noexcept {
-    mVisibility.reset();
-    mPushed.reset();
-}
+void EntityVisibilitySync::invalidate() noexcept { mDiff.invalidate(); }
 
 void EntityVisibilitySync::clear() {
     invalidate();

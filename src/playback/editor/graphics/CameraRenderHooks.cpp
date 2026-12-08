@@ -1,5 +1,6 @@
-﻿#include "CameraRenderHooks.h"
+#include "CameraRenderHooks.h"
 
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/Services.h"
@@ -53,7 +54,8 @@ constexpr float PositionTolerance  = 0.02f;
 constexpr float DirectionTolerance = 0.002f;
 // Mod first-person camera effects (recoil, camera bones, shake) rotate the view around the eye without moving it.
 constexpr float FirstPersonDirectionMinCos = 0.8660254f; // cos(30 deg)
-constexpr float RadiansPerDegree           = std::numbers::pi_v<float> / 180.0f;
+using core::camera::CameraBasis;
+using core::camera::kRadiansPerDegree;
 
 std::atomic_bool                gInstalled{};
 std::atomic<uint64_t>           gPreviewFrameSerial{};
@@ -85,28 +87,10 @@ char const* sourceName(keyframe::CameraTimelineSource source) noexcept {
     return source == keyframe::CameraTimelineSource::Export ? "export" : "preview";
 }
 
-bool finite(keyframe::CameraRenderState const& state) noexcept {
-    return std::isfinite(state.x) && std::isfinite(state.y) && std::isfinite(state.z) && std::isfinite(state.yaw)
-        && std::isfinite(state.pitch) && std::isfinite(state.roll) && std::isfinite(state.fov) && state.fov > 1.0f
-        && state.fov < 179.0f;
-}
-
-bool finite(::glm::vec3 const& value) noexcept {
-    return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
-}
-
-float dot(::glm::vec3 const& left, ::glm::vec3 const& right) noexcept {
-    return left.x * right.x + left.y * right.y + left.z * right.z;
-}
-
-::glm::vec3 normalized(::glm::vec3 value) noexcept {
-    float const length = std::sqrt(dot(value, value));
-    if (!std::isfinite(length) || length <= 0.0001f) return {};
-    return value / length;
-}
-
 float maxError(::glm::vec3 const& actual, ::glm::vec3 const& expected) noexcept {
-    if (!finite(actual) || !finite(expected)) return std::numeric_limits<float>::infinity();
+    if (!core::camera::isFiniteVec3(actual) || !core::camera::isFiniteVec3(expected)) {
+        return std::numeric_limits<float>::infinity();
+    }
     return std::max({
         std::abs(actual.x - expected.x),
         std::abs(actual.y - expected.y),
@@ -119,49 +103,13 @@ float maxError(Vec3 const& actual, ::glm::vec3 const& expected) noexcept {
 }
 
 template <typename T>
-bool finite(::glm::mat<4, 4, T> const& value) noexcept {
+bool finiteMat4(::glm::mat<4, 4, T> const& value) noexcept {
     for (int column = 0; column < 4; ++column) {
         for (int row = 0; row < 4; ++row) {
             if (!std::isfinite(value[column][row])) return false;
         }
     }
     return true;
-}
-
-struct CameraBasis {
-    ::glm::vec3 right{};
-    ::glm::vec3 up{};
-    ::glm::vec3 forward{};
-};
-
-CameraBasis basisFromState(keyframe::CameraRenderState const& state) noexcept {
-    float const yawRadians   = state.yaw * RadiansPerDegree;
-    float const pitchRadians = state.pitch * RadiansPerDegree;
-    float const sinYaw       = std::sin(yawRadians);
-    float const cosYaw       = std::cos(yawRadians);
-    float const sinPitch     = std::sin(pitchRadians);
-    float const cosPitch     = std::cos(pitchRadians);
-
-    CameraBasis result{
-        {-cosYaw,            0.0f,      -sinYaw          },
-        {-sinYaw * sinPitch, cosPitch,  cosYaw * sinPitch},
-        {-sinYaw * cosPitch, -sinPitch, cosYaw * cosPitch},
-    };
-
-    float const rollRadians = state.roll * RadiansPerDegree;
-    if (std::abs(rollRadians) > std::numeric_limits<float>::epsilon()) {
-        float const cosine = std::cos(rollRadians);
-        float const sine   = std::sin(rollRadians);
-        auto const  right  = result.right;
-        auto const  up     = result.up;
-        result.right       = right * cosine + up * sine;
-        result.up          = up * cosine - right * sine;
-    }
-
-    result.right   = normalized(result.right);
-    result.up      = normalized(result.up);
-    result.forward = normalized(result.forward);
-    return result;
 }
 
 ::glm::vec3 inverseViewPosition(mce::Camera const& camera) noexcept {
@@ -171,7 +119,7 @@ CameraBasis basisFromState(keyframe::CameraRenderState const& state) noexcept {
 
 ::glm::vec3 inverseViewForward(mce::Camera const& camera) noexcept {
     auto const& inverse = camera.mInverseViewMatrix.get();
-    return normalized({-inverse[2].x, -inverse[2].y, -inverse[2].z});
+    return core::camera::normalizeVec3({-inverse[2].x, -inverse[2].y, -inverse[2].z});
 }
 
 struct CameraVerification {
@@ -190,31 +138,17 @@ CameraVerification
 verifyCamera(mce::Camera const& camera, ::glm::vec3 const& position, CameraBasis const& basis) noexcept {
     return {
         maxError(camera.mPosition.get(), position),
-        maxError(normalized(camera.mForward.get()), basis.forward),
+        maxError(core::camera::normalizeVec3(camera.mForward.get()), basis.forward),
         maxError(inverseViewPosition(camera), position),
         maxError(inverseViewForward(camera), basis.forward),
     };
-}
-
-::glm::mat4x4 viewMatrix(::glm::vec3 const& position, CameraBasis const& basis) noexcept {
-    auto result = ::glm::mat4x4{1.0f};
-    result[0]   = {basis.right.x, basis.up.x, -basis.forward.x, 0.0f};
-    result[1]   = {basis.right.y, basis.up.y, -basis.forward.y, 0.0f};
-    result[2]   = {basis.right.z, basis.up.z, -basis.forward.z, 0.0f};
-    result[3]   = {
-        -dot(basis.right, position),
-        -dot(basis.up, position),
-        dot(basis.forward, position),
-        1.0f,
-    };
-    return result;
 }
 
 void writeCameraPose(mce::Camera& camera, ::glm::vec3 const& position, CameraBasis const& basis) noexcept {
     float const nativeFov    = camera.mFov;
     float const nativeAspect = camera.mAspectRatio;
 
-    camera.viewMatrixStack->getTop()._m = viewMatrix(position, basis);
+    camera.viewMatrixStack->getTop()._m = core::camera::viewMatrix(position, basis);
     camera.viewMatrixStack->_isDirty    = true;
     camera.updateViewMatrixDependencies();
 
@@ -230,7 +164,7 @@ void writeLocalCameraPose(mce::Camera& camera, CameraBasis const& basis) noexcep
     float const nativeFov    = camera.mFov;
     float const nativeAspect = camera.mAspectRatio;
 
-    camera.viewMatrixStack->getTop()._m = viewMatrix({}, basis);
+    camera.viewMatrixStack->getTop()._m = core::camera::viewMatrix({}, basis);
     camera.viewMatrixStack->_isDirty    = true;
     camera.updateViewMatrixDependencies();
 
@@ -285,7 +219,8 @@ bool vanillaViewReachedSample(
     // angular bound while keeping all position checks strict.
     bool const directionReached =
         visuals::isReplayNauseaDistortionActive()
-        || (firstPerson ? (finite(forward) && dot(forward, basis.forward) >= FirstPersonDirectionMinCos)
+        || (firstPerson ? (core::camera::isFiniteVec3(forward)
+                           && core::camera::dotVec3(forward, basis.forward) >= FirstPersonDirectionMinCos)
                         : (maxError(forward, basis.forward) <= DirectionTolerance));
     return maxError(level.mCameraPos.get(), position) <= PositionTolerance
         && maxError(inverseViewPosition(worldCamera), position) <= PositionTolerance && directionReached;
@@ -312,16 +247,16 @@ void logMissingSample(keyframe::CameraTimelineRenderContext const& context) noex
 // Writes the pose into the active camera components.
 bool applyCameraEcsPose(keyframe::CameraRenderState const& state, bool applyFov, size_t& targets) noexcept {
     targets = 0;
-    if (!finite(state)) return false;
+    if (!core::camera::isFiniteCameraState(state)) return false;
 
     auto client   = playback::game::clientInstance();
     auto registry = client ? client->getCameraRegistry() : Bedrock::NonOwnerPointer<CameraRegistry>{};
     if (!registry) return false;
 
     auto const position     = ::glm::vec3{state.x, state.y, state.z};
-    auto const basis        = basisFromState(state);
-    auto const modelView    = viewMatrix(position, basis);
-    auto const componentFov = state.fov * RadiansPerDegree;
+    auto const basis        = core::camera::basisFromState(state);
+    auto const modelView    = core::camera::viewMatrix(position, basis);
+    auto const componentFov = state.fov * kRadiansPerDegree;
 
     struct AppliedComponent {
         MinecraftCamera::CameraComponent* component{};
@@ -414,11 +349,14 @@ bool applyTimelineCamera(
     }
 
     auto const& sample = *context.sample;
-    if (!finite(sample.state)) return false;
+    if (!core::camera::isFiniteCameraState(sample.state)) return false;
 
     auto const position = ::glm::vec3{sample.state.x, sample.state.y, sample.state.z};
-    auto const basis    = basisFromState(sample.state);
-    if (!finite(position) || !finite(basis.right) || !finite(basis.up) || !finite(basis.forward)) return false;
+    auto const basis    = core::camera::basisFromState(sample.state);
+    if (!core::camera::isFiniteVec3(position) || !core::camera::isFiniteVec3(basis.right)
+        || !core::camera::isFiniteVec3(basis.up) || !core::camera::isFiniteVec3(basis.forward)) {
+        return false;
+    }
 
     auto  client       = playback::game::clientInstance();
     auto* clientCamera = client ? &client->getCamera() : nullptr;
@@ -441,7 +379,7 @@ bool applyTimelineCamera(
     float const levelPositionError =
         std::max(maxError(level.mCameraPos.get(), position), maxError(level.mCameraTargetPos.get(), position));
     float const levelDirectionError = maxError(
-        normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z}),
+        core::camera::normalizeVec3({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z}),
         basis.forward
     );
     bool const verified = setupCheck.valid() && (!clientCamera || clientCheck.valid()) && worldCheck.valid()
@@ -472,10 +410,13 @@ void applyObserverCamera(
     mce::Camera&                       setupCamera,
     keyframe::CameraRenderState const& state
 ) noexcept {
-    if (!finite(state)) return;
+    if (!core::camera::isFiniteCameraState(state)) return;
     auto const position = ::glm::vec3{state.x, state.y, state.z};
-    auto const basis    = basisFromState(state);
-    if (!finite(position) || !finite(basis.right) || !finite(basis.up) || !finite(basis.forward)) return;
+    auto const basis    = core::camera::basisFromState(state);
+    if (!core::camera::isFiniteVec3(position) || !core::camera::isFiniteVec3(basis.right)
+        || !core::camera::isFiniteVec3(basis.up) || !core::camera::isFiniteVec3(basis.forward)) {
+        return;
+    }
 
     auto  client       = playback::game::clientInstance();
     auto* clientCamera = client ? &client->getCamera() : nullptr;
@@ -490,7 +431,7 @@ bool observerStillParked() noexcept {
 }
 
 bool isPerspective(::glm::mat4x4 const& projection) noexcept {
-    return finite(projection) && std::abs(projection[2][3]) > 0.5f;
+    return finiteMat4(projection) && std::abs(projection[2][3]) > 0.5f;
 }
 
 float nearPlaneOf(mce::Camera const& camera) noexcept {
@@ -534,15 +475,15 @@ void publishRenderCameraProjection(
         float const aspect    = reference.mAspectRatio;
         if (std::isfinite(fov) && fov > 1.0f && fov < 179.0f && std::isfinite(aspect) && aspect > 0.01f) {
             zNear      = nearPlaneOf(reference);
-            projection = ::glm::perspective(fov * RadiansPerDegree, aspect, zNear, 4096.0f);
+            projection = ::glm::perspective(fov * kRadiansPerDegree, aspect, zNear, 4096.0f);
         }
     }
 
-    if (!projection || !finite(view)) return;
+    if (!projection || !finiteMat4(view)) return;
     auto const transform = ::glm::dmat4{*projection} * ::glm::dmat4{view};
     // w equals view-space depth for a perspective projection, so the clip bound is the near plane itself.
     float const nearW = std::max(0.001f, nearPlaneOfProjection(*projection, zNear));
-    if (!finite(transform)) return;
+    if (!finiteMat4(transform)) return;
 
     std::scoped_lock lock(gRendererCameraMutex);
     gRenderCameraProjection = RenderCameraProjection{transform, nearW, sampleTime, sampledState};
@@ -729,7 +670,9 @@ LL_TYPE_INSTANCE_HOOK(
     // The hand projection takes getFov(false), a fixed 70 in vanilla; the timeline FOV would shrink the hands.
     if (!enableVariableFov) return native;
     auto const context = keyframe::currentCameraTimelineRenderContext();
-    if (context && context->sample && finite(context->sample->state)) return context->sample->state.fov;
+    if (context && context->sample && core::camera::isFiniteCameraState(context->sample->state)) {
+        return context->sample->state.fov;
+    }
     if (gPausedFov && observerStillParked()) return *gPausedFov;
     return gParkedObserverCamera && observerStillParked() ? gParkedObserverCamera->fov : native;
 }
@@ -737,7 +680,9 @@ LL_TYPE_INSTANCE_HOOK(
 std::optional<float> resolveOverrideFovDegrees() {
     if (gFollowCamera) return gFollowCamera->fov;
     auto const context = keyframe::currentCameraTimelineRenderContext();
-    if (context && context->sample && finite(context->sample->state)) return context->sample->state.fov;
+    if (context && context->sample && core::camera::isFiniteCameraState(context->sample->state)) {
+        return context->sample->state.fov;
+    }
     if (gPausedFov && observerStillParked()) return *gPausedFov;
     if (gParkedObserverCamera && observerStillParked()) return gParkedObserverCamera->fov;
     return std::nullopt;
@@ -747,8 +692,9 @@ void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera& c
     auto const position    = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
     auto const projection  = game::compat::cameraProjectionMatrix(camera);
     bool const perspective = isPerspective(projection);
-    auto       direction   = normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
-    if (!finite(direction) || dot(direction, direction) <= 0.5f) {
+    auto       direction =
+        core::camera::normalizeVec3({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
+    if (!core::camera::isFiniteVec3(direction) || core::camera::dotVec3(direction, direction) <= 0.5f) {
         // mCameraForward can be unset or degenerate; fall back to the camera matrices.
         if (perspective && !camera.viewMatrixStack->stack->empty()) {
             auto const viewProjection = ::glm::dmat4{projection} * ::glm::dmat4{game::compat::cameraViewMatrix(camera)};
@@ -757,18 +703,20 @@ void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera& c
             }
         }
     }
-    if (!finite(position) || !finite(direction) || dot(direction, direction) <= 0.5f) return;
+    if (!core::camera::isFiniteVec3(position) || !core::camera::isFiniteVec3(direction)
+        || core::camera::dotVec3(direction, direction) <= 0.5f) {
+        return;
+    }
     auto const  projectedFov = perspective ? keyframe::fovYFromProjection(projection) : std::nullopt;
     float const fov =
-        projectedFov
-            ? *projectedFov
-            : (std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f);
+        projectedFov ? *projectedFov
+                     : (std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f);
     keyframe::CameraRenderState state{
         position.x,
         position.y,
         position.z,
-        std::atan2(-direction.x, direction.z) / RadiansPerDegree,
-        std::asin(std::clamp(-direction.y, -1.0f, 1.0f)) / RadiansPerDegree,
+        std::atan2(-direction.x, direction.z) / kRadiansPerDegree,
+        std::asin(std::clamp(-direction.y, -1.0f, 1.0f)) / kRadiansPerDegree,
         0.0f,
         fov,
     };
@@ -799,7 +747,10 @@ LL_TYPE_INSTANCE_HOOK(
         // Timeline cameras bypass vanilla observer interpolation.
         if (context->source == keyframe::CameraTimelineSource::Export) {
             (void)applyCameraEcs(*context);
-            if (context->sample && finite(context->sample->state) && !exportNeedsRoll(context->sample->state)) return;
+            if (context->sample && core::camera::isFiniteCameraState(context->sample->state)
+                && !exportNeedsRoll(context->sample->state)) {
+                return;
+            }
         }
         (void)applyTimelineCamera(level, camera, *context);
         return;
@@ -851,14 +802,15 @@ void beforeCreateViewRenderObject(LevelRendererPlayer& level) {
     }
 
     auto const& sample = *context->sample;
-    if (!finite(sample.state)) {
+    if (!core::camera::isFiniteCameraState(sample.state)) {
         gPendingViewRenderObjects.push_back(PendingViewRenderObject{PendingViewRenderObject::Mode::Passthrough});
         return;
     }
 
     auto const position = ::glm::vec3{sample.state.x, sample.state.y, sample.state.z};
-    auto const basis    = basisFromState(sample.state);
-    if (!finite(position) || !finite(basis.right) || !finite(basis.up) || !finite(basis.forward)) {
+    auto const basis    = core::camera::basisFromState(sample.state);
+    if (!core::camera::isFiniteVec3(position) || !core::camera::isFiniteVec3(basis.right)
+        || !core::camera::isFiniteVec3(basis.up) || !core::camera::isFiniteVec3(basis.forward)) {
         gPendingViewRenderObjects.push_back(PendingViewRenderObject{PendingViewRenderObject::Mode::Passthrough});
         return;
     }
@@ -938,7 +890,7 @@ void afterCreateViewRenderObject(LevelRendererPlayer& level, ::ViewRenderObject*
         float const levelPositionError =
             std::max(maxError(level.mCameraPos.get(), position), maxError(level.mCameraTargetPos.get(), position));
         float const levelDirectionError = maxError(
-            normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z}),
+            core::camera::normalizeVec3({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z}),
             basis.forward
         );
         float const viewPositionError =
@@ -1005,7 +957,7 @@ struct ReplayCameraFovWithoutGameplayCameraApiHook : game::MemberHookBase<
         auto const native = this->origin();
         if (!native) return native;
         if (auto const overrideFov = resolveOverrideFovDegrees()) {
-            return ::std::optional<float>{*overrideFov * RadiansPerDegree};
+            return ::std::optional<float>{*overrideFov * kRadiansPerDegree};
         }
         return native;
     }

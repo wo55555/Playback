@@ -291,6 +291,8 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/i18n/I18n.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/PassiveWorldCache.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/RecordingEngine.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/recording/ReplayArchiveExporter.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/replay/EntityVisibilityDiff.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/PacketReplaySession.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayCameraController.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayClock.cpp"
