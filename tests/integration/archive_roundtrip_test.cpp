@@ -2,7 +2,7 @@
 #include "playback/core/format/PlaybackArchiveWriter.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
-#include "playback/core/replay/PacketReplaySession.h"
+#include "playback/core/replay/ReplayEngine.h"
 
 #include <algorithm>
 #include <array>
@@ -49,7 +49,7 @@ namespace PacketIds = core::protocol::PacketIds;
 using core::protocol::encodeMinimalAddPlayer;
 using core::recording::RecordingEngine;
 using core::recording::ReplayArchiveExporter;
-using core::replay::PacketReplaySession;
+using core::replay::ReplayEngine;
 using platform::io::LibzipArchive;
 using ports::IZipArchive;
 using ports::LivePose;
@@ -438,7 +438,7 @@ TEST(ArchiveRoundtripTest, RecordingEngineCapturesBaselineAndActivePacketsToArch
     EXPECT_GT(reader.totalTicks(), 0);
 }
 
-TEST(ArchiveRoundtripTest, PacketReplaySessionPlaysBackRecordedEntitiesAndChunks) {
+TEST(ArchiveRoundtripTest, ReplayEnginePlaysBackRecordedEntitiesAndChunks) {
     ScopedTempDir    temp("engine_to_session");
     FakePlatformHost host(temp.path());
     host.gameVersion     = "1.26.60";
@@ -459,7 +459,7 @@ TEST(ArchiveRoundtripTest, PacketReplaySessionPlaysBackRecordedEntitiesAndChunks
     std::filesystem::path savedPath;
     recordSampleSessionArchive(runtime, replaysDir, savedPath);
 
-    PacketReplaySession session(runtime);
+    ReplayEngine session(runtime);
     ASSERT_TRUE(session.start(savedPath));
     EXPECT_TRUE(session.isActive());
     EXPECT_TRUE(session.isReplayWorldTransitioning());

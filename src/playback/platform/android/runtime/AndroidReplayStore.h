@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/core/replay/PacketReplaySession.h"
+#include "playback/core/replay/LegacyReplayTypes.h"
 
 #include <filesystem>
 #include <string>

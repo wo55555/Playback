@@ -270,6 +270,86 @@ bool decodeMoveEntitiesPayload(
     return true;
 }
 
+bool decodeLocalViewSamplesPayload(
+    std::string_view              payload,
+    std::vector<LocalViewSample>& outSamples,
+    std::string*                  error
+) {
+    outSamples.clear();
+    constexpr int32_t kMaxLocalViewSamples = 1024;
+    ByteBuffer        buf(payload);
+    auto const        countRes = buf.getVarInt();
+    if (!countRes) {
+        setError(error, std::format("PlaybackChunkReader: LocalViewSamples: {}", countRes.error()));
+        return false;
+    }
+    int32_t const count = countRes.value();
+    if (count < 0 || count > kMaxLocalViewSamples) {
+        setError(error, std::format("PlaybackChunkReader: LocalViewSamples count out of range: {}", count));
+        return false;
+    }
+    uint64_t const remaining = buf.view().size() - buf.mReadPointer;
+    if (static_cast<uint64_t>(count) * 12ull > remaining) {
+        setError(error, "PlaybackChunkReader: truncated LocalViewSamples action");
+        return false;
+    }
+    outSamples.reserve(static_cast<std::size_t>(count));
+    for (int32_t index = 0; index < count; ++index) {
+        auto const fractionRes = buf.getFloat();
+        auto const pitchRes    = buf.getFloat();
+        auto const yawRes      = buf.getFloat();
+        if (!fractionRes || !pitchRes || !yawRes) {
+            setError(error, "PlaybackChunkReader: truncated LocalViewSamples entry");
+            return false;
+        }
+        outSamples.push_back(
+            LocalViewSample{
+                .fraction = fractionRes.value(),
+                .pitch    = pitchRes.value(),
+                .yaw      = yawRes.value(),
+            }
+        );
+    }
+    if (buf.mReadPointer != buf.view().size()) {
+        setError(error, "PlaybackChunkReader: LocalViewSamples action was not fully read");
+        return false;
+    }
+    return true;
+}
+
+bool decodeMemorySoundPayload(std::string_view payload, MemorySoundRecord& outRecord, std::string* error) {
+    ByteBuffer buf(payload);
+    auto const hashRes   = buf.getUnsignedInt64();
+    auto       nameRes   = buf.getString(kMaxStringLength);
+    auto const is3DRes   = buf.getBool();
+    auto const minDRes   = buf.getFloat();
+    auto const maxDRes   = buf.getFloat();
+    auto const volRes    = buf.getFloat();
+    auto const pitchRes  = buf.getFloat();
+    auto const legacyRes = buf.getBool();
+    auto const ttsRes    = buf.getBool();
+    if (!hashRes || !nameRes || !is3DRes || !minDRes || !maxDRes || !volRes || !pitchRes || !legacyRes || !ttsRes) {
+        setError(error, "PlaybackChunkReader: truncated MemorySound action");
+        return false;
+    }
+    if (buf.mReadPointer != buf.view().size()) {
+        setError(error, "PlaybackChunkReader: MemorySound action was not fully read");
+        return false;
+    }
+    outRecord = MemorySoundRecord{
+        .soundName            = std::move(nameRes.value()),
+        .contentHash          = hashRes.value(),
+        .is3D                 = is3DRes.value(),
+        .minDistance          = minDRes.value(),
+        .maxDistance          = maxDRes.value(),
+        .volume               = volRes.value(),
+        .pitch                = pitchRes.value(),
+        .useLegacyMaxDistance = legacyRes.value(),
+        .isTTS                = ttsRes.value(),
+    };
+    return true;
+}
+
 ChunkDecodeContext* requireDecodeContext(core::action::IActionContext& ctx) {
     auto* decodeCtx = dynamic_cast<ChunkDecodeContext*>(&ctx);
     if (decodeCtx == nullptr) {
@@ -464,6 +544,151 @@ public:
     }
 };
 
+class LocalViewSamplesDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override {
+        return core::action::ActionNames::LocalViewSamples;
+    }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        std::vector<LocalViewSample> samples;
+        std::string                  error;
+        if (!decodeLocalViewSamplesPayload(consumePayload(data), samples, &error)) {
+            decodeCtx->fail(std::move(error));
+            return;
+        }
+        decodeCtx->sink().onLocalViewSamples(samples);
+    }
+};
+
+class MemorySoundDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override { return core::action::ActionNames::MemorySound; }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        MemorySoundRecord record;
+        std::string       error;
+        if (!decodeMemorySoundPayload(consumePayload(data), record, &error)) {
+            decodeCtx->fail(std::move(error));
+            return;
+        }
+        decodeCtx->sink().onMemorySound(record);
+    }
+};
+
+class ModChannelDictDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override { return core::action::ActionNames::ModChannelDict; }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        ByteBuffer buf(consumePayload(data));
+        auto const entries = readModChannelDict(buf);
+        if (!entries || buf.mReadPointer != buf.view().size()) {
+            decodeCtx->fail("PlaybackChunkReader: invalid ModChannelDict action");
+            return;
+        }
+        decodeCtx->sink().onModChannelDict(*entries);
+    }
+};
+
+class ModStateBaselineDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override {
+        return core::action::ActionNames::ModStateBaseline;
+    }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        ByteBuffer buf(consumePayload(data));
+        auto const entries = readModStateBaseline(buf);
+        if (!entries || buf.mReadPointer != buf.view().size()) {
+            decodeCtx->fail("PlaybackChunkReader: invalid ModStateBaseline action");
+            return;
+        }
+        decodeCtx->sink().onModStateBaseline(*entries);
+    }
+};
+
+class ModDataDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override { return core::action::ActionNames::ModData; }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        ByteBuffer buf(consumePayload(data));
+        auto const entry = readModData(buf);
+        if (!entry || buf.mReadPointer != buf.view().size()) {
+            decodeCtx->fail("PlaybackChunkReader: invalid ModData action");
+            return;
+        }
+        decodeCtx->sink().onModData(*entry);
+    }
+};
+
+class PersistentBlockUpdateDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override {
+        return core::action::ActionNames::PersistentBlockUpdate;
+    }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        ByteBuffer buf(consumePayload(data));
+        auto const updates = readPersistentBlockUpdates(buf);
+        if (!updates || buf.mReadPointer != buf.view().size()) {
+            decodeCtx->fail("PlaybackChunkReader: invalid PersistentBlockUpdate action");
+            return;
+        }
+        for (PersistentBlockUpdateEntry const& entry : updates->entries) {
+            decodeCtx->sink().onPersistentBlockUpdate(entry);
+        }
+    }
+};
+
+class PersistentItemUpdateDecoderHandler final : public core::action::IActionHandler {
+public:
+    [[nodiscard]] std::string_view name() const noexcept override {
+        return core::action::ActionNames::PersistentItemUpdate;
+    }
+
+    void handle(core::action::IActionContext& ctx, ByteBuffer& data) override {
+        auto* decodeCtx = requireDecodeContext(ctx);
+        if (decodeCtx == nullptr) {
+            return;
+        }
+        ByteBuffer buf(consumePayload(data));
+        auto const updates = readPersistentItemUpdates(buf);
+        if (!updates || buf.mReadPointer != buf.view().size()) {
+            decodeCtx->fail("PlaybackChunkReader: invalid PersistentItemUpdate action");
+            return;
+        }
+        for (PersistentItemUpdateEntry const& entry : updates->entries) {
+            decodeCtx->sink().onPersistentItemUpdate(entry);
+        }
+    }
+};
+
 void registerChunkActionDecoders(PlaybackChunkReader::ActionRegistry& registry) {
     (void)registry.registerHandler(std::make_unique<NextTickDecoderHandler>());
     (void)registry.registerHandler(std::make_unique<SnapshotContextDecoderHandler>());
@@ -498,6 +723,20 @@ void registerChunkActionDecoders(PlaybackChunkReader::ActionRegistry& registry) 
     );
     (void)registry.registerHandler(std::make_unique<MoveEntitiesDecoderHandler>());
     (void)registry.registerHandler(std::make_unique<LocalCameraOffsetDecoderHandler>());
+    (void)registry.registerHandler(std::make_unique<LocalViewSamplesDecoderHandler>());
+    (void)registry.registerHandler(std::make_unique<MemorySoundDecoderHandler>());
+    (void)registry.registerHandler(std::make_unique<ModChannelDictDecoderHandler>());
+    (void)registry.registerHandler(std::make_unique<ModStateBaselineDecoderHandler>());
+    (void)registry.registerHandler(std::make_unique<ModDataDecoderHandler>());
+    (void)registry.registerHandler(
+        std::make_unique<CachedIndexDecoderHandler>(
+            core::action::ActionNames::PersistentChunkCached,
+            "PersistentChunkCached",
+            &IPlaybackActionSink::onPersistentChunkCached
+        )
+    );
+    (void)registry.registerHandler(std::make_unique<PersistentBlockUpdateDecoderHandler>());
+    (void)registry.registerHandler(std::make_unique<PersistentItemUpdateDecoderHandler>());
 }
 
 } // namespace

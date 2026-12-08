@@ -1,0 +1,769 @@
+#include "playback/core/replay/ReplayArchiveDispatch.h"
+
+#include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ReplayTypes.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <iterator>
+#include <system_error>
+#include <unordered_set>
+#include <utility>
+
+namespace playback::core::replay {
+
+namespace {
+
+void setOptionalError(std::string* error, std::string message) {
+    if (error != nullptr) {
+        *error = std::move(message);
+    }
+}
+
+[[nodiscard]] float sanitizeAngle(float value) noexcept { return std::isfinite(value) ? value : 0.0f; }
+
+[[nodiscard]] float sanitizePitch(float value) noexcept {
+    return std::clamp(std::isfinite(value) ? value : 0.0f, -89.9f, 89.9f);
+}
+
+[[nodiscard]] float sanitizeFov(float value) noexcept {
+    return (std::isfinite(value) && value > 10.0f) ? value : 70.0f;
+}
+
+[[nodiscard]] float computeDistance(float ax, float ay, float az, float bx, float by, float bz) noexcept {
+    if (!std::isfinite(bx) || !std::isfinite(by) || !std::isfinite(bz)) {
+        return 0.0f;
+    }
+    float const dx   = ax - bx;
+    float const dy   = ay - by;
+    float const dz   = az - bz;
+    float const dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return std::isfinite(dist) ? dist : 0.0f;
+}
+
+[[nodiscard]] ports::ReplayModRecordEvent toBackendModEvent(RoutedModRecord routed) {
+    return ports::ReplayModRecordEvent{
+        .channelName    = std::move(routed.channelName),
+        .kind           = routed.kind,
+        .version        = routed.version,
+        .actorRuntimeId = routed.actorRuntimeId,
+        .isLocalPlayer  = routed.isLocalPlayer,
+        .payload        = std::move(routed.payload),
+    };
+}
+
+} // namespace
+
+bool ReplayArchiveDispatch::open(
+    ports::IZipArchive&          zip,
+    std::filesystem::path const& filePath,
+    std::string_view             runtimeGameVersion,
+    int                          runtimeProtocolVersion,
+    std::string*                 error
+) {
+    (void)runtimeGameVersion;
+    close();
+    if (filePath.empty()) {
+        setOptionalError(error, "ReplayArchiveDispatch: archive file path is empty");
+        return false;
+    }
+
+    if (!mReader.open(zip, filePath, error) || !mReader.isOpen()) {
+        close();
+        return false;
+    }
+
+    mZip = &zip;
+
+    auto const& archiveMeta   = mReader.meta();
+    mCompatibilityReport      = {};
+    mCompatibilityReport.mode = format::classifyReplayCompatibility(
+        archiveMeta.schemaVersion,
+        format::PlaybackMeta::SchemaVersion,
+        archiveMeta.protocolVersion,
+        runtimeProtocolVersion
+    );
+
+    std::string      scanErr;
+    std::vector<int> transitions = mReader.scanDimensionTransitionTicks(&scanErr);
+    if (!scanErr.empty()) {
+        setOptionalError(error, std::move(scanErr));
+        close();
+        return false;
+    }
+
+    std::vector<format::PlaybackChunkMeta> chunkMetas;
+    chunkMetas.reserve(archiveMeta.chunks.size());
+    for (auto const& [chunkName, chunkMeta] : archiveMeta.chunks) {
+        (void)chunkName;
+        chunkMetas.push_back(chunkMeta);
+    }
+    mSchedule.load(std::move(chunkMetas), mReader.totalTicks(), std::move(transitions));
+
+    mConfigFilter.reset();
+    mModRouter.resetChunkDictionary();
+    mSoundCache.clear();
+    mSeekMoveCoalescer.clear();
+    mRoster.clear();
+
+    mCurrentChunkIndex = 0;
+    mChunkLoaded       = false;
+    mCurrentTick       = 0;
+    mAppliedTick       = 0;
+    mHasLatestPose     = false;
+    mLatestPose        = {};
+    mEntityPoses.clear();
+    mPlayerUuidChoices.clear();
+    applySnapshotContext(mReader.initialContext());
+    return true;
+}
+
+void ReplayArchiveDispatch::close() noexcept {
+    mReader.close();
+    mZip                 = nullptr;
+    mCompatibilityReport = {};
+    mSchedule.clear();
+    mConfigFilter.reset();
+    mModRouter.resetChunkDictionary();
+    mSoundCache.clear();
+    mSeekMoveCoalescer.clear();
+    mRoster.clear();
+    mCurrentChunkIndex = 0;
+    mChunkLoaded       = false;
+    mCurrentTick       = 0;
+    mAppliedTick       = 0;
+    mHasLatestPose     = false;
+    mLatestPose        = {};
+    mEntityPoses.clear();
+    mPlayerUuidChoices.clear();
+}
+
+bool ReplayArchiveDispatch::isOpen() const noexcept { return mReader.isOpen(); }
+
+format::PlaybackMeta const& ReplayArchiveDispatch::meta() const noexcept { return mReader.meta(); }
+
+format::ReplayCompatibilityReport const& ReplayArchiveDispatch::compatibilityReport() const noexcept {
+    return mCompatibilityReport;
+}
+
+ReplayChunkSchedule const& ReplayArchiveDispatch::schedule() const noexcept { return mSchedule; }
+
+ReplayEntityRoster const& ReplayArchiveDispatch::roster() const noexcept { return mRoster; }
+
+int ReplayArchiveDispatch::currentTick() const noexcept { return mCurrentTick; }
+
+int ReplayArchiveDispatch::appliedTick() const noexcept { return mAppliedTick; }
+
+std::optional<keyframe::CameraRenderState> ReplayArchiveDispatch::initialCameraPose() const noexcept {
+    if (!isOpen()) {
+        return std::nullopt;
+    }
+
+    auto const& ctx = mReader.initialContext();
+    if (ctx.hasView && std::isfinite(ctx.viewX) && std::isfinite(ctx.viewY) && std::isfinite(ctx.viewZ)) {
+        return keyframe::CameraRenderState{
+            ctx.viewX,
+            ctx.viewY,
+            ctx.viewZ,
+            sanitizeAngle(ctx.viewYaw),
+            sanitizePitch(ctx.viewPitch),
+            0.0f,
+            sanitizeFov(ctx.fov),
+        };
+    }
+
+    bool const finiteCoords = std::isfinite(ctx.x) && std::isfinite(ctx.y) && std::isfinite(ctx.z);
+    bool const nonZero =
+        finiteCoords && (std::abs(ctx.x) > 1e-3f || std::abs(ctx.y) > 1e-3f || std::abs(ctx.z) > 1e-3f);
+    float const baseX = nonZero ? ctx.x : 0.0f;
+    float const baseY = nonZero ? std::clamp(ctx.y, -58.0f, 300.0f) : 80.0f;
+    float const baseZ = nonZero ? ctx.z : 0.0f;
+    return keyframe::CameraRenderState{
+        baseX,
+        baseY,
+        baseZ,
+        sanitizeAngle(ctx.yaw),
+        sanitizePitch(ctx.pitch),
+        0.0f,
+        sanitizeFov(ctx.fov),
+    };
+}
+
+bool ReplayArchiveDispatch::primeInitialSnapshot(ports::IReplayBackend& backend, std::string* error) {
+    if (!isOpen()) {
+        setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
+        return false;
+    }
+
+    mConfigFilter.reset();
+    mSeekMoveCoalescer.clear();
+    return dispatchSnapshot(0, backend, error);
+}
+
+bool ReplayArchiveDispatch::stepTicks(int count, ports::IReplayBackend& backend, bool bulkSeek, std::string* error) {
+    if (!isOpen()) {
+        setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
+        return false;
+    }
+
+    int const clampedCount = std::max(0, count);
+    for (int i = 0; i < clampedCount; ++i) {
+        format::ReplayTickBatch batch;
+        bool                    reachedEnd = false;
+        if (!mReader.readNextTick(batch, reachedEnd, error)) {
+            return false;
+        }
+        if (reachedEnd) {
+            break;
+        }
+
+        mChunkLoaded = true;
+        if (auto const loc = mSchedule.locateTick(batch.tickIndex); loc.valid) {
+            mCurrentChunkIndex = loc.chunkIndex;
+        }
+        mCurrentTick = mReader.currentTick();
+        dispatchTickBatch(batch, backend, bulkSeek);
+        mAppliedTick = mCurrentTick;
+    }
+
+    return true;
+}
+
+bool ReplayArchiveDispatch::seekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error) {
+    if (!isOpen()) {
+        setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
+        return false;
+    }
+
+    SeekPlan const plan = mSchedule.planSeek(mCurrentChunkIndex, mCurrentTick, targetTick, mChunkLoaded);
+    if (plan.strategy == SeekStrategy::NoOp) {
+        return true;
+    }
+
+    mSeekMoveCoalescer.clear();
+
+    if (plan.strategy == SeekStrategy::InPlaceForward) {
+        int const stepsNeeded = std::max(0, plan.clampedGlobalTick - mCurrentTick);
+        return stepAndFlushBulkSeek(stepsNeeded, backend, error);
+    }
+
+    // ReloadChunkSnapshot
+    if (!dispatchSnapshot(static_cast<int>(plan.targetChunkIndex), backend, error)) {
+        return false;
+    }
+
+    return stepAndFlushBulkSeek(plan.targetLocalTick, backend, error);
+}
+
+bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error) {
+    format::ReplaySnapshotBatch snap;
+    if (!mReader.loadChunkSnapshot(chunkIndex, snap, error)) {
+        return false;
+    }
+
+    mRoster.clear();
+    mEntityPoses.clear();
+    mPlayerUuidChoices.clear();
+    mModRouter.resetChunkDictionary();
+
+    mCurrentChunkIndex = static_cast<std::size_t>(std::max(0, chunkIndex));
+    mChunkLoaded       = true;
+    mCurrentTick       = mReader.currentTick();
+    mAppliedTick       = mCurrentTick;
+    applySnapshotContext(snap.context);
+
+    backend.beginSnapshot(chunkIndex, snap.context);
+
+    for (auto const& pkt : snap.packets) {
+        dispatchPacket(pkt, backend);
+    }
+
+    dispatchModDataBatch(snap.modChannelDict, snap.modStateBaselines, {}, backend);
+
+    for (auto const& chunkPayload : snap.persistentChunks) {
+        backend.applyPersistentChunk(chunkPayload);
+    }
+
+    backend.endSnapshot(chunkIndex);
+    return true;
+}
+
+void ReplayArchiveDispatch::dispatchTickBatch(
+    format::ReplayTickBatch const& batch,
+    ports::IReplayBackend&         backend,
+    bool                           bulkSeek
+) {
+    for (auto const& pkt : batch.packets) {
+        dispatchPacket(pkt, backend);
+    }
+
+    applyTickPose(batch);
+    if (!batch.entityMoves.empty()) {
+        if (bulkSeek) {
+            mSeekMoveCoalescer.recordMoves(batch.entityMoves);
+        } else {
+            backend.applyEntityMoves(batch.entityMoves);
+        }
+    }
+
+    if (batch.localCamera.has_value()) {
+        auto const& cam = *batch.localCamera;
+        backend.onLocalCameraOffset(
+            ports::ReplayCameraOffsetEvent{
+                .offsetX   = cam.offsetX,
+                .offsetY   = cam.offsetY,
+                .offsetZ   = cam.offsetZ,
+                .fov       = cam.fov,
+                .hasView   = cam.hasView,
+                .viewX     = cam.viewX,
+                .viewY     = cam.viewY,
+                .viewZ     = cam.viewZ,
+                .viewYaw   = cam.viewYaw,
+                .viewPitch = cam.viewPitch,
+            }
+        );
+    }
+
+    if (!bulkSeek) {
+        if (!batch.localViewSamples.empty()) {
+            std::vector<ports::ReplayLocalViewSample> samples;
+            samples.reserve(batch.localViewSamples.size());
+            for (auto const& s : batch.localViewSamples) {
+                samples.push_back(
+                    ports::ReplayLocalViewSample{
+                        .fraction = s.fraction,
+                        .pitch    = s.pitch,
+                        .yaw      = s.yaw,
+                    }
+                );
+            }
+            backend.onLocalViewSamples(samples);
+        }
+
+        for (auto const& sound : batch.memorySounds) {
+            std::vector<uint8_t> const* blob = nullptr;
+            if (mZip != nullptr) {
+                blob = mSoundCache.getOrLoadFromArchive(*mZip, mReader.filePath(), sound.contentHash);
+            }
+            backend.onMemorySound(
+                ports::ReplayMemorySoundEvent{
+                    .soundName            = sound.soundName,
+                    .contentHash          = sound.contentHash,
+                    .is3D                 = sound.is3D,
+                    .minDistance          = sound.minDistance,
+                    .maxDistance          = sound.maxDistance,
+                    .volume               = sound.volume,
+                    .pitch                = sound.pitch,
+                    .useLegacyMaxDistance = sound.useLegacyMaxDistance,
+                    .isTTS                = sound.isTTS,
+                    .blob                 = blob,
+                }
+            );
+        }
+    }
+
+    dispatchModDataBatch(batch.modChannelDict, batch.modStateBaselines, batch.modData, backend);
+
+    for (auto const& chunkPayload : batch.persistentChunks) {
+        backend.applyPersistentChunk(chunkPayload);
+    }
+    for (auto const& blockUpdate : batch.persistentBlockUpdates) {
+        backend.applyPersistentBlockUpdate(blockUpdate);
+    }
+    for (auto const& itemUpdate : batch.persistentItemUpdates) {
+        backend.applyPersistentItemUpdate(itemUpdate);
+    }
+
+    backend.onTickAdvanced(mCurrentTick, bulkSeek);
+}
+
+void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt, ports::IReplayBackend& backend) {
+    mRoster.observePacket(pkt.packetId, pkt.payload, pkt.isLocalPlayer);
+
+    if (pkt.packetId == protocol::PacketIds::PlayerList) {
+        auto const entries = protocol::parsePlayerListHeaderEntries(pkt.payload);
+        for (auto const& entry : entries) {
+            if (!protocol::isNonZeroUuid(entry.uuid)) {
+                continue;
+            }
+            auto uuidStr = protocol::formatUuidString(entry.uuid);
+            if (entry.isRemove) {
+                mPlayerUuidChoices.erase(uuidStr);
+            } else {
+                mPlayerUuidChoices.insert_or_assign(std::move(uuidStr), entry.uniqueId);
+            }
+        }
+    } else if (pkt.packetId == protocol::PacketIds::AddPlayer) {
+        if (auto const header = protocol::parseAddPlayerHeader(pkt.payload);
+            header && protocol::isNonZeroUuid(header->uuid)) {
+            bool const    local   = pkt.isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId;
+            int64_t const uid     = local ? protocol::kRecordedPlayerUniqueId : static_cast<int64_t>(header->runtimeId);
+            auto          uuidStr = protocol::formatUuidString(header->uuid);
+            mPlayerUuidChoices.try_emplace(std::move(uuidStr), uid);
+        }
+    } else if (pkt.packetId == protocol::PacketIds::RemoveActor) {
+        if (auto const uid = protocol::parseRemoveActorUniqueId(pkt.payload)) {
+            mEntityPoses.erase(*uid);
+        }
+    }
+
+    if (pkt.isConfiguration) {
+        if (mConfigFilter.evaluate(pkt.packetId, pkt.payload) == ConfigPacketDecision::Apply) {
+            backend.applyConfigurationPacket(pkt.packetId, pkt.payload);
+        }
+    } else if (pkt.isLocalPlayer) {
+        backend.applyLocalPlayerPayload(pkt.payload);
+    } else {
+        backend.applyGamePacket(pkt.packetId, pkt.payload);
+    }
+}
+
+void ReplayArchiveDispatch::dispatchModDataBatch(
+    std::span<format::ModChannelDictEntry const> dict,
+    std::span<format::ModDataEntry const>        baselines,
+    std::span<format::ModDataEntry const>        records,
+    ports::IReplayBackend&                       backend
+) {
+    for (auto const& entry : dict) {
+        mModRouter.registerChannel(entry);
+    }
+
+    int64_t const localActorRuntimeId = static_cast<int64_t>(
+        mRoster.resolveRuntimeId(protocol::kRecordedPlayerUniqueId).value_or(protocol::kRecordedPlayerRuntimeId)
+    );
+    for (auto const& baseline : baselines) {
+        if (auto routed = mModRouter.resolveBaseline(baseline, localActorRuntimeId)) {
+            backend.onModData(toBackendModEvent(std::move(*routed)));
+        }
+    }
+    for (auto const& modEntry : records) {
+        if (auto routed = mModRouter.resolveRecord(modEntry, localActorRuntimeId)) {
+            backend.onModData(toBackendModEvent(std::move(*routed)));
+        }
+    }
+}
+
+bool ReplayArchiveDispatch::stepAndFlushBulkSeek(int steps, ports::IReplayBackend& backend, std::string* error) {
+    backend.setBulkSeekMode(true);
+    bool const ok = stepTicks(steps, backend, true, error);
+    if (ok && !mSeekMoveCoalescer.empty()) {
+        auto moves = mSeekMoveCoalescer.takeLatestMoves();
+        if (!moves.empty()) {
+            backend.applyEntityMoves(moves);
+        }
+    }
+    backend.setBulkSeekMode(false);
+    if (!ok) {
+        mSeekMoveCoalescer.clear();
+        return false;
+    }
+    backend.syncPreviewAfterSeek();
+    return true;
+}
+
+void ReplayArchiveDispatch::applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept {
+    bool const hasView =
+        ctx.hasView && std::isfinite(ctx.viewX) && std::isfinite(ctx.viewY) && std::isfinite(ctx.viewZ);
+    bool const hasPos = std::isfinite(ctx.x) && std::isfinite(ctx.y) && std::isfinite(ctx.z);
+    if (!hasView && !hasPos) {
+        return;
+    }
+
+    float const x     = hasView ? ctx.viewX : ctx.x;
+    float const y     = hasView ? ctx.viewY : ctx.y;
+    float const z     = hasView ? ctx.viewZ : ctx.z;
+    float const yaw   = sanitizeAngle(hasView ? ctx.viewYaw : ctx.yaw);
+    float const pitch = sanitizePitch(hasView ? ctx.viewPitch : ctx.pitch);
+    float const fov   = sanitizeFov(ctx.fov);
+
+    mLatestPose    = keyframe::CameraRenderState{x, y, z, yaw, pitch, 0.0f, fov};
+    mHasLatestPose = true;
+}
+
+void ReplayArchiveDispatch::applyTickPose(format::ReplayTickBatch const& batch) {
+    bool const hasViewPose = batch.localCamera.has_value() && batch.localCamera->hasView
+                          && std::isfinite(batch.localCamera->viewX) && std::isfinite(batch.localCamera->viewY)
+                          && std::isfinite(batch.localCamera->viewZ);
+    if (hasViewPose) {
+        auto const& cam = *batch.localCamera;
+        mLatestPose     = keyframe::CameraRenderState{
+            cam.viewX,
+            cam.viewY,
+            cam.viewZ,
+            sanitizeAngle(cam.viewYaw),
+            sanitizePitch(cam.viewPitch),
+            0.0f,
+            sanitizeFov(cam.fov),
+        };
+        mHasLatestPose = true;
+    }
+
+    mRoster.observeEntityMoves(batch.entityMoves);
+    for (auto const& move : batch.entityMoves) {
+        if (!std::isfinite(move.x) || !std::isfinite(move.y) || !std::isfinite(move.z)) {
+            continue;
+        }
+        bool const                        isPlayer  = move.isPlayer || mRoster.isKnownPlayer(move.actorUniqueId);
+        float const                       eyeOffset = isPlayer ? 0.0f : core::camera::kDefaultMobEyeHeight;
+        keyframe::CameraRenderState const anchorPose{
+            move.x,
+            move.y + eyeOffset,
+            move.z,
+            sanitizeAngle(move.yaw),
+            sanitizePitch(move.pitch),
+            0.0f,
+            70.0f,
+        };
+        if (!hasViewPose && move.actorUniqueId == protocol::kRecordedPlayerUniqueId) {
+            mLatestPose = keyframe::CameraRenderState{
+                anchorPose.x,
+                anchorPose.y,
+                anchorPose.z,
+                anchorPose.yaw,
+                anchorPose.pitch,
+                0.0f,
+                mHasLatestPose ? mLatestPose.fov : 70.0f,
+            };
+            mHasLatestPose = true;
+        }
+        mEntityPoses.insert_or_assign(
+            move.actorUniqueId,
+            TrackedEntityPose{
+                .anchorPose = anchorPose,
+                .x          = move.x,
+                .y          = move.y,
+                .z          = move.z,
+                .isPlayer   = isPlayer,
+            }
+        );
+    }
+}
+
+std::optional<keyframe::CameraRenderState>
+ReplayArchiveDispatch::sampleEntityAnchor(ReplaySampleTime const& time, std::string_view choice) const {
+    (void)time;
+    if (choice.empty()) {
+        if (mHasLatestPose) {
+            return mLatestPose;
+        }
+        if (auto const it = mEntityPoses.find(protocol::kRecordedPlayerUniqueId); it != mEntityPoses.end()) {
+            return it->second.anchorPose;
+        }
+    } else if (auto const rawId = resolveSubjectRawId(choice)) {
+        if (auto const it = mEntityPoses.find(*rawId); it != mEntityPoses.end()) {
+            return it->second.anchorPose;
+        }
+        if (*rawId == protocol::kRecordedPlayerUniqueId && mHasLatestPose) {
+            return mLatestPose;
+        }
+    }
+
+    auto const worldEntities = mRoster.toWorldEntities();
+    for (auto const& snap : worldEntities) {
+        if (choice.empty() ? snap.recorder : (snap.choice == choice)) {
+            float const eyeOffset = snap.player ? core::camera::kPlayerEyeHeight : core::camera::kDefaultMobEyeHeight;
+            return keyframe::CameraRenderState{
+                snap.x,
+                snap.y + eyeOffset,
+                snap.z,
+                0.0f,
+                0.0f,
+                0.0f,
+                70.0f,
+            };
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<int64_t> ReplayArchiveDispatch::resolveSubjectRawId(std::string_view choice) const {
+    if (choice.empty()) {
+        if (isOpen()) {
+            return protocol::kRecordedPlayerUniqueId;
+        }
+        return std::nullopt;
+    }
+    if (auto const parsed = parseEntityChoice(choice)) {
+        return *parsed;
+    }
+    if (auto const it = mPlayerUuidChoices.find(std::string(choice)); it != mPlayerUuidChoices.end()) {
+        return it->second;
+    }
+    int64_t actorId      = 0;
+    auto const [ptr, ec] = std::from_chars(choice.data(), choice.data() + choice.size(), actorId);
+    if (ec == std::errc{} && ptr == choice.data() + choice.size()) {
+        return actorId;
+    }
+    return std::nullopt;
+}
+
+std::vector<ports::ReplayPlayerInfo> ReplayArchiveDispatch::replayPlayers() const {
+    std::vector<ports::ReplayPlayerInfo> out;
+    if (!isOpen()) {
+        return out;
+    }
+
+    auto const                           worldEntities = mRoster.toWorldEntities();
+    std::unordered_set<int64_t>          seenIds;
+    bool                                 hasRecorder = false;
+    std::vector<ports::ReplayPlayerInfo> others;
+
+    for (auto const& snap : worldEntities) {
+        if (!snap.player) {
+            continue;
+        }
+        if (snap.recorder) {
+            hasRecorder = true;
+            seenIds.insert(protocol::kRecordedPlayerUniqueId);
+            out.push_back(
+                ports::ReplayPlayerInfo{
+                    .uuid     = {},
+                    .name     = snap.label.empty() ? std::string("Recorder") : snap.label,
+                    .recorder = true,
+                    .present  = true,
+                }
+            );
+            continue;
+        }
+        if (auto const rawId = resolveSubjectRawId(snap.choice)) {
+            seenIds.insert(*rawId);
+        }
+        others.push_back(
+            ports::ReplayPlayerInfo{
+                .uuid     = snap.choice,
+                .name     = snap.label,
+                .recorder = false,
+                .present  = true,
+            }
+        );
+    }
+
+    if (!hasRecorder && mHasLatestPose) {
+        out.insert(
+            out.begin(),
+            ports::ReplayPlayerInfo{
+                .uuid     = {},
+                .name     = "Recorder",
+                .recorder = true,
+                .present  = true,
+            }
+        );
+    }
+
+    for (auto const& [actorId, tracked] : mEntityPoses) {
+        if (!tracked.isPlayer || actorId == protocol::kRecordedPlayerUniqueId || seenIds.contains(actorId)) {
+            continue;
+        }
+        others.push_back(
+            ports::ReplayPlayerInfo{
+                .uuid     = makeEntityChoice(actorId),
+                .name     = "Player #" + std::to_string(actorId),
+                .recorder = false,
+                .present  = true,
+            }
+        );
+    }
+    std::sort(others.begin(), others.end(), [](ports::ReplayPlayerInfo const& a, ports::ReplayPlayerInfo const& b) {
+        return a.name < b.name;
+    });
+    out.insert(out.end(), std::make_move_iterator(others.begin()), std::make_move_iterator(others.end()));
+    return out;
+}
+
+std::vector<ports::ReplayEntityInfo> ReplayArchiveDispatch::replayEntities() const {
+    std::vector<ports::ReplayEntityInfo> out;
+    if (!isOpen()) {
+        return out;
+    }
+
+    float const camX = mHasLatestPose ? mLatestPose.x : 0.0f;
+    float const camY = mHasLatestPose ? mLatestPose.y : 0.0f;
+    float const camZ = mHasLatestPose ? mLatestPose.z : 0.0f;
+
+    auto const                  worldEntities = mRoster.toWorldEntities();
+    std::unordered_set<int64_t> seenIds;
+    bool                        hasRecorder = false;
+
+    out.reserve(worldEntities.size() + mEntityPoses.size() + 1);
+    for (auto const& snap : worldEntities) {
+        if (snap.recorder) {
+            hasRecorder = true;
+            seenIds.insert(protocol::kRecordedPlayerUniqueId);
+        } else if (auto const rawId = resolveSubjectRawId(snap.choice)) {
+            seenIds.insert(*rawId);
+        }
+        float const dist = mHasLatestPose ? computeDistance(snap.x, snap.y, snap.z, camX, camY, camZ) : 0.0f;
+        out.push_back(
+            ports::ReplayEntityInfo{
+                .choice   = snap.choice,
+                .label    = snap.label,
+                .filter   = snap.filter,
+                .x        = snap.x,
+                .y        = snap.y,
+                .z        = snap.z,
+                .height   = snap.height,
+                .distance = dist,
+                .recorder = snap.recorder,
+                .player   = snap.player,
+                .mob      = snap.mob,
+            }
+        );
+    }
+
+    if (!hasRecorder && mHasLatestPose) {
+        float const recY = mLatestPose.y - core::camera::kPlayerEyeHeight;
+        out.push_back(
+            ports::ReplayEntityInfo{
+                .choice   = {},
+                .label    = "Recorder",
+                .filter   = 0,
+                .x        = mLatestPose.x,
+                .y        = recY,
+                .z        = mLatestPose.z,
+                .height   = 1.8f,
+                .distance = computeDistance(mLatestPose.x, recY, mLatestPose.z, camX, camY, camZ),
+                .recorder = true,
+                .player   = true,
+                .mob      = false,
+            }
+        );
+    }
+
+    for (auto const& [actorId, tracked] : mEntityPoses) {
+        if (actorId == protocol::kRecordedPlayerUniqueId || seenIds.contains(actorId)) {
+            continue;
+        }
+        float const y    = tracked.isPlayer ? (tracked.y - core::camera::kPlayerEyeHeight) : tracked.y;
+        float const dist = mHasLatestPose ? computeDistance(tracked.x, y, tracked.z, camX, camY, camZ) : 0.0f;
+        out.push_back(
+            ports::ReplayEntityInfo{
+                .choice   = makeEntityChoice(actorId),
+                .label    = (tracked.isPlayer ? "Player #" : "Entity #") + std::to_string(actorId),
+                .filter   = 0,
+                .x        = tracked.x,
+                .y        = y,
+                .z        = tracked.z,
+                .height   = tracked.isPlayer ? 1.8f : 1.5f,
+                .distance = dist,
+                .recorder = false,
+                .player   = tracked.isPlayer,
+                .mob      = !tracked.isPlayer,
+            }
+        );
+    }
+
+    std::sort(out.begin(), out.end(), [](ports::ReplayEntityInfo const& a, ports::ReplayEntityInfo const& b) {
+        return a.distance < b.distance;
+    });
+    return out;
+}
+
+std::vector<ports::WorldEntitySnapshot> ReplayArchiveDispatch::snapshotWorldEntities() const {
+    return mRoster.toWorldEntities();
+}
+
+} // namespace playback::core::replay

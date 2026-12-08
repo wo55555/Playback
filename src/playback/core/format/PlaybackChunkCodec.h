@@ -2,6 +2,8 @@
 
 #include "playback/core/action/ActionRegistry.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/ModDataCodec.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -79,6 +81,28 @@ struct EntityMoveSample {
     bool    isPlayer{false};
 
     bool operator==(EntityMoveSample const&) const = default;
+};
+
+struct LocalViewSample {
+    float fraction{};
+    float pitch{};
+    float yaw{};
+
+    bool operator==(LocalViewSample const&) const = default;
+};
+
+struct MemorySoundRecord {
+    std::string soundName;
+    uint64_t    contentHash{};
+    bool        is3D{false};
+    float       minDistance{};
+    float       maxDistance{};
+    float       volume{1.0f};
+    float       pitch{1.0f};
+    bool        useLegacyMaxDistance{false};
+    bool        isTTS{false};
+
+    bool operator==(MemorySoundRecord const&) const = default;
 };
 
 void               writeSnapshotContext(ByteBuffer& out, PlaybackSnapshotContext const& context);
@@ -162,6 +186,15 @@ struct IPlaybackActionSink {
         float /*viewYaw*/,
         float /*viewPitch*/
     ) {}
+    virtual void onLocalViewSamples(std::span<LocalViewSample const> /*samples*/) {}
+    virtual void onMemorySound(MemorySoundRecord const& /*record*/) {}
+    virtual void onModChannelDict(std::span<ModChannelDictEntry const> /*entries*/) {}
+    virtual void onModStateBaseline(std::span<ModDataEntry const> /*entries*/) {}
+    virtual void onModData(ModDataEntry const& /*entry*/) {}
+    virtual void onPersistentChunkCached(int32_t /*cacheIndex*/) {}
+    virtual void onPersistentChunk(std::string_view /*payload*/) {}
+    virtual void onPersistentBlockUpdate(PersistentBlockUpdateEntry const& /*entry*/) {}
+    virtual void onPersistentItemUpdate(PersistentItemUpdateEntry const& /*entry*/) {}
     virtual void onNextTick() {}
     virtual void onUnknownAction(std::string_view /*actionName*/, std::string_view /*payload*/) {}
 };

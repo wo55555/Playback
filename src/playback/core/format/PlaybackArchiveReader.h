@@ -18,6 +18,7 @@ struct ReplayPacketEvent {
     std::string payload;
     bool        isSnapshot{false};
     bool        isLocalPlayer{false};
+    bool        isConfiguration{false};
 };
 
 struct ReplayLocalCameraSample {
@@ -34,10 +35,26 @@ struct ReplayLocalCameraSample {
 };
 
 struct ReplayTickBatch {
-    int                                    tickIndex{0};
-    std::vector<ReplayPacketEvent>         packets;
-    std::optional<ReplayLocalCameraSample> localCamera;
-    std::vector<EntityMoveSample>          entityMoves;
+    int                                     tickIndex{0};
+    std::vector<ReplayPacketEvent>          packets;
+    std::optional<ReplayLocalCameraSample>  localCamera;
+    std::vector<EntityMoveSample>           entityMoves;
+    std::vector<LocalViewSample>            localViewSamples;
+    std::vector<MemorySoundRecord>          memorySounds;
+    std::vector<ModChannelDictEntry>        modChannelDict;
+    std::vector<ModDataEntry>               modStateBaselines;
+    std::vector<ModDataEntry>               modData;
+    std::vector<std::string>                persistentChunks;
+    std::vector<PersistentBlockUpdateEntry> persistentBlockUpdates;
+    std::vector<PersistentItemUpdateEntry>  persistentItemUpdates;
+};
+
+struct ReplaySnapshotBatch {
+    PlaybackSnapshotContext          context{};
+    std::vector<ReplayPacketEvent>   packets;
+    std::vector<ModChannelDictEntry> modChannelDict;
+    std::vector<ModDataEntry>        modStateBaselines;
+    std::vector<std::string>         persistentChunks;
 };
 
 class PlaybackArchiveReader {
@@ -50,10 +67,15 @@ public:
     void close();
 
     [[nodiscard]] bool                           isOpen() const noexcept { return mIsOpen; }
+    [[nodiscard]] ports::IZipArchive const*      zipArchive() const noexcept { return mZip; }
+    [[nodiscard]] std::filesystem::path const&   filePath() const noexcept { return mFilePath; }
     [[nodiscard]] PlaybackMeta const&            meta() const noexcept { return mMeta; }
     [[nodiscard]] PlaybackSnapshotContext const& initialContext() const noexcept { return mInitialContext; }
     [[nodiscard]] int                            totalTicks() const noexcept { return mTotalTicks; }
     [[nodiscard]] int                            currentTick() const noexcept { return mCurrentTick; }
+
+    [[nodiscard]] bool
+    loadChunkSnapshot(int chunkIndex, ReplaySnapshotBatch& outSnapshot, std::string* error = nullptr);
 
     [[nodiscard]] bool loadChunkSnapshot(
         int                             chunkIndex,
@@ -63,6 +85,8 @@ public:
     );
 
     [[nodiscard]] bool readNextTick(ReplayTickBatch& outBatch, bool& reachedEnd, std::string* error = nullptr);
+
+    [[nodiscard]] std::vector<int> scanDimensionTransitionTicks(std::string* error = nullptr);
 
     [[nodiscard]] bool seekToTick(
         int                             targetTick,

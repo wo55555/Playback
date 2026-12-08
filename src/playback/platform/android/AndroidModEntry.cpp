@@ -6,7 +6,7 @@
 #include "playback/configuration/Config.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/RecordingEngine.h"
-#include "playback/core/replay/PacketReplaySession.h"
+#include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/ui/FloatingPillModel.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/core/util/PathUtf8.h"
@@ -335,16 +335,16 @@ void setHudContextActiveFromState(state::EditorState const& state) noexcept {
 }
 
 void drawFloatingGlassPill(
-    int                                  surfaceW,
-    int                                  surfaceH,
-    float                                dpiScale,
-    bool                                 recording,
-    int                                  recordedTicks,
-    bool                                 inWorld,
-    core::ui::FloatingPillState&         pill,
-    core::recording::RecordingEngine&    recordingEngine,
-    core::replay::PacketReplaySession&   replaySession,
-    state::EditorController&             controller,
+    int                                   surfaceW,
+    int                                   surfaceH,
+    float                                 dpiScale,
+    bool                                  recording,
+    int                                   recordedTicks,
+    bool                                  inWorld,
+    core::ui::FloatingPillState&          pill,
+    core::recording::RecordingEngine&     recordingEngine,
+    core::replay::ReplayEngine&           replaySession,
+    state::EditorController&              controller,
     state::recording::RecordingViewModel& recordingVm
 ) {
     core::ui::FloatingPillInput const input{
@@ -593,13 +593,13 @@ void drawReplayWorldTransitionToast(int surfaceW, int surfaceH, float dpiScale, 
 class AndroidRecordingSessionAdapter final : public playback::ports::IRecordingSession {
 public:
     AndroidRecordingSessionAdapter(
-        std::weak_ptr<std::atomic<bool>>   alive,
-        core::recording::RecordingEngine*  recordingEngine,
-        core::replay::PacketReplaySession* replaySession
+        std::weak_ptr<std::atomic<bool>>  alive,
+        core::recording::RecordingEngine* recordingEngine,
+        core::replay::ReplayEngine*       replaySession
     )
-        : mAlive(std::move(alive))
-        , mRecordingEngine(recordingEngine)
-        , mReplaySession(replaySession) {}
+    : mAlive(std::move(alive)),
+      mRecordingEngine(recordingEngine),
+      mReplaySession(replaySession) {}
 
     [[nodiscard]] bool isReplayMode() const override {
         auto const alive = mAlive.lock();
@@ -664,7 +664,7 @@ public:
 private:
     std::weak_ptr<std::atomic<bool>>   mAlive;
     core::recording::RecordingEngine*  mRecordingEngine{nullptr};
-    core::replay::PacketReplaySession* mReplaySession{nullptr};
+    core::replay::ReplayEngine*        mReplaySession{nullptr};
 };
 
 } // namespace
@@ -770,13 +770,13 @@ public:
         });
         mRecordingEngine->attachPacketObserver();
 
-        mReplaySession = std::make_shared<core::replay::PacketReplaySession>(*mRuntimePort);
+        mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mRuntimePort);
         mReplaySession->setWorldPlatformId(2);
         mReplaySession->setLegacyReplayLoader(&AndroidReplayStore::loadLegacyReplay);
         mReplaySession->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });
         mReplaySession->sweepOrphanWorldsIfIdle();
         std::weak_ptr<std::atomic<bool>> const                 weakAlive   = mAlive;
-        std::weak_ptr<core::replay::PacketReplaySession> const weakSession = mReplaySession;
+        std::weak_ptr<core::replay::ReplayEngine> const        weakSession = mReplaySession;
         AndroidGameRuntime::instance().setWorldEntitiesProvider(
             [this, weakAlive, weakSession]() -> std::optional<std::vector<ports::WorldEntitySnapshot>> {
                 auto const alive = weakAlive.lock();
@@ -1146,7 +1146,7 @@ private:
     std::unique_ptr<state::EditorContext>              mEditorContext;
     std::unique_ptr<AndroidGameRuntimePort>            mRuntimePort;
     std::unique_ptr<core::recording::RecordingEngine>  mRecordingEngine;
-    std::shared_ptr<core::replay::PacketReplaySession> mReplaySession;
+    std::shared_ptr<core::replay::ReplayEngine>        mReplaySession;
     std::unique_ptr<state::EditorController>           mEditorController;
     std::unique_ptr<AndroidRecordingSessionAdapter>    mRecordingSession;
     state::recording::RecordingViewModel               mRecordingViewModel;

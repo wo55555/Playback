@@ -304,11 +304,13 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/recording/ReplayArchiveExporter.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/DeferredSeekMoveCoalescer.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/EntityVisibilityDiff.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/PacketReplaySession.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/replay/GameRuntimeReplayBackend.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayArchiveDispatch.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayCameraController.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayChunkSchedule.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayClock.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayConfigPacketFilter.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEngine.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEntityRoster.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayMemorySoundCache.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayModDataRouter.cpp"
@@ -564,6 +566,7 @@ set(PLAYBACK_INTEGRATION_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/integration/contracts/zip_archive_contract_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/project_persistence_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/recording_engine_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/replay_engine_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/replay_library_test.cpp"
 )
 

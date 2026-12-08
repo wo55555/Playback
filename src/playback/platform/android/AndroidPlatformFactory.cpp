@@ -2,7 +2,7 @@
 
 #if defined(__ANDROID__)
 
-#include "playback/core/replay/PacketReplaySession.h"
+#include "playback/core/replay/ReplayEngine.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
 #include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
 #include "playback/platform/android/runtime/AndroidReplayStore.h"
@@ -19,7 +19,7 @@ PlatformBundle createPlatformBundle(Playback& owner) {
     bundle.zipArchive          = std::make_unique<io::LibzipArchive>();
     bundle.createReplaySession = []() {
         static android::AndroidGameRuntimePort sRuntimePort;
-        auto session = std::make_unique<core::replay::PacketReplaySession>(sRuntimePort);
+        auto                                   session = std::make_unique<core::replay::ReplayEngine>(sRuntimePort);
         session->setWorldPlatformId(2);
         session->setLegacyReplayLoader(&android::AndroidReplayStore::loadLegacyReplay);
         session->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });

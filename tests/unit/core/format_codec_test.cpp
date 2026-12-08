@@ -620,6 +620,233 @@ TEST(PlaybackChunkCodecTest, RejectsTruncatedMoveEntitiesV2Payload) {
     EXPECT_FALSE(badReader.readUntilNextTick(badTickSink, reachedEnd, &err));
 }
 
+TEST(PlaybackChunkCodecTest, DecodesLocalViewSamplesAndMemorySoundAndRejectsMalformed) {
+    PlaybackSnapshotContext ctx{};
+    ctx.dimensionId   = 0;
+    ctx.dimensionName = "overworld";
+
+    PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(ctx);
+    writer.endSnapshot();
+
+    writer.startAction(ActionNames::LocalViewSamples);
+    writer.stream().writeVarInt(2);
+    writer.stream().writeFloat(0.25f);
+    writer.stream().writeFloat(-12.5f);
+    writer.stream().writeFloat(90.0f);
+    writer.stream().writeFloat(0.75f);
+    writer.stream().writeFloat(15.25f);
+    writer.stream().writeFloat(-45.5f);
+    writer.finishAction(ActionNames::LocalViewSamples);
+
+    writer.startAction(ActionNames::MemorySound);
+    writer.stream().writeUnsignedInt64(0xCAFEBABE12345678ULL);
+    writer.stream().writeString("custom.sound.hit");
+    writer.stream().writeBool(true);
+    writer.stream().writeFloat(1.5f);
+    writer.stream().writeFloat(24.0f);
+    writer.stream().writeFloat(0.85f);
+    writer.stream().writeFloat(1.1f);
+    writer.stream().writeBool(false);
+    writer.stream().writeBool(true);
+    writer.finishAction(ActionNames::MemorySound);
+
+    writer.writeNextTick();
+
+    struct ViewAndSoundSink final : public IPlaybackActionSink {
+        std::vector<LocalViewSample>   localViewSamples;
+        std::vector<MemorySoundRecord> memorySounds;
+        int                            nextTicks      = 0;
+        int                            unknownActions = 0;
+
+        void onLocalViewSamples(std::span<LocalViewSample const> samples) override {
+            localViewSamples.insert(localViewSamples.end(), samples.begin(), samples.end());
+        }
+        void onMemorySound(MemorySoundRecord const& record) override { memorySounds.push_back(record); }
+        void onNextTick() override { ++nextTicks; }
+        void onUnknownAction(std::string_view, std::string_view) override { ++unknownActions; }
+    };
+
+    PlaybackChunkReader reader;
+    std::string         err;
+    ASSERT_TRUE(reader.open(writer.popBuffer(), &err)) << err;
+
+    ViewAndSoundSink snapSink;
+    ASSERT_TRUE(reader.readSnapshot(snapSink, &err)) << err;
+
+    ViewAndSoundSink tickSink;
+    bool             reachedEnd = false;
+    ASSERT_TRUE(reader.readUntilNextTick(tickSink, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    EXPECT_EQ(tickSink.unknownActions, 0);
+    EXPECT_EQ(tickSink.nextTicks, 1);
+
+    ASSERT_EQ(tickSink.localViewSamples.size(), 2u);
+    EXPECT_NEAR(tickSink.localViewSamples[0].fraction, 0.25f, 1e-6f);
+    EXPECT_NEAR(tickSink.localViewSamples[0].pitch, -12.5f, 1e-6f);
+    EXPECT_NEAR(tickSink.localViewSamples[0].yaw, 90.0f, 1e-6f);
+    EXPECT_NEAR(tickSink.localViewSamples[1].fraction, 0.75f, 1e-6f);
+    EXPECT_NEAR(tickSink.localViewSamples[1].pitch, 15.25f, 1e-6f);
+    EXPECT_NEAR(tickSink.localViewSamples[1].yaw, -45.5f, 1e-6f);
+
+    ASSERT_EQ(tickSink.memorySounds.size(), 1u);
+    EXPECT_EQ(tickSink.memorySounds[0].contentHash, 0xCAFEBABE12345678ULL);
+    EXPECT_EQ(tickSink.memorySounds[0].soundName, "custom.sound.hit");
+    EXPECT_TRUE(tickSink.memorySounds[0].is3D);
+    EXPECT_NEAR(tickSink.memorySounds[0].minDistance, 1.5f, 1e-6f);
+    EXPECT_NEAR(tickSink.memorySounds[0].maxDistance, 24.0f, 1e-6f);
+    EXPECT_NEAR(tickSink.memorySounds[0].volume, 0.85f, 1e-6f);
+    EXPECT_NEAR(tickSink.memorySounds[0].pitch, 1.1f, 1e-6f);
+    EXPECT_FALSE(tickSink.memorySounds[0].useLegacyMaxDistance);
+    EXPECT_TRUE(tickSink.memorySounds[0].isTTS);
+
+    // Reject truncated LocalViewSamples payload.
+    PlaybackChunkWriter badViewWriter;
+    badViewWriter.writeHeader();
+    badViewWriter.startSnapshot();
+    badViewWriter.writeSnapshotContext(ctx);
+    badViewWriter.endSnapshot();
+    badViewWriter.startAction(ActionNames::LocalViewSamples);
+    badViewWriter.stream().writeVarInt(2);
+    badViewWriter.stream().writeFloat(0.5f);
+    badViewWriter.finishAction(ActionNames::LocalViewSamples);
+    badViewWriter.writeNextTick();
+
+    PlaybackChunkReader badViewReader;
+    ASSERT_TRUE(badViewReader.open(badViewWriter.popBuffer(), &err)) << err;
+    ViewAndSoundSink badSink;
+    ASSERT_TRUE(badViewReader.readSnapshot(badSink, &err)) << err;
+    EXPECT_FALSE(badViewReader.readUntilNextTick(badSink, reachedEnd, &err));
+
+    // Reject truncated MemorySound payload.
+    PlaybackChunkWriter badSoundWriter;
+    badSoundWriter.writeHeader();
+    badSoundWriter.startSnapshot();
+    badSoundWriter.writeSnapshotContext(ctx);
+    badSoundWriter.endSnapshot();
+    badSoundWriter.startAction(ActionNames::MemorySound);
+    badSoundWriter.stream().writeUnsignedInt64(42ULL);
+    badSoundWriter.stream().writeString("truncated.sound");
+    badSoundWriter.finishAction(ActionNames::MemorySound);
+    badSoundWriter.writeNextTick();
+
+    PlaybackChunkReader badSoundReader;
+    ASSERT_TRUE(badSoundReader.open(badSoundWriter.popBuffer(), &err)) << err;
+    ASSERT_TRUE(badSoundReader.readSnapshot(badSink, &err)) << err;
+    EXPECT_FALSE(badSoundReader.readUntilNextTick(badSink, reachedEnd, &err));
+}
+
+TEST(PlaybackChunkCodecTest, DecodesModAndPersistentV1Actions) {
+    PlaybackSnapshotContext ctx{};
+    ctx.dimensionId   = 0;
+    ctx.dimensionName = "overworld";
+
+    std::vector<ModChannelDictEntry> const dictEntries = {
+        ModChannelDictEntry{3u, 0u, 1u, "mod:channel_a"},
+        ModChannelDictEntry{7u, 1u, 4u, "mod:channel_b"},
+    };
+    std::vector<ModDataEntry> const baselineEntries = {
+        ModDataEntry{3u, true, 101, {0xAA, 0xBB}},
+    };
+    ModDataEntry const singleModEntry{
+        7u,
+        false,
+        202,
+        {0x10, 0x20, 0x30}
+    };
+
+    PersistentBlockUpdates blockUpdates;
+    blockUpdates.dimensionId = 0;
+    blockUpdates.entries.push_back(PersistentBlockUpdateEntry{-12, 72, 34, 1u, "block_state_nbt"});
+
+    PersistentItemUpdates itemUpdates;
+    itemUpdates.entries.push_back(
+        PersistentItemUpdateEntry{5001, 6002ULL, PersistentItemSlotKind::ArmorHead, true, "helmet_nbt"}
+    );
+
+    PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(ctx);
+
+    writer.startAction(ActionNames::ModChannelDict);
+    writeModChannelDict(writer.stream(), dictEntries);
+    writer.finishAction(ActionNames::ModChannelDict);
+
+    writer.startAction(ActionNames::ModStateBaseline);
+    writeModStateBaseline(writer.stream(), baselineEntries);
+    writer.finishAction(ActionNames::ModStateBaseline);
+
+    writer.startAction(ActionNames::PersistentChunkCached);
+    writer.stream().writeVarInt(5);
+    writer.finishAction(ActionNames::PersistentChunkCached);
+    writer.endSnapshot();
+
+    writer.startAction(ActionNames::ModData);
+    writeModData(writer.stream(), singleModEntry);
+    writer.finishAction(ActionNames::ModData);
+
+    writer.startAction(ActionNames::PersistentBlockUpdate);
+    writePersistentBlockUpdates(writer.stream(), blockUpdates);
+    writer.finishAction(ActionNames::PersistentBlockUpdate);
+
+    writer.startAction(ActionNames::PersistentItemUpdate);
+    writePersistentItemUpdates(writer.stream(), itemUpdates);
+    writer.finishAction(ActionNames::PersistentItemUpdate);
+
+    writer.writeNextTick();
+
+    struct ModAndPersistentSink final : public IPlaybackActionSink {
+        std::vector<ModChannelDictEntry>        modChannelDict;
+        std::vector<ModDataEntry>               modStateBaselines;
+        std::vector<ModDataEntry>               modDataEntries;
+        std::vector<int32_t>                    persistentChunkIndices;
+        std::vector<PersistentBlockUpdateEntry> persistentBlockUpdates;
+        std::vector<PersistentItemUpdateEntry>  persistentItemUpdates;
+        int                                     nextTicks      = 0;
+        int                                     unknownActions = 0;
+
+        void onModChannelDict(std::span<ModChannelDictEntry const> entries) override {
+            modChannelDict.insert(modChannelDict.end(), entries.begin(), entries.end());
+        }
+        void onModStateBaseline(std::span<ModDataEntry const> entries) override {
+            modStateBaselines.insert(modStateBaselines.end(), entries.begin(), entries.end());
+        }
+        void onModData(ModDataEntry const& entry) override { modDataEntries.push_back(entry); }
+        void onPersistentChunkCached(int32_t cacheIndex) override { persistentChunkIndices.push_back(cacheIndex); }
+        void onPersistentBlockUpdate(PersistentBlockUpdateEntry const& entry) override {
+            persistentBlockUpdates.push_back(entry);
+        }
+        void onPersistentItemUpdate(PersistentItemUpdateEntry const& entry) override {
+            persistentItemUpdates.push_back(entry);
+        }
+        void onNextTick() override { ++nextTicks; }
+        void onUnknownAction(std::string_view, std::string_view) override { ++unknownActions; }
+    };
+
+    PlaybackChunkReader reader;
+    std::string         err;
+    ASSERT_TRUE(reader.open(writer.popBuffer(), &err)) << err;
+
+    ModAndPersistentSink sink;
+    ASSERT_TRUE(reader.readSnapshot(sink, &err)) << err;
+    bool reachedEnd = false;
+    ASSERT_TRUE(reader.readUntilNextTick(sink, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    EXPECT_EQ(sink.unknownActions, 0);
+    EXPECT_EQ(sink.nextTicks, 1);
+
+    EXPECT_EQ(sink.modChannelDict, dictEntries);
+    EXPECT_EQ(sink.modStateBaselines, baselineEntries);
+    ASSERT_EQ(sink.modDataEntries.size(), 1u);
+    EXPECT_EQ(sink.modDataEntries[0], singleModEntry);
+    EXPECT_EQ(sink.persistentChunkIndices, (std::vector<int32_t>{5}));
+    EXPECT_EQ(sink.persistentBlockUpdates, blockUpdates.entries);
+    EXPECT_EQ(sink.persistentItemUpdates, itemUpdates.entries);
+}
+
 // --- PlaybackArchive tests ---
 
 TEST(PlaybackArchiveTest, DeduplicatesCachedChunksAndSplitsChunksOnSave) {

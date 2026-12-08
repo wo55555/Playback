@@ -1,17 +1,20 @@
 #pragma once
 
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/replay/GameRuntimeReplayBackend.h"
+#include "playback/core/replay/LegacyReplayTypes.h"
+#include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
-#include "playback/core/replay/ReplayPacketStreamer.h"
-#include "playback/core/replay/ReplayWorldLifecycle.h"
+#include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/ports/IGameRuntime.h"
+#include "playback/ports/IReplayBackend.h"
 #include "playback/ports/IReplaySession.h"
 
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,48 +23,18 @@
 
 namespace playback::core::replay {
 
-struct LegacyReplaySample {
-    float tick{0.0f};
-    float x{0.0f};
-    float y{70.0f};
-    float z{0.0f};
-    float yaw{0.0f};
-    float pitch{0.0f};
-    float fov{70.0f};
-};
-
-struct LegacyReplayData {
-    std::string                          displayName;
-    std::string                          gameVersion;
-    int                                  protocolVersion{0};
-    int                                  totalTicks{0};
-    std::vector<LegacyReplaySample>      samples;
-    std::vector<ports::ReplayPlayerInfo> players;
-    std::vector<ports::ReplayEntityInfo> entities;
-    format::ReplayCompatibilityReport    compatibility;
-};
-
-using LegacyReplayLoaderFn = std::function<bool(
-    std::filesystem::path const& path,
-    LegacyReplayData&            outData,
-    std::string&                 outError,
-    std::string_view             runtimeGameVersion,
-    int                          runtimeProtocolVersion
-)>;
-
-using SaveLayoutPreferencesFn = std::function<void()>;
-
-// Platform-independent replay session composing ReplayClock, ReplayCameraController,
-// ReplayWorldLifecycle, and ReplayPacketStreamer over ports::IGameRuntime.
-class PacketReplaySession final : public ports::IReplaySession {
+// Unified platform-independent replay engine implementing ports::IReplaySession
+// over ReplayClock, ReplayCameraController, ReplayArchiveDispatch, and ports::IReplayBackend.
+class ReplayEngine final : public ports::IReplaySession {
 public:
-    explicit PacketReplaySession(ports::IGameRuntime& runtime);
-    ~PacketReplaySession() override;
+    explicit ReplayEngine(ports::IReplayBackend& backend);
+    explicit ReplayEngine(ports::IGameRuntime& runtime);
+    ~ReplayEngine() override;
 
-    PacketReplaySession(PacketReplaySession const&)            = delete;
-    PacketReplaySession& operator=(PacketReplaySession const&) = delete;
-    PacketReplaySession(PacketReplaySession&&)                 = delete;
-    PacketReplaySession& operator=(PacketReplaySession&&)      = delete;
+    ReplayEngine(ReplayEngine const&)            = delete;
+    ReplayEngine& operator=(ReplayEngine const&) = delete;
+    ReplayEngine(ReplayEngine&&)                 = delete;
+    ReplayEngine& operator=(ReplayEngine&&)      = delete;
 
     // Optional host callbacks and configuration
     void setLegacyReplayLoader(LegacyReplayLoaderFn fn);
@@ -130,6 +103,16 @@ public:
     [[nodiscard]] std::vector<ports::ReplayPlayerInfo> replayPlayers() const override;
     [[nodiscard]] std::vector<ports::ReplayEntityInfo> replayEntities() const override;
 
+    // ports::IReplaySession: World environment & entity visibility
+    void setTimeOfDayOverride(std::optional<double> ticks) noexcept override;
+    void setWeatherOverride(ReplayWeatherMode mode) noexcept override;
+    void setSolidSky(bool enabled, uint32_t color) noexcept override;
+    void applyEntityVisibility(
+        state::editing::model::SceneVisibility const& visibility,
+        uint64_t                                      subjectGeneration
+    ) override;
+    void clearEntityVisibility() override;
+
     // ports::IReplaySession: Layout persistence hook
     void saveLayoutPreferences() override;
 
@@ -139,13 +122,14 @@ private:
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
 
-    ports::IGameRuntime& mRuntime;
+    std::unique_ptr<GameRuntimeReplayBackend> mOwnedRuntimeBackend;
+    ports::IReplayBackend&                    mBackend;
+    ports::IGameRuntime*                      mRuntime{nullptr};
 
     mutable std::mutex     mMutex;
     ReplayClock            mClock;
     ReplayCameraController mCamera;
-    ReplayWorldLifecycle   mLifecycle;
-    ReplayPacketStreamer   mStreamer;
+    ReplayArchiveDispatch  mDispatch;
 
     std::filesystem::path                   mReplayFilePath;
     LegacyReplayLoaderFn                    mLegacyLoader;
@@ -153,6 +137,9 @@ private:
     int32_t                                 mWorldPlatformId{2};
     bool                                    mLiveSession{false};
     bool                                    mFullscreenNativeControl{false};
+    bool                                    mSnapshotPrimed{false};
+    bool                                    mSawWorldActive{false};
+    std::optional<int>                      mPendingSeekTick;
     bool                                    mHasLegacyData{false};
     LegacyReplayData                        mLegacyData;
     std::vector<ports::WorldEntitySnapshot> mCachedLiveEntities;

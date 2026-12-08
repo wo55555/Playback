@@ -170,7 +170,7 @@ private:
     keyframe::CameraRenderState                    mLatestPose{};
     std::unordered_map<int64_t, TrackedEntityPose> mEntityPoses;
     mutable std::mutex                             mRosterMutex;
-    // Guarded by mRosterMutex; callers must also synchronize stream state externally via PacketReplaySession::mMutex.
+    // Guarded by mRosterMutex; callers must also synchronize stream state externally via ReplayEngine::mMutex.
     ReplayEntityRoster                       mEntityRoster;
     std::unordered_map<std::string, int64_t> mPlayerUuidChoices;
     bool                                     mUseOptionalMovePlayerTeleportData{true};

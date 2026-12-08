@@ -238,22 +238,122 @@ TEST(AsyncArchiveWriterTest, WritesMemorySoundsModDataAndPersistentUpdates) {
     std::string         err;
     ASSERT_TRUE(chunkReader.open(chunkBytes, &err)) << err;
 
-    int unknownActionCount = 0;
-    class ActionCounterSink final : public IPlaybackActionSink {
+    struct CapturedExtras {
+        int                                     unknownActionCount{0};
+        std::vector<MemorySoundRecord>          memorySounds;
+        int                                     modChannelDictBatches{0};
+        std::vector<ModChannelDictEntry>        modChannelDict;
+        int                                     modStateBaselineBatches{0};
+        std::vector<ModDataEntry>               modStateBaselines;
+        std::vector<ModDataEntry>               modDataEntries;
+        std::vector<int32_t>                    persistentChunkCachedIndices;
+        std::vector<PersistentBlockUpdateEntry> persistentBlockUpdates;
+        std::vector<PersistentItemUpdateEntry>  persistentItemUpdates;
+    } captured;
+
+    class ExtrasCollectorSink final : public IPlaybackActionSink {
     public:
-        explicit ActionCounterSink(int& count) : mCount(count) {}
-        void onUnknownAction(std::string_view, std::string_view) override { ++mCount; }
+        explicit ExtrasCollectorSink(CapturedExtras& out) : mOut(out) {}
+
+        void onMemorySound(MemorySoundRecord const& record) override { mOut.memorySounds.push_back(record); }
+
+        void onModChannelDict(std::span<ModChannelDictEntry const> entries) override {
+            ++mOut.modChannelDictBatches;
+            mOut.modChannelDict.insert(mOut.modChannelDict.end(), entries.begin(), entries.end());
+        }
+
+        void onModStateBaseline(std::span<ModDataEntry const> entries) override {
+            ++mOut.modStateBaselineBatches;
+            mOut.modStateBaselines.insert(mOut.modStateBaselines.end(), entries.begin(), entries.end());
+        }
+
+        void onModData(ModDataEntry const& entry) override { mOut.modDataEntries.push_back(entry); }
+
+        void onPersistentChunkCached(int32_t cacheIndex) override {
+            mOut.persistentChunkCachedIndices.push_back(cacheIndex);
+        }
+
+        void onPersistentBlockUpdate(PersistentBlockUpdateEntry const& entry) override {
+            mOut.persistentBlockUpdates.push_back(entry);
+        }
+
+        void onPersistentItemUpdate(PersistentItemUpdateEntry const& entry) override {
+            mOut.persistentItemUpdates.push_back(entry);
+        }
+
+        void onUnknownAction(std::string_view, std::string_view) override { ++mOut.unknownActionCount; }
 
     private:
-        int& mCount;
-    } counterSink(unknownActionCount);
+        CapturedExtras& mOut;
+    } collectorSink(captured);
 
     bool reachedEnd = false;
-    ASSERT_TRUE(chunkReader.readUntilNextTick(counterSink, reachedEnd, &err)) << err;
+    ASSERT_TRUE(chunkReader.readUntilNextTick(collectorSink, reachedEnd, &err)) << err;
     EXPECT_FALSE(reachedEnd);
-    // 3 MemorySound + 1 ModChannelDict + 1 ModData + 1 PersistentBlockUpdate + 1 PersistentItemUpdate = 7 actions.
-    EXPECT_EQ(unknownActionCount, 7);
-    ASSERT_TRUE(chunkReader.readUntilNextTick(counterSink, reachedEnd, &err)) << err;
+    EXPECT_EQ(captured.unknownActionCount, 0);
+
+    ASSERT_EQ(captured.memorySounds.size(), 3u);
+    EXPECT_EQ(captured.memorySounds[0].contentHash, hashA);
+    EXPECT_EQ(captured.memorySounds[0].soundName, "sound.alpha");
+    EXPECT_TRUE(captured.memorySounds[0].is3D);
+    EXPECT_NEAR(captured.memorySounds[0].minDistance, 2.0f, 1e-6f);
+    EXPECT_NEAR(captured.memorySounds[0].maxDistance, 16.0f, 1e-6f);
+    EXPECT_NEAR(captured.memorySounds[0].volume, 0.9f, 1e-6f);
+    EXPECT_NEAR(captured.memorySounds[0].pitch, 1.0f, 1e-6f);
+    EXPECT_FALSE(captured.memorySounds[0].useLegacyMaxDistance);
+    EXPECT_FALSE(captured.memorySounds[0].isTTS);
+
+    EXPECT_EQ(captured.memorySounds[1].contentHash, hashA);
+    EXPECT_EQ(captured.memorySounds[1].soundName, "sound.alpha");
+    EXPECT_FALSE(captured.memorySounds[1].is3D);
+    EXPECT_NEAR(captured.memorySounds[1].volume, 0.5f, 1e-6f);
+    EXPECT_NEAR(captured.memorySounds[1].pitch, 1.2f, 1e-6f);
+    EXPECT_TRUE(captured.memorySounds[1].useLegacyMaxDistance);
+    EXPECT_TRUE(captured.memorySounds[1].isTTS);
+
+    EXPECT_EQ(captured.memorySounds[2].contentHash, hashB);
+    EXPECT_EQ(captured.memorySounds[2].soundName, "sound.beta");
+    EXPECT_TRUE(captured.memorySounds[2].is3D);
+    EXPECT_NEAR(captured.memorySounds[2].minDistance, 1.0f, 1e-6f);
+    EXPECT_NEAR(captured.memorySounds[2].maxDistance, 32.0f, 1e-6f);
+    EXPECT_NEAR(captured.memorySounds[2].volume, 1.0f, 1e-6f);
+    EXPECT_NEAR(captured.memorySounds[2].pitch, 0.8f, 1e-6f);
+    EXPECT_FALSE(captured.memorySounds[2].useLegacyMaxDistance);
+    EXPECT_FALSE(captured.memorySounds[2].isTTS);
+
+    EXPECT_EQ(captured.modChannelDictBatches, 1);
+    ASSERT_EQ(captured.modChannelDict.size(), 1u);
+    EXPECT_EQ(captured.modChannelDict[0].channelId, 1u);
+    EXPECT_EQ(captured.modChannelDict[0].kind, 0u);
+    EXPECT_EQ(captured.modChannelDict[0].version, 2u);
+    EXPECT_EQ(captured.modChannelDict[0].name, "mod:state");
+
+    EXPECT_EQ(captured.modStateBaselineBatches, 0);
+    EXPECT_TRUE(captured.modStateBaselines.empty());
+
+    ASSERT_EQ(captured.modDataEntries.size(), 1u);
+    EXPECT_EQ(captured.modDataEntries[0].channelId, 1u);
+    EXPECT_TRUE(captured.modDataEntries[0].isLocalPlayer);
+    EXPECT_EQ(captured.modDataEntries[0].actorRuntimeId, 42);
+    EXPECT_EQ(captured.modDataEntries[0].payload, (std::vector<uint8_t>{0x01, 0x02, 0x03}));
+
+    EXPECT_TRUE(captured.persistentChunkCachedIndices.empty());
+
+    ASSERT_EQ(captured.persistentBlockUpdates.size(), 1u);
+    EXPECT_EQ(captured.persistentBlockUpdates[0].x, 10);
+    EXPECT_EQ(captured.persistentBlockUpdates[0].y, 64);
+    EXPECT_EQ(captured.persistentBlockUpdates[0].z, -5);
+    EXPECT_EQ(captured.persistentBlockUpdates[0].layer, 0u);
+    EXPECT_EQ(captured.persistentBlockUpdates[0].blockNbt, "block_nbt");
+
+    ASSERT_EQ(captured.persistentItemUpdates.size(), 1u);
+    EXPECT_EQ(captured.persistentItemUpdates[0].actorUniqueId, 42);
+    EXPECT_EQ(captured.persistentItemUpdates[0].actorRuntimeId, 42ULL);
+    EXPECT_EQ(captured.persistentItemUpdates[0].slot, PersistentItemSlotKind::MainHand);
+    EXPECT_TRUE(captured.persistentItemUpdates[0].wasNonEmpty);
+    EXPECT_EQ(captured.persistentItemUpdates[0].itemNbt, "item_nbt");
+
+    ASSERT_TRUE(chunkReader.readUntilNextTick(collectorSink, reachedEnd, &err)) << err;
     EXPECT_TRUE(reachedEnd);
 }
 

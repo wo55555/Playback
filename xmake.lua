@@ -319,11 +319,13 @@ local playback_core_files = {
     "src/playback/core/recording/ReplayArchiveExporter.cpp",
     "src/playback/core/replay/DeferredSeekMoveCoalescer.cpp",
     "src/playback/core/replay/EntityVisibilityDiff.cpp",
-    "src/playback/core/replay/PacketReplaySession.cpp",
+    "src/playback/core/replay/GameRuntimeReplayBackend.cpp",
+    "src/playback/core/replay/ReplayArchiveDispatch.cpp",
     "src/playback/core/replay/ReplayCameraController.cpp",
     "src/playback/core/replay/ReplayChunkSchedule.cpp",
     "src/playback/core/replay/ReplayClock.cpp",
     "src/playback/core/replay/ReplayConfigPacketFilter.cpp",
+    "src/playback/core/replay/ReplayEngine.cpp",
     "src/playback/core/replay/ReplayEntityRoster.cpp",
     "src/playback/core/replay/ReplayMemorySoundCache.cpp",
     "src/playback/core/replay/ReplayModDataRouter.cpp",
@@ -613,6 +615,7 @@ local playback_integration_test_files = {
     "tests/integration/contracts/zip_archive_contract_test.cpp",
     "tests/integration/project_persistence_test.cpp",
     "tests/integration/recording_engine_test.cpp",
+    "tests/integration/replay_engine_test.cpp",
     "tests/integration/replay_library_test.cpp",
 }
 
