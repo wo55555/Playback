@@ -59,12 +59,11 @@
 #include <vector>
 
 namespace playback::replay {
-using namespace playback::action;
 using namespace playback::packet;
 using namespace playback::record;
 using namespace detail;
 
-bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGamePacket> const& packets) {
+bool ReplaySession::prepareReplayResourcePacks(std::vector<core::format::SerializedPacket> const& packets) {
     mReplayResourcePacksInfo.store(nullptr, std::memory_order_release);
     mReplayResourcePackStack.store(nullptr, std::memory_order_release);
     mReplayCachedResourcePacksLoaded       = false;
@@ -74,20 +73,20 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
     auto client = playback::game::clientInstance();
     if (!client) return false;
 
-    auto findPacket = [&packets](MinecraftPacketIds packetId) -> PlaybackSerializedGamePacket const* {
+    auto findPacket = [&packets](MinecraftPacketIds packetId) -> core::format::SerializedPacket const* {
         for (auto it = packets.rbegin(); it != packets.rend(); ++it) {
-            if (it->mPacketId == static_cast<int32_t>(packetId)) return &*it;
+            if (it->packetId == static_cast<uint16_t>(packetId)) return &*it;
         }
         return nullptr;
     };
-    auto decodePacket = [](PlaybackSerializedGamePacket const& serialized) {
-        auto packet = MinecraftPackets::createPacket(static_cast<MinecraftPacketIds>(serialized.mPacketId));
+    auto decodePacket = [](core::format::SerializedPacket const& serialized) {
+        auto packet = MinecraftPackets::createPacket(static_cast<MinecraftPacketIds>(serialized.packetId));
         if (!packet) throw std::runtime_error("Unable to create a recorded resource-pack packet");
 
-        ReadOnlyBinaryStream stream(serialized.mPayload, false);
+        ReadOnlyBinaryStream stream(serialized.payload, false);
         if (!packet->read(stream) || !stream.ensureReadCompleted()) {
             throw std::runtime_error(
-                std::format("Unable to decode recorded resource-pack packet {}", serialized.mPacketId)
+                std::format("Unable to decode recorded resource-pack packet {}", serialized.packetId)
             );
         }
         return packet;
@@ -155,7 +154,7 @@ bool ReplaySession::prepareReplayResourcePacks(std::vector<PlaybackSerializedGam
     return true;
 }
 
-void ReplaySession::prepareRecordedBlockRegistry(std::vector<PlaybackSerializedGamePacket> const& packets) {
+void ReplaySession::prepareRecordedBlockRegistry(std::vector<core::format::SerializedPacket> const& packets) {
     mReplayStartGame.reset();
     mRecordedBlockRegistryApplied = false;
 
@@ -164,9 +163,9 @@ void ReplaySession::prepareRecordedBlockRegistry(std::vector<PlaybackSerializedG
         return;
     }
 
-    PlaybackSerializedGamePacket const* serialized = nullptr;
+    core::format::SerializedPacket const* serialized = nullptr;
     for (auto it = packets.rbegin(); it != packets.rend(); ++it) {
-        if (it->mPacketId == static_cast<int32_t>(MinecraftPacketIds::StartGame)) {
+        if (it->packetId == static_cast<uint16_t>(MinecraftPacketIds::StartGame)) {
             serialized = &*it;
             break;
         }
@@ -180,7 +179,7 @@ void ReplaySession::prepareRecordedBlockRegistry(std::vector<PlaybackSerializedG
         auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::StartGame);
         if (!packet) throw std::runtime_error("Unable to create a recorded StartGame packet");
 
-        ReadOnlyBinaryStream stream(serialized->mPayload, false);
+        ReadOnlyBinaryStream stream(serialized->payload, false);
         if (!packet->read(stream) || !stream.ensureReadCompleted()) {
             throw std::runtime_error("Unable to decode the recorded StartGame packet");
         }
@@ -195,7 +194,7 @@ void ReplaySession::prepareRecordedBlockRegistry(std::vector<PlaybackSerializedG
     }
 }
 
-void ReplaySession::prepareRecordedItemRegistry(std::vector<PlaybackSerializedGamePacket> const& packets) {
+void ReplaySession::prepareRecordedItemRegistry(std::vector<core::format::SerializedPacket> const& packets) {
     std::lock_guard lock(mReplayItemRegistryMutex);
     mReplayItemRegistryPayload.clear();
     mRecordedItemRegistryApplied.store(false, std::memory_order_release);
@@ -206,8 +205,8 @@ void ReplaySession::prepareRecordedItemRegistry(std::vector<PlaybackSerializedGa
     }
 
     for (auto it = packets.rbegin(); it != packets.rend(); ++it) {
-        if (it->mPacketId != static_cast<int32_t>(MinecraftPacketIds::ItemRegistryPacket)) continue;
-        mReplayItemRegistryPayload = it->mPayload;
+        if (it->packetId != static_cast<uint16_t>(MinecraftPacketIds::ItemRegistryPacket)) continue;
+        mReplayItemRegistryPayload = it->payload;
         return;
     }
     getLogger().warn("Replay has no item registry; custom items in this recording stay unresolved");

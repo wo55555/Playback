@@ -1,6 +1,5 @@
 #include "ReplaySessionInternal.h"
 
-#include "playback/action/Action.h"
 #include "playback/core/replay/ReplayClock.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
@@ -80,7 +79,6 @@
 #include <vector>
 
 namespace playback::replay {
-using namespace playback::action;
 using namespace playback::packet;
 using namespace playback::record;
 using namespace detail;
@@ -214,9 +212,13 @@ void ageReplayParticles() {
 
 } // namespace
 
-ReplaySession::ReplaySession() { action::registerBuiltinReplayActions(mActionRegistry); }
+ReplaySession::ReplaySession() = default;
 
 ReplaySession::~ReplaySession() = default;
+
+void ReplaySession::failAction(std::string message) {
+    if (!mActionError) mActionError = std::move(message);
+}
 
 bool ReplaySession::start(std::filesystem::path filePath) {
     if (mActive || mCleanupState != CleanupState::None || !mReplayLevelId.empty()) {
@@ -348,7 +350,7 @@ bool ReplaySession::start(std::filesystem::path filePath) {
         extractRecordedCustomDimensions(configurationPackets, *dimensionProfile, mReplayDimensionDataPayloads);
         for (size_t i = 1; i < mReaders.size(); ++i) {
             auto const chunkConfigPackets =
-                mReaders[i]->readConfigurationPackets(static_cast<int32_t>(MinecraftPacketIds::DimensionDataPacket));
+                mReaders[i]->readConfigurationPackets(static_cast<uint16_t>(MinecraftPacketIds::DimensionDataPacket));
             extractRecordedCustomDimensions(chunkConfigPackets, *dimensionProfile, mReplayDimensionDataPayloads);
         }
         for (auto const& snapshot : mSnapshotContexts) {
@@ -583,7 +585,7 @@ void ReplaySession::clearReplayData() {
     mChunkInjectionStartedAt    = {};
     mChunkInjectionDurationsMs.clear();
     mChunkPlanPreparationMs = 0.0;
-    mActionRegistry.resetAll();
+    clearActionError();
 }
 
 void ReplaySession::finishWorldCleanup() {
@@ -2128,9 +2130,14 @@ bool ReplaySession::init(std::filesystem::path filePath) {
             getLogger().error("Replay archive does not contain {}", chunkName);
             return false;
         }
-        auto reader = std::make_unique<ReplayReader>(*chunk);
+        auto reader = std::make_unique<core::format::PlaybackChunkReader>();
         reader->setUnknownFramePolicy(unknownPolicy);
-        auto context          = reader->readSnapshotContext();
+        std::string err;
+        if (!reader->open(*chunk, &err)) throw std::runtime_error(err);
+        PlaybackSnapshotContext context{};
+        if (!reader->readSnapshotContextOnly(context)) {
+            throw std::runtime_error("Unable to read replay snapshot context");
+        }
         auto recordTransition = [&](int64_t transitionTick) {
             if (transitionTick >= 0 && transitionTick <= std::max(0, mMeta.totalTicks)
                 && transitionTick <= std::numeric_limits<int>::max()) {
@@ -2273,7 +2280,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mChunkInjectionStartedAt    = {};
     mChunkInjectionDurationsMs.clear();
     mChunkPlanPreparationMs = 0.0;
-    mActionRegistry.resetAll();
+    clearActionError();
     clearNetworkContext();
     return true;
 }
@@ -2316,7 +2323,7 @@ bool ReplaySession::advanceReplayReader(bool stopAtEnd) {
         for (auto const& entry : mReaders[mReaderIndex]->readSnapshotModChannelDict()) {
             mModDataRouter.registerChannel(entry);
         }
-        mReaders[mReaderIndex]->resetToStart();
+        mReaders[mReaderIndex]->rewindTimeline();
     }
     drainReaderDroppedFrames();
     if (mReplayFailed) throw std::runtime_error("Unable to apply a replay action");
@@ -2339,7 +2346,18 @@ bool ReplaySession::advanceReplayTick(bool stopAtEnd) {
         }
 
         auto& reader = mReaders[mReaderIndex];
-        if (!reader->handleNextAction(*this)) {
+        clearActionError();
+        bool        reachedEnd = false;
+        std::string err;
+        if (!reader->readNextAction(*this, reachedEnd, &err)) {
+            drainReaderDroppedFrames();
+            throw std::runtime_error(err);
+        }
+        if (hasActionError()) {
+            drainReaderDroppedFrames();
+            throw std::runtime_error(*mActionError);
+        }
+        if (reachedEnd) {
             if (nextReaderForcesSnapshot()
                 && (mScreenPreview || hasPoppableReplayScreenOpen() || mScreenCloseWaitTicks > 0)
                 && !ensureReplayScreenClosedForMutation("snapshot")) {

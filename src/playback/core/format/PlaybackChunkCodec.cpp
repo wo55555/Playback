@@ -1,6 +1,10 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 
+#include "playback/core/protocol/PacketIds.h"
+
+#include <algorithm>
 #include <format>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -14,6 +18,30 @@ void setError(std::string* error, std::string message) {
     if (error != nullptr) {
         *error = std::move(message);
     }
+}
+
+template <typename Fn>
+bool scanRegionFrames(std::string_view regionBytes, core::action::ChunkActionTable const& actionTable, Fn&& onFrame) {
+    ByteBuffer buf(regionBytes);
+    while (buf.mReadPointer < buf.view().size()) {
+        auto const localIdRes = buf.getUnsignedVarInt();
+        if (!localIdRes || !actionTable.contains(localIdRes.value())) {
+            return false;
+        }
+        auto const sizeRes = buf.getUnsignedInt();
+        if (!sizeRes) {
+            return false;
+        }
+        uint32_t const dataSize  = sizeRes.value();
+        uint64_t const remaining = buf.view().size() - buf.mReadPointer;
+        if (dataSize > remaining) {
+            return false;
+        }
+        std::string_view const payload  = buf.view().substr(static_cast<std::size_t>(buf.mReadPointer), dataSize);
+        buf.mReadPointer               += dataSize;
+        onFrame(actionTable.nameAt(localIdRes.value()), payload);
+    }
+    return true;
 }
 
 void writeUnsignedIntAt(ByteBuffer& buffer, uint64_t pos, uint32_t value) {
@@ -660,9 +688,7 @@ public:
             decodeCtx->fail("PlaybackChunkReader: invalid PersistentBlockUpdate action");
             return;
         }
-        for (PersistentBlockUpdateEntry const& entry : updates->entries) {
-            decodeCtx->sink().onPersistentBlockUpdate(entry);
-        }
+        decodeCtx->sink().onPersistentBlockUpdates(*updates);
     }
 };
 
@@ -1041,11 +1067,24 @@ std::string PlaybackChunkWriter::popBuffer() {
 
 PlaybackChunkReader::PlaybackChunkReader() { registerChunkActionDecoders(mActionRegistry); }
 
+void PlaybackChunkReader::setUnknownFramePolicy(UnknownFramePolicy policy) noexcept { mUnknownFramePolicy = policy; }
+
+UnknownFramePolicy PlaybackChunkReader::unknownFramePolicy() const noexcept { return mUnknownFramePolicy; }
+
+uint32_t PlaybackChunkReader::droppedUnknownFrames() const noexcept { return mDroppedUnknownFrames; }
+
+uint32_t PlaybackChunkReader::takeDroppedUnknownFrames() noexcept {
+    uint32_t const count  = mDroppedUnknownFrames;
+    mDroppedUnknownFrames = 0;
+    return count;
+}
+
 bool PlaybackChunkReader::open(std::string_view chunkBytes, std::string* error) {
-    mIsOpen         = false;
-    mSnapshotSize   = 0;
-    mSnapshotOffset = 0;
-    mActionsOffset  = 0;
+    mIsOpen               = false;
+    mSnapshotSize         = 0;
+    mSnapshotOffset       = 0;
+    mActionsOffset        = 0;
+    mDroppedUnknownFrames = 0;
     mNextTickLocalId.reset();
     mActionTable.clear();
     mBoundActions.clear();
@@ -1144,6 +1183,91 @@ bool PlaybackChunkReader::readSnapshotContextOnly(PlaybackSnapshotContext& outCt
     return decodeSnapshotContextPayload(payload, outCtx, nullptr);
 }
 
+std::vector<SerializedPacket>
+PlaybackChunkReader::readConfigurationPackets(std::optional<uint16_t> filterPacketId) const {
+    std::vector<SerializedPacket> packets;
+    if (!mIsOpen || mSnapshotOffset >= mActionsOffset) {
+        return packets;
+    }
+
+    std::string_view const snapshotBytes =
+        mStream.view().substr(static_cast<std::size_t>(mSnapshotOffset), mSnapshotSize);
+    bool const ok =
+        scanRegionFrames(snapshotBytes, mActionTable, [&](std::string_view actionName, std::string_view payload) {
+            if (actionName != core::action::ActionNames::ConfigurationPacket) {
+                return;
+            }
+            uint16_t         packetId = 0;
+            std::string_view packetPayload;
+            if (decodePacketPayload(payload, packetId, packetPayload, "ConfigurationPacket", nullptr)
+                && (!filterPacketId.has_value() || packetId == *filterPacketId)) {
+                packets.push_back(SerializedPacket{packetId, std::string(packetPayload)});
+            }
+        });
+    if (!ok) {
+        packets.clear();
+    }
+    return packets;
+}
+
+std::vector<ModChannelDictEntry> PlaybackChunkReader::readSnapshotModChannelDict() const {
+    std::vector<ModChannelDictEntry> entries;
+    if (!mIsOpen || mSnapshotOffset >= mActionsOffset) {
+        return entries;
+    }
+
+    std::string_view const snapshotBytes =
+        mStream.view().substr(static_cast<std::size_t>(mSnapshotOffset), mSnapshotSize);
+    bool const ok =
+        scanRegionFrames(snapshotBytes, mActionTable, [&](std::string_view actionName, std::string_view payload) {
+            if (actionName != core::action::ActionNames::ModChannelDict) {
+                return;
+            }
+            ByteBuffer dictBuf(payload);
+            if (auto decoded = readModChannelDict(dictBuf); decoded && dictBuf.mReadPointer == dictBuf.view().size()) {
+                entries.insert(
+                    entries.end(),
+                    std::make_move_iterator(decoded->begin()),
+                    std::make_move_iterator(decoded->end())
+                );
+            }
+        });
+    if (!ok) {
+        entries.clear();
+    }
+    return entries;
+}
+
+std::vector<int> PlaybackChunkReader::readDimensionTransitionTickOffsets() const {
+    std::vector<int> transitionTicks;
+    uint64_t const   totalSize = mStream.view().size();
+    if (!mIsOpen || mActionsOffset >= totalSize) {
+        return transitionTicks;
+    }
+
+    int                    currentTick   = 0;
+    std::string_view const timelineBytes = mStream.view().substr(static_cast<std::size_t>(mActionsOffset));
+    bool const             ok =
+        scanRegionFrames(timelineBytes, mActionTable, [&](std::string_view actionName, std::string_view payload) {
+            if (actionName == core::action::ActionNames::NextTick) {
+                ++currentTick;
+                return;
+            }
+            if (actionName == core::action::ActionNames::GamePacket) {
+                uint16_t         packetId = 0;
+                std::string_view packetPayload;
+                if (decodePacketPayload(payload, packetId, packetPayload, "GamePacket", nullptr)
+                    && packetId == core::protocol::PacketIds::ChangeDimension) {
+                    transitionTicks.emplace_back(currentTick);
+                }
+            }
+        });
+    if (!ok) {
+        transitionTicks.clear();
+    }
+    return transitionTicks;
+}
+
 bool PlaybackChunkReader::readSnapshot(IPlaybackActionSink& sink, std::string* error) {
     if (!mIsOpen) {
         setError(error, "PlaybackChunkReader: chunk is not open");
@@ -1159,6 +1283,30 @@ bool PlaybackChunkReader::readSnapshot(IPlaybackActionSink& sink, std::string* e
     }
     sink.onSnapshotEnd();
     return true;
+}
+
+bool PlaybackChunkReader::hasRemainingActions() const noexcept {
+    return mIsOpen && std::max(mStream.mReadPointer, mActionsOffset) < mStream.view().size();
+}
+
+bool PlaybackChunkReader::readNextAction(IPlaybackActionSink& sink, bool& reachedEnd, std::string* error) {
+    reachedEnd = false;
+    if (!mIsOpen) {
+        setError(error, "PlaybackChunkReader: chunk is not open");
+        return false;
+    }
+
+    if (mStream.mReadPointer < mActionsOffset) {
+        mStream.mReadPointer = mActionsOffset;
+    }
+
+    uint64_t const totalSize = mStream.view().size();
+    if (!hasRemainingActions()) {
+        reachedEnd = true;
+        return true;
+    }
+
+    return dispatchFrame(totalSize, "chunk", sink, nullptr, error);
 }
 
 bool PlaybackChunkReader::readUntilNextTick(IPlaybackActionSink& sink, bool& reachedEnd, std::string* error) {
@@ -1241,6 +1389,14 @@ bool PlaybackChunkReader::dispatchFrame(
     ByteBuffer         payloadBuffer(payload);
     ChunkDecodeContext decodeCtx(sink, error);
     if (!mBoundActions.tryDispatch(localId, decodeCtx, payloadBuffer)) {
+        if (mUnknownFramePolicy == UnknownFramePolicy::StrictError) {
+            setError(
+                error,
+                std::format("PlaybackChunkReader: unknown action '{}' in {}", mActionTable.nameAt(localId), regionName)
+            );
+            return false;
+        }
+        ++mDroppedUnknownFrames;
         sink.onUnknownAction(mActionTable.nameAt(localId), payload);
         return true;
     }

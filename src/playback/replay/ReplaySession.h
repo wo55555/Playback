@@ -1,8 +1,8 @@
 #pragma once
 
-#include "playback/action/Action.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/ModDataCodec.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
@@ -10,7 +10,6 @@
 #include "playback/core/replay/ReplayModDataRouter.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/integration/CompatClock.h"
-#include "playback/io/ReplayReader.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/record/Recorder.h"
 #include "playback/state/editing/models/MathTypes.h"
@@ -70,9 +69,7 @@ using RecordedBlockProperty = std::pair<std::string, CompoundTag>;
 enum class MinecraftPacketIds : int;
 
 namespace playback::replay {
-using playback::io::PlaybackSerializedGamePacket;
-using playback::io::PlaybackSnapshotContext;
-using playback::io::ReplayReader;
+using playback::core::format::PlaybackSnapshotContext;
 using playback::record::PlaybackChunkMeta;
 using playback::record::PlaybackMeta;
 using playback::record::PlaybackView;
@@ -97,11 +94,7 @@ struct ReplayCameraViewpoint {
     float fov{70.0f};
 };
 
-struct ReplaySessionActionAccess;
-
-class ReplaySession : public action::IActionContext {
-    friend struct ReplaySessionActionAccess;
-    friend class playback::io::ReplayReader;
+class ReplaySession final : public core::format::IPlaybackActionSink {
 
 private:
     // Interactive seeks wait on their batch, so they inject every column without this limit.
@@ -377,8 +370,8 @@ private:
     std::string                             mRecordedGameVersion;
     bool                                    mUsingPersistentChunks{false};
 
-    std::vector<std::unique_ptr<ReplayReader>> mReaders;
-    std::vector<PlaybackSnapshotContext>       mSnapshotContexts;
+    std::vector<std::unique_ptr<core::format::PlaybackChunkReader>> mReaders;
+    std::vector<PlaybackSnapshotContext>                            mSnapshotContexts;
     std::vector<int>                           mDimensionTransitionTicks;
     std::vector<std::string>                   mChunkPackets;
     std::vector<std::string>                   mSubChunkPackets;
@@ -531,8 +524,12 @@ private:
     // Observer hotbar saved while another player's HUD is shown, so the recorder's slots can be put back.
     std::unique_ptr<FollowedHudMirror> mFollowedHudMirror;
 
-    core::replay::ReplayModDataRouter                               mModDataRouter;
-    action::ActionHandlerRegistry                                   mActionRegistry;
+    core::replay::ReplayModDataRouter mModDataRouter;
+    std::optional<std::string>        mActionError;
+
+    void               failAction(std::string message);
+    [[nodiscard]] bool hasActionError() const noexcept { return mActionError.has_value(); }
+    void               clearActionError() noexcept { mActionError.reset(); }
 
     // Client main thread owning the live Level, Player, and BlockSource for raycasts.
     std::atomic<std::thread::id> mClientThreadId{};
@@ -562,7 +559,11 @@ private:
 
     void applyInitialSnapshot();
 
-    void applySnapshot(ReplayReader& reader, bool followRecordedPlayer, bool serverPlayerRelocated = false);
+    void applySnapshot(
+        core::format::PlaybackChunkReader& reader,
+        bool                               followRecordedPlayer,
+        bool                               serverPlayerRelocated = false
+    );
 
     [[nodiscard]] bool
     ensureReplayDimension(DimensionType target, PlaybackView const& view, bool relocateWithinDimension = false);
@@ -651,18 +652,18 @@ private:
     // Brings the preview in line with the recorded screen after a seek landed.
     void syncScreenPreviewAfterSeek();
 
-    [[nodiscard]] bool prepareReplayResourcePacks(std::vector<PlaybackSerializedGamePacket> const& packets);
+    [[nodiscard]] bool prepareReplayResourcePacks(std::vector<core::format::SerializedPacket> const& packets);
 
     void releaseReplayResourcePacks();
 
-    void prepareRecordedBlockRegistry(std::vector<PlaybackSerializedGamePacket> const& packets);
+    void prepareRecordedBlockRegistry(std::vector<core::format::SerializedPacket> const& packets);
 
-    void prepareRecordedItemRegistry(std::vector<PlaybackSerializedGamePacket> const& packets);
+    void prepareRecordedItemRegistry(std::vector<core::format::SerializedPacket> const& packets);
 
     static void extractRecordedCustomDimensions(
-        std::vector<PlaybackSerializedGamePacket> const& packets,
-        ReplayDimensionProfile&                          profile,
-        std::vector<RecordedDimensionDataPayload>&       outPayloads
+        std::vector<core::format::SerializedPacket> const& packets,
+        ReplayDimensionProfile&                            profile,
+        std::vector<RecordedDimensionDataPayload>&         outPayloads
     );
 
     void applyRecordedDimensionDataToClient();
@@ -1159,14 +1160,40 @@ public:
 
     void onLevelChunkHandled(ChunkPos const& pos, Dimension const& dimension);
 
-    [[nodiscard]] action::ActionHandlerRegistry&       actionRegistry() noexcept { return mActionRegistry; }
-    [[nodiscard]] action::ActionHandlerRegistry const& actionRegistry() const noexcept { return mActionRegistry; }
-
     bool sendRecordedTickPacket();
 
     [[nodiscard]] int cacheInlineChunkPacket(MinecraftPacketIds packetId, std::string payload);
 
 private:
+    void onSnapshotContext(core::format::PlaybackSnapshotContext const& context) override;
+    void onLevelChunkCached(int32_t cacheIndex) override;
+    void onSubChunkCached(int32_t cacheIndex) override;
+    void onNextTick() override;
+    void onCreateLocalPlayer(std::string_view rawAddPlayerPayload) override;
+    void onConfigurationPacket(uint16_t packetId, std::string_view payload) override;
+    void onGamePacket(uint16_t packetId, std::string_view payload) override;
+    void onMoveEntities(std::span<core::format::EntityMoveSample const> samples) override;
+    void onLocalCameraPose(
+        float offsetX,
+        float offsetY,
+        float offsetZ,
+        float fov,
+        bool  hasView,
+        float viewX,
+        float viewY,
+        float viewZ,
+        float viewYaw,
+        float viewPitch
+    ) override;
+    void onLocalViewSamples(std::span<core::format::LocalViewSample const> samples) override;
+    void onMemorySound(core::format::MemorySoundRecord const& record) override;
+    void onPersistentChunkCached(int32_t cacheIndex) override;
+    void onPersistentBlockUpdates(core::format::PersistentBlockUpdates const& batch) override;
+    void onPersistentItemUpdate(core::format::PersistentItemUpdateEntry const& entry) override;
+    void onModChannelDict(std::span<core::format::ModChannelDictEntry const> entries) override;
+    void onModStateBaseline(std::span<core::format::ModDataEntry const> entries) override;
+    void onModData(core::format::ModDataEntry const& entry) override;
+
     struct CompatSnapshotGuard {
         ReplaySession const& session;
         ~CompatSnapshotGuard() {

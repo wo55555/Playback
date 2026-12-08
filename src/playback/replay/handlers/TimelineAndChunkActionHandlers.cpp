@@ -1,135 +1,83 @@
-#include "ReplayActionHandlers.h"
+#include "playback/replay/ReplaySession.h"
 
 #include "playback/integration/CompatClock.h"
-#include "playback/io/ReplayReader.h"
 #include "playback/replay/ReplaySessionInternal.h"
 
 #include "mc/world/level/Level.h"
 
 #include <cstdint>
-#include <memory>
-#include <stdexcept>
-#include <string_view>
 
 namespace playback::replay {
 using namespace detail;
 
-class ReplaySessionActionAccess::NextTickActionHandler final : public ReplaySessionActionHandler {
-public:
-    [[nodiscard]] std::string_view name() const noexcept override { return action::ActionNames::NextTick; }
-
-    void handleSession(ReplaySession& session, core::format::ByteBuffer& data) override {
-        (void)data;
-        if (session.mIsProcessingSnapshot) {
-            throw std::runtime_error("Can't go to next tick while processing snapshot");
-        }
-        if (session.isInSeekBulkCatchUp()) {
-            session.mCurrentTick += 1;
-            integration::setCompatReplayClock(session.mCurrentTick, false);
-            if (session.mReplayTime && session.mRecordedDoDaylightCycle) {
-                ++*session.mReplayTime;
-            }
-            session.mSeekBulkCatchUpDirty = true;
-            return;
-        }
-        // A tick a player did not move still has to settle that player's map bob; the last step would otherwise stick.
-        if (session.mReplayPlayer) {
-            auto& level = session.mReplayPlayer->getLevel();
-            for (auto& [rawId, bobTick] : gReplayHandBobTick) {
-                if (bobTick == session.mCurrentTick) continue;
-                ActorUniqueID const id{rawId};
-                if (!session.mRecordedEntityIds.contains(id)) continue;
-                auto* actor = level.fetchEntity(id, false);
-                if (!actor || actor == session.mReplayPlayer || !actor->isPlayer()) continue;
-                updateReplayHandBob(*actor, 0.0f);
-                bobTick = session.mCurrentTick;
-            }
-            decayIdleReplayWalkAnimation(
-                level,
-                session.mReplayPlayer,
-                session.mRecordedEntityIds,
-                session.mEntityRenderKeys,
-                session.mCurrentTick
-            );
-            level.forEachPlayer([&](Player& player) {
-                if (&player == session.mReplayPlayer) return true;
-                if (!session.mRecordedEntityIds.contains(player.getOrCreateUniqueID())) return true;
-                updateReplayGlidingTicks(player, false);
-                return true;
-            });
-        }
-        visuals::commitReplayEntityPoses(static_cast<int64_t>(session.mCurrentTick) + 1);
-        if (session.mReplayPlayer) {
-            visuals::refreshReplayRidingAttachments(
-                collectEntityRenderTargets(session.mReplayPlayer->getLevel(), session.mEntityRenderKeys)
-            );
-        }
-        session.mCurrentTick += 1;
-        integration::setCompatReplayClock(session.mCurrentTick, false);
-        if (session.mReplayTime && session.mRecordedDoDaylightCycle) {
-            ++*session.mReplayTime;
-        }
-        session.enforceReplayWorldTime();
-        session.updateReplaySubjectPosture(false);
+void ReplaySession::onNextTick() {
+    if (mIsProcessingSnapshot) {
+        failAction("Can't go to next tick while processing snapshot");
+        return;
     }
-};
-
-class ReplaySessionActionAccess::SnapshotContextActionHandler final : public ReplaySessionActionHandler {
-public:
-    [[nodiscard]] std::string_view name() const noexcept override { return action::ActionNames::SnapshotContext; }
-
-    void handleSession(ReplaySession& session, core::format::ByteBuffer& data) override {
-        auto const context = io::readSnapshotContext(data);
-        if (!session.mIsProcessingSnapshot) {
-            throw std::runtime_error("Snapshot context appeared outside a replay snapshot");
+    if (isInSeekBulkCatchUp()) {
+        mCurrentTick += 1;
+        integration::setCompatReplayClock(mCurrentTick, false);
+        if (mReplayTime && mRecordedDoDaylightCycle) {
+            ++*mReplayTime;
         }
-        if (session.mReaderIndex >= session.mSnapshotContexts.size()
-            || context != session.mSnapshotContexts[session.mReaderIndex]) {
-            throw std::runtime_error("Replay snapshot context changed after preflight");
+        mSeekBulkCatchUpDirty = true;
+        return;
+    }
+    // A tick a player did not move still has to settle that player's map bob; the last step would otherwise stick.
+    if (mReplayPlayer) {
+        auto& level = mReplayPlayer->getLevel();
+        for (auto& [rawId, bobTick] : gReplayHandBobTick) {
+            if (bobTick == mCurrentTick) continue;
+            ActorUniqueID const id{rawId};
+            if (!mRecordedEntityIds.contains(id)) continue;
+            auto* actor = level.fetchEntity(id, false);
+            if (!actor || actor == mReplayPlayer || !actor->isPlayer()) continue;
+            updateReplayHandBob(*actor, 0.0f);
+            bobTick = mCurrentTick;
         }
+        decayIdleReplayWalkAnimation(level, mReplayPlayer, mRecordedEntityIds, mEntityRenderKeys, mCurrentTick);
+        level.forEachPlayer([&](Player& player) {
+            if (&player == mReplayPlayer) return true;
+            if (!mRecordedEntityIds.contains(player.getOrCreateUniqueID())) return true;
+            updateReplayGlidingTicks(player, false);
+            return true;
+        });
     }
-};
-
-class ReplaySessionActionAccess::LevelChunkCachedActionHandler final : public ReplaySessionActionHandler {
-public:
-    [[nodiscard]] std::string_view name() const noexcept override { return action::ActionNames::LevelChunkCached; }
-
-    void handleSession(ReplaySession& session, core::format::ByteBuffer& data) override {
-        int const index = data.getVarInt().value();
-        if (session.isCrossVersionMode() && session.mUsingPersistentChunks) return;
-        session.enqueueCachedChunkPacket(index, true);
+    visuals::commitReplayEntityPoses(static_cast<int64_t>(mCurrentTick) + 1);
+    if (mReplayPlayer) {
+        visuals::refreshReplayRidingAttachments(
+            collectEntityRenderTargets(mReplayPlayer->getLevel(), mEntityRenderKeys)
+        );
     }
-};
-
-class ReplaySessionActionAccess::SubChunkCachedActionHandler final : public ReplaySessionActionHandler {
-public:
-    [[nodiscard]] std::string_view name() const noexcept override { return action::ActionNames::SubChunkCached; }
-
-    void handleSession(ReplaySession& session, core::format::ByteBuffer& data) override {
-        int const index = data.getVarInt().value();
-        if (session.isCrossVersionMode() && session.mUsingPersistentChunks) return;
-        session.enqueueCachedChunkPacket(index, false);
+    mCurrentTick += 1;
+    integration::setCompatReplayClock(mCurrentTick, false);
+    if (mReplayTime && mRecordedDoDaylightCycle) {
+        ++*mReplayTime;
     }
-};
+    enforceReplayWorldTime();
+    updateReplaySubjectPosture(false);
+}
 
-void registerTimelineAndChunkActionHandlers(action::ActionHandlerRegistry& registry) {
-    (void)registry.registerHandler(std::make_unique<ReplaySessionActionAccess::NextTickActionHandler>());
-    (void)registry.registerHandler(std::make_unique<ReplaySessionActionAccess::SnapshotContextActionHandler>());
-    (void)registry.registerHandler(std::make_unique<ReplaySessionActionAccess::LevelChunkCachedActionHandler>());
-    (void)registry.registerHandler(std::make_unique<ReplaySessionActionAccess::SubChunkCachedActionHandler>());
+void ReplaySession::onSnapshotContext(core::format::PlaybackSnapshotContext const& context) {
+    if (!mIsProcessingSnapshot) {
+        failAction("Snapshot context appeared outside a replay snapshot");
+        return;
+    }
+    if (mReaderIndex >= mSnapshotContexts.size() || context != mSnapshotContexts[mReaderIndex]) {
+        failAction("Replay snapshot context changed after preflight");
+        return;
+    }
+}
+
+void ReplaySession::onLevelChunkCached(int32_t cacheIndex) {
+    if (isCrossVersionMode() && mUsingPersistentChunks) return;
+    enqueueCachedChunkPacket(cacheIndex, true);
+}
+
+void ReplaySession::onSubChunkCached(int32_t cacheIndex) {
+    if (isCrossVersionMode() && mUsingPersistentChunks) return;
+    enqueueCachedChunkPacket(cacheIndex, false);
 }
 
 } // namespace playback::replay
-
-namespace playback::action {
-
-void registerBuiltinReplayActions(ActionHandlerRegistry& registry) {
-    replay::registerTimelineAndChunkActionHandlers(registry);
-    replay::registerPacketActionHandlers(registry);
-    replay::registerEntityMovementActionHandlers(registry);
-    replay::registerCameraAndAudioActionHandlers(registry);
-    replay::registerPersistentWorldActionHandlers(registry);
-    replay::registerModDataActionHandlers(registry);
-}
-
-} // namespace playback::action

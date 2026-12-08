@@ -1851,5 +1851,132 @@ TEST(PlaybackArchiveWriterTest, WritesUnifiedChunkCacheAndPersistsStorageVersion
     EXPECT_EQ(parsedMeta.storageVersion, 3);
 }
 
+TEST(PlaybackChunkCodecTest, ScansConfigPacketsModChannelDictAndDimensionTransitionsWithoutMutatingCursor) {
+    PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(makeSampleChunkContext());
+    writer.writeConfigurationPacket(uint16_t{11}, "cfg_eleven");
+    writer.writeConfigurationPacket(uint16_t{12}, "cfg_twelve");
+    writer.writeConfigurationPacket(uint16_t{11}, "cfg_eleven_b");
+
+    std::vector<ModChannelDictEntry> const expectedDict{
+        {1u, static_cast<uint8_t>(PLAYBACK_CHANNEL_STATE), 1u, "mod:state_a"},
+        {2u, static_cast<uint8_t>(PLAYBACK_CHANNEL_EVENT), 3u, "mod:event_b"},
+    };
+    writer.startAction(ActionNames::ModChannelDict);
+    writeModChannelDict(writer.stream(), expectedDict);
+    writer.finishAction(ActionNames::ModChannelDict);
+    writer.endSnapshot();
+
+    writer.writeGamePacket(PacketIds::ChangeDimension, "dim_tick_0");
+    writer.writeNextTick();
+    writer.writeGamePacket(PacketIds::UpdateBlock, "block_tick_1");
+    writer.writeNextTick();
+    writer.writeGamePacket(PacketIds::ChangeDimension, "dim_tick_2");
+    writer.writeNextTick();
+
+    std::string const   chunkBytes = writer.popBuffer();
+    PlaybackChunkReader reader;
+    std::string         err;
+    ASSERT_TRUE(reader.open(chunkBytes, &err)) << err;
+    ASSERT_TRUE(reader.hasRemainingActions());
+
+    auto const allConfigs = reader.readConfigurationPackets();
+    ASSERT_EQ(allConfigs.size(), 3u);
+    EXPECT_EQ(allConfigs[0].packetId, 11u);
+    EXPECT_EQ(allConfigs[0].payload, "cfg_eleven");
+    EXPECT_EQ(allConfigs[1].packetId, 12u);
+    EXPECT_EQ(allConfigs[1].payload, "cfg_twelve");
+    EXPECT_EQ(allConfigs[2].packetId, 11u);
+    EXPECT_EQ(allConfigs[2].payload, "cfg_eleven_b");
+
+    auto const filteredConfigs = reader.readConfigurationPackets(uint16_t{11});
+    ASSERT_EQ(filteredConfigs.size(), 2u);
+    EXPECT_EQ(filteredConfigs[0].payload, "cfg_eleven");
+    EXPECT_EQ(filteredConfigs[1].payload, "cfg_eleven_b");
+
+    auto const dict = reader.readSnapshotModChannelDict();
+    EXPECT_TRUE(dict == expectedDict);
+
+    auto const dimTicks = reader.readDimensionTransitionTickOffsets();
+    ASSERT_EQ(dimTicks.size(), 2u);
+    EXPECT_EQ(dimTicks[0], 0);
+    EXPECT_EQ(dimTicks[1], 2);
+
+    // Non-mutating scans must leave timeline cursor at the first timeline action.
+    RecordedChunkEvents events;
+    RecordingActionSink sink(events);
+    bool                reachedEnd = false;
+    ASSERT_TRUE(reader.readNextAction(sink, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    ASSERT_EQ(events.gamePackets.size(), 1u);
+    EXPECT_EQ(events.gamePackets[0].packetId, PacketIds::ChangeDimension);
+    EXPECT_EQ(events.gamePackets[0].payload, "dim_tick_0");
+    EXPECT_EQ(events.nextTicks, 0);
+}
+
+TEST(PlaybackChunkCodecTest, StepsSingleActionsAndAppliesUnknownFramePolicy) {
+    PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(makeSampleChunkContext());
+    writer.endSnapshot();
+
+    writer.startAction("CustomUnknownAction");
+    writer.stream().writeString("opaque_payload");
+    writer.finishAction("CustomUnknownAction");
+    writer.writeGamePacket(PacketIds::UpdateBlock, "block_1");
+    writer.writeNextTick();
+
+    std::string const   chunkBytes = writer.popBuffer();
+    PlaybackChunkReader reader;
+    std::string         err;
+    ASSERT_TRUE(reader.open(chunkBytes, &err)) << err;
+    EXPECT_EQ(reader.unknownFramePolicy(), UnknownFramePolicy::DropAndCount);
+    EXPECT_EQ(reader.droppedUnknownFrames(), 0u);
+    EXPECT_TRUE(reader.hasRemainingActions());
+
+    RecordedChunkEvents events;
+    RecordingActionSink sink(events);
+    bool                reachedEnd = false;
+
+    // 1. Unknown action in DropAndCount mode: counted, forwarded to onUnknownAction, no error.
+    ASSERT_TRUE(reader.readNextAction(sink, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    EXPECT_EQ(events.unknownActions, 1);
+    EXPECT_EQ(reader.droppedUnknownFrames(), 1u);
+    EXPECT_EQ(reader.takeDroppedUnknownFrames(), 1u);
+    EXPECT_EQ(reader.droppedUnknownFrames(), 0u);
+    EXPECT_TRUE(reader.hasRemainingActions());
+
+    // 2. Known GamePacket action.
+    ASSERT_TRUE(reader.readNextAction(sink, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    ASSERT_EQ(events.gamePackets.size(), 1u);
+    EXPECT_EQ(events.gamePackets[0].packetId, PacketIds::UpdateBlock);
+    EXPECT_EQ(events.gamePackets[0].payload, "block_1");
+    EXPECT_TRUE(reader.hasRemainingActions());
+
+    // 3. NextTick action.
+    ASSERT_TRUE(reader.readNextAction(sink, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    EXPECT_EQ(events.nextTicks, 1);
+    EXPECT_FALSE(reader.hasRemainingActions());
+
+    // 4. EOF after all timeline actions are consumed.
+    ASSERT_TRUE(reader.readNextAction(sink, reachedEnd, &err)) << err;
+    EXPECT_TRUE(reachedEnd);
+
+    // 5. Rewind and verify StrictError fails on the unknown action without incrementing dropped count.
+    reader.rewindTimeline();
+    reader.setUnknownFramePolicy(UnknownFramePolicy::StrictError);
+    EXPECT_EQ(reader.unknownFramePolicy(), UnknownFramePolicy::StrictError);
+    err.clear();
+    EXPECT_FALSE(reader.readNextAction(sink, reachedEnd, &err));
+    EXPECT_FALSE(err.empty());
+    EXPECT_EQ(reader.droppedUnknownFrames(), 0u);
+}
+
 } // namespace
 } // namespace playback::core::format

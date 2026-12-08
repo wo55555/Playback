@@ -4,6 +4,7 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/format/ReplayCompatibility.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace playback::core::format {
 
@@ -194,6 +196,11 @@ struct IPlaybackActionSink {
     virtual void onPersistentChunkCached(int32_t /*cacheIndex*/) {}
     virtual void onPersistentChunk(std::string_view /*payload*/) {}
     virtual void onPersistentBlockUpdate(PersistentBlockUpdateEntry const& /*entry*/) {}
+    virtual void onPersistentBlockUpdates(PersistentBlockUpdates const& batch) {
+        for (auto const& entry : batch.entries) {
+            onPersistentBlockUpdate(entry);
+        }
+    }
     virtual void onPersistentItemUpdate(PersistentItemUpdateEntry const& /*entry*/) {}
     virtual void onNextTick() {}
     virtual void onUnknownAction(std::string_view /*actionName*/, std::string_view /*payload*/) {}
@@ -236,12 +243,23 @@ public:
     [[nodiscard]] ActionRegistry const&                 actionRegistry() const noexcept { return mActionRegistry; }
     [[nodiscard]] core::action::ChunkActionTable const& actionTable() const noexcept { return mActionTable; }
 
+    void                             setUnknownFramePolicy(UnknownFramePolicy policy) noexcept;
+    [[nodiscard]] UnknownFramePolicy unknownFramePolicy() const noexcept;
+    [[nodiscard]] uint32_t           droppedUnknownFrames() const noexcept;
+    [[nodiscard]] uint32_t           takeDroppedUnknownFrames() noexcept;
+
     [[nodiscard]] bool open(std::string_view chunkBytes, std::string* error = nullptr);
     [[nodiscard]] bool readSnapshot(IPlaybackActionSink& sink, std::string* error = nullptr);
+    [[nodiscard]] bool hasRemainingActions() const noexcept;
+    [[nodiscard]] bool readNextAction(IPlaybackActionSink& sink, bool& reachedEnd, std::string* error = nullptr);
     [[nodiscard]] bool readUntilNextTick(IPlaybackActionSink& sink, bool& reachedEnd, std::string* error = nullptr);
     void               rewindTimeline();
 
     [[nodiscard]] bool     readSnapshotContextOnly(PlaybackSnapshotContext& outCtx) const;
+    [[nodiscard]] std::vector<SerializedPacket>
+    readConfigurationPackets(std::optional<uint16_t> filterPacketId = std::nullopt) const;
+    [[nodiscard]] std::vector<ModChannelDictEntry> readSnapshotModChannelDict() const;
+    [[nodiscard]] std::vector<int>                 readDimensionTransitionTickOffsets() const;
     [[nodiscard]] bool     isOpen() const noexcept { return mIsOpen; }
     [[nodiscard]] uint32_t snapshotSize() const noexcept { return mSnapshotSize; }
 
@@ -259,6 +277,8 @@ private:
     BoundActions                   mBoundActions;
     PlaybackBuffer                 mStream;
     std::optional<uint32_t>        mNextTickLocalId;
+    UnknownFramePolicy             mUnknownFramePolicy{UnknownFramePolicy::DropAndCount};
+    uint32_t                       mDroppedUnknownFrames{0};
     bool                           mIsOpen{false};
     uint32_t                       mSnapshotSize{0};
     uint64_t                       mSnapshotOffset{0};

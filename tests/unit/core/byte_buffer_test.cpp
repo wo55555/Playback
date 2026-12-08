@@ -34,7 +34,7 @@ TEST(ByteBufferTest, RoundTripsVarIntsPrimitivesStringsAndPatchedOffsets) {
     writer.writeString("playback_overworld_中文");
     writer.writeAt(patchPos, uint32_t{0x12345678u});
 
-    // Read via non-owning view (mirrors ReplayReader).
+    // Read via non-owning view (mirrors PlaybackChunkReader).
     ByteBuffer reader(writer.mBuffer);
     EXPECT_EQ(reader.getWritePointer(), writer.getWritePointer());
     EXPECT_EQ(reader.getVarInt().value(), 0x4C4C5042);

@@ -1,4 +1,4 @@
-#include "ReplayActionHandlers.h"
+#include "playback/replay/ReplaySession.h"
 
 #include "playback/audio/MemorySoundHooks.h"
 #include "playback/audio/PreviewAudio.h"
@@ -14,187 +14,131 @@
 #include "mc/world/level/Level.h"
 
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <format>
-#include <memory>
 #include <optional>
-#include <stdexcept>
-#include <string>
-#include <string_view>
+#include <span>
 #include <utility>
 #include <vector>
 
 namespace playback::replay {
 using namespace detail;
 
-class ReplaySessionActionAccess::LocalCameraOffsetActionHandler final : public ReplaySessionActionHandler {
-public:
-    [[nodiscard]] std::string_view name() const noexcept override { return action::ActionNames::LocalCameraOffset; }
-
-    void handleSession(ReplaySession& session, core::format::ByteBuffer& data) override {
-        (void)session;
-        float const                              x         = data.getFloat().value();
-        float const                              y         = data.getFloat().value();
-        float const                              z         = data.getFloat().value();
-        float const                              fov       = data.getFloat().value();
-        bool const                               hasView   = data.getBool().value();
-        float const                              viewX     = data.getFloat().value();
-        float const                              viewY     = data.getFloat().value();
-        float const                              viewZ     = data.getFloat().value();
-        float const                              viewYaw   = data.getFloat().value();
-        float const                              viewPitch = data.getFloat().value();
-        std::optional<visuals::EntityRenderPose> view;
-        if (hasView)
-            view = visuals::EntityRenderPose{
-                {viewX, viewY, viewZ},
-                viewPitch,
-                viewYaw,
-                viewYaw,
-                viewYaw
-            };
-        visuals::queueReplaySubjectCameraOffset({x, y, z}, fov, view);
+void ReplaySession::onLocalCameraPose(
+    float offsetX,
+    float offsetY,
+    float offsetZ,
+    float fov,
+    bool  hasView,
+    float viewX,
+    float viewY,
+    float viewZ,
+    float viewYaw,
+    float viewPitch
+) {
+    std::optional<visuals::EntityRenderPose> view;
+    if (hasView) {
+        view = visuals::EntityRenderPose{
+            {viewX, viewY, viewZ},
+            viewPitch,
+            viewYaw,
+            viewYaw,
+            viewYaw
+        };
     }
-};
+    visuals::queueReplaySubjectCameraOffset({offsetX, offsetY, offsetZ}, fov, view);
+}
 
-class ReplaySessionActionAccess::LocalViewSamplesActionHandler final : public ReplaySessionActionHandler {
-public:
-    [[nodiscard]] std::string_view name() const noexcept override { return action::ActionNames::LocalViewSamples; }
+void ReplaySession::onLocalViewSamples(std::span<core::format::LocalViewSample const> samples) {
+    if (isInSeekBulkCatchUp()) return;
+    if (!mRecordedLocalPlayerId || !mReplayPlayer) return;
+    auto* actor = mReplayPlayer->getLevel().fetchEntity(*mRecordedLocalPlayerId, false);
+    // The observer is the free camera; its view is not the recording's.
+    if (!actor || (!mIsPaused && actor == mReplayPlayer)) return;
+    auto const renderKey = replayEntityRenderKey(actor->getLevel(), *mRecordedLocalPlayerId);
+    if (!renderKey) return;
 
-    void handleSession(ReplaySession& session, core::format::ByteBuffer& data) override {
-        // The recorder writes at most 32; anything far larger is a corrupt stream.
-        constexpr int MaxSamples = 1024;
-        auto const    count      = data.getVarInt().value();
-        if (count < 0 || count > MaxSamples) throw std::runtime_error("Local view sample count is out of range");
-        if (session.isInSeekBulkCatchUp()) {
-            for (int index = 0; index < count; ++index) {
-                (void)data.getFloat().value();
-                (void)data.getFloat().value();
-                (void)data.getFloat().value();
-            }
-            return;
-        }
-        std::vector<visuals::LocalViewSample> samples;
-        samples.reserve(static_cast<size_t>(count));
-        for (int index = 0; index < count; ++index) {
-            float const fraction = data.getFloat().value();
-            float const pitch    = data.getFloat().value();
-            float const yaw      = data.getFloat().value();
-            samples.push_back({fraction, pitch, yaw});
-        }
-
-        if (!session.mRecordedLocalPlayerId || !session.mReplayPlayer) return;
-        auto* actor = session.mReplayPlayer->getLevel().fetchEntity(*session.mRecordedLocalPlayerId, false);
-        // The observer is the free camera; its view is not the recording's.
-        if (!actor || (!session.mIsPaused && actor == session.mReplayPlayer)) return;
-        auto const renderKey = replayEntityRenderKey(actor->getLevel(), *session.mRecordedLocalPlayerId);
-        if (!renderKey) return;
-        visuals::queueReplayLocalViewSamples(*renderKey, std::move(samples));
+    std::vector<visuals::LocalViewSample> visualSamples;
+    visualSamples.reserve(samples.size());
+    for (auto const& sample : samples) {
+        visualSamples.push_back({sample.fraction, sample.pitch, sample.yaw});
     }
-};
+    visuals::queueReplayLocalViewSamples(*renderKey, std::move(visualSamples));
+}
 
-class ReplaySessionActionAccess::MemorySoundActionHandler final : public ReplaySessionActionHandler {
-public:
-    [[nodiscard]] std::string_view name() const noexcept override { return action::ActionNames::MemorySound; }
+void ReplaySession::onMemorySound(core::format::MemorySoundRecord const& record) {
+    bool const pausedNonExport = isPaused() && mExportTimelinePhase != ReplayExportTimelinePhase::Continuous;
+    if (isSeekPending() || mIsProcessingSnapshot || pausedNonExport || audio::preview::shouldDropNewSounds()) {
+        return;
+    }
 
-    void handleSession(ReplaySession& session, core::format::ByteBuffer& data) override {
-        constexpr uint64_t MaxMemorySoundNameLength = 65536;
-
-        uint64_t const    contentHash          = data.getUnsignedInt64().value();
-        std::string const soundName            = data.getString(MaxMemorySoundNameLength).value();
-        bool const        is3D                 = data.getBool().value();
-        float const       minDistance          = data.getFloat().value();
-        float const       maxDistance          = data.getFloat().value();
-        float const       volume               = data.getFloat().value();
-        float const       pitch                = data.getFloat().value();
-        bool const        useLegacyMaxDistance = data.getBool().value();
-        bool const        isTTS                = data.getBool().value();
-        (void)soundName;
-
-        bool const pausedNonExport =
-            session.isPaused() && session.mExportTimelinePhase != ReplayExportTimelinePhase::Continuous;
-        if (session.isSeekPending() || session.mIsProcessingSnapshot || pausedNonExport
-            || audio::preview::shouldDropNewSounds()) {
-            return;
+    float      effectiveVolume = record.volume;
+    auto const compatCamera    = resolveEffectiveCompatCamera();
+    bool const isFirstPersonRecorderFollow =
+        compatCamera.firstPersonFollow && compatCamera.followedSubject.has_value() && mRecordedLocalPlayerId.has_value()
+        && resolveReplaySubjectId(*compatCamera.followedSubject) == mRecordedLocalPlayerId;
+    if (!isFirstPersonRecorderFollow && !record.is3D) {
+        std::optional<Vec3> recorderPos;
+        if (auto const sampleTime = getCameraRenderSampleTime()) {
+            if (auto const anchor = sampleEntityAnchor(*sampleTime, "")) {
+                recorderPos = Vec3{anchor->x, anchor->y, anchor->z};
+            }
         }
-
-        float      effectiveVolume = volume;
-        auto const compatCamera    = session.resolveEffectiveCompatCamera();
-        bool const isFirstPersonRecorderFollow =
-            compatCamera.firstPersonFollow && compatCamera.followedSubject.has_value()
-            && session.mRecordedLocalPlayerId.has_value()
-            && session.resolveReplaySubjectId(*compatCamera.followedSubject) == session.mRecordedLocalPlayerId;
-        if (!isFirstPersonRecorderFollow && !is3D) {
-            std::optional<Vec3> recorderPos;
-            if (auto const sampleTime = session.getCameraRenderSampleTime()) {
-                if (auto const anchor = session.sampleEntityAnchor(*sampleTime, "")) {
-                    recorderPos = Vec3{anchor->x, anchor->y, anchor->z};
-                }
+        if (!recorderPos && mReplayPlayer && mRecordedLocalPlayerId) {
+            if (auto* recordedActor = mReplayPlayer->getLevel().fetchEntity(*mRecordedLocalPlayerId, false)) {
+                recorderPos = recordedActor->getPosition();
             }
-            if (!recorderPos && session.mReplayPlayer && session.mRecordedLocalPlayerId) {
-                if (auto* recordedActor =
-                        session.mReplayPlayer->getLevel().fetchEntity(*session.mRecordedLocalPlayerId, false)) {
-                    recorderPos = recordedActor->getPosition();
-                }
-            }
-            std::optional<Vec3> cameraPos;
-            if (auto const cam = editor::graphics::currentRendererCameraState()) {
-                cameraPos = Vec3{cam->x, cam->y, cam->z};
-            } else if (session.mReplayPlayer) {
-                cameraPos = session.mReplayPlayer->getPosition();
-            }
-            float distanceToRecorder = -1.0f;
-            if (recorderPos && cameraPos) {
-                float const dx     = cameraPos->x - recorderPos->x;
-                float const dy     = cameraPos->y - recorderPos->y;
-                float const dz     = cameraPos->z - recorderPos->z;
-                distanceToRecorder = std::sqrt(dx * dx + dy * dy + dz * dz);
-            }
-            effectiveVolume = core::replay::computeMemorySoundVolume(
-                volume,
-                isFirstPersonRecorderFollow,
-                is3D,
-                minDistance,
-                maxDistance,
-                distanceToRecorder
-            );
-            if (effectiveVolume < 0.005f) return;
         }
-
-        auto const* blob =
-            session.mMemorySoundCache.getOrLoadFromArchive(ports::zipArchive(), session.mReplayFilePath, contentHash);
-        if (!blob || blob->empty()) return;
-
-        auto client = playback::game::clientInstance();
-        if (!client) return;
-        auto const soundEngine = client->getSoundEngine().get();
-        if (!soundEngine) return;
-
-        uint8_t const slot       = session.mMemorySoundSlot;
-        session.mMemorySoundSlot = static_cast<uint8_t>((session.mMemorySoundSlot + 1) & 7);
-        auto const alias         = std::format("playback_mem/{:016x}#{}", contentHash, slot);
-
-        audio::MemorySoundReplayScope const replayScope;
-        (void)audio::playMemorySound(
-            *soundEngine,
-            Core::Path(alias),
-            reinterpret_cast<char const*>(blob->data()),
-            static_cast<uint64_t>(blob->size()),
-            is3D,
-            minDistance,
-            maxDistance,
-            effectiveVolume,
-            pitch,
-            useLegacyMaxDistance,
-            isTTS
+        std::optional<Vec3> cameraPos;
+        if (auto const cam = editor::graphics::currentRendererCameraState()) {
+            cameraPos = Vec3{cam->x, cam->y, cam->z};
+        } else if (mReplayPlayer) {
+            cameraPos = mReplayPlayer->getPosition();
+        }
+        float distanceToRecorder = -1.0f;
+        if (recorderPos && cameraPos) {
+            float const dx     = cameraPos->x - recorderPos->x;
+            float const dy     = cameraPos->y - recorderPos->y;
+            float const dz     = cameraPos->z - recorderPos->z;
+            distanceToRecorder = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        effectiveVolume = core::replay::computeMemorySoundVolume(
+            record.volume,
+            isFirstPersonRecorderFollow,
+            record.is3D,
+            record.minDistance,
+            record.maxDistance,
+            distanceToRecorder
         );
+        if (effectiveVolume < 0.005f) return;
     }
-};
 
-void registerCameraAndAudioActionHandlers(action::ActionHandlerRegistry& registry) {
-    (void)registry.registerHandler(std::make_unique<ReplaySessionActionAccess::LocalCameraOffsetActionHandler>());
-    (void)registry.registerHandler(std::make_unique<ReplaySessionActionAccess::LocalViewSamplesActionHandler>());
-    (void)registry.registerHandler(std::make_unique<ReplaySessionActionAccess::MemorySoundActionHandler>());
+    auto const* blob = mMemorySoundCache.getOrLoadFromArchive(ports::zipArchive(), mReplayFilePath, record.contentHash);
+    if (!blob || blob->empty()) return;
+
+    auto client = playback::game::clientInstance();
+    if (!client) return;
+    auto const soundEngine = client->getSoundEngine().get();
+    if (!soundEngine) return;
+
+    uint8_t const slot = mMemorySoundSlot;
+    mMemorySoundSlot   = static_cast<uint8_t>((mMemorySoundSlot + 1) & 7);
+    auto const alias   = std::format("playback_mem/{:016x}#{}", record.contentHash, slot);
+
+    audio::MemorySoundReplayScope const replayScope;
+    (void)audio::playMemorySound(
+        *soundEngine,
+        Core::Path(alias),
+        reinterpret_cast<char const*>(blob->data()),
+        static_cast<uint64_t>(blob->size()),
+        record.is3D,
+        record.minDistance,
+        record.maxDistance,
+        effectiveVolume,
+        record.pitch,
+        record.useLegacyMaxDistance,
+        record.isTTS
+    );
 }
 
 } // namespace playback::replay

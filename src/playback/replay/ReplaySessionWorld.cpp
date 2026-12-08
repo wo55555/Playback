@@ -1,6 +1,5 @@
 #include "ReplaySessionInternal.h"
 
-#include "playback/action/Action.h"
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
@@ -85,7 +84,6 @@
 #include <vector>
 
 namespace playback::replay {
-using namespace playback::action;
 using namespace playback::packet;
 using namespace playback::record;
 using namespace detail;
@@ -364,7 +362,11 @@ void ReplaySession::applyInitialSnapshot() {
     applySnapshot(*mReaders.front(), true, true);
 }
 
-void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlayer, bool serverPlayerRelocated) {
+void ReplaySession::applySnapshot(
+    core::format::PlaybackChunkReader& reader,
+    bool                               followRecordedPlayer,
+    bool                               serverPlayerRelocated
+) {
     if (mChunkInjectionPending) throw std::runtime_error("Previous replay snapshot is still being applied");
 
     if (!refreshReplayPlayer()) throw std::runtime_error("Replay player is unavailable while applying snapshot");
@@ -464,9 +466,18 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     );
     mModDataRouter.resetChunkDictionary();
     integration::ModDataRegistry::instance().resetReplayChannels();
-    reader.handleSnapshot(*this);
+    clearActionError();
+    std::string err;
+    if (!reader.readSnapshot(*this, &err)) {
+        mConfigPacketFilter.setSkipCurrentSnapshotConfig(false);
+        throw std::runtime_error(err);
+    }
+    if (hasActionError()) {
+        mConfigPacketFilter.setSkipCurrentSnapshotConfig(false);
+        throw std::runtime_error(*mActionError);
+    }
     mConfigPacketFilter.setSkipCurrentSnapshotConfig(false);
-    reader.resetToStart();
+    reader.rewindTimeline();
     if (mReplayFailed) {
         mAppliedSnapshotConfigReaderIndex.reset();
         mSnapshotConfigDirty   = true;
@@ -1028,26 +1039,26 @@ void ReplaySession::configureReplayDimension(DimensionArguments& arguments) cons
 }
 
 void ReplaySession::extractRecordedCustomDimensions(
-    std::vector<PlaybackSerializedGamePacket> const& packets,
-    ReplayDimensionProfile&                          profile,
-    std::vector<RecordedDimensionDataPayload>&       outPayloads
+    std::vector<core::format::SerializedPacket> const& packets,
+    ReplayDimensionProfile&                            profile,
+    std::vector<RecordedDimensionDataPayload>&         outPayloads
 ) {
     for (auto const& packet : packets) {
-        if (packet.mPacketId != static_cast<int32_t>(MinecraftPacketIds::DimensionDataPacket)) continue;
+        if (packet.packetId != static_cast<uint16_t>(MinecraftPacketIds::DimensionDataPacket)) continue;
 
         auto pkt = MinecraftPackets::createPacket(MinecraftPacketIds::DimensionDataPacket);
         if (!pkt) {
             getLogger().warn("Unable to create DimensionDataPacket while inspecting recorded dimensions");
             continue;
         }
-        ReadOnlyBinaryStream stream(packet.mPayload, false);
+        ReadOnlyBinaryStream stream(packet.payload, false);
         if (!pkt->read(stream) || !stream.ensureReadCompleted()) {
             getLogger().warn("Unable to decode recorded DimensionDataPacket");
             continue;
         }
 
-        if (std::ranges::none_of(outPayloads, [&](auto const& entry) { return entry.payload == packet.mPayload; })) {
-            outPayloads.push_back(RecordedDimensionDataPayload{packet.mPayload, false});
+        if (std::ranges::none_of(outPayloads, [&](auto const& entry) { return entry.payload == packet.payload; })) {
+            outPayloads.push_back(RecordedDimensionDataPayload{packet.payload, false});
         }
 
         auto const& dimensionPacket = static_cast<DimensionDataPacket const&>(*pkt);

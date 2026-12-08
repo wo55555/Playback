@@ -70,7 +70,7 @@
 #include <vector>
 
 namespace playback::replay {
-using namespace playback::action;
+using namespace playback::core::action;
 using namespace playback::packet;
 using namespace playback::record;
 using namespace detail;
