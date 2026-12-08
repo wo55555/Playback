@@ -7,7 +7,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/packet/PacketLifecycle.h"
-#include "playback/platform/common/LibzipArchive.h"
+#include "playback/platform/io/LibzipArchive.h"
 
 #include <chrono>
 #include <cmath>
@@ -654,7 +654,7 @@ void testArchiveWriterReaderRoundTrip() {
     }
     PC_CHECK(writer.totalTicks() == 12);
 
-    playback::platform::common::LibzipArchive zip;
+    playback::platform::io::LibzipArchive zip;
     std::string                               err;
     PC_CHECK(writer.finishAndSave(zip, tempArchive.path, &err));
     PC_CHECK(!writer.isActive());
@@ -807,7 +807,7 @@ void testRealSamplePlaybackSmoke() {
         return;
     }
 
-    playback::platform::common::LibzipArchive zip;
+    playback::platform::io::LibzipArchive zip;
     PlaybackArchiveReader                     reader;
     std::string                               err;
     if (!reader.open(zip, samplePath, &err)) {

@@ -96,7 +96,7 @@ void writeLayoutPreferencesJson(nlohmann::ordered_json const& config) {
     }
 }
 
-nlohmann::ordered_json buildLayoutPreferencesJson(EditorLayoutPreferences const& prefs) {
+nlohmann::ordered_json buildLayoutPreferencesJson(ports::EditorLayoutPreferences const& prefs) {
     nlohmann::ordered_json timelineViews = nlohmann::ordered_json::object();
     for (auto const& [replayPath, view] : prefs.timelineViews) {
         timelineViews[replayPath] = {
@@ -183,8 +183,8 @@ void saveRecordingIndicatorPreference(configuration::RecordingIndicatorPosition 
     writeLayoutPreferencesJson(config);
 }
 
-EditorLayoutPreferences loadEditorLayoutPreferences() {
-    EditorLayoutPreferences prefs;
+ports::EditorLayoutPreferences loadEditorLayoutPreferences() {
+    ports::EditorLayoutPreferences prefs;
     ports::platformHost().config().replay.ignoredCustomPackets.clear();
     packet::setIgnoredCustomPackets({});
 
@@ -276,7 +276,7 @@ EditorLayoutPreferences loadEditorLayoutPreferences() {
             auto const zoomScale = view.find("zoomScale");
             prefs.timelineViews.insert_or_assign(
                 replayPath,
-                TimelineViewPreferences{
+                ports::TimelineViewPreferences{
                     zoomScale == view.end() ? 1.0f : std::clamp(readFiniteFloat(view, "zoomScale", 1.0f), 1.0f, 20.0f),
                     zoomScale == view.end() ? 0.0f : std::max(0.0f, readFiniteFloat(view, "horizontalScroll", 0.0f))
                 }
@@ -287,7 +287,7 @@ EditorLayoutPreferences loadEditorLayoutPreferences() {
     return prefs;
 }
 
-void saveEditorLayoutPreferences(EditorLayoutPreferences const& prefs) {
+void saveEditorLayoutPreferences(ports::EditorLayoutPreferences const& prefs) {
     writeLayoutPreferencesJson(buildLayoutPreferencesJson(prefs));
 }
 
@@ -304,7 +304,24 @@ void saveEditorLayoutPreferences() {
             return;
         }
     }
-    saveEditorLayoutPreferences(EditorLayoutPreferences{});
+    saveEditorLayoutPreferences(ports::EditorLayoutPreferences{});
 }
+
+ports::EditorLayoutPreferences FilePreferencesStore::loadEditorLayout() { return loadEditorLayoutPreferences(); }
+
+void FilePreferencesStore::saveEditorLayout(ports::EditorLayoutPreferences const& prefs) {
+    saveEditorLayoutPreferences(prefs);
+}
+
+configuration::RecordingIndicatorPosition FilePreferencesStore::loadRecordingIndicator() {
+    loadRecordingIndicatorPreference();
+    return screen::recordingIndicatorPosition();
+}
+
+void FilePreferencesStore::saveRecordingIndicator(configuration::RecordingIndicatorPosition position) {
+    saveRecordingIndicatorPreference(position);
+}
+
+void FilePreferencesStore::loadIgnoredCustomPackets() { loadIgnoredCustomPacketsPreference(); }
 
 } // namespace playback::state

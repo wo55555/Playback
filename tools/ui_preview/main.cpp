@@ -26,7 +26,7 @@
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/ReplayEditor.h"
-#include "playback/platform/common/StbImageCodec.h"
+#include "playback/platform/io/StbImageCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/screen/select_replay/SelectReplayScreen.h"
@@ -462,8 +462,8 @@ ComPtr<ID3D11ShaderResourceView> loadPngSrv(ID3D11Device* device, std::filesyste
     file.seekg(0, std::ios::beg);
     if (!file.read(reinterpret_cast<char*>(bytes.data()), size)) return nullptr;
 
-    playback::platform::common::DecodedRgbaImage img;
-    if (!playback::platform::common::decodePngToRgba(bytes, img) || img.width == 0 || img.height == 0) {
+    playback::platform::io::DecodedRgbaImage img;
+    if (!playback::platform::io::decodePngToRgba(bytes, img) || img.width == 0 || img.height == 0) {
         return nullptr;
     }
     return createTextureSrv(device, img.width, img.height, img.rgba.data());
@@ -670,7 +670,7 @@ struct D3D11Context {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(context->Map(stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
 
-        bool const ok = playback::platform::common::encodeRgbaPngToFile(
+        bool const ok = playback::platform::io::encodeRgbaPngToFile(
             outPath,
             static_cast<uint32_t>(width),
             static_cast<uint32_t>(height),

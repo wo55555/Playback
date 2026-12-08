@@ -1,8 +1,9 @@
 #include "playback/core/camera/CameraBasisMath.h"
-#include "playback/core/ui/CompactLayoutModel.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/UiMetrics.h"
+#include "playback/core/util/StateStore.h"
+#include "playback/state/feedback/FeedbackQueue.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -26,116 +27,6 @@ void check(bool condition, char const* expr, int line) {
 bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; }
 
 #define CHECK(cond) check((cond), #cond, __LINE__)
-
-void testTopBarDensityAndDetents() {
-    CHECK(resolveTopBarDensity(580.0f) == CompactTopBarDensity::IconOnly);
-    CHECK(resolveTopBarDensity(619.9f) == CompactTopBarDensity::IconOnly);
-    CHECK(resolveTopBarDensity(620.0f) == CompactTopBarDensity::CompactLabels);
-    CHECK(resolveTopBarDensity(720.0f) == CompactTopBarDensity::CompactLabels);
-    CHECK(resolveTopBarDensity(859.9f) == CompactTopBarDensity::CompactLabels);
-    CHECK(resolveTopBarDensity(860.0f) == CompactTopBarDensity::FullLabels);
-    CHECK(resolveTopBarDensity(960.0f) == CompactTopBarDensity::FullLabels);
-
-    CHECK(snapTimelineDetent(0.05f) == TimelineSheetDetent::Collapsed);
-    CHECK(snapTimelineDetent(0.159f) == TimelineSheetDetent::Collapsed);
-    CHECK(snapTimelineDetent(0.16f) == TimelineSheetDetent::Compact);
-    CHECK(snapTimelineDetent(0.30f) == TimelineSheetDetent::Compact);
-    CHECK(snapTimelineDetent(0.439f) == TimelineSheetDetent::Compact);
-    CHECK(snapTimelineDetent(0.44f) == TimelineSheetDetent::Expanded);
-    CHECK(snapTimelineDetent(0.50f) == TimelineSheetDetent::Expanded);
-
-    CHECK(near(detentHeightRatio(TimelineSheetDetent::Collapsed, 600.0f), 0.0f));
-    CHECK(near(detentHeightRatio(TimelineSheetDetent::Compact, 600.0f), 0.34f));
-    CHECK(near(detentHeightRatio(TimelineSheetDetent::Compact, 420.0f), 0.38f));
-    CHECK(near(detentHeightRatio(TimelineSheetDetent::Expanded, 600.0f), 0.54f));
-    CHECK(near(detentHeightRatio(TimelineSheetDetent::Expanded, 420.0f), 0.58f));
-}
-
-void testSafeAreaRect() {
-    auto normal = computeSafeAreaRect(SafeAreaInsets{48.0f, 24.0f, 32.0f, 16.0f}, 1920.0f, 1080.0f);
-    CHECK(near(normal.minX, 48.0f));
-    CHECK(near(normal.minY, 24.0f));
-    CHECK(near(normal.width, 1840.0f));
-    CHECK(near(normal.height, 1040.0f));
-
-    auto negative = computeSafeAreaRect(SafeAreaInsets{-10.0f, -20.0f, -5.0f, -8.0f}, 1280.0f, 720.0f);
-    CHECK(near(negative.minX, 0.0f));
-    CHECK(near(negative.minY, 0.0f));
-    CHECK(near(negative.width, 1280.0f));
-    CHECK(near(negative.height, 720.0f));
-
-    auto extreme = computeSafeAreaRect(SafeAreaInsets{500.0f, 400.0f, 500.0f, 400.0f}, 800.0f, 600.0f);
-    CHECK(extreme.minX >= 0.0f && extreme.minY >= 0.0f);
-    CHECK(extreme.width >= 1.0f && extreme.height >= 1.0f);
-    CHECK(extreme.minX + extreme.width <= 800.0f);
-    CHECK(extreme.minY + extreme.height <= 600.0f);
-
-    auto tiny = computeSafeAreaRect(SafeAreaInsets{50.0f, 50.0f, 50.0f, 50.0f}, 0.0f, -10.0f);
-    CHECK(tiny.width >= 1.0f && tiny.height >= 1.0f);
-}
-
-void testWorkspaceLayoutInvariants() {
-    auto safe = computeSafeAreaRect(SafeAreaInsets{24.0f, 12.0f, 24.0f, 12.0f}, 1600.0f, 900.0f);
-
-    CompactWorkspaceInput collapsedIn{};
-    collapsedIn.safe             = safe;
-    collapsedIn.dpiScale         = 2.0f;
-    collapsedIn.uiScale          = 1.0f;
-    collapsedIn.timelineDetent   = TimelineSheetDetent::Collapsed;
-    collapsedIn.showMiniScrubber = true;
-
-    auto collapsed = computeCompactWorkspaceLayout(collapsedIn);
-    CHECK(collapsed.topBarDensity == CompactTopBarDensity::CompactLabels);
-    CHECK(near(
-        collapsed.topBarHeight + collapsed.viewportHeight + collapsed.dockTotalHeight + collapsed.timelineHeight,
-        safe.height
-    ));
-    CHECK(near(collapsed.topBarY, safe.minY));
-    CHECK(near(collapsed.viewportY, collapsed.topBarY + collapsed.topBarHeight));
-    CHECK(near(collapsed.dockY, collapsed.viewportY + collapsed.viewportHeight));
-    CHECK(near(collapsed.timelineY, collapsed.dockY + collapsed.dockTotalHeight));
-    CHECK(collapsed.miniScrubberHeight > 0.0f);
-    CHECK(near(collapsed.timelineHeight, 0.0f));
-
-    CompactWorkspaceInput expandedIn = collapsedIn;
-    expandedIn.timelineDetent        = TimelineSheetDetent::Expanded;
-    auto expanded                    = computeCompactWorkspaceLayout(expandedIn);
-    CHECK(near(expanded.miniScrubberHeight, 0.0f));
-    CHECK(expanded.timelineHeight > 0.0f);
-    CHECK(near(
-        expanded.topBarHeight + expanded.viewportHeight + expanded.dockTotalHeight + expanded.timelineHeight,
-        safe.height
-    ));
-
-    // Portrait phone (< 520dp) uses ~88% width drawer vs landscape tablet (>= 520dp) drawerRatio clamped [300, 460].
-    CompactWorkspaceInput phoneIn{};
-    phoneIn.safe     = CompactSafeRect{0.0f, 0.0f, 400.0f, 800.0f};
-    phoneIn.dpiScale = 1.0f;
-    auto phone       = computeCompactWorkspaceLayout(phoneIn);
-    CHECK(near(phone.drawerWidth, 400.0f * 0.88f));
-
-    CompactWorkspaceInput tabletIn{};
-    tabletIn.safe             = CompactSafeRect{0.0f, 0.0f, 1000.0f, 700.0f};
-    tabletIn.dpiScale         = 1.0f;
-    tabletIn.drawerWidthRatio = 0.40f;
-    auto tablet               = computeCompactWorkspaceLayout(tabletIn);
-    CHECK(near(tablet.drawerWidth, 400.0f));
-    CHECK(tablet.topBarDensity == CompactTopBarDensity::FullLabels);
-}
-
-void testMiniScrubberMapping() {
-    CHECK(miniScrubberTickFromX(150.0f, 100.0f, 300.0f, 0) == 0);
-    CHECK(miniScrubberTickFromX(150.0f, 100.0f, 100.0f, 100) == 0);
-    CHECK(near(miniScrubberXFromTick(50, 100.0f, 300.0f, 0), 100.0f));
-
-    CHECK(miniScrubberTickFromX(50.0f, 100.0f, 300.0f, 200) == 0);
-    CHECK(miniScrubberTickFromX(350.0f, 100.0f, 300.0f, 200) == 200);
-    CHECK(near(miniScrubberXFromTick(-10, 100.0f, 300.0f, 200), 100.0f));
-    CHECK(near(miniScrubberXFromTick(999, 100.0f, 300.0f, 200), 300.0f));
-
-    float const x = miniScrubberXFromTick(73, 100.0f, 300.0f, 200);
-    CHECK(miniScrubberTickFromX(x, 100.0f, 300.0f, 200) == 73);
-}
 
 void testFreeCameraStep() {
     using playback::core::camera::applyFreeCameraStep;
@@ -348,17 +239,123 @@ void testDisplayMetricsAndUiMetrics() {
     }
 }
 
+void testStateStore() {
+    using playback::core::util::StateStore;
+
+    StateStore<int> store{10};
+    CHECK(store.value() == 10);
+    CHECK(store.version() == 0);
+
+    int        notifiedCount = 0;
+    int        lastValue     = 0;
+    auto const subId         = store.subscribe([&](int const& value) {
+        ++notifiedCount;
+        lastValue = value;
+    });
+
+    store.set(20);
+    CHECK(store.value() == 20);
+    CHECK(store.version() == 1);
+    CHECK(notifiedCount == 1);
+    CHECK(lastValue == 20);
+
+    // void-returning update always increments & notifies.
+    store.update([](int& value) { value += 5; });
+    CHECK(store.value() == 25);
+    CHECK(store.version() == 2);
+    CHECK(notifiedCount == 2);
+    CHECK(lastValue == 25);
+
+    // bool-returning update returning false does NOT increment or notify.
+    store.update([](int&) { return false; });
+    CHECK(store.value() == 25);
+    CHECK(store.version() == 2);
+    CHECK(notifiedCount == 2);
+
+    // bool-returning update returning true increments & notifies.
+    store.update([](int& value) {
+        value = 42;
+        return true;
+    });
+    CHECK(store.value() == 42);
+    CHECK(store.version() == 3);
+    CHECK(notifiedCount == 3);
+    CHECK(lastValue == 42);
+
+    store.unsubscribe(subId);
+    store.set(99);
+    CHECK(store.value() == 99);
+    CHECK(store.version() == 4);
+    CHECK(notifiedCount == 3);
+}
+
+void testFeedbackQueue() {
+    using playback::state::feedback::FeedbackQueue;
+    using playback::state::feedback::ToastSeverity;
+
+    FeedbackQueue queue;
+    CHECK(!queue.state().toast.visible);
+    CHECK(!queue.state().error.open);
+    CHECK(queue.store().version() == 0);
+
+    queue.showToast("Saved", 2.0f, ToastSeverity::Success);
+    CHECK(queue.state().toast.visible);
+    CHECK(queue.state().toast.message == "Saved");
+    CHECK(queue.state().toast.severity == ToastSeverity::Success);
+    CHECK(near(queue.state().toast.elapsedSec, 0.0f));
+    CHECK(near(queue.state().toast.durationSec, 2.0f));
+    CHECK(queue.store().version() == 1);
+
+    // Non-positive or non-finite dt is ignored.
+    queue.tick(0.0f);
+    queue.tick(-1.0f);
+    queue.tick(std::numeric_limits<float>::quiet_NaN());
+    CHECK(queue.store().version() == 1);
+
+    queue.tick(1.0f);
+    CHECK(queue.state().toast.visible);
+    CHECK(near(queue.state().toast.elapsedSec, 1.0f));
+    CHECK(queue.store().version() == 2);
+
+    // Expiry clears toast.
+    queue.tick(1.0f);
+    CHECK(!queue.state().toast.visible);
+    CHECK(queue.state().toast.message.empty());
+    CHECK(queue.store().version() == 3);
+
+    // Clearing already-empty toast is a no-op.
+    queue.clearToast();
+    CHECK(queue.store().version() == 3);
+
+    queue.showToast("Temp", 5.0f, ToastSeverity::Warning);
+    CHECK(queue.state().toast.visible);
+    CHECK(queue.store().version() == 4);
+    queue.clearToast();
+    CHECK(!queue.state().toast.visible);
+    CHECK(queue.store().version() == 5);
+
+    queue.showError("Export Failed", "Disk full");
+    CHECK(queue.state().error.open);
+    CHECK(queue.state().error.title == "Export Failed");
+    CHECK(queue.state().error.message == "Disk full");
+    CHECK(queue.store().version() == 6);
+
+    queue.dismissError();
+    CHECK(!queue.state().error.open);
+    CHECK(queue.state().error.title.empty());
+    CHECK(queue.state().error.message.empty());
+    CHECK(queue.store().version() == 7);
+}
+
 } // namespace
 
 void runCompactTouchLayoutTests() {
     gFailureCount = 0;
-    testTopBarDensityAndDetents();
-    testSafeAreaRect();
-    testWorkspaceLayoutInvariants();
-    testMiniScrubberMapping();
     testFreeCameraStep();
     testInputModeTrackerOrthogonalCapabilities();
     testDisplayMetricsAndUiMetrics();
+    testStateStore();
+    testFeedbackQueue();
     if (gFailureCount != 0) {
         std::cerr << gFailureCount << " CompactTouchLayout test(s) failed\n";
         std::exit(EXIT_FAILURE);

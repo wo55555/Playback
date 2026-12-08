@@ -58,7 +58,7 @@
 #pragma GCC diagnostic pop
 #endif
 
-namespace playback::platform::common {
+namespace playback::platform::io {
 
 namespace {
 
@@ -307,4 +307,4 @@ bool decodePngToRgba(
     return true;
 }
 
-} // namespace playback::platform::common
+} // namespace playback::platform::io

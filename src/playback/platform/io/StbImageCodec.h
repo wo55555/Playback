@@ -5,7 +5,7 @@
 #include <span>
 #include <vector>
 
-namespace playback::platform::common {
+namespace playback::platform::io {
 
 struct DecodedRgbaImage {
     uint32_t             width{};
@@ -39,4 +39,4 @@ struct DecodedRgbaImage {
     uint32_t                 maxOutHeight = 0
 );
 
-} // namespace playback::platform::common
+} // namespace playback::platform::io

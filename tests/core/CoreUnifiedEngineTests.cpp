@@ -20,7 +20,7 @@
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
-#include "playback/platform/common/LibzipArchive.h"
+#include "playback/platform/io/LibzipArchive.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
@@ -176,7 +176,7 @@ private:
     bool                                      mHadZip{false};
     playback::ports::IZipArchive*             mPrevZip{nullptr};
     playback::configuration::Config           mConfig;
-    playback::platform::common::LibzipArchive mZip;
+    playback::platform::io::LibzipArchive mZip;
 };
 
 void testRecordingHudModel() {

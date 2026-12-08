@@ -1,4 +1,4 @@
-#include "playback/platform/common/LibzipArchive.h"
+#include "playback/platform/io/LibzipArchive.h"
 
 #include "playback/core/util/PathUtf8.h"
 
@@ -8,7 +8,7 @@
 #include <string>
 #include <system_error>
 
-namespace playback::platform::common {
+namespace playback::platform::io {
 
 namespace {
 
@@ -208,4 +208,4 @@ bool LibzipArchive::writeArchive(
     return true;
 }
 
-} // namespace playback::platform::common
+} // namespace playback::platform::io

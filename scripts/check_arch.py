@@ -358,6 +358,22 @@ def check_ui_shell_purity() -> list[str]:
     return errors
 
 
+def check_no_common_directories() -> list[str]:
+    errors: list[str] = []
+    playback_dir = ROOT / "src" / "playback"
+    if not playback_dir.exists():
+        return errors
+
+    for path in sorted(playback_dir.rglob("*")):
+        if path.is_dir() and path.name == "common":
+            rel = path.relative_to(ROOT).as_posix()
+            errors.append(
+                f"[no-common-dir] {rel}: 'common' directories are forbidden under src/playback/; "
+                f"place utilities in a domain-specific directory"
+            )
+    return errors
+
+
 def check_platform_isolation() -> list[str]:
     errors: list[str] = []
 
@@ -762,6 +778,7 @@ def main() -> int:
     errors.extend(check_ui_layer_isolation())
     errors.extend(check_exporting_isolation())
     errors.extend(check_platform_isolation())
+    errors.extend(check_no_common_directories())
     errors.extend(check_windows_only_files())
     errors.extend(check_no_platform_macros_in_shared())
     errors.extend(check_no_legacy_ui_tokens())

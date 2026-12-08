@@ -260,7 +260,7 @@ void ReplayEditor::loadLayoutPreferences() {
 }
 
 void ReplayEditor::saveLayoutPreferences() const {
-    playback::state::EditorLayoutPreferences prefs;
+    playback::ports::EditorLayoutPreferences prefs;
     prefs.detailsWidthRatio              = mDetailsWidthRatio;
     prefs.timelineHeightRatio            = mTimelineHeightRatio;
     prefs.videoAspectRatio               = mVideoAspectRatio;
@@ -282,13 +282,13 @@ void ReplayEditor::saveLayoutPreferences() const {
         if (replayPath == mActiveReplayPath) continue;
         prefs.timelineViews.insert_or_assign(
             replayPath,
-            playback::state::TimelineViewPreferences{preferences.zoomScale, preferences.horizontalScroll}
+            playback::ports::TimelineViewPreferences{preferences.zoomScale, preferences.horizontalScroll}
         );
     }
     if (!mActiveReplayPath.empty()) {
         prefs.timelineViews.insert_or_assign(
             mActiveReplayPath,
-            playback::state::TimelineViewPreferences{mTimelinePanel.zoomScale(), mTimelinePanel.horizontalScroll()}
+            playback::ports::TimelineViewPreferences{mTimelinePanel.zoomScale(), mTimelinePanel.horizontalScroll()}
         );
     }
     playback::state::saveEditorLayoutPreferences(prefs);

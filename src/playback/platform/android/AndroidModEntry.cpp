@@ -21,8 +21,8 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
 #include "playback/platform/android/runtime/AndroidReplayStore.h"
-#include "playback/platform/common/LibzipArchive.h"
-#include "playback/platform/common/StbImageCodec.h"
+#include "playback/platform/io/LibzipArchive.h"
+#include "playback/platform/io/StbImageCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
@@ -599,7 +599,7 @@ public:
         mModId      = ctx.id();
         mModDir     = ctx.modRootPath();
         mHost       = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
-        mZipArchive = std::make_unique<common::LibzipArchive>();
+        mZipArchive = std::make_unique<io::LibzipArchive>();
         ports::setPlatformHost(mHost.get());
         ports::setZipArchive(mZipArchive.get());
 
@@ -630,7 +630,7 @@ public:
             ports::setPlatformHost(mHost.get());
         }
         if (!mZipArchive) {
-            mZipArchive = std::make_unique<common::LibzipArchive>();
+            mZipArchive = std::make_unique<io::LibzipArchive>();
         }
         if (!ports::hasZipArchive()) {
             ports::setZipArchive(mZipArchive.get());
@@ -671,7 +671,7 @@ public:
                 return {};
             }
             std::vector<uint8_t> png;
-            if (!common::encodeRgbaPngToMemory(
+            if (!io::encodeRgbaPngToMemory(
                     static_cast<uint32_t>(w),
                     static_cast<uint32_t>(h),
                     rgba.data(),
@@ -856,7 +856,7 @@ public:
         });
 
         auto const   st          = AndroidGameRuntime::instance().status();
-        size_t const replayCount = io::ReplayLibrary::loadReplays().size();
+        size_t const replayCount = playback::io::ReplayLibrary::loadReplays().size();
         ports::logInfo(
             "PLAYBACK_ANDROID_READY mod_dir={} anchors_resolved={} update_hooked={} level_tick_hooked={} "
             "packet_hooked={} msc_tick_hooked={} server_subtick_hooked={} create_packet_hooked={} "
@@ -1082,7 +1082,7 @@ private:
     std::string                                        mModId;
     std::filesystem::path                              mModDir;
     std::unique_ptr<AndroidPlatformHost>               mHost;
-    std::unique_ptr<common::LibzipArchive>             mZipArchive;
+    std::unique_ptr<io::LibzipArchive>             mZipArchive;
     std::unique_ptr<state::EditorContext>              mEditorContext;
     std::unique_ptr<AndroidGameRuntimePort>            mRuntimePort;
     std::unique_ptr<core::recording::RecordingEngine>  mRecordingEngine;

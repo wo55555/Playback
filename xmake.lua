@@ -329,7 +329,7 @@ local playback_core_files = {
     "src/playback/integration/ModDataRegistry.cpp",
     "src/playback/io/ReplayLibrary.cpp",
     "src/playback/packet/PacketLifecycle.cpp",
-    "src/playback/platform/common/LibzipArchive.cpp",
+    "src/playback/platform/io/LibzipArchive.cpp",
     "src/playback/ports/PlatformHost.cpp",
     "src/playback/ports/ZipArchive.cpp",
     "src/playback/profiles/ActiveProfile.cpp",
@@ -634,7 +634,7 @@ target("ui-preview")
         "src/playback/exporting/ExportPlanCompiler.cpp",
         "src/playback/exporting/TransparentBackground.cpp",
         "src/playback/utils/ShellUtils.cpp",
-        "src/playback/platform/common/StbImageCodec.cpp",
+        "src/playback/platform/io/StbImageCodec.cpp",
         "tools/ui_preview/UiPreviewStubs.cpp",
         "tools/ui_preview/main.cpp"
     )

@@ -2,7 +2,7 @@
 
 #include "playback/ports/ZipArchive.h"
 
-namespace playback::platform::common {
+namespace playback::platform::io {
 
 class LibzipArchive final : public ports::IZipArchive {
 public:
@@ -27,4 +27,4 @@ public:
     ) const override;
 };
 
-} // namespace playback::platform::common
+} // namespace playback::platform::io
