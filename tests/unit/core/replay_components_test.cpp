@@ -1,0 +1,443 @@
+#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/DeferredSeekMoveCoalescer.h"
+#include "playback/core/replay/ReplayChunkSchedule.h"
+#include "playback/core/replay/ReplayConfigPacketFilter.h"
+#include "playback/core/replay/ReplayMemorySoundCache.h"
+#include "playback/core/replay/ReplayModDataRouter.h"
+#include "playback/ports/ZipArchive.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "testing/test_framework.h"
+
+namespace playback::core::replay {
+namespace {
+
+class FakeZipArchive final : public ports::IZipArchive {
+public:
+    void setEntry(std::string name, std::string content) {
+        mEntries.insert_or_assign(std::move(name), std::move(content));
+    }
+
+    [[nodiscard]] int readEntryCallCount() const noexcept { return mReadEntryCallCount; }
+
+    [[nodiscard]] std::optional<std::string> readEntry(
+        std::filesystem::path const& /*archivePath*/,
+        std::string_view entryName,
+        std::size_t      maxBytes,
+        std::string* /*error*/
+    ) const override {
+        ++mReadEntryCallCount;
+        mLastEntryName = std::string(entryName);
+        auto const it  = mEntries.find(mLastEntryName);
+        if (it == mEntries.end() || it->second.size() > maxBytes) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
+    [[nodiscard]] bool replaceEntry(
+        std::filesystem::path const& /*archivePath*/,
+        std::string_view /*entryName*/,
+        std::string_view /*content*/,
+        std::string& /*error*/
+    ) const override {
+        return false;
+    }
+
+    [[nodiscard]] bool writeArchive(
+        std::filesystem::path const& /*archivePath*/,
+        std::vector<ports::ZipWriteEntry> const& /*entries*/,
+        std::string& /*error*/
+    ) const override {
+        return false;
+    }
+
+    [[nodiscard]] std::string const& lastEntryName() const noexcept { return mLastEntryName; }
+
+private:
+    std::unordered_map<std::string, std::string> mEntries;
+    mutable int                                  mReadEntryCallCount{0};
+    mutable std::string                          mLastEntryName;
+};
+
+ReplayChunkSchedule makeSampleSchedule() {
+    ReplayChunkSchedule                          schedule;
+    std::vector<format::PlaybackChunkMeta> const chunks{
+        format::PlaybackChunkMeta{.duration = 100, .forcePlaySnapshot = false},
+        format::PlaybackChunkMeta{.duration = 50,  .forcePlaySnapshot = true },
+        format::PlaybackChunkMeta{.duration = 30,  .forcePlaySnapshot = false},
+    };
+    schedule.load(chunks, 180, {100});
+    return schedule;
+}
+
+TEST(ReplayChunkScheduleTest, LocatesTicksAcrossMultiChunkScheduleAndClampsOutOfRange) {
+    // Arrange
+    ReplayChunkSchedule const schedule = makeSampleSchedule();
+
+    // Assert metadata
+    EXPECT_FALSE(schedule.empty());
+    EXPECT_EQ(schedule.chunkCount(), 3u);
+    EXPECT_EQ(schedule.totalTicks(), 180);
+    EXPECT_EQ(schedule.chunkStartTick(0), 0);
+    EXPECT_EQ(schedule.chunkStartTick(1), 100);
+    EXPECT_EQ(schedule.chunkStartTick(2), 150);
+    EXPECT_EQ(schedule.chunkDuration(1), 50);
+    EXPECT_FALSE(schedule.chunkForcesSnapshot(0));
+    EXPECT_TRUE(schedule.chunkForcesSnapshot(1));
+    EXPECT_EQ(schedule.chunkName(1), "chunk_1.bin");
+    ASSERT_EQ(schedule.dimensionTransitionTicks().size(), 1u);
+    EXPECT_EQ(schedule.dimensionTransitionTicks()[0], 100);
+
+    // Act & Assert tick locations
+    auto const atStart = schedule.locateTick(0);
+    EXPECT_TRUE(atStart.valid);
+    EXPECT_EQ(atStart.chunkIndex, 0u);
+    EXPECT_EQ(atStart.localTick, 0);
+
+    auto const midChunk0 = schedule.locateTick(45);
+    EXPECT_TRUE(midChunk0.valid);
+    EXPECT_EQ(midChunk0.chunkIndex, 0u);
+    EXPECT_EQ(midChunk0.localTick, 45);
+
+    auto const endOfChunk0 = schedule.locateTick(99);
+    EXPECT_TRUE(endOfChunk0.valid);
+    EXPECT_EQ(endOfChunk0.chunkIndex, 0u);
+    EXPECT_EQ(endOfChunk0.localTick, 99);
+
+    auto const startOfChunk1 = schedule.locateTick(100);
+    EXPECT_TRUE(startOfChunk1.valid);
+    EXPECT_EQ(startOfChunk1.chunkIndex, 1u);
+    EXPECT_EQ(startOfChunk1.localTick, 0);
+
+    auto const midChunk1 = schedule.locateTick(120);
+    EXPECT_TRUE(midChunk1.valid);
+    EXPECT_EQ(midChunk1.chunkIndex, 1u);
+    EXPECT_EQ(midChunk1.localTick, 20);
+
+    auto const startOfChunk2 = schedule.locateTick(150);
+    EXPECT_TRUE(startOfChunk2.valid);
+    EXPECT_EQ(startOfChunk2.chunkIndex, 2u);
+    EXPECT_EQ(startOfChunk2.localTick, 0);
+
+    auto const atFinalTick = schedule.locateTick(180);
+    EXPECT_TRUE(atFinalTick.valid);
+    EXPECT_EQ(atFinalTick.chunkIndex, 2u);
+    EXPECT_EQ(atFinalTick.localTick, 30);
+
+    auto const clampedHigh = schedule.locateTick(500);
+    EXPECT_TRUE(clampedHigh.valid);
+    EXPECT_EQ(clampedHigh.chunkIndex, 2u);
+    EXPECT_EQ(clampedHigh.localTick, 30);
+
+    auto const clampedLow = schedule.locateTick(-25);
+    EXPECT_TRUE(clampedLow.valid);
+    EXPECT_EQ(clampedLow.chunkIndex, 0u);
+    EXPECT_EQ(clampedLow.localTick, 0);
+}
+
+TEST(ReplayChunkScheduleTest, PlansSeekStrategiesForSameForwardBackwardCrossChunkAndUnloaded) {
+    // Arrange
+    ReplayChunkSchedule const schedule = makeSampleSchedule();
+
+    // Act & Assert
+    auto const noOp = schedule.planSeek(0u, 25, 25, true);
+    EXPECT_EQ(noOp.strategy, SeekStrategy::NoOp);
+    EXPECT_EQ(noOp.targetChunkIndex, 0u);
+    EXPECT_EQ(noOp.targetLocalTick, 25);
+    EXPECT_EQ(noOp.clampedGlobalTick, 25);
+
+    auto const inPlaceForward = schedule.planSeek(0u, 25, 80, true);
+    EXPECT_EQ(inPlaceForward.strategy, SeekStrategy::InPlaceForward);
+    EXPECT_EQ(inPlaceForward.targetChunkIndex, 0u);
+    EXPECT_EQ(inPlaceForward.targetLocalTick, 80);
+    EXPECT_EQ(inPlaceForward.clampedGlobalTick, 80);
+
+    auto const backwardSameChunk = schedule.planSeek(0u, 80, 25, true);
+    EXPECT_EQ(backwardSameChunk.strategy, SeekStrategy::ReloadChunkSnapshot);
+    EXPECT_EQ(backwardSameChunk.targetChunkIndex, 0u);
+    EXPECT_EQ(backwardSameChunk.targetLocalTick, 25);
+    EXPECT_FALSE(backwardSameChunk.forcePlaySnapshot);
+
+    auto const crossChunk = schedule.planSeek(0u, 25, 120, true);
+    EXPECT_EQ(crossChunk.strategy, SeekStrategy::ReloadChunkSnapshot);
+    EXPECT_EQ(crossChunk.targetChunkIndex, 1u);
+    EXPECT_EQ(crossChunk.targetLocalTick, 20);
+    EXPECT_EQ(crossChunk.clampedGlobalTick, 120);
+    EXPECT_TRUE(crossChunk.forcePlaySnapshot);
+
+    auto const unloadedChunk = schedule.planSeek(0u, 25, 25, false);
+    EXPECT_EQ(unloadedChunk.strategy, SeekStrategy::ReloadChunkSnapshot);
+    EXPECT_EQ(unloadedChunk.targetChunkIndex, 0u);
+    EXPECT_EQ(unloadedChunk.targetLocalTick, 25);
+    EXPECT_FALSE(unloadedChunk.forcePlaySnapshot);
+}
+
+TEST(ReplayConfigPacketFilterTest, DeduplicatesConfigPacketsSuppressesSnapshotTracksNonConfigAndResets) {
+    // Arrange
+    ReplayConfigPacketFilter filter;
+    constexpr uint16_t       kConfigId1   = protocol::PacketIds::BiomeDefinitionList;
+    constexpr uint16_t       kConfigId2   = protocol::PacketIds::CreativeContent;
+    constexpr uint16_t       kNonConfigId = 0xFFFFu;
+
+    // Act & Assert initial config apply and deduplication
+    EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v1"), ConfigPacketDecision::Apply);
+    EXPECT_EQ(filter.appliedCount(), 1u);
+
+    EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v1"), ConfigPacketDecision::SkipDuplicate);
+    EXPECT_EQ(filter.appliedCount(), 1u);
+
+    EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v2"), ConfigPacketDecision::Apply);
+    EXPECT_EQ(filter.appliedCount(), 1u);
+
+    EXPECT_EQ(filter.evaluate(kConfigId2, "creative-payload"), ConfigPacketDecision::Apply);
+    EXPECT_EQ(filter.appliedCount(), 2u);
+
+    // Snapshot suppression
+    filter.setSkipCurrentSnapshotConfig(true);
+    EXPECT_TRUE(filter.skipCurrentSnapshotConfig());
+    EXPECT_EQ(filter.evaluate(kConfigId2, "creative-payload-2"), ConfigPacketDecision::SkipSnapshotSuppressed);
+
+    // Non-configuration packet tracking
+    filter.setSkipCurrentSnapshotConfig(false);
+    EXPECT_FALSE(filter.skipCurrentSnapshotConfig());
+    EXPECT_EQ(filter.evaluate(kNonConfigId, "unknown"), ConfigPacketDecision::SkipNonConfig);
+    EXPECT_EQ(filter.evaluate(kNonConfigId, "unknown-again"), ConfigPacketDecision::SkipNonConfig);
+    ASSERT_EQ(filter.unknownPacketIds().size(), 1u);
+    EXPECT_EQ(filter.unknownPacketIds()[0], kNonConfigId);
+
+    // Reset clears history
+    filter.reset();
+    EXPECT_EQ(filter.appliedCount(), 0u);
+    EXPECT_TRUE(filter.unknownPacketIds().empty());
+    EXPECT_FALSE(filter.skipCurrentSnapshotConfig());
+    EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v2"), ConfigPacketDecision::Apply);
+    EXPECT_EQ(filter.appliedCount(), 1u);
+}
+
+TEST(ReplayModDataRouterTest, ResolvesChannelsRemapsLocalPlayerAndResetsDictionary) {
+    // Arrange
+    ReplayModDataRouter router;
+    constexpr int64_t   kRecordedLocalActorId = 777;
+
+    router.registerChannel(
+        format::ModChannelDictEntry{
+            .channelId = 1u,
+            .kind      = 1u,
+            .version   = 2u,
+            .name      = "mod:state",
+        }
+    );
+    router.registerChannel(
+        format::ModChannelDictEntry{
+            .channelId = 2u,
+            .kind      = 0u,
+            .version   = 5u,
+            .name      = "mod:event",
+        }
+    );
+
+    EXPECT_EQ(router.channelCount(), 2u);
+    auto const found = router.findChannel(1u);
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->name, "mod:state");
+    EXPECT_EQ(found->kind, 1u);
+    EXPECT_EQ(found->version, 2u);
+    EXPECT_FALSE(router.findChannel(999u).has_value());
+
+    // Act & Assert record resolution for normal actor
+    auto const normalRecord = router.resolveRecord(
+        format::ModDataEntry{
+            .channelId      = 1u,
+            .isLocalPlayer  = false,
+            .actorRuntimeId = 42,
+            .payload        = {1u, 2u, 3u},
+    },
+        kRecordedLocalActorId
+    );
+    ASSERT_TRUE(normalRecord.has_value());
+    EXPECT_EQ(normalRecord->channelName, "mod:state");
+    EXPECT_EQ(normalRecord->kind, 1u);
+    EXPECT_EQ(normalRecord->version, 2u);
+    EXPECT_EQ(normalRecord->actorRuntimeId, 42);
+    EXPECT_FALSE(normalRecord->isLocalPlayer);
+    EXPECT_EQ(normalRecord->payload, (std::vector<uint8_t>{1u, 2u, 3u}));
+
+    // Local player remapping
+    auto const localRecord = router.resolveRecord(
+        format::ModDataEntry{
+            .channelId      = 1u,
+            .isLocalPlayer  = true,
+            .actorRuntimeId = 0,
+            .payload        = {9u},
+        },
+        kRecordedLocalActorId
+    );
+    ASSERT_TRUE(localRecord.has_value());
+    EXPECT_EQ(localRecord->actorRuntimeId, kRecordedLocalActorId);
+    EXPECT_TRUE(localRecord->isLocalPlayer);
+
+    // Unknown channel ID
+    EXPECT_FALSE(router
+                     .resolveRecord(
+                         format::ModDataEntry{
+                             .channelId      = 999u,
+                             .isLocalPlayer  = false,
+                             .actorRuntimeId = 42,
+                             .payload        = {},
+                         },
+                         kRecordedLocalActorId
+                     )
+                     .has_value());
+
+    // Baseline resolution
+    auto const baseline = router.resolveBaseline(
+        format::ModDataEntry{
+            .channelId      = 2u,
+            .isLocalPlayer  = true,
+            .actorRuntimeId = 0,
+            .payload        = {7u, 8u},
+    },
+        kRecordedLocalActorId
+    );
+    ASSERT_TRUE(baseline.has_value());
+    EXPECT_EQ(baseline->channelName, "mod:event");
+    EXPECT_EQ(baseline->kind, 0u);
+    EXPECT_EQ(baseline->version, 5u);
+    EXPECT_EQ(baseline->actorRuntimeId, kRecordedLocalActorId);
+    EXPECT_TRUE(baseline->isLocalPlayer);
+    EXPECT_EQ(baseline->payload, (std::vector<uint8_t>{7u, 8u}));
+
+    // Reset clears mappings
+    router.resetChunkDictionary();
+    EXPECT_EQ(router.channelCount(), 0u);
+    EXPECT_FALSE(router.findChannel(1u).has_value());
+    EXPECT_FALSE(router
+                     .resolveRecord(
+                         format::ModDataEntry{
+                             .channelId      = 1u,
+                             .isLocalPlayer  = false,
+                             .actorRuntimeId = 42,
+                             .payload        = {1u},
+                         },
+                         kRecordedLocalActorId
+                     )
+                     .has_value());
+}
+
+TEST(DeferredSeekMoveCoalescerTest, CoalescesPerActorToLatestSamplePreservingFirstSeenOrderAndDrains) {
+    // Arrange
+    DeferredSeekMoveCoalescer coalescer;
+    EXPECT_TRUE(coalescer.empty());
+    EXPECT_EQ(coalescer.size(), 0u);
+
+    // Act
+    coalescer.recordMove(format::EntityMoveSample{.actorUniqueId = 10, .x = 1.0f, .onGround = false});
+    coalescer.recordMove(format::EntityMoveSample{.actorUniqueId = 20, .x = 2.0f, .isPlayer = false});
+    coalescer.recordMove(format::EntityMoveSample{.actorUniqueId = 10, .x = 3.0f, .onGround = true});
+    std::vector<format::EntityMoveSample> const batch{
+        format::EntityMoveSample{.actorUniqueId = 30, .x = 4.0f},
+        format::EntityMoveSample{.actorUniqueId = 20, .x = 5.0f, .isPlayer = true},
+    };
+    coalescer.recordMoves(batch);
+
+    // Assert before drain
+    EXPECT_FALSE(coalescer.empty());
+    EXPECT_EQ(coalescer.size(), 3u);
+
+    auto const drained = coalescer.takeLatestMoves();
+    ASSERT_EQ(drained.size(), 3u);
+    EXPECT_EQ(drained[0].actorUniqueId, 10);
+    EXPECT_FLOAT_EQ(drained[0].x, 3.0f);
+    EXPECT_TRUE(drained[0].onGround);
+
+    EXPECT_EQ(drained[1].actorUniqueId, 20);
+    EXPECT_FLOAT_EQ(drained[1].x, 5.0f);
+    EXPECT_TRUE(drained[1].isPlayer);
+
+    EXPECT_EQ(drained[2].actorUniqueId, 30);
+    EXPECT_FLOAT_EQ(drained[2].x, 4.0f);
+
+    // Assert drained state
+    EXPECT_TRUE(coalescer.empty());
+    EXPECT_EQ(coalescer.size(), 0u);
+    EXPECT_TRUE(coalescer.takeLatestMoves().empty());
+}
+
+TEST(ReplayMemorySoundCacheTest, FormatsContentAddressedArchivePath) {
+    EXPECT_EQ(formatMemorySoundArchivePath(0x1234abcdULL), "sounds/000000001234abcd.bin");
+}
+
+TEST(ReplayMemorySoundCacheTest, ComputesDistanceAttenuatedVolumeAndHandlesInvalidInputs) {
+    constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+
+    // First-person follow and 3D passthrough bypass attenuation
+    EXPECT_FLOAT_EQ(computeMemorySoundVolume(0.8f, true, false, 2.0f, 16.0f, 100.0f), 0.8f);
+    EXPECT_FLOAT_EQ(computeMemorySoundVolume(0.8f, false, true, 2.0f, 16.0f, 100.0f), 0.8f);
+
+    // Near, mid, and far quadratic falloff (nearDist = 2, farDist = 32)
+    EXPECT_FLOAT_EQ(computeMemorySoundVolume(0.8f, false, false, 2.0f, 16.0f, 1.5f), 0.8f);
+    EXPECT_FLOAT_EQ(computeMemorySoundVolume(0.8f, false, false, 2.0f, 16.0f, 17.0f), 0.2f);
+    EXPECT_FLOAT_EQ(computeMemorySoundVolume(0.8f, false, false, 2.0f, 16.0f, 32.0f), 0.0f);
+
+    // Invalid or non-finite inputs
+    EXPECT_FLOAT_EQ(computeMemorySoundVolume(0.0f, false, false, 2.0f, 16.0f, 5.0f), 0.0f);
+    EXPECT_FLOAT_EQ(computeMemorySoundVolume(-1.0f, false, false, 2.0f, 16.0f, 5.0f), 0.0f);
+    EXPECT_FLOAT_EQ(computeMemorySoundVolume(kNaN, false, false, 2.0f, 16.0f, 5.0f), 0.0f);
+    EXPECT_FLOAT_EQ(computeMemorySoundVolume(0.6f, false, false, 2.0f, 16.0f, -3.0f), 0.6f);
+    EXPECT_FLOAT_EQ(computeMemorySoundVolume(0.6f, false, false, 2.0f, 16.0f, kNaN), 0.6f);
+}
+
+TEST(ReplayMemorySoundCacheTest, EvictsFifoRejectsOversizedAndCachesArchiveReads) {
+    // Arrange
+    ReplayMemorySoundCache cache(6u);
+
+    // Act & Assert FIFO eviction
+    ASSERT_NE(cache.put(1u, {1u, 2u, 3u}), nullptr);
+    ASSERT_NE(cache.put(2u, {4u, 5u, 6u}), nullptr);
+    EXPECT_EQ(cache.entryCount(), 2u);
+    EXPECT_EQ(cache.cachedBytes(), 6u);
+
+    ASSERT_NE(cache.put(3u, {7u, 8u}), nullptr);
+    EXPECT_EQ(cache.find(1u), nullptr);
+    ASSERT_NE(cache.find(2u), nullptr);
+    ASSERT_NE(cache.find(3u), nullptr);
+    EXPECT_EQ(cache.entryCount(), 2u);
+    EXPECT_EQ(cache.cachedBytes(), 5u);
+
+    // Oversized single blob is rejected without evicting existing entries
+    EXPECT_EQ(cache.put(4u, {1u, 2u, 3u, 4u, 5u, 6u, 7u}), nullptr);
+    EXPECT_EQ(cache.entryCount(), 2u);
+    EXPECT_EQ(cache.cachedBytes(), 5u);
+
+    // Archive load hit/miss with fake IZipArchive
+    FakeZipArchive     fakeArchive;
+    constexpr uint64_t kArchiveHash = 0x1234abcdULL;
+    fakeArchive.setEntry(formatMemorySoundArchivePath(kArchiveHash), "abcd");
+
+    auto const* firstLoad = cache.getOrLoadFromArchive(fakeArchive, "replay.mcpr", kArchiveHash);
+    ASSERT_NE(firstLoad, nullptr);
+    EXPECT_EQ(*firstLoad, (std::vector<uint8_t>{'a', 'b', 'c', 'd'}));
+    EXPECT_EQ(fakeArchive.readEntryCallCount(), 1);
+    EXPECT_EQ(fakeArchive.lastEntryName(), "sounds/000000001234abcd.bin");
+
+    auto const* secondLoad = cache.getOrLoadFromArchive(fakeArchive, "replay.mcpr", kArchiveHash);
+    ASSERT_NE(secondLoad, nullptr);
+    EXPECT_EQ(*secondLoad, (std::vector<uint8_t>{'a', 'b', 'c', 'd'}));
+    EXPECT_EQ(fakeArchive.readEntryCallCount(), 1);
+
+    EXPECT_EQ(cache.getOrLoadFromArchive(fakeArchive, "replay.mcpr", 0xdeadbeefULL), nullptr);
+    EXPECT_EQ(fakeArchive.readEntryCallCount(), 2);
+}
+
+} // namespace
+} // namespace playback::core::replay
