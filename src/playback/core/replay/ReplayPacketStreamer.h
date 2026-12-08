@@ -163,6 +163,7 @@ private:
     bool                                           mSnapshotOrSeekPrimed{false};
     bool                                           mInitialSnapshotQueued{false};
     bool                                           mPhase1DoneLogged{false};
+    bool                                           mSubChunkDecodeFailedLogged{false};
     std::size_t                                    mInitialSnapshotRemaining{0};
     int                                            mAppliedTick{0};
     bool                                           mHasLatestPose{false};

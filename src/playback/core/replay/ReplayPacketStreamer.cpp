@@ -421,7 +421,17 @@ void ReplayPacketStreamer::tickSubChunkWaves(
             mQueuedSubChunkRequests.pop_front();
 
             auto const decoded = protocol::decodeSubChunkRequestPacket(rawReq);
-            if (!decoded || decoded->offsets.empty()) {
+            if (!decoded) {
+                if (!mSubChunkDecodeFailedLogged) {
+                    mSubChunkDecodeFailedLogged = true;
+                    ports::logWarn(
+                        "ReplayPacketStreamer: failed to decode SubChunkRequestPacket (size={})",
+                        rawReq.size()
+                    );
+                }
+                continue;
+            }
+            if (decoded->offsets.empty()) {
                 continue;
             }
 
@@ -456,15 +466,17 @@ void ReplayPacketStreamer::tickSubChunkWaves(
             );
             mPendingSubChunkQueue.push_back(std::move(response));
             ++mSubChunkWaveCount;
-            ports::logInfo(
-                "ReplayPacketStreamer: answered SubChunkRequest wave={} reqOffsets={} matched={} emptyAir={} "
-                "(totalAnswered={})",
-                mSubChunkWaveCount,
-                filteredOffsets.size(),
-                matchedCount,
-                allAirCount,
-                mAnsweredSubChunks.size()
-            );
+            if (mSubChunkWaveCount <= 8 || (mSubChunkWaveCount % 20) == 0) {
+                ports::logInfo(
+                    "ReplayPacketStreamer: answered SubChunkRequest wave={} reqOffsets={} matched={} emptyAir={} "
+                    "(totalAnswered={})",
+                    mSubChunkWaveCount,
+                    filteredOffsets.size(),
+                    matchedCount,
+                    allAirCount,
+                    mAnsweredSubChunks.size()
+                );
+            }
         }
         return;
     }
@@ -853,6 +865,7 @@ void ReplayPacketStreamer::resetSubChunkWaveState(uint64_t currentSubChunkReqCou
     mFallbackSubChunkTimerSec   = 0.0f;
     mFallbackSubChunkDispatched = false;
     mSnapshotLevelChunksDone    = false;
+    mSubChunkDecodeFailedLogged = false;
 }
 
 void ReplayPacketStreamer::applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept {

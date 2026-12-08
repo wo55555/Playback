@@ -619,10 +619,10 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
     bool const rightClickNoDrag = ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)
                                && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).x == 0.0f
                                && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).y == 0.0f;
-    bool const longPressedVideo = ctx.gesture.longPressTriggered && ctx.gesture.longPressX >= mVideoRect.min.x
-                               && ctx.gesture.longPressX <= mVideoRect.max.x
-                               && ctx.gesture.longPressY >= mVideoRect.min.y
-                               && ctx.gesture.longPressY <= mVideoRect.max.y;
+    bool const longPressedVideo =
+        (ImGui::IsItemHovered() || ImGui::IsItemActive()) && ctx.gesture.longPressTriggered
+        && ctx.gesture.longPressX >= mVideoRect.min.x && ctx.gesture.longPressX <= mVideoRect.max.x
+        && ctx.gesture.longPressY >= mVideoRect.min.y && ctx.gesture.longPressY <= mVideoRect.max.y;
     if (ctx.state.replayVisible && (mGameTexture || overlayPassthrough) && (rightClickNoDrag || longPressedVideo)) {
         ImVec2 const pickPos =
             longPressedVideo ? ImVec2{ctx.gesture.longPressX, ctx.gesture.longPressY} : ImGui::GetMousePos();

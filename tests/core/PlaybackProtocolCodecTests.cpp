@@ -1016,12 +1016,10 @@ void testVersionWildcardAndBedrockWireSubChunkCodec() {
             index.emplace(e.coord, e.rawTailAfterOffset);
         }
 
-        // Decode CerealOnly SubChunkRequestPacket asking for 1 recorded coord + 1 unrecorded coord
+        // Decode CerealOnly SubChunkRequestPacket (MC 1.26.60+ offsets-before-centerPos) asking for 1 recorded coord +
+        // 1 unrecorded coord
         ByteBuffer reqCereal;
         reqCereal.writeVarInt(0);
-        reqCereal.writeUnsignedInt(static_cast<uint32_t>(int32_t{-32}));
-        reqCereal.writeUnsignedInt(static_cast<uint32_t>(int32_t{4}));
-        reqCereal.writeUnsignedInt(static_cast<uint32_t>(int32_t{-6}));
         reqCereal.writeUnsignedVarInt(2u);
         reqCereal.writeByte(static_cast<uint8_t>(int8_t{0})); // (-32, 3, -6) -> matched Entry 0
         reqCereal.writeByte(static_cast<uint8_t>(int8_t{-1}));
@@ -1029,6 +1027,9 @@ void testVersionWildcardAndBedrockWireSubChunkCodec() {
         reqCereal.writeByte(static_cast<uint8_t>(int8_t{5})); // (-27, 6, -6) -> missing -> SuccessAllAir
         reqCereal.writeByte(static_cast<uint8_t>(int8_t{2}));
         reqCereal.writeByte(static_cast<uint8_t>(int8_t{0}));
+        reqCereal.writeUnsignedInt(static_cast<uint32_t>(int32_t{-32}));
+        reqCereal.writeUnsignedInt(static_cast<uint32_t>(int32_t{4}));
+        reqCereal.writeUnsignedInt(static_cast<uint32_t>(int32_t{-6}));
 
         auto const decodedReq = decodeSubChunkRequestPacket(reqCereal.view());
         PC_CHECK(decodedReq.has_value());
@@ -1061,6 +1062,52 @@ void testVersionWildcardAndBedrockWireSubChunkCodec() {
                 std::string const expectedAllAir("\x06\x00\x00\x00\x00\x00\x00", 7);
                 PC_CHECK(reparsed[1].rawTailAfterOffset == expectedAllAir);
             }
+        }
+
+        // Exact 38-byte live MC 1.26.66.1 capture: dim=0, 8 offsets (2,-4,-3)..(2,3,-3), center=(-33,0,-8)
+        std::string const liveCapture38(
+            "\x00\x08"
+            "\x02\xfc\xfd\x02\xfd\xfd\x02\xfe\xfd\x02\xff\xfd"
+            "\x02\x00\xfd\x02\x01\xfd\x02\x02\xfd\x02\x03\xfd"
+            "\xdf\xff\xff\xff\x00\x00\x00\x00\xf8\xff\xff\xff",
+            38
+        );
+        auto const decodedLive = decodeSubChunkRequestPacket(liveCapture38);
+        PC_CHECK(decodedLive.has_value());
+        if (decodedLive) {
+            PC_CHECK(decodedLive->dimension == 0);
+            PC_CHECK(decodedLive->centerX == -33 && decodedLive->centerY == 0 && decodedLive->centerZ == -8);
+            PC_CHECK(decodedLive->offsets.size() == 8u);
+            if (decodedLive->offsets.size() == 8u) {
+                PC_CHECK(
+                    decodedLive->offsets[0].dx == 2 && decodedLive->offsets[0].dy == -4
+                    && decodedLive->offsets[0].dz == -3
+                );
+                PC_CHECK(
+                    decodedLive->offsets[7].dx == 2 && decodedLive->offsets[7].dy == 3
+                    && decodedLive->offsets[7].dz == -3
+                );
+            }
+        }
+
+        // Secondary center-first Cereal layout fallback
+        ByteBuffer reqCenterFirst;
+        reqCenterFirst.writeVarInt(0);
+        reqCenterFirst.writeUnsignedInt(static_cast<uint32_t>(int32_t{-32}));
+        reqCenterFirst.writeUnsignedInt(static_cast<uint32_t>(int32_t{4}));
+        reqCenterFirst.writeUnsignedInt(static_cast<uint32_t>(int32_t{-6}));
+        reqCenterFirst.writeUnsignedVarInt(1u);
+        reqCenterFirst.writeByte(static_cast<uint8_t>(int8_t{1}));
+        reqCenterFirst.writeByte(static_cast<uint8_t>(int8_t{-2}));
+        reqCenterFirst.writeByte(static_cast<uint8_t>(int8_t{3}));
+        auto const decodedCenterFirst = decodeSubChunkRequestPacket(reqCenterFirst.view());
+        PC_CHECK(decodedCenterFirst.has_value());
+        if (decodedCenterFirst) {
+            PC_CHECK(
+                decodedCenterFirst->dimension == 0 && decodedCenterFirst->centerX == -32
+                && decodedCenterFirst->centerY == 4 && decodedCenterFirst->centerZ == -6
+            );
+            PC_CHECK(decodedCenterFirst->offsets.size() == 1u);
         }
 
         // Decode legacy SubChunkRequestPacket layout too

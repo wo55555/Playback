@@ -685,7 +685,49 @@ std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_vi
         return out;
     };
 
-    // 1. CerealOnly layout (1.26.60+): [dim:varint32][center:3x int32 LE][count:varuint32][count x 3x int8]
+    // 1. CerealOnly layout (1.26.60+): [dim:varint32][count:varuint32][count x 3x int8][center:3x int32 LE]
+    {
+        format::ByteBuffer buf(payload);
+        auto const         dim = buf.getVarInt();
+        auto const         cnt = buf.getUnsignedVarInt();
+        if (dim && cnt && cnt.value() <= kMaxRequestOffsets && buf.mReadPointer <= payload.size()) {
+            uint64_t const remaining   = payload.size() - buf.mReadPointer;
+            uint64_t const neededBytes = static_cast<uint64_t>(cnt.value()) * 3ull + 12ull;
+            if (remaining == neededBytes) {
+                DecodedSubChunkRequest out;
+                out.dimension = dim.value();
+                out.offsets.reserve(cnt.value());
+                bool ok = true;
+                for (uint32_t i = 0; i < cnt.value(); ++i) {
+                    auto const dx = buf.getByte();
+                    auto const dy = buf.getByte();
+                    auto const dz = buf.getByte();
+                    if (!dx || !dy || !dz) {
+                        ok = false;
+                        break;
+                    }
+                    out.offsets.push_back(
+                        SubChunkRequestOffset{
+                            .dx = static_cast<int8_t>(dx.value()),
+                            .dy = static_cast<int8_t>(dy.value()),
+                            .dz = static_cast<int8_t>(dz.value()),
+                        }
+                    );
+                }
+                auto const cx = buf.getUnsignedInt();
+                auto const cy = buf.getUnsignedInt();
+                auto const cz = buf.getUnsignedInt();
+                if (ok && cx && cy && cz && buf.mReadPointer == payload.size()) {
+                    out.centerX = static_cast<int32_t>(cx.value());
+                    out.centerY = static_cast<int32_t>(cy.value());
+                    out.centerZ = static_cast<int32_t>(cz.value());
+                    return out;
+                }
+            }
+        }
+    }
+
+    // 2. Alternate center-first layout: [dim:varint32][center:3x int32 LE][count:varuint32][count x 3x int8]
     {
         format::ByteBuffer buf(payload);
         auto const         dim = buf.getVarInt();
@@ -707,7 +749,7 @@ std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_vi
         }
     }
 
-    // 2. Legacy layout: [dim:varint32][center:3x varint32][count:uint32 LE][count x 3x int8]
+    // 3. Legacy layout: [dim:varint32][center:3x varint32][count:uint32 LE][count x 3x int8]
     {
         format::ByteBuffer buf(payload);
         auto const         dim = buf.getVarInt();
