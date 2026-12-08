@@ -327,7 +327,11 @@ template <typename T>
             return "nullptr";
         }
         std::ostringstream oss;
-        oss << static_cast<void const*>(value);
+        if constexpr (std::is_function_v<std::remove_pointer_t<Decayed>>) {
+            oss << "0x" << std::hex << reinterpret_cast<std::uintptr_t>(value);
+        } else {
+            oss << static_cast<void const*>(value);
+        }
         return oss.str();
     } else if constexpr (OstreamFormattable<Decayed>) {
         std::ostringstream oss;

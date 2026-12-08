@@ -1,5 +1,6 @@
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioCache.h"
+#include "playback/audio/ExternalAudioMixer.h"
 #include "playback/audio/ExternalAudioPreview.h"
 #if !defined(PLAYBACK_ANDROID_PRELOADER)
 #include "playback/editor/graphics/OverlayRenderer.h"
@@ -279,6 +280,23 @@ std::shared_ptr<DecodedAudioAsset const> getOrRequestAudioAsset(std::string cons
 void clearAudioCache() {}
 
 void shutdownAudioCache() {}
+
+// --- ExternalAudioMixer.h ---
+
+bool mixExternalAudioForExport(
+    exporting::CompiledExportPlan const&                  plan,
+    std::vector<state::editing::model::AudioTrack> const& tracks,
+    std::filesystem::path const&                          gameAudioSidecarWav,
+    std::filesystem::path const&                          outputWavPath
+) {
+    return mixExternalAudioForExportWithLoader(
+        plan,
+        tracks,
+        gameAudioSidecarWav,
+        outputWavPath,
+        [](std::string const& path) { return loadAudioFileSync(path); }
+    );
+}
 
 // --- ExternalAudioPreview.h ---
 

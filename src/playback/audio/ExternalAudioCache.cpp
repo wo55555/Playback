@@ -1,4 +1,5 @@
 #include "ExternalAudioCache.h"
+#include "ExternalAudioMixer.h"
 
 #include "playback/utils/FfmpegLocator.h"
 
@@ -767,5 +768,20 @@ std::shared_ptr<DecodedAudioAsset const> getOrRequestAudioAsset(std::string cons
 void clearAudioCache() { cacheManager().clear(); }
 
 void shutdownAudioCache() { cacheManager().shutdown(); }
+
+bool mixExternalAudioForExport(
+    exporting::CompiledExportPlan const&                  plan,
+    std::vector<state::editing::model::AudioTrack> const& tracks,
+    std::filesystem::path const&                          gameAudioSidecarWav,
+    std::filesystem::path const&                          outputWavPath
+) {
+    return mixExternalAudioForExportWithLoader(
+        plan,
+        tracks,
+        gameAudioSidecarWav,
+        outputWavPath,
+        [](std::string const& path) { return loadAudioFileSync(path); }
+    );
+}
 
 } // namespace playback::audio::external

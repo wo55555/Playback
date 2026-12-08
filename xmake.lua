@@ -602,7 +602,9 @@ target("playback")
 local playback_unit_test_files = {
     "tests/unit/core/action_registry_test.cpp",
     "tests/unit/core/adaptive_ui_core_test.cpp",
+    "tests/unit/core/audio_and_visuals_state_test.cpp",
     "tests/unit/core/byte_buffer_test.cpp",
+    "tests/unit/core/compat_api_test.cpp",
     "tests/unit/core/format_codec_test.cpp",
     "tests/unit/core/protocol_codec_test.cpp",
     "tests/unit/core/recording_components_test.cpp",
@@ -610,6 +612,7 @@ local playback_unit_test_files = {
     "tests/unit/core/replay_engine_core_test.cpp",
     "tests/unit/core/touch_and_input_core_test.cpp",
     "tests/unit/exporting/editor_presentation_helpers_test.cpp",
+    "tests/unit/exporting/export_core_runtime_test.cpp",
     "tests/unit/exporting/export_page_model_test.cpp",
     "tests/unit/exporting/export_pause_and_transparency_test.cpp",
     "tests/unit/exporting/export_pipeline_config_test.cpp",
@@ -624,6 +627,7 @@ local playback_unit_test_files = {
 local playback_integration_test_files = {
     "tests/integration/archive_roundtrip_test.cpp",
     "tests/integration/async_archive_writer_test.cpp",
+    "tests/integration/audio_export_wav_test.cpp",
     "tests/integration/contracts/platform_host_contract_test.cpp",
     "tests/integration/contracts/preferences_store_contract_test.cpp",
     "tests/integration/contracts/zip_archive_contract_test.cpp",

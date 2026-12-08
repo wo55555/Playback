@@ -159,13 +159,15 @@ bool hasPlayableExternalAudio(std::vector<state::editing::model::AudioTrack> con
     return false;
 }
 
-bool mixExternalAudioForExport(
+bool mixExternalAudioForExportWithLoader(
     exporting::CompiledExportPlan const&                  plan,
     std::vector<state::editing::model::AudioTrack> const& tracks,
     std::filesystem::path const&                          gameAudioSidecarWav,
-    std::filesystem::path const&                          outputWavPath
+    std::filesystem::path const&                          outputWavPath,
+    AudioAssetLoaderFn const&                             loader
 ) {
-    if (plan.frameCount == 0 || plan.settings.frameRate.numerator <= 0 || plan.settings.frameRate.denominator <= 0) {
+    if (!loader || plan.frameCount == 0 || plan.settings.frameRate.numerator <= 0
+        || plan.settings.frameRate.denominator <= 0) {
         return false;
     }
 
@@ -190,7 +192,7 @@ bool mixExternalAudioForExport(
     if (!gameAudioSidecarWav.empty()) {
         std::error_code ec;
         if (std::filesystem::is_regular_file(gameAudioSidecarWav, ec) && !ec) {
-            auto const gameAsset = loadAudioFileSync(pathToUtf8(gameAudioSidecarWav));
+            auto const gameAsset = loader(pathToUtf8(gameAudioSidecarWav));
             if (gameAsset && gameAsset->state == AudioLoadState::Ready && gameAsset->frameCount() > 0) {
                 if (mixAssetRange(*gameAsset, 0.0, 0.0, totalDurationSec, 1.0f, outChannels, totalSamples, mixBuffer)) {
                     anyAudioMixed = true;
@@ -206,7 +208,7 @@ bool mixExternalAudioForExport(
             for (auto const& clip : track.clips) {
                 if (!isClipPlayable(clip)) continue;
 
-                auto const asset = loadAudioFileSync(clip.filePath);
+                auto const asset = loader(clip.filePath);
                 if (!asset || asset->state != AudioLoadState::Ready || asset->frameCount() == 0) {
                     continue;
                 }

@@ -550,7 +550,9 @@ add_custom_target(playback_android_levipack ALL DEPENDS "${PLAYBACK_LEVIPACK_OUT
 set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/action_registry_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/adaptive_ui_core_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/audio_and_visuals_state_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/byte_buffer_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/compat_api_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/format_codec_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/protocol_codec_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/recording_components_test.cpp"
@@ -558,6 +560,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/replay_engine_core_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/touch_and_input_core_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/exporting/editor_presentation_helpers_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/exporting/export_core_runtime_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/exporting/export_page_model_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/exporting/export_pause_and_transparency_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/exporting/export_pipeline_config_test.cpp"
@@ -572,6 +575,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
 set(PLAYBACK_INTEGRATION_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/integration/archive_roundtrip_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/async_archive_writer_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/audio_export_wav_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/contracts/platform_host_contract_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/contracts/preferences_store_contract_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/contracts/zip_archive_contract_test.cpp"

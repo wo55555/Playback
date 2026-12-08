@@ -1,0 +1,317 @@
+#include "playback/exporting/EncoderCatalog.h"
+#include "playback/exporting/EncoderDetection.h"
+#include "playback/exporting/ExportPlanCompiler.h"
+#include "playback/exporting/ExportTypes.h"
+#include "playback/exporting/FrameWorkerPool.h"
+#include "playback/exporting/TransparentBackground.h"
+#include "playback/state/editing/models/EditorStateExt.h"
+#include "playback/visuals/FramePixelBufferPool.h"
+#include "playback/visuals/FrameTap.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "testing/test_framework.h"
+
+namespace playback::exporting {
+namespace {
+
+EncoderCapabilities softwareH264Capabilities() {
+    EncoderCapabilities caps;
+    caps.encoders.insert("libx264");
+    caps.encoders.insert("png");
+    return caps;
+}
+
+std::optional<EncoderCapabilities> probeDetectedSoftwareH264() { return softwareH264Capabilities(); }
+
+EncoderCapabilities probeOrSoftwareH264() { return softwareH264Capabilities(); }
+
+class EncoderProbeGuard {
+public:
+    EncoderProbeGuard(DetectedEncoderCapabilitiesFn detectedFn, EncoderCapabilitiesOrSoftwareFn orSoftwareFn) noexcept {
+        setEncoderDetectionProbes(detectedFn, orSoftwareFn);
+    }
+
+    ~EncoderProbeGuard() noexcept { setEncoderDetectionProbes(nullptr, nullptr); }
+
+    EncoderProbeGuard(EncoderProbeGuard const&)            = delete;
+    EncoderProbeGuard& operator=(EncoderProbeGuard const&) = delete;
+};
+
+bool probeSolidSkySupported() noexcept { return true; }
+
+bool probeSolidSkyUnsupported() noexcept { return false; }
+
+class SolidSkyProbeGuard {
+public:
+    SolidSkyProbeGuard() noexcept = default;
+
+    ~SolidSkyProbeGuard() noexcept {
+        visuals::setReplaySolidSkySupportProbe(nullptr);
+        visuals::setReplaySolidSky(false, DefaultTransparentKeyColor);
+        visuals::recordReplaySolidSkyEvaluation(false, visuals::ReplaySkyInactiveReason::None);
+    }
+
+    SolidSkyProbeGuard(SolidSkyProbeGuard const&)            = delete;
+    SolidSkyProbeGuard& operator=(SolidSkyProbeGuard const&) = delete;
+};
+
+state::editing::model::EditorStateExt makeExportProject(bool withSpeedAndFreeze) {
+    state::editing::model::EditorStateExt project;
+    project.totalTicks = 40;
+
+    state::editing::model::CameraEntity camera;
+    camera.id   = "cam-1";
+    camera.name = "Main";
+
+    state::editing::model::Clip clip;
+    clip.id            = "clip-1";
+    clip.inTick        = 0;
+    clip.outTick       = 40;
+    clip.exportEnabled = true;
+    camera.clips.push_back(std::move(clip));
+    project.cameras.push_back(std::move(camera));
+
+    if (withSpeedAndFreeze) {
+        project.speedTrack.present       = true;
+        project.speedTrack.enabled       = true;
+        project.speedTrack.keysByTick[0] = state::editing::model::SpeedKeyframe{.speed = 2.0f};
+
+        project.freezeTrack.present        = true;
+        project.freezeTrack.enabled        = true;
+        project.freezeTrack.keysByTick[10] = state::editing::model::FreezeKeyframe{.frozen = true};
+        project.freezeTrack.keysByTick[20] = state::editing::model::FreezeKeyframe{.frozen = false};
+    }
+    return project;
+}
+
+TEST(FramePixelBufferPoolTest, ReusesBuffersAndRespectsCapacity) {
+    visuals::FramePixelBufferPool pool;
+
+    auto first = pool.acquire(1024);
+    EXPECT_EQ(first.size(), 1024u);
+    auto const*       firstPtr = first.data();
+    std::size_t const firstCap = first.capacity();
+    EXPECT_GE(firstCap, 1024u);
+    pool.release(std::move(first));
+
+    // Acquiring a smaller size should reuse the pooled buffer without reallocating.
+    auto reused = pool.acquire(512);
+    EXPECT_EQ(reused.size(), 512u);
+    EXPECT_EQ(reused.data(), firstPtr);
+    EXPECT_EQ(reused.capacity(), firstCap);
+    pool.release(std::move(reused));
+
+    // Releasing beyond MaxPooledBuffers (12) must drop excess buffers cleanly without leaking.
+    std::vector<std::vector<std::byte>> held;
+    held.reserve(14);
+    for (int i = 0; i < 14; ++i) {
+        held.push_back(pool.acquire(256));
+    }
+    for (auto& buf : held) {
+        pool.release(std::move(buf));
+    }
+    held.clear();
+
+    for (int i = 0; i < 14; ++i) {
+        auto buf = pool.acquire(256);
+        EXPECT_EQ(buf.size(), 256u);
+    }
+    pool.clear();
+}
+
+TEST(FrameTapTest, ArmsSubmitsCollectsAndTracksDrops) {
+    visuals::FrameTap        tap;
+    visuals::FrameTapSession session;
+
+    EXPECT_EQ(tap.open(visuals::FrameTapConfig{.capacity = 0}, session), visuals::FrameTapOpenResult::InvalidConfig);
+    EXPECT_EQ(
+        tap.open(
+            visuals::FrameTapConfig{.capacity = 2, .downsample = 1, .oneShot = false, .alphaKey = 0x00FF00u},
+            session
+        ),
+        visuals::FrameTapOpenResult::Opened
+    );
+    EXPECT_TRUE(static_cast<bool>(session));
+
+    visuals::FrameTapSession busySession;
+    EXPECT_EQ(tap.open(visuals::FrameTapConfig{.capacity = 1}, busySession), visuals::FrameTapOpenResult::Busy);
+
+    visuals::FrameTicket const invalidTicket{.frameIndex = 0, .ptsNumerator = 0, .ptsDenominator = 0};
+    EXPECT_EQ(tap.tryArm(session, invalidTicket), visuals::FrameTapArmResult::InvalidTicket);
+
+    visuals::FrameTicket const ticket{.frameIndex = 7, .ptsNumerator = 7, .ptsDenominator = 60};
+    EXPECT_EQ(tap.tryArm(session, ticket), visuals::FrameTapArmResult::Armed);
+    EXPECT_EQ(tap.tryArm(session, ticket), visuals::FrameTapArmResult::Busy);
+    EXPECT_TRUE(tap.hasArmedCapture());
+    EXPECT_TRUE(tap.requiresRenderPass());
+
+    auto const armedStatus = tap.status(session);
+    EXPECT_EQ(armedStatus.state, visuals::FrameTapState::Active);
+    EXPECT_TRUE(armedStatus.armed);
+    EXPECT_EQ(armedStatus.bufferedFrames, 0u);
+    EXPECT_EQ(armedStatus.inFlightFrames, 0u);
+
+    auto capture = tap.beginCapture();
+    ASSERT_TRUE(capture.has_value());
+    EXPECT_EQ(capture->ticket.frameIndex, 7u);
+    EXPECT_FALSE(tap.hasArmedCapture());
+    EXPECT_TRUE(tap.requiresRenderPass());
+
+    auto const inFlightStatus = tap.status(session);
+    EXPECT_FALSE(inFlightStatus.armed);
+    EXPECT_EQ(inFlightStatus.inFlightFrames, 1u);
+
+    auto started = tap.tryPopStarted(session);
+    ASSERT_TRUE(started.has_value());
+    EXPECT_EQ(started->captureId, capture->captureId);
+
+    visuals::CapturedFrame frame;
+    frame.width    = 2;
+    frame.height   = 2;
+    frame.rowPitch = 8;
+    frame.pixels   = {std::byte{0x10}, std::byte{0x20}, std::byte{0x30}, std::byte{0xFF}};
+    tap.complete(*capture, std::move(frame));
+
+    auto const bufferedStatus = tap.status(session);
+    EXPECT_EQ(bufferedStatus.bufferedFrames, 1u);
+    EXPECT_EQ(bufferedStatus.inFlightFrames, 0u);
+
+    auto collected = tap.waitPop(session, std::chrono::milliseconds(20));
+    ASSERT_TRUE(collected.has_value());
+    EXPECT_EQ(collected->ticket.frameIndex, 7u);
+    EXPECT_EQ(collected->ticket.ptsNumerator, 7);
+    EXPECT_EQ(collected->ticket.ptsDenominator, 60);
+    EXPECT_EQ(collected->width, 2u);
+    EXPECT_EQ(collected->height, 2u);
+    ASSERT_TRUE(collected->alphaKey.has_value());
+    EXPECT_EQ(*collected->alphaKey, 0x00FF00u);
+    ASSERT_EQ(collected->pixels.size(), 4u);
+    EXPECT_EQ(collected->pixels[0], std::byte{0x10});
+    EXPECT_EQ(collected->pixels[3], std::byte{0xFF});
+
+    visuals::FrameTapSession const wrongSession{session.id + 99};
+    EXPECT_EQ(tap.tryArm(wrongSession, ticket), visuals::FrameTapArmResult::Inactive);
+    EXPECT_FALSE(tap.tryPop(wrongSession).has_value());
+
+    tap.close(session);
+    auto const closedStatus = tap.status(session);
+    EXPECT_EQ(closedStatus.state, visuals::FrameTapState::Idle);
+    EXPECT_EQ(closedStatus.bufferedFrames, 0u);
+    EXPECT_EQ(closedStatus.inFlightFrames, 0u);
+    EXPECT_EQ(tap.tryArm(session, ticket), visuals::FrameTapArmResult::Inactive);
+}
+
+TEST(FrameWorkerPoolTest, ExecutesConcurrentJobsAndDrainsCleanly) {
+    std::atomic<uint32_t> completedJobs{0};
+    std::atomic<uint32_t> completedRows{0};
+
+    {
+        FrameWorkerPool pool(2);
+        EXPECT_EQ(pool.workerCount(), 2u);
+
+        for (uint32_t job = 0; job < 16; ++job) {
+            pool.runRows(64, [&completedRows](uint32_t begin, uint32_t end) {
+                for (uint32_t row = begin; row < end; ++row) {
+                    completedRows.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+            completedJobs.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    EXPECT_EQ(completedJobs.load(std::memory_order_acquire), 16u);
+    EXPECT_EQ(completedRows.load(std::memory_order_acquire), 16u * 64u);
+}
+
+TEST(ExportPlanCompilerTest, CompilesPngAndVideoPlansWithCapabilityProbes) {
+    auto const project = makeExportProject(false);
+
+    ExportSettings pngSettings;
+    pngSettings.outputDirectory = "exports";
+    pngSettings.outputName      = "png-seq";
+    pngSettings.container       = ExportContainer::PngSequence;
+    pngSettings.videoCodec      = ExportVideoCodec::Png;
+    pngSettings.encoder         = ExportEncoderBackend::Software;
+    pngSettings.frameRate       = {30, 1};
+    pngSettings.resolutionX     = 1280;
+    pngSettings.resolutionY     = 720;
+
+    auto const pngResult = ExportPlanCompiler::compile(pngSettings, project);
+    ASSERT_TRUE(static_cast<bool>(pngResult));
+    EXPECT_EQ(pngResult.plan->outputPath, buildExportOutputPath(pngSettings));
+    EXPECT_EQ(pngResult.plan->settings.frameRate, (FrameRate{30, 1}));
+    EXPECT_EQ(pngResult.plan->frameCount, 60u);
+    EXPECT_EQ(pngResult.plan->segments.size(), 1u);
+
+    EncoderProbeGuard const probeGuard(&probeDetectedSoftwareH264, &probeOrSoftwareH264);
+    auto const              caps = detectedEncoderCapabilities();
+    ASSERT_TRUE(caps.has_value());
+    EXPECT_EQ(resolveEncoder(ExportVideoCodec::H264, ExportEncoderBackend::Software, *caps), "libx264");
+
+    auto const     rampedProject = makeExportProject(true);
+    ExportSettings h264Settings;
+    h264Settings.outputDirectory = "exports";
+    h264Settings.outputName      = "h264-ramp";
+    h264Settings.container       = ExportContainer::Mp4;
+    h264Settings.videoCodec      = ExportVideoCodec::H264;
+    h264Settings.encoder         = ExportEncoderBackend::Software;
+    h264Settings.frameRate       = {30, 1};
+    h264Settings.resolutionX     = 1920;
+    h264Settings.resolutionY     = 1080;
+
+    auto const h264Result = ExportPlanCompiler::compile(h264Settings, rampedProject);
+    ASSERT_TRUE(static_cast<bool>(h264Result));
+    EXPECT_EQ(h264Result.plan->outputPath, buildExportOutputPath(h264Settings));
+    EXPECT_EQ(h264Result.plan->segments.size(), 1u);
+    EXPECT_GT(h264Result.plan->frameCount, 0u);
+    EXPECT_EQ(h264Result.plan->precomputedFrames.size(), h264Result.plan->frameCount);
+    bool const anyFrozen = std::any_of(
+        h264Result.plan->precomputedFrames.begin(),
+        h264Result.plan->precomputedFrames.end(),
+        [](ExportFramePlan const& framePlan) { return framePlan.worldFrozen; }
+    );
+    EXPECT_TRUE(anyFrozen);
+}
+
+TEST(TransparentBackgroundQueryTest, ReflectsSolidSkyBlockerAndCodecAlpha) {
+    SolidSkyProbeGuard const guard;
+
+    ExportSettings pngSettings;
+    pngSettings.container  = ExportContainer::PngSequence;
+    pngSettings.videoCodec = ExportVideoCodec::Png;
+
+    ExportSettings h264Settings;
+    h264Settings.container  = ExportContainer::Mp4;
+    h264Settings.videoCodec = ExportVideoCodec::H264;
+
+    visuals::setReplaySolidSkySupportProbe(&probeSolidSkyUnsupported);
+    visuals::setReplaySolidSky(true, 0x112233u);
+    visuals::recordReplaySolidSkyEvaluation(false, visuals::ReplaySkyInactiveReason::None);
+    EXPECT_EQ(queryTransparentBackground(pngSettings), TransparentBackgroundBlock::Renderer);
+
+    visuals::setReplaySolidSkySupportProbe(&probeSolidSkySupported);
+    visuals::recordReplaySolidSkyEvaluation(false, visuals::ReplaySkyInactiveReason::UnderLiquid);
+    EXPECT_EQ(queryTransparentBackground(pngSettings), TransparentBackgroundBlock::SkyInactive);
+
+    visuals::recordReplaySolidSkyEvaluation(true, visuals::ReplaySkyInactiveReason::None);
+    EXPECT_EQ(queryTransparentBackground(h264Settings), TransparentBackgroundBlock::FormatWithoutAlpha);
+    EXPECT_EQ(queryTransparentBackground(pngSettings), TransparentBackgroundBlock::None);
+
+    auto const skyStatus = visuals::getReplaySkyStatus();
+    EXPECT_TRUE(skyStatus.solid);
+    EXPECT_EQ(skyStatus.color, 0x112233u);
+    EXPECT_EQ(skyStatus.reason, visuals::ReplaySkyInactiveReason::None);
+}
+
+} // namespace
+} // namespace playback::exporting
