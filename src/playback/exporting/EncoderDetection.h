@@ -18,4 +18,13 @@ void stopEncoderDetection();
 // The detected encoders, or the software encoders the bundled build always ships while detection is unfinished.
 [[nodiscard]] EncoderCapabilities encoderCapabilitiesOrSoftware();
 
+using DetectedEncoderCapabilitiesFn   = std::optional<EncoderCapabilities> (*)();
+using EncoderCapabilitiesOrSoftwareFn = EncoderCapabilities (*)();
+
+// Registers platform-specific encoder detection probes for playback_core dispatch.
+void setEncoderDetectionProbes(
+    DetectedEncoderCapabilitiesFn   detectedFn,
+    EncoderCapabilitiesOrSoftwareFn orSoftwareFn
+) noexcept;
+
 } // namespace playback::exporting

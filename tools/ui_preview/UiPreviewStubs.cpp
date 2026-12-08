@@ -739,21 +739,6 @@ void startEncoderDetection() {}
 
 void stopEncoderDetection() {}
 
-std::optional<EncoderCapabilities> detectedEncoderCapabilities() { return encoderCapabilitiesOrSoftware(); }
-
-EncoderCapabilities encoderCapabilitiesOrSoftware() {
-    EncoderCapabilities caps;
-    auto const          insert = [&](ExportVideoCodec codec, ExportEncoderBackend backend) {
-        if (char const* name = encoderNameFor(codec, backend); name && *name != '\0') {
-            caps.encoders.insert(name);
-        }
-    };
-    insert(ExportVideoCodec::H264, ExportEncoderBackend::Software);
-    insert(ExportVideoCodec::H265, ExportEncoderBackend::Software);
-    insert(ExportVideoCodec::Png, ExportEncoderBackend::Software);
-    return caps;
-}
-
 void applyExportEcoMode(bool active) noexcept { (void)active; }
 
 void recoverEcoModeAfterInterruptedExport() noexcept {}

@@ -940,11 +940,36 @@ def check_test_architecture() -> list[str]:
     return errors
 
 
+def check_no_retired_legacy_modules() -> list[str]:
+    errors: list[str] = []
+    retired_paths = (
+        "src/playback/action",
+        "src/playback/io/ReplayReader.h",
+        "src/playback/io/ReplayReader.cpp",
+        "src/playback/io/AsyncReplaySaver.h",
+        "src/playback/io/AsyncReplaySaver.cpp",
+        "src/playback/io/ReplayWriter.h",
+        "src/playback/io/ReplayWriter.cpp",
+        "src/playback/io/CachedChunkPacket.h",
+        "src/playback/io/CachedChunkPacket.cpp",
+        "src/playback/core/replay/PacketReplaySession.h",
+        "src/playback/core/replay/PacketReplaySession.cpp",
+        "src/playback/audio/MemorySoundAttenuation.h",
+    )
+    for rel in retired_paths:
+        if (ROOT / rel).exists():
+            errors.append(
+                f"[retired-legacy] {rel} must not exist; retired pre-unification legacy module cannot return"
+            )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     errors.extend(check_core_purity())
     errors.extend(check_no_legacy_compat_macros())
     errors.extend(check_no_game_variants())
+    errors.extend(check_no_retired_legacy_modules())
     errors.extend(check_no_raw_signatures())
     errors.extend(check_compat_api_header())
     errors.extend(check_host_port_discipline())

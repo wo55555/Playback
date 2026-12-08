@@ -398,6 +398,9 @@ local playback_core_files = {
     "src/playback/visuals/FrameTap.cpp",
     "src/playback/visuals/ReplayHudVisibilityState.cpp",
     "src/playback/visuals/ReplayWorldEnvCore.cpp",
+    "src/playback/exporting/ExportPlanCompiler.cpp",
+    "src/playback/exporting/TransparentBackground.cpp",
+    "src/playback/editor/graphics/ReplayUILayout.cpp",
 }
 
 local function add_core_header_deps(target, project)

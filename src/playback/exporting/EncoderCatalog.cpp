@@ -1,7 +1,9 @@
 #include "playback/exporting/EncoderCatalog.h"
+#include "playback/exporting/EncoderDetection.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 
 namespace playback::exporting {
 
@@ -722,6 +724,36 @@ void applyLegacyExportFormat(ExportSettings& settings, ExportFormat format) {
     settings.container  = containerForExportFormat(format);
     settings.videoCodec = defaultCodecForContainer(settings.container);
     settings.format     = exportFormatForContainer(settings.container);
+}
+
+namespace {
+
+std::atomic<DetectedEncoderCapabilitiesFn>   gDetectedProbe{nullptr};
+std::atomic<EncoderCapabilitiesOrSoftwareFn> gOrSoftwareProbe{nullptr};
+
+} // namespace
+
+void setEncoderDetectionProbes(
+    DetectedEncoderCapabilitiesFn   detectedFn,
+    EncoderCapabilitiesOrSoftwareFn orSoftwareFn
+) noexcept {
+    gDetectedProbe.store(detectedFn, std::memory_order_release);
+    gOrSoftwareProbe.store(orSoftwareFn, std::memory_order_release);
+}
+
+EncoderCapabilities encoderCapabilitiesOrSoftware() {
+    if (auto const probe = gOrSoftwareProbe.load(std::memory_order_acquire)) return probe();
+    EncoderCapabilities caps;
+    if (char const* name = encoderNameFor(ExportVideoCodec::Png, ExportEncoderBackend::Software);
+        name && *name != '\0') {
+        caps.encoders.insert(name);
+    }
+    return caps;
+}
+
+std::optional<EncoderCapabilities> detectedEncoderCapabilities() {
+    if (auto const probe = gDetectedProbe.load(std::memory_order_acquire)) return probe();
+    return encoderCapabilitiesOrSoftware();
 }
 
 } // namespace playback::exporting

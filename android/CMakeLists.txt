@@ -383,6 +383,9 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/visuals/FrameTap.cpp"
     "${PLAYBACK_ROOT}/src/playback/visuals/ReplayHudVisibilityState.cpp"
     "${PLAYBACK_ROOT}/src/playback/visuals/ReplayWorldEnvCore.cpp"
+    "${PLAYBACK_ROOT}/src/playback/exporting/ExportPlanCompiler.cpp"
+    "${PLAYBACK_ROOT}/src/playback/exporting/TransparentBackground.cpp"
+    "${PLAYBACK_ROOT}/src/playback/editor/graphics/ReplayUILayout.cpp"
 )
 
 add_library(playback_core STATIC ${PLAYBACK_CORE_SOURCES})
@@ -445,9 +448,6 @@ set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/utils/ShellUtils.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorController.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorLayoutStore.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ExportPlanCompiler.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/TransparentBackground.cpp"
-    "${PLAYBACK_ROOT}/src/playback/editor/graphics/ReplayUILayout.cpp"
     "${PLAYBACK_ROOT}/src/playback/app/PlaybackUiHost.cpp"
     "${PLAYBACK_ROOT}/src/playback/screen/select_replay/SelectReplayScreen.cpp"
     "${PLAYBACK_ROOT}/src/playback/screen/RecordDialogs.cpp"

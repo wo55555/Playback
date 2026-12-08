@@ -181,7 +181,7 @@ void stopEncoderDetection() {
     if (state) state->stopRequested.store(true, std::memory_order_release);
 }
 
-std::optional<EncoderCapabilities> detectedEncoderCapabilities() {
+static std::optional<EncoderCapabilities> pcDetectedEncoderCapabilities() {
     startEncoderDetection();
     std::shared_ptr<DetectionState> state;
     {
@@ -194,11 +194,23 @@ std::optional<EncoderCapabilities> detectedEncoderCapabilities() {
     return state->result;
 }
 
-EncoderCapabilities encoderCapabilitiesOrSoftware() {
-    if (auto detected = detectedEncoderCapabilities()) return *std::move(detected);
+static EncoderCapabilities pcEncoderCapabilitiesOrSoftware() {
+    if (auto detected = pcDetectedEncoderCapabilities()) return *std::move(detected);
     EncoderCapabilities caps;
     for (auto const codec : AllCodecs) caps.encoders.insert(encoderNameFor(codec, ExportEncoderBackend::Software));
     return caps;
 }
+
+namespace {
+
+struct EncoderDetectionProbeRegistrar {
+    EncoderDetectionProbeRegistrar() noexcept {
+        setEncoderDetectionProbes(&pcDetectedEncoderCapabilities, &pcEncoderCapabilitiesOrSoftware);
+    }
+};
+
+EncoderDetectionProbeRegistrar const gEncoderDetectionProbeRegistrar{};
+
+} // namespace
 
 } // namespace playback::exporting

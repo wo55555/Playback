@@ -223,17 +223,6 @@ void startEncoderDetection() {}
 
 void stopEncoderDetection() {}
 
-std::optional<EncoderCapabilities> detectedEncoderCapabilities() { return encoderCapabilitiesOrSoftware(); }
-
-EncoderCapabilities encoderCapabilitiesOrSoftware() {
-    EncoderCapabilities caps;
-    if (char const* name = encoderNameFor(ExportVideoCodec::Png, ExportEncoderBackend::Software);
-        name && *name != '\0') {
-        caps.encoders.insert(name);
-    }
-    return caps;
-}
-
 } // namespace playback::exporting
 
 namespace playback::utils {
