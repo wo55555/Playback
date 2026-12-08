@@ -194,7 +194,6 @@ if pb_levilamina and pb_levilamina ~= "" then
 
     add_requires("stduuid")
     add_requires("xxhash")
-    add_requires("openssl")
     add_requires("libzip")
     add_requires("stb 2025.03.14")
     add_requires("snappy")
@@ -300,6 +299,7 @@ end
 
 local playback_core_files = {
     "src/playback/core/action/ActionRegistry.cpp",
+    "src/playback/core/format/AsyncArchiveWriter.cpp",
     "src/playback/core/format/ChunkCacheCodec.cpp",
     "src/playback/core/format/ModDataCodec.cpp",
     "src/playback/core/format/PlaybackArchiveReader.cpp",
@@ -441,7 +441,6 @@ target("playback")
     add_packages("levilamina")
     add_packages("stduuid")
     add_packages("xxhash")
-    add_packages("openssl")
     add_packages("libzip")
     add_packages("stb")
     add_packages("imgui")
@@ -595,6 +594,7 @@ local playback_unit_test_files = {
 
 local playback_integration_test_files = {
     "tests/integration/archive_roundtrip_test.cpp",
+    "tests/integration/async_archive_writer_test.cpp",
     "tests/integration/contracts/platform_host_contract_test.cpp",
     "tests/integration/contracts/preferences_store_contract_test.cpp",
     "tests/integration/contracts/zip_archive_contract_test.cpp",

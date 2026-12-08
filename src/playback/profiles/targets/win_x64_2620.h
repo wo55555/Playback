@@ -39,7 +39,7 @@ inline constexpr std::array<SignatureBinding, 4> kSignatures{
 };
 
 constexpr TargetProfile makeProfile() noexcept {
-    auto profile                                 = makeWindowsX64ProfileBase("win-x64-26.20", "26.20", 2620);
+    auto profile                                 = makeWindowsX64ProfileBase("win-x64-26.20", "26.20", 2620, 975);
     profile.fingerprint.expectedBuildLabel       = "Minecraft 1.26.20.4";
     profile.quirks.bgfxFrameLayoutTrusted        = false;
     profile.quirks.inBlockOverlayInlined         = false;

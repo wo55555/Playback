@@ -1,6 +1,6 @@
 ﻿#pragma once
 
-#include "playback/io/AsyncReplaySaver.h"
+#include "playback/io/ReplayReader.h"
 
 #include <condition_variable>
 #include <cstdint>
@@ -63,7 +63,7 @@ struct PackExportStats {
 // Export thread: clones each pack zip (or leftover pack directory) into resource_packs/<folder>/... of dest.
 [[nodiscard]] PackExportStats writeReplayResourcePacks(struct zip* archive, std::filesystem::path const& recordDir);
 
-// Independent of AsyncReplaySaver so pack I/O cannot stall chunk writes.
+// Independent of AsyncArchiveWriter so pack I/O cannot stall chunk writes.
 class PackEmbedWorker {
 public:
     explicit PackEmbedWorker(std::filesystem::path recordDir);

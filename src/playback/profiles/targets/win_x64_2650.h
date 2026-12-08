@@ -5,7 +5,7 @@
 namespace playback::profiles::detail {
 
 constexpr TargetProfile makeProfile() noexcept {
-    auto profile                                 = makeWindowsX64ProfileBase("win-x64-26.50", "26.50", 2650);
+    auto profile                                 = makeWindowsX64ProfileBase("win-x64-26.50", "26.50", 2650, 2193);
     profile.fingerprint.expectedBuildLabel       = "Minecraft 1.26.51.1";
     profile.quirks.bgfxFrameLayoutTrusted        = true;
     profile.quirks.inBlockOverlayInlined         = true;

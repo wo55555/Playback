@@ -1,11 +1,12 @@
 #pragma once
 
+#include "playback/core/format/AsyncArchiveWriter.h"
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/io/AsyncReplaySaver.h"
+#include "playback/io/ReplayReader.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/packet/PlaybackSetEquipmentPacket.h"
 #include "playback/utils/container/LinkedHashMap.h"
@@ -61,8 +62,8 @@ namespace playback::record {
 inline constexpr uint64_t RecordedPlayerRuntimeIdValue = core::protocol::kRecordedPlayerRuntimeId;
 inline constexpr int64_t  RecordedPlayerUniqueIdValue  = core::protocol::kRecordedPlayerUniqueId;
 
-using playback::io::AsyncReplaySaver;
-using playback::io::PlaybackBuffer;
+using playback::core::format::AsyncArchiveWriter;
+using playback::core::format::PlaybackChunkWriter;
 using playback::io::PlaybackSerializedGamePacket;
 using playback::io::PlaybackSnapshotContext;
 using playback::packet::PacketLifecycleSemantics;
@@ -193,7 +194,7 @@ private:
         SnapshotColumnsJob& operator=(SnapshotColumnsJob const&) = delete;
     };
 
-    std::unique_ptr<AsyncReplaySaver>                     mAsyncReplaySaver;
+    std::unique_ptr<AsyncArchiveWriter>                   mArchiveWriter;
     std::unique_ptr<playback::io::packs::PackEmbedWorker> mPackWorker;
 
     std::vector<std::shared_ptr<LevelChunkPacket>> mSnapshotLevelChunks;
@@ -308,8 +309,8 @@ private:
     // Snapshot and chunk flush workers; created on first use, client thread only.
     std::unique_ptr<ll::thread::ThreadPoolExecutor> mWorkerPool;
 
-    std::mutex                                      mPendingMemorySoundsMutex;
-    std::vector<AsyncReplaySaver::MemorySoundEvent> mPendingMemorySounds;
+    std::mutex                                        mPendingMemorySoundsMutex;
+    std::vector<AsyncArchiveWriter::MemorySoundEvent> mPendingMemorySounds;
     std::unordered_set<uint64_t>                    mSavedMemorySounds;
 
     struct ModChannelKey {

@@ -30,6 +30,7 @@
 #include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/packet/CustomPacketFilter.h"
+#include "playback/profiles/TargetProfile.h"
 #include "testing/builders/test_data_builders.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/fakes/fake_zip_archive.h"
@@ -1512,6 +1513,115 @@ TEST(CompatCameraTest, InteractiveFollowOverridesPreviewShots) {
         EXPECT_FALSE(res.thirdPersonFollow);
         EXPECT_TRUE(res.followedSubject == std::optional<std::string>{"player-active"});
     }
+}
+
+// --- TargetProfile, BedrockWireCodec RequestNetworkSettings, and PlaybackArchiveWriter unified cache tests ---
+
+TEST(TargetProfileTest, ResolvesNetworkProtocolVersionForGameVersion) {
+    using playback::profiles::resolveNetworkProtocolVersionForGameVersion;
+
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("1.26.10"), 944);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("v1.26.10"), 944);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("26.1x"), 944);
+
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("1.26.20"), 975);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("26.2x"), 975);
+
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("1.26.40"), 2168);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("26.4x"), 2168);
+
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("1.26.51"), 2193);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("26.5x"), 2193);
+
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("1.26.60"), 2225);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("1.26.66"), 2225);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("26.6x"), 2225);
+
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("1.26.30", 777), 777);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("26.7x", 777), 777);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("", 777), 777);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("unknown", 777), 777);
+    EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("unknown"), 0);
+}
+
+TEST(BedrockWireCodecTest, RoundtripsRequestNetworkSettingsProtocolVersion) {
+    using playback::core::protocol::encodeRequestNetworkSettingsPayload;
+    using playback::core::protocol::parseRequestNetworkSettingsProtocolVersion;
+
+    for (int32_t const protocol : {944, 975, 2168, 2193, 2225}) {
+        std::string const encoded = encodeRequestNetworkSettingsPayload(protocol);
+        ASSERT_EQ(encoded.size(), 4u);
+        uint32_t const uval = static_cast<uint32_t>(protocol);
+        EXPECT_EQ(static_cast<uint8_t>(encoded[0]), static_cast<uint8_t>((uval >> 24) & 0xFFu));
+        EXPECT_EQ(static_cast<uint8_t>(encoded[1]), static_cast<uint8_t>((uval >> 16) & 0xFFu));
+        EXPECT_EQ(static_cast<uint8_t>(encoded[2]), static_cast<uint8_t>((uval >> 8) & 0xFFu));
+        EXPECT_EQ(static_cast<uint8_t>(encoded[3]), static_cast<uint8_t>(uval & 0xFFu));
+
+        auto const decoded = parseRequestNetworkSettingsProtocolVersion(encoded);
+        ASSERT_TRUE(decoded.has_value());
+        EXPECT_EQ(*decoded, protocol);
+    }
+
+    EXPECT_FALSE(parseRequestNetworkSettingsProtocolVersion("").has_value());
+    EXPECT_FALSE(parseRequestNetworkSettingsProtocolVersion(std::string_view("\x00\x00\x08", 3)).has_value());
+
+    std::string const zeroPayload(4, '\0');
+    EXPECT_FALSE(parseRequestNetworkSettingsProtocolVersion(zeroPayload).has_value());
+
+    std::string const negOnePayload(4, '\xFF');
+    EXPECT_FALSE(parseRequestNetworkSettingsProtocolVersion(negOnePayload).has_value());
+
+    std::string const minIntPayload("\x80\x00\x00\x00", 4);
+    EXPECT_FALSE(parseRequestNetworkSettingsProtocolVersion(minIntPayload).has_value());
+}
+
+TEST(PlaybackArchiveWriterTest, WritesUnifiedChunkCacheAndPersistsStorageVersion) {
+    FakeZipArchive              zip;
+    std::filesystem::path const archivePath("unified_writer_test.playback");
+
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "Unified Cache Replay",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 2225u,
+            .storageVersion  = 3,
+            .ticksPerChunk   = 10,
+        },
+        PlaybackSnapshotContext{}
+    );
+    ASSERT_TRUE(writer.isActive());
+
+    writer.recordPacket(PacketIds::FullChunkData, "full_chunk_a");
+    writer.recordPacket(PacketIds::FullChunkData, "full_chunk_a");
+    writer.recordPacket(PacketIds::FullChunkData, "full_chunk_b");
+    writer.recordPacket(PacketIds::SubChunkPacket, "sub_chunk_x");
+    writer.recordPacket(PacketIds::SubChunkPacket, "sub_chunk_x");
+    writer.recordPacket(PacketIds::SubChunkPacket, "sub_chunk_y");
+    writer.recordTick();
+
+    EXPECT_EQ(writer.levelChunkCacheCount(), 2u);
+    EXPECT_EQ(writer.subChunkCacheCount(), 2u);
+
+    std::string err;
+    ASSERT_TRUE(writer.finishAndSave(zip, archivePath, &err)) << err;
+    EXPECT_FALSE(writer.isActive());
+
+    auto const archiveIt = zip.archives.find(archivePath.lexically_normal());
+    ASSERT_TRUE(archiveIt != zip.archives.end());
+    auto const& entries = archiveIt->second;
+
+    EXPECT_TRUE(entries.contains("level_chunk_caches/0.bin"));
+    EXPECT_FALSE(entries.contains("sub_chunk_caches/0.bin"));
+    for (auto const& [entryName, entryData] : entries) {
+        (void)entryData;
+        EXPECT_FALSE(entryName.starts_with("sub_chunk_caches/"));
+    }
+
+    ASSERT_TRUE(entries.contains("metadata.json"));
+    PlaybackMeta const parsedMeta = PlaybackMeta::fromJson(entries.at("metadata.json"));
+    EXPECT_EQ(parsedMeta.protocolVersion, 2225);
+    EXPECT_EQ(parsedMeta.storageVersion, 3);
 }
 
 } // namespace

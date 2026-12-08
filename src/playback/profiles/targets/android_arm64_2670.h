@@ -9,7 +9,7 @@ namespace playback::profiles::detail {
 // TODO(android-26.70): populate verified Itanium mangled export names and fallback ELF RVAs.
 
 constexpr TargetProfile makeProfile() noexcept {
-    auto profile = makeAndroidArm64ProfileBase("android-arm64-26.70", "26.70", 2670);
+    auto profile = makeAndroidArm64ProfileBase("android-arm64-26.70", "26.70", 2670, 0);
 
     profile.fingerprint.expectedBuildLabel = "android-arm64-26.70";
     profile.fingerprint.elfBuildIdHex      = {}; // TODO(android-26.70): fill NT_GNU_BUILD_ID from libminecraftpe.so

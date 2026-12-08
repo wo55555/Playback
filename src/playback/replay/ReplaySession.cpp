@@ -529,7 +529,9 @@ void ReplaySession::clearReplayData() {
     mSnapshotContexts.clear();
     mDimensionTransitionTicks.clear();
     mChunkPackets.clear();
+    mSubChunkPackets.clear();
     mChunkPacketMetaCache.clear();
+    mSubChunkPacketMetaCache.clear();
     mMemorySoundCache.clear();
     mMemorySoundSlot = 0;
     mInlineLevelChunkPacketIndices.clear();
@@ -2121,7 +2123,9 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mSnapshotContexts.clear();
     mDimensionTransitionTicks.clear();
     mChunkPackets.clear();
+    mSubChunkPackets.clear();
     mChunkPacketMetaCache.clear();
+    mSubChunkPacketMetaCache.clear();
     mMemorySoundCache.clear();
     mMemorySoundSlot = 0;
     mInlineLevelChunkPacketIndices.clear();
@@ -2169,6 +2173,16 @@ bool ReplaySession::init(std::filesystem::path filePath) {
         auto cache = detail::readArchiveEntry(archive.get(), entryName);
         if (!cache || !appendChunkCache(*cache, mChunkPackets)) {
             getLogger().error("Unable to read replay chunk cache {}", entryName);
+            return false;
+        }
+    }
+    for (int cacheIndex = 0;; ++cacheIndex) {
+        auto entryName = "sub_chunk_caches/" + std::to_string(cacheIndex) + ".bin";
+        if (zip_name_locate(archive.get(), entryName.c_str(), 0) < 0) break;
+
+        auto cache = detail::readArchiveEntry(archive.get(), entryName);
+        if (!cache || !appendChunkCache(*cache, mSubChunkPackets)) {
+            getLogger().error("Unable to read replay subchunk cache {}", entryName);
             return false;
         }
     }

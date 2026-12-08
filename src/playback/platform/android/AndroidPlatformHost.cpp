@@ -415,7 +415,10 @@ int AndroidPlatformHost::currentProtocolVersion() const {
     if (mRuntimeProtocolVersion > 0) {
         return mRuntimeProtocolVersion;
     }
-    return profiles::activeTargetProfile().mcCode;
+    auto const&            profile = profiles::activeTargetProfile();
+    std::string_view const gameVersion =
+        mRuntimeGameVersion.empty() ? profile.mcVersion : std::string_view(mRuntimeGameVersion);
+    return profiles::resolveNetworkProtocolVersionForGameVersion(gameVersion, profile.networkProtocolVersion);
 }
 
 void AndroidPlatformHost::onActivityPause() {

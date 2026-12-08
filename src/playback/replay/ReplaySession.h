@@ -6,6 +6,7 @@
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/integration/CompatClock.h"
+#include "playback/io/ReplayReader.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/record/Recorder.h"
 #include "playback/state/editing/models/MathTypes.h"
@@ -65,11 +66,9 @@ using RecordedBlockProperty = std::pair<std::string, CompoundTag>;
 enum class MinecraftPacketIds : int;
 
 namespace playback::replay {
-using playback::io::AsyncReplaySaver;
 using playback::io::PlaybackSerializedGamePacket;
 using playback::io::PlaybackSnapshotContext;
 using playback::io::ReplayReader;
-using playback::io::ReplayWriter;
 using playback::record::PlaybackChunkMeta;
 using playback::record::PlaybackMeta;
 using playback::record::PlaybackView;
@@ -393,6 +392,7 @@ private:
     std::vector<PlaybackSnapshotContext>       mSnapshotContexts;
     std::vector<int>                           mDimensionTransitionTicks;
     std::vector<std::string>                   mChunkPackets;
+    std::vector<std::string>                   mSubChunkPackets;
     struct SubChunkEntryMeta {
         ChunkPos column;
         int      subChunk{};
@@ -409,6 +409,7 @@ private:
         std::vector<SubChunkEntryMeta> subChunkEntries;
     };
     std::vector<ChunkPacketMeta>                 mChunkPacketMetaCache;
+    std::vector<ChunkPacketMeta>                 mSubChunkPacketMetaCache;
     std::unordered_map<size_t, std::vector<int>> mInlineLevelChunkPacketIndices;
     std::unordered_map<size_t, std::vector<int>> mInlineSubChunkPacketIndices;
     std::mutex                                   mPendingLevelChunksMutex;
@@ -593,6 +594,8 @@ private:
 
     // Live actor of the camera's current non-recorder subject, only when that actor is in this snapshot's dimension.
     [[nodiscard]] std::optional<FollowedChunkCenter> followedPlayerChunkCenter(DimensionType const& snapshotDimension);
+
+    [[nodiscard]] std::string const* resolveChunkPacket(int index, bool levelChunk) const noexcept;
 
     [[nodiscard]] ChunkPacketMeta const* getOrDecodeChunkPacketMeta(int index, bool levelChunk);
 

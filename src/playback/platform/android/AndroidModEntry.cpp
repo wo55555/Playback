@@ -726,7 +726,11 @@ public:
             if (gameVersion.empty() || gameVersion == "unknown") {
                 gameVersion = std::string(profiles::activeTargetProfile().mcVersion);
             }
-            mHost->setRuntimeVersionInfo(std::move(gameVersion), profiles::activeTargetProfile().mcCode);
+            int const runtimeProto = profiles::resolveNetworkProtocolVersionForGameVersion(
+                gameVersion,
+                profiles::activeTargetProfile().networkProtocolVersion
+            );
+            mHost->setRuntimeVersionInfo(std::move(gameVersion), runtimeProto);
         }
         AndroidInputBridge::instance().install();
         bool const eglHooked = AndroidEglOverlay::instance().installHook();

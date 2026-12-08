@@ -1,7 +1,7 @@
 #include "ReplayActionHandlers.h"
 
 #include "playback/integration/CompatClock.h"
-#include "playback/io/AsyncReplaySaver.h"
+#include "playback/io/ReplayReader.h"
 #include "playback/replay/ReplaySessionInternal.h"
 
 #include "mc/world/level/Level.h"

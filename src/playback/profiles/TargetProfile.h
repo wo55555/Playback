@@ -99,6 +99,7 @@ struct TargetProfile {
     std::string_view                  archName{};
     std::string_view                  mcVersion{};
     int                               mcCode{0};
+    int                               networkProtocolVersion{0};
     std::string_view                  fmodLibraryName{};
     BinaryFingerprint                 fingerprint{};
     ProfileQuirks                     quirks{};
@@ -136,6 +137,32 @@ struct TargetProfile {
         return findSignature(key) != nullptr;
     }
 };
+
+[[nodiscard]] constexpr int
+resolveNetworkProtocolVersionForGameVersion(std::string_view gameVersion, int fallbackProtocol = 0) noexcept {
+    if (!gameVersion.empty() && (gameVersion.front() == 'v' || gameVersion.front() == 'V')) {
+        gameVersion.remove_prefix(1);
+    }
+    if (gameVersion.starts_with("1.")) {
+        gameVersion.remove_prefix(2);
+    }
+    if (gameVersion.starts_with("26.1")) {
+        return 944;
+    }
+    if (gameVersion.starts_with("26.2")) {
+        return 975;
+    }
+    if (gameVersion.starts_with("26.4")) {
+        return 2168;
+    }
+    if (gameVersion.starts_with("26.5")) {
+        return 2193;
+    }
+    if (gameVersion.starts_with("26.6")) {
+        return 2225;
+    }
+    return fallbackProtocol;
+}
 
 // Provided by ActiveProfile.cpp compiled with the active target profile header.
 [[nodiscard]] TargetProfile const& activeTargetProfile() noexcept;

@@ -594,7 +594,7 @@ bool PlaybackArchiveReader::resolveCacheEntry(
         return true;
     }
 
-    if (fallbackDir != nullptr && fallback != nullptr) {
+    if (fallbackDir != nullptr && fallback != nullptr && primary.entries.empty()) {
         return resolveCacheEntry(fallbackDir, nullptr, *fallback, nullptr, cacheIndex, outPayload, error);
     }
 

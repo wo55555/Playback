@@ -39,7 +39,7 @@ inline constexpr std::array<FieldBinding, 24> kFields{
 };
 
 constexpr TargetProfile makeProfile() noexcept {
-    auto profile = makeAndroidArm64ProfileBase("android-arm64-26.50", "26.50", 2650);
+    auto profile = makeAndroidArm64ProfileBase("android-arm64-26.50", "26.50", 2650, 2193);
 
     profile.fingerprint.expectedBuildLabel = "android-arm64-26.5x";
     profile.fingerprint.elfBuildIdHex      = {};

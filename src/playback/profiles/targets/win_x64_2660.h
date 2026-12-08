@@ -28,7 +28,7 @@ inline constexpr std::array<SignatureBinding, 3> kSignatures{
 };
 
 constexpr TargetProfile makeProfile() noexcept {
-    auto profile                                 = makeWindowsX64ProfileBase("win-x64-26.60", "26.60", 2660);
+    auto profile                                 = makeWindowsX64ProfileBase("win-x64-26.60", "26.60", 2660, 2225);
     profile.fingerprint.peTimeDateStamp          = 0x6AD79EE4;
     profile.fingerprint.peSizeOfCode             = 0x0EEC5A00;
     profile.fingerprint.peMinSizeOfImage         = 0x1383B000;

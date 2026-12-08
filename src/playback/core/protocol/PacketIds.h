@@ -55,6 +55,7 @@ inline constexpr uint16_t SubChunkPacket                          = 174;
 inline constexpr uint16_t SubChunkRequestPacket                   = 175;
 inline constexpr uint16_t DimensionDataPacket                     = 180;
 inline constexpr uint16_t FeatureRegistryPacket                   = 191;
+inline constexpr uint16_t RequestNetworkSettings                  = 193;
 inline constexpr uint16_t PlayerClientInputPermissions            = 196;
 inline constexpr uint16_t CameraPresets                           = 198;
 inline constexpr uint16_t CameraInstruction                       = 300;

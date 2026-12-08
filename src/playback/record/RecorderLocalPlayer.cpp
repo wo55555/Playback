@@ -2,9 +2,9 @@
 
 #include "playback/CompatApi.h"
 #include "playback/action/Action.h"
+#include "playback/core/format/AsyncArchiveWriter.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
-#include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/utils/MapItemId.h"
 #include "playback/visuals/ClientCameraCapture.h"
@@ -257,18 +257,16 @@ constexpr float LocalViewCurveThreshold = 0.01f;
 } // namespace
 
 bool Recorder::writeCreateLocalPlayer() {
-    if (!mAsyncReplaySaver || !mSnapshotLocalPlayerPayload) {
+    if (!mArchiveWriter || !mSnapshotLocalPlayerPayload) {
         failRecording("Recorded local player snapshot data is unavailable");
         return false;
     }
 
     auto payload = *mSnapshotLocalPlayerPayload;
-    if (!mAsyncReplaySaver->submit([payload = std::move(payload)](ReplayWriter& writer) {
-            writer.startAction(ActionNames::CreateLocalPlayer);
-            writer.mStream.write(payload.data(), payload.size());
-            writer.finishAction(ActionNames::CreateLocalPlayer);
+    if (!mArchiveWriter->submit([payload = std::move(payload)](PlaybackChunkWriter& writer) {
+            writer.writeCreateLocalPlayer(payload);
         })) {
-        auto error = mAsyncReplaySaver->getError();
+        auto error = mArchiveWriter->error();
         failRecording(error.value_or("Unable to queue the recorded local player snapshot"));
         return false;
     }
@@ -276,7 +274,7 @@ bool Recorder::writeCreateLocalPlayer() {
 }
 
 bool Recorder::writeSnapshot() {
-    if (!mAsyncReplaySaver) {
+    if (!mArchiveWriter) {
         failRecording("Replay saver is not initialized while writing a snapshot");
         return false;
     }
@@ -308,13 +306,11 @@ bool Recorder::writeSnapshot() {
     context.viewYaw            = finiteOrZero(mSnapshotCamera->viewYaw);
     context.viewPitch          = finiteOrZero(mSnapshotCamera->viewPitch);
     context.dimensionName      = mSnapshotDimension->name;
-    if (!mAsyncReplaySaver->submit([context](ReplayWriter& writer) {
+    if (!mArchiveWriter->submit([context](PlaybackChunkWriter& writer) {
             writer.startSnapshot();
-            writer.startAction(ActionNames::SnapshotContext);
-            writeSnapshotContext(writer.mStream, context);
-            writer.finishAction(ActionNames::SnapshotContext);
+            writer.writeSnapshotContext(context);
         })) {
-        auto error = mAsyncReplaySaver->getError();
+        auto error = mArchiveWriter->error();
         failRecording(error.value_or("Unable to queue the replay snapshot context"));
         return false;
     }
@@ -325,29 +321,50 @@ bool Recorder::writeSnapshot() {
         if (!packs.announced.empty()) mPackWorker->submit(std::move(packs));
     }
 
-    if (!mSnapshotConfigurationPackets.empty()
-        && !mAsyncReplaySaver->writeConfigurationPackets(std::move(mSnapshotConfigurationPackets))) {
-        auto error = mAsyncReplaySaver->getError();
-        failRecording(error.value_or("Unable to queue replay snapshot configuration packets"));
-        return false;
+    if (!mSnapshotConfigurationPackets.empty()) {
+        std::vector<core::format::SerializedPacket> configPackets;
+        configPackets.reserve(mSnapshotConfigurationPackets.size());
+        for (auto& packet : mSnapshotConfigurationPackets) {
+            configPackets.push_back({static_cast<uint16_t>(packet.mPacketId), std::move(packet.mPayload)});
+        }
+        mSnapshotConfigurationPackets.clear();
+        if (!mArchiveWriter->writeConfigurationPackets(std::move(configPackets))) {
+            auto error = mArchiveWriter->error();
+            failRecording(error.value_or("Unable to queue replay snapshot configuration packets"));
+            return false;
+        }
     }
 
     if (!writeCreateLocalPlayer()) return false;
 
     if (!mSnapshotPersistentChunks.empty()) {
-        mAsyncReplaySaver->writePersistentChunks(std::move(mSnapshotPersistentChunks));
+        bool const queued = mArchiveWriter->writePersistentChunks(std::move(mSnapshotPersistentChunks));
         mSnapshotPersistentChunks.clear();
+        if (!queued) {
+            auto error = mArchiveWriter->error();
+            failRecording(error.value_or("Unable to queue replay snapshot persistent chunks"));
+            return false;
+        }
     }
 
-    std::vector<AsyncReplaySaver::GamePacket> gamePackets;
+    std::vector<core::format::SerializedPacket> gamePackets;
     gamePackets.reserve(mSnapshotLevelChunks.size() + mSnapshotSubChunks.size() + mSnapshotEntityPackets.size());
 
-    for (auto const& packet : mSnapshotLevelChunks) gamePackets.emplace_back(packet);
-    for (auto const& packet : mSnapshotSubChunks) gamePackets.emplace_back(packet);
-    for (auto const& packet : mSnapshotEntityPackets) gamePackets.emplace_back(packet);
+    auto appendOwnedPacket = [&gamePackets](auto const& packet) {
+        if (!packet) return;
+        BinaryStream serialized;
+        packet->write(serialized);
+        gamePackets.push_back({static_cast<uint16_t>(packet->getId()), std::move(serialized.mBuffer)});
+    };
+    for (auto const& packet : mSnapshotLevelChunks) appendOwnedPacket(packet);
+    for (auto const& packet : mSnapshotSubChunks) appendOwnedPacket(packet);
+    for (auto& packet : mSnapshotEntityPackets) {
+        gamePackets.push_back({static_cast<uint16_t>(packet.mPacketId), std::move(packet.mPayload)});
+    }
+    mSnapshotEntityPackets.clear();
 
-    if (!mAsyncReplaySaver->writeGamePackets(std::move(gamePackets))) {
-        auto error = mAsyncReplaySaver->getError();
+    if (!mArchiveWriter->writeGamePackets(std::move(gamePackets))) {
+        auto error = mArchiveWriter->error();
         failRecording(error.value_or("Unable to queue generated snapshot packets"));
         return false;
     }
@@ -394,25 +411,25 @@ bool Recorder::writeSnapshot() {
     if (!modDictEntries.empty()) {
         auto sharedDict = std::make_shared<std::vector<core::format::ModChannelDictEntry>>(std::move(modDictEntries));
         auto sharedBaseline = std::make_shared<std::vector<core::format::ModDataEntry>>(std::move(modBaselineEntries));
-        if (!mAsyncReplaySaver->submit([dict     = std::move(sharedDict),
-                                        baseline = std::move(sharedBaseline)](ReplayWriter& writer) {
+        if (!mArchiveWriter->submit([dict     = std::move(sharedDict),
+                                     baseline = std::move(sharedBaseline)](PlaybackChunkWriter& writer) {
                 writer.startAction(ActionNames::ModChannelDict);
-                core::format::writeModChannelDict(writer.mStream, *dict);
+                core::format::writeModChannelDict(writer.stream(), *dict);
                 writer.finishAction(ActionNames::ModChannelDict);
                 if (!baseline->empty()) {
                     writer.startAction(ActionNames::ModStateBaseline);
-                    core::format::writeModStateBaseline(writer.mStream, *baseline);
+                    core::format::writeModStateBaseline(writer.stream(), *baseline);
                     writer.finishAction(ActionNames::ModStateBaseline);
                 }
             })) {
-            auto error = mAsyncReplaySaver->getError();
+            auto error = mArchiveWriter->error();
             failRecording(error.value_or("Unable to queue replay snapshot mod data"));
             return false;
         }
     }
 
-    if (!mAsyncReplaySaver->submit([](ReplayWriter& writer) { writer.endSnapshot(); })) {
-        auto error = mAsyncReplaySaver->getError();
+    if (!mArchiveWriter->submit([](PlaybackChunkWriter& writer) { writer.endSnapshot(); })) {
+        auto error = mArchiveWriter->error();
         failRecording(error.value_or("Unable to queue the replay snapshot footer"));
         return false;
     }
@@ -424,13 +441,13 @@ bool Recorder::writeTickBoundary() {
         failRecording("Cannot write a replay tick before its snapshot");
         return false;
     }
-    if (!mAsyncReplaySaver) {
+    if (!mArchiveWriter) {
         failRecording("Replay saver is not initialized while writing a tick boundary");
         return false;
     }
 
-    if (!mAsyncReplaySaver->submit([](ReplayWriter& writer) { writer.startAndFinishAction(ActionNames::NextTick); })) {
-        auto error = mAsyncReplaySaver->getError();
+    if (!mArchiveWriter->submit([](PlaybackChunkWriter& writer) { writer.writeNextTick(); })) {
+        auto error = mArchiveWriter->error();
         failRecording(error.value_or("Unable to queue a replay tick boundary"));
         return false;
     }
@@ -453,7 +470,7 @@ bool Recorder::writeTickBoundary() {
 }
 
 bool Recorder::flushGamePackets() {
-    if (!mAsyncReplaySaver) {
+    if (!mArchiveWriter) {
         failRecording("Replay saver is not initialized while writing game packets");
         return false;
     }
@@ -485,16 +502,20 @@ bool Recorder::flushGamePackets() {
         return true;
     }
 
-    if (!persistentChunks.empty()) {
-        mAsyncReplaySaver->writePersistentChunks(std::move(persistentChunks));
+    if (!persistentChunks.empty() && !mArchiveWriter->writePersistentChunks(std::move(persistentChunks))) {
+        auto error = mArchiveWriter->error();
+        failRecording(error.value_or("Unable to queue persistent chunks"));
+        return false;
     }
 
     if (!pending.empty()) {
-        std::vector<AsyncReplaySaver::GamePacket> gamePackets;
+        std::vector<core::format::SerializedPacket> gamePackets;
         gamePackets.reserve(pending.size());
-        for (auto& packet : pending) gamePackets.emplace_back(std::move(packet));
-        if (!mAsyncReplaySaver->writeGamePackets(std::move(gamePackets))) {
-            auto error = mAsyncReplaySaver->getError();
+        for (auto& packet : pending) {
+            gamePackets.push_back({static_cast<uint16_t>(packet.mPacketId), std::move(packet.mPayload)});
+        }
+        if (!mArchiveWriter->writeGamePackets(std::move(gamePackets))) {
+            auto error = mArchiveWriter->error();
             failRecording(error.value_or("Unable to queue game packets"));
             return false;
         }
@@ -504,16 +525,24 @@ bool Recorder::flushGamePackets() {
         core::format::PersistentBlockUpdates blockUpdates;
         blockUpdates.dimensionId = *persistentBlockDimension;
         blockUpdates.entries     = std::move(persistentBlockUpdates);
-        mAsyncReplaySaver->writePersistentBlockUpdates(std::move(blockUpdates));
+        if (!mArchiveWriter->writePersistentBlockUpdates(std::move(blockUpdates))) {
+            auto error = mArchiveWriter->error();
+            failRecording(error.value_or("Unable to queue persistent block updates"));
+            return false;
+        }
     }
 
     if (!persistentItemUpdates.empty()) {
         core::format::PersistentItemUpdates itemUpdates;
         itemUpdates.entries = std::move(persistentItemUpdates);
-        mAsyncReplaySaver->writePersistentItemUpdates(std::move(itemUpdates));
+        if (!mArchiveWriter->writePersistentItemUpdates(std::move(itemUpdates))) {
+            auto error = mArchiveWriter->error();
+            failRecording(error.value_or("Unable to queue persistent item updates"));
+            return false;
+        }
     }
 
-    if (auto error = mAsyncReplaySaver->getError()) {
+    if (auto error = mArchiveWriter->error()) {
         failRecording(*error);
         return false;
     }
@@ -521,7 +550,7 @@ bool Recorder::flushGamePackets() {
 }
 
 bool Recorder::writeEntityMovements() {
-    if (!mAsyncReplaySaver) {
+    if (!mArchiveWriter) {
         failRecording("Replay saver is not initialized while writing entity movements");
         return false;
     }
@@ -533,12 +562,7 @@ bool Recorder::writeEntityMovements() {
         return false;
     }
 
-    struct MovementRecord {
-        ActorUniqueID       id;
-        EntityMovementState state;
-    };
-
-    std::vector<MovementRecord> changed;
+    std::vector<core::format::EntityMoveSample> changed;
     // Reuse last tick's buckets instead of rebuilding the map every tick.
     auto& current = mCurrentEntityMovements;
     current.clear();
@@ -570,7 +594,17 @@ bool Recorder::writeEntityMovements() {
         auto       it       = current.emplace(id, state).first;
         auto       previous = mLastEntityMovements.find(id);
         if (previous == mLastEntityMovements.end() || !previous->second.sameAs(it->second)) {
-            changed.push_back({id, it->second});
+            core::format::EntityMoveSample sample;
+            sample.actorUniqueId = id.rawID;
+            sample.x             = it->second.values[0];
+            sample.y             = it->second.values[1];
+            sample.z             = it->second.values[2];
+            sample.pitch         = it->second.values[3];
+            sample.yaw           = it->second.values[4];
+            sample.headYaw       = it->second.values[5];
+            sample.bodyYaw       = it->second.values[6];
+            sample.onGround      = it->second.onGround;
+            changed.push_back(sample);
         }
         return true;
     };
@@ -595,18 +629,10 @@ bool Recorder::writeEntityMovements() {
     mLastEntityMovements.swap(current);
 
     if (changed.empty()) return true;
-    if (!mAsyncReplaySaver->submit([changed = std::move(changed)](ReplayWriter& writer) {
-            writer.startAction(ActionNames::MoveEntities);
-            writer.mStream.writeVarInt(0, nullptr, nullptr);
-            writer.mStream.writeVarInt(static_cast<int>(changed.size()), nullptr, nullptr);
-            for (auto const& movement : changed) {
-                writer.mStream.writeVarInt64(movement.id.rawID, nullptr, nullptr);
-                for (float const value : movement.state.values) writer.mStream.writeFloat(value, nullptr, nullptr);
-                writer.mStream.writeBool(movement.state.onGround, nullptr, nullptr);
-            }
-            writer.finishAction(ActionNames::MoveEntities);
+    if (!mArchiveWriter->submit([changed = std::move(changed)](PlaybackChunkWriter& writer) {
+            writer.writeMoveEntities(changed);
         })) {
-        auto error = mAsyncReplaySaver->getError();
+        auto error = mArchiveWriter->error();
         failRecording(error.value_or("Unable to queue entity movements"));
         return false;
     }
@@ -614,7 +640,7 @@ bool Recorder::writeEntityMovements() {
 }
 
 bool Recorder::writeLocalCameraOffset() {
-    if (!mAsyncReplaySaver) {
+    if (!mArchiveWriter) {
         failRecording("Replay saver is not initialized while writing the local camera offset");
         return false;
     }
@@ -628,21 +654,21 @@ bool Recorder::writeLocalCameraOffset() {
 
     auto const sample = detail::captureLocalCameraSample(*localPlayer);
 
-    if (!mAsyncReplaySaver->submit([sample](ReplayWriter& writer) {
-            writer.startAction(ActionNames::LocalCameraOffset);
-            writer.mStream.writeFloat(sample.x, nullptr, nullptr);
-            writer.mStream.writeFloat(sample.y, nullptr, nullptr);
-            writer.mStream.writeFloat(sample.z, nullptr, nullptr);
-            writer.mStream.writeFloat(sample.fov, nullptr, nullptr);
-            writer.mStream.writeBool(sample.hasView, nullptr, nullptr);
-            writer.mStream.writeFloat(sample.viewX, nullptr, nullptr);
-            writer.mStream.writeFloat(sample.viewY, nullptr, nullptr);
-            writer.mStream.writeFloat(sample.viewZ, nullptr, nullptr);
-            writer.mStream.writeFloat(sample.viewYaw, nullptr, nullptr);
-            writer.mStream.writeFloat(sample.viewPitch, nullptr, nullptr);
-            writer.finishAction(ActionNames::LocalCameraOffset);
+    if (!mArchiveWriter->submit([sample](PlaybackChunkWriter& writer) {
+            writer.writeLocalCameraOffset(
+                sample.x,
+                sample.y,
+                sample.z,
+                sample.fov,
+                sample.hasView,
+                sample.viewX,
+                sample.viewY,
+                sample.viewZ,
+                sample.viewYaw,
+                sample.viewPitch
+            );
         })) {
-        auto error = mAsyncReplaySaver->getError();
+        auto error = mArchiveWriter->error();
         failRecording(error.value_or("Unable to queue the local camera offset"));
         return false;
     }
@@ -677,7 +703,7 @@ void Recorder::discardLocalViewFrames() {
 }
 
 bool Recorder::writeLocalViewSamples() {
-    if (!mAsyncReplaySaver) {
+    if (!mArchiveWriter) {
         failRecording("Replay saver is not initialized while writing the local view samples");
         return false;
     }
@@ -742,17 +768,18 @@ bool Recorder::writeLocalViewSamples() {
     ++mLocalViewTicks;
     mLocalViewSamples += frames.size();
 
-    if (!mAsyncReplaySaver->submit([frames = std::move(frames)](ReplayWriter& writer) {
+    if (!mArchiveWriter->submit([frames = std::move(frames)](PlaybackChunkWriter& writer) {
             writer.startAction(ActionNames::LocalViewSamples);
-            writer.mStream.writeVarInt(static_cast<int>(frames.size()), nullptr, nullptr);
+            auto& stream = writer.stream();
+            stream.writeVarInt(static_cast<int>(frames.size()));
             for (auto const& frame : frames) {
-                writer.mStream.writeFloat(frame.fraction, nullptr, nullptr);
-                writer.mStream.writeFloat(frame.pitch, nullptr, nullptr);
-                writer.mStream.writeFloat(frame.yaw, nullptr, nullptr);
+                stream.writeFloat(frame.fraction);
+                stream.writeFloat(frame.pitch);
+                stream.writeFloat(frame.yaw);
             }
             writer.finishAction(ActionNames::LocalViewSamples);
         })) {
-        auto error = mAsyncReplaySaver->getError();
+        auto error = mArchiveWriter->error();
         failRecording(error.value_or("Unable to queue the local view samples"));
         return false;
     }

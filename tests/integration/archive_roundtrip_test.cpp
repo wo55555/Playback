@@ -14,9 +14,12 @@
 #include <system_error>
 #include <vector>
 
+#include "playback/core/format/AsyncArchiveWriter.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
+#include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/io/LibzipArchive.h"
@@ -517,6 +520,175 @@ TEST(ArchiveRoundtripTest, PacketReplaySessionPlaysBackRecordedEntitiesAndChunks
     }
     EXPECT_FALSE(session.isActive());
     EXPECT_EQ(runtime.deletedWorlds.size(), 1u);
+}
+
+TEST(ArchiveRoundtripTest, AsyncWriterExportAndReaderRoundtripMixedPacketsAndProtocol) {
+    ScopedTempDir               temp("async_export_roundtrip");
+    ScopedLibzipPort            zipPort;
+    std::filesystem::path const stagingDir = temp.child("staging");
+    std::filesystem::path const archive    = temp.child("async_mixed.playback");
+
+    core::format::AsyncArchiveWriter writer(stagingDir);
+    ASSERT_TRUE(writer.isRunning());
+    ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunkWriter) {
+        chunkWriter.startSnapshot();
+        chunkWriter.endSnapshot();
+    }));
+
+    std::string const configPayloadA = "cfg_start_game_v2225";
+    std::string const configPayloadB = "cfg_biome_list_v2225";
+    std::string const fullChunkA     = "full_chunk_payload_alpha";
+    std::string const fullChunkB     = "full_chunk_payload_beta";
+    std::string const subChunkA      = "sub_chunk_payload_alpha";
+    std::string const subChunkB      = "sub_chunk_payload_beta";
+    std::string const gamePayloadA   = "game_set_time_2225";
+    std::string const gamePayloadB   = "game_update_block_2225";
+
+    ASSERT_TRUE(writer.writeConfigurationPackets({
+        core::format::SerializedPacket{PacketIds::StartGame,           configPayloadA},
+        core::format::SerializedPacket{PacketIds::BiomeDefinitionList, configPayloadB},
+    }));
+    ASSERT_TRUE(writer.writeGamePackets({
+        core::format::SerializedPacket{PacketIds::FullChunkData,  fullChunkA  },
+        core::format::SerializedPacket{PacketIds::SubChunkPacket, subChunkA   },
+        core::format::SerializedPacket{PacketIds::SetTime,        gamePayloadA},
+        core::format::SerializedPacket{PacketIds::FullChunkData,  fullChunkB  },
+        core::format::SerializedPacket{PacketIds::SubChunkPacket, subChunkB   },
+        core::format::SerializedPacket{PacketIds::UpdateBlock,    gamePayloadB},
+    }));
+    ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunkWriter) { chunkWriter.writeNextTick(); }));
+
+    PlaybackMeta meta;
+    meta.schemaVersion   = PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "cross-format-async-uuid";
+    meta.name            = "Cross Format Async";
+    meta.worldName       = "UnifiedWorld";
+    meta.totalTicks      = 1;
+    meta.gameVersion     = "1.26.60";
+    meta.protocolVersion = 2225;
+    meta.storageVersion  = 1;
+    meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{1, false});
+    ASSERT_TRUE(writer.writeReplayChunk("chunk_0.bin", meta.toJson()));
+
+    std::filesystem::path const finishedDir = writer.finish();
+    ASSERT_EQ(finishedDir, stagingDir);
+    ASSERT_FALSE(writer.hasError()) << writer.error().value_or("");
+
+    ASSERT_TRUE(ReplayArchiveExporter::exportReplay(stagingDir, archive, "Cross Format Async"));
+
+    std::string           err;
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), archive, &err)) << err;
+    EXPECT_EQ(
+        core::format::classifyReplayCompatibility(
+            reader.meta().schemaVersion,
+            PlaybackMeta::SchemaVersion,
+            reader.meta().protocolVersion,
+            2225
+        ),
+        core::format::ReplayCompatibilityMode::SameProtocol
+    );
+    EXPECT_EQ(reader.meta().protocolVersion, 2225);
+    EXPECT_EQ(reader.meta().storageVersion, 1);
+    EXPECT_EQ(reader.totalTicks(), 1);
+
+    ReplayTickBatch batch;
+    bool            reachedEnd = false;
+    ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    ASSERT_EQ(batch.packets.size(), 8u);
+
+    EXPECT_EQ(batch.packets[0].packetId, PacketIds::StartGame);
+    EXPECT_EQ(batch.packets[0].payload, configPayloadA);
+    EXPECT_EQ(batch.packets[1].packetId, PacketIds::BiomeDefinitionList);
+    EXPECT_EQ(batch.packets[1].payload, configPayloadB);
+    EXPECT_EQ(batch.packets[2].packetId, PacketIds::FullChunkData);
+    EXPECT_EQ(batch.packets[2].payload, fullChunkA);
+    EXPECT_EQ(batch.packets[3].packetId, PacketIds::SubChunkPacket);
+    EXPECT_EQ(batch.packets[3].payload, subChunkA);
+    EXPECT_EQ(batch.packets[4].packetId, PacketIds::SetTime);
+    EXPECT_EQ(batch.packets[4].payload, gamePayloadA);
+    EXPECT_EQ(batch.packets[5].packetId, PacketIds::FullChunkData);
+    EXPECT_EQ(batch.packets[5].payload, fullChunkB);
+    EXPECT_EQ(batch.packets[6].packetId, PacketIds::SubChunkPacket);
+    EXPECT_EQ(batch.packets[6].payload, subChunkB);
+    EXPECT_EQ(batch.packets[7].packetId, PacketIds::UpdateBlock);
+    EXPECT_EQ(batch.packets[7].payload, gamePayloadB);
+}
+
+TEST(ArchiveRoundtripTest, ReaderResolvesLegacySplitLevelAndSubChunkCaches) {
+    ScopedTempDir               temp("legacy_split_cache");
+    ScopedLibzipPort            zipPort;
+    std::filesystem::path const archivePath = temp.child("legacy_split.playback");
+
+    PlaybackChunkWriter chunkWriter;
+    chunkWriter.writeHeader();
+    chunkWriter.startSnapshot();
+    chunkWriter.writeSnapshotContext(makeInitialSnapshotContext());
+    chunkWriter.writeLevelChunkCached(0);
+    chunkWriter.writeSubChunkCached(0);
+    chunkWriter.endSnapshot();
+    chunkWriter.writeLevelChunkCached(1);
+    chunkWriter.writeSubChunkCached(1);
+    chunkWriter.writeNextTick();
+    std::string const chunkBytes = chunkWriter.popBuffer();
+
+    std::string levelCacheCompressed;
+    ASSERT_TRUE(core::format::encodeChunkCache({"legacy_level_0", "legacy_level_1"}, levelCacheCompressed));
+    std::string subCacheCompressed;
+    ASSERT_TRUE(core::format::encodeChunkCache({"legacy_sub_0", "legacy_sub_1"}, subCacheCompressed));
+
+    PlaybackMeta meta;
+    meta.schemaVersion   = PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "legacy-split-cache-uuid";
+    meta.name            = "Legacy Split Cache";
+    meta.worldName       = "LegacyWorld";
+    meta.totalTicks      = 1;
+    meta.gameVersion     = "1.26.60";
+    meta.protocolVersion = 2225;
+    meta.storageVersion  = 0;
+    meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{1, false});
+    std::string const metaJson = meta.toJson();
+
+    auto toBytes = [](std::string_view sv) {
+        return std::vector<uint8_t>(
+            reinterpret_cast<uint8_t const*>(sv.data()),
+            reinterpret_cast<uint8_t const*>(sv.data()) + sv.size()
+        );
+    };
+
+    std::vector<ports::ZipWriteEntry> const entries{
+        ports::ZipWriteEntry{"metadata.json",            toBytes(metaJson)            },
+        ports::ZipWriteEntry{"chunk_0.bin",              toBytes(chunkBytes)          },
+        ports::ZipWriteEntry{"level_chunk_caches/0.bin", toBytes(levelCacheCompressed)},
+        ports::ZipWriteEntry{"sub_chunk_caches/0.bin",   toBytes(subCacheCompressed)  },
+    };
+
+    std::string err;
+    ASSERT_TRUE(zipPort.get().writeArchive(archivePath, entries, err)) << err;
+
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), archivePath, &err)) << err;
+    EXPECT_EQ(reader.totalTicks(), 1);
+
+    std::vector<ReplayPacketEvent> snapshotPackets;
+    PlaybackSnapshotContext        snapshotCtx{};
+    ASSERT_TRUE(reader.loadChunkSnapshot(0, snapshotPackets, &snapshotCtx, &err)) << err;
+    ASSERT_EQ(snapshotPackets.size(), 2u);
+    EXPECT_EQ(snapshotPackets[0].packetId, PacketIds::FullChunkData);
+    EXPECT_EQ(snapshotPackets[0].payload, "legacy_level_0");
+    EXPECT_EQ(snapshotPackets[1].packetId, PacketIds::SubChunkPacket);
+    EXPECT_EQ(snapshotPackets[1].payload, "legacy_sub_0");
+
+    ReplayTickBatch batch;
+    bool            reachedEnd = false;
+    ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    ASSERT_EQ(batch.packets.size(), 2u);
+    EXPECT_EQ(batch.packets[0].packetId, PacketIds::FullChunkData);
+    EXPECT_EQ(batch.packets[0].payload, "legacy_level_1");
+    EXPECT_EQ(batch.packets[1].packetId, PacketIds::SubChunkPacket);
+    EXPECT_EQ(batch.packets[1].payload, "legacy_sub_1");
 }
 
 } // namespace

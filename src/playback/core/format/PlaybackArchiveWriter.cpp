@@ -35,30 +35,6 @@ std::string generateReplayUuid() {
     return uuids::to_string(id);
 }
 
-int32_t deduplicatePayload(
-    std::vector<std::string>&              cache,
-    std::unordered_map<uint64_t, int32_t>& hashToIndex,
-    std::string                            payload
-) {
-    uint64_t const hash = XXH3_64bits(payload.data(), payload.size());
-    if (auto const it = hashToIndex.find(hash); it != hashToIndex.end()) {
-        auto const existingIndex = static_cast<std::size_t>(it->second);
-        if (existingIndex < cache.size() && cache[existingIndex] == payload) {
-            return it->second;
-        }
-        for (std::size_t idx = 0; idx < cache.size(); ++idx) {
-            if (cache[idx] == payload) {
-                return static_cast<int32_t>(idx);
-            }
-        }
-    }
-
-    int32_t const newIndex = static_cast<int32_t>(cache.size());
-    cache.push_back(std::move(payload));
-    hashToIndex.try_emplace(hash, newIndex);
-    return newIndex;
-}
-
 bool appendCompressedCacheSlices(
     std::vector<std::string> const&    cache,
     char const*                        directoryName,
@@ -115,12 +91,13 @@ void PlaybackArchiveWriter::begin(PlaybackArchiveWriteOptions options, PlaybackS
     mConfigPacketIndices.clear();
     mSnapshotGamePackets.clear();
     mLocalPlayerPayload.clear();
-    mLevelChunkCache.clear();
-    mLevelChunkHashToIndex.clear();
+    mChunkCache.clear();
+    mChunkCachePacketIds.clear();
+    mChunkHashToIndices.clear();
+    mLevelChunkCacheCount = 0;
+    mSubChunkCacheCount   = 0;
     mActiveLevelChunkIndices.clear();
     mActiveLevelChunkSet.clear();
-    mSubChunkCache.clear();
-    mSubChunkHashToIndex.clear();
     mActiveSubChunkIndices.clear();
     mActiveSubChunkSet.clear();
     mFinalizedChunks.clear();
@@ -180,7 +157,7 @@ void PlaybackArchiveWriter::recordPacket(uint16_t packetId, std::string payload)
     }
 
     if (packetId == protocol::PacketIds::FullChunkData) {
-        int32_t const cacheIndex = deduplicatePayload(mLevelChunkCache, mLevelChunkHashToIndex, std::move(payload));
+        int32_t const cacheIndex = deduplicateChunkPayload(packetId, std::move(payload));
         trackActiveLevelChunk(cacheIndex);
         if (mHasOpenChunk) {
             mChunkWriter.writeLevelChunkCached(cacheIndex);
@@ -189,7 +166,7 @@ void PlaybackArchiveWriter::recordPacket(uint16_t packetId, std::string payload)
     }
 
     if (packetId == protocol::PacketIds::SubChunkPacket) {
-        int32_t const cacheIndex = deduplicatePayload(mSubChunkCache, mSubChunkHashToIndex, std::move(payload));
+        int32_t const cacheIndex = deduplicateChunkPayload(packetId, std::move(payload));
         trackActiveSubChunk(cacheIndex);
         if (mHasOpenChunk) {
             mChunkWriter.writeSubChunkCached(cacheIndex);
@@ -349,6 +326,7 @@ bool PlaybackArchiveWriter::finishAndSave(
     meta.totalTicks      = mTotalTicks;
     meta.gameVersion     = mOptions.gameVersion;
     meta.protocolVersion = static_cast<int>(mOptions.protocolVersion);
+    meta.storageVersion  = mOptions.storageVersion;
 
     for (std::size_t idx = 0; idx < mFinalizedChunks.size(); ++idx) {
         std::string chunkName = "chunk_" + std::to_string(idx) + ".bin";
@@ -356,10 +334,7 @@ bool PlaybackArchiveWriter::finishAndSave(
         entries.push_back(ports::ZipWriteEntry{std::move(chunkName), toByteVector(mFinalizedChunks[idx].bytes)});
     }
 
-    if (!appendCompressedCacheSlices(mLevelChunkCache, "level_chunk_caches", entries, error)) {
-        return false;
-    }
-    if (!appendCompressedCacheSlices(mSubChunkCache, "sub_chunk_caches", entries, error)) {
+    if (!appendCompressedCacheSlices(mChunkCache, "level_chunk_caches", entries, error)) {
         return false;
     }
 
@@ -421,6 +396,29 @@ void PlaybackArchiveWriter::finalizeCurrentChunk() {
     mHasOpenChunk            = false;
     mHasEmittedCameraInChunk = false;
     mCurrentChunkTicks       = 0;
+}
+
+int32_t PlaybackArchiveWriter::deduplicateChunkPayload(uint16_t packetId, std::string payload) {
+    uint64_t const hash = XXH3_64bits_withSeed(payload.data(), payload.size(), static_cast<XXH64_hash_t>(packetId));
+    if (auto const it = mChunkHashToIndices.find(hash); it != mChunkHashToIndices.end()) {
+        for (int32_t const existingIndex : it->second) {
+            auto const idx = static_cast<std::size_t>(existingIndex);
+            if (idx < mChunkCache.size() && mChunkCachePacketIds[idx] == packetId && mChunkCache[idx] == payload) {
+                return existingIndex;
+            }
+        }
+    }
+
+    int32_t const newIndex = static_cast<int32_t>(mChunkCache.size());
+    mChunkCache.push_back(std::move(payload));
+    mChunkCachePacketIds.push_back(packetId);
+    mChunkHashToIndices[hash].push_back(newIndex);
+    if (packetId == protocol::PacketIds::FullChunkData) {
+        ++mLevelChunkCacheCount;
+    } else if (packetId == protocol::PacketIds::SubChunkPacket) {
+        ++mSubChunkCacheCount;
+    }
+    return newIndex;
 }
 
 void PlaybackArchiveWriter::trackActiveLevelChunk(int32_t cacheIndex) {

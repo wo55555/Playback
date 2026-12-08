@@ -819,4 +819,29 @@ std::string encodeSubChunkResponsePacket(
     return std::move(buf.mBuffer);
 }
 
+std::optional<int32_t> parseRequestNetworkSettingsProtocolVersion(std::string_view payload) noexcept {
+    if (payload.size() < 4) {
+        return std::nullopt;
+    }
+    uint32_t const raw = (static_cast<uint32_t>(static_cast<uint8_t>(payload[0])) << 24)
+                       | (static_cast<uint32_t>(static_cast<uint8_t>(payload[1])) << 16)
+                       | (static_cast<uint32_t>(static_cast<uint8_t>(payload[2])) << 8)
+                       | static_cast<uint32_t>(static_cast<uint8_t>(payload[3]));
+    int32_t const value = static_cast<int32_t>(raw);
+    if (value <= 0) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::string encodeRequestNetworkSettingsPayload(int32_t protocolVersion) {
+    uint32_t const raw = static_cast<uint32_t>(protocolVersion);
+    std::string    out(4, '\0');
+    out[0] = static_cast<char>((raw >> 24) & 0xFFu);
+    out[1] = static_cast<char>((raw >> 16) & 0xFFu);
+    out[2] = static_cast<char>((raw >> 8) & 0xFFu);
+    out[3] = static_cast<char>(raw & 0xFFu);
+    return out;
+}
+
 } // namespace playback::core::protocol

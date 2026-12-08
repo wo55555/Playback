@@ -1,0 +1,339 @@
+#include "playback/core/format/AsyncArchiveWriter.h"
+#include "playback/core/format/ChunkCacheCodec.h"
+#include "playback/core/format/ModDataCodec.h"
+#include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/format/PlaybackArchiveReader.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/format/PlaybackMeta.h"
+#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/recording/ReplayArchiveExporter.h"
+#include "playback/platform/io/LibzipArchive.h"
+#include "testing/scoped_temp_dir.h"
+#include "testing/test_framework.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace playback::core::format {
+namespace {
+
+namespace PacketIds = playback::core::protocol::PacketIds;
+using playback::core::recording::ReplayArchiveExporter;
+using playback::platform::io::LibzipArchive;
+using playback::testing::ScopedTempDir;
+
+[[nodiscard]] std::string readBinaryFile(std::filesystem::path const& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) {
+        return {};
+    }
+    auto const size = in.tellg();
+    if (size <= 0) {
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(size), '\0');
+    in.seekg(0, std::ios::beg);
+    in.read(out.data(), size);
+    return out;
+}
+
+[[nodiscard]] PlaybackMeta makeSingleChunkMeta(std::string_view name, int totalTicks) {
+    PlaybackMeta meta;
+    meta.schemaVersion   = PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "async-writer-test-uuid";
+    meta.name            = std::string(name);
+    meta.worldName       = "AsyncTestWorld";
+    meta.totalTicks      = totalTicks;
+    meta.gameVersion     = "1.26.60";
+    meta.protocolVersion = 2225;
+    meta.storageVersion  = 1;
+    meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{totalTicks, false});
+    return meta;
+}
+
+struct CapturedChunkActions {
+    std::vector<SerializedPacket> configPackets;
+    std::vector<SerializedPacket> gamePackets;
+    std::vector<int32_t>          levelChunkIndices;
+    std::vector<int32_t>          subChunkIndices;
+    int                           nextTickCount{0};
+};
+
+class ChunkActionCollector final : public IPlaybackActionSink {
+public:
+    explicit ChunkActionCollector(CapturedChunkActions& out) : mOut(out) {}
+
+    void onConfigurationPacket(uint16_t packetId, std::string_view payload) override {
+        mOut.configPackets.push_back(SerializedPacket{packetId, std::string(payload)});
+    }
+
+    void onGamePacket(uint16_t packetId, std::string_view payload) override {
+        mOut.gamePackets.push_back(SerializedPacket{packetId, std::string(payload)});
+    }
+
+    void onLevelChunkCached(int32_t cacheIndex) override { mOut.levelChunkIndices.push_back(cacheIndex); }
+
+    void onSubChunkCached(int32_t cacheIndex) override { mOut.subChunkIndices.push_back(cacheIndex); }
+
+    void onNextTick() override { ++mOut.nextTickCount; }
+
+private:
+    CapturedChunkActions& mOut;
+};
+
+TEST(AsyncArchiveWriterTest, DeduplicatesUnifiedChunkCacheAndIsolatesPayloadTypes) {
+    ScopedTempDir               temp("async_writer_unified");
+    std::filesystem::path const stagingDir = temp.child("staging");
+
+    AsyncArchiveWriter writer(stagingDir);
+    EXPECT_TRUE(writer.isRunning());
+    EXPECT_EQ(writer.recordPath(), stagingDir);
+    EXPECT_FALSE(writer.hasError());
+    ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunkWriter) {
+        chunkWriter.startSnapshot();
+        chunkWriter.endSnapshot();
+    }));
+
+    ASSERT_TRUE(writer.writeConfigurationPackets({
+        SerializedPacket{PacketIds::StartGame,         "start_game_payload"    },
+        SerializedPacket{PacketIds::ResourcePacksInfo, "resource_packs_payload"},
+    }));
+
+    std::string const sharedBytes = "identical_chunk_payload_bytes";
+    ASSERT_TRUE(writer.writeGamePackets({
+        SerializedPacket{PacketIds::SetTime,        "set_time_payload"},
+        SerializedPacket{PacketIds::FullChunkData,  sharedBytes       },
+        SerializedPacket{PacketIds::FullChunkData,  sharedBytes       },
+        SerializedPacket{PacketIds::SubChunkPacket, sharedBytes       },
+        SerializedPacket{PacketIds::SubChunkPacket, sharedBytes       },
+        SerializedPacket{PacketIds::SubChunkPacket, "subchunk_unique" },
+    }));
+
+    ASSERT_TRUE(writer.writePersistentChunks({
+        sharedBytes,
+        sharedBytes,
+        "persistent_unique",
+    }));
+
+    ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunkWriter) { chunkWriter.writeNextTick(); }));
+    ASSERT_TRUE(writer.writeReplayChunk("chunk_0.bin", makeSingleChunkMeta("UnifiedCacheTest", 1).toJson()));
+
+    std::filesystem::path const finishedPath = writer.finish();
+    EXPECT_EQ(finishedPath, stagingDir);
+    EXPECT_FALSE(writer.isRunning());
+    EXPECT_FALSE(writer.hasError()) << writer.error().value_or("");
+
+    EXPECT_TRUE(std::filesystem::is_regular_file(stagingDir / "chunk_0.bin"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(stagingDir / "metadata.json"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(stagingDir / "level_chunk_caches" / "0.bin"));
+    EXPECT_FALSE(std::filesystem::exists(stagingDir / "sub_chunk_caches"));
+
+    std::string const cacheBytes = readBinaryFile(stagingDir / "level_chunk_caches" / "0.bin");
+    ASSERT_FALSE(cacheBytes.empty());
+    std::vector<std::string> cachedPayloads;
+    ASSERT_TRUE(decodeChunkCache(
+        std::span<uint8_t const>(reinterpret_cast<uint8_t const*>(cacheBytes.data()), cacheBytes.size()),
+        cachedPayloads
+    ));
+    // Expect 5 entries: FullChunk(shared), SubChunk(shared), SubChunk(unique), Persistent(shared), Persistent(unique).
+    ASSERT_EQ(cachedPayloads.size(), 5u);
+    EXPECT_EQ(cachedPayloads[0], sharedBytes);
+    EXPECT_EQ(cachedPayloads[1], sharedBytes);
+    EXPECT_EQ(cachedPayloads[2], "subchunk_unique");
+    EXPECT_EQ(cachedPayloads[3], sharedBytes);
+    EXPECT_EQ(cachedPayloads[4], "persistent_unique");
+
+    std::string const   chunkBytes = readBinaryFile(stagingDir / "chunk_0.bin");
+    PlaybackChunkReader chunkReader;
+    std::string         err;
+    ASSERT_TRUE(chunkReader.open(chunkBytes, &err)) << err;
+
+    CapturedChunkActions captured;
+    ChunkActionCollector collector(captured);
+    bool                 reachedEnd = false;
+    ASSERT_TRUE(chunkReader.readUntilNextTick(collector, reachedEnd, &err)) << err;
+
+    ASSERT_EQ(captured.configPackets.size(), 2u);
+    EXPECT_EQ(captured.configPackets[0].packetId, PacketIds::StartGame);
+    EXPECT_EQ(captured.configPackets[0].payload, "start_game_payload");
+    EXPECT_EQ(captured.configPackets[1].packetId, PacketIds::ResourcePacksInfo);
+    EXPECT_EQ(captured.configPackets[1].payload, "resource_packs_payload");
+
+    ASSERT_EQ(captured.gamePackets.size(), 1u);
+    EXPECT_EQ(captured.gamePackets[0].packetId, PacketIds::SetTime);
+    EXPECT_EQ(captured.gamePackets[0].payload, "set_time_payload");
+
+    ASSERT_EQ(captured.levelChunkIndices.size(), 2u);
+    EXPECT_EQ(captured.levelChunkIndices[0], 0);
+    EXPECT_EQ(captured.levelChunkIndices[1], 0);
+
+    ASSERT_EQ(captured.subChunkIndices.size(), 3u);
+    EXPECT_EQ(captured.subChunkIndices[0], 1);
+    EXPECT_EQ(captured.subChunkIndices[1], 1);
+    EXPECT_EQ(captured.subChunkIndices[2], 2);
+    EXPECT_EQ(captured.nextTickCount, 1);
+}
+
+TEST(AsyncArchiveWriterTest, WritesMemorySoundsModDataAndPersistentUpdates) {
+    ScopedTempDir               temp("async_writer_extras");
+    std::filesystem::path const stagingDir = temp.child("staging");
+
+    AsyncArchiveWriter writer(stagingDir);
+    ASSERT_TRUE(writer.isRunning());
+    ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunkWriter) {
+        chunkWriter.startSnapshot();
+        chunkWriter.endSnapshot();
+    }));
+
+    uint64_t const hashA = 0x1234567890ABCDEFULL;
+    uint64_t const hashB = 0xFEDCBA0987654321ULL;
+    ASSERT_TRUE(writer.writeMemorySounds({
+        AsyncArchiveWriter::
+            MemorySoundEvent{hashA, "sound.alpha", true,  2.0f, 16.0f, 0.9f, 1.0f, false, false, "pcm_a"},
+        AsyncArchiveWriter::MemorySoundEvent{hashA, "sound.alpha", false, 0.0f, 0.0f,  0.5f, 1.2f, true,  true,  "pcm_a"},
+        AsyncArchiveWriter::MemorySoundEvent{hashB, "sound.beta",  true,  1.0f, 32.0f, 1.0f, 0.8f, false, false, "pcm_b"},
+    }));
+
+    ASSERT_TRUE(writer.writeModData(
+        {
+            ModChannelDictEntry{1u, 0u, 2u, "mod:state"}
+    },
+        {ModDataEntry{1u, true, 42, {0x01, 0x02, 0x03}}}
+    ));
+
+    PersistentBlockUpdates blockUpdates;
+    blockUpdates.dimensionId = 0;
+    blockUpdates.entries.push_back(PersistentBlockUpdateEntry{10, 64, -5, 0u, "block_nbt"});
+    ASSERT_TRUE(writer.writePersistentBlockUpdates(std::move(blockUpdates)));
+
+    PersistentItemUpdates itemUpdates;
+    itemUpdates.entries.push_back(
+        PersistentItemUpdateEntry{42, 42ULL, PersistentItemSlotKind::MainHand, true, "item_nbt"}
+    );
+    ASSERT_TRUE(writer.writePersistentItemUpdates(std::move(itemUpdates)));
+
+    ASSERT_TRUE(writer.writeReplayChunk("chunk_0.bin", makeSingleChunkMeta("ExtrasTest", 1).toJson()));
+
+    std::filesystem::path const finishedPath = writer.finish();
+    EXPECT_EQ(finishedPath, stagingDir);
+    EXPECT_FALSE(writer.hasError()) << writer.error().value_or("");
+    EXPECT_FALSE(writer.isRunning());
+
+    std::filesystem::path const soundA = stagingDir / "sounds" / "1234567890abcdef.bin";
+    std::filesystem::path const soundB = stagingDir / "sounds" / "fedcba0987654321.bin";
+    EXPECT_TRUE(std::filesystem::is_regular_file(soundA));
+    EXPECT_TRUE(std::filesystem::is_regular_file(soundB));
+    EXPECT_EQ(readBinaryFile(soundA), "pcm_a");
+    EXPECT_EQ(readBinaryFile(soundB), "pcm_b");
+
+    std::string const   chunkBytes = readBinaryFile(stagingDir / "chunk_0.bin");
+    PlaybackChunkReader chunkReader;
+    std::string         err;
+    ASSERT_TRUE(chunkReader.open(chunkBytes, &err)) << err;
+
+    int unknownActionCount = 0;
+    class ActionCounterSink final : public IPlaybackActionSink {
+    public:
+        explicit ActionCounterSink(int& count) : mCount(count) {}
+        void onUnknownAction(std::string_view, std::string_view) override { ++mCount; }
+
+    private:
+        int& mCount;
+    } counterSink(unknownActionCount);
+
+    bool reachedEnd = false;
+    ASSERT_TRUE(chunkReader.readUntilNextTick(counterSink, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    // 3 MemorySound + 1 ModChannelDict + 1 ModData + 1 PersistentBlockUpdate + 1 PersistentItemUpdate = 7 actions.
+    EXPECT_EQ(unknownActionCount, 7);
+    ASSERT_TRUE(chunkReader.readUntilNextTick(counterSink, reachedEnd, &err)) << err;
+    EXPECT_TRUE(reachedEnd);
+}
+
+TEST(AsyncArchiveWriterTest, CancelStopsWorkerAndDeletesStagingDirectory) {
+    ScopedTempDir               temp("async_writer_cancel");
+    std::filesystem::path const stagingDir = temp.child("staging_to_cancel");
+
+    AsyncArchiveWriter writer(stagingDir);
+    ASSERT_TRUE(writer.isRunning());
+    EXPECT_TRUE(std::filesystem::exists(stagingDir));
+
+    ASSERT_TRUE(writer.writeGamePackets({
+        SerializedPacket{PacketIds::SetTime, "pending_packet"},
+    }));
+    writer.cancel();
+
+    EXPECT_FALSE(writer.isRunning());
+    EXPECT_FALSE(writer.hasError()) << writer.error().value_or("");
+    EXPECT_TRUE(writer.recordPath().empty());
+    EXPECT_FALSE(std::filesystem::exists(stagingDir));
+}
+
+TEST(AsyncArchiveWriterTest, ExportsStagedDirectoryAndReadsBackViaArchiveReader) {
+    ScopedTempDir               temp("async_writer_export");
+    std::filesystem::path const stagingDir = temp.child("staging");
+    std::filesystem::path const outputZip  = temp.child("exported.playback");
+
+    AsyncArchiveWriter writer(stagingDir);
+    ASSERT_TRUE(writer.isRunning());
+    ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunkWriter) {
+        chunkWriter.startSnapshot();
+        chunkWriter.endSnapshot();
+    }));
+
+    ASSERT_TRUE(writer.writeConfigurationPackets({
+        SerializedPacket{PacketIds::StartGame,    "cfg_start_game"   },
+        SerializedPacket{PacketIds::CraftingData, "cfg_crafting_data"},
+    }));
+    ASSERT_TRUE(writer.writeGamePackets({
+        SerializedPacket{PacketIds::FullChunkData,  "full_chunk_0_bytes"},
+        SerializedPacket{PacketIds::SubChunkPacket, "sub_chunk_0_bytes" },
+        SerializedPacket{PacketIds::SetTime,        "normal_set_time"   },
+    }));
+    ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunkWriter) { chunkWriter.writeNextTick(); }));
+    ASSERT_TRUE(writer.writeReplayChunk("chunk_0.bin", makeSingleChunkMeta("StagedRoundtrip", 1).toJson()));
+
+    std::filesystem::path const finishedDir = writer.finish();
+    ASSERT_EQ(finishedDir, stagingDir);
+    ASSERT_FALSE(writer.hasError()) << writer.error().value_or("");
+
+    ASSERT_TRUE(ReplayArchiveExporter::exportReplay(stagingDir, outputZip, "Exported Async Replay"));
+    ASSERT_TRUE(std::filesystem::is_regular_file(outputZip));
+
+    LibzipArchive         zip;
+    PlaybackArchiveReader reader;
+    std::string           err;
+    ASSERT_TRUE(reader.open(zip, outputZip, &err)) << err;
+    EXPECT_EQ(reader.meta().name, "Exported Async Replay");
+    EXPECT_EQ(reader.meta().protocolVersion, 2225);
+    EXPECT_EQ(reader.meta().storageVersion, 1);
+    EXPECT_EQ(reader.totalTicks(), 1);
+
+    ReplayTickBatch batch;
+    bool            reachedEnd = false;
+    ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+    EXPECT_FALSE(reachedEnd);
+    EXPECT_EQ(batch.tickIndex, 0);
+    ASSERT_EQ(batch.packets.size(), 5u);
+
+    EXPECT_EQ(batch.packets[0].packetId, PacketIds::StartGame);
+    EXPECT_EQ(batch.packets[0].payload, "cfg_start_game");
+    EXPECT_EQ(batch.packets[1].packetId, PacketIds::CraftingData);
+    EXPECT_EQ(batch.packets[1].payload, "cfg_crafting_data");
+    EXPECT_EQ(batch.packets[2].packetId, PacketIds::FullChunkData);
+    EXPECT_EQ(batch.packets[2].payload, "full_chunk_0_bytes");
+    EXPECT_EQ(batch.packets[3].packetId, PacketIds::SubChunkPacket);
+    EXPECT_EQ(batch.packets[3].payload, "sub_chunk_0_bytes");
+    EXPECT_EQ(batch.packets[4].packetId, PacketIds::SetTime);
+    EXPECT_EQ(batch.packets[4].payload, "normal_set_time");
+}
+
+} // namespace
+} // namespace playback::core::format

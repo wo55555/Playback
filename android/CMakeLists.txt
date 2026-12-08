@@ -284,6 +284,7 @@ target_compile_options(imgui PRIVATE
 # Core domain static library (matches xmake.lua playback_core_files)
 set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/action/ActionRegistry.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/format/AsyncArchiveWriter.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/ChunkCacheCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/ModDataCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackArchiveReader.cpp"
@@ -544,6 +545,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
 
 set(PLAYBACK_INTEGRATION_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/integration/archive_roundtrip_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/async_archive_writer_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/contracts/platform_host_contract_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/contracts/preferences_store_contract_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/contracts/zip_archive_contract_test.cpp"

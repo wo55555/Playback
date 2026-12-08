@@ -1,4 +1,4 @@
-#include "AsyncReplaySaver.h"
+#include "ReplayReader.h"
 
 #include "playback/action/Action.h"
 #include "playback/replay/ReplaySession.h"
@@ -61,7 +61,7 @@ PlaybackSnapshotContext readSnapshotContext(core::format::ByteBuffer& buffer) {
 
 ReplayReader::ReplayReader(std::string_view data) : mBuffer(data) {
     int32_t const magic = mStream.getVarInt().value();
-    if (magic != MAGIC_NUMBER) {
+    if (magic != core::format::kPlaybackMagic) {
         throw std::runtime_error("ReplayReader: invalid magic number");
     }
 

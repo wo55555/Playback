@@ -161,4 +161,7 @@ struct IndexedSubChunkEntry {
     std::size_t*                                                             outAllAirCount  = nullptr
 );
 
+[[nodiscard]] std::optional<int32_t> parseRequestNetworkSettingsProtocolVersion(std::string_view payload) noexcept;
+[[nodiscard]] std::string            encodeRequestNetworkSettingsPayload(int32_t protocolVersion);
+
 } // namespace playback::core::protocol

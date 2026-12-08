@@ -2,10 +2,10 @@
 
 #include "playback/CompatApi.h"
 #include "playback/Playback.h"
+#include "playback/core/format/AsyncArchiveWriter.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
-#include "playback/io/AsyncReplaySaver.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/utils/PathUtils.h"
 
@@ -170,7 +170,7 @@ void Recorder::start() {
     mRecordedLocalPlayerId        = RecordedPlayerUniqueId;
     mRecordedLocalPlayerRuntimeId = detail::RecordedPlayerRuntimeId;
     mRecordedLocalPlayerUuid      = mce::UUID::random();
-    if (auto error = mAsyncReplaySaver->getError()) {
+    if (auto error = mArchiveWriter->error()) {
         cancelRecording(*error);
         return;
     }
@@ -297,15 +297,15 @@ bool Recorder::closeRecording() {
 }
 
 std::filesystem::path Recorder::finishSaver() {
-    if (!mAsyncReplaySaver) {
+    if (!mArchiveWriter) {
         detail::getRecorderLogger().error("Failed to stop recording because replay saver is not initialized");
         mState = State::Idle;
         return {};
     }
 
-    auto replayPath = mAsyncReplaySaver->finish();
-    auto saverError = mAsyncReplaySaver->getError();
-    mAsyncReplaySaver.reset();
+    auto replayPath = mArchiveWriter->finish();
+    auto saverError = mArchiveWriter->error();
+    mArchiveWriter.reset();
     clearMemorySounds();
     clearModData();
     mState = State::Idle;
@@ -446,9 +446,9 @@ void Recorder::logRecordedGamePacketSummary() const {
 }
 
 void Recorder::resetStateForNewRecording() {
-    mAsyncReplaySaver = std::make_unique<AsyncReplaySaver>();
+    mArchiveWriter = std::make_unique<AsyncArchiveWriter>();
     if (Playback::getInstance().getConfig().record.embedServerPacks) {
-        mPackWorker = std::make_unique<packs::PackEmbedWorker>(mAsyncReplaySaver->getRecordPath());
+        mPackWorker = std::make_unique<packs::PackEmbedWorker>(mArchiveWriter->recordPath());
     } else {
         mPackWorker.reset();
     }
@@ -534,8 +534,8 @@ void Recorder::endTick(bool close) {
     const auto state = mState.load();
     if (state != State::Recording && state != State::Closing) return;
 
-    if (mAsyncReplaySaver) {
-        if (auto error = mAsyncReplaySaver->getError()) {
+    if (mArchiveWriter) {
+        if (auto error = mArchiveWriter->error()) {
             failRecording("Replay saver failed: " + *error);
             return;
         }
@@ -774,13 +774,13 @@ bool Recorder::finishCurrentChunk(bool close) {
     mMetadata.chunks.insert_or_assign(chunkName, chunkMeta);
     mMetadata.totalTicks = mWrittenTicks.load(std::memory_order_acquire);
 
-    if (!mAsyncReplaySaver) {
+    if (!mArchiveWriter) {
         failRecording("Replay saver is not initialized while finishing a replay chunk");
         return false;
     }
 
-    if (!mAsyncReplaySaver->writeReplayChunk(chunkName, mMetadata.toJson())) {
-        auto error = mAsyncReplaySaver->getError();
+    if (!mArchiveWriter->writeReplayChunk(chunkName, mMetadata.toJson())) {
+        auto error = mArchiveWriter->error();
         failRecording(error.value_or("Unable to queue a replay chunk for writing"));
         return false;
     }
@@ -798,21 +798,21 @@ bool Recorder::finishCurrentChunk(bool close) {
 }
 
 bool Recorder::flushMemorySounds() {
-    if (!mAsyncReplaySaver) {
+    if (!mArchiveWriter) {
         failRecording("Replay saver is not initialized while writing memory sounds");
         return false;
     }
 
-    std::vector<AsyncReplaySaver::MemorySoundEvent> pending;
+    std::vector<AsyncArchiveWriter::MemorySoundEvent> pending;
     {
         std::scoped_lock lock(mPendingMemorySoundsMutex);
         if (mPendingMemorySounds.empty()) return true;
         pending.swap(mPendingMemorySounds);
     }
 
-    if (mAsyncReplaySaver->writeMemorySounds(std::move(pending))) return true;
+    if (mArchiveWriter->writeMemorySounds(std::move(pending))) return true;
 
-    auto error = mAsyncReplaySaver->getError();
+    auto error = mArchiveWriter->error();
     failRecording(error.value_or("Unable to queue memory sounds"));
     return false;
 }
@@ -862,7 +862,7 @@ void Recorder::recordMemorySound(
     if (mState.load(std::memory_order_acquire) != State::Recording) return;
     if (mPendingMemorySounds.size() >= MaxPendingSounds) return;
 
-    AsyncReplaySaver::MemorySoundEvent event;
+    AsyncArchiveWriter::MemorySoundEvent event;
     event.contentHash = hash;
     event.soundName.assign(soundName);
     event.is3D                 = is3D;
@@ -879,7 +879,7 @@ void Recorder::recordMemorySound(
 }
 
 bool Recorder::flushModData() {
-    if (!mAsyncReplaySaver) {
+    if (!mArchiveWriter) {
         failRecording("Replay saver is not initialized while writing mod data");
         return false;
     }
@@ -924,9 +924,9 @@ bool Recorder::flushModData() {
         if (pendingDict.empty() && pendingData.empty()) return true;
     }
 
-    if (mAsyncReplaySaver->writeModData(std::move(pendingDict), std::move(pendingData))) return true;
+    if (mArchiveWriter->writeModData(std::move(pendingDict), std::move(pendingData))) return true;
 
-    auto error = mAsyncReplaySaver->getError();
+    auto error = mArchiveWriter->error();
     failRecording(error.value_or("Unable to queue mod data"));
     return false;
 }
@@ -999,9 +999,9 @@ void Recorder::abortRecording() {
         mPackWorker->cancel();
         mPackWorker.reset();
     }
-    if (mAsyncReplaySaver) {
-        mAsyncReplaySaver->cancel();
-        mAsyncReplaySaver.reset();
+    if (mArchiveWriter) {
+        mArchiveWriter->cancel();
+        mArchiveWriter.reset();
     }
 
     mState                       = State::Idle;
