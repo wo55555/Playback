@@ -882,9 +882,6 @@ void testVirtualCameraRigAndDefaults() {
         CHECK(sol.layoutClass == expectedClass);
         CHECK(!sol.showVirtualCameraRig);
     }
-
-    // EditorLayoutPreferences defaults to touch virtual joystick enabled.
-    CHECK(playback::state::EditorLayoutPreferences{}.showTouchVirtualJoystick);
 }
 
 } // namespace

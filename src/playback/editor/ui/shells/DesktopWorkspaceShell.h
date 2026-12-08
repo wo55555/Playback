@@ -6,11 +6,10 @@
 namespace playback::editor::ui {
 
 class ReplayEditor;
-class TouchCameraRig;
 
 class DesktopWorkspaceShell {
 public:
-    void draw(ReplayEditor& editor, PanelContext const& ctx, TouchCameraRig& touchCameraRig);
+    void draw(ReplayEditor& editor, PanelContext const& ctx);
 
 private:
     bool          mWasMediumLayout{false};

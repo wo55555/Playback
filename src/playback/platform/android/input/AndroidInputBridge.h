@@ -41,18 +41,6 @@ struct QueuedMouse {
     uint64_t timeMs{};
 };
 
-struct ScreenRect {
-    float minX{};
-    float minY{};
-    float maxX{};
-    float maxY{};
-};
-
-struct TouchLookDelta {
-    float dx{0.0f};
-    float dy{0.0f};
-};
-
 class AndroidInputBridge {
 public:
     static AndroidInputBridge& instance();
@@ -62,16 +50,11 @@ public:
 
     [[nodiscard]] bool isInstalled() const noexcept;
 
-    void setOverlayConsumeAll(bool consume) noexcept;
-    void setHudPillRect(float minX, float minY, float maxX, float maxY, bool visible) noexcept;
-    void setViewportLookRect(float minX, float minY, float maxX, float maxY) noexcept;
-    void setSecondaryLookExclusionRects(std::span<core::ui::RectF const> rects);
+    void setOverlayHitRects(std::span<core::ui::RectF const> rects, bool consumeAll);
 
-    [[nodiscard]] bool           overlayConsumeAll() const noexcept;
-    [[nodiscard]] ScreenRect     viewportLookRect() const noexcept;
-    [[nodiscard]] TouchLookDelta consumeSecondaryLookDelta() noexcept;
-    [[nodiscard]] uint64_t       touchEventCount() const noexcept;
-    [[nodiscard]] uint64_t       keyEventCount() const noexcept;
+    [[nodiscard]] bool     overlayConsumeAll() const noexcept;
+    [[nodiscard]] uint64_t touchEventCount() const noexcept;
+    [[nodiscard]] uint64_t keyEventCount() const noexcept;
 
     void drainFrameToImGui(ImGuiIO& io, float surfaceWidth, float surfaceHeight, float dpiScale, uint64_t nowMs);
 
@@ -97,23 +80,16 @@ private:
     void               inspectJavaMouseMotionEvent(void* env, void* motionEvent);
     [[nodiscard]] bool ensureMotionEventJni(void* env);
     [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 2000) const noexcept;
-    [[nodiscard]] bool hitTestPill(float x, float y) const noexcept;
-    [[nodiscard]] bool hitTestViewportLook(float x, float y) const noexcept;
+    [[nodiscard]] bool hitTestOverlay(float x, float y) const noexcept;
+    [[nodiscard]] bool isPointerCaptured(int pointerId) const noexcept;
+    void               capturePointer(int pointerId);
+    bool               eraseCapturedPointer(int pointerId) noexcept;
+    bool               clearCapturedPointers() noexcept;
     void               clearQueuesAndPointers();
 
     std::atomic<bool>     mInstalled{false};
     std::atomic<bool>     mCallbacksRegistered{false};
     std::atomic<bool>     mOverlayConsumeAll{false};
-    std::atomic<bool>     mPillVisible{false};
-    std::atomic<float>    mPillMinX{0.0f};
-    std::atomic<float>    mPillMinY{0.0f};
-    std::atomic<float>    mPillMaxX{0.0f};
-    std::atomic<float>    mPillMaxY{0.0f};
-    std::atomic<float>    mViewportMinX{0.0f};
-    std::atomic<float>    mViewportMinY{0.0f};
-    std::atomic<float>    mViewportMaxX{0.0f};
-    std::atomic<float>    mViewportMaxY{0.0f};
-    std::atomic<int>      mActivePillPointerId{-1};
     std::atomic<uint64_t> mTouchEventCount{0};
     std::atomic<uint64_t> mKeyEventCount{0};
     std::atomic<int>      mActiveDetourDepth{0};
@@ -121,6 +97,11 @@ private:
 
     struct HookOwner;
     std::unique_ptr<HookOwner> mHookOwner;
+
+    mutable std::mutex           mHitRectsMutex;
+    std::vector<core::ui::RectF> mOverlayHitRects;
+    mutable std::mutex           mCapturedPointersMutex;
+    std::vector<int>             mCapturedPointerIds;
 
     // Cross-thread mouse position, button state, and deduplication state.
     std::atomic<bool>     mHasMousePos{false};
@@ -133,7 +114,7 @@ private:
     std::atomic<int>      mLastJavaMouseButtonMask{0};
     std::atomic<uint64_t> mLastFallbackMouseButtonMs{0};
     std::atomic<int>      mLastFallbackMouseButtonMask{0};
-    std::atomic<int>      mActiveMousePillButtons{0};
+    std::atomic<int>      mActiveMouseOverlayButtons{0};
     std::atomic<int>      mOverlayMouseButtonMask{0};
 
     std::mutex               mQueueMutex;
@@ -142,18 +123,10 @@ private:
     std::vector<QueuedMouse> mMouseQueue;
 
     // EGL render thread state for ImGui pointer and gesture tracking.
-    core::ui::GestureRecognizer  mGesture;
-    std::vector<int>             mActivePointers;
-    std::optional<int>           mPrimaryPointerId;
-    std::optional<int>           mSecondaryPointerId;
-    float                        mSecondaryLastX{0.0f};
-    float                        mSecondaryLastY{0.0f};
-    mutable std::mutex           mSecondaryLookMutex;
-    float                        mSecondaryLookDx{0.0f};
-    float                        mSecondaryLookDy{0.0f};
-    mutable std::mutex           mSecondaryLookExcludeMutex;
-    std::vector<core::ui::RectF> mSecondaryLookExcludeRects;
-    std::atomic<bool>            mPendingPointerReset{false};
+    core::ui::GestureRecognizer mGesture;
+    std::vector<int>            mActivePointers;
+    std::optional<int>          mPrimaryPointerId;
+    std::atomic<bool>           mPendingPointerReset{false};
     bool                         mParkCursorNextFrame{false};
     bool                         mHasDrainedMousePos{false};
     float                        mLastDrainedMouseX{0.0f};

@@ -10,9 +10,9 @@ void EditMode::draw(PanelContext const& ctx) {
     if (!exporting::isExportActive(ctx.state.exportStatus.state))
         editor.mDetailsPanel.exportPage().updateReadiness(ctx);
     if (ctx.layoutSolution.layoutClass == core::ui::LayoutClass::Compact) {
-        mCompactTouchShell.draw(editor, ctx, editor.mTouchCameraRig);
+        mCompactTouchShell.draw(editor, ctx);
     } else {
-        mDesktopShell.draw(editor, ctx, editor.mTouchCameraRig);
+        mDesktopShell.draw(editor, ctx);
     }
 }
 

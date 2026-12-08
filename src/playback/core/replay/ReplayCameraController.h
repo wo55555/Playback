@@ -6,6 +6,7 @@
 #include "playback/ports/IReplaySession.h"
 #include "playback/state/editing/models/MathTypes.h"
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -81,6 +82,8 @@ public:
     );
 
 private:
+    void requestNativePoseSync() noexcept;
+
     FreeCameraPose              mFreePose{};
     keyframe::CameraRenderState mLastAppliedPose{};
     bool                        mHasAppliedPose{false};
@@ -94,6 +97,8 @@ private:
     float                       mOrbitYaw{0.0f};
     float                       mOrbitPitch{15.0f};
     bool                        mWasApplyingOverride{false};
+    uint32_t                    mPendingNativeSyncFrames{0};
+    bool                        mPendingNativeSyncPushed{false};
     std::optional<bool>         mAppliedThirdPerson;
 };
 

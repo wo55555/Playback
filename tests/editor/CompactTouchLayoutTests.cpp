@@ -1,7 +1,7 @@
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/ui/CompactLayoutModel.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/InputModeTracker.h"
-#include "playback/core/ui/TouchJoystickModel.h"
 #include "playback/core/ui/UiMetrics.h"
 
 #include <cmath>
@@ -137,42 +137,11 @@ void testMiniScrubberMapping() {
     CHECK(miniScrubberTickFromX(x, 100.0f, 300.0f, 200) == 73);
 }
 
-void testVirtualJoystick() {
-    // Deadzone
-    auto dz = evaluateVirtualJoystick(5.0f, 5.0f, 100.0f, 0.14f);
-    CHECK(near(dz.right, 0.0f));
-    CHECK(near(dz.forward, 0.0f));
-    CHECK(near(dz.magnitude, 0.0f));
-    CHECK(near(dz.thumbOffsetX, 5.0f));
-    CHECK(near(dz.thumbOffsetY, 5.0f));
-
-    // Screen up (-dy) -> +forward
-    auto up = evaluateVirtualJoystick(0.0f, -100.0f, 100.0f);
-    CHECK(near(up.right, 0.0f));
-    CHECK(near(up.forward, 1.0f));
-    CHECK(near(up.magnitude, 1.0f));
-    CHECK(near(up.thumbOffsetY, -100.0f));
-
-    // Screen right (+dx) -> +right
-    auto right = evaluateVirtualJoystick(100.0f, 0.0f, 100.0f);
-    CHECK(near(right.right, 1.0f));
-    CHECK(near(right.forward, 0.0f));
-    CHECK(near(right.magnitude, 1.0f));
-
-    // Rim clamp
-    auto clamped = evaluateVirtualJoystick(200.0f, 0.0f, 80.0f);
-    CHECK(near(clamped.thumbOffsetX, 80.0f));
-    CHECK(near(clamped.thumbOffsetY, 0.0f));
-    CHECK(near(clamped.magnitude, 1.0f));
-    CHECK(near(clamped.right, 1.0f));
-
-    // NaN safety
-    float const nanVal = std::numeric_limits<float>::quiet_NaN();
-    auto        nanOut = evaluateVirtualJoystick(nanVal, 10.0f, 100.0f);
-    CHECK(near(nanOut.right, 0.0f) && near(nanOut.forward, 0.0f) && near(nanOut.magnitude, 0.0f));
-}
-
 void testFreeCameraStep() {
+    using playback::core::camera::applyFreeCameraStep;
+    using playback::core::camera::FreeCameraPose;
+    using playback::core::camera::wrapDegrees180;
+
     // Yaw 0 deg: forward -> +Z, right -> -X
     auto p0 = applyFreeCameraStep(FreeCameraPose{0.0f, 10.0f, 0.0f, 0.0f, 0.0f}, 2.0f, 3.0f, 1.5f, 0.0f, 0.0f);
     CHECK(near(p0.x, -3.0f) && near(p0.y, 11.5f) && near(p0.z, 2.0f));
@@ -387,7 +356,6 @@ void runCompactTouchLayoutTests() {
     testSafeAreaRect();
     testWorkspaceLayoutInvariants();
     testMiniScrubberMapping();
-    testVirtualJoystick();
     testFreeCameraStep();
     testInputModeTrackerOrthogonalCapabilities();
     testDisplayMetricsAndUiMetrics();

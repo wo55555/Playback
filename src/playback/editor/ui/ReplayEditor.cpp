@@ -61,7 +61,6 @@ void ReplayEditor::shutdown() {
     mActiveReplayPath.clear();
     mViewportMaximized   = false;
     mInspectorDrawerOpen = false;
-    mTouchCameraRig.reset();
     mViewportPanel.clearCameraPath();
     mFrameState = nullptr;
     mSubmit     = nullptr;
@@ -129,11 +128,6 @@ void ReplayEditor::setSimulatedInputMode(std::optional<ports::InputMode> mode) {
 
 void ReplayEditor::setCompactTimelineExpanded(bool expanded) {
     mCompactTimelineExpanded = expanded;
-    saveLayoutPreferences();
-}
-
-void ReplayEditor::setTouchVirtualJoystickEnabled(bool enabled) {
-    mShowTouchVirtualJoystick = enabled;
     saveLayoutPreferences();
 }
 
@@ -242,7 +236,6 @@ void ReplayEditor::loadLayoutPreferences() {
     mLayoutPreference         = prefs.layoutPreference;
     mSimulatedInputMode       = prefs.simulatedInputMode;
     mCompactTimelineExpanded  = prefs.compactTimelineExpanded;
-    mShowTouchVirtualJoystick = prefs.showTouchVirtualJoystick;
     mViewportPanel.setInfoOverlayVisible(prefs.infoOverlayVisible);
     mViewportPanel.setAutoPreviewEnabled(prefs.autoPreviewEnabled);
     mViewportPanel.setCompositionGuides({
@@ -283,7 +276,6 @@ void ReplayEditor::saveLayoutPreferences() const {
     prefs.layoutPreference               = mLayoutPreference;
     prefs.simulatedInputMode             = mSimulatedInputMode;
     prefs.compactTimelineExpanded        = mCompactTimelineExpanded;
-    prefs.showTouchVirtualJoystick       = mShowTouchVirtualJoystick;
     prefs.shortcutKeyframeLensFreeCamera = (mShortcutKeyframeLensMode == ShortcutKeyframeLensMode::FreeCamera);
     prefs.trackListWidthRatio            = mTimelinePanel.trackListWidthRatio();
     for (auto const& [replayPath, preferences] : mTimelineViewPreferences) {

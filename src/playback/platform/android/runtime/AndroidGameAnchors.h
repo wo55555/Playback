@@ -171,7 +171,7 @@ struct AndroidGameAnchors {
     int       lrcCameraPosUpdaterSlot    = -1;
     uintptr_t lrcCameraPosUpdaterVa      = 0;
     int32_t   lrcCameraPosOff            = -1;
-    int32_t   lrcCameraForwardOff        = -1;
+    int32_t   lrcCameraTargetPosOff      = -1;
     int       lrpPreRenderUpdateSlot     = -1;
     uintptr_t lrpPreRenderUpdateVa       = 0;
     int       lrcRenderSlot              = -1;

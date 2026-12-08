@@ -5,6 +5,7 @@
 #include <glm/mat4x4.hpp>
 #include <glm/vec3.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -88,6 +89,66 @@ struct CameraBasis {
         1.0f,
     };
     return result;
+}
+
+struct FreeCameraPose {
+    float x{0.0f};
+    float y{0.0f};
+    float z{0.0f};
+    float yawDeg{0.0f};
+    float pitchDeg{0.0f};
+};
+
+[[nodiscard]] inline float wrapDegrees180(float deg) noexcept {
+    if (!std::isfinite(deg)) {
+        return 0.0f;
+    }
+    float wrapped = std::fmod(deg + 180.0f, 360.0f);
+    if (wrapped < 0.0f) {
+        wrapped += 360.0f;
+    }
+    wrapped -= 180.0f;
+    if (wrapped == -180.0f && deg > 0.0f) {
+        return 180.0f;
+    }
+    return wrapped;
+}
+
+[[nodiscard]] inline FreeCameraPose applyFreeCameraStep(
+    FreeCameraPose pose,
+    float          forward,
+    float          right,
+    float          up,
+    float          deltaYawDeg,
+    float          deltaPitchDeg
+) noexcept {
+    auto sanitize = [](float v) noexcept -> float { return std::isfinite(v) ? v : 0.0f; };
+
+    pose.x        = sanitize(pose.x);
+    pose.y        = sanitize(pose.y);
+    pose.z        = sanitize(pose.z);
+    pose.yawDeg   = sanitize(pose.yawDeg);
+    pose.pitchDeg = sanitize(pose.pitchDeg);
+
+    forward       = sanitize(forward);
+    right         = sanitize(right);
+    up            = sanitize(up);
+    deltaYawDeg   = sanitize(deltaYawDeg);
+    deltaPitchDeg = sanitize(deltaPitchDeg);
+
+    pose.yawDeg   = wrapDegrees180(pose.yawDeg + deltaYawDeg);
+    pose.pitchDeg = std::clamp(pose.pitchDeg + deltaPitchDeg, -89.0f, 89.0f);
+
+    float const yawRad = pose.yawDeg * kRadiansPerDegree;
+    float const fwdX   = -std::sin(yawRad);
+    float const fwdZ   = std::cos(yawRad);
+    float const rightX = -std::cos(yawRad);
+    float const rightZ = -std::sin(yawRad);
+
+    pose.x += fwdX * forward + rightX * right;
+    pose.y += up;
+    pose.z += fwdZ * forward + rightZ * right;
+    return pose;
 }
 
 } // namespace playback::core::camera

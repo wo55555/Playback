@@ -302,8 +302,10 @@ void AndroidInputBridge::install() {
 void AndroidInputBridge::uninstall() {
     mInstalled.store(false, std::memory_order_release);
     mOverlayConsumeAll.store(false, std::memory_order_release);
-    mPillVisible.store(false, std::memory_order_release);
-    mActivePillPointerId.store(-1, std::memory_order_release);
+    {
+        std::lock_guard lock(mHitRectsMutex);
+        mOverlayHitRects.clear();
+    }
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (mHookOwner) {
@@ -321,7 +323,7 @@ void AndroidInputBridge::uninstall() {
     mLastJavaMouseButtonMask.store(0, std::memory_order_release);
     mLastFallbackMouseButtonMs.store(0, std::memory_order_release);
     mLastFallbackMouseButtonMask.store(0, std::memory_order_release);
-    mActiveMousePillButtons.store(0, std::memory_order_release);
+    mActiveMouseOverlayButtons.store(0, std::memory_order_release);
     mOverlayMouseButtonMask.store(0, std::memory_order_release);
 
     clearQueuesAndPointers();
@@ -340,52 +342,16 @@ bool AndroidInputBridge::waitForActiveDetours(int timeoutMs) const noexcept {
 
 bool AndroidInputBridge::isInstalled() const noexcept { return mInstalled.load(std::memory_order_acquire); }
 
-void AndroidInputBridge::setOverlayConsumeAll(bool consume) noexcept {
-    mOverlayConsumeAll.store(consume, std::memory_order_release);
-}
-
-void AndroidInputBridge::setHudPillRect(float minX, float minY, float maxX, float maxY, bool visible) noexcept {
-    mPillMinX.store(minX, std::memory_order_relaxed);
-    mPillMinY.store(minY, std::memory_order_relaxed);
-    mPillMaxX.store(maxX, std::memory_order_relaxed);
-    mPillMaxY.store(maxY, std::memory_order_relaxed);
-    mPillVisible.store(visible, std::memory_order_release);
-    if (!visible) {
-        mActivePillPointerId.store(-1, std::memory_order_release);
+void AndroidInputBridge::setOverlayHitRects(std::span<core::ui::RectF const> rects, bool consumeAll) {
+    {
+        std::lock_guard lock(mHitRectsMutex);
+        mOverlayHitRects.assign(rects.begin(), rects.end());
     }
-}
-
-void AndroidInputBridge::setViewportLookRect(float minX, float minY, float maxX, float maxY) noexcept {
-    mViewportMinX.store(minX, std::memory_order_relaxed);
-    mViewportMinY.store(minY, std::memory_order_relaxed);
-    mViewportMaxX.store(maxX, std::memory_order_relaxed);
-    mViewportMaxY.store(maxY, std::memory_order_relaxed);
-}
-
-void AndroidInputBridge::setSecondaryLookExclusionRects(std::span<core::ui::RectF const> rects) {
-    std::lock_guard lock(mSecondaryLookExcludeMutex);
-    mSecondaryLookExcludeRects.assign(rects.begin(), rects.end());
+    mOverlayConsumeAll.store(consumeAll, std::memory_order_release);
 }
 
 bool AndroidInputBridge::overlayConsumeAll() const noexcept {
     return mOverlayConsumeAll.load(std::memory_order_acquire);
-}
-
-ScreenRect AndroidInputBridge::viewportLookRect() const noexcept {
-    return ScreenRect{
-        mViewportMinX.load(std::memory_order_relaxed),
-        mViewportMinY.load(std::memory_order_relaxed),
-        mViewportMaxX.load(std::memory_order_relaxed),
-        mViewportMaxY.load(std::memory_order_relaxed),
-    };
-}
-
-TouchLookDelta AndroidInputBridge::consumeSecondaryLookDelta() noexcept {
-    std::lock_guard      lock(mSecondaryLookMutex);
-    TouchLookDelta const out{mSecondaryLookDx, mSecondaryLookDy};
-    mSecondaryLookDx = 0.0f;
-    mSecondaryLookDy = 0.0f;
-    return out;
 }
 
 uint64_t AndroidInputBridge::touchEventCount() const noexcept {
@@ -394,35 +360,43 @@ uint64_t AndroidInputBridge::touchEventCount() const noexcept {
 
 uint64_t AndroidInputBridge::keyEventCount() const noexcept { return mKeyEventCount.load(std::memory_order_relaxed); }
 
-bool AndroidInputBridge::hitTestPill(float x, float y) const noexcept {
-    if (!mPillVisible.load(std::memory_order_acquire)) {
-        return false;
-    }
-    float const minX = mPillMinX.load(std::memory_order_relaxed);
-    float const minY = mPillMinY.load(std::memory_order_relaxed);
-    float const maxX = mPillMaxX.load(std::memory_order_relaxed);
-    float const maxY = mPillMaxY.load(std::memory_order_relaxed);
-    return x >= minX && x <= maxX && y >= minY && y <= maxY;
-}
-
-bool AndroidInputBridge::hitTestViewportLook(float x, float y) const noexcept {
-    float const minX = mViewportMinX.load(std::memory_order_relaxed);
-    float const minY = mViewportMinY.load(std::memory_order_relaxed);
-    float const maxX = mViewportMaxX.load(std::memory_order_relaxed);
-    float const maxY = mViewportMaxY.load(std::memory_order_relaxed);
-    if (maxX <= minX || maxY <= minY) {
-        return false;
-    }
-    if (x < minX || x > maxX || y < minY || y > maxY) {
-        return false;
-    }
-    std::lock_guard lock(mSecondaryLookExcludeMutex);
-    for (core::ui::RectF const& ex : mSecondaryLookExcludeRects) {
-        if (ex.contains(x, y)) {
-            return false;
+bool AndroidInputBridge::hitTestOverlay(float x, float y) const noexcept {
+    std::lock_guard lock(mHitRectsMutex);
+    for (core::ui::RectF const& r : mOverlayHitRects) {
+        if (r.contains(x, y)) {
+            return true;
         }
     }
+    return false;
+}
+
+bool AndroidInputBridge::isPointerCaptured(int pointerId) const noexcept {
+    std::lock_guard lock(mCapturedPointersMutex);
+    return std::find(mCapturedPointerIds.begin(), mCapturedPointerIds.end(), pointerId) != mCapturedPointerIds.end();
+}
+
+void AndroidInputBridge::capturePointer(int pointerId) {
+    std::lock_guard lock(mCapturedPointersMutex);
+    if (std::find(mCapturedPointerIds.begin(), mCapturedPointerIds.end(), pointerId) == mCapturedPointerIds.end()) {
+        mCapturedPointerIds.push_back(pointerId);
+    }
+}
+
+bool AndroidInputBridge::eraseCapturedPointer(int pointerId) noexcept {
+    std::lock_guard lock(mCapturedPointersMutex);
+    auto const      it = std::find(mCapturedPointerIds.begin(), mCapturedPointerIds.end(), pointerId);
+    if (it == mCapturedPointerIds.end()) {
+        return false;
+    }
+    mCapturedPointerIds.erase(it);
     return true;
+}
+
+bool AndroidInputBridge::clearCapturedPointers() noexcept {
+    std::lock_guard lock(mCapturedPointersMutex);
+    bool const      had = !mCapturedPointerIds.empty();
+    mCapturedPointerIds.clear();
+    return had;
 }
 
 bool AndroidInputBridge::ensureMotionEventJni(void* envPtr) {
@@ -552,12 +526,12 @@ void AndroidInputBridge::inspectJavaMouseMotionEvent(void* envPtr, void* motionE
     mHasMousePos.store(true, std::memory_order_release);
     mLastJavaMouseEventMs.store(nowMs, std::memory_order_release);
 
-    int const  buttonMask        = (actionMasked == kActionCancel) ? 0 : (static_cast<int>(buttonState) & 0x7);
-    int const  prevButtons       = mOverlayMouseButtonMask.load(std::memory_order_acquire);
-    int const  activePillButtons = mActiveMousePillButtons.load(std::memory_order_acquire);
-    bool const consumeAll        = mOverlayConsumeAll.load(std::memory_order_acquire);
-    bool const overPill          = hitTestPill(x, y);
-    bool const consume = consumeAll || overPill || (activePillButtons != 0) || (prevButtons != 0 && buttonMask == 0);
+    int const  buttonMask           = (actionMasked == kActionCancel) ? 0 : (static_cast<int>(buttonState) & 0x7);
+    int const  prevButtons          = mOverlayMouseButtonMask.load(std::memory_order_acquire);
+    int const  activeOverlayButtons = mActiveMouseOverlayButtons.load(std::memory_order_acquire);
+    bool const consumeAll           = mOverlayConsumeAll.load(std::memory_order_acquire);
+    bool const overOverlay          = hitTestOverlay(x, y);
+    bool const consume = consumeAll || overOverlay || (activeOverlayButtons != 0) || (prevButtons != 0 && buttonMask == 0);
 
     mLastJavaMouseConsumed.store(consume, std::memory_order_release);
     if (!consume) {
@@ -575,11 +549,11 @@ void AndroidInputBridge::inspectJavaMouseMotionEvent(void* envPtr, void* motionE
             }
             mOverlayMouseButtonMask.store(0, std::memory_order_release);
         }
-        mActiveMousePillButtons.store(0, std::memory_order_release);
+        mActiveMouseOverlayButtons.store(0, std::memory_order_release);
         return;
     }
 
-    mActiveMousePillButtons.store(consumeAll ? 0 : buttonMask, std::memory_order_release);
+    mActiveMouseOverlayButtons.store(consumeAll ? 0 : buttonMask, std::memory_order_release);
 
     mSawJavaMouseButtons.store(true, std::memory_order_release);
     int const prevJavaBtns = mLastJavaMouseButtonMask.exchange(buttonMask, std::memory_order_acq_rel);
@@ -681,8 +655,8 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
             float const dx = x - mLastMouseX.load(std::memory_order_relaxed);
             float const dy = y - mLastMouseY.load(std::memory_order_relaxed);
             if ((dx * dx + dy * dy) <= kMouseTouchMatchRadiusSq) {
-                return mOverlayConsumeAll.load(std::memory_order_acquire) || hitTestPill(x, y)
-                    || (mActiveMousePillButtons.load(std::memory_order_acquire) != 0)
+                return mOverlayConsumeAll.load(std::memory_order_acquire) || hitTestOverlay(x, y)
+                    || (mActiveMouseOverlayButtons.load(std::memory_order_acquire) != 0)
                     || mLastJavaMouseConsumed.load(std::memory_order_acquire);
             }
         }
@@ -690,36 +664,26 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
 
     mTouchEventCount.fetch_add(1, std::memory_order_relaxed);
 
-    bool      consume      = mOverlayConsumeAll.load(std::memory_order_acquire);
-    int const maskedAction = action & 0xFF;
+    bool const consumeAll   = mOverlayConsumeAll.load(std::memory_order_acquire);
+    int const  maskedAction = action & 0xFF;
+    bool       consume      = false;
 
-    if (!consume) {
-        int const activePillPtr = mActivePillPointerId.load(std::memory_order_acquire);
-        if (maskedAction == kActionDown || maskedAction == kActionPointerDown) {
-            if (hitTestPill(x, y)) {
-                if (activePillPtr < 0) {
-                    mActivePillPointerId.store(pointerId, std::memory_order_release);
-                }
-                consume = true;
-            } else if (activePillPtr == pointerId) {
-                consume = true;
-            }
-        } else if (maskedAction == kActionMove) {
-            if (activePillPtr == pointerId) {
-                consume = true;
-            }
-        } else if (maskedAction == kActionUp || maskedAction == kActionPointerUp) {
-            if (activePillPtr == pointerId) {
-                mActivePillPointerId.store(-1, std::memory_order_release);
-                consume = true;
-            }
-        } else if (maskedAction == kActionCancel) {
-            if (mActivePillPointerId.exchange(-1, std::memory_order_acq_rel) >= 0) {
-                consume = true;
-            }
+    if (maskedAction == kActionDown || maskedAction == kActionPointerDown) {
+        if (consumeAll || hitTestOverlay(x, y)) {
+            capturePointer(pointerId);
+            consume = true;
+        } else {
+            eraseCapturedPointer(pointerId);
+            consume = false;
         }
+    } else if (maskedAction == kActionMove) {
+        consume = consumeAll || isPointerCaptured(pointerId);
+    } else if (maskedAction == kActionUp || maskedAction == kActionPointerUp) {
+        bool const wasCaptured = eraseCapturedPointer(pointerId);
+        consume                = consumeAll || wasCaptured;
     } else if (maskedAction == kActionCancel) {
-        mActivePillPointerId.store(-1, std::memory_order_release);
+        bool const hadCaptured = clearCapturedPointers();
+        consume                = consumeAll || hadCaptured;
     }
 
     if (!consume) {
@@ -768,14 +732,14 @@ bool AndroidInputBridge::handleMouseFromUiThread(int button, bool down) {
     float const lastX          = mLastMouseX.load(std::memory_order_relaxed);
     float const lastY          = mLastMouseY.load(std::memory_order_relaxed);
     bool const  overlayVisible = mOverlayConsumeAll.load(std::memory_order_acquire);
-    bool const  pillActive =
-        (hasPos && hitTestPill(lastX, lastY)) || (mActiveMousePillButtons.load(std::memory_order_acquire) != 0);
+    bool const  overlayActive =
+        (hasPos && hitTestOverlay(lastX, lastY)) || (mActiveMouseOverlayButtons.load(std::memory_order_acquire) != 0);
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     bool const uiHandlesMouse =
-        overlayVisible || pillActive
+        overlayVisible || overlayActive
         || (gUiVisible.load(std::memory_order_acquire) && !gGameInputCaptured.load(std::memory_order_acquire));
 #else
-    bool const uiHandlesMouse = overlayVisible || pillActive;
+    bool const uiHandlesMouse = overlayVisible || overlayActive;
 #endif
     if (!uiHandlesMouse) {
         return false;
@@ -826,17 +790,10 @@ void AndroidInputBridge::clearQueuesAndPointers() {
         mKeyQueue.clear();
         mMouseQueue.clear();
     }
+    (void)clearCapturedPointers();
     mGesture.reset();
     mActivePointers.clear();
     mPrimaryPointerId.reset();
-    mSecondaryPointerId.reset();
-    mSecondaryLastX = 0.0f;
-    mSecondaryLastY = 0.0f;
-    {
-        std::lock_guard lock(mSecondaryLookMutex);
-        mSecondaryLookDx = 0.0f;
-        mSecondaryLookDy = 0.0f;
-    }
     mParkCursorNextFrame = false;
     mHasDrainedMousePos  = false;
     mLastDrainedMouseX   = 0.0f;
@@ -850,17 +807,12 @@ void AndroidInputBridge::clearQueuesAndPointers() {
 }
 
 void AndroidInputBridge::releaseAllForPause() {
-    mActivePillPointerId.store(-1, std::memory_order_release);
-    mActiveMousePillButtons.store(0, std::memory_order_release);
+    (void)clearCapturedPointers();
+    mActiveMouseOverlayButtons.store(0, std::memory_order_release);
     mLastFallbackMouseButtonMask.store(0, std::memory_order_release);
     int const      heldButtons = mOverlayMouseButtonMask.exchange(0, std::memory_order_acq_rel);
     uint64_t const nowMs       = monotonicNowMs();
 
-    {
-        std::lock_guard lock(mSecondaryLookMutex);
-        mSecondaryLookDx = 0.0f;
-        mSecondaryLookDy = 0.0f;
-    }
     mPendingPointerReset.store(true, std::memory_order_release);
 
     std::lock_guard lock(mQueueMutex);
@@ -907,14 +859,8 @@ void AndroidInputBridge::drainFrameToImGui(
             mPrimaryPointerId.reset();
             mParkCursorNextFrame = true;
         }
-        mSecondaryPointerId.reset();
         mActivePointers.clear();
         mGesture.reset();
-        {
-            std::lock_guard lock(mSecondaryLookMutex);
-            mSecondaryLookDx = 0.0f;
-            mSecondaryLookDy = 0.0f;
-        }
     }
 
     auto& tracker = core::ui::globalInputModeTracker();
@@ -972,7 +918,6 @@ void AndroidInputBridge::drainFrameToImGui(
         int const masked = ev.action & 0xFF;
         switch (masked) {
         case kActionDown:
-            mSecondaryPointerId.reset();
             if (mPrimaryPointerId.has_value()) {
                 io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
                 io.AddMouseButtonEvent(0, false);
@@ -997,55 +942,32 @@ void AndroidInputBridge::drainFrameToImGui(
                 io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
                 io.AddMousePosEvent(ev.x, ev.y);
                 io.AddMouseButtonEvent(0, true);
-            } else if (ev.pointerId != *mPrimaryPointerId && !mSecondaryPointerId.has_value()
-                       && hitTestViewportLook(ev.x, ev.y)) {
-                mSecondaryPointerId = ev.pointerId;
-                mSecondaryLastX     = ev.x;
-                mSecondaryLastY     = ev.y;
             } else {
                 mGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
             }
             break;
         case kActionMove:
-            if (mSecondaryPointerId.has_value() && ev.pointerId == *mSecondaryPointerId) {
-                {
-                    std::lock_guard lock(mSecondaryLookMutex);
-                    mSecondaryLookDx += (ev.x - mSecondaryLastX);
-                    mSecondaryLookDy += (ev.y - mSecondaryLastY);
-                }
-                mSecondaryLastX = ev.x;
-                mSecondaryLastY = ev.y;
-            } else {
-                mGesture.onTouchMove(ev.pointerId, ev.x, ev.y, ev.timeMs);
-                if (mPrimaryPointerId.has_value() && *mPrimaryPointerId == ev.pointerId) {
-                    io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-                    io.AddMousePosEvent(ev.x, ev.y);
-                }
+            mGesture.onTouchMove(ev.pointerId, ev.x, ev.y, ev.timeMs);
+            if (mPrimaryPointerId.has_value() && *mPrimaryPointerId == ev.pointerId) {
+                io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+                io.AddMousePosEvent(ev.x, ev.y);
             }
             break;
         case kActionUp:
         case kActionPointerUp:
             removePointer(ev.pointerId);
-            if (mSecondaryPointerId.has_value() && ev.pointerId == *mSecondaryPointerId) {
-                mSecondaryPointerId.reset();
-            } else {
-                mGesture.onTouchUp(ev.pointerId, ev.timeMs);
-                if (mPrimaryPointerId.has_value() && *mPrimaryPointerId == ev.pointerId) {
-                    io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-                    io.AddMousePosEvent(ev.x, ev.y);
-                    io.AddMouseButtonEvent(0, false);
-                    mPrimaryPointerId.reset();
-                    mParkCursorNextFrame = true;
-                }
-            }
-            if (masked == kActionUp && mActivePointers.empty()) {
-                mSecondaryPointerId.reset();
+            mGesture.onTouchUp(ev.pointerId, ev.timeMs);
+            if (mPrimaryPointerId.has_value() && *mPrimaryPointerId == ev.pointerId) {
+                io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+                io.AddMousePosEvent(ev.x, ev.y);
+                io.AddMouseButtonEvent(0, false);
+                mPrimaryPointerId.reset();
+                mParkCursorNextFrame = true;
             }
             break;
         case kActionCancel:
             mActivePointers.clear();
             mGesture.onTouchCancel();
-            mSecondaryPointerId.reset();
             if (mPrimaryPointerId.has_value()) {
                 io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
                 if (ev.x != 0.0f || ev.y != 0.0f) {
@@ -1353,7 +1275,10 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
 }
 
 void setReplayGameViewport(float left, float top, float right, float bottom) {
-    platform::android::AndroidInputBridge::instance().setViewportLookRect(left, top, right, bottom);
+    (void)left;
+    (void)top;
+    (void)right;
+    (void)bottom;
 }
 
 void setReplayGameViewportExclusion(float left, float top, float right, float bottom) {

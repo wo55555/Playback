@@ -1,6 +1,6 @@
 #include "ReplaySessionInternal.h"
 
-#include "playback/core/ui/TouchJoystickModel.h"
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
@@ -526,8 +526,14 @@ void ReplaySession::adjustFreeCamera(float forward, float right, float up, float
     }
     Vec3 const pos = mReplayPlayer->getPosition();
     Vec2 const rot = mReplayPlayer->getRotation();
-    auto const next =
-        core::ui::applyFreeCameraStep({pos.x, pos.y, pos.z, rot.y, rot.x}, forward, right, up, deltaYaw, deltaPitch);
+    auto const next = core::camera::applyFreeCameraStep(
+        core::camera::FreeCameraPose{pos.x, pos.y, pos.z, rot.y, rot.x},
+        forward,
+        right,
+        up,
+        deltaYaw,
+        deltaPitch
+    );
     moveObserverTo(Vec3{next.x, next.y, next.z}, Vec2{next.pitchDeg, next.yawDeg});
 }
 

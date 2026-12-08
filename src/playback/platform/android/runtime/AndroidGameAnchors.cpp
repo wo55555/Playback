@@ -3847,7 +3847,7 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
         if (out.lrcRenderSlot < 0) addErr("LevelRendererCamera::render not resolved");
     }
 
-    // B6) LevelRendererCamera::mCameraPos & mCameraForward (bit-level ARM64 decoding)
+    // B6) LevelRendererCamera::mCameraPos & mCameraTargetPos (bit-level ARM64 decoding)
     {
         struct CamPosCand {
             int       slot = -1;
@@ -3889,7 +3889,7 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
             out.lrcCameraPosUpdaterSlot = cands[0].slot;
             out.lrcCameraPosUpdaterVa   = cands[0].fn;
             out.lrcCameraPosOff         = cands[0].off;
-            out.lrcCameraForwardOff     = cands[0].off + 0xC;
+            out.lrcCameraTargetPosOff   = cands[0].off + 0xC;
         } else {
             addErr("LevelRendererCamera::mCameraPos: expected 1 candidate, got " + std::to_string(cands.size()));
         }
@@ -5122,7 +5122,7 @@ bool AndroidGameAnchors::hasCoreCameraHooks() const noexcept {
         && mcSetSimTimePauseSlot >= 0 && mcSetSimTimeScaleSlot >= 0 && mcSimTimerOff >= 0 && timerTimeScaleOff >= 0
         && actorGetPositionSlot >= 0 && actorStateVectorOff >= 0 && actorGetInterpolatedRotationSlot >= 0
         && actorRotationOff >= 0 && actorTeleportToSlot >= 0 && actorLerpMotionSlot >= 0
-        && lrLevelRendererPlayerOff >= 0 && lrcCameraPosOff >= 0 && lrcCameraForwardOff >= 0
+        && lrLevelRendererPlayerOff >= 0 && lrcCameraPosOff >= 0 && lrcCameraTargetPosOff >= 0
         && optionsSetPlayerViewPerspectiveSlot >= 0 && optionsGetPlayerViewPerspectiveSlot >= 0
         && lrpPreRenderUpdateSlot >= 0 && lrcRenderSlot >= 0;
 }
@@ -5269,7 +5269,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorRotationOff\": " << formatSignedHex(actorRotationOff) << ",\n";
     os << "    \"lrLevelRendererPlayerOff\": " << formatSignedHex(lrLevelRendererPlayerOff) << ",\n";
     os << "    \"lrcCameraPosOff\": " << formatSignedHex(lrcCameraPosOff) << ",\n";
-    os << "    \"lrcCameraForwardOff\": " << formatSignedHex(lrcCameraForwardOff) << ",\n";
+    os << "    \"lrcCameraTargetPosOff\": " << formatSignedHex(lrcCameraTargetPosOff) << ",\n";
     os << "    \"mscScreenModelOff\": " << formatSignedHex(mscScreenModelOff) << ",\n";
     os << "    \"mgGameServerStartupOff\": " << formatSignedHex(mgGameServerStartupOff) << ",\n";
     os << "    \"mgLevelListCacheOff\": " << formatSignedHex(mgLevelListCacheOff) << ",\n";

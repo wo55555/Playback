@@ -8,7 +8,6 @@
 #include "playback/core/ui/ThemeSpec.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/ReplayEditor.h"
-#include "playback/editor/ui/components/TouchCameraRig.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportTypes.h"
@@ -703,7 +702,7 @@ findNearestKeyframeTick(state::editing::model::EditorStateExt const* project, in
 
 } // namespace
 
-void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx, TouchCameraRig& touchCameraRig) {
+void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     ImGuiIO const& io          = ImGui::GetIO();
     ImVec2 const   displaySize = io.DisplaySize;
     if (displaySize.x <= 1.0f || displaySize.y <= 1.0f) return;
@@ -904,7 +903,6 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx, Touc
 
     // 4. Focus / Native Fly-Cam Mode: hide all chrome/dock/rig and show only a compact top-right capsule.
     if (mFocusCleanMode) {
-        touchCameraRig.reset();
         bool const  isTouch       = ctx.uiMetrics.isTouch();
         float const margin        = 10.0f * dp;
         float const pad           = 5.0f * dp;
@@ -1663,8 +1661,7 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx, Touc
     float const scrubDockTop   = dockBottom - scrubDockH;
     float const rigBottomLimit = scrubDockTop - stripDockGap - contextStripH - std::round(10.0f * dp);
 
-    // 6. Layer 3: Live Thumb-Zone 3D Camera Rig (hidden automatically on keyboard/mouse or gamepad).
-    touchCameraRig.draw(ctx, solution, solution.viewportRect, exportActive);
+    // 6. Layer 3: Reset Orbit pill during 3P follow.
     if (solution.showVirtualCameraRig && !exportActive && ctx.state.followingRecordedPlayer
         && ctx.state.followThirdPerson) {
         // Single clean frosted [Reset Orbit] pill at the right thumb edge during 3P follow.
@@ -2151,16 +2148,6 @@ void CompactTouchShell::draw(ReplayEditor& editor, PanelContext const& ctx, Touc
                                 &snapOn
                             )) {
                             ctx.commands.setSnapEnabled(snapOn);
-                        }
-                        if (ctx.uiMetrics.isTouch()) {
-                            bool showTouchJoystick = ctx.commands.isTouchVirtualJoystickEnabled();
-                            if (ImGui::MenuItem(
-                                    "playback.refactorEditor.inspector.touchVirtualJoystick"_tr().c_str(),
-                                    nullptr,
-                                    &showTouchJoystick
-                                )) {
-                                ctx.commands.setTouchVirtualJoystickEnabled(showTouchJoystick);
-                            }
                         }
                         guides::GuideSet const activeGuides = ctx.commands.compositionGuides();
                         guides::GuideSet       updated      = activeGuides;

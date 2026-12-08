@@ -3,7 +3,6 @@
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/configuration/Config.h"
-#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/replay/PacketReplaySession.h"
@@ -13,7 +12,6 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/ReplayEditor.h"
-#include "playback/editor/ui/components/TouchCameraRig.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/io/ReplayLibrary.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -41,6 +39,7 @@
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 
 #include <pl/Mod.hpp>
 
@@ -355,7 +354,6 @@ void drawFloatingGlassPill(
     };
     core::ui::FloatingPillLayout const layout = core::ui::solveFloatingPillLayout(input, pill);
     if (!layout.visible) {
-        AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
         return;
     }
 
@@ -542,10 +540,6 @@ void drawFloatingGlassPill(
         }
         bool const userDragging = !layout.shouldAutoAnchor && ImGui::IsMouseDown(ImGuiMouseButton_Left);
         core::ui::registerFloatingPillPosition(pill, clamped.x, clamped.y, userDragging, layout.dragSlopPx);
-
-        AndroidInputBridge::instance().setHudPillRect(clamped.x, clamped.y, clamped.right(), clamped.bottom(), true);
-    } else {
-        AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
     }
     ImGui::End();
 
@@ -1004,124 +998,24 @@ private:
         bool const browserOpen  = !transitioning && state.browser.visible;
         bool const editorOpen   = !transitioning && state.editorVisible;
         bool const recordDialog = !transitioning && screen::isRecordDialogVisible();
-        bool const uiActive     = browserOpen || editorOpen || recordDialog;
 
-        auto&      editorUi         = editor::ui::ReplayEditor::getInstance();
-        bool const editorFullscreen = editorOpen && editorUi.isViewportMaximized();
-        bool const suppressPreview  = editorFullscreen && !editorUi.isAutoPreviewEnabled();
-        mReplaySession->setFullscreenNativeControl(editorFullscreen, suppressPreview);
+        auto&      editorUi          = editor::ui::ReplayEditor::getInstance();
+        bool const nativeEditControl = editorOpen && !exportingNow && !browserOpen && !recordDialog;
+        bool const suppressPreview   = nativeEditControl && !editorUi.isAutoPreviewEnabled();
+        mReplaySession->setFullscreenNativeControl(nativeEditControl, suppressPreview);
 
-        bool const hideNativeHud = (editorOpen && !editorFullscreen) || exportingNow;
+        bool const hideNativeHud = exportingNow;
         AndroidGameRuntime::instance().setForceHideHud(hideNativeHud);
-
-        editor::input::setUiVisible(uiActive && !editorFullscreen);
-        AndroidInputBridge::instance().setOverlayConsumeAll(uiActive && !editorFullscreen);
-
-        auto const secondaryLook = AndroidInputBridge::instance().consumeSecondaryLookDelta();
-        if (!transitioning && editorOpen && !editorFullscreen && mReplaySession->isActive()
-            && !mReplaySession->isFollowingRecordedPlayer()
-            && (std::abs(secondaryLook.dx) > 1e-4f || std::abs(secondaryLook.dy) > 1e-4f)) {
-            float const degPerPx = core::camera::touchLookDegreesPerPixel(dpiScale);
-            mReplaySession
-                ->adjustFreeCamera(0.0f, 0.0f, 0.0f, secondaryLook.dx * degPerPx, secondaryLook.dy * degPerPx);
-        }
-
-        auto const clearViewportLook = []() {
-            AndroidInputBridge::instance().setViewportLookRect(0.0f, 0.0f, 0.0f, 0.0f);
-            AndroidInputBridge::instance().setSecondaryLookExclusionRects({});
-        };
 
         auto submit = [this](state::EditorAction action) { mEditorContext->submit(std::move(action)); };
 
         if (transitioning) {
-            AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
-            clearViewportLook();
             drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, mReplaySession->replayWorldStatusBanner());
         } else if (browserOpen) {
-            AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
-            clearViewportLook();
             screen::select_replay::SelectReplayScreen::getInstance().draw(state.browser, submit);
         } else if (editorOpen) {
-            if (editorFullscreen) {
-                editorUi.draw(state, submit);
-                AndroidInputBridge::instance().setOverlayConsumeAll(false);
-                auto const fsBar = editorUi.viewportOverlayRect();
-                if (fsBar.GetWidth() > 0.0f && fsBar.GetHeight() > 0.0f) {
-                    AndroidInputBridge::instance()
-                        .setHudPillRect(fsBar.min.x, fsBar.min.y, fsBar.max.x, fsBar.max.y, true);
-                } else {
-                    AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
-                }
-                clearViewportLook();
-            } else {
-                AndroidInputBridge::instance().setOverlayConsumeAll(true);
-                AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
-                editorUi.clearTouchCameraRigBounds();
-                editorUi.draw(state, submit);
-                auto const videoRect = editorUi.viewportVideoRect();
-                auto const rigBounds = editorUi.lastTouchCameraRigBounds();
-                bool const popupOpen =
-                    ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || screen::isRecordDialogVisible();
-                if (!mReplaySession->isActive() || mReplaySession->isFollowingRecordedPlayer() || popupOpen
-                    || !rigBounds.valid || videoRect.GetWidth() <= 0.0f || videoRect.GetHeight() <= 0.0f) {
-                    clearViewportLook();
-                } else {
-                    float minX = videoRect.min.x;
-                    float minY = videoRect.min.y;
-                    float maxX = videoRect.max.x;
-                    float maxY = videoRect.max.y;
-
-                    if (!rigBounds.safeViewportRect.empty()) {
-                        minX = std::max(minX, rigBounds.safeViewportRect.x);
-                        minY = std::max(minY, rigBounds.safeViewportRect.y);
-                        maxX = std::min(maxX, rigBounds.safeViewportRect.right());
-                        maxY = std::min(maxY, rigBounds.safeViewportRect.bottom());
-                    }
-                    if (rigBounds.layoutClass == core::ui::LayoutClass::Compact) {
-                        if (!rigBounds.topChromeRect.empty()) {
-                            minY = std::max(minY, rigBounds.topChromeRect.bottom());
-                        }
-                        if (!rigBounds.contextStripRect.empty()) {
-                            maxY = std::min(maxY, rigBounds.contextStripRect.y);
-                        }
-                        if (!rigBounds.timelineRect.empty()) {
-                            maxY = std::min(maxY, rigBounds.timelineRect.y);
-                        }
-                    }
-                    if (!rigBounds.inspectorRect.empty() && rigBounds.inspectorRect.x > rigBounds.safeViewportRect.x) {
-                        maxX = std::min(maxX, rigBounds.inspectorRect.x);
-                    }
-
-                    if (maxX > minX && maxY > minY) {
-                        std::array<core::ui::RectF, 8> excludeRects{};
-                        size_t                         excludeCount = 0;
-                        auto const                     pushRect     = [&](core::ui::RectF const& r) {
-                            if (!r.empty() && excludeCount < excludeRects.size()) {
-                                excludeRects[excludeCount++] = r;
-                            }
-                        };
-                        pushRect(rigBounds.topChromeRect);
-                        pushRect(rigBounds.timelineRect);
-                        pushRect(rigBounds.contextStripRect);
-                        pushRect(rigBounds.inspectorRect);
-                        pushRect(rigBounds.jogWheelRect);
-                        pushRect(rigBounds.stickRect);
-                        pushRect(rigBounds.stackRect);
-                        if (auto const ovRect = editorUi.viewportOverlayRect();
-                            ovRect.GetWidth() > 0.0f && ovRect.GetHeight() > 0.0f) {
-                            pushRect({ovRect.min.x, ovRect.min.y, ovRect.GetWidth(), ovRect.GetHeight()});
-                        }
-                        AndroidInputBridge::instance().setViewportLookRect(minX, minY, maxX, maxY);
-                        AndroidInputBridge::instance().setSecondaryLookExclusionRects(
-                            std::span<core::ui::RectF const>{excludeRects.data(), excludeCount}
-                        );
-                    } else {
-                        clearViewportLook();
-                    }
-                }
-            }
+            editorUi.draw(state, submit);
         } else {
-            clearViewportLook();
             bool const nativeUiActive = mNativeUiPackPresent.load(std::memory_order_acquire)
                                      && AndroidGameRuntime::instance().isNativeUiHooked();
             if (!nativeUiActive && !recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)) {
@@ -1137,15 +1031,52 @@ private:
                     *mReplaySession,
                     *mEditorController
                 );
-            } else {
-                AndroidInputBridge::instance().setHudPillRect(0.0f, 0.0f, 0.0f, 0.0f, false);
             }
         }
 
         screen::drawRecordDialogs();
-        if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || screen::isRecordDialogVisible()) {
-            clearViewportLook();
+
+        std::vector<core::ui::RectF> hitRects;
+        if (ImGuiContext const* g = GImGui) {
+            hitRects.reserve(static_cast<size_t>(g->Windows.Size) + 1u);
+            for (ImGuiWindow const* win : g->Windows) {
+                if (!win || !win->WasActive || win->Hidden || win->SkipItems) {
+                    continue;
+                }
+                if (win->Size.x <= 0.0f || win->Size.y <= 0.0f) {
+                    continue;
+                }
+                if ((win->Flags & (ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_Tooltip)) != 0) {
+                    continue;
+                }
+                std::string_view const name = win->Name ? std::string_view(win->Name) : std::string_view{};
+                if (name == "##CompactViewportPanel" || name == "##ViewportPanel"
+                    || name == "##MaximizedViewport") {
+                    continue;
+                }
+                if ((win->Flags & ImGuiWindowFlags_ChildWindow) != 0
+                    && name.find("##ViewportToolbar") == std::string_view::npos) {
+                    continue;
+                }
+                hitRects.push_back(core::ui::RectF{win->Pos.x, win->Pos.y, win->Size.x, win->Size.y});
+            }
         }
+        if (editorOpen) {
+            if (auto const ovRect = editorUi.viewportOverlayRect();
+                ovRect.GetWidth() > 0.0f && ovRect.GetHeight() > 0.0f) {
+                hitRects.push_back(
+                    core::ui::RectF{ovRect.min.x, ovRect.min.y, ovRect.GetWidth(), ovRect.GetHeight()}
+                );
+            }
+        }
+
+        bool const popupOpen  = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || recordDialog;
+        bool const orbit3p    = editorOpen && !exportingNow && mReplaySession->isActive()
+                             && mReplaySession->isFollowingRecordedPlayer()
+                             && mReplaySession->isFollowThirdPerson();
+        bool const consumeAll = browserOpen || recordDialog || exportingNow || popupOpen || orbit3p;
+        editor::input::setUiVisible(consumeAll);
+        AndroidInputBridge::instance().setOverlayHitRects(hitRects, consumeAll);
     }
 
     std::string                                        mModId;

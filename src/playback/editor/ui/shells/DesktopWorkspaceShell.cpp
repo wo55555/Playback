@@ -4,7 +4,6 @@
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/ReplayEditor.h"
-#include "playback/editor/ui/components/TouchCameraRig.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportTypes.h"
@@ -21,7 +20,7 @@
 namespace playback::editor::ui {
 using namespace playback::i18n::literals;
 
-void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx, TouchCameraRig& touchCameraRig) {
+void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx) {
     float const fontSize = ImGui::GetFontSize();
     auto const& style    = ImGui::GetStyle();
     float const scale    = metrics::scale();
@@ -167,7 +166,6 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx, 
         editor.mViewportPanel.draw(ctx, true);
         ImGui::End();
 
-        touchCameraRig.draw(ctx, solution, solution.viewportRect, exportActive);
         drawStatusBar();
         ImGui::PopStyleVar();
         drawMenuBar();
@@ -425,10 +423,6 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx, 
             mLastMediumPage = editor.mDetailsPanel.activePage();
         }
 
-        core::ui::RectF const actualViewportRect{workspaceX, workTop, workspaceW, viewportHeight};
-        core::ui::RectF const rigViewportRect = intersectRect(solution.viewportRect, actualViewportRect);
-        touchCameraRig.draw(ctx, solution, rigViewportRect, exportActive);
-
         drawStatusBar();
         ImGui::PopStyleVar();
         drawMenuBar();
@@ -546,10 +540,6 @@ void DesktopWorkspaceShell::draw(ReplayEditor& editor, PanelContext const& ctx, 
         ImGui::End();
     }
     ImGui::PopStyleVar(2);
-
-    core::ui::RectF const actualViewportRect{safeRect.x, workTop, workspaceWidth, viewportHeight};
-    core::ui::RectF const rigViewportRect = intersectRect(solution.viewportRect, actualViewportRect);
-    touchCameraRig.draw(ctx, solution, rigViewportRect, exportActive);
 
     drawStatusBar();
     ImGui::PopStyleVar();

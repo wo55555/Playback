@@ -567,6 +567,36 @@ void testReplayClockAndCamera() {
 
     playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
     playback::keyframe::setPreviewCameraApplied(false);
+
+    // Native free control: programmatic camera changes (parkObserver / teleportToAnchor) push a one-shot
+    // override until livePose catches up (or at most 6 frames), then release override so native controls resume.
+    cam.setFullscreenNativeControl(true, true);
+    playback::ports::LivePose const staleLive{10.0f, 70.0f, 10.0f, 0.0f, 0.0f, 70.0f, true};
+    cam.parkObserver({250.0f, 95.0f, -120.0f, -45.0f, 12.0f, 0.0f, 65.0f});
+    auto const syncPush1 = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, staleLive);
+    UNIFIED_CHECK(syncPush1.applyOverride && !syncPush1.clearOverride);
+    UNIFIED_CHECK(std::fabs(syncPush1.x - 250.0f) < 0.01f && std::fabs(syncPush1.y - 95.0f) < 0.01f);
+    UNIFIED_CHECK(std::fabs(syncPush1.yaw - (-45.0f)) < 0.01f);
+
+    // Once livePose reflects the target pose, override clears and subsequent native movement is tracked.
+    playback::ports::LivePose const caughtUpLive{250.01f, 95.0f, -119.99f, -44.8f, 12.1f, 65.0f, true};
+    auto const                      syncClear = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, caughtUpLive);
+    UNIFIED_CHECK(!syncClear.applyOverride && syncClear.clearOverride);
+
+    playback::ports::LivePose const movedNativeLive{255.0f, 96.0f, -115.0f, -30.0f, 8.0f, 65.0f, true};
+    auto const                      nativeTrack = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, movedNativeLive);
+    UNIFIED_CHECK(!nativeTrack.applyOverride && !nativeTrack.clearOverride);
+    UNIFIED_CHECK(std::fabs(cam.freeCamera().x - 255.0f) < 0.01f);
+    UNIFIED_CHECK(std::fabs(cam.freeCamera().yaw - (-30.0f)) < 0.01f);
+
+    // Budget cap: if livePose never catches up, teleportToAnchor stops pushing after 6 frames and clears override.
+    cam.teleportToAnchor({400.0f, 80.0f, 200.0f, 90.0f, 0.0f, 0.0f, 70.0f});
+    for (int i = 0; i < 6; ++i) {
+        auto const pushFrame = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, movedNativeLive);
+        UNIFIED_CHECK(pushFrame.applyOverride && !pushFrame.clearOverride);
+    }
+    auto const capClear = cam.evaluateFrame(true, false, std::nullopt, std::nullopt, {}, movedNativeLive);
+    UNIFIED_CHECK(!capClear.applyOverride && capClear.clearOverride);
 }
 
 void testReplayWorldLifecycleAndPacketSession() {

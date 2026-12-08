@@ -17,7 +17,6 @@
 #include "panels/ViewportPanel.h"
 #include "playback/editor/ui/components/EditorToast.h"
 #include "playback/editor/ui/components/Splitter.h"
-#include "playback/editor/ui/components/TouchCameraRig.h"
 #include "playback/editor/ui/menus/EditorMenuBar.h"
 #include "playback/editor/ui/modes/ModeManager.h"
 
@@ -108,8 +107,6 @@ public:
     void               setInspectorDrawerOpen(bool open) override { mInspectorDrawerOpen = open; }
     [[nodiscard]] bool isCompactTimelineExpanded() const override { return mCompactTimelineExpanded; }
     void               setCompactTimelineExpanded(bool expanded) override;
-    [[nodiscard]] bool isTouchVirtualJoystickEnabled() const override { return mShowTouchVirtualJoystick; }
-    void               setTouchVirtualJoystickEnabled(bool enabled) override;
 
     [[nodiscard]] bool  isHudElementShown(visuals::HudElement element) const override;
     void                setHudElementShown(visuals::HudElement element, bool shown) override;
@@ -167,10 +164,6 @@ public:
         return mViewportPanel.overlayRect();
     }
     [[nodiscard]] bool                 thirdPersonOrbitModeActive() const { return mThirdPersonOrbitModeActive; }
-    [[nodiscard]] TouchCameraRigBounds lastTouchCameraRigBounds() const noexcept {
-        return mTouchCameraRig.lastDrawnBounds();
-    }
-    void clearTouchCameraRigBounds() noexcept { mTouchCameraRig.clearLastDrawnBounds(); }
 
 private:
     // Presets the inspector export page and shows it; false when an export cannot start now.
@@ -182,10 +175,9 @@ private:
     bool mViewportMaximized{false};
     bool mCameraPathVisible{true};
 
-    ModeManager&   mModeManager{ModeManager::getInstance()};
-    EditorMenuBar  mMenuBar;
-    Splitter       mSplitter;
-    TouchCameraRig mTouchCameraRig;
+    ModeManager&  mModeManager{ModeManager::getInstance()};
+    EditorMenuBar mMenuBar;
+    Splitter      mSplitter;
 
     ViewportPanel mViewportPanel;
     DetailsPanel  mDetailsPanel;
@@ -221,7 +213,6 @@ private:
     std::optional<ports::InputMode>      mSimulatedInputMode{};
     bool                                 mInspectorDrawerOpen{false};
     bool                                 mCompactTimelineExpanded{false};
-    bool                                 mShowTouchVirtualJoystick{true};
     BlockPickerFn                        mBlockPicker;
     BlockPickRequesterFn                 mBlockPickRequester;
     BlockPickPollerFn                    mBlockPickPoller;

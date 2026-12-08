@@ -1,6 +1,5 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
-#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -962,9 +961,9 @@ bool AndroidGameRuntime::initialize() {
             "LevelRendererCamera pos updater"
         )) {
         ports::logInfo(
-            "AndroidGameRuntime: hooked LevelRendererCamera pos updater (posOff={} fwdOff={})",
+            "AndroidGameRuntime: hooked LevelRendererCamera pos updater (posOff={} targetPosOff={})",
             mDetourAnchors.lrcCameraPosOff,
-            mDetourAnchors.lrcCameraForwardOff
+            mDetourAnchors.lrcCameraTargetPosOff
         );
     }
 
@@ -2786,18 +2785,14 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
             std::lock_guard lock(mOverrideMutex);
             ov = mCameraOverride;
         }
-        bool const poseFinite = std::isfinite(ov.x) && std::isfinite(ov.y) && std::isfinite(ov.z)
-                             && std::isfinite(ov.yaw) && std::isfinite(ov.pitch);
+        bool const poseFinite = std::isfinite(ov.x) && std::isfinite(ov.y) && std::isfinite(ov.z);
         if (ov.active && poseFinite) {
-            keyframe::CameraRenderState const renderState{ov.x, ov.y, ov.z, ov.yaw, ov.pitch, 0.0f, 70.0f};
-            auto const                        basis = core::camera::basisFromState(renderState);
-            Vec3Data const                    pos{ov.x, ov.y, ov.z};
-            Vec3Data const                    fwd{basis.forward.x, basis.forward.y, basis.forward.z};
+            Vec3Data const pos{ov.x, ov.y, ov.z};
             if (anchors.lrcCameraPosOff >= 0) {
                 writeField<Vec3Data>(lrc, anchors.lrcCameraPosOff, pos);
             }
-            if (anchors.lrcCameraForwardOff >= 0) {
-                writeField<Vec3Data>(lrc, anchors.lrcCameraForwardOff, fwd);
+            if (anchors.lrcCameraTargetPosOff >= 0) {
+                writeField<Vec3Data>(lrc, anchors.lrcCameraTargetPosOff, pos);
             }
         }
     }

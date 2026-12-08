@@ -603,7 +603,7 @@ void ViewportPanel::draw(PanelContext const& ctx, bool maximized) {
             ctx.commands.adjustThirdPersonOrbit(0.0f, 0.0f, (1.0f - ctx.gesture.pinchScaleDelta) * 5.0f);
         }
     }
-    bool const dragFreeCamLookActive = (ctx.uiMetrics.isTouch() || (overlayPassthrough && !maximized))
+    bool const dragFreeCamLookActive = ctx.uiMetrics.isTouch() && !overlayPassthrough
                                     && ctx.state.editorVisible && !ctx.state.followingRecordedPlayer && !exportActive;
     if (dragFreeCamLookActive && ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)
         && !ctx.gesture.pinchActive && !ctx.gesture.twoFingerPanActive) {
