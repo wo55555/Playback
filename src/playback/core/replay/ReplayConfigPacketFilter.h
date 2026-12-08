@@ -21,6 +21,9 @@ public:
     [[nodiscard]] bool skipCurrentSnapshotConfig() const noexcept;
 
     [[nodiscard]] ConfigPacketDecision evaluate(uint16_t packetId, std::string_view payload);
+    void                               recordApplied(uint16_t packetId, std::string_view payload);
+    void                               eraseApplied(uint16_t packetId) noexcept;
+    [[nodiscard]] bool                 markUnknownSeen(uint16_t packetId);
 
     [[nodiscard]] std::size_t           appliedCount() const noexcept;
     [[nodiscard]] std::vector<uint16_t> unknownPacketIds() const;

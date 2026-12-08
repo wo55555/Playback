@@ -375,7 +375,7 @@ bool ReplaySession::start(std::filesystem::path filePath) {
 
         mCleanupState = CleanupState::None;
         mActive       = true;
-        mChunkModChannels.clear();
+        mModDataRouter.resetChunkDictionary();
         integration::ModDataRegistry::instance().beginReplaySession();
         integration::setCompatReplayClock(mCurrentTick, true);
         publishCompatSnapshot();
@@ -405,7 +405,7 @@ void ReplaySession::clearReplayData() {
     integration::clearCompatReplayClock();
     mActive.store(false, std::memory_order_release);
     integration::clearCompatSessionSnapshot();
-    mChunkModChannels.clear();
+    mModDataRouter.resetChunkDictionary();
     integration::ModDataRegistry::instance().endReplaySession();
     mAllowedServerSubTicks.store(0, std::memory_order_release);
     mIsPaused                    = false;
@@ -432,7 +432,7 @@ void ReplaySession::clearReplayData() {
     mChunkInjectionPending  = false;
     mDimensionEntryChunks   = false;
     clearSeekChunkDeferral();
-    mDeferredSeekEntityMoves.clear();
+    mDeferredSeekMoves.clear();
     mSeekBulkCatchUpDirty = false;
     mChunkCenterLogKey.clear();
     mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
@@ -559,10 +559,10 @@ void ReplaySession::clearReplayData() {
     clearSubChunkReadiness();
     mPendingSnapshotLocalPlayer.reset();
     mPendingSnapshotGamePackets.clear();
-    mAppliedConfigurationPackets.clear();
+    mConfigPacketFilter.reset();
     mAppliedSnapshotConfigReaderIndex.reset();
-    mSnapshotConfigDirty              = true;
-    mSkipCurrentSnapshotConfigPackets = false;
+    mSnapshotConfigDirty = true;
+    mConfigPacketFilter.setSkipCurrentSnapshotConfig(false);
     mFlushingSnapshotGamePackets      = false;
     mRecordedEntityIds.clear();
     mRecordedPlayerIds.clear();
@@ -1019,7 +1019,7 @@ bool ReplaySession::beginExportTimeline(int startTick) {
     mResumeAfterFreezeSeek    = false;
     mPreviewPlayheadTick      = startTick;
 
-    if (!mDeferredSeekEntityMoves.empty()) (void)flushDeferredSeekEntityMoves();
+    if (!mDeferredSeekMoves.empty()) (void)flushDeferredSeekEntityMoves();
     restoreAfterSeekBulkCatchUp(false);
     mRequestedSeekTick.store(startTick, std::memory_order_release);
     mSeekTargetTick            = -1;
@@ -1042,7 +1042,7 @@ bool ReplaySession::beginExportCutSeek(int targetTick, bool forceSnapshot) {
     targetTick               = std::clamp(targetTick, 0, getTotalTicks());
     mIsPaused                = true;
     mPlaybackTickAccumulator = 0.0f;
-    if (!mDeferredSeekEntityMoves.empty()) (void)flushDeferredSeekEntityMoves();
+    if (!mDeferredSeekMoves.empty()) (void)flushDeferredSeekEntityMoves();
     restoreAfterSeekBulkCatchUp(false);
     mRequestedSeekTick.store(targetTick, std::memory_order_release);
     mSeekTargetTick            = -1;
@@ -1181,7 +1181,7 @@ bool ReplaySession::finishExportTimelineInitialization() {
 
 void ReplaySession::endExportTimeline() {
     bool const wasActive = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive;
-    if (!mDeferredSeekEntityMoves.empty()) (void)flushDeferredSeekEntityMoves();
+    if (!mDeferredSeekMoves.empty()) (void)flushDeferredSeekEntityMoves();
     restoreAfterSeekBulkCatchUp(false);
     mRequestedSeekTick.store(-1, std::memory_order_release);
     mSeekTargetTick            = -1;
@@ -1212,7 +1212,7 @@ void ReplaySession::endExportTimeline() {
 }
 
 void ReplaySession::finishSeek() {
-    if (!mDeferredSeekEntityMoves.empty() && !flushDeferredSeekEntityMoves()) {
+    if (!mDeferredSeekMoves.empty() && !flushDeferredSeekEntityMoves()) {
         mReplayFailed = true;
     }
     restoreAfterSeekBulkCatchUp(true);
@@ -1250,22 +1250,23 @@ bool ReplaySession::isInSeekBulkCatchUp() const noexcept {
         && !mChunkInjectionPending && mCurrentTick < mSeekTargetTick - SeekParticleWindowTicks;
 }
 
-bool ReplaySession::applyDeferredSeekEntityMove(ActorUniqueID id, DeferredSeekEntityMove const& move) {
+bool ReplaySession::applyDeferredSeekEntityMove(core::format::EntityMoveSample const& move) {
+    ActorUniqueID const id{move.actorUniqueId};
     if (!mRecordedEntityIds.contains(id) || !mReplayPlayer) return true;
     auto* actor = mReplayPlayer->getLevel().fetchEntity(id, false);
     if (!actor) return true;
-    if (move.requirePlayer && !actor->isPlayer()) return true;
-    if (move.requireNonPlayer && actor->isPlayer()) return true;
     bool const observerIsFree = !mIsPaused;
     if (observerIsFree && actor == mReplayPlayer) return true;
 
+    Vec3 const position{move.x, move.y, move.z};
+    Vec2 const rotation{move.pitch, move.yaw};
     bool const snapMovement = mSeekTargetTick >= 0 && mSnapMovementDuringSeek;
     auto const previousPose = replayRenderPose(*actor);
     auto const renderKey    = replayEntityRenderKey(actor->getLevel(), id);
     auto const currentPose  = visuals::EntityRenderPose{
-        replayRenderPosition(move.position),
-        move.rotation.x,
-        move.rotation.y,
+        replayRenderPosition(position),
+        rotation.x,
+        rotation.y,
         move.headYaw,
         move.bodyYaw,
     };
@@ -1277,8 +1278,8 @@ bool ReplaySession::applyDeferredSeekEntityMove(ActorUniqueID id, DeferredSeekEn
         }
         applyReplayRidingMovement(
             *actor,
-            move.position,
-            move.rotation,
+            position,
+            rotation,
             move.headYaw,
             move.bodyYaw,
             move.onGround,
@@ -1295,8 +1296,8 @@ bool ReplaySession::applyDeferredSeekEntityMove(ActorUniqueID id, DeferredSeekEn
         if (packet) {
             auto& movePacket          = static_cast<MovePlayerPacket&>(*packet);
             movePacket.mPlayerID      = actor->getRuntimeID();
-            movePacket.mPos           = move.position;
-            movePacket.mRot           = move.rotation;
+            movePacket.mPos           = position;
+            movePacket.mRot           = rotation;
             movePacket.mYHeadRot      = move.headYaw;
             movePacket.mResetPosition = PlayerPositionModeComponent::PositionMode::Teleport;
             detail::setMovePlayerTeleportData(movePacket);
@@ -1305,25 +1306,17 @@ bool ReplaySession::applyDeferredSeekEntityMove(ActorUniqueID id, DeferredSeekEn
     } else {
         packet = MinecraftPackets::createPacket(MinecraftPacketIds::MoveAbsoluteActor);
         if (packet) {
-            auto& moveData      = *static_cast<MoveActorAbsolutePacket&>(*packet).mMoveData;
-            moveData.mRuntimeId = actor->getRuntimeID();
-            moveData.mPos       = move.position;
-            if (move.hasRawBytes) {
-                moveData.mHeader->mRaw = static_cast<uchar>(move.rawHeader | 2);
-                moveData.mRotX         = static_cast<schar>(move.rawRotX);
-                moveData.mRotY         = static_cast<schar>(move.rawRotY);
-                moveData.mRotYHead     = static_cast<schar>(move.rawHeadRotY);
-                moveData.mRotYBody     = static_cast<schar>(move.rawBodyRotY);
-            } else {
-                auto quantizeRotation = [](float degrees) {
-                    return static_cast<schar>(std::floor(degrees * 256.0f / 360.0f));
-                };
-                moveData.mHeader->mRaw = static_cast<uchar>((move.onGround ? 1 : 0) | 2);
-                moveData.mRotX         = quantizeRotation(move.rotation.x);
-                moveData.mRotY         = quantizeRotation(move.rotation.y);
-                moveData.mRotYHead     = quantizeRotation(move.headYaw);
-                moveData.mRotYBody     = quantizeRotation(move.bodyYaw);
-            }
+            auto& moveData        = *static_cast<MoveActorAbsolutePacket&>(*packet).mMoveData;
+            moveData.mRuntimeId   = actor->getRuntimeID();
+            moveData.mPos         = position;
+            auto quantizeRotation = [](float degrees) {
+                return static_cast<schar>(std::floor(degrees * 256.0f / 360.0f));
+            };
+            moveData.mHeader->mRaw = static_cast<uchar>((move.onGround ? 1 : 0) | 2);
+            moveData.mRotX         = quantizeRotation(rotation.x);
+            moveData.mRotY         = quantizeRotation(rotation.y);
+            moveData.mRotYHead     = quantizeRotation(move.headYaw);
+            moveData.mRotYBody     = quantizeRotation(move.bodyYaw);
         }
     }
 
@@ -1343,14 +1336,14 @@ bool ReplaySession::applyDeferredSeekEntityMove(ActorUniqueID id, DeferredSeekEn
     }
     pinReplayEntityHeadRotation(*actor, move.headYaw, move.bodyYaw);
     if (snapMovement) {
-        cancelNativeMovementInterpolation(*actor, move.position, move.rotation, move.headYaw);
+        cancelNativeMovementInterpolation(*actor, position, rotation, move.headYaw);
         if (renderKey) visuals::removeReplayEntityWalkAnimation(*renderKey);
     } else {
         applyReplayEntityMovement(
             *actor,
-            move.position,
+            position,
             previousPose,
-            move.rotation,
+            rotation,
             move.headYaw,
             move.onGround,
             mCurrentTick,
@@ -1361,32 +1354,29 @@ bool ReplaySession::applyDeferredSeekEntityMove(ActorUniqueID id, DeferredSeekEn
 }
 
 bool ReplaySession::flushDeferredSeekEntityMove(ActorUniqueID id) {
-    auto const it = mDeferredSeekEntityMoves.find(id);
-    if (it == mDeferredSeekEntityMoves.end()) return true;
-    DeferredSeekEntityMove const move = it->second;
-    mDeferredSeekEntityMoves.erase(it);
-    return applyDeferredSeekEntityMove(id, move);
+    auto const move = mDeferredSeekMoves.takeEntityMove(id.rawID);
+    if (!move) return true;
+    return applyDeferredSeekEntityMove(*move);
 }
 
 bool ReplaySession::flushDeferredSeekEntityMoves() {
-    if (mDeferredSeekEntityMoves.empty()) return true;
-    auto pending = std::move(mDeferredSeekEntityMoves);
-    mDeferredSeekEntityMoves.clear();
+    if (mDeferredSeekMoves.empty()) return true;
+    auto const pending = mDeferredSeekMoves.takeLatestMoves();
     if (!mReplayPlayer) return true;
 
-    auto&                                                         level = mReplayPlayer->getLevel();
-    std::vector<std::pair<ActorUniqueID, DeferredSeekEntityMove>> ridingMoves;
-    for (auto const& [id, move] : pending) {
-        auto* actor = level.fetchEntity(id, false);
+    auto&                                       level = mReplayPlayer->getLevel();
+    std::vector<core::format::EntityMoveSample> ridingMoves;
+    for (auto const& move : pending) {
+        auto* actor = level.fetchEntity(ActorUniqueID{move.actorUniqueId}, false);
         if (!actor) continue;
         if (detail::isActorRiding(*actor)) {
-            ridingMoves.emplace_back(id, move);
+            ridingMoves.push_back(move);
             continue;
         }
-        if (!applyDeferredSeekEntityMove(id, move)) return false;
+        if (!applyDeferredSeekEntityMove(move)) return false;
     }
-    for (auto const& [id, move] : ridingMoves) {
-        if (!applyDeferredSeekEntityMove(id, move)) return false;
+    for (auto const& move : ridingMoves) {
+        if (!applyDeferredSeekEntityMove(move)) return false;
     }
     return true;
 }
@@ -1847,7 +1837,7 @@ void ReplaySession::tick() {
                 }
                 bool const bulkCatchUp = isInSeekBulkCatchUp();
                 if (!bulkCatchUp) {
-                    if (!mDeferredSeekEntityMoves.empty() && !flushDeferredSeekEntityMoves()) {
+                    if (!mDeferredSeekMoves.empty() && !flushDeferredSeekEntityMoves()) {
                         throw std::runtime_error("Unable to apply deferred replay entity movements");
                     }
                     restoreAfterSeekBulkCatchUp(false);
@@ -2043,7 +2033,7 @@ void ReplaySession::updateControlPlane() {
                 mSeekTargetTick                    = -1;
                 mExportSeekRequested               = false;
                 mSnapMovementDuringSeek            = false;
-                mDeferredSeekEntityMoves.clear();
+                mDeferredSeekMoves.clear();
                 mSeekBulkCatchUpDirty = false;
                 if (!mChunkInjectionPending) resetDimensionScopedReplayState();
                 (void)refreshReplayPlayer();
@@ -2227,7 +2217,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mChunkInjectionPending  = false;
     mDimensionEntryChunks   = false;
     clearSeekChunkDeferral();
-    mDeferredSeekEntityMoves.clear();
+    mDeferredSeekMoves.clear();
     mSeekBulkCatchUpDirty    = false;
     mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
     mChunkInjectionTicks     = 0;
@@ -2259,10 +2249,10 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     clearSubChunkReadiness();
     mPendingSnapshotLocalPlayer.reset();
     mPendingSnapshotGamePackets.clear();
-    mAppliedConfigurationPackets.clear();
+    mConfigPacketFilter.reset();
     mAppliedSnapshotConfigReaderIndex.reset();
-    mSnapshotConfigDirty              = true;
-    mSkipCurrentSnapshotConfigPackets = false;
+    mSnapshotConfigDirty = true;
+    mConfigPacketFilter.setSkipCurrentSnapshotConfig(false);
     mFlushingSnapshotGamePackets      = false;
     mRecordedEntityIds.clear();
     mRecordedPlayerIds.clear();
@@ -2322,10 +2312,9 @@ bool ReplaySession::advanceReplayReader(bool stopAtEnd) {
     if (chunkMeta->second.forcePlaySnapshot) {
         applySnapshot(*mReaders[mReaderIndex], false);
     } else {
-        mChunkModChannels.clear();
-        for (auto& entry : mReaders[mReaderIndex]->readSnapshotModChannelDict()) {
-            uint16_t const id = entry.channelId;
-            mChunkModChannels.insert_or_assign(id, std::move(entry));
+        mModDataRouter.resetChunkDictionary();
+        for (auto const& entry : mReaders[mReaderIndex]->readSnapshotModChannelDict()) {
+            mModDataRouter.registerChannel(entry);
         }
         mReaders[mReaderIndex]->resetToStart();
     }

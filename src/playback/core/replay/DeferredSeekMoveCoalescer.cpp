@@ -32,6 +32,27 @@ std::vector<core::format::EntityMoveSample> DeferredSeekMoveCoalescer::takeLates
     return result;
 }
 
+std::optional<core::format::EntityMoveSample> DeferredSeekMoveCoalescer::takeEntityMove(int64_t actorUniqueId) {
+    auto const it = mLatestByActor.find(actorUniqueId);
+    if (it == mLatestByActor.end()) {
+        return std::nullopt;
+    }
+    core::format::EntityMoveSample sample = std::move(it->second);
+    mLatestByActor.erase(it);
+    std::erase(mOrder, actorUniqueId);
+    return sample;
+}
+
+bool DeferredSeekMoveCoalescer::erase(int64_t actorUniqueId) noexcept {
+    auto const it = mLatestByActor.find(actorUniqueId);
+    if (it == mLatestByActor.end()) {
+        return false;
+    }
+    mLatestByActor.erase(it);
+    std::erase(mOrder, actorUniqueId);
+    return true;
+}
+
 bool DeferredSeekMoveCoalescer::empty() const noexcept { return mLatestByActor.empty(); }
 
 std::size_t DeferredSeekMoveCoalescer::size() const noexcept { return mLatestByActor.size(); }

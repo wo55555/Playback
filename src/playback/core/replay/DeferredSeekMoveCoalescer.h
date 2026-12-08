@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -17,8 +18,10 @@ public:
     void recordMove(core::format::EntityMoveSample const& sample);
     void recordMoves(std::span<core::format::EntityMoveSample const> samples);
 
-    [[nodiscard]] std::vector<core::format::EntityMoveSample> takeLatestMoves();
-    [[nodiscard]] bool                                        empty() const noexcept;
+    [[nodiscard]] std::vector<core::format::EntityMoveSample>   takeLatestMoves();
+    [[nodiscard]] std::optional<core::format::EntityMoveSample> takeEntityMove(int64_t actorUniqueId);
+    bool                                                        erase(int64_t actorUniqueId) noexcept;
+    [[nodiscard]] bool                                          empty() const noexcept;
     [[nodiscard]] std::size_t                                 size() const noexcept;
     void                                                      clear() noexcept;
 

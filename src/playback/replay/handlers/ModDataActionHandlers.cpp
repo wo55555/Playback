@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <memory>
 #include <string_view>
-#include <utility>
 
 namespace playback::replay {
 
@@ -24,9 +23,8 @@ public:
             session.recordDroppedFrames();
             return;
         }
-        for (auto& entry : *entries) {
-            uint16_t const id = entry.channelId;
-            session.mChunkModChannels.insert_or_assign(id, std::move(entry));
+        for (auto const& entry : *entries) {
+            session.mModDataRouter.registerChannel(entry);
         }
     }
 };
@@ -52,18 +50,16 @@ public:
                                                : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
         auto&         registry             = integration::ModDataRegistry::instance();
         for (auto const& entry : *entries) {
-            auto const it = session.mChunkModChannels.find(entry.channelId);
-            if (it == session.mChunkModChannels.end()) continue;
-            auto const&   channel = it->second;
-            int64_t const actorId = entry.isLocalPlayer ? localActorId : entry.actorRuntimeId;
+            auto const routed = session.mModDataRouter.resolveBaseline(entry, localActorId);
+            if (!routed) continue;
             registry.deliverModRecord(
-                channel.name,
-                channel.kind,
-                channel.version,
+                routed->channelName,
+                routed->kind,
+                routed->version,
                 static_cast<int64_t>(session.mCurrentTick),
-                actorId,
+                routed->actorRuntimeId,
                 flags,
-                entry.payload
+                routed->payload
             );
         }
     }
@@ -82,24 +78,21 @@ public:
             return;
         }
 
-        auto const it = session.mChunkModChannels.find(entry->channelId);
-        if (it == session.mChunkModChannels.end()) return;
-        auto const& channel = it->second;
-        int64_t     actorId = entry->actorRuntimeId;
-        if (entry->isLocalPlayer) {
-            int64_t const liveRecordedPlayerId = session.getRecordedPlayerRuntimeId();
-            actorId                            = liveRecordedPlayerId != 0 ? liveRecordedPlayerId
-                                                                           : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
-        }
+        int64_t const liveRecordedPlayerId = session.getRecordedPlayerRuntimeId();
+        int64_t const localActorId         = liveRecordedPlayerId != 0
+                                               ? liveRecordedPlayerId
+                                               : static_cast<int64_t>(record::RecordedPlayerRuntimeIdValue);
+        auto const    routed               = session.mModDataRouter.resolveRecord(*entry, localActorId);
+        if (!routed) return;
         uint32_t const flags = session.isInSeekBulkCatchUp() ? PLAYBACK_RECORD_CATCH_UP : PLAYBACK_RECORD_NONE;
         integration::ModDataRegistry::instance().deliverModRecord(
-            channel.name,
-            channel.kind,
-            channel.version,
+            routed->channelName,
+            routed->kind,
+            routed->version,
             static_cast<int64_t>(session.mCurrentTick),
-            actorId,
+            routed->actorRuntimeId,
             flags,
-            entry->payload
+            routed->payload
         );
     }
 };

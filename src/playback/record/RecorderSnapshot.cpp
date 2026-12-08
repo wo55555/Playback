@@ -1282,12 +1282,7 @@ bool Recorder::commitChunkSnapshot(
 void Recorder::onSnapshotConfigurationPackets(std::vector<core::format::SerializedPacket> const& packets) {
     // Packs are zipped on their own thread so the replay writer is not stalled by thousands of small files.
     if (!mPackWorker || packets.empty()) return;
-    std::vector<PlaybackSerializedGamePacket> converted;
-    converted.reserve(packets.size());
-    for (auto const& packet : packets) {
-        converted.push_back({static_cast<int32_t>(packet.packetId), packet.payload});
-    }
-    auto packs = packs::collectServerPacks(converted);
+    auto packs = packs::collectServerPacks(packets);
     if (!packs.announced.empty()) mPackWorker->submit(std::move(packs));
 }
 

@@ -458,13 +458,14 @@ void ReplaySession::applySnapshot(ReplayReader& reader, bool followRecordedPlaye
     mDirectSubChunkPackets   = 0;
     mDirectSubChunkEntries   = 0;
 
-    mSkipCurrentSnapshotConfigPackets = !mSnapshotConfigDirty && !mExportForceSnapshotOnSeek
-                                     && mAppliedSnapshotConfigReaderIndex
-                                     && *mAppliedSnapshotConfigReaderIndex == mReaderIndex;
-    mChunkModChannels.clear();
+    mConfigPacketFilter.setSkipCurrentSnapshotConfig(
+        !mSnapshotConfigDirty && !mExportForceSnapshotOnSeek && mAppliedSnapshotConfigReaderIndex
+        && *mAppliedSnapshotConfigReaderIndex == mReaderIndex
+    );
+    mModDataRouter.resetChunkDictionary();
     integration::ModDataRegistry::instance().resetReplayChannels();
     reader.handleSnapshot(*this);
-    mSkipCurrentSnapshotConfigPackets = false;
+    mConfigPacketFilter.setSkipCurrentSnapshotConfig(false);
     reader.resetToStart();
     if (mReplayFailed) {
         mAppliedSnapshotConfigReaderIndex.reset();
@@ -862,11 +863,11 @@ void ReplaySession::completeReplayDimensionTransition() {
 
 void ReplaySession::resetDimensionScopedReplayState() {
     clearSeekChunkDeferral();
-    mDeferredSeekEntityMoves.clear();
+    mDeferredSeekMoves.clear();
     mSeekBulkCatchUpDirty = false;
     mAppliedSnapshotConfigReaderIndex.reset();
-    mSnapshotConfigDirty              = true;
-    mSkipCurrentSnapshotConfigPackets = false;
+    mSnapshotConfigDirty = true;
+    mConfigPacketFilter.setSkipCurrentSnapshotConfig(false);
     mFlushingSnapshotGamePackets      = false;
     mChunkInjectionPending            = false;
     mChunkInjectionPlanPrepared       = false;
@@ -937,7 +938,7 @@ bool ReplaySession::clearRecordedEntities() {
     mEntityRenderKeys.clear();
     visuals::clearReplayEntityPoses();
     mRecordedPlayerIds.clear();
-    mDeferredSeekEntityMoves.clear();
+    mDeferredSeekMoves.clear();
     mSeekBulkCatchUpDirty = false;
     if (mRecordedEntityIds.empty()) return true;
     if (!mNetworkHandler) return false;
@@ -1112,7 +1113,7 @@ void ReplaySession::applyRecordedDimensionDataToClient() {
         if (entry.applied) continue;
         if (applyGamePacket(packetId, entry.payload)) {
             entry.applied = true;
-            mAppliedConfigurationPackets.insert_or_assign(packetIdValue, entry.payload);
+            mConfigPacketFilter.recordApplied(static_cast<uint16_t>(packetIdValue), entry.payload);
         } else {
             getLogger().warn("Unable to pre-apply recorded DimensionDataPacket to replay client");
         }

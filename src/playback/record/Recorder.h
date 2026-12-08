@@ -2,11 +2,11 @@
 
 #include "playback/core/format/AsyncArchiveWriter.h"
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/RecordingEngine.h"
-#include "playback/io/ReplayReader.h"
 #include "playback/io/ReplayResourcePacks.h"
 #include "playback/packet/PlaybackSetEquipmentPacket.h"
 #include "playback/ports/IRecordingBackend.h"
@@ -63,8 +63,11 @@ inline constexpr int64_t  RecordedPlayerUniqueIdValue  = core::protocol::kRecord
 
 using playback::core::format::AsyncArchiveWriter;
 using playback::core::format::PlaybackChunkWriter;
-using playback::io::PlaybackSerializedGamePacket;
-using playback::io::PlaybackSnapshotContext;
+struct PlaybackSerializedGamePacket {
+    int32_t     mPacketId;
+    std::string mPayload;
+};
+using playback::core::format::PlaybackSnapshotContext;
 using playback::packet::PacketLifecycleSemantics;
 using playback::packet::PlaybackSetEquipmentPacket;
 

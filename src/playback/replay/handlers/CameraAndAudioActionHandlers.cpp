@@ -1,19 +1,17 @@
 #include "ReplayActionHandlers.h"
 
-#include "playback/audio/MemorySoundAttenuation.h"
 #include "playback/audio/MemorySoundHooks.h"
 #include "playback/audio/PreviewAudio.h"
-#include "playback/core/util/PathUtf8.h"
+#include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/game/Services.h"
+#include "playback/ports/ZipArchive.h"
 #include "playback/replay/ReplaySessionInternal.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/sound/SoundEngine.h"
 #include "mc/deps/core/file/Path.h"
 #include "mc/world/level/Level.h"
-
-#include "zip.h"
 
 #include <cmath>
 #include <cstddef>
@@ -152,7 +150,7 @@ public:
                 float const dz     = cameraPos->z - recorderPos->z;
                 distanceToRecorder = std::sqrt(dx * dx + dy * dy + dz * dz);
             }
-            effectiveVolume = audio::computeMemorySoundVolume(
+            effectiveVolume = core::replay::computeMemorySoundVolume(
                 volume,
                 isFirstPersonRecorderFollow,
                 is3D,
@@ -163,43 +161,9 @@ public:
             if (effectiveVolume < 0.005f) return;
         }
 
-        constexpr size_t MaxMemorySoundCacheBytes  = 64u * 1024u * 1024u;
-        constexpr size_t MaxSingleMemorySoundBytes = 16u * 1024u * 1024u;
-
-        auto it = session.mMemorySoundCache.find(contentHash);
-        if (it == session.mMemorySoundCache.end()) {
-            std::shared_ptr<std::string> loaded;
-            if (!session.mReplayFilePath.empty()) {
-                auto const archivePath = core::util::pathToUtf8(session.mReplayFilePath);
-                int        errorCode   = 0;
-                if (auto* rawArchive = zip_open(archivePath.c_str(), ZIP_RDONLY, &errorCode)) {
-                    std::unique_ptr<zip_t, decltype(&zip_close)> archive(rawArchive, &zip_close);
-                    auto const entryName = std::format("sounds/{:016x}.bin", contentHash);
-                    if (auto dataBytes = detail::readArchiveEntry(archive.get(), entryName, MaxSingleMemorySoundBytes);
-                        dataBytes && !dataBytes->empty()) {
-                        loaded = std::make_shared<std::string>(std::move(*dataBytes));
-                    }
-                }
-            }
-            if (loaded) {
-                if (loaded->size() > MaxMemorySoundCacheBytes) {
-                    loaded.reset();
-                } else {
-                    size_t totalCachedBytes = 0;
-                    for (auto const& [cachedHash, cachedClip] : session.mMemorySoundCache) {
-                        (void)cachedHash;
-                        if (cachedClip) totalCachedBytes += cachedClip->size();
-                    }
-                    if (totalCachedBytes > MaxMemorySoundCacheBytes - loaded->size()) {
-                        session.mMemorySoundCache.clear();
-                    }
-                }
-            }
-            it = session.mMemorySoundCache.emplace(contentHash, std::move(loaded)).first;
-        }
-
-        auto const& clip = it->second;
-        if (!clip || clip->empty()) return;
+        auto const* blob =
+            session.mMemorySoundCache.getOrLoadFromArchive(ports::zipArchive(), session.mReplayFilePath, contentHash);
+        if (!blob || blob->empty()) return;
 
         auto client = playback::game::clientInstance();
         if (!client) return;
@@ -214,8 +178,8 @@ public:
         (void)audio::playMemorySound(
             *soundEngine,
             Core::Path(alias),
-            clip->data(),
-            static_cast<uint64_t>(clip->size()),
+            reinterpret_cast<char const*>(blob->data()),
+            static_cast<uint64_t>(blob->size()),
             is3D,
             minDistance,
             maxDistance,

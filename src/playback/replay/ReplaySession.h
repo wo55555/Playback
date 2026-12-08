@@ -4,6 +4,10 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/replay/DeferredSeekMoveCoalescer.h"
+#include "playback/core/replay/ReplayConfigPacketFilter.h"
+#include "playback/core/replay/ReplayMemorySoundCache.h"
+#include "playback/core/replay/ReplayModDataRouter.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/io/ReplayReader.h"
@@ -269,22 +273,7 @@ private:
     // The first batch after a recorded dimension change still holds playback until it lands.
     bool mDimensionEntryChunks{};
 
-    struct DeferredSeekEntityMove {
-        ::Vec3  position{};
-        ::Vec2  rotation{};
-        float   headYaw{};
-        float   bodyYaw{};
-        bool    onGround{};
-        bool    hasRawBytes{};
-        bool    requirePlayer{};
-        bool    requireNonPlayer{};
-        uint8_t rawHeader{};
-        uint8_t rawRotX{};
-        uint8_t rawRotY{};
-        uint8_t rawHeadRotY{};
-        uint8_t rawBodyRotY{};
-    };
-    std::unordered_map<ActorUniqueID, DeferredSeekEntityMove> mDeferredSeekEntityMoves;
+    core::replay::DeferredSeekMoveCoalescer                   mDeferredSeekMoves;
     bool                                                      mSeekBulkCatchUpDirty{};
 
     std::atomic<bool>                    mStopRequested{false};
@@ -437,13 +426,11 @@ private:
     std::vector<size_t>                                              mUnmetSubChunkDependencies;
     std::optional<std::string>                                       mPendingSnapshotLocalPlayer;
     std::vector<std::pair<MinecraftPacketIds, std::string>>          mPendingSnapshotGamePackets;
-    std::unordered_map<int32_t, std::string>                         mAppliedConfigurationPackets;
-    std::unordered_set<int32_t>                                      mUnknownConfigurationPackets;
+    core::replay::ReplayConfigPacketFilter                           mConfigPacketFilter;
     std::optional<size_t>                                            mAppliedSnapshotConfigReaderIndex;
     bool                                                             mSnapshotConfigDirty{true};
-    bool                                                             mSkipCurrentSnapshotConfigPackets{};
     bool                                                             mFlushingSnapshotGamePackets{};
-    std::unordered_map<uint64_t, std::shared_ptr<std::string>>       mMemorySoundCache;
+    core::replay::ReplayMemorySoundCache                             mMemorySoundCache;
     uint8_t                                                          mMemorySoundSlot{0};
     std::unordered_set<ActorUniqueID>                                mRecordedEntityIds;
     std::unordered_set<ActorUniqueID>                                mRecordedPlayerIds;
@@ -544,7 +531,7 @@ private:
     // Observer hotbar saved while another player's HUD is shown, so the recorder's slots can be put back.
     std::unique_ptr<FollowedHudMirror> mFollowedHudMirror;
 
-    std::unordered_map<uint16_t, core::format::ModChannelDictEntry> mChunkModChannels;
+    core::replay::ReplayModDataRouter                               mModDataRouter;
     action::ActionHandlerRegistry                                   mActionRegistry;
 
     // Client main thread owning the live Level, Player, and BlockSource for raycasts.
@@ -762,7 +749,7 @@ private:
 
     [[nodiscard]] bool isInSeekBulkCatchUp() const noexcept;
 
-    [[nodiscard]] bool applyDeferredSeekEntityMove(ActorUniqueID id, DeferredSeekEntityMove const& move);
+    [[nodiscard]] bool applyDeferredSeekEntityMove(core::format::EntityMoveSample const& move);
 
     [[nodiscard]] bool flushDeferredSeekEntityMove(ActorUniqueID id);
 

@@ -1,6 +1,6 @@
 ﻿#pragma once
 
-#include "playback/io/ReplayReader.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
 
 #include <condition_variable>
 #include <cstdint>
@@ -35,7 +35,7 @@ struct ServerPackSnapshot {
 
 // Client thread: resolves the packs announced by the latest recorded ResourcePacksInfo to the loaded packs.
 [[nodiscard]] ServerPackSnapshot
-collectServerPacks(std::vector<PlaybackSerializedGamePacket> const& configurationPackets);
+collectServerPacks(std::vector<core::format::SerializedPacket> const& configurationPackets);
 
 struct EmbedJobResult {
     size_t present{};

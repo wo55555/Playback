@@ -334,12 +334,12 @@ std::optional<std::string> manifestKey(std::filesystem::path const& packDir) {
 }
 
 std::shared_ptr<ResourcePacksInfoPacket>
-decodeLatestPacksInfo(std::vector<PlaybackSerializedGamePacket> const& packets) {
+decodeLatestPacksInfo(std::vector<core::format::SerializedPacket> const& packets) {
     for (auto it = packets.rbegin(); it != packets.rend(); ++it) {
-        if (it->mPacketId != static_cast<int32_t>(MinecraftPacketIds::ResourcePacksInfo)) continue;
+        if (static_cast<int32_t>(it->packetId) != static_cast<int32_t>(MinecraftPacketIds::ResourcePacksInfo)) continue;
         auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::ResourcePacksInfo);
         if (!packet) return nullptr;
-        ReadOnlyBinaryStream stream(it->mPayload, false);
+        ReadOnlyBinaryStream stream(it->payload, false);
         if (!packet->read(stream) || !stream.ensureReadCompleted()) return nullptr;
         return std::static_pointer_cast<ResourcePacksInfoPacket>(packet);
     }
@@ -604,7 +604,7 @@ bool writeIndexFile(std::filesystem::path const& root, nlohmann::json const& ind
 
 } // namespace
 
-ServerPackSnapshot collectServerPacks(std::vector<PlaybackSerializedGamePacket> const& configurationPackets) {
+ServerPackSnapshot collectServerPacks(std::vector<core::format::SerializedPacket> const& configurationPackets) {
     ServerPackSnapshot result;
     auto               info = decodeLatestPacksInfo(configurationPackets);
     auto               client = playback::game::clientInstance();

@@ -345,7 +345,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     if (semantics.lifecycle == PacketLifecycle::Ignore) return true;
     if (!mIsProcessingSnapshot && !mFlushingSnapshotGamePackets && semantics.isConfiguration()) {
         mSnapshotConfigDirty = true;
-        mAppliedConfigurationPackets.erase(static_cast<int32_t>(packetId));
+        mConfigPacketFilter.eraseApplied(static_cast<uint16_t>(packetId));
     }
     // Registration handshakes belong only to the live peer connection and must not mutate PacketPeers during replay.
     if (packetId == MinecraftPacketIds::LeviLaminaRuntimePacket
@@ -857,7 +857,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         }
     }
 
-    if (!mDeferredSeekEntityMoves.empty()) {
+    if (!mDeferredSeekMoves.empty()) {
         if (packetId == MinecraftPacketIds::SetActorLink) {
             auto const& link = *static_cast<SetActorLinkPacket const&>(*packet).mLink;
             if (!flushDeferredSeekEntityMove(*link.A) || !flushDeferredSeekEntityMove(*link.B)) {
@@ -984,7 +984,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
 
     if (addsEntity) {
         mRecordedEntityIds.emplace(entityId);
-        mDeferredSeekEntityMoves.erase(entityId);
+        mDeferredSeekMoves.erase(entityId.rawID);
         if (packetId == MinecraftPacketIds::AddPlayer) mRecordedPlayerIds.emplace(entityId);
     }
 
@@ -1045,7 +1045,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         auto const id = *static_cast<RemoveActorPacket const&>(*packet).mEntityId;
         mRecordedEntityIds.erase(id);
         mRecordedPlayerIds.erase(id);
-        mDeferredSeekEntityMoves.erase(id);
+        mDeferredSeekMoves.erase(id.rawID);
         std::optional<visuals::EntityRenderKey> removedKey;
         if (auto const renderKey = mEntityRenderKeys.find(id); renderKey != mEntityRenderKeys.end()) {
             removedKey = renderKey->second;

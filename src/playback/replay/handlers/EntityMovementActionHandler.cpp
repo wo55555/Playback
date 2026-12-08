@@ -74,10 +74,18 @@ public:
                     float const bodyYaw  = data.getFloat().value();
                     bool const  onGround = data.getBool().value();
                     if (!session.mRecordedEntityIds.contains(id) || !session.mReplayPlayer) continue;
-                    session.mDeferredSeekEntityMoves.insert_or_assign(
-                        id,
-                        ReplaySession::
-                            DeferredSeekEntityMove{position, rotation, headYaw, bodyYaw, onGround, false, false, false}
+                    session.mDeferredSeekMoves.recordMove(
+                        core::format::EntityMoveSample{
+                            .actorUniqueId = id.rawID,
+                            .x             = position.x,
+                            .y             = position.y,
+                            .z             = position.z,
+                            .pitch         = rotation.x,
+                            .yaw           = rotation.y,
+                            .headYaw       = headYaw,
+                            .bodyYaw       = bodyYaw,
+                            .onGround      = onGround,
+                        }
                     );
                     session.mSeekBulkCatchUpDirty = true;
                 }
@@ -201,18 +209,19 @@ public:
                     auto const headYaw  = data.getFloat().value();
                     bool const onGround = data.getBool().value();
                     if (!session.mRecordedEntityIds.contains(id) || !session.mReplayPlayer) continue;
-                    session.mDeferredSeekEntityMoves.insert_or_assign(
-                        id,
-                        ReplaySession::DeferredSeekEntityMove{
-                            targetPosition,
-                            Vec2{pitch, yaw},
-                            headYaw,
-                            yaw,
-                            onGround,
-                            false,
-                            true,
-                            false
-                    }
+                    session.mDeferredSeekMoves.recordMove(
+                        core::format::EntityMoveSample{
+                            .actorUniqueId = id.rawID,
+                            .x             = targetPosition.x,
+                            .y             = targetPosition.y,
+                            .z             = targetPosition.z,
+                            .pitch         = pitch,
+                            .yaw           = yaw,
+                            .headYaw       = headYaw,
+                            .bodyYaw       = yaw,
+                            .onGround      = onGround,
+                            .isPlayer      = true,
+                        }
                     );
                     session.mSeekBulkCatchUpDirty = true;
                 } else {
@@ -223,23 +232,19 @@ public:
                     auto const bodyRotY = data.getByte().value();
                     bool const onGround = (header & 1) != 0;
                     if (!session.mRecordedEntityIds.contains(id) || !session.mReplayPlayer) continue;
-                    session.mDeferredSeekEntityMoves.insert_or_assign(
-                        id,
-                        ReplaySession::DeferredSeekEntityMove{
-                            targetPosition,
-                            Vec2{decodeRotationByte(rotX), decodeRotationByte(rotY)},
-                            decodeRotationByte(headRotY),
-                            decodeRotationByte(bodyRotY),
-                            onGround,
-                            true,
-                            false,
-                            true,
-                            header,
-                            rotX,
-                            rotY,
-                            headRotY,
-                            bodyRotY
-                    }
+                    session.mDeferredSeekMoves.recordMove(
+                        core::format::EntityMoveSample{
+                            .actorUniqueId = id.rawID,
+                            .x             = targetPosition.x,
+                            .y             = targetPosition.y,
+                            .z             = targetPosition.z,
+                            .pitch         = decodeRotationByte(rotX),
+                            .yaw           = decodeRotationByte(rotY),
+                            .headYaw       = decodeRotationByte(headRotY),
+                            .bodyYaw       = decodeRotationByte(bodyRotY),
+                            .onGround      = onGround,
+                            .isPlayer      = false,
+                        }
                     );
                     session.mSeekBulkCatchUpDirty = true;
                 }

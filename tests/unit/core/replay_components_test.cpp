@@ -202,6 +202,13 @@ TEST(ReplayConfigPacketFilterTest, DeduplicatesConfigPacketsSuppressesSnapshotTr
     EXPECT_EQ(filter.evaluate(kConfigId2, "creative-payload"), ConfigPacketDecision::Apply);
     EXPECT_EQ(filter.appliedCount(), 2u);
 
+    // Per-packet invalidation clears only the targeted packet ID
+    filter.eraseApplied(kConfigId1);
+    EXPECT_EQ(filter.appliedCount(), 1u);
+    EXPECT_EQ(filter.evaluate(kConfigId2, "creative-payload"), ConfigPacketDecision::SkipDuplicate);
+    EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v2"), ConfigPacketDecision::Apply);
+    EXPECT_EQ(filter.appliedCount(), 2u);
+
     // Snapshot suppression
     filter.setSkipCurrentSnapshotConfig(true);
     EXPECT_TRUE(filter.skipCurrentSnapshotConfig());
@@ -222,6 +229,16 @@ TEST(ReplayConfigPacketFilterTest, DeduplicatesConfigPacketsSuppressesSnapshotTr
     EXPECT_FALSE(filter.skipCurrentSnapshotConfig());
     EXPECT_EQ(filter.evaluate(kConfigId1, "biome-payload-v2"), ConfigPacketDecision::Apply);
     EXPECT_EQ(filter.appliedCount(), 1u);
+
+    // Seed applied hash directly and track unknown packet IDs
+    filter.recordApplied(kConfigId2, "preloaded-creative");
+    EXPECT_EQ(filter.appliedCount(), 2u);
+    EXPECT_EQ(filter.evaluate(kConfigId2, "preloaded-creative"), ConfigPacketDecision::SkipDuplicate);
+
+    EXPECT_TRUE(filter.markUnknownSeen(0xFFFEu));
+    EXPECT_FALSE(filter.markUnknownSeen(0xFFFEu));
+    ASSERT_EQ(filter.unknownPacketIds().size(), 1u);
+    EXPECT_EQ(filter.unknownPacketIds()[0], 0xFFFEu);
 }
 
 TEST(ReplayModDataRouterTest, ResolvesChannelsRemapsLocalPlayerAndResetsDictionary) {
@@ -371,6 +388,25 @@ TEST(DeferredSeekMoveCoalescerTest, CoalescesPerActorToLatestSamplePreservingFir
     EXPECT_TRUE(coalescer.empty());
     EXPECT_EQ(coalescer.size(), 0u);
     EXPECT_TRUE(coalescer.takeLatestMoves().empty());
+
+    // Single-actor takeEntityMove and erase preserve remaining order
+    coalescer.recordMove(format::EntityMoveSample{.actorUniqueId = 100, .x = 10.0f});
+    coalescer.recordMove(format::EntityMoveSample{.actorUniqueId = 200, .x = 20.0f});
+    coalescer.recordMove(format::EntityMoveSample{.actorUniqueId = 300, .x = 30.0f});
+
+    EXPECT_FALSE(coalescer.erase(999));
+    EXPECT_TRUE(coalescer.erase(200));
+    EXPECT_EQ(coalescer.size(), 2u);
+
+    EXPECT_FALSE(coalescer.takeEntityMove(200).has_value());
+    auto const taken = coalescer.takeEntityMove(100);
+    ASSERT_TRUE(taken.has_value());
+    EXPECT_EQ(taken->actorUniqueId, 100);
+    EXPECT_FLOAT_EQ(taken->x, 10.0f);
+
+    auto const remaining = coalescer.takeLatestMoves();
+    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_EQ(remaining[0].actorUniqueId, 300);
 }
 
 TEST(ReplayMemorySoundCacheTest, FormatsContentAddressedArchivePath) {

@@ -68,14 +68,15 @@ public:
         std::string_view payload(data.view().data() + data.mReadPointer, remaining);
         data.mReadPointer += remaining;
 
-        if (session.mSkipCurrentSnapshotConfigPackets) {
+        auto const packetIdU16 = static_cast<uint16_t>(packetIdValue);
+        auto const semantics   = describePacketLifecycle(packetId);
+        switch (session.mConfigPacketFilter.evaluate(packetIdU16, payload)) {
+        case core::replay::ConfigPacketDecision::SkipSnapshotSuppressed:
+        case core::replay::ConfigPacketDecision::SkipDuplicate:
             return;
-        }
-
-        // A newer recorder may classify as configuration a packet this build still treats as timeline; skip it.
-        auto const semantics = describePacketLifecycle(packetId);
-        if (!semantics.isConfiguration()) {
-            if (session.mUnknownConfigurationPackets.insert(packetIdValue).second) {
+        case core::replay::ConfigPacketDecision::SkipNonConfig:
+            // A newer recorder may classify as configuration a packet this build still treats as timeline; skip it.
+            if (session.mConfigPacketFilter.markUnknownSeen(packetIdU16)) {
                 getLogger().warn(
                     "Skipping configuration packet {} recorded with an unknown lifecycle ({} in this build)",
                     packetIdValue,
@@ -83,16 +84,12 @@ public:
                 );
             }
             return;
-        }
-
-        auto const applied = session.mAppliedConfigurationPackets.find(packetIdValue);
-        if (!semantics.shouldReplayEverySnapshot() && applied != session.mAppliedConfigurationPackets.end()
-            && applied->second == payload) {
-            return;
+        case core::replay::ConfigPacketDecision::Apply:
+            break;
         }
 
         if (semantics.lifecycle == PacketLifecycle::PreWorldHandshake) {
-            session.mAppliedConfigurationPackets.insert_or_assign(packetIdValue, std::string(payload));
+            session.mConfigPacketFilter.recordApplied(packetIdU16, payload);
             return;
         }
 
@@ -106,7 +103,7 @@ public:
             session.mReplayFailed = true;
             return;
         }
-        session.mAppliedConfigurationPackets.insert_or_assign(packetIdValue, std::string(payload));
+        session.mConfigPacketFilter.recordApplied(packetIdU16, payload);
     }
 };
 

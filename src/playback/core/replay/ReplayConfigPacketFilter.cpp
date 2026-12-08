@@ -42,6 +42,21 @@ ConfigPacketDecision ReplayConfigPacketFilter::evaluate(uint16_t packetId, std::
     return ConfigPacketDecision::Apply;
 }
 
+void ReplayConfigPacketFilter::recordApplied(uint16_t packetId, std::string_view payload) {
+    uint64_t const payloadHash = payload.empty() ? XXH3_64bits("", 0) : XXH3_64bits(payload.data(), payload.size());
+    mAppliedHashes.insert_or_assign(packetId, payloadHash);
+}
+
+void ReplayConfigPacketFilter::eraseApplied(uint16_t packetId) noexcept { mAppliedHashes.erase(packetId); }
+
+bool ReplayConfigPacketFilter::markUnknownSeen(uint16_t packetId) {
+    if (mUnknownPacketIdSet.insert(packetId).second) {
+        mUnknownPacketIds.push_back(packetId);
+        return true;
+    }
+    return false;
+}
+
 std::size_t ReplayConfigPacketFilter::appliedCount() const noexcept { return mAppliedHashes.size(); }
 
 std::vector<uint16_t> ReplayConfigPacketFilter::unknownPacketIds() const { return mUnknownPacketIds; }
