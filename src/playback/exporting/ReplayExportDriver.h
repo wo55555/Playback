@@ -1,10 +1,12 @@
 ﻿#pragma once
 
 #include "ExportCoordinator.h"
+#include "ExportDriverPlatformPort.h"
 #include "ExportKeyframeApplier.h"
 #include "ExportPauseClock.h"
 #include "OfflineRenderBoundary.h"
 
+#include "playback/ports/IReplaySession.h"
 #include "playback/state/editing/models/Track.h"
 
 #include <array>
@@ -16,18 +18,15 @@
 #include <string>
 #include <vector>
 
-namespace playback::replay {
-class ReplaySession;
-}
-
 namespace playback::exporting {
 
 class ReplayExportDriver {
 public:
     ReplayExportDriver(
-        ExportCoordinator&     coordinator,
-        replay::ReplaySession& replay,
-        ExportKeyframePorts    keyframePorts
+        ExportCoordinator&       coordinator,
+        ports::IReplaySession&   replay,
+        ExportDriverPlatformPort platform,
+        ExportKeyframePorts      keyframePorts
     );
     ~ReplayExportDriver();
 
@@ -81,29 +80,32 @@ private:
     void reportWaitProfile() const;
     // True when parked; only called where the boundary holds no frame, so none of its wait timers are running.
     [[nodiscard]] bool parkIfPaused(ExportState state);
+    // Muxes the finished video's audio, or keeps the sidecar WAV when the container has no audio stream.
+    void finalizeAudio();
 
-    ExportCoordinator&                     mCoordinator;
-    replay::ReplaySession&                 mReplay;
+    ExportCoordinator&                             mCoordinator;
+    ports::IReplaySession&                         mReplay;
+    ExportDriverPlatformPort                       mPlatform;
     ExportKeyframePorts                            mKeyframePorts;
     std::unique_ptr<OfflineRenderBoundary>         mRenderBoundary;
     std::optional<CompiledExportPlan>              mPlan;
     std::vector<state::editing::model::AudioTrack> mExportAudioTracks;
     std::string                                    mStartedEncoderName;
     std::deque<visuals::CapturedFrame>             mReadyFrames;
-    std::optional<bool>                    mPreviousPaused;
-    uint64_t                               mNextFrameIndex{};
-    static constexpr size_t                WaitReasonCount = static_cast<size_t>(OfflineRenderWaitReason::Count);
-    std::array<uint64_t, WaitReasonCount>  mWaitMicros{};
-    std::array<uint64_t, WaitReasonCount>  mWaitHits{};
-    std::chrono::steady_clock::time_point  mWaitChargedAt{};
+    std::optional<bool>                            mPreviousPaused;
+    uint64_t                                       mNextFrameIndex{};
+    static constexpr size_t               WaitReasonCount = static_cast<size_t>(OfflineRenderWaitReason::Count);
+    std::array<uint64_t, WaitReasonCount> mWaitMicros{};
+    std::array<uint64_t, WaitReasonCount> mWaitHits{};
+    std::chrono::steady_clock::time_point mWaitChargedAt{};
     std::chrono::steady_clock::time_point          mStartedAt{};
     ExportPauseClock                               mPauseClock;
-    std::optional<OfflineRenderWaitReason> mWaitCharged;
-    uint64_t                               mDriverTicks{};
+    std::optional<OfflineRenderWaitReason>         mWaitCharged;
+    uint64_t                                       mDriverTicks{};
     // No frame has been handed to the boundary since the last one was submitted.
-    bool                                   mAtFrameBoundary{true};
-    bool                                   mParked{};
-    Phase                                  mPhase{Phase::Idle};
+    bool  mAtFrameBoundary{true};
+    bool  mParked{};
+    Phase mPhase{Phase::Idle};
 };
 
 } // namespace playback::exporting

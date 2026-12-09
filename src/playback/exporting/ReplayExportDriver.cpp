@@ -1,12 +1,9 @@
 ﻿#include "ReplayExportDriver.h"
 
 #include "ExportActivity.h"
-#include "ExportEcoMode.h"
 #include "OfflineRenderFrameExecutor.h"
 #include "OfflineRenderPlatformPort.h"
 
-#include "playback/audio/ExportAudioCapture.h"
-#include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/EncoderCatalog.h"
@@ -14,16 +11,14 @@
 #include "playback/exporting/ExportEstimate.h"
 #include "playback/exporting/ExportNaming.h"
 #include "playback/exporting/ExportPresets.h"
-#include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/TransparentBackground.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
-#include "playback/runtime/ClientTickHooks.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include <algorithm>
 #include <filesystem>
+#include <format>
 #include <system_error>
 #include <utility>
 
@@ -42,22 +37,7 @@ std::string resolvedEncoder(ExportSettings const& settings) {
     return encoder;
 }
 
-// Draining the counters means a second close of the same export prints nothing.
-void reportTickPacing() {
-    auto const pacing = runtime::takeOfflineReplayTickPacing();
-    if (pacing.requests == 0) return;
-
-    double const claims = static_cast<double>(std::max<uint64_t>(pacing.claims, 1));
-    ports::logDebug(
-        "Export native tick pacing: requests={}, claims={}, claimWait avg={:.2f}ms max={:.2f}ms",
-        pacing.requests,
-        pacing.claims,
-        static_cast<double>(pacing.claimLatencyMicros) / 1000.0 / claims,
-        static_cast<double>(pacing.maxClaimLatencyMicros) / 1000.0
-    );
-}
-
-void updateExportActivity(bool active, replay::ReplaySession const& replay) {
+void updateExportActivity(bool active, ports::IReplaySession const& replay) {
     setExportActivityActive(active);
     if (replay.isActive()) replay.publishCompatSnapshot();
 }
@@ -65,12 +45,14 @@ void updateExportActivity(bool active, replay::ReplaySession const& replay) {
 } // namespace
 
 ReplayExportDriver::ReplayExportDriver(
-    ExportCoordinator&     coordinator,
-    replay::ReplaySession& replay,
-    ExportKeyframePorts    keyframePorts
+    ExportCoordinator&       coordinator,
+    ports::IReplaySession&   replay,
+    ExportDriverPlatformPort platform,
+    ExportKeyframePorts      keyframePorts
 )
 : mCoordinator(coordinator),
   mReplay(replay),
+  mPlatform(std::move(platform)),
   mKeyframePorts(std::move(keyframePorts)) {}
 
 ReplayExportDriver::~ReplayExportDriver() { reset(); }
@@ -93,7 +75,7 @@ bool ReplayExportDriver::start(
     std::optional<std::string>                   cameraFallback
 ) {
     if (isActive()) return false;
-    if (!exporting::isIdleDetectionGuardInstalled()) {
+    if (!mPlatform.isIdleDetectionGuardInstalled || !mPlatform.isIdleDetectionGuardInstalled()) {
         mCoordinator.fail(
             ExportError::CaptureUnavailable,
             "Minecraft's idle detection guard is unavailable; export was blocked to prevent invalid frames"
@@ -101,7 +83,8 @@ bool ReplayExportDriver::start(
         mPhase = Phase::Faulted;
         return false;
     }
-    if (!isOfflineRenderClockInstalled() && !hookOfflineRenderClock(true)) {
+    bool const clockInstalled = mPlatform.isOfflineRenderClockInstalled && mPlatform.isOfflineRenderClockInstalled();
+    if (!clockInstalled && !(mPlatform.hookOfflineRenderClock && mPlatform.hookOfflineRenderClock(true))) {
         mCoordinator.fail(
             ExportError::CaptureUnavailable,
             "The offline render clock could not be installed for this export"
@@ -110,19 +93,19 @@ bool ReplayExportDriver::start(
         return false;
     }
     if (!mRenderBoundary) {
-        (void)hookOfflineRenderClock(false);
+        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
         mCoordinator.fail(ExportError::CaptureUnavailable, "The offline renderer boundary is unavailable");
         mPhase = Phase::Faulted;
         return false;
     }
     if (!mReplay.isActive()) {
-        (void)hookOfflineRenderClock(false);
+        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
         mCoordinator.fail(ExportError::ReplayUnavailable, "A replay must be active before video export can start");
         mPhase = Phase::Faulted;
         return false;
     }
     if (!mReplay.isReadyForExport()) {
-        (void)hookOfflineRenderClock(false);
+        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
         mCoordinator.fail(
             ExportError::ReplayUnavailable,
             "The replay is still loading; wait for the replay scene to become ready before starting export"
@@ -133,7 +116,7 @@ bool ReplayExportDriver::start(
 
     if (settings.transparentBackground) {
         if (auto const block = queryTransparentBackground(settings); block != TransparentBackgroundBlock::None) {
-            (void)hookOfflineRenderClock(false);
+            if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
             mCoordinator.fail(ExportError::InvalidSettings, transparentBackgroundBlockMessage(block));
             mPhase = Phase::Faulted;
             return false;
@@ -141,31 +124,31 @@ bool ReplayExportDriver::start(
     }
 
     if (!mCoordinator.start(std::move(settings), project)) {
-        (void)hookOfflineRenderClock(false);
+        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
         mPhase = Phase::Faulted;
         return false;
     }
 
     mPlan = mCoordinator.plan();
     if (!mPlan) {
-        (void)hookOfflineRenderClock(false);
+        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
         fail(ExportError::InvalidSettings, "The export plan was not retained by the coordinator");
         return false;
     }
     mExportAudioTracks = project.audioTracks;
-    if (mPlan->settings.audio) playback::audio::exportcap::exportBegin(mPlan->settings);
+    if (mPlan->settings.audio && mPlatform.exportBegin) mPlatform.exportBegin(mPlan->settings);
     visuals::setHudHiddenForExport(mPlan->settings.hideHud);
 
     bool const previousPaused = mReplay.isPaused();
     if (!mReplay.setPaused(true)) {
-        (void)hookOfflineRenderClock(false);
+        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
         fail(ExportError::ReplayUnavailable, "Unable to pause the replay for export");
         return false;
     }
     mPreviousPaused = previousPaused;
 
     if (!mRenderBoundary->open(ExportCaptureCapacity, mPlan->settings, project, std::move(cameraFallback))) {
-        (void)hookOfflineRenderClock(false);
+        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
         auto const boundaryStatus = mRenderBoundary->status();
         fail(
             ExportError::CaptureUnavailable,
@@ -183,7 +166,7 @@ bool ReplayExportDriver::start(
     mDriverTicks     = 0;
     mAtFrameBoundary = true;
     mParked          = false;
-    (void)runtime::takeOfflineReplayTickPacing();
+    if (mPlatform.takeOfflineReplayTickPacing) (void)mPlatform.takeOfflineReplayTickPacing();
     updateExportActivity(true, mReplay);
     mPhase     = Phase::Rendering;
     mStartedAt = std::chrono::steady_clock::now();
@@ -227,6 +210,69 @@ bool ReplayExportDriver::start(
     return true;
 }
 
+void ReplayExportDriver::finalizeAudio() {
+    if (mPlatform.finalizeSidecar) mPlatform.finalizeSidecar();
+    // capturing() is already false here: finish() runs exportEnd() before the Completed state is reached.
+    // Gate the mux on the sidecar having real audio data instead, which survives exportEnd().
+    if (!mPlan) return;
+
+    auto const      sidecar = mPlatform.sidecarPath ? mPlatform.sidecarPath() : std::filesystem::path{};
+    std::error_code sidecarEc;
+    bool const      hasGameAudio =
+        mPlan->settings.audio && !sidecar.empty() && std::filesystem::file_size(sidecar, sidecarEc) > 44 && !sidecarEc;
+    bool const hasExternalAudio =
+        mPlan->settings.externalAudio && playback::audio::external::hasPlayableExternalAudio(mExportAudioTracks);
+
+    // GIF has no audio stream, so like a PNG sequence it keeps the WAV next to the output.
+    bool const muxesAudio =
+        mPlan->settings.format == ExportFormat::Mp4Video && containerMuxesAudio(mPlan->settings.container);
+    std::filesystem::path finalAudioWav;
+    bool                  muxFailed = false;
+    if (hasExternalAudio) {
+        auto mixPath                           = mPlan->outputPath;
+        mixPath                               += ".mix.wav";
+        auto wavPath                           = mPlan->outputPath;
+        wavPath                               += ".wav";
+        std::filesystem::path const mixedPath  = muxesAudio ? mixPath : (hasGameAudio ? sidecar : wavPath);
+        if (mPlatform.mixExternalAudioForExport
+            && mPlatform.mixExternalAudioForExport(
+                *mPlan,
+                mExportAudioTracks,
+                hasGameAudio ? sidecar : std::filesystem::path{},
+                mixedPath
+            )) {
+            finalAudioWav = mixedPath;
+            if (hasGameAudio && mixedPath != sidecar) {
+                std::error_code removeEc;
+                std::filesystem::remove(sidecar, removeEc);
+            }
+        } else if (hasGameAudio) {
+            finalAudioWav = sidecar;
+        }
+    } else if (hasGameAudio) {
+        finalAudioWav = sidecar;
+    }
+
+    if (!finalAudioWav.empty()) {
+        if (muxesAudio) {
+            bool const muxed = mPlatform.muxAudioIntoVideo
+                            && mPlatform.muxAudioIntoVideo(
+                                mPlan->outputPath,
+                                finalAudioWav,
+                                mPlan->settings.container,
+                                mPlan->settings.audioCodec,
+                                mPlan->settings.audioBitrateKbps
+                            );
+            muxFailed = !muxed;
+        } else {
+            ports::logInfo("Export audio written to {}", core::util::pathToUtf8(finalAudioWav));
+        }
+    }
+    // The capture of a muxed export is temporary; it only stays when muxing it failed, and the mux has
+    // logged its path then.
+    if (!(muxFailed && finalAudioWav == sidecar)) discardMuxedAudioCapture();
+}
+
 void ReplayExportDriver::tick() try {
     if (!isActive()) return;
     ++mDriverTicks;
@@ -253,64 +299,7 @@ void ReplayExportDriver::tick() try {
                 }
             }
             // The video file is final at this point; close the sidecar WAV and mux audio into the MP4 if applicable.
-            playback::audio::exportcap::finalizeSidecar();
-            // capturing() is already false here: finish() runs exportEnd() before the Completed state is reached.
-            // Gate the mux on the sidecar having real audio data instead, which survives exportEnd().
-            if (mPlan) {
-                auto const      sidecar = playback::audio::exportcap::sidecarPath();
-                std::error_code sidecarEc;
-                bool const      hasGameAudio = mPlan->settings.audio && !sidecar.empty()
-                                       && std::filesystem::file_size(sidecar, sidecarEc) > 44 && !sidecarEc;
-                bool const hasExternalAudio = mPlan->settings.externalAudio
-                                           && playback::audio::external::hasPlayableExternalAudio(mExportAudioTracks);
-
-                // GIF has no audio stream, so like a PNG sequence it keeps the WAV next to the output.
-                bool const muxesAudio =
-                    mPlan->settings.format == ExportFormat::Mp4Video && containerMuxesAudio(mPlan->settings.container);
-                std::filesystem::path finalAudioWav;
-                bool                  muxFailed         = false;
-                if (hasExternalAudio) {
-                    auto mixPath                           = mPlan->outputPath;
-                    mixPath                               += ".mix.wav";
-                    auto wavPath                           = mPlan->outputPath;
-                    wavPath                               += ".wav";
-                    std::filesystem::path const mixedPath  = muxesAudio ? mixPath : (hasGameAudio ? sidecar : wavPath);
-                    if (playback::audio::external::mixExternalAudioForExport(
-                            *mPlan,
-                            mExportAudioTracks,
-                            hasGameAudio ? sidecar : std::filesystem::path{},
-                            mixedPath
-                        )) {
-                        finalAudioWav = mixedPath;
-                        if (hasGameAudio && mixedPath != sidecar) {
-                            std::error_code removeEc;
-                            std::filesystem::remove(sidecar, removeEc);
-                        }
-                    } else if (hasGameAudio) {
-                        finalAudioWav = sidecar;
-                    }
-                } else if (hasGameAudio) {
-                    finalAudioWav = sidecar;
-                }
-
-                if (!finalAudioWav.empty()) {
-                    if (muxesAudio) {
-                        bool const muxed = playback::audio::exportmux::muxAudioIntoVideo(
-                            mPlan->outputPath,
-                            finalAudioWav,
-                            mPlan->settings.container,
-                            mPlan->settings.audioCodec,
-                            mPlan->settings.audioBitrateKbps
-                        );
-                        muxFailed = !muxed;
-                    } else {
-                        ports::logInfo("Export audio written to {}", core::util::pathToUtf8(finalAudioWav));
-                    }
-                }
-                // The capture of a muxed export is temporary; it only stays when muxing it failed, and the mux has
-                // logged its path then.
-                if (!(muxFailed && finalAudioWav == sidecar)) discardMuxedAudioCapture();
-            }
+            finalizeAudio();
             mExportAudioTracks.clear();
             restoreReplayState();
             updateExportActivity(false, mReplay);
@@ -425,7 +414,7 @@ void ReplayExportDriver::tick() try {
         }
     }
 } catch (...) {
-    applyExportEcoMode(false);
+    if (mPlatform.applyExportEcoMode) mPlatform.applyExportEcoMode(false);
     throw;
 }
 
@@ -445,7 +434,7 @@ void ReplayExportDriver::cancel() try {
         updateExportActivity(false, mReplay);
     }
 } catch (...) {
-    applyExportEcoMode(false);
+    if (mPlatform.applyExportEcoMode) mPlatform.applyExportEcoMode(false);
     throw;
 }
 
@@ -497,7 +486,8 @@ bool ReplayExportDriver::parkIfPaused(ExportState state) {
 }
 
 bool ReplayExportDriver::isAvailable() const {
-    return mRenderBoundary != nullptr && exporting::isIdleDetectionGuardInstalled();
+    return mRenderBoundary != nullptr && mPlatform.isIdleDetectionGuardInstalled
+        && mPlatform.isIdleDetectionGuardInstalled();
 }
 
 bool ReplayExportDriver::isActive() const {
@@ -567,7 +557,7 @@ void ReplayExportDriver::reportWaitProfile() const {
     for (size_t index = 0; index < WaitReasonCount; ++index) {
         if (mWaitMicros[index] == 0 && mWaitHits[index] == 0) continue;
         if (!breakdown.empty()) breakdown += ", ";
-        breakdown += fmt::format(
+        breakdown += std::format(
             "{}={:.1f}ms ({:.2f}/frame, {} hits)",
             names[index],
             static_cast<double>(mWaitMicros[index]) / 1000.0,
@@ -645,7 +635,7 @@ void ReplayExportDriver::discardMuxedAudioCapture() {
         || !containerMuxesAudio(mPlan->settings.container)) {
         return;
     }
-    auto const sidecar = playback::audio::exportcap::sidecarPath();
+    auto const sidecar = mPlatform.sidecarPath ? mPlatform.sidecarPath() : std::filesystem::path{};
     if (sidecar.empty()
         || sidecar != mPlan->settings.outputDirectory / utf8Path(audioCaptureFileName(mPlan->settings))) {
         return;
@@ -658,7 +648,7 @@ void ReplayExportDriver::discardMuxedAudioCapture() {
 
 void ReplayExportDriver::restoreReplayState() {
     // exportEnd is idempotent and must run on every exit path (success, cancel, fault); this is the common funnel.
-    playback::audio::exportcap::exportEnd();
+    if (mPlatform.exportEnd) mPlatform.exportEnd();
     visuals::setHudHiddenForExport(false);
     if (mPreviousPaused) {
         bool const previousPaused = *mPreviousPaused;
@@ -670,13 +660,25 @@ void ReplayExportDriver::restoreReplayState() {
 
 void ReplayExportDriver::closeCapture(bool cancelled) {
     reportWaitProfile();
-    reportTickPacing();
+    if (mPlatform.takeOfflineReplayTickPacing) {
+        auto const pacing = mPlatform.takeOfflineReplayTickPacing();
+        if (pacing.requests != 0) {
+            double const claims = static_cast<double>(std::max<uint64_t>(pacing.claims, 1));
+            ports::logDebug(
+                "Export native tick pacing: requests={}, claims={}, claimWait avg={:.2f}ms max={:.2f}ms",
+                pacing.requests,
+                pacing.claims,
+                static_cast<double>(pacing.claimLatencyMicros) / 1000.0 / claims,
+                static_cast<double>(pacing.maxClaimLatencyMicros) / 1000.0
+            );
+        }
+    }
     setOfflineRenderActivityActive(false);
     if (mRenderBoundary) {
         if (cancelled) mRenderBoundary->cancel();
         else mRenderBoundary->close();
     }
-    if (!hookOfflineRenderClock(false)) {
+    if (mPlatform.hookOfflineRenderClock && !mPlatform.hookOfflineRenderClock(false)) {
         ports::logError("Unable to remove export-scoped offline render hooks after capture close");
     }
     mReadyFrames.clear();

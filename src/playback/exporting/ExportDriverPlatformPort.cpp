@@ -1,0 +1,45 @@
+#include "ExportDriverPlatformPort.h"
+
+#include "playback/audio/ExportAudioCapture.h"
+#include "playback/audio/ExportAudioMuxer.h"
+#include "playback/audio/ExternalAudioMixer.h"
+#include "playback/exporting/ExportEcoMode.h"
+#include "playback/exporting/IdleDetectionHooks.h"
+#include "playback/exporting/OfflineRenderClockHooks.h"
+
+namespace playback::exporting {
+
+ExportDriverPlatformPort makeWindowsExportDriverPlatformPort() {
+    ExportDriverPlatformPort port;
+    port.isIdleDetectionGuardInstalled = [] { return isIdleDetectionGuardInstalled(); };
+
+    port.hookOfflineRenderClock        = [](bool enable) { return hookOfflineRenderClock(enable); };
+    port.isOfflineRenderClockInstalled = [] { return isOfflineRenderClockInstalled(); };
+
+    port.takeOfflineReplayTickPacing = [] { return runtime::takeOfflineReplayTickPacing(); };
+
+    port.applyExportEcoMode = [](bool active) { applyExportEcoMode(active); };
+
+    port.exportBegin     = [](ExportSettings const& settings) { audio::exportcap::exportBegin(settings); };
+    port.finalizeSidecar = [] { audio::exportcap::finalizeSidecar(); };
+    port.sidecarPath     = [] { return audio::exportcap::sidecarPath(); };
+    port.exportEnd       = [] { audio::exportcap::exportEnd(); };
+
+    port.muxAudioIntoVideo = [](std::filesystem::path const& videoPath,
+                                std::filesystem::path const& sidecarWav,
+                                ExportContainer              container,
+                                AudioCodec                   codec,
+                                uint32_t                     bitrateKbps) {
+        return audio::exportmux::muxAudioIntoVideo(videoPath, sidecarWav, container, codec, bitrateKbps);
+    };
+
+    port.mixExternalAudioForExport = [](CompiledExportPlan const&                             plan,
+                                        std::vector<state::editing::model::AudioTrack> const& tracks,
+                                        std::filesystem::path const&                          gameAudioSidecarWav,
+                                        std::filesystem::path const&                          outputWavPath) {
+        return audio::external::mixExternalAudioForExport(plan, tracks, gameAudioSidecarWav, outputWavPath);
+    };
+    return port;
+}
+
+} // namespace playback::exporting
