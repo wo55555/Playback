@@ -1,0 +1,325 @@
+#include "playback/core/replay/EntityPoseInterpolation.h"
+
+#include <cmath>
+#include <limits>
+
+#include "testing/test_framework.h"
+
+namespace playback::core::replay {
+namespace {
+
+EntityRenderKey keyOf(uint32_t id) { return {1, id}; }
+
+EntityRenderPose poseAt(float x, float y, float z, float pitch, float yaw, float headYaw = 0, float bodyYaw = 0) {
+    return {
+        EntityRenderPosition{x, y, z},
+        pitch,
+        yaw,
+        headYaw,
+        bodyYaw
+    };
+}
+
+ReplaySampleTime at(int64_t tick) { return {tick, 1}; }
+ReplaySampleTime mid(int64_t tick) { return {tick * 2 + 1, 2}; }
+
+// interpolateAngle keeps the unwrapped sum, so 360 and 0 are the same heading.
+void expectAngleNear(float actual, float expected) {
+    float const delta = std::remainder(actual - expected, 360.0f);
+    EXPECT_NEAR(delta, 0.0f, 1e-4f);
+}
+
+TEST(EntityPoseInterpolationTest, AngleWrapTakesShortestArc) {
+    expectAngleNear(interpolateAngle(350.0f, 10.0f, 0.5f), 0.0f);
+    expectAngleNear(interpolateAngle(10.0f, 350.0f, 0.5f), 0.0f);
+    EXPECT_NEAR(interpolateAngle(350.0f, 10.0f, 1.0f), 370.0f, 1e-4f);
+}
+
+TEST(EntityPoseInterpolationTest, ExactTickReturnsCommittedCurrent) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 64, 0, 0, 0), poseAt(4, 64, 8, 10, 20));
+    history.commit(10);
+    auto const sampled = history.sample(keyOf(1), at(10), true, true, 0, 0);
+    ASSERT_TRUE(sampled.has_value());
+    EXPECT_FLOAT_EQ(sampled->position.x, 4.0f);
+    EXPECT_FLOAT_EQ(sampled->position.z, 8.0f);
+    EXPECT_FLOAT_EQ(sampled->yaw, 20.0f);
+}
+
+TEST(EntityPoseInterpolationTest, MidpointBlendsPositionAndWrappedYaw) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 350, 350, 10), poseAt(10, 4, -2, 20, 10, 10, 30));
+    history.commit(5);
+    auto const sampled = history.sample(keyOf(1), mid(4), true, true, 0, 0);
+    ASSERT_TRUE(sampled.has_value());
+    EXPECT_NEAR(sampled->position.x, 5.0f, 1e-4f);
+    EXPECT_NEAR(sampled->position.y, 2.0f, 1e-4f);
+    expectAngleNear(sampled->yaw, 0.0f);
+    expectAngleNear(sampled->headYaw, 0.0f);
+    EXPECT_NEAR(sampled->bodyYaw, 20.0f, 1e-3f);
+}
+
+TEST(EntityPoseInterpolationTest, ExtrapolationClampsToIntervalEnds) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(1, 2, 3, 4, 5), poseAt(9, 8, 7, 6, 5));
+    history.commit(8);
+    auto const before = history.sample(keyOf(1), at(0), true, true, 0, 0);
+    auto const after  = history.sample(keyOf(1), at(40), true, true, 0, 0);
+    ASSERT_TRUE(before && after);
+    EXPECT_FLOAT_EQ(before->position.x, 1.0f);
+    EXPECT_FLOAT_EQ(after->position.x, 9.0f);
+}
+
+TEST(EntityPoseInterpolationTest, MissingEntityReturnsEmpty) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(2), poseAt(0, 0, 0, 0, 0), poseAt(1, 0, 0, 0, 0));
+    history.commit(1);
+    EXPECT_FALSE(history.sample(keyOf(9), at(1), true, true, 0, 0).has_value());
+}
+
+TEST(EntityPoseInterpolationTest, PendingSeedVisibleBeforeFirstCommit) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(3), poseAt(0, 0, 0, 0, 0), poseAt(2, 3, 4, 5, 6));
+    auto const seeded = history.sample(keyOf(3), at(0), true, true, 0, 0);
+    ASSERT_TRUE(seeded.has_value());
+    EXPECT_FLOAT_EQ(seeded->position.x, 2.0f);
+    EXPECT_FLOAT_EQ(seeded->yaw, 6.0f);
+}
+
+TEST(EntityPoseInterpolationTest, RemovalDropsCommittedAndPending) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(1, 0, 0, 0, 0));
+    history.commit(1);
+    history.queuePose(keyOf(1), poseAt(1, 0, 0, 0, 0), poseAt(2, 0, 0, 0, 0));
+    history.remove(keyOf(1));
+    EXPECT_FALSE(history.sample(keyOf(1), at(1), true, true, 0, 0).has_value());
+    history.commit(2);
+    EXPECT_FALSE(history.sample(keyOf(1), at(2), true, true, 0, 0).has_value());
+}
+
+TEST(EntityPoseInterpolationTest, ClearDropsEveryTrack) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(1, 0, 0, 0, 0));
+    history.queueWalkAnimation(keyOf(1), 0, 1, 0, 0.5f);
+    history.queueCameraOffset({0.1f, 1.6f, 0}, 70);
+    history.commit(1);
+    history.clear();
+    EXPECT_FALSE(history.sample(keyOf(1), at(1), true, true, 0, 0).has_value());
+    EXPECT_FALSE(history.sampleWalkAnimation(keyOf(1), at(1)).has_value());
+    EXPECT_FALSE(history.sampleCameraOffset(at(1)).has_value());
+}
+
+TEST(EntityPoseInterpolationTest, CommitIsInvisibleUntilCalled) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(8, 0, 0, 0, 0));
+    history.commit(4);
+    history.queuePose(keyOf(1), poseAt(8, 0, 0, 0, 0), poseAt(16, 0, 0, 0, 0));
+    EXPECT_FLOAT_EQ(history.sample(keyOf(1), at(5), true, true, 0, 0)->position.x, 8.0f);
+    history.commit(5);
+    EXPECT_NEAR(history.sample(keyOf(1), mid(4), true, true, 0, 0)->position.x, 12.0f, 1e-4f);
+}
+
+TEST(EntityPoseInterpolationTest, RepeatedQueueKeepsFirstPrevious) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(1, 0, 0, 0, 0), poseAt(2, 0, 0, 0, 0));
+    history.queuePose(keyOf(1), poseAt(9, 0, 0, 0, 90), poseAt(4, 0, 0, 0, 180));
+    history.commit(3);
+    EXPECT_FLOAT_EQ(history.sample(keyOf(1), at(2), true, true, 0, 0)->position.x, 1.0f);
+    EXPECT_FLOAT_EQ(history.sample(keyOf(1), at(3), true, true, 0, 0)->yaw, 180.0f);
+}
+
+TEST(EntityPoseInterpolationTest, LaterCommitChainsFromPreviousCurrent) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(10, 0, 0, 0, 0));
+    history.commit(1);
+    history.queuePose(keyOf(1), poseAt(99, 0, 0, 0, 0), poseAt(20, 0, 0, 0, 0));
+    history.commit(2);
+    EXPECT_NEAR(history.sample(keyOf(1), mid(1), true, true, 0, 0)->position.x, 15.0f, 1e-4f);
+}
+
+TEST(EntityPoseInterpolationTest, WalkAnimationInterpolatesAndClamps) {
+    EntityPoseHistory history;
+    EXPECT_FALSE(history.sampleWalkAnimation(keyOf(1), at(1)).has_value());
+    history.queueWalkAnimation(keyOf(1), 0, 2, 1, 5);
+    EXPECT_FLOAT_EQ(history.sampleWalkAnimation(keyOf(1), at(0))->speed, 2.0f);
+    history.commit(6);
+    auto const sampled = history.sampleWalkAnimation(keyOf(1), mid(5));
+    ASSERT_TRUE(sampled.has_value());
+    EXPECT_NEAR(sampled->speed, 1.0f, 1e-4f);
+    EXPECT_NEAR(sampled->pos, 3.0f, 1e-4f);
+    EXPECT_FLOAT_EQ(history.sampleWalkAnimation(keyOf(1), at(9))->speed, 2.0f);
+    history.removeWalkAnimation(keyOf(1));
+    EXPECT_FALSE(history.sampleWalkAnimation(keyOf(1), at(6)).has_value());
+}
+
+TEST(EntityPoseInterpolationTest, LocalViewReplacesStraightPitchAndYaw) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0, 5, 7), poseAt(0, 0, 0, 40, 80, 5, 7));
+    history.queueLocalViewSamples(
+        keyOf(1),
+        {
+            {0.25f, 10, 90},
+            {0.75f, 30, 10}
+    }
+    );
+    history.commit(2);
+    auto const early = history.sample(keyOf(1), ReplaySampleTime{5, 4}, true, true, 0, 0);
+    ASSERT_TRUE(early.has_value());
+    EXPECT_NEAR(early->pitch, 10.0f, 1e-3f);
+    EXPECT_NEAR(early->yaw, 90.0f, 1e-3f);
+    EXPECT_FLOAT_EQ(early->headYaw, 5.0f);
+    auto const late = history.sample(keyOf(1), ReplaySampleTime{15, 8}, true, true, 0, 0);
+    ASSERT_TRUE(late.has_value());
+    EXPECT_NEAR(late->pitch, 35.0f, 1e-2f);
+    EXPECT_NEAR(late->yaw, 45.0f, 1e-2f);
+}
+
+TEST(EntityPoseInterpolationTest, RidingChainRotatesSeatWithVehicleYaw) {
+    // Seat (1, 1, 0) at vehicleTickYaw 0, vehicle yaw 90:
+    // deltaYaw = remainder(90 - 0, 360) = 90
+    // rad = 90 * (pi/180), cos(rad) ~= 0, sin(rad) = 1
+    // rotated = (1*cos - 0*sin, 1, 1*sin + 0*cos) = (0, 1, 1)
+    // position = vehicle (10, 64, 0) + rotated = (10, 65, 1)
+    // Yaw -90 flips sin to -1, so z becomes -1 and the sign is not a free choice.
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 64, 0, 0, 0), poseAt(10, 64, 0, 0, 90));
+    history.queuePose(keyOf(2), poseAt(1, 65, 0, 0, 0), poseAt(1, 65, 0, 0, 0));
+    history.noteRidingAttachment(
+        keyOf(2),
+        ReplayRidingAttachment{
+            keyOf(1),
+            {1, 1, 0},
+            0
+    }
+    );
+    history.commit(4);
+    auto const attached = history.sample(keyOf(2), at(4), true, true, 0, 0);
+    ASSERT_TRUE(attached.has_value());
+    EXPECT_NEAR(attached->position.x, 10.0f, 1e-4f);
+    EXPECT_NEAR(attached->position.y, 65.0f, 1e-4f);
+    EXPECT_NEAR(attached->position.z, 1.0f, 1e-4f);
+
+    EntityPoseHistory opposite;
+    opposite.queuePose(keyOf(1), poseAt(0, 64, 0, 0, 0), poseAt(10, 64, 0, 0, -90));
+    opposite.queuePose(keyOf(2), poseAt(1, 65, 0, 0, 0), poseAt(1, 65, 0, 0, 0));
+    opposite.noteRidingAttachment(
+        keyOf(2),
+        ReplayRidingAttachment{
+            keyOf(1),
+            {1, 1, 0},
+            0
+    }
+    );
+    opposite.commit(4);
+    auto const flipped = opposite.sample(keyOf(2), at(4), true, true, 0, 0);
+    ASSERT_TRUE(flipped.has_value());
+    EXPECT_NEAR(flipped->position.x, 10.0f, 1e-4f);
+    EXPECT_NEAR(flipped->position.z, -1.0f, 1e-4f);
+}
+
+TEST(EntityPoseInterpolationTest, RidingLookupRefreshesAndCyclesAreRejected) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(5, 0, 0, 0, 0));
+    history.queuePose(keyOf(2), poseAt(0, 0, 0, 0, 0), poseAt(0, 0, 0, 0, 0));
+    history.commit(1);
+    history.refreshRidingAttachments({keyOf(2)}, [](EntityRenderKey) {
+        return std::optional<ReplayRidingAttachment>{
+            ReplayRidingAttachment{keyOf(1), {0, 2, 0}, 0}
+        };
+    });
+    auto const seated = history.sample(keyOf(2), at(1), false, true, 0, -0.35f);
+    ASSERT_TRUE(seated.has_value());
+    EXPECT_NEAR(seated->position.y, 2.0f, 1e-4f);
+    history.noteRidingAttachment(
+        keyOf(1),
+        ReplayRidingAttachment{
+            keyOf(2),
+            {1, 0, 0},
+            0
+    }
+    );
+    EXPECT_FLOAT_EQ(history.sample(keyOf(2), at(1), true, true, 0, 0)->position.x, 0.0f);
+}
+
+TEST(EntityPoseInterpolationTest, CameraOffsetBlendsAndRejectsInvalidFov) {
+    EntityPoseHistory history;
+    history.queueCameraOffset({0, 1.62f, 0}, 0);
+    EXPECT_FLOAT_EQ(history.sampleCameraOffset(at(0))->fov, 0.0f);
+    history.commit(1);
+    history.queueCameraOffset({0, 1.27f, 0.2f}, 90);
+    history.commit(2);
+    auto const sampled = history.sampleCameraOffset(mid(1));
+    ASSERT_TRUE(sampled.has_value());
+    EXPECT_NEAR(sampled->offset.y, 1.445f, 1e-4f);
+    EXPECT_FLOAT_EQ(sampled->fov, 90.0f);
+    history.queueCameraOffset({0, 0, 0}, 200);
+    history.commit(3);
+    EXPECT_FLOAT_EQ(history.sampleCameraOffset(at(3))->fov, 0.0f);
+}
+
+TEST(EntityPoseInterpolationTest, CameraSampleAddsOffsetAndFov) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(7), poseAt(10, 64, -3, 12, 40), poseAt(10, 64, -3, 12, 40));
+    history.queueCameraOffset({0, 1.62f, 0.5f}, 80);
+    history.commit(1);
+    auto const camera = history.sampleCamera(keyOf(7), at(1));
+    ASSERT_TRUE(camera.has_value());
+    EXPECT_NEAR(camera->y, 65.62f, 1e-4f);
+    EXPECT_FLOAT_EQ(camera->z, -2.5f);
+    EXPECT_FLOAT_EQ(camera->fov, 80.0f);
+    EXPECT_FLOAT_EQ(camera->yaw, 40.0f);
+}
+
+TEST(EntityPoseInterpolationTest, NonPlayerAddsEyeHeightAndUsesHeadYaw) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(4), poseAt(0, 70, 0, 5, 10, 80, 10), poseAt(0, 70, 0, 5, 10, 80, 10));
+    history.commit(1);
+    auto const mob = history.sample(keyOf(4), at(1), false, false, 1.5f, -9);
+    ASSERT_TRUE(mob.has_value());
+    EXPECT_FLOAT_EQ(mob->position.y, 71.5f);
+    EXPECT_FLOAT_EQ(mob->yaw, 80.0f);
+    EXPECT_NEAR(history.sample(keyOf(4), at(1), false, true, 1.5f, -0.35f)->position.y, 69.65f, 1e-4f);
+}
+
+TEST(EntityPoseInterpolationTest, NonFiniteQueueIsDropped) {
+    EntityPoseHistory history;
+    float const       nan = std::numeric_limits<float>::quiet_NaN();
+    history.queuePose(keyOf(1), poseAt(nan, 0, 0, 0, 0), poseAt(1, 0, 0, 0, 0));
+    history.queueWalkAnimation(keyOf(1), 0, nan, 0, 1);
+    history.commit(1);
+    EXPECT_FALSE(history.sample(keyOf(1), at(1), true, true, 0, 0).has_value());
+    EXPECT_FALSE(history.sampleWalkAnimation(keyOf(1), at(1)).has_value());
+}
+
+TEST(EntityPoseInterpolationTest, NegativeCommitAndTinyYawRotationAreNoOps) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(1, 0, 0, 0, 0));
+    history.commit(-1);
+    EXPECT_FLOAT_EQ(history.sample(keyOf(1), at(0), true, true, 0, 0)->position.x, 1.0f);
+    EXPECT_FLOAT_EQ(rotateHorizontalOffset({2, 3, 4}, 1e-6f).z, 4.0f);
+    EXPECT_NEAR(rotateHorizontalOffset({1, 0, 0}, 90).z, 1.0f, 1e-5f);
+}
+
+TEST(EntityPoseInterpolationTest, RemovingVehicleBreaksTheChain) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(8, 0, 0, 0, 0));
+    history.queuePose(keyOf(2), poseAt(1, 1, 1, 0, 15), poseAt(1, 1, 1, 0, 15));
+    history.noteRidingAttachment(
+        keyOf(2),
+        ReplayRidingAttachment{
+            keyOf(1),
+            {0, 1, 0},
+            0
+    }
+    );
+    history.commit(1);
+    EXPECT_FLOAT_EQ(history.sample(keyOf(2), at(1), true, true, 0, 0)->position.x, 8.0f);
+    history.remove(keyOf(1));
+    auto const freed = history.sample(keyOf(2), at(1), true, true, 0, 0);
+    ASSERT_TRUE(freed.has_value());
+    EXPECT_FLOAT_EQ(freed->position.x, 1.0f);
+    EXPECT_FLOAT_EQ(freed->yaw, 15.0f);
+}
+
+} // namespace
+} // namespace playback::core::replay
