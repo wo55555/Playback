@@ -866,7 +866,7 @@ void ReplaySession::completeReplayDimensionTransition() {
     mDimensionTransitionStartedAt      = {};
     mCompletedDimensionGeneration      = completedGeneration;
     resetDimensionScopedReplayState();
-    mDimensionEntryChunks    = true;
+    mSeekDeferral.setDimensionEntryChunks(true);
     mChunkIsolationDimension = mReplayPlayer->getDimensionId();
     // The observer keeps its old coordinates in the new dimension; bring it to the recorded player once that is known.
     if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) mTeleportToSubjectPending = true;

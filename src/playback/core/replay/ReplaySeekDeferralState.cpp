@@ -58,7 +58,7 @@ std::vector<ReplaySeekDeferralState::ReleasedPacket> ReplaySeekDeferralState::ta
     return packets;
 }
 
-ReplaySeekDeferralState::FlushResult ReplaySeekDeferralState::flush() {
+ReplaySeekDeferralState::FlushResult ReplaySeekDeferralState::flush(FlushOptions options) {
     FlushResult result;
     if (!mChunksDeferred) return result;
     result.hadDeferred = true;
@@ -93,8 +93,8 @@ ReplaySeekDeferralState::FlushResult ReplaySeekDeferralState::flush() {
             }
         }
         if (superseded == 0) {
-            // A failed-only packet placed nothing. Otherwise the whole packet is still current.
-            if (successful == 0) continue;
+            // A failed-only packet placed nothing. Seek flush still replays it; other callers drop it.
+            if (successful == 0 && !options.replayFailedOnly) continue;
             result.subChunks.push_back(FlushedSubChunk{deferred.index, false, {}});
             continue;
         }

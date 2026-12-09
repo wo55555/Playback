@@ -8,6 +8,7 @@
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
+#include "playback/core/replay/ReplaySeekDeferralState.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraRenderState.h"
@@ -214,57 +215,9 @@ private:
     // A seek holds timeline chunk packets back until its landing is near, so catch-up streams one merged batch.
     // Block updates for those columns wait too, or the older chunk data would overwrite them when it lands.
     // A packet the plan would skip anyway (blob cache, other dimension) passes through untouched.
-    struct SeekDeferredLevelChunk {
-        int      index{};
-        uint64_t sequence{};
-        ChunkPos pos;
-        bool     passthrough{};
-    };
-    struct SeekDeferredSubChunkEntry {
-        ChunkPos column;
-        int      subChunk{};
-        bool     successful{};
-    };
-    struct SeekDeferredSubChunk {
-        int                                    index{};
-        uint64_t                               sequence{};
-        bool                                   passthrough{};
-        std::vector<SeekDeferredSubChunkEntry> entries;
-    };
-    struct SeekHeldBlockPacket {
-        MinecraftPacketIds id{};
-        std::string        payload;
-        ChunkPos           column;
-        int                subChunk{};
-        uint64_t           sequence{};
-    };
-    bool                                   mSeekChunksDeferred{};
-    uint64_t                               mSeekDeferredSequence{};
-    std::vector<SeekDeferredLevelChunk>    mSeekDeferredLevelChunkPackets;
-    std::vector<SeekDeferredSubChunk>      mSeekDeferredSubChunkPackets;
-    std::unordered_map<ChunkPos, uint64_t> mSeekLatestLevelChunks;
-    // A request-mode LevelChunk for a loaded column keeps its sub chunks, so only one with block data replaces them.
-    std::unordered_map<ChunkPos, uint64_t>                          mSeekLatestBlockLevelChunks;
-    std::unordered_map<ChunkPos, std::unordered_map<int, uint64_t>> mSeekLatestSubChunks;
-    // Set until the pending injection batch that includes a seek flush completes.
-    bool                             mSeekFlushedBatch{};
-    std::vector<SeekHeldBlockPacket> mSeekHeldBlockPackets;
-    struct SeekReleasedPacket {
-        MinecraftPacketIds id{};
-        std::string        payload;
-        bool               recordedLocalPlayer{};
-    };
-    // Packets held for a flushed batch, applied in order once it lands.
-    std::vector<SeekReleasedPacket> mSeekReleasedPackets;
-    // An entity spawning into a held column that the client has not loaded stops the tick until the batch lands.
-    bool mSeekTickInterrupted{};
-    bool mSeekWindowEntered{};
-    bool mSeekTickResuming{};
-    // Set while the pending batch is a timeline batch that playback keeps advancing through. Its columns go into the
-    // seek maps above, so block updates for them wait for the batch the same way a seek holds them.
-    bool mTimelineChunksStreaming{};
+    // While a timeline batch streams, its columns go into the same maps, so block updates wait the same way.
     // The first batch after a recorded dimension change still holds playback until it lands.
-    bool mDimensionEntryChunks{};
+    playback::core::replay::ReplaySeekDeferralState mSeekDeferral;
 
     core::replay::DeferredSeekMoveCoalescer                   mDeferredSeekMoves;
     bool                                                      mSeekBulkCatchUpDirty{};
@@ -587,6 +540,9 @@ private:
 
     [[nodiscard]] ChunkPacketMeta const* getOrDecodeChunkPacketMeta(int index, bool levelChunk);
 
+    [[nodiscard]] static playback::core::replay::ReplaySeekDeferralState::RecordedChunk
+    recordedSeekChunk(ChunkPacketMeta const& meta, bool levelChunk);
+
     [[nodiscard]] bool prepareChunkInjectionPlan(PlaybackView const& view);
 
     [[nodiscard]] bool ensureChunkInjectionPlan();
@@ -693,8 +649,6 @@ private:
     void trackStreamingChunk(int index, bool levelChunk);
 
     [[nodiscard]] bool injectStreamingLevelChunk(ChunkPos const& column);
-
-    void queueHeldBlockPacketsForRelease();
 
     void flushSeekChunks();
 

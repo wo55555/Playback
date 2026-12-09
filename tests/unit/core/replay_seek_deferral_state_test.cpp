@@ -48,7 +48,7 @@ TEST(ReplaySeekDeferralStateTest, LaterPacketStrictlyDominatesEarlierPacketForSa
     EXPECT_FALSE(state.defer(false, 9, levelChunk(column(8, 8), true), false));
     EXPECT_FALSE(state.holdsColumn(column(8, 8)));
 
-    auto const flushed = state.flush();
+    auto const flushed = state.flush({});
     EXPECT_TRUE(flushed.hadDeferred);
     ASSERT_EQ(flushed.levelChunkIndices.size(), 1u);
     EXPECT_EQ(flushed.levelChunkIndices[0], 2);
@@ -60,7 +60,7 @@ TEST(ReplaySeekDeferralStateTest, LaterPacketStrictlyDominatesEarlierPacketForSa
     // Equal sequences never dominate: the surviving packet is the latest one recorded.
     EXPECT_TRUE(state.defer(true, 3, levelChunk(column(1, 1), true), false));
     EXPECT_FALSE(state.isLevelChunkSuperseded(column(1, 1), 0));
-    auto const alone = state.flush();
+    auto const alone = state.flush({});
     ASSERT_EQ(alone.levelChunkIndices.size(), 1u);
     EXPECT_EQ(alone.levelChunkIndices[0], 3);
 }
@@ -76,7 +76,7 @@ TEST(ReplaySeekDeferralStateTest, RequestModeLevelChunkDoesNotDominateSubchunksO
     EXPECT_TRUE(state.holdsSubChunk(pos, 4));
     EXPECT_FALSE(state.holdsSubChunk(pos, 9));
 
-    auto const flushed = state.flush();
+    auto const flushed = state.flush({});
     ASSERT_EQ(flushed.levelChunkIndices.size(), 1u);
     EXPECT_EQ(flushed.levelChunkIndices[0], 11);
     ASSERT_EQ(flushed.subChunks.size(), 1u);
@@ -101,7 +101,7 @@ TEST(ReplaySeekDeferralStateTest, BlockDataLevelChunkDominatesEarlierSubchunksAn
     EXPECT_TRUE(state.defer(true, 2, levelChunk(pos, true), false));
     EXPECT_TRUE(state.holdBlockPacket(23, "after", pos, 2));
 
-    auto const flushed = state.flush();
+    auto const flushed = state.flush({});
     ASSERT_EQ(flushed.levelChunkIndices.size(), 1u);
     EXPECT_EQ(flushed.levelChunkIndices[0], 2);
     EXPECT_TRUE(flushed.subChunks.empty());
@@ -132,7 +132,7 @@ TEST(ReplaySeekDeferralStateTest, PartialSubchunkKeepsFailedAndUnsupersededEntri
     EXPECT_TRUE(state.defer(true, 41, subChunk({place(left, 1, true)}), false));
     EXPECT_TRUE(state.defer(true, 42, levelChunk(right, true), false));
 
-    auto const flushed = state.flush();
+    auto const flushed = state.flush({});
     ASSERT_EQ(flushed.levelChunkIndices.size(), 1u);
     EXPECT_EQ(flushed.levelChunkIndices[0], 42);
     ASSERT_EQ(flushed.subChunks.size(), 2u);
@@ -159,7 +159,7 @@ TEST(ReplaySeekDeferralStateTest, PassthroughChunksStayWholeWithoutUpdatingMaps)
     // A later live packet cannot dominate a packet that was never entered into the maps.
     EXPECT_TRUE(state.defer(true, 9, levelChunk(pos, true), false));
 
-    auto const flushed = state.flush();
+    auto const flushed = state.flush({});
     ASSERT_EQ(flushed.levelChunkIndices.size(), 2u);
     EXPECT_EQ(flushed.levelChunkIndices[0], 7);
     EXPECT_EQ(flushed.levelChunkIndices[1], 9);
@@ -266,7 +266,7 @@ TEST(ReplaySeekDeferralStateTest, ClearPreservesDimensionEntryChunksAndDropsEver
     // The sequence restarts, so a fresh packet is not dominated by anything recorded before clear.
     EXPECT_TRUE(state.defer(true, 2, levelChunk(pos, true), false));
     EXPECT_FALSE(state.isLevelChunkSuperseded(pos, 1));
-    auto const flushed = state.flush();
+    auto const flushed = state.flush({});
     EXPECT_FALSE(flushed.empty());
     ASSERT_EQ(flushed.levelChunkIndices.size(), 1u);
     EXPECT_EQ(flushed.levelChunkIndices[0], 2);
@@ -276,21 +276,30 @@ TEST(ReplaySeekDeferralStateTest, ClearPreservesDimensionEntryChunksAndDropsEver
 TEST(ReplaySeekDeferralStateTest, EmptyFlushAndFullySupersededSubchunkLeaveNoIndices) {
     ReplaySeekDeferralState state;
 
-    auto const idle = state.flush();
+    auto const idle = state.flush({});
     EXPECT_FALSE(idle.hadDeferred);
     EXPECT_TRUE(idle.empty());
     EXPECT_FALSE(state.flushedBatch());
 
     auto const pos = column(0, 1);
     EXPECT_TRUE(state.defer(true, 3, subChunk({place(pos, 1, false)}), false));
-    auto const failedOnly = state.flush();
+    auto const failedOnly = state.flush({});
     EXPECT_TRUE(failedOnly.hadDeferred);
     EXPECT_TRUE(failedOnly.subChunks.empty());
     EXPECT_TRUE(failedOnly.empty());
 
+    // Seek flush replays a packet that placed nothing; the default flush above still drops it.
+    EXPECT_TRUE(state.defer(true, 6, subChunk({place(pos, 1, false), place(pos, 2, false)}), false));
+    auto const replayed = state.flush(ReplaySeekDeferralState::FlushOptions{.replayFailedOnly = true});
+    EXPECT_TRUE(replayed.hadDeferred);
+    ASSERT_EQ(replayed.subChunks.size(), 1u);
+    EXPECT_EQ(replayed.subChunks[0].index, 6);
+    EXPECT_FALSE(replayed.subChunks[0].partial);
+    EXPECT_TRUE(replayed.subChunks[0].keepEntryMask.empty());
+
     EXPECT_TRUE(state.defer(true, 4, subChunk({place(pos, 1, true), place(pos, 2, true)}), false));
     EXPECT_TRUE(state.defer(true, 5, levelChunk(pos, true), false));
-    auto const replaced = state.flush();
+    auto const replaced = state.flush({});
     EXPECT_TRUE(replaced.subChunks.empty());
     ASSERT_EQ(replaced.levelChunkIndices.size(), 1u);
     EXPECT_EQ(replaced.levelChunkIndices[0], 5);

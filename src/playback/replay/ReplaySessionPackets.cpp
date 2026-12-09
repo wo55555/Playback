@@ -498,7 +498,8 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                         bool const nextValue = *value;
                         // Earlier recordings emitted raw dodaylightcycle=true in snapshots for Always Day worlds.
                         if (!(nextValue && mStartGameDaylightLocked
-                              && (mIsProcessingSnapshot || (mChunkInjectionPending && !mTimelineChunksStreaming)))) {
+                              && (mIsProcessingSnapshot
+                                  || (mChunkInjectionPending && !mSeekDeferral.timelineStreaming())))) {
                             mRecordedDoDaylightCycle = nextValue;
                         }
                     }
@@ -792,7 +793,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         // Recorded IDs never raise the runtime-id allocator: that made native code drop the real local player.
     }
 
-    if (mSeekChunksDeferred && !mIsProcessingSnapshot) {
+    if (mSeekDeferral.chunksDeferred() && !mIsProcessingSnapshot) {
         if (holdSeekBlockPacket(*packet, payload)) return true;
         if (addsEntity) {
             // An entity added to a column the client has not loaded may never be placed, so its chunk lands first.
@@ -801,23 +802,25 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                 static_cast<int>(std::floor(entityPosition.z)) >> 4
             };
             auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
-            if (replayDimension && mSeekLatestLevelChunks.contains(column)) {
+            if (replayDimension && mSeekDeferral.holdsColumn(core::replay::ChunkColumnKey{column.x, column.z})) {
                 auto chunk = replayDimension->mChunkSource->getExistingChunk(column);
                 if (!chunk || chunk->mIsEmptyClientChunk
                     || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
                     flushSeekChunks();
                     if (mReplayFailed) return false;
-                    mSeekReleasedPackets.push_back(
-                        SeekReleasedPacket{packetId, std::string(payload), recordedLocalPlayer}
+                    mSeekDeferral.interruptForChunk(
+                        static_cast<uint16_t>(packetId),
+                        std::string(payload),
+                        recordedLocalPlayer,
+                        mChunkInjectionPending
                     );
-                    mSeekTickInterrupted = mChunkInjectionPending;
                     if (!mChunkInjectionPending) return releaseSeekPackets();
                     return true;
                 }
             }
         }
     }
-    if (mTimelineChunksStreaming && !mIsProcessingSnapshot) {
+    if (mSeekDeferral.timelineStreaming() && !mIsProcessingSnapshot) {
         if (holdSeekBlockPacket(*packet, payload)) return true;
         if (addsEntity) {
             ChunkPos const column{

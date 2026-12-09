@@ -77,6 +77,11 @@ public:
         std::vector<bool> keepEntryMask;
     };
 
+    // replayFailedOnly keeps a packet that placed nothing. Seek flush drops those; streaming callers leave it false.
+    struct FlushOptions {
+        bool replayFailedOnly{false};
+    };
+
     struct FlushResult {
         std::vector<int>             levelChunkIndices;
         std::vector<FlushedSubChunk> subChunks;
@@ -127,7 +132,7 @@ public:
     [[nodiscard]] std::vector<ReleasedPacket> takeReleased();
 
     // Drops packets strictly older than a later packet for the same place, then releases surviving block updates.
-    [[nodiscard]] FlushResult flush();
+    [[nodiscard]] FlushResult flush(FlushOptions options);
 
     // A finished streaming batch applies its held block updates and forgets the columns it was rewriting.
     void finishStreamingBatch();

@@ -113,6 +113,30 @@ void noteSkippedReplayChunk(bool levelChunk, int packetDimension, int currentDim
 
 } // namespace
 
+core::replay::ReplaySeekDeferralState::RecordedChunk
+ReplaySession::recordedSeekChunk(ChunkPacketMeta const& meta, bool levelChunk) {
+    using core::replay::ChunkColumnKey;
+    using core::replay::ReplaySeekDeferralState;
+    ReplaySeekDeferralState::RecordedChunk chunk;
+    chunk.isLevelChunk = levelChunk;
+    if (levelChunk) {
+        chunk.column           = ChunkColumnKey{meta.pos.x, meta.pos.z};
+        chunk.carriesBlockData = !meta.clientNeedsToRequestSubchunks;
+        return chunk;
+    }
+    chunk.places.reserve(meta.subChunkEntries.size());
+    for (auto const& entry : meta.subChunkEntries) {
+        chunk.places.push_back(
+            ReplaySeekDeferralState::DeferredSubChunkPlace{
+                ChunkColumnKey{entry.column.x, entry.column.z},
+                entry.subChunk,
+                entry.successful,
+        }
+        );
+    }
+    return chunk;
+}
+
 std::optional<ReplaySession::FollowedChunkCenter>
 ReplaySession::followedPlayerChunkCenter(DimensionType const& snapshotDimension) {
     if (!visuals::isReplaySubjectViewDriven() || visuals::isReplaySubjectRecorder()) return std::nullopt;
@@ -465,7 +489,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             }
         }
     }
-    bool const seekFlushedBatch = mSeekFlushedBatch;
+    bool const seekFlushedBatch = mSeekDeferral.flushedBatch();
     for (auto const& [pos, identity] : targetColumns) {
         if (mReusableSnapshotColumns.contains(pos) || identity.levelChunkIndex < 0) continue;
         // Applied directly, a merged seek batch left the loaded columns of a dimension it just entered empty.
@@ -687,8 +711,9 @@ bool ReplaySession::ensureChunkInjectionPlan() {
 // terrain waits for it.
 bool ReplaySession::chunkInjectionHoldsReplay() const {
     if (!mChunkInjectionPending) return false;
-    return !mTimelineChunksStreaming || mSeekTargetTick >= 0 || mRequestedSeekTick.load(std::memory_order_acquire) >= 0
-        || mExportSeekRequested || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive
+    return !mSeekDeferral.timelineStreaming() || mSeekTargetTick >= 0
+        || mRequestedSeekTick.load(std::memory_order_acquire) >= 0 || mExportSeekRequested
+        || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive
         || (hasPendingReplayReaderBoundary() && nextReaderForcesSnapshot());
 }
 
@@ -1103,7 +1128,7 @@ bool ReplaySession::finishChunkInjection() {
     }
     updateCenterChunkReadiness();
     bool const applyingSnapshot = mApplyingChunkSnapshot;
-    mDimensionEntryChunks       = false;
+    mSeekDeferral.setDimensionEntryChunks(false);
 
     size_t completedLevelChunks;
     size_t retainedReplayChunks;
@@ -1187,7 +1212,7 @@ bool ReplaySession::finishChunkInjection() {
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
     clearSubChunkReadiness();
-    mSeekFlushedBatch = false;
+    mSeekDeferral.setFlushedBatch(false);
     mCenterChunkPositions.clear();
     mRemainingSubChunkPacketsByColumn.clear();
     {
@@ -1225,15 +1250,9 @@ bool ReplaySession::finishChunkInjection() {
         mDirectSubChunkPackets   = 0;
         mDirectSubChunkEntries   = 0;
         mChunkInjectionPending   = false;
-        if (std::exchange(mTimelineChunksStreaming, false)) {
-            queueHeldBlockPacketsForRelease();
-            mSeekLatestLevelChunks.clear();
-            mSeekLatestBlockLevelChunks.clear();
-            mSeekLatestSubChunks.clear();
-            mSeekHeldBlockPackets.clear();
-        }
+        if (mSeekDeferral.timelineStreaming()) mSeekDeferral.finishStreamingBatch();
         // Block updates held behind a merged seek or streaming batch go on top of the data that just landed.
-        if (!mSeekReleasedPackets.empty() && !releaseSeekPackets()) {
+        if (mSeekDeferral.hasReleasedPackets() && !releaseSeekPackets()) {
             mReplayFailed = true;
             drainReaderDroppedFrames();
             return false;
@@ -1314,11 +1333,11 @@ void ReplaySession::enqueueCachedChunkPacket(int index, bool levelChunk) {
         mChunkInjectionIdleTicks = 0;
         mCenterChunksReady       = false;
         mSnapshotGamePacketPhase = SnapshotGamePacketPhase::StreamingChunks;
-        mTimelineChunksStreaming = canStreamTimelineChunks();
+        mSeekDeferral.setTimelineStreaming(canStreamTimelineChunks());
     } else {
         compactPendingChunkInjectionQueue();
     }
-    if (mTimelineChunksStreaming) trackStreamingChunk(index, levelChunk);
+    if (mSeekDeferral.timelineStreaming()) trackStreamingChunk(index, levelChunk);
     if (levelChunk) mPendingLevelChunkIndices.emplace_back(index);
     else mPendingSubChunkIndices.emplace_back(index);
     mChunkInjectionPending      = true;
@@ -1333,12 +1352,12 @@ bool ReplaySession::seekChunkDeferralOpen() const {
         return false;
     }
     // A batch already loading is left to finish; holding starts again once it lands.
-    return mSeekChunksDeferred || !mChunkInjectionPending;
+    return mSeekDeferral.chunksDeferred() || !mChunkInjectionPending;
 }
 
 bool ReplaySession::deferSeekChunk(int index, bool levelChunk) {
     // A deferral cannot outlive the conditions that close it, or the held data would land over newer packets.
-    if (mSeekChunksDeferred
+    if (mSeekDeferral.chunksDeferred()
         && (mExportSeekRequested || mIsProcessingSnapshot || mApplyingChunkSnapshot || mPendingReplayDimension)) {
         flushSeekChunks();
         if (mReplayFailed) return false;
@@ -1356,31 +1375,8 @@ bool ReplaySession::deferSeekChunk(int index, bool levelChunk) {
         return false;
     }
 
-    auto const sequence = ++mSeekDeferredSequence;
-    if (levelChunk) {
-        bool const     skipped = meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId();
-        ChunkPos const pos     = meta->pos;
-        mSeekDeferredLevelChunkPackets.push_back(SeekDeferredLevelChunk{index, sequence, pos, skipped});
-        if (!skipped) {
-            mSeekLatestLevelChunks.insert_or_assign(pos, sequence);
-            if (!meta->clientNeedsToRequestSubchunks) {
-                mSeekLatestBlockLevelChunks.insert_or_assign(pos, sequence);
-            }
-        }
-    } else {
-        bool const           skipped = meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId();
-        SeekDeferredSubChunk deferred{index, sequence, skipped, {}};
-        if (!skipped) {
-            deferred.entries.reserve(meta->subChunkEntries.size());
-            for (auto const& entry : meta->subChunkEntries) {
-                deferred.entries.push_back(SeekDeferredSubChunkEntry{entry.column, entry.subChunk, entry.successful});
-                if (entry.successful) mSeekLatestSubChunks[entry.column].insert_or_assign(entry.subChunk, sequence);
-            }
-        }
-        mSeekDeferredSubChunkPackets.push_back(std::move(deferred));
-    }
-    mSeekChunksDeferred = true;
-    return true;
+    bool const skipped = meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId();
+    return mSeekDeferral.defer(true, index, recordedSeekChunk(*meta, levelChunk), skipped);
 }
 
 // A block update for a held column would land under the older chunk data, so it waits for that data.
@@ -1414,26 +1410,19 @@ bool ReplaySession::holdSeekBlockPacket(Packet const& packet, std::string_view p
     if (!target) return false;
 
     ChunkPos const column{target->x >> 4, target->z >> 4};
-    int const      y    = target->y >> 4;
-    bool           held = mSeekLatestLevelChunks.contains(column);
-    if (!held) {
-        auto const subChunks = mSeekLatestSubChunks.find(column);
-        held                 = subChunks != mSeekLatestSubChunks.end() && subChunks->second.contains(y);
-    }
-    if (!held) return false;
+    int const                          y = target->y >> 4;
+    core::replay::ChunkColumnKey const key{column.x, column.z};
+    if (!mSeekDeferral.holdsColumn(key) && !mSeekDeferral.holdsSubChunk(key, y)) return false;
 
     // A dropped update still leaves the column changed since the snapshot that a later seek may reuse.
     invalidateSnapshotColumns(packet);
-    mSeekHeldBlockPackets.push_back(
-        SeekHeldBlockPacket{packet.getId(), std::string(payload), column, y, ++mSeekDeferredSequence}
-    );
-    return true;
+    return mSeekDeferral.holdBlockPacket(static_cast<uint16_t>(packet.getId()), std::string(payload), key, y);
 }
 
 bool ReplaySession::canStreamTimelineChunks() const {
     return !mIsProcessingSnapshot && !mApplyingChunkSnapshot && mSeekTargetTick < 0 && !mExportSeekRequested
         && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && !mPendingReplayDimension
-        && !mDimensionEntryChunks;
+        && !mSeekDeferral.dimensionEntryChunks();
 }
 
 // Records the places a streaming batch rewrites, the same way a seek records the chunks it holds back.
@@ -1441,23 +1430,15 @@ void ReplaySession::trackStreamingChunk(int index, bool levelChunk) {
     auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
     if (!replayDimension) return;
     auto const* meta = getOrDecodeChunkPacketMeta(index, levelChunk);
-    if (!meta || meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId()) return;
-
-    auto const sequence = ++mSeekDeferredSequence;
-    if (levelChunk) {
-        mSeekLatestLevelChunks.insert_or_assign(meta->pos, sequence);
-        if (!meta->clientNeedsToRequestSubchunks) mSeekLatestBlockLevelChunks.insert_or_assign(meta->pos, sequence);
-        return;
-    }
-    for (auto const& entry : meta->subChunkEntries) {
-        if (entry.successful) mSeekLatestSubChunks[entry.column].insert_or_assign(entry.subChunk, sequence);
-    }
+    if (!meta) return;
+    bool const skipped = meta->cacheEnabled || meta->dimensionId != replayDimension->getDimensionId();
+    mSeekDeferral.trackStreaming(recordedSeekChunk(*meta, levelChunk), skipped);
 }
 
 // The recording sends a column before the entities in it. A column still queued in the streaming batch goes to the
 // client ahead of the entity, as it did when recorded, instead of stopping playback until the batch lands.
 bool ReplaySession::injectStreamingLevelChunk(ChunkPos const& column) {
-    if (!mSeekLatestLevelChunks.contains(column)) return true;
+    if (!mSeekDeferral.holdsColumn(core::replay::ChunkColumnKey{column.x, column.z})) return true;
     if (!ensureChunkInjectionPlan()) return false;
 
     auto const queuedBegin = mPendingLevelChunkIndices.begin() + static_cast<std::ptrdiff_t>(mPendingLevelChunkCursor);
@@ -1505,69 +1486,25 @@ bool ReplaySession::injectStreamingLevelChunk(ChunkPos const& column) {
     return true;
 }
 
-// Held updates already covered by later data for their place are dropped; the rest apply in recorded order.
-void ReplaySession::queueHeldBlockPacketsForRelease() {
-    for (auto& held : mSeekHeldBlockPackets) {
-        auto const blockLevelChunk = mSeekLatestBlockLevelChunks.find(held.column);
-        if (blockLevelChunk != mSeekLatestBlockLevelChunks.end() && blockLevelChunk->second > held.sequence) continue;
-        auto const subChunks = mSeekLatestSubChunks.find(held.column);
-        if (subChunks != mSeekLatestSubChunks.end()) {
-            auto const latest = subChunks->second.find(held.subChunk);
-            if (latest != subChunks->second.end() && latest->second > held.sequence) continue;
-        }
-        mSeekReleasedPackets.push_back(SeekReleasedPacket{held.id, std::move(held.payload), false});
-    }
-}
-
 void ReplaySession::flushSeekChunks() {
-    if (!mSeekChunksDeferred) return;
+    // A failed-only SubChunk placed nothing, but the session still replays it whole.
+    auto const flushed =
+        mSeekDeferral.flush(core::replay::ReplaySeekDeferralState::FlushOptions{.replayFailedOnly = true});
+    if (!flushed.hadDeferred) return;
 
-    // Data older than a later packet for the same place is what the client would have overwritten anyway.
-    auto const levelChunkAfter = [this](ChunkPos const& column, uint64_t sequence) {
-        auto const latest = mSeekLatestLevelChunks.find(column);
-        return latest != mSeekLatestLevelChunks.end() && latest->second > sequence;
-    };
-    auto const blockLevelChunkAfter = [this](ChunkPos const& column, uint64_t sequence) {
-        auto const latest = mSeekLatestBlockLevelChunks.find(column);
-        return latest != mSeekLatestBlockLevelChunks.end() && latest->second > sequence;
-    };
-    auto const subChunkAfter = [this](ChunkPos const& column, int y, uint64_t sequence) {
-        auto const subChunks = mSeekLatestSubChunks.find(column);
-        if (subChunks == mSeekLatestSubChunks.end()) return false;
-        auto const latest = subChunks->second.find(y);
-        return latest != subChunks->second.end() && latest->second > sequence;
-    };
-
-    std::vector<int> levelIndices;
-    levelIndices.reserve(mSeekDeferredLevelChunkPackets.size());
-    for (auto const& deferred : mSeekDeferredLevelChunkPackets) {
-        if (!deferred.passthrough && levelChunkAfter(deferred.pos, deferred.sequence)) continue;
-        levelIndices.push_back(deferred.index);
-    }
-
+    auto const       levelIndices = flushed.levelChunkIndices;
     std::vector<int> subIndices;
-    subIndices.reserve(mSeekDeferredSubChunkPackets.size());
-    for (auto const& deferred : mSeekDeferredSubChunkPackets) {
-        if (deferred.passthrough) {
+    subIndices.reserve(flushed.subChunks.size());
+    for (auto const& deferred : flushed.subChunks) {
+        if (!deferred.partial) {
             subIndices.push_back(deferred.index);
             continue;
         }
         // Most packets are either fully current or fully replaced, so only a partial overlap is decoded again.
-        size_t successful = 0;
         size_t superseded = 0;
-        for (auto const& place : deferred.entries) {
-            if (!place.successful) continue;
-            ++successful;
-            if (blockLevelChunkAfter(place.column, deferred.sequence)
-                || subChunkAfter(place.column, place.subChunk, deferred.sequence)) {
-                ++superseded;
-            }
+        for (bool const keep : deferred.keepEntryMask) {
+            if (!keep) ++superseded;
         }
-        if (superseded == 0 && successful > 0) {
-            subIndices.push_back(deferred.index);
-            continue;
-        }
-        if (superseded == successful) continue;
         auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
         if (!packet) {
             if (isCrossVersionMode()) {
@@ -1597,7 +1534,7 @@ void ReplaySession::flushSeekChunks() {
         }
         auto& subChunk = static_cast<SubChunkPacket&>(*packet);
         auto& entries  = *subChunk.mSubChunkData;
-        if (entries.size() != deferred.entries.size()) {
+        if (entries.size() != deferred.keepEntryMask.size()) {
             if (isCrossVersionMode()) {
                 recordDroppedPacket();
                 continue;
@@ -1608,12 +1545,7 @@ void ReplaySession::flushSeekChunks() {
         std::vector<SubChunkPacket::SubChunkPacketData> kept;
         kept.reserve(entries.size() - superseded);
         for (size_t i = 0; i < entries.size(); ++i) {
-            auto const& place = deferred.entries[i];
-            if (place.successful
-                && (blockLevelChunkAfter(place.column, deferred.sequence)
-                    || subChunkAfter(place.column, place.subChunk, deferred.sequence))) {
-                continue;
-            }
+            if (!deferred.keepEntryMask[i]) continue;
             kept.push_back(entries[i]);
         }
         entries = std::move(kept);
@@ -1621,16 +1553,6 @@ void ReplaySession::flushSeekChunks() {
         subChunk.write(filtered);
         subIndices.push_back(cacheInlineChunkPacket(MinecraftPacketIds::SubChunkPacket, std::move(filtered.mBuffer)));
     }
-
-    queueHeldBlockPacketsForRelease();
-
-    mSeekChunksDeferred = false;
-    mSeekDeferredLevelChunkPackets.clear();
-    mSeekDeferredSubChunkPackets.clear();
-    mSeekLatestLevelChunks.clear();
-    mSeekLatestBlockLevelChunks.clear();
-    mSeekLatestSubChunks.clear();
-    mSeekHeldBlockPackets.clear();
 
     if (levelIndices.empty() && subIndices.empty()) {
         if (!releaseSeekPackets()) mReplayFailed = true;
@@ -1647,38 +1569,22 @@ void ReplaySession::flushSeekChunks() {
     // The plan lets a later index win per column, and anything already queued arrived after these were held.
     mPendingLevelChunkIndices.insert(mPendingLevelChunkIndices.begin(), levelIndices.begin(), levelIndices.end());
     mPendingSubChunkIndices.insert(mPendingSubChunkIndices.begin(), subIndices.begin(), subIndices.end());
-    mSeekFlushedBatch           = true;
+    mSeekDeferral.setFlushedBatch(true);
     mChunkInjectionPending      = true;
     mChunkInjectionPlanPrepared = false;
 }
 
 bool ReplaySession::releaseSeekPackets() {
-    mSeekTickResuming    = mSeekTickInterrupted;
-    mSeekTickInterrupted = false;
-    auto packets         = std::move(mSeekReleasedPackets);
-    mSeekReleasedPackets.clear();
+    auto const packets = mSeekDeferral.takeReleased();
     for (auto const& packet : packets) {
-        if (!applyGamePacket(packet.id, packet.payload, packet.recordedLocalPlayer)) return false;
+        if (!applyGamePacket(static_cast<MinecraftPacketIds>(packet.id), packet.payload, packet.recordedLocalPlayer)) {
+            return false;
+        }
     }
     return true;
 }
 
-void ReplaySession::clearSeekChunkDeferral() {
-    mSeekChunksDeferred   = false;
-    mSeekDeferredSequence = 0;
-    mSeekDeferredLevelChunkPackets.clear();
-    mSeekDeferredSubChunkPackets.clear();
-    mSeekLatestLevelChunks.clear();
-    mSeekLatestBlockLevelChunks.clear();
-    mSeekLatestSubChunks.clear();
-    mSeekHeldBlockPackets.clear();
-    mSeekReleasedPackets.clear();
-    mSeekTickInterrupted     = false;
-    mSeekTickResuming        = false;
-    mSeekWindowEntered       = false;
-    mSeekFlushedBatch        = false;
-    mTimelineChunksStreaming = false;
-}
+void ReplaySession::clearSeekChunkDeferral() { mSeekDeferral.clear(); }
 
 int ReplaySession::cacheInlineChunkPacket(MinecraftPacketIds packetId, std::string payload) {
     bool const isLevelChunk  = (packetId == MinecraftPacketIds::FullChunkData);

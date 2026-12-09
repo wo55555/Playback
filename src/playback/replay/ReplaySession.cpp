@@ -432,7 +432,7 @@ void ReplaySession::clearReplayData() {
     mReplayDimension.store(nullptr, std::memory_order_release);
     mInitialSnapshotApplied = false;
     mChunkInjectionPending  = false;
-    mDimensionEntryChunks   = false;
+    mSeekDeferral.setDimensionEntryChunks(false);
     clearSeekChunkDeferral();
     mDeferredSeekMoves.clear();
     mSeekBulkCatchUpDirty = false;
@@ -1466,7 +1466,7 @@ bool ReplaySession::tryRedirectSeekInPlace(bool duringChunkInjection) {
     mPreviewPlayheadTick   = clampedPlayhead;
     mSeekTargetTick        = newTargetTick;
     if (mCurrentTick < mSeekTargetTick - SeekParticleWindowTicks) {
-        mSeekWindowEntered = false;
+        mSeekDeferral.reopenSeekWindow();
         if (mSeekParticlesCleared) {
             mSeekParticlesCleared = false;
             mSeekParticlesStale   = true;
@@ -1511,8 +1511,8 @@ void ReplaySession::beginSeek(int targetTick) {
     if (!refreshReplayPlayer()) throw std::runtime_error("Replay player is unavailable while seeking");
 
     if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick < 0
-        && !mChunkInjectionPending && !mPendingSnapshotApply && !mPendingReplayDimension && !mSeekChunksDeferred
-        && !hasPendingReplayReaderBoundary() && targetTick == mCurrentTick) {
+        && !mChunkInjectionPending && !mPendingSnapshotApply && !mPendingReplayDimension
+        && !mSeekDeferral.chunksDeferred() && !hasPendingReplayReaderBoundary() && targetTick == mCurrentTick) {
         bool const resumeAfterSeek = std::exchange(mResumeAfterFreezeSeek, false);
         mIsPaused                  = !resumeAfterSeek;
         mPlaybackTickAccumulator   = 0.0f;
@@ -1544,8 +1544,7 @@ void ReplaySession::beginSeek(int targetTick) {
     mIsPaused                = true;
     mPlaybackTickAccumulator = 0.0f;
     mSeekTargetTick          = targetTick;
-    mSeekWindowEntered       = false;
-    mSeekTickResuming        = false;
+    mSeekDeferral.resetSeekWindow();
     mSnapMovementDuringSeek  = !exportSeek || mExportTimelinePhase == ReplayExportTimelinePhase::Initializing;
     mSeekParticlesCleared    = false;
     mSeekParticlesStale      = false;
@@ -1774,7 +1773,7 @@ void ReplaySession::tick() {
         }
         if (mPendingSnapshotApply || mPendingReplayDimension) return;
         // A seek cleared from outside, such as by an export, leaves nothing to land the held chunks.
-        if (mSeekChunksDeferred && mSeekTargetTick < 0) {
+        if (mSeekDeferral.chunksDeferred() && mSeekTargetTick < 0) {
             flushSeekChunks();
             if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
         }
@@ -1822,15 +1821,17 @@ void ReplaySession::tick() {
                 if (mPendingSnapshotApply || mPendingReplayDimension) break;
                 // The terrain loaded so far is the landing's base, so it lands once as the window opens. Chunks sent
                 // inside the window stay held for the final flush instead of each stopping catch-up for a frame.
-                if (!mSeekWindowEntered && mCurrentTick >= mSeekTargetTick - SeekParticleWindowTicks) {
+                if (!mSeekDeferral.windowEntered() && mCurrentTick >= mSeekTargetTick - SeekParticleWindowTicks) {
                     // The flush and the plan after it each take about a frame's budget, so a frame already half spent
                     // leaves them to the next one.
                     auto const halfSpent = [&] {
                         return std::chrono::steady_clock::now() - catchUpStart >= budget / 2;
                     };
-                    if (mSeekChunksDeferred && advancedThisCall && !mExportSeekRequested && halfSpent()) break;
-                    mSeekWindowEntered = true;
-                    if (mSeekChunksDeferred) {
+                    if (mSeekDeferral.chunksDeferred() && advancedThisCall && !mExportSeekRequested && halfSpent()) {
+                        break;
+                    }
+                    mSeekDeferral.setWindowEntered(true);
+                    if (mSeekDeferral.chunksDeferred()) {
                         flushSeekChunks();
                         if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
                         if (!mExportSeekRequested && halfSpent()) break;
@@ -1848,7 +1849,7 @@ void ReplaySession::tick() {
                     syncSeekObserver();
                 }
                 // A tick resumed after its entity's chunks landed already ticked the level the first time through.
-                bool const resumingTick = std::exchange(mSeekTickResuming, false);
+                bool const resumingTick = mSeekDeferral.consumeTickResuming();
                 // Export seeks keep the clear at the landing frame so their first frames stay unchanged.
                 bool const inParticleWindow =
                     !mExportSeekRequested && mCurrentTick >= mSeekTargetTick - SeekParticleWindowTicks;
@@ -2222,7 +2223,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mReplayDimension.store(nullptr, std::memory_order_release);
     mInitialSnapshotApplied = false;
     mChunkInjectionPending  = false;
-    mDimensionEntryChunks   = false;
+    mSeekDeferral.setDimensionEntryChunks(false);
     clearSeekChunkDeferral();
     mDeferredSeekMoves.clear();
     mSeekBulkCatchUpDirty    = false;
@@ -2372,7 +2373,7 @@ bool ReplaySession::advanceReplayTick(bool stopAtEnd) {
             return true;
         }
         // The rest of the tick resumes from the same action once the batch an entity needs has landed.
-        if (mSeekTickInterrupted) {
+        if (mSeekDeferral.tickInterrupted()) {
             drainReaderDroppedFrames();
             return true;
         }
