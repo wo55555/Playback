@@ -196,6 +196,18 @@ std::optional<keyframe::CameraRenderState> ReplayArchiveDispatch::initialCameraP
         };
     }
 
+    // ReplaySessionWorld.cpp:485 uses the snapshot position only when hasView is true. A position outside
+    // the dimension height range is the recorder placeholder, so callers fall back to their own default.
+    if (!core::camera::snapshotPoseIsPlausible(
+            ctx.x,
+            ctx.y,
+            ctx.z,
+            static_cast<float>(ctx.dimensionMinHeight),
+            static_cast<float>(ctx.dimensionMaxHeight)
+        )) {
+        return std::nullopt;
+    }
+
     bool const finiteCoords = std::isfinite(ctx.x) && std::isfinite(ctx.y) && std::isfinite(ctx.z);
     bool const nonZero =
         finiteCoords && (std::abs(ctx.x) > 1e-3f || std::abs(ctx.y) > 1e-3f || std::abs(ctx.z) > 1e-3f);
@@ -539,7 +551,16 @@ void ReplayArchiveDispatch::applySnapshotContext(format::PlaybackSnapshotContext
     bool const hasView =
         ctx.hasView && std::isfinite(ctx.viewX) && std::isfinite(ctx.viewY) && std::isfinite(ctx.viewZ);
     bool const hasPos = std::isfinite(ctx.x) && std::isfinite(ctx.y) && std::isfinite(ctx.z);
-    if (!hasView && !hasPos) {
+    // ReplaySessionWorld.cpp:464 queues the snapshot view only when hasView is true. Without a view, a
+    // position outside the dimension height range is the recorder placeholder and must not become the pose.
+    bool const plausiblePos = core::camera::snapshotPoseIsPlausible(
+        ctx.x,
+        ctx.y,
+        ctx.z,
+        static_cast<float>(ctx.dimensionMinHeight),
+        static_cast<float>(ctx.dimensionMaxHeight)
+    );
+    if (!hasView && (!hasPos || !plausiblePos)) {
         return;
     }
 
@@ -765,6 +786,11 @@ ReplayArchiveDispatch::sampleEntityAnchor(ReplaySampleTime const& time, std::str
     for (auto const& snap : worldEntities) {
         if (choice.empty() ? snap.recorder : (snap.choice == choice)) {
             float const eyeOffset = snap.player ? core::camera::kPlayerEyeHeight : core::camera::kDefaultMobEyeHeight;
+            // ReplaySessionObserver.cpp:675 drops a non-finite AddPlayer fallback. The synthetic local player
+            // written with the recorder placeholder is finite but outside the dimension, so it is not a pose.
+            if (!core::camera::snapshotPoseIsPlausible(snap.x, snap.y + eyeOffset, snap.z)) {
+                continue;
+            }
             return keyframe::CameraRenderState{
                 snap.x,
                 snap.y + eyeOffset,

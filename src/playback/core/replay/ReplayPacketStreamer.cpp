@@ -105,18 +105,34 @@ ReplayPacketStreamer::SpawnAndCameraSeed ReplayPacketStreamer::computeSafeSpawnA
         return SpawnAndCameraSeed{};
     }
 
-    auto const& ctx          = *pose;
-    bool const  finiteCoords = std::isfinite(ctx.x) && std::isfinite(ctx.y) && std::isfinite(ctx.z);
-    bool const  nonZero =
+    auto const& ctx = *pose;
+    // A view is applied later. Without one, a position outside the dimension height range is the recorder
+    // placeholder, so the caller keeps the default spawn instead of clamping it into the world.
+    bool const hasView =
+        ctx.hasView && std::isfinite(ctx.viewX) && std::isfinite(ctx.viewY) && std::isfinite(ctx.viewZ);
+    if (!hasView
+        && !core::camera::snapshotPoseIsPlausible(
+            ctx.x,
+            ctx.y,
+            ctx.z,
+            static_cast<float>(ctx.dimensionMinHeight),
+            static_cast<float>(ctx.dimensionMaxHeight)
+        )) {
+        return SpawnAndCameraSeed{};
+    }
+
+    bool const finiteCoords = std::isfinite(ctx.x) && std::isfinite(ctx.y) && std::isfinite(ctx.z);
+    bool const nonZero =
         finiteCoords && (std::abs(ctx.x) > 1e-3f || std::abs(ctx.y) > 1e-3f || std::abs(ctx.z) > 1e-3f);
     float const baseX = nonZero ? ctx.x : 0.0f;
     float const baseY = nonZero ? std::clamp(ctx.y, -58.0f, 300.0f) : 80.0f;
     float const baseZ = nonZero ? ctx.z : 0.0f;
 
     SpawnAndCameraSeed seed{};
-    seed.spawnX   = static_cast<int32_t>(std::llround(baseX));
-    seed.spawnY   = static_cast<int32_t>(std::llround(baseY));
-    seed.spawnZ   = static_cast<int32_t>(std::llround(baseZ));
+    // ReplaySession.cpp:305 builds BlockPos from the recorded position, and BlockPos floors toward -inf.
+    seed.spawnX   = static_cast<int32_t>(std::floor(baseX));
+    seed.spawnY   = static_cast<int32_t>(std::floor(baseY));
+    seed.spawnZ   = static_cast<int32_t>(std::floor(baseZ));
     seed.camX     = baseX;
     seed.camY     = baseY;
     seed.camZ     = baseZ;
@@ -155,7 +171,8 @@ bool ReplayPacketStreamer::openArchive(std::filesystem::path const& filePath, st
         0.0f,
         seed.camFov,
     };
-    mHasLatestPose = true;
+    // The default seed is not a recorded pose. applySnapshotContext promotes a real snapshot position.
+    mHasLatestPose = false;
     applySnapshotContext(mArchiveReader.initialContext());
     return true;
 }
@@ -1003,7 +1020,15 @@ void ReplayPacketStreamer::applySnapshotContext(format::PlaybackSnapshotContext 
     bool const hasView =
         ctx.hasView && std::isfinite(ctx.viewX) && std::isfinite(ctx.viewY) && std::isfinite(ctx.viewZ);
     bool const hasPos = std::isfinite(ctx.x) && std::isfinite(ctx.y) && std::isfinite(ctx.z);
-    if (!hasView && !hasPos) {
+    // Same rule as ReplayArchiveDispatch: without a view, a position outside the dimension is not a pose.
+    bool const plausiblePos = core::camera::snapshotPoseIsPlausible(
+        ctx.x,
+        ctx.y,
+        ctx.z,
+        static_cast<float>(ctx.dimensionMinHeight),
+        static_cast<float>(ctx.dimensionMaxHeight)
+    );
+    if (!hasView && (!hasPos || !plausiblePos)) {
         return;
     }
 

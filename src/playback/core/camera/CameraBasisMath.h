@@ -36,6 +36,29 @@ struct CameraBasis {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
+// Recorder placeholder height range used when a snapshot did not store its own.
+inline constexpr float kFallbackDimensionMinHeight = -64.0f;
+inline constexpr float kFallbackDimensionMaxHeight = 320.0f;
+
+// A snapshot position is usable only when it is finite and inside the dimension's own height range.
+// An unset range falls back to the recorder placeholder. PC never treats that placeholder as a pose.
+[[nodiscard]] inline bool
+snapshotPoseIsPlausible(float x, float y, float z, float minHeight, float maxHeight) noexcept {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        return false;
+    }
+    float const lo = std::isfinite(minHeight) ? minHeight : kFallbackDimensionMinHeight;
+    float const hi = std::isfinite(maxHeight) ? maxHeight : kFallbackDimensionMaxHeight;
+    if (!(lo < hi)) {
+        return y >= kFallbackDimensionMinHeight && y <= kFallbackDimensionMaxHeight;
+    }
+    return y >= lo && y <= hi;
+}
+
+[[nodiscard]] inline bool snapshotPoseIsPlausible(float x, float y, float z) noexcept {
+    return snapshotPoseIsPlausible(x, y, z, kFallbackDimensionMinHeight, kFallbackDimensionMaxHeight);
+}
+
 [[nodiscard]] inline float dotVec3(glm::vec3 const& left, glm::vec3 const& right) noexcept {
     return left.x * right.x + left.y * right.y + left.z * right.z;
 }
