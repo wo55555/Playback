@@ -136,6 +136,51 @@ struct ScrollKeeper {
     }
 };
 
+// A finger drag arrives as a left-button drag, and the cards area does not scroll with the mouse. Tracks one press:
+// after the finger has moved threshold pixels vertically from where it went down, each frame returns how far it moved
+// since the previous frame. A press that starts on a control (itemActive before the drag engages) never scrolls.
+// Release clears the press, so the next one starts over.
+struct DragScroll {
+    static constexpr float DefaultThresholdDp = 8.0f;
+
+    explicit DragScroll(float thresholdDp = DefaultThresholdDp) : mThresholdDp(thresholdDp) {}
+
+    // dragActive is the button still being down. scale turns the dp threshold into pixels. Returns this frame's
+    // vertical delta once engaged, otherwise 0.
+    [[nodiscard]] float update(bool dragActive, float mouseY, bool itemActive, float scale = 1.0f) {
+        if (!dragActive) {
+            mTracking = false;
+            mEngaged  = false;
+            return 0.0f;
+        }
+        if (!mTracking) {
+            if (itemActive) return 0.0f;
+            mTracking = true;
+            mEngaged  = false;
+            mOriginY  = mouseY;
+            mLastY    = mouseY;
+            return 0.0f;
+        }
+        float const delta = mouseY - mLastY;
+        mLastY            = mouseY;
+        if (!mEngaged) {
+            if (itemActive) return 0.0f;
+            if (std::abs(mouseY - mOriginY) < mThresholdDp * scale) return 0.0f;
+            mEngaged = true;
+        }
+        return delta;
+    }
+
+    [[nodiscard]] bool engaged() const { return mEngaged; }
+
+private:
+    float mThresholdDp;
+    bool  mTracking{};
+    bool  mEngaged{};
+    float mOriginY{};
+    float mLastY{};
+};
+
 // Tells when the page is drawn again after it was away. Another page leaves a gap in the frame count. An export
 // need not: its progress screen can stop the editor's frames, so the page may come back on the next frame number in
 // the same state it left in, Completed after Completed. An export started from the page therefore also counts as

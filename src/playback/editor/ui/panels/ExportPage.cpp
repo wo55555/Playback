@@ -706,6 +706,28 @@ void ExportPage::draw(EditorFrameContext const& ctx) {
         mCardsScroll.cancel();
         ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - wheel * step, 0.0f, ImGui::GetScrollMaxY()));
     }
+    // A finger drag is a left-button drag, which NoScrollWithMouse ignores. A desktop mouse keeps the wheel only.
+    ImGuiIO const& io = ImGui::GetIO();
+    if (io.MouseSource == ImGuiMouseSource_TouchScreen && ImGui::IsMouseDown(ImGuiMouseButton_Left)
+        && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+        float const delta = mCardsDragScroll.update(true, ImGui::GetMousePos().y, ImGui::IsAnyItemActive(), scale);
+        if (delta != 0.0f) {
+            mCardsScroll.cancel();
+            ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - delta, 0.0f, ImGui::GetScrollMaxY()));
+        }
+    } else {
+        (void)mCardsDragScroll.update(false, 0.0f, false, scale);
+    }
+    // Two fingers pan by the gesture delta when their centre is inside this cards area.
+    if (ctx.gesture.twoFingerPanActive) {
+        ImVec2 const center{ctx.gesture.pinchCenterX, ctx.gesture.pinchCenterY};
+        ImVec2 const areaMin = ImGui::GetWindowPos();
+        ImVec2 const areaMax{areaMin.x + ImGui::GetWindowSize().x, areaMin.y + ImGui::GetWindowSize().y};
+        if (center.x >= areaMin.x && center.x < areaMax.x && center.y >= areaMin.y && center.y < areaMax.y) {
+            mCardsScroll.cancel();
+            ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - ctx.gesture.panDeltaY, 0.0f, ImGui::GetScrollMaxY()));
+        }
+    }
     ImGui::EndChild();
 
     float const footerTop = ImGui::GetCursorPosY();
