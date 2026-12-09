@@ -3708,9 +3708,9 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
 
     // B0) Dimension::getDimensionId. On 1.26.60.4 it is the only Dimension slot shaped
     // `ldr w0, [x0, #imm]; ret`, and nothing in .text calls it (the id is read from the field),
-    // so the getter both identifies the slot and yields the field offset. The actor->dimension
-    // hop is not an Actor vtable slot (confirmed: no actor slot tails into this getter), so
-    // actorDimensionOff is left unresolved rather than guessed.
+    // so the getter both identifies the slot and yields the field offset. The local player's
+    // dimension id is not an Actor field (it is the DimensionTypeComponent entt component), so
+    // actorDimensionOff is left unresolved rather than guessed. Diagnostics only.
     {
         auto const&      dimSlots = getSlots("Dimension");
         std::vector<int> idSlots;
@@ -3733,6 +3733,83 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
             }
         } else if (!dimSlots.empty()) {
             addErr("Dimension::getDimensionId: expected 1 word getter, got " + std::to_string(idSlots.size()));
+        }
+    }
+
+    // B0b) DimensionTypeComponent getter, int(EntityContext*). Optional: a miss disables
+    // dimension reads rather than failing anchor resolution. The 12-byte body
+    // `ldr x9,[x0,#0x10]; mov w10,#0x3816; movk w10,#0xaf99,lsl #16` sits at function+8 on
+    // 1.26.60.4 and is followed within a few instructions by `ldr w0,[x8,x9,lsl #2]` ... `ret`.
+    // Missing the component aborts, so this is only ever called for a spawned local player.
+    {
+        // ldr x9, [x0, #0x10]; mov w10, #0x3816; movk w10, #0xaf99, lsl #16
+        static constexpr uint8_t kDimTypePat[12] = {
+            0x09,
+            0x08,
+            0x40,
+            0xF9,
+            0xCA,
+            0x02,
+            0x87,
+            0x52,
+            0x2A,
+            0xF3,
+            0xB5,
+            0x72,
+        };
+        // ldr w0, [x8, x9, lsl #2]
+        constexpr uint32_t kLdrW0Indexed = 0xB8687900u;
+
+        std::vector<uintptr_t> hits;
+        if (img.textRange.start < img.textRange.end) {
+            auto const*  base = reinterpret_cast<uint8_t const*>(img.textRange.start);
+            size_t const len  = static_cast<size_t>(img.textRange.end - img.textRange.start);
+            if (len >= sizeof(kDimTypePat)) {
+                size_t pos = 0;
+                while (pos + sizeof(kDimTypePat) <= len) {
+                    void const* hit = std::memchr(base + pos, kDimTypePat[0], len - pos - sizeof(kDimTypePat) + 1u);
+                    if (!hit) break;
+                    size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                    if (std::memcmp(base + idx, kDimTypePat, sizeof(kDimTypePat)) == 0) {
+                        hits.push_back(img.textRange.start + idx);
+                    }
+                    pos = idx + 1u;
+                }
+            }
+        }
+        auto const reject = [&](std::string why) {
+            out.notes.push_back("DimensionTypeComponent getter: " + std::move(why));
+        };
+        if (hits.size() != 1u) {
+            reject("expected exactly 1 pattern hit, got " + std::to_string(hits.size()));
+        } else if (hits[0] < img.textRange.start + 8u || ((hits[0] - 8u) & 3u) != 0u) {
+            reject("pattern hit is not 8 bytes into an aligned function");
+        } else {
+            uintptr_t const fn    = hits[0] - 8u;
+            auto const [ins, cnt] = img.getInsns(fn, 1u);
+            // paciasp, or stp x29, x30, [sp, #-16]! — both open the 1.26.60.4 prologue.
+            bool const prologueOk = cnt == 1u && (ins[0] == 0xD503233Fu || decStrXPreIndex(ins[0]).has_value());
+            bool       indexed    = false;
+            bool       rets       = false;
+            if (prologueOk) {
+                // The indexed load and ret sit a few instructions after the pattern (pattern ends at +20).
+                auto const [body, bodyCnt] = img.getInsns(fn + 20u, 24u);
+                for (size_t j = 0; body && j < bodyCnt; ++j) {
+                    if (body[j] == kLdrW0Indexed) indexed = true;
+                    if (body[j] == kInsnRet) {
+                        rets = true;
+                        break;
+                    }
+                }
+            }
+            size_t const fsz = img.funcSize(fn);
+            if (!prologueOk || !indexed || !rets) {
+                reject("hit failed prologue / indexed-load / ret validation");
+            } else if (fsz != 0 && (fsz < 0x80u || fsz > 0x140u)) {
+                reject("function size 0x" + std::to_string(fsz) + " outside ~0xcc window");
+            } else {
+                out.dimensionTypeGetterVa = fn;
+            }
         }
     }
 
@@ -5289,8 +5366,9 @@ bool AndroidGameAnchors::hasWorldTimeHooks() const noexcept {
 }
 
 bool AndroidGameAnchors::hasLocalDimensionHooks() const noexcept {
-    return mcpeFound && ciGetLocalPlayerVa != 0 && actorDimensionOff >= 0 && dimensionGetIdVa != 0
-        && dimensionIdOff >= 0 && vtableDimension != 0;
+    // The DimensionType getter is the reader. ciGetLocalPlayer is how the game thread reaches the
+    // Actor whose embedded EntityContext (Actor+8) the getter consumes.
+    return mcpeFound && ciGetLocalPlayerVa != 0 && dimensionTypeGetterVa != 0;
 }
 
 bool AndroidGameAnchors::hasDimensionTransitionScreenHooks() const noexcept {
@@ -5455,6 +5533,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"optionsSetHideHud\": " << formatRvaHex(optionsSetHideHudVa, loadBias) << ",\n";
     os << "    \"lpLocalPlayerTurn\": " << formatRvaHex(lpLocalPlayerTurnVa, loadBias) << ",\n";
     os << "    \"lpApplyTurnDelta\": " << formatRvaHex(lpApplyTurnDeltaVa, loadBias) << ",\n";
+    os << "    \"dimensionTypeGetter\": " << formatRvaHex(dimensionTypeGetterVa, loadBias) << ",\n";
     os << "    \"scHandleEvent\": " << formatRvaHex(scHandleEventVa, loadBias) << ",\n";
     os << "    \"scBind4\": " << formatRvaHex(scBind4Va, loadBias) << ",\n";
     os << "    \"hscTick\": " << formatRvaHex(hscTickVa, loadBias) << ",\n";

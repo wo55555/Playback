@@ -84,6 +84,10 @@ void AndroidGameRuntimePort::setSimulationTimeScale(float speed) {
 
 void AndroidGameRuntimePort::applyWorldTime(int32_t ticks) { AndroidGameRuntime::instance().applyWorldTime(ticks); }
 
+bool AndroidGameRuntimePort::supportsDimensionReads() const noexcept {
+    return AndroidGameRuntime::instance().anchors().hasLocalDimensionHooks();
+}
+
 int32_t AndroidGameRuntimePort::readLocalDimensionId() const noexcept {
     return AndroidGameRuntime::instance().readLocalDimensionId();
 }

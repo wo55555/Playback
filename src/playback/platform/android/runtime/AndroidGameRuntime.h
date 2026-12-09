@@ -285,6 +285,7 @@ private:
     std::atomic<bool>            mLoggedFirstInjectSubChunk{false};
     std::atomic<bool>            mLoggedFirstSubChunkReqBytes{false};
     std::atomic<bool>            mLoggedWorldTimeUnresolved{false};
+    std::atomic<bool>            mLoggedDimensionId{false};
 
     // Game-thread snapshot of the local dimension id. readLocalDimensionId() is noexcept and
     // called from the replay tick thread, which must not chase live WeakRefs.

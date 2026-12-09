@@ -56,6 +56,8 @@ using McBoolFn                 = bool (*)(void* mc);
 using McSetSimTimePauseFn      = void (*)(void* mc, bool paused);
 using McSetSimTimeScaleFn      = void (*)(void* mc, float scale);
 using LevelSetTimeFn           = void (*)(void* level, int ticks);
+// int(EntityContext*). Missing the DimensionTypeComponent aborts, so only a spawned player is passed.
+using DimensionTypeGetterFn    = int32_t (*)(void* entityContext);
 using DeleteVoidFn             = void (*)(void* ptr);
 using CreatePacketFn           = AndroidGameRuntime::RawSharedPtr (*)(int packetId);
 using PacketGetIdFn            = int (*)(void const* pkt);
@@ -1100,6 +1102,7 @@ void AndroidGameRuntime::shutdown() {
             mWorldsPathCaptured.store(false, std::memory_order_release);
             mClientInstance.store(nullptr, std::memory_order_release);
             mLocalDimensionId.store(-1, std::memory_order_release);
+            mLoggedDimensionId.store(false, std::memory_order_release);
             mDimensionTransitionScreen.store(false, std::memory_order_release);
             mScreenModel.store(nullptr, std::memory_order_release);
             mPacketsSinceTick.store(0u, std::memory_order_release);
@@ -1900,20 +1903,21 @@ void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
     }
     mDimensionTransitionScreen.store(transition, std::memory_order_release);
 
-    // actorDimensionOff is the unresolved actor->dimension hop (no Actor vtable slot on 1.26.60.4),
-    // so the id stays -1 until that field is pinned down. Never guess an offset here.
+    // Dimension id is the DimensionTypeComponent on the Actor's embedded EntityContext (Actor+8),
+    // not an Actor field. The getter aborts when the component is missing, so it runs only on the
+    // game thread, only for a local player already spawned in the world. Otherwise the cache stays -1.
     int32_t id = -1;
-    if (isSanePtr(ci) && a.actorDimensionOff >= 0 && a.hasLocalDimensionHooks()
-        && isCodePtrInImage(a.ciGetLocalPlayerVa, a)) {
+    if (mInWorld.load(std::memory_order_relaxed) && isSanePtr(ci) && a.hasLocalDimensionHooks()
+        && isCodePtrInImage(a.ciGetLocalPlayerVa, a) && isCodePtrInImage(a.dimensionTypeGetterVa, a)) {
         void* lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(a.ciGetLocalPlayerVa))(ci);
         if (isSanePtr(lp)) {
-            void* control   = readField<void*>(lp, a.actorDimensionOff);
-            void* dimension = readField<void*>(lp, a.actorDimensionOff + static_cast<int32_t>(sizeof(void*)));
-            if (isSanePtr(control) && isSanePtr(dimension)) {
-                uintptr_t const dimVt = readField<uintptr_t>(dimension, 0);
-                if (isSaneAddr(dimVt) && stripTag(dimVt) == stripTag(a.vtableDimension)) {
-                    int32_t const raw = readField<int32_t>(dimension, a.dimensionIdOff);
-                    if (raw >= 0) id = raw;
+            void* const   entityContext = static_cast<uint8_t*>(lp) + 8u;
+            int32_t const raw =
+                reinterpret_cast<DimensionTypeGetterFn>(stripTag(a.dimensionTypeGetterVa))(entityContext);
+            if (raw >= 0) {
+                id = raw;
+                if (!mLoggedDimensionId.exchange(true, std::memory_order_acq_rel)) {
+                    ports::logInfo("AndroidGameRuntime: local dimension id {}", id);
                 }
             }
         }

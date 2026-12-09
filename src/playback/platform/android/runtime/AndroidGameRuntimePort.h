@@ -32,6 +32,7 @@ public:
     void setSimulationTimeScale(float speed) override;
     void applyWorldTime(int32_t ticks) override;
     // pinWeather is a later slice and keeps the IGameRuntime default.
+    [[nodiscard]] bool    supportsDimensionReads() const noexcept override;
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept override;
     [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept override;
     void setHudHidden(bool hidden) override;

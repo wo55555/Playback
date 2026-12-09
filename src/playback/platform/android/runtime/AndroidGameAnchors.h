@@ -166,12 +166,17 @@ struct AndroidGameAnchors {
     uintptr_t localPlayerTeleportToVa          = 0;
     uintptr_t lpLocalPlayerTurnVa              = 0;
     uintptr_t lpApplyTurnDeltaVa               = 0;
-    // Dimension::getDimensionId() (ldr w0,[x0,#off]; ret). The actor->dimension hop is not a
-    // vtable slot on 1.26.60.4, so actorDimensionOff stays unresolved until that is pinned down.
+    // Dimension::getDimensionId() (ldr w0,[x0,#off]; ret). Kept for diagnostics. The local
+    // player's dimension id is not an Actor field on 1.26.60.4, so actorDimensionOff stays
+    // unresolved and the reader uses dimensionTypeGetterVa instead.
     int32_t   actorDimensionOff                = -1;
     int       dimensionGetIdSlot               = -1;
     uintptr_t dimensionGetIdVa                 = 0;
     int32_t   dimensionIdOff                   = -1;
+    // int(EntityContext*) that reads DimensionTypeComponent. Self-discovered; 0 if unresolved.
+    // The component lives on the Actor's embedded EntityContext (Actor+8). Missing the component
+    // aborts, so the caller must only invoke it for a player already spawned in the world.
+    uintptr_t dimensionTypeGetterVa            = 0;
     int       actorLerpMotionSlot              = -1;
     uintptr_t actorLerpMotionVa                = 0;
     uintptr_t actorSetPosVa                    = 0;
