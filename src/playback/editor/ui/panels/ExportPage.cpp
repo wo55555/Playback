@@ -707,15 +707,24 @@ void ExportPage::draw(EditorFrameContext const& ctx) {
         ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - wheel * step, 0.0f, ImGui::GetScrollMaxY()));
     }
     // A finger drag is a left-button drag, which NoScrollWithMouse ignores. A desktop mouse keeps the wheel only.
+    // Sample item-active on the press frame: ImGui later sets ActiveId to the window MoveId even for NoMove windows,
+    // so a live IsAnyItemActive() stays true for a blank-space drag and the scroll never engages.
     ImGuiIO const& io = ImGui::GetIO();
-    if (io.MouseSource == ImGuiMouseSource_TouchScreen && ImGui::IsMouseDown(ImGuiMouseButton_Left)
-        && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
-        float const delta = mCardsDragScroll.update(true, ImGui::GetMousePos().y, ImGui::IsAnyItemActive(), scale);
+    bool const touchDown = io.MouseSource == ImGuiMouseSource_TouchScreen && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    if (touchDown && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        // Only a press that starts on blank space of this cards area may scroll. A widget press (here or elsewhere)
+        // latches blocked; the window MoveId is not ActiveId yet on this frame.
+        bool const blankHere = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::IsAnyItemActive();
+        mCardsPressOnItem    = !blankHere;
+    }
+    if (touchDown && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+        float const delta = mCardsDragScroll.update(true, ImGui::GetMousePos().y, mCardsPressOnItem, scale);
         if (delta != 0.0f) {
             mCardsScroll.cancel();
             ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - delta, 0.0f, ImGui::GetScrollMaxY()));
         }
     } else {
+        if (!touchDown) mCardsPressOnItem = false;
         (void)mCardsDragScroll.update(false, 0.0f, false, scale);
     }
     // Two fingers pan by the gesture delta when their centre is inside this cards area.

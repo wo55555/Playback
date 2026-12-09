@@ -133,6 +133,9 @@ private:
     float                                                      mFooterHeight{};
     export_layout::ScrollKeeper                                mCardsScroll;
     export_layout::DragScroll                                  mCardsDragScroll;
+    // Sampled on the touch press frame, before ImGui claims the window MoveId. Live IsAnyItemActive() is true for the
+    // whole drag even on blank space.
+    bool                                                       mCardsPressOnItem{};
     export_layout::ResumeWatch                                 mResume;
     bool                                                       mLogScrollRestore{};
     int                                                        mTickDraftIn{};
