@@ -580,6 +580,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/recording_components_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_components_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_engine_core_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/replay_engine_export_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_export_timeline_state_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_environment_state_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_playback_clock_test.cpp"

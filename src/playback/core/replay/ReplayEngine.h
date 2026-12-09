@@ -6,6 +6,7 @@
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
+#include "playback/core/replay/ReplayExportTimelineState.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplayBackend.h"
@@ -86,6 +87,9 @@ public:
     sampleEntityAnchor(ReplaySampleTime const& time, std::string const& choice) const override;
     [[nodiscard]] state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const override;
+    void setShotSubject(std::optional<std::string> subject) override;
+    [[nodiscard]] keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const override;
+    void                                      publishCompatSnapshot() const override;
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
     [[nodiscard]] ports::OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const override;
     [[nodiscard]] std::string                              userReplaySubjectChoice() const override;
@@ -114,6 +118,22 @@ public:
     void clearEntityVisibility() override;
     void invalidateEntityVisibility() noexcept override;
 
+    // ports::IReplaySession: Export timeline. The export driver lives in a session adapter; the engine only
+    // owns the shared timeline leaf and the seeks it queues.
+    [[nodiscard]] std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept override;
+    [[nodiscard]] std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept override;
+    void setExportCameraViewpoint(std::optional<keyframe::CameraRenderState> viewpoint) noexcept override;
+    void updateExportObserver(keyframe::CameraRenderState const& viewpoint) override;
+    void
+    setExportCompatCamera(state::editing::model::CameraKeyframeMode mode, std::optional<std::string> subject) override;
+    [[nodiscard]] bool                         beginExportTimeline(int startTick) override;
+    [[nodiscard]] bool                         beginExportCutSeek(int targetTick, bool forceSnapshot = true) override;
+    [[nodiscard]] ports::ReplayExportTickState prepareExportTick(int targetTick) override;
+    [[nodiscard]] bool                         finishExportTimelineInitialization() override;
+    void                                       endExportTimeline() override;
+    [[nodiscard]] bool                         isDimensionTransitionPending() const noexcept override;
+    [[nodiscard]] bool                         isReadyForExport() const override;
+
     [[nodiscard]] bool replayHasServerResourcePacks() const noexcept override;
     [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept override;
 
@@ -123,6 +143,14 @@ public:
 private:
     void clearSessionStateLocked() noexcept;
     void syncAtomicsLocked() noexcept;
+    // Caller holds mMutex. Reads only engine state; world and injection facts come from the caller.
+    [[nodiscard]] ReplayExportTimelineSettle
+    exportTimelineSettleLocked(ports::ReplayWorldState const& world, bool injectionPending) const;
+    // Queues an archive seek the way requestSeek does, without moving the clock first.
+    void queueExportSeekLocked(int tick, bool forceSnapshot);
+    // The tick a pending archive seek left behind. requestSeek moves the clock optimistically; export settle must not.
+    // Consumes a queued archive seek. Caller must not hold mMutex. A failed export seek latches mExportFailed.
+    void consumePendingSeek(bool exportActive);
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
 
@@ -144,6 +172,8 @@ private:
     bool                                    mSnapshotPrimed{false};
     bool                                    mSawWorldActive{false};
     std::optional<int>                      mPendingSeekTick;
+    // Tick the clock showed before requestSeek moved it. Set only for an optimistic archive seek.
+    std::optional<int>                      mTickBeforePendingSeek;
     bool                                    mHasLegacyData{false};
     LegacyReplayData                        mLegacyData;
     std::vector<ports::WorldEntitySnapshot> mCachedLiveEntities;
@@ -151,6 +181,14 @@ private:
     format::ReplayCompatibilityReport       mCompatibilityReport{};
     bool                                    mReplayHasServerResourcePacks{false};
     bool                                    mLoadedWithServerResourcePacksDisabled{false};
+
+    // Export timeline. mExportForceSnapshot stays set until the queued seek is consumed, so a later preview seek
+    // cannot inherit the export's snapshot rebuild. mExportFailed latches a failed export seek until the timeline ends.
+    ReplayExportTimelineState mExport;
+    bool                      mExportForceSnapshot{false};
+    bool                      mExportFailed{false};
+    // Android has no deferred reader-boundary handoff; the field exists so Settle stays shaped like the PC one.
+    bool mReaderBoundaryPending{false};
 
     std::atomic<bool>  mActive{false};
     std::atomic<bool>  mLiveSessionAtomic{false};
