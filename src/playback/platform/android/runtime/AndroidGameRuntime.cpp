@@ -1678,6 +1678,20 @@ void AndroidGameRuntime::setCameraOverride(bool active, float x, float y, float 
         mCameraOverride.fov    = safeFov;
     }
     mCameraOverrideActive.store(true, std::memory_order_release);
+    mCamDiagApplyCalls.store(0, std::memory_order_relaxed);
+    mCamDiagLrcCalls.store(0, std::memory_order_relaxed);
+    uint32_t const n = mCamDiagSetCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n <= 3u || (n % 30u) == 0u) {
+        ports::logInfo(
+            "[CamDiag] set active=1 x={:.2f} y={:.2f} z={:.2f} yaw={:.2f} pitch={:.2f} n={}",
+            x,
+            y,
+            z,
+            yaw,
+            clampedPitch,
+            n
+        );
+    }
 }
 
 void AndroidGameRuntime::clearCameraOverride() {
@@ -2091,41 +2105,57 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
         rot.prevYaw   = ov.yaw;
         writeField<ActorRotationData>(rotComp, 0, rot);
         mTurnTrackValid = false;
-        return;
-    }
-
-    if (!beforeUpdate) {
+    } else if (!beforeUpdate) {
         ActorRotationData rot{};
         rot.pitch     = ov.pitch;
         rot.yaw       = ov.yaw;
         rot.prevPitch = ov.pitch;
         rot.prevYaw   = ov.yaw;
         writeField<ActorRotationData>(rotComp, 0, rot);
-        return;
+    } else {
+        bool const resetOccurred = !mTurnTrackValid || (curResetSeq != mTurnTrackLastResetSeq);
+        if (resetOccurred) {
+            ActorRotationData const curRot = readField<ActorRotationData>(rotComp, 0);
+            float const             dYaw   = wrapDegrees(ov.yaw - curRot.yaw);
+            float const             dPitch = ov.pitch - curRot.pitch;
+            if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
+                Vec2Data const delta{-dPitch, dYaw};
+                reinterpret_cast<LpApplyTurnDeltaFn>(stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
+            }
+            mTurnTrackValid        = true;
+            mTurnTrackLastResetSeq = curResetSeq;
+            mTurnTrackTargetYaw    = ov.yaw;
+            mTurnTrackTargetPitch  = ov.pitch;
+        } else {
+            float const dYaw   = wrapDegrees(ov.yaw - mTurnTrackTargetYaw);
+            float const dPitch = ov.pitch - mTurnTrackTargetPitch;
+            if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
+                Vec2Data const delta{-dPitch, dYaw};
+                reinterpret_cast<LpApplyTurnDeltaFn>(stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
+                mTurnTrackTargetYaw   = ov.yaw;
+                mTurnTrackTargetPitch = ov.pitch;
+            }
+        }
     }
 
-    bool const resetOccurred = !mTurnTrackValid || (curResetSeq != mTurnTrackLastResetSeq);
-    if (resetOccurred) {
-        ActorRotationData const curRot = readField<ActorRotationData>(rotComp, 0);
-        float const             dYaw   = wrapDegrees(ov.yaw - curRot.yaw);
-        float const             dPitch = ov.pitch - curRot.pitch;
-        if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
-            Vec2Data const delta{-dPitch, dYaw};
-            reinterpret_cast<LpApplyTurnDeltaFn>(stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
-        }
-        mTurnTrackValid        = true;
-        mTurnTrackLastResetSeq = curResetSeq;
-        mTurnTrackTargetYaw    = ov.yaw;
-        mTurnTrackTargetPitch  = ov.pitch;
-    } else {
-        float const dYaw   = wrapDegrees(ov.yaw - mTurnTrackTargetYaw);
-        float const dPitch = ov.pitch - mTurnTrackTargetPitch;
-        if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
-            Vec2Data const delta{-dPitch, dYaw};
-            reinterpret_cast<LpApplyTurnDeltaFn>(stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
-            mTurnTrackTargetYaw   = ov.yaw;
-            mTurnTrackTargetPitch = ov.pitch;
-        }
+    uint32_t const n = mCamDiagApplyCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n <= 3u || (n % 30u) == 0u) {
+        Vec3Data const          pos = isSanePtr(svc) ? readField<Vec3Data>(svc, 0) : Vec3Data{};
+        ActorRotationData const rot = readField<ActorRotationData>(rotComp, 0);
+        ports::logInfo(
+            "[CamDiag] apply readback x={:.2f} y={:.2f} z={:.2f} yaw={:.2f} pitch={:.2f} "
+            "wantYaw={:.2f} wantPitch={:.2f} paused={} turnDelta={} n={}",
+            pos.x,
+            pos.y,
+            pos.z,
+            rot.yaw,
+            rot.pitch,
+            ov.yaw,
+            ov.pitch,
+            simPaused ? 1 : 0,
+            hasApplyTurnDelta ? 1 : 0,
+            n
+        );
     }
 }
 
@@ -2879,11 +2909,28 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
         bool const poseFinite = std::isfinite(ov.x) && std::isfinite(ov.y) && std::isfinite(ov.z);
         if (ov.active && poseFinite) {
             Vec3Data const pos{ov.x, ov.y, ov.z};
+            uint32_t const n      = mCamDiagLrcCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            bool const     logNow = n <= 3u || (n % 30u) == 0u;
+            Vec3Data const before = (logNow && anchors.lrcCameraPosOff >= 0)
+                                      ? readField<Vec3Data>(lrc, anchors.lrcCameraPosOff)
+                                      : Vec3Data{};
             if (anchors.lrcCameraPosOff >= 0) {
                 writeField<Vec3Data>(lrc, anchors.lrcCameraPosOff, pos);
             }
             if (anchors.lrcCameraTargetPosOff >= 0) {
                 writeField<Vec3Data>(lrc, anchors.lrcCameraTargetPosOff, pos);
+            }
+            if (logNow) {
+                ports::logInfo(
+                    "[CamDiag] lrc before=({:.2f},{:.2f},{:.2f}) after=({:.2f},{:.2f},{:.2f}) rot=skipped n={}",
+                    before.x,
+                    before.y,
+                    before.z,
+                    pos.x,
+                    pos.y,
+                    pos.z,
+                    n
+                );
             }
         }
     }

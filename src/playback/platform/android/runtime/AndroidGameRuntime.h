@@ -312,6 +312,11 @@ private:
     float    mTurnTrackTargetYaw{0.0f};
     float    mTurnTrackTargetPitch{0.0f};
 
+    // Temporary [CamDiag] rate limits. setCameraOverride may run off the game thread.
+    std::atomic<uint32_t> mCamDiagSetCalls{0};
+    std::atomic<uint32_t> mCamDiagApplyCalls{0};
+    std::atomic<uint32_t> mCamDiagLrcCalls{0};
+
     mutable std::mutex mScreenMutex;
     std::string        mTopScreen;
 
