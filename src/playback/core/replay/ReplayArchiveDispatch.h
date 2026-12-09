@@ -4,6 +4,7 @@
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
+#include "playback/core/replay/EntityPoseInterpolation.h"
 #include "playback/core/replay/ReplayChunkSchedule.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
@@ -104,6 +105,12 @@ private:
     [[nodiscard]] bool stepAndFlushBulkSeek(int steps, ports::IReplayBackend& backend, std::string* error);
     void               applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
     void               applyTickPose(format::ReplayTickBatch const& batch);
+    void               commitRecordedPoses(int64_t tick);
+    void               clearRecordedPoses() noexcept;
+    void               queueRecordedPose(int64_t actorUniqueId, EntityRenderPose previous, EntityRenderPose current);
+    void               queueRecordedCamera(format::ReplayLocalCameraSample const& camera, bool hasViewPose);
+    [[nodiscard]] std::optional<keyframe::CameraRenderState>
+    sampleRecordedPose(int64_t actorUniqueId, ReplaySampleTime const& time, bool recorder) const;
 
     ports::IZipArchive*                            mZip{nullptr};
     format::PlaybackArchiveReader                  mReader;
@@ -120,6 +127,11 @@ private:
     int                                            mAppliedTick{0};
     bool                                           mHasLatestPose{false};
     keyframe::CameraRenderState                    mLatestPose{};
+    // Owned pose history for the recorded player and every other moved entity. PC keeps this in a process
+    // singleton; core owns one per dispatch so two replays cannot share a camera.
+    EntityPoseHistory                              mPoseHistory;
+    int64_t                                        mPoseCommitTick{-1};
+    bool                                           mRecorderPoseCommitted{false};
     std::unordered_map<int64_t, TrackedEntityPose> mEntityPoses;
     std::unordered_map<std::string, int64_t>       mPlayerUuidChoices;
 };

@@ -34,6 +34,24 @@ void setOptionalError(std::string* error, std::string message) {
     return (std::isfinite(value) && value > 10.0f) ? value : 70.0f;
 }
 
+// Actor unique ids are not render keys. The low 32 bits stay unique for the ids this dispatch records.
+[[nodiscard]] EntityRenderKey renderKeyFor(int64_t actorUniqueId) noexcept {
+    return EntityRenderKey{
+        static_cast<uint32_t>(static_cast<uint64_t>(actorUniqueId) >> 32U),
+        static_cast<uint32_t>(static_cast<uint64_t>(actorUniqueId)),
+    };
+}
+
+[[nodiscard]] EntityRenderPose poseFromAnchor(keyframe::CameraRenderState const& pose) noexcept {
+    return EntityRenderPose{
+        EntityRenderPosition{pose.x, pose.y, pose.z},
+        pose.pitch,
+        pose.yaw,
+        pose.yaw,
+        pose.yaw,
+    };
+}
+
 [[nodiscard]] float computeDistance(float ax, float ay, float az, float bx, float by, float bz) noexcept {
     if (!std::isfinite(bx) || !std::isfinite(by) || !std::isfinite(bz)) {
         return 0.0f;
@@ -116,6 +134,7 @@ bool ReplayArchiveDispatch::open(
     mAppliedTick       = 0;
     mHasLatestPose     = false;
     mLatestPose        = {};
+    clearRecordedPoses();
     mEntityPoses.clear();
     mPlayerUuidChoices.clear();
     applySnapshotContext(mReader.initialContext());
@@ -136,8 +155,9 @@ void ReplayArchiveDispatch::close() noexcept {
     mChunkLoaded       = false;
     mCurrentTick       = 0;
     mAppliedTick       = 0;
-    mHasLatestPose     = false;
-    mLatestPose        = {};
+    // The pose history is cleared with the session, matching PC's stop. The latest pose stays so a sample
+    // taken after stop still has the fallback PC keeps beside the interpolator.
+    clearRecordedPoses();
     mEntityPoses.clear();
     mPlayerUuidChoices.clear();
 }
@@ -272,6 +292,9 @@ bool ReplayArchiveDispatch::seekToTick(
     }
 
     mSeekMoveCoalescer.clear();
+    // PC beginSeek drops the interpolator before either an in-place catch-up or a snapshot reload, so a sample
+    // taken during the seek cannot blend toward the pose the playhead just left.
+    clearRecordedPoses();
 
     if (plan.strategy == SeekStrategy::InPlaceForward) {
         int const stepsNeeded = std::max(0, plan.clampedGlobalTick - mCurrentTick);
@@ -299,6 +322,7 @@ bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBacke
 
     mRoster.clear();
     mEntityPoses.clear();
+    clearRecordedPoses();
     mPlayerUuidChoices.clear();
     mModRouter.resetChunkDictionary();
 
@@ -334,6 +358,8 @@ void ReplayArchiveDispatch::dispatchTickBatch(
     }
 
     applyTickPose(batch);
+    // ReplayEntityInterpolator.cpp:1062 commits the applied tick, spanning [tick - 1, tick].
+    commitRecordedPoses(static_cast<int64_t>(mCurrentTick));
     if (!batch.entityMoves.empty()) {
         if (bulkSeek) {
             mSeekMoveCoalescer.recordMoves(batch.entityMoves);
@@ -362,6 +388,13 @@ void ReplayArchiveDispatch::dispatchTickBatch(
 
     if (!bulkSeek) {
         if (!batch.localViewSamples.empty()) {
+            std::vector<LocalViewSample> recorded;
+            recorded.reserve(batch.localViewSamples.size());
+            for (auto const& sample : batch.localViewSamples) {
+                recorded.push_back(LocalViewSample{sample.fraction, sample.pitch, sample.yaw});
+            }
+            mPoseHistory.queueLocalViewSamples(renderKeyFor(protocol::kRecordedPlayerUniqueId), std::move(recorded));
+
             std::vector<ports::ReplayLocalViewSample> samples;
             samples.reserve(batch.localViewSamples.size());
             for (auto const& s : batch.localViewSamples) {
@@ -440,6 +473,7 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
     } else if (pkt.packetId == protocol::PacketIds::RemoveActor) {
         if (auto const uid = protocol::parseRemoveActorUniqueId(pkt.payload)) {
             mEntityPoses.erase(*uid);
+            mPoseHistory.remove(renderKeyFor(*uid));
         }
     }
 
@@ -518,6 +552,27 @@ void ReplayArchiveDispatch::applySnapshotContext(format::PlaybackSnapshotContext
 
     mLatestPose    = keyframe::CameraRenderState{x, y, z, yaw, pitch, 0.0f, fov};
     mHasLatestPose = true;
+
+    // PC seeds the interpolator from the snapshot view and keeps it pending until the first tick commits it.
+    EntityRenderPose const seeded = poseFromAnchor(mLatestPose);
+    queueRecordedPose(protocol::kRecordedPlayerUniqueId, seeded, seeded);
+    if (ctx.hasView) {
+        queueRecordedCamera(
+            format::ReplayLocalCameraSample{
+                .offsetX   = ctx.cameraOffsetX,
+                .offsetY   = ctx.cameraOffsetY,
+                .offsetZ   = ctx.cameraOffsetZ,
+                .fov       = ctx.fov,
+                .hasView   = true,
+                .viewX     = ctx.viewX,
+                .viewY     = ctx.viewY,
+                .viewZ     = ctx.viewZ,
+                .viewYaw   = ctx.viewYaw,
+                .viewPitch = ctx.viewPitch,
+            },
+            true
+        );
+    }
 }
 
 void ReplayArchiveDispatch::applyTickPose(format::ReplayTickBatch const& batch) {
@@ -536,6 +591,18 @@ void ReplayArchiveDispatch::applyTickPose(format::ReplayTickBatch const& batch) 
             sanitizeFov(cam.fov),
         };
         mHasLatestPose = true;
+        queueRecordedCamera(cam, true);
+    } else if (batch.localCamera.has_value()) {
+        queueRecordedCamera(*batch.localCamera, false);
+    } else if (mHasLatestPose) {
+        // CameraAndAudioActionHandlers.cpp:40 only queues a view when this tick has one. Holding the
+        // snapshot view would keep viewWeight at 1 (EntityPoseInterpolation.cpp:180) and hide the motion.
+        queueRecordedCamera(
+            format::ReplayLocalCameraSample{
+                .fov = mLatestPose.fov,
+            },
+            false
+        );
     }
 
     mRoster.observeEntityMoves(batch.entityMoves);
@@ -566,6 +633,12 @@ void ReplayArchiveDispatch::applyTickPose(format::ReplayTickBatch const& batch) 
             };
             mHasLatestPose = true;
         }
+        // A snapshot seed is still pending. Replacing its current keeps the first tick a point, which is what
+        // PC's first movement does to the pose queued by AddPlayer.
+        auto const previous = mEntityPoses.find(move.actorUniqueId);
+        auto const seeded =
+            previous == mEntityPoses.end() ? poseFromAnchor(anchorPose) : poseFromAnchor(previous->second.anchorPose);
+        queueRecordedPose(move.actorUniqueId, seeded, poseFromAnchor(anchorPose));
         mEntityPoses.insert_or_assign(
             move.actorUniqueId,
             TrackedEntityPose{
@@ -577,12 +650,98 @@ void ReplayArchiveDispatch::applyTickPose(format::ReplayTickBatch const& batch) 
             }
         );
     }
+
+    // PC commits every tick, including one where an entity never moved. A seed stays pending until the first
+    // commit, so only a pose that has already been committed needs a held sample on a tick it did not move.
+    if (!mHasLatestPose || !mRecorderPoseCommitted) {
+        return;
+    }
+    bool sawRecorder = false;
+    for (auto const& move : batch.entityMoves) {
+        if (move.actorUniqueId == protocol::kRecordedPlayerUniqueId) {
+            sawRecorder = true;
+            break;
+        }
+    }
+    if (!sawRecorder) {
+        EntityRenderPose const held = poseFromAnchor(mLatestPose);
+        queueRecordedPose(protocol::kRecordedPlayerUniqueId, held, held);
+    }
+}
+
+void ReplayArchiveDispatch::commitRecordedPoses(int64_t tick) {
+    if (tick < 0 || tick == mPoseCommitTick) {
+        return;
+    }
+    mPoseHistory.commit(tick);
+    mPoseCommitTick = tick;
+    if (mHasLatestPose) {
+        mRecorderPoseCommitted = true;
+    }
+}
+
+void ReplayArchiveDispatch::clearRecordedPoses() noexcept {
+    mPoseHistory.clear();
+    mPoseCommitTick        = -1;
+    mRecorderPoseCommitted = false;
+}
+
+void ReplayArchiveDispatch::queueRecordedPose(
+    int64_t          actorUniqueId,
+    EntityRenderPose previous,
+    EntityRenderPose current
+) {
+    mPoseHistory.queuePose(renderKeyFor(actorUniqueId), previous, current);
+}
+
+void ReplayArchiveDispatch::queueRecordedCamera(format::ReplayLocalCameraSample const& camera, bool hasViewPose) {
+    std::optional<EntityRenderPose> view;
+    if (hasViewPose) {
+        view = EntityRenderPose{
+            EntityRenderPosition{camera.viewX, camera.viewY, camera.viewZ},
+            sanitizePitch(camera.viewPitch),
+            sanitizeAngle(camera.viewYaw),
+            sanitizeAngle(camera.viewYaw),
+            sanitizeAngle(camera.viewYaw),
+        };
+    }
+    mPoseHistory.queueCameraOffset(
+        EntityRenderPosition{camera.offsetX, camera.offsetY, camera.offsetZ},
+        camera.fov,
+        std::move(view)
+    );
+}
+
+std::optional<keyframe::CameraRenderState>
+ReplayArchiveDispatch::sampleRecordedPose(int64_t actorUniqueId, ReplaySampleTime const& time, bool recorder) const {
+    auto const it     = mEntityPoses.find(actorUniqueId);
+    bool const player = it != mEntityPoses.end() ? it->second.isPlayer : recorder;
+    // ReplayEntityInterpolator.cpp:1269 adds the camera offset to the actor pose, then fades the
+    // recorded view in by viewWeight. sample() is that composition; sampleCamera also folds in the FOV.
+    if (recorder) {
+        if (auto const camera = mPoseHistory.sampleCamera(renderKeyFor(actorUniqueId), time)) {
+            return camera;
+        }
+    } else if (auto const pose = mPoseHistory.sample(renderKeyFor(actorUniqueId), time, false, player, 0.0f, 0.0f)) {
+        return keyframe::CameraRenderState{
+            pose->position.x,
+            pose->position.y,
+            pose->position.z,
+            pose->yaw,
+            pose->pitch,
+            0.0f,
+            70.0f,
+        };
+    }
+    return std::nullopt;
 }
 
 std::optional<keyframe::CameraRenderState>
 ReplayArchiveDispatch::sampleEntityAnchor(ReplaySampleTime const& time, std::string_view choice) const {
-    (void)time;
     if (choice.empty()) {
+        if (auto const sampled = sampleRecordedPose(protocol::kRecordedPlayerUniqueId, time, true)) {
+            return sampled;
+        }
         if (mHasLatestPose) {
             return mLatestPose;
         }
@@ -590,10 +749,14 @@ ReplayArchiveDispatch::sampleEntityAnchor(ReplaySampleTime const& time, std::str
             return it->second.anchorPose;
         }
     } else if (auto const rawId = resolveSubjectRawId(choice)) {
+        bool const recorder = *rawId == protocol::kRecordedPlayerUniqueId;
+        if (auto const sampled = sampleRecordedPose(*rawId, time, recorder)) {
+            return sampled;
+        }
         if (auto const it = mEntityPoses.find(*rawId); it != mEntityPoses.end()) {
             return it->second.anchorPose;
         }
-        if (*rawId == protocol::kRecordedPlayerUniqueId && mHasLatestPose) {
+        if (recorder && mHasLatestPose) {
             return mLatestPose;
         }
     }

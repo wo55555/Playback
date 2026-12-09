@@ -1117,6 +1117,180 @@ public:
     return writer.finishAndSave(zip, path, error);
 }
 
+// Two recorded-player moves, at the tick that lands on 1 and the tick that lands on 2.
+[[nodiscard]] bool
+writeRecordedPlayerMotionArchive(FakeZipArchive& zip, std::filesystem::path const& path, std::string* error) {
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "RecordedMotion",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 20,
+        },
+        PlaybackSnapshotContext{
+            .x         = 100.0f,
+            .y         = 80.0f,
+            .z         = 0.0f,
+            .yaw       = 180.0f,
+            .pitch     = 0.0f,
+            .fov       = 70.0f,
+            .hasView   = true,
+            .viewX     = 100.0f,
+            .viewY     = 80.0f,
+            .viewZ     = 0.0f,
+            .viewYaw   = 180.0f,
+            .viewPitch = 0.0f,
+        }
+    );
+    EntityMoveSample const first{
+        .actorUniqueId = kRecordedPlayerUniqueId,
+        .x             = 0.0f,
+        .y             = 64.0f,
+        .z             = 0.0f,
+        .pitch         = 0.0f,
+        .yaw           = 0.0f,
+        .headYaw       = 0.0f,
+        .bodyYaw       = 0.0f,
+        .onGround      = true,
+        .isPlayer      = true,
+    };
+    EntityMoveSample const second{
+        .actorUniqueId = kRecordedPlayerUniqueId,
+        .x             = 10.0f,
+        .y             = 64.0f,
+        .z             = 0.0f,
+        .pitch         = 0.0f,
+        .yaw           = 90.0f,
+        .headYaw       = 90.0f,
+        .bodyYaw       = 90.0f,
+        .onGround      = true,
+        .isPlayer      = true,
+    };
+    writer.recordMoveEntities(std::span{&first, 1});
+    writer.recordTick();
+    writer.recordMoveEntities(std::span{&second, 1});
+    writer.recordTick();
+    writer.recordTick();
+    return writer.finishAndSave(zip, path, error);
+}
+
+TEST(ReplayArchiveDispatchTest, SubTickTimeInterpolatesBetweenRecordedPoses) {
+    FakeZipArchive zip;
+    std::string    err;
+    ASSERT_TRUE(writeRecordedPlayerMotionArchive(zip, "memory/recorded_motion.playback", &err)) << err;
+
+    ReplayArchiveDispatch dispatch;
+    CountingReplayBackend backend;
+    ASSERT_TRUE(dispatch.open(zip, "memory/recorded_motion.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(2, backend, false, &err)) << err;
+
+    // ReplaySession.cpp:916 — pose history spans [appliedTick - 1, appliedTick], and
+    // ReplayPlaybackClock.cpp:117 samples appliedTick - 1 plus the partial. After two steps the
+    // applied tick is 2, so the open interval is [1, 2] and a half partial is {3, 2}.
+    auto const midway = dispatch.sampleEntityAnchor(ReplaySampleTime{3, 2}, {});
+    ASSERT_TRUE(midway.has_value());
+    EXPECT_NEAR(midway->x, 5.0f, 1e-3f);
+    EXPECT_NEAR(midway->yaw, 45.0f, 1e-2f);
+    EXPECT_NEAR(midway->y, 64.0f, 1e-3f);
+}
+
+TEST(ReplayArchiveDispatchTest, SeekClearsPoseHistory) {
+    FakeZipArchive zip;
+    std::string    err;
+    ASSERT_TRUE(writeRecordedPlayerMotionArchive(zip, "memory/recorded_seek.playback", &err)) << err;
+
+    ReplayArchiveDispatch dispatch;
+    CountingReplayBackend backend;
+    ASSERT_TRUE(dispatch.open(zip, "memory/recorded_seek.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(2, backend, false, &err)) << err;
+    auto const beforeSeek = dispatch.sampleEntityAnchor(ReplaySampleTime{3, 2}, {});
+    ASSERT_TRUE(beforeSeek.has_value());
+    EXPECT_NEAR(beforeSeek->x, 5.0f, 1e-3f);
+
+    // ReplaySession.cpp:1446 clears the interpolator at the start of a real seek. The reload then
+    // reseeds from the snapshot (ReplaySessionWorld.cpp:473) and the one-tick catch-up commits it,
+    // so the pre-seek [1, 2] blend cannot survive and the landing sample is the snapshot view.
+    ASSERT_TRUE(dispatch.seekToTick(1, backend, &err)) << err;
+    auto const afterSeek = dispatch.sampleEntityAnchor(ReplaySampleTime{1, 2}, {});
+    ASSERT_TRUE(afterSeek.has_value());
+    // ReplaySession.cpp:1495 fast-forwards a forward seek in the same chunk. The snapshot view stays the
+    // previous sample and the landing tick has none, so the half partial is halfway from that view to the move.
+    EXPECT_NEAR(afterSeek->x, 75.0f, 1e-3f);
+    EXPECT_NEAR(afterSeek->yaw, 135.0f, 1e-2f);
+    EXPECT_GT(std::abs(afterSeek->x - beforeSeek->x), 1.0f);
+}
+
+TEST(ReplayArchiveDispatchTest, EmptyHistoryFallsBackToLatestPose) {
+    FakeZipArchive        zip;
+    std::string           err;
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "LatestOnly",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 20,
+        },
+        PlaybackSnapshotContext{
+            .x         = 4.0f,
+            .y         = 70.0f,
+            .z         = -2.0f,
+            .yaw       = 15.0f,
+            .pitch     = -5.0f,
+            .fov       = 80.0f,
+            .hasView   = true,
+            .viewX     = 4.0f,
+            .viewY     = 70.0f,
+            .viewZ     = -2.0f,
+            .viewYaw   = 15.0f,
+            .viewPitch = -5.0f,
+        }
+    );
+    writer.recordTick();
+    ASSERT_TRUE(writer.finishAndSave(zip, "memory/latest_only.playback", &err)) << err;
+
+    ReplayArchiveDispatch dispatch;
+    CountingReplayBackend backend;
+    ASSERT_TRUE(dispatch.open(zip, "memory/latest_only.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    auto const seeded = dispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {});
+    ASSERT_TRUE(seeded.has_value());
+    EXPECT_FLOAT_EQ(seeded->x, 4.0f);
+
+    // ReplaySession.cpp:545 clears the interpolator when a replay stops, and ReplaySession.cpp:675
+    // returns the stored fallback when that history has no entry for the subject. A second sample of
+    // the same time must still resolve, from the latest pose rather than the history.
+    dispatch.close();
+    auto const fallback = dispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {});
+    ASSERT_TRUE(fallback.has_value());
+    EXPECT_FLOAT_EQ(fallback->x, 4.0f);
+    EXPECT_FLOAT_EQ(fallback->y, 70.0f);
+    EXPECT_FLOAT_EQ(fallback->z, -2.0f);
+    EXPECT_FLOAT_EQ(fallback->fov, 80.0f);
+}
+
+TEST(ReplayArchiveDispatchTest, TimeBeforeFirstSampleClampsToSeed) {
+    FakeZipArchive zip;
+    std::string    err;
+    ASSERT_TRUE(writeRecordedPlayerMotionArchive(zip, "memory/recorded_before.playback", &err)) << err;
+
+    ReplayArchiveDispatch dispatch;
+    CountingReplayBackend backend;
+    ASSERT_TRUE(dispatch.open(zip, "memory/recorded_before.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+
+    // EntityPoseInterpolation.cpp:99 returns the interval's previous sample when time is at or before it.
+    // The snapshot view is still pending, so the time is ignored and that seeded view is returned.
+    auto const before = dispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {});
+    ASSERT_TRUE(before.has_value());
+    EXPECT_NEAR(before->x, 100.0f, 1e-3f);
+    EXPECT_NEAR(before->y, 80.0f, 1e-3f);
+    EXPECT_NEAR(before->yaw, 180.0f, 1e-2f);
+}
+
 TEST(ReplayArchiveDispatchTest, ForceSnapshotRebuildsWhereDefaultSeekStepsForward) {
     FakeZipArchive zip;
     std::string    err;
