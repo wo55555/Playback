@@ -635,6 +635,7 @@ local playback_unit_test_files = {
     "tests/unit/exporting/export_pause_and_transparency_test.cpp",
     "tests/unit/exporting/export_pipeline_config_test.cpp",
     "tests/unit/exporting/frame_writer_contract_test.cpp",
+    "tests/unit/exporting/offline_render_boundary_test.cpp",
     "tests/unit/keyframe/keyframe_evaluators_test.cpp",
     "tests/unit/ports/replay_session_defaults_test.cpp",
     "tests/unit/state/editing_commands_test.cpp",
