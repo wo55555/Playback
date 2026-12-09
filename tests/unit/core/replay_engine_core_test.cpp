@@ -1596,5 +1596,184 @@ TEST(ReplayBackendExportContractTest, ReportsSettledOnlyWhenBothQueuesDrain) {
     EXPECT_EQ(runtime.cameraOverrideCalls, 1);
 }
 
+class SpawnCaptureReplayBackend final : public ports::IReplayBackend {
+public:
+    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
+
+    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const& entered, std::string*) override {
+        spec         = entered;
+        world.active = true;
+        world.joined = true;
+        world.ready  = true;
+        return true;
+    }
+
+    void                                  leaveReplayWorld() override { world = {}; }
+    [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
+
+    void applyConfigurationPacket(uint16_t, std::string_view) override {}
+    void applyGamePacket(uint16_t, std::string_view) override {}
+    void setObserverPose(keyframe::CameraRenderState const& entered) override { observer = entered; }
+
+    ReplayWorldSpec                            spec{};
+    ports::ReplayWorldState                    world{};
+    std::optional<keyframe::CameraRenderState> observer;
+};
+
+[[nodiscard]] bool startSpawnArchive(
+    ReplayEngine&                     engine,
+    FakeZipArchive&                   zip,
+    std::filesystem::path const&      path,
+    PlaybackSnapshotContext const&    context,
+    std::span<EntityMoveSample const> moves,
+    std::string*                      error
+) {
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "SpawnBlock",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 20,
+        },
+        context
+    );
+    if (!moves.empty()) {
+        writer.recordMoveEntities(moves);
+    }
+    writer.recordTick();
+    writer.recordTick();
+    return writer.finishAndSave(zip, path, error) && engine.start(path);
+}
+
+TEST(ReplayEngineTest, SpawnBlockUsesFloorOfRecordedPosition) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    // BlockPos(Vec3) floors toward -inf. 0.5 stays in block 0; -0.5 belongs to block -1, not 0.
+    PlaybackSnapshotContext positive{};
+    positive.x       = 0.5f;
+    positive.y       = 64.5f;
+    positive.z       = 0.5f;
+    positive.hasView = true;
+    positive.viewX   = 0.5f;
+    positive.viewY   = 66.12f;
+    positive.viewZ   = 0.5f;
+
+    SpawnCaptureReplayBackend positiveBackend;
+    ReplayEngine              positiveEngine(positiveBackend);
+    std::string               err;
+    ASSERT_TRUE(startSpawnArchive(positiveEngine, zip, "memory/spawn_positive.playback", positive, {}, &err)) << err;
+    EXPECT_EQ(positiveBackend.spec.spawnX, 0);
+    EXPECT_EQ(positiveBackend.spec.spawnZ, 0);
+    // initialCameraPose returns the recorded view when hasView is set, so the spawn floors that view.
+    EXPECT_EQ(positiveBackend.spec.spawnY, 66);
+    positiveEngine.requestStop();
+
+    PlaybackSnapshotContext negative{};
+    negative.x       = -0.5f;
+    negative.y       = 64.0f;
+    negative.z       = -1.1f;
+    negative.hasView = true;
+    negative.viewX   = -0.5f;
+    negative.viewY   = 65.62f;
+    negative.viewZ   = -1.1f;
+
+    SpawnCaptureReplayBackend negativeBackend;
+    ReplayEngine              negativeEngine(negativeBackend);
+    ASSERT_TRUE(startSpawnArchive(negativeEngine, zip, "memory/spawn_negative.playback", negative, {}, &err)) << err;
+    EXPECT_EQ(negativeBackend.spec.spawnX, -1);
+    EXPECT_EQ(negativeBackend.spec.spawnZ, -2);
+    negativeEngine.requestStop();
+}
+
+TEST(ReplayEngineTest, SpawnYUsesSnapshotHeightRange) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    PlaybackSnapshotContext context{};
+    context.x                  = 8.2f;
+    context.y                  = 400.0f;
+    context.z                  = 3.2f;
+    context.hasView            = true;
+    context.viewX              = 8.2f;
+    context.viewY              = 80.0f;
+    context.viewZ              = 3.2f;
+    context.dimensionMinHeight = -64;
+    context.dimensionMaxHeight = 320;
+
+    SpawnCaptureReplayBackend backend;
+    ReplayEngine              engine(backend);
+    std::string               err;
+    ASSERT_TRUE(startSpawnArchive(engine, zip, "memory/spawn_range.playback", context, {}, &err)) << err;
+    // The snapshot range replaces the historical 300 ceiling. 400 floors into block 320.
+    // The view is inside the range, so the spawn floors the view rather than the position above the range.
+    EXPECT_EQ(backend.spec.spawnY, 80);
+    EXPECT_EQ(backend.spec.spawnX, 8);
+    engine.requestStop();
+
+    // An unset range is not a dimension. The historical 300 ceiling stays.
+    PlaybackSnapshotContext unrecorded = context;
+    unrecorded.dimensionMinHeight      = 0;
+    unrecorded.dimensionMaxHeight      = 0;
+    SpawnCaptureReplayBackend unrecordedBackend;
+    ReplayEngine              unrecordedEngine(unrecordedBackend);
+    ASSERT_TRUE(startSpawnArchive(unrecordedEngine, zip, "memory/spawn_unrecorded.playback", unrecorded, {}, &err))
+        << err;
+    EXPECT_EQ(unrecordedBackend.spec.spawnY, 80);
+    unrecordedEngine.requestStop();
+}
+
+TEST(ReplayEngineTest, FreeCameraStaysAtInitialSeedWhenAnchorAppearsLater) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    // No view and a placeholder position: the initial seed has no usable anchor.
+    PlaybackSnapshotContext context{};
+    context.y                  = 32769.6f;
+    context.hasView            = false;
+    context.dimensionMinHeight = -64;
+    context.dimensionMaxHeight = 320;
+
+    EntityMoveSample const move{
+        .actorUniqueId = kRecordedPlayerUniqueId,
+        .x             = 40.0f,
+        .y             = 70.0f,
+        .z             = -12.0f,
+        .pitch         = 5.0f,
+        .yaw           = 90.0f,
+        .headYaw       = 90.0f,
+        .bodyYaw       = 90.0f,
+        .onGround      = true,
+        .isPlayer      = true,
+    };
+
+    SpawnCaptureReplayBackend backend;
+    ReplayEngine              engine(backend);
+    std::string               err;
+    ASSERT_TRUE(startSpawnArchive(engine, zip, "memory/anchor_later.playback", context, std::span{&move, 1}, &err))
+        << err;
+    engine.tickFrame(0.075f);
+
+    // PC does not re-seed the free camera when the anchor appears after open
+    // (ReplaySessionObserver.cpp:1558 teleports only while following or after an explicit request).
+    ASSERT_TRUE(backend.observer.has_value());
+    EXPECT_NEAR(backend.observer->y, 73.62f, 1e-3f);
+    EXPECT_NEAR(backend.observer->x, 0.0f, 1e-3f);
+    engine.requestStop();
+}
+
 } // namespace
 } // namespace playback::core::replay

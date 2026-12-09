@@ -583,6 +583,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/protocol_codec_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/recorded_player_view_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/recording_components_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/replay_snapshot_pose_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_components_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_engine_core_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_engine_export_test.cpp"

@@ -635,6 +635,7 @@ local playback_unit_test_files = {
     "tests/unit/core/protocol_codec_test.cpp",
     "tests/unit/core/recorded_player_view_test.cpp",
     "tests/unit/core/recording_components_test.cpp",
+    "tests/unit/core/replay_snapshot_pose_test.cpp",
     "tests/unit/core/replay_components_test.cpp",
     "tests/unit/core/replay_engine_core_test.cpp",
     "tests/unit/core/replay_engine_export_test.cpp",

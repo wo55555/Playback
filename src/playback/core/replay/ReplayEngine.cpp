@@ -1,6 +1,7 @@
 #include "playback/core/replay/ReplayEngine.h"
 
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/util/PathUtf8.h"
@@ -112,8 +113,27 @@ struct SpawnAndCameraSeed {
         || (sawStack && recordedPacketDeclaresServerPacks(protocol::PacketIds::ResourcePackStack, latestStack));
 }
 
-[[nodiscard]] SpawnAndCameraSeed
-computeSafeSpawnAndInitialCamera(std::optional<keyframe::CameraRenderState> const& pose) noexcept {
+// BlockPos(Vec3) floors toward -inf (Minecraft.Windows.exe 26.60, floorf then cvttss2si at RVA 0x74F4EA2).
+// The player then stands at the block centre, so a recorded 0.5 stays in block 0 instead of rounding to 1.
+[[nodiscard]] int32_t recordedPositionToSpawnBlock(float value) noexcept {
+    if (!std::isfinite(value)) {
+        return 0;
+    }
+    return static_cast<int32_t>(std::floor(value));
+}
+
+// ReplaySessionInternal.h:115 accepts a recorded range only when both ends are 16-aligned and ordered.
+// A zero pair is the unset snapshot default, not a dimension, so the caller keeps its own clamp.
+[[nodiscard]] bool snapshotHasOwnHeightRange(int32_t minimum, int32_t maximum) noexcept {
+    auto const height = static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum);
+    return minimum != 0 && maximum != 0 && minimum % 16 == 0 && maximum % 16 == 0 && height > 0 && height % 16 == 0;
+}
+
+[[nodiscard]] SpawnAndCameraSeed computeSafeSpawnAndInitialCamera(
+    std::optional<keyframe::CameraRenderState> const& pose,
+    int32_t                                           dimensionMinHeight = 0,
+    int32_t                                           dimensionMaxHeight = 0
+) noexcept {
     if (!pose.has_value()) {
         return SpawnAndCameraSeed{};
     }
@@ -121,14 +141,21 @@ computeSafeSpawnAndInitialCamera(std::optional<keyframe::CameraRenderState> cons
     auto const& p            = *pose;
     bool const  finiteCoords = std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
     bool const  nonZero = finiteCoords && (std::abs(p.x) > 1e-3f || std::abs(p.y) > 1e-3f || std::abs(p.z) > 1e-3f);
-    float const baseX   = nonZero ? p.x : 0.0f;
-    float const baseY   = nonZero ? std::clamp(p.y, -58.0f, 300.0f) : 80.0f;
+    float const baseX        = nonZero ? p.x : 0.0f;
     float const baseZ   = nonZero ? p.z : 0.0f;
+    // The snapshot's own range wins. Without one, keep the historical 300 ceiling.
+    float const minY  = snapshotHasOwnHeightRange(dimensionMinHeight, dimensionMaxHeight)
+                          ? static_cast<float>(dimensionMinHeight)
+                          : -58.0f;
+    float const maxY  = snapshotHasOwnHeightRange(dimensionMinHeight, dimensionMaxHeight)
+                          ? static_cast<float>(dimensionMaxHeight)
+                          : 300.0f;
+    float const baseY = nonZero ? std::clamp(p.y, minY, maxY) : 80.0f;
 
     SpawnAndCameraSeed seed{};
-    seed.spawnX   = static_cast<int32_t>(std::llround(baseX));
-    seed.spawnY   = static_cast<int32_t>(std::llround(baseY));
-    seed.spawnZ   = static_cast<int32_t>(std::llround(baseZ));
+    seed.spawnX   = recordedPositionToSpawnBlock(baseX);
+    seed.spawnY   = recordedPositionToSpawnBlock(baseY);
+    seed.spawnZ   = recordedPositionToSpawnBlock(baseZ);
     seed.camX     = baseX;
     seed.camY     = baseY;
     seed.camZ     = baseZ;
@@ -380,7 +407,18 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
                      && mDispatch.isOpen();
         if (archiveOpened) {
             auto const& meta = mDispatch.meta();
-            auto const  seed = computeSafeSpawnAndInitialCamera(mDispatch.initialCameraPose());
+            // ReplaySession.cpp:314 reads the range from the snapshot context before building the spawn.
+            // The dispatch keeps its reader private, so this reads the same open archive once.
+            format::PlaybackArchiveReader heightReader;
+            std::string                   heightErr;
+            int32_t                       minHeight = 0;
+            int32_t                       maxHeight = 0;
+            if (heightReader.open(ports::zipArchive(), filePath, &heightErr)) {
+                minHeight = heightReader.initialContext().dimensionMinHeight;
+                maxHeight = heightReader.initialContext().dimensionMaxHeight;
+                heightReader.close();
+            }
+            auto const seed  = computeSafeSpawnAndInitialCamera(mDispatch.initialCameraPose(), minHeight, maxHeight);
             totalTicks       = std::max(1, mDispatch.schedule().totalTicks());
 
             spec.levelName = meta.worldName.empty() ? (meta.name.empty() ? std::string("Playback Replay") : meta.name)
@@ -441,9 +479,9 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
 
         if (!legacyData.samples.empty()) {
             auto const& s0 = legacyData.samples.front();
-            spec.spawnX    = static_cast<int32_t>(std::llround(s0.x));
-            spec.spawnY    = std::clamp(static_cast<int32_t>(std::llround(s0.y)), 4, 240);
-            spec.spawnZ    = static_cast<int32_t>(std::llround(s0.z));
+            spec.spawnX    = recordedPositionToSpawnBlock(s0.x);
+            spec.spawnY    = std::clamp(recordedPositionToSpawnBlock(s0.y), 4, 240);
+            spec.spawnZ    = recordedPositionToSpawnBlock(s0.z);
             camX           = s0.x;
             camY           = s0.y;
             camZ           = s0.z;
