@@ -33,6 +33,7 @@
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/IReplayBackend.h"
+#include "playback/state/editing/models/Track.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/fakes/fake_zip_archive.h"
@@ -234,6 +235,160 @@ TEST(ReplayClockTest, AdvancesWrapsPausesAndSamplesRenderTimes) {
     auto const activeCamSample = clock.cameraRenderSampleTime(true);
     ASSERT_TRUE(activeCamSample.has_value());
     EXPECT_EQ(activeCamSample->floorTick(), 4);
+}
+
+// ReplaySession.cpp:916-938 and ReplayPlaybackClock.cpp:111-118. Entity pose trails the camera by one tick;
+// the partial is the same value for both. Speed only changes how fast the accumulator reaches that partial.
+TEST(ReplayClockTest, EntitySampleTrailsCameraWhilePlaying) {
+    ReplayClock clock;
+    clock.reset(40, false);
+    clock.setPlaybackSpeed(1.0f);
+    auto const adv = clock.advanceFrame(0.025f); // 0.5 of a 20 Hz tick at 1x
+    EXPECT_EQ(adv.steps, 0);
+    EXPECT_EQ(clock.currentTick(), 0);
+    EXPECT_NEAR(clock.previewPartialTick(), 0.5f, 1e-4f);
+
+    EXPECT_FALSE(clock.entityRenderSampleTime(true).has_value());
+    auto const camera = clock.cameraRenderSampleTime(true);
+    ASSERT_TRUE(camera.has_value());
+    EXPECT_EQ(camera->floorTick(), 0);
+    EXPECT_NEAR(camera->partialTick(), 0.5f, 1e-4f);
+
+    clock.setCurrentAndAppliedTick(7);
+    (void)clock.advanceFrame(0.025f);
+    EXPECT_EQ(clock.appliedTick(), 7);
+    EXPECT_NEAR(clock.previewPartialTick(), 0.5f, 1e-4f);
+
+    auto const entity = clock.entityRenderSampleTime(true);
+    ASSERT_TRUE(entity.has_value());
+    EXPECT_EQ(entity->floorTick(), 6);
+    EXPECT_NEAR(entity->partialTick(), 0.5f, 1e-4f);
+    auto const cameraAtSeven = clock.cameraRenderSampleTime(true);
+    ASSERT_TRUE(cameraAtSeven.has_value());
+    EXPECT_EQ(cameraAtSeven->floorTick(), 7);
+    EXPECT_NEAR(cameraAtSeven->partialTick(), 0.5f, 1e-4f);
+}
+
+TEST(ReplayClockTest, PausedSampleKeepsFrozenPartial) {
+    ReplayClock clock;
+    clock.reset(40, false);
+    clock.setCurrentAndAppliedTick(5);
+    auto const adv = clock.advanceFrame(0.01f); // 0.2 of a tick
+    EXPECT_EQ(adv.steps, 0);
+    EXPECT_NEAR(clock.previewPartialTick(), 0.2f, 1e-4f);
+
+    clock.setPaused(true);
+    auto const held = clock.advanceFrame(0.5f);
+    EXPECT_EQ(held.steps, 0);
+    EXPECT_EQ(clock.appliedTick(), 5);
+    EXPECT_NEAR(clock.previewPartialTick(), 0.2f, 1e-4f);
+
+    auto const entity = clock.entityRenderSampleTime(true);
+    ASSERT_TRUE(entity.has_value());
+    EXPECT_EQ(entity->floorTick(), 4);
+    EXPECT_NEAR(entity->partialTick(), 0.2f, 1e-4f);
+    auto const camera = clock.cameraRenderSampleTime(true);
+    ASSERT_TRUE(camera.has_value());
+    EXPECT_EQ(camera->floorTick(), 5);
+    EXPECT_NEAR(camera->partialTick(), 0.2f, 1e-4f);
+}
+
+TEST(ReplayClockTest, HalfAndDoubleSpeedScaleTheSamePartial) {
+    ReplayClock half;
+    half.reset(40, false);
+    half.setCurrentAndAppliedTick(8);
+    half.setPlaybackSpeed(0.5f);
+    auto const halfAdv = half.advanceFrame(0.05f); // 0.5 tick * 0.5 speed
+    EXPECT_EQ(halfAdv.steps, 0);
+    EXPECT_NEAR(half.previewPartialTick(), 0.5f, 1e-4f);
+    auto const halfEntity = half.entityRenderSampleTime(true);
+    ASSERT_TRUE(halfEntity.has_value());
+    EXPECT_EQ(halfEntity->floorTick(), 7);
+    EXPECT_NEAR(halfEntity->partialTick(), 0.5f, 1e-4f);
+    auto const halfCamera = half.cameraRenderSampleTime(true);
+    ASSERT_TRUE(halfCamera.has_value());
+    EXPECT_EQ(halfCamera->floorTick(), 8);
+
+    ReplayClock fast;
+    fast.reset(40, false);
+    fast.setCurrentAndAppliedTick(8);
+    fast.setPlaybackSpeed(2.0f);
+    auto const fastAdv = fast.advanceFrame(0.0125f); // 0.25 tick * 2 speed
+    EXPECT_EQ(fastAdv.steps, 0);
+    EXPECT_NEAR(fast.previewPartialTick(), 0.5f, 1e-4f);
+    auto const fastEntity = fast.entityRenderSampleTime(true);
+    ASSERT_TRUE(fastEntity.has_value());
+    EXPECT_EQ(fastEntity->floorTick(), 7);
+    EXPECT_NEAR(fastEntity->partialTick(), 0.5f, 1e-4f);
+}
+
+TEST(ReplayClockTest, SeekResetsPartialAndStillTrails) {
+    ReplayClock clock;
+    clock.reset(40, false);
+    clock.setCurrentAndAppliedTick(9);
+    (void)clock.advanceFrame(0.02f);
+    EXPECT_GT(clock.previewPartialTick(), 0.0f);
+
+    // ReplaySession.cpp:1149-1163 freezes partial 0 when a paused seek lands. seek() does the same.
+    clock.seek(4);
+    clock.setAppliedTick(4);
+    EXPECT_FLOAT_EQ(clock.previewPartialTick(), 0.0f);
+    auto const entity = clock.entityRenderSampleTime(true);
+    ASSERT_TRUE(entity.has_value());
+    EXPECT_EQ(entity->floorTick(), 3);
+    // ReplaySampleTime.h:29 reports an exact tick as partial 1, so the step ends instead of starting late.
+    EXPECT_NEAR(entity->partialTick(), 1.0f, 1e-4f);
+    auto const camera = clock.cameraRenderSampleTime(true);
+    ASSERT_TRUE(camera.has_value());
+    EXPECT_EQ(camera->floorTick(), 4);
+}
+
+TEST(ReplayClockTest, AppliedTickZeroClampsEntitySample) {
+    ReplayClock clock;
+    clock.reset(40, false);
+    (void)clock.advanceFrame(0.01f);
+    EXPECT_EQ(clock.appliedTick(), 0);
+    EXPECT_FALSE(clock.entityRenderSampleTime(true).has_value());
+
+    clock.setAppliedTick(-3);
+    EXPECT_EQ(clock.appliedTick(), 0);
+    EXPECT_FALSE(clock.entityRenderSampleTime(true).has_value());
+
+    auto const camera = clock.cameraRenderSampleTime(true);
+    ASSERT_TRUE(camera.has_value());
+    EXPECT_EQ(camera->floorTick(), 0);
+}
+
+TEST(ReplayClockTest, ExportTimelineSkipsFreezeAndTrailsAppliedTick) {
+    ReplayClock clock;
+    clock.reset(40, false);
+    clock.setCurrentAndAppliedTick(6);
+
+    playback::state::editing::model::FreezeTrack track;
+    track.enabled       = true;
+    track.keysByTick[2] = playback::state::editing::model::FreezeKeyframe{true, 0};
+    clock.setFreezeTrack(track);
+
+    auto const frozen = clock.entityRenderSampleTime(true);
+    ASSERT_TRUE(frozen.has_value());
+    // ReplaySession.cpp:930: frozen entity time is clientTick - 1. Delay 0 pins clientTick at the anchor.
+    EXPECT_EQ(frozen->floorTick(), 1);
+
+    // ReplaySession.cpp:923: an active export timeline does not consult the freeze track.
+    clock.setExportTimelineActive(true);
+    auto const exported = clock.entityRenderSampleTime(true);
+    ASSERT_TRUE(exported.has_value());
+    EXPECT_EQ(exported->floorTick(), 5);
+    // ReplaySampleTime.h:29 reports an exact tick as partial 1, so the step ends instead of starting late.
+    EXPECT_NEAR(exported->partialTick(), 1.0f, 1e-4f);
+    auto const camera = clock.cameraRenderSampleTime(true);
+    ASSERT_TRUE(camera.has_value());
+    EXPECT_EQ(camera->floorTick(), 6);
+
+    clock.setExportTimelineActive(false);
+    auto const restored = clock.entityRenderSampleTime(true);
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_EQ(restored->floorTick(), 1);
 }
 
 // --- ReplayCameraController tests ---

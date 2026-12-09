@@ -1,5 +1,6 @@
 #include "playback/core/replay/ReplayClock.h"
 
+#include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 
 #include <algorithm>
@@ -49,8 +50,9 @@ void ReplayClock::reset(int totalTicks, bool paused) noexcept {
     mPreviewPartialTick  = 0.0f;
     mPlaybackSpeed       = 1.0f;
     mClipSpeedScale      = 1.0f;
-    mPaused              = paused;
-    mFreezeTrack.present = false;
+    mPaused               = paused;
+    mExportTimelineActive = false;
+    mFreezeTrack.present  = false;
     mFreezeTrack.enabled = true;
     mFreezeTrack.locked  = false;
     mFreezeTrack.keysByTick.clear();
@@ -118,6 +120,8 @@ void ReplayClock::setClipSpeedScale(float scale) noexcept {
 }
 
 void ReplayClock::setFreezeTrack(state::editing::model::FreezeTrack const& track) { mFreezeTrack = track; }
+
+void ReplayClock::setExportTimelineActive(bool active) noexcept { mExportTimelineActive = active; }
 
 ReplayClock::FrameAdvance ReplayClock::advanceFrame(float dtSeconds, int maxStepsPerFrame) noexcept {
     FrameAdvance result{};
@@ -187,22 +191,28 @@ std::optional<ReplaySampleTime> ReplayClock::entityRenderSampleTime(bool session
         return std::nullopt;
     }
 
-    float const partial = std::clamp(mPreviewPartialTick, 0.0f, 0.999f);
-    if (keyframe::hasActiveFreezeTrack(mFreezeTrack)) {
+    // ReplaySession.cpp:920 reads mCurrentTick, not the freeze-advanced applied tick.
+    // Export timelines skip the freeze track and sample that tick minus one.
+    auto const appliedTick = std::max(0, mCurrentTick);
+    if (appliedTick == 0) {
+        return std::nullopt;
+    }
+    float const partial = mPreviewPartialTick;
+    if (!mExportTimelineActive && keyframe::hasActiveFreezeTrack(mFreezeTrack)) {
         long double const playhead =
             static_cast<long double>(std::max(0, mCurrentTick)) + static_cast<long double>(partial);
         auto const eval = keyframe::evaluateFreezeAt(mFreezeTrack, playhead);
         if (eval.frozen) {
-            long double const clampedClient = std::max(0.0L, eval.clientTick);
-            auto const        whole         = static_cast<int64_t>(std::floor(clampedClient));
-            auto const        frac =
-                std::clamp(static_cast<float>(clampedClient - static_cast<long double>(whole)), 0.0f, 0.999f);
-            return ReplaySampleTime::fromPreview(whole, frac).value_or(ReplaySampleTime{whole, 1});
+            long double const entityTime = eval.clientTick - 1.0L;
+            if (entityTime < 0.0L) {
+                return std::nullopt;
+            }
+            auto const whole = static_cast<int64_t>(std::floor(entityTime));
+            auto const frac  = static_cast<float>(entityTime - static_cast<long double>(whole));
+            return ReplaySampleTime::fromPreview(whole, frac);
         }
     }
-
-    int const tick = std::max(0, mAppliedTick);
-    return ReplaySampleTime::fromPreview(tick, partial).value_or(ReplaySampleTime{tick, 1});
+    return ReplayPlaybackClock::entitySample(appliedTick, partial);
 }
 
 std::optional<ReplaySampleTime> ReplayClock::cameraRenderSampleTime(bool sessionActive) const noexcept {
@@ -210,9 +220,8 @@ std::optional<ReplaySampleTime> ReplayClock::cameraRenderSampleTime(bool session
         return std::nullopt;
     }
 
-    int const   tick    = std::max(0, mCurrentTick);
-    float const partial = std::clamp(mPreviewPartialTick, 0.0f, 0.999f);
-    return ReplaySampleTime::fromPreview(tick, partial).value_or(ReplaySampleTime{tick, 1});
+    // ReplaySession.cpp:909-914. Camera samples the playhead plus the same partial, including tick 0.
+    return ReplayPlaybackClock::cameraSample(std::max(0, mCurrentTick), mPreviewPartialTick);
 }
 
 } // namespace playback::core::replay

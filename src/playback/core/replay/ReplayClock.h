@@ -45,6 +45,9 @@ public:
 
     void setFreezeTrack(state::editing::model::FreezeTrack const& track);
 
+    // Export timelines sample the landed playhead and skip freeze tracks, matching ReplaySession.
+    void setExportTimelineActive(bool active) noexcept;
+
     [[nodiscard]] FrameAdvance advanceFrame(float dtSeconds, int maxStepsPerFrame = 16) noexcept;
 
     [[nodiscard]] std::optional<ReplaySampleTime> entityRenderSampleTime(bool sessionActive) const noexcept;
@@ -59,6 +62,7 @@ private:
     float                              mPlaybackSpeed{1.0f};
     float                              mClipSpeedScale{1.0f};
     bool                               mPaused{false};
+    bool                               mExportTimelineActive{false};
     state::editing::model::FreezeTrack mFreezeTrack{};
 };
 

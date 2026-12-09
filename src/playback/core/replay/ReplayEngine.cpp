@@ -883,11 +883,10 @@ void ReplayEngine::tickFrame(float dtSeconds) {
         auto const                                 camSampleTime = mClock.cameraRenderSampleTime(true);
         std::optional<keyframe::CameraRenderState> followedAnchor;
         if (mCamera.isFollowingRecordedPlayer()) {
-            auto const entSampleTime = mClock.entityRenderSampleTime(true);
-            followedAnchor           = sampleEntityAnchorLocked(
-                entSampleTime.value_or(ReplaySampleTime{mClock.currentTick(), 1}),
-                mCamera.userSubjectChoice()
-            );
+            // Null at applied tick 0 is the PC trail (history has no previous tick), not a missing sample.
+            if (auto const entSampleTime = mClock.entityRenderSampleTime(true)) {
+                followedAnchor = sampleEntityAnchorLocked(*entSampleTime, mCamera.userSubjectChoice());
+            }
         }
 
         camOut = mCamera.evaluateFrame(
@@ -1510,6 +1509,7 @@ bool ReplayEngine::beginExportTimeline(int startTick) {
         std::lock_guard lock(mMutex);
         if (!mExport.begin(startTick, exportTimelineSettleLocked(world, injectionPending))) return false;
         startTick = mExport.targetTick();
+        mClock.setExportTimelineActive(true);
         mClock.setPaused(true);
         // The playhead stays where it is until tickFrame consumes the seek, matching the PC session.
         queueExportSeekLocked(startTick, true);
@@ -1598,6 +1598,7 @@ void ReplayEngine::endExportTimeline() {
             // Pause stays as the timeline left it. ReplayExportDriver restores the pre-export pause itself.
             mExport.end();
             mExportFailed = false;
+            mClock.setExportTimelineActive(false);
             syncAtomicsLocked();
         }
     }
