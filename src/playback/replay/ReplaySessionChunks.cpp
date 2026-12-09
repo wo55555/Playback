@@ -690,11 +690,12 @@ bool ReplaySession::ensureChunkInjectionPlan() {
         mReplayFailed = true;
         return false;
     }
-    auto const&  rotation       = player->getRotation();
-    auto const&  playerPosition = player->getPosition();
-    auto const   position       = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive && mExportCameraViewpoint
-                                    ? *mExportCameraViewpoint
-                                    : ReplayCameraViewpoint{playerPosition.x, playerPosition.y, playerPosition.z};
+    auto const&  rotation        = player->getRotation();
+    auto const&  playerPosition  = player->getPosition();
+    auto const   exportViewpoint = exportCameraViewpoint();
+    auto const   position        = mExport.phase() != ReplayExportTimelinePhase::Inactive && exportViewpoint
+                                     ? *exportViewpoint
+                                     : ReplayCameraViewpoint{playerPosition.x, playerPosition.y, playerPosition.z};
     PlaybackView view{position.x, position.y, position.z, rotation.y, rotation.x};
     mChunkInjectionStartedAt = std::chrono::steady_clock::now();
     if (!prepareChunkInjectionPlan(view)) {
@@ -712,8 +713,8 @@ bool ReplaySession::ensureChunkInjectionPlan() {
 bool ReplaySession::chunkInjectionHoldsReplay() const {
     if (!mChunkInjectionPending) return false;
     return !mSeekDeferral.timelineStreaming() || mSeekTargetTick >= 0
-        || mRequestedSeekTick.load(std::memory_order_acquire) >= 0 || mExportSeekRequested
-        || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive
+        || mRequestedSeekTick.load(std::memory_order_acquire) >= 0 || mExport.seekRequested()
+        || mExport.phase() != ReplayExportTimelinePhase::Inactive
         || (hasPendingReplayReaderBoundary() && nextReaderForcesSnapshot());
 }
 
@@ -721,7 +722,7 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
     if (!mChunkInjectionPending) return true;
     if (mSnapshotGamePacketPhase == SnapshotGamePacketPhase::WaitingAfterPlayerList) {
         // A seek is waiting on these, so it drains them in one pass instead of spreading them over client ticks.
-        bool const seeking = mSeekTargetTick >= 0 && !mExportSeekRequested;
+        bool const seeking = mSeekTargetTick >= 0 && !mExport.seekRequested();
         auto const deadline =
             std::chrono::steady_clock::now() + (seeking ? SeekEntityPacketBudget : SnapshotGamePacketBudget);
         if (!flushPendingSnapshotGamePackets(
@@ -817,7 +818,7 @@ bool ReplaySession::tryFinishChunkInjection(std::optional<std::chrono::steady_cl
 }
 
 std::optional<size_t> ReplaySession::levelChunksInFlightLimit() const {
-    if (mSeekTargetTick >= 0 && !mExportSeekRequested) {
+    if (mSeekTargetTick >= 0 && !mExport.seekRequested()) {
         return std::nullopt;
     }
     return MAX_LEVEL_CHUNKS_IN_FLIGHT;
@@ -1263,7 +1264,7 @@ bool ReplaySession::finishChunkInjection() {
 
     // Preserve the 1-tick PlayerList -> remote AddPlayer skin timing when remote players are queued;
     // when an interactive seek has no remote AddPlayer packets left, drain non-player snapshot packets now.
-    bool const seeking = mSeekTargetTick >= 0 && !mExportSeekRequested;
+    bool const seeking = mSeekTargetTick >= 0 && !mExport.seekRequested();
     bool const hasPendingRemotePlayers =
         std::any_of(mPendingSnapshotGamePackets.begin(), mPendingSnapshotGamePackets.end(), [](auto const& entry) {
             return entry.first == MinecraftPacketIds::AddPlayer;
@@ -1347,7 +1348,7 @@ void ReplaySession::enqueueCachedChunkPacket(int index, bool levelChunk) {
 // Each timeline batch stops catch-up until the client finishes loading it, and a seek crosses many batches that
 // re-send the same columns. Held back, they load as one batch with only the latest data per column.
 bool ReplaySession::seekChunkDeferralOpen() const {
-    if (mSeekTargetTick < 0 || mExportSeekRequested || mIsProcessingSnapshot || mApplyingChunkSnapshot
+    if (mSeekTargetTick < 0 || mExport.seekRequested() || mIsProcessingSnapshot || mApplyingChunkSnapshot
         || pendingReplayDimension()) {
         return false;
     }
@@ -1358,7 +1359,7 @@ bool ReplaySession::seekChunkDeferralOpen() const {
 bool ReplaySession::deferSeekChunk(int index, bool levelChunk) {
     // A deferral cannot outlive the conditions that close it, or the held data would land over newer packets.
     if (mSeekDeferral.chunksDeferred()
-        && (mExportSeekRequested || mIsProcessingSnapshot || mApplyingChunkSnapshot || pendingReplayDimension())) {
+        && (mExport.seekRequested() || mIsProcessingSnapshot || mApplyingChunkSnapshot || pendingReplayDimension())) {
         flushSeekChunks();
         if (mReplayFailed) return false;
     }
@@ -1420,8 +1421,8 @@ bool ReplaySession::holdSeekBlockPacket(Packet const& packet, std::string_view p
 }
 
 bool ReplaySession::canStreamTimelineChunks() const {
-    return !mIsProcessingSnapshot && !mApplyingChunkSnapshot && mSeekTargetTick < 0 && !mExportSeekRequested
-        && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && !pendingReplayDimension()
+    return !mIsProcessingSnapshot && !mApplyingChunkSnapshot && mSeekTargetTick < 0 && !mExport.seekRequested()
+        && mExport.phase() == ReplayExportTimelinePhase::Inactive && !pendingReplayDimension()
         && !mSeekDeferral.dimensionEntryChunks();
 }
 

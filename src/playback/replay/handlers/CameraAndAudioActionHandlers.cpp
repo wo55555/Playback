@@ -67,7 +67,7 @@ void ReplaySession::onLocalViewSamples(std::span<core::format::LocalViewSample c
 }
 
 void ReplaySession::onMemorySound(core::format::MemorySoundRecord const& record) {
-    bool const pausedNonExport = isPaused() && mExportTimelinePhase != ReplayExportTimelinePhase::Continuous;
+    bool const pausedNonExport = isPaused() && mExport.phase() != ReplayExportTimelinePhase::Continuous;
     if (isSeekPending() || mIsProcessingSnapshot || pausedNonExport || audio::preview::shouldDropNewSounds()) {
         return;
     }

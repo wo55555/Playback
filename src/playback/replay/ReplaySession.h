@@ -8,6 +8,7 @@
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayEnvironmentState.h"
+#include "playback/core/replay/ReplayExportTimelineState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
 #include "playback/core/replay/ReplayPlaybackClock.h"
@@ -83,7 +84,7 @@ using SteadyTimePoint = std::chrono::steady_clock::time_point;
 
 using ReplayExportTickState = ports::ReplayExportTickState;
 
-enum class ReplayExportTimelinePhase : uint8_t { Inactive, Initializing, Continuous };
+using ReplayExportTimelinePhase = core::replay::ReplayExportTimelinePhase;
 
 // None: no camera track under the playhead. Keyframe: a keyframe track drives the camera. Person: a first- or
 // third-person track follows its subject.
@@ -200,18 +201,15 @@ private:
     core::replay::DeferredSeekMoveCoalescer                   mDeferredSeekMoves;
     bool                                                      mSeekBulkCatchUpDirty{};
 
-    std::atomic<bool>                    mStopRequested{false};
-    std::atomic<int>                     mRequestedSeekTick{-1};
-    int                                  mSeekTargetTick{-1};
-    bool                                 mExportSeekRequested{};
-    bool                                 mSnapMovementDuringSeek{};
-    bool                                 mSeekParticlesCleared{};
-    bool                                 mSeekParticlesStale{};
-    ReplayExportTimelinePhase            mExportTimelinePhase{ReplayExportTimelinePhase::Inactive};
-    int                                  mExportTargetTick{-1};
-    bool                                 mExportForceSnapshotOnSeek{false};
-    std::optional<ReplayCameraViewpoint> mExportCameraViewpoint;
-    playback::core::replay::ReplayPlaybackClock mPlaybackClock;
+    std::atomic<bool> mStopRequested{false};
+    std::atomic<int>  mRequestedSeekTick{-1};
+    int               mSeekTargetTick{-1};
+    bool              mSnapMovementDuringSeek{};
+    bool              mSeekParticlesCleared{};
+    bool              mSeekParticlesStale{};
+    // Phase, target tick, seek-requested flag, viewpoint and shot. The session still owns the platform side effects.
+    playback::core::replay::ReplayExportTimelineState mExport;
+    playback::core::replay::ReplayPlaybackClock       mPlaybackClock;
     mutable std::mutex                   mPreviewFreezeMutex;
     state::editing::model::FreezeTrack   mPreviewFreezeTrack;
     int                                  mPreviewPlayheadTick{0};
@@ -232,9 +230,8 @@ private:
     std::optional<keyframe::CameraRenderState> mPendingObserverPark;
     std::optional<keyframe::CameraRenderState> mFollowHeldPose;
     bool                                       mFollowExitParkPending{false};
+    // Guards the export shot inside mExport together with the preview custom-third-person fields below.
     mutable std::mutex                         mCompatShotMutex;
-    state::editing::model::CameraKeyframeMode  mExportShotMode{state::editing::model::CameraKeyframeMode::Interpolated};
-    std::optional<std::string>                 mExportShotSubject;
     bool                                       mPreviewCustomThirdPerson{false};
     std::string                                mPreviewCustomThirdPersonSubject;
 
@@ -677,6 +674,12 @@ private:
 
     [[nodiscard]] bool hasPendingReplayReaderBoundary() const;
 
+    // Facts the export-timeline machine decides from. The session still owns every platform side effect.
+    [[nodiscard]] core::replay::ReplayExportTimelineSettle exportTimelineSettle() const;
+
+    [[nodiscard]] static ReplayCameraViewpoint toReplayViewpoint(keyframe::CameraRenderState const& state) noexcept;
+    [[nodiscard]] static keyframe::CameraRenderState toRenderState(ReplayCameraViewpoint const& viewpoint) noexcept;
+
     [[nodiscard]] bool advanceReplayReader(bool stopAtEnd);
 
     [[nodiscard]] bool advanceReplayTick(bool stopAtEnd);
@@ -947,7 +950,7 @@ public:
     [[nodiscard]] int getCurrentTick() const {
         int const requestedTick = mRequestedSeekTick.load(std::memory_order_acquire);
         if (requestedTick >= 0) return requestedTick;
-        if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) {
+        if (mExport.phase() == ReplayExportTimelinePhase::Inactive) {
             return mPreviewPlayheadTick;
         }
         return mSeekTargetTick >= 0 ? mSeekTargetTick : mCurrentTick;

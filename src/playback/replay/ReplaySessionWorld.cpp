@@ -429,7 +429,7 @@ void ReplaySession::applySnapshot(
     mDirectSubChunkEntries   = 0;
 
     mConfigPacketFilter.setSkipCurrentSnapshotConfig(
-        !mSnapshotConfigDirty && !mExportForceSnapshotOnSeek && mAppliedSnapshotConfigReaderIndex
+        !mSnapshotConfigDirty && !mExport.forceSnapshot() && mAppliedSnapshotConfigReaderIndex
         && *mAppliedSnapshotConfigReaderIndex == mReaderIndex
     );
     mModDataRouter.resetChunkDictionary();
@@ -477,8 +477,9 @@ void ReplaySession::applySnapshot(
     );
 
     PlaybackView view;
-    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive && mExportCameraViewpoint) {
-        auto const& position = *mExportCameraViewpoint;
+    if (auto const viewpoint = exportCameraViewpoint();
+        mExport.phase() != ReplayExportTimelinePhase::Inactive && viewpoint) {
+        auto const& position = *viewpoint;
         view                 = PlaybackView{position.x, position.y, position.z, position.yaw, position.pitch};
         replayPlayer->moveTo(Vec3{view.x, view.y, view.z}, Vec2{view.pitch, view.yaw});
     } else if (useSnapshotView) {
@@ -503,10 +504,10 @@ void ReplaySession::applySnapshot(
         view.x,
         view.y,
         view.z,
-        followRecordedPlayer ? "recorded-player"
-                             : (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive && mExportCameraViewpoint
-                                    ? "export-camera"
-                                    : "operator-player")
+        followRecordedPlayer
+            ? "recorded-player"
+            : (mExport.phase() != ReplayExportTimelinePhase::Inactive && mExport.cameraViewpoint() ? "export-camera"
+                                                                                                   : "operator-player")
     );
 
     mChunkInjectionPending                    = true;
@@ -541,8 +542,8 @@ bool ReplaySession::ensureReplayDimension(
         mReplayDimension.store(&mReplayPlayer->getDimension(), std::memory_order_release);
         return true;
     }
-    if (changesDimension && mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) {
-        mExportCameraViewpoint.reset();
+    if (changesDimension && mExport.phase() != ReplayExportTimelinePhase::Inactive) {
+        mExport.setCameraViewpoint(std::nullopt);
     }
 
     auto       playerUuid      = mReplayPlayer->getUuid();
@@ -825,7 +826,7 @@ void ReplaySession::completeReplayDimensionTransition() {
     mSeekDeferral.setDimensionEntryChunks(true);
     mChunkIsolationDimension = mReplayPlayer->getDimensionId();
     // The observer keeps its old coordinates in the new dimension; bring it to the recorded player once that is known.
-    if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) mTeleportToSubjectPending = true;
+    if (mExport.phase() == ReplayExportTimelinePhase::Inactive) mTeleportToSubjectPending = true;
 }
 
 void ReplaySession::resetDimensionScopedReplayState() {

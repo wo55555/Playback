@@ -245,7 +245,7 @@ void ReplaySession::openScreenPreview(RecordedScreen const& screen) {
              || pendingReplayDimension())
         action = "skip:seeking";
     // The export waits for a menu-free scene while it initializes; finishExportTimelineInitialization reopens it.
-    else if (mExportTimelinePhase == ReplayExportTimelinePhase::Initializing) action = "skip:exportInit";
+    else if (mExport.phase() == ReplayExportTimelinePhase::Initializing) action = "skip:exportInit";
     else if (mScreenPreview) action = "skip:alreadyOpen";
     else if (open) {
         if (auto const skip = containerPreviewSkip(*mReplayPlayer, *open, blockEntity)) action = skip;

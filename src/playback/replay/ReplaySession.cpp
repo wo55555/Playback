@@ -443,18 +443,12 @@ void ReplaySession::clearReplayData() {
         std::scoped_lock lock(mPreviewFreezeMutex);
         mPreviewFreezeTrack = {};
     }
-    mReaderIndex               = 0;
-    mSeekTargetTick            = -1;
-    mExportSeekRequested       = false;
-    mSnapMovementDuringSeek    = false;
-    mExportTimelinePhase       = ReplayExportTimelinePhase::Inactive;
-    mExportTargetTick          = -1;
-    mExportForceSnapshotOnSeek = false;
-    mExportCameraViewpoint.reset();
+    mReaderIndex            = 0;
+    mSeekTargetTick         = -1;
+    mSnapMovementDuringSeek = false;
     {
         std::lock_guard lock(mCompatShotMutex);
-        mExportShotMode = state::editing::model::CameraKeyframeMode::Interpolated;
-        mExportShotSubject.reset();
+        mExport.end();
         mPreviewCustomThirdPerson = false;
         mPreviewCustomThirdPersonSubject.clear();
     }
@@ -642,7 +636,7 @@ bool ReplaySession::setPaused(bool paused) {
         resumePreviewClockFromFrozenPartial();
     }
     getLogger().debug("Replay {} at tick {}", paused ? "paused" : "playing", mCurrentTick);
-    if (paused && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && wasPreviewing) {
+    if (paused && mExport.phase() == ReplayExportTimelinePhase::Inactive && wasPreviewing) {
         parkReplayCameraAtPreview();
     } else if (mReplayPlayer && mReplayWorldJoined) {
         auto const position = mReplayPlayer->getPosition();
@@ -650,7 +644,7 @@ bool ReplaySession::setPaused(bool paused) {
         if (paused) {
             cancelNativeMovementInterpolation(*mReplayPlayer, position, rotation, rotation.y);
             if (mObserverServerPositionDirty) syncObserverServerPosition(position, rotation);
-        } else if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) {
+        } else if (mExport.phase() == ReplayExportTimelinePhase::Inactive) {
             // The epoch bump dropped any sync still queued (such as the one an export end sends); resend it.
             syncObserverServerPosition(position, rotation);
         }
@@ -684,7 +678,7 @@ double ReplaySession::getCompatReplayTimeSeconds() const noexcept {
         ctx && ctx->source == keyframe::CameraTimelineSource::Export && ctx->time.isValid()) {
         return static_cast<double>(ctx->time.value()) / 20.0;
     }
-    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) {
+    if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
         return static_cast<double>(std::max(0, getCurrentTick())) / 20.0;
     }
     if (auto const sample = getCameraRenderSampleTime()) {
@@ -711,11 +705,7 @@ void ReplaySession::setExportCompatCamera(
     bool changed = false;
     {
         std::lock_guard lock(mCompatShotMutex);
-        if (mExportShotMode != mode || mExportShotSubject != subject) {
-            mExportShotMode    = mode;
-            mExportShotSubject = std::move(subject);
-            changed            = true;
-        }
+        changed = mExport.setCompatCamera(mode, std::move(subject));
     }
     if (changed && isActive()) publishCompatSnapshot();
 }
@@ -736,13 +726,12 @@ integration::CompatCameraResolveResult ReplaySession::resolveEffectiveCompatCame
             };
         }
     }
-    input.exporting =
-        (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) || exporting::isExportActivityActive();
+    input.exporting = (mExport.phase() != ReplayExportTimelinePhase::Inactive) || exporting::isExportActivityActive();
     {
         std::lock_guard lock(mCompatShotMutex);
         input.exportTimelineShot = integration::CompatTrackCameraShot{
-            toCompatMode(mExportShotMode),
-            mExportShotSubject,
+            toCompatMode(mExport.shotMode()),
+            mExport.shotSubject(),
         };
         input.previewCustomThirdPerson        = mPreviewCustomThirdPerson;
         input.previewCustomThirdPersonSubject = mPreviewCustomThirdPersonSubject;
@@ -789,7 +778,7 @@ void ReplaySession::publishCompatSnapshot() const {
 
     auto const camera = resolveEffectiveCompatCamera();
     bool const exporting =
-        exporting::isExportActivityActive() || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive;
+        exporting::isExportActivityActive() || mExport.phase() != ReplayExportTimelinePhase::Inactive;
 
     integration::CompatSessionSnapshot snapshot{};
     snapshot.replayActive             = true;
@@ -908,7 +897,7 @@ state::editing::model::FreezeTrack ReplaySession::previewFreezeTrackCopy() const
 
 int ReplaySession::previewWorldTargetTick(int playheadTick) const {
     int const clampedPlayhead = std::clamp(playheadTick, 0, getTotalTicks());
-    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) return clampedPlayhead;
+    if (mExport.phase() != ReplayExportTimelinePhase::Inactive) return clampedPlayhead;
     auto const track = previewFreezeTrackCopy();
     if (!keyframe::hasActiveFreezeTrack(track)) return clampedPlayhead;
     auto const eval = keyframe::evaluateFreezeAt(track, static_cast<long double>(clampedPlayhead));
@@ -931,7 +920,7 @@ std::optional<visuals::ReplaySampleTime> ReplaySession::getEntityRenderSampleTim
     auto const appliedTick = std::max(0, mCurrentTick);
     if (appliedTick == 0) return std::nullopt;
     auto const partial = previewPartialTick();
-    if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) {
+    if (mExport.phase() == ReplayExportTimelinePhase::Inactive) {
         auto const track = previewFreezeTrackCopy();
         if (keyframe::hasActiveFreezeTrack(track)) {
             long double const playhead =
@@ -949,35 +938,64 @@ std::optional<visuals::ReplaySampleTime> ReplaySession::getEntityRenderSampleTim
     return core::replay::ReplayPlaybackClock::entitySample(appliedTick, partial);
 }
 
+core::replay::ReplayExportTimelineSettle ReplaySession::exportTimelineSettle() const {
+    return core::replay::ReplayExportTimelineSettle{
+        .active                = mActive.load(std::memory_order_acquire),
+        .failed                = mReplayFailed,
+        .currentTick           = mCurrentTick,
+        .totalTicks            = getTotalTicks(),
+        .pendingSeek           = mRequestedSeekTick.load(std::memory_order_acquire),
+        .worldJoined           = mReplayWorldJoined.load(std::memory_order_acquire),
+        .worldReady            = mWorldReady,
+        .networkReady          = mNetworkHandler != nullptr,
+        .dimensionPending      = pendingReplayDimension().has_value() || mDimensionTransition.pendingSnapshotApply(),
+        .injectionPending      = mChunkInjectionPending,
+        .readerBoundaryPending = hasPendingReplayReaderBoundary(),
+        .readersExhausted      = mReaderIndex >= mReaders.size(),
+        .seekTargetTick        = mSeekTargetTick,
+    };
+}
+
+ReplayCameraViewpoint ReplaySession::toReplayViewpoint(keyframe::CameraRenderState const& state) noexcept {
+    // CameraRenderState stores yaw before pitch; the session viewpoint stores pitch before yaw.
+    return ReplayCameraViewpoint{state.x, state.y, state.z, state.pitch, state.yaw, state.roll, state.fov};
+}
+
+keyframe::CameraRenderState ReplaySession::toRenderState(ReplayCameraViewpoint const& viewpoint) noexcept {
+    keyframe::CameraRenderState state;
+    state.x     = viewpoint.x;
+    state.y     = viewpoint.y;
+    state.z     = viewpoint.z;
+    state.yaw   = viewpoint.yaw;
+    state.pitch = viewpoint.pitch;
+    state.roll  = viewpoint.roll;
+    state.fov   = viewpoint.fov;
+    return state;
+}
+
 bool ReplaySession::beginExportTimeline(int startTick) {
-    if (!mActive || mReplayFailed || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) return false;
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        if (!mExport.begin(startTick, exportTimelineSettle())) return false;
+        startTick = mExport.targetTick();
+    }
 
     // The export warm-up waits for a menu-free scene, so a preview from before the export must not stay open.
     closeScreenPreview("exportBegin");
     popReplayScreen();
-    {
-        std::lock_guard lock(mCompatShotMutex);
-        mExportShotMode = state::editing::model::CameraKeyframeMode::Interpolated;
-        mExportShotSubject.reset();
-    }
     clearPreviewShot();
     setFollowRecordedPlayer(false);
     mTeleportToSubjectPending = false;
-    startTick                 = std::clamp(startTick, 0, getTotalTicks());
     mIsPaused                 = true;
     mPlaybackClock.resetAccumulator();
-    mResumeAfterFreezeSeek    = false;
-    mPreviewPlayheadTick      = startTick;
+    mResumeAfterFreezeSeek = false;
+    mPreviewPlayheadTick   = startTick;
 
     if (!mDeferredSeekMoves.empty()) (void)flushDeferredSeekEntityMoves();
     restoreAfterSeekBulkCatchUp(false);
     mRequestedSeekTick.store(startTick, std::memory_order_release);
-    mSeekTargetTick            = -1;
-    mExportSeekRequested       = true;
-    mSnapMovementDuringSeek    = false;
-    mExportTargetTick          = startTick;
-    mExportForceSnapshotOnSeek = true;
-    mExportTimelinePhase       = ReplayExportTimelinePhase::Initializing;
+    mSeekTargetTick         = -1;
+    mSnapMovementDuringSeek = false;
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
@@ -987,20 +1005,19 @@ bool ReplaySession::beginExportTimeline(int startTick) {
 }
 
 bool ReplaySession::beginExportCutSeek(int targetTick, bool forceSnapshot) {
-    if (!mActive || mReplayFailed || mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) return false;
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        if (!mExport.beginCutSeek(targetTick, exportTimelineSettle(), forceSnapshot)) return false;
+        targetTick = mExport.targetTick();
+    }
 
-    targetTick               = std::clamp(targetTick, 0, getTotalTicks());
-    mIsPaused                = true;
+    mIsPaused = true;
     mPlaybackClock.resetAccumulator();
     if (!mDeferredSeekMoves.empty()) (void)flushDeferredSeekEntityMoves();
     restoreAfterSeekBulkCatchUp(false);
     mRequestedSeekTick.store(targetTick, std::memory_order_release);
-    mSeekTargetTick            = -1;
-    mExportSeekRequested       = true;
-    mSnapMovementDuringSeek    = false;
-    mExportTargetTick          = targetTick;
-    mExportForceSnapshotOnSeek = forceSnapshot;
-    mExportTimelinePhase       = ReplayExportTimelinePhase::Initializing;
+    mSeekTargetTick         = -1;
+    mSnapMovementDuringSeek = false;
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
@@ -1015,13 +1032,7 @@ bool ReplaySession::beginExportCutSeek(int targetTick, bool forceSnapshot) {
 }
 
 void ReplaySession::setExportCameraViewpoint(std::optional<ReplayCameraViewpoint> viewpoint) noexcept {
-    if (viewpoint
-        && (!std::isfinite(viewpoint->x) || !std::isfinite(viewpoint->y) || !std::isfinite(viewpoint->z)
-            || !std::isfinite(viewpoint->pitch) || !std::isfinite(viewpoint->yaw) || !std::isfinite(viewpoint->roll)
-            || !std::isfinite(viewpoint->fov) || viewpoint->fov <= 1.0f || viewpoint->fov >= 179.0f)) {
-        viewpoint.reset();
-    }
-    mExportCameraViewpoint = viewpoint;
+    mExport.setCameraViewpoint(viewpoint ? std::optional{toRenderState(*viewpoint)} : std::nullopt);
 }
 
 std::optional<ReplayCameraViewpoint> ReplaySession::currentCameraViewpoint() const noexcept {
@@ -1043,11 +1054,12 @@ std::optional<ReplayCameraViewpoint> ReplaySession::currentCameraViewpoint() con
 }
 
 std::optional<ReplayCameraViewpoint> ReplaySession::exportCameraViewpoint() const noexcept {
-    return mExportCameraViewpoint;
+    auto const& viewpoint = mExport.cameraViewpoint();
+    return viewpoint ? std::optional{toReplayViewpoint(*viewpoint)} : std::nullopt;
 }
 
 void ReplaySession::updateExportObserver(ReplayCameraViewpoint const& viewpoint) {
-    if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive || !mReplayPlayer || !mReplayWorldJoined
+    if (mExport.phase() == ReplayExportTimelinePhase::Inactive || !mReplayPlayer || !mReplayWorldJoined
         || !mNetworkHandler || pendingReplayDimension() || !std::isfinite(viewpoint.x) || !std::isfinite(viewpoint.y)
         || !std::isfinite(viewpoint.z) || !std::isfinite(viewpoint.pitch) || !std::isfinite(viewpoint.yaw)) {
         return;
@@ -1065,87 +1077,46 @@ ReplaySession::createReplayEntityRenderScope(visuals::ReplaySampleTime const& sa
 }
 
 ReplayExportTickState ReplaySession::prepareExportTick(int targetTick) {
-    if (!mActive) return ReplayExportTickState::Unavailable;
-    if (mReplayFailed) return ReplayExportTickState::Failed;
-    if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) return ReplayExportTickState::Unavailable;
-
-    targetTick               = std::clamp(targetTick, 0, getTotalTicks());
-    mIsPaused                = true;
-    mPlaybackClock.resetAccumulator();
-
-    if (mExportTimelinePhase == ReplayExportTimelinePhase::Initializing) {
-        if (targetTick != mExportTargetTick) return ReplayExportTickState::Invalid;
-    } else {
-        if (targetTick < mExportTargetTick || targetTick < mCurrentTick) return ReplayExportTickState::Invalid;
-        mExportTargetTick = targetTick;
-
-        if (mRequestedSeekTick.load(std::memory_order_acquire) >= 0 || mSeekTargetTick >= 0) {
+    auto const result = [&] {
+        std::lock_guard lock(mCompatShotMutex);
+        return mExport.prepare(targetTick, exportTimelineSettle());
+    }();
+    if (result.state == ReplayExportTickState::Unavailable || result.state == ReplayExportTickState::Failed
+        || result.state == ReplayExportTickState::Invalid) {
+        if (result.state == ReplayExportTickState::Failed && mExport.phase() == ReplayExportTimelinePhase::Continuous
+            && (mRequestedSeekTick.load(std::memory_order_acquire) >= 0 || mSeekTargetTick >= 0)) {
             getLogger().error("A normal replay seek was requested while continuous export was active");
-            return ReplayExportTickState::Failed;
         }
+        return result.state;
     }
 
-    if (!mReplayWorldJoined || !mWorldReady || !mNetworkHandler) return ReplayExportTickState::Waiting;
-
-    if (mExportTimelinePhase == ReplayExportTimelinePhase::Initializing) {
-        auto const requestedTick = mRequestedSeekTick.load(std::memory_order_acquire);
-        if (requestedTick >= 0) {
-            mExportSeekRequested = true;
-            if (requestedTick != targetTick) mRequestedSeekTick.store(targetTick, std::memory_order_release);
-            return ReplayExportTickState::Waiting;
-        }
-        if (mSeekTargetTick >= 0 || pendingReplayDimension() || mDimensionTransition.pendingSnapshotApply()
-            || mChunkInjectionPending) {
-            return ReplayExportTickState::Waiting;
-        }
-    } else if (pendingReplayDimension() || mDimensionTransition.pendingSnapshotApply() || mChunkInjectionPending) {
-        return ReplayExportTickState::Waiting;
-    }
-
-    if (hasPendingReplayReaderBoundary()) return ReplayExportTickState::Waiting;
-    if (mCurrentTick == targetTick) return ReplayExportTickState::Ready;
-    if (mReaderIndex >= mReaders.size() && mCurrentTick < targetTick) return ReplayExportTickState::Failed;
-
-    if (mExportTimelinePhase == ReplayExportTimelinePhase::Initializing) {
-        mExportSeekRequested = true;
-        mRequestedSeekTick.store(targetTick, std::memory_order_release);
-    }
-    return ReplayExportTickState::Waiting;
+    mIsPaused = true;
+    mPlaybackClock.resetAccumulator();
+    if (result.seekRequest) mRequestedSeekTick.store(*result.seekRequest, std::memory_order_release);
+    return result.state;
 }
 
 bool ReplaySession::finishExportTimelineInitialization() {
-    if (mExportTimelinePhase != ReplayExportTimelinePhase::Initializing || !mActive || mReplayFailed) return false;
-    if (mCurrentTick != mExportTargetTick || mSeekTargetTick >= 0
-        || mRequestedSeekTick.load(std::memory_order_acquire) >= 0 || pendingReplayDimension()
-        || mDimensionTransition.pendingSnapshotApply() || mChunkInjectionPending || hasPendingReplayReaderBoundary()) {
-        return false;
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        if (!mExport.finishInitialization(exportTimelineSettle())) return false;
     }
-
-    mExportSeekRequested       = false;
-    mSnapMovementDuringSeek    = false;
-    mExportForceSnapshotOnSeek = false;
-    mExportTimelinePhase       = ReplayExportTimelinePhase::Continuous;
+    mSnapMovementDuringSeek = false;
     syncScreenPreviewAfterSeek();
     publishCompatSnapshot();
     return true;
 }
 
 void ReplaySession::endExportTimeline() {
-    bool const wasActive = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive;
+    bool const wasActive = mExport.phase() != ReplayExportTimelinePhase::Inactive;
     if (!mDeferredSeekMoves.empty()) (void)flushDeferredSeekEntityMoves();
     restoreAfterSeekBulkCatchUp(false);
     mRequestedSeekTick.store(-1, std::memory_order_release);
-    mSeekTargetTick            = -1;
-    mExportSeekRequested       = false;
-    mSnapMovementDuringSeek    = false;
-    mExportTargetTick          = -1;
-    mExportForceSnapshotOnSeek = false;
-    mExportTimelinePhase       = ReplayExportTimelinePhase::Inactive;
-    mExportCameraViewpoint.reset();
+    mSeekTargetTick         = -1;
+    mSnapMovementDuringSeek = false;
     {
         std::lock_guard lock(mCompatShotMutex);
-        mExportShotMode = state::editing::model::CameraKeyframeMode::Interpolated;
-        mExportShotSubject.reset();
+        mExport.end();
     }
     mResumeAfterFreezeSeek = false;
     mPreviewPlayheadTick   = mCurrentTick;
@@ -1168,9 +1139,9 @@ void ReplaySession::finishSeek() {
     }
     restoreAfterSeekBulkCatchUp(true);
     // Export seeks never tick the level during catch-up, so they always drop the particles it piled up.
-    if (mExportSeekRequested) mSeekParticlesStale = true;
-    mSeekTargetTick         = -1;
-    mExportSeekRequested    = false;
+    if (mExport.seekRequested()) mSeekParticlesStale = true;
+    mSeekTargetTick = -1;
+    mExport.clearSeekRequested();
     mSnapMovementDuringSeek = false;
     mSeekFinishCount.fetch_add(1, std::memory_order_acq_rel);
     settleAfterSeek();
@@ -1178,7 +1149,7 @@ void ReplaySession::finishSeek() {
     // Catch-up ticks bypassed the preview clock, so restart it at the tick the seek landed on.
     markReplayTickAdvanced();
     bool const resumeAfterSeek = std::exchange(mResumeAfterFreezeSeek, false);
-    if (resumeAfterSeek && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) {
+    if (resumeAfterSeek && mExport.phase() == ReplayExportTimelinePhase::Inactive) {
         mIsPaused               = false;
         mObserverPreviewInRange = false;
         mPausedPreviewPose.reset();
@@ -1197,7 +1168,7 @@ void ReplaySession::finishSeek() {
 }
 
 bool ReplaySession::isInSeekBulkCatchUp() const noexcept {
-    return mSeekTargetTick >= 0 && !mExportSeekRequested && !mIsProcessingSnapshot && !mApplyingChunkSnapshot
+    return mSeekTargetTick >= 0 && !mExport.seekRequested() && !mIsProcessingSnapshot && !mApplyingChunkSnapshot
         && !mChunkInjectionPending && mCurrentTick < mSeekTargetTick - SeekParticleWindowTicks;
 }
 
@@ -1356,7 +1327,7 @@ void ReplaySession::restoreAfterSeekBulkCatchUp(bool syncRosterAndObserver) {
 }
 
 bool ReplaySession::tryRedirectSeekInPlace(bool duringChunkInjection) {
-    if (mExportSeekRequested || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || mSeekTargetTick < 0
+    if (mExport.seekRequested() || mExport.phase() != ReplayExportTimelinePhase::Inactive || mSeekTargetTick < 0
         || mDimensionTransition.pendingSnapshotApply() || pendingReplayDimension() || mReaders.empty()
         || !mReplayPlayer) {
         return false;
@@ -1460,7 +1431,7 @@ void ReplaySession::beginSeek(int targetTick) {
     if (mReaders.empty()) return;
     if (!refreshReplayPlayer()) throw std::runtime_error("Replay player is unavailable while seeking");
 
-    if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick < 0
+    if (!mExport.seekRequested() && mExport.phase() == ReplayExportTimelinePhase::Inactive && mSeekTargetTick < 0
         && !mChunkInjectionPending && !mDimensionTransition.pendingSnapshotApply() && !pendingReplayDimension()
         && !mSeekDeferral.chunksDeferred() && !hasPendingReplayReaderBoundary() && targetTick == mCurrentTick) {
         bool const resumeAfterSeek = std::exchange(mResumeAfterFreezeSeek, false);
@@ -1490,12 +1461,12 @@ void ReplaySession::beginSeek(int targetTick) {
         ++chunkIndex;
     }
 
-    bool const exportSeek    = mExportSeekRequested;
+    bool const exportSeek    = mExport.seekRequested();
     mIsPaused                = true;
     mPlaybackClock.resetAccumulator();
     mSeekTargetTick          = targetTick;
     mSeekDeferral.resetSeekWindow();
-    mSnapMovementDuringSeek  = !exportSeek || mExportTimelinePhase == ReplayExportTimelinePhase::Initializing;
+    mSnapMovementDuringSeek  = !exportSeek || mExport.phase() == ReplayExportTimelinePhase::Initializing;
     mSeekParticlesCleared    = false;
     mSeekParticlesStale      = false;
     if (selectedReader >= mSnapshotContexts.size()) {
@@ -1519,8 +1490,8 @@ void ReplaySession::beginSeek(int targetTick) {
         }
     }
     bool const followRecordedPlayer = changesDimension || crossesForcedSnapshot;
-    bool const forceExportSnapshot  = exportSeek && mExportTimelinePhase == ReplayExportTimelinePhase::Initializing
-                                  && (mExportForceSnapshotOnSeek || selectedReader != mReaderIndex);
+    bool const forceExportSnapshot  = exportSeek && mExport.phase() == ReplayExportTimelinePhase::Initializing
+                                  && (mExport.forceSnapshot() || selectedReader != mReaderIndex);
     if (targetTick >= mCurrentTick && !followRecordedPlayer && !forceExportSnapshot) {
         auto const* landing    = recordedScreenOpenAt(targetTick);
         bool const  sameScreen = mScreenPreview && landing && mScreenPreview->shows(*landing);
@@ -1528,7 +1499,7 @@ void ReplaySession::beginSeek(int targetTick) {
             closeScreenPreview("seek");
             if (!mScreenPreview) popReplayScreen();
         }
-        if (exportSeek) mSnapMovementDuringSeek = mExportTimelinePhase == ReplayExportTimelinePhase::Initializing;
+        if (exportSeek) mSnapMovementDuringSeek = mExport.phase() == ReplayExportTimelinePhase::Initializing;
         getLogger().debug(
             "Fast-forwarding replay from tick {} to tick {} without reloading snapshots",
             mCurrentTick,
@@ -1613,7 +1584,7 @@ void ReplaySession::tick() {
         // instead of the per-tick playback budget. Both injections below share one deadline.
         std::optional<std::chrono::steady_clock::time_point> seekFrameDeadline;
         auto const injectionDeadline = [&]() -> std::optional<std::chrono::steady_clock::time_point> {
-            if (mExportSeekRequested || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive
+            if (mExport.seekRequested() || mExport.phase() != ReplayExportTimelinePhase::Inactive
                 || mSeekTargetTick < 0) {
                 return std::nullopt;
             }
@@ -1621,7 +1592,7 @@ void ReplaySession::tick() {
             return seekFrameDeadline;
         };
         if (mChunkInjectionPending) {
-            if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive
+            if (!mExport.seekRequested() && mExport.phase() == ReplayExportTimelinePhase::Inactive
                 && mSeekTargetTick >= 0 && mRequestedSeekTick.load(std::memory_order_acquire) >= 0) {
                 (void)tryRedirectSeekInPlace(true);
             }
@@ -1639,7 +1610,7 @@ void ReplaySession::tick() {
             }
         }
 
-        if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick >= 0
+        if (!mExport.seekRequested() && mExport.phase() == ReplayExportTimelinePhase::Inactive && mSeekTargetTick >= 0
             && mRequestedSeekTick.load(std::memory_order_acquire) >= 0) {
             (void)tryRedirectSeekInPlace(false);
         }
@@ -1651,7 +1622,7 @@ void ReplaySession::tick() {
                 && !ensureReplayScreenClosedForMutation("snapshot")) {
                 return;
             }
-            bool const stopAtEnd = mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick < 0;
+            bool const stopAtEnd = mExport.phase() == ReplayExportTimelinePhase::Inactive && mSeekTargetTick < 0;
             (void)advanceReplayReader(stopAtEnd);
             if (chunkInjectionHoldsReplay() || mDimensionTransition.pendingSnapshotApply() || pendingReplayDimension())
                 return;
@@ -1661,7 +1632,7 @@ void ReplaySession::tick() {
             && (mScreenPreview || hasPoppableReplayScreenOpen() || mScreenCloseWaitTicks > 0)) {
             bool keepOpenForSameScreenFastForward = false;
             if (!mReaders.empty()) {
-                int const clampedSeek    = mExportSeekRequested ? std::clamp(pendingRequestedSeek, 0, getTotalTicks())
+                int const clampedSeek = mExport.seekRequested() ? std::clamp(pendingRequestedSeek, 0, getTotalTicks())
                                                                 : previewWorldTargetTick(pendingRequestedSeek);
                 size_t    selectedReader = mReaders.size() - 1;
                 int       chunkStart     = 0;
@@ -1692,9 +1663,9 @@ void ReplaySession::tick() {
                         }
                     }
                     bool const followRecordedPlayer = changesDimension || crossesForcedSnapshot;
-                    bool const forceExportSnapshot  = mExportSeekRequested
-                                                  && mExportTimelinePhase == ReplayExportTimelinePhase::Initializing
-                                                  && (mExportForceSnapshotOnSeek || selectedReader != mReaderIndex);
+                    bool const forceExportSnapshot  = mExport.seekRequested()
+                                                  && mExport.phase() == ReplayExportTimelinePhase::Initializing
+                                                  && (mExport.forceSnapshot() || selectedReader != mReaderIndex);
                     bool const fastForward =
                         clampedSeek >= mCurrentTick && !followRecordedPlayer && !forceExportSnapshot;
                     auto const* landing              = recordedScreenOpenAt(clampedSeek);
@@ -1715,7 +1686,7 @@ void ReplaySession::tick() {
             mChunkInjectionPending ? -1 : mRequestedSeekTick.exchange(-1, std::memory_order_acq_rel);
         if (requestedSeek >= 0) {
             mResumeAfterFreezeSeek = false;
-            if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) {
+            if (!mExport.seekRequested() && mExport.phase() == ReplayExportTimelinePhase::Inactive) {
                 mPreviewPlayheadTick = std::clamp(requestedSeek, 0, getTotalTicks());
                 beginSeek(previewWorldTargetTick(mPreviewPlayheadTick));
             } else {
@@ -1750,18 +1721,18 @@ void ReplaySession::tick() {
         if (mSeekTargetTick >= 0) {
             if (!mChunkInjectionPending) syncSeekObserver();
             auto const catchUpStart     = std::chrono::steady_clock::now();
-            auto const budget           = mExportSeekRequested ? SeekCatchUpBudget : SeekFrameBudget;
+            auto const budget           = mExport.seekRequested() ? SeekCatchUpBudget : SeekFrameBudget;
             auto const deadline         = catchUpStart + budget;
             bool       advancedThisCall = false;
             while (mCurrentTick < mSeekTargetTick) {
-                if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive
+                if (!mExport.seekRequested() && mExport.phase() == ReplayExportTimelinePhase::Inactive
                     && mRequestedSeekTick.load(std::memory_order_acquire) >= 0) {
                     if (!tryRedirectSeekInPlace(false) || mCurrentTick >= mSeekTargetTick) break;
                 }
                 // Draining here instead of returning keeps the rest of this client tick usable for replay.
                 if (mChunkInjectionPending) {
                     auto const injectDeadline =
-                        mExportSeekRequested
+                        mExport.seekRequested()
                             ? deadline
                             : std::min(deadline, std::chrono::steady_clock::now() + OuterChunkInjectionBudget * 4);
                     if (!tryFinishChunkInjection(injectDeadline)) {
@@ -1779,14 +1750,14 @@ void ReplaySession::tick() {
                     auto const halfSpent = [&] {
                         return std::chrono::steady_clock::now() - catchUpStart >= budget / 2;
                     };
-                    if (mSeekDeferral.chunksDeferred() && advancedThisCall && !mExportSeekRequested && halfSpent()) {
+                    if (mSeekDeferral.chunksDeferred() && advancedThisCall && !mExport.seekRequested() && halfSpent()) {
                         break;
                     }
                     mSeekDeferral.setWindowEntered(true);
                     if (mSeekDeferral.chunksDeferred()) {
                         flushSeekChunks();
                         if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
-                        if (!mExportSeekRequested && halfSpent()) break;
+                        if (!mExport.seekRequested() && halfSpent()) break;
                         continue;
                     }
                 }
@@ -1804,7 +1775,7 @@ void ReplaySession::tick() {
                 bool const resumingTick = mSeekDeferral.consumeTickResuming();
                 // Export seeks keep the clear at the landing frame so their first frames stay unchanged.
                 bool const inParticleWindow =
-                    !mExportSeekRequested && mCurrentTick >= mSeekTargetTick - SeekParticleWindowTicks;
+                    !mExport.seekRequested() && mCurrentTick >= mSeekTargetTick - SeekParticleWindowTicks;
                 if (inParticleWindow) {
                     if (!mSeekParticlesCleared) {
                         mSeekParticlesCleared = true;
@@ -1847,16 +1818,16 @@ void ReplaySession::tick() {
                 getLogger().debug("Replay seek completed at tick {}", mCurrentTick);
                 finishSeek();
                 // The next level tick runs before the next replay tick, so a paused landing is frozen from here.
-                levelFreeze.freeze = mIsPaused && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive;
+                levelFreeze.freeze = mIsPaused && mExport.phase() == ReplayExportTimelinePhase::Inactive;
             }
             return;
         }
 
-        if (mExportTimelinePhase == ReplayExportTimelinePhase::Continuous) {
-            if (mCurrentTick > mExportTargetTick) {
+        if (mExport.phase() == ReplayExportTimelinePhase::Continuous) {
+            if (mCurrentTick > mExport.targetTick()) {
                 throw std::runtime_error("Continuous export replay tick moved past its frame target");
             }
-            if (mCurrentTick < mExportTargetTick) {
+            if (mCurrentTick < mExport.targetTick()) {
                 if (!advanceReplayTick(false)) {
                     throw std::runtime_error("Replay ended before the continuous export frame target");
                 }
@@ -1865,7 +1836,7 @@ void ReplaySession::tick() {
             return;
         }
 
-        bool const exportActive = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive;
+        bool const exportActive = mExport.phase() != ReplayExportTimelinePhase::Inactive;
         if (!exportActive) {
             int const desiredWorldTick = previewWorldTargetTick(mPreviewPlayheadTick);
             if (mCurrentTick != desiredWorldTick && !mChunkInjectionPending
@@ -1975,9 +1946,9 @@ void ReplaySession::updateControlPlane() {
 
         if (mRequestedSeekTick.load(std::memory_order_acquire) >= 0) {
             if (mDimensionTransition.cancelIfPending()) {
-                mSeekTargetTick                    = -1;
-                mExportSeekRequested               = false;
-                mSnapMovementDuringSeek            = false;
+                mSeekTargetTick = -1;
+                mExport.clearSeekRequested();
+                mSnapMovementDuringSeek = false;
                 mDeferredSeekMoves.clear();
                 mSeekBulkCatchUpDirty = false;
                 if (!mChunkInjectionPending) resetDimensionScopedReplayState();
@@ -2135,11 +2106,8 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mResumeAfterFreezeSeek     = false;
     mReaderIndex               = 0;
     mSeekTargetTick            = -1;
-    mExportSeekRequested       = false;
     mSnapMovementDuringSeek    = false;
-    mExportTimelinePhase       = ReplayExportTimelinePhase::Inactive;
-    mExportTargetTick          = -1;
-    mExportForceSnapshotOnSeek = false;
+    mExport.end();
     mPlaybackClock.reset();
     mEnvironment.clearRecordedTime();
     mDimensionTransition.reset();

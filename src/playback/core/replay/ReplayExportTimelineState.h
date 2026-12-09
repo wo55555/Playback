@@ -76,6 +76,9 @@ public:
 
     void end() noexcept;
 
+    // A seek landing or a cancelled dimension transition drops the flag without ending the timeline.
+    void clearSeekRequested() noexcept { mSeekRequested = false; }
+
     // Drops a viewpoint whose position, angles, or fov are non-finite, or whose fov is outside (1, 179).
     void setCameraViewpoint(std::optional<Viewpoint> viewpoint) noexcept;
 

@@ -323,6 +323,19 @@ TEST(ReplayExportTimelineStateTest, EndResetsTimelineShotAndViewpoint) {
     EXPECT_EQ(state.phase(), Phase::Initializing);
 }
 
+TEST(ReplayExportTimelineStateTest, ClearSeekRequestedLeavesTheTimelineIntact) {
+    ReplayExportTimelineState state;
+    EXPECT_TRUE(state.begin(5, settled()));
+    state.setCameraViewpoint(viewpoint());
+
+    state.clearSeekRequested();
+    EXPECT_FALSE(state.seekRequested());
+    EXPECT_EQ(state.phase(), Phase::Initializing);
+    EXPECT_EQ(state.targetTick(), 5);
+    EXPECT_TRUE(state.forceSnapshot());
+    ASSERT_TRUE(state.cameraViewpoint().has_value());
+}
+
 TEST(ReplayExportTimelineStateTest, ViewpointSanitizerDropsNonFiniteAndOutOfRangeFov) {
     ReplayExportTimelineState state;
     state.setCameraViewpoint(viewpoint());

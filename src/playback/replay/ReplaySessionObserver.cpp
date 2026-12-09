@@ -7,6 +7,7 @@
 #include "playback/game/compat/SdkCompat.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/keyframe/ThirdPersonPullBack.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
@@ -224,42 +225,28 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
 }
 
 // Like vanilla third person: back along the view ray from the eyes, stopping short of the first camera-blocking block.
-keyframe::CameraRenderState thirdPersonFollowPose(Player& observer, keyframe::CameraRenderState state) {
-    constexpr float Distance     = 4.0f;
-    constexpr float WallMargin   = 0.2f;
-    constexpr float DegToRadians = 0.017453292519943295f;
-    float const     yaw          = state.yaw * DegToRadians;
-    float const     pitch        = state.pitch * DegToRadians;
-    // Opposite of the view direction {-sin(yaw)cos(pitch), -sin(pitch), cos(yaw)cos(pitch)}.
-    float const backX = std::sin(yaw) * std::cos(pitch);
-    float const backY = std::sin(pitch);
-    float const backZ = -std::cos(yaw) * std::cos(pitch);
-    Vec3 const  eye{state.x, state.y, state.z};
-    Vec3 const  target{eye.x + backX * Distance, eye.y + backY * Distance, eye.z + backZ * Distance};
-
-    float      distance = Distance;
-    auto const hit      = observer.getDimensionBlockSource().clip(
-        eye,
-        target,
-        false,
-        ShapeType::CollisionForCamera,
-        static_cast<int>(Distance) + 1,
-        false,
-        false,
-        nullptr,
-        [](BlockSource const&, Block const&, bool) { return true; },
-        false
-    );
-    if (hit.mType == HitResultType::Tile) {
-        float const dx = hit.mPos.x - eye.x;
-        float const dy = hit.mPos.y - eye.y;
-        float const dz = hit.mPos.z - eye.z;
-        distance       = std::clamp(std::sqrt(dx * dx + dy * dy + dz * dz) - WallMargin, 0.0f, Distance);
-    }
-    state.x = eye.x + backX * distance;
-    state.y = eye.y + backY * distance;
-    state.z = eye.z + backZ * distance;
-    return state;
+keyframe::CameraRenderState thirdPersonFollowPose(Player& observer, keyframe::CameraRenderState const& eye) {
+    auto const clip = [](keyframe::CameraRenderState const& from,
+                         keyframe::CameraRenderState const& to,
+                         void*                              user) -> std::optional<keyframe::ThirdPersonClipHit> {
+        constexpr float Distance = 4.0f;
+        auto&           source   = *static_cast<Player*>(user);
+        auto const      hit      = source.getDimensionBlockSource().clip(
+            Vec3{from.x, from.y, from.z},
+            Vec3{to.x, to.y, to.z},
+            false,
+            ShapeType::CollisionForCamera,
+            static_cast<int>(Distance) + 1,
+            false,
+            false,
+            nullptr,
+            [](BlockSource const&, Block const&, bool) { return true; },
+            false
+        );
+        if (hit.mType != HitResultType::Tile) return std::nullopt;
+        return keyframe::ThirdPersonClipHit{hit.mPos.x, hit.mPos.y, hit.mPos.z};
+    };
+    return keyframe::thirdPersonFollowPose(eye, clip, &observer);
 }
 
 // Parks a free-camera observer just outside the recorded player's view-dithering radius, falling back to other
@@ -402,7 +389,7 @@ void ReplaySession::parkObserverAtPose(keyframe::CameraRenderState const& pose) 
 
 // On a paused seek, park the observer at the pose the preview timeline samples here.
 void ReplaySession::updatePausedObserverPreview() {
-    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || !mNetworkHandler) return;
+    if (mExport.phase() != ReplayExportTimelinePhase::Inactive || !mNetworkHandler) return;
     if (!isReplayWorldReady() || mDimensionTransition.pendingSnapshotApply() || isSeekPending()) return;
     if (!keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
         mPausedPreviewPose.reset();
@@ -518,7 +505,7 @@ void ReplaySession::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, flo
 
 void ReplaySession::adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) {
     if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler || pendingReplayDimension()
-        || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || isFollowViewActive()) {
+        || mExport.phase() != ReplayExportTimelinePhase::Inactive || isFollowViewActive()) {
         return;
     }
     if (forward == 0.0f && right == 0.0f && up == 0.0f && deltaYaw == 0.0f && deltaPitch == 0.0f) {
@@ -595,7 +582,7 @@ void ReplaySession::clearPreviewShot() {
 // The user's explicit follow mode owns the view when active; otherwise the highest camera track under the playhead
 // owns it (a keyframe track uses evaluator preview, a person track follows its subject).
 void ReplaySession::updatePreviewShot() {
-    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) return;
+    if (mExport.phase() != ReplayExportTimelinePhase::Inactive) return;
     using state::editing::model::CameraKeyframeMode;
     auto                       mode = PreviewShotMode::None;
     std::optional<std::string> subject;
@@ -823,7 +810,7 @@ std::optional<std::array<int, 3>> ReplaySession::pickBlock(
 void ReplaySession::parkObserverAfterFollow() {
     if (!mFollowExitParkPending) return;
     // An export drives the observer and syncs it when it ends; a dimension change teleports it on both sides.
-    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || pendingReplayDimension()) {
+    if (mExport.phase() != ReplayExportTimelinePhase::Inactive || pendingReplayDimension()) {
         mFollowExitParkPending = false;
         return;
     }
@@ -1571,7 +1558,7 @@ void ReplaySession::refreshReplaySubjectBinding() {
 // Teleports the viewer to the local player: a pending request lands once, following repeats per frame.
 bool ReplaySession::updateSubjectFollow() {
     // Player input owns the camera, and a started export drives it from the export timeline.
-    bool const exporting = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive;
+    bool const exporting = mExport.phase() != ReplayExportTimelinePhase::Inactive;
     if (isFollowingRecordedPlayer() && (editor::input::isGameInputCaptured() || exporting)) {
         setFollowRecordedPlayer(false);
     }
@@ -1645,7 +1632,7 @@ ReplaySession::sampleSubjectFollowState(std::optional<visuals::ReplaySampleTime>
 std::optional<keyframe::CameraRenderState>
 ReplaySession::pinFollowObserverForRender(std::optional<visuals::ReplaySampleTime> sampleTimeOverride) {
     if (!isFollowViewActive() || !mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler
-        || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || pendingReplayDimension()) {
+        || mExport.phase() != ReplayExportTimelinePhase::Inactive || pendingReplayDimension()) {
         mFollowHeldPose.reset();
         return std::nullopt;
     }
@@ -1770,8 +1757,7 @@ void ReplaySession::updateObserverPreview() {
     }
     parkObserverAfterFollow();
     if (mPendingObserverPark && mNetworkHandler && isReplayWorldReady() && !mDimensionTransition.pendingSnapshotApply()
-        && !isSeekPending() && !pendingReplayDimension()
-        && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) {
+        && !isSeekPending() && !pendingReplayDimension() && mExport.phase() == ReplayExportTimelinePhase::Inactive) {
         auto const pose = *std::exchange(mPendingObserverPark, std::nullopt);
         parkObserverAtPose(pose);
         return;
@@ -1822,7 +1808,7 @@ void ReplaySession::moveObserverTo(Vec3 const& feetPosition, Vec2 const& rotatio
 }
 
 void ReplaySession::syncPreviewObserverForTick(int targetTick, bool onlyIfMoved) {
-    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || !mReplayPlayer || !mReplayWorldJoined
+    if (mExport.phase() != ReplayExportTimelinePhase::Inactive || !mReplayPlayer || !mReplayWorldJoined
         || !mNetworkHandler || pendingReplayDimension()) {
         return;
     }
@@ -1857,11 +1843,12 @@ void ReplaySession::syncPreviewObserverForTick(int targetTick, bool onlyIfMoved)
 
 void ReplaySession::syncSeekObserver() {
     if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler || pendingReplayDimension()) return;
-    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) {
-        if (!mExportCameraViewpoint) return;
-        Vec3 const target{mExportCameraViewpoint->x, mExportCameraViewpoint->y, mExportCameraViewpoint->z};
+    if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
+        auto const viewpoint = exportCameraViewpoint();
+        if (!viewpoint) return;
+        Vec3 const target{viewpoint->x, viewpoint->y, viewpoint->z};
         if (mReplayPlayer->getPosition().distanceToSqr(target) > 1e-4f) {
-            updateExportObserver(*mExportCameraViewpoint);
+            updateExportObserver(*viewpoint);
         }
         return;
     }
