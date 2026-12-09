@@ -17,7 +17,8 @@ namespace playback::ports {
 
 struct RecordingBackendCapabilities {
     bool packetCapture{false};
-    bool liveWorldSnapshot{false};
+    bool passivePacketCache{false};
+    bool requireInWorldToStart{true};
     bool supportsPersistentCrossVersion{false};
     bool supportsResourcePackEmbed{false};
     bool supportsAsyncExport{false};
@@ -111,6 +112,20 @@ public:
 
     virtual void setInboundPacketObserver(IGameRuntime::InboundPacketObserver observer) { (void)observer; }
     virtual void setPacketCaptureEnabled(bool enabled) = 0;
+
+    // Optional packet-observation hooks. Defaults are safe no-ops so backends without a
+    // passive cache ignore idle packets and pass every observed payload through unchanged.
+    virtual void onIdleObservedPacket(uint16_t packetId, std::string payload) {
+        (void)packetId;
+        (void)payload;
+    }
+    [[nodiscard]] virtual bool filterObservedPacket(uint16_t packetId, std::string& payload) {
+        (void)packetId;
+        (void)payload;
+        return true;
+    }
+    virtual void               clearPassiveCache() {}
+    [[nodiscard]] virtual bool hasPassiveCacheData() const noexcept { return false; }
 
     // Thumbnail hooks
     [[nodiscard]] virtual bool hasThumbnailProvider() const noexcept { return false; }

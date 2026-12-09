@@ -127,7 +127,8 @@ void Recorder::endTick(bool close) { mEngine.endTick(close); }
 ports::RecordingBackendCapabilities Recorder::capabilities() const noexcept {
     return ports::RecordingBackendCapabilities{
         .packetCapture                  = false,
-        .liveWorldSnapshot              = true,
+        .passivePacketCache             = false,
+        .requireInWorldToStart          = true,
         .supportsPersistentCrossVersion = true,
         .supportsResourcePackEmbed      = true,
         .supportsAsyncExport            = true,

@@ -1,16 +1,12 @@
 #include "playback/core/recording/RecordingEngine.h"
 
-#include "playback/CompatApi.h"
 #include "playback/configuration/Config.h"
 #include "playback/core/action/ActionRegistry.h"
-#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/RecordingNaming.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/core/util/PathUtf8.h"
-#include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/utils/PathUtils.h"
 
@@ -22,7 +18,6 @@
 #include <fstream>
 #include <iterator>
 #include <random>
-#include <ranges>
 #include <system_error>
 #include <utility>
 
@@ -185,11 +180,11 @@ bool RecordingEngine::startRecording(std::string* error) {
     }
 
     auto const caps = mBackend.capabilities();
-    if (!caps.liveWorldSnapshot && !caps.packetCapture) {
+    if (caps.passivePacketCache && !caps.packetCapture) {
         setOptionalError(error, "Packet capture is not supported by backend");
         return false;
     }
-    if (caps.liveWorldSnapshot && !mBackend.isInWorld()) {
+    if (caps.requireInWorldToStart && !mBackend.isInWorld()) {
         setOptionalError(error, "Recording requires a local player in world");
         return false;
     }
@@ -203,10 +198,6 @@ bool RecordingEngine::startRecording(std::string* error) {
     std::string       worldName       = mBackend.currentWorldName();
     std::string const gameVersion     = core::format::PlaybackMeta::currentGameVersion();
     int const         protocolVersion = core::format::PlaybackMeta::currentProtocolVersion();
-
-    std::size_t seededConfigs = 0;
-    std::size_t seededFull    = 0;
-    std::size_t seededSub     = 0;
 
     {
         std::lock_guard lock(mMutex);
@@ -244,100 +235,10 @@ bool RecordingEngine::startRecording(std::string* error) {
         mBackend.onRecordingStarted(mArchiveWriter->recordPath());
         mState.store(State::Recording, std::memory_order_release);
 
-        if (!caps.liveWorldSnapshot) {
-            ports::LivePose const livePose      = mBackend.readLivePose();
-            auto const&           startGame     = mPassiveCache.startGameIdentity();
-            auto const&           localIdentity = mPassiveCache.localPlayerIdentity();
-
-            bool  hasInitialPose = false;
-            float poseX          = 0.0f;
-            float poseY          = 72.0f;
-            float poseZ          = 0.0f;
-            float poseYaw        = 0.0f;
-            float posePitch      = 0.0f;
-            float poseFov        = 70.0f;
-
-            if (livePose.valid) {
-                mLastValidPose = livePose;
-                hasInitialPose = true;
-                poseX          = livePose.x;
-                poseY          = livePose.y;
-                poseZ          = livePose.z;
-                poseYaw        = livePose.yaw;
-                posePitch      = livePose.pitch;
-                poseFov        = livePose.fov > 1.0f ? livePose.fov : 70.0f;
-            } else if (mLastValidPose.valid) {
-                hasInitialPose = true;
-                poseX          = mLastValidPose.x;
-                poseY          = mLastValidPose.y;
-                poseZ          = mLastValidPose.z;
-                poseYaw        = mLastValidPose.yaw;
-                posePitch      = mLastValidPose.pitch;
-                poseFov        = mLastValidPose.fov > 1.0f ? mLastValidPose.fov : 70.0f;
-            } else if (startGame.has_value() && std::isfinite(startGame->x) && std::isfinite(startGame->y)
-                       && std::isfinite(startGame->z)) {
-                poseX     = startGame->x;
-                poseY     = startGame->y;
-                poseZ     = startGame->z;
-                poseYaw   = std::isfinite(startGame->yaw) ? startGame->yaw : 0.0f;
-                posePitch = std::isfinite(startGame->pitch) ? startGame->pitch : 0.0f;
-            }
-
-            mLatestSnapshotContext                    = core::format::PlaybackSnapshotContext{};
-            mLatestSnapshotContext.dimensionId        = 0;
-            mLatestSnapshotContext.dimensionMinHeight = -64;
-            mLatestSnapshotContext.dimensionMaxHeight = 320;
-            mLatestSnapshotContext.dimensionName      = "Overworld";
-            mLatestSnapshotContext.x                  = poseX;
-            mLatestSnapshotContext.y                  = poseY;
-            mLatestSnapshotContext.z                  = poseZ;
-            mLatestSnapshotContext.yaw                = poseYaw;
-            mLatestSnapshotContext.pitch              = posePitch;
-            mLatestSnapshotContext.fov                = poseFov;
-            mLatestSnapshotContext.hasView            = hasInitialPose;
-            mLatestSnapshotContext.viewX              = poseX;
-            mLatestSnapshotContext.viewY              = poseY;
-            mLatestSnapshotContext.viewZ              = poseZ;
-            mLatestSnapshotContext.viewYaw            = poseYaw;
-            mLatestSnapshotContext.viewPitch          = posePitch;
-
-            if (startGame.has_value()) {
-                mLocalSourceUniqueId = startGame->entityUniqueId;
-            } else if (localIdentity.has_value()) {
-                mLocalSourceUniqueId = localIdentity->uniqueId;
-            } else {
-                mLocalSourceUniqueId.reset();
-            }
-            mLocalSourceUuid =
-                localIdentity.has_value() ? std::optional<std::array<uint8_t, 16>>{localIdentity->uuid} : std::nullopt;
-
-            core::protocol::MinimalAddPlayerSpec spec;
-            spec.uuid = core::protocol::kSyntheticRecordedPlayerUuid;
-            spec.name = (localIdentity.has_value() && !localIdentity->name.empty()) ? localIdentity->name : "Player";
-            spec.runtimeId                       = core::protocol::kRecordedPlayerRuntimeId;
-            spec.uniqueId                        = core::protocol::kRecordedPlayerUniqueId;
-            spec.x                               = poseX;
-            spec.y                               = poseY - core::camera::kPlayerEyeHeight;
-            spec.z                               = poseZ;
-            spec.pitch                           = posePitch;
-            spec.yaw                             = poseYaw;
-            spec.headYaw                         = poseYaw;
-            spec.gameType                        = startGame.has_value() ? startGame->gameType : 0;
-            spec.includePassengerOfBlockOptional = core::protocol::isGameVersionAtLeast(gameVersion, 60);
-            mLocalPlayerSpec                     = spec;
-            mPendingLocalPlayerPoseRefresh       = !livePose.valid;
-            mLocalPlayerPayload                  = core::protocol::encodeMinimalAddPlayer(spec);
-
-            PassiveWorldSnapshot const passiveSnap = mPassiveCache.collectSnapshot();
-            seededConfigs                          = passiveSnap.configurationPackets.size();
-            seededFull                             = passiveSnap.fullChunkCount;
-            seededSub                              = passiveSnap.subChunkCount;
-
-            if (!writePassiveSnapshotLocked()) {
-                std::string const errText = mLastError.empty() ? "Failed to seed initial replay snapshot" : mLastError;
-                setOptionalError(error, errText);
-                return false;
-            }
+        if (caps.passivePacketCache && !writeInitialSnapshotIfNeededLocked()) {
+            std::string const errText = mLastError.empty() ? "Failed to seed initial replay snapshot" : mLastError;
+            setOptionalError(error, errText);
+            return false;
         }
     }
 
@@ -346,13 +247,9 @@ bool RecordingEngine::startRecording(std::string* error) {
     }
 
     ports::logInfo(
-        "RecordingEngine: started recording name={} live_world_snapshot={} seeded_configs={} seeded_full={} "
-        "seeded_sub={}",
+        "RecordingEngine: started recording name={} passive_packet_cache={}",
         displayName,
-        caps.liveWorldSnapshot,
-        seededConfigs,
-        seededFull,
-        seededSub
+        caps.passivePacketCache
     );
     return true;
 }
@@ -366,7 +263,7 @@ bool RecordingEngine::pause() {
         }
         mState.store(State::Paused, std::memory_order_release);
     }
-    if (!mBackend.capabilities().liveWorldSnapshot) {
+    if (mBackend.capabilities().packetCapture) {
         applyPacketCaptureEnabled(false, true);
     }
     return true;
@@ -381,7 +278,7 @@ bool RecordingEngine::resume() {
         }
         mState.store(State::Recording, std::memory_order_release);
     }
-    if (!mBackend.capabilities().liveWorldSnapshot) {
+    if (mBackend.capabilities().packetCapture) {
         applyPacketCaptureEnabled(true, true);
     }
     return true;
@@ -403,7 +300,7 @@ bool RecordingEngine::togglePause() {
             return false;
         }
     }
-    if (!mBackend.capabilities().liveWorldSnapshot) {
+    if (mBackend.capabilities().packetCapture) {
         applyPacketCaptureEnabled(!nextPaused, true);
     }
     return true;
@@ -582,11 +479,9 @@ void RecordingEngine::onWorldExited() {
         }
     }
 
-    {
+    if (mBackend.hasPassiveCacheData()) {
         std::lock_guard lock(mMutex);
-        mPassiveCache.clear();
-        mLastValidPose = {};
-        mPassiveCacheNonEmpty.store(false, std::memory_order_release);
+        mBackend.clearPassiveCache();
     }
     restorePassiveCaptureState();
 }
@@ -607,18 +502,7 @@ void RecordingEngine::notifyDimensionTransitionPending(int32_t targetDimensionId
 void RecordingEngine::onObservedPacket(uint16_t packetId, std::string payload) {
     auto const state = mState.load(std::memory_order_acquire);
     if (state == State::Idle) {
-        if (mSuppressPassiveCapture.load(std::memory_order_acquire) || mBackend.capabilities().liveWorldSnapshot) {
-            return;
-        }
-
-        bool const isFullChunk  = (packetId == core::protocol::PacketIds::FullChunkData);
-        bool const isSubChunk   = (packetId == core::protocol::PacketIds::SubChunkPacket);
-        bool const isSetTime    = (packetId == core::protocol::PacketIds::SetTime);
-        bool const isPlayerList = (packetId == core::protocol::PacketIds::PlayerList);
-        bool const isPlayerSkin = (packetId == core::protocol::PacketIds::PlayerSkin);
-        auto const semantics    = packet::describePacketLifecycle(packetId);
-        bool const isConfig     = semantics.isConfiguration();
-        if (!isFullChunk && !isSubChunk && !isSetTime && !isPlayerList && !isPlayerSkin && !isConfig) {
+        if (mSuppressPassiveCapture.load(std::memory_order_acquire) || !mBackend.capabilities().passivePacketCache) {
             return;
         }
 
@@ -627,8 +511,7 @@ void RecordingEngine::onObservedPacket(uint16_t packetId, std::string payload) {
             || mSuppressPassiveCapture.load(std::memory_order_acquire)) {
             return;
         }
-        mPassiveCache.observePacket(packetId, std::move(payload));
-        mPassiveCacheNonEmpty.store(!mPassiveCache.empty(), std::memory_order_release);
+        mBackend.onIdleObservedPacket(packetId, std::move(payload));
         return;
     }
 
@@ -636,87 +519,21 @@ void RecordingEngine::onObservedPacket(uint16_t packetId, std::string payload) {
         return;
     }
 
-    if (mBackend.capabilities().liveWorldSnapshot) {
-        if (packetId == core::protocol::PacketIds::ChangeDimension) {
-            if (auto const targetDim = mBackend.extractPacketDimension(packetId, payload)) {
-                notifyDimensionTransitionPending(*targetDim);
-            }
+    if (packetId == core::protocol::PacketIds::ChangeDimension) {
+        if (auto const targetDim = mBackend.extractPacketDimension(packetId, payload)) {
+            notifyDimensionTransitionPending(*targetDim);
         }
-        std::lock_guard lock(mMutex);
-        auto const      cur = mState.load(std::memory_order_acquire);
-        if (cur != State::Recording && cur != State::Closing) {
-            return;
-        }
-        mPendingObservedPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
-        return;
-    }
-
-    auto const semantics = packet::describePacketLifecycle(packetId);
-    if (semantics.lifecycle == packet::PacketLifecycle::Ignore) {
-        return;
     }
 
     std::lock_guard lock(mMutex);
     auto const      cur = mState.load(std::memory_order_acquire);
-    if ((cur != State::Recording && cur != State::Closing) || !mArchiveWriter) {
+    if (cur != State::Recording && cur != State::Closing) {
         return;
     }
-
-    if (semantics.isConfiguration()) {
-        mPassiveCache.observePacket(packetId, payload);
-        mPassiveCacheNonEmpty.store(!mPassiveCache.empty(), std::memory_order_release);
-        if (mHasOpenChunk.load(std::memory_order_acquire)
-            && semantics.lifecycle != packet::PacketLifecycle::PreWorldHandshake) {
-            std::vector<core::format::SerializedPacket> single;
-            single.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
-            if (mArchiveWriter->writeGamePackets(std::move(single))) {
-                mRecordedPacketCount.fetch_add(1, std::memory_order_relaxed);
-                ++mRecordedGamePacketCounts[static_cast<int32_t>(packetId)];
-            }
-        }
+    if (!mBackend.filterObservedPacket(packetId, payload)) {
         return;
     }
-
-    if (packetId == core::protocol::PacketIds::FullChunkData || packetId == core::protocol::PacketIds::SubChunkPacket) {
-        mPassiveCache.observePacket(packetId, payload);
-        mPassiveCacheNonEmpty.store(!mPassiveCache.empty(), std::memory_order_release);
-        if (mHasOpenChunk.load(std::memory_order_acquire)) {
-            std::vector<core::format::SerializedPacket> single;
-            single.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
-            if (mArchiveWriter->writeGamePackets(std::move(single))) {
-                mRecordedPacketCount.fetch_add(1, std::memory_order_relaxed);
-                ++mRecordedGamePacketCounts[static_cast<int32_t>(packetId)];
-            }
-        }
-        return;
-    }
-
-    if (packetId == core::protocol::PacketIds::SetTime || packetId == core::protocol::PacketIds::PlayerList
-        || packetId == core::protocol::PacketIds::PlayerSkin) {
-        mPassiveCache.observePacket(packetId, payload);
-        mPassiveCacheNonEmpty.store(!mPassiveCache.empty(), std::memory_order_release);
-    }
-
-    if (packetId == core::protocol::PacketIds::PlayerList) {
-        if (auto remapped = core::protocol::remapPlayerListFirstEntry(
-                payload,
-                mLocalSourceUniqueId,
-                mLocalSourceUuid,
-                core::protocol::kRecordedPlayerUniqueId,
-                core::protocol::kSyntheticRecordedPlayerUuid
-            )) {
-            payload = std::move(*remapped);
-        }
-    }
-
-    if (mHasOpenChunk.load(std::memory_order_acquire)) {
-        std::vector<core::format::SerializedPacket> single;
-        single.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
-        if (mArchiveWriter->writeGamePackets(std::move(single))) {
-            mRecordedPacketCount.fetch_add(1, std::memory_order_relaxed);
-            ++mRecordedGamePacketCounts[static_cast<int32_t>(packetId)];
-        }
-    }
+    mPendingObservedPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
 }
 
 void RecordingEngine::onGameTick(int tickDelta, uint32_t packetsThisTick) {
@@ -725,16 +542,11 @@ void RecordingEngine::onGameTick(int tickDelta, uint32_t packetsThisTick) {
         return;
     }
 
-    if (mBackend.capabilities().liveWorldSnapshot) {
-        endTick(false);
-        return;
-    }
-
     std::lock_guard lock(mMutex);
     if (mState.load(std::memory_order_acquire) != State::Recording || !mArchiveWriter) {
         return;
     }
-    onPassiveTickLocked(tickDelta);
+    endTickLocked(false, tickDelta);
 }
 
 void RecordingEngine::endTick(bool close) {
@@ -748,16 +560,7 @@ void RecordingEngine::endTick(bool close) {
     if (lockedState != State::Recording && lockedState != State::Closing) {
         return;
     }
-
-    if (mBackend.capabilities().liveWorldSnapshot) {
-        endTickLocked(close);
-    } else {
-        if (!close) {
-            onPassiveTickLocked(1);
-        } else {
-            (void)finishCurrentChunkLocked(true);
-        }
-    }
+    endTickLocked(close, 1);
 }
 
 void RecordingEngine::syncPassiveCapture(bool inWorld, bool replayActive) {
@@ -772,14 +575,11 @@ void RecordingEngine::syncPassiveCapture(bool inWorld, bool replayActive) {
     bool const pausedNow    = isPaused();
     bool const wantCapture  = !replayActive && captureReady && !pausedNow && (inWorld || recordingNow);
     bool const shouldClearPassiveCache =
-        (replayActive && mPassiveCacheNonEmpty.load(std::memory_order_acquire))
-        || (!replayActive && !recordingNow && !inWorld && mPassiveCacheNonEmpty.load(std::memory_order_acquire));
+        mBackend.hasPassiveCacheData() && (replayActive || (!replayActive && !recordingNow && !inWorld));
 
     if (shouldClearPassiveCache) {
         std::lock_guard lock(mMutex);
-        mPassiveCache.clear();
-        mLastValidPose = {};
-        mPassiveCacheNonEmpty.store(false, std::memory_order_release);
+        mBackend.clearPassiveCache();
     }
 
     applyPacketCaptureEnabled(wantCapture);
@@ -880,7 +680,7 @@ std::filesystem::path RecordingEngine::lastSavedPath() const {
 }
 
 bool RecordingEngine::closeRecording(std::string* error) {
-    bool const liveSnapshotMode = mBackend.capabilities().liveWorldSnapshot;
+    auto const caps = mBackend.capabilities();
     {
         std::lock_guard lock(mMutex);
         State           expected = mState.load(std::memory_order_acquire);
@@ -890,31 +690,23 @@ bool RecordingEngine::closeRecording(std::string* error) {
         }
         mState.store(State::Closing, std::memory_order_release);
 
-        if (liveSnapshotMode) {
-            endTickLocked(true);
-            if (mRotationInProgress) {
-                mBackend.discardRotationSnapshot();
-                mRotationInProgress = false;
-            }
-            if (mState.load(std::memory_order_acquire) != State::Closing) {
-                setOptionalError(error, mLastError.empty() ? "Recording failed while closing" : mLastError);
-                return false;
-            }
-            if (mNeedsInitialSnapshot.load(std::memory_order_acquire)
-                && !(mPendingDimensionSnapshot && !mMetadata.chunks.empty())) {
-                std::string const reason =
-                    mSnapshotFailure.empty()
-                        ? std::string("Recording stopped before the initial replay snapshot was ready")
-                        : "Recording stopped without an initial replay snapshot: " + mSnapshotFailure;
-                failRecordingLocked(reason);
-                setOptionalError(error, reason);
-                return false;
-            }
-        } else {
-            if (!finishCurrentChunkLocked(true)) {
-                setOptionalError(error, mLastError.empty() ? "Failed to finish replay chunk" : mLastError);
-                return false;
-            }
+        endTickLocked(true, 1);
+        if (mRotationInProgress) {
+            mBackend.discardRotationSnapshot();
+            mRotationInProgress = false;
+        }
+        if (mState.load(std::memory_order_acquire) != State::Closing) {
+            setOptionalError(error, mLastError.empty() ? "Recording failed while closing" : mLastError);
+            return false;
+        }
+        if (mNeedsInitialSnapshot.load(std::memory_order_acquire)
+            && !(mPendingDimensionSnapshot && !mMetadata.chunks.empty())) {
+            std::string const reason = mSnapshotFailure.empty()
+                                         ? std::string("Recording stopped before the initial replay snapshot was ready")
+                                         : "Recording stopped without an initial replay snapshot: " + mSnapshotFailure;
+            failRecordingLocked(reason);
+            setOptionalError(error, reason);
+            return false;
         }
 
         logRecordedGamePacketSummaryLocked();
@@ -927,7 +719,7 @@ bool RecordingEngine::closeRecording(std::string* error) {
         );
     }
 
-    if (liveSnapshotMode && mBackend.capabilities().packetCapture) {
+    if (caps.packetCapture && !caps.passivePacketCache) {
         applyPacketCaptureEnabled(false);
     }
     return true;
@@ -975,8 +767,10 @@ std::filesystem::path RecordingEngine::finishSaver(std::string* error) {
         return {};
     }
 
-    bool const liveMode = mBackend.capabilities().liveWorldSnapshot;
-    if (!liveMode || thumbnailRequested) {
+    bool const saveThumbnail =
+        thumbnailRequested
+        || (mBackend.capabilities().passivePacketCache && (mBackend.hasThumbnailProvider() || thumbnailFn));
+    if (saveThumbnail) {
         std::filesystem::path const iconPath   = replayPath / "icon.png";
         bool                        savedThumb = false;
         if (mBackend.hasThumbnailProvider()) {
@@ -1131,7 +925,7 @@ bool RecordingEngine::savePendingRecordingImpl(
     return true;
 }
 
-void RecordingEngine::endTickLocked(bool close) {
+void RecordingEngine::endTickLocked(bool close, int tickDelta) {
     if (mArchiveWriter) {
         if (auto const writerErr = mArchiveWriter->error()) {
             failRecordingLocked("Replay saver failed: " + *writerErr);
@@ -1306,125 +1100,33 @@ void RecordingEngine::endTickLocked(bool close) {
         return;
     }
 
-    if (close && !finishCurrentChunkLocked(true)) {
-        return;
-    }
-}
-
-void RecordingEngine::onPassiveTickLocked(int tickDelta) {
-    if (!mArchiveWriter || !mHasOpenChunk.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    if (auto const writerErr = mArchiveWriter->error()) {
-        failRecordingLocked("Replay saver failed: " + *writerErr);
-        return;
-    }
-
-    ports::LivePose const pose = mBackend.readLivePose();
-    if (pose.valid) {
-        mLastValidPose                   = pose;
-        float const fov                  = pose.fov > 1.0f ? pose.fov : 70.0f;
-        mLatestSnapshotContext.x         = pose.x;
-        mLatestSnapshotContext.y         = pose.y;
-        mLatestSnapshotContext.z         = pose.z;
-        mLatestSnapshotContext.yaw       = pose.yaw;
-        mLatestSnapshotContext.pitch     = pose.pitch;
-        mLatestSnapshotContext.fov       = fov;
-        mLatestSnapshotContext.hasView   = true;
-        mLatestSnapshotContext.viewX     = pose.x;
-        mLatestSnapshotContext.viewY     = pose.y;
-        mLatestSnapshotContext.viewZ     = pose.z;
-        mLatestSnapshotContext.viewYaw   = pose.yaw;
-        mLatestSnapshotContext.viewPitch = pose.pitch;
-
-        if (mPendingLocalPlayerPoseRefresh) {
-            mLocalPlayerSpec.x             = pose.x;
-            mLocalPlayerSpec.y             = pose.y - core::camera::kPlayerEyeHeight;
-            mLocalPlayerSpec.z             = pose.z;
-            mLocalPlayerSpec.pitch         = pose.pitch;
-            mLocalPlayerSpec.yaw           = pose.yaw;
-            mLocalPlayerSpec.headYaw       = pose.yaw;
-            mPendingLocalPlayerPoseRefresh = false;
-            mLocalPlayerPayload            = core::protocol::encodeMinimalAddPlayer(mLocalPlayerSpec);
-        }
-
-        core::format::EntityMoveSample const sample{
-            .actorUniqueId = core::protocol::kRecordedPlayerUniqueId,
-            .x             = pose.x,
-            .y             = pose.y,
-            .z             = pose.z,
-            .pitch         = pose.pitch,
-            .yaw           = pose.yaw,
-            .headYaw       = pose.yaw,
-            .bodyYaw       = pose.yaw,
-            .onGround      = true,
-            .isPlayer      = true,
-        };
-
-        auto moves = mEntityMovements.filterChanged(std::span{&sample, 1});
-        if (!moves.empty() || mTicksSinceLastRecordedMove >= 20) {
-            if (moves.empty()) {
-                moves.push_back(sample);
-            }
-            if (!mArchiveWriter->submit([moves = std::move(moves)](core::format::PlaybackChunkWriter& writer) {
-                    writer.writeMoveEntities(moves);
-                })) {
-                failRecordingLocked(mArchiveWriter->error().value_or("Unable to queue passive entity movement"));
-                return;
-            }
-            mTicksSinceLastRecordedMove = 0;
-        } else {
-            ++mTicksSinceLastRecordedMove;
-        }
-
-        EmittedCameraState const nextCam{
-            .offsetX   = 0.0f,
-            .offsetY   = 0.0f,
-            .offsetZ   = 0.0f,
-            .fov       = fov,
-            .viewX     = pose.x,
-            .viewY     = pose.y,
-            .viewZ     = pose.z,
-            .viewYaw   = pose.yaw,
-            .viewPitch = pose.pitch,
-        };
-        if (!mHasEmittedCameraInChunk || mLastEmittedCamera != nextCam) {
-            if (!mArchiveWriter->submit([nextCam](core::format::PlaybackChunkWriter& writer) {
-                    writer.writeLocalCameraOffset(
-                        nextCam.offsetX,
-                        nextCam.offsetY,
-                        nextCam.offsetZ,
-                        nextCam.fov,
-                        true,
-                        nextCam.viewX,
-                        nextCam.viewY,
-                        nextCam.viewZ,
-                        nextCam.viewYaw,
-                        nextCam.viewPitch
-                    );
-                })) {
-                failRecordingLocked(mArchiveWriter->error().value_or("Unable to queue passive camera offset"));
-                return;
-            }
-            mLastEmittedCamera       = nextCam;
-            mHasEmittedCameraInChunk = true;
-        }
-    }
-
-    if (!flushMemorySoundsLocked() || !flushModDataLocked() || !writeLocalViewSamplesLocked()) {
-        return;
-    }
-
-    int const clampedDelta = std::clamp(tickDelta, 1, 20);
-    for (int i = 0; i < clampedDelta; ++i) {
-        if (!writeTickBoundaryLocked()) {
+    if (close) {
+        if (!finishCurrentChunkLocked(true)) {
             return;
         }
-        if (mTicksInCurrentChunk >= mChunkDurationTicks.load(std::memory_order_acquire)) {
-            if (!finishCurrentChunkLocked(false) || !writePassiveSnapshotLocked()) {
-                return;
+        return;
+    }
+
+    if (tickDelta <= 1) {
+        return;
+    }
+
+    int const extraTicks = std::clamp(tickDelta, 1, 20) - 1;
+    for (int i = 0; i < extraTicks; ++i) {
+        if (mTicksInCurrentChunk >= mChunkDurationTicks.load(std::memory_order_acquire)
+            && mBackend.beginRotationSnapshot(nullptr)) {
+            ports::RecordingSnapshotBundle rotationBundle;
+            std::string                    stepErr;
+            auto const                     status = mBackend.stepRotationSnapshot(rotationBundle, true, &stepErr);
+            if (status == ports::RecordingSnapshotStatus::Ready) {
+                if (!finishCurrentChunkLocked(false) || !writeSnapshotBundleLocked(rotationBundle)) {
+                    return;
+                }
+                commitChunkSnapshotLocked(rotationBundle.dimensionId);
             }
+        }
+        if (!writeTickBoundaryLocked()) {
+            return;
         }
     }
 }
@@ -1503,15 +1205,11 @@ bool RecordingEngine::writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& 
         bundle.configurationPackets.clear();
     }
 
-    std::string createPlayerPayload;
-    if (bundle.localPlayerPayload.has_value() && !bundle.localPlayerPayload->empty()) {
-        createPlayerPayload = std::move(*bundle.localPlayerPayload);
-    } else if (!mLocalPlayerPayload.empty()) {
-        createPlayerPayload = mLocalPlayerPayload;
-    } else {
+    if (!bundle.localPlayerPayload.has_value() || bundle.localPlayerPayload->empty()) {
         failRecordingLocked("Recorded local player snapshot data is unavailable");
         return false;
     }
+    std::string createPlayerPayload = std::move(*bundle.localPlayerPayload);
 
     if (!mArchiveWriter->submit([payload = std::move(createPlayerPayload)](core::format::PlaybackChunkWriter& writer) {
             writer.writeCreateLocalPlayer(payload);
@@ -1579,30 +1277,11 @@ bool RecordingEngine::writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& 
 void RecordingEngine::commitChunkSnapshotLocked(int32_t dimensionId) {
     mNeedsInitialSnapshot.store(false, std::memory_order_release);
     mHasOpenChunk.store(true, std::memory_order_release);
-    mOpenChunkHasData        = true;
-    mHasEmittedCameraInChunk = false;
-    mLastEmittedCamera       = {};
+    mOpenChunkHasData = true;
     mSnapshotFailure.clear();
-    if (mBackend.capabilities().liveWorldSnapshot && !mRecordingDimension.has_value()) {
+    if (!mRecordingDimension.has_value() && mBackend.currentDimension().valid) {
         mRecordingDimension = dimensionId;
     }
-}
-
-bool RecordingEngine::writePassiveSnapshotLocked() {
-    PassiveWorldSnapshot           passiveSnap = mPassiveCache.collectSnapshot();
-    ports::RecordingSnapshotBundle bundle;
-    bundle.context              = mLatestSnapshotContext;
-    bundle.configurationPackets = std::move(passiveSnap.configurationPackets);
-    bundle.levelChunkPackets    = std::move(passiveSnap.chunkPackets);
-    bundle.entityPackets        = std::move(passiveSnap.snapshotGamePackets);
-    bundle.localPlayerPayload   = mLocalPlayerPayload;
-    bundle.dimensionId          = mLatestSnapshotContext.dimensionId;
-
-    if (!writeSnapshotBundleLocked(bundle)) {
-        return false;
-    }
-    commitChunkSnapshotLocked(bundle.dimensionId);
-    return true;
 }
 
 bool RecordingEngine::flushBackendDeltaLocked(bool packetsOnly) {
@@ -1836,8 +1515,6 @@ bool RecordingEngine::finishCurrentChunkLocked(bool close) {
     mOpenChunkHasData              = false;
     mCurrentChunkForcePlaySnapshot = false;
     mHasOpenChunk.store(false, std::memory_order_release);
-    mHasEmittedCameraInChunk = false;
-    mLastEmittedCamera       = {};
 
     if (!close) {
         mNeedsInitialSnapshot.store(true, std::memory_order_release);
@@ -1890,16 +1567,6 @@ void RecordingEngine::resetActiveRecordingStateLocked() {
     mPendingDimensionSnapshot      = false;
     mRotationInProgress            = false;
     mRecordingDimension.reset();
-    mLocalSourceUniqueId.reset();
-    mLocalSourceUuid.reset();
-    mLocalPlayerSpec = {};
-    mLocalPlayerPayload.clear();
-    mPendingLocalPlayerPoseRefresh = false;
-    mLatestSnapshotContext         = {};
-    mEntityMovements.clear();
-    mTicksSinceLastRecordedMove = 0;
-    mHasEmittedCameraInChunk    = false;
-    mLastEmittedCamera          = {};
     mPendingObservedPackets.clear();
     mRecordedGamePacketCounts.clear();
 }

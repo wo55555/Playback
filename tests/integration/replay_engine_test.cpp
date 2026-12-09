@@ -232,7 +232,8 @@ public:
 
     RecordingBackendCapabilities caps{
         .packetCapture                  = true,
-        .liveWorldSnapshot              = true,
+        .passivePacketCache             = false,
+        .requireInWorldToStart          = true,
         .supportsPersistentCrossVersion = true,
         .supportsResourcePackEmbed      = false,
         .supportsAsyncExport            = false,

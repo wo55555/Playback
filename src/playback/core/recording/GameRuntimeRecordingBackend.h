@@ -1,17 +1,25 @@
 #pragma once
 
+#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/recording/EntityMovementTracker.h"
+#include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace playback::core::recording {
 
 // Passive-capture recording backend adapter backed by ports::IGameRuntime.
+// Owns the idle packet cache and synthesizes snapshot/tick deltas without touching the game SDK.
 class GameRuntimeRecordingBackend final : public ports::IRecordingBackend {
 public:
     using ThumbnailPngCaptureFn = std::function<std::vector<uint8_t>()>;
@@ -24,19 +32,75 @@ public:
     [[nodiscard]] ports::RecordingBackendCapabilities capabilities() const noexcept override;
     [[nodiscard]] bool                                isReplayMode() const noexcept override;
     [[nodiscard]] bool                                isInWorld() const noexcept override;
+    [[nodiscard]] ports::RecordingDimensionInfo       currentDimension() const override;
     [[nodiscard]] ports::LivePose                     readLivePose() const override;
 
     void setInboundPacketObserver(ports::IGameRuntime::InboundPacketObserver observer) override;
     void setPacketCaptureEnabled(bool enabled) override;
 
+    void               onIdleObservedPacket(uint16_t packetId, std::string payload) override;
+    [[nodiscard]] bool filterObservedPacket(uint16_t packetId, std::string& payload) override;
+    void               clearPassiveCache() override;
+    [[nodiscard]] bool hasPassiveCacheData() const noexcept override;
+
     [[nodiscard]] bool hasThumbnailProvider() const noexcept override;
     [[nodiscard]] bool saveCapturedThumbnailPng(std::filesystem::path const& outPath) override;
 
+    void onRecordingStarted(std::filesystem::path const& stagingDir) override;
+
+    [[nodiscard]] ports::RecordingSnapshotStatus stepInitialSnapshot(
+        ports::RecordingSnapshotBundle& out,
+        bool                            finishNow,
+        bool                            pendingDimensionSnapshot,
+        std::string*                    error
+    ) override;
+
+    [[nodiscard]] bool beginRotationSnapshot(std::string* error) override;
+    [[nodiscard]] ports::RecordingSnapshotStatus
+    stepRotationSnapshot(ports::RecordingSnapshotBundle& out, bool finalPass, std::string* error) override;
+
+    void collectTickStateDelta(ports::RecordingTickDelta& out) override;
+    void clearTickStateCaches() override;
+
 private:
+    struct EmittedCameraState {
+        float offsetX{};
+        float offsetY{};
+        float offsetZ{};
+        float fov{};
+        float viewX{};
+        float viewY{};
+        float viewZ{};
+        float viewYaw{};
+        float viewPitch{};
+
+        bool operator==(EmittedCameraState const&) const = default;
+    };
+
+    void refreshPassiveCacheNonEmptyLocked();
+    void seedLocalPlayerLocked(ports::LivePose const& livePose);
+    void fillSnapshotBundleLocked(ports::RecordingSnapshotBundle& out);
+
     ports::IGameRuntime&  mRuntime;
     mutable std::mutex    mMutex;
     ThumbnailPngCaptureFn mThumbnailCaptureFn;
     std::function<bool()> mReplayModeFn;
+
+    PassiveWorldCache mPassiveCache;
+    std::atomic<bool> mPassiveCacheNonEmpty{false};
+
+    EntityMovementTracker                  mEntityMovements;
+    std::optional<int64_t>                 mLocalSourceUniqueId;
+    std::optional<std::array<uint8_t, 16>> mLocalSourceUuid;
+    core::protocol::MinimalAddPlayerSpec   mLocalPlayerSpec{};
+    std::string                            mLocalPlayerPayload;
+    bool                                   mPendingLocalPlayerPoseRefresh{false};
+    ports::LivePose                        mLastValidPose{};
+    core::format::PlaybackSnapshotContext  mLatestSnapshotContext{};
+    int                                    mTicksSinceLastRecordedMove{0};
+    bool                                   mHasEmittedCameraInChunk{false};
+    EmittedCameraState                     mLastEmittedCamera{};
+    int32_t                                mCurrentDimensionId{0};
 };
 
 } // namespace playback::core::recording

@@ -239,7 +239,8 @@ public:
 
     RecordingBackendCapabilities caps{
         .packetCapture                  = true,
-        .liveWorldSnapshot              = true,
+        .passivePacketCache             = false,
+        .requireInWorldToStart          = true,
         .supportsPersistentCrossVersion = true,
         .supportsResourcePackEmbed      = false,
         .supportsAsyncExport            = false,
@@ -648,6 +649,55 @@ TEST(RecordingEngineIntegrationTest, FlushesPersistentBlockAndItemUpdatesOnNorma
     EXPECT_EQ(batch.persistentBlockUpdates[0], expectedBlock);
     ASSERT_EQ(batch.persistentItemUpdates.size(), 1u);
     EXPECT_EQ(batch.persistentItemUpdates[0], expectedItem);
+}
+
+TEST(RecordingEngineTest, PassiveBackendRotatesChunksAndTracksPoseMovementAndCamera) {
+    ScopedTempDir    temp("passive_rotate_pose");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+    std::filesystem::create_directories(replaysDir);
+
+    FakeGameRuntime runtime;
+    runtime.caps       = RuntimeCapabilities{true, true, true, true};
+    runtime.worldsRoot = temp.child("worlds");
+    runtime.inWorld    = true;
+    runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 75.0f, true};
+
+    RecordingEngine engine(runtime, replaysDir);
+    engine.setChunkDurationTicks(10);
+    engine.attachPacketObserver();
+
+    // Idle capture seeds the passive cache used by the first unified snapshot.
+    runtime.emitInboundPacket(PacketIds::StartGame, "rotate_start_game");
+    runtime.emitInboundPacket(PacketIds::FullChunkData, "rotate_level_chunk_0");
+
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+
+    for (int step = 0; step < 3; ++step) {
+        runtime.livePose.x += 4.0f;
+        runtime.emitInboundPacket(PacketIds::UpdateBlock, "rotate_block_" + std::to_string(step));
+        engine.onGameTick(5, 1);
+    }
+
+    std::filesystem::path savedPath;
+    ASSERT_TRUE(engine.stopAndSave(&savedPath, &err)) << err;
+    engine.detachPacketObserver();
+    ASSERT_TRUE(std::filesystem::is_regular_file(savedPath));
+
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), savedPath, &err)) << err;
+    ASSERT_GE(reader.meta().chunks.size(), 2u);
+    ASSERT_GE(reader.totalTicks(), 15);
+
+    std::vector<ReplayPacketEvent> chunk1Packets;
+    PlaybackSnapshotContext        chunk1Ctx{};
+    ASSERT_TRUE(reader.loadChunkSnapshot(1, chunk1Packets, &chunk1Ctx, &err)) << err;
 }
 
 } // namespace

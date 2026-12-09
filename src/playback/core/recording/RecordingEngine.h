@@ -4,17 +4,13 @@
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
-#include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/LocalViewTracker.h"
 #include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/ModDataRecorder.h"
-#include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
 #include "playback/ports/IRecordingSession.h"
 
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -35,7 +31,7 @@ namespace playback::core::recording {
 class GameRuntimeRecordingBackend;
 
 // Unified SDK-agnostic recording engine backed by AsyncArchiveWriter, ReplayArchiveExporter,
-// PassiveWorldCache, and ports::IRecordingBackend.
+// and ports::IRecordingBackend. PC and Android share one packet-capture pipeline.
 class RecordingEngine final : public ports::IRecordingSession {
 public:
     using ThumbnailPngCaptureFn = std::function<std::vector<uint8_t>()>;
@@ -122,20 +118,6 @@ public:
 private:
     enum class State : uint8_t { Idle, Recording, Paused, Closing };
 
-    struct EmittedCameraState {
-        float offsetX{};
-        float offsetY{};
-        float offsetZ{};
-        float fov{};
-        float viewX{};
-        float viewY{};
-        float viewZ{};
-        float viewYaw{};
-        float viewPitch{};
-
-        bool operator==(EmittedCameraState const&) const = default;
-    };
-
     bool                  closeRecording(std::string* error);
     std::filesystem::path finishSaver(std::string* error);
     bool                  exportRecording(
@@ -147,12 +129,10 @@ private:
                      );
     bool savePendingRecordingImpl(std::string_view customName, std::filesystem::path* outSavedPath, std::string* error);
 
-    void endTickLocked(bool close);
-    void onPassiveTickLocked(int tickDelta);
+    void endTickLocked(bool close, int tickDelta = 1);
     bool writeInitialSnapshotIfNeededLocked();
     bool writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& bundle);
     void commitChunkSnapshotLocked(int32_t dimensionId);
-    bool writePassiveSnapshotLocked();
     bool flushBackendDeltaLocked(bool packetsOnly);
     bool flushMemorySoundsLocked();
     void clearMemorySounds();
@@ -184,7 +164,6 @@ private:
     std::atomic<bool>     mHasThumbnailCallback{false};
     std::atomic<bool>     mObserverAttached{false};
 
-    PassiveWorldCache                                 mPassiveCache;
     std::unique_ptr<core::format::AsyncArchiveWriter> mArchiveWriter;
     core::format::PlaybackMeta                        mMetadata;
 
@@ -193,7 +172,6 @@ private:
     std::atomic<bool>     mSaving{false};
     std::atomic<bool>     mSuppressPassiveCapture{false};
     std::atomic<bool>     mPacketCaptureEnabled{false};
-    std::atomic<bool>     mPassiveCacheNonEmpty{false};
     std::atomic<bool>     mHasOpenChunk{false};
     std::atomic<bool>     mNeedsInitialSnapshot{true};
     std::atomic<bool>     mDimensionTransitionPending{false};
@@ -219,24 +197,12 @@ private:
     bool                   mRotationInProgress{false};
     std::optional<int32_t> mRecordingDimension;
 
-    std::optional<int64_t>                 mLocalSourceUniqueId;
-    std::optional<std::array<uint8_t, 16>> mLocalSourceUuid;
-    core::protocol::MinimalAddPlayerSpec   mLocalPlayerSpec{};
-    std::string                            mLocalPlayerPayload;
-    bool                                   mPendingLocalPlayerPoseRefresh{false};
-    ports::LivePose                        mLastValidPose{};
-    core::format::PlaybackSnapshotContext  mLatestSnapshotContext{};
-    int                                    mTicksSinceLastRecordedMove{0};
-    bool                                   mHasEmittedCameraInChunk{false};
-    EmittedCameraState                     mLastEmittedCamera{};
-
     std::vector<core::format::SerializedPacket> mPendingObservedPackets;
     std::unordered_map<int32_t, uint64_t>       mRecordedGamePacketCounts;
 
-    MemorySoundRecorder   mMemorySounds;
-    ModDataRecorder       mModData;
-    LocalViewTracker      mLocalView;
-    EntityMovementTracker mEntityMovements;
+    MemorySoundRecorder mMemorySounds;
+    ModDataRecorder     mModData;
+    LocalViewTracker    mLocalView;
 
     // Declared last so any async export finishes before other members are destroyed.
     std::thread mExportThread;
