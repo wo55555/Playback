@@ -1,15 +1,24 @@
+#include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/EntityMovementTracker.h"
+#include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/LocalViewTracker.h"
 #include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/ModDataRecorder.h"
 #include "playback/core/recording/RecordingNaming.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
+#include "testing/fakes/fake_game_runtime.h"
+#include "testing/fakes/fake_platform_host.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::recording {
@@ -365,6 +374,122 @@ TEST(RecordingNamingTest, FormatTimestampNameMatchesIsoLikeFilenamePattern) {
         EXPECT_GE(ts[i], '0');
         EXPECT_LE(ts[i], '9');
     }
+}
+
+// Unresolved Bedrock spawn: 32768 + the player eye height written into StartGame before the real position arrives.
+constexpr float kUnresolvedSpawnY = 32769.621f;
+constexpr float kDefaultSeedY     = 72.0f;
+
+[[nodiscard]] std::string startGamePayload(float x, float y, float z) {
+    core::format::ByteBuffer buf;
+    buf.writeVarInt64(42);
+    buf.writeUnsignedVarInt64(7ULL);
+    buf.writeVarInt(1);
+    buf.writeFloat(x);
+    buf.writeFloat(y);
+    buf.writeFloat(z);
+    buf.writeFloat(0.0f);
+    buf.writeFloat(90.0f);
+    return std::string(buf.view());
+}
+
+void observeStartGame(GameRuntimeRecordingBackend& backend, float x, float y, float z) {
+    backend.onIdleObservedPacket(core::protocol::PacketIds::StartGame, startGamePayload(x, y, z));
+}
+
+void seedRememberedPose(testing::fakes::FakeGameRuntime& runtime, GameRuntimeRecordingBackend& backend, float y) {
+    runtime.livePose = ports::LivePose{1.0f, y, 2.0f, 10.0f, -5.0f, 80.0f, true};
+    ports::RecordingTickDelta delta;
+    backend.collectTickStateDelta(delta);
+    runtime.livePose.valid = false;
+}
+
+struct SeededSnapshot {
+    ports::RecordingSnapshotBundle bundle;
+    bool                           hasView{false};
+};
+
+[[nodiscard]] SeededSnapshot seedAndRead(GameRuntimeRecordingBackend& backend) {
+    backend.onRecordingStarted({});
+    ports::RecordingSnapshotBundle bundle;
+    auto const                     status = backend.stepInitialSnapshot(bundle, false, false, nullptr);
+    EXPECT_EQ(status, ports::RecordingSnapshotStatus::Ready);
+    return SeededSnapshot{std::move(bundle), bundle.context.hasView};
+}
+
+void expectDefaultSeed(SeededSnapshot const& seeded) {
+    EXPECT_FALSE(seeded.hasView);
+    EXPECT_NEAR(seeded.bundle.context.y, kDefaultSeedY, 1e-3f);
+    EXPECT_NEAR(seeded.bundle.context.x, 0.0f, 1e-3f);
+    EXPECT_NEAR(seeded.bundle.context.z, 0.0f, 1e-3f);
+    auto const parsed = core::protocol::parseAddPlayerHeader(seeded.bundle.localPlayerPayload.value_or(""));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_NEAR(parsed->y, kDefaultSeedY - core::camera::kPlayerEyeHeight, 1e-3f);
+    EXPECT_LT(std::fabs(parsed->y), 1000.0f);
+}
+
+TEST(GameRuntimeRecordingBackendTest, RejectsUnresolvedStartGameSpawnPose) {
+    testing::fakes::FakePlatformHost             host;
+    testing::fakes::ScopedFakePlatformHost const scopedHost(host);
+    testing::fakes::FakeGameRuntime              runtime;
+    GameRuntimeRecordingBackend                  backend(runtime);
+    observeStartGame(backend, 12.0f, kUnresolvedSpawnY, -4.0f);
+
+    expectDefaultSeed(seedAndRead(backend));
+    EXPECT_FALSE(host.logs.empty());
+}
+
+TEST(GameRuntimeRecordingBackendTest, AcceptsStartGamePoseInsideDimensionHeight) {
+    testing::fakes::FakeGameRuntime runtime;
+    GameRuntimeRecordingBackend     backend(runtime);
+    observeStartGame(backend, 8.0f, 64.62f, -3.0f);
+
+    auto const seeded = seedAndRead(backend);
+    EXPECT_FALSE(seeded.hasView);
+    EXPECT_NEAR(seeded.bundle.context.x, 8.0f, 1e-3f);
+    EXPECT_NEAR(seeded.bundle.context.y, 64.62f, 1e-3f);
+    EXPECT_NEAR(seeded.bundle.context.z, -3.0f, 1e-3f);
+    auto const parsed = core::protocol::parseAddPlayerHeader(seeded.bundle.localPlayerPayload.value_or(""));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_NEAR(parsed->y, 64.62f - core::camera::kPlayerEyeHeight, 1e-3f);
+}
+
+TEST(GameRuntimeRecordingBackendTest, ValidLivePoseWinsOverStartGame) {
+    testing::fakes::FakeGameRuntime runtime;
+    runtime.livePose = ports::LivePose{3.0f, 80.0f, 4.0f, 15.0f, -8.0f, 70.0f, true};
+    GameRuntimeRecordingBackend backend(runtime);
+    observeStartGame(backend, 8.0f, 64.62f, -3.0f);
+
+    auto const seeded = seedAndRead(backend);
+    EXPECT_TRUE(seeded.hasView);
+    EXPECT_NEAR(seeded.bundle.context.x, 3.0f, 1e-3f);
+    EXPECT_NEAR(seeded.bundle.context.y, 80.0f, 1e-3f);
+    EXPECT_NEAR(seeded.bundle.context.z, 4.0f, 1e-3f);
+    auto const parsed = core::protocol::parseAddPlayerHeader(seeded.bundle.localPlayerPayload.value_or(""));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_NEAR(parsed->y, 80.0f - core::camera::kPlayerEyeHeight, 1e-3f);
+}
+
+TEST(GameRuntimeRecordingBackendTest, SkipsOutOfRangeRememberedPose) {
+    testing::fakes::FakeGameRuntime runtime;
+    GameRuntimeRecordingBackend     backend(runtime);
+    seedRememberedPose(runtime, backend, kUnresolvedSpawnY);
+    observeStartGame(backend, 8.0f, 64.62f, -3.0f);
+
+    auto const seeded = seedAndRead(backend);
+    // The remembered pose is outside the range, so the in-range StartGame pose is the seed.
+    EXPECT_FALSE(seeded.hasView);
+    EXPECT_NEAR(seeded.bundle.context.x, 8.0f, 1e-3f);
+    EXPECT_NEAR(seeded.bundle.context.y, 64.62f, 1e-3f);
+    EXPECT_NEAR(seeded.bundle.context.z, -3.0f, 1e-3f);
+}
+
+TEST(GameRuntimeRecordingBackendTest, SkipsNonFiniteRememberedPose) {
+    testing::fakes::FakeGameRuntime runtime;
+    GameRuntimeRecordingBackend     backend(runtime);
+    seedRememberedPose(runtime, backend, std::numeric_limits<float>::quiet_NaN());
+
+    expectDefaultSeed(seedAndRead(backend));
 }
 
 } // namespace

@@ -99,6 +99,7 @@ private:
     core::format::PlaybackSnapshotContext  mLatestSnapshotContext{};
     int                                    mTicksSinceLastRecordedMove{0};
     bool                                   mHasEmittedCameraInChunk{false};
+    bool                                   mRejectedSeedPoseLogged{false};
     EmittedCameraState                     mLastEmittedCamera{};
     int32_t                                mCurrentDimensionId{0};
 };

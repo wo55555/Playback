@@ -5,6 +5,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <cmath>
 #include <fstream>
@@ -20,6 +21,26 @@ namespace {
     return packetId == core::protocol::PacketIds::FullChunkData || packetId == core::protocol::PacketIds::SubChunkPacket
         || packetId == core::protocol::PacketIds::SetTime || packetId == core::protocol::PacketIds::PlayerList
         || packetId == core::protocol::PacketIds::PlayerSkin || semantics.isConfiguration();
+}
+
+// An unresolved StartGame spawn is y = 32768 + eye height. Accept a remembered or handshake pose only when it
+// sits inside the dimension the snapshot context will record.
+[[nodiscard]] bool
+isPoseInsideDimensionHeight(float x, float y, float z, int32_t minHeight, int32_t maxHeight) noexcept {
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && y >= static_cast<float>(minHeight)
+        && y <= static_cast<float>(maxHeight);
+}
+
+void logRejectedSeedPose(bool& logged, char const* source, float y) {
+    if (logged) {
+        return;
+    }
+    logged = true;
+    ports::logWarn(
+        "Recording seed rejected {} pose y={}; outside the dimension height, using the default spawn",
+        source,
+        y
+    );
 }
 
 } // namespace
@@ -217,6 +238,10 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
     float posePitch      = 0.0f;
     float poseFov        = 70.0f;
 
+    // Same bounds written into snapshot_context below. Overworld until dimension height is read from the runtime.
+    int32_t const dimensionMinHeight = -64;
+    int32_t const dimensionMaxHeight = 320;
+
     if (livePose.valid) {
         mLastValidPose = livePose;
         hasInitialPose = true;
@@ -226,7 +251,14 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
         poseYaw        = livePose.yaw;
         posePitch      = livePose.pitch;
         poseFov        = livePose.fov > 1.0f ? livePose.fov : 70.0f;
-    } else if (mLastValidPose.valid) {
+    } else if (mLastValidPose.valid
+               && isPoseInsideDimensionHeight(
+                   mLastValidPose.x,
+                   mLastValidPose.y,
+                   mLastValidPose.z,
+                   dimensionMinHeight,
+                   dimensionMaxHeight
+               )) {
         hasInitialPose = true;
         poseX          = mLastValidPose.x;
         poseY          = mLastValidPose.y;
@@ -234,19 +266,31 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
         poseYaw        = mLastValidPose.yaw;
         posePitch      = mLastValidPose.pitch;
         poseFov        = mLastValidPose.fov > 1.0f ? mLastValidPose.fov : 70.0f;
-    } else if (startGame.has_value() && std::isfinite(startGame->x) && std::isfinite(startGame->y)
-               && std::isfinite(startGame->z)) {
+    } else if (startGame.has_value()
+               && isPoseInsideDimensionHeight(
+                   startGame->x,
+                   startGame->y,
+                   startGame->z,
+                   dimensionMinHeight,
+                   dimensionMaxHeight
+               )) {
         poseX     = startGame->x;
         poseY     = startGame->y;
         poseZ     = startGame->z;
         poseYaw   = std::isfinite(startGame->yaw) ? startGame->yaw : 0.0f;
         posePitch = std::isfinite(startGame->pitch) ? startGame->pitch : 0.0f;
+    } else if (!livePose.valid) {
+        if (mLastValidPose.valid) {
+            logRejectedSeedPose(mRejectedSeedPoseLogged, "remembered", mLastValidPose.y);
+        } else if (startGame.has_value()) {
+            logRejectedSeedPose(mRejectedSeedPoseLogged, "StartGame", startGame->y);
+        }
     }
 
     mLatestSnapshotContext                    = core::format::PlaybackSnapshotContext{};
     mLatestSnapshotContext.dimensionId        = mCurrentDimensionId;
-    mLatestSnapshotContext.dimensionMinHeight = -64;
-    mLatestSnapshotContext.dimensionMaxHeight = 320;
+    mLatestSnapshotContext.dimensionMinHeight = dimensionMinHeight;
+    mLatestSnapshotContext.dimensionMaxHeight = dimensionMaxHeight;
     mLatestSnapshotContext.dimensionName      = "Overworld";
     mLatestSnapshotContext.x                  = poseX;
     mLatestSnapshotContext.y                  = poseY;
