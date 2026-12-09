@@ -60,7 +60,7 @@ struct OfflineRenderBoundaryStatus {
 
 class OfflineRenderBoundary {
 public:
-    explicit OfflineRenderBoundary(replay::ReplaySession& replay);
+    explicit OfflineRenderBoundary(replay::ReplaySession& replay, ExportKeyframePorts keyframePorts);
     ~OfflineRenderBoundary();
 
     OfflineRenderBoundary(OfflineRenderBoundary const&)            = delete;

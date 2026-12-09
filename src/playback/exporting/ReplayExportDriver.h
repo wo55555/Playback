@@ -23,7 +23,11 @@ namespace playback::exporting {
 
 class ReplayExportDriver {
 public:
-    ReplayExportDriver(ExportCoordinator& coordinator, replay::ReplaySession& replay);
+    ReplayExportDriver(
+        ExportCoordinator&     coordinator,
+        replay::ReplaySession& replay,
+        ExportKeyframePorts    keyframePorts
+    );
     ~ReplayExportDriver();
 
     ReplayExportDriver(ReplayExportDriver const&)            = delete;
@@ -79,6 +83,7 @@ private:
 
     ExportCoordinator&                     mCoordinator;
     replay::ReplaySession&                 mReplay;
+    ExportKeyframePorts                            mKeyframePorts;
     std::unique_ptr<OfflineRenderBoundary>         mRenderBoundary;
     std::optional<CompiledExportPlan>              mPlan;
     std::vector<state::editing::model::AudioTrack> mExportAudioTracks;

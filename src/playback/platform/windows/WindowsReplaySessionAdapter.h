@@ -57,6 +57,9 @@ public:
     sampleEntityAnchor(core::replay::ReplaySampleTime const& time, std::string const& choice) const override;
     [[nodiscard]] state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const override;
+    void setShotSubject(std::optional<std::string> subject) override;
+    [[nodiscard]] keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const override;
+    void                                      publishCompatSnapshot() const override;
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
     [[nodiscard]] ports::OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const override;
     [[nodiscard]] std::string                              userReplaySubjectChoice() const override;

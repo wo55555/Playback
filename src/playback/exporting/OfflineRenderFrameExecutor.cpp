@@ -68,6 +68,9 @@ std::optional<std::pair<uint32_t, uint32_t>> currentUiSize(ClientInstance& clien
 
 } // namespace
 
+OfflineRenderFrameExecutor::OfflineRenderFrameExecutor(ExportKeyframePorts keyframePorts)
+: mKeyframes(std::move(keyframePorts)) {}
+
 OfflineRenderFrameExecutor::~OfflineRenderFrameExecutor() { close(); }
 
 bool OfflineRenderFrameExecutor::open(

@@ -117,6 +117,14 @@ public:
     sampleEntityAnchor(core::replay::ReplaySampleTime const& time, std::string const& choice) const = 0;
     [[nodiscard]] virtual state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const = 0;
+    // Pins `subject` (empty is the recorder) for a person camera track; nullopt hands the subject back.
+    virtual void setShotSubject(std::optional<std::string> subject) { (void)subject; }
+    // Pulls an eye pose back behind the subject like vanilla F5. Default keeps the eye pose.
+    [[nodiscard]] virtual keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const {
+        return eye;
+    }
+    // Republishes the session snapshot other mods read. Default is a no-op until a platform adapter owns one.
+    virtual void                                            publishCompatSnapshot() const {}
     [[nodiscard]] virtual std::optional<CapturedCameraPose> captureClientCamera() const                       = 0;
     [[nodiscard]] virtual OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const                  = 0;
     [[nodiscard]] virtual std::string                       userReplaySubjectChoice() const                   = 0;

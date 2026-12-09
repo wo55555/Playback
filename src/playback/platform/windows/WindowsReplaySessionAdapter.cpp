@@ -6,9 +6,11 @@
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportDriver.h"
+#include "playback/keyframe/FirstPersonView.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/state/EditorLayoutStore.h"
 #include "playback/visuals/ClientCameraCapture.h"
+#include "playback/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include <utility>
@@ -35,7 +37,18 @@ namespace {
 WindowsReplaySessionAdapter::WindowsReplaySessionAdapter()
 : mExportCoordinator(makeExportCoordinatorPorts()),
   mExportDriver(
-      std::make_unique<exporting::ReplayExportDriver>(mExportCoordinator, replay::ReplaySession::getInstance())
+      std::make_unique<exporting::ReplayExportDriver>(mExportCoordinator, replay::ReplaySession::getInstance(), [this] {
+          exporting::ExportKeyframePorts ports;
+          ports.session                  = this;
+          ports.sampleRecordedPlayerView = [](visuals::ReplaySampleTime const& time) {
+              return keyframe::sampleRecordedPlayerView(time);
+          };
+          ports.setSubjectHidden = [](bool hidden) {
+              visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, hidden);
+          };
+          ports.setSubjectThirdPerson = [](bool thirdPerson) { visuals::setReplaySubjectThirdPerson(thirdPerson); };
+          return ports;
+      }())
   ) {}
 
 WindowsReplaySessionAdapter::~WindowsReplaySessionAdapter() = default;
@@ -154,6 +167,18 @@ state::editing::model::Vec3 WindowsReplaySessionAdapter::clipCameraRay(
     state::editing::model::Vec3 const& target
 ) const {
     return replay::ReplaySession::getInstance().clipCameraRay(anchor, target);
+}
+
+void WindowsReplaySessionAdapter::setShotSubject(std::optional<std::string> subject) {
+    replay::ReplaySession::getInstance().setShotSubject(std::move(subject));
+}
+
+keyframe::CameraRenderState WindowsReplaySessionAdapter::thirdPersonView(keyframe::CameraRenderState const& eye) const {
+    return replay::ReplaySession::getInstance().thirdPersonView(eye);
+}
+
+void WindowsReplaySessionAdapter::publishCompatSnapshot() const {
+    replay::ReplaySession::getInstance().publishCompatSnapshot();
 }
 
 std::optional<ports::CapturedCameraPose> WindowsReplaySessionAdapter::captureClientCamera() const {

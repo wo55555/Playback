@@ -23,9 +23,10 @@ struct OfflineRenderFrameExecutorStatus {
 
 class OfflineRenderFrameExecutor {
 public:
-    OfflineRenderFrameExecutor() = default;
+    explicit OfflineRenderFrameExecutor(ExportKeyframePorts keyframePorts);
     ~OfflineRenderFrameExecutor();
 
+    OfflineRenderFrameExecutor()                                             = delete;
     OfflineRenderFrameExecutor(OfflineRenderFrameExecutor const&)            = delete;
     OfflineRenderFrameExecutor& operator=(OfflineRenderFrameExecutor const&) = delete;
 

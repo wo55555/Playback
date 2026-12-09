@@ -62,16 +62,21 @@ void updateExportActivity(bool active, replay::ReplaySession const& replay) {
 
 } // namespace
 
-ReplayExportDriver::ReplayExportDriver(ExportCoordinator& coordinator, replay::ReplaySession& replay)
+ReplayExportDriver::ReplayExportDriver(
+    ExportCoordinator&     coordinator,
+    replay::ReplaySession& replay,
+    ExportKeyframePorts    keyframePorts
+)
 : mCoordinator(coordinator),
-  mReplay(replay) {}
+  mReplay(replay),
+  mKeyframePorts(std::move(keyframePorts)) {}
 
 ReplayExportDriver::~ReplayExportDriver() { reset(); }
 
 void ReplayExportDriver::setRendererAvailable(bool available) {
     if (mRenderBoundary && isActive()) cancel();
     mRenderBoundary.reset();
-    if (available) mRenderBoundary = std::make_unique<OfflineRenderBoundary>(mReplay);
+    if (available) mRenderBoundary = std::make_unique<OfflineRenderBoundary>(mReplay, mKeyframePorts);
 }
 
 bool ReplayExportDriver::start(

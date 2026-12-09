@@ -1,14 +1,13 @@
 ﻿#include "ExportKeyframeApplier.h"
 
 #include "playback/keyframe/CameraTimelineEvaluator.h"
-#include "playback/keyframe/FirstPersonView.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
-#include "playback/visuals/ReplayEntityInterpolator.h"
 
 #include <utility>
 
 namespace playback::exporting {
+
+ExportKeyframeApplier::ExportKeyframeApplier(ExportKeyframePorts ports) : mPorts(std::move(ports)) {}
 
 ExportKeyframeApplier::~ExportKeyframeApplier() { reset(); }
 
@@ -29,8 +28,9 @@ void ExportKeyframeApplier::configure(
             if (key.mode != state::editing::model::CameraKeyframeMode::Interpolated) ++personKeyframeCount;
         }
     }
-    auto& session                  = replay::ReplaySession::getInstance();
-    auto  dimensionTransitionTicks = session.getDimensionTransitionTicks();
+    auto* session                  = mPorts.session;
+    auto  dimensionTransitionTicks = session ? session->getDimensionTransitionTicks() : std::vector<int>{};
+    auto  sampleRecordedPlayerView = mPorts.sampleRecordedPlayerView;
     mTimeline                      = std::make_shared<keyframe::CameraTimelineEvaluator>(
         project,
         std::move(cameraFallback),
@@ -38,17 +38,20 @@ void ExportKeyframeApplier::configure(
         std::move(dimensionTransitionTicks),
         // Binds the keyframe's subject, then samples it. The render hook refreshes the sleep weight for the frame it
         // actually draws.
-        [&session](visuals::ReplaySampleTime const& time, std::string const& subject, bool thirdPerson)
+        [session,
+         sampleRecordedPlayerView](visuals::ReplaySampleTime const& time, std::string const& subject, bool thirdPerson)
             -> std::optional<keyframe::CameraRenderState> {
-            session.setShotSubject(subject);
-            auto state = keyframe::sampleRecordedPlayerView(time);
-            if (state && thirdPerson) state = session.thirdPersonView(*state);
+            if (session) session->setShotSubject(subject);
+            auto state = sampleRecordedPlayerView ? sampleRecordedPlayerView(time) : std::nullopt;
+            if (state && thirdPerson && session) state = session->thirdPersonView(*state);
             return state;
         },
-        [&session](visuals::ReplaySampleTime const& time, std::string const& subject)
-            -> std::optional<keyframe::CameraRenderState> { return session.sampleEntityAnchor(time, subject); },
-        [&session](state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) {
-            return session.clipCameraRay(anchor, target);
+        [session](visuals::ReplaySampleTime const& time, std::string const& subject)
+            -> std::optional<keyframe::CameraRenderState> {
+            return session ? session->sampleEntityAnchor(time, subject) : std::nullopt;
+        },
+        [session](state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) {
+            return session ? session->clipCameraRay(anchor, target) : target;
         }
     );
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Export, mTimeline);
@@ -61,14 +64,14 @@ void ExportKeyframeApplier::configure(
 }
 
 void ExportKeyframeApplier::reset() {
-    visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, false);
+    if (mPorts.setSubjectHidden) mPorts.setSubjectHidden(false);
     // The export left the follow view, so nothing is in third person any more.
-    visuals::setReplaySubjectThirdPerson(false);
+    if (mPorts.setSubjectThirdPerson) mPorts.setSubjectThirdPerson(false);
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Export, mTimeline);
     // Person tracks pinned their subjects; the user's choice comes back.
-    if (mTimeline) replay::ReplaySession::getInstance().setShotSubject(std::nullopt);
+    if (mTimeline && mPorts.session) mPorts.session->setShotSubject(std::nullopt);
     mTimeline.reset();
-    if (auto& session = replay::ReplaySession::getInstance(); session.isActive()) session.publishCompatSnapshot();
+    if (mPorts.session && mPorts.session->isActive()) mPorts.session->publishCompatSnapshot();
 }
 
 } // namespace playback::exporting

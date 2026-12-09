@@ -52,7 +52,9 @@ bool ticketsEqual(visuals::FrameTicket const& left, visuals::FrameTicket const& 
 
 } // namespace
 
-OfflineRenderBoundary::OfflineRenderBoundary(replay::ReplaySession& replay) : mReplay(replay) {}
+OfflineRenderBoundary::OfflineRenderBoundary(replay::ReplaySession& replay, ExportKeyframePorts keyframePorts)
+: mReplay(replay),
+  mExecutor(std::move(keyframePorts)) {}
 
 OfflineRenderBoundary::~OfflineRenderBoundary() { close(); }
 
