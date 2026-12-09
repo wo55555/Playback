@@ -15,6 +15,7 @@
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraRenderState.h"
+#include "playback/ports/IReplaySession.h"
 #include "playback/record/Recorder.h"
 #include "playback/state/editing/models/MathTypes.h"
 #include "playback/state/editing/models/Track.h"
@@ -80,7 +81,7 @@ using playback::record::PlaybackView;
 
 using SteadyTimePoint = std::chrono::steady_clock::time_point;
 
-enum class ReplayExportTickState : uint8_t { Unavailable, Waiting, Ready, Invalid, Failed };
+using ReplayExportTickState = ports::ReplayExportTickState;
 
 enum class ReplayExportTimelinePhase : uint8_t { Inactive, Initializing, Continuous };
 

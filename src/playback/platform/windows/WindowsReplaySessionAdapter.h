@@ -109,6 +109,21 @@ public:
     void               tickExportDuringGraphics() override;
     void               tickExport() override;
 
+    // Export timeline
+    [[nodiscard]] std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept override;
+    [[nodiscard]] std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept override;
+    void setExportCameraViewpoint(std::optional<keyframe::CameraRenderState> viewpoint) noexcept override;
+    void updateExportObserver(keyframe::CameraRenderState const& viewpoint) override;
+    void
+    setExportCompatCamera(state::editing::model::CameraKeyframeMode mode, std::optional<std::string> subject) override;
+    [[nodiscard]] bool                         beginExportTimeline(int startTick) override;
+    [[nodiscard]] bool                         beginExportCutSeek(int targetTick, bool forceSnapshot = true) override;
+    [[nodiscard]] ports::ReplayExportTickState prepareExportTick(int targetTick) override;
+    [[nodiscard]] bool                         finishExportTimelineInitialization() override;
+    void                                       endExportTimeline() override;
+    [[nodiscard]] bool                         isDimensionTransitionPending() const noexcept override;
+    [[nodiscard]] bool                         isReadyForExport() const override;
+
     // Preview audio & layout hook
     void                setPreviewClipMuted(bool muted) noexcept override;
     [[nodiscard]] float previewAudioVolume() const noexcept override;

@@ -19,6 +19,30 @@ namespace playback::platform::windows {
 
 namespace {
 
+[[nodiscard]] replay::ReplayCameraViewpoint toReplayViewpoint(keyframe::CameraRenderState const& state) noexcept {
+    replay::ReplayCameraViewpoint viewpoint;
+    viewpoint.x     = state.x;
+    viewpoint.y     = state.y;
+    viewpoint.z     = state.z;
+    viewpoint.pitch = state.pitch;
+    viewpoint.yaw   = state.yaw;
+    viewpoint.roll  = state.roll;
+    viewpoint.fov   = state.fov;
+    return viewpoint;
+}
+
+[[nodiscard]] keyframe::CameraRenderState toRenderState(replay::ReplayCameraViewpoint const& viewpoint) noexcept {
+    keyframe::CameraRenderState state;
+    state.x     = viewpoint.x;
+    state.y     = viewpoint.y;
+    state.z     = viewpoint.z;
+    state.yaw   = viewpoint.yaw;
+    state.pitch = viewpoint.pitch;
+    state.roll  = viewpoint.roll;
+    state.fov   = viewpoint.fov;
+    return state;
+}
+
 [[nodiscard]] exporting::ExportCoordinatorPorts makeExportCoordinatorPorts() {
     exporting::ExportCoordinatorPorts ports;
     ports.makeWriter = [](exporting::ExportFormat format) -> std::unique_ptr<exporting::IFrameWriter> {
@@ -369,6 +393,63 @@ void WindowsReplaySessionAdapter::tickExportDuringGraphics() { tickExport(); }
 
 void WindowsReplaySessionAdapter::tickExport() {
     if (mExportDriver) mExportDriver->tick();
+}
+
+std::optional<keyframe::CameraRenderState> WindowsReplaySessionAdapter::currentCameraViewpoint() const noexcept {
+    auto const viewpoint = replay::ReplaySession::getInstance().currentCameraViewpoint();
+    if (!viewpoint) return std::nullopt;
+    return toRenderState(*viewpoint);
+}
+
+std::optional<keyframe::CameraRenderState> WindowsReplaySessionAdapter::exportCameraViewpoint() const noexcept {
+    auto const viewpoint = replay::ReplaySession::getInstance().exportCameraViewpoint();
+    if (!viewpoint) return std::nullopt;
+    return toRenderState(*viewpoint);
+}
+
+void WindowsReplaySessionAdapter::setExportCameraViewpoint(
+    std::optional<keyframe::CameraRenderState> viewpoint
+) noexcept {
+    std::optional<replay::ReplayCameraViewpoint> converted;
+    if (viewpoint) converted = toReplayViewpoint(*viewpoint);
+    replay::ReplaySession::getInstance().setExportCameraViewpoint(converted);
+}
+
+void WindowsReplaySessionAdapter::updateExportObserver(keyframe::CameraRenderState const& viewpoint) {
+    replay::ReplaySession::getInstance().updateExportObserver(toReplayViewpoint(viewpoint));
+}
+
+void WindowsReplaySessionAdapter::setExportCompatCamera(
+    state::editing::model::CameraKeyframeMode mode,
+    std::optional<std::string>                subject
+) {
+    replay::ReplaySession::getInstance().setExportCompatCamera(mode, std::move(subject));
+}
+
+bool WindowsReplaySessionAdapter::beginExportTimeline(int startTick) {
+    return replay::ReplaySession::getInstance().beginExportTimeline(startTick);
+}
+
+bool WindowsReplaySessionAdapter::beginExportCutSeek(int targetTick, bool forceSnapshot) {
+    return replay::ReplaySession::getInstance().beginExportCutSeek(targetTick, forceSnapshot);
+}
+
+ports::ReplayExportTickState WindowsReplaySessionAdapter::prepareExportTick(int targetTick) {
+    return replay::ReplaySession::getInstance().prepareExportTick(targetTick);
+}
+
+bool WindowsReplaySessionAdapter::finishExportTimelineInitialization() {
+    return replay::ReplaySession::getInstance().finishExportTimelineInitialization();
+}
+
+void WindowsReplaySessionAdapter::endExportTimeline() { replay::ReplaySession::getInstance().endExportTimeline(); }
+
+bool WindowsReplaySessionAdapter::isDimensionTransitionPending() const noexcept {
+    return replay::ReplaySession::getInstance().isDimensionTransitionPending();
+}
+
+bool WindowsReplaySessionAdapter::isReadyForExport() const {
+    return replay::ReplaySession::getInstance().isReadyForExport();
 }
 
 void WindowsReplaySessionAdapter::setPreviewClipMuted(bool muted) noexcept { audio::preview::setClipMuted(muted); }

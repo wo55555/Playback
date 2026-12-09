@@ -21,6 +21,10 @@ struct EditorStateExt;
 
 namespace playback::ports {
 
+// Mirrors the replay export-tick machine. Unavailable: no export timeline. Waiting: world or reader not settled.
+// Ready: the requested tick is applied. Invalid: the tick is outside the active timeline. Failed: replay aborted.
+enum class ReplayExportTickState : uint8_t { Unavailable, Waiting, Ready, Invalid, Failed };
+
 struct ReplayPlayerInfo {
     std::string uuid;
     std::string name;
@@ -193,6 +197,27 @@ public:
     virtual void               tickExportBeforeClientUpdate() { tickExport(); }
     virtual void               tickExportDuringGraphics() { tickExport(); }
     virtual void               tickExport() {}
+
+    // Export timeline. Defaults are inert so a platform without a replay world still compiles.
+    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept {
+        return std::nullopt;
+    }
+    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept {
+        return std::nullopt;
+    }
+    virtual void setExportCameraViewpoint(std::optional<keyframe::CameraRenderState>) noexcept {}
+    virtual void updateExportObserver(keyframe::CameraRenderState const&) {}
+    virtual void setExportCompatCamera(state::editing::model::CameraKeyframeMode, std::optional<std::string>) {}
+    [[nodiscard]] virtual bool beginExportTimeline(int) { return false; }
+    [[nodiscard]] virtual bool beginExportCutSeek(int, bool forceSnapshot = true) {
+        (void)forceSnapshot;
+        return false;
+    }
+    [[nodiscard]] virtual ReplayExportTickState prepareExportTick(int) { return ReplayExportTickState::Unavailable; }
+    [[nodiscard]] virtual bool                  finishExportTimelineInitialization() { return false; }
+    virtual void                                endExportTimeline() {}
+    [[nodiscard]] virtual bool                  isDimensionTransitionPending() const noexcept { return false; }
+    [[nodiscard]] virtual bool                  isReadyForExport() const { return false; }
 
     // Preview audio & layout hook
     virtual void                setPreviewClipMuted(bool muted) noexcept { (void)muted; }
