@@ -36,6 +36,7 @@ public:
 
 TEST(GameRuntimeReplaySupportTest, InterfaceDefaultsAreUnknownAndHidden) {
     MinimalGameRuntime runtime;
+    EXPECT_FALSE(runtime.supportsDimensionReads());
     EXPECT_EQ(runtime.readLocalDimensionId(), -1);
     EXPECT_FALSE(runtime.isDimensionTransitionScreenVisible());
 }
@@ -65,6 +66,7 @@ TEST(GameRuntimeReplaySupportTest, FakeRecordsWorldTimeAndWeather) {
 
 TEST(GameRuntimeReplaySupportTest, FakeReturnsConfiguredDimensionAndScreen) {
     fakes::FakeGameRuntime runtime;
+    EXPECT_TRUE(runtime.supportsDimensionReads());
     EXPECT_EQ(runtime.readLocalDimensionId(), -1);
     EXPECT_FALSE(runtime.isDimensionTransitionScreenVisible());
 

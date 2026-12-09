@@ -206,6 +206,51 @@ TEST(GameRuntimeReplayBackendDimensionTest, SnapshotDimensionChoosesRecordedTarg
     EXPECT_EQ(*harness.backend.dimensionTracker().pendingDimensionId(), 1);
 }
 
+TEST(GameRuntimeReplayBackendDimensionTest, UnsupportedRuntimeNeverPendsAndKeepsCapability) {
+    JoinedBackend harness;
+    harness.runtime.dimensionReadsSupported = false;
+    harness.runtime.localDimensionId        = -1;
+
+    EXPECT_TRUE(harness.backend.capabilities().supportsDimensionChange);
+
+    harness.backend.beginDimensionChange(1);
+    harness.backend.applyGamePacket(protocol::PacketIds::ChangeDimension, encodeChangeDimension(2));
+    harness.backend.beginSnapshot(0, snapshotInDimension(3));
+    harness.poll();
+
+    EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
+    EXPECT_FALSE(harness.backend.dimensionTracker().isPending());
+    EXPECT_EQ(harness.backend.dimensionTracker().generation(), 0u);
+    EXPECT_TRUE(harness.runtime.injectedPackets.empty());
+}
+
+TEST(GameRuntimeReplayBackendDimensionTest, TimeoutThenSameDimensionDoesNotRePend) {
+    JoinedBackend harness;
+    harness.runtime.localDimensionId = -1;
+    auto const started               = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
+    harness.backend.setDimensionPollTime(started);
+    harness.backend.beginSnapshot(0, snapshotInDimension(1));
+    EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
+    auto const generation = harness.backend.dimensionTracker().generation();
+
+    harness.backend.setDimensionPollTime(started + std::chrono::seconds{30} + std::chrono::milliseconds{1});
+    harness.poll();
+    EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
+    EXPECT_EQ(harness.backend.dimensionTracker().completedGeneration(), 0u);
+
+    // The timeout accepted the target, so the next same-dimension snapshot is not a new transition.
+    harness.backend.beginSnapshot(1, snapshotInDimension(1));
+    harness.backend.beginDimensionChange(1);
+    EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
+    EXPECT_EQ(harness.backend.dimensionTracker().generation(), generation);
+
+    // A different dimension still starts a transition.
+    harness.backend.beginSnapshot(2, snapshotInDimension(2));
+    EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
+    ASSERT_TRUE(harness.backend.dimensionTracker().pendingDimensionId().has_value());
+    EXPECT_EQ(*harness.backend.dimensionTracker().pendingDimensionId(), 2);
+}
+
 TEST(GameRuntimeReplayBackendDimensionTest, SameTargetWhilePendingDoesNotRestart) {
     JoinedBackend harness;
     harness.backend.beginDimensionChange(1);

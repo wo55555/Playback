@@ -248,6 +248,12 @@ void GameRuntimeReplayBackend::noteRecordedDimension(int32_t dimensionId, std::c
         // -1 is "unknown", not a destination. It must not start or complete a transition.
         return;
     }
+    if (!mRuntime.supportsDimensionReads()) {
+        // Cannot observe the local dimension, so a transition would pend until timeout on every snapshot
+        // (readLocalDimensionId stays -1). Trust the recording: accept the id and do not engage the tracker.
+        mAcceptedDimensionId = dimensionId;
+        return;
+    }
     if (auto const pending = mDimensionTracker.pendingDimensionId()) {
         if (*pending == dimensionId) {
             // PC returns without dispatching when the in-flight target is already this dimension.
@@ -307,8 +313,9 @@ void GameRuntimeReplayBackend::pollDimensionTransition(std::chrono::steady_clock
     bool const screenVisible    = mRuntime.isDimensionTransitionScreenVisible();
 
     if (elapsed >= kDimensionTransitionTimeout) {
-        // PC throws and stops the session. This backend has no session stop, so the pending flag drops
-        // and export can proceed instead of waiting forever on an unknown dimension.
+        // PC throws and stops the session (ReplaySessionWorld.cpp processPendingDimensionTransition), so a
+        // timed-out transition never restarts. This backend has no session stop: drop pending so export can
+        // proceed, and accept the target so the next same-dimension snapshot does not pend again.
         ports::logError(
             "Replay dimension transition generation {} to {} timed out after {} ms; localDimension={}, "
             "dimensionMatches={}, screenVisible={}",
@@ -320,6 +327,9 @@ void GameRuntimeReplayBackend::pollDimensionTransition(std::chrono::steady_clock
             screenVisible
         );
         mDimensionTransitionFailed = true;
+        mAcceptedDimensionId       = *pending;
+        // cancelActive drops the request, so a later poll finds nothing pending and does not log again.
+        // Accepting the target above is what stops the next same-dimension snapshot from re-pending.
         mDimensionTracker.cancelActive();
         return;
     }

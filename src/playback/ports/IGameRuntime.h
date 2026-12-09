@@ -87,6 +87,9 @@ public:
     virtual void applyWorldTime(int32_t /*ticks*/) {}
     // Write the dimension weather levels (rain, lightning, fog). Default: no-op.
     virtual void pinWeather(float /*rain*/, float /*lightning*/, float /*fog*/) {}
+    // True when readLocalDimensionId reports real ids. Default false: the id is always unknown (-1),
+    // so a replay backend must not wait on a dimension it can never observe.
+    [[nodiscard]] virtual bool supportsDimensionReads() const noexcept { return false; }
     // Local player dimension id, or -1 when unknown.
     [[nodiscard]] virtual int32_t readLocalDimensionId() const noexcept { return -1; }
     // True while a loading or progress screen covers a dimension transition.
