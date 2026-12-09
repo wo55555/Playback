@@ -82,6 +82,15 @@ public:
     [[nodiscard]] virtual bool     injectPacketOnGameThread(uint16_t packetId, std::string_view payload)         = 0;
     [[nodiscard]] virtual uint64_t subChunkRequestCount() const noexcept { return 0; }
     [[nodiscard]] virtual std::vector<std::string> takePendingSubChunkRequests() { return {}; }
+
+    // Set the level time on the game thread. Default: no-op.
+    virtual void applyWorldTime(int32_t /*ticks*/) {}
+    // Write the dimension weather levels (rain, lightning, fog). Default: no-op.
+    virtual void pinWeather(float /*rain*/, float /*lightning*/, float /*fog*/) {}
+    // Local player dimension id, or -1 when unknown.
+    [[nodiscard]] virtual int32_t readLocalDimensionId() const noexcept { return -1; }
+    // True while a loading or progress screen covers a dimension transition.
+    [[nodiscard]] virtual bool isDimensionTransitionScreenVisible() const noexcept { return false; }
 };
 
 } // namespace playback::ports

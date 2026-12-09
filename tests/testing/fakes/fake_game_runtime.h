@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -90,6 +91,16 @@ public:
         return out;
     }
 
+    void applyWorldTime(int32_t ticks) override { appliedWorldTimes.push_back(ticks); }
+
+    void pinWeather(float rain, float lightning, float fog) override { pinnedWeather = {rain, lightning, fog}; }
+
+    [[nodiscard]] int32_t readLocalDimensionId() const noexcept override { return localDimensionId; }
+
+    [[nodiscard]] bool isDimensionTransitionScreenVisible() const noexcept override {
+        return dimensionTransitionScreenVisible;
+    }
+
     void emitInboundPacket(uint16_t packetId, std::string payload) {
         if (inboundPacketObserver) {
             inboundPacketObserver(packetId, std::move(payload));
@@ -144,6 +155,10 @@ public:
     std::vector<GameThreadTask>                                pendingGameThreadTasks;
     std::vector<std::string>                                   pendingSubChunkRequests;
     uint64_t                                                   subChunkRequestsCount{0};
+    std::vector<int32_t>                                       appliedWorldTimes;
+    std::optional<std::tuple<float, float, float>>             pinnedWeather;
+    int32_t                                                    localDimensionId{-1};
+    bool                                                       dimensionTransitionScreenVisible{false};
 };
 
 } // namespace playback::testing::fakes
