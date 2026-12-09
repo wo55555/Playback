@@ -1,13 +1,16 @@
 #include "playback/editor/ui/panels/ExportPageLayout.h"
 #include "playback/exporting/ExportPageModel.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "testing/fakes/fake_platform_host.h"
 #include "testing/test_framework.h"
 
 namespace playback::exporting {
@@ -605,6 +608,49 @@ TEST(ExportPageModelTest, InitializesExportPageFromDefaultPresetAndValidResoluti
     ensureExportResolution(zero);
     EXPECT_EQ(zero.resolutionX, 1920u);
     EXPECT_EQ(zero.resolutionY, 1080u);
+}
+
+TEST(ExportPageModelTest, AndroidRootReplacesDefaultOutputDirectory) {
+    ExportSettings              settings;
+    std::filesystem::path const root = std::filesystem::path("D:\\") / "android" / "data" / "exports";
+    applyDefaultOutputDirectory(settings, root);
+    EXPECT_EQ(settings.outputDirectory, root);
+    EXPECT_TRUE(settings.outputDirectory.is_absolute());
+}
+
+TEST(ExportPageModelTest, EmptyRootKeepsDefaultOutputDirectory) {
+    ExportSettings settings;
+    auto const     original = settings.outputDirectory;
+    applyDefaultOutputDirectory(settings, {});
+    EXPECT_EQ(settings.outputDirectory, original);
+    EXPECT_EQ(settings.outputDirectory, ExportSettings{}.outputDirectory);
+}
+
+TEST(ExportPageModelTest, UserChosenDirectoryIsPreserved) {
+    ExportSettings settings;
+    settings.outputDirectory = std::filesystem::path("chosen") / "exports";
+    applyDefaultOutputDirectory(settings, std::filesystem::path("D:\\") / "android" / "data" / "exports");
+    EXPECT_EQ(settings.outputDirectory, std::filesystem::path("chosen") / "exports");
+}
+
+TEST(ExportPageModelTest, PresetChangeDoesNotAlterOutputDirectory) {
+    ExportPageState             state;
+    std::filesystem::path const root = std::filesystem::path("D:\\") / "android" / "data" / "exports";
+    applyDefaultOutputDirectory(state.settings, root);
+    EXPECT_EQ(state.settings.outputDirectory, root);
+
+    auto const* keyingPreset = findBuiltInPreset("builtin.keying-prores");
+    ASSERT_NE(keyingPreset, nullptr);
+    (void)selectExportPreset(state, *keyingPreset, makeSoftwareOnlyCaps());
+    EXPECT_EQ(state.settings.outputDirectory, root);
+    EXPECT_EQ(state.settings.videoCodec, ExportVideoCodec::ProRes);
+}
+
+TEST(ExportPageModelTest, DefaultFakeHostReportsEmptyExportRoot) {
+    testing::fakes::FakePlatformHost       host;
+    testing::fakes::ScopedFakePlatformHost scopedHost(host);
+    EXPECT_TRUE(ports::platformHost().exportRootDir().empty());
+    EXPECT_TRUE(host.exportRootDir().empty());
 }
 
 TEST(ExportPageModelTest, ComputesRowSegmentsAndFlowLinesForNarrowInspector) {

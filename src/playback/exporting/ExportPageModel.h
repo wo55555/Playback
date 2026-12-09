@@ -6,6 +6,7 @@
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/TransparentBackground.h"
 
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -114,6 +115,9 @@ std::vector<NormalizeChange>
 initializeExportPage(ExportPageState& state, std::optional<EncoderCapabilities> const& caps);
 // Puts back 1920×1080 when either side of the output resolution is 0.
 void ensureExportResolution(ExportSettings& settings);
+// First use only: an empty root (PC) or a directory the user already chose is left alone. Otherwise the
+// still-default output directory becomes the platform export root.
+void applyDefaultOutputDirectory(ExportSettings& settings, std::filesystem::path const& root);
 // Makes the current settings the selection's baseline, e.g. after saving them as preset `id`.
 void rebaselinePreset(ExportPageState& state, std::string id);
 // True when a preset was picked and a setting has been edited since; drives the 已修改 badge.

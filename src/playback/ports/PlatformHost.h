@@ -89,6 +89,10 @@ public:
     [[nodiscard]] virtual std::string currentGameVersion() const { return {}; }
 
     [[nodiscard]] virtual int currentProtocolVersion() const { return 0; }
+
+    // Empty on PC, so the export page keeps its default relative output directory. Android returns the
+    // workspace exports folder created with the data directory.
+    [[nodiscard]] virtual std::filesystem::path exportRootDir() const { return {}; }
 };
 
 void setPlatformHost(IPlatformHost* host) noexcept;

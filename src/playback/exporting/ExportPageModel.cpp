@@ -101,6 +101,11 @@ void ensureExportResolution(ExportSettings& settings) {
     settings.resolutionY = 1080;
 }
 
+void applyDefaultOutputDirectory(ExportSettings& settings, std::filesystem::path const& root) {
+    if (root.empty() || settings.outputDirectory != ExportSettings{}.outputDirectory) return;
+    settings.outputDirectory = root;
+}
+
 void rebaselinePreset(ExportPageState& state, std::string id) {
     state.preset = ExportPresetSelection{std::move(id), capturePreset(state.settings, {}), {}};
 }

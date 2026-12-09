@@ -29,6 +29,7 @@ public:
     [[nodiscard]] std::filesystem::path modDir() const override { return modDirectory; }
     [[nodiscard]] std::filesystem::path dataDir() const override { return dataDirectory; }
     [[nodiscard]] std::filesystem::path configDir() const override { return configDirectory; }
+    [[nodiscard]] std::filesystem::path exportRootDir() const override { return exportRootDirectory; }
 
     [[nodiscard]] configuration::Config& config() override { return hostConfig; }
 
@@ -77,6 +78,7 @@ public:
     std::filesystem::path modDirectory;
     std::filesystem::path dataDirectory;
     std::filesystem::path configDirectory;
+    std::filesystem::path exportRootDirectory;
     configuration::Config hostConfig;
     ports::PlatformTraits hostTraits;
     ports::UiFontPaths    fontPaths;

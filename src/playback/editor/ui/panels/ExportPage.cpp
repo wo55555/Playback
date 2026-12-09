@@ -303,6 +303,7 @@ void ExportPage::prepare(int totalTicks, bool ffmpegAvailable, int exportInTick,
 void ExportPage::ensureInitialized() {
     if (mInitialized) return;
     mInitialized = true;
+    ex::applyDefaultOutputDirectory(mState.settings, ports::platformHost().exportRootDir());
     bool const supportsVideo =
         export_page_detail::supportsVideoExport() && ports::platformHost().traits().supportsVideoEncoding;
     if (supportsVideo) {

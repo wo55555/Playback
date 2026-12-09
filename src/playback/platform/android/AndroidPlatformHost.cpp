@@ -94,6 +94,8 @@ std::filesystem::path AndroidPlatformHost::dataDir() const { return mDataDir; }
 
 std::filesystem::path AndroidPlatformHost::configDir() const { return mConfigDir; }
 
+std::filesystem::path AndroidPlatformHost::exportRootDir() const { return mDataDir / "exports"; }
+
 configuration::Config& AndroidPlatformHost::config() { return mConfig; }
 
 void AndroidPlatformHost::log(ports::LogLevel level, std::string_view message) const {

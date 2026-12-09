@@ -1,5 +1,6 @@
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/EncoderDetection.h"
+#include "playback/exporting/ExportNaming.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FrameWorkerPool.h"
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <utility>
@@ -250,6 +252,15 @@ TEST(ExportPlanCompilerTest, CompilesPngAndVideoPlansWithCapabilityProbes) {
     ASSERT_TRUE(static_cast<bool>(pngResult));
     EXPECT_EQ(pngResult.plan->outputPath, buildExportOutputPath(pngSettings));
     EXPECT_EQ(pngResult.plan->settings.frameRate, (FrameRate{30, 1}));
+
+    ExportSettings absoluteSettings  = pngSettings;
+    absoluteSettings.outputDirectory = std::filesystem::path("D:\\") / "android" / "data" / "exports";
+    absoluteSettings.outputName      = "android-seq";
+    EXPECT_EQ(
+        buildExportOutputPath(absoluteSettings),
+        absoluteSettings.outputDirectory / utf8Path(absoluteSettings.outputName)
+    );
+    EXPECT_TRUE(buildExportOutputPath(absoluteSettings).is_absolute());
     EXPECT_EQ(pngResult.plan->frameCount, 60u);
     EXPECT_EQ(pngResult.plan->segments.size(), 1u);
 

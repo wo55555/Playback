@@ -19,6 +19,7 @@ public:
     [[nodiscard]] std::filesystem::path modDir() const override;
     [[nodiscard]] std::filesystem::path dataDir() const override;
     [[nodiscard]] std::filesystem::path configDir() const override;
+    [[nodiscard]] std::filesystem::path exportRootDir() const override;
 
     [[nodiscard]] configuration::Config& config() override;
 
