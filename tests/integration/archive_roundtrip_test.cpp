@@ -1,8 +1,8 @@
 #include "playback/core/format/PlaybackArchiveReader.h"
-#include "playback/core/format/PlaybackArchiveWriter.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/core/replay/ReplayEngine.h"
+#include "testing/playback_archive_writer.h"
 
 #include <algorithm>
 #include <array>

@@ -12,10 +12,6 @@
 #include <unordered_set>
 #include <vector>
 
-namespace playback::core::format {
-class PlaybackArchiveWriter;
-}
-
 namespace playback::core::recording {
 
 struct PassiveWorldSnapshot {
@@ -27,7 +23,7 @@ struct PassiveWorldSnapshot {
 };
 
 // Bounded passive cache of configuration, time, and chunk packets observed while in a live world.
-// Used to seed a PlaybackArchiveWriter snapshot when recording starts mid-session.
+// Used to collect a PassiveWorldSnapshot via collectSnapshot() when recording starts mid-session.
 class PassiveWorldCache {
 public:
     static constexpr std::size_t kMaxConfigPackets     = 512u;
@@ -42,13 +38,6 @@ public:
     void observePacket(uint16_t packetId, std::string payload);
 
     [[nodiscard]] PassiveWorldSnapshot collectSnapshot() const;
-
-    void seedWriter(
-        core::format::PlaybackArchiveWriter& writer,
-        std::size_t*                         outConfigs    = nullptr,
-        std::size_t*                         outFullChunks = nullptr,
-        std::size_t*                         outSubChunks  = nullptr
-    ) const;
 
     [[nodiscard]] std::size_t configCount() const noexcept { return mConfigPackets.size(); }
     [[nodiscard]] std::size_t fullChunkCount() const noexcept { return mFullChunks.size(); }

@@ -1,6 +1,5 @@
 #include "playback/core/recording/PassiveWorldCache.h"
 
-#include "playback/core/format/PlaybackArchiveWriter.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -258,35 +257,6 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot() const {
     }
 
     return snapshot;
-}
-
-void PassiveWorldCache::seedWriter(
-    core::format::PlaybackArchiveWriter& writer,
-    std::size_t*                         outConfigs,
-    std::size_t*                         outFullChunks,
-    std::size_t*                         outSubChunks
-) const {
-    PassiveWorldSnapshot snapshot = collectSnapshot();
-    // Seed configuration and chunk entries before timeline packets so the writer places them in chunk 0's snapshot.
-    for (auto& cfg : snapshot.configurationPackets) {
-        writer.recordPacket(cfg.packetId, std::move(cfg.payload));
-    }
-    for (auto& chunk : snapshot.chunkPackets) {
-        writer.recordPacket(chunk.packetId, std::move(chunk.payload));
-    }
-    for (auto& pkt : snapshot.snapshotGamePackets) {
-        writer.recordSnapshotPacket(pkt.packetId, std::move(pkt.payload));
-    }
-
-    if (outConfigs != nullptr) {
-        *outConfigs = snapshot.configurationPackets.size();
-    }
-    if (outFullChunks != nullptr) {
-        *outFullChunks = snapshot.fullChunkCount;
-    }
-    if (outSubChunks != nullptr) {
-        *outSubChunks = snapshot.subChunkCount;
-    }
 }
 
 } // namespace playback::core::recording

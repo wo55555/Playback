@@ -1,3 +1,4 @@
+#include "playback/configuration/ConfigStore.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <filesystem>
@@ -173,6 +174,47 @@ TEST(PlatformHostContractTest, FilePickerRevealDeferredCloseAndVtablePatch) {
     EXPECT_EQ(host.vtablePatches[0].slot, &slot);
     EXPECT_EQ(host.vtablePatches[0].oldFn, reinterpret_cast<void*>(&sampleSlotTargetA));
     EXPECT_EQ(host.vtablePatches[0].newFn, reinterpret_cast<void*>(&sampleSlotTargetB));
+}
+
+TEST(ConfigStoreIntegrationTest, SavesLoadsConfigFileAndScaffoldsWorkspaceDirectories) {
+    ScopedTempDir temp("config_store_integration");
+
+    auto const dataDir   = temp.child("data");
+    auto const configDir = temp.child("config");
+    playback::configuration::ensureWorkspaceDirectories(dataDir, configDir);
+
+    EXPECT_TRUE(std::filesystem::is_directory(dataDir));
+    EXPECT_TRUE(std::filesystem::is_directory(dataDir / "replays"));
+    EXPECT_TRUE(std::filesystem::is_directory(dataDir / "projects"));
+    EXPECT_TRUE(std::filesystem::is_directory(dataDir / "exports"));
+    EXPECT_TRUE(std::filesystem::is_directory(configDir));
+
+    playback::configuration::Config cfg;
+    cfg.locale                             = "en_US";
+    cfg.command.record.enabled             = false;
+    cfg.command.record.command             = "rec";
+    cfg.record.embedServerPacks            = false;
+    cfg.record.localPlayerUpdatesPerSecond = 60;
+    cfg.record.indicatorPosition           = playback::configuration::RecordingIndicatorPosition::TopLeft;
+    cfg.replay.disableServerResourcePacks  = true;
+    cfg.replay.ignoredCustomPackets        = {"mod:a", "mod:b"};
+
+    auto const nestedConfigPath = temp.child("nested/config.json");
+    EXPECT_TRUE(playback::configuration::saveConfigFile(nestedConfigPath, cfg));
+
+    playback::configuration::Config loaded;
+    EXPECT_TRUE(playback::configuration::loadConfigFile(nestedConfigPath, loaded));
+    EXPECT_EQ(loaded.version, cfg.version);
+    EXPECT_EQ(loaded.locale, cfg.locale);
+    EXPECT_EQ(loaded.command.record.enabled, cfg.command.record.enabled);
+    EXPECT_EQ(loaded.command.record.command, cfg.command.record.command);
+    EXPECT_EQ(loaded.record.embedServerPacks, cfg.record.embedServerPacks);
+    EXPECT_EQ(loaded.record.localPlayerUpdatesPerSecond, cfg.record.localPlayerUpdatesPerSecond);
+    EXPECT_EQ(loaded.record.indicatorPosition, cfg.record.indicatorPosition);
+    EXPECT_EQ(loaded.replay.disableServerResourcePacks, cfg.replay.disableServerResourcePacks);
+    EXPECT_EQ(loaded.replay.ignoredCustomPackets, cfg.replay.ignoredCustomPackets);
+
+    EXPECT_FALSE(playback::configuration::loadConfigFile(temp.child("missing.json"), loaded));
 }
 
 } // namespace

@@ -24,7 +24,6 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/format/PlaybackArchiveWriter.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
@@ -34,6 +33,7 @@
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/fakes/fake_zip_archive.h"
+#include "testing/playback_archive_writer.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -594,13 +594,19 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
         },
         ctx
     );
-    std::size_t seededConfigs = 0;
-    std::size_t seededFull    = 0;
-    std::size_t seededSub     = 0;
-    cache.seedWriter(writer, &seededConfigs, &seededFull, &seededSub);
-    EXPECT_EQ(seededConfigs, 2u);
-    EXPECT_EQ(seededFull, 1u);
-    EXPECT_EQ(seededSub, 1u);
+    auto seededSnapshot = cache.collectSnapshot();
+    for (auto& cfg : seededSnapshot.configurationPackets) {
+        writer.recordPacket(cfg.packetId, std::move(cfg.payload));
+    }
+    for (auto& chunk : seededSnapshot.chunkPackets) {
+        writer.recordPacket(chunk.packetId, std::move(chunk.payload));
+    }
+    for (auto& pkt : seededSnapshot.snapshotGamePackets) {
+        writer.recordSnapshotPacket(pkt.packetId, std::move(pkt.payload));
+    }
+    EXPECT_EQ(seededSnapshot.configurationPackets.size(), 2u);
+    EXPECT_EQ(seededSnapshot.fullChunkCount, 1u);
+    EXPECT_EQ(seededSnapshot.subChunkCount, 1u);
 
     MinimalAddPlayerSpec localSpec;
     localSpec.x    = 12.5f;

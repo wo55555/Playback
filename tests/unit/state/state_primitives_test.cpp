@@ -1,3 +1,4 @@
+#include "playback/configuration/ConfigStore.h"
 #include "playback/core/util/StateStore.h"
 #include "playback/editor/ui/components/PopupEscape.h"
 #include "playback/state/editing/ClipOps.h"
@@ -594,6 +595,63 @@ TEST(PopupEscapeTest, ClosesOnlyKnownNonModalTopPopupOutsideTextInput) {
     EXPECT_FALSE(escapeClosesTopPopup(EscapeState{true, false, 0, false, false}));
     EXPECT_FALSE(escapeClosesTopPopup(EscapeState{true, false, 1, false, false}));
     EXPECT_FALSE(escapeClosesTopPopup(EscapeState{true, false, 2, true, true}));
+}
+
+TEST(ConfigStoreTest, SerializesAndParsesConfigJsonWithClampingAndDefaults) {
+    configuration::Config initial;
+    initial.version                            = 2;
+    initial.locale                             = "en_US";
+    initial.command.record.enabled             = false;
+    initial.command.record.command             = "rec";
+    initial.record.embedServerPacks            = false;
+    initial.record.localPlayerUpdatesPerSecond = 80;
+    initial.record.indicatorPosition           = configuration::RecordingIndicatorPosition::TopLeft;
+    initial.replay.disableServerResourcePacks  = true;
+    initial.replay.ignoredCustomPackets        = {"pkt:a", "pkt:b"};
+
+    std::string const     json = configuration::serializeConfigJson(initial);
+    configuration::Config parsed;
+    ASSERT_TRUE(configuration::parseConfigJson(json, parsed));
+    EXPECT_EQ(parsed.version, 2);
+    EXPECT_EQ(parsed.locale, "en_US");
+    EXPECT_FALSE(parsed.command.record.enabled);
+    EXPECT_EQ(parsed.command.record.command, "rec");
+    EXPECT_FALSE(parsed.record.embedServerPacks);
+    EXPECT_EQ(parsed.record.localPlayerUpdatesPerSecond, 80);
+    EXPECT_EQ(parsed.record.indicatorPosition, configuration::RecordingIndicatorPosition::TopLeft);
+    EXPECT_TRUE(parsed.replay.disableServerResourcePacks);
+    ASSERT_EQ(parsed.replay.ignoredCustomPackets.size(), static_cast<size_t>(2));
+    EXPECT_EQ(parsed.replay.ignoredCustomPackets[0], "pkt:a");
+    EXPECT_EQ(parsed.replay.ignoredCustomPackets[1], "pkt:b");
+
+    // Out-of-range rates clamp to [20, 120] in steps of 20; empty locale is ignored; unknown indicator defaults to
+    // TopRight.
+    configuration::Config clamped;
+    clamped.locale = "ja_JP";
+    ASSERT_TRUE(
+        configuration::parseConfigJson(
+            R"({"locale":"","record":{"localPlayerUpdatesPerSecond":5,"indicatorPosition":"unknown_pos"}})",
+            clamped
+        )
+    );
+    EXPECT_EQ(clamped.locale, "ja_JP");
+    EXPECT_EQ(clamped.record.localPlayerUpdatesPerSecond, 20);
+    EXPECT_EQ(clamped.record.indicatorPosition, configuration::RecordingIndicatorPosition::TopRight);
+
+    ASSERT_TRUE(configuration::parseConfigJson(R"({"record":{"localPlayerUpdatesPerSecond":200}})", clamped));
+    EXPECT_EQ(clamped.record.localPlayerUpdatesPerSecond, 120);
+
+    ASSERT_TRUE(configuration::parseConfigJson(R"({"record":{"localPlayerUpdatesPerSecond":45}})", clamped));
+    EXPECT_EQ(clamped.record.localPlayerUpdatesPerSecond, 40);
+
+    // Non-object or invalid JSON returns false without mutating outConfig.
+    configuration::Config untouched;
+    untouched.locale                             = "zh_CN";
+    untouched.record.localPlayerUpdatesPerSecond = 60;
+    EXPECT_FALSE(configuration::parseConfigJson("not valid json", untouched));
+    EXPECT_FALSE(configuration::parseConfigJson("[1, 2, 3]", untouched));
+    EXPECT_EQ(untouched.locale, "zh_CN");
+    EXPECT_EQ(untouched.record.localPlayerUpdatesPerSecond, 60);
 }
 
 } // namespace

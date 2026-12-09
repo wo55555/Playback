@@ -1,4 +1,4 @@
-#include "playback/core/format/PlaybackArchiveWriter.h"
+#include "testing/playback_archive_writer.h"
 
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/protocol/PacketIds.h"

@@ -2,133 +2,62 @@
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/audio/ExternalAudioPreview.h"
-#if !defined(PLAYBACK_ANDROID_PRELOADER)
-#include "playback/editor/graphics/OverlayRenderer.h"
-#include "playback/editor/graphics/RendererLifecycle.h"
-#include "playback/editor/graphics/ReplayMouseHook.h"
-#include "playback/editor/input/EditorInput.h"
-#include "playback/editor/input/EditorInputState.h"
-#endif
+#include "playback/audio/PreviewAudio.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/exporting/EcoModeJournal.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#include "playback/screen/RecordControlsHooks.h"
 #include "playback/utils/FfmpegProcess.h"
+#include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
-
-#if !defined(PLAYBACK_ANDROID_PRELOADER)
+#include "playback/visuals/ReplayHudVisibility.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
 
 namespace playback::editor::graphics {
 
-// --- RendererLifecycle.h ---
+// --- CameraRenderHooks.h ---
 
-bool isTimelineRenderingEnabled() { return false; }
-
-bool isD3D12RendererActive() { return false; }
-
-bool hookD3D12(bool enable) {
-    (void)enable;
-    // TODO(android-phase4): wire EGL / GLES overlay lifecycle hook when Android renderer backend is implemented.
-    return false;
-}
-
-bool hookRendererInit(bool enable) {
-    (void)enable;
-    // TODO(android-phase4): wire Android renderer init lifecycle hook when GLES backend is implemented.
-    return false;
-}
-
-bool waitForActiveDetours() { return false; }
-
-// --- OverlayRenderer.h ---
-
-namespace {
-
-class NullOverlayRenderer final : public IOverlayRenderer {
-public:
-    void               setContext(state::EditorContext* context) override { (void)context; }
-    void               requestReplayThumbnailCapture() override {}
-    [[nodiscard]] bool saveReplayThumbnail(std::filesystem::path const& output) override {
-        (void)output;
-        return false;
-    }
-    [[nodiscard]] void* acquireReplayThumbnailTexture(std::filesystem::path const& path) override {
-        (void)path;
-        return nullptr;
-    }
-};
-
-} // namespace
-
-IOverlayRenderer& overlayRenderer() {
-    static NullOverlayRenderer instance;
-    return instance;
-}
-
-// --- ReplayMouseHook.h ---
-
-bool hookReplayMouse(bool enable) {
+bool hookCameraRender(bool enable) {
     (void)enable;
     return false;
 }
 
-void setReplayMouseInputActive(bool active) { (void)active; }
+bool isCameraRenderInstalled() { return false; }
 
-void setReplayUIActive(bool active) { (void)active; }
+std::optional<keyframe::CameraRenderState> currentRendererCameraState() { return visuals::captureClientCamera(); }
 
-void setReplayThirdPersonOrbitMode(bool enabled) { (void)enabled; }
+std::optional<RenderCameraProjection> currentRenderCameraProjection() { return std::nullopt; }
 
-void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGameMouseInput) {
-    (void)displayWidth;
-    (void)displayHeight;
-    (void)blockGameMouseInput;
-}
-
-void setReplayGameViewport(float left, float top, float right, float bottom) {
-    (void)left;
-    (void)top;
-    (void)right;
-    (void)bottom;
-}
-
-void setReplayGameViewportExclusion(float left, float top, float right, float bottom) {
-    (void)left;
-    (void)top;
-    (void)right;
-    (void)bottom;
-}
-
-void endReplayMouseFrame(void* window) { (void)window; }
-
-void updateReplayMouseOwnership(ClientInstance& client) { (void)client; }
+void useSubmittedCameraProjection(bgfx::Frame const* frame) { (void)frame; }
 
 } // namespace playback::editor::graphics
 
-namespace playback::editor::input {
+namespace playback::screen {
 
-// --- EditorInput.h ---
+// --- RecordControlsHooks.h ---
 
-void syncFrame() {}
+void hookRecordControls(bool enable) { (void)enable; }
 
-void setUiVisible(bool visible) { detail::storeUiVisible(visible); }
+} // namespace playback::screen
 
-void setGameInputCaptured(bool captured) { (void)detail::exchangeGameInputCaptured(captured); }
+namespace playback::audio::preview {
 
-bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
-    (void)keyCode;
-    (void)down;
-    (void)forceUi;
-    return false;
+// --- PreviewAudio.h ---
+
+void update(bool replayActive, bool replayPaused, bool replaySeeking, bool exporting) {
+    (void)replayActive;
+    (void)replayPaused;
+    (void)replaySeeking;
+    (void)exporting;
 }
 
-void releaseKeysForFocusLoss() {}
+void reset() { resetPlaybackState(); }
 
-void resetInputState() { detail::resetVisibilityAtomics(); }
-
-} // namespace playback::editor::input
-
-#endif // !defined(PLAYBACK_ANDROID_PRELOADER)
+} // namespace playback::audio::preview
 
 namespace playback::exporting {
 
@@ -337,5 +266,34 @@ void setReplayContainerKeepOpen(bool enable) { (void)enable; }
 void releaseReplayContainerKeepOpen() {}
 
 uint64_t replayContainerKeepOpenOverrides() { return 0; }
+
+// --- ClientCameraCapture.h ---
+
+std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept {
+    auto const pose = platform::android::AndroidGameRuntime::instance().readLivePose();
+    if (!pose.valid) {
+        return std::nullopt;
+    }
+    return keyframe::CameraRenderState{
+        pose.x,
+        pose.y,
+        pose.z,
+        pose.yaw,
+        pose.pitch,
+        0.0f,
+        pose.fov > 1.0f ? pose.fov : 70.0f,
+    };
+}
+
+// --- ReplayHudVisibility.h ---
+
+void hookReplayHudVisibility(bool enable) { (void)enable; }
+
+// --- ReplayWorldEnvHooks.h ---
+
+bool hookReplayWorldEnv(bool enable) {
+    (void)enable;
+    return false;
+}
 
 } // namespace playback::visuals

@@ -1,15 +1,9 @@
 #include "playback/platform/android/AndroidPlatformHost.h"
 
+#include "playback/configuration/ConfigStore.h"
 #include "playback/profiles/TargetProfile.h"
 
-#if defined(PLAYBACK_ANDROID_PRELOADER)
-#include "playback/core/util/PathUtf8.h"
-
-#include <nlohmann/json.hpp>
 #include <pl/Logger.hpp>
-#else
-#include "playback/Playback.h"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -75,8 +69,6 @@ namespace {
 
 } // namespace
 
-#if defined(PLAYBACK_ANDROID_PRELOADER)
-
 AndroidPlatformHost::AndroidPlatformHost(std::filesystem::path modDir, pl::log::Logger* logger)
 : mModDir(std::move(modDir)),
   mDataDir(mModDir / "data"),
@@ -88,108 +80,12 @@ AndroidPlatformHost::AndroidPlatformHost(std::filesystem::path modDir, pl::log::
     }
 }
 
-void AndroidPlatformHost::ensureDirectories() const {
-    std::error_code ec;
-    std::filesystem::create_directories(mDataDir, ec);
-    std::filesystem::create_directories(mDataDir / "replays", ec);
-    std::filesystem::create_directories(mDataDir / "projects", ec);
-    std::filesystem::create_directories(mDataDir / "exports", ec);
-    std::filesystem::create_directories(mConfigDir, ec);
-}
+void AndroidPlatformHost::ensureDirectories() const { configuration::ensureWorkspaceDirectories(mDataDir, mConfigDir); }
 
-bool AndroidPlatformHost::loadConfig() {
-    auto const    path = mConfigDir / "config.json";
-    std::ifstream input(path);
-    if (!input.is_open()) {
-        return false;
-    }
-
-    auto root = nlohmann::json::parse(input, nullptr, false);
-    if (!root.is_object()) {
-        return false;
-    }
-
-    if (auto it = root.find("version"); it != root.end() && it->is_number_integer()) {
-        mConfig.version = it->get<int>();
-    }
-    if (auto it = root.find("locale"); it != root.end() && it->is_string()) {
-        auto locale = it->get<std::string>();
-        if (!locale.empty()) {
-            mConfig.locale = std::move(locale);
-        }
-    }
-    if (auto cmdIt = root.find("command"); cmdIt != root.end() && cmdIt->is_object()) {
-        if (auto recIt = cmdIt->find("record"); recIt != cmdIt->end() && recIt->is_object()) {
-            if (auto en = recIt->find("enabled"); en != recIt->end() && en->is_boolean()) {
-                mConfig.command.record.enabled = en->get<bool>();
-            }
-            if (auto name = recIt->find("command"); name != recIt->end() && name->is_string()) {
-                mConfig.command.record.command = name->get<std::string>();
-            }
-        }
-    }
-    if (auto recIt = root.find("record"); recIt != root.end() && recIt->is_object()) {
-        if (auto emb = recIt->find("embedServerPacks"); emb != recIt->end() && emb->is_boolean()) {
-            mConfig.record.embedServerPacks = emb->get<bool>();
-        }
-        if (auto rate = recIt->find("localPlayerUpdatesPerSecond"); rate != recIt->end() && rate->is_number_integer()) {
-            mConfig.record.localPlayerUpdatesPerSecond =
-                configuration::clampLocalPlayerUpdatesPerSecond(rate->get<int>());
-        }
-        if (auto pos = recIt->find("indicatorPosition"); pos != recIt->end() && pos->is_string()) {
-            mConfig.record.indicatorPosition =
-                configuration::recordingIndicatorPositionFromName(pos->get<std::string>());
-        }
-    }
-    if (auto repIt = root.find("replay"); repIt != root.end() && repIt->is_object()) {
-        if (auto dis = repIt->find("disableServerResourcePacks"); dis != repIt->end() && dis->is_boolean()) {
-            mConfig.replay.disableServerResourcePacks = dis->get<bool>();
-        }
-        if (auto ign = repIt->find("ignoredCustomPackets"); ign != repIt->end() && ign->is_array()) {
-            mConfig.replay.ignoredCustomPackets.clear();
-            for (auto const& entry : *ign) {
-                if (entry.is_string()) {
-                    mConfig.replay.ignoredCustomPackets.push_back(entry.get<std::string>());
-                }
-            }
-        }
-    }
-    return true;
-}
+bool AndroidPlatformHost::loadConfig() { return configuration::loadConfigFile(mConfigDir / "config.json", mConfig); }
 
 bool AndroidPlatformHost::saveConfig() const {
-    std::error_code ec;
-    std::filesystem::create_directories(mConfigDir, ec);
-
-    nlohmann::ordered_json root;
-    root["version"] = mConfig.version;
-    root["locale"]  = mConfig.locale;
-    root["command"] = {
-        {"record",
-         {
-             {"enabled", mConfig.command.record.enabled},
-             {"command", mConfig.command.record.command},
-         }},
-    };
-    root["record"] = {
-        {"embedServerPacks",            mConfig.record.embedServerPacks                              },
-        {"localPlayerUpdatesPerSecond", mConfig.record.localPlayerUpdatesPerSecond                   },
-        {"indicatorPosition",
-         std::string(configuration::recordingIndicatorPositionName(mConfig.record.indicatorPosition))},
-    };
-    root["replay"] = {
-        {"disableServerResourcePacks", mConfig.replay.disableServerResourcePacks},
-        {"ignoredCustomPackets",       mConfig.replay.ignoredCustomPackets      },
-    };
-
-    auto const    path = mConfigDir / "config.json";
-    std::ofstream output(path, std::ios::trunc);
-    if (!output.is_open()) {
-        return false;
-    }
-    output << root.dump(2) << '\n';
-    output.flush();
-    return static_cast<bool>(output);
+    return configuration::saveConfigFile(mConfigDir / "config.json", mConfig);
 }
 
 std::filesystem::path AndroidPlatformHost::modDir() const { return mModDir; }
@@ -246,44 +142,6 @@ void AndroidPlatformHost::log(ports::LogLevel level, std::string_view message) c
     __android_log_print(priority, "Playback", "%.*s", len, message.data() ? message.data() : "");
 #endif
 }
-
-#else
-
-AndroidPlatformHost::AndroidPlatformHost(Playback& owner) noexcept : mOwner(owner) {}
-
-std::filesystem::path AndroidPlatformHost::modDir() const { return mOwner.getSelf().getModDir(); }
-
-std::filesystem::path AndroidPlatformHost::dataDir() const { return mOwner.getSelf().getDataDir(); }
-
-std::filesystem::path AndroidPlatformHost::configDir() const { return mOwner.getSelf().getConfigDir(); }
-
-configuration::Config& AndroidPlatformHost::config() { return mOwner.getConfig(); }
-
-void AndroidPlatformHost::log(ports::LogLevel level, std::string_view message) const {
-    auto& logger = mOwner.getSelf().getLogger();
-    switch (level) {
-    case ports::LogLevel::Trace:
-        logger.trace("{}", message);
-        break;
-    case ports::LogLevel::Debug:
-        logger.debug("{}", message);
-        break;
-    case ports::LogLevel::Info:
-        logger.info("{}", message);
-        break;
-    case ports::LogLevel::Warn:
-        logger.warn("{}", message);
-        break;
-    case ports::LogLevel::Error:
-        logger.error("{}", message);
-        break;
-    case ports::LogLevel::Fatal:
-        logger.fatal("{}", message);
-        break;
-    }
-}
-
-#endif
 
 ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
     return ports::PlatformTraits{

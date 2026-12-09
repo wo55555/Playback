@@ -287,12 +287,12 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioWav.cpp"
     "${PLAYBACK_ROOT}/src/playback/audio/ExternalAudioMixer.cpp"
     "${PLAYBACK_ROOT}/src/playback/audio/PreviewAudioState.cpp"
+    "${PLAYBACK_ROOT}/src/playback/configuration/ConfigStore.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/action/ActionRegistry.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/AsyncArchiveWriter.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/ChunkCacheCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/ModDataCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackArchiveReader.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackArchiveWriter.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackChunkCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackMeta.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/i18n/I18n.cpp"
@@ -441,6 +441,7 @@ set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidFeatureStubs.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/input/AndroidInputBridge.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidEglOverlay.cpp"
+    "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidHudOverlay.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameAnchors.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntime.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntimePort.cpp"
@@ -450,6 +451,7 @@ set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/utils/ShellUtils.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorController.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorLayoutStore.cpp"
+    "${PLAYBACK_ROOT}/src/playback/app/EditorRuntimeHost.cpp"
     "${PLAYBACK_ROOT}/src/playback/app/PlaybackUiHost.cpp"
     "${PLAYBACK_ROOT}/src/playback/screen/select_replay/SelectReplayScreen.cpp"
     "${PLAYBACK_ROOT}/src/playback/screen/RecordDialogs.cpp"
@@ -590,6 +592,7 @@ set(PLAYBACK_INTEGRATION_TEST_SOURCES
 if(PLAYBACK_BUILD_TESTS)
     add_executable(playback_android_unit_tests
         "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
+        "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
         ${PLAYBACK_UNIT_TEST_SOURCES}
     )
     target_include_directories(playback_android_unit_tests PRIVATE
@@ -604,6 +607,7 @@ if(PLAYBACK_BUILD_TESTS)
 
     add_executable(playback_android_integration_tests
         "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
+        "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
         ${PLAYBACK_INTEGRATION_TEST_SOURCES}
         "${PLAYBACK_ROOT}/tests/platform/android/android_replay_store_test.cpp"
         "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidReplayStore.cpp"

@@ -302,12 +302,12 @@ local playback_core_files = {
     "src/playback/audio/ExportAudioWav.cpp",
     "src/playback/audio/ExternalAudioMixer.cpp",
     "src/playback/audio/PreviewAudioState.cpp",
+    "src/playback/configuration/ConfigStore.cpp",
     "src/playback/core/action/ActionRegistry.cpp",
     "src/playback/core/format/AsyncArchiveWriter.cpp",
     "src/playback/core/format/ChunkCacheCodec.cpp",
     "src/playback/core/format/ModDataCodec.cpp",
     "src/playback/core/format/PlaybackArchiveReader.cpp",
-    "src/playback/core/format/PlaybackArchiveWriter.cpp",
     "src/playback/core/format/PlaybackChunkCodec.cpp",
     "src/playback/core/format/PlaybackMeta.cpp",
     "src/playback/core/i18n/I18n.cpp",
@@ -645,7 +645,7 @@ target("playback_unit_tests")
     add_deps("playback_core")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
-    add_files("tests/testing/test_main.cpp")
+    add_files("tests/testing/test_main.cpp", "tests/testing/playback_archive_writer.cpp")
     add_files(table.unpack(playback_unit_test_files))
     on_load(function (target)
         import("core.base.json")
@@ -661,7 +661,7 @@ target("playback_integration_tests")
     add_deps("playback_core")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
-    add_files("tests/testing/test_main.cpp")
+    add_files("tests/testing/test_main.cpp", "tests/testing/playback_archive_writer.cpp")
     add_files(table.unpack(playback_integration_test_files))
     if is_plat("windows") then
         add_files("tests/platform/windows/downsample_shader_test.cpp")

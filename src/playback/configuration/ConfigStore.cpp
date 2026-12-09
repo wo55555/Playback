@@ -1,0 +1,133 @@
+#include "playback/configuration/ConfigStore.h"
+
+#include <nlohmann/json.hpp>
+
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <system_error>
+#include <utility>
+
+namespace playback::configuration {
+
+bool parseConfigJson(std::string_view jsonText, Config& outConfig) {
+    auto root = nlohmann::json::parse(jsonText, nullptr, false);
+    if (!root.is_object()) {
+        return false;
+    }
+
+    if (auto it = root.find("version"); it != root.end() && it->is_number_integer()) {
+        outConfig.version = it->get<int>();
+    }
+    if (auto it = root.find("locale"); it != root.end() && it->is_string()) {
+        auto locale = it->get<std::string>();
+        if (!locale.empty()) {
+            outConfig.locale = std::move(locale);
+        }
+    }
+    if (auto cmdIt = root.find("command"); cmdIt != root.end() && cmdIt->is_object()) {
+        if (auto recIt = cmdIt->find("record"); recIt != cmdIt->end() && recIt->is_object()) {
+            if (auto en = recIt->find("enabled"); en != recIt->end() && en->is_boolean()) {
+                outConfig.command.record.enabled = en->get<bool>();
+            }
+            if (auto name = recIt->find("command"); name != recIt->end() && name->is_string()) {
+                outConfig.command.record.command = name->get<std::string>();
+            }
+        }
+    }
+    if (auto recIt = root.find("record"); recIt != root.end() && recIt->is_object()) {
+        if (auto emb = recIt->find("embedServerPacks"); emb != recIt->end() && emb->is_boolean()) {
+            outConfig.record.embedServerPacks = emb->get<bool>();
+        }
+        if (auto rate = recIt->find("localPlayerUpdatesPerSecond"); rate != recIt->end() && rate->is_number_integer()) {
+            outConfig.record.localPlayerUpdatesPerSecond = clampLocalPlayerUpdatesPerSecond(rate->get<int>());
+        }
+        if (auto pos = recIt->find("indicatorPosition"); pos != recIt->end() && pos->is_string()) {
+            outConfig.record.indicatorPosition = recordingIndicatorPositionFromName(pos->get<std::string>());
+        }
+    }
+    if (auto repIt = root.find("replay"); repIt != root.end() && repIt->is_object()) {
+        if (auto dis = repIt->find("disableServerResourcePacks"); dis != repIt->end() && dis->is_boolean()) {
+            outConfig.replay.disableServerResourcePacks = dis->get<bool>();
+        }
+        if (auto ign = repIt->find("ignoredCustomPackets"); ign != repIt->end() && ign->is_array()) {
+            outConfig.replay.ignoredCustomPackets.clear();
+            for (auto const& entry : *ign) {
+                if (entry.is_string()) {
+                    outConfig.replay.ignoredCustomPackets.push_back(entry.get<std::string>());
+                }
+            }
+        }
+    }
+    return true;
+}
+
+std::string serializeConfigJson(Config const& config) {
+    nlohmann::ordered_json root;
+    root["version"] = config.version;
+    root["locale"]  = config.locale;
+    root["command"] = {
+        {"record",
+         {
+             {"enabled", config.command.record.enabled},
+             {"command", config.command.record.command},
+         }},
+    };
+    root["record"] = {
+        {"embedServerPacks",            config.record.embedServerPacks                                              },
+        {"localPlayerUpdatesPerSecond", config.record.localPlayerUpdatesPerSecond                                   },
+        {"indicatorPosition",           std::string(recordingIndicatorPositionName(config.record.indicatorPosition))},
+    };
+    root["replay"] = {
+        {"disableServerResourcePacks", config.replay.disableServerResourcePacks},
+        {"ignoredCustomPackets",       config.replay.ignoredCustomPackets      },
+    };
+    return root.dump(2) + '\n';
+}
+
+bool loadConfigFile(std::filesystem::path const& path, Config& outConfig) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input.is_open()) {
+        return false;
+    }
+    std::string const content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (input.bad()) {
+        return false;
+    }
+    return parseConfigJson(content, outConfig);
+}
+
+bool saveConfigFile(std::filesystem::path const& path, Config const& config) {
+    std::error_code ec;
+    auto const      parent = path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            return false;
+        }
+    }
+
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output.is_open()) {
+        return false;
+    }
+    std::string const serialized = serializeConfigJson(config);
+    output.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+    output.flush();
+    return static_cast<bool>(output);
+}
+
+void ensureWorkspaceDirectories(std::filesystem::path const& dataDir, std::filesystem::path const& configDir) {
+    std::error_code ec;
+    if (!dataDir.empty()) {
+        std::filesystem::create_directories(dataDir, ec);
+        std::filesystem::create_directories(dataDir / "replays", ec);
+        std::filesystem::create_directories(dataDir / "projects", ec);
+        std::filesystem::create_directories(dataDir / "exports", ec);
+    }
+    if (!configDir.empty()) {
+        std::filesystem::create_directories(configDir, ec);
+    }
+}
+
+} // namespace playback::configuration

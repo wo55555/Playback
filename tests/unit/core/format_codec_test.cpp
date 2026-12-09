@@ -1,10 +1,10 @@
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PlaybackArchiveReader.h"
-#include "playback/core/format/PlaybackArchiveWriter.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
+#include "testing/playback_archive_writer.h"
 
 #include <array>
 #include <cstddef>

@@ -18,7 +18,6 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
-#include "playback/ports/IPreferencesStore.h"
 #include "playback/ports/IRecordingSession.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/ports/PlatformHost.h"
@@ -31,11 +30,7 @@
 #include "playback/runtime/command/Command.h"
 #include "playback/screen/MainMenuHooks.h"
 #include "playback/screen/RecordControlsHooks.h"
-#include "playback/state/EditorContext.h"
-#include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
-#include "playback/state/browser/ReplayBrowserViewModel.h"
-#include "playback/state/editor/EditorViewModel.h"
 #include "playback/state/recording/RecordingViewModel.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
@@ -140,35 +135,22 @@ PlaybackApp::~PlaybackApp() {
     if (mShutDown) return;
 
     editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr, nullptr);
-    if (mEditorViewModel) {
-        mEditorViewModel->setDomainSubmitter({});
-    }
 
     // CRITICAL Windows exit-safety:
-    // During normal disable()/unhook(), mEditorController and mEditorContext are explicitly destroyed in
-    // reverse order before mPlatformBundle ports are unregistered. If ~PlaybackApp() runs during abrupt process
-    // exit without disable() (for example on window close / ExitProcess), the OS may have already killed
-    // worker threads and destroyed statics in other translation units. Calling ~EditorController() on a
-    // potentially live export or session in that state can deadlock or touch dead statics, so release()
-    // intentionally preserves the exit-safety guarantee when mActiveRuntime is still true.
+    // During normal disable()/unhook(), mEditorRuntime is explicitly detached before mPlatformBundle ports are
+    // unregistered. If ~PlaybackApp() runs during abrupt process exit without disable() (for example on window close /
+    // ExitProcess), the OS may have already killed worker threads and destroyed statics in other translation units.
+    // Calling ~EditorController() on a potentially live export or session in that state can deadlock or touch dead
+    // statics, so releaseForAbruptExit() intentionally preserves the exit-safety guarantee when mActiveRuntime is still
+    // true.
     if (mActiveRuntime) {
-        (void)mEditorViewModel.release();
-        (void)mPreferencesStore.release();
-        (void)mBrowserViewModel.release();
-        (void)mRecordingViewModel.release();
+        mEditorRuntime.releaseForAbruptExit();
         (void)mRecordingSession.release();
-        (void)mEditorController.release();
         (void)mReplaySessionAdapter.release();
-        (void)mEditorContext.release();
     } else {
-        mEditorViewModel.reset();
-        mPreferencesStore.reset();
-        mBrowserViewModel.reset();
-        mRecordingViewModel.reset();
+        mEditorRuntime.detach(false);
         mRecordingSession.reset();
-        mEditorController.reset();
         mReplaySessionAdapter.reset();
-        mEditorContext.reset();
     }
 
     unregisterPlatformPorts(mPlatformBundle);
@@ -422,72 +404,36 @@ PlaybackMode PlaybackApp::mode() const { return mMode.load(); }
 bool PlaybackApp::isReplayMode() const { return mMode.load() == PlaybackMode::Replay; }
 
 void PlaybackApp::attachEditorRuntime() {
-    if (!mEditorContext) {
-        mEditorContext = std::make_unique<state::EditorContext>();
-    }
     if (!mReplaySessionAdapter && mPlatformBundle.createReplaySession) {
         mReplaySessionAdapter = mPlatformBundle.createReplaySession();
-    }
-    if (!mEditorController && mReplaySessionAdapter) {
-        mEditorController = std::make_unique<state::EditorController>(*mEditorContext, *mReplaySessionAdapter);
     }
     if (!mRecordingSession) {
         mRecordingSession = std::make_unique<WindowsRecordingSession>();
     }
-    if (!mRecordingViewModel) {
-        mRecordingViewModel = std::make_unique<state::recording::RecordingViewModel>(mRecordingSession.get());
-    } else {
-        mRecordingViewModel->setSession(mRecordingSession.get());
+    if (mReplaySessionAdapter) {
+        mEditorRuntime.attach(
+            *mReplaySessionAdapter,
+            mRecordingSession.get(),
+            editor::ui::EditorRootView::makeDefaultRuntimeCallbacks(),
+            /*initializeEditorVm=*/false
+        );
     }
-    if (!mBrowserViewModel) {
-        mBrowserViewModel = std::make_unique<state::browser::ReplayBrowserViewModel>();
-    }
-    mBrowserViewModel->setDomainSubmitter([ctx = mEditorContext.get()](state::EditorAction action) {
-        if (ctx) ctx->submit(std::move(action));
-    });
-    if (!mPreferencesStore) {
-        mPreferencesStore = std::make_unique<state::FilePreferencesStore>();
-    }
-    if (!mEditorViewModel) {
-        mEditorViewModel = std::make_unique<state::editor::EditorViewModel>(mPreferencesStore.get());
-    } else {
-        mEditorViewModel->setPreferencesStore(mPreferencesStore.get());
-    }
-    mEditorViewModel->setRuntimeCallbacks(editor::ui::EditorRootView::makeDefaultRuntimeCallbacks());
-    mEditorViewModel->setDomainSubmitter([ctx = mEditorContext.get()](state::EditorAction action) {
-        if (ctx) ctx->submit(std::move(action));
-    });
     editor::bindEditorApp(
-        mEditorContext.get(),
-        mEditorController.get(),
-        mBrowserViewModel.get(),
-        mRecordingViewModel.get(),
-        mEditorViewModel.get()
+        mEditorRuntime.context(),
+        mEditorRuntime.controller(),
+        mEditorRuntime.browserViewModel(),
+        mEditorRuntime.recordingViewModel(),
+        mEditorRuntime.editorViewModel()
     );
     mActiveRuntime = true;
 }
 
 void PlaybackApp::detachEditorRuntime() {
     editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr, nullptr);
-    if (mEditorViewModel) {
-        mEditorViewModel->setDomainSubmitter({});
-        mEditorViewModel->setRuntimeCallbacks({});
-    }
-    if (mBrowserViewModel) {
-        mBrowserViewModel->setDomainSubmitter({});
-    }
-    if (mRecordingViewModel) {
-        mRecordingViewModel->setSession(nullptr);
-    }
-    mEditorViewModel.reset();
-    mPreferencesStore.reset();
-    mBrowserViewModel.reset();
-    mRecordingViewModel.reset();
+    mEditorRuntime.detach(false);
     mRecordingSession.reset();
-    // Destroy controller before session adapter and context because EditorController holds references to both.
-    mEditorController.reset();
+    // Destroy session adapter after mEditorRuntime.detach() because EditorController holds a reference to it.
     mReplaySessionAdapter.reset();
-    mEditorContext.reset();
 }
 
 void PlaybackApp::logStartupDiagnostics() {
@@ -535,8 +481,8 @@ bool PlaybackApp::enable() {
     ports::logDebug("Recording replays for Minecraft {}", record::PlaybackMeta::currentGameVersion());
     logStartupDiagnostics();
     if (!hook()) {
-        if (mRecordingViewModel) {
-            mRecordingViewModel->setSession(nullptr);
+        if (auto* vm = mEditorRuntime.recordingViewModel()) {
+            vm->setSession(nullptr);
         }
         ports::logError("Playback cannot enable because its required runtime hooks are unavailable");
         return false;
