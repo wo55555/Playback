@@ -337,6 +337,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/io/ReplayLibrary.cpp"
     "${PLAYBACK_ROOT}/src/playback/packet/PacketLifecycle.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/io/LibzipArchive.cpp"
+    "${PLAYBACK_ROOT}/src/playback/platform/io/StbImageCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/PlatformHost.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/ZipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/profiles/ActiveProfile.cpp"
@@ -386,6 +387,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/visuals/FramePixelBufferPool.cpp"
     "${PLAYBACK_ROOT}/src/playback/visuals/FrameTap.cpp"
     "${PLAYBACK_ROOT}/src/playback/visuals/ReplayHudVisibilityState.cpp"
+    "${PLAYBACK_ROOT}/src/playback/visuals/ReplayThumbnail.cpp"
     "${PLAYBACK_ROOT}/src/playback/visuals/ReplayWorldEnvCore.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportPlanCompiler.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/TransparentBackground.cpp"
@@ -402,6 +404,7 @@ target_include_directories(playback_core PUBLIC
 )
 target_compile_definitions(playback_core PUBLIC ${PLAYBACK_ANDROID_COMMON_DEFINES})
 target_link_libraries(playback_core PUBLIC nlohmann_json::nlohmann_json snappy zip stduuid xxhash)
+target_include_directories(playback_core PRIVATE "${PLAYBACK_STB_INCLUDE_DIR}")
 target_compile_options(playback_core PRIVATE
     -Wall
     -Wextra
@@ -450,8 +453,6 @@ set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntime.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntimePort.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidReplayStore.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/io/StbImageCodec.cpp"
-    "${PLAYBACK_ROOT}/src/playback/visuals/ReplayThumbnail.cpp"
     "${PLAYBACK_ROOT}/src/playback/utils/ShellUtils.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorController.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorLayoutStore.cpp"

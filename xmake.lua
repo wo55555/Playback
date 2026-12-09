@@ -352,6 +352,7 @@ local playback_core_files = {
     "src/playback/io/ReplayLibrary.cpp",
     "src/playback/packet/PacketLifecycle.cpp",
     "src/playback/platform/io/LibzipArchive.cpp",
+    "src/playback/platform/io/StbImageCodec.cpp",
     "src/playback/ports/PlatformHost.cpp",
     "src/playback/ports/ZipArchive.cpp",
     "src/playback/profiles/ActiveProfile.cpp",
@@ -401,6 +402,7 @@ local playback_core_files = {
     "src/playback/visuals/FramePixelBufferPool.cpp",
     "src/playback/visuals/FrameTap.cpp",
     "src/playback/visuals/ReplayHudVisibilityState.cpp",
+    "src/playback/visuals/ReplayThumbnail.cpp",
     "src/playback/visuals/ReplayWorldEnvCore.cpp",
     "src/playback/exporting/ExportPlanCompiler.cpp",
     "src/playback/exporting/TransparentBackground.cpp",
@@ -424,6 +426,7 @@ target("playback_core")
     set_kind("static")
     apply_common_target_flags()
     add_packages("snappy", "libzip", "stduuid", "xxhash", {public = true})
+    add_packages("stb")
     add_includedirs("include", "src", {public = true})
     add_files(table.unpack(playback_core_files))
     on_load(function (target)
@@ -703,7 +706,6 @@ target("ui-preview")
         "src/playback/exporting/ExportPlanCompiler.cpp",
         "src/playback/exporting/TransparentBackground.cpp",
         "src/playback/utils/ShellUtils.cpp",
-        "src/playback/platform/io/StbImageCodec.cpp",
         "tools/ui_preview/UiPreviewStubs.cpp",
         "tools/ui_preview/main.cpp"
     )
