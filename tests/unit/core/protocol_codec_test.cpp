@@ -560,6 +560,83 @@ TEST(BedrockWireCodecTest, EncodesMoveAbsoluteActor) {
     EXPECT_EQ(maBuf.mReadPointer, moveActorBytes.size());
 }
 
+std::string ruleBytes(
+    std::string_view name,
+    bool             editable,
+    GameRuleType     type,
+    std::uint8_t     boolByte  = 0,
+    std::uint32_t    intBits   = 0,
+    float            floatBits = 0.0f
+) {
+    ByteBuffer buf;
+    buf.writeString(name);
+    buf.writeBool(editable);
+    buf.writeUnsignedVarInt(static_cast<std::uint32_t>(type));
+    switch (type) {
+    case GameRuleType::Invalid:
+        break;
+    case GameRuleType::Bool:
+        buf.writeByte(boolByte);
+        break;
+    case GameRuleType::Int:
+        buf.writeUnsignedInt(intBits);
+        break;
+    case GameRuleType::Float:
+        buf.writeFloat(floatBits);
+        break;
+    }
+    return std::string(buf.view());
+}
+
+TEST(BedrockWireCodecTest, ParsesAndEncodesGameRulesChanged) {
+    {
+        std::string const keep       = ruleBytes("keepInventory", true, GameRuleType::Bool, 1u);
+        std::string const randomTick = ruleBytes("randomtickspeed", false, GameRuleType::Int, 0u, 0x01020304u);
+        std::string const spawn      = ruleBytes("spawnradius", true, GameRuleType::Float, 0u, 0u, 8.5f);
+        std::string const invalid    = ruleBytes("unused", false, GameRuleType::Invalid);
+        ByteBuffer        rules;
+        rules.writeUnsignedVarInt(4u);
+        rules.write(keep.data(), keep.size());
+        rules.write(randomTick.data(), randomTick.size());
+        rules.write(spawn.data(), spawn.size());
+        rules.write(invalid.data(), invalid.size());
+
+        auto const parsed = parseGameRulesChanged(rules.view());
+        ASSERT_TRUE(parsed.has_value());
+        ASSERT_EQ(parsed->rules.size(), 4u);
+        EXPECT_EQ(parsed->rules[0].name, "keepInventory");
+        EXPECT_TRUE(parsed->rules[0].editable);
+        EXPECT_EQ(parsed->rules[0].type, GameRuleType::Bool);
+        EXPECT_TRUE(parsed->rules[0].boolValue);
+        EXPECT_EQ(parsed->rules[1].type, GameRuleType::Int);
+        EXPECT_EQ(parsed->rules[1].intBits, 0x01020304u);
+        EXPECT_EQ(parsed->rules[2].type, GameRuleType::Float);
+        EXPECT_NEAR(parsed->rules[2].floatValue, 8.5f, 1e-4f);
+        EXPECT_EQ(parsed->rules[3].type, GameRuleType::Invalid);
+
+        std::string const encoded = encodeGameRulesChanged(parsed->rules);
+        EXPECT_EQ(encoded, std::string(rules.view()));
+    }
+
+    EXPECT_FALSE(parseGameRulesChanged({}).has_value());
+    EXPECT_FALSE(parseGameRulesChanged(std::string_view{"\x80", 1}).has_value());
+    std::string const truncated = ruleBytes("keepInventory", true, GameRuleType::Bool, 1u);
+    ByteBuffer        shortPacket;
+    shortPacket.writeUnsignedVarInt(1u);
+    shortPacket.write(truncated.data(), truncated.size() - 1u);
+    EXPECT_FALSE(parseGameRulesChanged(shortPacket.view()).has_value());
+}
+
+TEST(BedrockWireCodecTest, RejectsUnknownGameRuleValueEncoding) {
+    ByteBuffer rules;
+    rules.writeUnsignedVarInt(1u);
+    rules.writeString("doFireTick");
+    rules.writeBool(true);
+    rules.writeUnsignedVarInt(4u);
+    rules.writeByte(1u);
+    EXPECT_FALSE(parseGameRulesChanged(rules.view()).has_value());
+}
+
 // --- SubChunk codec tests ---
 
 TEST(SubChunkCodecTest, ParsesSubChunkPacketEntriesAndRejectsTruncated) {

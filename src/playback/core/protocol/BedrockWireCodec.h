@@ -84,6 +84,29 @@ struct LevelEventPacketView {
     int32_t data{0};
 };
 
+// GameRule::Type. Invalid is accepted on the wire but has no value bytes.
+enum class GameRuleType : uint32_t {
+    Invalid = 0,
+    Bool    = 1,
+    Int     = 2,
+    Float   = 3,
+};
+
+// One GameRulesChanged entry. Int is the raw little-endian uint32 bit pattern.
+// StartGame's zigzag varint encoding is a different packet and is not used here.
+struct GameRuleEntry {
+    std::string  name;
+    bool         editable{false};
+    GameRuleType type{GameRuleType::Invalid};
+    bool         boolValue{false};
+    uint32_t     intBits{0};
+    float        floatValue{0.0f};
+};
+
+struct GameRulesChangedPacketView {
+    std::vector<GameRuleEntry> rules;
+};
+
 [[nodiscard]] std::optional<StartGameIdentity> parseStartGameIdentity(std::string_view payload) noexcept;
 
 // Manual-mode wire only. 26.60 SetTimePacket::_read stores one zigzag varint.
@@ -93,6 +116,14 @@ struct LevelEventPacketView {
 // little-endian floats, then zigzag. Weather ids are StartRaining=3001,
 // StartThunderstorm=3002, StopRaining=3003, StopThunderstorm=3004.
 [[nodiscard]] std::optional<LevelEventPacketView> parseLevelEvent(std::string_view payload) noexcept;
+
+// Manual-mode GameRulesChanged payload: unsigned-varint count, then name string,
+// editable byte, type unsigned-varint, then Bool byte / Int little-endian uint32 /
+// Float little-endian float32. Does not consume trailing bytes.
+[[nodiscard]] std::optional<GameRulesChangedPacketView> parseGameRulesChanged(std::string_view payload) noexcept;
+
+// Inverse of parseGameRulesChanged. Unknown types are omitted rather than guessed.
+[[nodiscard]] std::string                      encodeGameRulesChanged(std::span<GameRuleEntry const> rules);
 [[nodiscard]] std::optional<AddPlayerHeader>   parseAddPlayerHeader(std::string_view payload) noexcept;
 [[nodiscard]] std::optional<AddActorHeader>    parseAddActorHeader(std::string_view payload) noexcept;
 [[nodiscard]] std::optional<int64_t>           parseRemoveActorUniqueId(std::string_view payload) noexcept;

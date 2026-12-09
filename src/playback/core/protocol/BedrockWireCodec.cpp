@@ -153,6 +153,115 @@ std::optional<LevelEventPacketView> parseLevelEvent(std::string_view payload) no
     return out;
 }
 
+namespace {
+
+constexpr uint64_t kMaxGameRuleNameLength = 64;
+constexpr uint32_t kMaxGameRuleCount      = 256;
+
+[[nodiscard]] bool isKnownGameRuleType(uint32_t type) noexcept {
+    return type == static_cast<uint32_t>(GameRuleType::Invalid) || type == static_cast<uint32_t>(GameRuleType::Bool)
+        || type == static_cast<uint32_t>(GameRuleType::Int) || type == static_cast<uint32_t>(GameRuleType::Float);
+}
+
+[[nodiscard]] bool readGameRuleValue(format::ByteBuffer& buf, GameRuleEntry& entry) noexcept {
+    switch (entry.type) {
+    case GameRuleType::Invalid:
+        return true;
+    case GameRuleType::Bool: {
+        auto const value = buf.getByte();
+        if (!value || value.value() > 1u) {
+            return false;
+        }
+        entry.boolValue = value.value() != 0u;
+        return true;
+    }
+    case GameRuleType::Int: {
+        // GameRulesChanged writes a fixed little-endian uint32, not a zigzag varint.
+        auto const value = buf.getUnsignedInt();
+        if (!value) {
+            return false;
+        }
+        entry.intBits = value.value();
+        return true;
+    }
+    case GameRuleType::Float: {
+        auto const value = buf.getFloat();
+        if (!value || !std::isfinite(value.value())) {
+            return false;
+        }
+        entry.floatValue = value.value();
+        return true;
+    }
+    }
+    return false;
+}
+
+} // namespace
+
+std::optional<GameRulesChangedPacketView> parseGameRulesChanged(std::string_view payload) noexcept {
+    format::ByteBuffer         buf(payload);
+    GameRulesChangedPacketView out;
+
+    auto const countRes = buf.getUnsignedVarInt();
+    if (!countRes || countRes.value() > kMaxGameRuleCount) {
+        return std::nullopt;
+    }
+
+    out.rules.reserve(countRes.value());
+    for (uint32_t index = 0; index < countRes.value(); ++index) {
+        GameRuleEntry entry;
+        auto const    nameRes = buf.getString(kMaxGameRuleNameLength);
+        if (!nameRes) {
+            return std::nullopt;
+        }
+        entry.name = std::move(nameRes.value());
+
+        auto const editableRes = buf.getByte();
+        if (!editableRes || editableRes.value() > 1u) {
+            return std::nullopt;
+        }
+        entry.editable = editableRes.value() != 0u;
+
+        auto const typeRes = buf.getUnsignedVarInt();
+        if (!typeRes || !isKnownGameRuleType(typeRes.value())) {
+            return std::nullopt;
+        }
+        entry.type = static_cast<GameRuleType>(typeRes.value());
+        if (!readGameRuleValue(buf, entry)) {
+            return std::nullopt;
+        }
+        out.rules.push_back(std::move(entry));
+    }
+    return out;
+}
+
+std::string encodeGameRulesChanged(std::span<GameRuleEntry const> rules) {
+    format::ByteBuffer buf;
+    buf.writeUnsignedVarInt(static_cast<uint32_t>(rules.size()));
+    for (auto const& rule : rules) {
+        if (!isKnownGameRuleType(static_cast<uint32_t>(rule.type))) {
+            continue;
+        }
+        buf.writeString(rule.name);
+        buf.writeBool(rule.editable);
+        buf.writeUnsignedVarInt(static_cast<uint32_t>(rule.type));
+        switch (rule.type) {
+        case GameRuleType::Invalid:
+            break;
+        case GameRuleType::Bool:
+            buf.writeBool(rule.boolValue);
+            break;
+        case GameRuleType::Int:
+            buf.writeUnsignedInt(rule.intBits);
+            break;
+        case GameRuleType::Float:
+            buf.writeFloat(rule.floatValue);
+            break;
+        }
+    }
+    return std::string(buf.view());
+}
+
 std::optional<StartGameIdentity> parseStartGameIdentity(std::string_view payload) noexcept {
     format::ByteBuffer buf(payload);
     StartGameIdentity  out;
