@@ -328,7 +328,7 @@ bool ReplaySession::start(std::filesystem::path filePath) {
                 dimensionProfile->names.insert_or_assign(snapshot.dimensionId, snapshot.dimensionName);
             }
 
-            RecordedDimensionHeightRange const range{minimum, maximum};
+            playback::core::replay::RecordedDimensionHeightRange const range{minimum, maximum};
             auto const [it, inserted] = dimensionProfile->heightRanges.emplace(snapshot.dimensionId, range);
             if (!inserted && it->second != range) {
                 throw std::runtime_error(
@@ -478,23 +478,11 @@ void ReplaySession::clearReplayData() {
     mLoadedWithServerResourcePacksDisabled = false;
     visuals::setReplayWorldEnvActive(false);
     visuals::clearEntityVisibility();
-    mPendingReplayDimension.reset();
-    mDimensionTransitionPending.store(false, std::memory_order_release);
-    mPendingSnapshotApply.reset();
-    if (mDimensionTransitionRequest) {
-        mDimensionTransitionRequest->status.store(DimensionTransitionStatus::Cancelled, std::memory_order_release);
-        mDimensionTransitionRequest.reset();
-    }
+    mDimensionTransition.reset();
     mChunkInjectionTicks     = 0;
     mChunkInjectionIdleTicks = 0;
     mPendingLevelChunkCursor = 0;
     mPendingSubChunkCursor   = 0;
-
-    mDimensionTransitionSettledUpdates = 0;
-    mDimensionTransitionStartedAt      = {};
-
-    mCompletedDimensionGeneration  = 0;
-    mDimensionTransitionGeneration = 0;
 
     mInjectedLevelChunks     = 0;
     mInjectedSubChunkPackets = 0;
@@ -1087,7 +1075,7 @@ std::optional<ReplayCameraViewpoint> ReplaySession::exportCameraViewpoint() cons
 
 void ReplaySession::updateExportObserver(ReplayCameraViewpoint const& viewpoint) {
     if (mExportTimelinePhase == ReplayExportTimelinePhase::Inactive || !mReplayPlayer || !mReplayWorldJoined
-        || !mNetworkHandler || mPendingReplayDimension || !std::isfinite(viewpoint.x) || !std::isfinite(viewpoint.y)
+        || !mNetworkHandler || pendingReplayDimension() || !std::isfinite(viewpoint.x) || !std::isfinite(viewpoint.y)
         || !std::isfinite(viewpoint.z) || !std::isfinite(viewpoint.pitch) || !std::isfinite(viewpoint.yaw)) {
         return;
     }
@@ -1133,10 +1121,11 @@ ReplayExportTickState ReplaySession::prepareExportTick(int targetTick) {
             if (requestedTick != targetTick) mRequestedSeekTick.store(targetTick, std::memory_order_release);
             return ReplayExportTickState::Waiting;
         }
-        if (mSeekTargetTick >= 0 || mPendingReplayDimension || mPendingSnapshotApply || mChunkInjectionPending) {
+        if (mSeekTargetTick >= 0 || pendingReplayDimension() || mDimensionTransition.pendingSnapshotApply()
+            || mChunkInjectionPending) {
             return ReplayExportTickState::Waiting;
         }
-    } else if (mPendingReplayDimension || mPendingSnapshotApply || mChunkInjectionPending) {
+    } else if (pendingReplayDimension() || mDimensionTransition.pendingSnapshotApply() || mChunkInjectionPending) {
         return ReplayExportTickState::Waiting;
     }
 
@@ -1154,8 +1143,8 @@ ReplayExportTickState ReplaySession::prepareExportTick(int targetTick) {
 bool ReplaySession::finishExportTimelineInitialization() {
     if (mExportTimelinePhase != ReplayExportTimelinePhase::Initializing || !mActive || mReplayFailed) return false;
     if (mCurrentTick != mExportTargetTick || mSeekTargetTick >= 0
-        || mRequestedSeekTick.load(std::memory_order_acquire) >= 0 || mPendingReplayDimension || mPendingSnapshotApply
-        || mChunkInjectionPending || hasPendingReplayReaderBoundary()) {
+        || mRequestedSeekTick.load(std::memory_order_acquire) >= 0 || pendingReplayDimension()
+        || mDimensionTransition.pendingSnapshotApply() || mChunkInjectionPending || hasPendingReplayReaderBoundary()) {
         return false;
     }
 
@@ -1395,7 +1384,8 @@ void ReplaySession::restoreAfterSeekBulkCatchUp(bool syncRosterAndObserver) {
 
 bool ReplaySession::tryRedirectSeekInPlace(bool duringChunkInjection) {
     if (mExportSeekRequested || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || mSeekTargetTick < 0
-        || mPendingSnapshotApply || mPendingReplayDimension || mReaders.empty() || !mReplayPlayer) {
+        || mDimensionTransition.pendingSnapshotApply() || pendingReplayDimension() || mReaders.empty()
+        || !mReplayPlayer) {
         return false;
     }
 
@@ -1498,7 +1488,7 @@ void ReplaySession::beginSeek(int targetTick) {
     if (!refreshReplayPlayer()) throw std::runtime_error("Replay player is unavailable while seeking");
 
     if (!mExportSeekRequested && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick < 0
-        && !mChunkInjectionPending && !mPendingSnapshotApply && !mPendingReplayDimension
+        && !mChunkInjectionPending && !mDimensionTransition.pendingSnapshotApply() && !pendingReplayDimension()
         && !mSeekDeferral.chunksDeferred() && !hasPendingReplayReaderBoundary() && targetTick == mCurrentTick) {
         bool const resumeAfterSeek = std::exchange(mResumeAfterFreezeSeek, false);
         mIsPaused                  = !resumeAfterSeek;
@@ -1621,25 +1611,26 @@ void ReplaySession::tick() {
         updateScreenPreview();
         syncFollowedPlayerHud();
 
-        if (mPendingSnapshotApply) {
-            if (mPendingReplayDimension) return;
+        if (mDimensionTransition.pendingSnapshotApply()) {
+            if (pendingReplayDimension()) return;
             if ((mScreenPreview || hasPoppableReplayScreenOpen() || mScreenCloseWaitTicks > 0)
                 && !ensureReplayScreenClosedForMutation("snapshot")) {
                 return;
             }
-            auto pending = *mPendingSnapshotApply;
-            mPendingSnapshotApply.reset();
+            auto pending = *mDimensionTransition.pendingSnapshotApply();
+            mDimensionTransition.mutablePendingSnapshotApply().reset();
             if (pending.readerIndex >= mReaders.size()) {
                 throw std::runtime_error("Pending replay snapshot index is out of range");
             }
-            if (pending.dimensionGeneration != 0 && pending.dimensionGeneration != mCompletedDimensionGeneration) {
+            if (pending.dimensionGeneration != 0
+                && pending.dimensionGeneration != mDimensionTransition.completedGeneration()) {
                 throw std::runtime_error("Pending replay snapshot does not match the completed dimension transition");
             }
             applySnapshot(*mReaders[pending.readerIndex], pending.followRecordedPlayer, pending.serverPlayerRelocated);
             return;
         }
 
-        if (mPendingReplayDimension) return;
+        if (pendingReplayDimension()) return;
 
         if (!mWorldReady) {
             onWorldReady();
@@ -1689,7 +1680,8 @@ void ReplaySession::tick() {
             }
             bool const stopAtEnd = mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && mSeekTargetTick < 0;
             (void)advanceReplayReader(stopAtEnd);
-            if (chunkInjectionHoldsReplay() || mPendingSnapshotApply || mPendingReplayDimension) return;
+            if (chunkInjectionHoldsReplay() || mDimensionTransition.pendingSnapshotApply() || pendingReplayDimension())
+                return;
         }
 
         if (pendingRequestedSeek >= 0
@@ -1756,9 +1748,9 @@ void ReplaySession::tick() {
             } else {
                 beginSeek(requestedSeek);
             }
-            if (mPendingSnapshotApply || mPendingReplayDimension) return;
+            if (mDimensionTransition.pendingSnapshotApply() || pendingReplayDimension()) return;
         }
-        if (mPendingSnapshotApply || mPendingReplayDimension) return;
+        if (mDimensionTransition.pendingSnapshotApply() || pendingReplayDimension()) return;
         // A seek cleared from outside, such as by an export, leaves nothing to land the held chunks.
         if (mSeekDeferral.chunksDeferred() && mSeekTargetTick < 0) {
             flushSeekChunks();
@@ -1805,7 +1797,7 @@ void ReplaySession::tick() {
                     }
                     if (mReplayFailed) throw std::runtime_error("Unable to apply replay chunks");
                 }
-                if (mPendingSnapshotApply || mPendingReplayDimension) break;
+                if (mDimensionTransition.pendingSnapshotApply() || pendingReplayDimension()) break;
                 // The terrain loaded so far is the landing's base, so it lands once as the window opens. Chunks sent
                 // inside the window stay held for the final flush instead of each stopping catch-up for a frame.
                 if (!mSeekDeferral.windowEntered() && mCurrentTick >= mSeekTargetTick - SeekParticleWindowTicks) {
@@ -1903,8 +1895,9 @@ void ReplaySession::tick() {
         bool const exportActive = mExportTimelinePhase != ReplayExportTimelinePhase::Inactive;
         if (!exportActive) {
             int const desiredWorldTick = previewWorldTargetTick(mPreviewPlayheadTick);
-            if (mCurrentTick != desiredWorldTick && !mChunkInjectionPending && !mPendingSnapshotApply
-                && !mPendingReplayDimension && !hasPendingReplayReaderBoundary()) {
+            if (mCurrentTick != desiredWorldTick && !mChunkInjectionPending
+                && !mDimensionTransition.pendingSnapshotApply() && !pendingReplayDimension()
+                && !hasPendingReplayReaderBoundary()) {
                 mResumeAfterFreezeSeek = !mIsPaused;
                 beginSeek(desiredWorldTick);
                 return;
@@ -1924,8 +1917,9 @@ void ReplaySession::tick() {
         bool const hasFreeze      = !exportActive && keyframe::hasActiveFreezeTrack(freezeTrack);
         if (!hasFreeze) {
             if (ticksToAdvance == 0) holdItemUseBetweenTicks();
-            for (int tick = 0; tick < ticksToAdvance && !chunkInjectionHoldsReplay() && !mPendingSnapshotApply
-                               && !mPendingReplayDimension && !hasPendingReplayReaderBoundary();
+            for (int tick = 0;
+                 tick < ticksToAdvance && !chunkInjectionHoldsReplay() && !mDimensionTransition.pendingSnapshotApply()
+                 && !pendingReplayDimension() && !hasPendingReplayReaderBoundary();
                  ++tick) {
                 int const before = mCurrentTick;
                 syncPreviewObserverForTick(before + 1);
@@ -1937,13 +1931,15 @@ void ReplaySession::tick() {
             }
             // The next client tick runs before its replay tick, so freeze it only when that replay tick will not
             // advance.
-            bool const settled = !mChunkInjectionPending && !mPendingSnapshotApply && !mPendingReplayDimension;
+            bool const settled =
+                !mChunkInjectionPending && !mDimensionTransition.pendingSnapshotApply() && !pendingReplayDimension();
             levelFreeze.freeze = settled && !exportActive && mPlaybackTickAccumulator + speed < 1.0f;
         } else {
             bool      worldAdvanced = false;
             int const totalTicks    = getTotalTicks();
-            for (int tick = 0; tick < ticksToAdvance && !chunkInjectionHoldsReplay() && !mPendingSnapshotApply
-                               && !mPendingReplayDimension && !hasPendingReplayReaderBoundary();
+            for (int tick = 0;
+                 tick < ticksToAdvance && !chunkInjectionHoldsReplay() && !mDimensionTransition.pendingSnapshotApply()
+                 && !pendingReplayDimension() && !hasPendingReplayReaderBoundary();
                  ++tick) {
                 if (mPreviewPlayheadTick >= totalTicks
                     && previewWorldTargetTick(mPreviewPlayheadTick) == mCurrentTick) {
@@ -1976,13 +1972,14 @@ void ReplaySession::tick() {
                 mPreviewPlayheadTick   = nextPlayhead;
                 mResumeAfterFreezeSeek = true;
                 beginSeek(nextWorldTick);
-                if (mPendingSnapshotApply || mPendingReplayDimension) return;
+                if (mDimensionTransition.pendingSnapshotApply() || pendingReplayDimension()) return;
                 break;
             }
             if (!worldAdvanced) holdItemUseBetweenTicks();
             auto const freezeNow =
                 keyframe::evaluateFreezeAt(freezeTrack, static_cast<long double>(mPreviewPlayheadTick));
-            bool const settled = !mChunkInjectionPending && !mPendingSnapshotApply && !mPendingReplayDimension;
+            bool const settled =
+                !mChunkInjectionPending && !mDimensionTransition.pendingSnapshotApply() && !pendingReplayDimension();
             levelFreeze.freeze =
                 settled && (freezeNow.worldFrozen || (!worldAdvanced && mPlaybackTickAccumulator + speed < 1.0f));
         }
@@ -1999,27 +1996,15 @@ void ReplaySession::updateControlPlane() {
         return;
     }
     processPendingBlockPick();
-    if (!mActive || !mReplayWorldJoined || !mPendingReplayDimension) return;
+    if (!mActive || !mReplayWorldJoined || !pendingReplayDimension()) return;
 
     try {
         CompatSnapshotGuard compatScope{*this};
-        auto                request = mDimensionTransitionRequest;
+        auto                request = mDimensionTransition.request();
         if (!request) throw std::runtime_error("Replay dimension transition lost its server request");
 
         if (mRequestedSeekTick.load(std::memory_order_acquire) >= 0) {
-            auto expected = DimensionTransitionStatus::Pending;
-            if (request->status.compare_exchange_strong(
-                    expected,
-                    DimensionTransitionStatus::Cancelled,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire
-                )) {
-                mPendingSnapshotApply.reset();
-                mPendingReplayDimension.reset();
-                mDimensionTransitionPending.store(false, std::memory_order_release);
-                mDimensionTransitionRequest.reset();
-                mDimensionTransitionStartedAt      = {};
-                mDimensionTransitionSettledUpdates = 0;
+            if (mDimensionTransition.cancelIfPending()) {
                 mSeekTargetTick                    = -1;
                 mExportSeekRequested               = false;
                 mSnapMovementDuringSeek            = false;
@@ -2189,14 +2174,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mClipSpeedScale            = 1.0f;
     mPlaybackTickAccumulator   = 0.0f;
     mEnvironment.clearRecordedTime();
-    mPendingReplayDimension.reset();
-    mDimensionTransitionPending.store(false, std::memory_order_release);
-    mPendingSnapshotApply.reset();
-    mDimensionTransitionRequest.reset();
-    mDimensionTransitionSettledUpdates = 0;
-    mDimensionTransitionGeneration     = 0;
-    mCompletedDimensionGeneration      = 0;
-    mDimensionTransitionStartedAt      = {};
+    mDimensionTransition.reset();
     mRequestedSeekTick.store(-1, std::memory_order_relaxed);
     mReplayWorldJoined.store(false, std::memory_order_release);
     mAllowedServerSubTicks.store(0, std::memory_order_release);
@@ -2355,7 +2333,7 @@ bool ReplaySession::advanceReplayTick(bool stopAtEnd) {
             return advanceReplayReader(stopAtEnd);
         }
 
-        if (mPendingReplayDimension) {
+        if (pendingReplayDimension()) {
             drainReaderDroppedFrames();
             return true;
         }

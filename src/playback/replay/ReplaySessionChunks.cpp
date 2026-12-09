@@ -1348,7 +1348,7 @@ void ReplaySession::enqueueCachedChunkPacket(int index, bool levelChunk) {
 // re-send the same columns. Held back, they load as one batch with only the latest data per column.
 bool ReplaySession::seekChunkDeferralOpen() const {
     if (mSeekTargetTick < 0 || mExportSeekRequested || mIsProcessingSnapshot || mApplyingChunkSnapshot
-        || mPendingReplayDimension) {
+        || pendingReplayDimension()) {
         return false;
     }
     // A batch already loading is left to finish; holding starts again once it lands.
@@ -1358,7 +1358,7 @@ bool ReplaySession::seekChunkDeferralOpen() const {
 bool ReplaySession::deferSeekChunk(int index, bool levelChunk) {
     // A deferral cannot outlive the conditions that close it, or the held data would land over newer packets.
     if (mSeekDeferral.chunksDeferred()
-        && (mExportSeekRequested || mIsProcessingSnapshot || mApplyingChunkSnapshot || mPendingReplayDimension)) {
+        && (mExportSeekRequested || mIsProcessingSnapshot || mApplyingChunkSnapshot || pendingReplayDimension())) {
         flushSeekChunks();
         if (mReplayFailed) return false;
     }
@@ -1421,7 +1421,7 @@ bool ReplaySession::holdSeekBlockPacket(Packet const& packet, std::string_view p
 
 bool ReplaySession::canStreamTimelineChunks() const {
     return !mIsProcessingSnapshot && !mApplyingChunkSnapshot && mSeekTargetTick < 0 && !mExportSeekRequested
-        && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && !mPendingReplayDimension
+        && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive && !pendingReplayDimension()
         && !mSeekDeferral.dimensionEntryChunks();
 }
 
@@ -1985,11 +1985,11 @@ bool ReplaySession::shouldIsolateChunkPackets() const {
 
 bool ReplaySession::shouldSuppressNativeChunk(ChunkPos const& pos, DimensionType packetDimension) const {
     // Snapshot column coordinates are only meaningful in their owning dimension.
-    if (mPendingReplayDimension && *mPendingReplayDimension == packetDimension) return false;
+    if (auto const pending = pendingReplayDimension(); pending && *pending == packetDimension) return false;
     if (mChunkIsolationDimension && *mChunkIsolationDimension != packetDimension) return false;
 
     if (!mChunkInjectionPlanPrepared
-        && (!mWorldReady || mApplyingChunkSnapshot || mPendingSnapshotApply
+        && (!mWorldReady || mApplyingChunkSnapshot || mDimensionTransition.pendingSnapshotApply()
             || (mSnapshotChunks.empty() && mChunkIsolationDimension && *mChunkIsolationDimension == packetDimension))) {
         return true;
     }

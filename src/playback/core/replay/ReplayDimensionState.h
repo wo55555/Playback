@@ -46,6 +46,18 @@ public:
     ReplayDimensionTransitionTracker(ReplayDimensionTransitionTracker&&)                 = delete;
     ReplayDimensionTransitionTracker& operator=(ReplayDimensionTransitionTracker&&)      = delete;
 
+    // Cancels any active request, allocates the next generation, and returns a Pending request for it.
+    // The transition stays inactive until activate() commits it.
+    std::shared_ptr<DimensionTransitionRequest> prepareTransition();
+
+    // Commits a request from prepareTransition() as the active transition.
+    void activate(
+        std::shared_ptr<DimensionTransitionRequest> request,
+        int32_t                                     targetDimensionId,
+        PendingSnapshotApply                        snapshotApply,
+        std::chrono::steady_clock::time_point       now
+    );
+
     // Cancels any active request, then starts a new transition stamped with the next generation.
     uint64_t beginTransition(
         int32_t                               targetDimensionId,
@@ -53,13 +65,27 @@ public:
         std::chrono::steady_clock::time_point now
     );
 
+    // Bumps the generation and cancels the active request without starting a replacement.
+    // The next beginTransition therefore skips one generation, matching a superseded transition.
+    void supersede() noexcept;
+
+    // Cancels the request only while it is still Pending, then drops the in-flight state.
+    // A request that already left Pending is left untouched and the call returns false.
+    bool cancelIfPending() noexcept;
+
     void cancelActive() noexcept;
+
+    // Records the generation as completed and clears the in-flight state, leaving the request
+    // object itself alone so a caller can still read it.
+    void noteCompleted(uint64_t generation) noexcept;
+
     void markCompleted(uint64_t generation) noexcept;
     void reset() noexcept;
 
     [[nodiscard]] bool                                        isPending() const noexcept;
     [[nodiscard]] std::optional<int32_t>                      pendingDimensionId() const noexcept;
     [[nodiscard]] uint64_t                                    generation() const noexcept;
+    [[nodiscard]] std::atomic<uint64_t>&                      generationCounter() noexcept;
     [[nodiscard]] uint64_t                                    completedGeneration() const noexcept;
     [[nodiscard]] std::shared_ptr<DimensionTransitionRequest> request() const noexcept;
     [[nodiscard]] std::optional<PendingSnapshotApply>         pendingSnapshotApply() const noexcept;

@@ -6,6 +6,7 @@
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
+#include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayEnvironmentState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
@@ -111,13 +112,6 @@ private:
 
     enum class CleanupState : uint8_t { None, WaitingForExit, ReadyToDelete, DeleteIssued };
     enum class SnapshotGamePacketPhase { StreamingChunks, WaitingAfterPlayerList, WaitingAfterEntities };
-    enum class DimensionTransitionStatus { Pending, Dispatching, Succeeded, Failed, Cancelled };
-
-    struct DimensionTransitionRequest {
-        std::atomic<DimensionTransitionStatus> status{DimensionTransitionStatus::Pending};
-        std::atomic<bool>                      acknowledgmentFallbackQueued{false};
-        uint64_t                               generation{};
-    };
 
     enum class SubChunkApplyResult { Applied, TargetBusy, Failed };
 
@@ -136,20 +130,6 @@ private:
         bool operator==(SnapshotColumnIdentity const&) const = default;
     };
 
-    struct PendingSnapshotApply {
-        size_t   readerIndex{};
-        bool     followRecordedPlayer{};
-        bool     serverPlayerRelocated{};
-        uint64_t dimensionGeneration{};
-    };
-
-    struct RecordedDimensionHeightRange {
-        int32_t minimum{};
-        int32_t maximum{};
-
-        bool operator==(RecordedDimensionHeightRange const&) const = default;
-    };
-
     struct ReplayDimensionProfile {
         struct RecordedCustomDimension {
             int32_t                                       dimensionId{};
@@ -159,15 +139,10 @@ private:
             DimensionDefinitionGroup::DimensionDefinition definition{};
         };
 
-        std::string                                           levelId;
-        std::unordered_map<int, RecordedDimensionHeightRange> heightRanges;
+        std::string                                                                   levelId;
+        std::unordered_map<int, playback::core::replay::RecordedDimensionHeightRange> heightRanges;
         std::unordered_map<int, std::string>                  names;
         std::unordered_map<int, RecordedCustomDimension>      customDimensions;
-    };
-
-    struct RecordedDimensionDataPayload {
-        std::string payload;
-        bool        applied{false};
     };
 
     struct PendingReloadState {
@@ -285,14 +260,7 @@ private:
     core::replay::ReplayEnvironmentState        mEnvironment;
     bool                                        mWeatherRendererNeedsPrime{false};
     std::optional<::Vec3>                       mLastPrimedWeatherPos;
-    std::optional<DimensionType>                mPendingReplayDimension;
-    std::atomic<bool>                           mDimensionTransitionPending{false};
-    std::optional<PendingSnapshotApply>         mPendingSnapshotApply;
-    std::shared_ptr<DimensionTransitionRequest> mDimensionTransitionRequest;
-    int                                         mDimensionTransitionSettledUpdates = 0;
-    std::atomic<uint64_t>                       mDimensionTransitionGeneration{0};
-    uint64_t                                    mCompletedDimensionGeneration = 0;
-    std::chrono::steady_clock::time_point       mDimensionTransitionStartedAt{};
+    playback::core::replay::ReplayDimensionTransitionTracker mDimensionTransition;
 
     std::chrono::steady_clock::time_point mChunkInjectionStartedAt{};
     std::vector<double>                   mChunkInjectionDurationsMs;
@@ -454,8 +422,8 @@ private:
     std::optional<PendingReloadState>                           mPendingReload;
     std::optional<int>                                          mPendingRestoreTickAfterReload;
 
-    std::shared_ptr<StartGamePacket const>    mReplayStartGame;
-    std::vector<RecordedDimensionDataPayload> mReplayDimensionDataPayloads;
+    std::shared_ptr<StartGamePacket const>                            mReplayStartGame;
+    std::vector<playback::core::replay::RecordedDimensionDataPayload> mReplayDimensionDataPayloads;
     // applyRecordedBlockRegistry runs from two hooks that can fire concurrently while the replay world loads.
     std::recursive_mutex mRecordedBlockRegistryMutex;
     bool                 mRecordedBlockRegistryApplied{};
@@ -608,9 +576,9 @@ private:
     void prepareRecordedItemRegistry(std::vector<core::format::SerializedPacket> const& packets);
 
     static void extractRecordedCustomDimensions(
-        std::vector<core::format::SerializedPacket> const& packets,
-        ReplayDimensionProfile&                            profile,
-        std::vector<RecordedDimensionDataPayload>&         outPayloads
+        std::vector<core::format::SerializedPacket> const&                 packets,
+        ReplayDimensionProfile&                                            profile,
+        std::vector<playback::core::replay::RecordedDimensionDataPayload>& outPayloads
     );
 
     void applyRecordedDimensionDataToClient();
@@ -779,7 +747,7 @@ public:
     [[nodiscard]] bool isActive() const noexcept { return mActive.load(std::memory_order_acquire); }
     [[nodiscard]] bool isReadyForExport() const {
         return mActive && mReplayWorldJoined && mWorldReady && !mReplayFailed && mReplayPlayer && mNetworkHandler
-            && !mPendingReplayDimension && !mApplyingChunkSnapshot && !chunkInjectionHoldsReplay();
+            && !pendingReplayDimension() && !mApplyingChunkSnapshot && !chunkInjectionHoldsReplay();
     }
 
     [[nodiscard]] bool isPaused() const { return mIsPaused; }
@@ -798,7 +766,7 @@ public:
     // True once the snapshot and chunks are in and no transition is pending; gates the editor UI. Timeline chunks that
     // stream in while playback goes on leave it ready.
     [[nodiscard]] bool isReplayWorldReady() const {
-        return mActive && mReplayWorldJoined && mWorldReady && !mReplayFailed && !mPendingReplayDimension
+        return mActive && mReplayWorldJoined && mWorldReady && !mReplayFailed && !pendingReplayDimension()
             && !mApplyingChunkSnapshot && !chunkInjectionHoldsReplay();
     }
 
@@ -992,9 +960,17 @@ public:
 
     void setPreviewFreezeTrack(state::editing::model::FreezeTrack const& track);
 
-    [[nodiscard]] bool isDimensionTransitionPending() const noexcept {
-        return mDimensionTransitionPending.load(std::memory_order_acquire);
+    [[nodiscard]] bool isDimensionTransitionPending() const noexcept { return mDimensionTransition.isPending(); }
+
+private:
+    // The tracker stores the target as a plain id; callers compare it as a DimensionType.
+    [[nodiscard]] std::optional<DimensionType> pendingReplayDimension() const noexcept {
+        auto const id = mDimensionTransition.pendingDimensionId();
+        if (!id) return std::nullopt;
+        return game::compat::makeDimensionType(*id);
     }
+
+public:
     [[nodiscard]] bool isWaitingForScreenClose() const noexcept {
         return mWaitingForScreenClose.load(std::memory_order_acquire);
     }

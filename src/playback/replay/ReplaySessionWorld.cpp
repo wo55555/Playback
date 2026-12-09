@@ -281,7 +281,7 @@ void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverr
 }
 
 void ReplaySession::primePausedWeatherRenderer() {
-    if (!mActive || !mWorldReady || mPendingReplayDimension) return;
+    if (!mActive || !mWorldReady || pendingReplayDimension()) return;
     bool const needsPrecipitation = mEnvironment.needsPrecipitation();
     if (!needsPrecipitation) {
         mWeatherRendererNeedsPrime = false;
@@ -364,8 +364,9 @@ void ReplaySession::applySnapshot(
     bool const relocateWithinDimension  = useSnapshotView && !serverPlayerRelocated;
     if (!ensureReplayDimension(targetDimension, transitionView, relocateWithinDimension)) {
         if (!mReplayFailed) {
-            auto const generation = mDimensionTransitionRequest ? mDimensionTransitionRequest->generation : 0;
-            mPendingSnapshotApply = PendingSnapshotApply{
+            auto const request                                 = mDimensionTransition.request();
+            auto const generation                              = request ? request->generation : 0;
+            mDimensionTransition.mutablePendingSnapshotApply() = playback::core::replay::PendingSnapshotApply{
                 mReaderIndex,
                 followRecordedPlayer || changesDimension,
                 serverPlayerRelocated || useSnapshotView,
@@ -526,22 +527,14 @@ bool ReplaySession::ensureReplayDimension(
     bool                relocateWithinDimension
 ) {
     if (!mReplayPlayer) return false;
-    if (mPendingReplayDimension) {
-        if (*mPendingReplayDimension == target) return false;
+    if (auto const pending = pendingReplayDimension()) {
+        if (*pending == target) return false;
         getLogger().info(
             "Superseding pending replay dimension transition to {} with new target {}",
-            game::compat::dimensionIdValue(*mPendingReplayDimension),
+            game::compat::dimensionIdValue(*pending),
             game::compat::dimensionIdValue(target)
         );
-        mDimensionTransitionGeneration.fetch_add(1, std::memory_order_acq_rel);
-        if (mDimensionTransitionRequest) {
-            mDimensionTransitionRequest->status.store(DimensionTransitionStatus::Cancelled, std::memory_order_release);
-            mDimensionTransitionRequest.reset();
-        }
-        mPendingReplayDimension.reset();
-        mDimensionTransitionPending.store(false, std::memory_order_release);
-        mDimensionTransitionSettledUpdates = 0;
-        mDimensionTransitionStartedAt      = {};
+        mDimensionTransition.supersede();
     }
     bool const changesDimension = mReplayPlayer->getDimensionId() != target;
     if (!changesDimension && !relocateWithinDimension) {
@@ -552,15 +545,14 @@ bool ReplaySession::ensureReplayDimension(
         mExportCameraViewpoint.reset();
     }
 
-    auto       request         = std::make_shared<DimensionTransitionRequest>();
     auto       playerUuid      = mReplayPlayer->getUuid();
     auto       replayLevelId   = mReplayLevelId;
     auto       sourceDimension = mReplayPlayer->getDimensionId();
     auto       position        = Vec3{view.x, view.y, view.z};
     auto       rotation        = Vec2{view.pitch, view.yaw};
-    auto const generation      = mDimensionTransitionGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
-    request->generation        = generation;
-    auto* generationCounter    = &mDimensionTransitionGeneration;
+    auto       request           = mDimensionTransition.prepareTransition();
+    auto const generation        = request->generation;
+    auto*      generationCounter = &mDimensionTransition.generationCounter();
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
@@ -580,12 +572,9 @@ bool ReplaySession::ensureReplayDimension(
     mApplyingSnapshotChunks.clear();
     mChunkIsolationDimension.reset();
     mReplayDimension.store(nullptr, std::memory_order_release);
+    mDimensionTransition
+        .activate(request, game::compat::dimensionIdValue(target), {}, std::chrono::steady_clock::now());
 
-    mPendingReplayDimension = target;
-    mDimensionTransitionPending.store(true, std::memory_order_release);
-    mDimensionTransitionRequest        = request;
-    mDimensionTransitionSettledUpdates = 0;
-    mDimensionTransitionStartedAt      = std::chrono::steady_clock::now();
     getLogger().debug(
         "Replay dimension transition generation {} started at tick {} from dimension {} to {}",
         generation,
@@ -619,10 +608,10 @@ bool ReplaySession::ensureReplayDimension(
                                                             profile,
                                                             targetName = std::move(targetName)] {
         if (generationCounter->load(std::memory_order_acquire) != generation) return;
-        auto expected = DimensionTransitionStatus::Pending;
+        auto expected = playback::core::replay::DimensionTransitionStatus::Pending;
         if (!request->status.compare_exchange_strong(
                 expected,
-                DimensionTransitionStatus::Dispatching,
+                playback::core::replay::DimensionTransitionStatus::Dispatching,
                 std::memory_order_acq_rel,
                 std::memory_order_acquire
             )) {
@@ -630,10 +619,10 @@ bool ReplaySession::ensureReplayDimension(
         }
 
         auto fail = [&request] {
-            auto expectedStatus = DimensionTransitionStatus::Dispatching;
+            auto expectedStatus = playback::core::replay::DimensionTransitionStatus::Dispatching;
             request->status.compare_exchange_strong(
                 expectedStatus,
-                DimensionTransitionStatus::Failed,
+                playback::core::replay::DimensionTransitionStatus::Failed,
                 std::memory_order_acq_rel,
                 std::memory_order_acquire
             );
@@ -684,10 +673,10 @@ bool ReplaySession::ensureReplayDimension(
                 fail();
                 return;
             }
-            auto expectedStatus = DimensionTransitionStatus::Dispatching;
+            auto expectedStatus = playback::core::replay::DimensionTransitionStatus::Dispatching;
             if (!request->status.compare_exchange_strong(
                     expectedStatus,
-                    DimensionTransitionStatus::Succeeded,
+                    playback::core::replay::DimensionTransitionStatus::Succeeded,
                     std::memory_order_acq_rel,
                     std::memory_order_acquire
                 )) {
@@ -706,21 +695,25 @@ bool ReplaySession::ensureReplayDimension(
 }
 
 void ReplaySession::processPendingDimensionTransition() {
-    if (!mPendingReplayDimension) return;
-    if (!mDimensionTransitionRequest) {
+    auto const pending = pendingReplayDimension();
+    if (!pending) return;
+    auto const request = mDimensionTransition.request();
+    if (!request) {
         mReplayFailed = true;
         throw std::runtime_error("Replay dimension transition lost its server request");
     }
 
-    auto const status = mDimensionTransitionRequest->status.load(std::memory_order_acquire);
-    if (status == DimensionTransitionStatus::Failed || status == DimensionTransitionStatus::Cancelled) {
+    auto const status = request->status.load(std::memory_order_acquire);
+    if (status == playback::core::replay::DimensionTransitionStatus::Failed
+        || status == playback::core::replay::DimensionTransitionStatus::Cancelled) {
         mReplayFailed = true;
         throw std::runtime_error("Replay server dimension transition failed");
     }
 
-    auto const elapsed          = std::chrono::steady_clock::now() - mDimensionTransitionStartedAt;
+    auto const now              = std::chrono::steady_clock::now();
+    auto const elapsed          = now - mDimensionTransition.startedAt();
     bool const playerAvailable  = refreshReplayPlayer();
-    bool const dimensionMatches = playerAvailable && mReplayPlayer->getDimensionId() == *mPendingReplayDimension;
+    bool const dimensionMatches = playerAvailable && mReplayPlayer->getDimensionId() == *pending;
     auto const waitComponent =
         playerAvailable ? mReplayPlayer->getEntityContext().tryGetComponent<LocalPlayerDimensionWaitComponent>()
                         : nullptr;
@@ -737,9 +730,9 @@ void ReplaySession::processPendingDimensionTransition() {
             "Replay dimension transition generation {} to {} timed out after {} ms with request status {}; "
             "playerAvailable={}, currentDimension={}, dimensionMatches={}, waitingForAck={}, loadingScreen={}, "
             "readyToRender={}",
-            mDimensionTransitionRequest->generation,
-            game::compat::dimensionIdValue(*mPendingReplayDimension),
-            std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),
+            request->generation,
+            game::compat::dimensionIdValue(*pending),
+            mDimensionTransition.elapsedMs(now),
             static_cast<int>(status),
             playerAvailable,
             playerAvailable ? game::compat::dimensionIdValue(mReplayPlayer->getDimensionId()) : 0,
@@ -753,15 +746,15 @@ void ReplaySession::processPendingDimensionTransition() {
     }
 
     if (!playerAvailable) {
-        mDimensionTransitionSettledUpdates = 0;
+        mDimensionTransition.setSettledUpdates(0);
         return;
     }
 
-    if (status == DimensionTransitionStatus::Succeeded && dimensionMatches && waitingForAcknowledgment
-        && elapsed >= DIMENSION_ACK_FALLBACK_DELAY) {
+    if (status == playback::core::replay::DimensionTransitionStatus::Succeeded && dimensionMatches
+        && waitingForAcknowledgment && elapsed >= DIMENSION_ACK_FALLBACK_DELAY) {
         if (client) {
             bool expected = false;
-            if (mDimensionTransitionRequest->acknowledgmentFallbackQueued
+            if (request->acknowledgmentFallbackQueued
                     .compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
                 PlayerActionPacket acknowledgment{};
                 acknowledgment.mAction    = PlayerActionType::ChangeDimensionAck;
@@ -769,69 +762,65 @@ void ReplaySession::processPendingDimensionTransition() {
                 client->getPacketSender().sendToServer(acknowledgment);
                 getLogger().debug(
                     "Sent replay dimension acknowledgment fallback from the client for generation {}",
-                    mDimensionTransitionRequest->generation
+                    request->generation
                 );
             }
         }
     }
 
     bool const acknowledgmentGraceComplete =
-        !waitingForAcknowledgment
-        || mDimensionTransitionRequest->acknowledgmentFallbackQueued.load(std::memory_order_acquire);
-    if (status != DimensionTransitionStatus::Succeeded || !dimensionMatches || !acknowledgmentGraceComplete) {
-        mDimensionTransitionSettledUpdates = 0;
+        !waitingForAcknowledgment || request->acknowledgmentFallbackQueued.load(std::memory_order_acquire);
+    if (status != playback::core::replay::DimensionTransitionStatus::Succeeded || !dimensionMatches
+        || !acknowledgmentGraceComplete) {
+        mDimensionTransition.setSettledUpdates(0);
         return;
     }
 
-    if (waitingForAcknowledgment && mDimensionTransitionSettledUpdates == 0) {
+    if (waitingForAcknowledgment && mDimensionTransition.settledUpdates() == 0) {
         getLogger().warn(
             "Replay dimension transition generation {} reached dimension {} but its client acknowledgment remains "
             "pending; continuing after the fallback grace period",
-            mDimensionTransitionRequest->generation,
-            game::compat::dimensionIdValue(*mPendingReplayDimension)
+            request->generation,
+            game::compat::dimensionIdValue(*pending)
         );
     }
 
     if (!client) {
-        mDimensionTransitionSettledUpdates = 0;
+        mDimensionTransition.setSettledUpdates(0);
         return;
     }
 
-    if (loadingScreenVisible && mDimensionTransitionSettledUpdates == 0) {
+    if (loadingScreenVisible && mDimensionTransition.settledUpdates() == 0) {
         getLogger().debug(
             "Replay dimension transition generation {} reached dimension {} behind the loading screen "
             "(readyToRender={})",
-            mDimensionTransitionRequest->generation,
-            game::compat::dimensionIdValue(*mPendingReplayDimension),
+            request->generation,
+            game::compat::dimensionIdValue(*pending),
             readyToRender
         );
     }
 
-    if (++mDimensionTransitionSettledUpdates >= DIMENSION_TRANSITION_SETTLE_UPDATES) {
+    auto const settledUpdates = mDimensionTransition.settledUpdates() + 1;
+    mDimensionTransition.setSettledUpdates(settledUpdates);
+    if (settledUpdates >= DIMENSION_TRANSITION_SETTLE_UPDATES) {
         completeReplayDimensionTransition();
     }
 }
 
 void ReplaySession::completeReplayDimensionTransition() {
     if (!refreshReplayPlayer()) return;
-    auto const completedGeneration = mDimensionTransitionRequest->generation;
-    auto const elapsed             = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - mDimensionTransitionStartedAt
-    );
+    auto const request             = mDimensionTransition.request();
+    auto const completedGeneration = request->generation;
+    auto const elapsedMs           = mDimensionTransition.elapsedMs(std::chrono::steady_clock::now());
     getLogger().debug(
         "Replay dimension transition generation {} completed at tick {} in dimension {} after {} ms",
         completedGeneration,
         mCurrentTick,
         game::compat::dimensionIdValue(mReplayPlayer->getDimensionId()),
-        elapsed.count()
+        elapsedMs
     );
     mReplayDimension.store(&mReplayPlayer->getDimension(), std::memory_order_release);
-    mPendingReplayDimension.reset();
-    mDimensionTransitionPending.store(false, std::memory_order_release);
-    mDimensionTransitionRequest.reset();
-    mDimensionTransitionSettledUpdates = 0;
-    mDimensionTransitionStartedAt      = {};
-    mCompletedDimensionGeneration      = completedGeneration;
+    mDimensionTransition.noteCompleted(completedGeneration);
     resetDimensionScopedReplayState();
     mSeekDeferral.setDimensionEntryChunks(true);
     mChunkIsolationDimension = mReplayPlayer->getDimensionId();
@@ -899,7 +888,7 @@ bool ReplaySession::refreshReplayPlayer() {
 
     mReplayPlayer = player;
     mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
-    if (mPendingReplayDimension && player->getDimensionId() != *mPendingReplayDimension) {
+    if (auto const pending = pendingReplayDimension(); pending && player->getDimensionId() != *pending) {
         mReplayDimension.store(nullptr, std::memory_order_release);
     } else {
         mReplayDimension.store(&player->getDimension(), std::memory_order_release);
@@ -1006,9 +995,9 @@ void ReplaySession::configureReplayDimension(DimensionArguments& arguments) cons
 }
 
 void ReplaySession::extractRecordedCustomDimensions(
-    std::vector<core::format::SerializedPacket> const& packets,
-    ReplayDimensionProfile&                            profile,
-    std::vector<RecordedDimensionDataPayload>&         outPayloads
+    std::vector<core::format::SerializedPacket> const&                 packets,
+    ReplayDimensionProfile&                                            profile,
+    std::vector<playback::core::replay::RecordedDimensionDataPayload>& outPayloads
 ) {
     for (auto const& packet : packets) {
         if (packet.packetId != static_cast<uint16_t>(MinecraftPacketIds::DimensionDataPacket)) continue;
@@ -1025,7 +1014,7 @@ void ReplaySession::extractRecordedCustomDimensions(
         }
 
         if (std::ranges::none_of(outPayloads, [&](auto const& entry) { return entry.payload == packet.payload; })) {
-            outPayloads.push_back(RecordedDimensionDataPayload{packet.payload, false});
+            outPayloads.push_back(playback::core::replay::RecordedDimensionDataPayload{packet.payload, false});
         }
 
         auto const& dimensionPacket = static_cast<DimensionDataPacket const&>(*pkt);
@@ -1049,7 +1038,7 @@ void ReplaySession::extractRecordedCustomDimensions(
                         resolvedMaxHeight = packetRange->second;
                         profile.heightRanges.emplace(
                             dimId,
-                            RecordedDimensionHeightRange{resolvedMinHeight, resolvedMaxHeight}
+                            playback::core::replay::RecordedDimensionHeightRange{resolvedMinHeight, resolvedMaxHeight}
                         );
                     } else {
                         getLogger().warn(

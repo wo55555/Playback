@@ -608,6 +608,54 @@ TEST(ReplayDimensionStateTest, TracksGenerationsCancelsSupersededRequestsAndComp
     EXPECT_FALSE(tracker.pendingSnapshotApply().has_value());
     EXPECT_EQ(tracker.completedGeneration(), restarted);
     EXPECT_EQ(tracker.generation(), 2u);
+
+    // Superseding bumps the generation and drops the request without clearing a queued snapshot
+    uint64_t const superseded = tracker.beginTransition(4, PendingSnapshotApply{.readerIndex = 5}, t2);
+    EXPECT_EQ(superseded, 3u);
+    tracker.mutablePendingSnapshotApply() = PendingSnapshotApply{.readerIndex = 9, .dimensionGeneration = superseded};
+    tracker.supersede();
+    EXPECT_FALSE(tracker.isPending());
+    EXPECT_FALSE(tracker.pendingDimensionId().has_value());
+    EXPECT_EQ(tracker.request(), nullptr);
+    EXPECT_EQ(tracker.generation(), 4u);
+    EXPECT_EQ(tracker.settledUpdates(), 0);
+    EXPECT_EQ(tracker.elapsedMs(t2), 0);
+    EXPECT_EQ(tracker.completedGeneration(), restarted);
+    ASSERT_TRUE(tracker.pendingSnapshotApply().has_value());
+    EXPECT_EQ(tracker.pendingSnapshotApply()->readerIndex, 9u);
+
+    // The following transition skips the generation the supersede consumed
+    uint64_t const afterSupersede = tracker.beginTransition(5, PendingSnapshotApply{}, t2);
+    EXPECT_EQ(afterSupersede, 5u);
+    EXPECT_EQ(tracker.generation(), 5u);
+
+    // cancelIfPending only wins while the request is still Pending, and clears the queued snapshot
+    EXPECT_TRUE(tracker.cancelIfPending());
+    EXPECT_FALSE(tracker.isPending());
+    EXPECT_EQ(tracker.request(), nullptr);
+    EXPECT_FALSE(tracker.pendingSnapshotApply().has_value());
+    EXPECT_EQ(tracker.generation(), 5u);
+    EXPECT_FALSE(tracker.cancelIfPending());
+
+    uint64_t const dispatched        = tracker.beginTransition(6, PendingSnapshotApply{.readerIndex = 2}, t2);
+    auto const     dispatchedRequest = tracker.request();
+    ASSERT_NE(dispatchedRequest, nullptr);
+    dispatchedRequest->status.store(DimensionTransitionStatus::Dispatching);
+    EXPECT_FALSE(tracker.cancelIfPending());
+    EXPECT_EQ(tracker.request(), dispatchedRequest);
+    EXPECT_TRUE(tracker.isPending());
+    EXPECT_EQ(tracker.generation(), dispatched);
+    ASSERT_TRUE(tracker.pendingSnapshotApply().has_value());
+
+    // noteCompleted records the generation and clears the in-flight state but keeps the request readable
+    tracker.noteCompleted(dispatched);
+    EXPECT_EQ(tracker.completedGeneration(), dispatched);
+    EXPECT_FALSE(tracker.isPending());
+    EXPECT_FALSE(tracker.pendingDimensionId().has_value());
+    EXPECT_EQ(tracker.settledUpdates(), 0);
+    EXPECT_EQ(tracker.elapsedMs(t2), 0);
+    EXPECT_EQ(tracker.request(), dispatchedRequest);
+    EXPECT_EQ(tracker.request()->generation, dispatched);
 }
 
 } // namespace

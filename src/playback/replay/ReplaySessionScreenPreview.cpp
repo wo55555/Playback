@@ -241,7 +241,8 @@ void ReplaySession::openScreenPreview(RecordedScreen const& screen) {
     int         blockEntity = -1;
     if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler) action = "skip:noWorld";
     else if (!following) action = "skip:notFollowing";
-    else if (mSeekTargetTick >= 0 || mIsProcessingSnapshot || mPendingSnapshotApply || mPendingReplayDimension)
+    else if (mSeekTargetTick >= 0 || mIsProcessingSnapshot || mDimensionTransition.pendingSnapshotApply()
+             || pendingReplayDimension())
         action = "skip:seeking";
     // The export waits for a menu-free scene while it initializes; finishExportTimelineInitialization reopens it.
     else if (mExportTimelinePhase == ReplayExportTimelinePhase::Initializing) action = "skip:exportInit";
@@ -338,7 +339,7 @@ void ReplaySession::updateScreenPreview() {
     ++mScreenPreviewTicks;
     // A native screen would keep the dimension loading screen from clearing, so it closes before the transition.
     if (!following) closeScreenPreview("followEnded");
-    else if (mPendingReplayDimension) closeScreenPreview("dimension");
+    else if (pendingReplayDimension()) closeScreenPreview("dimension");
     else if (mSeekTargetTick < 0 && mScreenPreviewTicks >= 4) {
         if (auto client = playback::game::clientInstance(); client && client->getTopScreenName() == "hud_screen") {
             auto const preview = *mScreenPreview;

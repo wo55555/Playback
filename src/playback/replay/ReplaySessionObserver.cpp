@@ -380,7 +380,7 @@ std::string firstNameLine(std::string name) {
 void ReplaySession::parkReplayCameraAtPreview() {
     keyframe::setPreviewCameraApplied(false);
     if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler) return;
-    if (mPendingReplayDimension) return;
+    if (pendingReplayDimension()) return;
 
     auto const sampleTime = getCameraRenderSampleTime();
     if (!sampleTime) return;
@@ -403,7 +403,7 @@ void ReplaySession::parkObserverAtPose(keyframe::CameraRenderState const& pose) 
 // On a paused seek, park the observer at the pose the preview timeline samples here.
 void ReplaySession::updatePausedObserverPreview() {
     if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || !mNetworkHandler) return;
-    if (!isReplayWorldReady() || mPendingSnapshotApply || isSeekPending()) return;
+    if (!isReplayWorldReady() || mDimensionTransition.pendingSnapshotApply() || isSeekPending()) return;
     if (!keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
         mPausedPreviewPose.reset();
         return;
@@ -517,7 +517,7 @@ void ReplaySession::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, flo
 }
 
 void ReplaySession::adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) {
-    if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler || mPendingReplayDimension
+    if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler || pendingReplayDimension()
         || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || isFollowViewActive()) {
         return;
     }
@@ -747,7 +747,7 @@ state::editing::model::Vec3 ReplaySession::clipCameraRay(
 ) const {
     // BlockSource is only safe on the client main thread; other threads fall back to the unclipped target.
     if (!isOnClientThread()) return target;
-    if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return target;
+    if (!mReplayPlayer || !mReplayWorldJoined || pendingReplayDimension()) return target;
     float const dx       = target.x - anchor.x;
     float const dy       = target.y - anchor.y;
     float const dz       = target.z - anchor.z;
@@ -787,7 +787,7 @@ std::optional<std::array<int, 3>> ReplaySession::pickBlock(
 ) const {
     // BlockSource is only safe on the client main thread; off-thread callers must use requestBlockPick/pollBlockPick.
     if (!isOnClientThread()) return std::nullopt;
-    if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return std::nullopt;
+    if (!mReplayPlayer || !mReplayWorldJoined || pendingReplayDimension()) return std::nullopt;
     if (!std::isfinite(maxDistance) || maxDistance <= 0.0f) return std::nullopt;
     if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) return std::nullopt;
     if (!std::isfinite(direction.x) || !std::isfinite(direction.y) || !std::isfinite(direction.z)) return std::nullopt;
@@ -823,7 +823,7 @@ std::optional<std::array<int, 3>> ReplaySession::pickBlock(
 void ReplaySession::parkObserverAfterFollow() {
     if (!mFollowExitParkPending) return;
     // An export drives the observer and syncs it when it ends; a dimension change teleports it on both sides.
-    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || mPendingReplayDimension) {
+    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || pendingReplayDimension()) {
         mFollowExitParkPending = false;
         return;
     }
@@ -935,7 +935,9 @@ void ReplaySession::clearReplayPlayers(bool clearChoice) {
 }
 
 void ReplaySession::refreshReplayPlayerRoster() {
-    if (!mReplayPlayer || mPendingReplayDimension || mPendingSnapshotApply || chunkInjectionHoldsReplay()) return;
+    if (!mReplayPlayer || pendingReplayDimension() || mDimensionTransition.pendingSnapshotApply()
+        || chunkInjectionHoldsReplay())
+        return;
 
     auto&      level     = mReplayPlayer->getLevel();
     auto const dimension = mReplayPlayer->getDimensionId();
@@ -1556,7 +1558,9 @@ void ReplaySession::updateReplaySubjectPosture(bool snap) {
 
 // A snapshot wipes every player, and the chosen one may spawn a tick later or be absent from that snapshot.
 void ReplaySession::refreshReplaySubjectBinding() {
-    if (!mReplayPlayer || mPendingReplayDimension || mPendingSnapshotApply || chunkInjectionHoldsReplay()) return;
+    if (!mReplayPlayer || pendingReplayDimension() || mDimensionTransition.pendingSnapshotApply()
+        || chunkInjectionHoldsReplay())
+        return;
     if (visuals::hasReplaySubject()) {
         mReplaySubjectGapChoice.clear();
         return;
@@ -1575,7 +1579,8 @@ bool ReplaySession::updateSubjectFollow() {
     if (exporting) mTeleportToSubjectPending = false;
     if (!following && !mTeleportToSubjectPending) return false;
 
-    if (!mNetworkHandler || !isReplayWorldReady() || mPendingSnapshotApply || isSeekPending()) return following;
+    if (!mNetworkHandler || !isReplayWorldReady() || mDimensionTransition.pendingSnapshotApply() || isSeekPending())
+        return following;
 
     auto const sampled = sampleSubjectFollowState();
     if (!sampled) return following;
@@ -1640,12 +1645,12 @@ ReplaySession::sampleSubjectFollowState(std::optional<visuals::ReplaySampleTime>
 std::optional<keyframe::CameraRenderState>
 ReplaySession::pinFollowObserverForRender(std::optional<visuals::ReplaySampleTime> sampleTimeOverride) {
     if (!isFollowViewActive() || !mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler
-        || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || mPendingReplayDimension) {
+        || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || pendingReplayDimension()) {
         mFollowHeldPose.reset();
         return std::nullopt;
     }
     // The tick stops while chunks or a snapshot stream in, but frames keep coming: keep the last pose.
-    if (!isReplayWorldReady() || mPendingSnapshotApply || isSeekPending()) return mFollowHeldPose;
+    if (!isReplayWorldReady() || mDimensionTransition.pendingSnapshotApply() || isSeekPending()) return mFollowHeldPose;
 
     auto state = sampleSubjectFollowState(sampleTimeOverride);
     if (!state) return mFollowHeldPose;
@@ -1718,7 +1723,7 @@ void ReplaySession::teleportReplayPlayer(Vec3 const& feetPosition, Vec2 const& r
 }
 
 void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 const& rotation) {
-    if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return;
+    if (!mReplayPlayer || !mReplayWorldJoined || pendingReplayDimension()) return;
     mLastObserverServerSyncChunk   = ChunkPos{feetPosition.x, feetPosition.z};
     auto const playerUuid          = mReplayPlayer->getUuid();
     auto const replayLevelId       = mReplayLevelId;
@@ -1764,17 +1769,18 @@ void ReplaySession::updateObserverPreview() {
         return;
     }
     parkObserverAfterFollow();
-    if (mPendingObserverPark && mNetworkHandler && isReplayWorldReady() && !mPendingSnapshotApply && !isSeekPending()
-        && !mPendingReplayDimension && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) {
+    if (mPendingObserverPark && mNetworkHandler && isReplayWorldReady() && !mDimensionTransition.pendingSnapshotApply()
+        && !isSeekPending() && !pendingReplayDimension()
+        && mExportTimelinePhase == ReplayExportTimelinePhase::Inactive) {
         auto const pose = *std::exchange(mPendingObserverPark, std::nullopt);
         parkObserverAtPose(pose);
         return;
     }
     if (mIsPaused) {
-        if (!mPendingReplayDimension) updatePausedObserverPreview();
+        if (!pendingReplayDimension()) updatePausedObserverPreview();
         return;
     }
-    if (mPendingReplayDimension) return;
+    if (pendingReplayDimension()) return;
     if (!mNetworkHandler) return;
     if (!keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
         releasePreviewObserver();
@@ -1817,7 +1823,7 @@ void ReplaySession::moveObserverTo(Vec3 const& feetPosition, Vec2 const& rotatio
 
 void ReplaySession::syncPreviewObserverForTick(int targetTick, bool onlyIfMoved) {
     if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive || !mReplayPlayer || !mReplayWorldJoined
-        || !mNetworkHandler || mPendingReplayDimension) {
+        || !mNetworkHandler || pendingReplayDimension()) {
         return;
     }
     if (isFollowViewActive() || editor::input::isGameInputCaptured()) return;
@@ -1850,7 +1856,7 @@ void ReplaySession::syncPreviewObserverForTick(int targetTick, bool onlyIfMoved)
 }
 
 void ReplaySession::syncSeekObserver() {
-    if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler || mPendingReplayDimension) return;
+    if (!mReplayPlayer || !mReplayWorldJoined || !mNetworkHandler || pendingReplayDimension()) return;
     if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) {
         if (!mExportCameraViewpoint) return;
         Vec3 const target{mExportCameraViewpoint->x, mExportCameraViewpoint->y, mExportCameraViewpoint->z};
