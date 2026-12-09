@@ -1,31 +1,16 @@
 ﻿#include "ExportCoordinator.h"
 
 #include "ExportPlanCompiler.h"
-#include "FfmpegVideoWriter.h"
-#include "PngSequenceWriter.h"
-
-#include "playback/audio/ExportAudioCapture.h"
 
 #include <mutex>
 #include <utility>
 
 namespace playback::exporting {
 
-namespace {
-
-[[nodiscard]] std::unique_ptr<IFrameWriter> makeDefaultWriter(ExportFormat format) {
-    if (format == ExportFormat::Mp4Video) {
-        return std::make_unique<FfmpegVideoWriter>();
-    }
-    return std::make_unique<PngSequenceWriter>();
-}
-
-} // namespace
-
 struct ExportCoordinator::Impl {
-    explicit Impl(WriterFactory writerFactory) : factory(std::move(writerFactory)) {}
+    explicit Impl(ExportCoordinatorPorts injected) : ports(std::move(injected)) {}
 
-    WriterFactory                     factory;
+    ExportCoordinatorPorts            ports;
     std::unique_ptr<IFrameWriter>     writer;
     std::optional<CompiledExportPlan> compiledPlan;
     std::mutex                        operationMutex;
@@ -95,10 +80,7 @@ struct ExportCoordinator::Impl {
     }
 };
 
-ExportCoordinator::ExportCoordinator() : mImpl(std::make_unique<Impl>(makeDefaultWriter)) {}
-
-ExportCoordinator::ExportCoordinator(WriterFactory factory)
-: mImpl(std::make_unique<Impl>(factory ? std::move(factory) : WriterFactory(makeDefaultWriter))) {}
+ExportCoordinator::ExportCoordinator(ExportCoordinatorPorts ports) : mImpl(std::make_unique<Impl>(std::move(ports))) {}
 
 ExportCoordinator::~ExportCoordinator() { reset(); }
 
@@ -130,7 +112,7 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
     }
     compiled.plan->outputPath = findAvailableExportPath(compiled.plan->outputPath);
 
-    auto writer = mImpl->factory ? mImpl->factory(compiled.plan->settings.format) : nullptr;
+    auto writer = mImpl->ports.makeWriter ? mImpl->ports.makeWriter(compiled.plan->settings.format) : nullptr;
     if (!writer) {
         std::scoped_lock lock(mImpl->mutex);
         mImpl->setFailureLocked(ExportError::WriterUnavailable, "No export frame writer is available");
@@ -194,8 +176,8 @@ FrameWriterSubmitResult ExportCoordinator::trySubmit(visuals::CapturedFrame& fra
 
     auto const result = writer->trySubmit(frame);
     // Advance the export audio ledger exactly once per accepted frame (warm-up and extra renders never reach here).
-    if (result == FrameWriterSubmitResult::Accepted)
-        playback::audio::exportcap::onFrameAccepted(frame.ticket.frameIndex, hardCut, muteAudio);
+    if (result == FrameWriterSubmitResult::Accepted && mImpl->ports.onFrameAccepted)
+        mImpl->ports.onFrameAccepted(frame.ticket.frameIndex, hardCut, muteAudio);
     auto const writerStatus = writer->status();
     bool       writerFailed = result == FrameWriterSubmitResult::Failed || writerStatus.error != ExportError::None;
     {
@@ -318,8 +300,9 @@ std::optional<CompiledExportPlan> ExportCoordinator::plan() const {
     return mImpl->compiledPlan;
 }
 
-bool ExportCoordinator::isFormatAvailable(ExportFormat format) {
-    return format == ExportFormat::PngSequence || FfmpegVideoWriter::isAvailable();
+bool ExportCoordinator::isFormatAvailable(ExportFormat format) const {
+    if (format == ExportFormat::PngSequence) return true;
+    return mImpl->ports.isFormatAvailable && mImpl->ports.isFormatAvailable(format);
 }
 
 } // namespace playback::exporting

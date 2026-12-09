@@ -1,7 +1,10 @@
 #include "playback/platform/windows/WindowsReplaySessionAdapter.h"
 
+#include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
+#include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportDriver.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/state/EditorLayoutStore.h"
@@ -12,8 +15,26 @@
 
 namespace playback::platform::windows {
 
+namespace {
+
+[[nodiscard]] exporting::ExportCoordinatorPorts makeExportCoordinatorPorts() {
+    exporting::ExportCoordinatorPorts ports;
+    ports.makeWriter = [](exporting::ExportFormat format) -> std::unique_ptr<exporting::IFrameWriter> {
+        if (format == exporting::ExportFormat::Mp4Video) return std::make_unique<exporting::FfmpegVideoWriter>();
+        return std::make_unique<exporting::PngSequenceWriter>();
+    };
+    ports.isFormatAvailable = [](exporting::ExportFormat) { return exporting::FfmpegVideoWriter::isAvailable(); };
+    ports.onFrameAccepted   = [](uint64_t frameIndex, bool hardCut, bool muteAudio) {
+        playback::audio::exportcap::onFrameAccepted(frameIndex, hardCut, muteAudio);
+    };
+    return ports;
+}
+
+} // namespace
+
 WindowsReplaySessionAdapter::WindowsReplaySessionAdapter()
-: mExportDriver(
+: mExportCoordinator(makeExportCoordinatorPorts()),
+  mExportDriver(
       std::make_unique<exporting::ReplayExportDriver>(mExportCoordinator, replay::ReplaySession::getInstance())
   ) {}
 
@@ -281,7 +302,7 @@ void WindowsReplaySessionAdapter::invalidateEntityVisibility() noexcept { mEntit
 bool WindowsReplaySessionAdapter::isExportAvailable() const { return mExportDriver && mExportDriver->isAvailable(); }
 
 bool WindowsReplaySessionAdapter::isExportFormatAvailable(exporting::ExportFormat format) const {
-    return exporting::ExportCoordinator::isFormatAvailable(format);
+    return mExportCoordinator.isFormatAvailable(format);
 }
 
 bool WindowsReplaySessionAdapter::isExportActive() const { return mExportDriver && mExportDriver->isActive(); }

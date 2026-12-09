@@ -9,14 +9,22 @@
 
 namespace playback::exporting {
 
-class ExportCoordinator {
-public:
+struct ExportCoordinatorPorts {
     using WriterFactory = std::function<std::unique_ptr<IFrameWriter>(ExportFormat)>;
 
-    ExportCoordinator();
-    explicit ExportCoordinator(WriterFactory factory);
+    WriterFactory                                                          makeWriter;
+    std::function<bool(ExportFormat)>                                      isFormatAvailable;
+    std::function<void(uint64_t frameIndex, bool hardCut, bool muteAudio)> onFrameAccepted;
+};
+
+class ExportCoordinator {
+public:
+    using WriterFactory = ExportCoordinatorPorts::WriterFactory;
+
+    explicit ExportCoordinator(ExportCoordinatorPorts ports);
     ~ExportCoordinator();
 
+    ExportCoordinator()                                    = delete;
     ExportCoordinator(ExportCoordinator const&)            = delete;
     ExportCoordinator& operator=(ExportCoordinator const&) = delete;
 
@@ -32,7 +40,8 @@ public:
 
     [[nodiscard]] ExportStatus                      status() const;
     [[nodiscard]] std::optional<CompiledExportPlan> plan() const;
-    [[nodiscard]] static bool                       isFormatAvailable(ExportFormat format);
+    // PNG sequences are always available. Every other format defers to the injected probe.
+    [[nodiscard]] bool isFormatAvailable(ExportFormat format) const;
 
 private:
     struct Impl;
