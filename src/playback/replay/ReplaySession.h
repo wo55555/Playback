@@ -10,6 +10,7 @@
 #include "playback/core/replay/ReplayEnvironmentState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
+#include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/core/replay/ReplaySeekDeferralState.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/integration/CompatClock.h"
@@ -209,11 +210,7 @@ private:
     int                                  mExportTargetTick{-1};
     bool                                 mExportForceSnapshotOnSeek{false};
     std::optional<ReplayCameraViewpoint> mExportCameraViewpoint;
-    float                                mPlaybackSpeed{1.0f};
-    float                                mClipSpeedScale{1.0f};
-    float                                mPlaybackTickAccumulator{};
-    std::atomic<SteadyTimePoint>         mTickAdvancedAt{};
-    std::atomic<float>                   mFrozenPreviewPartial{-1.0f};
+    playback::core::replay::ReplayPlaybackClock mPlaybackClock;
     mutable std::mutex                   mPreviewFreezeMutex;
     state::editing::model::FreezeTrack   mPreviewFreezeTrack;
     int                                  mPreviewPlayheadTick{0};
@@ -993,7 +990,7 @@ public:
         return mDimensionTransitionTicks;
     }
 
-    [[nodiscard]] float getPlaybackSpeed() const { return mPlaybackSpeed; }
+    [[nodiscard]] float getPlaybackSpeed() const { return mPlaybackClock.playbackSpeed(); }
     [[nodiscard]] float effectivePlaybackSpeed() const noexcept;
     void                setClipSpeedScale(float scale) noexcept;
 

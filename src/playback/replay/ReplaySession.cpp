@@ -458,9 +458,7 @@ void ReplaySession::clearReplayData() {
         mPreviewCustomThirdPerson = false;
         mPreviewCustomThirdPersonSubject.clear();
     }
-    mPlaybackSpeed           = 1.0f;
-    mClipSpeedScale          = 1.0f;
-    mPlaybackTickAccumulator = 0.0f;
+    mPlaybackClock.reset();
     mObserverPreviewInRange  = false;
     mPausedPreviewPose.reset();
     clearPreviewShot();
@@ -632,7 +630,7 @@ bool ReplaySession::setPaused(bool paused) {
 
     bool const wasPreviewing = keyframe::wasPreviewCameraApplied();
     // Hold the fraction the preview stopped at, so resuming continues from the same pose instead of the tick boundary.
-    if (paused) mFrozenPreviewPartial.store(previewPartialTick(), std::memory_order_release);
+    if (paused) mPlaybackClock.pause(std::chrono::steady_clock::now());
     mIsPaused = paused;
     // Pausing parks the observer and resuming hands it to the timeline or the player; neither keeps the old pose.
     mObserverPreviewInRange = false;
@@ -860,66 +858,42 @@ void ReplaySession::drainReaderDroppedFrames() {
     if (total != 0) recordDroppedFrames(total);
 }
 
-float ReplaySession::effectivePlaybackSpeed() const noexcept {
-    float const base = mPlaybackSpeed > 0.0f ? mPlaybackSpeed : 1.0f;
-    return std::clamp(base * mClipSpeedScale, 0.01f, 32.0f);
-}
+float ReplaySession::effectivePlaybackSpeed() const noexcept { return mPlaybackClock.effectiveSpeed(); }
 
 void ReplaySession::setClipSpeedScale(float scale) noexcept {
-    mClipSpeedScale = std::isfinite(scale) ? std::clamp(scale, 0.01f, 32.0f) : 1.0f;
+    mPlaybackClock.setClipSpeedScale(scale);
     if (isActive()) publishCompatSnapshot();
 }
 
 void ReplaySession::adjustPlaybackSpeed(int direction) {
-    if (!mActive || direction == 0) return;
+    if (!mActive) return;
+    if (!mPlaybackClock.adjustPlaybackSpeed(direction)) return;
 
-    mPlaybackSpeed           = core::replay::ReplayClock::stepPlaybackSpeed(mPlaybackSpeed, direction);
-    mPlaybackTickAccumulator = 0.0f;
     publishCompatSnapshot();
-    getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
+    getLogger().debug("Replay speed set to {:.2f}x", mPlaybackClock.playbackSpeed());
 }
 
 void ReplaySession::setPlaybackSpeed(float speed) {
-    if (!mActive || !std::isfinite(speed)) return;
+    if (!mActive) return;
+    if (!mPlaybackClock.setPlaybackSpeed(speed)) return;
 
-    // Snap to the same ladder the stepping shortcuts walk, so both entry points agree.
-    float const snapped = core::replay::ReplayClock::snapPlaybackSpeed(speed);
-    if (std::abs(snapped - mPlaybackSpeed) < 0.0001f) return;
-    mPlaybackSpeed           = snapped;
-    mPlaybackTickAccumulator = 0.0f;
     publishCompatSnapshot();
-    getLogger().debug("Replay speed set to {:.2f}x", mPlaybackSpeed);
+    getLogger().debug("Replay speed set to {:.2f}x", mPlaybackClock.playbackSpeed());
 }
 
 std::span<float const> ReplaySession::playbackSpeeds() noexcept { return core::replay::playbackSpeeds(); }
 
 void ReplaySession::markReplayTickAdvanced() noexcept {
-    mTickAdvancedAt.store(std::chrono::steady_clock::now(), std::memory_order_release);
-    mFrozenPreviewPartial.store(-1.0f, std::memory_order_release);
+    mPlaybackClock.markTickAdvanced(std::chrono::steady_clock::now());
 }
 
 // Backdate the tick start by the frozen fraction so the first resumed frame keeps the paused pose.
 void ReplaySession::resumePreviewClockFromFrozenPartial() noexcept {
-    auto const frozen = mFrozenPreviewPartial.exchange(-1.0f, std::memory_order_acq_rel);
-    auto const speed  = effectivePlaybackSpeed();
-    auto const offset = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::duration<float>(std::max(0.0f, frozen) / (20.0f * speed))
-    );
-    mTickAdvancedAt.store(std::chrono::steady_clock::now() - offset, std::memory_order_release);
+    mPlaybackClock.resume(std::chrono::steady_clock::now());
 }
 
 float ReplaySession::previewPartialTick() const noexcept {
-    auto const frozen = mFrozenPreviewPartial.load(std::memory_order_acquire);
-    if (frozen >= 0.0f) return frozen;
-
-    auto const advancedAt = mTickAdvancedAt.load(std::memory_order_acquire);
-    if (advancedAt == SteadyTimePoint{}) return 0.0f;
-
-    auto const speed = effectivePlaybackSpeed();
-    auto const elapsed =
-        std::chrono::duration_cast<std::chrono::duration<float>>(std::chrono::steady_clock::now() - advancedAt).count();
-    constexpr float SecondsPerTick = 1.0f / 20.0f;
-    return std::clamp(elapsed * speed / SecondsPerTick, 0.0f, 1.0f);
+    return mPlaybackClock.previewPartialTick(std::chrono::steady_clock::now());
 }
 
 void ReplaySession::setPreviewFreezeTrack(state::editing::model::FreezeTrack const& track) {
@@ -947,8 +921,7 @@ int ReplaySession::previewWorldTargetTick(int playheadTick) const {
 std::optional<visuals::ReplaySampleTime> ReplaySession::getCameraRenderSampleTime() const noexcept {
     if (!mActive || !mReplayWorldJoined) return std::nullopt;
 
-    auto const playheadTick = std::max(0, mPreviewPlayheadTick);
-    return visuals::ReplaySampleTime::fromPreview(playheadTick, previewPartialTick());
+    return core::replay::ReplayPlaybackClock::cameraSample(mPreviewPlayheadTick, previewPartialTick());
 }
 
 // Pose history spans [appliedTick - 1, appliedTick], so entity sampling trails the camera by one tick.
@@ -973,7 +946,7 @@ std::optional<visuals::ReplaySampleTime> ReplaySession::getEntityRenderSampleTim
             }
         }
     }
-    return visuals::ReplaySampleTime::fromPreview(appliedTick - 1, partial);
+    return core::replay::ReplayPlaybackClock::entitySample(appliedTick, partial);
 }
 
 bool ReplaySession::beginExportTimeline(int startTick) {
@@ -992,7 +965,7 @@ bool ReplaySession::beginExportTimeline(int startTick) {
     mTeleportToSubjectPending = false;
     startTick                 = std::clamp(startTick, 0, getTotalTicks());
     mIsPaused                 = true;
-    mPlaybackTickAccumulator  = 0.0f;
+    mPlaybackClock.resetAccumulator();
     mResumeAfterFreezeSeek    = false;
     mPreviewPlayheadTick      = startTick;
 
@@ -1018,7 +991,7 @@ bool ReplaySession::beginExportCutSeek(int targetTick, bool forceSnapshot) {
 
     targetTick               = std::clamp(targetTick, 0, getTotalTicks());
     mIsPaused                = true;
-    mPlaybackTickAccumulator = 0.0f;
+    mPlaybackClock.resetAccumulator();
     if (!mDeferredSeekMoves.empty()) (void)flushDeferredSeekEntityMoves();
     restoreAfterSeekBulkCatchUp(false);
     mRequestedSeekTick.store(targetTick, std::memory_order_release);
@@ -1098,7 +1071,7 @@ ReplayExportTickState ReplaySession::prepareExportTick(int targetTick) {
 
     targetTick               = std::clamp(targetTick, 0, getTotalTicks());
     mIsPaused                = true;
-    mPlaybackTickAccumulator = 0.0f;
+    mPlaybackClock.resetAccumulator();
 
     if (mExportTimelinePhase == ReplayExportTimelinePhase::Initializing) {
         if (targetTick != mExportTargetTick) return ReplayExportTickState::Invalid;
@@ -1216,7 +1189,7 @@ void ReplaySession::finishSeek() {
             syncObserverServerPosition(mReplayPlayer->getPosition(), mReplayPlayer->getRotation());
         }
     } else if (mIsPaused) {
-        mFrozenPreviewPartial.store(0.0f, std::memory_order_release);
+        mPlaybackClock.freezePartial(0.0f);
     }
     syncScreenPreviewAfterSeek();
     syncFollowedPlayerHud();
@@ -1492,8 +1465,8 @@ void ReplaySession::beginSeek(int targetTick) {
         && !mSeekDeferral.chunksDeferred() && !hasPendingReplayReaderBoundary() && targetTick == mCurrentTick) {
         bool const resumeAfterSeek = std::exchange(mResumeAfterFreezeSeek, false);
         mIsPaused                  = !resumeAfterSeek;
-        mPlaybackTickAccumulator   = 0.0f;
-        if (mIsPaused) mFrozenPreviewPartial.store(0.0f, std::memory_order_release);
+        mPlaybackClock.resetAccumulator();
+        if (mIsPaused) mPlaybackClock.freezePartial(0.0f);
         publishCompatSnapshot();
         return;
     }
@@ -1519,7 +1492,7 @@ void ReplaySession::beginSeek(int targetTick) {
 
     bool const exportSeek    = mExportSeekRequested;
     mIsPaused                = true;
-    mPlaybackTickAccumulator = 0.0f;
+    mPlaybackClock.resetAccumulator();
     mSeekTargetTick          = targetTick;
     mSeekDeferral.resetSeekWindow();
     mSnapMovementDuringSeek  = !exportSeek || mExportTimelinePhase == ReplayExportTimelinePhase::Initializing;
@@ -1909,10 +1882,7 @@ void ReplaySession::tick() {
             holdItemUseBetweenTicks();
             return;
         }
-        float const speed         = effectivePlaybackSpeed();
-        mPlaybackTickAccumulator += speed;
-        int const ticksToAdvance  = static_cast<int>(mPlaybackTickAccumulator);
-        mPlaybackTickAccumulator -= static_cast<float>(ticksToAdvance);
+        int const  ticksToAdvance = mPlaybackClock.accumulateClientTick();
         auto const freezeTrack    = previewFreezeTrackCopy();
         bool const hasFreeze      = !exportActive && keyframe::hasActiveFreezeTrack(freezeTrack);
         if (!hasFreeze) {
@@ -1933,7 +1903,7 @@ void ReplaySession::tick() {
             // advance.
             bool const settled =
                 !mChunkInjectionPending && !mDimensionTransition.pendingSnapshotApply() && !pendingReplayDimension();
-            levelFreeze.freeze = settled && !exportActive && mPlaybackTickAccumulator + speed < 1.0f;
+            levelFreeze.freeze = settled && !exportActive && !mPlaybackClock.nextClientTickWillAdvance();
         } else {
             bool      worldAdvanced = false;
             int const totalTicks    = getTotalTicks();
@@ -1943,9 +1913,9 @@ void ReplaySession::tick() {
                  ++tick) {
                 if (mPreviewPlayheadTick >= totalTicks
                     && previewWorldTargetTick(mPreviewPlayheadTick) == mCurrentTick) {
-                    mIsPaused                = true;
-                    mPlaybackTickAccumulator = 0.0f;
-                    mFrozenPreviewPartial.store(0.0f, std::memory_order_release);
+                    mIsPaused = true;
+                    mPlaybackClock.resetAccumulator();
+                    mPlaybackClock.freezePartial(0.0f);
                     getLogger().debug("Replay finished and paused at tick {}", mPreviewPlayheadTick);
                     break;
                 }
@@ -1981,7 +1951,7 @@ void ReplaySession::tick() {
             bool const settled =
                 !mChunkInjectionPending && !mDimensionTransition.pendingSnapshotApply() && !pendingReplayDimension();
             levelFreeze.freeze =
-                settled && (freezeNow.worldFrozen || (!worldAdvanced && mPlaybackTickAccumulator + speed < 1.0f));
+                settled && (freezeNow.worldFrozen || (!worldAdvanced && !mPlaybackClock.nextClientTickWillAdvance()));
         }
     } catch (std::exception const& e) {
         getLogger().error("Replay session failed: {}", e.what());
@@ -2170,9 +2140,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mExportTimelinePhase       = ReplayExportTimelinePhase::Inactive;
     mExportTargetTick          = -1;
     mExportForceSnapshotOnSeek = false;
-    mPlaybackSpeed             = 1.0f;
-    mClipSpeedScale            = 1.0f;
-    mPlaybackTickAccumulator   = 0.0f;
+    mPlaybackClock.reset();
     mEnvironment.clearRecordedTime();
     mDimensionTransition.reset();
     mRequestedSeekTick.store(-1, std::memory_order_relaxed);
@@ -2273,8 +2241,8 @@ bool ReplaySession::advanceReplayReader(bool stopAtEnd) {
     ++mReaderIndex;
     if (mReaderIndex >= mReaders.size()) {
         if (stopAtEnd) {
-            mIsPaused                = true;
-            mPlaybackTickAccumulator = 0.0f;
+            mIsPaused = true;
+            mPlaybackClock.resetAccumulator();
             getLogger().debug("Replay finished and paused at tick {}", mCurrentTick);
         }
         return false;
@@ -2304,8 +2272,8 @@ bool ReplaySession::advanceReplayTick(bool stopAtEnd) {
         if (mReaderIndex >= mReaders.size()) {
             drainReaderDroppedFrames();
             if (stopAtEnd) {
-                mIsPaused                = true;
-                mPlaybackTickAccumulator = 0.0f;
+                mIsPaused = true;
+                mPlaybackClock.resetAccumulator();
                 getLogger().debug("Replay finished and paused at tick {}", mCurrentTick);
             }
             return false;
