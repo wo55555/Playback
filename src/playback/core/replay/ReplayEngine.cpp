@@ -1135,6 +1135,17 @@ ReplayEngine::sampleEntityAnchor(ReplaySampleTime const& time, std::string const
     return sampleEntityAnchorLocked(time, choice);
 }
 
+std::optional<keyframe::CameraRenderState>
+ReplayEngine::sampleRecordedPlayerView(ReplaySampleTime const& time) const {
+    // FirstPersonView.cpp:20 rejects an invalid time before sampling. The pose is already the eye position
+    // (RecordedPlayerView.h:11); FOV is the recorded value or 70 (RecordedPlayerView.cpp:23).
+    if (!time.isValid()) {
+        return std::nullopt;
+    }
+    std::lock_guard lock(mMutex);
+    return sampleEntityAnchorLocked(time, {});
+}
+
 state::editing::model::Vec3 ReplayEngine::clipCameraRay(
     state::editing::model::Vec3 const& anchor,
     state::editing::model::Vec3 const& target

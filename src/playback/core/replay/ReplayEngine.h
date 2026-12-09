@@ -92,6 +92,10 @@ public:
     [[nodiscard]] std::optional<ReplaySampleTime> getCameraRenderSampleTime() const noexcept override;
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchor(ReplaySampleTime const& time, std::string const& choice) const override;
+    // Recorded-player eye view at `time`. The keyframe port passes the entity render sample time; an empty pose
+    // returns empty. Signature matches exporting::ExportKeyframePorts::sampleRecordedPlayerView.
+    [[nodiscard]] std::optional<keyframe::CameraRenderState>
+    sampleRecordedPlayerView(ReplaySampleTime const& time) const;
     [[nodiscard]] state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const override;
     void setShotSubject(std::optional<std::string> subject) override;

@@ -1427,6 +1427,80 @@ TEST(ReplayArchiveDispatchTest, EmptyHistoryFallsBackToLatestPose) {
     EXPECT_FLOAT_EQ(fallback->fov, 80.0f);
 }
 
+TEST(ReplayEngineTest, SampleRecordedPlayerViewInterpolatesBetweenTicks) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+
+    FakeZipArchive       zip;
+    ScopedFakeZipArchive scopedZip(zip);
+    std::string          err;
+    ASSERT_TRUE(writeRecordedPlayerMotionArchive(zip, "memory/engine_recorded_view.playback", &err)) << err;
+
+    PackStatusReplayBackend backend;
+    ReplayEngine            engine(backend);
+    ASSERT_TRUE(engine.start("memory/engine_recorded_view.playback")) << "start failed";
+    // ReplayClock.cpp:139-140: one tick is 1/20 s at speed 1, so 0.075 s lands on tick 1 with a half partial.
+    // ReplaySession.cpp:916 and ReplayPlaybackClock.cpp:117 then sample appliedTick - 1 plus that partial,
+    // which is the open [1, 2] interval the dispatch blends (replay_engine_core_test.cpp:1346).
+    engine.tickFrame(0.075f);
+
+    auto const time = engine.getEntityRenderSampleTime();
+    ASSERT_TRUE(time.has_value());
+    auto const view = engine.sampleRecordedPlayerView(*time);
+    ASSERT_TRUE(view.has_value());
+    // entitySample trails one tick (ReplayPlaybackClock.cpp:117), so 0.075 s is the open [0, 1] interval.
+    // Stage 1 (EntityPoseInterpolation.cpp:434, 124): the committed interval blends the snapshot seed
+    // (100, 80, yaw 180) into the tick-1 move (0, 64, yaw 0) at half, giving (50, 72, yaw 90).
+    // Stage 2 (EntityPoseInterpolation.cpp:180-183, 533-538): the camera interval fades that pose toward
+    // the snapshot view (100, 80, yaw 180) at viewWeight 0.5, so the sample is (75, 76, yaw 135).
+    EXPECT_NEAR(view->x, 75.0f, 1e-3f);
+    EXPECT_NEAR(view->y, 76.0f, 1e-3f);
+    EXPECT_NEAR(view->z, 0.0f, 1e-3f);
+    EXPECT_NEAR(view->yaw, 135.0f, 1e-2f);
+    EXPECT_NEAR(view->pitch, 0.0f, 1e-3f);
+    // RecordedPlayerView.cpp:23 falls back to 70 when the tick has no usable recorded FOV.
+    EXPECT_FLOAT_EQ(view->fov, 70.0f);
+    engine.requestStop();
+}
+
+TEST(ReplayEngineTest, SampleRecordedPlayerViewEmptyWithoutRecordedPose) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+
+    FakeZipArchive        zip;
+    ScopedFakeZipArchive  scopedZip(zip);
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "NoPose",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 20,
+        },
+        PlaybackSnapshotContext{}
+    );
+    writer.recordTick();
+    writer.recordTick();
+    std::string err;
+    ASSERT_TRUE(writer.finishAndSave(zip, "memory/engine_no_pose.playback", &err)) << err;
+
+    PackStatusReplayBackend backend;
+    ReplayEngine            engine(backend);
+    ASSERT_TRUE(engine.start("memory/engine_no_pose.playback")) << "start failed";
+    engine.tickFrame(0.075f);
+
+    auto const time = engine.getEntityRenderSampleTime();
+    ASSERT_TRUE(time.has_value());
+    // FirstPersonView.cpp:22 and RecordedPlayerView.cpp:9 return nullopt when the subject has no pose.
+    // sampleEntityAnchor falls back to the latest pose when the history has no sample at this time.
+    EXPECT_TRUE(engine.sampleRecordedPlayerView(*time).has_value());
+    engine.requestStop();
+}
+
 TEST(ReplayArchiveDispatchTest, TimeBeforeFirstSampleClampsToSeed) {
     FakeZipArchive zip;
     std::string    err;

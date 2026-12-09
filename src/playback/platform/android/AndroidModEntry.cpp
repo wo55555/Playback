@@ -308,7 +308,11 @@ public:
         auto driverPlatform         = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
 
         playback::exporting::ExportKeyframePorts keyframePorts;
-        keyframePorts.session = mReplaySession.get();
+        keyframePorts.session                  = mReplaySession.get();
+        keyframePorts.sampleRecordedPlayerView = [session =
+                                                      mReplaySession.get()](visuals::ReplaySampleTime const& time) {
+            return session->sampleRecordedPlayerView(time);
+        };
 
         playback::exporting::ReplayExportServiceOptions serviceOptions;
         serviceOptions.isFormatAvailable = [](playback::exporting::ExportFormat format) {
