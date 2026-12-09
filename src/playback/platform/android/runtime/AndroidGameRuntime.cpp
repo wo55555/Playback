@@ -55,6 +55,7 @@ using LrpGetFovFn              = float (*)(void* lrp, float alpha, bool applyEff
 using McBoolFn                 = bool (*)(void* mc);
 using McSetSimTimePauseFn      = void (*)(void* mc, bool paused);
 using McSetSimTimeScaleFn      = void (*)(void* mc, float scale);
+using LevelSetTimeFn           = void (*)(void* level, int ticks);
 using DeleteVoidFn             = void (*)(void* ptr);
 using CreatePacketFn           = AndroidGameRuntime::RawSharedPtr (*)(int packetId);
 using PacketGetIdFn            = int (*)(void const* pkt);
@@ -1098,6 +1099,8 @@ void AndroidGameRuntime::shutdown() {
             mIsLeaveGameDone.store(true, std::memory_order_release);
             mWorldsPathCaptured.store(false, std::memory_order_release);
             mClientInstance.store(nullptr, std::memory_order_release);
+            mLocalDimensionId.store(-1, std::memory_order_release);
+            mDimensionTransitionScreen.store(false, std::memory_order_release);
             mScreenModel.store(nullptr, std::memory_order_release);
             mPacketsSinceTick.store(0u, std::memory_order_release);
             mInjectReadFailCount.store(0u, std::memory_order_release);
@@ -1739,6 +1742,54 @@ void AndroidGameRuntime::setSimPaused(bool paused) {
     });
 }
 
+void AndroidGameRuntime::applyWorldTime(int32_t ticks) {
+    enqueueGameTask([this, ticks](void* ci) {
+        if (!isSanePtr(ci)) return;
+        AndroidGameAnchors const& a = mDetourAnchors;
+        if (!a.hasWorldTimeHooks()) {
+            if (!mLoggedWorldTimeUnresolved.exchange(true, std::memory_order_acq_rel)) {
+                ports::logWarn("AndroidGameRuntime: Level::setTime anchor unresolved; applyWorldTime disabled");
+            }
+            return;
+        }
+
+        // CI::getLevel is an 8-byte forwarder returning a raw Level* in x0. Call the live vtable
+        // slot rather than the resolved VA so a subclass dispatches correctly.
+        if (!isCodePtrInImage(a.ciGetLevelVa, a) || a.ciGetLevelSlot < 0) return;
+        uintptr_t       getLevel = a.ciGetLevelVa;
+        uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
+        if (isSaneAddr(ciVt) && stripTag(ciVt) == stripTag(a.vtableClientInstance)) {
+            uintptr_t const slotFn =
+                readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(ciVt)), a.ciGetLevelSlot * 8);
+            if (isCodePtrInImage(slotFn, a)) getLevel = slotFn;
+        }
+        void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
+        if (!isSanePtr(level)) return;
+
+        uintptr_t       fn = 0;
+        uintptr_t const vt = readField<uintptr_t>(level, 0);
+        if (isSaneAddr(vt) && stripTag(vt) == stripTag(a.vtableLevel)) {
+            uintptr_t const slotFn =
+                readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(vt)), a.levelSetTimeSlot * 8);
+            if (isCodePtrInImage(slotFn, a)) fn = slotFn;
+        }
+        if (fn == 0 && isCodePtrInImage(a.levelSetTimeVa, a)) fn = a.levelSetTimeVa;
+        if (fn != 0) {
+            reinterpret_cast<LevelSetTimeFn>(stripTag(fn))(level, ticks);
+        }
+    });
+}
+
+int32_t AndroidGameRuntime::readLocalDimensionId() const noexcept {
+    // Replay tick thread: the game thread publishes the id from onClientInstanceUpdate.
+    return mLocalDimensionId.load(std::memory_order_acquire);
+}
+
+bool AndroidGameRuntime::isDimensionTransitionScreenVisible() const noexcept {
+    // Same thread split as readLocalDimensionId: the thunks run on the game thread only.
+    return mDimensionTransitionScreen.load(std::memory_order_acquire);
+}
+
 void AndroidGameRuntime::setSimTimeScale(float scale) {
     float const clamped = std::isfinite(scale) ? std::clamp(scale, kMinSimTimeScale, kMaxSimTimeScale) : 1.0f;
     enqueueGameTask([this, clamped](void* ci) {
@@ -1833,6 +1884,41 @@ void AndroidGameRuntime::drainGameTasks(void* ci) {
             task(ci);
         }
     }
+}
+
+void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
+    AndroidGameAnchors const& a = mDetourAnchors;
+
+    bool transition = false;
+    if (isSanePtr(ci) && a.hasDimensionTransitionScreenHooks()) {
+        if (isCodePtrInImage(a.ciIsProgressScreenVa, a)) {
+            transition = reinterpret_cast<CiBoolFn>(stripTag(a.ciIsProgressScreenVa))(ci);
+        }
+        if (!transition && isCodePtrInImage(a.ciIsWorldLoadingProgressScreenVa, a)) {
+            transition = reinterpret_cast<CiBoolFn>(stripTag(a.ciIsWorldLoadingProgressScreenVa))(ci);
+        }
+    }
+    mDimensionTransitionScreen.store(transition, std::memory_order_release);
+
+    // actorDimensionOff is the unresolved actor->dimension hop (no Actor vtable slot on 1.26.60.4),
+    // so the id stays -1 until that field is pinned down. Never guess an offset here.
+    int32_t id = -1;
+    if (isSanePtr(ci) && a.actorDimensionOff >= 0 && a.hasLocalDimensionHooks()
+        && isCodePtrInImage(a.ciGetLocalPlayerVa, a)) {
+        void* lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(a.ciGetLocalPlayerVa))(ci);
+        if (isSanePtr(lp)) {
+            void* control   = readField<void*>(lp, a.actorDimensionOff);
+            void* dimension = readField<void*>(lp, a.actorDimensionOff + static_cast<int32_t>(sizeof(void*)));
+            if (isSanePtr(control) && isSanePtr(dimension)) {
+                uintptr_t const dimVt = readField<uintptr_t>(dimension, 0);
+                if (isSaneAddr(dimVt) && stripTag(dimVt) == stripTag(a.vtableDimension)) {
+                    int32_t const raw = readField<int32_t>(dimension, a.dimensionIdOff);
+                    if (raw >= 0) id = raw;
+                }
+            }
+        }
+    }
+    mLocalDimensionId.store(id, std::memory_order_release);
 }
 
 void AndroidGameRuntime::pollTopScreenName(void* ci) {
@@ -2158,6 +2244,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     if ((tick % 15u) == 1u) {
         pollTopScreenName(ci);
     }
+    refreshReplayEnvironment(ci);
 
     return ret;
 }

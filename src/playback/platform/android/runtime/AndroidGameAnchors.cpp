@@ -2248,6 +2248,8 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
     static constexpr std::string_view kStrReqLeave    = "virtual void ClientInstance::requestLeaveGame(bool, bool)";
     static constexpr std::string_view kStrReqLeaveAsy = "requestLeaveGameAsync";
     static constexpr std::string_view kStrPauseScreen = "pause_screen";
+    static constexpr std::string_view kStrProgressScreen = "progress_screen";
+    static constexpr std::string_view kStrWorldLoadingProgressScreen = "world_loading_progress_screen";
     static constexpr std::string_view kStrLvTick      = "virtual void Level::tick()";
     static constexpr std::string_view kStrHideHud     = "options.hidehud";
     static constexpr std::string_view kStrIgpsRender =
@@ -2311,6 +2313,8 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
         kStrReqLeave,
         kStrReqLeaveAsy,
         kStrPauseScreen,
+        kStrProgressScreen,
+        kStrWorldLoadingProgressScreen,
         kStrLvTick,
         kStrHideHud,
         kStrIgpsRender,
@@ -2562,7 +2566,9 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
     auto const hitsPtr         = lookupExact(kStrPtr);
     auto const hitsReqLeave    = lookupExact(kStrReqLeave);
     auto const hitsReqLeaveAsy = lookupExact(kStrReqLeaveAsy);
-    auto const hitsPauseScreen = lookupExact(kStrPauseScreen);
+    auto const hitsPauseScreen                = lookupExact(kStrPauseScreen);
+    auto const hitsProgressScreen             = lookupExact(kStrProgressScreen);
+    auto const hitsWorldLoadingProgressScreen = lookupExact(kStrWorldLoadingProgressScreen);
     auto const hitsLvTick      = lookupExact(kStrLvTick);
     auto const hitsHideHud     = lookupExact(kStrHideHud);
 
@@ -2621,6 +2627,8 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
     appendVec(hitsReqLeave);
     appendVec(hitsReqLeaveAsy);
     appendVec(hitsPauseScreen);
+    appendVec(hitsProgressScreen);
+    appendVec(hitsWorldLoadingProgressScreen);
     appendVec(hitsLvTick);
     appendVec(hitsHideHud);
     appendVec(extraLvTickScope);
@@ -3543,6 +3551,60 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
         }
     }
 
+    // A11b) ClientInstance progress / world-loading progress screen thunks.
+    // Each is a 16-byte slot (adrp+add of the screen name, mov of its length, tail branch to the
+    // shared top-screen compare helper), the same shape as isShowingMenu's neighbours.
+    {
+        auto resolveScreenThunk =
+            [&](std::vector<uintptr_t> const& hits, std::string_view name, int& outSlot, uintptr_t& outVa) {
+                if (hits.empty()) {
+                    addErr(std::string("CI::") + std::string(name) + ": screen string absent");
+                    return;
+                }
+                std::set<int> slots;
+                for (uintptr_t pc : collectXrefs(hits)) {
+                    auto const [fst, fen] = img.funcBounds(pc);
+                    auto it               = ciMap.find(fst);
+                    if (it == ciMap.end() || fen <= fst || (fen - fst) != 0x10u) continue;
+                    auto const [ins, cnt] = img.getInsns(fst, 4u);
+                    if (cnt != 4u) continue;
+                    auto const ad  = decAdrp(ins[0], fst);
+                    auto const add = decAddXUimm(ins[1]);
+                    auto const mv  = decMovzW(ins[2]);
+                    auto const br  = decBBl(ins[3], fst + 12u);
+                    if (!ad || !add || !mv || !br || br->isBl) continue;
+                    if (add->rn != ad->rd || mv->rd != 2u) continue;
+                    uintptr_t const target    = ad->page + static_cast<uintptr_t>(add->imm);
+                    bool            namesThis = false;
+                    for (uintptr_t va : hits) {
+                        if (va == target) {
+                            namesThis = true;
+                            break;
+                        }
+                    }
+                    if (!namesThis) continue;
+                    if (mv->imm16 != name.size()) continue;
+                    slots.insert(it->second);
+                }
+                if (slots.size() == 1u) {
+                    outSlot = *slots.begin();
+                    outVa   = ciSlots[static_cast<size_t>(outSlot)];
+                } else {
+                    addErr(
+                        std::string("CI::") + std::string(name) + ": expected 1 thunk, got "
+                        + std::to_string(slots.size())
+                    );
+                }
+            };
+        resolveScreenThunk(hitsProgressScreen, "progress_screen", out.ciIsProgressScreenSlot, out.ciIsProgressScreenVa);
+        resolveScreenThunk(
+            hitsWorldLoadingProgressScreen,
+            "world_loading_progress_screen",
+            out.ciIsWorldLoadingProgressScreenSlot,
+            out.ciIsWorldLoadingProgressScreenVa
+        );
+    }
+
     // A12) ClientInstance::onGameEventNotification
     {
         int       gevSlot = -1;
@@ -3643,6 +3705,36 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
     // -------------------------------------------------------------------------
     // 5. Camera & Actor Anchors
     // -------------------------------------------------------------------------
+
+    // B0) Dimension::getDimensionId. On 1.26.60.4 it is the only Dimension slot shaped
+    // `ldr w0, [x0, #imm]; ret`, and nothing in .text calls it (the id is read from the field),
+    // so the getter both identifies the slot and yields the field offset. The actor->dimension
+    // hop is not an Actor vtable slot (confirmed: no actor slot tails into this getter), so
+    // actorDimensionOff is left unresolved rather than guessed.
+    {
+        auto const&      dimSlots = getSlots("Dimension");
+        std::vector<int> idSlots;
+        for (size_t idx = 0; idx < dimSlots.size(); ++idx) {
+            uintptr_t const fn = dimSlots[idx];
+            if (!img.isText(fn)) continue;
+            auto const [ins, cnt] = img.getInsns(fn, 2u);
+            if (cnt != 2u || ins[1] != kInsnRet) continue;
+            auto const lw = decLdrWUimm(ins[0]);
+            if (lw && lw->rt == 0 && lw->rn == 0 && lw->off >= 0x40) {
+                idSlots.push_back(static_cast<int>(idx));
+            }
+        }
+        if (idSlots.size() == 1u) {
+            out.dimensionGetIdSlot = idSlots[0];
+            out.dimensionGetIdVa   = dimSlots[static_cast<size_t>(idSlots[0])];
+            auto const [ins, cnt]  = img.getInsns(out.dimensionGetIdVa, 1u);
+            if (cnt == 1u) {
+                if (auto const lw = decLdrWUimm(ins[0])) out.dimensionIdOff = lw->off;
+            }
+        } else if (!dimSlots.empty()) {
+            addErr("Dimension::getDimensionId: expected 1 word getter, got " + std::to_string(idSlots.size()));
+        }
+    }
 
     // B1) Actor::getPosition & mStateVectorComponent_off
     {
@@ -4400,6 +4492,48 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
             true
         );
         resolveDispatcherNecSlot("Dispatcher_SetTimePacket", out.necSetTimeSlot, &out.cnhHandleSetTimeVa, true);
+
+        // Level::setTime(int): the SetTime handler loads packet+0x2c, then calls the Level getter
+        // and the setter back to back. The setter is the `ldr x,[x,#off]; blr x` whose vtable
+        // offset is exactly the preceding get offset + 8. Validated against the Level slot count.
+        if (out.cnhHandleSetTimeVa != 0 && out.levelSlotCount > 0) {
+            auto const [sz, fins, cnt] = img.getFuncInsns(out.cnhHandleSetTimeVa, 96u);
+            (void)sz;
+            int setSlot = -1;
+            for (size_t j = 0; j < cnt && setSlot < 0; ++j) {
+                auto const lw = decLdrWUimm(fins[j]);
+                if (!lw || lw->off != 0x2c) continue;
+                int32_t prevOff = -1;
+                for (size_t k = j + 1u; k < cnt && setSlot < 0; ++k) {
+                    auto const br = decBrBlr(fins[k]);
+                    if (!br || !br->isBlr) continue;
+                    size_t const jMin = (k > 5u) ? (k - 5u) : (j + 1u);
+                    int32_t      off  = -1;
+                    for (size_t m = k; m-- > jMin;) {
+                        auto const dl = decLdrXUimm(fins[m]);
+                        if (!dl || dl->rt != br->rn) continue;
+                        if (dl->off > 0 && (dl->off % 8) == 0) off = dl->off;
+                        break;
+                    }
+                    if (off > 0 && prevOff > 0 && off == prevOff + 8) {
+                        int const slot = off / 8;
+                        if (slot < out.levelSlotCount && static_cast<size_t>(slot) < lvSlots.size()
+                            && img.isText(lvSlots[static_cast<size_t>(slot)])) {
+                            setSlot = slot;
+                        }
+                    }
+                    prevOff = off;
+                }
+            }
+            if (setSlot >= 0) {
+                out.levelSetTimeSlot = setSlot;
+                out.levelSetTimeVa   = lvSlots[static_cast<size_t>(setSlot)];
+            } else {
+                addErr(
+                    "Level::setTime: no get+8 Level slot pair follows the packet+0x2c load in handle(SetTimePacket)"
+                );
+            }
+        }
         resolveDispatcherNecSlot("Dispatcher_AddActorPacket", out.necAddActorSlot, &out.cnhHandleAddActorVa, true);
         resolveDispatcherNecSlot("Dispatcher_AddPlayerPacket", out.necAddPlayerSlot, &out.cnhHandleAddPlayerVa, true);
         resolveDispatcherNecSlot("Dispatcher_PlayerAuthInputPacket", out.necPlayerAuthInputSlot, nullptr, false);
@@ -5149,6 +5283,20 @@ bool AndroidGameAnchors::hasWorldLaunchHooks() const noexcept {
         && llcDeleteLevelSlot >= 0 && llcGetBasePathSlot >= 0;
 }
 
+bool AndroidGameAnchors::hasWorldTimeHooks() const noexcept {
+    return mcpeFound && levelSetTimeSlot >= 0 && levelSetTimeVa != 0 && levelSetTimeSlot < levelSlotCount
+        && ciGetLevelSlot >= 0;
+}
+
+bool AndroidGameAnchors::hasLocalDimensionHooks() const noexcept {
+    return mcpeFound && ciGetLocalPlayerVa != 0 && actorDimensionOff >= 0 && dimensionGetIdVa != 0
+        && dimensionIdOff >= 0 && vtableDimension != 0;
+}
+
+bool AndroidGameAnchors::hasDimensionTransitionScreenHooks() const noexcept {
+    return mcpeFound && ciIsProgressScreenVa != 0 && ciIsWorldLoadingProgressScreenVa != 0;
+}
+
 std::string AndroidGameAnchors::toJson() const {
     std::ostringstream os;
     os << "{\n";
@@ -5162,6 +5310,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasPacketHooks\": " << (hasPacketHooks() ? "true" : "false") << ",\n";
     os << "  \"hasPacketReplayHooks\": " << (hasPacketReplayHooks() ? "true" : "false") << ",\n";
     os << "  \"hasWorldLaunchHooks\": " << (hasWorldLaunchHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasWorldTimeHooks\": " << (hasWorldTimeHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasLocalDimensionHooks\": " << (hasLocalDimensionHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasDimensionTransitionScreenHooks\": " << (hasDimensionTransitionScreenHooks() ? "true" : "false")
+       << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -5205,13 +5357,17 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ciGetCameraEntity\": " << ciGetCameraEntitySlot << ",\n";
     os << "    \"ciIsInGame\": " << ciIsInGameSlot << ",\n";
     os << "    \"ciIsShowingMenu\": " << ciIsShowingMenuSlot << ",\n";
+    os << "    \"ciIsProgressScreen\": " << ciIsProgressScreenSlot << ",\n";
+    os << "    \"ciIsWorldLoadingProgressScreen\": " << ciIsWorldLoadingProgressScreenSlot << ",\n";
     os << "    \"ciRequestLeaveGame\": " << ciRequestLeaveGameSlot << ",\n";
     os << "    \"mcSetSimTimePause\": " << mcSetSimTimePauseSlot << ",\n";
     os << "    \"mcSetSimTimeScale\": " << mcSetSimTimeScaleSlot << ",\n";
     os << "    \"mcGetSimPaused\": " << mcGetSimPausedSlot << ",\n";
     os << "    \"levelTick\": " << levelTickSlot << ",\n";
+    os << "    \"levelSetTime\": " << levelSetTimeSlot << ",\n";
     os << "    \"serverLevelSubTick\": " << serverLevelSubTickSlot << ",\n";
     os << "    \"sceneStackGetTopScreenName\": " << sceneStackGetTopScreenNameSlot << ",\n";
+    os << "    \"dimensionGetId\": " << dimensionGetIdSlot << ",\n";
     os << "    \"actorGetPosition\": " << actorGetPositionSlot << ",\n";
     os << "    \"actorGetInterpolatedRotation\": " << actorGetInterpolatedRotationSlot << ",\n";
     os << "    \"actorTeleportTo\": " << actorTeleportToSlot << ",\n";
@@ -5266,6 +5422,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"timerTimeScaleOff\": " << formatSignedHex(timerTimeScaleOff) << ",\n";
     os << "    \"timerTicksPerSecondOff\": " << formatSignedHex(timerTicksPerSecondOff) << ",\n";
     os << "    \"actorStateVectorOff\": " << formatSignedHex(actorStateVectorOff) << ",\n";
+    os << "    \"actorDimensionOff\": " << formatSignedHex(actorDimensionOff) << ",\n";
+    os << "    \"dimensionIdOff\": " << formatSignedHex(dimensionIdOff) << ",\n";
     os << "    \"actorRotationOff\": " << formatSignedHex(actorRotationOff) << ",\n";
     os << "    \"lrLevelRendererPlayerOff\": " << formatSignedHex(lrLevelRendererPlayerOff) << ",\n";
     os << "    \"lrcCameraPosOff\": " << formatSignedHex(lrcCameraPosOff) << ",\n";

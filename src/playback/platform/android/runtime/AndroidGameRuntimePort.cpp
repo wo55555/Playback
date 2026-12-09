@@ -82,6 +82,16 @@ void AndroidGameRuntimePort::setSimulationTimeScale(float speed) {
     AndroidGameRuntime::instance().setSimTimeScale(speed);
 }
 
+void AndroidGameRuntimePort::applyWorldTime(int32_t ticks) { AndroidGameRuntime::instance().applyWorldTime(ticks); }
+
+int32_t AndroidGameRuntimePort::readLocalDimensionId() const noexcept {
+    return AndroidGameRuntime::instance().readLocalDimensionId();
+}
+
+bool AndroidGameRuntimePort::isDimensionTransitionScreenVisible() const noexcept {
+    return AndroidGameRuntime::instance().isDimensionTransitionScreenVisible();
+}
+
 void AndroidGameRuntimePort::setHudHidden(bool hidden) { visuals::setHudHiddenForExport(hidden); }
 
 void AndroidGameRuntimePort::launchWorldAsync(

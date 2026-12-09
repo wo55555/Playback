@@ -30,6 +30,10 @@ public:
     void setThirdPerson(bool thirdPerson) override;
     void setSimulationPaused(bool paused) override;
     void setSimulationTimeScale(float speed) override;
+    void applyWorldTime(int32_t ticks) override;
+    // pinWeather is a later slice and keeps the IGameRuntime default.
+    [[nodiscard]] int32_t readLocalDimensionId() const noexcept override;
+    [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept override;
     void setHudHidden(bool hidden) override;
 
     void launchWorldAsync(std::string levelId, std::string levelName, LaunchWorldCallback onResult) override;

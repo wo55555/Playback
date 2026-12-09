@@ -110,6 +110,11 @@ struct AndroidGameAnchors {
     uintptr_t ciIsInGameVa                  = 0;
     int       ciIsShowingMenuSlot           = -1;
     uintptr_t ciIsShowingMenuVa             = 0;
+    // CI thunks comparing the top screen to progress_screen / world_loading_progress_screen.
+    int       ciIsProgressScreenSlot             = -1;
+    uintptr_t ciIsProgressScreenVa               = 0;
+    int       ciIsWorldLoadingProgressScreenSlot = -1;
+    uintptr_t ciIsWorldLoadingProgressScreenVa   = 0;
     int       ciRequestLeaveGameSlot        = -1;
     uintptr_t ciRequestLeaveGameVa          = 0;
     int       ciRequestLeaveGameAsyncSlot   = -1;
@@ -136,6 +141,9 @@ struct AndroidGameAnchors {
 
     int       levelTickSlot          = -1;
     uintptr_t levelTickVa            = 0;
+    // Level::setTime(int), self-discovered from LegacyClientNetworkHandler::handle(SetTimePacket).
+    int       levelSetTimeSlot       = -1;
+    uintptr_t levelSetTimeVa         = 0;
     int       serverLevelSubTickSlot = -1;
     uintptr_t serverLevelSubTickVa   = 0;
     uintptr_t clientLevelTickVa      = 0;
@@ -158,6 +166,12 @@ struct AndroidGameAnchors {
     uintptr_t localPlayerTeleportToVa          = 0;
     uintptr_t lpLocalPlayerTurnVa              = 0;
     uintptr_t lpApplyTurnDeltaVa               = 0;
+    // Dimension::getDimensionId() (ldr w0,[x0,#off]; ret). The actor->dimension hop is not a
+    // vtable slot on 1.26.60.4, so actorDimensionOff stays unresolved until that is pinned down.
+    int32_t   actorDimensionOff                = -1;
+    int       dimensionGetIdSlot               = -1;
+    uintptr_t dimensionGetIdVa                 = 0;
+    int32_t   dimensionIdOff                   = -1;
     int       actorLerpMotionSlot              = -1;
     uintptr_t actorLerpMotionVa                = 0;
     uintptr_t actorSetPosVa                    = 0;
@@ -292,6 +306,9 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasPacketHooks() const noexcept;
     [[nodiscard]] bool        hasPacketReplayHooks() const noexcept;
     [[nodiscard]] bool        hasWorldLaunchHooks() const noexcept;
+    [[nodiscard]] bool        hasWorldTimeHooks() const noexcept;
+    [[nodiscard]] bool        hasLocalDimensionHooks() const noexcept;
+    [[nodiscard]] bool        hasDimensionTransitionScreenHooks() const noexcept;
     [[nodiscard]] std::string toJson() const;
     [[nodiscard]] std::string summaryString() const;
 };

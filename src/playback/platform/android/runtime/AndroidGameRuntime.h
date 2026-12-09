@@ -159,6 +159,11 @@ public:
     void setSimPaused(bool paused);
     void setSimTimeScale(float scale);
 
+    // Replay environment. pinWeather stays the port default (later slice).
+    void                  applyWorldTime(int32_t ticks);
+    [[nodiscard]] int32_t readLocalDimensionId() const noexcept;
+    [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept;
+
     [[nodiscard]] std::vector<state::ViewportEntityView> queryWorldEntities() const;
 
     bool         onClientInstanceUpdate(void* ci, bool a, bool b);
@@ -204,6 +209,7 @@ private:
     void enqueueGameTask(std::function<void(void* ci)> fn);
     void drainGameTasks(void* ci);
     void pollTopScreenName(void* ci);
+    void        refreshReplayEnvironment(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
     void applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
     void resetTurnTrackingState() noexcept;
@@ -278,6 +284,12 @@ private:
     std::atomic<bool>            mLoggedFirstInjectFullChunk{false};
     std::atomic<bool>            mLoggedFirstInjectSubChunk{false};
     std::atomic<bool>            mLoggedFirstSubChunkReqBytes{false};
+    std::atomic<bool>            mLoggedWorldTimeUnresolved{false};
+
+    // Game-thread snapshot of the local dimension id. readLocalDimensionId() is noexcept and
+    // called from the replay tick thread, which must not chase live WeakRefs.
+    std::atomic<int32_t> mLocalDimensionId{-1};
+    std::atomic<bool>    mDimensionTransitionScreen{false};
 
     std::mutex               mPendingSubChunkRequestsMutex;
     std::vector<std::string> mPendingSubChunkRequests;
