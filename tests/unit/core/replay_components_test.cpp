@@ -2,10 +2,12 @@
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/ReplayChunkSchedule.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
+#include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
 #include "playback/ports/ZipArchive.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -483,6 +485,129 @@ TEST(ReplayMemorySoundCacheTest, EvictsFifoRejectsOversizedAndCachesArchiveReads
 
     EXPECT_EQ(cache.getOrLoadFromArchive(fakeArchive, "replay.mcpr", 0xdeadbeefULL), nullptr);
     EXPECT_EQ(fakeArchive.readEntryCallCount(), 2);
+}
+
+TEST(ReplayDimensionStateTest, TracksGenerationsCancelsSupersededRequestsAndCompletesCleanly) {
+    // Arrange
+    ReplayDimensionTransitionTracker tracker;
+    auto const                       t0 = std::chrono::steady_clock::time_point{std::chrono::milliseconds{1000}};
+    auto const                       t1 = t0 + std::chrono::milliseconds{250};
+    auto const                       t2 = t1 + std::chrono::milliseconds{750};
+
+    PendingSnapshotApply firstApply{
+        .readerIndex           = 3,
+        .followRecordedPlayer  = true,
+        .serverPlayerRelocated = false,
+        .dimensionGeneration   = 99,
+    };
+
+    // Act: first transition
+    uint64_t const firstGeneration = tracker.beginTransition(1, firstApply, t0);
+
+    // Assert first transition
+    EXPECT_EQ(firstGeneration, 1u);
+    EXPECT_EQ(tracker.generation(), 1u);
+    EXPECT_TRUE(tracker.isPending());
+    ASSERT_TRUE(tracker.pendingDimensionId().has_value());
+    EXPECT_EQ(*tracker.pendingDimensionId(), 1);
+    EXPECT_EQ(tracker.completedGeneration(), 0u);
+    EXPECT_EQ(tracker.settledUpdates(), 0);
+    EXPECT_EQ(tracker.startedAt(), t0);
+    EXPECT_EQ(tracker.elapsedMs(t1), 250);
+    ASSERT_NE(tracker.request(), nullptr);
+    EXPECT_EQ(tracker.request()->generation, firstGeneration);
+    EXPECT_EQ(tracker.request()->status.load(), DimensionTransitionStatus::Pending);
+    EXPECT_FALSE(tracker.request()->acknowledgmentFallbackQueued.load());
+    ASSERT_TRUE(tracker.pendingSnapshotApply().has_value());
+    EXPECT_EQ(tracker.pendingSnapshotApply()->readerIndex, 3u);
+    EXPECT_TRUE(tracker.pendingSnapshotApply()->followRecordedPlayer);
+    EXPECT_FALSE(tracker.pendingSnapshotApply()->serverPlayerRelocated);
+    EXPECT_EQ(tracker.pendingSnapshotApply()->dimensionGeneration, firstGeneration);
+
+    auto const firstRequest = tracker.request();
+
+    // Act: a second transition supersedes the first
+    PendingSnapshotApply secondApply{
+        .readerIndex           = 7,
+        .followRecordedPlayer  = false,
+        .serverPlayerRelocated = true,
+    };
+    uint64_t const secondGeneration = tracker.beginTransition(-1, secondApply, t1);
+
+    // Assert the superseded request is cancelled and generation is monotonic
+    EXPECT_EQ(secondGeneration, 2u);
+    EXPECT_EQ(tracker.generation(), 2u);
+    EXPECT_GT(secondGeneration, firstGeneration);
+    EXPECT_EQ(firstRequest->status.load(), DimensionTransitionStatus::Cancelled);
+    EXPECT_NE(tracker.request(), firstRequest);
+    ASSERT_NE(tracker.request(), nullptr);
+    EXPECT_EQ(tracker.request()->generation, secondGeneration);
+    EXPECT_EQ(tracker.request()->status.load(), DimensionTransitionStatus::Pending);
+    EXPECT_TRUE(tracker.isPending());
+    ASSERT_TRUE(tracker.pendingDimensionId().has_value());
+    EXPECT_EQ(*tracker.pendingDimensionId(), -1);
+    EXPECT_EQ(tracker.elapsedMs(t2), 750);
+    EXPECT_EQ(tracker.settledUpdates(), 0);
+    ASSERT_TRUE(tracker.pendingSnapshotApply().has_value());
+    EXPECT_EQ(tracker.pendingSnapshotApply()->readerIndex, 7u);
+    EXPECT_TRUE(tracker.pendingSnapshotApply()->serverPlayerRelocated);
+    EXPECT_EQ(tracker.pendingSnapshotApply()->dimensionGeneration, secondGeneration);
+
+    tracker.setSettledUpdates(2);
+    EXPECT_EQ(tracker.settledUpdates(), 2);
+
+    RecordedDimensionHeightRange const rangeA{-64, 320};
+    RecordedDimensionHeightRange const rangeB{-64, 320};
+    RecordedDimensionHeightRange const rangeC{0, 256};
+    EXPECT_EQ(rangeA, rangeB);
+    EXPECT_FALSE(rangeA == rangeC);
+
+    RecordedDimensionDataPayload payload{"dim-data", false};
+    EXPECT_EQ(payload.payload, "dim-data");
+    EXPECT_FALSE(payload.applied);
+    payload.applied = true;
+    EXPECT_TRUE(payload.applied);
+
+    // Act: complete the active generation
+    tracker.markCompleted(secondGeneration);
+
+    // Assert completion clears the in-flight state but keeps the completed generation
+    EXPECT_FALSE(tracker.isPending());
+    EXPECT_FALSE(tracker.pendingDimensionId().has_value());
+    EXPECT_EQ(tracker.request(), nullptr);
+    EXPECT_FALSE(tracker.pendingSnapshotApply().has_value());
+    EXPECT_EQ(tracker.settledUpdates(), 0);
+    EXPECT_EQ(tracker.completedGeneration(), secondGeneration);
+    EXPECT_EQ(tracker.generation(), secondGeneration);
+    EXPECT_EQ(tracker.elapsedMs(t2), 0);
+    EXPECT_EQ(firstRequest->status.load(), DimensionTransitionStatus::Cancelled);
+
+    // Act: reset drops completed generation and the counter
+    tracker.reset();
+
+    // Assert a clean slate, then a fresh transition starts at generation 1 again
+    EXPECT_FALSE(tracker.isPending());
+    EXPECT_EQ(tracker.generation(), 0u);
+    EXPECT_EQ(tracker.completedGeneration(), 0u);
+    EXPECT_EQ(tracker.elapsedMs(t2), 0);
+    EXPECT_EQ(tracker.request(), nullptr);
+
+    uint64_t const restarted = tracker.beginTransition(2, PendingSnapshotApply{}, t2);
+    EXPECT_EQ(restarted, 1u);
+    EXPECT_TRUE(tracker.isPending());
+    EXPECT_EQ(tracker.elapsedMs(t2 + std::chrono::milliseconds{40}), 40);
+
+    // Cancel without completing leaves the completed generation untouched
+    tracker.markCompleted(restarted);
+    EXPECT_EQ(tracker.completedGeneration(), restarted);
+    uint64_t const third = tracker.beginTransition(3, PendingSnapshotApply{.readerIndex = 1}, t2);
+    EXPECT_EQ(third, 2u);
+    tracker.cancelActive();
+    EXPECT_FALSE(tracker.isPending());
+    EXPECT_EQ(tracker.request(), nullptr);
+    EXPECT_FALSE(tracker.pendingSnapshotApply().has_value());
+    EXPECT_EQ(tracker.completedGeneration(), restarted);
+    EXPECT_EQ(tracker.generation(), 2u);
 }
 
 } // namespace
