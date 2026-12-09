@@ -1,12 +1,14 @@
 #pragma once
 
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayWorldLifecycle.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplayBackend.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -30,12 +32,17 @@ public:
     void setWorldPlatformId(int32_t platformId) noexcept;
     void setTargetGameVersion(std::string version);
 
-    [[nodiscard]] ports::IGameRuntime&        runtime() noexcept;
-    [[nodiscard]] ports::IGameRuntime const&  runtime() const noexcept;
-    [[nodiscard]] ReplayWorldLifecycle&       lifecycle() noexcept;
-    [[nodiscard]] ReplayWorldLifecycle const& lifecycle() const noexcept;
-    [[nodiscard]] ReplayPacketStreamer&       streamer() noexcept;
-    [[nodiscard]] ReplayPacketStreamer const& streamer() const noexcept;
+    [[nodiscard]] ports::IGameRuntime&                    runtime() noexcept;
+    [[nodiscard]] ports::IGameRuntime const&              runtime() const noexcept;
+    [[nodiscard]] ReplayWorldLifecycle&                   lifecycle() noexcept;
+    [[nodiscard]] ReplayWorldLifecycle const&             lifecycle() const noexcept;
+    [[nodiscard]] ReplayPacketStreamer&                   streamer() noexcept;
+    [[nodiscard]] ReplayPacketStreamer const&             streamer() const noexcept;
+    [[nodiscard]] ReplayDimensionTransitionTracker&       dimensionTracker() noexcept;
+    [[nodiscard]] ReplayDimensionTransitionTracker const& dimensionTracker() const noexcept;
+
+    // Test seam. Production leaves this empty and polls with steady_clock::now, matching PC.
+    void setDimensionPollTime(std::optional<std::chrono::steady_clock::time_point> now) noexcept;
 
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override;
 
@@ -51,6 +58,7 @@ public:
     void endSnapshot(int32_t chunkIndex) override;
     void applyConfigurationPacket(uint16_t packetId, std::string_view payload) override;
     void applyGamePacket(uint16_t packetId, std::string_view payload) override;
+    void beginDimensionChange(int32_t dimensionId) override;
     void applyLocalPlayerPayload(std::string_view payload) override;
     void applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
     void onTickAdvanced(int32_t currentTick, bool bulkSeek) override;
@@ -73,14 +81,28 @@ public:
     void invalidateEntityVisibility() noexcept override;
 
 private:
-    ports::IGameRuntime& mRuntime;
-    ReplayWorldLifecycle mLifecycle;
-    ReplayPacketStreamer mStreamer;
-    EntityVisibilityDiff mEntityVisibility;
-    std::atomic<bool>    mHasWorldPlatformId{false};
-    std::atomic<int32_t> mWorldPlatformId{2};
-    bool                 mBulkSeekMode{false};
-    int32_t              mCurrentTick{0};
+    // PC settle count (ReplaySession::DIMENSION_TRANSITION_SETTLE_UPDATES).
+    static constexpr int kDimensionTransitionSettleUpdates = 2;
+    // PC timeout (ReplaySession::DIMENSION_TRANSITION_TIMEOUT). Unknown ids must not hang past this.
+    static constexpr auto kDimensionTransitionTimeout = std::chrono::seconds{30};
+
+    void noteRecordedDimension(int32_t dimensionId, std::chrono::steady_clock::time_point now);
+    void pollDimensionTransition(std::chrono::steady_clock::time_point now);
+    void resetDimensionTracking() noexcept;
+
+    ports::IGameRuntime&             mRuntime;
+    ReplayWorldLifecycle             mLifecycle;
+    ReplayPacketStreamer             mStreamer;
+    ReplayDimensionTransitionTracker mDimensionTracker;
+    EntityVisibilityDiff             mEntityVisibility;
+    std::atomic<bool>                mHasWorldPlatformId{false};
+    std::atomic<int32_t>             mWorldPlatformId{2};
+    bool                             mBulkSeekMode{false};
+    int32_t                          mCurrentTick{0};
+    // Last dimension this backend has accepted. -1 until a snapshot or ChangeDimension names one.
+    int32_t                                              mAcceptedDimensionId{-1};
+    bool                                                 mDimensionTransitionFailed{false};
+    std::optional<std::chrono::steady_clock::time_point> mDimensionPollTime;
 };
 
 } // namespace playback::core::replay
