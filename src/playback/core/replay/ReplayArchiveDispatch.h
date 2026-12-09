@@ -57,6 +57,8 @@ public:
     [[nodiscard]] int                                        appliedTick() const noexcept;
     [[nodiscard]] std::optional<keyframe::CameraRenderState> initialCameraPose() const noexcept;
 
+    [[nodiscard]] bool
+    loadInitialSnapshotPackets(std::vector<format::ReplayPacketEvent>& outPackets, std::string* error = nullptr);
     [[nodiscard]] bool primeInitialSnapshot(ports::IReplayBackend& backend, std::string* error = nullptr);
     [[nodiscard]] bool
     stepTicks(int count, ports::IReplayBackend& backend, bool bulkSeek = false, std::string* error = nullptr);

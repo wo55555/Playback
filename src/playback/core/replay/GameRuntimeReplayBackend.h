@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayWorldLifecycle.h"
 #include "playback/ports/IGameRuntime.h"
@@ -59,10 +60,18 @@ public:
     void setObserverPose(keyframe::CameraRenderState const& pose) override;
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
 
+    void applyEntityVisibility(
+        state::editing::model::SceneVisibility const& visibility,
+        uint64_t                                      subjectGeneration
+    ) override;
+    void clearEntityVisibility() override;
+    void invalidateEntityVisibility() noexcept override;
+
 private:
     ports::IGameRuntime& mRuntime;
     ReplayWorldLifecycle mLifecycle;
     ReplayPacketStreamer mStreamer;
+    EntityVisibilityDiff mEntityVisibility;
     std::atomic<bool>    mHasWorldPlatformId{false};
     std::atomic<int32_t> mWorldPlatformId{2};
     bool                 mBulkSeekMode{false};

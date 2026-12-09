@@ -139,6 +139,8 @@ public:
         (void)subjectGeneration;
     }
     virtual void clearEntityVisibility() {}
+    // Forgets the last visibility push so the next apply resolves and pushes again.
+    virtual void invalidateEntityVisibility() noexcept {}
     virtual void syncPreviewAfterSeek() {}
 };
 

@@ -176,6 +176,17 @@ void GameRuntimeReplayBackend::setObserverPose(keyframe::CameraRenderState const
     mRuntime.applyCameraOverride(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.fov);
 }
 
+void GameRuntimeReplayBackend::applyEntityVisibility(
+    state::editing::model::SceneVisibility const& visibility,
+    uint64_t                                      subjectGeneration
+) {
+    (void)mEntityVisibility.computeUpdate(visibility, static_cast<std::size_t>(subjectGeneration), {});
+}
+
+void GameRuntimeReplayBackend::clearEntityVisibility() { mEntityVisibility.invalidate(); }
+
+void GameRuntimeReplayBackend::invalidateEntityVisibility() noexcept { mEntityVisibility.invalidate(); }
+
 std::optional<ports::CapturedCameraPose> GameRuntimeReplayBackend::captureClientCamera() const {
     ports::LivePose const pose = mRuntime.readLivePose();
     if (!pose.valid) {

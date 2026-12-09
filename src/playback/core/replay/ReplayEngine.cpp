@@ -1,5 +1,7 @@
 #include "playback/core/replay/ReplayEngine.h"
 
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/keyframe/CameraFollowMath.h"
@@ -26,6 +28,87 @@ struct SpawnAndCameraSeed {
     float   camPitch{0.0f};
     float   camFov{70.0f};
 };
+
+[[nodiscard]] bool skipWireUuid(format::ByteBuffer& buf) {
+    auto const data = buf.view();
+    if (buf.mReadPointer > data.size() || data.size() - buf.mReadPointer < 16u) {
+        return false;
+    }
+    buf.mReadPointer += 16u;
+    return true;
+}
+
+// PackIdVersion is uuid + version triple + pack-type byte. Only the size matters here.
+[[nodiscard]] bool skipPackIdVersion(format::ByteBuffer& buf) {
+    if (!skipWireUuid(buf)) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!buf.getUnsignedInt()) {
+            return false;
+        }
+    }
+    return static_cast<bool>(buf.getByte());
+}
+
+// Manual ResourcePacksInfo body after the optional serialization-mode prefix.
+[[nodiscard]] bool resourcePacksInfoDeclaresPacks(format::ByteBuffer& buf) {
+    if (!buf.getBool() || !buf.getBool() || !buf.getBool() || !buf.getBool()) {
+        return false;
+    }
+    if (!skipPackIdVersion(buf)) {
+        return false;
+    }
+    auto const count = buf.getUnsignedVarInt();
+    return static_cast<bool>(count) && count.value() > 0u;
+}
+
+// True when the latest recorded ResourcePacksInfo or ResourcePackStack names at least one pack.
+// Cereal-only payloads are not decoded here; an unreadable body is treated as having no packs.
+[[nodiscard]] bool recordedPacketDeclaresServerPacks(uint16_t packetId, std::string_view payload) {
+    format::ByteBuffer buf(payload);
+    if (packetId == protocol::PacketIds::ResourcePacksInfo) {
+        auto const mode = buf.getByte();
+        if (!mode) {
+            return false;
+        }
+        // SerializationMode::CerealOnly has no manual pack list.
+        if (mode.value() == 5u) {
+            return false;
+        }
+        if (mode.value() != 0u && !buf.getBool()) {
+            return false;
+        }
+        return resourcePacksInfoDeclaresPacks(buf);
+    }
+
+    if (packetId == protocol::PacketIds::ResourcePackStack) {
+        auto const count = buf.getUnsignedVarInt();
+        return static_cast<bool>(count) && count.value() > 0u;
+    }
+    return false;
+}
+
+[[nodiscard]] bool snapshotDeclaresServerResourcePacks(std::vector<format::ReplayPacketEvent> const& packets) {
+    std::string_view latestInfo;
+    std::string_view latestStack;
+    bool             sawInfo  = false;
+    bool             sawStack = false;
+    for (auto const& packet : packets) {
+        if (!packet.isConfiguration) {
+            continue;
+        }
+        if (packet.packetId == protocol::PacketIds::ResourcePacksInfo) {
+            latestInfo = packet.payload;
+            sawInfo    = true;
+        } else if (packet.packetId == protocol::PacketIds::ResourcePackStack) {
+            latestStack = packet.payload;
+            sawStack    = true;
+        }
+    }
+    return (sawInfo && recordedPacketDeclaresServerPacks(protocol::PacketIds::ResourcePacksInfo, latestInfo))
+        || (sawStack && recordedPacketDeclaresServerPacks(protocol::PacketIds::ResourcePackStack, latestStack));
+}
 
 [[nodiscard]] SpawnAndCameraSeed
 computeSafeSpawnAndInitialCamera(std::optional<keyframe::CameraRenderState> const& pose) noexcept {
@@ -317,6 +400,15 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         }
     }
 
+    bool hasServerPacks = false;
+    if (archiveOpened) {
+        std::vector<format::ReplayPacketEvent> snapshotPackets;
+        std::string                            snapshotErr;
+        if (mDispatch.loadInitialSnapshotPackets(snapshotPackets, &snapshotErr)) {
+            hasServerPacks = snapshotDeclaresServerResourcePacks(snapshotPackets);
+        }
+    }
+
     if (!archiveOpened) {
         if (!legacyLoader) {
             ports::logWarn(
@@ -385,8 +477,11 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         mReplayFilePath = filePath;
         mLiveSession    = false;
         mLiveSessionAtomic.store(false, std::memory_order_release);
-        mRecordedGameVersion = std::move(recordedVer);
-        mCompatibilityReport = compatReport;
+        mRecordedGameVersion          = std::move(recordedVer);
+        mCompatibilityReport          = compatReport;
+        mReplayHasServerResourcePacks = hasServerPacks;
+        mLoadedWithServerResourcePacksDisabled =
+            hasServerPacks && ports::platformHost().config().replay.disableServerResourcePacks;
         mCachedLiveEntities.clear();
 
         if (archiveOpened) {
@@ -1191,6 +1286,18 @@ void ReplayEngine::applyEntityVisibility(
 
 void ReplayEngine::clearEntityVisibility() { mBackend.clearEntityVisibility(); }
 
+void ReplayEngine::invalidateEntityVisibility() noexcept { mBackend.invalidateEntityVisibility(); }
+
+bool ReplayEngine::replayHasServerResourcePacks() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mReplayHasServerResourcePacks;
+}
+
+bool ReplayEngine::loadedWithServerResourcePacksDisabled() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mLoadedWithServerResourcePacksDisabled;
+}
+
 void ReplayEngine::saveLayoutPreferences() {
     SaveLayoutPreferencesFn fn;
     {
@@ -1216,7 +1323,9 @@ void ReplayEngine::clearSessionStateLocked() noexcept {
     mCachedLiveEntities.clear();
     mReplayFilePath.clear();
     mRecordedGameVersion.clear();
-    mCompatibilityReport = {};
+    mCompatibilityReport                   = {};
+    mReplayHasServerResourcePacks          = false;
+    mLoadedWithServerResourcePacksDisabled = false;
     mClock.reset(0, false);
     mFullscreenNativeControl = false;
     mCamera.reset();

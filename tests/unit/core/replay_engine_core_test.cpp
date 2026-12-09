@@ -3,6 +3,7 @@
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
+#include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayReloadState.h"
@@ -30,6 +31,7 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/ports/IReplayBackend.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/fakes/fake_zip_archive.h"
@@ -747,6 +749,163 @@ TEST(ReplayPacketStreamerTest, TeleportsLegacyOriginAddPlayerAndDeliversUnparsea
     legacyStreamer.tickSubChunkWaves(2.0f, 5);
     EXPECT_EQ(legacyStreamer.pendingSubChunkCount(), 0u);
     legacyStreamer.close();
+}
+
+// Manual ResourcePacksInfo: mode 0, four flags, empty template PackIdVersion, then the pack count.
+[[nodiscard]] std::string makeResourcePacksInfoPayload(uint32_t packCount) {
+    ByteBuffer buf;
+    buf.writeByte(0u);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.write(std::string(16, '\0').data(), 16);
+    buf.writeUnsignedInt(0u);
+    buf.writeUnsignedInt(0u);
+    buf.writeUnsignedInt(0u);
+    buf.writeByte(0u);
+    buf.writeUnsignedVarInt(packCount);
+    return std::move(buf.mBuffer);
+}
+
+[[nodiscard]] std::string makeResourcePackStackPayload(uint32_t packCount) {
+    ByteBuffer buf;
+    buf.writeUnsignedVarInt(packCount);
+    return std::move(buf.mBuffer);
+}
+
+class PackStatusReplayBackend final : public ports::IReplayBackend {
+public:
+    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
+
+    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {
+        world.active = true;
+        world.joined = true;
+        world.ready  = true;
+        return true;
+    }
+
+    void leaveReplayWorld() override { world = {}; }
+
+    [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
+
+    void applyConfigurationPacket(uint16_t, std::string_view) override {}
+    void applyGamePacket(uint16_t, std::string_view) override {}
+
+    ports::ReplayWorldState world{};
+};
+
+[[nodiscard]] bool startArchiveWithPackPackets(
+    ReplayEngine&         engine,
+    FakeZipArchive&       zip,
+    std::filesystem::path path,
+    std::string           infoPayload,
+    std::string           stackPayload,
+    std::string*          error
+) {
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "PackStatus",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+        },
+        PlaybackSnapshotContext{}
+    );
+    if (!infoPayload.empty()) {
+        writer.recordPacket(PacketIds::ResourcePacksInfo, std::move(infoPayload));
+    }
+    if (!stackPayload.empty()) {
+        writer.recordPacket(PacketIds::ResourcePackStack, std::move(stackPayload));
+    }
+    writer.recordTick();
+    return writer.finishAndSave(zip, path, error) && engine.start(path);
+}
+
+TEST(ReplayEngineTest, ReportsServerResourcePacksFromArchivePackets) {
+    FakePlatformHost host;
+    host.gameVersion                                  = "1.26.60";
+    host.protocolVersion                              = 944;
+    host.hostConfig.replay.disableServerResourcePacks = true;
+    ScopedFakePlatformHost scopedHost(host);
+
+    FakeZipArchive          zip;
+    ScopedFakeZipArchive    scopedZip(zip);
+    PackStatusReplayBackend backend;
+
+    {
+        ReplayEngine engine(backend);
+        std::string  err;
+        ASSERT_TRUE(startArchiveWithPackPackets(engine, zip, "memory/no_packs.playback", {}, {}, &err)) << err;
+        EXPECT_FALSE(engine.replayHasServerResourcePacks());
+        EXPECT_FALSE(engine.loadedWithServerResourcePacksDisabled());
+        engine.requestStop();
+    }
+
+    {
+        ReplayEngine engine(backend);
+        std::string  err;
+        ASSERT_TRUE(startArchiveWithPackPackets(
+            engine,
+            zip,
+            "memory/empty_packs.playback",
+            makeResourcePacksInfoPayload(0),
+            makeResourcePackStackPayload(0),
+            &err
+        )) << err;
+        EXPECT_FALSE(engine.replayHasServerResourcePacks());
+        EXPECT_FALSE(engine.loadedWithServerResourcePacksDisabled());
+        engine.requestStop();
+    }
+
+    {
+        ReplayEngine engine(backend);
+        std::string  err;
+        ASSERT_TRUE(startArchiveWithPackPackets(
+            engine,
+            zip,
+            "memory/info_packs.playback",
+            makeResourcePacksInfoPayload(1),
+            {},
+            &err
+        )) << err;
+        EXPECT_TRUE(engine.replayHasServerResourcePacks());
+        EXPECT_TRUE(engine.loadedWithServerResourcePacksDisabled());
+        engine.requestStop();
+    }
+
+    {
+        ReplayEngine engine(backend);
+        std::string  err;
+        ASSERT_TRUE(startArchiveWithPackPackets(
+            engine,
+            zip,
+            "memory/stack_packs.playback",
+            makeResourcePacksInfoPayload(0),
+            makeResourcePackStackPayload(2),
+            &err
+        )) << err;
+        EXPECT_TRUE(engine.replayHasServerResourcePacks());
+        EXPECT_TRUE(engine.loadedWithServerResourcePacksDisabled());
+        engine.requestStop();
+    }
+
+    host.hostConfig.replay.disableServerResourcePacks = false;
+    {
+        ReplayEngine engine(backend);
+        std::string  err;
+        ASSERT_TRUE(startArchiveWithPackPackets(
+            engine,
+            zip,
+            "memory/packs_enabled.playback",
+            makeResourcePacksInfoPayload(1),
+            {},
+            &err
+        )) << err;
+        EXPECT_TRUE(engine.replayHasServerResourcePacks());
+        EXPECT_FALSE(engine.loadedWithServerResourcePacksDisabled());
+        engine.requestStop();
+    }
 }
 
 // --- ReplayReloadState tests ---

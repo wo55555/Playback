@@ -112,6 +112,10 @@ public:
         uint64_t                                      subjectGeneration
     ) override;
     void clearEntityVisibility() override;
+    void invalidateEntityVisibility() noexcept override;
+
+    [[nodiscard]] bool replayHasServerResourcePacks() const noexcept override;
+    [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept override;
 
     // ports::IReplaySession: Layout persistence hook
     void saveLayoutPreferences() override;
@@ -145,6 +149,8 @@ private:
     std::vector<ports::WorldEntitySnapshot> mCachedLiveEntities;
     std::string                             mRecordedGameVersion;
     format::ReplayCompatibilityReport       mCompatibilityReport{};
+    bool                                    mReplayHasServerResourcePacks{false};
+    bool                                    mLoadedWithServerResourcePacksDisabled{false};
 
     std::atomic<bool>  mActive{false};
     std::atomic<bool>  mLiveSessionAtomic{false};

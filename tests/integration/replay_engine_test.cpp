@@ -416,6 +416,8 @@ public:
 
     void clearEntityVisibility() override { ++clearEntityVisibilityCalls; }
 
+    void invalidateEntityVisibility() noexcept override { ++invalidateEntityVisibilityCalls; }
+
     void syncPreviewAfterSeek() override {
         seekTrace.push_back(SeekTraceKind::SyncPreview);
         ++syncPreviewAfterSeekCalls;
@@ -474,6 +476,7 @@ public:
     uint64_t              lastSubjectGeneration{0};
     int                   applyEntityVisibilityCalls{0};
     int                   clearEntityVisibilityCalls{0};
+    int                   invalidateEntityVisibilityCalls{0};
 };
 
 [[nodiscard]] std::filesystem::path
@@ -812,6 +815,9 @@ TEST(ReplayEngineTest, RuntimeBackendModePlaysBackAndForwardsEnvAndVisibility) {
 
     replay.clearEntityVisibility();
     EXPECT_EQ(replayBackend.clearEntityVisibilityCalls, 1);
+
+    replay.invalidateEntityVisibility();
+    EXPECT_EQ(replayBackend.invalidateEntityVisibilityCalls, 1);
 
     EXPECT_TRUE(replay.setPaused(true));
     EXPECT_TRUE(replay.isPaused());

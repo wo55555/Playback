@@ -193,6 +193,18 @@ std::optional<keyframe::CameraRenderState> ReplayArchiveDispatch::initialCameraP
     };
 }
 
+bool ReplayArchiveDispatch::loadInitialSnapshotPackets(
+    std::vector<format::ReplayPacketEvent>& outPackets,
+    std::string*                            error
+) {
+    outPackets.clear();
+    if (!isOpen()) {
+        setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
+        return false;
+    }
+    return mReader.loadChunkSnapshot(0, outPackets, nullptr, error);
+}
+
 bool ReplayArchiveDispatch::primeInitialSnapshot(ports::IReplayBackend& backend, std::string* error) {
     if (!isOpen()) {
         setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
