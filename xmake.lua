@@ -302,6 +302,7 @@ local playback_core_files = {
     "src/playback/audio/ExportAudioWav.cpp",
     "src/playback/audio/ExternalAudioMixer.cpp",
     "src/playback/audio/PreviewAudioState.cpp",
+    "src/playback/audio/WavDecode.cpp",
     "src/playback/configuration/ConfigStore.cpp",
     "src/playback/core/action/ActionRegistry.cpp",
     "src/playback/core/format/AsyncArchiveWriter.cpp",
@@ -617,6 +618,7 @@ target("playback")
     end)
 
 local playback_unit_test_files = {
+    "tests/unit/audio/wav_decode_test.cpp",
     "tests/unit/core/action_registry_test.cpp",
     "tests/unit/core/adaptive_ui_core_test.cpp",
     "tests/unit/core/audio_and_visuals_state_test.cpp",

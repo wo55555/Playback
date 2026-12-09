@@ -287,6 +287,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioWav.cpp"
     "${PLAYBACK_ROOT}/src/playback/audio/ExternalAudioMixer.cpp"
     "${PLAYBACK_ROOT}/src/playback/audio/PreviewAudioState.cpp"
+    "${PLAYBACK_ROOT}/src/playback/audio/WavDecode.cpp"
     "${PLAYBACK_ROOT}/src/playback/configuration/ConfigStore.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/action/ActionRegistry.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/AsyncArchiveWriter.cpp"
@@ -564,6 +565,7 @@ add_custom_command(
 add_custom_target(playback_android_levipack ALL DEPENDS "${PLAYBACK_LEVIPACK_OUTPUT}")
 
 set(PLAYBACK_UNIT_TEST_SOURCES
+    "${PLAYBACK_ROOT}/tests/unit/audio/wav_decode_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/action_registry_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/adaptive_ui_core_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/audio_and_visuals_state_test.cpp"
