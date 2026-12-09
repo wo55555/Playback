@@ -122,6 +122,37 @@ parsePlayerListAddEntryFields(format::ByteBuffer& buf, uint32_t count) noexcept 
 
 } // namespace
 
+std::optional<SetTimePacketView> parseSetTime(std::string_view payload) noexcept {
+    format::ByteBuffer buf(payload);
+    auto const         timeRes = buf.getVarInt();
+    if (!timeRes) {
+        return std::nullopt;
+    }
+    return SetTimePacketView{.time = timeRes.value()};
+}
+
+std::optional<LevelEventPacketView> parseLevelEvent(std::string_view payload) noexcept {
+    format::ByteBuffer   buf(payload);
+    LevelEventPacketView out;
+
+    auto const eventIdRes = buf.getVarInt();
+    if (!eventIdRes) {
+        return std::nullopt;
+    }
+    out.eventId = eventIdRes.value();
+
+    if (!readFiniteVec3(buf, out.x, out.y, out.z)) {
+        return std::nullopt;
+    }
+
+    auto const dataRes = buf.getVarInt();
+    if (!dataRes) {
+        return std::nullopt;
+    }
+    out.data = dataRes.value();
+    return out;
+}
+
 std::optional<StartGameIdentity> parseStartGameIdentity(std::string_view payload) noexcept {
     format::ByteBuffer buf(payload);
     StartGameIdentity  out;

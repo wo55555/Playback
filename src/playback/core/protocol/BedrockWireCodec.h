@@ -72,7 +72,27 @@ struct PlayerListEntrySummary {
     bool                    isRemove{false};
 };
 
+struct SetTimePacketView {
+    int32_t time{0};
+};
+
+struct LevelEventPacketView {
+    int32_t eventId{0};
+    float   x{0.0f};
+    float   y{0.0f};
+    float   z{0.0f};
+    int32_t data{0};
+};
+
 [[nodiscard]] std::optional<StartGameIdentity> parseStartGameIdentity(std::string_view payload) noexcept;
+
+// Manual-mode wire only. 26.60 SetTimePacket::_read stores one zigzag varint.
+[[nodiscard]] std::optional<SetTimePacketView> parseSetTime(std::string_view payload) noexcept;
+
+// Manual-mode wire only. 26.60 LevelEventPacket::_read stores zigzag, three
+// little-endian floats, then zigzag. Weather ids are StartRaining=3001,
+// StartThunderstorm=3002, StopRaining=3003, StopThunderstorm=3004.
+[[nodiscard]] std::optional<LevelEventPacketView> parseLevelEvent(std::string_view payload) noexcept;
 [[nodiscard]] std::optional<AddPlayerHeader>   parseAddPlayerHeader(std::string_view payload) noexcept;
 [[nodiscard]] std::optional<AddActorHeader>    parseAddActorHeader(std::string_view payload) noexcept;
 [[nodiscard]] std::optional<int64_t>           parseRemoveActorUniqueId(std::string_view payload) noexcept;

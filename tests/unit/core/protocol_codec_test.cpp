@@ -192,6 +192,42 @@ TEST(ReplayIdentityTest, FormatsUuidAndEvaluatesVersionWildcards) {
 
 // --- BedrockWireCodec tests ---
 
+TEST(BedrockWireCodecTest, ParsesSetTimeAndRejectsTruncated) {
+    for (int32_t const time : {int32_t{0}, int32_t{13000}, int32_t{-1}, std::numeric_limits<int32_t>::min()}) {
+        ByteBuffer buf;
+        buf.writeVarInt(time);
+        auto const parsed = parseSetTime(buf.view());
+        ASSERT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed->time, time);
+    }
+    EXPECT_FALSE(parseSetTime({}).has_value());
+    EXPECT_FALSE(parseSetTime(std::string_view{"\x80", 1}).has_value());
+}
+
+TEST(BedrockWireCodecTest, ParsesLevelEventAndRejectsTruncated) {
+    ByteBuffer buf;
+    buf.writeVarInt(3001);
+    buf.writeFloat(1.5f);
+    buf.writeFloat(-64.0f);
+    buf.writeFloat(8.25f);
+    buf.writeVarInt(-7);
+
+    auto const parsed = parseLevelEvent(buf.view());
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->eventId, 3001);
+    EXPECT_NEAR(parsed->x, 1.5f, 1e-4f);
+    EXPECT_NEAR(parsed->y, -64.0f, 1e-4f);
+    EXPECT_NEAR(parsed->z, 8.25f, 1e-4f);
+    EXPECT_EQ(parsed->data, -7);
+
+    EXPECT_FALSE(parseLevelEvent(std::string_view{"\x80", 1}).has_value());
+    auto const truncated = buf.view().substr(0, buf.view().size() - 1);
+    EXPECT_FALSE(parseLevelEvent(truncated).has_value());
+    EXPECT_FALSE(
+        parseLevelEvent(std::string_view{"\x01\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00\x00", 13}).has_value()
+    );
+}
+
 TEST(BedrockWireCodecTest, ParsesStartGameIdentityAndRejectsTruncated) {
     for (int64_t const expectedUid : {int64_t{12345}, int64_t{-42}}) {
         ByteBuffer sgBuf;
