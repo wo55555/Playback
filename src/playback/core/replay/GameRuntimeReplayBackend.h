@@ -60,6 +60,11 @@ public:
     void setObserverPose(keyframe::CameraRenderState const& pose) override;
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
 
+    // Export timeline
+    [[nodiscard]] bool isReplaySettled() const override;
+    void               moveExportObserver(keyframe::CameraRenderState const& pose) override;
+    void               onExportTimeline(bool active) override;
+
     void applyEntityVisibility(
         state::editing::model::SceneVisibility const& visibility,
         uint64_t                                      subjectGeneration

@@ -142,6 +142,15 @@ public:
     // Forgets the last visibility push so the next apply resolves and pushes again.
     virtual void invalidateEntityVisibility() noexcept {}
     virtual void syncPreviewAfterSeek() {}
+
+    // True once pending packet and sub-chunk injections have drained. Export waits on this before the next tick.
+    virtual bool isReplaySettled() const { return true; }
+    // Places the observer at the upcoming tick's camera before that tick's packets are applied.
+    virtual void moveExportObserver(keyframe::CameraRenderState const& pose) { setObserverPose(pose); }
+    // Notifies the backend that an export timeline is driving playback, so it can freeze or resume the world.
+    virtual void onExportTimeline(bool active) { (void)active; }
+    // True when every archive reader has been consumed while the playhead is still short of the export target.
+    virtual bool replayReadersExhausted() const { return false; }
 };
 
 } // namespace playback::ports

@@ -1,6 +1,7 @@
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
+#include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
 #include "playback/core/replay/ReplayEngine.h"
@@ -1070,6 +1071,126 @@ TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) 
     backend.leaveReplayWorld();
     EXPECT_FALSE(backend.streamer().hasActiveStream());
     EXPECT_EQ(backend.streamer().pendingNormalCount(), 0u);
+}
+
+// --- Export dispatch contract ---
+
+class CountingReplayBackend final : public ports::IReplayBackend {
+public:
+    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
+
+    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override { return true; }
+    void               leaveReplayWorld() override {}
+    [[nodiscard]] ports::ReplayWorldState worldState() const override { return {}; }
+
+    void applyConfigurationPacket(uint16_t, std::string_view) override {}
+    void applyGamePacket(uint16_t, std::string_view) override {}
+
+    void beginSnapshot(int32_t chunkIndex, format::PlaybackSnapshotContext const&) override {
+        ++snapshotCount;
+        lastSnapshotChunk = chunkIndex;
+    }
+    void onTickAdvanced(int32_t currentTick, bool) override { lastTick = currentTick; }
+
+    int     snapshotCount{0};
+    int32_t lastSnapshotChunk{-1};
+    int32_t lastTick{-1};
+};
+
+// Writes a one-chunk archive whose ticks sit past the snapshot, so a plain forward seek is InPlaceForward.
+[[nodiscard]] bool writeForwardSeekArchive(FakeZipArchive& zip, std::filesystem::path const& path, std::string* error) {
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "ExportSeek",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 20,
+        },
+        PlaybackSnapshotContext{}
+    );
+    writer.recordPacket(PacketIds::SetTime, "tick-marker");
+    writer.recordTick();
+    writer.recordTick();
+    writer.recordTick();
+    writer.recordTick();
+    return writer.finishAndSave(zip, path, error);
+}
+
+TEST(ReplayArchiveDispatchTest, ForceSnapshotRebuildsWhereDefaultSeekStepsForward) {
+    FakeZipArchive zip;
+    std::string    err;
+    ASSERT_TRUE(writeForwardSeekArchive(zip, "memory/export_seek.playback", &err)) << err;
+
+    ReplayArchiveDispatch dispatch;
+    ASSERT_TRUE(dispatch.open(zip, "memory/export_seek.playback", "1.26.60", 944, &err)) << err;
+    EXPECT_FALSE(dispatch.readersExhausted());
+
+    CountingReplayBackend backend;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    EXPECT_EQ(dispatch.currentTick(), 1);
+    EXPECT_EQ(backend.snapshotCount, 1);
+
+    // Same tick, already loaded: a plain seek is a no-op, a forced one rebuilds the snapshot.
+    ASSERT_TRUE(dispatch.seekToTick(1, backend, &err)) << err;
+    EXPECT_EQ(backend.snapshotCount, 1);
+    ASSERT_TRUE(dispatch.seekToTick(1, backend, ReplayArchiveDispatch::SeekOptions{.forceSnapshot = true}, &err))
+        << err;
+    EXPECT_EQ(backend.snapshotCount, 2);
+    EXPECT_EQ(backend.lastSnapshotChunk, 0);
+    EXPECT_EQ(dispatch.currentTick(), 1);
+
+    // Forward within the chunk: the default steps in place, the forced seek reloads and catches up.
+    ASSERT_TRUE(dispatch.seekToTick(3, backend, &err)) << err;
+    EXPECT_EQ(backend.snapshotCount, 2);
+    EXPECT_EQ(dispatch.currentTick(), 3);
+    // The callback reports the cursor after the tick, matching the session tick after onNextTick.
+    EXPECT_EQ(backend.lastTick, 3);
+
+    ASSERT_TRUE(dispatch.seekToTick(1, backend, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    EXPECT_EQ(dispatch.currentTick(), 2);
+    ASSERT_TRUE(dispatch.seekToTick(4, backend, ReplayArchiveDispatch::SeekOptions{.forceSnapshot = true}, &err))
+        << err;
+    EXPECT_EQ(backend.snapshotCount, 4);
+    EXPECT_EQ(dispatch.currentTick(), 4);
+    // The reloaded snapshot occupies tick 0, and the catch-up cursor stops on the landing tick.
+    EXPECT_EQ(backend.lastTick, 4);
+    EXPECT_TRUE(dispatch.readersExhausted());
+
+    dispatch.close();
+    EXPECT_FALSE(dispatch.readersExhausted());
+}
+
+TEST(ReplayBackendExportContractTest, ReportsSettledOnlyWhenBothQueuesDrain) {
+    PackStatusReplayBackend const defaults;
+    EXPECT_TRUE(defaults.isReplaySettled());
+    EXPECT_FALSE(defaults.replayReadersExhausted());
+
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+
+    FakeGameRuntime          runtime;
+    GameRuntimeReplayBackend backend(runtime);
+    EXPECT_TRUE(backend.isReplaySettled());
+    EXPECT_FALSE(backend.worldState().dimensionTransitionPending);
+    EXPECT_FALSE(backend.replayReadersExhausted());
+
+    backend.applyGamePacket(PacketIds::SetTime, "pending");
+    EXPECT_FALSE(backend.isReplaySettled());
+    backend.clearPendingDispatches();
+    EXPECT_TRUE(backend.isReplaySettled());
+
+    keyframe::CameraRenderState const pose{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 0.0f, 60.0f};
+    backend.moveExportObserver(pose);
+    backend.onExportTimeline(true);
+    ASSERT_TRUE(runtime.cameraOverride.has_value());
+    EXPECT_FLOAT_EQ(runtime.cameraOverride->x, 1.0f);
+    EXPECT_FLOAT_EQ(runtime.cameraOverride->fov, 60.0f);
+    EXPECT_EQ(runtime.cameraOverrideCalls, 1);
 }
 
 } // namespace

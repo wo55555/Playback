@@ -62,7 +62,19 @@ public:
     [[nodiscard]] bool primeInitialSnapshot(ports::IReplayBackend& backend, std::string* error = nullptr);
     [[nodiscard]] bool
     stepTicks(int count, ports::IReplayBackend& backend, bool bulkSeek = false, std::string* error = nullptr);
+
+    // forceSnapshot rebuilds the landing chunk's snapshot even when a plain seek would step forward in place.
+    // Mirrors the PC export-initialization seek (forceExportSnapshot).
+    struct SeekOptions {
+        bool forceSnapshot{false};
+    };
+
     [[nodiscard]] bool seekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error = nullptr);
+    [[nodiscard]] bool
+    seekToTick(int targetTick, ports::IReplayBackend& backend, SeekOptions options, std::string* error = nullptr);
+
+    // True once the open chunk's timeline is consumed and no later chunk remains.
+    [[nodiscard]] bool readersExhausted() const noexcept;
 
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchor(ReplaySampleTime const& time, std::string_view choice) const;

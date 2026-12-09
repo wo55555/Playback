@@ -120,7 +120,7 @@ ports::ReplayWorldState GameRuntimeReplayBackend::worldState() const {
         .joined                     = joined,
         .ready                      = joined && inWorld,
         .transitioning              = transitioning,
-        .dimensionTransitionPending = false,
+        .dimensionTransitionPending = false, // accepted limitation: this backend has no dimension-transition tracker
         .statusBanner               = mLifecycle.statusBanner(),
     };
 }
@@ -175,6 +175,14 @@ void GameRuntimeReplayBackend::clearPendingDispatches() { mStreamer.clearPending
 void GameRuntimeReplayBackend::setObserverPose(keyframe::CameraRenderState const& pose) {
     mRuntime.applyCameraOverride(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.fov);
 }
+
+bool GameRuntimeReplayBackend::isReplaySettled() const {
+    return mStreamer.pendingNormalCount() == 0 && mStreamer.pendingSubChunkCount() == 0;
+}
+
+void GameRuntimeReplayBackend::moveExportObserver(keyframe::CameraRenderState const& pose) { setObserverPose(pose); }
+
+void GameRuntimeReplayBackend::onExportTimeline(bool active) { (void)active; }
 
 void GameRuntimeReplayBackend::applyEntityVisibility(
     state::editing::model::SceneVisibility const& visibility,

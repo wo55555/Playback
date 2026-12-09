@@ -86,6 +86,10 @@ public:
 
     [[nodiscard]] bool readNextTick(ReplayTickBatch& outBatch, bool& reachedEnd, std::string* error = nullptr);
 
+    // True when the open chunk's timeline is consumed and no later chunk remains. Mirrors the PC session's
+    // reader index past the last reader.
+    [[nodiscard]] bool readersExhausted() const noexcept;
+
     [[nodiscard]] std::vector<int> scanDimensionTransitionTicks(std::string* error = nullptr);
 
     [[nodiscard]] bool seekToTick(

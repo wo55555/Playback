@@ -246,12 +246,27 @@ bool ReplayArchiveDispatch::stepTicks(int count, ports::IReplayBackend& backend,
 }
 
 bool ReplayArchiveDispatch::seekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error) {
+    return seekToTick(targetTick, backend, SeekOptions{}, error);
+}
+
+bool ReplayArchiveDispatch::seekToTick(
+    int                    targetTick,
+    ports::IReplayBackend& backend,
+    SeekOptions            options,
+    std::string*           error
+) {
     if (!isOpen()) {
         setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
         return false;
     }
 
-    SeekPlan const plan = mSchedule.planSeek(mCurrentChunkIndex, mCurrentTick, targetTick, mChunkLoaded);
+    SeekPlan plan = mSchedule.planSeek(mCurrentChunkIndex, mCurrentTick, targetTick, mChunkLoaded);
+    // An export-initialization seek rebuilds the landing snapshot instead of fast-forwarding, matching the PC
+    // session's forceExportSnapshot path.
+    if (options.forceSnapshot
+        && (plan.strategy == SeekStrategy::NoOp || plan.strategy == SeekStrategy::InPlaceForward)) {
+        plan.strategy = SeekStrategy::ReloadChunkSnapshot;
+    }
     if (plan.strategy == SeekStrategy::NoOp) {
         return true;
     }
@@ -268,8 +283,13 @@ bool ReplayArchiveDispatch::seekToTick(int targetTick, ports::IReplayBackend& ba
         return false;
     }
 
-    return stepAndFlushBulkSeek(plan.targetLocalTick, backend, error);
+    // The snapshot already occupies its start tick, so catch-up plays only the ticks after it. Stepping the local tick
+    // itself would land one tick past the target, unlike the PC session's snapshot seek.
+    int const catchUpTicks = std::max(0, plan.clampedGlobalTick - mCurrentTick);
+    return stepAndFlushBulkSeek(catchUpTicks, backend, error);
 }
+
+bool ReplayArchiveDispatch::readersExhausted() const noexcept { return isOpen() && mReader.readersExhausted(); }
 
 bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error) {
     format::ReplaySnapshotBatch snap;

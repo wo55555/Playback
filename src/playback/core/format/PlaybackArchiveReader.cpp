@@ -437,6 +437,16 @@ bool PlaybackArchiveReader::loadChunkSnapshot(
     return true;
 }
 
+bool PlaybackArchiveReader::readersExhausted() const noexcept {
+    if (!mIsOpen || mChunks.empty()) {
+        return false;
+    }
+    if (mCurrentChunkIndex < 0 || mCurrentChunkIndex >= static_cast<int>(mChunks.size())) {
+        return true;
+    }
+    return mCurrentChunkIndex + 1 >= static_cast<int>(mChunks.size()) && !mChunkReader.hasRemainingActions();
+}
+
 bool PlaybackArchiveReader::readNextTick(ReplayTickBatch& outBatch, bool& reachedEnd, std::string* error) {
     outBatch   = ReplayTickBatch{};
     reachedEnd = false;
