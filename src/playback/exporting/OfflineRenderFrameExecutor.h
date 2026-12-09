@@ -1,8 +1,7 @@
 ﻿#pragma once
 
 #include "ExportKeyframeApplier.h"
-#include "ExportTypes.h"
-#include "OfflineRenderClockHooks.h"
+#include "IOfflineRenderFrameExecutor.h"
 
 #include <cstdint>
 #include <optional>
@@ -10,18 +9,7 @@
 
 namespace playback::exporting {
 
-enum class OfflineRenderFrameExecutionResult : uint8_t { Waiting, Executed, Failed };
-
-struct OfflineRenderFrameExecutorStatus {
-    bool        open{};
-    bool        renderSizeChanged{};
-    bool        uiStable{};
-    uint32_t    renderWidth{};
-    uint32_t    renderHeight{};
-    std::string message;
-};
-
-class OfflineRenderFrameExecutor {
+class OfflineRenderFrameExecutor final : public IOfflineRenderFrameExecutor {
 public:
     explicit OfflineRenderFrameExecutor(ExportKeyframePorts keyframePorts);
     ~OfflineRenderFrameExecutor();
@@ -34,20 +22,20 @@ public:
         ExportSettings const&                        settings,
         state::editing::model::EditorStateExt const& project,
         std::optional<std::string>                   cameraFallback = std::nullopt
-    );
-    void close();
+    ) override;
+    void close() override;
 
     [[nodiscard]] OfflineRenderFrameExecutionResult
-    executeSample(ExportFramePlan const& frame, OfflineRenderClockToken clockToken);
-    [[nodiscard]] OfflineRenderFrameExecutionResult executeWarmup(OfflineRenderClockToken clockToken);
-    void                                            completeWarmup();
-    void                                            completeSample(visuals::FrameTicket const& ticket);
-    void                                            pollCapture();
-    [[nodiscard]] uint32_t                          extraRenders() const;
+    executeSample(ExportFramePlan const& frame, OfflineRenderClockToken clockToken) override;
+    [[nodiscard]] OfflineRenderFrameExecutionResult executeWarmup(OfflineRenderClockToken clockToken) override;
+    void                                            completeWarmup() override;
+    void                                            completeSample(visuals::FrameTicket const& ticket) override;
+    void                                            pollCapture() override;
+    [[nodiscard]] uint32_t                          extraRenders() const override;
 
-    [[nodiscard]] OfflineRenderFrameExecutorStatus status() const;
-    [[nodiscard]] bool                             isUiStable() const;
-    bool                                           forceFinishDimensionLoading() const;
+    [[nodiscard]] OfflineRenderFrameExecutorStatus status() const override;
+    [[nodiscard]] bool                             isUiStable() const override;
+    bool                                           forceFinishDimensionLoading() const override;
 
 private:
     [[nodiscard]] bool configureRenderSize(ExportSettings const& settings);

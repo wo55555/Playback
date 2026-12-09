@@ -506,6 +506,7 @@ target("playback")
             "src/playback/utils/FfmpegProcess.cpp",
             "src/playback/exporting/EncoderDetection.cpp",
             "src/playback/exporting/OfflineRenderTimeHooks.cpp",
+            "src/playback/exporting/OfflineRenderPlatformPort.cpp",
             "src/playback/exporting/FfmpegVideoWriter.cpp",
             "src/playback/audio/ExportAudioMuxer.cpp",
             "src/playback/audio/ExternalAudioCache.cpp",
