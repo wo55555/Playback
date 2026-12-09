@@ -15,10 +15,6 @@
 
 #include "testing/test_framework.h"
 
-namespace playback::exporting {
-void applyExportEcoMode(bool active) noexcept { (void)active; }
-} // namespace playback::exporting
-
 namespace {
 
 struct PreviewAudioStateGuard {
@@ -34,7 +30,7 @@ struct HudVisibilityStateGuard {
             auto const elem = static_cast<playback::visuals::HudElement>(i);
             prevShown[i]    = playback::visuals::isHudElementShown(elem);
         }
-        playback::exporting::setExportActivityActive(false);
+        (void)playback::exporting::setExportActivityActive(false);
     }
 
     ~HudVisibilityStateGuard() {
@@ -43,7 +39,7 @@ struct HudVisibilityStateGuard {
             playback::visuals::setHudElementShown(elem, prevShown[i]);
         }
         playback::visuals::setHudHiddenForExport(false);
-        playback::exporting::setExportActivityActive(false);
+        (void)playback::exporting::setExportActivityActive(false);
         playback::visuals::setReplayHudContextActive(false);
         playback::visuals::setReplayHudContextProbe(nullptr);
     }
@@ -207,17 +203,17 @@ TEST(ReplayHudVisibilityStateTest, RespectsContextToggleProbeAndExportHide) {
 
     vis::setReplayHudContextProbe(&probeTrue);
     vis::setHudHiddenForExport(true);
-    playback::exporting::setExportActivityActive(false);
+    (void)playback::exporting::setExportActivityActive(false);
     EXPECT_FALSE(vis::isWholeHudHiddenNow());
 
-    playback::exporting::setExportActivityActive(true);
+    (void)playback::exporting::setExportActivityActive(true);
     EXPECT_TRUE(vis::isWholeHudHiddenNow());
 
     vis::setHudHiddenForExport(false);
     EXPECT_FALSE(vis::isWholeHudHiddenNow());
 
     vis::setHudHiddenForExport(true);
-    playback::exporting::setExportActivityActive(false);
+    (void)playback::exporting::setExportActivityActive(false);
     EXPECT_FALSE(vis::isWholeHudHiddenNow());
     EXPECT_FALSE(vis::isNameTagHiddenNow(false));
 }

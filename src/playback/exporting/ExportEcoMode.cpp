@@ -1,7 +1,5 @@
 #include "playback/exporting/ExportEcoMode.h"
 
-#include "playback/exporting/ExportActivity.h"
-
 #include "playback/exporting/EcoModeJournal.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
@@ -12,16 +10,6 @@
 #include <atomic>
 
 namespace playback::exporting {
-
-namespace {
-
-struct ExportEcoModeInstaller {
-    ExportEcoModeInstaller() noexcept { gApplyExportEcoMode.store(&applyExportEcoMode, std::memory_order_release); }
-};
-
-ExportEcoModeInstaller const gExportEcoModeInstaller{};
-
-} // namespace
 
 namespace {
 

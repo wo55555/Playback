@@ -3,6 +3,7 @@
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioMixer.h"
+#include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
@@ -18,8 +19,7 @@ ExportDriverPlatformPort makeWindowsExportDriverPlatformPort() {
 
     port.takeOfflineReplayTickPacing = [] { return runtime::takeOfflineReplayTickPacing(); };
 
-    // The shared core has no client options. The Windows adapter replaces this with the Eco Mode switch.
-    port.applyExportEcoMode = [](bool) {};
+    port.applyExportEcoMode = [](bool active) { applyExportEcoMode(active); };
 
     port.exportBegin     = [](ExportSettings const& settings) { audio::exportcap::exportBegin(settings); };
     port.finalizeSidecar = [] { audio::exportcap::finalizeSidecar(); };

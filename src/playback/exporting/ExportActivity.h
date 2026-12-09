@@ -189,13 +189,9 @@ finishOfflineRenderSceneSubmission(detail::OfflineRenderSceneSubmissionTicket en
         && (state & detail::OfflineRenderSceneReadyBit) == 0;
 }
 
-// The shared core has no client options. Windows installs the Eco Mode switch in this slot.
-inline std::atomic<void (*)(bool) noexcept> gApplyExportEcoMode{nullptr};
-
-inline void setExportActivityActive(bool active) noexcept {
-    if (detail::gExportActivityActive.exchange(active, std::memory_order_acq_rel) != active) {
-        if (auto const apply = gApplyExportEcoMode.load(std::memory_order_acquire)) apply(active);
-    }
+// True when the flag changed. The caller applies Eco Mode only then, so a repeated end does not toggle it twice.
+[[nodiscard]] inline bool setExportActivityActive(bool active) noexcept {
+    return detail::gExportActivityActive.exchange(active, std::memory_order_acq_rel) != active;
 }
 
 [[nodiscard]] inline bool isExportActivityActive() noexcept {

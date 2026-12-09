@@ -243,7 +243,7 @@ struct ServiceHarness {
         );
     }
 
-    ~ServiceHarness() { setExportActivityActive(false); }
+    ~ServiceHarness() { (void)setExportActivityActive(false); }
 
     void attachRenderer() { service->setExportRendererAvailable(true); }
 

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <system_error>
 #include <utility>
 
@@ -34,8 +35,13 @@ std::string resolvedEncoder(ExportSettings const& settings) {
     return encoder;
 }
 
-void updateExportActivity(bool active, ports::IReplaySession const& replay) {
-    setExportActivityActive(active);
+void updateExportActivity(
+    bool                             active,
+    ports::IReplaySession const&     replay,
+    std::function<void(bool)> const& applyEcoMode
+) {
+    // applyExportEcoMode(false) returns immediately unless Eco Mode is suspended, so a second end is harmless.
+    if (setExportActivityActive(active) && applyEcoMode) applyEcoMode(active);
     if (replay.isActive()) replay.publishCompatSnapshot();
 }
 
@@ -160,7 +166,7 @@ bool ReplayExportDriver::start(
     mAtFrameBoundary = true;
     mParked          = false;
     if (mPlatform.takeOfflineReplayTickPacing) (void)mPlatform.takeOfflineReplayTickPacing();
-    updateExportActivity(true, mReplay);
+    updateExportActivity(true, mReplay, mPlatform.applyExportEcoMode);
     mPhase     = Phase::Rendering;
     mStartedAt = std::chrono::steady_clock::now();
     mPauseClock.reset(mStartedAt);
@@ -300,7 +306,7 @@ void ReplayExportDriver::tick() try {
             finalizeAudio();
             mExportAudioTracks.clear();
             restoreReplayState();
-            updateExportActivity(false, mReplay);
+            updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
             mPhase = Phase::Completed;
             ports::logInfo(
                 "Video export completed: {} frames written to {}",
@@ -311,13 +317,13 @@ void ReplayExportDriver::tick() try {
             mExportAudioTracks.clear();
             restoreReplayState();
             discardMuxedAudioCapture();
-            updateExportActivity(false, mReplay);
+            updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
             mPhase = Phase::Cancelled;
         } else if (coordinatorStatus.state == ExportState::Faulted) {
             mExportAudioTracks.clear();
             restoreReplayState();
             discardMuxedAudioCapture();
-            updateExportActivity(false, mReplay);
+            updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
             mPhase = Phase::Faulted;
         }
         return;
@@ -330,7 +336,7 @@ void ReplayExportDriver::tick() try {
         closeCapture(true);
         restoreReplayState();
         discardMuxedAudioCapture();
-        updateExportActivity(false, mReplay);
+        updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
         mPhase = Phase::Faulted;
         return;
     }
@@ -338,7 +344,7 @@ void ReplayExportDriver::tick() try {
         closeCapture(true);
         restoreReplayState();
         discardMuxedAudioCapture();
-        updateExportActivity(false, mReplay);
+        updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
         mPhase = Phase::Cancelled;
         return;
     }
@@ -429,7 +435,7 @@ void ReplayExportDriver::cancel() try {
     if (!preserveFailure) {
         mPhase = Phase::Cancelling;
     } else {
-        updateExportActivity(false, mReplay);
+        updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
     }
 } catch (...) {
     if (mPlatform.applyExportEcoMode) mPlatform.applyExportEcoMode(false);
@@ -450,7 +456,7 @@ void ReplayExportDriver::reset() {
     if (isActive() || mPhase == Phase::Faulted) cancel();
     closeCapture(true);
     mCoordinator.reset();
-    updateExportActivity(false, mReplay);
+    updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
     mPlan.reset();
     mExportAudioTracks.clear();
     mStartedEncoderName.clear();
@@ -610,7 +616,7 @@ void ReplayExportDriver::finish() {
             mPhase = Phase::Cancelling;
         } else {
             restoreReplayState();
-            updateExportActivity(false, mReplay);
+            updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
             mPhase = Phase::Faulted;
         }
         return;

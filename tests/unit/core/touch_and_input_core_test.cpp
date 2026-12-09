@@ -805,12 +805,12 @@ TEST(TouchAndInputCoreTest, VerifiesActiveAndAndroidTargetProfileMetadata) {
 TEST(EditorInputStateTest, TracksVisibilityCaptureAndExportMouseBlocking) {
     struct StateGuard {
         ~StateGuard() {
-            playback::exporting::setExportActivityActive(false);
+            (void)playback::exporting::setExportActivityActive(false);
             playback::editor::input::detail::resetVisibilityAtomics();
         }
     } guard;
 
-    playback::exporting::setExportActivityActive(false);
+    (void)playback::exporting::setExportActivityActive(false);
     playback::editor::input::detail::resetVisibilityAtomics();
 
     EXPECT_FALSE(playback::editor::input::isUiVisible());
@@ -829,9 +829,9 @@ TEST(EditorInputStateTest, TracksVisibilityCaptureAndExportMouseBlocking) {
     EXPECT_TRUE(playback::editor::input::isGameInputCaptured());
     EXPECT_TRUE(playback::editor::input::shouldMCBEConsumeMouse());
 
-    playback::exporting::setExportActivityActive(true);
+    (void)playback::exporting::setExportActivityActive(true);
     EXPECT_FALSE(playback::editor::input::shouldMCBEConsumeMouse());
-    playback::exporting::setExportActivityActive(false);
+    (void)playback::exporting::setExportActivityActive(false);
     EXPECT_TRUE(playback::editor::input::shouldMCBEConsumeMouse());
 
     EXPECT_TRUE(playback::editor::input::detail::exchangeGameInputCaptured(false));
@@ -843,7 +843,7 @@ TEST(EditorInputStateTest, TracksVisibilityCaptureAndExportMouseBlocking) {
     EXPECT_FALSE(playback::editor::input::isUiKeyboardCaptured());
     EXPECT_TRUE(playback::editor::input::shouldMCBEConsumeMouse());
 
-    playback::exporting::setExportActivityActive(true);
+    (void)playback::exporting::setExportActivityActive(true);
     EXPECT_FALSE(playback::editor::input::shouldMCBEConsumeMouse());
 }
 

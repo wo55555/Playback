@@ -142,6 +142,7 @@ public:
 
 struct PlatformLog {
     std::vector<bool>     clockHooks;
+    std::vector<bool>     ecoMode;
     int                   exportBegins{};
     int                   exportEnds{};
     int                   finalizeSidecars{};
@@ -184,7 +185,7 @@ struct DriverHarness {
         driver = std::make_unique<ReplayExportDriver>(coordinator, session, makePlatform(), std::move(keyframes));
     }
 
-    ~DriverHarness() { setExportActivityActive(false); }
+    ~DriverHarness() { (void)setExportActivityActive(false); }
 
     void attachRenderer() { driver->setRendererAvailable(true); }
 
@@ -208,7 +209,8 @@ struct DriverHarness {
             platform.clockInstalled = enable;
             return true;
         };
-        port.exportBegin     = [this](ExportSettings const&) { ++platform.exportBegins; };
+        port.applyExportEcoMode = [this](bool active) { platform.ecoMode.push_back(active); };
+        port.exportBegin        = [this](ExportSettings const&) { ++platform.exportBegins; };
         port.exportEnd       = [this] { ++platform.exportEnds; };
         port.finalizeSidecar = [this] { ++platform.finalizeSidecars; };
         port.sidecarPath     = [this] { return platform.sidecar; };
@@ -371,6 +373,9 @@ TEST(ReplayExportDriverTest, StartHooksClockAndEnablesEcoMode) {
 
     EXPECT_TRUE(harness.driver->isActive());
     EXPECT_TRUE(isExportActivityActive());
+    // The flag changes once on start, so Eco Mode is applied once. A later false is the catch path, which is a no-op
+    // unless Eco Mode was suspended.
+    EXPECT_EQ(harness.platform.ecoMode, (std::vector<bool>{true}));
     EXPECT_EQ(harness.platform.clockHooks, (std::vector<bool>{true}));
     EXPECT_EQ(harness.boundaryBuilds, 1);
     EXPECT_EQ(harness.session.setPausedCalls, 1);
@@ -391,6 +396,8 @@ TEST(ReplayExportDriverTest, CancelRestoresEcoModeAndClock) {
 
     EXPECT_FALSE(harness.driver->isActive());
     EXPECT_FALSE(isExportActivityActive());
+    // Cancel changes the flag once, so the restore is one false. The catch-path false only runs if cancel throws.
+    EXPECT_EQ(harness.platform.ecoMode, (std::vector<bool>{true, false}));
     EXPECT_EQ(harness.platform.clockHooks, (std::vector<bool>{true, false}));
     EXPECT_EQ(harness.platform.exportEnds, 2);
     EXPECT_TRUE(harness.session.paused);
