@@ -1,0 +1,449 @@
+#include "playback/exporting/ExportActivity.h"
+#include "playback/exporting/ExportCoordinator.h"
+#include "playback/exporting/ReplayExportDriver.h"
+#include "playback/state/editing/models/EditorStateExt.h"
+#include "playback/visuals/ExportFrameCapture.h"
+#include "playback/visuals/ReplayHudVisibility.h"
+
+#include "testing/fakes/fake_replay_session.h"
+#include "testing/test_framework.h"
+
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace playback::exporting {
+namespace {
+
+using testing::fakes::FakeReplaySession;
+
+class FakeFrameExecutor final : public IOfflineRenderFrameExecutor {
+public:
+    [[nodiscard]] bool
+    open(ExportSettings const&, state::editing::model::EditorStateExt const&, std::optional<std::string>) override {
+        ++openCalls;
+        if (!openResult) return false;
+        opened = true;
+        return true;
+    }
+    void close() override {
+        ++closeCalls;
+        opened = false;
+    }
+    [[nodiscard]] OfflineRenderFrameExecutionResult
+    executeSample(ExportFramePlan const&, OfflineRenderClockToken) override {
+        return sampleResult;
+    }
+    [[nodiscard]] OfflineRenderFrameExecutionResult executeWarmup(OfflineRenderClockToken) override {
+        ++warmupCalls;
+        return warmupResult;
+    }
+    void                   completeWarmup() override { ++completeWarmupCalls; }
+    void                   completeSample(visuals::FrameTicket const&) override { ++completeSampleCalls; }
+    void                   pollCapture() override {}
+    [[nodiscard]] uint32_t extraRenders() const override { return 0; }
+    [[nodiscard]] OfflineRenderFrameExecutorStatus status() const override {
+        OfflineRenderFrameExecutorStatus current = executorStatus;
+        current.uiStable                         = true;
+        return current;
+    }
+    [[nodiscard]] bool isUiStable() const override { return true; }
+    bool               forceFinishDimensionLoading() const override { return false; }
+
+    bool                              openResult{true};
+    bool                              opened{false};
+    int                               openCalls{};
+    int                               closeCalls{};
+    OfflineRenderFrameExecutionResult sampleResult{OfflineRenderFrameExecutionResult::Executed};
+    OfflineRenderFrameExecutionResult warmupResult{OfflineRenderFrameExecutionResult::Executed};
+    int                               warmupCalls{};
+    int                               completeWarmupCalls{};
+    int                               completeSampleCalls{};
+    OfflineRenderFrameExecutorStatus  executorStatus{};
+};
+
+class FakeFrameCapture final : public visuals::IExportFrameCapture {
+public:
+    [[nodiscard]] bool openExportCapture(uint32_t, uint32_t, std::optional<uint32_t>) override {
+        ++openCalls;
+        captureStatus.state = visuals::FrameTapState::Active;
+        return openResult;
+    }
+    void closeExportCapture() override {
+        ++closeCalls;
+        captureStatus = {};
+    }
+    [[nodiscard]] bool armExportCapture(visuals::FrameTicket const& ticket) override {
+        ++armCalls;
+        armedTicket         = ticket;
+        captureStatus.armed = true;
+        return true;
+    }
+    [[nodiscard]] std::optional<visuals::CapturedFrame> collectExportFrame(std::chrono::milliseconds) override {
+        if (readyFrames.empty()) return std::nullopt;
+        auto frame = std::move(readyFrames.front());
+        readyFrames.pop_front();
+        captureStatus.bufferedFrames = static_cast<uint32_t>(readyFrames.size());
+        return frame;
+    }
+    [[nodiscard]] visuals::FrameTapStatus exportCaptureStatus() const override { return captureStatus; }
+    [[nodiscard]] bool                    canCaptureSubmittedScene() const override { return true; }
+    void                                  pollFrameCapture() override {}
+
+    bool                                openResult{true};
+    int                                 openCalls{};
+    int                                 closeCalls{};
+    int                                 armCalls{};
+    std::optional<visuals::FrameTicket> armedTicket;
+    std::deque<visuals::CapturedFrame>  readyFrames;
+    visuals::FrameTapStatus             captureStatus{};
+};
+
+class RecordingWriter final : public IFrameWriter {
+public:
+    [[nodiscard]] bool open(CompiledExportPlan const&) override {
+        ++openCalls;
+        status_.state = FrameWriterState::Running;
+        return true;
+    }
+    [[nodiscard]] FrameWriterSubmitResult trySubmit(visuals::CapturedFrame& frame) override {
+        submitted.push_back(frame.ticket.frameIndex);
+        ++status_.submittedFrames;
+        return FrameWriterSubmitResult::Accepted;
+    }
+    [[nodiscard]] bool requestFinish() override {
+        ++finishCalls;
+        // The coordinator only reports Completed once the writer says so, which the next status() observes.
+        status_.state = FrameWriterState::Completed;
+        return true;
+    }
+    void requestCancel() override {
+        ++cancelCalls;
+        if (status_.state != FrameWriterState::Completed) status_.state = FrameWriterState::Cancelled;
+    }
+    void                            wait() override { ++waitCalls; }
+    [[nodiscard]] FrameWriterStatus status() const override { return status_; }
+
+    int                   openCalls{};
+    int                   finishCalls{};
+    int                   cancelCalls{};
+    int                   waitCalls{};
+    std::vector<uint64_t> submitted;
+    FrameWriterStatus     status_{};
+};
+
+struct PlatformLog {
+    std::vector<bool>     clockHooks;
+    int                   exportBegins{};
+    int                   exportEnds{};
+    int                   finalizeSidecars{};
+    int                   muxCalls{};
+    int                   mixCalls{};
+    bool                  muxResult{true};
+    bool                  mixResult{true};
+    std::filesystem::path sidecar;
+    bool                  clockInstalled{false};
+};
+
+struct DriverHarness {
+    FakeReplaySession                     session;
+    PlatformLog                           platform;
+    RecordingWriter*                      writer{};
+    FakeFrameExecutor*                    executor{};
+    FakeFrameCapture                      capture;
+    OfflineRenderBoundary*                boundary{};
+    std::chrono::steady_clock::time_point clock{};
+    uint64_t                              nextClockId{1};
+    uint64_t                              nextTickId{1};
+    int                                   tickAfter{0};
+    int                                   boundaryBuilds{};
+    ExportCoordinator                     coordinator;
+    std::unique_ptr<ReplayExportDriver>   driver;
+
+    DriverHarness() : coordinator(makeCoordinatorPorts()) {
+        session.active         = true;
+        session.readyForExport = true;
+        ExportKeyframePorts keyframes;
+        keyframes.session = &session;
+        driver = std::make_unique<ReplayExportDriver>(coordinator, session, makePlatform(), std::move(keyframes));
+    }
+
+    ~DriverHarness() { setExportActivityActive(false); }
+
+    void attachRenderer() { driver->setRendererAvailable(true); }
+
+    [[nodiscard]] ExportCoordinatorPorts makeCoordinatorPorts() {
+        ExportCoordinatorPorts ports;
+        ports.makeWriter = [this](ExportFormat) -> std::unique_ptr<IFrameWriter> {
+            auto created = std::make_unique<RecordingWriter>();
+            writer       = created.get();
+            return created;
+        };
+        ports.isFormatAvailable = [](ExportFormat) { return true; };
+        return ports;
+    }
+
+    [[nodiscard]] ExportDriverPlatformPort makePlatform() {
+        ExportDriverPlatformPort port;
+        port.isIdleDetectionGuardInstalled = [] { return true; };
+        port.isOfflineRenderClockInstalled = [this] { return platform.clockInstalled; };
+        port.hookOfflineRenderClock        = [this](bool enable) {
+            platform.clockHooks.push_back(enable);
+            platform.clockInstalled = enable;
+            return true;
+        };
+        port.exportBegin     = [this](ExportSettings const&) { ++platform.exportBegins; };
+        port.exportEnd       = [this] { ++platform.exportEnds; };
+        port.finalizeSidecar = [this] { ++platform.finalizeSidecars; };
+        port.sidecarPath     = [this] { return platform.sidecar; };
+        port.muxAudioIntoVideo =
+            [this](std::filesystem::path const&, std::filesystem::path const&, ExportContainer, AudioCodec, uint32_t) {
+                ++platform.muxCalls;
+                return platform.muxResult;
+            };
+        port.mixExternalAudioForExport = [this](
+                                             CompiledExportPlan const&,
+                                             std::vector<state::editing::model::AudioTrack> const&,
+                                             std::filesystem::path const&,
+                                             std::filesystem::path const&
+                                         ) {
+            ++platform.mixCalls;
+            return platform.mixResult;
+        };
+        port.takeOfflineReplayTickPacing = [] { return runtime::OfflineReplayTickPacing{}; };
+        port.makeRenderBoundary          = [this](ports::IReplaySession& replay) {
+            ++boundaryBuilds;
+            return makeBoundary(replay);
+        };
+        return port;
+    }
+
+    [[nodiscard]] std::unique_ptr<OfflineRenderBoundary> makeBoundary(ports::IReplaySession& replay) {
+        auto owned = std::make_unique<FakeFrameExecutor>();
+        executor   = owned.get();
+        clock      = std::chrono::steady_clock::time_point{};
+        OfflineRenderPlatformPort port;
+        port.isClockInstalled   = [] { return true; };
+        port.now                = [this] { return clock; };
+        port.publishClockSample = [this](OfflineRenderClockSample, OfflineRenderClockToken& token) {
+            token.id = nextClockId++;
+            return OfflineRenderClockPublishResult::Published;
+        };
+        port.clearClockSample = [](OfflineRenderClockToken) {};
+        port.wasSampleApplied = [](OfflineRenderClockToken) { return true; };
+        port.beginTickGate    = [] { return true; };
+        port.endTickGate      = [] {};
+        port.requestTick      = [this](runtime::OfflineReplayTickToken& token) {
+            token.id = nextTickId++;
+            return runtime::OfflineReplayTickRequestResult::Requested;
+        };
+        port.wasTickCompleted = [](runtime::OfflineReplayTickToken) { return true; };
+        port.tickCompletion   = [this](runtime::OfflineReplayTickToken token) {
+            runtime::OfflineReplayTickCompletion completion;
+            completion.token              = token.id;
+            completion.replayTickBefore   = session.appliedTick;
+            completion.replayTickAfter    = tickAfter;
+            completion.clientTickExecuted = true;
+            return std::optional<runtime::OfflineReplayTickCompletion>{completion};
+        };
+        port.capture       = &capture;
+        auto boundaryOwned = std::make_unique<OfflineRenderBoundary>(replay, std::move(port), std::move(owned));
+        boundary           = boundaryOwned.get();
+        return boundaryOwned;
+    }
+};
+
+state::editing::model::EditorStateExt makeProject(int outTick = 40) {
+    state::editing::model::EditorStateExt project;
+    project.totalTicks = outTick;
+    state::editing::model::CameraEntity camera;
+    camera.id   = "cam-1";
+    camera.name = "Main";
+    state::editing::model::Clip clip;
+    clip.id            = "clip-1";
+    clip.inTick        = 0;
+    clip.outTick       = outTick;
+    clip.exportEnabled = true;
+    camera.clips.push_back(std::move(clip));
+    project.cameras.push_back(std::move(camera));
+    return project;
+}
+
+ExportSettings makeSettings() {
+    ExportSettings settings;
+    settings.outputDirectory = "exports";
+    settings.outputName      = "driver";
+    settings.container       = ExportContainer::PngSequence;
+    settings.videoCodec      = ExportVideoCodec::Png;
+    settings.encoder         = ExportEncoderBackend::Software;
+    settings.frameRate       = {1, 1};
+    settings.startTick       = 0;
+    settings.endTick         = 0;
+    settings.resolutionX     = 16;
+    settings.resolutionY     = 16;
+    settings.warmupFrames    = 1;
+    settings.audio           = false;
+    settings.externalAudio   = false;
+    return settings;
+}
+
+// The adapter drives the export from tickExport(), which only calls tick().
+void pumpUntil(DriverHarness& harness, ExportState, int limit = 24) {
+    for (int step = 0; step < limit && harness.driver->isActive(); ++step) {
+        if (harness.capture.captureStatus.armed && harness.capture.readyFrames.empty()) {
+            visuals::CapturedFrame captured;
+            captured.ticket = *harness.capture.armedTicket;
+            captured.width  = 1;
+            captured.height = 1;
+            harness.capture.readyFrames.push_back(captured);
+            harness.capture.captureStatus.bufferedFrames = 1;
+            harness.capture.captureStatus.armed          = false;
+        }
+        harness.driver->tick();
+    }
+}
+
+TEST(ReplayExportDriverTest, StartFailsWhenSessionNotActive) {
+    DriverHarness harness;
+    harness.session.active = false;
+    harness.attachRenderer();
+
+    EXPECT_FALSE(harness.driver->start(makeSettings(), makeProject()));
+
+    EXPECT_FALSE(harness.driver->isActive());
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Faulted);
+    EXPECT_EQ(harness.coordinator.status().error, ExportError::ReplayUnavailable);
+    EXPECT_EQ(harness.platform.clockHooks, (std::vector<bool>{true, false}));
+    EXPECT_EQ(harness.platform.exportBegins, 0);
+    EXPECT_EQ(harness.session.setPausedCalls, 0);
+}
+
+TEST(ReplayExportDriverTest, StartFailsWhenRendererUnavailable) {
+    DriverHarness harness;
+    harness.session.active         = true;
+    harness.session.readyForExport = true;
+
+    EXPECT_FALSE(harness.driver->isAvailable());
+    EXPECT_FALSE(harness.driver->start(makeSettings(), makeProject()));
+
+    EXPECT_EQ(harness.coordinator.status().error, ExportError::CaptureUnavailable);
+    EXPECT_EQ(harness.boundaryBuilds, 0);
+    EXPECT_EQ(harness.platform.clockHooks, (std::vector<bool>{true, false}));
+    EXPECT_EQ(harness.platform.exportBegins, 0);
+}
+
+TEST(ReplayExportDriverTest, StartHooksClockAndEnablesEcoMode) {
+    DriverHarness harness;
+    harness.attachRenderer();
+    EXPECT_TRUE(harness.driver->isAvailable());
+
+    EXPECT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+
+    EXPECT_TRUE(harness.driver->isActive());
+    EXPECT_TRUE(isExportActivityActive());
+    EXPECT_EQ(harness.platform.clockHooks, (std::vector<bool>{true}));
+    EXPECT_EQ(harness.boundaryBuilds, 1);
+    EXPECT_EQ(harness.session.setPausedCalls, 1);
+    EXPECT_TRUE(harness.session.paused);
+    EXPECT_EQ(harness.executor->openCalls, 1);
+    EXPECT_EQ(harness.platform.exportBegins, 0);
+}
+
+TEST(ReplayExportDriverTest, CancelRestoresEcoModeAndClock) {
+    DriverHarness harness;
+    harness.attachRenderer();
+    harness.session.paused = true;
+    EXPECT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_TRUE(isExportActivityActive());
+
+    harness.driver->cancel();
+    harness.driver->tick();
+
+    EXPECT_FALSE(harness.driver->isActive());
+    EXPECT_FALSE(isExportActivityActive());
+    EXPECT_EQ(harness.platform.clockHooks, (std::vector<bool>{true, false}));
+    EXPECT_EQ(harness.platform.exportEnds, 2);
+    EXPECT_TRUE(harness.session.paused);
+    EXPECT_GT(harness.executor->closeCalls, 0);
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Cancelled);
+}
+
+TEST(ReplayExportDriverTest, FinishWithoutAudioSkipsMux) {
+    DriverHarness harness;
+    harness.attachRenderer();
+    auto settings          = makeSettings();
+    settings.audio         = false;
+    settings.externalAudio = false;
+    EXPECT_TRUE(harness.driver->start(settings, makeProject()));
+
+    pumpUntil(harness, ExportState::Completed);
+
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Completed);
+    EXPECT_FALSE(harness.driver->isActive());
+    EXPECT_FALSE(isExportActivityActive());
+    EXPECT_EQ(harness.platform.exportBegins, 0);
+    EXPECT_EQ(harness.platform.finalizeSidecars, 1);
+    EXPECT_EQ(harness.platform.muxCalls, 0);
+    EXPECT_EQ(harness.platform.mixCalls, 0);
+    EXPECT_EQ(harness.platform.exportEnds, 2);
+    EXPECT_FALSE(isExportActivityActive());
+    ASSERT_NE(harness.writer, nullptr);
+    EXPECT_EQ(harness.writer->finishCalls, 1);
+    EXPECT_FALSE(harness.writer->submitted.empty());
+}
+
+TEST(ReplayExportDriverTest, FinishWithExternalAudioCallsFinalizeAndMix) {
+    DriverHarness harness;
+    harness.attachRenderer();
+    // A PNG sequence is written in-process, so the plan does not need a detected video encoder.
+    auto settings                             = makeSettings();
+    settings.audio                            = false;
+    settings.externalAudio                    = true;
+    auto                              project = makeProject();
+    state::editing::model::AudioTrack track;
+    track.id      = "audio-1";
+    track.enabled = true;
+    state::editing::model::AudioClip clip;
+    clip.id       = "clip-audio";
+    clip.filePath = "theme.wav";
+    clip.volume   = 1.0f;
+    track.clips.push_back(std::move(clip));
+    project.audioTracks.push_back(std::move(track));
+    EXPECT_TRUE(harness.driver->start(settings, project));
+
+    pumpUntil(harness, ExportState::Completed);
+
+    // Game-audio mux reads the sidecar size from disk, so it is not reachable from an in-memory fake.
+    // External audio is decided in memory: finalize runs, the mix is attempted, and a failed mix skips the mux.
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Completed);
+    EXPECT_EQ(harness.platform.exportBegins, 0);
+    EXPECT_EQ(harness.platform.finalizeSidecars, 1);
+    EXPECT_EQ(harness.platform.mixCalls, 1);
+    EXPECT_EQ(harness.platform.muxCalls, 0);
+    EXPECT_EQ(harness.platform.exportEnds, 2);
+}
+
+TEST(ReplayExportDriverTest, DriverRestoresPausedStateAfterExport) {
+    DriverHarness harness;
+    harness.attachRenderer();
+    harness.session.paused = false;
+    EXPECT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_TRUE(harness.session.paused);
+    EXPECT_EQ(harness.session.setPausedCalls, 1);
+
+    pumpUntil(harness, ExportState::Completed);
+
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Completed);
+    EXPECT_FALSE(harness.session.paused);
+    EXPECT_EQ(harness.session.setPausedCalls, 2);
+    EXPECT_GT(harness.session.compatPublishes, 0);
+    EXPECT_FALSE(visuals::isWholeHudHiddenNow());
+}
+
+} // namespace
+} // namespace playback::exporting

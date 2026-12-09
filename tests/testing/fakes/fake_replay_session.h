@@ -18,12 +18,18 @@ public:
     [[nodiscard]] bool                  isActive() const noexcept override { return active; }
     [[nodiscard]] bool                  hasJoinedReplayWorld() const noexcept override { return false; }
     [[nodiscard]] bool                  isReplayWorldReady() const override { return false; }
+    [[nodiscard]] bool                                    isReadyForExport() const override { return readyForExport; }
     [[nodiscard]] std::filesystem::path getReplayFilePath() const override { return {}; }
     [[nodiscard]] std::string           recordedGameVersion() const override { return {}; }
     [[nodiscard]] core::format::ReplayCompatibilityReport compatibilityReport() const override { return {}; }
 
-    [[nodiscard]] bool  isPaused() const override { return false; }
-    [[nodiscard]] bool  setPaused(bool) override { return false; }
+    [[nodiscard]] bool isPaused() const override { return paused; }
+    [[nodiscard]] bool setPaused(bool next) override {
+        ++setPausedCalls;
+        if (!setPausedResult) return false;
+        paused = next;
+        return true;
+    }
     [[nodiscard]] int   getCurrentTick() const override { return appliedTick; }
     [[nodiscard]] int   getAppliedReplayTick() const override { return appliedTick; }
     [[nodiscard]] int   getTotalTicks() const override { return 0; }
@@ -122,6 +128,10 @@ public:
     [[nodiscard]] bool isDimensionTransitionPending() const noexcept override { return dimensionTransitionPending; }
 
     bool                                       active{false};
+    bool                                       readyForExport{false};
+    bool                                       paused{false};
+    bool                                       setPausedResult{true};
+    int                                        setPausedCalls{};
     int                                        appliedTick{0};
     bool                                       seekPending{false};
     bool                                       dimensionTransitionPending{false};
