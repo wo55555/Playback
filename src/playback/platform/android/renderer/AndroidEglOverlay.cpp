@@ -8,6 +8,7 @@
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
+#include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/visuals/ReplayThumbnail.h"
@@ -901,6 +902,19 @@ bool AndroidEglOverlay::isHooked() const noexcept { return mHooked.load(std::mem
 
 uint64_t AndroidEglOverlay::frameCount() const noexcept { return mFrameCount.load(std::memory_order_relaxed); }
 
+void AndroidEglOverlay::setExportFrameCapture(AndroidExportFrameCapture* capture) noexcept {
+    mExportCapture.store(capture, std::memory_order_release);
+}
+
+bool AndroidEglOverlay::readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
+    int const width  = mSurfaceWidth.load(std::memory_order_relaxed);
+    int const height = mSurfaceHeight.load(std::memory_order_relaxed);
+    if (!readDefaultFramebufferRgba(width, height, rgba)) return false;
+    w = static_cast<uint32_t>(width);
+    h = static_cast<uint32_t>(height);
+    return true;
+}
+
 int AndroidEglOverlay::surfaceWidth() const noexcept { return mSurfaceWidth.load(std::memory_order_relaxed); }
 
 int AndroidEglOverlay::surfaceHeight() const noexcept { return mSurfaceHeight.load(std::memory_order_relaxed); }
@@ -1465,6 +1479,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
 
         servicePendingThumbnail(w, h);
         serviceCaptureRequest(w, h, true);
+        if (auto* capture = mExportCapture.load(std::memory_order_acquire)) capture->onFrameReady();
         renderImGuiFrame(w, h);
         serviceCaptureRequest(w, h, false);
     }

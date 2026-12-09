@@ -23,6 +23,8 @@
 
 namespace playback::platform::android {
 
+class AndroidExportFrameCapture;
+
 class AndroidEglOverlay final : public editor::graphics::IOverlayRenderer {
 public:
     using FrameRenderCallback = std::function<void(int surfaceW, int surfaceH, float dpiScale)>;
@@ -35,6 +37,7 @@ public:
     [[nodiscard]] void* acquireReplayThumbnailTexture(std::filesystem::path const& path) override;
 
     void setFrameRenderCallback(FrameRenderCallback cb);
+    void setExportFrameCapture(AndroidExportFrameCapture* capture) noexcept;
 
     void                                   setSafeAreaInsets(float left, float top, float right, float bottom) noexcept;
     [[nodiscard]] core::ui::SafeAreaInsets safeAreaInsets() const noexcept;
@@ -58,6 +61,8 @@ public:
         bool                  captureBeforeUi = true
     );
     bool consumeCapturedReplayThumbnailRgba(std::vector<uint8_t>& outRgba, int& outW, int& outH, int waitMs = 0);
+    // Swap-detour only: the EGL context must already be current. Reads the default framebuffer before overlay UI.
+    bool readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba);
 
     void onActivityPause();
     void onActivityResume();
@@ -94,11 +99,12 @@ private:
     void                evictOldestThumbnailIfNeeded();
     void                clearThumbnailTextures(bool deleteGlObjects);
 
-    std::atomic<bool>     mHooked{false};
-    std::atomic<bool>     mPaused{false};
-    std::atomic<uint64_t> mFrameCount{0};
-    std::atomic<int>      mSurfaceWidth{0};
-    std::atomic<int>      mSurfaceHeight{0};
+    std::atomic<bool>                       mHooked{false};
+    std::atomic<bool>                       mPaused{false};
+    std::atomic<uint64_t>                   mFrameCount{0};
+    std::atomic<AndroidExportFrameCapture*> mExportCapture{nullptr};
+    std::atomic<int>                        mSurfaceWidth{0};
+    std::atomic<int>                        mSurfaceHeight{0};
     std::atomic<int>      mActiveDetourDepth{0};
     void*                 mOrigEglSwapBuffers{nullptr};
 

@@ -126,6 +126,7 @@ public:
     [[nodiscard]] uint64_t                  subChunkRequestCount() const noexcept {
         return mSubChunkRequestCount.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t updateTickCount() const noexcept { return mUpdateTicks.load(std::memory_order_acquire); }
     [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests();
     [[nodiscard]] std::filesystem::path    worldsRootPath() const;
     [[nodiscard]] AndroidLivePose          readLivePose() const noexcept;

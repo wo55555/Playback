@@ -11,12 +11,16 @@
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorRootView.h"
+#include "playback/exporting/PngSequenceWriter.h"
+#include "playback/exporting/ReplayExportService.h"
+#include "playback/exporting/SoftwareOfflineRender.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/io/ReplayLibrary.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
+#include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
 #include "playback/platform/android/renderer/AndroidHudOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
@@ -274,6 +278,52 @@ public:
         mReplaySession->setLegacyReplayLoader(&AndroidReplayStore::loadLegacyReplay);
         mReplaySession->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });
         mReplaySession->sweepOrphanWorldsIfIdle();
+
+        auto& overlay = AndroidEglOverlay::instance();
+        mExportCapture =
+            std::make_unique<AndroidExportFrameCapture>([](uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
+                return AndroidEglOverlay::instance().readFramebufferForExport(w, h, rgba);
+            });
+        overlay.setExportFrameCapture(mExportCapture.get());
+
+        playback::exporting::ExportCoordinatorPorts coordinatorPorts;
+        coordinatorPorts.makeWriter =
+            [](playback::exporting::ExportFormat format) -> std::unique_ptr<playback::exporting::IFrameWriter> {
+            if (format == playback::exporting::ExportFormat::PngSequence) {
+                return std::make_unique<playback::exporting::PngSequenceWriter>();
+            }
+            return nullptr;
+        };
+        coordinatorPorts.isFormatAvailable = [](playback::exporting::ExportFormat format) {
+            return format == playback::exporting::ExportFormat::PngSequence;
+        };
+        coordinatorPorts.onFrameAccepted = [](uint64_t, bool, bool) {};
+
+        playback::exporting::SoftwareOfflineRenderSources sources;
+        sources.clientUpdateCount   = [] { return AndroidGameRuntime::instance().updateTickCount(); };
+        sources.presentedFrameCount = [] { return AndroidEglOverlay::instance().frameCount(); };
+        sources.now                 = {};
+        sources.sessionTick         = {};
+        sources.capture             = mExportCapture.get();
+        auto driverPlatform         = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
+
+        playback::exporting::ExportKeyframePorts keyframePorts;
+        keyframePorts.session = mReplaySession.get();
+
+        playback::exporting::ReplayExportServiceOptions serviceOptions;
+        serviceOptions.isFormatAvailable = [](playback::exporting::ExportFormat format) {
+            return format == playback::exporting::ExportFormat::PngSequence;
+        };
+        serviceOptions.exportAvailable = eglHooked;
+        mExportService                 = std::make_unique<playback::exporting::ReplayExportService>(
+            *mReplaySession,
+            std::move(coordinatorPorts),
+            std::move(driverPlatform),
+            std::move(keyframePorts),
+            std::move(serviceOptions)
+        );
+        mReplaySession->attachExportService(mExportService.get());
+
         std::weak_ptr<std::atomic<bool>> const                 weakAlive   = mAlive;
         std::weak_ptr<core::replay::ReplayEngine> const        weakSession = mReplaySession;
         AndroidGameRuntime::instance().setWorldEntitiesProvider(
@@ -459,6 +509,7 @@ public:
         integration::setCompatRecorderSource(nullptr);
         mCompatRecorderSource.reset();
         if (mReplaySession) {
+            mReplaySession->setExportRendererAvailable(false);
             mReplaySession->requestStop();
         }
         if (mRecordingEngine) {
@@ -468,11 +519,19 @@ public:
         AndroidGameRuntime::instance().clearCameraOverride();
         AndroidGameRuntime::instance().setForceHideHud(false);
 
+        AndroidEglOverlay::instance().setExportFrameCapture(nullptr);
         AndroidEglOverlay::instance().uninstallHook();
         AndroidInputBridge::instance().uninstall();
         AndroidGameRuntime::instance().shutdown();
         AndroidGameRuntime::instance().waitForActiveDetours(1000);
+        (void)AndroidEglOverlay::instance().waitForActiveDetours(1000);
 
+        if (mReplaySession) {
+            mReplaySession->attachExportService(nullptr);
+        }
+        mExportService.reset();
+        mExportCapture.reset();
+        mExportRendererAnnounced = false;
         mReplaySession.reset();
         mRecordingEngine.reset();
         mRuntimePort.reset();
@@ -511,6 +570,12 @@ private:
             || !recordingVm) {
             return;
         }
+
+        if (!mExportRendererAnnounced) {
+            mReplaySession->setExportRendererAvailable(true);
+            mExportRendererAnnounced = true;
+        }
+        editorController->tickExportBeforeClientUpdate();
 
         mReplaySession->tickFrame(dt);
         bool const replaySuppressesCapture = mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning();
@@ -597,27 +662,30 @@ private:
         AndroidInputBridge::instance().setOverlayHitRects(hitRects, consumeAll);
     }
 
-    std::string                                        mModId;
-    std::filesystem::path                              mModDir;
-    std::unique_ptr<AndroidPlatformHost>               mHost;
-    std::unique_ptr<io::LibzipArchive>                 mZipArchive;
-    std::unique_ptr<AndroidGameRuntimePort>            mRuntimePort;
-    std::unique_ptr<core::recording::RecordingEngine>  mRecordingEngine;
-    std::unique_ptr<AndroidCompatRecorderSource>       mCompatRecorderSource;
-    std::shared_ptr<core::replay::ReplayEngine>        mReplaySession;
-    std::unique_ptr<AndroidRecordingSessionAdapter>    mRecordingSession;
-    app::EditorRuntimeHost                             mEditorRuntime;
-    app::PlaybackUiHost                                mUiHost;
-    std::atomic<std::size_t>                           mRenderThreadIdHash{0};
-    std::atomic<bool>                                  mEnabled{false};
-    std::shared_ptr<std::atomic<bool>>                 mAlive;
-    std::atomic<bool>                                  mStudioPillEnabled{true};
-    std::atomic<bool>                                  mNativeUiPackPresent{false};
-    std::atomic<bool>                                  mExportingActive{false};
-    core::ui::FloatingPillState                        mStudioPill{};
-    std::atomic<bool>                                  mHadCameraActive{false};
-    bool                                               mThumbnailRequestedForRecording{false};
-    std::chrono::steady_clock::time_point              mLastRenderFrame{};
+    std::string                                               mModId;
+    std::filesystem::path                                     mModDir;
+    std::unique_ptr<AndroidPlatformHost>                      mHost;
+    std::unique_ptr<io::LibzipArchive>                        mZipArchive;
+    std::unique_ptr<AndroidGameRuntimePort>                   mRuntimePort;
+    std::unique_ptr<core::recording::RecordingEngine>         mRecordingEngine;
+    std::unique_ptr<AndroidCompatRecorderSource>              mCompatRecorderSource;
+    std::shared_ptr<core::replay::ReplayEngine>               mReplaySession;
+    std::unique_ptr<AndroidExportFrameCapture>                mExportCapture;
+    std::unique_ptr<playback::exporting::ReplayExportService> mExportService;
+    bool                                                      mExportRendererAnnounced{false};
+    std::unique_ptr<AndroidRecordingSessionAdapter>           mRecordingSession;
+    app::EditorRuntimeHost                                    mEditorRuntime;
+    app::PlaybackUiHost                                       mUiHost;
+    std::atomic<std::size_t>                                  mRenderThreadIdHash{0};
+    std::atomic<bool>                                         mEnabled{false};
+    std::shared_ptr<std::atomic<bool>>                        mAlive;
+    std::atomic<bool>                                         mStudioPillEnabled{true};
+    std::atomic<bool>                                         mNativeUiPackPresent{false};
+    std::atomic<bool>                                         mExportingActive{false};
+    core::ui::FloatingPillState                               mStudioPill{};
+    std::atomic<bool>                                         mHadCameraActive{false};
+    bool                                                      mThumbnailRequestedForRecording{false};
+    std::chrono::steady_clock::time_point                     mLastRenderFrame{};
 };
 
 } // namespace playback::platform::android

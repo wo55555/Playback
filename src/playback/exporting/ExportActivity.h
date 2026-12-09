@@ -1,7 +1,5 @@
 ﻿#pragma once
 
-#include "playback/exporting/ExportEcoMode.h"
-
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -191,9 +189,12 @@ finishOfflineRenderSceneSubmission(detail::OfflineRenderSceneSubmissionTicket en
         && (state & detail::OfflineRenderSceneReadyBit) == 0;
 }
 
+// The shared core has no client options. Windows installs the Eco Mode switch in this slot.
+inline std::atomic<void (*)(bool) noexcept> gApplyExportEcoMode{nullptr};
+
 inline void setExportActivityActive(bool active) noexcept {
     if (detail::gExportActivityActive.exchange(active, std::memory_order_acq_rel) != active) {
-        applyExportEcoMode(active);
+        if (auto const apply = gApplyExportEcoMode.load(std::memory_order_acquire)) apply(active);
     }
 }
 
