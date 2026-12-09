@@ -1,0 +1,460 @@
+#include "playback/exporting/OfflineRenderBoundary.h"
+#include "playback/exporting/SoftwareOfflineRender.h"
+#include "playback/state/editing/models/EditorStateExt.h"
+
+#include "testing/fakes/fake_replay_session.h"
+#include "testing/test_framework.h"
+
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <utility>
+
+namespace playback::exporting {
+namespace {
+
+class CountingCapture final : public visuals::IExportFrameCapture {
+public:
+    [[nodiscard]] bool openExportCapture(uint32_t, uint32_t, std::optional<uint32_t>) override {
+        captureStatus.state = visuals::FrameTapState::Active;
+        return true;
+    }
+    void               closeExportCapture() override { captureStatus = {}; }
+    [[nodiscard]] bool armExportCapture(visuals::FrameTicket const& ticket) override {
+        armedTicket         = ticket;
+        captureStatus.armed = true;
+        return true;
+    }
+    [[nodiscard]] std::optional<visuals::CapturedFrame> collectExportFrame(std::chrono::milliseconds) override {
+        if (readyFrames.empty()) return std::nullopt;
+        auto frame = std::move(readyFrames.front());
+        readyFrames.pop_front();
+        captureStatus.bufferedFrames = static_cast<uint32_t>(readyFrames.size());
+        return frame;
+    }
+    [[nodiscard]] visuals::FrameTapStatus exportCaptureStatus() const override { return captureStatus; }
+    [[nodiscard]] bool                    canCaptureSubmittedScene() const override { return true; }
+    void                                  pollFrameCapture() override {}
+
+    std::optional<visuals::FrameTicket> armedTicket;
+    std::deque<visuals::CapturedFrame>  readyFrames;
+    visuals::FrameTapStatus             captureStatus{};
+};
+
+struct Counters {
+    uint64_t                              updates{};
+    uint64_t                              presented{};
+    std::chrono::steady_clock::time_point clock{};
+    CountingCapture                       capture;
+    // The session whose applied tick the gate reports. A client update moves it, as the game tick does.
+    testing::fakes::FakeReplaySession* session{};
+
+    [[nodiscard]] SoftwareOfflineRenderSources sources() {
+        SoftwareOfflineRenderSources wired;
+        wired.clientUpdateCount   = [this] { return updates; };
+        wired.presentedFrameCount = [this] { return presented; };
+        wired.now                 = [this] { return clock; };
+        wired.sessionTick         = [this] { return session ? session->appliedTick : 0; };
+        wired.capture             = &capture;
+        return wired;
+    }
+
+    // One executed client update. The game tick advances the applied replay tick inside that update, so the fake does
+    // the same before the gate is asked whether the request completed.
+    void runClientUpdate() {
+        ++updates;
+        if (session && session->appliedTick < std::numeric_limits<int>::max()) ++session->appliedTick;
+    }
+
+    // One pass of the game loop: the client update runs, then the compositor presents. The boundary's tick gate waits
+    // on the first and its clock sample is applied by the second, so a simulated frame has to do both, in that order.
+    void runOneFrame() {
+        runClientUpdate();
+        ++presented;
+    }
+};
+
+OfflineRenderClockSample sampleAt(int64_t tick) {
+    OfflineRenderClockSample sample;
+    sample.replayTime = visuals::ReplaySampleTime{tick, 1};
+    sample.clientTime = visuals::ReplaySampleTime{tick, 1};
+    sample.kind       = OfflineRenderClockKind::Capture;
+    return sample;
+}
+
+ExportFramePlan frameAt(uint64_t index, int64_t tick) {
+    ExportFramePlan frame;
+    frame.replayTickNumerator   = tick;
+    frame.replayTickDenominator = 1;
+    frame.clientTickNumerator   = tick;
+    frame.clientTickDenominator = 1;
+    frame.ticket.frameIndex     = index;
+    frame.ticket.ptsNumerator   = static_cast<int64_t>(index);
+    frame.ticket.ptsDenominator = 1;
+    return frame;
+}
+
+TEST(SoftwareOfflineRenderTest, TickGateUnavailableWithoutClientUpdates) {
+    SoftwareOfflineRenderSources sources;
+    sources.presentedFrameCount = [] { return uint64_t{0}; };
+    auto const port             = makeSoftwareOfflineRenderPlatformPort(sources);
+
+    EXPECT_FALSE(port.beginTickGate());
+    runtime::OfflineReplayTickToken token;
+    EXPECT_EQ(port.requestTick(token), runtime::OfflineReplayTickRequestResult::Unavailable);
+    EXPECT_FALSE(token);
+}
+
+TEST(SoftwareOfflineRenderTest, TickGateCompletesOnlyAfterClientUpdateAdvances) {
+    Counters   counters;
+    auto const port = makeSoftwareOfflineRenderPlatformPort(counters.sources());
+
+    EXPECT_TRUE(port.beginTickGate());
+    runtime::OfflineReplayTickToken token;
+    EXPECT_EQ(port.requestTick(token), runtime::OfflineReplayTickRequestResult::Requested);
+    EXPECT_TRUE(token);
+    EXPECT_FALSE(port.wasTickCompleted(token));
+    EXPECT_FALSE(port.tickCompletion(token).has_value());
+
+    ++counters.updates;
+
+    EXPECT_TRUE(port.wasTickCompleted(token));
+    auto const completion = port.tickCompletion(token);
+    ASSERT_TRUE(completion.has_value());
+    EXPECT_TRUE(completion->clientTickExecuted);
+    // No session is bound, so both ends stay 0, the same as a tick that did not move.
+    EXPECT_EQ(completion->replayTicksAdvanced(), 0);
+    EXPECT_EQ(completion->replayTickBefore, 0);
+    EXPECT_EQ(completion->replayTickAfter, 0);
+}
+
+TEST(SoftwareOfflineRenderTest, CompletionReportsSessionTickBeforeAndAfter) {
+    Counters                          counters;
+    testing::fakes::FakeReplaySession session;
+    session.appliedTick = 4;
+    counters.session    = &session;
+    auto const port     = makeSoftwareOfflineRenderPlatformPort(counters.sources());
+
+    EXPECT_TRUE(port.beginTickGate());
+    runtime::OfflineReplayTickToken token;
+    EXPECT_EQ(port.requestTick(token), runtime::OfflineReplayTickRequestResult::Requested);
+    EXPECT_FALSE(port.wasTickCompleted(token));
+
+    counters.runClientUpdate();
+
+    auto const completion = port.tickCompletion(token);
+    ASSERT_TRUE(completion.has_value());
+    EXPECT_TRUE(completion->clientTickExecuted);
+    EXPECT_EQ(completion->replayTickBefore, 4);
+    EXPECT_EQ(completion->replayTickAfter, 5);
+    EXPECT_EQ(completion->replayTicksAdvanced(), 1);
+}
+
+TEST(SoftwareOfflineRenderTest, NullSessionTickReportsZero) {
+    Counters counters;
+    auto     wired    = counters.sources();
+    wired.sessionTick = {};
+    auto const port   = makeSoftwareOfflineRenderPlatformPort(std::move(wired));
+
+    EXPECT_TRUE(port.beginTickGate());
+    runtime::OfflineReplayTickToken token;
+    EXPECT_EQ(port.requestTick(token), runtime::OfflineReplayTickRequestResult::Requested);
+    ++counters.updates;
+
+    auto const completion = port.tickCompletion(token);
+    ASSERT_TRUE(completion.has_value());
+    EXPECT_TRUE(completion->clientTickExecuted);
+    EXPECT_EQ(completion->replayTickBefore, 0);
+    EXPECT_EQ(completion->replayTickAfter, 0);
+    EXPECT_EQ(completion->replayTicksAdvanced(), 0);
+}
+
+TEST(SoftwareOfflineRenderTest, CompletedTickDoesNotSatisfyTheNextRequest) {
+    Counters   counters;
+    auto const port = makeSoftwareOfflineRenderPlatformPort(counters.sources());
+    EXPECT_TRUE(port.beginTickGate());
+
+    runtime::OfflineReplayTickToken first;
+    EXPECT_EQ(port.requestTick(first), runtime::OfflineReplayTickRequestResult::Requested);
+    ++counters.updates;
+    ASSERT_TRUE(port.wasTickCompleted(first));
+
+    runtime::OfflineReplayTickToken second;
+    EXPECT_EQ(port.requestTick(second), runtime::OfflineReplayTickRequestResult::Requested);
+    EXPECT_FALSE(port.wasTickCompleted(second));
+    EXPECT_FALSE(port.tickCompletion(second).has_value());
+    ++counters.updates;
+    auto const completion = port.tickCompletion(second);
+    ASSERT_TRUE(completion.has_value());
+    EXPECT_EQ(completion->replayTicksAdvanced(), 0);
+    EXPECT_TRUE(completion->clientTickExecuted);
+    EXPECT_NE(completion->token, first.id);
+}
+
+TEST(SoftwareOfflineRenderTest, TickRequestIsBusyUntilTheArmedTickCompletes) {
+    Counters   counters;
+    auto const port = makeSoftwareOfflineRenderPlatformPort(counters.sources());
+    EXPECT_TRUE(port.beginTickGate());
+
+    runtime::OfflineReplayTickToken first;
+    EXPECT_EQ(port.requestTick(first), runtime::OfflineReplayTickRequestResult::Requested);
+    runtime::OfflineReplayTickToken second;
+    EXPECT_EQ(port.requestTick(second), runtime::OfflineReplayTickRequestResult::Busy);
+    EXPECT_FALSE(second);
+
+    ++counters.updates;
+    EXPECT_TRUE(port.wasTickCompleted(first));
+    EXPECT_EQ(port.requestTick(second), runtime::OfflineReplayTickRequestResult::Requested);
+}
+
+TEST(SoftwareOfflineRenderTest, TickGateRejectsRequestsOnceEnded) {
+    Counters   counters;
+    auto const port = makeSoftwareOfflineRenderPlatformPort(counters.sources());
+    EXPECT_TRUE(port.beginTickGate());
+    EXPECT_FALSE(port.beginTickGate());
+    port.endTickGate();
+
+    runtime::OfflineReplayTickToken token;
+    EXPECT_EQ(port.requestTick(token), runtime::OfflineReplayTickRequestResult::Unavailable);
+    EXPECT_TRUE(port.beginTickGate());
+}
+
+TEST(SoftwareOfflineRenderTest, SampleAppliedOnlyAfterPresentedFrameAdvances) {
+    Counters   counters;
+    auto const port = makeSoftwareOfflineRenderPlatformPort(counters.sources());
+
+    OfflineRenderClockToken token;
+    EXPECT_EQ(port.publishClockSample(sampleAt(3), token), OfflineRenderClockPublishResult::Published);
+    EXPECT_TRUE(token);
+    EXPECT_FALSE(port.wasSampleApplied(token));
+
+    ++counters.presented;
+
+    EXPECT_TRUE(port.wasSampleApplied(token));
+    port.clearClockSample(token);
+    EXPECT_FALSE(port.wasSampleApplied(token));
+}
+
+TEST(SoftwareOfflineRenderTest, ClockPublishRejectsASecondSampleUntilCleared) {
+    Counters   counters;
+    auto const port = makeSoftwareOfflineRenderPlatformPort(counters.sources());
+
+    OfflineRenderClockToken first;
+    EXPECT_EQ(port.publishClockSample(sampleAt(1), first), OfflineRenderClockPublishResult::Published);
+    OfflineRenderClockToken second;
+    EXPECT_EQ(port.publishClockSample(sampleAt(2), second), OfflineRenderClockPublishResult::Busy);
+    EXPECT_FALSE(second);
+
+    port.clearClockSample(first);
+    EXPECT_EQ(port.publishClockSample(sampleAt(2), second), OfflineRenderClockPublishResult::Published);
+}
+
+TEST(SoftwareOfflineRenderTest, ClockUnavailableWithoutPresentedFrameCount) {
+    auto const port = makeSoftwareOfflineRenderPlatformPort(SoftwareOfflineRenderSources{});
+    EXPECT_FALSE(port.isClockInstalled());
+
+    OfflineRenderClockToken token;
+    EXPECT_EQ(port.publishClockSample(sampleAt(1), token), OfflineRenderClockPublishResult::Unavailable);
+    EXPECT_FALSE(token);
+}
+
+TEST(SoftwareOfflineRenderTest, ExecutorReportsExecutedOnceTheSharedSampleIsApplied) {
+    Counters   counters;
+    auto const state    = makeSoftwareOfflineRenderState(counters.sources());
+    auto const port     = makeSoftwareOfflineRenderPlatformPort(state);
+    auto const executor = makeSoftwareFrameExecutor(state);
+
+    ExportSettings settings;
+    settings.resolutionX = 320;
+    settings.resolutionY = 180;
+    EXPECT_TRUE(executor->open(settings, {}, std::nullopt));
+    auto const opened = executor->status();
+    EXPECT_TRUE(opened.open);
+    EXPECT_TRUE(opened.uiStable);
+    EXPECT_TRUE(executor->isUiStable());
+    EXPECT_EQ(executor->extraRenders(), 0u);
+    EXPECT_EQ(opened.renderWidth, 320u);
+
+    OfflineRenderClockToken token;
+    EXPECT_EQ(port.publishClockSample(sampleAt(4), token), OfflineRenderClockPublishResult::Published);
+    EXPECT_EQ(executor->executeWarmup(token), OfflineRenderFrameExecutionResult::Waiting);
+    ++counters.presented;
+    EXPECT_EQ(executor->executeWarmup(token), OfflineRenderFrameExecutionResult::Executed);
+    executor->completeWarmup();
+
+    EXPECT_EQ(executor->executeSample(frameAt(7, 4), token), OfflineRenderFrameExecutionResult::Executed);
+    executor->completeSample(frameAt(7, 4).ticket);
+    executor->close();
+    EXPECT_FALSE(executor->status().open);
+}
+
+TEST(SoftwareOfflineRenderTest, ExecutorWaitsWhenThePortHasNotSeenAPresentedFrame) {
+    Counters   counters;
+    auto const state    = makeSoftwareOfflineRenderState(counters.sources());
+    auto const port     = makeSoftwareOfflineRenderPlatformPort(state);
+    auto const executor = makeSoftwareFrameExecutor(state);
+    EXPECT_TRUE(executor->open({}, {}, std::nullopt));
+
+    OfflineRenderClockToken token;
+    EXPECT_EQ(port.publishClockSample(sampleAt(1), token), OfflineRenderClockPublishResult::Published);
+    EXPECT_EQ(executor->executeSample(frameAt(1, 1), token), OfflineRenderFrameExecutionResult::Waiting);
+    EXPECT_EQ(executor->executeSample(frameAt(1, 1), {}), OfflineRenderFrameExecutionResult::Failed);
+}
+
+TEST(SoftwareOfflineRenderTest, DriverFactoryReportsInstalledGuardsAndBuildsBoundary) {
+    Counters   counters;
+    auto const port = makeSoftwareExportDriverPlatformPort(counters.sources());
+
+    ASSERT_TRUE(port.isIdleDetectionGuardInstalled);
+    EXPECT_TRUE(port.isIdleDetectionGuardInstalled());
+    ASSERT_TRUE(port.isOfflineRenderClockInstalled);
+    EXPECT_TRUE(port.isOfflineRenderClockInstalled());
+    ASSERT_TRUE(port.hookOfflineRenderClock);
+    EXPECT_TRUE(port.hookOfflineRenderClock(true));
+    EXPECT_TRUE(port.hookOfflineRenderClock(false));
+    EXPECT_FALSE(port.applyExportEcoMode);
+    EXPECT_FALSE(port.exportBegin);
+    EXPECT_FALSE(port.finalizeSidecar);
+    EXPECT_FALSE(port.muxAudioIntoVideo);
+    EXPECT_FALSE(port.mixExternalAudioForExport);
+
+    testing::fakes::FakeReplaySession session;
+    ASSERT_TRUE(port.makeRenderBoundary);
+    auto const boundary = port.makeRenderBoundary(session);
+    ASSERT_NE(boundary, nullptr);
+
+    ExportSettings settings;
+    settings.endTick      = 2;
+    settings.warmupFrames = 0;
+    EXPECT_TRUE(boundary->open(2, settings, {}));
+    EXPECT_EQ(boundary->status().state, OfflineRenderBoundaryState::Ready);
+    boundary->close();
+}
+
+// The fake session starts at applied tick 0 and prepareExportTick returns Ready, so the first frame's target is
+// already reached. warmupFrames 0 only zeroes the frame budget; warmupComplete() still needs three stable frames.
+//   WarmupCpu    initialization finishes in the same advance and executeWarmup waits for its sample.
+//   WarmupUi     the present applies that sample. One stable frame is not the three the boundary requires.
+//   WarmupCpu    the next warm-up sample is published and waits for its own present.
+//   WarmupUi     the second stable frame. The next present is the third, which ends warm-up.
+// A later advance of the same frame then publishes the capture sample. The session tick does not move: it was already
+// on the frame target.
+
+TEST(SoftwareOfflineRenderTest, InitializationObservedWhenSessionReachesTargetTick) {
+    Counters                          counters;
+    testing::fakes::FakeReplaySession session;
+    counters.session            = &session;
+    auto const            state = makeSoftwareOfflineRenderState(counters.sources());
+    OfflineRenderBoundary boundary(
+        session,
+        makeSoftwareOfflineRenderPlatformPort(state),
+        makeSoftwareFrameExecutor(state)
+    );
+
+    ExportSettings settings;
+    settings.endTick      = 4;
+    settings.warmupFrames = 0;
+    ASSERT_TRUE(boundary.open(2, settings, {}));
+
+    auto const frame = frameAt(0, 0);
+    ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(boundary.status().error, OfflineRenderBoundaryError::None);
+    EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::WarmupCpu);
+    EXPECT_EQ(session.appliedTick, 0);
+    EXPECT_EQ(session.finishInitializationCalls, 1);
+
+    ++counters.presented;
+    ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::WarmupUi);
+    ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::WarmupCpu);
+    ++counters.presented;
+    ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::WarmupUi);
+    EXPECT_EQ(boundary.status().state, OfflineRenderBoundaryState::WarmingUp);
+    boundary.close();
+}
+
+TEST(SoftwareOfflineRenderTest, BoundarySubmitsFramesOnceUpdatesAndPresentedFramesAdvance) {
+    Counters                          counters;
+    testing::fakes::FakeReplaySession session;
+    counters.session            = &session;
+    auto const            state = makeSoftwareOfflineRenderState(counters.sources());
+    OfflineRenderBoundary boundary(
+        session,
+        makeSoftwareOfflineRenderPlatformPort(state),
+        makeSoftwareFrameExecutor(state)
+    );
+
+    ExportSettings settings;
+    settings.endTick      = 4;
+    settings.warmupFrames = 0;
+    ASSERT_TRUE(boundary.open(2, settings, {}));
+
+    // The first frame pays for initialization and the three stable warm-up frames. The second starts ready.
+    //   CpuSample         the capture sample is published; executeSample waits for the present that applies it.
+    //   CapturePending    that present applies the sample, and the capture has not landed yet.
+    //   CollectPending    the next present delivers the armed ticket; advance sees it buffered.
+    //   finishDownload    collects that ticket and returns the boundary to Ready.
+    //   FrameSubmitted    the following advance acknowledges the collected ticket, exactly once.
+    int submissions{};
+    for (uint64_t index = 0; index < 2; ++index) {
+        auto const frame = frameAt(index, static_cast<int64_t>(index));
+        if (index == 0) {
+            ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+            EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::WarmupCpu);
+            ++counters.presented;
+            ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+            EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::WarmupUi);
+            ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+            EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::WarmupCpu);
+            ++counters.presented;
+            ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+            EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::WarmupUi);
+            ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+            EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::WarmupCpu);
+            ++counters.presented;
+            ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+            EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::ReplayPreparation);
+        }
+
+        ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+        EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::CpuSample);
+        ++counters.presented;
+
+        ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+        EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::CapturePending);
+        EXPECT_TRUE(counters.capture.captureStatus.armed);
+        EXPECT_EQ(counters.capture.armedTicket->frameIndex, index);
+
+        // The present applies the capture sample and the capture lands in the same pass, as a presented scene does.
+        counters.runOneFrame();
+        visuals::CapturedFrame captured;
+        captured.ticket = frame.ticket;
+        captured.width  = 1;
+        captured.height = 1;
+        counters.capture.readyFrames.push_back(std::move(captured));
+        counters.capture.captureStatus.bufferedFrames = 1;
+        counters.capture.captureStatus.armed          = false;
+
+        ASSERT_EQ(boundary.advance(frame), OfflineRenderStepResult::Waiting);
+        EXPECT_EQ(boundary.lastWaitReason(), OfflineRenderWaitReason::CollectPending);
+        auto const downloaded = boundary.finishDownload();
+        ASSERT_TRUE(downloaded.has_value());
+        EXPECT_EQ(downloaded->ticket.frameIndex, index);
+        EXPECT_TRUE(counters.capture.readyFrames.empty());
+
+        EXPECT_EQ(boundary.advance(frame), OfflineRenderStepResult::FrameSubmitted);
+        ++submissions;
+        EXPECT_EQ(boundary.status().error, OfflineRenderBoundaryError::None);
+        EXPECT_EQ(boundary.status().state, OfflineRenderBoundaryState::Ready);
+    }
+    EXPECT_EQ(submissions, 2);
+    boundary.close();
+}
+
+} // namespace
+} // namespace playback::exporting
