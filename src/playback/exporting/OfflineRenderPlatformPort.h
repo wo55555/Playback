@@ -7,8 +7,10 @@
 #include "playback/runtime/ClientTickHooks.h"
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
+#include <utility>
 
 namespace playback::visuals {
 class IExportFrameCapture;
@@ -36,6 +38,10 @@ struct OfflineRenderPlatformPort {
     std::function<std::optional<keyframe::CameraRenderState>()> rendererCamera;
 
     std::function<void(core::replay::EntityVisibilityState)> pushEntityVisibility;
+
+    // Solid sky the export forces, and the state to put back when it ends. Null is unbound.
+    std::function<void(bool, uint32_t)>                       setSolidSky;
+    std::function<std::optional<std::pair<bool, uint32_t>>()> skyBeforeForce;
 
     visuals::IExportFrameCapture* capture{};
 

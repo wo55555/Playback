@@ -3,6 +3,7 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include <utility>
 
@@ -44,6 +45,12 @@ OfflineRenderPlatformPort makeWindowsOfflineRenderPlatformPort() {
         snapshot.hideOtherEntities = state.hideOtherEntities;
         snapshot.hideParticles     = state.hideParticles;
         visuals::setEntityVisibility(std::move(snapshot));
+    };
+
+    port.setSolidSky    = [](bool enabled, uint32_t color) { visuals::setReplaySolidSky(enabled, color); };
+    port.skyBeforeForce = []() -> std::optional<std::pair<bool, uint32_t>> {
+        auto const before = visuals::getReplaySkyStatus();
+        return std::pair{before.solid, before.color};
     };
 
     port.capture = &visuals::exportFrameCapture();

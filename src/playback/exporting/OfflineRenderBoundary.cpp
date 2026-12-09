@@ -3,20 +3,17 @@
 #include "EncoderCatalog.h"
 #include "ExportActivity.h"
 #include "TransparentBackground.h"
-#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
 #include "playback/visuals/ExportFrameCapture.h"
-#include "playback/visuals/ReplaySampleTime.h"
-#include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include <algorithm>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 namespace playback::exporting {
@@ -50,11 +47,23 @@ bool ticketsEqual(visuals::FrameTicket const& left, visuals::FrameTicket const& 
     return clientTick + 1e-6L < replayTick;
 }
 
+[[nodiscard]] visuals::FrameTapStatus missingCaptureStatus() {
+    visuals::FrameTapStatus status;
+    status.state   = visuals::FrameTapState::Faulted;
+    status.message = "The export frame capture is unavailable";
+    return status;
+}
+
 } // namespace
 
-OfflineRenderBoundary::OfflineRenderBoundary(replay::ReplaySession& replay, ExportKeyframePorts keyframePorts)
+OfflineRenderBoundary::OfflineRenderBoundary(
+    ports::IReplaySession&                       replay,
+    OfflineRenderPlatformPort                    platform,
+    std::unique_ptr<IOfflineRenderFrameExecutor> executor
+)
 : mReplay(replay),
-  mExecutor(std::move(keyframePorts)) {}
+  mPort(std::move(platform)),
+  mExecutor(std::move(executor)) {}
 
 OfflineRenderBoundary::~OfflineRenderBoundary() { close(); }
 
@@ -66,8 +75,13 @@ bool OfflineRenderBoundary::open(
 ) {
     close();
     setOfflineRenderActivityActive(false);
-    if (!isOfflineRenderClockInstalled()) return false;
-    if (!mExecutor.open(settings, project, std::move(cameraFallback))) return false;
+    if (!mExecutor || !mPort.isClockInstalled || !mPort.isClockInstalled()) return false;
+    if (!mExecutor->open(settings, project, std::move(cameraFallback))) return false;
+    auto* const frameCapture = capture();
+    if (!frameCapture) {
+        mExecutor->close();
+        return false;
+    }
     std::optional<uint32_t> alphaKey;
     if (settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec)) {
         alphaKey = transparentKeyColor(
@@ -75,9 +89,9 @@ bool OfflineRenderBoundary::open(
             static_cast<uint32_t>(project.skyColor)
         );
     }
-    if (!visuals::exportFrameCapture().openExportCapture(capacity, settings.ssaa, alphaKey)) {
-        visuals::exportFrameCapture().closeExportCapture();
-        mExecutor.close();
+    if (!frameCapture->openExportCapture(capacity, settings.ssaa, alphaKey)) {
+        frameCapture->closeExportCapture();
+        mExecutor->close();
         return false;
     }
     mCaptureCapacity          = capacity;
@@ -86,31 +100,12 @@ bool OfflineRenderBoundary::open(
     auto const startTick      = std::clamp<int64_t>(settings.startTick, 0, maximumIntTick);
     visuals::ReplaySampleTime const startTime{startTick, 1};
     auto const cameraSample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, startTime);
-    std::optional<replay::ReplayCameraViewpoint> cameraViewpoint;
-    if (auto const rendererCamera = editor::graphics::currentRendererCameraState()) {
-        cameraViewpoint = replay::ReplayCameraViewpoint{
-            rendererCamera->x,
-            rendererCamera->y,
-            rendererCamera->z,
-            rendererCamera->pitch,
-            rendererCamera->yaw,
-            rendererCamera->roll,
-            rendererCamera->fov,
-        };
-    } else {
-        cameraViewpoint = mReplay.currentCameraViewpoint();
+    std::optional<keyframe::CameraRenderState> cameraViewpoint;
+    if (mPort.rendererCamera) {
+        if (auto const rendererCamera = mPort.rendererCamera()) cameraViewpoint = rendererCamera;
     }
-    if (cameraSample) {
-        cameraViewpoint = replay::ReplayCameraViewpoint{
-            cameraSample->state.x,
-            cameraSample->state.y,
-            cameraSample->state.z,
-            cameraSample->state.pitch,
-            cameraSample->state.yaw,
-            cameraSample->state.roll,
-            cameraSample->state.fov,
-        };
-    }
+    if (!cameraViewpoint) cameraViewpoint = mReplay.currentCameraViewpoint();
+    if (cameraSample) cameraViewpoint = cameraSample->state;
     mReplay.setExportCameraViewpoint(cameraViewpoint);
     if (!cameraSample && cameraViewpoint) {
         ports::logDebug("Export camera timeline has no sample at the start tick; using the observer viewpoint");
@@ -131,8 +126,8 @@ bool OfflineRenderBoundary::open(
             return startTick;
         }()))) {
         mReplay.endExportTimeline();
-        visuals::exportFrameCapture().closeExportCapture();
-        mExecutor.close();
+        frameCapture->closeExportCapture();
+        mExecutor->close();
         mMaximumReplayTick = 0;
         return false;
     }
@@ -148,15 +143,14 @@ bool OfflineRenderBoundary::open(
     mExportWeatherOverride         = project.weatherOverride;
     mExportSkyMode                 = project.skyMode;
     mExportSkyColor                = project.skyColor;
-    if (alphaKey) {
+    if (alphaKey && mPort.skyBeforeForce) {
         // The key only exists while the solid sky is drawn, so the export forces it whatever the world page says.
-        auto const before = visuals::getReplaySkyStatus();
-        mSkyBeforeExport  = std::pair{before.solid, before.color};
-        mExportSkyMode    = state::editing::model::SkyMode::Solid;
-        mExportSkyColor   = static_cast<int>(*alphaKey);
+        mSkyBeforeExport = mPort.skyBeforeForce();
+        mExportSkyMode   = state::editing::model::SkyMode::Solid;
+        mExportSkyColor  = static_cast<int>(*alphaKey);
     }
-    mExportVisibility              = project.visibility;
-    mExportVisibilitySync.invalidate();
+    mExportVisibility = project.visibility;
+    mExportVisibilityDiff.invalidate();
     applyExportWorldEnv(static_cast<double>(startTick), 0.0f);
     mCaptureArmed                  = false;
     mWarmupFrames                  = settings.warmupFrames;
@@ -211,12 +205,12 @@ void OfflineRenderBoundary::close() {
     clearStep();
     mReplayTickToken.reset();
     if (mTickGateOpen) {
-        runtime::endOfflineReplayTickGate();
+        if (mPort.endTickGate) mPort.endTickGate();
         mTickGateOpen = false;
     }
     mReplay.endExportTimeline();
-    visuals::exportFrameCapture().closeExportCapture();
-    mExecutor.close();
+    if (auto* const frameCapture = capture()) frameCapture->closeExportCapture();
+    if (mExecutor) mExecutor->close();
     mPendingFrame.reset();
     mLastSubmittedFrame.reset();
     mCompletedFrameTicket.reset();
@@ -240,8 +234,8 @@ void OfflineRenderBoundary::close() {
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
     mExportSkyMode                 = state::editing::model::SkyMode::Vanilla;
     restoreForcedSky();
-    mExportVisibility              = {};
-    mExportVisibilitySync.invalidate();
+    mExportVisibility = {};
+    mExportVisibilityDiff.invalidate();
     mCaptureArmed                  = false;
     mState                         = OfflineRenderBoundaryState::Closed;
     mError                         = OfflineRenderBoundaryError::None;
@@ -253,12 +247,12 @@ void OfflineRenderBoundary::cancel() {
     clearStep();
     mReplayTickToken.reset();
     if (mTickGateOpen) {
-        runtime::endOfflineReplayTickGate();
+        if (mPort.endTickGate) mPort.endTickGate();
         mTickGateOpen = false;
     }
     mReplay.endExportTimeline();
-    visuals::exportFrameCapture().closeExportCapture();
-    mExecutor.close();
+    if (auto* const frameCapture = capture()) frameCapture->closeExportCapture();
+    if (mExecutor) mExecutor->close();
     mPendingFrame.reset();
     mLastSubmittedFrame.reset();
     mCompletedFrameTicket.reset();
@@ -282,8 +276,8 @@ void OfflineRenderBoundary::cancel() {
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
     mExportSkyMode                 = state::editing::model::SkyMode::Vanilla;
     restoreForcedSky();
-    mExportVisibility              = {};
-    mExportVisibilitySync.invalidate();
+    mExportVisibility = {};
+    mExportVisibilityDiff.invalidate();
     mCaptureArmed                  = false;
     mState                         = OfflineRenderBoundaryState::Cancelled;
     mError                         = OfflineRenderBoundaryError::None;
@@ -314,7 +308,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         mCompletedFrameTicket.reset();
         mLastWaitReason = OfflineRenderWaitReason::None;
         if (mFrameStartedAt != std::chrono::steady_clock::time_point{}) {
-            auto const now = std::chrono::steady_clock::now();
+            auto const now = this->now();
             auto const begin =
                 mExtraRendersStartedAt == std::chrono::steady_clock::time_point{} ? now : mExtraRendersStartedAt;
             auto const end =
@@ -337,12 +331,13 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         return OfflineRenderStepResult::Failed;
     }
     if (!mPendingFrame) {
-        auto const capture = visuals::exportFrameCapture().exportCaptureStatus();
-        if (capture.state != visuals::FrameTapState::Active) {
+        auto* const frameCapture  = capture();
+        auto const  captureStatus = frameCapture ? frameCapture->exportCaptureStatus() : missingCaptureStatus();
+        if (captureStatus.state != visuals::FrameTapState::Active) {
             fault(OfflineRenderBoundaryError::CaptureUnavailable, "The export frame capture is not open");
             return OfflineRenderStepResult::Failed;
         }
-        if (capture.bufferedFrames + capture.inFlightFrames >= mCaptureCapacity) {
+        if (captureStatus.bufferedFrames + captureStatus.inFlightFrames >= mCaptureCapacity) {
             return waiting(OfflineRenderWaitReason::CaptureCapacity, OfflineRenderStepResult::Backpressured);
         }
         mPendingFrame           = frame;
@@ -350,7 +345,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         mFrameTimeSpent         = false;
         mExtraRendersDone       = 0;
         mExtraRendersComplete   = false;
-        mFrameStartedAt         = std::chrono::steady_clock::now();
+        mFrameStartedAt         = now();
         mExtraRendersStartedAt  = {};
         mExtraRendersEndedAt    = {};
         // Only the first frame and the first one of a new dimension have a warm-up to run.
@@ -393,7 +388,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
             || mState == OfflineRenderBoundaryState::PreparingReplay)) {
         mReplayTickToken.reset();
         mReplayTickRequestedAt = {};
-        runtime::endOfflineReplayTickGate();
+        if (mPort.endTickGate) mPort.endTickGate();
         mTickGateOpen                  = false;
         mTickGateSuspendedForDimension = true;
         mDimensionLoadingForced        = false;
@@ -415,31 +410,31 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
             || mState == OfflineRenderBoundaryState::PreparingReplay)) {
         prepareExportObserver(*mPendingFrame);
         switch (mReplay.prepareExportTick(targetTick(*mPendingFrame))) {
-        case replay::ReplayExportTickState::Unavailable:
+        case ports::ReplayExportTickState::Unavailable:
             fault(OfflineRenderBoundaryError::ReplayUnavailable, "The replay became unavailable during export");
             return OfflineRenderStepResult::Failed;
-        case replay::ReplayExportTickState::Invalid:
+        case ports::ReplayExportTickState::Invalid:
             fault(
                 OfflineRenderBoundaryError::InvalidFrame,
                 "The export frame moved backwards or changed its initialization tick"
             );
             return OfflineRenderStepResult::Failed;
-        case replay::ReplayExportTickState::Failed:
+        case ports::ReplayExportTickState::Failed:
             fault(OfflineRenderBoundaryError::ReplayFailed, "The replay failed while preparing an export frame");
             return OfflineRenderStepResult::Failed;
-        case replay::ReplayExportTickState::Waiting:
+        case ports::ReplayExportTickState::Waiting:
             return waiting(OfflineRenderWaitReason::ReplayPreparation);
-        case replay::ReplayExportTickState::Ready:
+        case ports::ReplayExportTickState::Ready:
             break;
         }
 
         if (mTickGateSuspendedForDimension) {
             updateExportCamera(*mPendingFrame);
-            auto const now = std::chrono::steady_clock::now();
+            auto const now = this->now();
             if (mWarmupStartedAt == std::chrono::steady_clock::time_point{}) mWarmupStartedAt = now;
-            if (!mExecutor.isUiStable()) {
-                if (!mDimensionLoadingForced && now - mWarmupStartedAt > ForcedLoadingDelay) {
-                    mDimensionLoadingForced = mExecutor.forceFinishDimensionLoading();
+            if (!mExecutor || !mExecutor->isUiStable()) {
+                if (!mDimensionLoadingForced && now - mWarmupStartedAt > ForcedLoadingDelay && mExecutor) {
+                    mDimensionLoadingForced = mExecutor->forceFinishDimensionLoading();
                 }
                 if (now - mWarmupStartedAt > WarmupSceneTimeout) {
                     fault(
@@ -467,7 +462,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
             mCaptureArmed               = false;
         }
 
-        if (!runtime::beginOfflineReplayTickGate()) {
+        if (!mPort.beginTickGate || !mPort.beginTickGate()) {
             fault(OfflineRenderBoundaryError::TickUnavailable, "The offline replay tick gate is unavailable");
             return OfflineRenderStepResult::Failed;
         }
@@ -486,8 +481,8 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
     if (mState == OfflineRenderBoundaryState::InitializingReplay
         || mState == OfflineRenderBoundaryState::PreparingReplay) {
         if (mReplayTickToken) {
-            if (!runtime::wasOfflineReplayTickCompleted(*mReplayTickToken)) {
-                auto const now = std::chrono::steady_clock::now();
+            if (!mPort.wasTickCompleted || !mPort.wasTickCompleted(*mReplayTickToken)) {
+                auto const now = this->now();
                 if (mReplayTickRequestedAt == std::chrono::steady_clock::time_point{}) {
                     mReplayTickRequestedAt = now;
                 }
@@ -498,7 +493,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
                 return OfflineRenderStepResult::Failed;
             }
 
-            auto const completion = runtime::getOfflineReplayTickCompletion(*mReplayTickToken);
+            auto const completion = mPort.tickCompletion ? mPort.tickCompletion(*mReplayTickToken) : std::nullopt;
             if (!completion || !completion->clientTickExecuted) {
                 fault(
                     OfflineRenderBoundaryError::TickUnavailable,
@@ -524,10 +519,12 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
 
         auto requestReplayTick = [&]() -> OfflineRenderStepResult {
             runtime::OfflineReplayTickToken token;
-            switch (runtime::requestOfflineReplayTick(token)) {
+            auto const                      requested =
+                mPort.requestTick ? mPort.requestTick(token) : runtime::OfflineReplayTickRequestResult::Unavailable;
+            switch (requested) {
             case runtime::OfflineReplayTickRequestResult::Requested:
                 mReplayTickToken       = token;
-                mReplayTickRequestedAt = std::chrono::steady_clock::now();
+                mReplayTickRequestedAt = now();
                 return waiting(OfflineRenderWaitReason::NativeTick);
             case runtime::OfflineReplayTickRequestResult::Unavailable:
                 fault(OfflineRenderBoundaryError::TickUnavailable, "The offline replay tick gate is unavailable");
@@ -541,21 +538,21 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
 
         prepareExportObserver(*mPendingFrame);
         switch (mReplay.prepareExportTick(targetTick(*mPendingFrame))) {
-        case replay::ReplayExportTickState::Unavailable:
+        case ports::ReplayExportTickState::Unavailable:
             fault(OfflineRenderBoundaryError::ReplayUnavailable, "The replay became unavailable during export");
             return OfflineRenderStepResult::Failed;
-        case replay::ReplayExportTickState::Invalid:
+        case ports::ReplayExportTickState::Invalid:
             fault(
                 OfflineRenderBoundaryError::InvalidFrame,
                 "The export frame moved backwards or changed its initialization tick"
             );
             return OfflineRenderStepResult::Failed;
-        case replay::ReplayExportTickState::Failed:
+        case ports::ReplayExportTickState::Failed:
             fault(OfflineRenderBoundaryError::ReplayFailed, "The replay failed while preparing an export frame");
             return OfflineRenderStepResult::Failed;
-        case replay::ReplayExportTickState::Waiting:
+        case ports::ReplayExportTickState::Waiting:
             return requestReplayTick();
-        case replay::ReplayExportTickState::Ready:
+        case ports::ReplayExportTickState::Ready:
             break;
         }
 
@@ -592,7 +589,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         }
         mState                   = OfflineRenderBoundaryState::AwaitingDownload;
         mSubmittedCaptureAwaited = false;
-        mRenderWaitStartedAt     = std::chrono::steady_clock::now();
+        mRenderWaitStartedAt     = now();
         mRenderWaitLastLoggedAt  = {};
     }
 
@@ -606,13 +603,19 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         return OfflineRenderStepResult::Failed;
     }
 
-    // Retried every step: the tap refuses while a previous capture is in flight.
-    if (!mCaptureArmed) {
-        mCaptureArmed = visuals::exportFrameCapture().armExportCapture(mPendingFrame->ticket);
-        if (mCaptureArmed) markOfflineRenderClockCaptureArmed(mStep->token);
+    auto* const frameCapture = capture();
+    if (!frameCapture) {
+        fault(OfflineRenderBoundaryError::CaptureUnavailable, "The export frame capture is unavailable");
+        return OfflineRenderStepResult::Failed;
     }
 
-    auto const captureStatus = visuals::exportFrameCapture().exportCaptureStatus();
+    // Retried every step: the tap refuses while a previous capture is in flight.
+    if (!mCaptureArmed) {
+        mCaptureArmed = frameCapture->armExportCapture(mPendingFrame->ticket);
+        if (mCaptureArmed && mPort.markCaptureArmed) mPort.markCaptureArmed(mStep->token);
+    }
+
+    auto const captureStatus = frameCapture->exportCaptureStatus();
     if (captureStatus.state == visuals::FrameTapState::Faulted) {
         fault(
             OfflineRenderBoundaryError::CaptureFailed,
@@ -629,9 +632,10 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
     }
 
     // executeSample only reports the clock being applied, not that the capture landed.
-    auto const executed = mExecutor.executeSample(*mPendingFrame, mStep->token);
+    auto const executed =
+        mExecutor ? mExecutor->executeSample(*mPendingFrame, mStep->token) : OfflineRenderFrameExecutionResult::Failed;
     if (executed == OfflineRenderFrameExecutionResult::Failed) {
-        auto const executorStatus = mExecutor.status();
+        auto const executorStatus = mExecutor ? mExecutor->status() : OfflineRenderFrameExecutorStatus{};
         fault(
             OfflineRenderBoundaryError::CaptureUnavailable,
             executorStatus.message.empty() ? "The explicit offline render failed" : executorStatus.message
@@ -647,12 +651,13 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
 
     // The capture is still armed, so a scene submit that raced the permit was discarded and must be rendered again.
     // Each re-render gets its own timeout; the retry cap bounds the total wait.
-    if (captureStatus.armed && captureStatus.inFlightFrames == 0 && retryMissedOfflineRenderScene(mStep->token)) {
+    if (captureStatus.armed && captureStatus.inFlightFrames == 0 && mPort.retryMissedScene
+        && mPort.retryMissedScene(mStep->token)) {
         mRenderWaitStartedAt     = {};
         mSubmittedCaptureAwaited = false;
     }
 
-    auto const now = std::chrono::steady_clock::now();
+    auto const now = this->now();
     if (mRenderWaitStartedAt == std::chrono::steady_clock::time_point{}) mRenderWaitStartedAt = now;
     if (mRenderWaitLastLoggedAt == std::chrono::steady_clock::time_point{}
         || now - mRenderWaitLastLoggedAt >= RenderWaitLogInterval) {
@@ -688,9 +693,11 @@ bool OfflineRenderBoundary::beginDrain() {
 
 bool OfflineRenderBoundary::isDrained() {
     if (mState != OfflineRenderBoundaryState::Draining) return false;
-    mExecutor.pollCapture();
-    auto const capture = visuals::exportFrameCapture().exportCaptureStatus();
-    return capture.bufferedFrames == 0 && capture.inFlightFrames == 0 && !capture.armed;
+    if (mExecutor) mExecutor->pollCapture();
+    auto* const frameCapture = capture();
+    if (!frameCapture) return false;
+    auto const captureStatus = frameCapture->exportCaptureStatus();
+    return captureStatus.bufferedFrames == 0 && captureStatus.inFlightFrames == 0 && !captureStatus.armed;
 }
 
 // The render thread captures a frame as soon as it has submitted it, so once the render has returned its capture is on
@@ -701,16 +708,19 @@ std::chrono::milliseconds OfflineRenderBoundary::submittedCaptureWait() {
         || !hasStep(OfflineRenderClockKind::Capture)) {
         return {};
     }
-    if (!visuals::exportFrameCapture().canCaptureSubmittedScene()) return {};
-    if (!wasOfflineRenderClockSampleApplied(mStep->token)) return {};
+    auto* const frameCapture = capture();
+    if (!frameCapture || !frameCapture->canCaptureSubmittedScene()) return {};
+    if (!mPort.wasSampleApplied || !mPort.wasSampleApplied(mStep->token)) return {};
     mSubmittedCaptureAwaited = true;
     return SubmittedCaptureWait;
 }
 
 std::optional<visuals::CapturedFrame> OfflineRenderBoundary::finishDownload() {
-    mExecutor.pollCapture();
+    if (mExecutor) mExecutor->pollCapture();
+    auto* const frameCapture = capture();
+    if (!frameCapture) return std::nullopt;
     auto const wait  = submittedCaptureWait();
-    auto       frame = visuals::exportFrameCapture().collectExportFrame(wait);
+    auto       frame = frameCapture->collectExportFrame(wait);
     if (wait > std::chrono::milliseconds::zero()) {
         ++mCaptureWaits;
         if (!frame) ++mCaptureWaitsMissed;
@@ -727,7 +737,7 @@ std::optional<visuals::CapturedFrame> OfflineRenderBoundary::finishDownload() {
         fault(OfflineRenderBoundaryError::CaptureFailed, "The GPU download ticket does not match its render sample");
         return std::nullopt;
     }
-    if (!hasStep(OfflineRenderClockKind::Capture) || !wasOfflineRenderClockSampleApplied(mStep->token)) {
+    if (!hasStep(OfflineRenderClockKind::Capture) || !mPort.wasSampleApplied || !mPort.wasSampleApplied(mStep->token)) {
         fault(
             OfflineRenderBoundaryError::ClockUnavailable,
             "The captured frame completed before its fractional clock was applied"
@@ -735,7 +745,7 @@ std::optional<visuals::CapturedFrame> OfflineRenderBoundary::finishDownload() {
         return std::nullopt;
     }
 
-    mExecutor.completeSample(mPendingFrame->ticket);
+    if (mExecutor) mExecutor->completeSample(mPendingFrame->ticket);
     clearStep();
     mCaptureArmed       = false;
     mLastSubmittedFrame = mPendingFrame;
@@ -750,8 +760,12 @@ OfflineRenderBoundaryStatus OfflineRenderBoundary::status() {
     result.state                 = mState;
     result.error                 = mError;
     result.message               = mMessage;
-    result.capture               = visuals::exportFrameCapture().exportCaptureStatus();
-    result.executor              = mExecutor.status();
+    if (auto* const frameCapture = capture()) {
+        result.capture = frameCapture->exportCaptureStatus();
+    } else {
+        result.capture = missingCaptureStatus();
+    }
+    result.executor              = mExecutor ? mExecutor->status() : OfflineRenderFrameExecutorStatus{};
     result.warmupFramesRemaining = mWarmupFramesRemaining;
     result.warmupStableFrames    = mWarmupStableFrames;
     // A drained capture reports Completed, so only an explicit failure or cancellation is a fault here.
@@ -858,17 +872,9 @@ void OfflineRenderBoundary::updateExportCameraAt(visuals::ReplaySampleTime const
     } else {
         mReplay.setExportCompatCamera(state::editing::model::CameraKeyframeMode::Interpolated, std::nullopt);
     }
-    auto       viewpoint    = mReplay.exportCameraViewpoint();
+    auto viewpoint = mReplay.exportCameraViewpoint();
     if (cameraSample) {
-        viewpoint = replay::ReplayCameraViewpoint{
-            cameraSample->state.x,
-            cameraSample->state.y,
-            cameraSample->state.z,
-            cameraSample->state.pitch,
-            cameraSample->state.yaw,
-            cameraSample->state.roll,
-            cameraSample->state.fov,
-        };
+        viewpoint = cameraSample->state;
     } else if (!viewpoint && allowObserverFallback) {
         // A dimension change drops the viewpoint, whose coordinates belong to the old dimension. Without a camera of
         // its own the export goes on from where the replay put the observer in the new one. Not behind the game's
@@ -890,15 +896,15 @@ OfflineRenderStepResult OfflineRenderBoundary::advanceWarmup(ExportFramePlan con
         mState = OfflineRenderBoundaryState::PreparingReplay;
         return waiting(OfflineRenderWaitReason::ReplayPreparation);
     }
-    auto const warmupNow = std::chrono::steady_clock::now();
+    auto const warmupNow = now();
     if (mWarmupStartedAt == std::chrono::steady_clock::time_point{}) mWarmupStartedAt = warmupNow;
     if (!hasStep(OfflineRenderClockKind::Warmup) && !publishStep(frame, OfflineRenderClockKind::Warmup)) {
         return OfflineRenderStepResult::Failed;
     }
 
-    switch (mExecutor.executeWarmup(mStep->token)) {
+    switch (mExecutor ? mExecutor->executeWarmup(mStep->token) : OfflineRenderFrameExecutionResult::Failed) {
     case OfflineRenderFrameExecutionResult::Waiting: {
-        auto const now = std::chrono::steady_clock::now();
+        auto const now = this->now();
         if (mRenderWaitStartedAt == std::chrono::steady_clock::time_point{}) mRenderWaitStartedAt = now;
         if (mRenderWaitLastLoggedAt == std::chrono::steady_clock::time_point{}
             || now - mRenderWaitLastLoggedAt >= RenderWaitLogInterval) {
@@ -920,7 +926,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advanceWarmup(ExportFramePlan con
     }
         return waiting(OfflineRenderWaitReason::WarmupCpu);
     case OfflineRenderFrameExecutionResult::Failed: {
-        auto const executorStatus = mExecutor.status();
+        auto const executorStatus = mExecutor ? mExecutor->status() : OfflineRenderFrameExecutorStatus{};
         fault(
             OfflineRenderBoundaryError::CaptureUnavailable,
             executorStatus.message.empty() ? "The offline warm-up render failed" : executorStatus.message
@@ -931,21 +937,21 @@ OfflineRenderStepResult OfflineRenderBoundary::advanceWarmup(ExportFramePlan con
         break;
     }
 
-    if (!wasOfflineRenderClockSampleApplied(mStep->token)) {
+    if (!mPort.wasSampleApplied || !mPort.wasSampleApplied(mStep->token)) {
         fault(OfflineRenderBoundaryError::ClockUnavailable, "The warm-up render did not apply its clock sample");
         return OfflineRenderStepResult::Failed;
     }
 
     mRenderWaitStartedAt    = {};
     mRenderWaitLastLoggedAt = {};
-    mExecutor.completeWarmup();
-    auto const executor = mExecutor.status();
+    if (mExecutor) mExecutor->completeWarmup();
+    auto const executor = mExecutor ? mExecutor->status() : OfflineRenderFrameExecutorStatus{};
     clearStep();
     if (mWarmupFramesRemaining != 0) --mWarmupFramesRemaining;
     bool const stableFrame = executor.uiStable;
     mWarmupStableFrames    = stableFrame ? mWarmupStableFrames + 1 : 0;
 
-    auto const now = std::chrono::steady_clock::now();
+    auto const now = this->now();
     if (!stableFrame
         && (mWarmupLastLoggedAt == std::chrono::steady_clock::time_point{}
             || now - mWarmupLastLoggedAt >= RenderWaitLogInterval)) {
@@ -996,8 +1002,12 @@ bool OfflineRenderBoundary::publishStep(ExportFramePlan const& frame, OfflineRen
         sample->wholeTicks = 0;
     }
 
+    if (!mPort.publishClockSample) {
+        fault(OfflineRenderBoundaryError::ClockUnavailable, "The fractional render clock is unavailable");
+        return false;
+    }
     OfflineRenderClockToken token;
-    switch (publishOfflineRenderClockSample(*sample, token)) {
+    switch (mPort.publishClockSample(*sample, token)) {
     case OfflineRenderClockPublishResult::Published:
         mStep = PublishedStep{token, kind};
         if (kind != OfflineRenderClockKind::Warmup) mFrameTimeSpent = true;
@@ -1018,41 +1028,42 @@ bool OfflineRenderBoundary::publishStep(ExportFramePlan const& frame, OfflineRen
 // Extra renders draw this frame's scene without a capture, which lets the denoiser accumulate on it before the frame
 // is saved. The frame's time passes with the first of them, so the rest and the capture that follows add none.
 bool OfflineRenderBoundary::advanceExtraRenders(ExportFramePlan const& frame) {
-    if (mExtraRendersStartedAt == std::chrono::steady_clock::time_point{})
-        mExtraRendersStartedAt = std::chrono::steady_clock::now();
-    if (mExtraRendersDone >= mExecutor.extraRenders()) {
+    if (mExtraRendersStartedAt == std::chrono::steady_clock::time_point{}) mExtraRendersStartedAt = now();
+    if (!mExecutor || mExtraRendersDone >= mExecutor->extraRenders()) {
         if (hasStep(OfflineRenderClockKind::ExtraRender)) clearStep();
         mExtraRendersComplete = true;
-        if (mExtraRendersEndedAt == std::chrono::steady_clock::time_point{})
-            mExtraRendersEndedAt = std::chrono::steady_clock::now();
+        if (mExtraRendersEndedAt == std::chrono::steady_clock::time_point{}) mExtraRendersEndedAt = now();
         return true;
     }
     if (!hasStep(OfflineRenderClockKind::ExtraRender) && !publishStep(frame, OfflineRenderClockKind::ExtraRender)) {
         return false;
     }
-    mExecutor.pollCapture();
+    mExecutor->pollCapture();
     // One step per render, so a step that stays published cannot be counted twice.
-    if (wasOfflineRenderClockSampleApplied(mStep->token)) {
+    if (mPort.wasSampleApplied && mPort.wasSampleApplied(mStep->token)) {
         clearStep();
         ++mExtraRendersDone;
         ++mExtraRenderPasses;
-        if (mExtraRendersDone >= mExecutor.extraRenders()) {
+        if (mExtraRendersDone >= mExecutor->extraRenders()) {
             mExtraRendersComplete = true;
-            mExtraRendersEndedAt  = std::chrono::steady_clock::now();
+            mExtraRendersEndedAt  = now();
         }
     }
     return true;
 }
 
 void OfflineRenderBoundary::restoreForcedSky() {
-    if (!mSkyBeforeExport) return;
-    visuals::setReplaySolidSky(mSkyBeforeExport->first, mSkyBeforeExport->second);
+    if (!mSkyBeforeExport || !mPort.setSolidSky) {
+        mSkyBeforeExport.reset();
+        return;
+    }
+    mPort.setSolidSky(mSkyBeforeExport->first, mSkyBeforeExport->second);
     mSkyBeforeExport.reset();
 }
 
 void OfflineRenderBoundary::clearStep() {
     if (!mStep) return;
-    clearOfflineRenderClockSample(mStep->token);
+    if (mPort.clearClockSample) mPort.clearClockSample(mStep->token);
     mStep.reset();
 }
 
@@ -1061,12 +1072,12 @@ void OfflineRenderBoundary::fault(OfflineRenderBoundaryError error, std::string 
     clearStep();
     mReplayTickToken.reset();
     if (mTickGateOpen) {
-        runtime::endOfflineReplayTickGate();
+        if (mPort.endTickGate) mPort.endTickGate();
         mTickGateOpen = false;
     }
     mReplay.endExportTimeline();
-    visuals::exportFrameCapture().closeExportCapture();
-    mExecutor.close();
+    if (auto* const frameCapture = capture()) frameCapture->closeExportCapture();
+    if (mExecutor) mExecutor->close();
     mPendingFrame.reset();
     mCompletedFrameTicket.reset();
     mWarmupFramesRemaining         = 0;
@@ -1086,8 +1097,8 @@ void OfflineRenderBoundary::fault(OfflineRenderBoundaryError error, std::string 
     mExportWeatherOverride         = state::editing::model::WeatherOverride::Recorded;
     mExportSkyMode                 = state::editing::model::SkyMode::Vanilla;
     restoreForcedSky();
-    mExportVisibility              = {};
-    mExportVisibilitySync.invalidate();
+    mExportVisibility = {};
+    mExportVisibilityDiff.invalidate();
     mState                         = OfflineRenderBoundaryState::Faulted;
     mError                         = error;
     mMessage                       = std::move(message);
@@ -1101,15 +1112,22 @@ void OfflineRenderBoundary::applyExportWorldEnv(double replayTick, std::optional
     mReplay.setTimeOfDayOverride(timeOverride);
     auto const weatherOverride =
         keyframe::evaluateWeatherAt(mExportWeatherTrack, replayTick).value_or(mExportWeatherOverride);
-    mReplay.setWeatherOverride(static_cast<visuals::ReplayWeatherMode>(static_cast<uint8_t>(weatherOverride)));
-    visuals::setReplaySolidSky(
-        mExportSkyMode == state::editing::model::SkyMode::Solid,
-        static_cast<uint32_t>(mExportSkyColor)
-    );
+    mReplay.setWeatherOverride(static_cast<core::replay::ReplayWeatherMode>(static_cast<uint8_t>(weatherOverride)));
+    if (mPort.setSolidSky) {
+        mPort.setSolidSky(
+            mExportSkyMode == state::editing::model::SkyMode::Solid,
+            static_cast<uint32_t>(mExportSkyColor)
+        );
+    }
     mReplay.enforceReplayWorldTime(partialTick);
     // Player keys resolve once the player has been seen, so retry when the player list grows.
     size_t const subjectGeneration = mExportVisibility.hiddenEntities.empty() ? 0 : mReplay.replayPlayers().size();
-    mExportVisibilitySync.apply(mReplay, mExportVisibility, subjectGeneration);
+    if (auto update =
+            mExportVisibilityDiff.computeUpdate(mExportVisibility, subjectGeneration, [this](std::string_view key) {
+                return mReplay.resolveReplaySubjectRawId(std::string(key));
+            })) {
+        if (mPort.pushEntityVisibility) mPort.pushEntityVisibility(std::move(*update));
+    }
 }
 
 } // namespace playback::exporting

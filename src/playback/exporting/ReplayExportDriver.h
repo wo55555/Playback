@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "ExportCoordinator.h"
+#include "ExportKeyframeApplier.h"
 #include "ExportPauseClock.h"
 #include "OfflineRenderBoundary.h"
 

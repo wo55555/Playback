@@ -1,24 +1,21 @@
 #pragma once
 
 #include "ExportTypes.h"
-#include "OfflineRenderClockHooks.h"
-#include "OfflineRenderFrameExecutor.h"
+#include "IOfflineRenderFrameExecutor.h"
+#include "OfflineRenderPlatformPort.h"
 #include "OfflineRenderWaitReason.h"
 
-#include "playback/replay/EntityVisibilitySync.h"
-#include "playback/runtime/ClientTickHooks.h"
+#include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/ports/IReplaySession.h"
 #include "playback/state/editing/models/Track.h"
 #include "playback/visuals/FrameTap.h"
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
-
-namespace playback::replay {
-class ReplaySession;
-}
 
 namespace playback::exporting {
 
@@ -60,7 +57,11 @@ struct OfflineRenderBoundaryStatus {
 
 class OfflineRenderBoundary {
 public:
-    explicit OfflineRenderBoundary(replay::ReplaySession& replay, ExportKeyframePorts keyframePorts);
+    OfflineRenderBoundary(
+        ports::IReplaySession&                       replay,
+        OfflineRenderPlatformPort                    platform,
+        std::unique_ptr<IOfflineRenderFrameExecutor> executor
+    );
     ~OfflineRenderBoundary();
 
     OfflineRenderBoundary(OfflineRenderBoundary const&)            = delete;
@@ -105,6 +106,8 @@ private:
     void               fault(OfflineRenderBoundaryError error, std::string message);
     void                                    restoreForcedSky();
     void applyExportWorldEnv(double replayTick, std::optional<float> partialTick = std::nullopt);
+    [[nodiscard]] visuals::IExportFrameCapture*         capture() const noexcept { return mPort.capture; }
+    [[nodiscard]] std::chrono::steady_clock::time_point now() const { return nowOr(mPort); }
 
     // The clock hooks hold one render step at a time.
     struct PublishedStep {
@@ -112,12 +115,13 @@ private:
         OfflineRenderClockKind  kind{OfflineRenderClockKind::KeepAlive};
     };
 
-    replay::ReplaySession&                         mReplay;
+    ports::IReplaySession&                         mReplay;
+    OfflineRenderPlatformPort                      mPort;
     uint32_t                                       mCaptureCapacity{};
     bool                                           mCaptureArmed{};
     // Each render of the capture step is blocked on once; a capture that misses that wait is polled for.
     bool                                           mSubmittedCaptureAwaited{};
-    OfflineRenderFrameExecutor                     mExecutor;
+    std::unique_ptr<IOfflineRenderFrameExecutor>   mExecutor;
     std::optional<ExportFramePlan>                 mPendingFrame;
     std::optional<ExportFramePlan>                 mLastSubmittedFrame;
     std::optional<visuals::FrameTicket>            mCompletedFrameTicket;
@@ -165,7 +169,7 @@ private:
     // Solid sky state from before a transparent export forced it; restored when the export ends.
     std::optional<std::pair<bool, uint32_t>> mSkyBeforeExport;
     state::editing::model::SceneVisibility mExportVisibility;
-    replay::EntityVisibilitySync           mExportVisibilitySync;
+    core::replay::EntityVisibilityDiff       mExportVisibilityDiff;
     OfflineRenderBoundaryState             mState{OfflineRenderBoundaryState::Closed};
     OfflineRenderBoundaryError            mError{OfflineRenderBoundaryError::None};
     OfflineRenderWaitReason               mLastWaitReason{OfflineRenderWaitReason::Unknown};
