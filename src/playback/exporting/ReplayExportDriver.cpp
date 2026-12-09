@@ -1,8 +1,6 @@
 ﻿#include "ReplayExportDriver.h"
 
 #include "ExportActivity.h"
-#include "OfflineRenderFrameExecutor.h"
-#include "OfflineRenderPlatformPort.h"
 
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/core/util/PathUtf8.h"
@@ -60,12 +58,8 @@ ReplayExportDriver::~ReplayExportDriver() { reset(); }
 void ReplayExportDriver::setRendererAvailable(bool available) {
     if (mRenderBoundary && isActive()) cancel();
     mRenderBoundary.reset();
-    if (available && mKeyframePorts.session) {
-        mRenderBoundary = std::make_unique<OfflineRenderBoundary>(
-            *mKeyframePorts.session,
-            makeWindowsOfflineRenderPlatformPort(),
-            std::make_unique<OfflineRenderFrameExecutor>(mKeyframePorts)
-        );
+    if (available && mPlatform.makeRenderBoundary && mKeyframePorts.session) {
+        mRenderBoundary = mPlatform.makeRenderBoundary(*mKeyframePorts.session);
     }
 }
 

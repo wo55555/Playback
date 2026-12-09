@@ -5,6 +5,8 @@
 #include "playback/audio/PreviewAudio.h"
 #include "playback/exporting/ExportDriverPlatformPort.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/exporting/OfflineRenderFrameExecutor.h"
+#include "playback/exporting/OfflineRenderPlatformPort.h"
 #include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportDriver.h"
 #include "playback/keyframe/FirstPersonView.h"
@@ -57,6 +59,32 @@ namespace {
     return ports;
 }
 
+[[nodiscard]] exporting::ExportKeyframePorts makeExportKeyframePorts(ports::IReplaySession* session) {
+    exporting::ExportKeyframePorts ports;
+    ports.session                  = session;
+    ports.sampleRecordedPlayerView = [](visuals::ReplaySampleTime const& time) {
+        return keyframe::sampleRecordedPlayerView(time);
+    };
+    ports.setSubjectHidden = [](bool hidden) {
+        visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, hidden);
+    };
+    ports.setSubjectThirdPerson = [](bool thirdPerson) { visuals::setReplaySubjectThirdPerson(thirdPerson); };
+    return ports;
+}
+
+[[nodiscard]] exporting::ExportDriverPlatformPort makeExportDriverPlatformPort(ports::IReplaySession* session) {
+    auto port               = exporting::makeWindowsExportDriverPlatformPort();
+    auto keyframes          = makeExportKeyframePorts(session);
+    port.makeRenderBoundary = [keyframes = std::move(keyframes)](ports::IReplaySession& replay) {
+        return std::make_unique<exporting::OfflineRenderBoundary>(
+            replay,
+            exporting::makeWindowsOfflineRenderPlatformPort(),
+            std::make_unique<exporting::OfflineRenderFrameExecutor>(keyframes)
+        );
+    };
+    return port;
+}
+
 } // namespace
 
 WindowsReplaySessionAdapter::WindowsReplaySessionAdapter()
@@ -65,19 +93,8 @@ WindowsReplaySessionAdapter::WindowsReplaySessionAdapter()
       std::make_unique<exporting::ReplayExportDriver>(
           mExportCoordinator,
           *this,
-          exporting::makeWindowsExportDriverPlatformPort(),
-          [this] {
-              exporting::ExportKeyframePorts ports;
-              ports.session                  = this;
-              ports.sampleRecordedPlayerView = [](visuals::ReplaySampleTime const& time) {
-                  return keyframe::sampleRecordedPlayerView(time);
-              };
-              ports.setSubjectHidden = [](bool hidden) {
-                  visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, hidden);
-              };
-              ports.setSubjectThirdPerson = [](bool thirdPerson) { visuals::setReplaySubjectThirdPerson(thirdPerson); };
-              return ports;
-          }()
+          makeExportDriverPlatformPort(this),
+          makeExportKeyframePorts(this)
       )
   ) {}
 

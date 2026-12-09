@@ -7,9 +7,16 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <vector>
 
+namespace playback::ports {
+class IReplaySession;
+}
+
 namespace playback::exporting {
+
+class OfflineRenderBoundary;
 
 // Platform calls ReplayExportDriver makes. Null functions are unbound.
 struct ExportDriverPlatformPort {
@@ -38,6 +45,9 @@ struct ExportDriverPlatformPort {
         std::filesystem::path const&
     )>
         mixExternalAudioForExport;
+
+    // Builds the render boundary for the session that will drive it. Null leaves the renderer unavailable.
+    std::function<std::unique_ptr<OfflineRenderBoundary>(ports::IReplaySession&)> makeRenderBoundary;
 };
 
 // Windows binding. Defined only in the Windows build of the exporting layer.

@@ -394,6 +394,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/visuals/ReplayWorldEnvCore.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportPlanCompiler.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/OfflineRenderBoundary.cpp"
+    "${PLAYBACK_ROOT}/src/playback/exporting/ReplayExportDriver.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/TransparentBackground.cpp"
     "${PLAYBACK_ROOT}/src/playback/editor/graphics/ReplayUILayout.cpp"
     "${PLAYBACK_ROOT}/src/playback/editor/input/EditorInputState.cpp"

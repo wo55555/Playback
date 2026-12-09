@@ -409,6 +409,7 @@ local playback_core_files = {
     "src/playback/visuals/ReplayWorldEnvCore.cpp",
     "src/playback/exporting/ExportPlanCompiler.cpp",
     "src/playback/exporting/OfflineRenderBoundary.cpp",
+    "src/playback/exporting/ReplayExportDriver.cpp",
     "src/playback/exporting/TransparentBackground.cpp",
     "src/playback/editor/graphics/ReplayUILayout.cpp",
     "src/playback/editor/input/EditorInputState.cpp",
