@@ -391,6 +391,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/editor/ui/panels/StatusBarText.cpp"
     "${PLAYBACK_ROOT}/src/playback/screen/RecordIndicatorState.cpp"
     "${PLAYBACK_ROOT}/src/playback/visuals/FramePixelBufferPool.cpp"
+    "${PLAYBACK_ROOT}/src/playback/visuals/PixelSourceExportCapture.cpp"
     "${PLAYBACK_ROOT}/src/playback/visuals/FrameTap.cpp"
     "${PLAYBACK_ROOT}/src/playback/visuals/ReplayHudVisibilityState.cpp"
     "${PLAYBACK_ROOT}/src/playback/visuals/ReplayThumbnail.cpp"
@@ -456,6 +457,7 @@ set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidFeatureStubs.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/input/AndroidInputBridge.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidEglOverlay.cpp"
+    "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidExportFrameCapture.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidHudOverlay.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameAnchors.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntime.cpp"
@@ -601,6 +603,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/state/recording_view_model_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/state/replay_browser_view_model_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/state/state_primitives_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/visuals/pixel_source_export_capture_test.cpp"
 )
 
 set(PLAYBACK_INTEGRATION_TEST_SOURCES

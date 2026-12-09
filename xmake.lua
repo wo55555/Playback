@@ -406,6 +406,7 @@ local playback_core_files = {
     "src/playback/editor/ui/panels/StatusBarText.cpp",
     "src/playback/screen/RecordIndicatorState.cpp",
     "src/playback/visuals/FramePixelBufferPool.cpp",
+    "src/playback/visuals/PixelSourceExportCapture.cpp",
     "src/playback/visuals/FrameTap.cpp",
     "src/playback/visuals/ReplayHudVisibilityState.cpp",
     "src/playback/visuals/ReplayThumbnail.cpp",
@@ -654,6 +655,7 @@ local playback_unit_test_files = {
     "tests/unit/state/recording_view_model_test.cpp",
     "tests/unit/state/replay_browser_view_model_test.cpp",
     "tests/unit/state/state_primitives_test.cpp",
+    "tests/unit/visuals/pixel_source_export_capture_test.cpp",
 }
 
 local playback_integration_test_files = {
