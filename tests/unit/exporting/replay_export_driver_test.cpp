@@ -1,3 +1,5 @@
+#include "playback/exporting/EncoderCatalog.h"
+#include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/ExportCoordinator.h"
 #include "playback/exporting/ReplayExportDriver.h"
@@ -11,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -148,6 +151,13 @@ struct PlatformLog {
     bool                  mixResult{true};
     std::filesystem::path sidecar;
     bool                  clockInstalled{false};
+    int                   throughputRecords{};
+    uint64_t              lastWorkPixels{};
+    double                lastWallSeconds{};
+    int                   sizeRecords{};
+    std::string           lastSizeKey;
+    uint64_t              lastActualVideoBytes{};
+    uint64_t              lastEstimatedMidpointBytes{};
 };
 
 struct DriverHarness {
@@ -162,6 +172,7 @@ struct DriverHarness {
     uint64_t                              nextTickId{1};
     int                                   tickAfter{0};
     int                                   boundaryBuilds{};
+    bool                                  bindStatsPorts{true};
     ExportCoordinator                     coordinator;
     std::unique_ptr<ReplayExportDriver>   driver;
 
@@ -215,6 +226,20 @@ struct DriverHarness {
             ++platform.mixCalls;
             return platform.mixResult;
         };
+        if (bindStatsPorts) {
+            port.recordExportThroughput = [this](uint64_t workPixels, double wallSeconds) {
+                ++platform.throughputRecords;
+                platform.lastWorkPixels  = workPixels;
+                platform.lastWallSeconds = wallSeconds;
+            };
+            port.recordExportSize =
+                [this](std::string const& key, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes) {
+                    ++platform.sizeRecords;
+                    platform.lastSizeKey                = key;
+                    platform.lastActualVideoBytes       = actualVideoBytes;
+                    platform.lastEstimatedMidpointBytes = estimatedMidpointBytes;
+                };
+        }
         port.takeOfflineReplayTickPacing = [] { return runtime::OfflineReplayTickPacing{}; };
         port.makeRenderBoundary          = [this](ports::IReplaySession& replay) {
             ++boundaryBuilds;
@@ -443,6 +468,63 @@ TEST(ReplayExportDriverTest, DriverRestoresPausedStateAfterExport) {
     EXPECT_EQ(harness.session.setPausedCalls, 2);
     EXPECT_GT(harness.session.compatPublishes, 0);
     EXPECT_FALSE(visuals::isWholeHudHiddenNow());
+}
+
+TEST(ReplayExportDriverTest, DriverReportsThroughputThroughPortOnCompletion) {
+    DriverHarness harness;
+    harness.attachRenderer();
+    // The default probe only knows the PNG encoder, so a GIF plan is rejected before start. The compiler asks the
+    // detected probe, which has to name the software GIF encoder.
+    auto const detected = []() -> std::optional<EncoderCapabilities> {
+        EncoderCapabilities caps;
+        caps.encoders.insert("gif");
+        return caps;
+    };
+    auto const fallback = []() -> EncoderCapabilities {
+        EncoderCapabilities caps;
+        caps.encoders.insert("gif");
+        return caps;
+    };
+    setEncoderDetectionProbes(detected, fallback);
+    struct ProbeReset {
+        ~ProbeReset() { setEncoderDetectionProbes(nullptr, nullptr); }
+    } const probeReset;
+    // GIF is one file and muxes no audio, so completion records the size before any sidecar is written.
+    auto settings       = makeSettings();
+    settings.container  = ExportContainer::Gif;
+    settings.videoCodec = ExportVideoCodec::Gif;
+    settings.audio      = false;
+    EXPECT_TRUE(harness.driver->start(settings, makeProject()));
+
+    pumpUntil(harness, ExportState::Completed);
+
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Completed);
+    EXPECT_EQ(harness.platform.throughputRecords, 1);
+    EXPECT_GT(harness.platform.lastWorkPixels, 0u);
+    EXPECT_GE(harness.platform.lastWallSeconds, 0.0);
+    // The output path is not a regular file in the in-memory fake, so the size record is skipped.
+    EXPECT_EQ(harness.platform.sizeRecords, 0);
+}
+
+TEST(ReplayExportDriverTest, DriverSkipsStatsWhenPortsAreNull) {
+    DriverHarness harness;
+    harness.bindStatsPorts = false;
+    ExportKeyframePorts keyframes;
+    keyframes.session = &harness.session;
+    harness.driver    = std::make_unique<ReplayExportDriver>(
+        harness.coordinator,
+        harness.session,
+        harness.makePlatform(),
+        std::move(keyframes)
+    );
+    harness.attachRenderer();
+    EXPECT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+
+    pumpUntil(harness, ExportState::Completed);
+
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Completed);
+    EXPECT_EQ(harness.platform.throughputRecords, 0);
+    EXPECT_EQ(harness.platform.sizeRecords, 0);
 }
 
 } // namespace

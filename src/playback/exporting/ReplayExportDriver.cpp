@@ -8,7 +8,6 @@
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportEstimate.h"
 #include "playback/exporting/ExportNaming.h"
-#include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/TransparentBackground.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/models/EditorStateExt.h"
@@ -278,14 +277,19 @@ void ReplayExportDriver::tick() try {
                 // Parked time is left out so pauses do not skew the throughput the estimate learns from.
                 std::chrono::duration<double> const elapsed =
                     mPauseClock.activeElapsed(std::chrono::steady_clock::now());
-                recordExportThroughput(exportWorkPixels(mPlan->settings, mPlan->frameCount), elapsed.count());
+                if (mPlatform.recordExportThroughput) {
+                    mPlatform.recordExportThroughput(
+                        exportWorkPixels(mPlan->settings, mPlan->frameCount),
+                        elapsed.count()
+                    );
+                }
                 // Before the audio mux, so the file holds only the video stream the estimate's video part predicts.
                 std::error_code sizeEc;
                 auto const      videoBytes = std::filesystem::is_regular_file(mPlan->outputPath, sizeEc)
                                                ? std::filesystem::file_size(mPlan->outputPath, sizeEc)
                                                : 0;
-                if (!sizeEc && videoBytes > 0) {
-                    recordExportSize(
+                if (mPlatform.recordExportSize && !sizeEc && videoBytes > 0) {
+                    mPlatform.recordExportSize(
                         sizeCorrectionKey(mPlan->settings),
                         videoBytes,
                         estimateVideoMidpointBytes(mPlan->settings, mPlan->frameCount, mStartedEncoderName)

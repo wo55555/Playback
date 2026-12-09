@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace playback::ports {
@@ -48,6 +49,11 @@ struct ExportDriverPlatformPort {
 
     // Builds the render boundary for the session that will drive it. Null leaves the renderer unavailable.
     std::function<std::unique_ptr<OfflineRenderBoundary>(ports::IReplaySession&)> makeRenderBoundary;
+
+    // Persist measured export stats. Null skips the write; the Windows binding records into the user preset store.
+    std::function<void(uint64_t workPixels, double wallSeconds)> recordExportThroughput;
+    std::function<void(std::string const& key, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes)>
+        recordExportSize;
 };
 
 // Windows binding. Defined only in the Windows build of the exporting layer.

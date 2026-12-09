@@ -3,7 +3,7 @@
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioMixer.h"
-#include "playback/exporting/ExportEcoMode.h"
+#include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 
@@ -18,7 +18,8 @@ ExportDriverPlatformPort makeWindowsExportDriverPlatformPort() {
 
     port.takeOfflineReplayTickPacing = [] { return runtime::takeOfflineReplayTickPacing(); };
 
-    port.applyExportEcoMode = [](bool active) { applyExportEcoMode(active); };
+    // The shared core has no client options. The Windows adapter replaces this with the Eco Mode switch.
+    port.applyExportEcoMode = [](bool) {};
 
     port.exportBegin     = [](ExportSettings const& settings) { audio::exportcap::exportBegin(settings); };
     port.finalizeSidecar = [] { audio::exportcap::finalizeSidecar(); };
@@ -38,6 +39,13 @@ ExportDriverPlatformPort makeWindowsExportDriverPlatformPort() {
                                         std::filesystem::path const&                          gameAudioSidecarWav,
                                         std::filesystem::path const&                          outputWavPath) {
         return audio::external::mixExternalAudioForExport(plan, tracks, gameAudioSidecarWav, outputWavPath);
+    };
+
+    port.recordExportThroughput = [](uint64_t workPixels, double wallSeconds) {
+        recordExportThroughput(workPixels, wallSeconds);
+    };
+    port.recordExportSize = [](std::string const& key, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes) {
+        recordExportSize(key, actualVideoBytes, estimatedMidpointBytes);
     };
     return port;
 }
