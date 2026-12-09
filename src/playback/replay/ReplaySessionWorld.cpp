@@ -219,103 +219,70 @@ void copyDimensionDefinition(Def& dst, Def const& src) {
 } // namespace
 
 void ReplaySession::setTimeOfDayOverride(std::optional<double> ticks) noexcept {
-    mTimeOfDayOverride = ticks;
-    visuals::setReplayWorldTimeOverride(mTimeOfDayOverride);
+    mEnvironment.setTimeOfDayOverride(ticks);
+    visuals::setReplayWorldTimeOverride(mEnvironment.timeOfDayOverride());
     enforceReplayWorldTime();
 }
 
 void ReplaySession::setWeatherOverride(visuals::ReplayWeatherMode mode) noexcept {
-    if (mWeatherOverride != mode) {
-        mWeatherOverride           = mode;
+    if (mEnvironment.weatherOverride() != mode) {
+        mEnvironment.setWeatherOverride(mode);
         mWeatherRendererNeedsPrime = mode == visuals::ReplayWeatherMode::Rain
                                   || mode == visuals::ReplayWeatherMode::Snow
                                   || mode == visuals::ReplayWeatherMode::Thunder;
         if (!mWeatherRendererNeedsPrime) mLastPrimedWeatherPos.reset();
     }
-    visuals::setReplayWeatherOverride(mWeatherOverride);
+    visuals::setReplayWeatherOverride(mEnvironment.weatherOverride());
     enforceReplayWorldTime();
 }
 
 void ReplaySession::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
-    if (!mActive) return;
-
-    if (mReplayPlayer && (mReplayTime || mTimeOfDayOverride)) {
-        int const effectiveInt = mTimeOfDayOverride ? static_cast<int>(std::floor(*mTimeOfDayOverride)) : *mReplayTime;
-        auto&     level        = mReplayPlayer->getLevel();
-        if (level.getTime() != effectiveInt) level.setTime(effectiveInt);
-    }
-
-    if (mReplayTime) {
-        bool const daylightRunning =
-            mRecordedDoDaylightCycle
-            && (partialTickOverride.has_value() ? (mSeekTargetTick < 0) : (!mIsPaused && mSeekTargetTick < 0));
-        float partial = 0.0f;
-        if (daylightRunning) {
-            if (partialTickOverride.has_value()) {
-                partial = *partialTickOverride;
-            } else if (auto const sample = getEntityRenderSampleTime()) {
-                partial = sample->partialTick();
-            }
-        }
-        visuals::setReplayWorldTimeState(*mReplayTime, daylightRunning, partial);
-    }
-    visuals::setReplayWorldTimeOverride(mTimeOfDayOverride);
-    visuals::setReplayWeatherOverride(mWeatherOverride);
-
+    core::replay::EnvironmentApplyInputs inputs;
+    inputs.sessionActive = mActive;
+    inputs.hasPlayer     = mReplayPlayer != nullptr;
     if (mReplayPlayer) {
-        auto& dimension = mReplayPlayer->getDimension();
-        if (dimension.mHasWeather && dimension.mWeather.get() != nullptr) {
-            float targetRain      = mRecordedRainLevel;
-            float targetLightning = mRecordedLightningLevel;
-            switch (mWeatherOverride) {
-            case visuals::ReplayWeatherMode::Clear:
-                targetRain      = 0.0f;
-                targetLightning = 0.0f;
-                break;
-            case visuals::ReplayWeatherMode::Overcast:
-            case visuals::ReplayWeatherMode::Rain:
-            case visuals::ReplayWeatherMode::Snow:
-                targetRain      = 1.0f;
-                targetLightning = 0.0f;
-                break;
-            case visuals::ReplayWeatherMode::Thunder:
-                targetRain      = 1.0f;
-                targetLightning = 1.0f;
-                break;
-            case visuals::ReplayWeatherMode::Recorded:
-                break;
-            }
-            bool const modeChanged         = (mWeatherOverride != mLastAppliedWeatherMode);
-            bool const recordedRainChanged = (mRecordedRainLevel != mLastAppliedRecordedRainLevel);
-            mLastAppliedWeatherMode        = mWeatherOverride;
-            auto& weather                  = *dimension.mWeather.get();
-            weather.mRainLevel             = targetRain;
-            weather.mOldRainLevel          = targetRain;
-            weather.mTargetRainLevel       = targetRain;
-            weather.mLightningLevel        = targetLightning;
-            weather.mOldLightningLevel     = targetLightning;
-            weather.mTargetLightningLevel  = targetLightning;
-            if (mWeatherOverride == visuals::ReplayWeatherMode::Clear) {
-                weather.mFogLevel             = 0.0f;
-                mLastAppliedRecordedRainLevel = -1.0f;
-            } else if (mWeatherOverride != visuals::ReplayWeatherMode::Recorded) {
-                weather.mFogLevel             = 1.0f;
-                mLastAppliedRecordedRainLevel = -1.0f;
-            } else if (modeChanged || recordedRainChanged) {
-                weather.mFogLevel             = mRecordedRainLevel;
-                mLastAppliedRecordedRainLevel = mRecordedRainLevel;
-                if (mRecordedRainLevel > 0.0f) mWeatherRendererNeedsPrime = true;
-            }
+        auto& dimension   = mReplayPlayer->getDimension();
+        inputs.hasWeather = dimension.mHasWeather && dimension.mWeather.get() != nullptr;
+        if (inputs.hasPlayer && (mEnvironment.recordedTime() || mEnvironment.timeOfDayOverride())) {
+            inputs.currentLevelTime = mReplayPlayer->getLevel().getTime();
         }
+    }
+    inputs.paused                     = mIsPaused;
+    inputs.seekTargetTick             = mSeekTargetTick;
+    inputs.partialTickOverridePresent = partialTickOverride.has_value();
+    if (partialTickOverride) {
+        inputs.partialTickOverride = *partialTickOverride;
+    } else if (mEnvironment.recordedTime()) {
+        if (auto const sample = getEntityRenderSampleTime()) inputs.entityPartialTick = sample->partialTick();
+    }
+
+    auto const cmd = mEnvironment.evaluate(inputs);
+    if (!inputs.sessionActive) return;
+
+    if (cmd.applyLevelTime) mReplayPlayer->getLevel().setTime(cmd.levelTime);
+    if (cmd.publishTimeState) {
+        visuals::setReplayWorldTimeState(cmd.recordedTimeTicks, cmd.daylightRunning, cmd.partialTick);
+    }
+    if (cmd.publishTimeOverride) visuals::setReplayWorldTimeOverride(cmd.timeOverride);
+    if (cmd.publishWeatherOverride) visuals::setReplayWeatherOverride(cmd.weatherOverride);
+
+    if (cmd.writeWeather) {
+        auto& weather                 = *mReplayPlayer->getDimension().mWeather.get();
+        weather.mRainLevel            = cmd.rain;
+        weather.mOldRainLevel         = cmd.rain;
+        weather.mTargetRainLevel      = cmd.rain;
+        weather.mLightningLevel       = cmd.lightning;
+        weather.mOldLightningLevel    = cmd.lightning;
+        weather.mTargetLightningLevel = cmd.lightning;
+        if (cmd.writeFog) weather.mFogLevel = cmd.fog;
+        if (cmd.primeWeatherRenderer) mWeatherRendererNeedsPrime = true;
+        mEnvironment.commitApply(cmd);
     }
 }
 
 void ReplaySession::primePausedWeatherRenderer() {
     if (!mActive || !mWorldReady || mPendingReplayDimension) return;
-    bool const needsPrecipitation =
-        mWeatherOverride == visuals::ReplayWeatherMode::Rain || mWeatherOverride == visuals::ReplayWeatherMode::Snow
-        || mWeatherOverride == visuals::ReplayWeatherMode::Thunder
-        || (mWeatherOverride == visuals::ReplayWeatherMode::Recorded && mRecordedRainLevel > 0.0f);
+    bool const needsPrecipitation = mEnvironment.needsPrecipitation();
     if (!needsPrecipitation) {
         mWeatherRendererNeedsPrime = false;
         mLastPrimedWeatherPos.reset();
@@ -412,7 +379,7 @@ void ReplaySession::applySnapshot(
     clearSeekChunkDeferral();
     mPendingSnapshotLocalPlayer.reset();
     mPendingSnapshotGamePackets.clear();
-    mRecordedDoDaylightCycle = mInitialRecordedDoDaylightCycle;
+    mEnvironment.restoreInitialDaylightCycle();
     if (!clearRecordedEntities()) {
         mReplayFailed = true;
         return;

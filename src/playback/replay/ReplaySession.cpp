@@ -269,33 +269,30 @@ bool ReplaySession::start(std::filesystem::path filePath) {
         prepareRecordedItemRegistry(configurationPackets);
         auto const& context = mSnapshotContexts.front();
 
-        mStartGameDaylightLocked        = false;
-        mInitialRecordedDoDaylightCycle = true;
-        mRecordedDoDaylightCycle        = true;
-        mRecordedDoWeatherCycle         = true;
-        mRecordedRainLevel              = 0.0f;
-        mRecordedLightningLevel         = 0.0f;
+        bool  daylightLocked          = false;
+        bool  gameRuleDoDaylightCycle = true;
+        bool  gameRuleDoWeatherCycle  = true;
+        float rainLevel               = 0.0f;
+        float lightningLevel          = 0.0f;
         if (mReplayStartGame) {
             auto const&         recordedSettings = *mReplayStartGame->mSettings;
             DaylightCycle const recordedCycle    = recordedSettings.mDaylightCycle;
-            mStartGameDaylightLocked =
-                recordedCycle == DaylightCycle::AlwaysDay || recordedCycle == DaylightCycle::LockTime;
-            if (mStartGameDaylightLocked) {
-                mInitialRecordedDoDaylightCycle = false;
-            } else {
-                mInitialRecordedDoDaylightCycle = recordedSettings.mGameRules->getBool(
+            daylightLocked = recordedCycle == DaylightCycle::AlwaysDay || recordedCycle == DaylightCycle::LockTime;
+            if (!daylightLocked) {
+                gameRuleDoDaylightCycle = recordedSettings.mGameRules->getBool(
                     GameRuleId{static_cast<int>(GameRules::GameRulesIndex::DoDaylightCycle)},
                     true
                 );
             }
-            mRecordedDoDaylightCycle = mInitialRecordedDoDaylightCycle;
-            mRecordedDoWeatherCycle  = recordedSettings.mGameRules->getBool(
+            gameRuleDoWeatherCycle = recordedSettings.mGameRules->getBool(
                 GameRuleId{static_cast<int>(GameRules::GameRulesIndex::DoWeatherCycle)},
                 true
             );
-            mRecordedRainLevel      = recordedSettings.mRainLevel;
-            mRecordedLightningLevel = recordedSettings.mLightningLevel;
+            rainLevel      = recordedSettings.mRainLevel;
+            lightningLevel = recordedSettings.mLightningLevel;
         }
+        mEnvironment
+            .applyStartGame(daylightLocked, gameRuleDoDaylightCycle, gameRuleDoWeatherCycle, rainLevel, lightningLevel);
 
         LevelSettings settings;
         settings.mGameType                  = GameType::Spectator;
@@ -474,18 +471,8 @@ void ReplaySession::clearReplayData() {
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
-    mReplayTime.reset();
-    mRecordedDoDaylightCycle        = true;
-    mInitialRecordedDoDaylightCycle = true;
-    mStartGameDaylightLocked        = false;
-    mRecordedDoWeatherCycle         = true;
-    mRecordedRainLevel              = 0.0f;
-    mRecordedLightningLevel         = 0.0f;
-    mTimeOfDayOverride.reset();
-    mWeatherOverride              = visuals::ReplayWeatherMode::Recorded;
-    mLastAppliedWeatherMode       = visuals::ReplayWeatherMode::Recorded;
-    mLastAppliedRecordedRainLevel = -1.0f;
-    mWeatherRendererNeedsPrime    = false;
+    mEnvironment.reset();
+    mWeatherRendererNeedsPrime = false;
     mLastPrimedWeatherPos.reset();
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
@@ -2201,7 +2188,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mPlaybackSpeed             = 1.0f;
     mClipSpeedScale            = 1.0f;
     mPlaybackTickAccumulator   = 0.0f;
-    mReplayTime.reset();
+    mEnvironment.clearRecordedTime();
     mPendingReplayDimension.reset();
     mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();

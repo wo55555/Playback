@@ -53,6 +53,13 @@ public:
     ) noexcept;
 
     void setRecordedTime(int ticks) noexcept;
+    void clearRecordedTime() noexcept;
+
+    // Advances the recorded clock one tick while daylight is cycling and a time is already known.
+    void advanceRecordedTime() noexcept;
+
+    // Restores the daylight rule captured at StartGame, leaving weather and time untouched.
+    void restoreInitialDaylightCycle() noexcept;
 
     // Returns false when an Always-Day snapshot's recorded dodaylightcycle=true is swallowed.
     [[nodiscard]] bool noteDaylightCycleRule(

@@ -45,6 +45,16 @@ void ReplayEnvironmentState::applyStartGame(
 
 void ReplayEnvironmentState::setRecordedTime(int ticks) noexcept { mRecordedTime = ticks; }
 
+void ReplayEnvironmentState::clearRecordedTime() noexcept { mRecordedTime.reset(); }
+
+void ReplayEnvironmentState::advanceRecordedTime() noexcept {
+    if (mRecordedTime && mDoDaylightCycle) {
+        ++*mRecordedTime;
+    }
+}
+
+void ReplayEnvironmentState::restoreInitialDaylightCycle() noexcept { mDoDaylightCycle = mInitialDoDaylightCycle; }
+
 bool ReplayEnvironmentState::noteDaylightCycleRule(
     bool value,
     bool processingSnapshot,

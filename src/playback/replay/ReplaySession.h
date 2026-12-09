@@ -6,6 +6,7 @@
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
+#include "playback/core/replay/ReplayEnvironmentState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
 #include "playback/core/replay/ReplaySeekDeferralState.h"
@@ -281,17 +282,7 @@ private:
     bool                                        mObserverServerPositionDirty{};
     std::atomic<uint64_t>                       mObserverServerSyncEpoch{0};
     std::atomic<uint64_t>                       mObserverServerSyncSequence{0};
-    std::optional<int>                          mReplayTime;
-    bool                                        mRecordedDoDaylightCycle{true};
-    bool                                        mInitialRecordedDoDaylightCycle{true};
-    bool                                        mStartGameDaylightLocked{false};
-    bool                                        mRecordedDoWeatherCycle{true};
-    float                                       mRecordedRainLevel{0.0f};
-    float                                       mRecordedLightningLevel{0.0f};
-    std::optional<double>                       mTimeOfDayOverride;
-    visuals::ReplayWeatherMode                  mWeatherOverride{visuals::ReplayWeatherMode::Recorded};
-    visuals::ReplayWeatherMode                  mLastAppliedWeatherMode{visuals::ReplayWeatherMode::Recorded};
-    float                                       mLastAppliedRecordedRainLevel{-1.0f};
+    core::replay::ReplayEnvironmentState        mEnvironment;
     bool                                        mWeatherRendererNeedsPrime{false};
     std::optional<::Vec3>                       mLastPrimedWeatherPos;
     std::optional<DimensionType>                mPendingReplayDimension;
@@ -821,8 +812,8 @@ public:
 
     void                                     setTimeOfDayOverride(std::optional<double> ticks) noexcept;
     void                                     setWeatherOverride(visuals::ReplayWeatherMode mode) noexcept;
-    [[nodiscard]] visuals::ReplayWeatherMode weatherOverride() const noexcept { return mWeatherOverride; }
-    [[nodiscard]] bool isRecordedDaylightCycleEnabled() const noexcept { return mRecordedDoDaylightCycle; }
+    [[nodiscard]] visuals::ReplayWeatherMode weatherOverride() const noexcept { return mEnvironment.weatherOverride(); }
+    [[nodiscard]] bool isRecordedDaylightCycleEnabled() const noexcept { return mEnvironment.doDaylightCycle(); }
 
     [[nodiscard]] bool replayHasServerResourcePacks() const noexcept { return mReplayHasServerResourcePacks; }
     [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept {

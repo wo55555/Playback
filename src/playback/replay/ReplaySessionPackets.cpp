@@ -482,7 +482,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     }
 
     if (packetId == MinecraftPacketIds::SetTime) {
-        mReplayTime = static_cast<SetTimePacket const&>(*packet).mTime;
+        mEnvironment.setRecordedTime(static_cast<SetTimePacket const&>(*packet).mTime);
     }
 
     if (packetId == MinecraftPacketIds::GameRulesChanged) {
@@ -495,19 +495,21 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             if (equalsIgnoreCase(ruleName, "dodaylightcycle")) {
                 if (ruleType == GameRule::Type::Bool) {
                     if (auto const* value = std::get_if<bool>(&(*rule.mValue))) {
-                        bool const nextValue = *value;
                         // Earlier recordings emitted raw dodaylightcycle=true in snapshots for Always Day worlds.
-                        if (!(nextValue && mStartGameDaylightLocked
-                              && (mIsProcessingSnapshot
-                                  || (mChunkInjectionPending && !mSeekDeferral.timelineStreaming())))) {
-                            mRecordedDoDaylightCycle = nextValue;
-                        }
+                        mEnvironment.noteDaylightCycleRule(
+                            *value,
+                            mIsProcessingSnapshot,
+                            mChunkInjectionPending,
+                            mSeekDeferral.timelineStreaming()
+                        );
                     }
                 }
                 hasTimeOrWeatherRule = true;
             } else if (equalsIgnoreCase(ruleName, "doweathercycle")) {
                 if (ruleType == GameRule::Type::Bool) {
-                    if (auto const* value = std::get_if<bool>(&(*rule.mValue))) mRecordedDoWeatherCycle = *value;
+                    if (auto const* value = std::get_if<bool>(&(*rule.mValue))) {
+                        mEnvironment.noteWeatherCycleRule(*value);
+                    }
                 }
                 hasTimeOrWeatherRule = true;
             }
@@ -534,20 +536,20 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         auto const  eventId    = static_cast<SharedTypes::Legacy::LevelEvent>(static_cast<int>(levelEvent.mEventId));
         switch (eventId) {
         case SharedTypes::Legacy::LevelEvent::StartRaining:
-            mRecordedRainLevel  = std::clamp(static_cast<float>(levelEvent.mData) / 65535.0f, 0.0f, 1.0f);
+            mEnvironment.noteStartRaining(levelEvent.mData);
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StopRaining:
-            mRecordedRainLevel  = 0.0f;
+            mEnvironment.noteStopRaining();
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StartThunderstorm:
-            mRecordedLightningLevel = std::clamp(static_cast<float>(levelEvent.mData) / 65535.0f, 0.0f, 1.0f);
-            weatherEventChanged     = true;
+            mEnvironment.noteStartThunderstorm(levelEvent.mData);
+            weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StopThunderstorm:
-            mRecordedLightningLevel = 0.0f;
-            weatherEventChanged     = true;
+            mEnvironment.noteStopThunderstorm();
+            weatherEventChanged = true;
             break;
         default:
             break;

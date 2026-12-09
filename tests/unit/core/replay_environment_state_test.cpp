@@ -336,5 +336,50 @@ TEST(ReplayEnvironmentStateTest, TimeOverrideFloorsAndDaylightRunningFollowsPaus
     EXPECT_EQ(static_cast<int>(state.weatherOverride()), static_cast<int>(ReplayWeatherMode::Recorded));
 }
 
+TEST(ReplayEnvironmentStateTest, AdvanceRecordedTimeFollowsDaylightAndRestoreKeepsWeather) {
+    ReplayEnvironmentState state;
+
+    // No recorded time yet: advancing is a no-op.
+    state.advanceRecordedTime();
+    EXPECT_FALSE(state.recordedTime().has_value());
+
+    // Clearing drops only the recorded tick.
+    state.setRecordedTime(40);
+    state.clearRecordedTime();
+    EXPECT_FALSE(state.recordedTime().has_value());
+    EXPECT_TRUE(state.doDaylightCycle());
+
+    state.setRecordedTime(1000);
+    state.advanceRecordedTime();
+    ASSERT_TRUE(state.recordedTime().has_value());
+    EXPECT_EQ(*state.recordedTime(), 1001);
+
+    // Daylight off stops the clock without clearing the recorded tick.
+    EXPECT_TRUE(state.noteDaylightCycleRule(false, false, false, false));
+    state.advanceRecordedTime();
+    EXPECT_EQ(*state.recordedTime(), 1001);
+
+    EXPECT_TRUE(state.noteDaylightCycleRule(true, false, false, false));
+    state.advanceRecordedTime();
+    EXPECT_EQ(*state.recordedTime(), 1002);
+
+    // A snapshot restores the StartGame daylight rule and leaves rain, lightning and time alone.
+    state.applyStartGame(true, true, false, 0.4f, 0.2f);
+    EXPECT_FALSE(state.doDaylightCycle());
+    EXPECT_TRUE(state.noteDaylightCycleRule(true, false, false, true));
+    EXPECT_TRUE(state.doDaylightCycle());
+    state.noteStartRaining(65535);
+    state.setRecordedTime(50);
+
+    state.restoreInitialDaylightCycle();
+    EXPECT_FALSE(state.doDaylightCycle());
+    EXPECT_FALSE(state.initialDoDaylightCycle());
+    EXPECT_FLOAT_EQ(state.recordedRain(), 1.0f);
+    EXPECT_FLOAT_EQ(state.recordedLightning(), 0.2f);
+    ASSERT_TRUE(state.recordedTime().has_value());
+    EXPECT_EQ(*state.recordedTime(), 50);
+    EXPECT_FALSE(state.doWeatherCycle());
+}
+
 } // namespace
 } // namespace playback::core::replay
