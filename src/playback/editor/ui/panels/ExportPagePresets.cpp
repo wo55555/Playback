@@ -56,9 +56,11 @@ std::vector<ex::ExportPreset> pngSequenceBuiltInPresets() {
         return preset;
     };
 
-    uint32_t nativeW = 1920;
-    uint32_t nativeH = 1080;
-    if (ImGui::GetCurrentContext() != nullptr) {
+    // 0×0 means the captured surface. A host that cannot resize that surface must not offer a larger preset.
+    bool const nativeSurface = ports::platformHost().traits().exportsAtNativeSurfaceSize;
+    uint32_t   nativeW       = nativeSurface ? 0 : 1920;
+    uint32_t   nativeH       = nativeSurface ? 0 : 1080;
+    if (!nativeSurface && ImGui::GetCurrentContext() != nullptr) {
         ImVec2 const display = ImGui::GetIO().DisplaySize;
         if (display.x >= static_cast<float>(kMinExportDimension)
             && display.y >= static_cast<float>(kMinExportDimension)) {
@@ -75,6 +77,9 @@ std::vector<ex::ExportPreset> pngSequenceBuiltInPresets() {
         }
     }
 
+    if (nativeSurface) {
+        return {makePngPreset("builtin.png-native", "export.preset.png_native", nativeW, nativeH, 60)};
+    }
     return {
         makePngPreset("builtin.png-1080p60", "export.preset.png_1080p60", 1920, 1080, 60),
         makePngPreset("builtin.png-720p30", "export.preset.png_720p30", 1280, 720, 30),
@@ -158,6 +163,11 @@ void ExportPage::selectPreset(ex::ExportPreset const& preset) {
     auto changes = ex::selectExportPreset(mState, copy, mCaps, ex::queryTransparentBackground(mState.settings));
     if (!traits.supportsExternalAudio) {
         mState.settings.externalAudio = false;
+    }
+    if (traits.exportsAtNativeSurfaceSize) {
+        mState.settings.resolutionX = 0;
+        mState.settings.resolutionY = 0;
+        mState.settings.ssaa        = 1;
     }
     mCustomResolution = false;
     if (changes.empty()) {

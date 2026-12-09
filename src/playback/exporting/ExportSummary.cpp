@@ -37,6 +37,7 @@ namespace {
 } // namespace
 
 std::string resolutionLabel(uint32_t width, uint32_t height) {
+    if (width == 0 && height == 0) return "native";
     switch (height) {
     case 2160:
         return "4K";
@@ -74,10 +75,18 @@ char const* codecDisplayName(ExportVideoCodec codec) {
 
 char const* summarySoftwareLangKey() { return "summarySoftware"; }
 
-std::string
-exportSummary(ExportSettings const& settings, std::string_view resolvedEncoderName, std::string_view softwareLabel) {
+std::string exportSummary(
+    ExportSettings const& settings,
+    std::string_view      resolvedEncoderName,
+    std::string_view      softwareLabel,
+    uint32_t              nativeWidth,
+    uint32_t              nativeHeight
+) {
     constexpr std::string_view Separator  = " \u00b7 ";
-    std::string                text       = resolutionLabel(settings.resolutionX, settings.resolutionY);
+    bool const                 native     = settings.resolutionX == 0 && settings.resolutionY == 0;
+    std::string                text       = native && nativeWidth != 0 && nativeHeight != 0
+                                              ? resolutionLabel(nativeWidth, nativeHeight)
+                                              : resolutionLabel(settings.resolutionX, settings.resolutionY);
     text                                 += ' ';
     text                                 += frameRateLabel(settings.frameRate);
     text                                 += " FPS";

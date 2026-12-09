@@ -80,13 +80,25 @@ struct VideoEstimate {
     double high{};
 };
 
-[[nodiscard]] VideoEstimate
-estimateVideoBytes(ExportSettings const& settings, uint64_t frameCount, std::string_view encoderName) {
-    if (frameCount == 0 || settings.resolutionX == 0 || settings.resolutionY == 0) return {};
+[[nodiscard]] VideoEstimate estimateVideoBytes(
+    ExportSettings const& settings,
+    uint64_t              frameCount,
+    std::string_view      encoderName,
+    uint32_t              nativeWidth,
+    uint32_t              nativeHeight
+) {
+    if (frameCount == 0) return {};
+    uint32_t width  = settings.resolutionX;
+    uint32_t height = settings.resolutionY;
+    if (width == 0 && height == 0) {
+        width  = nativeWidth;
+        height = nativeHeight;
+    }
+    if (width == 0 || height == 0) return {};
     double const fps     = framesPerSecond(settings.frameRate);
     double const frames  = static_cast<double>(frameCount);
     double const seconds = frames / fps;
-    double const pixels  = static_cast<double>(settings.resolutionX) * settings.resolutionY;
+    double const pixels  = static_cast<double>(width) * height;
     bool const   alpha   = settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec);
 
     std::string encoder(encoderName);
@@ -166,9 +178,11 @@ ByteRange estimateOutputBytes(
     ExportSettings const& settings,
     uint64_t              frameCount,
     std::string_view      encoderName,
-    ExportStats const*    stats
+    ExportStats const*    stats,
+    uint32_t              nativeWidth,
+    uint32_t              nativeHeight
 ) {
-    auto const video = estimateVideoBytes(settings, frameCount, encoderName);
+    auto const video = estimateVideoBytes(settings, frameCount, encoderName, nativeWidth, nativeHeight);
     if (video.high <= 0.0) return {};
     double const correction = stats ? sizeCorrection(*stats, sizeCorrectionKey(settings)) : 1.0;
     double const seconds    = static_cast<double>(frameCount) / framesPerSecond(settings.frameRate);
@@ -176,13 +190,26 @@ ByteRange estimateOutputBytes(
     return {toBytes(video.low * correction + audioBytes), toBytes(video.high * correction + audioBytes)};
 }
 
-uint64_t estimateVideoMidpointBytes(ExportSettings const& settings, uint64_t frameCount, std::string_view encoderName) {
-    return toBytes(estimateVideoBytes(settings, frameCount, encoderName).mid);
+uint64_t estimateVideoMidpointBytes(
+    ExportSettings const& settings,
+    uint64_t              frameCount,
+    std::string_view      encoderName,
+    uint32_t              nativeWidth,
+    uint32_t              nativeHeight
+) {
+    return toBytes(estimateVideoBytes(settings, frameCount, encoderName, nativeWidth, nativeHeight).mid);
 }
 
-uint64_t exportWorkPixels(ExportSettings const& settings, uint64_t frameCount) {
+uint64_t
+exportWorkPixels(ExportSettings const& settings, uint64_t frameCount, uint32_t nativeWidth, uint32_t nativeHeight) {
+    uint32_t width  = settings.resolutionX;
+    uint32_t height = settings.resolutionY;
+    if (width == 0 && height == 0) {
+        width  = nativeWidth;
+        height = nativeHeight;
+    }
     uint64_t const ssaa    = std::max<uint32_t>(settings.ssaa, 1);
-    uint64_t const pixels  = static_cast<uint64_t>(settings.resolutionX) * settings.resolutionY * ssaa * ssaa;
+    uint64_t const pixels  = static_cast<uint64_t>(width) * height * ssaa * ssaa;
     uint64_t const renders = frameCount * (1ull + settings.extraRenders) + settings.warmupFrames;
     return pixels * renders;
 }

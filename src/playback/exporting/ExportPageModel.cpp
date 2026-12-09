@@ -1,6 +1,7 @@
 #include "playback/exporting/ExportPageModel.h"
 
 #include "playback/exporting/ExportSummary.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
 #include <cmath>
@@ -96,6 +97,12 @@ initializeExportPage(ExportPageState& state, std::optional<EncoderCapabilities> 
 }
 
 void ensureExportResolution(ExportSettings& settings) {
+    if (ports::platformHost().traits().exportsAtNativeSurfaceSize) {
+        settings.resolutionX = 0;
+        settings.resolutionY = 0;
+        settings.ssaa        = 1;
+        return;
+    }
     if (settings.resolutionX != 0 && settings.resolutionY != 0) return;
     settings.resolutionX = 1920;
     settings.resolutionY = 1080;

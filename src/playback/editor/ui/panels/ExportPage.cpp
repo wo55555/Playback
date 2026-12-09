@@ -319,7 +319,13 @@ void ExportPage::ensureInitialized() {
     }
     mCaps.reset();
     auto const pngPresets = export_page_detail::pngSequenceBuiltInPresets();
-    if (!pngPresets.empty()) {
+    auto const nativeIt   = std::find_if(pngPresets.begin(), pngPresets.end(), [](ex::ExportPreset const& preset) {
+        return preset.id == "builtin.png-native";
+    });
+    bool const nativeSurface = ports::platformHost().traits().exportsAtNativeSurfaceSize;
+    if (nativeSurface && nativeIt != pngPresets.end()) {
+        selectPreset(*nativeIt);
+    } else if (!pngPresets.empty()) {
         selectPreset(pngPresets.front());
     } else {
         mState.settings.container = ex::ExportContainer::PngSequence;
@@ -418,7 +424,9 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
     s.endTick             = hasRange ? outTick : totalTicks;
     s.frameRate           = {fps(), 1};
     s.videoCrf.reset();
-    if (!ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)) s.ssaa = 1;
+    // 0×0 is the surface size here, and supersampleFits treats 0 as "does not fit", so keep SSAA at 1.
+    if (traits.exportsAtNativeSurfaceSize) s.ssaa = 1;
+    else if (!ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)) s.ssaa = 1;
     mState.normalizeNote.track(s);
 
     bool const timelapseTrackActive = keyframe::hasActiveTimelapseTrack(project);
@@ -570,9 +578,12 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
     );
     if (mReadiness.ready) {
         bool const formatAvailable = s.container == ex::ExportContainer::PngSequence || supportsVideo;
-        bool const validCapture    = s.resolutionX >= export_page_detail::kMinExportDimension
-                               && s.resolutionY >= export_page_detail::kMinExportDimension
-                               && ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa)
+        bool const nativeSize      = traits.exportsAtNativeSurfaceSize && s.resolutionX == 0 && s.resolutionY == 0
+                               && s.ssaa == 1;
+        bool const validCapture = nativeSize
+                               || (s.resolutionX >= export_page_detail::kMinExportDimension
+                                   && s.resolutionY >= export_page_detail::kMinExportDimension
+                                   && ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa))
                                && s.warmupFrames <= static_cast<uint32_t>(export_page_detail::kMaxWarmupFrames)
                                && s.extraRenders <= ex::MaxExportExtraRenders;
         char const* problem = nullptr;
@@ -724,17 +735,23 @@ void ExportPage::drawFooter(EditorFrameContext const& ctx) {
     } else if (mTimelineValid && mFrameCount > 0) {
         auto const        stats       = ex::userExportStats();
         std::string const encoderName = ex::resolvedEncoderName(s, mCaps);
-        std::string       line;
+        uint32_t          nativeW     = 0;
+        uint32_t          nativeH     = 0;
+        if (traits.exportsAtNativeSurfaceSize && ImGui::GetCurrentContext() != nullptr) {
+            ImVec2 const display = ImGui::GetIO().DisplaySize;
+            if (display.x > 0.0f && display.y > 0.0f) {
+                nativeW = static_cast<uint32_t>(std::lround(display.x));
+                nativeH = static_cast<uint32_t>(std::lround(display.y));
+            }
+        }
+        auto const bytes = ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats, nativeW, nativeH);
+        std::string line;
         if (isPngOnly) {
             double const durationSec = static_cast<double>(mFrameCount) / static_cast<double>(std::max(1, fps()));
-            line = "playback.refactorEditor.export.rangeDuration"_tr(durationSec, mFrameCount) + " · "
-                 + "playback.refactorEditor.export.estimateApprox"_tr(
-                       ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats))
-                 );
+            line                      = "playback.refactorEditor.export.rangeDuration"_tr(durationSec, mFrameCount)
+                 + " · " + "playback.refactorEditor.export.estimateApprox"_tr(ex::formatByteRange(bytes));
         } else {
-            line = "playback.refactorEditor.export.estimateApprox"_tr(
-                ex::formatByteRange(ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats))
-            );
+            line = "playback.refactorEditor.export.estimateApprox"_tr(ex::formatByteRange(bytes));
             line += "playback.refactorEditor.export.estimateBasis"_tr();
         }
         if (auto const seconds = ex::estimateDurationSeconds(s, mFrameCount, stats)) {

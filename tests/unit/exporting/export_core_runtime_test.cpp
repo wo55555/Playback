@@ -5,6 +5,7 @@
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FrameWorkerPool.h"
 #include "playback/exporting/TransparentBackground.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/FramePixelBufferPool.h"
 #include "playback/visuals/FrameTap.h"
@@ -21,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "testing/fakes/fake_platform_host.h"
 #include "testing/test_framework.h"
 
 namespace playback::exporting {
@@ -292,6 +294,57 @@ TEST(ExportPlanCompilerTest, CompilesPngAndVideoPlansWithCapabilityProbes) {
         [](ExportFramePlan const& framePlan) { return framePlan.worldFrozen; }
     );
     EXPECT_TRUE(anyFrozen);
+}
+
+TEST(ExportPlanCompilerTest, NativeSizeCompilesAndSupersampleIsRejected) {
+    auto const     project = makeExportProject(false);
+    ExportSettings settings;
+    settings.outputDirectory = "exports";
+    settings.outputName      = "native-seq";
+    settings.container       = ExportContainer::PngSequence;
+    settings.videoCodec      = ExportVideoCodec::Png;
+    settings.encoder         = ExportEncoderBackend::Software;
+    settings.frameRate       = {30, 1};
+    settings.resolutionX     = 0;
+    settings.resolutionY     = 0;
+    settings.ssaa            = 1;
+
+    auto const nativeResult = ExportPlanCompiler::compile(settings, project);
+    ASSERT_TRUE(static_cast<bool>(nativeResult));
+    EXPECT_EQ(nativeResult.plan->settings.resolutionX, 0u);
+    EXPECT_EQ(nativeResult.plan->settings.resolutionY, 0u);
+    EXPECT_EQ(nativeResult.plan->settings.ssaa, 1u);
+    EXPECT_GT(nativeResult.plan->frameCount, 0u);
+
+    settings.ssaa       = 2;
+    auto const rejected = ExportPlanCompiler::compile(settings, project);
+    EXPECT_FALSE(static_cast<bool>(rejected));
+    EXPECT_EQ(rejected.error, ExportError::InvalidSettings);
+}
+
+TEST(ExportPlanCompilerTest, NativeSurfaceTraitForcesSavedResolutionToZero) {
+    testing::fakes::FakePlatformHost host;
+    host.hostTraits.exportsAtNativeSurfaceSize = true;
+    testing::fakes::ScopedFakePlatformHost scopedHost(host);
+
+    auto const     project = makeExportProject(false);
+    ExportSettings settings;
+    settings.outputDirectory = "exports";
+    settings.outputName      = "saved-1080p";
+    settings.container       = ExportContainer::PngSequence;
+    settings.videoCodec      = ExportVideoCodec::Png;
+    settings.encoder         = ExportEncoderBackend::Software;
+    settings.frameRate       = {30, 1};
+    settings.resolutionX     = 1920;
+    settings.resolutionY     = 1080;
+    settings.ssaa            = 2;
+
+    auto const compiled = ExportPlanCompiler::compile(settings, project);
+    ASSERT_TRUE(static_cast<bool>(compiled));
+    EXPECT_EQ(compiled.plan->settings.resolutionX, 0u);
+    EXPECT_EQ(compiled.plan->settings.resolutionY, 0u);
+    EXPECT_EQ(compiled.plan->settings.ssaa, 1u);
+    EXPECT_EQ(settings.resolutionX, 1920u);
 }
 
 TEST(TransparentBackgroundQueryTest, ReflectsSolidSkyBlockerAndCodecAlpha) {

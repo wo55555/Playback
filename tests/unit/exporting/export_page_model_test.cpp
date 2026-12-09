@@ -610,6 +610,42 @@ TEST(ExportPageModelTest, InitializesExportPageFromDefaultPresetAndValidResoluti
     EXPECT_EQ(zero.resolutionY, 1080u);
 }
 
+TEST(ExportPageModelTest, NativeSurfaceTraitKeepsZeroResolutionAndSsaaOne) {
+    testing::fakes::FakePlatformHost host;
+    host.hostTraits.exportsAtNativeSurfaceSize = true;
+    testing::fakes::ScopedFakePlatformHost scopedHost(host);
+
+    ExportSettings saved;
+    saved.resolutionX = 1920;
+    saved.resolutionY = 1080;
+    saved.ssaa        = 2;
+    ensureExportResolution(saved);
+    EXPECT_EQ(saved.resolutionX, 0u);
+    EXPECT_EQ(saved.resolutionY, 0u);
+    EXPECT_EQ(saved.ssaa, 1u);
+
+    ExportSettings alreadyNative;
+    ensureExportResolution(alreadyNative);
+    EXPECT_EQ(alreadyNative.resolutionX, 0u);
+    EXPECT_EQ(alreadyNative.resolutionY, 0u);
+    EXPECT_EQ(alreadyNative.ssaa, 1u);
+}
+
+TEST(ExportPageModelTest, TraitOffKeepsExplicitResolution) {
+    testing::fakes::FakePlatformHost host;
+    EXPECT_FALSE(host.hostTraits.exportsAtNativeSurfaceSize);
+    testing::fakes::ScopedFakePlatformHost scopedHost(host);
+
+    ExportSettings settings;
+    settings.resolutionX = 1280;
+    settings.resolutionY = 720;
+    settings.ssaa        = 2;
+    ensureExportResolution(settings);
+    EXPECT_EQ(settings.resolutionX, 1280u);
+    EXPECT_EQ(settings.resolutionY, 720u);
+    EXPECT_EQ(settings.ssaa, 2u);
+}
+
 TEST(ExportPageModelTest, AndroidRootReplacesDefaultOutputDirectory) {
     ExportSettings              settings;
     std::filesystem::path const root = std::filesystem::path("D:\\") / "android" / "data" / "exports";

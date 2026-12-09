@@ -1035,5 +1035,41 @@ TEST(ExportSummaryTest, FormatsExportSummaryAndResolutionLabels) {
     EXPECT_STREQ(codecDisplayName(ExportVideoCodec::ProRes), "ProRes");
 }
 
+TEST(ExportSummaryTest, NativeResolutionUsesHintOrNativeLabel) {
+    auto settings        = makeHdSettings(ExportVideoCodec::Png, ExportQuality::Lossless);
+    settings.resolutionX = 0;
+    settings.resolutionY = 0;
+    settings.container   = ExportContainer::PngSequence;
+    settings.videoCodec  = ExportVideoCodec::Png;
+    EXPECT_EQ(exportSummary(settings, "png"), "native 60 FPS \u00b7 PNG");
+    EXPECT_EQ(exportSummary(settings, "png", {}, 1280, 720), "720p 60 FPS \u00b7 PNG");
+    EXPECT_EQ(resolutionLabel(0, 0), "native");
+    EXPECT_EQ(exportSummary(settings, "png", {}, 800, 600), "800\u00d7600 60 FPS \u00b7 PNG");
+}
+
+TEST(ExportEstimateTest, NativeResolutionEstimatesFromHintAndStaysEmptyWithoutOne) {
+    auto settings        = makeHdSettings(ExportVideoCodec::Png, ExportQuality::Lossless);
+    settings.audio       = false;
+    settings.resolutionX = 0;
+    settings.resolutionY = 0;
+    settings.container   = ExportContainer::PngSequence;
+    settings.videoCodec  = ExportVideoCodec::Png;
+
+    EXPECT_EQ(estimateOutputBytes(settings, 60, "png").high, 0u);
+    EXPECT_EQ(estimateVideoMidpointBytes(settings, 60, "png"), 0u);
+    EXPECT_EQ(exportWorkPixels(settings, 60), 0u);
+
+    auto const hinted = estimateOutputBytes(settings, 60, "png", nullptr, 1280, 720);
+    EXPECT_GT(hinted.high, 0u);
+    EXPECT_GT(estimateVideoMidpointBytes(settings, 60, "png", 1280, 720), 0u);
+    EXPECT_EQ(exportWorkPixels(settings, 60, 1280, 720), 1280ull * 720 * (60 + settings.warmupFrames));
+
+    auto const explicitSize = settings;
+    auto       sized        = explicitSize;
+    sized.resolutionX       = 1280;
+    sized.resolutionY       = 720;
+    EXPECT_EQ(estimateOutputBytes(sized, 60, "png").high, hinted.high);
+}
+
 } // namespace
 } // namespace playback::exporting

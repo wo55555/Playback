@@ -188,5 +188,24 @@ TEST(FrameWriterContractTest, CopyPackedRgbaRemovesRowPadding) {
     EXPECT_EQ(std::memcmp(packed.data(), expected, sizeof(expected)), 0);
 }
 
+TEST(FrameWriterContractTest, NativeTargetPassesFrameThroughAndUpscaleFails) {
+    auto native = makeFrame(8, 4, 32, visuals::FramePixelFormat::Rgba8);
+    putPixel(native, 0, 0, 11, 22, 33, 44);
+    auto const* const pixelsBefore = native.pixels.data();
+
+    ASSERT_TRUE(detail::normalizeFrame(native, 0, 0));
+    EXPECT_EQ(native.width, 8u);
+    EXPECT_EQ(native.height, 4u);
+    EXPECT_EQ(native.rowPitch, 32u);
+    EXPECT_EQ(native.pixelFormat, visuals::FramePixelFormat::Rgba8);
+    EXPECT_EQ(native.pixels.data(), pixelsBefore);
+    EXPECT_EQ(reinterpret_cast<uint8_t const*>(native.pixels.data())[0], 11);
+
+    auto upscale = makeFrame(8, 4, 32, visuals::FramePixelFormat::Rgba8);
+    EXPECT_FALSE(detail::normalizeFrame(upscale, 16, 8));
+    EXPECT_EQ(upscale.width, 8u);
+    EXPECT_EQ(upscale.height, 4u);
+}
+
 } // namespace
 } // namespace playback::exporting

@@ -147,15 +147,16 @@ void AndroidPlatformHost::log(ports::LogLevel level, std::string_view message) c
 
 ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
     return ports::PlatformTraits{
-        .defaultInputMode        = ports::InputMode::Touch,
-        .hasDesktopWindow        = false,
-        .supportsExternalProcess = false,
-        .caseSensitiveFs         = true,
-        .supportsFilePicker      = false,
-        .supportsRevealPath      = false,
-        .supportsVideoEncoding   = false,
-        .supportsExternalAudio   = false,
-        .usesOverlayViewport     = true,
+        .defaultInputMode           = ports::InputMode::Touch,
+        .hasDesktopWindow           = false,
+        .supportsExternalProcess    = false,
+        .caseSensitiveFs            = true,
+        .supportsFilePicker         = false,
+        .supportsRevealPath         = false,
+        .supportsVideoEncoding      = false,
+        .supportsExternalAudio      = false,
+        .usesOverlayViewport        = true,
+        .exportsAtNativeSurfaceSize = true,
     };
 }
 

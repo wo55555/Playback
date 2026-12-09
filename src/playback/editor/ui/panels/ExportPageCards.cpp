@@ -634,7 +634,26 @@ void ExportPage::drawVideoCard(EditorFrameContext const& ctx) {
     }
 
     rowLabel("playback.refactorEditor.export.resolution"_tr().c_str());
-    {
+    bool const nativeSurface = ports::platformHost().traits().exportsAtNativeSurfaceSize;
+    if (nativeSurface) {
+        // DisplaySize is a label only. The settings stay 0×0 so the captured surface is not resized.
+        int width  = 0;
+        int height = 0;
+        if (ImGui::GetCurrentContext() != nullptr) {
+            ImVec2 const display = ImGui::GetIO().DisplaySize;
+            width                = static_cast<int>(std::lround(display.x));
+            height               = static_cast<int>(std::lround(display.y));
+        }
+        std::string const label = width > 0 && height > 0 ? "native resolution (" + std::to_string(width) + timesSign()
+                                                                + std::to_string(height) + " of the screen)"
+                                                          : "native resolution (screen size)";
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(label.c_str());
+        s.resolutionX     = 0;
+        s.resolutionY     = 0;
+        s.ssaa            = 1;
+        mCustomResolution = false;
+    } else {
         int preset = static_cast<int>(std::size(kResolutionPresets));
         for (int i = 0; i < static_cast<int>(std::size(kResolutionPresets)); ++i) {
             if (kResolutionPresets[i].width == s.resolutionX && kResolutionPresets[i].height == s.resolutionY)
@@ -704,19 +723,25 @@ void ExportPage::drawVideoCard(EditorFrameContext const& ctx) {
         }
     }
 
-    rowLabel("playback.refactorEditor.export.ssaa"_tr().c_str());
-    {
-        std::array const labels{std::string(kSsaaLabels[0]), std::string(kSsaaLabels[1]), std::string(kSsaaLabels[2])};
-        std::array<char const*, 3> reasons{};
-        int                        index = 0;
-        for (std::size_t i = 0; i < reasons.size(); ++i) {
-            if (!ex::supersampleFits(s.resolutionX, s.resolutionY, kSsaaFactors[i])) {
-                reasons[i] = "playback.refactorEditor.export.disabledSsaaTooLarge";
+    if (!nativeSurface) {
+        rowLabel("playback.refactorEditor.export.ssaa"_tr().c_str());
+        {
+            std::array const labels{
+                std::string(kSsaaLabels[0]),
+                std::string(kSsaaLabels[1]),
+                std::string(kSsaaLabels[2])
+            };
+            std::array<char const*, 3> reasons{};
+            int                        index = 0;
+            for (std::size_t i = 0; i < reasons.size(); ++i) {
+                if (!ex::supersampleFits(s.resolutionX, s.resolutionY, kSsaaFactors[i])) {
+                    reasons[i] = "playback.refactorEditor.export.disabledSsaaTooLarge";
+                }
+                if (kSsaaFactors[i] == s.ssaa) index = static_cast<int>(i);
             }
-            if (kSsaaFactors[i] == s.ssaa) index = static_cast<int>(i);
+            if (segmented("##export-ssaa", labels, index, reasons)) s.ssaa = kSsaaFactors[index];
+            widgets::itemTooltip("playback.refactorEditor.export.ssaaHint"_tr().c_str());
         }
-        if (segmented("##export-ssaa", labels, index, reasons)) s.ssaa = kSsaaFactors[index];
-        widgets::itemTooltip("playback.refactorEditor.export.ssaaHint"_tr().c_str());
     }
     endCollapsibleCard();
 }

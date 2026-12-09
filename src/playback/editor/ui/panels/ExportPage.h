@@ -132,6 +132,7 @@ private:
     bool                                                       mInitialized{};
     float                                                      mFooterHeight{};
     export_layout::ScrollKeeper                                mCardsScroll;
+    export_layout::DragScroll                                  mCardsDragScroll;
     export_layout::ResumeWatch                                 mResume;
     bool                                                       mLogScrollRestore{};
     int                                                        mTickDraftIn{};

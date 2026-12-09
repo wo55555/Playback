@@ -113,7 +113,8 @@ editedTickRange(ExportTickRange current, int totalTicks, bool editingIn, int val
 // First use in a session: selects the built-in 1080p H.264 preset. Returns what normalizeSettings changed.
 std::vector<NormalizeChange>
 initializeExportPage(ExportPageState& state, std::optional<EncoderCapabilities> const& caps);
-// Puts back 1920×1080 when either side of the output resolution is 0.
+// Puts back 1920×1080 when either side of the output resolution is 0. A host that exports at the native surface
+// size keeps 0×0 and forces SSAA to 1: 0×0 already means "the surface size" to the plan compiler.
 void ensureExportResolution(ExportSettings& settings);
 // First use only: an empty root (PC) or a directory the user already chose is left alone. Otherwise the
 // still-default output directory becomes the platform export root.
