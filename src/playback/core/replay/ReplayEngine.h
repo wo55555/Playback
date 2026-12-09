@@ -22,6 +22,10 @@
 #include <string_view>
 #include <vector>
 
+namespace playback::exporting {
+class ReplayExportService;
+}
+
 namespace playback::core::replay {
 
 // Unified platform-independent replay engine implementing ports::IReplaySession
@@ -38,6 +42,9 @@ public:
     ReplayEngine& operator=(ReplayEngine&&)      = delete;
 
     // Optional host callbacks and configuration
+    // Non-owning. The platform sets this before use and must detach (pass nullptr) or destroy the service before the
+    // engine; the service holds an IReplaySession& back to this engine. Null keeps the inert export defaults.
+    void attachExportService(exporting::ReplayExportService* service) noexcept;
     void setLegacyReplayLoader(LegacyReplayLoaderFn fn);
     void setSaveLayoutPreferencesCallback(SaveLayoutPreferencesFn fn);
     void setWorldPlatformId(int32_t platformId) noexcept;
@@ -118,6 +125,26 @@ public:
     void clearEntityVisibility() override;
     void invalidateEntityVisibility() noexcept override;
 
+    // ports::IReplaySession: Export pipeline. Forwarded to the attached ReplayExportService; inert while none is set.
+    [[nodiscard]] bool                    isExportAvailable() const override;
+    [[nodiscard]] bool                    isExportFormatAvailable(exporting::ExportFormat format) const override;
+    [[nodiscard]] bool                    isExportActive() const override;
+    [[nodiscard]] exporting::ExportStatus exportStatus() const override;
+    void                                  setExportRendererAvailable(bool available) override;
+    [[nodiscard]] bool                    startExport(
+                           exporting::ExportSettings                    settings,
+                           state::editing::model::EditorStateExt const& project,
+                           std::optional<std::string>                   cameraFallback = std::nullopt
+                       ) override;
+    void               failExport(exporting::ExportError error, std::string message) override;
+    void               cancelExport() override;
+    [[nodiscard]] bool pauseExport() override;
+    [[nodiscard]] bool resumeExport() override;
+    void               resetExport() override;
+    void               tickExportBeforeClientUpdate() override;
+    void               tickExportDuringGraphics() override;
+    void               tickExport() override;
+
     // ports::IReplaySession: Export timeline. The export driver lives in a session adapter; the engine only
     // owns the shared timeline leaf and the seeks it queues.
     [[nodiscard]] std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept override;
@@ -154,6 +181,8 @@ private:
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
 
+    // Set by the platform. Not owned; null means the export front end stays inert.
+    exporting::ReplayExportService*           mExportService{nullptr};
     std::unique_ptr<GameRuntimeReplayBackend> mOwnedRuntimeBackend;
     ports::IReplayBackend&                    mBackend;
     ports::IGameRuntime*                      mRuntime{nullptr};

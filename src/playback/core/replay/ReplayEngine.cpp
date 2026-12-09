@@ -4,6 +4,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/util/PathUtf8.h"
+#include "playback/exporting/ReplayExportService.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
 #include "playback/ports/PlatformHost.h"
@@ -219,6 +220,8 @@ ReplayEngine::~ReplayEngine() {
     std::lock_guard lock(mMutex);
     mDispatch.close();
 }
+
+void ReplayEngine::attachExportService(exporting::ReplayExportService* service) noexcept { mExportService = service; }
 
 void ReplayEngine::setLegacyReplayLoader(LegacyReplayLoaderFn fn) {
     std::lock_guard lock(mMutex);
@@ -1368,6 +1371,58 @@ void ReplayEngine::applyEntityVisibility(
 void ReplayEngine::clearEntityVisibility() { mBackend.clearEntityVisibility(); }
 
 void ReplayEngine::invalidateEntityVisibility() noexcept { mBackend.invalidateEntityVisibility(); }
+
+bool ReplayEngine::isExportAvailable() const { return mExportService && mExportService->isExportAvailable(); }
+
+bool ReplayEngine::isExportFormatAvailable(exporting::ExportFormat format) const {
+    return mExportService && mExportService->isExportFormatAvailable(format);
+}
+
+bool ReplayEngine::isExportActive() const { return mExportService && mExportService->isExportActive(); }
+
+exporting::ExportStatus ReplayEngine::exportStatus() const {
+    return mExportService ? mExportService->exportStatus() : exporting::ExportStatus{};
+}
+
+void ReplayEngine::setExportRendererAvailable(bool available) {
+    if (mExportService) mExportService->setExportRendererAvailable(available);
+}
+
+bool ReplayEngine::startExport(
+    exporting::ExportSettings                    settings,
+    state::editing::model::EditorStateExt const& project,
+    std::optional<std::string>                   cameraFallback
+) {
+    return mExportService && mExportService->startExport(std::move(settings), project, std::move(cameraFallback));
+}
+
+void ReplayEngine::failExport(exporting::ExportError error, std::string message) {
+    if (mExportService) mExportService->failExport(error, std::move(message));
+}
+
+void ReplayEngine::cancelExport() {
+    if (mExportService) mExportService->cancelExport();
+}
+
+bool ReplayEngine::pauseExport() { return mExportService && mExportService->pauseExport(); }
+
+bool ReplayEngine::resumeExport() { return mExportService && mExportService->resumeExport(); }
+
+void ReplayEngine::resetExport() {
+    if (mExportService) mExportService->resetExport();
+}
+
+void ReplayEngine::tickExportBeforeClientUpdate() {
+    if (mExportService) mExportService->tickExportBeforeClientUpdate();
+}
+
+void ReplayEngine::tickExportDuringGraphics() {
+    if (mExportService) mExportService->tickExportDuringGraphics();
+}
+
+void ReplayEngine::tickExport() {
+    if (mExportService) mExportService->tickExport();
+}
 
 bool ReplayEngine::replayHasServerResourcePacks() const noexcept {
     std::lock_guard lock(mMutex);
