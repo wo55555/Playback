@@ -11,6 +11,7 @@
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorRootView.h"
+#include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportService.h"
 #include "playback/exporting/SoftwareOfflineRender.h"
@@ -306,6 +307,14 @@ public:
         sources.sessionTick         = {};
         sources.capture             = mExportCapture.get();
         auto driverPlatform         = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
+        // Same preset store the Windows port records into. makeSoftwareExportDriverPlatformPort leaves both unbound.
+        driverPlatform.recordExportThroughput = [](uint64_t workPixels, double wallSeconds) {
+            playback::exporting::recordExportThroughput(workPixels, wallSeconds);
+        };
+        driverPlatform.recordExportSize =
+            [](std::string const& key, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes) {
+                playback::exporting::recordExportSize(key, actualVideoBytes, estimatedMidpointBytes);
+            };
 
         playback::exporting::ExportKeyframePorts keyframePorts;
         keyframePorts.session                  = mReplaySession.get();

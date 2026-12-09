@@ -113,7 +113,7 @@ Playback publishes a single universal Android ARM64 package, `playback-android-0
    - **Back-button dismissal** — Pressing Android's system Back button dismisses open menus, popups, and drawers step-by-step before exiting.
 
 > [!NOTE]
-> Offline video export with FFmpeg is **Windows-only** (`ffmpeg.exe` is bundled only on Windows). On Android, Playback currently focuses on recording, replay playback, and touch-first camera/timeline editing.
+> Android exports a **PNG sequence** at the native surface size, with silent audio. MP4 (and other video containers) and external audio are not available yet: those need the bundled FFmpeg executable, which ships only with the Windows build. Recording, replay playback, and touch-first camera/timeline editing work on Android.
 
 ## Record
 
