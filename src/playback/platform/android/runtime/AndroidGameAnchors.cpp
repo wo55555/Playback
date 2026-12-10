@@ -2276,6 +2276,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     static constexpr std::string_view kStrHideHud     = "options.hidehud";
     static constexpr std::string_view kStrIgpsRender =
         "virtual void InGamePlayScreen::_renderLevel(ScreenContext &, const FrameRenderObject &)";
+    static constexpr std::string_view kStrMcFrameUpdate = "Minecraft Game - Frame update";
+    static constexpr std::string_view kStrMcOuterUpdate = "Main app outer update";
 
     auto const exactCache = img.findRodataCstrExactBatch({
         "14ClientInstance",
@@ -2340,6 +2342,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         kStrLvTick,
         kStrHideHud,
         kStrIgpsRender,
+        kStrMcFrameUpdate,
+        kStrMcOuterUpdate,
     });
 
     std::unordered_map<std::string, VtableCandidate> vtables;
@@ -2594,7 +2598,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const hitsLvTick      = lookupExact(kStrLvTick);
     auto const hitsHideHud     = lookupExact(kStrHideHud);
 
-    std::vector<uintptr_t> hitsIgpsRender = lookupExact(kStrIgpsRender);
+    auto const             hitsMcFrameUpdate = lookupExact(kStrMcFrameUpdate);
+    auto const             hitsMcOuterUpdate = lookupExact(kStrMcOuterUpdate);
+    std::vector<uintptr_t> hitsIgpsRender    = lookupExact(kStrIgpsRender);
     if (hitsIgpsRender.empty()) {
         for (auto const& [va, txt] : img.findRodataCstrSubstr("InGamePlayScreen::_renderLevel(", 5u)) {
             (void)txt;
@@ -2653,6 +2659,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendVec(hitsWorldLoadingProgressScreen);
     appendVec(hitsLvTick);
     appendVec(hitsHideHud);
+    appendVec(hitsMcFrameUpdate);
+    appendVec(hitsMcOuterUpdate);
     appendVec(extraLvTickScope);
     appendVec(hitsIgpsRender);
     appendVec(extraIgpsScope);
@@ -3086,6 +3094,212 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             }
         } else {
             addErr("CI::update: expected 1 slot, got " + std::to_string(updSlots.size()));
+        }
+    }
+
+    // A4b) MinecraftGame::updateGraphics and MinecraftGame::_update. Both are optional: a miss is
+    // a note, not an error, so an older build that lacks the string does not fail resolution.
+    // updateGraphics is not virtual; its only handle is the sole xref of "Minecraft Game - Frame
+    // update". _update is MinecraftGame vtable slot 3 and the sole xref of "Main app outer update".
+    // Neither is mcUpdateVa, which stays Minecraft::update.
+    {
+        auto noteMiss = [&](char const* what, std::string why) {
+            out.notes.push_back(std::string(what) + ": " + std::move(why));
+        };
+        auto soleContainingFn = [&](std::vector<uintptr_t> const& strVas) -> uintptr_t {
+            std::set<uintptr_t> fns;
+            for (uintptr_t pc : collectXrefs(strVas)) {
+                uintptr_t const fst = img.funcBounds(pc).first;
+                if (img.isText(fst)) fns.insert(fst);
+            }
+            return fns.size() == 1u ? *fns.begin() : 0;
+        };
+
+        if (hitsMcFrameUpdate.size() == 1u) {
+            if (uintptr_t const fn = soleContainingFn(hitsMcFrameUpdate)) {
+                out.mcUpdateGraphicsVa = fn;
+            } else {
+                noteMiss("MinecraftGame::updateGraphics", "expected 1 containing function");
+            }
+        } else {
+            noteMiss(
+                "MinecraftGame::updateGraphics",
+                "expected 1 string hit, got " + std::to_string(hitsMcFrameUpdate.size())
+            );
+        }
+
+        if (hitsMcOuterUpdate.size() == 1u && mgSlots.size() > 3u && img.isText(mgSlots[3])) {
+            uintptr_t const fn = soleContainingFn(hitsMcOuterUpdate);
+            if (fn != 0 && fn == mgSlots[3]) {
+                out.mcOuterUpdateVa = fn;
+            } else {
+                noteMiss("MinecraftGame::_update", "string xref does not land on vtable slot 3");
+            }
+        } else {
+            noteMiss(
+                "MinecraftGame::_update",
+                "expected 1 string hit and a text slot 3, got " + std::to_string(hitsMcOuterUpdate.size())
+            );
+        }
+    }
+
+    // A4c) Timer::advanceTime. 26.6x gates it inside ClientInstance::update; 26.5x moved the same
+    // path into MinecraftGame::updateGraphics. Either way it is `tbz Wt, #0`, an fdiv of 1/60, then
+    // two calls. Optional: a layout that does not match is a note.
+    if (out.ciUpdateVa != 0 || out.mcUpdateGraphicsVa != 0) {
+        uintptr_t const scanVa  = out.ciUpdateVa != 0 ? out.ciUpdateVa : out.mcUpdateGraphicsVa;
+        auto const [uIns, uCnt] = img.getInsns(scanVa, 8192u);
+        bool found              = false;
+        // The gate is `tbz Wt, #0` and the register is not stable (the documented site uses w21,
+        // the slot-24 body on 1.26.66.1 uses another). Take the one followed by the 1/60 fdiv.
+        int tbzAt = -1;
+        for (size_t j = 0; j + 1u < uCnt; ++j) {
+            // tbz (not tbnz) Wt, #0: opcode 0x36000000. The tested register is in b[4:0] and is not
+            // stable across versions, so it is not part of the match.
+            if ((uIns[j] & 0x7F000000u) != 0x36000000u) continue;
+            size_t const win = std::min(uCnt, j + 16u);
+            bool         div = false;
+            for (size_t k = j + 1u; k < win; ++k) {
+                if (isFdivS(uIns[k])) {
+                    div = true;
+                    break;
+                }
+            }
+            if (div) {
+                tbzAt = static_cast<int>(j);
+                break;
+            }
+        }
+        std::set<uintptr_t> advCands;
+        if (tbzAt >= 0) {
+            size_t const win    = std::min(uCnt, static_cast<size_t>(tbzAt) + 48u);
+            bool         sawDiv = false;
+            for (size_t j = static_cast<size_t>(tbzAt) + 1u; j < win; ++j) {
+                if (isFdivS(uIns[j])) sawDiv = true;
+                if (!sawDiv) continue;
+                auto const br = decBBl(uIns[j], scanVa + j * 4u);
+                if (!br || !br->isBl || j == 0u) continue;
+                // The `this` setup is not adjacent to the `bl`: 26.6x uses `add x0, x19, #imm` with a
+                // `mov w1` in between, 26.5x loads the timer with `ldr x0, [xN, #imm]`.
+                bool setsX0 = false;
+                for (size_t k = j; k-- > j - std::min<size_t>(j, 4u);) {
+                    if (auto const add = decAddXUimm(uIns[k]); add && add->rd == 0 && add->rn != 31) {
+                        setsX0 = true;
+                        break;
+                    }
+                    if (auto const ld = decLdrXUimm(uIns[k]); ld && ld->rt == 0 && ld->rn != 31 && ld->off != 0) {
+                        setsX0 = true;
+                        break;
+                    }
+                    if (decBBl(uIns[k], scanVa + k * 4u)) break;
+                }
+                if (setsX0) {
+                    uintptr_t const tgt = img.resolveVeneer(br->target);
+                    if (img.isText(tgt) && !img.isPltStub(tgt)) advCands.insert(tgt);
+                }
+            }
+        }
+        // The clock is a virtual call through the object at timer+imm: load it, load its vtable,
+        // load the slot, then blr. A null check and a few moves sit between them on 1.26.66.1, and
+        // the field offset and registers move between versions, so match the shape within a window.
+        auto const clockCall = [](uint32_t const* ins, size_t n) noexcept {
+            for (size_t k = 0; k + 3u < n; ++k) {
+                auto const obj = decLdrXUimm(ins[k]);
+                if (!obj || obj->off == 0 || obj->rn != 19) continue;
+                size_t const end = std::min(n, k + 8u);
+                for (size_t m = k + 1u; m + 2u < end; ++m) {
+                    auto const vt = decLdrXUimm(ins[m]);
+                    if (!vt || vt->off != 0 || vt->rn != obj->rt) continue;
+                    auto const slot = decLdrXUimm(ins[m + 1u]);
+                    auto const br   = decBrBlr(ins[m + 2u]);
+                    if (slot && slot->rn == vt->rt && br && br->isBlr && br->rn == slot->rt) return true;
+                }
+            }
+            return false;
+        };
+        if (advCands.size() == 1u) {
+            uintptr_t fn = *advCands.begin();
+            // Some versions call a one-instruction `b` thunk in front of the body.
+            if (auto const [tIns, tCnt] = img.getInsns(fn, 1u); tCnt == 1u) {
+                if (auto const hop = decBBl(tIns[0], fn); hop && !hop->isBl && img.isText(hop->target)) {
+                    fn = hop->target;
+                }
+            }
+            // funcBounds can close early on an inner ret, so read a fixed window of the body.
+            auto const [aIns, aCnt] = img.getInsns(fn, 256u);
+            if (aIns && clockCall(aIns, aCnt)) {
+                out.timerAdvanceTimeVa = fn;
+                found                  = true;
+            } else if (scanVa != out.mcUpdateGraphicsVa) {
+                // 26.5x keeps this path in updateGraphics instead of ClientInstance::update.
+            } else {
+                out.notes.push_back("Timer::advanceTime: candidate lacks the timer clock call");
+            }
+        } else if (scanVa == out.mcUpdateGraphicsVa) {
+            out.notes.push_back(
+                "Timer::advanceTime: expected 1 candidate after the 1/60 fdiv, got " + std::to_string(advCands.size())
+            );
+        }
+        if (!found && scanVa == out.ciUpdateVa && out.mcUpdateGraphicsVa != 0) {
+            auto const [gIns, gCnt] = img.getInsns(out.mcUpdateGraphicsVa, 8192u);
+            int gTbz                = -1;
+            int gDiv                = -1;
+            for (size_t j = 0; j < gCnt; ++j) {
+                if (!isFdivS(gIns[j])) continue;
+                int          gate = -1;
+                size_t const back = j > 24u ? j - 24u : 0u;
+                for (size_t k = j; k-- > back;) {
+                    if ((gIns[k] & 0x7F000000u) == 0x36000000u) {
+                        gate = static_cast<int>(k);
+                        break;
+                    }
+                }
+                if (gate >= 0) {
+                    gTbz = gate;
+                    gDiv = static_cast<int>(j);
+                }
+            }
+            std::set<uintptr_t> gCands;
+            if (gTbz >= 0 && gDiv >= 0) {
+                size_t const win    = std::min(gCnt, static_cast<size_t>(gDiv) + 48u);
+                bool         sawDiv = false;
+                for (size_t j = static_cast<size_t>(gTbz) + 1u; j < win; ++j) {
+                    if (isFdivS(gIns[j])) sawDiv = true;
+                    if (!sawDiv) continue;
+                    auto const br = decBBl(gIns[j], out.mcUpdateGraphicsVa + j * 4u);
+                    if (!br || !br->isBl || j == 0u) continue;
+                    bool setsX0 = false;
+                    for (size_t k = j; k-- > j - std::min<size_t>(j, 4u);) {
+                        if (auto const add = decAddXUimm(gIns[k]); add && add->rd == 0 && add->rn != 31) {
+                            setsX0 = true;
+                            break;
+                        }
+                        if (auto const ld = decLdrXUimm(gIns[k]); ld && ld->rt == 0 && ld->rn != 31 && ld->off != 0) {
+                            setsX0 = true;
+                            break;
+                        }
+                        if (decBBl(gIns[k], out.mcUpdateGraphicsVa + k * 4u)) break;
+                    }
+                    if (setsX0) {
+                        uintptr_t const tgt = img.resolveVeneer(br->target);
+                        if (img.isText(tgt) && !img.isPltStub(tgt)) gCands.insert(tgt);
+                    }
+                }
+            }
+            // Two calls of the same function count as one candidate; a later unrelated add/bl does not.
+            if (gCands.size() == 1u || gCands.size() == 2u) {
+                uintptr_t fn = *gCands.begin();
+                if (auto const [tIns, tCnt] = img.getInsns(fn, 1u); tCnt == 1u) {
+                    if (auto const hop = decBBl(tIns[0], fn); hop && !hop->isBl && img.isText(hop->target)) {
+                        fn = hop->target;
+                    }
+                }
+                auto const [body, bodyCnt] = img.getInsns(fn, 256u);
+                if (body && clockCall(body, bodyCnt)) out.timerAdvanceTimeVa = fn;
+            }
+            if (out.timerAdvanceTimeVa == 0) {
+                out.notes.push_back("Timer::advanceTime: not found in CI::update or updateGraphics");
+            }
         }
     }
 
@@ -4099,6 +4313,65 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             out.lrcCameraTargetPosOff   = cands[0].off + 0xC;
         } else {
             addErr("LevelRendererCamera::mCameraPos: expected 1 candidate, got " + std::to_string(cands.size()));
+        }
+    }
+
+    // B6b) ParticleSystemEngine::tick. Optional: the byte run sits immediately after a `bl` to a
+    // one-instruction `B` stub (steady_clock::now). A miss, or more than one containing function,
+    // is a note and leaves the anchor unresolved.
+    {
+        // ldrb w8,[x19,#0xa0]; tbz w8,#bit; ldr x8,[x19,#0xa8]; str x0,[x19,#0xa8]; sub x8,x0,x8.
+        // The tested bit differs (bit 4 on 26.6x, bit 0 on 1.26.52.3), so the tbz is checked loosely.
+        static constexpr uint32_t kLdrbFlag = 0x39428268u;
+        static constexpr uint32_t kLdrNow   = 0xF9405668u;
+        static constexpr uint32_t kStrNow   = 0xF9005660u;
+        static constexpr uint32_t kSubDelta = 0xCB080008u;
+        std::vector<uintptr_t>    hits;
+        if (img.textRange.start < img.textRange.end) {
+            auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
+            size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
+            for (size_t i = 0; i + 4u < n; ++i) {
+                if (words[i] != kLdrbFlag || words[i + 2u] != kLdrNow || words[i + 3u] != kStrNow
+                    || words[i + 4u] != kSubDelta) {
+                    continue;
+                }
+                // tbz w8, #bit. The bit is 4 on 26.6x and 0 on 1.26.52.3, so only the register is fixed.
+                if ((words[i + 1u] & 0x7F000000u) != 0x36000000u || (words[i + 1u] & 0x1Fu) != 8u) continue;
+                hits.push_back(img.textRange.start + i * 4u);
+            }
+        }
+        std::set<uintptr_t> fns;
+        for (uintptr_t hit : hits) {
+            if (hit < img.textRange.start + 4u) continue;
+            auto const [prev, pCnt] = img.getInsns(hit - 4u, 1u);
+            if (pCnt != 1u) continue;
+            auto const bl = decBBl(prev[0], hit - 4u);
+            if (!bl || !bl->isBl) continue;
+            uintptr_t stub = img.resolveVeneer(bl->target);
+            // The now() veneer is adrp/ldr/add/br, sometimes behind one more `b` than resolveVeneer
+            // follows. isPltStub only recognises veneers past the last eh_frame start.
+            auto [sIns, sCnt] = img.getInsns(stub, 4u);
+            if (sCnt >= 1u) {
+                if (auto const hop = decBBl(sIns[0], stub); hop && !hop->isBl && img.isText(hop->target)) {
+                    stub        = hop->target;
+                    auto hopped = img.getInsns(stub, 4u);
+                    sIns        = hopped.first;
+                    sCnt        = hopped.second;
+                }
+            }
+            auto const tail     = (sCnt >= 4u) ? decBrBlr(sIns[3]) : std::nullopt;
+            bool const adrpTail = sCnt >= 4u && (sIns[0] & 0x9F000000u) == 0x90000000u && tail && !tail->isBlr;
+            if (img.isPltStub(stub) || adrpTail) {
+                uintptr_t const fn = img.funcBounds(hit).first;
+                if (img.isText(fn)) fns.insert(fn);
+            }
+        }
+        if (fns.size() == 1u) {
+            out.particleEngineTickVa = *fns.begin();
+        } else {
+            out.notes.push_back(
+                "ParticleSystemEngine::tick: expected 1 containing function, got " + std::to_string(fns.size())
+            );
         }
     }
 
@@ -5472,11 +5745,14 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(ciGetGuiDataVa)                                                                                                  \
     X(ciOnGameEventNotificationVa)                                                                                     \
     X(mcUpdateVa)                                                                                                      \
+    X(mcUpdateGraphicsVa)                                                                                              \
+    X(mcOuterUpdateVa)                                                                                                 \
     X(mcSetSimTimePauseVa)                                                                                             \
     X(mcSetSimTimeScaleVa)                                                                                             \
     X(mcGetSimPausedVa)                                                                                                \
     X(timerGetTimeScaleVa)                                                                                             \
     X(timerSetTimeScaleVa)                                                                                             \
+    X(timerAdvanceTimeVa)                                                                                              \
     X(levelTickVa)                                                                                                     \
     X(levelSetTimeVa)                                                                                                  \
     X(serverLevelSubTickVa)                                                                                            \
@@ -5505,6 +5781,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(lrpGetFovVa)                                                                                                     \
     X(lrpSetupCameraVa)                                                                                                \
     X(lrRenderLevelVa)                                                                                                 \
+    X(particleEngineTickVa)                                                                                            \
     X(optionsSetPlayerViewPerspectiveVa)                                                                               \
     X(optionsGetPlayerViewPerspectiveVa)                                                                               \
     X(optionsGetHideHudVa)                                                                                             \
@@ -5926,6 +6203,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"lpLocalPlayerTurn\": " << formatRvaHex(lpLocalPlayerTurnVa, loadBias) << ",\n";
     os << "    \"lpApplyTurnDelta\": " << formatRvaHex(lpApplyTurnDeltaVa, loadBias) << ",\n";
     os << "    \"dimensionTypeGetter\": " << formatRvaHex(dimensionTypeGetterVa, loadBias) << ",\n";
+    os << "    \"mcUpdateGraphics\": " << formatRvaHex(mcUpdateGraphicsVa, loadBias) << ",\n";
+    os << "    \"mcOuterUpdate\": " << formatRvaHex(mcOuterUpdateVa, loadBias) << ",\n";
+    os << "    \"timerAdvanceTime\": " << formatRvaHex(timerAdvanceTimeVa, loadBias) << ",\n";
+    os << "    \"particleEngineTick\": " << formatRvaHex(particleEngineTickVa, loadBias) << ",\n";
     os << "    \"scHandleEvent\": " << formatRvaHex(scHandleEventVa, loadBias) << ",\n";
     os << "    \"scBind4\": " << formatRvaHex(scBind4Va, loadBias) << ",\n";
     os << "    \"hscTick\": " << formatRvaHex(hscTickVa, loadBias) << ",\n";

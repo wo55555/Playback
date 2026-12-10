@@ -127,6 +127,11 @@ struct AndroidGameAnchors {
     uintptr_t ciOnGameEventNotificationVa   = 0;
 
     uintptr_t mcUpdateVa             = 0;
+    // MinecraftGame::updateGraphics, sole xref of "Minecraft Game - Frame update". Not a vtable
+    // slot, and distinct from mcUpdateVa (Minecraft::update). Optional: a miss is a note.
+    uintptr_t mcUpdateGraphicsVa = 0;
+    // MinecraftGame::_update, vtable slot 3 and sole xref of "Main app outer update". Optional.
+    uintptr_t mcOuterUpdateVa        = 0;
     int       mcSetSimTimePauseSlot  = -1;
     uintptr_t mcSetSimTimePauseVa    = 0;
     int       mcSetSimTimeScaleSlot  = -1;
@@ -137,6 +142,8 @@ struct AndroidGameAnchors {
     bool      timerInlined           = false;
     uintptr_t timerGetTimeScaleVa    = 0;
     uintptr_t timerSetTimeScaleVa    = 0;
+    // Timer::advanceTime, the client tick clock ClientInstance::update calls twice. Optional.
+    uintptr_t timerAdvanceTimeVa     = 0;
     int32_t   timerTimeScaleOff      = -1;
     int32_t   timerTicksPerSecondOff = -1;
 
@@ -200,6 +207,8 @@ struct AndroidGameAnchors {
     uintptr_t lrpGetFovVa                = 0;
     uintptr_t lrpSetupCameraVa           = 0;
     uintptr_t lrRenderLevelVa            = 0;
+    // ParticleSystemEngine::tick, the steady_clock stamp just after a now() stub. Optional.
+    uintptr_t particleEngineTickVa = 0;
 
     int       optionsSetPlayerViewPerspectiveSlot = -1;
     uintptr_t optionsSetPlayerViewPerspectiveVa   = 0;
