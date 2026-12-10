@@ -230,6 +230,22 @@ struct PairMemOp {
     int32_t off = 0;
 };
 
+// stp Xt1, Xt2, [Xn, #imm]! — pre-index (opc=10, V=0, L=0). decStpXSigned only matches the
+// signed-offset form, which the packet-handler scan relies on, so this stays separate.
+[[nodiscard]] std::optional<PairMemOp> decStpXPreIndex(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xA9800000u) {
+        int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
+        if (imm7 & 0x40) imm7 -= 0x80;
+        return PairMemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 10) & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            imm7 * 8,
+        };
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] std::optional<PairMemOp> decStpXSigned(uint32_t w) noexcept {
     if ((w & 0xFFC00000u) == 0xA9000000u) {
         int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
@@ -3147,6 +3163,15 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     }
 
     // A7) ClientInstance::getLevel (forwarder pair or inlined via hasLevel)
+    auto decodeMcLevelOff = [&](uintptr_t tgt) -> int32_t {
+        if (!img.isText(tgt)) return -1;
+        auto const [ins, cnt] = img.getInsns(tgt, 8u);
+        for (size_t j = 0; j < cnt; ++j) {
+            auto const dl = decLdrXUimm(ins[j]);
+            if (dl && dl->rn == 0) return dl->off;
+        }
+        return -1;
+    };
     if (out.ciMinecraftOff >= 0) {
         struct FwdPair {
             int       s0  = -1;
@@ -3180,6 +3205,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             out.ciGetLevelVa        = fwdPairs[0].fn0;
             out.ciGetLevelConstVa   = fwdPairs[0].fn1;
             out.mcGetLevelVa        = fwdPairs[0].tgt;
+            // The shared tail is Minecraft::getLevel (`ldr x,[x0,#imm]`). The inlined fallback
+            // never runs once this pair matches, so the level field offset has to come from here.
+            out.mcLevelOff = decodeMcLevelOff(fwdPairs[0].tgt);
         } else {
             std::set<std::pair<int, int32_t>> inlinedCands;
             for (size_t idx = 0; idx < ciSlots.size(); ++idx) {
@@ -3745,7 +3773,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     // B0b) DimensionTypeComponent getter, int(EntityContext*). Optional: a miss disables
     // dimension reads rather than failing anchor resolution. The 12-byte body
     // `ldr x9,[x0,#0x10]; mov w10,#0x3816; movk w10,#0xaf99,lsl #16` sits at function+8 on
-    // 1.26.60.4 and is followed within a few instructions by `ldr w0,[x8,x9,lsl #2]` ... `ret`.
+    // 1.26.60.4 and is followed within a few instructions by `ldr w0,[x8,x9,lsl #1]` ... `ret`.
+    // The scale is a match only (the reader calls the function; it does not recompute the stride).
     // Missing the component aborts, so this is only ever called for a spawned local player.
     {
         // ldr x9, [x0, #0x10]; mov w10, #0x3816; movk w10, #0xaf99, lsl #16
@@ -3763,8 +3792,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             0xB5,
             0x72,
         };
-        // ldr w0, [x8, x9, lsl #2]
-        constexpr uint32_t kLdrW0Indexed = 0xB8687900u;
+        // ldr w0, [x8, x9, lsl #1]  (option = 011, S = 0; not lsl #2 / 0xB8687900)
+        constexpr uint32_t kLdrW0Indexed = 0xB8697900u;
 
         std::vector<uintptr_t> hits;
         if (img.textRange.start < img.textRange.end) {
@@ -3793,13 +3822,16 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         } else {
             uintptr_t const fn    = hits[0] - 8u;
             auto const [ins, cnt] = img.getInsns(fn, 1u);
-            // paciasp, or stp x29, x30, [sp, #-16]! — both open the 1.26.60.4 prologue.
-            bool const prologueOk = cnt == 1u && (ins[0] == 0xD503233Fu || decStrXPreIndex(ins[0]).has_value());
+            // paciasp, or stp x29, x30, [sp, #-16]! (0xA9BF7BFD) — both open the 1.26.60.4 prologue.
+            auto const stp        = (cnt == 1u) ? decStpXPreIndex(ins[0]) : std::nullopt;
+            bool const prologueOk = cnt == 1u
+                                 && (ins[0] == 0xD503233Fu
+                                     || (stp && stp->rt1 == 29 && stp->rt2 == 30 && stp->rn == 31 && stp->off == -16));
             bool       indexed    = false;
             bool       rets       = false;
             if (prologueOk) {
-                // The indexed load and ret sit a few instructions after the pattern (pattern ends at +20).
-                auto const [body, bodyCnt] = img.getInsns(fn + 20u, 24u);
+                // The indexed load sits at +0xbc and ret further on (pattern ends at +20).
+                auto const [body, bodyCnt] = img.getInsns(fn + 20u, 48u);
                 for (size_t j = 0; body && j < bodyCnt; ++j) {
                     if (body[j] == kLdrW0Indexed) indexed = true;
                     if (body[j] == kInsnRet) {
@@ -4576,16 +4608,46 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         );
         resolveDispatcherNecSlot("Dispatcher_SetTimePacket", out.necSetTimeSlot, &out.cnhHandleSetTimeVa, true);
 
-        // Level::setTime(int): the SetTime handler loads packet+0x2c, then calls the Level getter
-        // and the setter back to back. The setter is the `ldr x,[x,#off]; blr x` whose vtable
-        // offset is exactly the preceding get offset + 8. Validated against the Level slot count.
+        // Level::setTime(int): the SetTime handler loads packet+0x2c between two Level calls.
+        // On 1.26.60.4 the getter blr (slot N) sits a few instructions before the load and the
+        // setter blr (slot N+1) after it, so the adjacent-after-load pair never forms. Keep the
+        // after-the-load path, and also accept a blr of slot N just before the load against a
+        // blr of slot N+1 after it. Validated against the Level slot count.
         if (out.cnhHandleSetTimeVa != 0 && out.levelSlotCount > 0) {
             auto const [sz, fins, cnt] = img.getFuncInsns(out.cnhHandleSetTimeVa, 96u);
             (void)sz;
+            auto levelSlotOfBlr = [&](size_t k) -> int {
+                auto const br = decBrBlr(fins[k]);
+                if (!br || !br->isBlr) return -1;
+                size_t const jMin = (k > 5u) ? (k - 5u) : 0u;
+                for (size_t m = k; m-- > jMin;) {
+                    auto const dl = decLdrXUimm(fins[m]);
+                    if (!dl || dl->rt != br->rn) continue;
+                    if (dl->off <= 0 || (dl->off % 8) != 0) return -1;
+                    int const slot = dl->off / 8;
+                    if (slot < out.levelSlotCount && static_cast<size_t>(slot) < lvSlots.size()
+                        && img.isText(lvSlots[static_cast<size_t>(slot)])) {
+                        return slot;
+                    }
+                    return -1;
+                }
+                return -1;
+            };
             int setSlot = -1;
             for (size_t j = 0; j < cnt && setSlot < 0; ++j) {
                 auto const lw = decLdrWUimm(fins[j]);
                 if (!lw || lw->off != 0x2c) continue;
+                int beforeSlot = -1;
+                if (j > 0u) {
+                    size_t const bMin = (j > 6u) ? (j - 6u) : 0u;
+                    for (size_t k = j; k-- > bMin;) {
+                        int const slot = levelSlotOfBlr(k);
+                        if (slot >= 0) {
+                            beforeSlot = slot;
+                            break;
+                        }
+                    }
+                }
                 int32_t prevOff = -1;
                 for (size_t k = j + 1u; k < cnt && setSlot < 0; ++k) {
                     auto const br = decBrBlr(fins[k]);
@@ -4604,6 +4666,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
                             && img.isText(lvSlots[static_cast<size_t>(slot)])) {
                             setSlot = slot;
                         }
+                    }
+                    if (setSlot < 0 && beforeSlot >= 0) {
+                        int const slot = levelSlotOfBlr(k);
+                        if (slot == beforeSlot + 1) setSlot = slot;
                     }
                     prevOff = off;
                 }
@@ -5636,6 +5702,12 @@ AnchorSummary summarizeAnchors(AndroidGameAnchors const& anchors) {
     summary.total = std::size(kAnchorRows);
     summary.missing.reserve(summary.total);
     for (AnchorRow const& row : kAnchorRows) {
+        // Intentionally unresolved (header): the dimension id is a DimensionTypeComponent, not an
+        // Actor field. Keep the field, but do not count it as a missing anchor.
+        if (row.name == "actorDimensionOff") {
+            --summary.total;
+            continue;
+        }
         if (row.resolved(anchors)) {
             ++summary.resolved;
         } else {
