@@ -2,6 +2,7 @@
 
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
+#include "playback/platform/android/runtime/LocalDimensionReadLatch.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/state/EditorState.h"
 
@@ -162,6 +163,8 @@ public:
     // Replay environment. pinWeather stays the port default (later slice).
     void                  applyWorldTime(int32_t ticks);
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept;
+    // True only after readLocalDimensionId has returned >= 0 once in the current world session.
+    [[nodiscard]] bool    hasObservedLocalDimension() const noexcept;
     [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept;
 
     [[nodiscard]] std::vector<state::ViewportEntityView> queryWorldEntities() const;
@@ -295,6 +298,8 @@ private:
     // Game-thread snapshot of the local dimension id. readLocalDimensionId() is noexcept and
     // called from the replay tick thread, which must not chase live WeakRefs.
     std::atomic<int32_t> mLocalDimensionId{-1};
+    // Stays false until a real id is published, then true until the world is left or reset.
+    LocalDimensionReadLatch mLocalDimensionReadLatch{};
     std::atomic<bool>    mDimensionTransitionScreen{false};
 
     std::mutex               mPendingSubChunkRequestsMutex;

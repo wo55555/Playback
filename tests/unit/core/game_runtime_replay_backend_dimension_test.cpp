@@ -206,6 +206,33 @@ TEST(GameRuntimeReplayBackendDimensionTest, SnapshotDimensionChoosesRecordedTarg
     EXPECT_EQ(*harness.backend.dimensionTracker().pendingDimensionId(), 1);
 }
 
+TEST(GameRuntimeReplayBackendDimensionTest, UnreadableDimensionAcceptsRecordedIdPastTimeout) {
+    JoinedBackend harness;
+    harness.runtime.dimensionReadsSupported = false;
+    harness.runtime.localDimensionId        = -1;
+
+    auto const started = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
+    harness.backend.setDimensionPollTime(started);
+    harness.backend.beginDimensionChange(1);
+
+    EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
+    EXPECT_FALSE(harness.backend.dimensionTracker().isPending());
+    EXPECT_FALSE(harness.backend.dimensionTransitionFailed());
+
+    harness.backend.setDimensionPollTime(started + std::chrono::seconds{31});
+    harness.poll();
+
+    EXPECT_FALSE(harness.backend.dimensionTracker().isPending());
+    EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
+    EXPECT_FALSE(harness.backend.dimensionTransitionFailed());
+    EXPECT_EQ(harness.backend.dimensionTracker().generation(), 0u);
+
+    // The recorded id was accepted, so the same dimension still does not engage the tracker.
+    harness.backend.beginDimensionChange(1);
+    EXPECT_FALSE(harness.backend.dimensionTracker().isPending());
+    EXPECT_FALSE(harness.backend.dimensionTransitionFailed());
+}
+
 TEST(GameRuntimeReplayBackendDimensionTest, UnsupportedRuntimeNeverPendsAndKeepsCapability) {
     JoinedBackend harness;
     harness.runtime.dimensionReadsSupported = false;

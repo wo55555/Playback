@@ -640,6 +640,7 @@ if(PLAYBACK_BUILD_TESTS)
         "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
         ${PLAYBACK_UNIT_TEST_SOURCES}
         "${PLAYBACK_ROOT}/tests/platform/android/entity_component_probe_test.cpp"
+        "${PLAYBACK_ROOT}/tests/platform/android/local_dimension_read_latch_test.cpp"
     )
     target_include_directories(playback_android_unit_tests PRIVATE
         "${PLAYBACK_ROOT}/include"

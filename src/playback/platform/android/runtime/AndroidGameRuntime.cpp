@@ -1127,6 +1127,7 @@ void AndroidGameRuntime::shutdown() {
             mWorldsPathCaptured.store(false, std::memory_order_release);
             mClientInstance.store(nullptr, std::memory_order_release);
             mLocalDimensionId.store(-1, std::memory_order_release);
+            mLocalDimensionReadLatch.reset();
             mLoggedDimensionId.store(false, std::memory_order_release);
             mLoggedDimensionProbe.store(false, std::memory_order_release);
             mLoggedDimensionProbeCtx = false;
@@ -1830,6 +1831,8 @@ int32_t AndroidGameRuntime::readLocalDimensionId() const noexcept {
     return mLocalDimensionId.load(std::memory_order_acquire);
 }
 
+bool AndroidGameRuntime::hasObservedLocalDimension() const noexcept { return mLocalDimensionReadLatch.hasObserved(); }
+
 bool AndroidGameRuntime::isDimensionTransitionScreenVisible() const noexcept {
     // Same thread split as readLocalDimensionId: the thunks run on the game thread only.
     return mDimensionTransitionScreen.load(std::memory_order_acquire);
@@ -2005,6 +2008,8 @@ void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
             }
         }
     }
+    // A later frame that cannot read again keeps the latch: one successful id makes reads supported.
+    mLocalDimensionReadLatch.observe(id);
     mLocalDimensionId.store(id, std::memory_order_release);
 }
 
@@ -2262,6 +2267,9 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
     mInWorld.store(inGame, std::memory_order_release);
     if (prevInWorld && !inGame) {
+        // The next world has not published an id yet, so dimension reads are unsupported again.
+        mLocalDimensionId.store(-1, std::memory_order_release);
+        mLocalDimensionReadLatch.reset();
         mLoggedDimensionId.store(false, std::memory_order_release);
         mLoggedDimensionProbe.store(false, std::memory_order_release);
         mLoggedDimensionProbeCtx = false;

@@ -88,7 +88,8 @@ public:
     // Write the dimension weather levels (rain, lightning, fog). Default: no-op.
     virtual void pinWeather(float /*rain*/, float /*lightning*/, float /*fog*/) {}
     // True when readLocalDimensionId reports real ids. Default false: the id is always unknown (-1),
-    // so a replay backend must not wait on a dimension it can never observe.
+    // so a replay backend must not wait on a dimension it can never observe. A runtime that can read
+    // ids only after the local player exists reports false until the first id >= 0 of the session.
     [[nodiscard]] virtual bool supportsDimensionReads() const noexcept { return false; }
     // Local player dimension id, or -1 when unknown.
     [[nodiscard]] virtual int32_t readLocalDimensionId() const noexcept { return -1; }

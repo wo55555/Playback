@@ -85,7 +85,9 @@ void AndroidGameRuntimePort::setSimulationTimeScale(float speed) {
 void AndroidGameRuntimePort::applyWorldTime(int32_t ticks) { AndroidGameRuntime::instance().applyWorldTime(ticks); }
 
 bool AndroidGameRuntimePort::supportsDimensionReads() const noexcept {
-    return AndroidGameRuntime::instance().anchors().hasLocalDimensionHooks();
+    // Hooks existing is not the same as a readable id. Until the first successful read the
+    // snapshot stays -1, and the replay backend must take the recorded id instead of tracking it.
+    return AndroidGameRuntime::instance().hasObservedLocalDimension();
 }
 
 int32_t AndroidGameRuntimePort::readLocalDimensionId() const noexcept {

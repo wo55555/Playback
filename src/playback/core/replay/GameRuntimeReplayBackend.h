@@ -44,6 +44,10 @@ public:
     // Test seam. Production leaves this empty and polls with steady_clock::now, matching PC.
     void setDimensionPollTime(std::optional<std::chrono::steady_clock::time_point> now) noexcept;
 
+    // True after a tracked transition was lost, failed, or timed out. Accepting a recorded id
+    // without the tracker does not set it.
+    [[nodiscard]] bool dimensionTransitionFailed() const noexcept { return mDimensionTransitionFailed; }
+
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override;
 
     // World lifecycle
