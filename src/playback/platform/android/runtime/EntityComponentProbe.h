@@ -2,15 +2,17 @@
 
 // Fault-safe replica of the DimensionTypeComponent getter's entt lookup.
 //
-// The real thunk (int(EntityContext*), 1.26.66.1 0xfd8344c..0xfd83514) calls std::terminate when the
-// type is unregistered, the entity is not alive, the pool is null, the page is missing, the sparse
-// slot version mismatches, or the dense group pointer is null. This probe walks the same layout
-// through an injected reader and reports the first failing stage, so the caller can skip the frame
-// instead of aborting the game thread. It never calls the game getter.
+// The real thunk (int(Actor*), 1.26.66.1 0xfd8344c..0xfd83514) calls std::terminate when the type is
+// unregistered, the entity is not alive, the pool is null, the page is missing, the sparse slot
+// version mismatches, or the dense group pointer is null. This probe walks the same layout through
+// an injected reader and reports the first failing stage, so the caller can skip the frame instead
+// of aborting the game thread. It never calls the game getter.
 //
-// x0 is the EntityContext address itself (the object embedded at Actor+8, not a pointer stored
-// there). The value load is `ldr w0, [group, (raw & 0x7f), lsl #2]`, where group is the pointer the
-// dense table holds at byte offset `(raw >> 4) & 0x3ff8`.
+// The base pointer is the Actor itself, the same address the game passes the getter. The registry
+// reference is at actor+0x10 and the entity id at actor+0x18 (the embedded context starts at
+// actor+8, so those fields are not at base+0x10/+0x18 of that inner object). The value load is
+// `ldr w0, [group, (raw & 0x7f), lsl #2]`, where group is the pointer the dense table holds at byte
+// offset `(raw >> 4) & 0x3ff8`.
 
 #include <cstddef>
 #include <cstdint>
@@ -60,7 +62,7 @@ struct ProbeResult {
 
 // Reader(address, byteCount, out) -> true only when every requested byte was copied.
 template <typename Reader>
-[[nodiscard]] ProbeResult probeDimensionTypeComponent(Reader&& reader, uintptr_t entityContextAddress) noexcept {
+[[nodiscard]] ProbeResult probeDimensionTypeComponent(Reader&& reader, uintptr_t actor) noexcept {
     ProbeResult result;
     auto const  fail = [&](ProbeStage stage) noexcept -> ProbeResult {
         result.stage = stage;
@@ -78,9 +80,8 @@ template <typename Reader>
         return read(address, &out, sizeof(out));
     };
 
-    // reg = *(u64*)(ctx+0x10); id = *(u32*)(ctx+0x18)
-    if (!load64(entityContextAddress + 0x10u, result.registry)
-        || !load32(entityContextAddress + 0x18u, result.entityId)) {
+    // reg = *(u64*)(actor+0x10); id = *(u32*)(actor+0x18)
+    if (!load64(actor + 0x10u, result.registry) || !load32(actor + 0x18u, result.entityId)) {
         return fail(ProbeStage::readCtxFailed);
     }
     if (result.registry == 0) return fail(ProbeStage::registryNull);
@@ -182,8 +183,8 @@ template <typename Reader>
 }
 
 template <typename Reader>
-[[nodiscard]] bool hasDimensionTypeComponent(Reader&& reader, uintptr_t entityContextAddress) noexcept {
-    return probeDimensionTypeComponent(std::forward<Reader>(reader), entityContextAddress).stage == ProbeStage::ok;
+[[nodiscard]] bool hasDimensionTypeComponent(Reader&& reader, uintptr_t actor) noexcept {
+    return probeDimensionTypeComponent(std::forward<Reader>(reader), actor).stage == ProbeStage::ok;
 }
 
 [[nodiscard]] inline char const* probeStageName(ProbeStage stage) noexcept {

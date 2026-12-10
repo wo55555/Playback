@@ -73,7 +73,7 @@ private:
 // Addresses of the image the getter walks, so a case can break exactly one hop.
 struct Layout {
     MemoryImage image;
-    uintptr_t   entityContext{0};
+    uintptr_t   actor{0};
     uintptr_t   registry{0};
     uintptr_t   buckets{0};
     uintptr_t   node{0};
@@ -93,7 +93,7 @@ Layout makeReady() {
     Layout       layout;
     MemoryImage& mem = layout.image;
 
-    layout.entityContext = mem.alloc(0x20);
+    layout.actor         = mem.alloc(0x20);
     layout.registry      = mem.alloc(0x60);
     layout.buckets       = mem.alloc(16);
     layout.node          = mem.alloc(64);
@@ -105,8 +105,8 @@ Layout makeReady() {
     layout.group         = mem.alloc((kDenseSlot + 1u) * 4u);
 
     uint64_t const nodeIndex = 0;
-    mem.poke64(layout.entityContext + 0x10u, layout.registry);
-    mem.poke32(layout.entityContext + 0x18u, kEntityId);
+    mem.poke64(layout.actor + 0x10u, layout.registry);
+    mem.poke32(layout.actor + 0x18u, kEntityId);
     mem.poke64(layout.registry + 0x38u, layout.buckets);
     mem.poke64(layout.registry + 0x40u, layout.buckets + 16u);
     mem.poke64(layout.registry + 0x50u, layout.node);
@@ -131,7 +131,7 @@ Layout makeReady() {
 [[nodiscard]] ProbeResult inspect(Layout const& layout) {
     return probeDimensionTypeComponent(
         [&](uintptr_t address, size_t bytes, void* out) { return layout.image.read(address, bytes, out); },
-        layout.entityContext
+        layout.actor
     );
 }
 
@@ -144,7 +144,7 @@ TEST(EntityComponentProbeTest, HitsInTheFirstBucketSlot) {
     EXPECT_EQ(result.value, kDimension);
     EXPECT_TRUE(hasDimensionTypeComponent(
         [&](uintptr_t address, size_t bytes, void* out) { return layout.image.read(address, bytes, out); },
-        layout.entityContext
+        layout.actor
     ));
     EXPECT_EQ(kPageIndex, 2u);
     EXPECT_EQ(result.entityId, kEntityId);
@@ -194,7 +194,7 @@ TEST(EntityComponentProbeTest, RejectsANullPool) {
 
 TEST(EntityComponentProbeTest, RejectsAPageOutOfRange) {
     Layout layout = makeReady();
-    layout.image.poke32(layout.entityContext + 0x18u, 0x00002000u);
+    layout.image.poke32(layout.actor + 0x18u, 0x00002000u);
     ProbeResult const ranged = inspect(layout);
     EXPECT_EQ(ranged.stage, ProbeStage::pageOutOfRange);
     EXPECT_EQ(ranged.entityId, 0x00002000u);
@@ -206,7 +206,7 @@ TEST(EntityComponentProbeTest, KeepsOnlySevenPageBits) {
     // Bits above bit 17 must not change the page: (id >> 11) & 0x7f, not the full id >> 11.
     constexpr uint32_t kHighId = kEntityId | 0x00FC0000u;
     Layout             layout  = makeReady();
-    layout.image.poke32(layout.entityContext + 0x18u, kHighId);
+    layout.image.poke32(layout.actor + 0x18u, kHighId);
     layout.image.poke32(layout.page + (kHighId & 0x7FFu) * 4u, packedSlot(kHighId, kDenseSlot));
     ProbeResult const masked = inspect(layout);
     EXPECT_EQ(masked.stage, ProbeStage::ok);
@@ -261,12 +261,12 @@ TEST(EntityComponentProbeTest, RejectsAReaderFailure) {
     MemoryImage       failing(true);
     ProbeResult const failed = probeDimensionTypeComponent(
         [&](uintptr_t address, size_t bytes, void* out) { return failing.read(address, bytes, out); },
-        layout.entityContext
+        layout.actor
     );
     EXPECT_EQ(failed.stage, ProbeStage::readCtxFailed);
     EXPECT_FALSE(hasDimensionTypeComponent(
         [&](uintptr_t address, size_t bytes, void* out) { return failing.read(address, bytes, out); },
-        layout.entityContext
+        layout.actor
     ));
 }
 
@@ -288,7 +288,7 @@ TEST(EntityComponentProbeTest, RejectsUnreadableMemoryAtEachHop) {
 
 TEST(EntityComponentProbeTest, RejectsANullRegistry) {
     Layout layout = makeReady();
-    layout.image.poke64(layout.entityContext + 0x10u, 0);
+    layout.image.poke64(layout.actor + 0x10u, 0);
     ProbeResult const result = inspect(layout);
     EXPECT_EQ(result.stage, ProbeStage::registryNull);
     EXPECT_EQ(result.registry, 0u);

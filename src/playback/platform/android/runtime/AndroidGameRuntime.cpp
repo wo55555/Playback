@@ -61,9 +61,9 @@ using McBoolFn                 = bool (*)(void* mc);
 using McSetSimTimePauseFn      = void (*)(void* mc, bool paused);
 using McSetSimTimeScaleFn      = void (*)(void* mc, float scale);
 using LevelSetTimeFn           = void (*)(void* level, int ticks);
-// int(EntityContext*). Missing the DimensionTypeComponent aborts, so the call is gated by a
+// int(Actor*). Missing the DimensionTypeComponent aborts, so the call is gated by a
 // fault-safe probe of the same entt layout (final load is `ldr w0, [x8, x9, lsl #2]`).
-using DimensionTypeGetterFn    = int32_t (*)(void* entityContext);
+using DimensionTypeGetterFn    = int32_t (*)(void* actor);
 using DeleteVoidFn             = void (*)(void* ptr);
 using CreatePacketFn           = AndroidGameRuntime::RawSharedPtr (*)(int packetId);
 using PacketGetIdFn            = int (*)(void const* pkt);
@@ -1130,7 +1130,7 @@ void AndroidGameRuntime::shutdown() {
             mLocalDimensionReadLatch.reset();
             mLoggedDimensionId.store(false, std::memory_order_release);
             mLoggedDimensionProbe.store(false, std::memory_order_release);
-            mLoggedDimensionProbeCtx = false;
+            mLoggedDimensionProbeBase = false;
             mDimensionProbeLogTick   = 0;
             mDimensionTransitionScreen.store(false, std::memory_order_release);
             mScreenModel.store(nullptr, std::memory_order_release);
@@ -1948,8 +1948,8 @@ void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
     }
     mDimensionTransitionScreen.store(transition, std::memory_order_release);
 
-    // Dimension id is the DimensionTypeComponent on the Actor's embedded EntityContext (Actor+8),
-    // not an Actor field. The getter aborts when the component is missing, so it runs only on the
+    // Dimension id is the DimensionTypeComponent reached from the Actor pointer itself, not an Actor
+    // field and not Actor+8. The getter aborts when the component is missing, so it runs only on the
     // game thread, only for a local player already spawned in the world, and only after a fault-safe
     // probe of the same entt layout says the component is present. Otherwise the cache stays -1.
     int32_t id = -1;
@@ -1957,23 +1957,18 @@ void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
         && isCodePtrInImage(a.ciGetLocalPlayerVa, a) && isCodePtrInImage(a.dimensionTypeGetterVa, a)) {
         void* lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(a.ciGetLocalPlayerVa))(ci);
         if (isSanePtr(lp)) {
-            // The getter takes the EntityContext address itself. The object is embedded at
-            // Actor+8; Actor+8 is not a pointer to dereference.
-            void* const     entityContext = static_cast<uint8_t*>(lp) + 8u;
-            uintptr_t const entityAddress = reinterpret_cast<uintptr_t>(entityContext);
-            if (!mLoggedDimensionProbeCtx) {
-                mLoggedDimensionProbeCtx = true;
-                ports::logInfo(
-                    "AndroidGameRuntime: [DimProbe] ctx={:#x} actor={:#x}",
-                    entityAddress,
-                    reinterpret_cast<uintptr_t>(lp)
-                );
+            // The getter and the probe both take the Actor pointer unchanged. Adding 8 lands the
+            // registry and entity loads on the wrong fields.
+            uintptr_t const actorAddress = reinterpret_cast<uintptr_t>(lp);
+            if (!mLoggedDimensionProbeBase) {
+                mLoggedDimensionProbeBase = true;
+                ports::logInfo("AndroidGameRuntime: [DimProbe] base={:#x} actor={:#x}", actorAddress, actorAddress);
             }
             ProbeResult const probed = probeDimensionTypeComponent(
                 [](uintptr_t address, size_t bytes, void* out) noexcept {
                     return readProcessMemory(address, bytes, out);
                 },
-                entityAddress
+                actorAddress
             );
             if (probed.stage != ProbeStage::ok) {
                 uint64_t const frame = mUpdateTicks.load(std::memory_order_relaxed);
@@ -1996,8 +1991,7 @@ void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
                 if (!mLoggedDimensionProbe.exchange(true, std::memory_order_acq_rel)) {
                     ports::logInfo("AndroidGameRuntime: [DimProbe] ok");
                 }
-                int32_t const raw =
-                    reinterpret_cast<DimensionTypeGetterFn>(stripTag(a.dimensionTypeGetterVa))(entityContext);
+                int32_t const raw = reinterpret_cast<DimensionTypeGetterFn>(stripTag(a.dimensionTypeGetterVa))(lp);
                 if (raw >= 0) {
                     id                     = raw;
                     int32_t const previous = mLocalDimensionId.load(std::memory_order_relaxed);
@@ -2272,7 +2266,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         mLocalDimensionReadLatch.reset();
         mLoggedDimensionId.store(false, std::memory_order_release);
         mLoggedDimensionProbe.store(false, std::memory_order_release);
-        mLoggedDimensionProbeCtx = false;
+        mLoggedDimensionProbeBase = false;
         mDimensionProbeLogTick   = 0;
     }
 

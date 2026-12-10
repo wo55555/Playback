@@ -3770,7 +3770,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
-    // B0b) DimensionTypeComponent getter, int(EntityContext*). Optional: a miss disables
+    // B0b) DimensionTypeComponent getter, int(Actor*). Optional: a miss disables
     // dimension reads rather than failing anchor resolution. The 12-byte body
     // `ldr x9,[x0,#0x10]; mov w10,#0x3816; movk w10,#0xaf99,lsl #16` sits at function+8 on
     // 1.26.60.4 and is followed within a few instructions by `ldr w0,[x8,x9,lsl #2]` ... `ret`.
@@ -5759,7 +5759,7 @@ bool AndroidGameAnchors::hasWorldTimeHooks() const noexcept {
 
 bool AndroidGameAnchors::hasLocalDimensionHooks() const noexcept {
     // The DimensionType getter is the reader. ciGetLocalPlayer is how the game thread reaches the
-    // Actor whose embedded EntityContext (Actor+8) the getter consumes.
+    // Actor pointer the getter consumes unchanged.
     return mcpeFound && ciGetLocalPlayerVa != 0 && dimensionTypeGetterVa != 0;
 }
 
