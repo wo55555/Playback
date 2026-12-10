@@ -13,14 +13,14 @@ namespace {
 
 constexpr uint32_t kTypeId     = kDimensionTypeComponentId;
 constexpr uint32_t kEntityId   = 0x00001234u;
-constexpr uint32_t kPageIndex  = kEntityId >> 11;
+constexpr uint32_t kPageIndex  = (kEntityId >> 11) & 0x7Fu;
 constexpr uint32_t kPageOffset = kEntityId & 0x7FFu;
-constexpr uint32_t kDenseIndex = 7u;
+constexpr uint32_t kDenseSlot  = 7u;
 constexpr uint32_t kDimension  = 3u;
 
-// Packed the way the getter consumes it: top 14 bits are the entity version, low bits the dense slot.
-constexpr uint32_t packedSlot(uint32_t entityId, uint32_t denseIndex) {
-    return (entityId & 0xFFFC0000u) | (denseIndex & 0x7Fu);
+// Packed the way the getter consumes it: top 14 bits are the entity version, low bits the slot.
+constexpr uint32_t packedSlot(uint32_t entityId, uint32_t denseSlot) {
+    return (entityId & 0xFFFC0000u) | (denseSlot & 0x7Fu);
 }
 
 class MemoryImage {
@@ -47,6 +47,9 @@ public:
         return true;
     }
 
+    // Drops one allocation so a later read of it fails the way process_vm_readv would.
+    void drop(uintptr_t address) { mBytes.erase(blockBase(address)); }
+
 private:
     [[nodiscard]] uintptr_t blockBase(uintptr_t address) const {
         uintptr_t best = 0;
@@ -67,45 +70,61 @@ private:
     std::unordered_map<uintptr_t, std::vector<uint8_t>> mBytes;
 };
 
+// Addresses of the image the getter walks, so a case can break exactly one hop.
 struct Layout {
     MemoryImage image;
     uintptr_t   entityContext{0};
+    uintptr_t   registry{0};
+    uintptr_t   buckets{0};
+    uintptr_t   node{0};
+    uintptr_t   collided{0};
+    uintptr_t   tombstone{0};
+    uintptr_t   pool{0};
+    uintptr_t   pages{0};
+    uintptr_t   page{0};
+    uintptr_t   dense{0};
+    uintptr_t   group{0};
 };
 
-// registry+0x38/+0x40 bucket span, +0x50 entity table, +0x58 tombstone.
-// entry+0 type pointer (tombstone compares the whole pointer), +8 type id, +0x10 pool.
-// pool+8/+0x10 page span, +0x50 dense array. Page holds the packed sparse slot.
+// reg+0x38/+0x40 bucket span, +0x50 node table, +0x58 end sentinel.
+// node+0 next index, +8 type id, +0x10 pool. pool+8/+0x10 page span, +0x50 dense table.
+// dense[((raw >> 4) & 0x3ff8)] is a group pointer; group[(raw & 0x7f)*4] is the value.
 Layout makeReady() {
     Layout       layout;
     MemoryImage& mem = layout.image;
 
-    layout.entityContext      = mem.alloc(0x20);
-    uintptr_t const registry  = mem.alloc(0x60);
-    uintptr_t const buckets   = mem.alloc(16);
-    uintptr_t const entities  = mem.alloc(32);
-    uintptr_t const poolType  = mem.alloc(0x18);
-    uintptr_t const pool      = mem.alloc(0x58);
-    uintptr_t const pages     = mem.alloc((static_cast<size_t>(kPageIndex) + 1u) * 8u);
-    uintptr_t const page      = mem.alloc(0x800 * 4u);
-    uintptr_t const dense     = mem.alloc((kDenseIndex + 1u) * 4u);
-    uintptr_t const tombstone = mem.alloc(0x18);
+    layout.entityContext = mem.alloc(0x20);
+    layout.registry      = mem.alloc(0x60);
+    layout.buckets       = mem.alloc(16);
+    layout.node          = mem.alloc(64);
+    layout.tombstone     = mem.alloc(32);
+    layout.pool          = mem.alloc(0x58);
+    layout.pages         = mem.alloc((static_cast<size_t>(kPageIndex) + 1u) * 8u);
+    layout.page          = mem.alloc(0x800 * 4u);
+    layout.dense         = mem.alloc(0x8);
+    layout.group         = mem.alloc((kDenseSlot + 1u) * 4u);
 
-    mem.poke64(layout.entityContext + 0x10u, registry);
+    uint64_t const nodeIndex = 0;
+    mem.poke64(layout.entityContext + 0x10u, layout.registry);
     mem.poke32(layout.entityContext + 0x18u, kEntityId);
-    mem.poke64(registry + 0x38u, buckets);
-    mem.poke64(registry + 0x40u, buckets + 16u);
-    mem.poke64(registry + 0x50u, entities);
-    mem.poke64(registry + 0x58u, tombstone);
-    mem.poke64(buckets, 0);
-    mem.poke64(entities, poolType);
-    mem.poke32(poolType + 8u, kTypeId);
-    mem.poke64(poolType + 0x10u, pool);
-    mem.poke64(pool + 8u, pages);
-    mem.poke64(pool + 0x10u, pages + (static_cast<uintptr_t>(kPageIndex) + 1u) * 8u);
-    mem.poke64(pool + 0x50u, dense);
-    mem.poke64(pages + static_cast<uintptr_t>(kPageIndex) * 8u, page);
-    mem.poke32(page + kPageOffset * 4u, packedSlot(kEntityId, kDenseIndex));
-    mem.poke32(dense + kDenseIndex * 4u, kDimension);
+    mem.poke64(layout.registry + 0x38u, layout.buckets);
+    mem.poke64(layout.registry + 0x40u, layout.buckets + 16u);
+    mem.poke64(layout.registry + 0x50u, layout.node);
+    mem.poke64(layout.registry + 0x58u, layout.tombstone);
+    mem.poke64(layout.buckets, nodeIndex);
+    mem.poke64(layout.node + 0u, kEnttNullNode);
+    mem.poke32(layout.node + 8u, kTypeId);
+    mem.poke64(layout.node + 0x10u, layout.pool);
+    mem.poke64(layout.pool + 8u, layout.pages);
+    mem.poke64(layout.pool + 0x10u, layout.pages + (static_cast<uintptr_t>(kPageIndex) + 1u) * 8u);
+    mem.poke64(layout.pool + 0x50u, layout.dense);
+    mem.poke64(layout.pages + static_cast<uintptr_t>(kPageIndex) * 8u, layout.page);
+    mem.poke32(layout.page + kPageOffset * 4u, packedSlot(kEntityId, kDenseSlot));
+    mem.poke64(
+        layout.dense + ((static_cast<uint64_t>(packedSlot(kEntityId, kDenseSlot) >> 4) & 0x3FF8u)),
+        layout.group
+    );
+    mem.poke32(layout.group + kDenseSlot * 4u, kDimension);
     return layout;
 }
 
@@ -118,10 +137,11 @@ Layout makeReady() {
 
 [[nodiscard]] bool probe(Layout const& layout) { return inspect(layout).stage == ProbeStage::ok; }
 
-TEST(EntityComponentProbeTest, ReportsPresentWhenTheSparseSlotMatches) {
+TEST(EntityComponentProbeTest, HitsInTheFirstBucketSlot) {
     Layout const      layout = makeReady();
     ProbeResult const result = inspect(layout);
     EXPECT_EQ(result.stage, ProbeStage::ok);
+    EXPECT_EQ(result.value, kDimension);
     EXPECT_TRUE(hasDimensionTypeComponent(
         [&](uintptr_t address, size_t bytes, void* out) { return layout.image.read(address, bytes, out); },
         layout.entityContext
@@ -129,102 +149,116 @@ TEST(EntityComponentProbeTest, ReportsPresentWhenTheSparseSlotMatches) {
     EXPECT_EQ(kPageIndex, 2u);
     EXPECT_EQ(result.entityId, kEntityId);
     EXPECT_EQ(result.bucketCount, 2u);
+    EXPECT_EQ(result.nodeIndex, 0u);
     EXPECT_EQ(result.pageIndex, static_cast<uint64_t>(kPageIndex));
     EXPECT_EQ(result.pageCount, static_cast<uint64_t>(kPageIndex) + 1u);
-    EXPECT_EQ(result.raw, packedSlot(kEntityId, kDenseIndex));
+    EXPECT_EQ(result.raw, packedSlot(kEntityId, kDenseSlot));
 }
 
-TEST(EntityComponentProbeTest, RejectsAnUnregisteredType) {
-    Layout    layout   = makeReady();
-    uintptr_t registry = 0;
-    ASSERT_TRUE(layout.image.read(layout.entityContext + 0x10u, sizeof(registry), &registry));
-    uintptr_t buckets = 0;
-    ASSERT_TRUE(layout.image.read(registry + 0x38u, sizeof(buckets), &buckets));
-    layout.image.poke64(buckets, std::numeric_limits<uint64_t>::max());
+TEST(EntityComponentProbeTest, HitsAfterOneCollisionHopThroughTheNodeNext) {
+    Layout layout = makeReady();
+    // Node 1 must sit exactly one 32-byte slot after node 0: the table is indexed, not linked by pointer.
+    layout.collided = layout.node + 32u;
+    layout.image.poke64(layout.node + 0u, 1u);
+    layout.image.poke32(layout.node + 8u, kTypeId ^ 0x1u);
+    layout.image.poke64(layout.collided + 0u, kEnttNullNode);
+    layout.image.poke32(layout.collided + 8u, kTypeId);
+    layout.image.poke64(layout.collided + 0x10u, layout.pool);
+    ProbeResult const hopped = inspect(layout);
+    EXPECT_EQ(hopped.stage, ProbeStage::ok);
+    EXPECT_EQ(hopped.value, kDimension);
+    EXPECT_EQ(hopped.nodeIndex, 1u);
+    EXPECT_TRUE(probe(layout));
+}
+
+TEST(EntityComponentProbeTest, RejectsATombstoneBucket) {
+    Layout layout = makeReady();
+    layout.image.poke64(layout.buckets, kEnttNullNode);
+    EXPECT_EQ(inspect(layout).stage, ProbeStage::typeNotRegistered);
+    EXPECT_FALSE(probe(layout));
+}
+
+TEST(EntityComponentProbeTest, RejectsTheEndSentinelNode) {
+    Layout layout = makeReady();
+    layout.image.poke64(layout.registry + 0x58u, layout.node);
     EXPECT_EQ(inspect(layout).stage, ProbeStage::typeNotRegistered);
     EXPECT_FALSE(probe(layout));
 }
 
 TEST(EntityComponentProbeTest, RejectsANullPool) {
-    Layout    layout   = makeReady();
-    uintptr_t registry = 0;
-    ASSERT_TRUE(layout.image.read(layout.entityContext + 0x10u, sizeof(registry), &registry));
-    uintptr_t entities = 0;
-    ASSERT_TRUE(layout.image.read(registry + 0x50u, sizeof(entities), &entities));
-    uintptr_t poolType = 0;
-    ASSERT_TRUE(layout.image.read(entities, sizeof(poolType), &poolType));
-    layout.image.poke64(poolType + 0x10u, 0);
+    Layout layout = makeReady();
+    layout.image.poke64(layout.node + 0x10u, 0);
     EXPECT_EQ(inspect(layout).stage, ProbeStage::poolNull);
     EXPECT_FALSE(probe(layout));
 }
 
 TEST(EntityComponentProbeTest, RejectsAPageOutOfRange) {
-    Layout    layout   = makeReady();
-    uintptr_t registry = 0;
-    ASSERT_TRUE(layout.image.read(layout.entityContext + 0x10u, sizeof(registry), &registry));
+    Layout layout = makeReady();
     layout.image.poke32(layout.entityContext + 0x18u, 0x00002000u);
     ProbeResult const ranged = inspect(layout);
     EXPECT_EQ(ranged.stage, ProbeStage::pageOutOfRange);
     EXPECT_EQ(ranged.entityId, 0x00002000u);
+    EXPECT_EQ(ranged.pageIndex, (uint64_t{0x00002000u} >> 11) & 0x7Fu);
     EXPECT_FALSE(probe(layout));
 }
 
+TEST(EntityComponentProbeTest, KeepsOnlySevenPageBits) {
+    // Bits above bit 17 must not change the page: (id >> 11) & 0x7f, not the full id >> 11.
+    constexpr uint32_t kHighId = kEntityId | 0x00FC0000u;
+    Layout             layout  = makeReady();
+    layout.image.poke32(layout.entityContext + 0x18u, kHighId);
+    layout.image.poke32(layout.page + (kHighId & 0x7FFu) * 4u, packedSlot(kHighId, kDenseSlot));
+    ProbeResult const masked = inspect(layout);
+    EXPECT_EQ(masked.stage, ProbeStage::ok);
+    EXPECT_EQ(masked.pageIndex, static_cast<uint64_t>(kPageIndex));
+    EXPECT_EQ(masked.pageIndex, (static_cast<uint64_t>(kHighId) >> 11) & 0x7Fu);
+    EXPECT_NE(masked.pageIndex, static_cast<uint64_t>(kHighId) >> 11);
+    EXPECT_EQ(masked.value, kDimension);
+    EXPECT_TRUE(probe(layout));
+}
+
 TEST(EntityComponentProbeTest, RejectsANullPage) {
-    Layout    layout   = makeReady();
-    uintptr_t registry = 0;
-    ASSERT_TRUE(layout.image.read(layout.entityContext + 0x10u, sizeof(registry), &registry));
-    uintptr_t entities = 0;
-    ASSERT_TRUE(layout.image.read(registry + 0x50u, sizeof(entities), &entities));
-    uintptr_t poolType = 0;
-    ASSERT_TRUE(layout.image.read(entities, sizeof(poolType), &poolType));
-    uintptr_t pool = 0;
-    ASSERT_TRUE(layout.image.read(poolType + 0x10u, sizeof(pool), &pool));
-    uintptr_t pages = 0;
-    ASSERT_TRUE(layout.image.read(pool + 8u, sizeof(pages), &pages));
-    layout.image.poke64(pages + static_cast<uintptr_t>(kPageIndex) * 8u, 0);
+    Layout layout = makeReady();
+    layout.image.poke64(layout.pages + static_cast<uintptr_t>(kPageIndex) * 8u, 0);
     EXPECT_EQ(inspect(layout).stage, ProbeStage::pageNull);
     EXPECT_FALSE(probe(layout));
 }
 
 TEST(EntityComponentProbeTest, RejectsAVersionMismatch) {
-    Layout    layout   = makeReady();
-    uintptr_t registry = 0;
-    ASSERT_TRUE(layout.image.read(layout.entityContext + 0x10u, sizeof(registry), &registry));
-    uintptr_t entities = 0;
-    ASSERT_TRUE(layout.image.read(registry + 0x50u, sizeof(entities), &entities));
-    uintptr_t poolType = 0;
-    ASSERT_TRUE(layout.image.read(entities, sizeof(poolType), &poolType));
-    uintptr_t pool = 0;
-    ASSERT_TRUE(layout.image.read(poolType + 0x10u, sizeof(pool), &pool));
-    uintptr_t pages = 0;
-    ASSERT_TRUE(layout.image.read(pool + 8u, sizeof(pages), &pages));
-    uintptr_t page = 0;
-    ASSERT_TRUE(layout.image.read(pages + static_cast<uintptr_t>(kPageIndex) * 8u, sizeof(page), &page));
-    layout.image.poke32(page + kPageOffset * 4u, packedSlot(kEntityId, kDenseIndex) ^ 0x00040000u);
+    Layout layout = makeReady();
+    layout.image.poke32(layout.page + kPageOffset * 4u, packedSlot(kEntityId, kDenseSlot) ^ 0x00040000u);
     ProbeResult const mismatched = inspect(layout);
     EXPECT_EQ(mismatched.stage, ProbeStage::versionMismatch);
-    EXPECT_EQ(mismatched.raw, packedSlot(kEntityId, kDenseIndex) ^ 0x00040000u);
+    EXPECT_EQ(mismatched.raw, packedSlot(kEntityId, kDenseSlot) ^ 0x00040000u);
     EXPECT_FALSE(probe(layout));
 }
 
-TEST(EntityComponentProbeTest, RejectsANullDenseArray) {
-    Layout    layout   = makeReady();
-    uintptr_t registry = 0;
-    ASSERT_TRUE(layout.image.read(layout.entityContext + 0x10u, sizeof(registry), &registry));
-    uintptr_t entities = 0;
-    ASSERT_TRUE(layout.image.read(registry + 0x50u, sizeof(entities), &entities));
-    uintptr_t poolType = 0;
-    ASSERT_TRUE(layout.image.read(entities, sizeof(poolType), &poolType));
-    uintptr_t pool = 0;
-    ASSERT_TRUE(layout.image.read(poolType + 0x10u, sizeof(pool), &pool));
-    layout.image.poke64(pool + 0x50u, 0);
+TEST(EntityComponentProbeTest, RejectsANullDenseTable) {
+    Layout layout = makeReady();
+    layout.image.poke64(layout.pool + 0x50u, 0);
     EXPECT_EQ(inspect(layout).stage, ProbeStage::denseNull);
     EXPECT_FALSE(probe(layout));
 }
 
+TEST(EntityComponentProbeTest, RejectsANullGroup) {
+    Layout layout = makeReady();
+    layout.image.poke64(layout.dense, 0);
+    EXPECT_EQ(inspect(layout).stage, ProbeStage::groupNull);
+    EXPECT_FALSE(probe(layout));
+}
+
+TEST(EntityComponentProbeTest, ReturnsTheDimensionIdFromTheGroupSlot) {
+    Layout layout = makeReady();
+    layout.image.poke32(layout.group + kDenseSlot * 4u, 11u);
+    ProbeResult const result = inspect(layout);
+    EXPECT_EQ(result.stage, ProbeStage::ok);
+    EXPECT_EQ(result.value, 11u);
+    EXPECT_TRUE(probe(layout));
+}
+
 TEST(EntityComponentProbeTest, RejectsAReaderFailure) {
-    Layout      layout = makeReady();
-    MemoryImage failing(true);
+    Layout            layout = makeReady();
+    MemoryImage       failing(true);
     ProbeResult const failed = probeDimensionTypeComponent(
         [&](uintptr_t address, size_t bytes, void* out) { return failing.read(address, bytes, out); },
         layout.entityContext
@@ -234,6 +268,22 @@ TEST(EntityComponentProbeTest, RejectsAReaderFailure) {
         [&](uintptr_t address, size_t bytes, void* out) { return failing.read(address, bytes, out); },
         layout.entityContext
     ));
+}
+
+TEST(EntityComponentProbeTest, RejectsUnreadableMemoryAtEachHop) {
+    auto const expectFailed = [](uintptr_t Layout::* member) {
+        Layout layout = makeReady();
+        layout.image.drop(layout.*member);
+        EXPECT_EQ(inspect(layout).stage, ProbeStage::readFailed);
+    };
+    expectFailed(&Layout::registry);
+    expectFailed(&Layout::buckets);
+    expectFailed(&Layout::node);
+    expectFailed(&Layout::pool);
+    expectFailed(&Layout::pages);
+    expectFailed(&Layout::page);
+    expectFailed(&Layout::dense);
+    expectFailed(&Layout::group);
 }
 
 TEST(EntityComponentProbeTest, RejectsANullRegistry) {
@@ -246,10 +296,8 @@ TEST(EntityComponentProbeTest, RejectsANullRegistry) {
 }
 
 TEST(EntityComponentProbeTest, RejectsAnEmptyTypeMap) {
-    Layout    layout   = makeReady();
-    uintptr_t registry = 0;
-    ASSERT_TRUE(layout.image.read(layout.entityContext + 0x10u, sizeof(registry), &registry));
-    layout.image.poke64(registry + 0x38u, 0);
+    Layout layout = makeReady();
+    layout.image.poke64(layout.registry + 0x38u, 0);
     EXPECT_EQ(inspect(layout).stage, ProbeStage::typeMapEmpty);
 }
 
