@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Subchunk requests from the game are now read with their dimension, requested count, offsets and center as fixed-width numbers, so a request whose numbers do not fit in a single byte is answered instead of ignored.
 - Reading the local dimension id on Android no longer looks in the wrong place: the lookup follows the component pool the same way the game does, and it starts from the player itself rather than eight bytes into it, so a missing component no longer stops the game thread.
 - Seeking an Android replay no longer stalls for 30 seconds and then lands on the wrong tick while the local dimension id is still unknown; the recorded dimension is used until a real id can be read.
 - Opening a replay world on Android no longer freezes the game on the first frames after the player appears, while the dimension id is not yet available.

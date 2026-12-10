@@ -785,126 +785,50 @@ bool parseSubChunkPacketEntries(std::string_view payload, std::vector<IndexedSub
 
 std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_view payload) noexcept {
     constexpr uint32_t kMaxRequestOffsets = 4096u;
+    // [dimension:int32 LE][count:uint32 LE][count x (dx,dy,dz) int8][center x,y,z: 3x int32 LE]
+    constexpr std::size_t kFixedHeaderBytes = 8u;
+    constexpr std::size_t kCenterBytes      = 12u;
 
-    auto readOffsetsExact = [payload](
-                                format::ByteBuffer& buf,
-                                int32_t             dimension,
-                                int32_t             centerX,
-                                int32_t             centerY,
-                                int32_t             centerZ,
-                                uint32_t            count
-                            ) noexcept -> std::optional<DecodedSubChunkRequest> {
-        if (count > kMaxRequestOffsets || buf.mReadPointer > payload.size()) {
-            return std::nullopt;
-        }
-        uint64_t const remaining = payload.size() - buf.mReadPointer;
-        if (remaining != static_cast<uint64_t>(count) * 3ull) {
-            return std::nullopt;
-        }
-        DecodedSubChunkRequest out;
-        out.dimension = dimension;
-        out.centerX   = centerX;
-        out.centerY   = centerY;
-        out.centerZ   = centerZ;
-        out.offsets.reserve(count);
-        for (uint32_t i = 0; i < count; ++i) {
-            auto const dx = buf.getByte();
-            auto const dy = buf.getByte();
-            auto const dz = buf.getByte();
-            if (!dx || !dy || !dz) {
-                return std::nullopt;
-            }
-            out.offsets.push_back(
-                SubChunkRequestOffset{
-                    .dx = static_cast<int8_t>(dx.value()),
-                    .dy = static_cast<int8_t>(dy.value()),
-                    .dz = static_cast<int8_t>(dz.value()),
-                }
-            );
-        }
-        return out;
+    if (payload.size() < kFixedHeaderBytes + kCenterBytes) {
+        return std::nullopt;
+    }
+
+    auto readInt32 = [](std::string_view bytes, std::size_t at) noexcept -> int32_t {
+        uint32_t const raw = static_cast<uint32_t>(static_cast<uint8_t>(bytes[at]))
+                           | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[at + 1])) << 8)
+                           | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[at + 2])) << 16)
+                           | (static_cast<uint32_t>(static_cast<uint8_t>(bytes[at + 3])) << 24);
+        return static_cast<int32_t>(raw);
     };
 
-    // 1. CerealOnly layout (1.26.60+): [dim:varint32][count:varuint32][count x 3x int8][center:3x int32 LE]
-    {
-        format::ByteBuffer buf(payload);
-        auto const         dim = buf.getVarInt();
-        auto const         cnt = buf.getUnsignedVarInt();
-        if (dim && cnt && cnt.value() <= kMaxRequestOffsets && buf.mReadPointer <= payload.size()) {
-            uint64_t const remaining   = payload.size() - buf.mReadPointer;
-            uint64_t const neededBytes = static_cast<uint64_t>(cnt.value()) * 3ull + 12ull;
-            if (remaining == neededBytes) {
-                DecodedSubChunkRequest out;
-                out.dimension = dim.value();
-                out.offsets.reserve(cnt.value());
-                bool ok = true;
-                for (uint32_t i = 0; i < cnt.value(); ++i) {
-                    auto const dx = buf.getByte();
-                    auto const dy = buf.getByte();
-                    auto const dz = buf.getByte();
-                    if (!dx || !dy || !dz) {
-                        ok = false;
-                        break;
-                    }
-                    out.offsets.push_back(
-                        SubChunkRequestOffset{
-                            .dx = static_cast<int8_t>(dx.value()),
-                            .dy = static_cast<int8_t>(dy.value()),
-                            .dz = static_cast<int8_t>(dz.value()),
-                        }
-                    );
-                }
-                auto const cx = buf.getUnsignedInt();
-                auto const cy = buf.getUnsignedInt();
-                auto const cz = buf.getUnsignedInt();
-                if (ok && cx && cy && cz && buf.mReadPointer == payload.size()) {
-                    out.centerX = static_cast<int32_t>(cx.value());
-                    out.centerY = static_cast<int32_t>(cy.value());
-                    out.centerZ = static_cast<int32_t>(cz.value());
-                    return out;
-                }
-            }
-        }
+    int32_t const  dimension = readInt32(payload, 0);
+    uint32_t const count     = static_cast<uint32_t>(readInt32(payload, 4));
+    if (count > kMaxRequestOffsets) {
+        return std::nullopt;
+    }
+    std::size_t const expected = kFixedHeaderBytes + static_cast<std::size_t>(count) * 3u + kCenterBytes;
+    if (payload.size() != expected) {
+        return std::nullopt;
     }
 
-    // 2. Alternate center-first layout: [dim:varint32][center:3x int32 LE][count:varuint32][count x 3x int8]
-    {
-        format::ByteBuffer buf(payload);
-        auto const         dim = buf.getVarInt();
-        auto const         cx  = buf.getUnsignedInt();
-        auto const         cy  = buf.getUnsignedInt();
-        auto const         cz  = buf.getUnsignedInt();
-        auto const         cnt = buf.getUnsignedVarInt();
-        if (dim && cx && cy && cz && cnt) {
-            if (auto res = readOffsetsExact(
-                    buf,
-                    dim.value(),
-                    static_cast<int32_t>(cx.value()),
-                    static_cast<int32_t>(cy.value()),
-                    static_cast<int32_t>(cz.value()),
-                    cnt.value()
-                )) {
-                return res;
+    DecodedSubChunkRequest out;
+    out.dimension = dimension;
+    out.offsets.reserve(count);
+    std::size_t cursor = kFixedHeaderBytes;
+    for (uint32_t i = 0; i < count; ++i) {
+        out.offsets.push_back(
+            SubChunkRequestOffset{
+                .dx = static_cast<int8_t>(static_cast<uint8_t>(payload[cursor])),
+                .dy = static_cast<int8_t>(static_cast<uint8_t>(payload[cursor + 1])),
+                .dz = static_cast<int8_t>(static_cast<uint8_t>(payload[cursor + 2])),
             }
-        }
+        );
+        cursor += 3u;
     }
-
-    // 3. Legacy layout: [dim:varint32][center:3x varint32][count:uint32 LE][count x 3x int8]
-    {
-        format::ByteBuffer buf(payload);
-        auto const         dim = buf.getVarInt();
-        auto const         cx  = buf.getVarInt();
-        auto const         cy  = buf.getVarInt();
-        auto const         cz  = buf.getVarInt();
-        auto const         cnt = buf.getUnsignedInt();
-        if (dim && cx && cy && cz && cnt) {
-            if (auto res = readOffsetsExact(buf, dim.value(), cx.value(), cy.value(), cz.value(), cnt.value())) {
-                return res;
-            }
-        }
-    }
-
-    return std::nullopt;
+    out.centerX = readInt32(payload, cursor);
+    out.centerY = readInt32(payload, cursor + 4u);
+    out.centerZ = readInt32(payload, cursor + 8u);
+    return out;
 }
 
 std::string encodeSubChunkResponsePacket(

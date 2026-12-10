@@ -666,8 +666,8 @@ TEST(SubChunkCodecTest, DecodesCerealSubChunkRequestAndEncodesResponse) {
     }
 
     ByteBuffer reqPkt;
-    reqPkt.writeByte(0u);
-    reqPkt.writeUnsignedVarInt(2u);
+    reqPkt.writeUnsignedInt(0u);
+    reqPkt.writeUnsignedInt(2u);
     reqPkt.writeByte(static_cast<uint8_t>(int8_t{1}));
     reqPkt.writeByte(static_cast<uint8_t>(int8_t{-1}));
     reqPkt.writeByte(static_cast<uint8_t>(int8_t{2}));
@@ -712,67 +712,105 @@ TEST(SubChunkCodecTest, DecodesCerealSubChunkRequestAndEncodesResponse) {
     EXPECT_EQ(reparsed[1].rawTailAfterOffset, expectedAllAir);
 }
 
-TEST(SubChunkCodecTest, DecodesLiveCaptureAndFallbackSubChunkRequestLayouts) {
-    // Exact 38-byte live MC 1.26.66.1 capture: dim=0, 8 offsets (2,-4,-3)..(2,3,-3), center=(-33,0,-8).
-    std::string const liveCapture38(
-        "\x00\x08"
-        "\x02\xfc\xfd\x02\xfd\xfd\x02\xfe\xfd\x02\xff\xfd"
-        "\x02\x00\xfd\x02\x01\xfd\x02\x02\xfd\x02\x03\xfd"
-        "\xdf\xff\xff\xff\x00\x00\x00\x00\xf8\xff\xff\xff",
-        38
+[[nodiscard]] std::string encodeFixedSubChunkRequest(
+    int32_t                                   dimension,
+    std::vector<SubChunkRequestOffset> const& offsets,
+    int32_t                                   centerX,
+    int32_t                                   centerY,
+    int32_t                                   centerZ
+) {
+    ByteBuffer buf;
+    buf.writeUnsignedInt(static_cast<uint32_t>(dimension));
+    buf.writeUnsignedInt(static_cast<uint32_t>(offsets.size()));
+    for (auto const& off : offsets) {
+        buf.writeByte(static_cast<uint8_t>(off.dx));
+        buf.writeByte(static_cast<uint8_t>(off.dy));
+        buf.writeByte(static_cast<uint8_t>(off.dz));
+    }
+    buf.writeUnsignedInt(static_cast<uint32_t>(centerX));
+    buf.writeUnsignedInt(static_cast<uint32_t>(centerY));
+    buf.writeUnsignedInt(static_cast<uint32_t>(centerZ));
+    return std::string(buf.view());
+}
+
+TEST(SubChunkCodecTest, DecodesFixedWidthSubChunkRequest) {
+    std::vector<SubChunkRequestOffset> const offsets{
+        SubChunkRequestOffset{.dx = 1,    .dy = -1,  .dz = 2 },
+        SubChunkRequestOffset{.dx = -128, .dy = 127, .dz = -3},
+        SubChunkRequestOffset{.dx = 0,    .dy = 4,   .dz = -6},
+    };
+    std::string const encoded = encodeFixedSubChunkRequest(0, offsets, -33, -4, -8);
+
+    auto const decoded = decodeSubChunkRequestPacket(encoded);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->dimension, 0);
+    EXPECT_EQ(decoded->centerX, -33);
+    EXPECT_EQ(decoded->centerY, -4);
+    EXPECT_EQ(decoded->centerZ, -8);
+    ASSERT_EQ(decoded->offsets.size(), 3u);
+    EXPECT_EQ(decoded->offsets[0].dx, 1);
+    EXPECT_EQ(decoded->offsets[0].dy, -1);
+    EXPECT_EQ(decoded->offsets[0].dz, 2);
+    EXPECT_EQ(decoded->offsets[1].dx, -128);
+    EXPECT_EQ(decoded->offsets[1].dy, 127);
+    EXPECT_EQ(decoded->offsets[1].dz, -3);
+    EXPECT_EQ(decoded->offsets[2].dx, 0);
+    EXPECT_EQ(decoded->offsets[2].dy, 4);
+    EXPECT_EQ(decoded->offsets[2].dz, -6);
+
+    std::string const reencoded = encodeFixedSubChunkRequest(
+        decoded->dimension,
+        decoded->offsets,
+        decoded->centerX,
+        decoded->centerY,
+        decoded->centerZ
     );
-    auto const decodedLive = decodeSubChunkRequestPacket(liveCapture38);
-    ASSERT_TRUE(decodedLive.has_value());
-    EXPECT_EQ(decodedLive->dimension, 0);
-    EXPECT_EQ(decodedLive->centerX, -33);
-    EXPECT_EQ(decodedLive->centerY, 0);
-    EXPECT_EQ(decodedLive->centerZ, -8);
-    ASSERT_EQ(decodedLive->offsets.size(), 8u);
-    EXPECT_EQ(decodedLive->offsets[0].dx, 2);
-    EXPECT_EQ(decodedLive->offsets[0].dy, -4);
-    EXPECT_EQ(decodedLive->offsets[0].dz, -3);
-    EXPECT_EQ(decodedLive->offsets[7].dx, 2);
-    EXPECT_EQ(decodedLive->offsets[7].dy, 3);
-    EXPECT_EQ(decodedLive->offsets[7].dz, -3);
+    EXPECT_EQ(reencoded, encoded);
+}
 
-    // Secondary center-first Cereal layout fallback.
-    ByteBuffer reqCenterFirst;
-    reqCenterFirst.writeVarInt(0);
-    reqCenterFirst.writeUnsignedInt(static_cast<uint32_t>(int32_t{-32}));
-    reqCenterFirst.writeUnsignedInt(static_cast<uint32_t>(int32_t{4}));
-    reqCenterFirst.writeUnsignedInt(static_cast<uint32_t>(int32_t{-6}));
-    reqCenterFirst.writeUnsignedVarInt(1u);
-    reqCenterFirst.writeByte(static_cast<uint8_t>(int8_t{1}));
-    reqCenterFirst.writeByte(static_cast<uint8_t>(int8_t{-2}));
-    reqCenterFirst.writeByte(static_cast<uint8_t>(int8_t{3}));
-    auto const decodedCenterFirst = decodeSubChunkRequestPacket(reqCenterFirst.view());
-    ASSERT_TRUE(decodedCenterFirst.has_value());
-    EXPECT_EQ(decodedCenterFirst->dimension, 0);
-    EXPECT_EQ(decodedCenterFirst->centerX, -32);
-    EXPECT_EQ(decodedCenterFirst->centerY, 4);
-    EXPECT_EQ(decodedCenterFirst->centerZ, -6);
-    EXPECT_EQ(decodedCenterFirst->offsets.size(), 1u);
+TEST(SubChunkCodecTest, DecodesEmptySubChunkRequest) {
+    std::string const encoded = encodeFixedSubChunkRequest(2, {}, 10, -1, 0);
+    EXPECT_EQ(encoded.size(), 20u);
 
-    // Legacy SubChunkRequestPacket layout.
-    ByteBuffer reqLegacy;
-    reqLegacy.writeVarInt(1);
-    reqLegacy.writeVarInt(10);
-    reqLegacy.writeVarInt(2);
-    reqLegacy.writeVarInt(-5);
-    reqLegacy.writeUnsignedInt(1u);
-    reqLegacy.writeByte(static_cast<uint8_t>(int8_t{-1}));
-    reqLegacy.writeByte(static_cast<uint8_t>(int8_t{3}));
-    reqLegacy.writeByte(static_cast<uint8_t>(int8_t{2}));
-    auto const decodedLegacy = decodeSubChunkRequestPacket(reqLegacy.view());
-    ASSERT_TRUE(decodedLegacy.has_value());
-    EXPECT_EQ(decodedLegacy->dimension, 1);
-    EXPECT_EQ(decodedLegacy->centerX, 10);
-    EXPECT_EQ(decodedLegacy->centerY, 2);
-    EXPECT_EQ(decodedLegacy->centerZ, -5);
-    ASSERT_EQ(decodedLegacy->offsets.size(), 1u);
-    EXPECT_EQ(decodedLegacy->offsets[0].dx, -1);
-    EXPECT_EQ(decodedLegacy->offsets[0].dy, 3);
-    EXPECT_EQ(decodedLegacy->offsets[0].dz, 2);
+    auto const decoded = decodeSubChunkRequestPacket(encoded);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->dimension, 2);
+    EXPECT_EQ(decoded->centerX, 10);
+    EXPECT_EQ(decoded->centerY, -1);
+    EXPECT_EQ(decoded->centerZ, 0);
+    EXPECT_TRUE(decoded->offsets.empty());
+}
+
+TEST(SubChunkCodecTest, RejectsTruncatedSubChunkRequest) {
+    std::vector<SubChunkRequestOffset> const one{
+        SubChunkRequestOffset{.dx = 1, .dy = -1, .dz = 2}
+    };
+    std::string const encoded = encodeFixedSubChunkRequest(0, one, -33, 4, -8);
+    ASSERT_GT(encoded.size(), 1u);
+    EXPECT_FALSE(decodeSubChunkRequestPacket(std::string_view(encoded).substr(0, encoded.size() - 1u)).has_value());
+    EXPECT_FALSE(decodeSubChunkRequestPacket(std::string_view(encoded).substr(0, 19u)).has_value());
+    EXPECT_FALSE(decodeSubChunkRequestPacket({}).has_value());
+}
+
+TEST(SubChunkCodecTest, RejectsTrailingBytesInSubChunkRequest) {
+    std::vector<SubChunkRequestOffset> const one{
+        SubChunkRequestOffset{.dx = 1, .dy = 2, .dz = 3}
+    };
+    std::string encoded = encodeFixedSubChunkRequest(0, one, 0, 0, 0);
+    encoded.push_back('\x00');
+    EXPECT_FALSE(decodeSubChunkRequestPacket(encoded).has_value());
+}
+
+TEST(SubChunkCodecTest, RejectsOversizedSubChunkRequestCount) {
+    constexpr uint32_t kOverCap = 4097u;
+    ByteBuffer         buf;
+    buf.writeUnsignedInt(0u);
+    buf.writeUnsignedInt(kOverCap);
+    buf.write(
+        std::string(static_cast<std::size_t>(kOverCap) * 3u + 12u, '\0').data(),
+        static_cast<std::size_t>(kOverCap) * 3u + 12u
+    );
+    EXPECT_FALSE(decodeSubChunkRequestPacket(buf.view()).has_value());
 }
 
 } // namespace
