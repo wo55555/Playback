@@ -29,6 +29,17 @@
 #include <utility>
 #include <vector>
 
+// `ldr xRt, [xRn, #imm]` with a field of at most 0x80 bytes. The immediate is taken by division: a
+// shift-and-mask of the same bits compiles to the wrong value with this toolchain.
+[[nodiscard]] bool isSmallLdrX(uint32_t w, uint8_t rt) noexcept {
+    uint32_t const top   = w / 4194304u;
+    uint32_t const reg   = w % 32u;
+    uint32_t const quot  = w / 1024u;
+    uint32_t const field = quot - (quot / 4096u) * 4096u;
+    if (top != 997u || reg != rt) return false;
+    return field <= 0x10u;
+}
+
 namespace playback::platform::android {
 
 namespace {
@@ -400,6 +411,34 @@ struct AddImmOp {
             static_cast<uint8_t>(w & 0x1Fu),
             static_cast<uint8_t>((w >> 5) & 0x1Fu),
             static_cast<int32_t>((w >> 10) & 0xFFFu),
+        };
+    }
+    return std::nullopt;
+}
+
+// sub Xd, Xn, #imm12 (unshifted). The this-adjust thunk in front of ClientInstance::onTick is
+// `sub x0, x0, #0x60`.
+[[nodiscard]] std::optional<AddImmOp> decSubXUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xD1000000u) {
+        return AddImmOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>((w >> 10) & 0xFFFu),
+        };
+    }
+    return std::nullopt;
+}
+
+// stp Wt1, Wt2, [Xn, #imm] — signed offset. ClientInstance::onTick opens with `stp w2, w1`.
+[[nodiscard]] std::optional<PairMemOp> decStpWSigned(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0x29000000u) {
+        int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
+        if (imm7 & 0x40) imm7 -= 0x80;
+        return PairMemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 10) & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            imm7 * 4,
         };
     }
     return std::nullopt;
@@ -3097,6 +3136,92 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // A4a) ClientInstance::onTick and ItemInHandRenderer::tick. Both optional: a miss is a note.
+    // The GameCallbacks subobject sits at CI+0x60. Its secondary vtable (offset_to_top == -0x60)
+    // slot 5 is the thunk `sub x0, x0, #0x60; b <body>`; the anchor is that branch's target, and
+    // the body opens with `stp w2, w1`. ItemInHandRenderer::tick is the first `bl` in that body
+    // after it fetches the renderer with `blr` through main-vtable slot +0x5C8.
+    {
+        auto const allCi  = img.resolveAllVtables("14ClientInstance");
+        uintptr_t  thunk  = 0;
+        int        thunks = 0;
+        for (auto const& c : allCi) {
+            if (c.offToTop != -0x60 || c.slots.size() <= 5u || !img.isText(c.slots[5])) continue;
+            thunk = c.slots[5];
+            ++thunks;
+        }
+        if (thunks == 1) {
+            auto const [tIns, tCnt] = img.getInsns(thunk, 2u);
+            auto const adj          = (tCnt == 2u) ? decSubXUimm(tIns[0]) : std::nullopt;
+            auto const hop          = (tCnt == 2u) ? decBBl(tIns[1], thunk + 4u) : std::nullopt;
+            bool const thisAdjust   = adj && adj->rd == 0 && adj->rn == 0 && adj->imm == 0x60;
+            if (thisAdjust && hop && !hop->isBl && img.isText(hop->target)) {
+                // The body builds a frame before it spills the two tick arguments, so match the first
+                // `stp w2, w1` rather than the first instruction.
+                auto const [bIns, bCnt] = img.getInsns(hop->target, 32u);
+                bool spillsArgs         = false;
+                for (size_t j = 0; j < bCnt; ++j) {
+                    auto const stp = decStpWSigned(bIns[j]);
+                    if (stp && stp->rt1 == 2 && stp->rt2 == 1) {
+                        spillsArgs = true;
+                        break;
+                    }
+                }
+                if (spillsArgs) {
+                    out.clientInstanceOnTickVa = hop->target;
+                } else {
+                    out.notes.push_back("ClientInstance::onTick: thunk target never spills w2, w1");
+                }
+            } else {
+                out.notes.push_back("ClientInstance::onTick: slot 5 is not a sub x0,#0x60; b thunk");
+            }
+        } else {
+            out.notes.push_back(
+                "ClientInstance::onTick: expected 1 secondary vtable at -0x60, got " + std::to_string(thunks)
+            );
+        }
+
+        if (out.clientInstanceOnTickVa != 0 && !ciSlots.empty()) {
+            // The body runs on the GameCallbacks subobject, so it reloads the ClientInstance and
+            // calls through the main vtable. The same slot is fetched twice (26.6x +0x5C8, 26.5x
+            // +0x5D8): the tick is the `bl` whose `x0` is the register the `blr` returned in.
+            // The thunk sits immediately after the body, so it is the scan bound.
+            uintptr_t const body    = out.clientInstanceOnTickVa;
+            size_t const    bodyMax = (thunk > body) ? std::min<size_t>((thunk - body) / 4u, 4096u) : 4096u;
+            auto const [bIns, bCnt] = img.getInsns(body, bodyMax);
+            std::set<uintptr_t> ticks;
+            for (size_t j = 2u; j + 1u < bCnt; ++j) {
+                auto const     fetch    = decBrBlr(bIns[j]);
+                uint32_t const slotWord = bIns[j - 1u];
+                uint32_t const callWord = bIns[j + 1u];
+                // The byte offset is the scaled immediate. Division is used because a shift-and-mask of
+                // these bits compiles to the wrong value.
+                uint32_t const slotOff = ((slotWord / 1024u) % 4096u) * 8u;
+                uint32_t const slotRt  = slotWord % 32u;
+                if (!fetch || !fetch->isBlr || (slotWord / 4194304u) != 997u || slotRt != fetch->rn) continue;
+                if (slotOff < 0x500 || static_cast<size_t>(slotOff / 8u) >= ciSlots.size()) continue;
+                // `ldr xN,[x19]; ldr xN,[xN,#slot]; blr xN; bl tick`. The reload is the load directly
+                // before the slot load; the sibling call writes x1 in between instead of calling.
+                uint32_t const callTop = callWord / 4194304u;
+                if (callTop < 592u || callTop > 607u) continue;
+                if (!isSmallLdrX(bIns[j - 3u], static_cast<uint8_t>(slotRt))) continue;
+                int64_t const disp = signExt(callWord % 67108864u, 26) * 4;
+                auto const    tick =
+                    BranchTarget{true, static_cast<uintptr_t>(static_cast<int64_t>(body + (j + 1u) * 4u) + disp)};
+                uintptr_t const tgt = img.resolveVeneer(tick.target);
+                if (img.isText(tgt) && !img.isPltStub(tgt)) ticks.insert(tgt);
+            }
+            if (ticks.size() == 1u) {
+                out.itemInHandRendererTickVa = *ticks.begin();
+            } else {
+                out.notes.push_back(
+                    "ItemInHandRenderer::tick: expected 1 call after the renderer vtable fetch, got "
+                    + std::to_string(ticks.size())
+                );
+            }
+        }
+    }
+
     // A4b) MinecraftGame::updateGraphics and MinecraftGame::_update. Both are optional: a miss is
     // a note, not an error, so an older build that lacks the string does not fail resolution.
     // updateGraphics is not virtual; its only handle is the sole xref of "Minecraft Game - Frame
@@ -4371,6 +4496,35 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         } else {
             out.notes.push_back(
                 "ParticleSystemEngine::tick: expected 1 containing function, got " + std::to_string(fns.size())
+            );
+        }
+    }
+
+    // B6c) SubChunk state getter/setter at +0x18. Optional. The run is the getter, the setter, then
+    // the completion check's opening load: `ldr w0,[x0,#0x18]; ret; str w1,[x0,#0x18]; ret;
+    // ldr w8,[x0,#0x18]`. A second copy, or none, is a note.
+    {
+        static constexpr uint32_t kLdrW0 = 0xB9401800u;
+        static constexpr uint32_t kRet   = kInsnRet;
+        static constexpr uint32_t kStrW1 = 0xB9001801u;
+        static constexpr uint32_t kLdrW8 = 0xB9401808u;
+        std::vector<uintptr_t>    hits;
+        if (img.textRange.start < img.textRange.end) {
+            auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
+            size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
+            for (size_t i = 0; i + 4u < n; ++i) {
+                if (words[i] == kLdrW0 && words[i + 1u] == kRet && words[i + 2u] == kStrW1 && words[i + 3u] == kRet
+                    && words[i + 4u] == kLdrW8) {
+                    hits.push_back(img.textRange.start + i * 4u);
+                }
+            }
+        }
+        if (hits.size() == 1u) {
+            out.subChunkStateGetVa = hits[0];
+            out.subChunkStateSetVa = hits[0] + 8u;
+        } else {
+            out.notes.push_back(
+                "SubChunk state getter/setter: expected 1 byte run, got " + std::to_string(hits.size())
             );
         }
     }
@@ -5744,6 +5898,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(ciRequestLeaveGameAsyncVa)                                                                                       \
     X(ciGetGuiDataVa)                                                                                                  \
     X(ciOnGameEventNotificationVa)                                                                                     \
+    X(clientInstanceOnTickVa)                                                                                          \
     X(mcUpdateVa)                                                                                                      \
     X(mcUpdateGraphicsVa)                                                                                              \
     X(mcOuterUpdateVa)                                                                                                 \
@@ -5753,6 +5908,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(timerGetTimeScaleVa)                                                                                             \
     X(timerSetTimeScaleVa)                                                                                             \
     X(timerAdvanceTimeVa)                                                                                              \
+    X(subChunkStateGetVa)                                                                                              \
+    X(subChunkStateSetVa)                                                                                              \
     X(levelTickVa)                                                                                                     \
     X(levelSetTimeVa)                                                                                                  \
     X(serverLevelSubTickVa)                                                                                            \
@@ -5782,6 +5939,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(lrpSetupCameraVa)                                                                                                \
     X(lrRenderLevelVa)                                                                                                 \
     X(particleEngineTickVa)                                                                                            \
+    X(itemInHandRendererTickVa)                                                                                        \
     X(optionsSetPlayerViewPerspectiveVa)                                                                               \
     X(optionsGetPlayerViewPerspectiveVa)                                                                               \
     X(optionsGetHideHudVa)                                                                                             \
@@ -6207,6 +6365,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mcOuterUpdate\": " << formatRvaHex(mcOuterUpdateVa, loadBias) << ",\n";
     os << "    \"timerAdvanceTime\": " << formatRvaHex(timerAdvanceTimeVa, loadBias) << ",\n";
     os << "    \"particleEngineTick\": " << formatRvaHex(particleEngineTickVa, loadBias) << ",\n";
+    os << "    \"subChunkStateGet\": " << formatRvaHex(subChunkStateGetVa, loadBias) << ",\n";
+    os << "    \"subChunkStateSet\": " << formatRvaHex(subChunkStateSetVa, loadBias) << ",\n";
+    os << "    \"clientInstanceOnTick\": " << formatRvaHex(clientInstanceOnTickVa, loadBias) << ",\n";
+    os << "    \"itemInHandRendererTick\": " << formatRvaHex(itemInHandRendererTickVa, loadBias) << ",\n";
     os << "    \"scHandleEvent\": " << formatRvaHex(scHandleEventVa, loadBias) << ",\n";
     os << "    \"scBind4\": " << formatRvaHex(scBind4Va, loadBias) << ",\n";
     os << "    \"hscTick\": " << formatRvaHex(hscTickVa, loadBias) << ",\n";

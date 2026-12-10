@@ -125,6 +125,9 @@ struct AndroidGameAnchors {
     int32_t   ciGuiDataOff                  = -1;
     int       ciOnGameEventNotificationSlot = -1;
     uintptr_t ciOnGameEventNotificationVa   = 0;
+    // ClientInstance::onTick body. Secondary vtable (offset_to_top -0x60) slot 5 is a
+    // `sub x0,x0,#0x60; b <body>` thunk; this is the branch target. Optional.
+    uintptr_t clientInstanceOnTickVa = 0;
 
     uintptr_t mcUpdateVa             = 0;
     // MinecraftGame::updateGraphics, sole xref of "Minecraft Game - Frame update". Not a vtable
@@ -144,6 +147,9 @@ struct AndroidGameAnchors {
     uintptr_t timerSetTimeScaleVa    = 0;
     // Timer::advanceTime, the client tick clock ClientInstance::update calls twice. Optional.
     uintptr_t timerAdvanceTimeVa     = 0;
+    // SubChunk state at +0x18: `ldr w0,[x0,#0x18]; ret` then `str w1,[x0,#0x18]; ret`. Optional.
+    uintptr_t subChunkStateGetVa     = 0;
+    uintptr_t subChunkStateSetVa     = 0;
     int32_t   timerTimeScaleOff      = -1;
     int32_t   timerTicksPerSecondOff = -1;
 
@@ -209,6 +215,9 @@ struct AndroidGameAnchors {
     uintptr_t lrRenderLevelVa            = 0;
     // ParticleSystemEngine::tick, the steady_clock stamp just after a now() stub. Optional.
     uintptr_t particleEngineTickVa = 0;
+    // ItemInHandRenderer::tick, the first `bl` after the onTick body loads ItemInHandRenderer*
+    // from the main vtable at +0x5C8. Optional.
+    uintptr_t itemInHandRendererTickVa = 0;
 
     int       optionsSetPlayerViewPerspectiveSlot = -1;
     uintptr_t optionsSetPlayerViewPerspectiveVa   = 0;
