@@ -612,6 +612,9 @@ void ReplayPacketStreamer::tickSubChunkWaves(
                 &matchedCount,
                 &allAirCount
             );
+            if (matchedCount == 0) {
+                logUnmatchedSubChunkRequest(*decoded, filteredOffsets);
+            }
             mPendingSubChunkQueue.push_back(std::move(response));
             ++mSubChunkWaveCount;
             if (mSubChunkWaveCount <= 8 || (mSubChunkWaveCount % 20) == 0) {
@@ -1002,6 +1005,88 @@ std::vector<ports::ReplayEntityInfo> ReplayPacketStreamer::replayEntities(float 
     return out;
 }
 
+void ReplayPacketStreamer::logUnmatchedSubChunkRequest(
+    protocol::DecodedSubChunkRequest const&             decoded,
+    std::vector<protocol::SubChunkRequestOffset> const& offsets
+) {
+    int const n = ++mSubChunkUnmatchedDiagCount;
+    if (n > 3 && (n % 50) != 0) {
+        return;
+    }
+
+    auto const&                   off = offsets.front();
+    protocol::SubChunkCoord const key{
+        .dimension = decoded.dimension,
+        .x         = static_cast<int32_t>(static_cast<int64_t>(decoded.centerX) + off.dx),
+        .y         = static_cast<int32_t>(static_cast<int64_t>(decoded.centerY) + off.dy),
+        .z         = static_cast<int32_t>(static_cast<int64_t>(decoded.centerZ) + off.dz),
+    };
+
+    struct NearKey {
+        int64_t                 dist{};
+        protocol::SubChunkCoord coord{};
+    };
+    std::array<NearKey, 3> nearest{};
+    int                    nearestCount = 0;
+    int                    sameColumn   = 0;
+    for (auto const& [coord, payload] : mSubChunkIndex) {
+        (void)payload;
+        if (coord.dimension == key.dimension && coord.x == key.x && coord.z == key.z) {
+            ++sameColumn;
+        }
+        int64_t const dx   = static_cast<int64_t>(coord.x) - key.x;
+        int64_t const dz   = static_cast<int64_t>(coord.z) - key.z;
+        int64_t const dist = dx * dx + dz * dz;
+        int           slot = nearestCount;
+        if (slot > 2) {
+            slot = 2;
+        }
+        if (nearestCount < 3 || dist < nearest[2].dist) {
+            while (slot > 0 && dist < nearest[slot - 1].dist) {
+                nearest[static_cast<std::size_t>(slot)] = nearest[static_cast<std::size_t>(slot - 1)];
+                --slot;
+            }
+            nearest[static_cast<std::size_t>(slot)] = NearKey{dist, coord};
+            if (nearestCount < 3) {
+                ++nearestCount;
+            }
+        }
+    }
+
+    std::string near = "none";
+    if (nearestCount > 0) {
+        near.clear();
+        for (int i = 0; i < nearestCount; ++i) {
+            if (i > 0) {
+                near += ',';
+            }
+            auto const& c  = nearest[static_cast<std::size_t>(i)].coord;
+            near          += std::to_string(c.dimension) + ":" + std::to_string(c.x) + "," + std::to_string(c.y) + ","
+                  + std::to_string(c.z);
+        }
+    }
+
+    ports::logInfo(
+        "[SubDiag] #{} base=({},{},{}) dim={} firstOff=({},{},{}) key=({},{},{},{}) indexed={} sameColumn={} "
+        "nearest=[{}]",
+        n,
+        decoded.centerX,
+        decoded.centerY,
+        decoded.centerZ,
+        decoded.dimension,
+        static_cast<int>(off.dx),
+        static_cast<int>(off.dy),
+        static_cast<int>(off.dz),
+        key.dimension,
+        key.x,
+        key.y,
+        key.z,
+        mSubChunkIndex.size(),
+        sameColumn,
+        near
+    );
+}
+
 void ReplayPacketStreamer::resetSubChunkWaveState(uint64_t currentSubChunkReqCount) noexcept {
     mSnapshotSubChunks.clear();
     mSubChunkIndex.clear();
@@ -1014,6 +1099,7 @@ void ReplayPacketStreamer::resetSubChunkWaveState(uint64_t currentSubChunkReqCou
     mFallbackSubChunkDispatched = false;
     mSnapshotLevelChunksDone    = false;
     mSubChunkDecodeFailedLogged = false;
+    mSubChunkUnmatchedDiagCount = 0;
 }
 
 void ReplayPacketStreamer::applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept {

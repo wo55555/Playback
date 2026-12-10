@@ -145,6 +145,10 @@ private:
 
     void resetStreamState(bool streamActive) noexcept;
     void resetSubChunkWaveState(uint64_t currentSubChunkReqCount) noexcept;
+    void logUnmatchedSubChunkRequest(
+        protocol::DecodedSubChunkRequest const&             decoded,
+        std::vector<protocol::SubChunkRequestOffset> const& offsets
+    );
     void applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
     void applyTickPose(format::ReplayTickBatch const& batch);
     void enqueueFilteredPackets(
@@ -181,6 +185,7 @@ private:
     bool                                           mInitialSnapshotQueued{false};
     bool                                           mPhase1DoneLogged{false};
     bool                                           mSubChunkDecodeFailedLogged{false};
+    int                                            mSubChunkUnmatchedDiagCount{0};
     std::size_t                                    mInitialSnapshotRemaining{0};
     int                                            mAppliedTick{0};
     bool                                           mHasLatestPose{false};
