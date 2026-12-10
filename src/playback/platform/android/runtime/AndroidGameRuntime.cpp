@@ -1129,6 +1129,8 @@ void AndroidGameRuntime::shutdown() {
             mLocalDimensionId.store(-1, std::memory_order_release);
             mLoggedDimensionId.store(false, std::memory_order_release);
             mLoggedDimensionProbe.store(false, std::memory_order_release);
+            mLoggedDimensionProbeCtx = false;
+            mDimensionProbeLogTick   = 0;
             mDimensionTransitionScreen.store(false, std::memory_order_release);
             mScreenModel.store(nullptr, std::memory_order_release);
             mPacketsSinceTick.store(0u, std::memory_order_release);
@@ -1952,19 +1954,45 @@ void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
         && isCodePtrInImage(a.ciGetLocalPlayerVa, a) && isCodePtrInImage(a.dimensionTypeGetterVa, a)) {
         void* lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(a.ciGetLocalPlayerVa))(ci);
         if (isSanePtr(lp)) {
+            // The getter takes the EntityContext address itself. The object is embedded at
+            // Actor+8; Actor+8 is not a pointer to dereference.
             void* const     entityContext = static_cast<uint8_t*>(lp) + 8u;
             uintptr_t const entityAddress = reinterpret_cast<uintptr_t>(entityContext);
-            bool const      ready         = hasDimensionTypeComponent(
+            if (!mLoggedDimensionProbeCtx) {
+                mLoggedDimensionProbeCtx = true;
+                ports::logInfo(
+                    "AndroidGameRuntime: [DimProbe] ctx={:#x} actor={:#x}",
+                    entityAddress,
+                    reinterpret_cast<uintptr_t>(lp)
+                );
+            }
+            ProbeResult const probed = probeDimensionTypeComponent(
                 [](uintptr_t address, size_t bytes, void* out) noexcept {
                     return readProcessMemory(address, bytes, out);
                 },
                 entityAddress
             );
-            if (!ready) {
-                if (!mLoggedDimensionProbe.exchange(true, std::memory_order_acq_rel)) {
-                    ports::logInfo("AndroidGameRuntime: dimension probe: component not ready");
+            if (probed.stage != ProbeStage::ok) {
+                uint64_t const frame = mUpdateTicks.load(std::memory_order_relaxed);
+                if (frame - mDimensionProbeLogTick >= 20u) {
+                    mDimensionProbeLogTick = frame;
+                    ports::logInfo(
+                        "AndroidGameRuntime: [DimProbe] stage={} reg={:#x} id={:#x} buckets={} node={:#x} page={} "
+                        "pages={} raw={:#x}",
+                        probeStageName(probed.stage),
+                        probed.registry,
+                        probed.entityId,
+                        probed.bucketCount,
+                        probed.nodeIndex,
+                        probed.pageIndex,
+                        probed.pageCount,
+                        probed.raw
+                    );
                 }
             } else {
+                if (!mLoggedDimensionProbe.exchange(true, std::memory_order_acq_rel)) {
+                    ports::logInfo("AndroidGameRuntime: [DimProbe] ok");
+                }
                 int32_t const raw =
                     reinterpret_cast<DimensionTypeGetterFn>(stripTag(a.dimensionTypeGetterVa))(entityContext);
                 if (raw >= 0) {
@@ -2236,6 +2264,8 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     if (prevInWorld && !inGame) {
         mLoggedDimensionId.store(false, std::memory_order_release);
         mLoggedDimensionProbe.store(false, std::memory_order_release);
+        mLoggedDimensionProbeCtx = false;
+        mDimensionProbeLogTick   = 0;
     }
 
     void*      mg       = getMinecraftGamePtr(ci, anchors);

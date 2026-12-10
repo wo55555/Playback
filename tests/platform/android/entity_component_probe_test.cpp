@@ -109,16 +109,29 @@ Layout makeReady() {
     return layout;
 }
 
-[[nodiscard]] bool probe(Layout const& layout) {
-    return hasDimensionTypeComponent(
+[[nodiscard]] ProbeResult inspect(Layout const& layout) {
+    return probeDimensionTypeComponent(
         [&](uintptr_t address, size_t bytes, void* out) { return layout.image.read(address, bytes, out); },
         layout.entityContext
     );
 }
 
+[[nodiscard]] bool probe(Layout const& layout) { return inspect(layout).stage == ProbeStage::ok; }
+
 TEST(EntityComponentProbeTest, ReportsPresentWhenTheSparseSlotMatches) {
-    EXPECT_TRUE(probe(makeReady()));
+    Layout const      layout = makeReady();
+    ProbeResult const result = inspect(layout);
+    EXPECT_EQ(result.stage, ProbeStage::ok);
+    EXPECT_TRUE(hasDimensionTypeComponent(
+        [&](uintptr_t address, size_t bytes, void* out) { return layout.image.read(address, bytes, out); },
+        layout.entityContext
+    ));
     EXPECT_EQ(kPageIndex, 2u);
+    EXPECT_EQ(result.entityId, kEntityId);
+    EXPECT_EQ(result.bucketCount, 2u);
+    EXPECT_EQ(result.pageIndex, static_cast<uint64_t>(kPageIndex));
+    EXPECT_EQ(result.pageCount, static_cast<uint64_t>(kPageIndex) + 1u);
+    EXPECT_EQ(result.raw, packedSlot(kEntityId, kDenseIndex));
 }
 
 TEST(EntityComponentProbeTest, RejectsAnUnregisteredType) {
@@ -128,6 +141,7 @@ TEST(EntityComponentProbeTest, RejectsAnUnregisteredType) {
     uintptr_t buckets = 0;
     ASSERT_TRUE(layout.image.read(registry + 0x38u, sizeof(buckets), &buckets));
     layout.image.poke64(buckets, std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(inspect(layout).stage, ProbeStage::typeNotRegistered);
     EXPECT_FALSE(probe(layout));
 }
 
@@ -140,6 +154,7 @@ TEST(EntityComponentProbeTest, RejectsANullPool) {
     uintptr_t poolType = 0;
     ASSERT_TRUE(layout.image.read(entities, sizeof(poolType), &poolType));
     layout.image.poke64(poolType + 0x10u, 0);
+    EXPECT_EQ(inspect(layout).stage, ProbeStage::poolNull);
     EXPECT_FALSE(probe(layout));
 }
 
@@ -148,6 +163,9 @@ TEST(EntityComponentProbeTest, RejectsAPageOutOfRange) {
     uintptr_t registry = 0;
     ASSERT_TRUE(layout.image.read(layout.entityContext + 0x10u, sizeof(registry), &registry));
     layout.image.poke32(layout.entityContext + 0x18u, 0x00002000u);
+    ProbeResult const ranged = inspect(layout);
+    EXPECT_EQ(ranged.stage, ProbeStage::pageOutOfRange);
+    EXPECT_EQ(ranged.entityId, 0x00002000u);
     EXPECT_FALSE(probe(layout));
 }
 
@@ -164,6 +182,7 @@ TEST(EntityComponentProbeTest, RejectsANullPage) {
     uintptr_t pages = 0;
     ASSERT_TRUE(layout.image.read(pool + 8u, sizeof(pages), &pages));
     layout.image.poke64(pages + static_cast<uintptr_t>(kPageIndex) * 8u, 0);
+    EXPECT_EQ(inspect(layout).stage, ProbeStage::pageNull);
     EXPECT_FALSE(probe(layout));
 }
 
@@ -182,6 +201,9 @@ TEST(EntityComponentProbeTest, RejectsAVersionMismatch) {
     uintptr_t page = 0;
     ASSERT_TRUE(layout.image.read(pages + static_cast<uintptr_t>(kPageIndex) * 8u, sizeof(page), &page));
     layout.image.poke32(page + kPageOffset * 4u, packedSlot(kEntityId, kDenseIndex) ^ 0x00040000u);
+    ProbeResult const mismatched = inspect(layout);
+    EXPECT_EQ(mismatched.stage, ProbeStage::versionMismatch);
+    EXPECT_EQ(mismatched.raw, packedSlot(kEntityId, kDenseIndex) ^ 0x00040000u);
     EXPECT_FALSE(probe(layout));
 }
 
@@ -196,17 +218,39 @@ TEST(EntityComponentProbeTest, RejectsANullDenseArray) {
     uintptr_t pool = 0;
     ASSERT_TRUE(layout.image.read(poolType + 0x10u, sizeof(pool), &pool));
     layout.image.poke64(pool + 0x50u, 0);
+    EXPECT_EQ(inspect(layout).stage, ProbeStage::denseNull);
     EXPECT_FALSE(probe(layout));
 }
 
 TEST(EntityComponentProbeTest, RejectsAReaderFailure) {
     Layout      layout = makeReady();
     MemoryImage failing(true);
-    bool const  ready = hasDimensionTypeComponent(
+    ProbeResult const failed = probeDimensionTypeComponent(
         [&](uintptr_t address, size_t bytes, void* out) { return failing.read(address, bytes, out); },
         layout.entityContext
     );
-    EXPECT_FALSE(ready);
+    EXPECT_EQ(failed.stage, ProbeStage::readCtxFailed);
+    EXPECT_FALSE(hasDimensionTypeComponent(
+        [&](uintptr_t address, size_t bytes, void* out) { return failing.read(address, bytes, out); },
+        layout.entityContext
+    ));
+}
+
+TEST(EntityComponentProbeTest, RejectsANullRegistry) {
+    Layout layout = makeReady();
+    layout.image.poke64(layout.entityContext + 0x10u, 0);
+    ProbeResult const result = inspect(layout);
+    EXPECT_EQ(result.stage, ProbeStage::registryNull);
+    EXPECT_EQ(result.registry, 0u);
+    EXPECT_EQ(result.entityId, kEntityId);
+}
+
+TEST(EntityComponentProbeTest, RejectsAnEmptyTypeMap) {
+    Layout    layout   = makeReady();
+    uintptr_t registry = 0;
+    ASSERT_TRUE(layout.image.read(layout.entityContext + 0x10u, sizeof(registry), &registry));
+    layout.image.poke64(registry + 0x38u, 0);
+    EXPECT_EQ(inspect(layout).stage, ProbeStage::typeMapEmpty);
 }
 
 } // namespace

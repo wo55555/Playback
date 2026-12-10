@@ -287,6 +287,10 @@ private:
     std::atomic<bool>            mLoggedWorldTimeUnresolved{false};
     std::atomic<bool>            mLoggedDimensionId{false};
     std::atomic<bool>            mLoggedDimensionProbe{false};
+    // Game-thread only. First EntityContext address logged per world entry, and the last update
+    // tick a not-ready probe stage was logged (one line per second of frames, no sleep).
+    bool     mLoggedDimensionProbeCtx = false;
+    uint64_t mDimensionProbeLogTick   = 0;
 
     // Game-thread snapshot of the local dimension id. readLocalDimensionId() is noexcept and
     // called from the replay tick thread, which must not chase live WeakRefs.
