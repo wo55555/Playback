@@ -1,5 +1,7 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/platform/android/runtime/EntityComponentProbe.h"
+
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -7,6 +9,8 @@
 
 #if defined(__ANDROID__)
 #include <dlfcn.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -18,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -56,7 +61,8 @@ using McBoolFn                 = bool (*)(void* mc);
 using McSetSimTimePauseFn      = void (*)(void* mc, bool paused);
 using McSetSimTimeScaleFn      = void (*)(void* mc, float scale);
 using LevelSetTimeFn           = void (*)(void* level, int ticks);
-// int(EntityContext*). Missing the DimensionTypeComponent aborts, so only a spawned player is passed.
+// int(EntityContext*). Missing the DimensionTypeComponent aborts, so the call is gated by a
+// fault-safe probe of the same entt layout (final load is `ldr w0, [x8, x9, lsl #2]`).
 using DimensionTypeGetterFn    = int32_t (*)(void* entityContext);
 using DeleteVoidFn             = void (*)(void* ptr);
 using CreatePacketFn           = AndroidGameRuntime::RawSharedPtr (*)(int packetId);
@@ -237,6 +243,25 @@ struct DetourDepthGuard {
         wrapped += 360.0f;
     }
     return wrapped - 180.0f;
+}
+
+// Copies [address, address + bytes) without ever raising. process_vm_readv returns EFAULT for an
+// unmapped page instead of delivering SIGSEGV, which Breakpad would otherwise swallow while leaving
+// the game thread dead. A short or failed read is a miss, never a signal.
+[[nodiscard]] bool readProcessMemory(uintptr_t address, size_t bytes, void* out) noexcept {
+    if (out == nullptr || bytes == 0 || address < 0x10000ULL) return false;
+    if (address > std::numeric_limits<uintptr_t>::max() - bytes) return false;
+#if defined(__ANDROID__)
+    iovec const   local{out, bytes};
+    iovec const   remote{reinterpret_cast<void*>(address), bytes};
+    ssize_t const got = ::process_vm_readv(::getpid(), &local, 1u, &remote, 1u, 0u);
+    return got == static_cast<ssize_t>(bytes);
+#else
+    (void)address;
+    (void)bytes;
+    (void)out;
+    return false;
+#endif
 }
 
 template <typename T>
@@ -1103,6 +1128,7 @@ void AndroidGameRuntime::shutdown() {
             mClientInstance.store(nullptr, std::memory_order_release);
             mLocalDimensionId.store(-1, std::memory_order_release);
             mLoggedDimensionId.store(false, std::memory_order_release);
+            mLoggedDimensionProbe.store(false, std::memory_order_release);
             mDimensionTransitionScreen.store(false, std::memory_order_release);
             mScreenModel.store(nullptr, std::memory_order_release);
             mPacketsSinceTick.store(0u, std::memory_order_release);
@@ -1919,19 +1945,34 @@ void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
 
     // Dimension id is the DimensionTypeComponent on the Actor's embedded EntityContext (Actor+8),
     // not an Actor field. The getter aborts when the component is missing, so it runs only on the
-    // game thread, only for a local player already spawned in the world. Otherwise the cache stays -1.
+    // game thread, only for a local player already spawned in the world, and only after a fault-safe
+    // probe of the same entt layout says the component is present. Otherwise the cache stays -1.
     int32_t id = -1;
     if (mInWorld.load(std::memory_order_relaxed) && isSanePtr(ci) && a.hasLocalDimensionHooks()
         && isCodePtrInImage(a.ciGetLocalPlayerVa, a) && isCodePtrInImage(a.dimensionTypeGetterVa, a)) {
         void* lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(a.ciGetLocalPlayerVa))(ci);
         if (isSanePtr(lp)) {
-            void* const   entityContext = static_cast<uint8_t*>(lp) + 8u;
-            int32_t const raw =
-                reinterpret_cast<DimensionTypeGetterFn>(stripTag(a.dimensionTypeGetterVa))(entityContext);
-            if (raw >= 0) {
-                id = raw;
-                if (!mLoggedDimensionId.exchange(true, std::memory_order_acq_rel)) {
-                    ports::logInfo("AndroidGameRuntime: local dimension id {}", id);
+            void* const     entityContext = static_cast<uint8_t*>(lp) + 8u;
+            uintptr_t const entityAddress = reinterpret_cast<uintptr_t>(entityContext);
+            bool const      ready         = hasDimensionTypeComponent(
+                [](uintptr_t address, size_t bytes, void* out) noexcept {
+                    return readProcessMemory(address, bytes, out);
+                },
+                entityAddress
+            );
+            if (!ready) {
+                if (!mLoggedDimensionProbe.exchange(true, std::memory_order_acq_rel)) {
+                    ports::logInfo("AndroidGameRuntime: dimension probe: component not ready");
+                }
+            } else {
+                int32_t const raw =
+                    reinterpret_cast<DimensionTypeGetterFn>(stripTag(a.dimensionTypeGetterVa))(entityContext);
+                if (raw >= 0) {
+                    id                     = raw;
+                    int32_t const previous = mLocalDimensionId.load(std::memory_order_relaxed);
+                    if (!mLoggedDimensionId.exchange(true, std::memory_order_acq_rel) || previous != id) {
+                        ports::logInfo("AndroidGameRuntime: local dimension id {}", id);
+                    }
                 }
             }
         }
@@ -2192,6 +2233,10 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         inGame = isSanePtr(reinterpret_cast<CiGetLocalPlayerFn>(stripTag(anchors.ciGetLocalPlayerVa))(ci));
     }
     mInWorld.store(inGame, std::memory_order_release);
+    if (prevInWorld && !inGame) {
+        mLoggedDimensionId.store(false, std::memory_order_release);
+        mLoggedDimensionProbe.store(false, std::memory_order_release);
+    }
 
     void*      mg       = getMinecraftGamePtr(ci, anchors);
     bool const inServer = isAnyServerActive(mg, anchors);

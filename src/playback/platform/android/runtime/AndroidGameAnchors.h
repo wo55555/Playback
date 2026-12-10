@@ -175,8 +175,9 @@ struct AndroidGameAnchors {
     uintptr_t dimensionGetIdVa                 = 0;
     int32_t   dimensionIdOff                   = -1;
     // int(EntityContext*) that reads DimensionTypeComponent. Self-discovered; 0 if unresolved.
-    // The component lives on the Actor's embedded EntityContext (Actor+8). Missing the component
-    // aborts, so the caller must only invoke it for a player already spawned in the world.
+    // The component lives on the Actor's embedded EntityContext (Actor+8). The body ends in
+    // `ldr w0, [x8, x9, lsl #2]` (0xB8697900). Missing the component aborts, so the caller probes
+    // the entt layout first and only invokes this for a component that is already present.
     uintptr_t dimensionTypeGetterVa            = 0;
     int       actorLerpMotionSlot              = -1;
     uintptr_t actorLerpMotionVa                = 0;

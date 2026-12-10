@@ -3773,9 +3773,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     // B0b) DimensionTypeComponent getter, int(EntityContext*). Optional: a miss disables
     // dimension reads rather than failing anchor resolution. The 12-byte body
     // `ldr x9,[x0,#0x10]; mov w10,#0x3816; movk w10,#0xaf99,lsl #16` sits at function+8 on
-    // 1.26.60.4 and is followed within a few instructions by `ldr w0,[x8,x9,lsl #1]` ... `ret`.
+    // 1.26.60.4 and is followed within a few instructions by `ldr w0,[x8,x9,lsl #2]` ... `ret`.
     // The scale is a match only (the reader calls the function; it does not recompute the stride).
-    // Missing the component aborts, so this is only ever called for a spawned local player.
+    // Missing the component aborts, so the caller probes the layout and skips the call until ready.
     {
         // ldr x9, [x0, #0x10]; mov w10, #0x3816; movk w10, #0xaf99, lsl #16
         static constexpr uint8_t kDimTypePat[12] = {
@@ -3792,7 +3792,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             0xB5,
             0x72,
         };
-        // ldr w0, [x8, x9, lsl #1]  (option = 011, S = 0; not lsl #2 / 0xB8687900)
+        // ldr w0, [x8, x9, lsl #2]  (0xB8697900; Rm = x9, option = 011, S = 0)
         constexpr uint32_t kLdrW0Indexed = 0xB8697900u;
 
         std::vector<uintptr_t> hits;

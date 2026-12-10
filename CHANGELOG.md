@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Opening a replay world on Android no longer freezes the game on the first frames after the player appears, while the dimension id is not yet available.
 - Export frames that fall outside every camera clip now keep the free camera's viewpoint instead of jumping to wherever the player was parked by the last scrub.
 - Fixed local singleplayer recording forwarding integrated server chunk loads into client chunk tracking.
 - Fixed a crash when scrubbing the replay timeline or right-clicking the viewport with a custom third-person block-colliding camera active.
