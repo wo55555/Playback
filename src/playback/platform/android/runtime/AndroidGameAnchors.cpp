@@ -1,5 +1,7 @@
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 
+#include "playback/ports/PlatformHost.h"
+
 #ifndef PLAYBACK_OFFLINE_ELF_LOADER
 #include <dlfcn.h>
 #include <elf.h>
@@ -2205,6 +2207,10 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
 // -----------------------------------------------------------------------------
 // Anchor Resolution Pipeline
 // -----------------------------------------------------------------------------
+
+// Body is in the anonymous namespace reopened after the field table below. Declaring it here,
+// in this same namespace, makes the call bind to that body instead of an undefined external symbol.
+void logAnchorStats(AndroidGameAnchors const& anchors);
 
 [[nodiscard]] AndroidGameAnchors resolveFromRuntimeImage(RuntimeImage& img) {
     auto const         t0 = std::chrono::steady_clock::now();
@@ -5320,10 +5326,324 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
 
     auto const t1 = std::chrono::steady_clock::now();
     out.resolveMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    logAnchorStats(out);
     return out;
 }
 
 } // namespace
+
+// One row per counted anchor. Unresolved means the field still holds its default:
+// int / int32_t slots and offsets are -1; uintptr_t / size_t pointers, vtables and int slot counts are 0.
+// dispatcherHandleSlot defaults to 2 and is never written by the resolver, so it is not a row.
+// The two lists exist so each predicate compares against the field's own default.
+#define PLAYBACK_ANCHOR_PTR_FIELDS(X)                                                                                  \
+    X(vtableClientInstance)                                                                                            \
+    X(vtableMinecraftGame)                                                                                             \
+    X(vtableMinecraft)                                                                                                 \
+    X(vtableLevel)                                                                                                     \
+    X(vtableServerLevel)                                                                                               \
+    X(vtableMultiPlayerLevel)                                                                                          \
+    X(vtableDimension)                                                                                                 \
+    X(vtableLocalPlayer)                                                                                               \
+    X(vtablePlayer)                                                                                                    \
+    X(vtableActor)                                                                                                     \
+    X(vtableSceneStack)                                                                                                \
+    X(vtableOptions)                                                                                                   \
+    X(vtableLevelRenderer)                                                                                             \
+    X(vtableLevelRendererPlayer)                                                                                       \
+    X(vtableLevelRendererCamera)                                                                                       \
+    X(vtableLoopbackPacketSender)                                                                                      \
+    X(vtableReadOnlyBinaryStream)                                                                                      \
+    X(vtableBinaryStream)                                                                                              \
+    X(vtableNetEventCallback)                                                                                          \
+    X(vtableClientNetworkHandler)                                                                                      \
+    X(vtableSoundSystemFMOD)                                                                                           \
+    X(vtablePacket)                                                                                                    \
+    X(vtableGuiData)                                                                                                   \
+    X(ciSlotCount)                                                                                                     \
+    X(mgSlotCount)                                                                                                     \
+    X(mcSlotCount)                                                                                                     \
+    X(levelSlotCount)                                                                                                  \
+    X(serverLevelSlotCount)                                                                                            \
+    X(clientLevelSlotCount)                                                                                            \
+    X(dimensionSlotCount)                                                                                              \
+    X(lpSlotCount)                                                                                                     \
+    X(playerSlotCount)                                                                                                 \
+    X(actorSlotCount)                                                                                                  \
+    X(sceneStackSlotCount)                                                                                             \
+    X(optionsSlotCount)                                                                                                \
+    X(lrSlotCount)                                                                                                     \
+    X(lrpSlotCount)                                                                                                    \
+    X(lrcSlotCount)                                                                                                    \
+    X(lpsSlotCount)                                                                                                    \
+    X(necSlotCount)                                                                                                    \
+    X(cnhSlotCount)                                                                                                    \
+    X(ssfSlotCount)                                                                                                    \
+    X(mscSlotCount)                                                                                                    \
+    X(smscSlotCount)                                                                                                   \
+    X(msmSlotCount)                                                                                                    \
+    X(llcSlotCount)                                                                                                    \
+    X(ciUpdateVa)                                                                                                      \
+    X(ciGetLocalPlayerVa)                                                                                              \
+    X(ciGetMinecraftGameVa)                                                                                            \
+    X(ciGetLevelVa)                                                                                                    \
+    X(ciGetLevelConstVa)                                                                                               \
+    X(mcGetLevelVa)                                                                                                    \
+    X(ciIsLeaveGameDoneVa)                                                                                             \
+    X(ciGetOptionsVa)                                                                                                  \
+    X(ciGetOptionsConstVa)                                                                                             \
+    X(ciGetLevelRendererVa)                                                                                            \
+    X(ciSetCameraEntityVa)                                                                                             \
+    X(ciGetCameraEntityVa)                                                                                             \
+    X(ciSetCameraTargetEntityVa)                                                                                       \
+    X(ciGetCameraTargetEntityVa)                                                                                       \
+    X(ciIsInGameVa)                                                                                                    \
+    X(ciIsShowingMenuVa)                                                                                               \
+    X(ciIsProgressScreenVa)                                                                                            \
+    X(ciIsWorldLoadingProgressScreenVa)                                                                                \
+    X(ciRequestLeaveGameVa)                                                                                            \
+    X(ciRequestLeaveGameAsyncVa)                                                                                       \
+    X(ciGetGuiDataVa)                                                                                                  \
+    X(ciOnGameEventNotificationVa)                                                                                     \
+    X(mcUpdateVa)                                                                                                      \
+    X(mcSetSimTimePauseVa)                                                                                             \
+    X(mcSetSimTimeScaleVa)                                                                                             \
+    X(mcGetSimPausedVa)                                                                                                \
+    X(timerGetTimeScaleVa)                                                                                             \
+    X(timerSetTimeScaleVa)                                                                                             \
+    X(levelTickVa)                                                                                                     \
+    X(levelSetTimeVa)                                                                                                  \
+    X(serverLevelSubTickVa)                                                                                            \
+    X(clientLevelTickVa)                                                                                               \
+    X(sceneStackGetTopScreenNameVa)                                                                                    \
+    X(actorGetPositionVa)                                                                                              \
+    X(actorGetYawLeafVa)                                                                                               \
+    X(actorGetInterpolatedRotationVa)                                                                                  \
+    X(actorTeleportToVa)                                                                                               \
+    X(playerTeleportToVa)                                                                                              \
+    X(localPlayerTeleportToVa)                                                                                         \
+    X(lpLocalPlayerTurnVa)                                                                                             \
+    X(lpApplyTurnDeltaVa)                                                                                              \
+    X(dimensionGetIdVa)                                                                                                \
+    X(dimensionTypeGetterVa)                                                                                           \
+    X(actorLerpMotionVa)                                                                                               \
+    X(actorSetPosVa)                                                                                                   \
+    X(actorSetPosImplVa)                                                                                               \
+    X(actorSetRotVa)                                                                                                   \
+    X(actorGetPosPrevVa)                                                                                               \
+    X(actorGetPosDeltaVa)                                                                                              \
+    X(lrGetLevelRendererPlayerVa)                                                                                      \
+    X(lrcCameraPosUpdaterVa)                                                                                           \
+    X(lrpPreRenderUpdateVa)                                                                                            \
+    X(lrcRenderVa)                                                                                                     \
+    X(lrpGetFovVa)                                                                                                     \
+    X(lrpSetupCameraVa)                                                                                                \
+    X(lrRenderLevelVa)                                                                                                 \
+    X(optionsSetPlayerViewPerspectiveVa)                                                                               \
+    X(optionsGetPlayerViewPerspectiveVa)                                                                               \
+    X(optionsGetHideHudVa)                                                                                             \
+    X(optionsSetHideHudVa)                                                                                             \
+    X(vtableMinecraftScreenController)                                                                                 \
+    X(vtableStartMenuScreenController)                                                                                 \
+    X(vtableMinecraftScreenModel)                                                                                      \
+    X(mscTickVa)                                                                                                       \
+    X(smscTickVa)                                                                                                      \
+    X(msmStartLocalServerAsyncVa)                                                                                      \
+    X(levelSettingsDefaultCtorVa)                                                                                      \
+    X(levelSettingsFromLevelDataCtorVa)                                                                                \
+    X(levelSettingsDtorVa)                                                                                             \
+    X(vtableMinecraftGameServerStartup)                                                                                \
+    X(igssCanStartLocalServerVa)                                                                                       \
+    X(igssStartLocalServerAsyncVa)                                                                                     \
+    X(igssIsInServerVa)                                                                                                \
+    X(mgGetLevelListCacheVa)                                                                                           \
+    X(mgGetServerInstanceVa)                                                                                           \
+    X(mgIsInServerVa)                                                                                                  \
+    X(vtableLevelListCache)                                                                                            \
+    X(loopbackSendVa)                                                                                                  \
+    X(loopbackSendToServerVa)                                                                                          \
+    X(loopbackSendToClientVa)                                                                                          \
+    X(mcPacketsCreatePacketVa)                                                                                         \
+    X(cnhHandleMovePlayerVa)                                                                                           \
+    X(cnhHandleLevelChunkVa)                                                                                           \
+    X(cnhHandleSetTimeVa)                                                                                              \
+    X(cnhHandleStartGameVa)                                                                                            \
+    X(cnhHandleAddActorVa)                                                                                             \
+    X(cnhHandleAddPlayerVa)                                                                                            \
+    X(vtableScreenController)                                                                                          \
+    X(scSlotCount)                                                                                                     \
+    X(vtablePauseScreenController)                                                                                     \
+    X(pscSlotCount)                                                                                                    \
+    X(vtableHudScreenController)                                                                                       \
+    X(hscSlotCount)                                                                                                    \
+    X(scHandleEventVa)                                                                                                 \
+    X(scBind4Va)                                                                                                       \
+    X(hscTickVa)                                                                                                       \
+    X(uiPropertyBagSetBoolVa)                                                                                          \
+    X(uiPropertyBagSetStringVa)                                                                                        \
+    X(msmLeaveScreenVa)
+
+#define PLAYBACK_ANCHOR_SIG_FIELDS(X)                                                                                  \
+    X(ciUpdateSlot)                                                                                                    \
+    X(ciGetLocalPlayerSlot)                                                                                            \
+    X(ciGetMinecraftGameSlot)                                                                                          \
+    X(ciMinecraftGameOff)                                                                                              \
+    X(ciGetLevelSlot)                                                                                                  \
+    X(ciGetLevelConstSlot)                                                                                             \
+    X(mcLevelOff)                                                                                                      \
+    X(ciIsLeaveGameDoneSlot)                                                                                           \
+    X(levelIsLeaveGameDoneSlot)                                                                                        \
+    X(ciMinecraftOff)                                                                                                  \
+    X(ciGetOptionsSlot)                                                                                                \
+    X(ciGetOptionsConstSlot)                                                                                           \
+    X(ciOptionsOff)                                                                                                    \
+    X(ciGetLevelRendererSlot)                                                                                          \
+    X(ciLevelRendererOff)                                                                                              \
+    X(ciSetCameraEntitySlot)                                                                                           \
+    X(ciGetCameraEntitySlot)                                                                                           \
+    X(ciCameraEntityOff)                                                                                               \
+    X(ciSetCameraTargetEntitySlot)                                                                                     \
+    X(ciGetCameraTargetEntitySlot)                                                                                     \
+    X(ciCameraTargetEntityOff)                                                                                         \
+    X(ciIsInGameSlot)                                                                                                  \
+    X(ciIsShowingMenuSlot)                                                                                             \
+    X(ciIsProgressScreenSlot)                                                                                          \
+    X(ciIsWorldLoadingProgressScreenSlot)                                                                              \
+    X(ciRequestLeaveGameSlot)                                                                                          \
+    X(ciRequestLeaveGameAsyncSlot)                                                                                     \
+    X(ciGetGuiDataSlot)                                                                                                \
+    X(ciGuiDataOff)                                                                                                    \
+    X(ciOnGameEventNotificationSlot)                                                                                   \
+    X(mcSetSimTimePauseSlot)                                                                                           \
+    X(mcSetSimTimeScaleSlot)                                                                                           \
+    X(mcGetSimPausedSlot)                                                                                              \
+    X(mcSimTimerOff)                                                                                                   \
+    X(timerTimeScaleOff)                                                                                               \
+    X(timerTicksPerSecondOff)                                                                                          \
+    X(levelTickSlot)                                                                                                   \
+    X(levelSetTimeSlot)                                                                                                \
+    X(serverLevelSubTickSlot)                                                                                          \
+    X(sceneStackGetTopScreenNameSlot)                                                                                  \
+    X(actorGetPositionSlot)                                                                                            \
+    X(actorStateVectorOff)                                                                                             \
+    X(actorGetYawLeafSlot)                                                                                             \
+    X(actorGetInterpolatedRotationSlot)                                                                                \
+    X(actorRotationOff)                                                                                                \
+    X(actorTeleportToSlot)                                                                                             \
+    X(actorDimensionOff)                                                                                               \
+    X(dimensionGetIdSlot)                                                                                              \
+    X(dimensionIdOff)                                                                                                  \
+    X(actorLerpMotionSlot)                                                                                             \
+    X(lrLevelRendererPlayerOff)                                                                                        \
+    X(lrcCameraPosUpdaterSlot)                                                                                         \
+    X(lrcCameraPosOff)                                                                                                 \
+    X(lrcCameraTargetPosOff)                                                                                           \
+    X(lrpPreRenderUpdateSlot)                                                                                          \
+    X(lrcRenderSlot)                                                                                                   \
+    X(optionsSetPlayerViewPerspectiveSlot)                                                                             \
+    X(optionsGetPlayerViewPerspectiveSlot)                                                                             \
+    X(optIdHideHud)                                                                                                    \
+    X(optionsGetHideHudSlot)                                                                                           \
+    X(optionsSetHideHudSlot)                                                                                           \
+    X(mscTickSlot)                                                                                                     \
+    X(smscTickSlot)                                                                                                    \
+    X(mscScreenModelOff)                                                                                               \
+    X(mgGameServerStartupOff)                                                                                          \
+    X(mgGetLevelListCacheSlot)                                                                                         \
+    X(mgLevelListCacheOff)                                                                                             \
+    X(mgGetServerInstanceSlot)                                                                                         \
+    X(mgServerInstanceOff)                                                                                             \
+    X(mgIsInServerSlot)                                                                                                \
+    X(llcDeleteLevelSlot)                                                                                              \
+    X(llcRefreshLevelSlot)                                                                                             \
+    X(llcHasLevelWithIdSlot)                                                                                           \
+    X(llcGetBasePathSlot)                                                                                              \
+    X(loopbackIsInitializedSlot)                                                                                       \
+    X(loopbackSendSlot)                                                                                                \
+    X(loopbackSendToServerSlot)                                                                                        \
+    X(loopbackSendToClientSlot)                                                                                        \
+    X(packetGetIdSlot)                                                                                                 \
+    X(packetGetNameSlot)                                                                                               \
+    X(packetWriteWithModeSlot)                                                                                         \
+    X(packetWriteWithCtxSlot)                                                                                          \
+    X(packetWriteSlot)                                                                                                 \
+    X(packetReadWithCtxSlot)                                                                                           \
+    X(packetReadWithCtxImplSlot)                                                                                       \
+    X(packetReadSlot)                                                                                                  \
+    X(packetReadImplSlot)                                                                                              \
+    X(packetHandlerOff)                                                                                                \
+    X(necMovePlayerSlot)                                                                                               \
+    X(necLevelChunkSlot)                                                                                               \
+    X(necSetTimeSlot)                                                                                                  \
+    X(necStartGameSlot)                                                                                                \
+    X(necAddActorSlot)                                                                                                 \
+    X(necAddPlayerSlot)                                                                                                \
+    X(necPlayerAuthInputSlot)                                                                                          \
+    X(scTickSlot)                                                                                                      \
+    X(scHandleEventSlot)                                                                                               \
+    X(scBind4Slot)                                                                                                     \
+    X(msmLeaveScreenSlot)
+
+struct AnchorRow {
+    std::string_view name;
+    bool (*resolved)(AndroidGameAnchors const&) noexcept;
+};
+
+#define PLAYBACK_PTR_ROW(field) {#field, [](AndroidGameAnchors const& a) noexcept { return a.field != 0; }},
+#define PLAYBACK_SIG_ROW(field) {#field, [](AndroidGameAnchors const& a) noexcept { return a.field != -1; }},
+
+constexpr AnchorRow kAnchorRows[] = {PLAYBACK_ANCHOR_PTR_FIELDS(PLAYBACK_PTR_ROW)
+                                         PLAYBACK_ANCHOR_SIG_FIELDS(PLAYBACK_SIG_ROW)};
+
+#undef PLAYBACK_PTR_ROW
+#undef PLAYBACK_SIG_ROW
+
+namespace {
+
+void logAnchorStats(AndroidGameAnchors const& anchors) {
+    AnchorSummary const summary = summarizeAnchors(anchors);
+    ports::logInfo(
+        "[AnchorStats] total={} resolved={} missing={}",
+        summary.total,
+        summary.resolved,
+        summary.total - summary.resolved
+    );
+
+    constexpr size_t kLineCap = 240;
+    std::string      line     = "[AnchorStats] missing: ";
+    bool             any      = false;
+    for (std::string_view const name : summary.missing) {
+        size_t const extra = name.size() + (any ? 1u : 0u);
+        if (line.size() + extra > kLineCap && any) {
+            ports::logInfo("{}", line);
+            line = "[AnchorStats] missing: ";
+            any  = false;
+        }
+        if (any) line.push_back(',');
+        line.append(name);
+        any = true;
+    }
+    if (any || summary.missing.empty()) ports::logInfo("{}", line);
+}
+
+} // namespace
+
+#undef PLAYBACK_ANCHOR_PTR_FIELDS
+#undef PLAYBACK_ANCHOR_SIG_FIELDS
+
+AnchorSummary summarizeAnchors(AndroidGameAnchors const& anchors) {
+    AnchorSummary summary;
+    summary.total = std::size(kAnchorRows);
+    summary.missing.reserve(summary.total);
+    for (AnchorRow const& row : kAnchorRows) {
+        if (row.resolved(anchors)) {
+            ++summary.resolved;
+        } else {
+            summary.missing.push_back(row.name);
+        }
+    }
+    return summary;
+}
 
 bool AndroidGameAnchors::hasCoreCameraHooks() const noexcept {
     return mcpeFound && vtableClientInstance != 0 && vtableLevel != 0 && vtableLocalPlayer != 0 && vtableActor != 0

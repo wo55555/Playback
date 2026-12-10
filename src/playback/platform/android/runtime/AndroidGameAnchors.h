@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace playback::platform::android {
@@ -317,6 +318,17 @@ struct AndroidGameAnchors {
     [[nodiscard]] std::string toJson() const;
     [[nodiscard]] std::string summaryString() const;
 };
+
+// How many real anchors (slots, offsets, function pointers, vtables, slot counts, sizes) are
+// resolved for the current game version. Image metadata, flags, RTTI class names, diagnostics
+// and the hardcoded dispatcherHandleSlot are not counted.
+struct AnchorSummary {
+    size_t                        total    = 0;
+    size_t                        resolved = 0;
+    std::vector<std::string_view> missing;
+};
+
+[[nodiscard]] AnchorSummary summarizeAnchors(AndroidGameAnchors const& anchors);
 
 [[nodiscard]] AndroidGameAnchors        resolveAndroidGameAnchors();
 [[nodiscard]] AndroidGameAnchors const& cachedAndroidGameAnchors();
