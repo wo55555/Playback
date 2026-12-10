@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Export frames that fall outside every camera clip now keep the free camera's viewpoint instead of jumping to wherever the player was parked by the last scrub.
 - Fixed local singleplayer recording forwarding integrated server chunk loads into client chunk tracking.
 - Fixed a crash when scrubbing the replay timeline or right-clicking the viewport with a custom third-person block-colliding camera active.
 - Campfire smoke, torch and candle flames, end rod sparkles, drips, portal particles, and other continuous block particles now keep appearing after seeking on the timeline instead of stopping for the rest of the session.

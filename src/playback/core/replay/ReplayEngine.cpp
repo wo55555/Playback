@@ -1506,15 +1506,33 @@ ReplayEngine::exportTimelineSettleLocked(ports::ReplayWorldState const& world, b
 }
 
 std::optional<keyframe::CameraRenderState> ReplayEngine::currentCameraViewpoint() const noexcept {
-    if (!isReadyForExport()) return std::nullopt;
-    auto const captured = mBackend.captureClientCamera();
-    if (!captured) return std::nullopt;
-    auto const state = captured->toRenderState();
-    if (!std::isfinite(state.x) || !std::isfinite(state.y) || !std::isfinite(state.z) || !std::isfinite(state.pitch)
-        || !std::isfinite(state.yaw) || !std::isfinite(state.roll) || !std::isfinite(state.fov)) {
+    // A backend-only engine has no free-camera controller of its own, so the backend capture is the viewpoint.
+    // PC export never asks this: it reads the renderer camera first (OfflineRenderPlatformPort.cpp:33,
+    // OfflineRenderBoundary.cpp:104) and only falls back here, and WindowsReplaySessionAdapter answers from
+    // ReplaySession (WindowsReplaySessionAdapter.cpp:422), which reads the replay player actor
+    // (ReplaySession.cpp:1040). The runtime engine is the Android path. Its backend capture is the live local
+    // player (GameRuntimeReplayBackend.cpp:376), which a scrub parks on a keyframe, so the observer viewpoint
+    // is the controller free-camera pose instead. That is the pose the editor free camera shows.
+    if (mRuntime == nullptr) {
+        if (!isReadyForExport()) return std::nullopt;
+        auto const captured = mBackend.captureClientCamera();
+        if (!captured) return std::nullopt;
+        auto const state = captured->toRenderState();
+        if (!std::isfinite(state.x) || !std::isfinite(state.y) || !std::isfinite(state.z) || !std::isfinite(state.pitch)
+            || !std::isfinite(state.yaw) || !std::isfinite(state.roll) || !std::isfinite(state.fov)) {
+            return std::nullopt;
+        }
+        return state;
+    }
+
+    if (!mActive.load(std::memory_order_acquire)) return std::nullopt;
+    std::lock_guard lock(mMutex);
+    auto const      pose = mCamera.freeCamera();
+    if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.z) || !std::isfinite(pose.pitch)
+        || !std::isfinite(pose.yaw) || !std::isfinite(pose.fov)) {
         return std::nullopt;
     }
-    return state;
+    return keyframe::CameraRenderState{pose.x, pose.y, pose.z, pose.yaw, pose.pitch, 0.0f, pose.fov};
 }
 
 std::optional<keyframe::CameraRenderState> ReplayEngine::exportCameraViewpoint() const noexcept {

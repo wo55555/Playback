@@ -12,6 +12,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/ports/IReplayBackend.h"
 #include "playback/state/editing/models/CameraKeyframe.h"
+#include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
@@ -25,6 +26,7 @@ using playback::core::format::PlaybackArchiveWriter;
 using playback::core::format::PlaybackSnapshotContext;
 namespace PacketIds = playback::core::protocol::PacketIds;
 using playback::state::editing::model::CameraKeyframeMode;
+using playback::testing::fakes::FakeGameRuntime;
 using playback::testing::fakes::FakePlatformHost;
 using playback::testing::fakes::FakeZipArchive;
 using playback::testing::fakes::ScopedFakePlatformHost;
@@ -410,6 +412,67 @@ TEST(ReplayEngineExportTest, CurrentViewpointUsesBackendCapture) {
 
     session.backend.captured->yaw = std::numeric_limits<float>::infinity();
     EXPECT_FALSE(session.engine.currentCameraViewpoint().has_value());
+}
+
+// Export ticks outside every camera clip fall back to the observer viewpoint
+// (OfflineRenderBoundary.cpp:107). PC reads the renderer camera, which the free-fly controller owns
+// (OfflineRenderPlatformPort.cpp:33). The runtime engine must report that same free-camera pose, not the
+// live local-player actor pose a scrub leaves parked on a keyframe.
+TEST(ReplayEngineExportTest, ExportObserverViewpointUsesFreeCameraNotLiveActor) {
+    PlaybackSnapshotContext context{};
+    context.hasView   = true;
+    context.viewX     = 0.5f;
+    context.viewY     = 74.62f;
+    context.viewZ     = 0.5f;
+    context.viewYaw   = 0.0f;
+    context.viewPitch = 0.0f;
+    context.fov       = 70.0f;
+
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "ExportObserver",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 20,
+        },
+        context
+    );
+    writer.recordPacket(PacketIds::SetTime, "tick-marker");
+    for (int i = 0; i < 8; ++i) writer.recordTick();
+    std::string error;
+    ASSERT_TRUE(writer.finishAndSave(zip, "memory/export_observer.playback", &error)) << error;
+
+    FakeGameRuntime runtime;
+    // An empty worlds root joins the world already loaded in memory, so export settle does not wait on a launch.
+    runtime.caps.worldLaunch = true;
+    runtime.worldsRoot.clear();
+    runtime.inWorld = true;
+    // Actor pose left by a scrub. Distinct from the free camera the editor shows.
+    runtime.livePose = ports::LivePose{1.50f, 50.72f, 102.50f, 90.0f, -15.0f, 60.0f, true};
+
+    ReplayEngine engine(runtime);
+    ASSERT_TRUE(engine.start("memory/export_observer.playback")) << "runtime engine failed to start";
+    // The primed snapshot stays queued, so the world is not settled. Export still asks for the observer
+    // viewpoint at the start tick (OfflineRenderBoundary.cpp:107), and that query must not wait on settle.
+
+    auto const viewpoint = engine.currentCameraViewpoint();
+    ASSERT_TRUE(viewpoint.has_value());
+    EXPECT_FLOAT_EQ(viewpoint->x, 0.5f);
+    EXPECT_FLOAT_EQ(viewpoint->y, 74.62f);
+    EXPECT_FLOAT_EQ(viewpoint->z, 0.5f);
+    EXPECT_FLOAT_EQ(viewpoint->yaw, 0.0f);
+    EXPECT_FLOAT_EQ(viewpoint->pitch, 0.0f);
+    EXPECT_FLOAT_EQ(viewpoint->fov, 70.0f);
+    EXPECT_NE(viewpoint->x, runtime.livePose.x);
+    EXPECT_NE(viewpoint->y, runtime.livePose.y);
 }
 
 TEST(ReplayEngineExportTest, UpdateExportObserverMovesOnlyWhileExporting) {
