@@ -1,5 +1,6 @@
 #include "DetailsPanel.h"
 #include "DetailsPanelInternal.h"
+#include "RotationCommit.h"
 
 #include "playback/core/i18n/I18n.h"
 #include "playback/editor/ui/EditorTheme.h"
@@ -207,7 +208,12 @@ void drawCompactSubjectPicker(
     ImGui::TextDisabled("%s", label);
     std::string const displayLabel =
         mixed ? "playback.refactorEditor.details.mixed"_tr()
-              : playerSubjectLabel(ctx.state.replayPlayers, ctx.state.replayEntities, currentUuid);
+              : playerSubjectLabel(
+                    ctx.state.replayPlayers,
+                    ctx.state.replayEntities,
+                    currentUuid,
+                    currentUuid == ctx.state.replaySubjectChoice ? ctx.state.replaySubjectLabel : std::string_view{}
+                );
     std::string const popupId = std::string("##") + idPrefix + "-popup";
     if (drawTargetDropdownButton("##target-btn", displayLabel.c_str(), ICON_USER)) {
         widgets::openAnchoredPopup(popupId.c_str());
@@ -221,7 +227,8 @@ void drawCompactSubjectPicker(
             currentUuid,
             false,
             picked,
-            mixed
+            mixed,
+            currentUuid == ctx.state.replaySubjectChoice ? ctx.state.replaySubjectLabel : std::string_view{}
         )
         && (mixed || picked.uuid != currentUuid)) {
         onPick(std::move(picked.uuid));
@@ -232,7 +239,12 @@ void drawCompactSubjectPicker(
     float const       availW       = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     float const       halfW        = (availW - gap) * 0.5f;
     std::string const followChoice = ctx.state.replaySubjectChoice;
-    std::string const followLabel = playerSubjectLabel(ctx.state.replayPlayers, ctx.state.replayEntities, followChoice);
+    std::string const followLabel  = playerSubjectLabel(
+        ctx.state.replayPlayers,
+        ctx.state.replayEntities,
+        followChoice,
+        ctx.state.replaySubjectLabel
+    );
     if (property::choiceChip(
             ("playback.refactorEditor.playerPicker.recorder"_tr() + "##quick-recorder").c_str(),
             !mixed && currentUuid.empty(),
@@ -795,7 +807,13 @@ bool DetailsPanel::drawCamera(EditorFrameContext const& ctx) {
                 if (activeKey.mode != state::editing::model::CameraKeyframeMode::Interpolated) {
                     activeLensText +=
                         " · "
-                        + playerSubjectLabel(ctx.state.replayPlayers, ctx.state.replayEntities, activeKey.subject);
+                        + playerSubjectLabel(
+                            ctx.state.replayPlayers,
+                            ctx.state.replayEntities,
+                            activeKey.subject,
+                            activeKey.subject == ctx.state.replaySubjectChoice ? ctx.state.replaySubjectLabel
+                                                                               : std::string_view{}
+                        );
                 }
             }
         }
@@ -1719,10 +1737,20 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
                 &rollEnded
             );
             if (rollEnded && std::isfinite(roll)) {
+                bool const draft = sRotationDraft.matches(camera->id, originalTick);
+                auto const pose  = rotationCommitValues(
+                    key->second.yaw,
+                    key->second.pitch,
+                    roll,
+                    draft,
+                    draft ? sRotationDraft.values[0] : 0.0f,
+                    draft ? sRotationDraft.values[1] : 0.0f
+                );
+                sRotationDraft.clear();
                 EditorAction action{EditorActionType::SetKeyframeRotation};
                 action.id       = camera->id;
                 action.tick     = originalTick;
-                action.position = {key->second.yaw, key->second.pitch, std::clamp(roll, -180.0f, 180.0f)};
+                action.position = {pose[0], pose[1], pose[2]};
                 submit(std::move(action));
             }
 
@@ -1999,8 +2027,20 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
                 &roll3pEnded
             );
             if (roll3pEnded && std::isfinite(roll3p)) {
-                auto updated            = key->second;
-                updated.thirdPersonRoll = std::clamp(roll3p, -180.0f, 180.0f);
+                bool const draft = sThirdPersonRotationDraft.matches(camera->id, originalTick);
+                auto const pose  = rotationCommitValues(
+                    key->second.thirdPersonYaw,
+                    key->second.thirdPersonPitch,
+                    roll3p,
+                    draft,
+                    draft ? sThirdPersonRotationDraft.values[0] : 0.0f,
+                    draft ? sThirdPersonRotationDraft.values[1] : 0.0f
+                );
+                sThirdPersonRotationDraft.clear();
+                auto updated             = key->second;
+                updated.thirdPersonYaw   = pose[0];
+                updated.thirdPersonPitch = pose[1];
+                updated.thirdPersonRoll  = pose[2];
                 submitThirdPerson(std::move(updated));
             }
 
