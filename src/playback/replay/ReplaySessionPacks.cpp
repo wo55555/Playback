@@ -212,6 +212,11 @@ void ReplaySession::prepareRecordedItemRegistry(std::vector<core::format::Serial
     getLogger().warn("Replay has no item registry; custom items in this recording stay unresolved");
 }
 
+bool ReplaySession::hasRecordedItemRegistry() const {
+    std::lock_guard lock(mReplayItemRegistryMutex);
+    return !mReplayItemRegistryPayload.empty();
+}
+
 std::shared_ptr<ItemRegistryPacket const> ReplaySession::takeRecordedItemRegistry() {
     if (isCrossVersionMode()) {
         std::lock_guard lock(mReplayItemRegistryMutex);

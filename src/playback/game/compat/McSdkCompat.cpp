@@ -12,6 +12,7 @@
 #include "mc-external/IOptionRegistry.h"
 #endif
 
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/exporting/GuiScaleHooks.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/compat/AbiCompat.h"
@@ -491,7 +492,16 @@ struct PlaybackCorrectPlayerMovePredictionHook
 
     void detour(NetworkIdentifier const& source, CorrectPlayerMovePredictionPacket const& packet) {
         auto& replaySession = playback::replay::ReplaySession::getInstance();
-        if (replaySession.isIsolatingReplayWorld() && !replaySession.isInjectingPacket(&packet)) return;
+        core::protocol::ReplayPacketIsolationContext context;
+        context.replayActive = replaySession.isIsolatingReplayWorld();
+        context.injected     = replaySession.isInjectingPacket(&packet);
+        if (core::protocol::decideReplayPacketIsolation(
+                context,
+                static_cast<uint16_t>(MinecraftPacketIds::CorrectPlayerMovePredictionPacket)
+            )
+            == core::protocol::ReplayPacketIsolation::Drop) {
+            return;
+        }
         this->origin(source, packet);
     }
 };
@@ -512,8 +522,13 @@ struct PlaybackMovePlayerHook : game::MemberHookBase<
 
     void detour(NetworkIdentifier const& source, MovePlayerPacket const& packet) {
         auto& replaySession = playback::replay::ReplaySession::getInstance();
-        if (replaySession.isIsolatingReplayWorld() && replaySession.hasJoinedReplayWorld()
-            && !replaySession.isDimensionTransitionPending() && !replaySession.isInjectingPacket(&packet)) {
+        core::protocol::ReplayPacketIsolationContext context;
+        context.replayActive               = replaySession.isIsolatingReplayWorld();
+        context.worldJoined                = replaySession.hasJoinedReplayWorld();
+        context.dimensionTransitionPending = replaySession.isDimensionTransitionPending();
+        context.injected                   = replaySession.isInjectingPacket(&packet);
+        if (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(MinecraftPacketIds::MovePlayer))
+            == core::protocol::ReplayPacketIsolation::Drop) {
             return;
         }
         this->origin(source, packet);

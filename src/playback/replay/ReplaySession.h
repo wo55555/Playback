@@ -433,7 +433,7 @@ private:
 
     // Decoded when the local world's item packet arrives. Reading it at replay start asserts: the packet locks
     // the thread item registry, which is empty on the main menu.
-    std::mutex       mReplayItemRegistryMutex;
+    mutable std::mutex mReplayItemRegistryMutex;
     std::string      mReplayItemRegistryPayload;
     std::atomic_bool mRecordedItemRegistryApplied{};
     // Observer hotbar saved while another player's HUD is shown, so the recorder's slots can be put back.
@@ -1055,6 +1055,8 @@ public:
 
     // The client builds its item registry once, from the first ItemRegistryPacket it handles. The local world's
     // packet is swapped for the recorded one; returns null when there is none or it was already handed out.
+    [[nodiscard]] bool hasRecordedItemRegistry() const;
+
     [[nodiscard]] std::shared_ptr<ItemRegistryPacket const> takeRecordedItemRegistry();
 
     void logRecordedItemRegistryApplied(ItemRegistryPacket const& packet) const;

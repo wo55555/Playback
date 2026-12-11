@@ -178,6 +178,12 @@ PB_ASSERT_PACKET_ID(VoxelShapesPacket);
 PB_ASSERT_PACKET_ID(CameraSpline);
 PB_ASSERT_PACKET_ID(CameraAimAssistActorPriority);
 
+static_assert(
+    playback::core::protocol::PacketIds::CustomRuntimePacket
+        == static_cast<uint16_t>(MinecraftPacketIds::LeviLaminaRuntimePacket),
+    "PacketIds::CustomRuntimePacket drifted from the loader runtime packet id"
+);
+
 #undef PB_ASSERT_PACKET_ID
 
 bool isSuccessfulSubChunkResult(SubChunkPacket::SubChunkRequestResult result) {

@@ -1,6 +1,7 @@
 #include "RecordHooksInternal.h"
 #include "Recorder.h"
 
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/SdkCompat.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -210,34 +211,37 @@ void dispatchPacket(
     };
     if (auto& replaySession = ReplaySession::getInstance(); replaySession.isIsolatingReplayWorld()) {
         if (game::compat::shouldFilterMovePacketsInDispatcher()) {
-            if (packet->getId() == MinecraftPacketIds::CorrectPlayerMovePredictionPacket
-                && !replaySession.isInjectingPacket(packet.get())) {
-                return;
+            // Post-join custom runtime packets are dropped so loaded mods cannot alter the replay world, while the
+            // loader's own registration handshake is kept. Its payload is only written when the decision needs it.
+            bool const customRuntime = packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket;
+            if (customRuntime && !replaySession.isInjectingPacket(packet.get()) && replaySession.hasJoinedReplayWorld()
+                && payload.empty()) {
+                ensureCustomPayload();
             }
-            if (packet->getId() == MinecraftPacketIds::MovePlayer && replaySession.hasJoinedReplayWorld()
-                && !replaySession.isDimensionTransitionPending() && !replaySession.isInjectingPacket(packet.get())) {
+            core::protocol::ReplayPacketIsolationContext context;
+            context.replayActive               = true;
+            context.worldJoined                = replaySession.hasJoinedReplayWorld();
+            context.dimensionTransitionPending = replaySession.isDimensionTransitionPending();
+            context.injected                   = replaySession.isInjectingPacket(packet.get());
+            context.customRuntimeRegistration  = customRuntime && playback::packet::isLeviLaminaRegisterPacket(payload);
+            context.recordedItemRegistryAvailable =
+                packet->getId() == MinecraftPacketIds::ItemRegistryPacket && replaySession.hasRecordedItemRegistry();
+            switch (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(packet->getId()))) {
+            case core::protocol::ReplayPacketIsolation::Drop:
                 return;
-            }
-        }
-        // Post-join integrated-server custom runtime packets are dropped so loaded mods cannot alter the replay world,
-        // while keeping LeviLamina's own registration handshake intact.
-        if (packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket
-            && !replaySession.isInjectingPacket(packet.get()) && replaySession.hasJoinedReplayWorld()) {
-            ensureCustomPayload();
-            if (!playback::packet::isLeviLaminaRegisterPacket(payload)) {
-                return;
-            }
-        }
-        // The server's own table carries the data-driven item versions and components (icons) that a table rebuilt
-        // from the client registry loses. The client builds its registry from the first table only, so during replay
-        // the local world's table is swapped for the recorded one.
-        if (packet->getId() == MinecraftPacketIds::ItemRegistryPacket
-            && !replaySession.isInjectingPacket(packet.get())) {
-            if (auto recorded = replaySession.takeRecordedItemRegistry()) {
-                std::shared_ptr<Packet> swapped = std::const_pointer_cast<ItemRegistryPacket>(recorded);
-                original(dispatcher, source, callback, swapped);
-                replaySession.logRecordedItemRegistryApplied(*recorded);
-                return;
+            case core::protocol::ReplayPacketIsolation::ReplaceWithRecorded:
+                // The server's own table carries the data-driven item versions and components (icons) that a table
+                // rebuilt from the client registry loses. The client builds its registry from the first table only, so
+                // during replay the local world's table is swapped for the recorded one.
+                if (auto recorded = replaySession.takeRecordedItemRegistry()) {
+                    std::shared_ptr<Packet> swapped = std::const_pointer_cast<ItemRegistryPacket>(recorded);
+                    original(dispatcher, source, callback, swapped);
+                    replaySession.logRecordedItemRegistryApplied(*recorded);
+                    return;
+                }
+                break;
+            case core::protocol::ReplayPacketIsolation::Forward:
+                break;
             }
         }
         original(dispatcher, source, callback, packet);

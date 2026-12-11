@@ -1,0 +1,132 @@
+#include "playback/core/protocol/PacketIds.h"
+
+#include "testing/test_framework.h"
+
+namespace playback::core::protocol {
+namespace {
+
+ReplayPacketIsolationContext joinedReplay() {
+    ReplayPacketIsolationContext context;
+    context.replayActive = true;
+    context.worldJoined  = true;
+    return context;
+}
+
+TEST(ReplayPacketIsolationTest, DropsRecordedWorldPacketsAfterJoin) {
+    auto const context = joinedReplay();
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SubChunkPacket), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SetTime), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::AddActor), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::AddItemActor), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::AddPlayer), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::RemoveActor), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MoveAbsoluteActor), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MoveDeltaActor), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SetActorData), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SetActorMotion), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::LevelEvent), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::GameRulesChanged), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(
+        decideReplayPacketIsolation(context, PacketIds::CorrectPlayerMovePredictionPacket),
+        ReplayPacketIsolation::Drop
+    );
+}
+
+TEST(ReplayPacketIsolationTest, ForwardsPacketsTheReplayDoesNotReplace) {
+    auto const context = joinedReplay();
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::StartGame), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::UpdateBlock), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::ItemRegistryPacket), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SubChunkRequestPacket), ReplayPacketIsolation::Forward);
+}
+
+TEST(ReplayPacketIsolationTest, ForwardsEverythingWhileReplayIsInactive) {
+    ReplayPacketIsolationContext context;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(
+        decideReplayPacketIsolation(context, PacketIds::CorrectPlayerMovePredictionPacket),
+        ReplayPacketIsolation::Forward
+    );
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::CustomRuntimePacket), ReplayPacketIsolation::Forward);
+}
+
+TEST(ReplayPacketIsolationTest, ForwardsInjectedPackets) {
+    auto context     = joinedReplay();
+    context.injected = true;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(
+        decideReplayPacketIsolation(context, PacketIds::CorrectPlayerMovePredictionPacket),
+        ReplayPacketIsolation::Forward
+    );
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::CustomRuntimePacket), ReplayPacketIsolation::Forward);
+}
+
+TEST(ReplayPacketIsolationTest, KeepsMovePlayerUntilTheReplayWorldHasJoined) {
+    ReplayPacketIsolationContext context;
+    context.replayActive = true;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(
+        decideReplayPacketIsolation(context, PacketIds::CorrectPlayerMovePredictionPacket),
+        ReplayPacketIsolation::Drop
+    );
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Drop);
+}
+
+TEST(ReplayPacketIsolationTest, ForwardsMovePlayerDuringADimensionTransition) {
+    auto context                       = joinedReplay();
+    context.dimensionTransitionPending = true;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(
+        decideReplayPacketIsolation(context, PacketIds::CorrectPlayerMovePredictionPacket),
+        ReplayPacketIsolation::Drop
+    );
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SetTime), ReplayPacketIsolation::Drop);
+}
+
+TEST(ReplayPacketIsolationTest, DropsPostJoinCustomRuntimePacketsExceptRegistration) {
+    auto const context = joinedReplay();
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::CustomRuntimePacket), ReplayPacketIsolation::Drop);
+    auto registration                      = context;
+    registration.customRuntimeRegistration = true;
+    EXPECT_EQ(
+        decideReplayPacketIsolation(registration, PacketIds::CustomRuntimePacket),
+        ReplayPacketIsolation::Forward
+    );
+
+    ReplayPacketIsolationContext beforeJoin;
+    beforeJoin.replayActive = true;
+    EXPECT_EQ(decideReplayPacketIsolation(beforeJoin, PacketIds::CustomRuntimePacket), ReplayPacketIsolation::Forward);
+}
+
+TEST(ReplayPacketIsolationTest, SwapsTheLocalItemRegistryForTheRecordedOne) {
+    auto context = joinedReplay();
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::ItemRegistryPacket), ReplayPacketIsolation::Forward);
+    context.recordedItemRegistryAvailable = true;
+    EXPECT_EQ(
+        decideReplayPacketIsolation(context, PacketIds::ItemRegistryPacket),
+        ReplayPacketIsolation::ReplaceWithRecorded
+    );
+
+    auto injected     = context;
+    injected.injected = true;
+    EXPECT_EQ(decideReplayPacketIsolation(injected, PacketIds::ItemRegistryPacket), ReplayPacketIsolation::Forward);
+
+    ReplayPacketIsolationContext inactive;
+    inactive.recordedItemRegistryAvailable = true;
+    EXPECT_EQ(decideReplayPacketIsolation(inactive, PacketIds::ItemRegistryPacket), ReplayPacketIsolation::Forward);
+}
+
+TEST(ReplayPacketIsolationTest, KeepsTheLegacyDropPredicateAligned) {
+    EXPECT_TRUE(shouldDropNativeServerPacketDuringReplay(PacketIds::FullChunkData));
+    EXPECT_TRUE(shouldDropNativeServerPacketDuringReplay(PacketIds::MovePlayer));
+    EXPECT_FALSE(shouldDropNativeServerPacketDuringReplay(PacketIds::StartGame));
+    EXPECT_FALSE(shouldDropNativeServerPacketDuringReplay(PacketIds::ItemRegistryPacket));
+    EXPECT_FALSE(shouldDropNativeServerPacketDuringReplay(PacketIds::CustomRuntimePacket));
+}
+
+} // namespace
+} // namespace playback::core::protocol

@@ -59,6 +59,7 @@ inline constexpr uint16_t SubChunkPacket                          = 174;
 inline constexpr uint16_t SubChunkRequestPacket                   = 175;
 inline constexpr uint16_t DimensionDataPacket                     = 180;
 inline constexpr uint16_t FeatureRegistryPacket                   = 191;
+inline constexpr uint16_t CustomRuntimePacket                     = 201;
 inline constexpr uint16_t RequestNetworkSettings                  = 193;
 inline constexpr uint16_t PlayerClientInputPermissions            = 196;
 inline constexpr uint16_t CameraPresets                           = 198;
@@ -79,12 +80,28 @@ inline constexpr uint16_t CameraAimAssistActorPriority            = 339;
 
 } // namespace PacketIds
 
-[[nodiscard]] constexpr bool shouldDropNativeServerPacketDuringReplay(uint16_t id) noexcept {
+// Plain booleans only: callers translate their own session and transport state into this.
+struct ReplayPacketIsolationContext {
+    bool replayActive{false};
+    bool worldJoined{false};
+    bool dimensionTransitionPending{false};
+    bool injected{false};
+    // True only for the loader registration handshake inside a custom runtime packet.
+    bool customRuntimeRegistration{false};
+    bool recordedItemRegistryAvailable{false};
+};
+
+enum class ReplayPacketIsolation : uint8_t {
+    Forward,
+    Drop,
+    ReplaceWithRecorded,
+};
+
+[[nodiscard]] constexpr bool isNativeServerPacketReplacedByReplay(uint16_t id) noexcept {
     switch (id) {
     case PacketIds::FullChunkData:
     case PacketIds::SubChunkPacket:
     case PacketIds::SetTime:
-    case PacketIds::MovePlayer:
     case PacketIds::CorrectPlayerMovePredictionPacket:
     case PacketIds::AddActor:
     case PacketIds::AddItemActor:
@@ -100,6 +117,32 @@ inline constexpr uint16_t CameraAimAssistActorPriority            = 339;
     default:
         return false;
     }
+}
+
+// One decision for every native server packet observed while a replay can be running. Recorded world state replaces
+// the local server's copy; movement corrections stay dropped through a dimension change, while the move itself is kept
+// until the replay world has joined and during that change so the client can finish the transition.
+[[nodiscard]] constexpr ReplayPacketIsolation
+decideReplayPacketIsolation(ReplayPacketIsolationContext const& context, uint16_t id) noexcept {
+    if (!context.replayActive || context.injected) return ReplayPacketIsolation::Forward;
+    if (id == PacketIds::ItemRegistryPacket) {
+        return context.recordedItemRegistryAvailable ? ReplayPacketIsolation::ReplaceWithRecorded
+                                                     : ReplayPacketIsolation::Forward;
+    }
+    if (id == PacketIds::CustomRuntimePacket) {
+        if (context.worldJoined && !context.customRuntimeRegistration) return ReplayPacketIsolation::Drop;
+        return ReplayPacketIsolation::Forward;
+    }
+    if (id == PacketIds::MovePlayer) {
+        if (context.worldJoined && !context.dimensionTransitionPending) return ReplayPacketIsolation::Drop;
+        return ReplayPacketIsolation::Forward;
+    }
+    if (isNativeServerPacketReplacedByReplay(id)) return ReplayPacketIsolation::Drop;
+    return ReplayPacketIsolation::Forward;
+}
+
+[[nodiscard]] constexpr bool shouldDropNativeServerPacketDuringReplay(uint16_t id) noexcept {
+    return id == PacketIds::MovePlayer || isNativeServerPacketReplacedByReplay(id);
 }
 
 [[nodiscard]] constexpr bool shouldDropClientToServerPacketDuringReplay(uint16_t id) noexcept {
