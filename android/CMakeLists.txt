@@ -597,6 +597,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/entity_pose_interpolation_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/format_codec_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/game_runtime_replay_support_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/input_routing_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/protocol_codec_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/recorded_player_view_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/recording_components_test.cpp"

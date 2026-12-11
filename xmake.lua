@@ -643,6 +643,7 @@ local playback_unit_test_files = {
     "tests/unit/core/entity_pose_interpolation_test.cpp",
     "tests/unit/core/format_codec_test.cpp",
     "tests/unit/core/game_runtime_replay_support_test.cpp",
+    "tests/unit/core/input_routing_test.cpp",
     "tests/unit/core/protocol_codec_test.cpp",
     "tests/unit/core/recorded_player_view_test.cpp",
     "tests/unit/core/recording_components_test.cpp",
