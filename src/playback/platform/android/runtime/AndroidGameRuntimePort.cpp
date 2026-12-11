@@ -2,6 +2,7 @@
 
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/visuals/ReplayHudVisibility.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include <utility>
 
@@ -90,6 +91,20 @@ void AndroidGameRuntimePort::pinWeather(float rain, float lightning, float fog) 
 
 void AndroidGameRuntimePort::setDaylightCycleStopped(bool stopped) {
     AndroidGameRuntime::instance().setDaylightCycleStopped(stopped);
+}
+
+void AndroidGameRuntimePort::setWorldEnvActive(bool active) { visuals::setReplayWorldEnvActive(active); }
+
+void AndroidGameRuntimePort::publishWorldTimeState(int recordedTicks, bool daylightRunning, float partialTick) {
+    visuals::setReplayWorldTimeState(recordedTicks, daylightRunning, partialTick);
+}
+
+void AndroidGameRuntimePort::publishWorldTimeOverride(std::optional<double> ticks) {
+    visuals::setReplayWorldTimeOverride(ticks);
+}
+
+void AndroidGameRuntimePort::publishWeatherOverride(core::replay::ReplayWeatherMode mode) {
+    visuals::setReplayWeatherOverride(mode);
 }
 
 bool AndroidGameRuntimePort::supportsDimensionReads() const noexcept {

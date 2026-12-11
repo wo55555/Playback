@@ -33,6 +33,10 @@ public:
     void applyWorldTime(int32_t ticks) override;
     void                  pinWeather(float rain, float lightning, float fog) override;
     void                  setDaylightCycleStopped(bool stopped) override;
+    void                  setWorldEnvActive(bool active) override;
+    void                  publishWorldTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
+    void                  publishWorldTimeOverride(std::optional<double> ticks) override;
+    void                  publishWeatherOverride(core::replay::ReplayWeatherMode mode) override;
     [[nodiscard]] bool    supportsDimensionReads() const noexcept override;
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept override;
     [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept override;

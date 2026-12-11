@@ -6,6 +6,7 @@
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
 
 namespace playback::editor::graphics {
 
@@ -91,8 +92,12 @@ void hookReplayHudVisibility(bool enable) { (void)enable; }
 // --- ReplayWorldEnvHooks.h ---
 
 bool hookReplayWorldEnv(bool enable) {
-    (void)enable;
-    return false;
+    setReplaySolidSkyHooksReady(false);
+    if (!enable) {
+        setReplayWorldEnvActive(false);
+        return true;
+    }
+    return platform::android::AndroidGameRuntime::instance().isWorldEnvHooked();
 }
 
 } // namespace playback::visuals
