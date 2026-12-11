@@ -68,8 +68,12 @@ std::optional<std::pair<uint32_t, uint32_t>> currentUiSize(ClientInstance& clien
 
 } // namespace
 
-OfflineRenderFrameExecutor::OfflineRenderFrameExecutor(ExportKeyframePorts keyframePorts)
-: mKeyframes(std::move(keyframePorts)) {}
+OfflineRenderFrameExecutor::OfflineRenderFrameExecutor(
+    ExportKeyframePorts           keyframePorts,
+    visuals::IExportFrameCapture& capture
+)
+: mKeyframes(std::move(keyframePorts)),
+  mCapture(capture) {}
 
 OfflineRenderFrameExecutor::~OfflineRenderFrameExecutor() { close(); }
 
@@ -302,7 +306,7 @@ void OfflineRenderFrameExecutor::completeSample(visuals::FrameTicket const& tick
     mSampleRenderInvoked = false;
 }
 
-void OfflineRenderFrameExecutor::pollCapture() { visuals::exportFrameCapture().pollFrameCapture(); }
+void OfflineRenderFrameExecutor::pollCapture() { mCapture.pollFrameCapture(); }
 
 bool OfflineRenderFrameExecutor::prepareNativeRender() {
     auto client = playback::game::clientInstance();

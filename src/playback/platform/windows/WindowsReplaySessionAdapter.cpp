@@ -80,7 +80,7 @@ namespace {
         return std::make_unique<exporting::OfflineRenderBoundary>(
             replay,
             exporting::makeWindowsOfflineRenderPlatformPort(editor::graphics::gImGuiRenderer),
-            std::make_unique<exporting::OfflineRenderFrameExecutor>(keyframes)
+            std::make_unique<exporting::OfflineRenderFrameExecutor>(keyframes, editor::graphics::gImGuiRenderer)
         );
     };
     return port;

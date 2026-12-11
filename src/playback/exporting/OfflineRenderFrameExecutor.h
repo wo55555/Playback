@@ -7,11 +7,15 @@
 #include <optional>
 #include <string>
 
+namespace playback::visuals {
+class IExportFrameCapture;
+}
+
 namespace playback::exporting {
 
 class OfflineRenderFrameExecutor final : public IOfflineRenderFrameExecutor {
 public:
-    explicit OfflineRenderFrameExecutor(ExportKeyframePorts keyframePorts);
+    OfflineRenderFrameExecutor(ExportKeyframePorts keyframePorts, visuals::IExportFrameCapture& capture);
     ~OfflineRenderFrameExecutor();
 
     OfflineRenderFrameExecutor()                                             = delete;
@@ -46,6 +50,7 @@ private:
     void               fail(std::string message);
 
     ExportKeyframeApplier               mKeyframes;
+    visuals::IExportFrameCapture&       mCapture;
     std::optional<visuals::FrameTicket> mPendingTicket;
     uint32_t                            mRestoreRenderWidth{};
     uint32_t                            mRestoreRenderHeight{};
