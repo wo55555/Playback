@@ -2,6 +2,7 @@
 
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -75,8 +76,6 @@ constexpr size_t kMaxQueuedGameTasks       = 2048;
 constexpr size_t kMaxSerializedPacketBytes = 32u * 1024u * 1024u;
 constexpr float  kMinSimTimeScale          = 0.05f;
 constexpr float  kMaxSimTimeScale          = 8.0f;
-constexpr float  kMinPitchDegrees          = -89.9f;
-constexpr float  kMaxPitchDegrees          = 89.9f;
 
 inline void* loadOrigPtr(void* const& slot) noexcept {
 #if defined(__clang__) || defined(__GNUC__)
@@ -235,14 +234,6 @@ struct DetourDepthGuard {
         return clean >= stripTag(anchors.textStart) && clean < stripTag(anchors.textEnd);
     }
     return true;
-}
-
-[[nodiscard]] inline float wrapDegrees(float deg) noexcept {
-    float wrapped = std::fmod(deg + 180.0f, 360.0f);
-    if (wrapped < 0.0f) {
-        wrapped += 360.0f;
-    }
-    return wrapped - 180.0f;
 }
 
 // Copies [address, address + bytes) without ever raising. process_vm_readv returns EFAULT for an
@@ -1690,21 +1681,20 @@ void AndroidGameRuntime::setCameraOverride(bool active, float x, float y, float 
         clearCameraOverride();
         return;
     }
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(yaw) || !std::isfinite(pitch)) {
+    auto const sanitized = core::camera::sanitizeCameraOverridePose(x, y, z, yaw, pitch, fov);
+    if (!sanitized) {
         return;
     }
-    float const clampedPitch = std::clamp(pitch, kMinPitchDegrees, kMaxPitchDegrees);
-    float const safeFov      = (std::isfinite(fov) && fov > 1.0f) ? fov : 70.0f;
 
     {
         std::lock_guard lock(mOverrideMutex);
         mCameraOverride.active = true;
-        mCameraOverride.x      = x;
-        mCameraOverride.y      = y;
-        mCameraOverride.z      = z;
-        mCameraOverride.yaw    = yaw;
-        mCameraOverride.pitch  = clampedPitch;
-        mCameraOverride.fov    = safeFov;
+        mCameraOverride.x      = sanitized->x;
+        mCameraOverride.y      = sanitized->y;
+        mCameraOverride.z      = sanitized->z;
+        mCameraOverride.yaw    = sanitized->yaw;
+        mCameraOverride.pitch  = sanitized->pitch;
+        mCameraOverride.fov    = sanitized->fov;
     }
     mCameraOverrideActive.store(true, std::memory_order_release);
     mCamDiagApplyCalls.store(0, std::memory_order_relaxed);
@@ -1713,11 +1703,11 @@ void AndroidGameRuntime::setCameraOverride(bool active, float x, float y, float 
     if (n <= 3u || (n % 30u) == 0u) {
         ports::logInfo(
             "[CamDiag] set active=1 x={:.2f} y={:.2f} z={:.2f} yaw={:.2f} pitch={:.2f} n={}",
-            x,
-            y,
-            z,
-            yaw,
-            clampedPitch,
+            sanitized->x,
+            sanitized->y,
+            sanitized->z,
+            sanitized->yaw,
+            sanitized->pitch,
             n
         );
     }
@@ -2254,7 +2244,7 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
         bool const resetOccurred = !mTurnTrackValid || (curResetSeq != mTurnTrackLastResetSeq);
         if (resetOccurred) {
             ActorRotationData const curRot = readField<ActorRotationData>(rotComp, 0);
-            float const             dYaw   = wrapDegrees(ov.yaw - curRot.yaw);
+            float const             dYaw   = core::camera::wrapDegrees180(ov.yaw - curRot.yaw);
             float const             dPitch = ov.pitch - curRot.pitch;
             if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
                 Vec2Data const delta{-dPitch, dYaw};
@@ -2265,7 +2255,7 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
             mTurnTrackTargetYaw    = ov.yaw;
             mTurnTrackTargetPitch  = ov.pitch;
         } else {
-            float const dYaw   = wrapDegrees(ov.yaw - mTurnTrackTargetYaw);
+            float const dYaw   = core::camera::wrapDegrees180(ov.yaw - mTurnTrackTargetYaw);
             float const dPitch = ov.pitch - mTurnTrackTargetPitch;
             if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
                 Vec2Data const delta{-dPitch, dYaw};
@@ -3096,13 +3086,15 @@ float AndroidGameRuntime::onLrpGetFov(void* lrp, float alpha, bool applyEffects)
             std::lock_guard lock(mOverrideMutex);
             ov = mCameraOverride;
         }
-        if (ov.active && std::isfinite(ov.fov) && ov.fov > 0.0f) {
-            return std::clamp(ov.fov, 5.0f, 130.0f);
+        if (ov.active) {
+            if (auto const clampedFov = core::camera::clampRuntimeCameraFov(ov.fov)) {
+                return *clampedFov;
+            }
         }
     }
 
     auto orig = reinterpret_cast<LrpGetFovFn>(loadOrigPtr(mOrigLrpGetFov));
-    return orig ? orig(lrp, alpha, applyEffects) : 70.0f;
+    return orig ? orig(lrp, alpha, applyEffects) : core::camera::kDefaultCameraFov;
 }
 
 } // namespace playback::platform::android

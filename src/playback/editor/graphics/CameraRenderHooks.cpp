@@ -472,7 +472,7 @@ void publishRenderCameraProjection(
         auto const& reference = clientCamera ? *clientCamera : worldCamera;
         float const fov       = reference.mFov;
         float const aspect    = reference.mAspectRatio;
-        if (std::isfinite(fov) && fov > 1.0f && fov < 179.0f && std::isfinite(aspect) && aspect > 0.01f) {
+        if (core::camera::isValidCameraFov(fov) && std::isfinite(aspect) && aspect > 0.01f) {
             zNear      = nearPlaneOf(reference);
             projection = ::glm::perspective(fov * kRadiansPerDegree, aspect, zNear, 4096.0f);
         }
@@ -707,9 +707,7 @@ void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera& c
         return;
     }
     auto const  projectedFov = perspective ? keyframe::fovYFromProjection(projection) : std::nullopt;
-    float const fov =
-        projectedFov ? *projectedFov
-                     : (std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f);
+    float const                 fov = projectedFov ? *projectedFov : core::camera::sanitizeCameraFov(camera.mFov);
     keyframe::CameraRenderState state{
         position.x,
         position.y,
