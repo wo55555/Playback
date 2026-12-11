@@ -303,6 +303,7 @@ local playback_core_files = {
     "src/playback/audio/ExportAudioWav.cpp",
     "src/playback/audio/ExternalAudioCache.cpp",
     "src/playback/audio/ExternalAudioMixer.cpp",
+    "src/playback/audio/ExternalAudioPreview.cpp",
     "src/playback/audio/PreviewAudioState.cpp",
     "src/playback/audio/WavDecode.cpp",
     "src/playback/configuration/ConfigStore.cpp",
@@ -528,7 +529,6 @@ target("playback")
             "src/playback/exporting/OfflineRenderTimeHooks.cpp",
             "src/playback/exporting/OfflineRenderPlatformPort.cpp",
             "src/playback/exporting/ExportDriverPlatformPort.cpp",
-            "src/playback/audio/ExternalAudioPreview.cpp",
             "src/playback/visuals/ReplayContainerKeepOpenHook.cpp",
             "src/playback/editor/input/EditorInput.cpp",
         }

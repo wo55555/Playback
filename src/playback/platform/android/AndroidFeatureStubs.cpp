@@ -1,4 +1,3 @@
-#include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
@@ -72,34 +71,6 @@ void advanceOfflineRenderTimeForNativeFrame() {}
 void releaseOfflineRenderTimeHooks() {}
 
 } // namespace playback::exporting
-
-namespace playback::audio::external {
-
-// --- ExternalAudioPreview.h ---
-
-void updatePreview(
-    state::editing::model::EditorStateExt const& project,
-    long double                                  replayTick,
-    bool                                         playing,
-    bool                                         seeking,
-    bool                                         exporting,
-    float                                        masterVolume,
-    bool                                         masterMuted
-) {
-    (void)project;
-    (void)replayTick;
-    (void)playing;
-    (void)seeking;
-    (void)exporting;
-    (void)masterVolume;
-    (void)masterMuted;
-}
-
-void stopPreview() {}
-
-void shutdownPreview() {}
-
-} // namespace playback::audio::external
 
 namespace playback::visuals {
 
