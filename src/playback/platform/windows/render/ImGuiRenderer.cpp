@@ -1981,9 +1981,3 @@ bool ImGuiRenderer::shutdown() {
 IOverlayRenderer& overlayRenderer() { return gImGuiRenderer; }
 
 } // namespace playback::editor::graphics
-
-namespace playback::visuals {
-
-IExportFrameCapture& exportFrameCapture() { return editor::graphics::gImGuiRenderer; }
-
-} // namespace playback::visuals

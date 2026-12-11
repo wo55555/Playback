@@ -12,7 +12,6 @@
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/utils/FfmpegProcess.h"
 #include "playback/visuals/ClientCameraCapture.h"
-#include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
@@ -224,40 +223,6 @@ void shutdownPreview() {}
 } // namespace playback::audio::external
 
 namespace playback::visuals {
-
-// --- ExportFrameCapture.h ---
-
-namespace {
-
-class NullExportFrameCapture final : public IExportFrameCapture {
-public:
-    [[nodiscard]] bool
-    openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t> alphaKey) override {
-        (void)capacity;
-        (void)downsample;
-        (void)alphaKey;
-        return false;
-    }
-    void               closeExportCapture() override {}
-    [[nodiscard]] bool armExportCapture(FrameTicket const& ticket) override {
-        (void)ticket;
-        return false;
-    }
-    [[nodiscard]] std::optional<CapturedFrame> collectExportFrame(std::chrono::milliseconds wait) override {
-        (void)wait;
-        return std::nullopt;
-    }
-    [[nodiscard]] FrameTapStatus exportCaptureStatus() const override { return {}; }
-    [[nodiscard]] bool           canCaptureSubmittedScene() const override { return false; }
-    void                         pollFrameCapture() override {}
-};
-
-} // namespace
-
-IExportFrameCapture& exportFrameCapture() {
-    static NullExportFrameCapture instance;
-    return instance;
-}
 
 // --- ReplayContainerKeepOpenHook.h ---
 

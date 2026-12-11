@@ -22,6 +22,4 @@ public:
     virtual void                                       pollFrameCapture()                                      = 0;
 };
 
-[[nodiscard]] IExportFrameCapture& exportFrameCapture();
-
 } // namespace playback::visuals
