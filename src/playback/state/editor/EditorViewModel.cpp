@@ -201,11 +201,9 @@ void EditorViewModel::syncDomainState(state::EditorState const& domain, float dt
 
     if (domain.exportStatus.state == exporting::ExportState::Faulted
         && mLastExportState != exporting::ExportState::Faulted) {
-        if (!domain.exportStatus.message.empty()) {
-            mFeedback.showError({}, domain.exportStatus.message);
-        } else if (domain.exportStatus.error != exporting::ExportError::None) {
-            mFeedback.showError({}, "Export failed");
-        }
+        // Always open, even with an empty message and ExportError::None. FeedbackOverlay
+        // titles an empty title as the translated export-failed string and skips an empty body.
+        mFeedback.showError({}, domain.exportStatus.message);
     }
     mLastExportState = domain.exportStatus.state;
 

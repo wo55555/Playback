@@ -273,6 +273,16 @@ TEST_F(EditorViewModelTest, SyncDomainStateDisplaysHistoryToastAndExportErrorOnc
     EXPECT_FALSE(vm_.uiState().feedback.error.open);
     vm_.syncDomainState(domain, 0.016f);
     EXPECT_FALSE(vm_.uiState().feedback.error.open);
+
+    // A later fault with no message and no error code still opens the dialog.
+    domain.exportStatus.state   = ExportState::Idle;
+    domain.exportStatus.message.clear();
+    domain.exportStatus.error = playback::exporting::ExportError::None;
+    vm_.syncDomainState(domain, 0.016f);
+    domain.exportStatus.state = ExportState::Faulted;
+    vm_.syncDomainState(domain, 0.016f);
+    EXPECT_TRUE(vm_.uiState().feedback.error.open);
+    EXPECT_TRUE(vm_.uiState().feedback.error.message.empty());
 }
 
 TEST_F(EditorViewModelTest, ResetSessionSavesPreferencesAndClearsTransientState) {
