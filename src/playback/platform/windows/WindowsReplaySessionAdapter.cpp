@@ -5,10 +5,11 @@
 #include "playback/audio/PreviewAudio.h"
 #include "playback/exporting/ExportDriverPlatformPort.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/exporting/OfflineRenderBoundary.h"
 #include "playback/exporting/OfflineRenderFrameExecutor.h"
 #include "playback/exporting/OfflineRenderPlatformPort.h"
 #include "playback/exporting/PngSequenceWriter.h"
-#include "playback/exporting/ReplayExportDriver.h"
+#include "playback/exporting/ReplayExportService.h"
 #include "playback/keyframe/FirstPersonView.h"
 #include "playback/platform/windows/render/ImGuiRenderer.h"
 #include "playback/replay/ReplaySession.h"
@@ -73,14 +74,13 @@ namespace {
     return ports;
 }
 
-[[nodiscard]] exporting::ExportDriverPlatformPort makeExportDriverPlatformPort(ports::IReplaySession* session) {
+[[nodiscard]] exporting::ExportDriverPlatformPort makeExportDriverPlatformPort() {
     auto port               = exporting::makeWindowsExportDriverPlatformPort();
-    auto keyframes          = makeExportKeyframePorts(session);
-    port.makeRenderBoundary = [keyframes = std::move(keyframes)](ports::IReplaySession& replay) {
+    port.makeRenderBoundary = [](ports::IReplaySession& replay) {
         return std::make_unique<exporting::OfflineRenderBoundary>(
             replay,
             exporting::makeWindowsOfflineRenderPlatformPort(editor::graphics::gImGuiRenderer),
-            std::make_unique<exporting::OfflineRenderFrameExecutor>(keyframes, editor::graphics::gImGuiRenderer)
+            std::make_unique<exporting::OfflineRenderFrameExecutor>(editor::graphics::gImGuiRenderer)
         );
     };
     return port;
@@ -89,13 +89,20 @@ namespace {
 } // namespace
 
 WindowsReplaySessionAdapter::WindowsReplaySessionAdapter()
-: mExportCoordinator(makeExportCoordinatorPorts()),
-  mExportDriver(
-      std::make_unique<exporting::ReplayExportDriver>(
-          mExportCoordinator,
+: mExportService(
+      std::make_unique<exporting::ReplayExportService>(
           *this,
-          makeExportDriverPlatformPort(this),
-          makeExportKeyframePorts(this)
+          makeExportCoordinatorPorts(),
+          makeExportDriverPlatformPort(),
+          makeExportKeyframePorts(this),
+          exporting::ReplayExportServiceOptions{
+              .isFormatAvailable =
+                  [](exporting::ExportFormat format) {
+                      return format == exporting::ExportFormat::PngSequence
+                          || exporting::FfmpegVideoWriter::isAvailable();
+                  },
+              .exportAvailable = true,
+          }
       )
   ) {}
 
@@ -372,18 +379,22 @@ void WindowsReplaySessionAdapter::clearEntityVisibility() { mEntityVisibility.cl
 
 void WindowsReplaySessionAdapter::invalidateEntityVisibility() noexcept { mEntityVisibility.invalidate(); }
 
-bool WindowsReplaySessionAdapter::isExportAvailable() const { return mExportDriver && mExportDriver->isAvailable(); }
-
-bool WindowsReplaySessionAdapter::isExportFormatAvailable(exporting::ExportFormat format) const {
-    return mExportCoordinator.isFormatAvailable(format);
+bool WindowsReplaySessionAdapter::isExportAvailable() const {
+    return mExportService && mExportService->isExportAvailable();
 }
 
-bool WindowsReplaySessionAdapter::isExportActive() const { return mExportDriver && mExportDriver->isActive(); }
+bool WindowsReplaySessionAdapter::isExportFormatAvailable(exporting::ExportFormat format) const {
+    return mExportService && mExportService->isExportFormatAvailable(format);
+}
 
-exporting::ExportStatus WindowsReplaySessionAdapter::exportStatus() const { return mExportCoordinator.status(); }
+bool WindowsReplaySessionAdapter::isExportActive() const { return mExportService && mExportService->isExportActive(); }
+
+exporting::ExportStatus WindowsReplaySessionAdapter::exportStatus() const {
+    return mExportService ? mExportService->exportStatus() : exporting::ExportStatus{};
+}
 
 void WindowsReplaySessionAdapter::setExportRendererAvailable(bool available) {
-    if (mExportDriver) mExportDriver->setRendererAvailable(available);
+    if (mExportService) mExportService->setExportRendererAvailable(available);
 }
 
 bool WindowsReplaySessionAdapter::startExport(
@@ -391,32 +402,35 @@ bool WindowsReplaySessionAdapter::startExport(
     state::editing::model::EditorStateExt const& project,
     std::optional<std::string>                   cameraFallback
 ) {
-    return mExportDriver && mExportDriver->start(std::move(settings), project, std::move(cameraFallback));
+    return mExportService && mExportService->startExport(std::move(settings), project, std::move(cameraFallback));
 }
 
 void WindowsReplaySessionAdapter::failExport(exporting::ExportError error, std::string message) {
-    mExportCoordinator.fail(error, std::move(message));
+    if (mExportService) mExportService->failExport(error, std::move(message));
 }
 
 void WindowsReplaySessionAdapter::cancelExport() {
-    if (mExportDriver) mExportDriver->cancel();
+    if (mExportService) mExportService->cancelExport();
 }
 
-bool WindowsReplaySessionAdapter::pauseExport() { return mExportDriver && mExportDriver->pause(); }
+bool WindowsReplaySessionAdapter::pauseExport() { return mExportService && mExportService->pauseExport(); }
 
-bool WindowsReplaySessionAdapter::resumeExport() { return mExportDriver && mExportDriver->resume(); }
+bool WindowsReplaySessionAdapter::resumeExport() { return mExportService && mExportService->resumeExport(); }
 
 void WindowsReplaySessionAdapter::resetExport() {
-    if (mExportDriver) mExportDriver->reset();
-    else mExportCoordinator.reset();
+    if (mExportService) mExportService->resetExport();
 }
 
-void WindowsReplaySessionAdapter::tickExportBeforeClientUpdate() { tickExport(); }
+void WindowsReplaySessionAdapter::tickExportBeforeClientUpdate() {
+    if (mExportService) mExportService->tickExportBeforeClientUpdate();
+}
 
-void WindowsReplaySessionAdapter::tickExportDuringGraphics() { tickExport(); }
+void WindowsReplaySessionAdapter::tickExportDuringGraphics() {
+    if (mExportService) mExportService->tickExportDuringGraphics();
+}
 
 void WindowsReplaySessionAdapter::tickExport() {
-    if (mExportDriver) mExportDriver->tick();
+    if (mExportService) mExportService->tickExport();
 }
 
 std::optional<keyframe::CameraRenderState> WindowsReplaySessionAdapter::currentCameraViewpoint() const noexcept {

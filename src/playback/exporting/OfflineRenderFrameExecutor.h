@@ -1,6 +1,5 @@
 ﻿#pragma once
 
-#include "ExportKeyframeApplier.h"
 #include "IOfflineRenderFrameExecutor.h"
 
 #include <cstdint>
@@ -15,7 +14,7 @@ namespace playback::exporting {
 
 class OfflineRenderFrameExecutor final : public IOfflineRenderFrameExecutor {
 public:
-    OfflineRenderFrameExecutor(ExportKeyframePorts keyframePorts, visuals::IExportFrameCapture& capture);
+    explicit OfflineRenderFrameExecutor(visuals::IExportFrameCapture& capture);
     ~OfflineRenderFrameExecutor();
 
     OfflineRenderFrameExecutor()                                             = delete;
@@ -49,7 +48,6 @@ private:
     [[nodiscard]] bool prepareNativeRender();
     void               fail(std::string message);
 
-    ExportKeyframeApplier               mKeyframes;
     visuals::IExportFrameCapture&       mCapture;
     std::optional<visuals::FrameTicket> mPendingTicket;
     uint32_t                            mRestoreRenderWidth{};

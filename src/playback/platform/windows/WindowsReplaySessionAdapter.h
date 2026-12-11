@@ -1,13 +1,12 @@
 #pragma once
 
-#include "playback/exporting/ExportCoordinator.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/replay/EntityVisibilitySync.h"
 
 #include <memory>
 
 namespace playback::exporting {
-class ReplayExportDriver;
+class ReplayExportService;
 }
 
 namespace playback::platform::windows {
@@ -141,9 +140,8 @@ public:
     void saveLayoutPreferences() override;
 
 private:
-    exporting::ExportCoordinator                   mExportCoordinator;
-    std::unique_ptr<exporting::ReplayExportDriver> mExportDriver;
-    replay::EntityVisibilitySync                   mEntityVisibility;
+    std::unique_ptr<exporting::ReplayExportService> mExportService;
+    replay::EntityVisibilitySync                    mEntityVisibility;
 };
 
 } // namespace playback::platform::windows

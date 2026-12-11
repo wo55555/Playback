@@ -68,12 +68,7 @@ std::optional<std::pair<uint32_t, uint32_t>> currentUiSize(ClientInstance& clien
 
 } // namespace
 
-OfflineRenderFrameExecutor::OfflineRenderFrameExecutor(
-    ExportKeyframePorts           keyframePorts,
-    visuals::IExportFrameCapture& capture
-)
-: mKeyframes(std::move(keyframePorts)),
-  mCapture(capture) {}
+OfflineRenderFrameExecutor::OfflineRenderFrameExecutor(visuals::IExportFrameCapture& capture) : mCapture(capture) {}
 
 OfflineRenderFrameExecutor::~OfflineRenderFrameExecutor() { close(); }
 
@@ -82,11 +77,11 @@ bool OfflineRenderFrameExecutor::open(
     state::editing::model::EditorStateExt const& project,
     std::optional<std::string>                   cameraFallback
 ) {
+    (void)project;
+    (void)cameraFallback;
     close();
-    mKeyframes.configure(project, std::move(cameraFallback));
     if (!configureClientThrottling() || !configureRenderSize(settings)) {
         restoreClientThrottling();
-        mKeyframes.reset();
         return false;
     }
     mExtraRenders      = settings.extraRenders;
@@ -97,7 +92,6 @@ bool OfflineRenderFrameExecutor::open(
 void OfflineRenderFrameExecutor::close() {
     restoreRenderSize();
     restoreClientThrottling();
-    mKeyframes.reset();
     mPendingTicket.reset();
     mRenderWidth         = 0;
     mRenderHeight        = 0;
