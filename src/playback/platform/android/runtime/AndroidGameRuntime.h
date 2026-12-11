@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/camera/CameraProjectionQueue.h"
+#include "playback/core/runtime/OfflineTickGate.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/exporting/OfflineRenderTimeState.h"
@@ -52,6 +53,8 @@ struct AndroidRuntimeStatus {
     bool        dimensionGetTimeOfDayHooked{false};
     bool        lrpTickRainHooked{false};
     bool        theEndDimensionTickHooked{false};
+    bool        solidSkyHooked{false};
+    bool        exportClockHooked{false};
     bool        nativeUiHooked{false};
     bool        hasClient{false};
     bool        hasScreenModel{false};
@@ -212,6 +215,19 @@ public:
     [[nodiscard]] bool isNativeUiHooked() const noexcept;
     [[nodiscard]] bool isWorldEnvHooked() const noexcept;
 
+    bool               setSolidSkyEnabled(bool enable);
+    [[nodiscard]] bool isSolidSkyHooked() const noexcept;
+
+    bool               setExportClockHooksEnabled(bool enable);
+    [[nodiscard]] bool isExportClockHooksInstalled() const noexcept;
+    bool               beginOfflineTickGate();
+    void               endOfflineTickGate();
+    core::runtime::OfflineReplayTickRequestResult
+         requestOfflineReplayTick(core::runtime::OfflineReplayTickToken& token);
+    void grantPendingOfflineReplayTick();
+    void endOfflineReplayTickGrant();
+    void setExportThrottlingDisabled(bool disable);
+
     void                   setContainerKeepOpen(bool enable);
     void                   releaseContainerKeepOpen();
     [[nodiscard]] uint64_t containerKeepOpenOverrides() const noexcept;
@@ -274,6 +290,12 @@ public:
     );
     void onScreenViewRender(void* screen, void* uiRenderContext);
     void onParticleEngineTick(void* engine, float deltaSeconds, bool paused);
+    void*
+    onSceneClearPassCreate(void* graph, void const* name, void* resource, void* colorClear, void* depthStencilClear);
+    void onMcUpdateGraphics(void* mg, void const* ci, void const* timer);
+    void onGameRendererRenderCurrentFrame(void* gr, float partialTick);
+    void onClientInstanceOnTick(void* ci, int nTick = 0, int maxTick = 0);
+    void onTimerAdvanceTime(void* timer, float maxDelta, bool isSim);
 
 private:
     AndroidGameRuntime();
@@ -479,6 +501,41 @@ private:
     std::atomic<bool>                 mParticleEngineTickHooked{false};
     void*                             mOrigScreenViewRender{nullptr};
     void*                             mOrigParticleEngineTick{nullptr};
+
+    std::mutex        mSolidSkyMutex;
+    std::atomic<bool> mSolidSkyHooked{false};
+    void*             mOrigSceneClearPassCreate{nullptr};
+
+    struct SavedExportThrottling {
+        bool    saved{false};
+        bool    ciSaved{false};
+        uint8_t ciEnabled{0};
+        int32_t ciTickFreq{0};
+        float   ciRenderFreq{0.0f};
+        bool    grSaved{false};
+        uint8_t grLowFreqUI{0};
+    };
+
+    std::mutex         mExportClockMutex;
+    std::atomic<bool>  mMcUpdateGraphicsHooked{false};
+    std::atomic<bool>  mTimerAdvanceTimeHooked{false};
+    std::atomic<bool>  mClientInstanceOnTickHooked{false};
+    std::atomic<bool>  mGameRendererRenderCurrentFrameHooked{false};
+    std::atomic<bool>  mExportClockHooked{false};
+    void*              mOrigMcUpdateGraphics{nullptr};
+    void*              mOrigTimerAdvanceTime{nullptr};
+    void*              mOrigClientInstanceOnTick{nullptr};
+    void*              mOrigGameRendererRenderCurrentFrame{nullptr};
+    std::atomic<void*> mGameRenderer{nullptr};
+    std::atomic<int>   mUpdateGraphicsDepth{0};
+
+    std::mutex                     mOfflineTickGateMutex;
+    core::runtime::OfflineTickGate mOfflineTickGate;
+    std::atomic<bool>              mOfflineTickGrantActive{false};
+    std::atomic<bool>              mOfflineTickGrantConsumed{false};
+
+    // Game-thread only: saved original throttling state for export disable/restore.
+    SavedExportThrottling mSavedExportThrottling{};
 };
 
 } // namespace playback::platform::android

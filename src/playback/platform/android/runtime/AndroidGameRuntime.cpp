@@ -67,6 +67,14 @@ using TheEndDimensionTickFn    = void (*)(void* dim);
 using ContainerIsStillValidFn  = bool (*)(void* ctrl);
 using ScreenViewRenderFn         = void (*)(void* screen, void* uiRenderContext);
 using ParticleEngineTickFn       = void (*)(void* engine, float deltaSeconds, bool paused);
+using SceneClearPassCreateFn =
+    void* (*)(void* graph, void const* name, void* resource, void* colorClear, void* depthStencilClear);
+using McUpdateGraphicsFn               = void (*)(void* mg, void const* ci, void const* timer);
+using GameRendererRenderCurrentFrameFn = void (*)(void* gr, float partialTick);
+using ClientInstanceOnTickFn           = void (*)(void* ci, int nTick, int maxTick);
+using TimerAdvanceTimeFn               = void (*)(void* timer, float maxDelta, bool isSim);
+using CiSetThrottlingFn                = void (*)(void* ci, bool enabled, int32_t tickFreq, float renderFreq);
+using GameRendererSetLowFreqUIRenderFn = void (*)(void* gr, bool lowFreq);
 using ExtractRenderTextObjectsFn = AndroidGameRuntime::RawOpaqueVector (*)(
     void*                        self,
     void*                        font,
@@ -379,6 +387,25 @@ inline void writeField(void* base, int32_t offset, T const& val) noexcept {
     return -1;
 }
 
+[[nodiscard]] std::string_view viewMcLibcxxString(void const* ptr) noexcept {
+    if (!isSanePtr(ptr)) {
+        return {};
+    }
+    uint64_t words[3]{};
+    static_assert(sizeof(words) == sizeof(McLibcxxString), "McLibcxxString words size mismatch");
+    std::memcpy(words, ptr, sizeof(words));
+    if ((words[0] & 1ULL) == 0ULL) {
+        size_t const len = std::min<size_t>(static_cast<size_t>((words[0] & 0xFFULL) >> 1u), 22u);
+        return std::string_view(static_cast<char const*>(ptr) + 1, len);
+    }
+    size_t const len     = static_cast<size_t>(words[1]);
+    uintptr_t    rawAddr = static_cast<uintptr_t>(words[2]);
+    if (!isSaneAddr(rawAddr)) {
+        return {};
+    }
+    return std::string_view(reinterpret_cast<char const*>(rawAddr), std::min<size_t>(len, 4096u));
+}
+
 [[nodiscard]] std::string decodeAndFreeMcString(McLibcxxString& raw, void* deleteFnPtr) {
     if ((raw.words[0] & 1ULL) == 0ULL) {
         size_t const len = std::min<size_t>(static_cast<size_t>((raw.words[0] & 0xFFULL) >> 1u), 22u);
@@ -658,6 +685,32 @@ void screenViewRenderDetour(void* screen, void* uiRenderContext) {
 void particleEngineTickDetour(void* engine, float deltaSeconds, bool paused) {
     AndroidGameRuntime::instance().onParticleEngineTick(engine, deltaSeconds, paused);
 }
+
+void* sceneClearPassCreateDetour(
+    void*       graph,
+    void const* name,
+    void*       resource,
+    void*       colorClear,
+    void*       depthStencilClear
+) {
+    return AndroidGameRuntime::instance().onSceneClearPassCreate(graph, name, resource, colorClear, depthStencilClear);
+}
+
+void mcUpdateGraphicsDetour(void* mg, void const* ci, void const* timer) {
+    AndroidGameRuntime::instance().onMcUpdateGraphics(mg, ci, timer);
+}
+
+void gameRendererRenderCurrentFrameDetour(void* gr, float partialTick) {
+    AndroidGameRuntime::instance().onGameRendererRenderCurrentFrame(gr, partialTick);
+}
+
+void clientInstanceOnTickDetour(void* ci, int nTick, int maxTick) {
+    AndroidGameRuntime::instance().onClientInstanceOnTick(ci, nTick, maxTick);
+}
+
+void timerAdvanceTimeDetour(void* timer, float maxDelta, bool isSim) {
+    AndroidGameRuntime::instance().onTimerAdvanceTime(timer, maxDelta, isSim);
+}
 #endif
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -750,6 +803,11 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle                                                             extractRenderTextObjectsHook{};
     pl::memory::HookHandle                                                             screenViewRenderHook{};
     pl::memory::HookHandle                                                             particleEngineTickHook{};
+    pl::memory::HookHandle                                                             sceneClearPassCreateHook{};
+    pl::memory::HookHandle                                                             mcUpdateGraphicsHook{};
+    pl::memory::HookHandle                                                             timerAdvanceTimeHook{};
+    pl::memory::HookHandle                                                             clientInstanceOnTickHook{};
+    pl::memory::HookHandle gameRendererRenderCurrentFrameHook{};
     std::array<pl::memory::HookHandle, AndroidGameRuntime::kMaxContainerKeepOpenHooks> containerIsStillValidHooks;
 #endif
 };
@@ -1140,6 +1198,8 @@ void AndroidGameRuntime::shutdown() {
     clearCameraOverride();
     releaseContainerKeepOpen();
     releaseOfflineRenderTimeHooks();
+    (void)setExportClockHooksEnabled(false);
+    (void)setSolidSkyEnabled(false);
     {
         std::lock_guard lock(mHudVisibilityMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -1250,6 +1310,14 @@ void AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigLrpTickRain);
             clearOrigPtr(mOrigTheEndDimensionTick);
             clearOrigPtr(mOrigExtractRenderTextObjects);
+            clearOrigPtr(mOrigSceneClearPassCreate);
+            clearOrigPtr(mOrigMcUpdateGraphics);
+            clearOrigPtr(mOrigTimerAdvanceTime);
+            clearOrigPtr(mOrigClientInstanceOnTick);
+            clearOrigPtr(mOrigGameRendererRenderCurrentFrame);
+            mGameRenderer.store(nullptr, std::memory_order_release);
+            mUpdateGraphicsDepth.store(0, std::memory_order_release);
+            mSavedExportThrottling = SavedExportThrottling{};
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
             mGameThreadId.store(std::thread::id{}, std::memory_order_release);
@@ -1392,6 +1460,8 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     out.dimensionGetTimeOfDayHooked = mDimensionGetTimeOfDayHooked.load(std::memory_order_acquire);
     out.lrpTickRainHooked           = mLrpTickRainHooked.load(std::memory_order_acquire);
     out.theEndDimensionTickHooked   = mTheEndDimensionTickHooked.load(std::memory_order_acquire);
+    out.solidSkyHooked              = mSolidSkyHooked.load(std::memory_order_acquire);
+    out.exportClockHooked           = mExportClockHooked.load(std::memory_order_acquire);
     out.nativeUiHooked              = mNativeUiHooked.load(std::memory_order_acquire);
     out.hasClient               = isSanePtr(mClientInstance.load(std::memory_order_acquire));
     out.hasScreenModel          = isSanePtr(mScreenModel.load(std::memory_order_acquire));
@@ -3890,6 +3960,420 @@ void AndroidGameRuntime::onParticleEngineTick(void* engine, float deltaSeconds, 
     }
     if (orig) {
         orig(engine, deltaSeconds, paused);
+    }
+}
+
+bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
+    std::lock_guard lock(mSolidSkyMutex);
+    if (!enable) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        if (mHookOwner) {
+            mHookOwner->sceneClearPassCreateHook.reset();
+        }
+#endif
+        clearOrigPtr(mOrigSceneClearPassCreate);
+        mSolidSkyHooked.store(false, std::memory_order_release);
+        return true;
+    }
+
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (mSolidSkyHooked.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    AndroidGameAnchors anchorsCopy;
+    bool               initialized = false;
+    {
+        std::lock_guard lifecycleLock(mLifecycleMutex);
+        initialized = mInitialized;
+        anchorsCopy = mDetourAnchors;
+    }
+    if (!initialized || mStopping.load(std::memory_order_acquire) || !mHookOwner) {
+        return false;
+    }
+
+    if (installDetour(
+            anchorsCopy.sceneClearPassCreateVa,
+            anchorsCopy,
+            reinterpret_cast<pl::memory::FuncPtr>(&sceneClearPassCreateDetour),
+            mOrigSceneClearPassCreate,
+            mHookOwner->sceneClearPassCreateHook,
+            mSolidSkyHooked,
+            "SceneClearPass::create"
+        )) {
+        ports::logInfo("AndroidGameRuntime: hooked SceneClearPass::create for solid sky");
+        return true;
+    }
+    return false;
+#else
+    ports::logWarn("AndroidGameRuntime: solid sky hook unavailable without preloader hook backend");
+    return false;
+#endif
+}
+
+bool AndroidGameRuntime::isSolidSkyHooked() const noexcept { return mSolidSkyHooked.load(std::memory_order_acquire); }
+
+void* AndroidGameRuntime::onSceneClearPassCreate(
+    void*       graph,
+    void const* name,
+    void*       resource,
+    void*       colorClear,
+    void*       depthStencilClear
+) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(colorClear) && isSanePtr(name)) {
+        std::string_view const passName = viewMcLibcxxString(name);
+        if (passName == "[ClearColorDepth][Scene]") {
+            bool const skyEnabled = visuals::isReplaySolidSkyEnabled();
+            if (visuals::isReplayWorldEnvActive() && skyEnabled) {
+                visuals::recordReplaySolidSkyEvaluation(true, visuals::ReplaySkyInactiveReason::None);
+                writeField<uint32_t>(colorClear, 8, visuals::solidSkyClearRgba());
+            } else if (skyEnabled) {
+                visuals::recordReplaySolidSkyEvaluation(false, visuals::ReplaySkyInactiveReason::None);
+            }
+        }
+    }
+
+    auto orig = reinterpret_cast<SceneClearPassCreateFn>(loadOrigPtr(mOrigSceneClearPassCreate));
+    return orig ? orig(graph, name, resource, colorClear, depthStencilClear) : nullptr;
+}
+
+bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
+    if (!enable) {
+        endOfflineTickGate();
+        std::lock_guard lock(mExportClockMutex);
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        if (mHookOwner) {
+            mHookOwner->gameRendererRenderCurrentFrameHook.reset();
+            mHookOwner->clientInstanceOnTickHook.reset();
+            mHookOwner->timerAdvanceTimeHook.reset();
+            mHookOwner->mcUpdateGraphicsHook.reset();
+        }
+#endif
+        clearOrigPtr(mOrigGameRendererRenderCurrentFrame);
+        clearOrigPtr(mOrigClientInstanceOnTick);
+        clearOrigPtr(mOrigTimerAdvanceTime);
+        clearOrigPtr(mOrigMcUpdateGraphics);
+        mGameRendererRenderCurrentFrameHooked.store(false, std::memory_order_release);
+        mClientInstanceOnTickHooked.store(false, std::memory_order_release);
+        mTimerAdvanceTimeHooked.store(false, std::memory_order_release);
+        mMcUpdateGraphicsHooked.store(false, std::memory_order_release);
+        mExportClockHooked.store(false, std::memory_order_release);
+        return true;
+    }
+
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    std::lock_guard lock(mExportClockMutex);
+    if (mExportClockHooked.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    AndroidGameAnchors anchorsCopy;
+    bool               initialized = false;
+    {
+        std::lock_guard lifecycleLock(mLifecycleMutex);
+        initialized = mInitialized;
+        anchorsCopy = mDetourAnchors;
+    }
+    if (!initialized || mStopping.load(std::memory_order_acquire) || !mHookOwner) {
+        return false;
+    }
+
+    auto rollback = [&]() {
+        mHookOwner->gameRendererRenderCurrentFrameHook.reset();
+        mHookOwner->clientInstanceOnTickHook.reset();
+        mHookOwner->timerAdvanceTimeHook.reset();
+        mHookOwner->mcUpdateGraphicsHook.reset();
+        clearOrigPtr(mOrigGameRendererRenderCurrentFrame);
+        clearOrigPtr(mOrigClientInstanceOnTick);
+        clearOrigPtr(mOrigTimerAdvanceTime);
+        clearOrigPtr(mOrigMcUpdateGraphics);
+        mGameRendererRenderCurrentFrameHooked.store(false, std::memory_order_release);
+        mClientInstanceOnTickHooked.store(false, std::memory_order_release);
+        mTimerAdvanceTimeHooked.store(false, std::memory_order_release);
+        mMcUpdateGraphicsHooked.store(false, std::memory_order_release);
+        mExportClockHooked.store(false, std::memory_order_release);
+    };
+
+    bool const mgOk = mMcUpdateGraphicsHooked.load(std::memory_order_acquire)
+                   || installDetour(
+                          anchorsCopy.mcUpdateGraphicsVa,
+                          anchorsCopy,
+                          reinterpret_cast<pl::memory::FuncPtr>(&mcUpdateGraphicsDetour),
+                          mOrigMcUpdateGraphics,
+                          mHookOwner->mcUpdateGraphicsHook,
+                          mMcUpdateGraphicsHooked,
+                          "MinecraftGame::updateGraphics"
+                   );
+    bool const timerOk = mTimerAdvanceTimeHooked.load(std::memory_order_acquire)
+                      || installDetour(
+                             anchorsCopy.timerAdvanceTimeVa,
+                             anchorsCopy,
+                             reinterpret_cast<pl::memory::FuncPtr>(&timerAdvanceTimeDetour),
+                             mOrigTimerAdvanceTime,
+                             mHookOwner->timerAdvanceTimeHook,
+                             mTimerAdvanceTimeHooked,
+                             "Timer::advanceTime"
+                      );
+    bool const onTickOk = mClientInstanceOnTickHooked.load(std::memory_order_acquire)
+                       || installDetour(
+                              anchorsCopy.clientInstanceOnTickVa,
+                              anchorsCopy,
+                              reinterpret_cast<pl::memory::FuncPtr>(&clientInstanceOnTickDetour),
+                              mOrigClientInstanceOnTick,
+                              mHookOwner->clientInstanceOnTickHook,
+                              mClientInstanceOnTickHooked,
+                              "ClientInstance::onTick"
+                       );
+    bool const renderFrameOk = mGameRendererRenderCurrentFrameHooked.load(std::memory_order_acquire)
+                            || installDetour(
+                                   anchorsCopy.gameRendererRenderCurrentFrameVa,
+                                   anchorsCopy,
+                                   reinterpret_cast<pl::memory::FuncPtr>(&gameRendererRenderCurrentFrameDetour),
+                                   mOrigGameRendererRenderCurrentFrame,
+                                   mHookOwner->gameRendererRenderCurrentFrameHook,
+                                   mGameRendererRenderCurrentFrameHooked,
+                                   "GameRenderer::renderCurrentFrame"
+                            );
+
+    if (mgOk && timerOk && onTickOk && renderFrameOk) {
+        mExportClockHooked.store(true, std::memory_order_release);
+        ports::logInfo("AndroidGameRuntime: installed export clock/frame hooks");
+        return true;
+    }
+
+    ports::logWarn(
+        "AndroidGameRuntime: export clock hooks incomplete (updateGraphics={}, advanceTime={}, onTick={}, "
+        "renderCurrentFrame={}); rolling back",
+        mgOk,
+        timerOk,
+        onTickOk,
+        renderFrameOk
+    );
+    rollback();
+    return false;
+#else
+    ports::logWarn("AndroidGameRuntime: export clock hooks unavailable without preloader hook backend");
+    return false;
+#endif
+}
+
+bool AndroidGameRuntime::isExportClockHooksInstalled() const noexcept {
+    return mExportClockHooked.load(std::memory_order_acquire);
+}
+
+bool AndroidGameRuntime::beginOfflineTickGate() {
+    if (!isExportClockHooksInstalled()) {
+        return false;
+    }
+    std::lock_guard lock(mOfflineTickGateMutex);
+    if (!isExportClockHooksInstalled()) {
+        return false;
+    }
+    mOfflineTickGrantActive.store(false, std::memory_order_release);
+    mOfflineTickGrantConsumed.store(false, std::memory_order_release);
+    return mOfflineTickGate.begin();
+}
+
+void AndroidGameRuntime::endOfflineTickGate() {
+    {
+        std::lock_guard lock(mOfflineTickGateMutex);
+        mOfflineTickGate.end();
+    }
+    endOfflineReplayTickGrant();
+}
+
+core::runtime::OfflineReplayTickRequestResult
+AndroidGameRuntime::requestOfflineReplayTick(core::runtime::OfflineReplayTickToken& token) {
+    token = {};
+    if (!isExportClockHooksInstalled()) {
+        return core::runtime::OfflineReplayTickRequestResult::Unavailable;
+    }
+    std::lock_guard lock(mOfflineTickGateMutex);
+    if (!isExportClockHooksInstalled()) {
+        return core::runtime::OfflineReplayTickRequestResult::Unavailable;
+    }
+    return mOfflineTickGate.request(token);
+}
+
+void AndroidGameRuntime::grantPendingOfflineReplayTick() {
+    bool hasPending = false;
+    if (isExportClockHooksInstalled()) {
+        std::lock_guard lock(mOfflineTickGateMutex);
+        hasPending = mOfflineTickGate.hasPending();
+    }
+    if (hasPending) {
+        mOfflineTickGrantConsumed.store(false, std::memory_order_release);
+        mOfflineTickGrantActive.store(true, std::memory_order_release);
+    } else {
+        mOfflineTickGrantActive.store(false, std::memory_order_release);
+    }
+}
+
+void AndroidGameRuntime::endOfflineReplayTickGrant() {
+    mOfflineTickGrantActive.store(false, std::memory_order_release);
+    mOfflineTickGrantConsumed.store(false, std::memory_order_release);
+}
+
+void AndroidGameRuntime::setExportThrottlingDisabled(bool disable) {
+    enqueueGameTask([this, disable](void* ci) {
+        if (mStopping.load(std::memory_order_acquire) || !isSanePtr(ci)) {
+            return;
+        }
+        AndroidGameAnchors const& a = mDetourAnchors;
+
+        void* gr = mGameRenderer.load(std::memory_order_acquire);
+        if (!isSanePtr(gr) && a.mgGameRendererOff >= 0) {
+            if (void* const mg = getMinecraftGamePtr(ci, a); isSanePtr(mg)) {
+                gr = readField<void*>(mg, a.mgGameRendererOff);
+                if (isSanePtr(gr)) {
+                    mGameRenderer.store(gr, std::memory_order_release);
+                }
+            }
+        }
+
+        if (disable) {
+            if (mSavedExportThrottling.saved) {
+                return;
+            }
+            bool const canCi = isCodePtrInImage(a.ciSetThrottlingVa, a) && a.ciThrottlingEnabledOff >= 0
+                            && a.ciThrottlingTickFreqOff >= 0 && a.ciThrottlingRenderFreqOff >= 0;
+            bool const canGr = isSanePtr(gr) && isCodePtrInImage(a.gameRendererSetLowFreqUIRenderVa, a)
+                            && a.gameRendererLowFreqUIRenderOff >= 0;
+            if (!canCi && !canGr) {
+                return;
+            }
+
+            SavedExportThrottling saved{};
+            saved.saved = true;
+            if (canCi) {
+                saved.ciSaved      = true;
+                saved.ciEnabled    = readField<uint8_t>(ci, a.ciThrottlingEnabledOff);
+                saved.ciTickFreq   = readField<int32_t>(ci, a.ciThrottlingTickFreqOff);
+                saved.ciRenderFreq = readField<float>(ci, a.ciThrottlingRenderFreqOff);
+                reinterpret_cast<CiSetThrottlingFn>(stripTag(a.ciSetThrottlingVa))(ci, false, 0, 0.0f);
+            }
+            if (canGr) {
+                saved.grSaved     = true;
+                saved.grLowFreqUI = readField<uint8_t>(gr, a.gameRendererLowFreqUIRenderOff);
+                reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(stripTag(a.gameRendererSetLowFreqUIRenderVa))(
+                    gr,
+                    false
+                );
+            }
+            mSavedExportThrottling = saved;
+            return;
+        }
+
+        if (!mSavedExportThrottling.saved) {
+            return;
+        }
+        SavedExportThrottling const saved = std::exchange(mSavedExportThrottling, SavedExportThrottling{});
+        if (saved.ciSaved && isCodePtrInImage(a.ciSetThrottlingVa, a)) {
+            reinterpret_cast<CiSetThrottlingFn>(stripTag(a.ciSetThrottlingVa))(
+                ci,
+                saved.ciEnabled != 0,
+                saved.ciTickFreq,
+                saved.ciRenderFreq
+            );
+        }
+        if (saved.grSaved && isSanePtr(gr) && isCodePtrInImage(a.gameRendererSetLowFreqUIRenderVa, a)) {
+            reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(stripTag(a.gameRendererSetLowFreqUIRenderVa))(
+                gr,
+                saved.grLowFreqUI != 0
+            );
+        }
+    });
+}
+
+void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const* timer) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+    DetourDepthGuard graphicsDepthGuard(mUpdateGraphicsDepth);
+
+    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(mg)) {
+        int32_t const grOff = mDetourAnchors.mgGameRendererOff;
+        if (grOff >= 0) {
+            void* const gr = readField<void*>(mg, grOff);
+            if (isSanePtr(gr)) {
+                mGameRenderer.store(gr, std::memory_order_release);
+            }
+        }
+    }
+
+    auto orig = reinterpret_cast<McUpdateGraphicsFn>(loadOrigPtr(mOrigMcUpdateGraphics));
+    if (orig) {
+        orig(mg, ci, timer);
+    }
+}
+
+void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partialTick) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire)) {
+        if (isSanePtr(gr)) {
+            mGameRenderer.store(gr, std::memory_order_release);
+        }
+        if (visuals::isReplayWorldEnvActive()) {
+            void* const ci = mClientInstance.load(std::memory_order_acquire);
+            if (isSanePtr(ci)) {
+                refreshReplayEnvironment(ci);
+            }
+        }
+    }
+
+    auto orig = reinterpret_cast<GameRendererRenderCurrentFrameFn>(loadOrigPtr(mOrigGameRendererRenderCurrentFrame));
+    if (orig) {
+        orig(gr, partialTick);
+    }
+}
+
+void AndroidGameRuntime::onClientInstanceOnTick(void* ci, int nTick, int maxTick) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    core::runtime::OfflineTickClaim claim{};
+    if (!mStopping.load(std::memory_order_acquire)) {
+        std::lock_guard lock(mOfflineTickGateMutex);
+        claim = mOfflineTickGate.claim();
+    }
+    if (claim.controlled && !claim.token) {
+        return;
+    }
+
+    int const tickBefore = static_cast<int>(mLevelTicks.load(std::memory_order_acquire));
+    auto      orig       = reinterpret_cast<ClientInstanceOnTickFn>(loadOrigPtr(mOrigClientInstanceOnTick));
+    if (orig) {
+        orig(ci, nTick, maxTick);
+    }
+
+    if (claim.token) {
+        int const       tickAfter = static_cast<int>(mLevelTicks.load(std::memory_order_acquire));
+        std::lock_guard lock(mOfflineTickGateMutex);
+        (void)mOfflineTickGate.complete(*claim.token, tickBefore, tickAfter);
+    }
+}
+
+void AndroidGameRuntime::onTimerAdvanceTime(void* timer, float maxDelta, bool isSim) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    auto orig = reinterpret_cast<TimerAdvanceTimeFn>(loadOrigPtr(mOrigTimerAdvanceTime));
+    if (orig) {
+        orig(timer, maxDelta, isSim);
+    }
+
+    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(timer)
+        && mOfflineTickGrantActive.load(std::memory_order_acquire)) {
+        if (!mOfflineTickGrantConsumed.exchange(true, std::memory_order_acq_rel)) {
+            // Timer::mTicks offset is not yet anchored in AndroidGameAnchors; track the grant
+            // window without writing to an unanchored field offset.
+        }
     }
 }
 

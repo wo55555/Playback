@@ -111,11 +111,14 @@ void hookReplayHudVisibility(bool enable) {
 // --- ReplayWorldEnvHooks.h ---
 
 bool hookReplayWorldEnv(bool enable) {
-    setReplaySolidSkyHooksReady(false);
     if (!enable) {
+        (void)platform::android::AndroidGameRuntime::instance().setSolidSkyEnabled(false);
+        setReplaySolidSkyHooksReady(false);
         setReplayWorldEnvActive(false);
         return true;
     }
+    bool const solidSkyOk = platform::android::AndroidGameRuntime::instance().setSolidSkyEnabled(true);
+    setReplaySolidSkyHooksReady(solidSkyOk);
     return platform::android::AndroidGameRuntime::instance().isWorldEnvHooked();
 }
 
