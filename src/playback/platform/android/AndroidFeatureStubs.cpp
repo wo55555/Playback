@@ -13,17 +13,26 @@ namespace playback::editor::graphics {
 // --- CameraRenderHooks.h ---
 
 bool hookCameraRender(bool enable) {
-    (void)enable;
-    return false;
+    return platform::android::AndroidGameRuntime::instance().setCameraRenderEnabled(enable);
 }
 
-bool isCameraRenderInstalled() { return false; }
+bool isCameraRenderInstalled() { return platform::android::AndroidGameRuntime::instance().isCameraRenderInstalled(); }
 
-std::optional<keyframe::CameraRenderState> currentRendererCameraState() { return visuals::captureClientCamera(); }
+std::optional<keyframe::CameraRenderState> currentRendererCameraState() {
+    if (auto state = platform::android::AndroidGameRuntime::instance().currentRendererCameraState()) {
+        return state;
+    }
+    return visuals::captureClientCamera();
+}
 
-std::optional<RenderCameraProjection> currentRenderCameraProjection() { return std::nullopt; }
+std::optional<RenderCameraProjection> currentRenderCameraProjection() {
+    return platform::android::AndroidGameRuntime::instance().currentRenderCameraProjection();
+}
 
-void useSubmittedCameraProjection(bgfx::Frame const* frame) { (void)frame; }
+void useSubmittedCameraProjection(bgfx::Frame const* frame) {
+    (void)frame;
+    platform::android::AndroidGameRuntime::instance().useSubmittedCameraProjection();
+}
 
 } // namespace playback::editor::graphics
 

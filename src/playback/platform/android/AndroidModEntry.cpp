@@ -11,6 +11,7 @@
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/core/util/PathUtf8.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorRootView.h"
 #include "playback/exporting/ExportPresets.h"
@@ -641,6 +642,8 @@ private:
         if (transitioning) {
             drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, mReplaySession->replayWorldStatusBanner());
         }
+        AndroidGameRuntime::instance().setViewportDimensions(surfaceW, surfaceH);
+        editor::graphics::useSubmittedCameraProjection(nullptr);
         auto const active = mUiHost.drawFrame(
             state,
             ImGui::GetIO().DeltaTime,

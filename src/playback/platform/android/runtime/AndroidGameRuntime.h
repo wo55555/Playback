@@ -1,6 +1,8 @@
 #pragma once
 
+#include "playback/core/camera/CameraProjectionQueue.h"
 #include "playback/core/ui/RecordingHudModel.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/exporting/OfflineRenderTimeState.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/platform/android/runtime/AndroidWeatherPin.h"
@@ -189,6 +191,13 @@ public:
 
     void setCameraOverride(bool active, float x, float y, float z, float yaw, float pitch, float fov);
     void clearCameraOverride();
+
+    [[nodiscard]] bool                                       setCameraRenderEnabled(bool enable);
+    [[nodiscard]] bool                                       isCameraRenderInstalled() const noexcept;
+    void                                                     setViewportDimensions(int width, int height) noexcept;
+    [[nodiscard]] std::optional<keyframe::CameraRenderState> currentRendererCameraState() const;
+    [[nodiscard]] std::optional<editor::graphics::RenderCameraProjection> currentRenderCameraProjection() const;
+    void                                                                  useSubmittedCameraProjection();
 
     void               setForceHideHud(bool hide) noexcept;
     [[nodiscard]] bool isForceHideHud() const noexcept;
@@ -398,6 +407,14 @@ private:
     std::atomic<bool>     mCameraOverrideActive{false};
     std::atomic<uint64_t> mTurnResetSeq{0};
     CameraOverrideState   mCameraOverride{};
+
+    std::atomic<bool>                          mCameraRenderEnabled{true};
+    std::atomic<int>                           mViewportWidth{0};
+    std::atomic<int>                           mViewportHeight{0};
+    std::atomic<float>                         mLastEffectiveFov{core::camera::kDefaultCameraFov};
+    mutable std::mutex                         mCameraProjectionMutex;
+    std::optional<keyframe::CameraRenderState> mRendererCameraState;
+    core::camera::CameraProjectionQueue<editor::graphics::RenderCameraProjection> mProjectionQueue;
 
     // Game-thread-only turn tracking state for LocalPlayer::applyTurnDelta cadence control.
     bool     mTurnTickWatchActive{false};

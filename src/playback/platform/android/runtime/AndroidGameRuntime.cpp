@@ -5,6 +5,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/util/PathUtf8.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -1279,6 +1280,12 @@ void AndroidGameRuntime::shutdown() {
         mLivePose = AndroidLivePose{};
     }
     {
+        std::lock_guard camLock(mCameraProjectionMutex);
+        mRendererCameraState.reset();
+        mProjectionQueue.reset();
+    }
+    mLastEffectiveFov.store(core::camera::kDefaultCameraFov, std::memory_order_release);
+    {
         std::lock_guard slock(mScreenMutex);
         mTopScreen.clear();
     }
@@ -1859,6 +1866,46 @@ void AndroidGameRuntime::clearCameraOverride() {
     mTurnResetSeq.fetch_add(1u, std::memory_order_acq_rel);
     std::lock_guard lock(mOverrideMutex);
     mCameraOverride.active = false;
+}
+
+bool AndroidGameRuntime::setCameraRenderEnabled(bool enable) {
+    mCameraRenderEnabled.store(enable, std::memory_order_release);
+    if (!enable) {
+        std::lock_guard lock(mCameraProjectionMutex);
+        mRendererCameraState.reset();
+        mProjectionQueue.reset();
+        return true;
+    }
+    return isCameraRenderInstalled();
+}
+
+bool AndroidGameRuntime::isCameraRenderInstalled() const noexcept {
+    return mCameraRenderEnabled.load(std::memory_order_acquire)
+        && mLrcCameraPosUpdaterHooked.load(std::memory_order_acquire)
+        && mLrpGetFovHooked.load(std::memory_order_acquire);
+}
+
+void AndroidGameRuntime::setViewportDimensions(int width, int height) noexcept {
+    mViewportWidth.store(width > 0 ? width : 0, std::memory_order_release);
+    mViewportHeight.store(height > 0 ? height : 0, std::memory_order_release);
+}
+
+std::optional<keyframe::CameraRenderState> AndroidGameRuntime::currentRendererCameraState() const {
+    std::lock_guard lock(mCameraProjectionMutex);
+    return mRendererCameraState;
+}
+
+std::optional<editor::graphics::RenderCameraProjection> AndroidGameRuntime::currentRenderCameraProjection() const {
+    if (!isCameraRenderInstalled()) {
+        return std::nullopt;
+    }
+    std::lock_guard lock(mCameraProjectionMutex);
+    return mProjectionQueue.current();
+}
+
+void AndroidGameRuntime::useSubmittedCameraProjection() {
+    std::lock_guard lock(mCameraProjectionMutex);
+    mProjectionQueue.consumeSubmitted();
 }
 
 void AndroidGameRuntime::setForceHideHud(bool hide) noexcept { mForceHideHud.store(hide, std::memory_order_release); }
@@ -3254,39 +3301,117 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
         orig(lrc, camState);
     }
 
-    if (!mStopping.load(std::memory_order_acquire) && mCameraOverrideActive.load(std::memory_order_acquire)
-        && isSanePtr(lrc)) {
-        CameraOverrideState ov{};
+    if (mStopping.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    bool                hasOverride = false;
+    CameraOverrideState ov{};
+    if (mCameraOverrideActive.load(std::memory_order_acquire)) {
         {
             std::lock_guard lock(mOverrideMutex);
             ov = mCameraOverride;
         }
         bool const poseFinite = std::isfinite(ov.x) && std::isfinite(ov.y) && std::isfinite(ov.z);
         if (ov.active && poseFinite) {
-            Vec3Data const pos{ov.x, ov.y, ov.z};
-            uint32_t const n      = mCamDiagLrcCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
-            bool const     logNow = n <= 3u || (n % 30u) == 0u;
-            Vec3Data const before = (logNow && anchors.lrcCameraPosOff >= 0)
-                                      ? readField<Vec3Data>(lrc, anchors.lrcCameraPosOff)
-                                      : Vec3Data{};
-            if (anchors.lrcCameraPosOff >= 0) {
-                writeField<Vec3Data>(lrc, anchors.lrcCameraPosOff, pos);
+            hasOverride = true;
+            if (isSanePtr(lrc)) {
+                Vec3Data const pos{ov.x, ov.y, ov.z};
+                uint32_t const n      = mCamDiagLrcCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                bool const     logNow = n <= 3u || (n % 30u) == 0u;
+                Vec3Data const before = (logNow && anchors.lrcCameraPosOff >= 0)
+                                          ? readField<Vec3Data>(lrc, anchors.lrcCameraPosOff)
+                                          : Vec3Data{};
+                if (anchors.lrcCameraPosOff >= 0) {
+                    writeField<Vec3Data>(lrc, anchors.lrcCameraPosOff, pos);
+                }
+                if (anchors.lrcCameraTargetPosOff >= 0) {
+                    writeField<Vec3Data>(lrc, anchors.lrcCameraTargetPosOff, pos);
+                }
+                if (logNow) {
+                    ports::logInfo(
+                        "[CamDiag] lrc before=({:.2f},{:.2f},{:.2f}) after=({:.2f},{:.2f},{:.2f}) rot=skipped n={}",
+                        before.x,
+                        before.y,
+                        before.z,
+                        pos.x,
+                        pos.y,
+                        pos.z,
+                        n
+                    );
+                }
             }
-            if (anchors.lrcCameraTargetPosOff >= 0) {
-                writeField<Vec3Data>(lrc, anchors.lrcCameraTargetPosOff, pos);
-            }
-            if (logNow) {
-                ports::logInfo(
-                    "[CamDiag] lrc before=({:.2f},{:.2f},{:.2f}) after=({:.2f},{:.2f},{:.2f}) rot=skipped n={}",
-                    before.x,
-                    before.y,
-                    before.z,
-                    pos.x,
-                    pos.y,
-                    pos.z,
-                    n
-                );
-            }
+        }
+    }
+
+    if (!mCameraRenderEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    auto const  livePose    = readLivePose();
+    float const lastFov     = mLastEffectiveFov.load(std::memory_order_acquire);
+    float const fallbackFov = core::camera::sanitizeCameraFov(
+        lastFov,
+        core::camera::sanitizeCameraFov(livePose.fov, core::camera::kDefaultCameraFov)
+    );
+
+    keyframe::CameraRenderState state{
+        livePose.x,
+        livePose.y,
+        livePose.z,
+        livePose.yaw,
+        livePose.pitch,
+        0.0f,
+        fallbackFov,
+    };
+
+    std::optional<visuals::ReplaySampleTime>   sampleTime;
+    std::optional<keyframe::CameraRenderState> sampledState;
+
+    if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
+        ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state)) {
+        state        = ctx->sample->state;
+        state.fov    = core::camera::clampRuntimeCameraFov(state.fov).value_or(state.fov);
+        sampleTime   = ctx->time;
+        sampledState = ctx->sample->state;
+    } else if (hasOverride) {
+        state.x     = ov.x;
+        state.y     = ov.y;
+        state.z     = ov.z;
+        state.yaw   = ov.yaw;
+        state.pitch = ov.pitch;
+        state.roll  = 0.0f;
+        state.fov   = core::camera::clampRuntimeCameraFov(ov.fov).value_or(fallbackFov);
+    } else if (isSanePtr(lrc) && anchors.lrcCameraPosOff >= 0) {
+        Vec3Data const eye = readField<Vec3Data>(lrc, anchors.lrcCameraPosOff);
+        if (std::isfinite(eye.x) && std::isfinite(eye.y) && std::isfinite(eye.z)) {
+            state.x = eye.x;
+            state.y = eye.y;
+            state.z = eye.z;
+        }
+    }
+
+    if (core::camera::isFiniteCameraState(state)) {
+        int const w = mViewportWidth.load(std::memory_order_acquire);
+        int const h = mViewportHeight.load(std::memory_order_acquire);
+
+        std::optional<core::camera::ViewProjection> vp;
+        if (w > 0 && h > 0) {
+            vp = core::camera::synthesizeViewProjection(state, static_cast<float>(w) / static_cast<float>(h));
+        }
+
+        std::lock_guard lock(mCameraProjectionMutex);
+        mRendererCameraState = state;
+        if (vp) {
+            mProjectionQueue.publish(
+                editor::graphics::RenderCameraProjection{
+                    vp->viewProjection,
+                    vp->nearClipW,
+                    sampleTime,
+                    sampledState,
+                }
+            );
+            mProjectionQueue.enqueueFrame();
         }
     }
 }
@@ -3294,21 +3419,40 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
 float AndroidGameRuntime::onLrpGetFov(void* lrp, float alpha, bool applyEffects) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
-    if (!mStopping.load(std::memory_order_acquire) && mCameraOverrideActive.load(std::memory_order_acquire)) {
-        CameraOverrideState ov{};
-        {
-            std::lock_guard lock(mOverrideMutex);
-            ov = mCameraOverride;
+    auto        orig   = reinterpret_cast<LrpGetFovFn>(loadOrigPtr(mOrigLrpGetFov));
+    float const native = orig ? orig(lrp, alpha, applyEffects) : core::camera::kDefaultCameraFov;
+    if (!applyEffects) {
+        return native;
+    }
+
+    float effective = native;
+    if (!mStopping.load(std::memory_order_acquire) && mCameraRenderEnabled.load(std::memory_order_acquire)) {
+        bool overridden = false;
+        if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
+            ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state)) {
+            if (auto const clampedFov = core::camera::clampRuntimeCameraFov(ctx->sample->state.fov)) {
+                effective  = *clampedFov;
+                overridden = true;
+            }
         }
-        if (ov.active) {
-            if (auto const clampedFov = core::camera::clampRuntimeCameraFov(ov.fov)) {
-                return *clampedFov;
+        if (!overridden && mCameraOverrideActive.load(std::memory_order_acquire)) {
+            CameraOverrideState ov{};
+            {
+                std::lock_guard lock(mOverrideMutex);
+                ov = mCameraOverride;
+            }
+            if (ov.active) {
+                if (auto const clampedFov = core::camera::clampRuntimeCameraFov(ov.fov)) {
+                    effective = *clampedFov;
+                }
             }
         }
     }
 
-    auto orig = reinterpret_cast<LrpGetFovFn>(loadOrigPtr(mOrigLrpGetFov));
-    return orig ? orig(lrp, alpha, applyEffects) : core::camera::kDefaultCameraFov;
+    if (core::camera::isValidCameraFov(effective)) {
+        mLastEffectiveFov.store(effective, std::memory_order_release);
+    }
+    return effective;
 }
 
 float AndroidGameRuntime::onDimensionGetTimeOfDay(void* dim, int32_t time, float alpha) {
