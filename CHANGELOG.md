@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Hiding the hotbar during a first-person replay no longer forces the spectator HUD; the observer's own HUD is left as it is.
 - Custom mod state recorded before the first replay chunk opens is kept as that chunk's starting state instead of being replayed as a one-shot event, and an in-memory sound that finishes after recording has already stopped is left out of the recording.
 - A game packet that arrives without its data is left out of the recording instead of being written as an empty packet, so the packets after it keep their place in the recording.
 - Subchunk requests from the game are now read with their dimension, requested count, offsets and center as fixed-width numbers, so a request whose numbers do not fit in a single byte is answered instead of ignored.

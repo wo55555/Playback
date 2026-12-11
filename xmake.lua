@@ -673,6 +673,7 @@ local playback_unit_test_files = {
     "tests/unit/state/replay_browser_view_model_test.cpp",
     "tests/unit/state/state_primitives_test.cpp",
     "tests/unit/visuals/pixel_source_export_capture_test.cpp",
+    "tests/unit/visuals/replay_hud_game_type_test.cpp",
 }
 
 local playback_integration_test_files = {

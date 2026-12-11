@@ -52,18 +52,14 @@ std::optional<GameType> drivenGameType() {
     if (!isReplaySubjectViewDriven() || !isReplaySubjectPlayer() || isReplaySubjectThirdPerson()) {
         return std::nullopt;
     }
-    if (isHudElementHiddenNow(HudElement::Hotbar)) return GameType::Spectator;
-    int const value = gGameType.load(std::memory_order_acquire);
-    if (!isReplaySubjectRecorder()) {
-        if (value == UnknownGameType) return GameType::Survival;
-        auto const mode = static_cast<GameType>(value);
-        if (mode == GameType::Spectator || mode == GameType::Default || mode == GameType::Undefined) {
-            return GameType::Survival;
-        }
-        return mode;
-    }
-    if (value == UnknownGameType) return std::nullopt;
-    return static_cast<GameType>(value);
+    // With the hotbar switched off the observer's own spectator HUD is what remains, and it has none.
+    auto const mode = drivenReplayHudGameType(
+        isHudElementHiddenNow(HudElement::Hotbar),
+        gGameType.load(std::memory_order_acquire),
+        isReplaySubjectRecorder()
+    );
+    if (!mode) return std::nullopt;
+    return static_cast<GameType>(*mode);
 }
 
 // Vanilla asks the local player directly, so the screen model hooks above cannot reach this answer.

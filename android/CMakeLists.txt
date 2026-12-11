@@ -621,6 +621,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/state/replay_browser_view_model_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/state/state_primitives_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/visuals/pixel_source_export_capture_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/visuals/replay_hud_game_type_test.cpp"
 )
 
 set(PLAYBACK_INTEGRATION_TEST_SOURCES
