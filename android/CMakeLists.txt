@@ -583,6 +583,7 @@ add_custom_command(
 add_custom_target(playback_android_levipack ALL DEPENDS "${PLAYBACK_LEVIPACK_OUTPUT}")
 
 set(PLAYBACK_UNIT_TEST_SOURCES
+    "${PLAYBACK_ROOT}/tests/unit/audio/preview_audio_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/audio/wav_decode_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/action_registry_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/adaptive_ui_core_test.cpp"

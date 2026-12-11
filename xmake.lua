@@ -629,6 +629,7 @@ target("playback")
     end)
 
 local playback_unit_test_files = {
+    "tests/unit/audio/preview_audio_test.cpp",
     "tests/unit/audio/wav_decode_test.cpp",
     "tests/unit/core/action_registry_test.cpp",
     "tests/unit/core/adaptive_ui_core_test.cpp",
