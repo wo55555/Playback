@@ -3,10 +3,12 @@
 #if defined(_WIN32)
 
 #include "playback/platform/io/LibzipArchive.h"
+#include "playback/platform/windows/WindowsFmodGainStage.h"
 #include "playback/platform/windows/WindowsPlatformHost.h"
 #include "playback/platform/windows/WindowsProcessIdentity.h"
 #include "playback/platform/windows/WindowsProcessRunner.h"
 #include "playback/platform/windows/WindowsReplaySessionAdapter.h"
+#include "playback/platform/windows/WindowsWaveOutAudioOutput.h"
 
 #include <memory>
 
@@ -18,6 +20,8 @@ PlatformBundle createPlatformBundle(Playback& owner) {
     bundle.zipArchive          = std::make_unique<io::LibzipArchive>();
     bundle.processRunner       = std::make_unique<windows::WindowsProcessRunner>();
     bundle.processIdentity     = std::make_unique<windows::WindowsProcessIdentity>();
+    bundle.pcmAudioOutput      = std::make_unique<windows::WindowsWaveOutAudioOutput>();
+    bundle.gameAudioGainStage  = std::make_unique<windows::WindowsFmodGainStage>();
     bundle.createReplaySession = []() -> std::unique_ptr<ports::IReplaySession> {
         return std::make_unique<windows::WindowsReplaySessionAdapter>();
     };

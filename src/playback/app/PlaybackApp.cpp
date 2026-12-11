@@ -18,8 +18,10 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/ports/GameAudioGainStage.h"
 #include "playback/ports/IRecordingSession.h"
 #include "playback/ports/IReplaySession.h"
+#include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ProcessIdentity.h"
 #include "playback/ports/ProcessRunner.h"
@@ -97,9 +99,21 @@ void registerPlatformPorts(platform::PlatformBundle const& bundle) {
     if (bundle.processIdentity && ports::tryProcessIdentity() != bundle.processIdentity.get()) {
         ports::setProcessIdentity(bundle.processIdentity.get());
     }
+    if (bundle.pcmAudioOutput && ports::tryPcmAudioOutput() != bundle.pcmAudioOutput.get()) {
+        ports::setPcmAudioOutput(bundle.pcmAudioOutput.get());
+    }
+    if (bundle.gameAudioGainStage && ports::tryGameAudioGainStage() != bundle.gameAudioGainStage.get()) {
+        ports::setGameAudioGainStage(bundle.gameAudioGainStage.get());
+    }
 }
 
 void unregisterPlatformPorts(platform::PlatformBundle const& bundle) {
+    if (bundle.gameAudioGainStage && ports::tryGameAudioGainStage() == bundle.gameAudioGainStage.get()) {
+        ports::setGameAudioGainStage(nullptr);
+    }
+    if (bundle.pcmAudioOutput && ports::tryPcmAudioOutput() == bundle.pcmAudioOutput.get()) {
+        ports::setPcmAudioOutput(nullptr);
+    }
     if (bundle.processIdentity && ports::tryProcessIdentity() == bundle.processIdentity.get()) {
         ports::setProcessIdentity(nullptr);
     }
