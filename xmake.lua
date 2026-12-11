@@ -677,6 +677,7 @@ local playback_unit_test_files = {
     "tests/unit/core/replay_playback_clock_test.cpp",
     "tests/unit/core/replay_seek_deferral_state_test.cpp",
     "tests/unit/core/seek_freeze_controller_test.cpp",
+    "tests/unit/core/terrain_chunk_injection_plan_test.cpp",
     "tests/unit/core/touch_and_input_core_test.cpp",
     "tests/unit/core/ui_font_plan_test.cpp",
     "tests/unit/editor/editor_presentation_helpers_test.cpp",

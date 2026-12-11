@@ -631,6 +631,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/replay_playback_clock_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_seek_deferral_state_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/seek_freeze_controller_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/terrain_chunk_injection_plan_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/touch_and_input_core_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/ui_font_plan_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/editor/editor_presentation_helpers_test.cpp"
