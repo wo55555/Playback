@@ -75,6 +75,21 @@ using ClientInstanceOnTickFn           = void (*)(void* ci, int nTick, int maxTi
 using TimerAdvanceTimeFn               = void (*)(void* timer, float maxDelta, bool isSim);
 using CiSetThrottlingFn                = void (*)(void* ci, bool enabled, int32_t tickFreq, float renderFreq);
 using GameRendererSetLowFreqUIRenderFn = void (*)(void* gr, bool lowFreq);
+using ParticleClearFn                  = void (*)(void* engine);
+using RenderChunkVoidFn                = void (*)(void* obj);
+using RenderChunkEndRebuildFn          = uintptr_t (*)(
+    void*     renderChunkShared,
+    uintptr_t a1,
+    uintptr_t a2,
+    uintptr_t a3,
+    uintptr_t a4,
+    uintptr_t a5,
+    uintptr_t a6,
+    uintptr_t a7
+);
+using SsfUpdateFn                = void (*)(void* ssf, float dt);
+using SsfUpdateThunkFn           = int (*)(void* ssf);
+using SsfStreamPauseFn           = uintptr_t (*)(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3);
 using ExtractRenderTextObjectsFn = AndroidGameRuntime::RawOpaqueVector (*)(
     void*                        self,
     void*                        font,
@@ -557,6 +572,31 @@ struct ScopedMcSharedPtr {
     return isSanePtr(mg) ? mg : nullptr;
 }
 
+[[nodiscard]] void* getLevelRendererPtr(void* ci, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(ci)) {
+        return nullptr;
+    }
+    void* lr = nullptr;
+    if (a.ciLevelRendererOff >= 0) {
+        lr = readField<void*>(ci, a.ciLevelRendererOff);
+    }
+    if (!isSanePtr(lr) && isCodePtrInImage(a.ciGetLevelRendererVa, a)) {
+        lr = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetLevelRendererVa))(ci);
+    }
+    return isSanePtr(lr) ? lr : nullptr;
+}
+
+thread_local bool gDrivingFmodNrtUpdate = false;
+
+struct FmodDriveScopeGuard {
+    bool prev{false};
+    FmodDriveScopeGuard() noexcept : prev(gDrivingFmodNrtUpdate) { gDrivingFmodNrtUpdate = true; }
+    ~FmodDriveScopeGuard() noexcept { gDrivingFmodNrtUpdate = prev; }
+
+    FmodDriveScopeGuard(FmodDriveScopeGuard const&)            = delete;
+    FmodDriveScopeGuard& operator=(FmodDriveScopeGuard const&) = delete;
+};
+
 [[nodiscard]] void* getLevelListCachePtr(void* mg, AndroidGameAnchors const& a) noexcept {
     if (!isSanePtr(mg)) {
         return nullptr;
@@ -711,6 +751,27 @@ void clientInstanceOnTickDetour(void* ci, int nTick, int maxTick) {
 void timerAdvanceTimeDetour(void* timer, float maxDelta, bool isSim) {
     AndroidGameRuntime::instance().onTimerAdvanceTime(timer, maxDelta, isSim);
 }
+
+uintptr_t renderChunkEndRebuildDetour(
+    void*     renderChunkShared,
+    uintptr_t a1,
+    uintptr_t a2,
+    uintptr_t a3,
+    uintptr_t a4,
+    uintptr_t a5,
+    uintptr_t a6,
+    uintptr_t a7
+) {
+    return AndroidGameRuntime::instance().onRenderChunkEndRebuild(renderChunkShared, a1, a2, a3, a4, a5, a6, a7);
+}
+
+void ssfUpdateDetour(void* ssf, float dt) { AndroidGameRuntime::instance().onSsfUpdate(ssf, dt); }
+
+int ssfUpdateThunkDetour(void* ssf) { return AndroidGameRuntime::instance().onSsfUpdateThunk(ssf); }
+
+uintptr_t ssfStreamPauseDetour(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    return AndroidGameRuntime::instance().onSsfStreamPause(ssf, a1, a2, a3);
+}
 #endif
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -808,6 +869,10 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle                                                             timerAdvanceTimeHook{};
     pl::memory::HookHandle                                                             clientInstanceOnTickHook{};
     pl::memory::HookHandle gameRendererRenderCurrentFrameHook{};
+    pl::memory::HookHandle renderChunkEndRebuildHook{};
+    pl::memory::HookHandle ssfUpdateHook{};
+    pl::memory::HookHandle ssfUpdateThunkHook{};
+    pl::memory::HookHandle ssfStreamPauseHook{};
     std::array<pl::memory::HookHandle, AndroidGameRuntime::kMaxContainerKeepOpenHooks> containerIsStillValidHooks;
 #endif
 };
@@ -1200,6 +1265,8 @@ void AndroidGameRuntime::shutdown() {
     releaseOfflineRenderTimeHooks();
     (void)setExportClockHooksEnabled(false);
     (void)setSolidSkyEnabled(false);
+    (void)setRenderChunkHooksEnabled(false);
+    (void)setFmodNrtHooksEnabled(false);
     {
         std::lock_guard lock(mHudVisibilityMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -1315,7 +1382,14 @@ void AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigTimerAdvanceTime);
             clearOrigPtr(mOrigClientInstanceOnTick);
             clearOrigPtr(mOrigGameRendererRenderCurrentFrame);
+            clearOrigPtr(mOrigRenderChunkEndRebuild);
+            clearOrigPtr(mOrigSsfUpdate);
+            clearOrigPtr(mOrigSsfUpdateThunk);
+            clearOrigPtr(mOrigSsfStreamPause);
             mGameRenderer.store(nullptr, std::memory_order_release);
+            mSoundSystemFmod.store(nullptr, std::memory_order_release);
+            mFmodSystem.store(nullptr, std::memory_order_release);
+            mRenderChunkRebuildCount.store(0u, std::memory_order_release);
             mUpdateGraphicsDepth.store(0, std::memory_order_release);
             mSavedExportThrottling = SavedExportThrottling{};
             mMcDeleteFn.store(nullptr, std::memory_order_release);
@@ -1462,6 +1536,8 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     out.theEndDimensionTickHooked   = mTheEndDimensionTickHooked.load(std::memory_order_acquire);
     out.solidSkyHooked              = mSolidSkyHooked.load(std::memory_order_acquire);
     out.exportClockHooked           = mExportClockHooked.load(std::memory_order_acquire);
+    out.renderChunkHooked           = mRenderChunkHooked.load(std::memory_order_acquire);
+    out.fmodNrtHooked               = mFmodNrtHooked.load(std::memory_order_acquire);
     out.nativeUiHooked              = mNativeUiHooked.load(std::memory_order_acquire);
     out.hasClient               = isSanePtr(mClientInstance.load(std::memory_order_acquire));
     out.hasScreenModel          = isSanePtr(mScreenModel.load(std::memory_order_acquire));
@@ -4375,6 +4451,360 @@ void AndroidGameRuntime::onTimerAdvanceTime(void* timer, float maxDelta, bool is
             // window without writing to an unanchored field offset.
         }
     }
+}
+
+void AndroidGameRuntime::clearReplayParticlesOnGameThread() noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return;
+    }
+    void* const ci = mClientInstance.load(std::memory_order_acquire);
+    if (!isSanePtr(ci)) {
+        return;
+    }
+    AndroidGameAnchors const& a  = mDetourAnchors;
+    void* const               lr = getLevelRendererPtr(ci, a);
+    if (!isSanePtr(lr)) {
+        return;
+    }
+    if (a.lrParticleEngineOff >= 0 && isCodePtrInImage(a.particleEngineClearVa, a)) {
+        void* const pe = readField<void*>(lr, a.lrParticleEngineOff);
+        if (isSanePtr(pe)) {
+            reinterpret_cast<ParticleClearFn>(stripTag(a.particleEngineClearVa))(pe);
+        }
+    }
+    if (a.lrParticleSystemEngineOff >= 0 && isCodePtrInImage(a.particleSystemEngineClearVa, a)) {
+        void* const pse = readField<void*>(lr, a.lrParticleSystemEngineOff);
+        if (isSanePtr(pse)) {
+            reinterpret_cast<ParticleClearFn>(stripTag(a.particleSystemEngineClearVa))(pse);
+        }
+    }
+}
+
+void AndroidGameRuntime::requestClearReplayParticles() {
+    enqueueGameTask([this](void* /*ci*/) { clearReplayParticlesOnGameThread(); });
+}
+
+bool AndroidGameRuntime::setRenderChunkHooksEnabled(bool enable) {
+    std::lock_guard lock(mRenderChunkMutex);
+    if (!enable) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        if (mHookOwner) {
+            mHookOwner->renderChunkEndRebuildHook.reset();
+        }
+#endif
+        clearOrigPtr(mOrigRenderChunkEndRebuild);
+        mRenderChunkHooked.store(false, std::memory_order_release);
+        return true;
+    }
+
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (mRenderChunkHooked.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    AndroidGameAnchors anchorsCopy;
+    bool               initialized = false;
+    {
+        std::lock_guard lifecycleLock(mLifecycleMutex);
+        initialized = mInitialized;
+        anchorsCopy = mDetourAnchors;
+    }
+    if (!initialized || mStopping.load(std::memory_order_acquire) || !mHookOwner) {
+        return false;
+    }
+
+    if (installDetour(
+            anchorsCopy.renderChunkEndRebuildVa,
+            anchorsCopy,
+            reinterpret_cast<pl::memory::FuncPtr>(&renderChunkEndRebuildDetour),
+            mOrigRenderChunkEndRebuild,
+            mHookOwner->renderChunkEndRebuildHook,
+            mRenderChunkHooked,
+            "RenderChunkShared::endRebuild"
+        )) {
+        ports::logInfo("AndroidGameRuntime: hooked RenderChunkShared::endRebuild");
+        return true;
+    }
+    return false;
+#else
+    ports::logWarn("AndroidGameRuntime: RenderChunk hooks unavailable without preloader hook backend");
+    return false;
+#endif
+}
+
+bool AndroidGameRuntime::isRenderChunkHooksInstalled() const noexcept {
+    return mRenderChunkHooked.load(std::memory_order_acquire);
+}
+
+uint64_t AndroidGameRuntime::renderChunkRebuildCount() const noexcept {
+    return mRenderChunkRebuildCount.load(std::memory_order_acquire);
+}
+
+void AndroidGameRuntime::clearRenderChunkMeshData(void* renderChunkShared) const noexcept {
+    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(renderChunkShared)) {
+        return;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (!isCodePtrInImage(a.renderChunkClearMeshDataVa, a)) {
+        return;
+    }
+    reinterpret_cast<RenderChunkVoidFn>(stripTag(a.renderChunkClearMeshDataVa))(renderChunkShared);
+}
+
+void AndroidGameRuntime::resetRenderChunkGeometry(void* renderChunkGeometry) const noexcept {
+    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(renderChunkGeometry)) {
+        return;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (!isCodePtrInImage(a.renderChunkGeometryResetVa, a)) {
+        return;
+    }
+    reinterpret_cast<RenderChunkVoidFn>(stripTag(a.renderChunkGeometryResetVa))(renderChunkGeometry);
+}
+
+uintptr_t AndroidGameRuntime::onRenderChunkEndRebuild(
+    void*     renderChunkShared,
+    uintptr_t a1,
+    uintptr_t a2,
+    uintptr_t a3,
+    uintptr_t a4,
+    uintptr_t a5,
+    uintptr_t a6,
+    uintptr_t a7
+) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    auto            orig = reinterpret_cast<RenderChunkEndRebuildFn>(loadOrigPtr(mOrigRenderChunkEndRebuild));
+    uintptr_t const ret  = orig ? orig(renderChunkShared, a1, a2, a3, a4, a5, a6, a7) : 0;
+    if (!mStopping.load(std::memory_order_acquire)) {
+        mRenderChunkRebuildCount.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return ret;
+}
+
+bool AndroidGameRuntime::setFmodNrtHooksEnabled(bool enable) {
+    if (!enable) {
+        mFmodGateUpdateFloat.store(false, std::memory_order_release);
+        mFmodGateSystemUpdate.store(false, std::memory_order_release);
+        mFmodSkipStreamPauseWait.store(false, std::memory_order_release);
+        std::lock_guard lock(mFmodNrtMutex);
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        if (mHookOwner) {
+            mHookOwner->ssfStreamPauseHook.reset();
+            mHookOwner->ssfUpdateThunkHook.reset();
+            mHookOwner->ssfUpdateHook.reset();
+        }
+#endif
+        clearOrigPtr(mOrigSsfStreamPause);
+        clearOrigPtr(mOrigSsfUpdateThunk);
+        clearOrigPtr(mOrigSsfUpdate);
+        mSsfStreamPauseHooked.store(false, std::memory_order_release);
+        mSsfUpdateThunkHooked.store(false, std::memory_order_release);
+        mSsfUpdateHooked.store(false, std::memory_order_release);
+        mFmodNrtHooked.store(false, std::memory_order_release);
+        return true;
+    }
+
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    std::lock_guard lock(mFmodNrtMutex);
+    if (mFmodNrtHooked.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    AndroidGameAnchors anchorsCopy;
+    bool               initialized = false;
+    {
+        std::lock_guard lifecycleLock(mLifecycleMutex);
+        initialized = mInitialized;
+        anchorsCopy = mDetourAnchors;
+    }
+    if (!initialized || mStopping.load(std::memory_order_acquire) || !mHookOwner) {
+        return false;
+    }
+
+    auto rollback = [&]() {
+        mHookOwner->ssfStreamPauseHook.reset();
+        mHookOwner->ssfUpdateThunkHook.reset();
+        mHookOwner->ssfUpdateHook.reset();
+        clearOrigPtr(mOrigSsfStreamPause);
+        clearOrigPtr(mOrigSsfUpdateThunk);
+        clearOrigPtr(mOrigSsfUpdate);
+        mSsfStreamPauseHooked.store(false, std::memory_order_release);
+        mSsfUpdateThunkHooked.store(false, std::memory_order_release);
+        mSsfUpdateHooked.store(false, std::memory_order_release);
+        mFmodNrtHooked.store(false, std::memory_order_release);
+    };
+
+    bool const updateOk = mSsfUpdateHooked.load(std::memory_order_acquire)
+                       || installDetour(
+                              anchorsCopy.ssfUpdateVa,
+                              anchorsCopy,
+                              reinterpret_cast<pl::memory::FuncPtr>(&ssfUpdateDetour),
+                              mOrigSsfUpdate,
+                              mHookOwner->ssfUpdateHook,
+                              mSsfUpdateHooked,
+                              "SoundSystemFMOD::update"
+                       );
+    bool const thunkOk = mSsfUpdateThunkHooked.load(std::memory_order_acquire)
+                      || installDetour(
+                             anchorsCopy.ssfUpdateThunkVa,
+                             anchorsCopy,
+                             reinterpret_cast<pl::memory::FuncPtr>(&ssfUpdateThunkDetour),
+                             mOrigSsfUpdateThunk,
+                             mHookOwner->ssfUpdateThunkHook,
+                             mSsfUpdateThunkHooked,
+                             "SoundSystemFMOD::updateThunk"
+                      );
+    bool const streamPauseOk = mSsfStreamPauseHooked.load(std::memory_order_acquire)
+                            || installDetour(
+                                   anchorsCopy.ssfStreamPauseVa,
+                                   anchorsCopy,
+                                   reinterpret_cast<pl::memory::FuncPtr>(&ssfStreamPauseDetour),
+                                   mOrigSsfStreamPause,
+                                   mHookOwner->ssfStreamPauseHook,
+                                   mSsfStreamPauseHooked,
+                                   "SoundSystemFMOD::streamPause"
+                            );
+
+    if (updateOk && thunkOk && streamPauseOk) {
+        mFmodNrtHooked.store(true, std::memory_order_release);
+        ports::logInfo("AndroidGameRuntime: installed SoundSystemFMOD NRT hooks");
+        return true;
+    }
+
+    ports::logWarn(
+        "AndroidGameRuntime: FMOD NRT hooks incomplete (update={}, updateThunk={}, streamPause={}); rolling back",
+        updateOk,
+        thunkOk,
+        streamPauseOk
+    );
+    rollback();
+    return false;
+#else
+    ports::logWarn("AndroidGameRuntime: FMOD NRT hooks unavailable without preloader hook backend");
+    return false;
+#endif
+}
+
+bool AndroidGameRuntime::isFmodNrtHooksInstalled() const noexcept {
+    return mFmodNrtHooked.load(std::memory_order_acquire);
+}
+
+void AndroidGameRuntime::setFmodGateUpdateFloat(bool gate) noexcept {
+    mFmodGateUpdateFloat.store(gate, std::memory_order_release);
+}
+
+void AndroidGameRuntime::setFmodGateSystemUpdate(bool gate) noexcept {
+    mFmodGateSystemUpdate.store(gate, std::memory_order_release);
+}
+
+void AndroidGameRuntime::setFmodSkipStreamPauseWait(bool skip) noexcept {
+    mFmodSkipStreamPauseWait.store(skip, std::memory_order_release);
+}
+
+void* AndroidGameRuntime::currentSoundSystemFmod() const noexcept {
+    return mSoundSystemFmod.load(std::memory_order_acquire);
+}
+
+void* AndroidGameRuntime::currentFmodSystem() const noexcept { return mFmodSystem.load(std::memory_order_acquire); }
+
+bool AndroidGameRuntime::isSoundSystemFmodEnabled() const noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+    void* const   ssf = mSoundSystemFmod.load(std::memory_order_acquire);
+    int32_t const off = mDetourAnchors.ssfEnabledOff;
+    if (!isSanePtr(ssf) || off < 0) {
+        return false;
+    }
+    return readField<uint8_t>(ssf, off) != 0u;
+}
+
+bool AndroidGameRuntime::driveSoundSystemFmodUpdate(float dt) noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+    void* const ssf  = mSoundSystemFmod.load(std::memory_order_acquire);
+    auto const  orig = reinterpret_cast<SsfUpdateFn>(loadOrigPtr(mOrigSsfUpdate));
+    if (!isSanePtr(ssf) || orig == nullptr) {
+        return false;
+    }
+    FmodDriveScopeGuard const driveGuard;
+    orig(ssf, dt);
+    return true;
+}
+
+int AndroidGameRuntime::driveFmodSystemUpdate() noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return -1;
+    }
+    void* const ssf  = mSoundSystemFmod.load(std::memory_order_acquire);
+    auto const  orig = reinterpret_cast<SsfUpdateThunkFn>(loadOrigPtr(mOrigSsfUpdateThunk));
+    if (!isSanePtr(ssf) || orig == nullptr) {
+        return -1;
+    }
+    FmodDriveScopeGuard const driveGuard;
+    return orig(ssf);
+}
+
+void AndroidGameRuntime::captureSoundSystemFmod(void* ssf) noexcept {
+    if (!isSanePtr(ssf)) {
+        return;
+    }
+    mSoundSystemFmod.store(ssf, std::memory_order_release);
+    int32_t const sysOff = mDetourAnchors.ssfFmodSystemOff;
+    if (sysOff >= 0) {
+        void* const fmodSys = readField<void*>(ssf, sysOff);
+        mFmodSystem.store(isSanePtr(fmodSys) ? fmodSys : nullptr, std::memory_order_release);
+    }
+}
+
+void AndroidGameRuntime::onSsfUpdate(void* ssf, float dt) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire)) {
+        captureSoundSystemFmod(ssf);
+        if (mFmodGateUpdateFloat.load(std::memory_order_acquire) && !gDrivingFmodNrtUpdate) {
+            return;
+        }
+    }
+
+    auto orig = reinterpret_cast<SsfUpdateFn>(loadOrigPtr(mOrigSsfUpdate));
+    if (orig) {
+        orig(ssf, dt);
+    }
+}
+
+int AndroidGameRuntime::onSsfUpdateThunk(void* ssf) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire)) {
+        captureSoundSystemFmod(ssf);
+        if (mFmodGateSystemUpdate.load(std::memory_order_acquire) && !gDrivingFmodNrtUpdate) {
+            return 0;
+        }
+    }
+
+    auto orig = reinterpret_cast<SsfUpdateThunkFn>(loadOrigPtr(mOrigSsfUpdateThunk));
+    return orig ? orig(ssf) : 0;
+}
+
+uintptr_t AndroidGameRuntime::onSsfStreamPause(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire) && mFmodSkipStreamPauseWait.load(std::memory_order_acquire)) {
+        return 0;
+    }
+
+    auto orig = reinterpret_cast<SsfStreamPauseFn>(loadOrigPtr(mOrigSsfStreamPause));
+    return orig ? orig(ssf, a1, a2, a3) : 0;
 }
 
 } // namespace playback::platform::android

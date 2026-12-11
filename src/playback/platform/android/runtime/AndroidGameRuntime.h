@@ -55,6 +55,8 @@ struct AndroidRuntimeStatus {
     bool        theEndDimensionTickHooked{false};
     bool        solidSkyHooked{false};
     bool        exportClockHooked{false};
+    bool        renderChunkHooked{false};
+    bool        fmodNrtHooked{false};
     bool        nativeUiHooked{false};
     bool        hasClient{false};
     bool        hasScreenModel{false};
@@ -228,6 +230,25 @@ public:
     void endOfflineReplayTickGrant();
     void setExportThrottlingDisabled(bool disable);
 
+    void                   clearReplayParticlesOnGameThread() noexcept;
+    void                   requestClearReplayParticles();
+    bool                   setRenderChunkHooksEnabled(bool enable);
+    [[nodiscard]] bool     isRenderChunkHooksInstalled() const noexcept;
+    [[nodiscard]] uint64_t renderChunkRebuildCount() const noexcept;
+    void                   clearRenderChunkMeshData(void* renderChunkShared) const noexcept;
+    void                   resetRenderChunkGeometry(void* renderChunkGeometry) const noexcept;
+
+    bool                setFmodNrtHooksEnabled(bool enable);
+    [[nodiscard]] bool  isFmodNrtHooksInstalled() const noexcept;
+    void                setFmodGateUpdateFloat(bool gate) noexcept;
+    void                setFmodGateSystemUpdate(bool gate) noexcept;
+    void                setFmodSkipStreamPauseWait(bool skip) noexcept;
+    [[nodiscard]] void* currentSoundSystemFmod() const noexcept;
+    [[nodiscard]] void* currentFmodSystem() const noexcept;
+    [[nodiscard]] bool  isSoundSystemFmodEnabled() const noexcept;
+    bool                driveSoundSystemFmodUpdate(float dt) noexcept;
+    int                 driveFmodSystemUpdate() noexcept;
+
     void                   setContainerKeepOpen(bool enable);
     void                   releaseContainerKeepOpen();
     [[nodiscard]] uint64_t containerKeepOpenOverrides() const noexcept;
@@ -296,6 +317,19 @@ public:
     void onGameRendererRenderCurrentFrame(void* gr, float partialTick);
     void onClientInstanceOnTick(void* ci, int nTick = 0, int maxTick = 0);
     void onTimerAdvanceTime(void* timer, float maxDelta, bool isSim);
+    uintptr_t onRenderChunkEndRebuild(
+        void*     renderChunkShared,
+        uintptr_t a1,
+        uintptr_t a2,
+        uintptr_t a3,
+        uintptr_t a4,
+        uintptr_t a5,
+        uintptr_t a6,
+        uintptr_t a7
+    );
+    void      onSsfUpdate(void* ssf, float dt);
+    int       onSsfUpdateThunk(void* ssf);
+    uintptr_t onSsfStreamPause(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3);
 
 private:
     AndroidGameRuntime();
@@ -329,6 +363,7 @@ private:
     void        clearCapturedNetworkState();
     void        captureScreenModelFromController(void* ctrl, char const* source) noexcept;
     void        leavePauseScreen(void* ctrl) noexcept;
+    void        captureSoundSystemFmod(void* ssf) noexcept;
 
     std::unique_ptr<HookOwner>     mHookOwner;
     std::unique_ptr<ProxyRegistry> mProxyRegistry;
@@ -536,6 +571,25 @@ private:
 
     // Game-thread only: saved original throttling state for export disable/restore.
     SavedExportThrottling mSavedExportThrottling{};
+
+    std::mutex            mRenderChunkMutex;
+    std::atomic<bool>     mRenderChunkHooked{false};
+    std::atomic<uint64_t> mRenderChunkRebuildCount{0};
+    void*                 mOrigRenderChunkEndRebuild{nullptr};
+
+    std::mutex         mFmodNrtMutex;
+    std::atomic<bool>  mSsfUpdateHooked{false};
+    std::atomic<bool>  mSsfUpdateThunkHooked{false};
+    std::atomic<bool>  mSsfStreamPauseHooked{false};
+    std::atomic<bool>  mFmodNrtHooked{false};
+    std::atomic<bool>  mFmodGateUpdateFloat{false};
+    std::atomic<bool>  mFmodGateSystemUpdate{false};
+    std::atomic<bool>  mFmodSkipStreamPauseWait{false};
+    std::atomic<void*> mSoundSystemFmod{nullptr};
+    std::atomic<void*> mFmodSystem{nullptr};
+    void*              mOrigSsfUpdate{nullptr};
+    void*              mOrigSsfUpdateThunk{nullptr};
+    void*              mOrigSsfStreamPause{nullptr};
 };
 
 } // namespace playback::platform::android
