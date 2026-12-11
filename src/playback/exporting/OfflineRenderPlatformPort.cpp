@@ -1,7 +1,6 @@
 #include "OfflineRenderPlatformPort.h"
 
 #include "playback/editor/graphics/CameraRenderHooks.h"
-#include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
@@ -9,7 +8,7 @@
 
 namespace playback::exporting {
 
-OfflineRenderPlatformPort makeWindowsOfflineRenderPlatformPort() {
+OfflineRenderPlatformPort makeWindowsOfflineRenderPlatformPort(visuals::IExportFrameCapture& capture) {
     OfflineRenderPlatformPort port;
     port.isClockInstalled   = [] { return isOfflineRenderClockInstalled(); };
     port.publishClockSample = [](OfflineRenderClockSample sample, OfflineRenderClockToken& token) {
@@ -53,7 +52,7 @@ OfflineRenderPlatformPort makeWindowsOfflineRenderPlatformPort() {
         return std::pair{before.solid, before.color};
     };
 
-    port.capture = &visuals::exportFrameCapture();
+    port.capture = &capture;
     return port;
 }
 

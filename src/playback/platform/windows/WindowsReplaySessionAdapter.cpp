@@ -10,6 +10,7 @@
 #include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportDriver.h"
 #include "playback/keyframe/FirstPersonView.h"
+#include "playback/platform/windows/render/ImGuiRenderer.h"
 #include "playback/replay/ReplaySession.h"
 #include "playback/state/EditorLayoutStore.h"
 #include "playback/visuals/ClientCameraCapture.h"
@@ -78,7 +79,7 @@ namespace {
     port.makeRenderBoundary = [keyframes = std::move(keyframes)](ports::IReplaySession& replay) {
         return std::make_unique<exporting::OfflineRenderBoundary>(
             replay,
-            exporting::makeWindowsOfflineRenderPlatformPort(),
+            exporting::makeWindowsOfflineRenderPlatformPort(editor::graphics::gImGuiRenderer),
             std::make_unique<exporting::OfflineRenderFrameExecutor>(keyframes)
         );
     };

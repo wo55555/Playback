@@ -54,6 +54,6 @@ struct OfflineRenderPlatformPort {
 }
 
 // Windows binding. Defined only in the Windows build of the exporting layer.
-[[nodiscard]] OfflineRenderPlatformPort makeWindowsOfflineRenderPlatformPort();
+[[nodiscard]] OfflineRenderPlatformPort makeWindowsOfflineRenderPlatformPort(visuals::IExportFrameCapture& capture);
 
 } // namespace playback::exporting
