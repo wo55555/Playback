@@ -669,6 +669,7 @@ local playback_unit_test_files = {
     "tests/unit/core/replay_environment_apply_test.cpp",
     "tests/unit/core/world_environment_applier_test.cpp",
     "tests/unit/core/replay_environment_observer_test.cpp",
+    "tests/unit/core/replay_pack_archive_test.cpp",
     "tests/unit/core/replay_packet_isolation_test.cpp",
     "tests/unit/core/replay_packet_policy_test.cpp",
     "tests/unit/core/replay_start_game_environment_test.cpp",

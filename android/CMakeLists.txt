@@ -623,6 +623,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/replay_environment_apply_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/world_environment_applier_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_environment_observer_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/replay_pack_archive_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_packet_isolation_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_packet_policy_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_start_game_environment_test.cpp"
