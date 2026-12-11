@@ -469,7 +469,6 @@ set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameAnchors.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntime.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntimePort.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidReplayStore.cpp"
     "${PLAYBACK_ROOT}/src/playback/utils/ShellUtils.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorController.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorLayoutStore.cpp"

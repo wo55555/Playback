@@ -5,6 +5,7 @@
 #include "playback/configuration/Config.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/RecordingEngine.h"
+#include "playback/core/replay/LegacyReplayLoader.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/ui/FloatingPillModel.h"
 #include "playback/core/ui/RecordingHudModel.h"
@@ -25,7 +26,6 @@
 #include "playback/platform/android/renderer/AndroidHudOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
-#include "playback/platform/android/runtime/AndroidReplayStore.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/platform/io/StbImageCodec.h"
 #include "playback/ports/IRecordingSession.h"
@@ -276,7 +276,7 @@ public:
 
         mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mRuntimePort);
         mReplaySession->setWorldPlatformId(2);
-        mReplaySession->setLegacyReplayLoader(&AndroidReplayStore::loadLegacyReplay);
+        mReplaySession->setLegacyReplayLoader(&core::replay::loadLegacyReplay);
         mReplaySession->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });
         mReplaySession->sweepOrphanWorldsIfIdle();
 
