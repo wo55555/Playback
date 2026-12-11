@@ -3,7 +3,6 @@
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/UiMetrics.h"
-#include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorTheme.h"
@@ -11,12 +10,10 @@
 #include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ui/foundation/Context.h"
+#include "playback/ui/foundation/UiFontLoader.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
 #include "imgui.h"
-#if defined(IMGUI_ENABLE_FREETYPE)
-#include "misc/freetype/imgui_freetype.h"
-#endif
 #if __has_include("imgui_impl_opengl3.h")
 #include "imgui_impl_opengl3.h"
 #elif __has_include("backends/imgui_impl_opengl3.h")
@@ -616,114 +613,7 @@ void flipRowsVerticalInPlace(uint8_t* rgba, int width, int height) {
     );
 }
 
-[[nodiscard]] bool isNotoCjkTtc(std::filesystem::path const& path) {
-    auto const ext = playback::core::util::pathToUtf8(path.extension());
-    if (ext != ".ttc" && ext != ".TTC") {
-        return false;
-    }
-    auto const filename = playback::core::util::pathToUtf8(path.filename());
-    return filename.find("Noto") != std::string::npos && filename.find("CJK") != std::string::npos;
-}
-
-void loadReplayUIFonts() {
-    auto& io = ImGui::GetIO();
-#if defined(IMGUI_ENABLE_FREETYPE)
-    io.Fonts->FontLoaderFlags = ImGuiFreeTypeLoaderFlags_LightHinting;
-#endif
-    auto fonts = playback::ports::platformHost().uiFontPaths();
-
-    ImFont*     font = nullptr;
-    std::string loadedPath;
-
-    // Prefer clean Android sans-serif (Roboto) for Latin/digits, then merge CJK glyphs on top.
-    constexpr std::array<char const*, 3> kPrimarySansFonts{
-        "/system/fonts/RobotoStatic-Regular.ttf",
-        "/system/fonts/Roboto-Regular.ttf",
-        "/system/fonts/DroidSans.ttf",
-    };
-    for (char const* sansPath : kPrimarySansFonts) {
-        std::error_code ec;
-        if (!std::filesystem::exists(sansPath, ec) || ec) continue;
-        font = io.Fonts->AddFontFromFileTTF(sansPath, editor::ui::kBaseFontSize);
-        if (font) {
-            loadedPath = sansPath;
-            break;
-        }
-    }
-
-    bool mergedCjk = false;
-    for (auto const& candidate : fonts.cjkFonts) {
-        std::error_code ec;
-        if (candidate.empty() || !std::filesystem::exists(candidate, ec) || ec) continue;
-        auto const pathUtf8 = playback::core::util::pathToUtf8(candidate);
-        if (pathUtf8.empty() || pathUtf8 == loadedPath) continue;
-
-        // Index 2 in Android's Noto CJK .ttc collections is zh-Hans (index 0 is Japanese).
-        int const preferredFontNo = isNotoCjkTtc(candidate) ? 2 : 0;
-        auto      tryAddCjk       = [&](bool merge, int fontNo) -> ImFont* {
-            ImFontConfig cjkCfg;
-            cjkCfg.MergeMode = merge;
-            cjkCfg.FontNo    = fontNo;
-            return io.Fonts->AddFontFromFileTTF(
-                pathUtf8.c_str(),
-                editor::ui::kBaseFontSize,
-                &cjkCfg,
-                io.Fonts->GetGlyphRangesChineseSimplifiedCommon()
-            );
-        };
-
-        if (!font) {
-            font = tryAddCjk(false, preferredFontNo);
-            if (!font && preferredFontNo != 0) {
-                font = tryAddCjk(false, 0);
-            }
-            if (font) {
-                loadedPath = pathUtf8;
-                mergedCjk  = true;
-                break;
-            }
-        } else {
-            int     loadedFontNo = preferredFontNo;
-            ImFont* added        = tryAddCjk(true, preferredFontNo);
-            if (!added && preferredFontNo != 0) {
-                loadedFontNo = 0;
-                added        = tryAddCjk(true, 0);
-            }
-            if (added) {
-                ports::logInfo("Merged Android CJK fallback font from {} (FontNo={})", pathUtf8, loadedFontNo);
-                mergedCjk = true;
-                break;
-            }
-        }
-    }
-    (void)mergedCjk;
-
-    if (font) {
-        io.FontDefault = font;
-        ports::logInfo("Loaded Android replay UI font from {}", loadedPath);
-    } else {
-        io.Fonts->AddFontDefault();
-        ports::logWarn("No Android system UI font loaded; using ImGui default font");
-    }
-
-    ImFontConfig cfg;
-    cfg.MergeMode        = true;
-    cfg.GlyphOffset.y    = 3.0f;
-    cfg.GlyphMinAdvanceX = editor::ui::kBaseFontSize;
-    cfg.GlyphMaxAdvanceX = editor::ui::kBaseFontSize;
-    static constexpr ImWchar kIconRange[]{0xe000, 0xe6ff, 0};
-    if (!fonts.iconFont.empty()) {
-        std::error_code ec;
-        auto const      iconPathUtf8 = playback::core::util::pathToUtf8(fonts.iconFont);
-        if (!std::filesystem::exists(fonts.iconFont, ec) || iconPathUtf8.empty()
-            || !io.Fonts->AddFontFromFileTTF(iconPathUtf8.c_str(), editor::ui::kBaseFontSize, &cfg, kIconRange)) {
-            ports::logWarn(
-                "Unable to load replay icon font from {}",
-                iconPathUtf8.empty() ? fonts.iconFont.string() : iconPathUtf8
-            );
-        }
-    }
-}
+void loadReplayUIFonts() { playback::ui::loadReplayUiFonts(ImGui::GetIO(), editor::ui::kBaseFontSize); }
 
 unsigned int eglSwapBuffersDetour(void* dpy, void* surface) {
     return AndroidEglOverlay::instance().onEglSwapBuffers(dpy, surface);

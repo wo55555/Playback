@@ -23,7 +23,6 @@
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/UiMetrics.h"
-#include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorRootView.h"
 #include "playback/editor/ui/EditorTheme.h"
@@ -37,6 +36,7 @@
 #include "playback/state/browser/ReplayBrowserViewModel.h"
 #include "playback/state/editor/EditorViewModel.h"
 #include "playback/ui/foundation/Context.h"
+#include "playback/ui/foundation/UiFontLoader.h"
 #include "playback/ui/gallery/ComponentGallery.h"
 #include "playback/ui/theme/Theme.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
@@ -686,40 +686,7 @@ struct D3D11Context {
     }
 };
 
-void loadPreviewFonts() {
-    auto&      io    = ImGui::GetIO();
-    auto const fonts = playback::ports::platformHost().uiFontPaths();
-
-    ImFont* font = nullptr;
-    for (auto const& candidate : fonts.cjkFonts) {
-        std::error_code ec;
-        if (candidate.empty() || !std::filesystem::exists(candidate, ec)) continue;
-        auto const pathUtf8 = playback::core::util::pathToUtf8(candidate);
-        if (pathUtf8.empty()) continue;
-        font = io.Fonts->AddFontFromFileTTF(
-            pathUtf8.c_str(),
-            playback::editor::ui::kBaseFontSize,
-            nullptr,
-            io.Fonts->GetGlyphRangesChineseSimplifiedCommon()
-        );
-        if (font) break;
-    }
-    if (font) io.FontDefault = font;
-    else io.Fonts->AddFontDefault();
-
-    ImFontConfig cfg;
-    cfg.MergeMode        = true;
-    cfg.GlyphOffset.y    = 3.0f;
-    cfg.GlyphMinAdvanceX = playback::editor::ui::kBaseFontSize;
-    cfg.GlyphMaxAdvanceX = playback::editor::ui::kBaseFontSize;
-    static ImWchar const iconRange[]{0xe000, 0xe6ff, 0};
-    if (!fonts.iconFont.empty()) {
-        auto const iconPathUtf8 = playback::core::util::pathToUtf8(fonts.iconFont);
-        if (!iconPathUtf8.empty()) {
-            io.Fonts->AddFontFromFileTTF(iconPathUtf8.c_str(), playback::editor::ui::kBaseFontSize, &cfg, iconRange);
-        }
-    }
-}
+void loadPreviewFonts() { playback::ui::loadReplayUiFonts(ImGui::GetIO(), playback::editor::ui::kBaseFontSize); }
 
 struct StyleTracker {
     ImGuiStyle                         baseStyle{};

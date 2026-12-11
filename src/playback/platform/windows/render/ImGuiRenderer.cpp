@@ -7,7 +7,6 @@
 #include "playback/platform/windows/render/D3D12Hooks.h"
 
 #include "playback/app/PlaybackUiHost.h"
-#include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/editor/input/EditorInput.h"
@@ -19,6 +18,7 @@
 #include "playback/state/editor/EditorViewModel.h"
 #include "playback/state/recording/RecordingViewModel.h"
 #include "playback/ui/foundation/Context.h"
+#include "playback/ui/foundation/UiFontLoader.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
 
@@ -162,47 +162,7 @@ std::optional<SwapChainGeometry> querySwapChainGeometry(IDXGISwapChain* swapChai
 
 // Text + merged icon font. Rasterised once at kBaseFontSize; imgui 1.92 re-rasterises on demand when
 // style.FontScaleMain changes, so scaling the editor does not blur glyphs.
-void loadReplayUIFonts() {
-    auto& io = ImGui::GetIO();
-
-    auto const fonts = playback::ports::platformHost().uiFontPaths();
-
-    ImFont* font = nullptr;
-    for (auto const& candidate : fonts.cjkFonts) {
-        std::error_code ec;
-        if (candidate.empty() || !std::filesystem::exists(candidate, ec)) continue;
-        auto const pathUtf8 = playback::core::util::pathToUtf8(candidate);
-        if (pathUtf8.empty()) continue;
-        font = io.Fonts->AddFontFromFileTTF(
-            pathUtf8.c_str(),
-            ui::kBaseFontSize,
-            nullptr,
-            io.Fonts->GetGlyphRangesChineseSimplifiedCommon()
-        );
-        if (font) break;
-    }
-    if (font) io.FontDefault = font;
-    else io.Fonts->AddFontDefault();
-
-    ImFontConfig cfg;
-    cfg.MergeMode = true;
-    // Lucide glyphs sit above the text baseline; this aligns them for inline "icon + label" strings.
-    cfg.GlyphOffset.y = 3.0f;
-    // Monospacing the icons keeps inline label rows aligned regardless of which glyph is used.
-    cfg.GlyphMinAdvanceX = ui::kBaseFontSize;
-    cfg.GlyphMaxAdvanceX = ui::kBaseFontSize;
-    static const ImWchar iconRange[]{0xe000, 0xe6ff, 0};
-    if (!fonts.iconFont.empty()) {
-        auto const iconPathUtf8 = playback::core::util::pathToUtf8(fonts.iconFont);
-        if (iconPathUtf8.empty()
-            || !io.Fonts->AddFontFromFileTTF(iconPathUtf8.c_str(), ui::kBaseFontSize, &cfg, iconRange)) {
-            ports::logWarn(
-                "Unable to load replay icon font from {}",
-                iconPathUtf8.empty() ? fonts.iconFont.string() : iconPathUtf8
-            );
-        }
-    }
-}
+void loadReplayUIFonts() { playback::ui::loadReplayUiFonts(ImGui::GetIO(), ui::kBaseFontSize); }
 
 // Applied every frame: FontSizeBase stays at the rasterised size and FontScaleMain carries the tier.
 void applyReplayUIScale(float displayHeight) {
