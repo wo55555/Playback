@@ -91,6 +91,7 @@ struct ProfileQuirks {
     bool weatherShouldSnowExported{false};
     bool actorRenderEffectsExported{true};
     bool useDimensionChunkLoadedHook{false};
+    bool sceneClearPassFiveArg{false};
 };
 
 struct TargetProfile {

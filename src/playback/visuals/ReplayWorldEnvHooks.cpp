@@ -641,6 +641,24 @@ struct ReplaySceneClearPassHook : game::StaticHookBase<
     }
 };
 
+// The 26.60+ scene clear pass takes 5 arguments; colorClear has handle at +0x00 and uint32_t clearColor at +0x08.
+template <typename Tag = void>
+struct ReplaySceneClearPassFiveArgHook : game::StaticHookBase<
+                                             ReplaySceneClearPassFiveArgHook<Tag>,
+                                             ll::memory::HookPriority::Normal,
+                                             void*(void*, std::string const*, void*, void*, void*)> {
+    static uintptr_t identifier() { return game::sig::resolveSignature(game::sig::keys::SceneClearPass); }
+
+    static void*
+    detour(void* graph, std::string const* name, void* resource, void* colorClear, void* depthStencilClear) {
+        if (colorClear != nullptr && name != nullptr && isReplaySolidSkyApplied()
+            && *name == "[ClearColorDepth][Scene]") {
+            *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(colorClear) + 8) = solidSkyClearRgba();
+        }
+        return ReplaySceneClearPassFiveArgHook::origin(graph, name, resource, colorClear, depthStencilClear);
+    }
+};
+
 template <typename CamT = ::LevelRendererCamera>
 [[nodiscard]] bool appendSolidSkyHookSlots(std::vector<game::HookSlot>& slots) {
     if constexpr (HasVoidRenderSky<CamT> && HasVoidRenderSunAndMoon<CamT> && HasVoidRenderStars<CamT>
@@ -655,7 +673,11 @@ template <typename CamT = ::LevelRendererCamera>
         slots.push_back(game::makeHookSlot<RenderSunAndMoonHook>("LevelRendererCamera::renderSunAndMoon"));
         slots.push_back(game::makeHookSlot<RenderStarsHook>("LevelRendererCamera::renderStars"));
         slots.push_back(game::makeHookSlot<RenderCloudsHook>("LevelRendererCamera::renderClouds"));
-        slots.push_back(game::makeHookSlot<ReplaySceneClearPassHook<>>("scene clear pass"));
+        if constexpr (profiles::kActiveProfile.quirks.sceneClearPassFiveArg) {
+            slots.push_back(game::makeHookSlot<ReplaySceneClearPassFiveArgHook<>>("scene clear pass (5-arg)"));
+        } else {
+            slots.push_back(game::makeHookSlot<ReplaySceneClearPassHook<>>("scene clear pass"));
+        }
         return true;
     } else {
         (void)slots;
