@@ -3,6 +3,7 @@
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/io/ReplayPackArchive.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -25,11 +26,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <shared_mutex>
 #include <system_error>
 #include <thread>
@@ -90,6 +93,23 @@ using RenderChunkEndRebuildFn          = uintptr_t (*)(
 using SsfUpdateFn                = void (*)(void* ssf, float dt);
 using SsfUpdateThunkFn           = int (*)(void* ssf);
 using SsfStreamPauseFn           = uintptr_t (*)(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3);
+using ActorGetSpatialNetworkDataFn   = void* (*)(void const* actor);
+using ActorRenderDispatcherRender6Fn = void (*)(
+    void*       self,
+    void*       ctx,
+    void*       actor,
+    void const* cameraTargetPos,
+    void const* pos,
+    void const* rot,
+    bool        ignoreLighting
+);
+using ActorRenderDispatcherRender5Fn =
+    void (*)(void* self, void* ctx, void* actor, void const* pos, void const* rot, bool ignoreLighting);
+using ActorRenderDispatcherRender3Fn = void (*)(void* self, void* ctx, void* actor, bool ignoreLighting);
+using SubChunkResetLightsFn          = void (*)(void* subChunk, bool resetBlockLight, bool resetSkyLight);
+using SubChunkBlockResetFn    = void (*)(void* subChunk, void const* block, bool resetBlockLight, bool resetSkyLight);
+using LevelChunkGetSubChunkFn = void* (*)(void* levelChunk, int16_t absY);
+using RprVoidFn               = void (*)(void* rpr);
 using ExtractRenderTextObjectsFn = AndroidGameRuntime::RawOpaqueVector (*)(
     void*                        self,
     void*                        font,
@@ -114,10 +134,24 @@ using PacketWriteFn            = void (*)(void const* pkt, void* binaryStream);
 using DispatcherHandleFn =
     void (*)(void const* dispatcher, void const* netId, void* callback, AndroidGameRuntime::RawSharedPtr* pktSp);
 
-constexpr size_t kMaxQueuedGameTasks       = 2048;
-constexpr size_t kMaxSerializedPacketBytes = 32u * 1024u * 1024u;
-constexpr float  kMinSimTimeScale          = 0.05f;
-constexpr float  kMaxSimTimeScale          = 8.0f;
+constexpr size_t   kMaxQueuedGameTasks       = 2048;
+constexpr size_t   kMaxSerializedPacketBytes = 32u * 1024u * 1024u;
+constexpr float    kMinSimTimeScale          = 0.05f;
+constexpr float    kMaxSimTimeScale          = 8.0f;
+constexpr uint32_t kActorUniqueIdComponentId = 0x18F957AFu;
+constexpr uint32_t kActorTypeComponentId     = 0x4F6BA419u;
+constexpr uint32_t kActorGameTypeComponentId = 0x88D3EDDFu;
+constexpr int32_t  kActorCategoriesOffset    = 0x220;
+constexpr int32_t  kGameTypeSpectator        = 6;
+constexpr uint32_t kActorCategoryMob         = 1u << 1;
+constexpr uint32_t kActorCategoryMonster     = 1u << 2;
+constexpr uint32_t kActorTypeItemEntity      = 64u;
+constexpr uint32_t kActorTypeExperience      = 69u;
+constexpr uint32_t kActorTypeEyeOfEnder      = 70u;
+constexpr uint32_t kActorTypeFireworksRocket = 72u;
+constexpr uint32_t kActorTypeFishingHook     = 77u;
+constexpr uint32_t kActorTypeArmorStand      = 317u;
+constexpr uint32_t kActorTypeProjectileFlag  = 0x00400000u;
 
 inline void* loadOrigPtr(void* const& slot) noexcept {
 #if defined(__clang__) || defined(__GNUC__)
@@ -174,6 +208,8 @@ struct alignas(8) McLibcxxString {
     ~McLibcxxString() noexcept {}
 };
 static_assert(sizeof(McLibcxxString) == 24, "McLibcxxString must match libc++ std::string size");
+
+using RprPathFn = void (*)(void* rpr, McLibcxxString const* worldPath);
 
 // Matches Bedrock::Result<void> (0x48 bytes, non-trivial dtor for AAPCS64 x8 sret).
 // Success iff (bytes[0x40] & 1) != 0.
@@ -635,6 +671,211 @@ struct FmodDriveScopeGuard {
     return false;
 }
 
+[[nodiscard]] bool filtersAnyActor(core::replay::EntityVisibilityState const& s) noexcept {
+    return !s.hiddenUniqueIds.empty() || s.hidePlayers || s.hideSpectators || s.hideHostileMobs || s.hidePassiveMobs
+        || s.hideItemDrops || s.hideXpOrbs || s.hideProjectiles || s.hideOtherEntities;
+}
+
+[[nodiscard]] bool isProjectileActorType(uint32_t type) noexcept {
+    return (type & kActorTypeProjectileFlag) == kActorTypeProjectileFlag || type == kActorTypeFireworksRocket
+        || type == kActorTypeFishingHook || type == kActorTypeEyeOfEnder;
+}
+
+template <typename T>
+[[nodiscard]] std::optional<T> probeEnttActorComponent(uintptr_t actor, uint32_t typeId) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>);
+    auto const load64 = [](uintptr_t address, uint64_t& out) noexcept -> bool {
+        return readProcessMemory(address, sizeof(out), &out);
+    };
+    auto const load32 = [](uintptr_t address, uint32_t& out) noexcept -> bool {
+        return readProcessMemory(address, sizeof(out), &out);
+    };
+
+    uint64_t registry = 0;
+    uint32_t entityId = 0;
+    if (!load64(actor + 0x10u, registry) || !load32(actor + 0x18u, entityId) || registry == 0) {
+        return std::nullopt;
+    }
+
+    uint64_t buckets    = 0;
+    uint64_t bucketsEnd = 0;
+    if (!load64(registry + 0x38u, buckets) || !load64(registry + 0x40u, bucketsEnd) || buckets == 0
+        || bucketsEnd < buckets) {
+        return std::nullopt;
+    }
+    uint64_t const span = bucketsEnd - buckets;
+    if ((span & 7u) != 0) {
+        return std::nullopt;
+    }
+    uint32_t const bucketCount = static_cast<uint32_t>(span >> 3);
+    if (bucketCount < 2u || (bucketCount & (bucketCount - 1u)) != 0) {
+        return std::nullopt;
+    }
+
+    uint64_t const mask = static_cast<uint64_t>(bucketCount - 1u) & static_cast<uint64_t>(typeId);
+    uint64_t       node = 0;
+    if (!load64(buckets + mask * 8u, node)) {
+        return std::nullopt;
+    }
+
+    uint64_t entities = 0;
+    if (!load64(registry + 0x50u, entities) || entities == 0) {
+        return std::nullopt;
+    }
+
+    bool     found = false;
+    uint64_t entry = 0;
+    for (uint32_t steps = 0; steps < kMaxComponentProbeNodes && node != kEnttNullNode; ++steps) {
+        if (node > (std::numeric_limits<uint64_t>::max() / 32u)
+            || entities > std::numeric_limits<uint64_t>::max() - node * 32u) {
+            return std::nullopt;
+        }
+        entry            = entities + node * 32u;
+        uint32_t foundId = 0;
+        if (!load32(entry + 8u, foundId)) {
+            return std::nullopt;
+        }
+        if (foundId == typeId) {
+            found = true;
+            break;
+        }
+        if (!load64(entry, node)) {
+            return std::nullopt;
+        }
+    }
+    if (!found) {
+        return std::nullopt;
+    }
+
+    uint64_t tombstone = 0;
+    if (!load64(registry + 0x58u, tombstone) || entry == tombstone) {
+        return std::nullopt;
+    }
+
+    uint64_t pool = 0;
+    if (!load64(entry + 0x10u, pool) || pool == 0) {
+        return std::nullopt;
+    }
+
+    uint64_t pages    = 0;
+    uint64_t pagesEnd = 0;
+    if (!load64(pool + 8u, pages) || !load64(pool + 0x10u, pagesEnd) || pages == 0 || pagesEnd < pages) {
+        return std::nullopt;
+    }
+    uint64_t const pageSpan = pagesEnd - pages;
+    if ((pageSpan & 7u) != 0) {
+        return std::nullopt;
+    }
+    uint64_t const pageCount = pageSpan >> 3;
+    uint64_t const pageIndex = (static_cast<uint64_t>(entityId) >> 11) & 0x7Fu;
+    if (pageIndex >= pageCount) {
+        return std::nullopt;
+    }
+
+    uint64_t page = 0;
+    if (!load64(pages + pageIndex * 8u, page) || page == 0) {
+        return std::nullopt;
+    }
+
+    uint32_t raw = 0;
+    if (!load32(page + static_cast<uint64_t>(entityId & 0x7FFu) * 4u, raw)) {
+        return std::nullopt;
+    }
+    if ((raw ^ (entityId & 0xFFFC0000u)) > 0x3FFFEu) {
+        return std::nullopt;
+    }
+
+    uint64_t dense = 0;
+    if (!load64(pool + 0x50u, dense) || dense == 0) {
+        return std::nullopt;
+    }
+
+    uint64_t const groupOffset = static_cast<uint64_t>(raw >> 4) & 0x3FF8u;
+    if (dense > std::numeric_limits<uint64_t>::max() - groupOffset) {
+        return std::nullopt;
+    }
+    uint64_t group = 0;
+    if (!load64(dense + groupOffset, group) || group == 0) {
+        return std::nullopt;
+    }
+
+    uint64_t const elemOffset = static_cast<uint64_t>(raw & 0x7Fu) * sizeof(T);
+    if (group > std::numeric_limits<uint64_t>::max() - elemOffset) {
+        return std::nullopt;
+    }
+    T value{};
+    if (!readProcessMemory(group + elemOffset, sizeof(value), &value)) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+[[nodiscard]] bool subChunkBlockResetImpl(
+    uintptr_t                 fnVa,
+    AndroidGameAnchors const& a,
+    void*                     subChunk,
+    void const*               block,
+    bool                      resetBlockLight,
+    bool                      resetSkyLight
+) noexcept {
+    if (!isSanePtr(subChunk) || !isSanePtr(block) || !isCodePtrInImage(fnVa, a)) {
+        return false;
+    }
+    reinterpret_cast<SubChunkBlockResetFn>(stripTag(fnVa))(subChunk, block, resetBlockLight, resetSkyLight);
+    return true;
+}
+
+[[nodiscard]] uintptr_t
+resolveRprVtableFn(void* rpr, int slot, uintptr_t fallbackVa, AndroidGameAnchors const& a) noexcept {
+    uintptr_t fn = fallbackVa;
+    if (isSanePtr(rpr) && slot >= 0 && isSaneAddr(a.vtableResourcePackRepository)) {
+        uintptr_t const vt = stripTag(readField<uintptr_t>(rpr, 0));
+        if (vt == stripTag(a.vtableResourcePackRepository)) {
+            uintptr_t const slotFn = readField<uintptr_t>(reinterpret_cast<void const*>(vt), slot * 8);
+            if (isCodePtrInImage(slotFn, a)) {
+                fn = slotFn;
+            }
+        }
+    }
+    return isCodePtrInImage(fn, a) ? stripTag(fn) : 0;
+}
+
+[[nodiscard]] bool
+prepareWorldPackDir(std::filesystem::path const& mountDir, std::filesystem::path const& embeddedDir) noexcept {
+    std::error_code             ec;
+    std::filesystem::path const worldPacksDir = mountDir / "resource_packs";
+    auto const                  status        = std::filesystem::symlink_status(worldPacksDir, ec);
+    if (!ec && status.type() != std::filesystem::file_type::not_found) {
+        std::filesystem::remove_all(worldPacksDir, ec);
+    }
+    ec.clear();
+    std::filesystem::create_directory_symlink(embeddedDir, worldPacksDir, ec);
+    if (!ec) {
+        return true;
+    }
+    ec.clear();
+    std::filesystem::rename(embeddedDir, worldPacksDir, ec);
+    return !ec;
+}
+
+void restoreWorldPackDir(std::filesystem::path const& mountDir) noexcept {
+    std::error_code             ec;
+    std::filesystem::path const worldPacksDir = mountDir / "resource_packs";
+    std::filesystem::path const embeddedDir   = mountDir / "embedded";
+    auto const                  status        = std::filesystem::symlink_status(worldPacksDir, ec);
+    if (ec || status.type() == std::filesystem::file_type::not_found) {
+        return;
+    }
+    if (status.type() == std::filesystem::file_type::symlink) {
+        std::filesystem::remove(worldPacksDir, ec);
+        return;
+    }
+    if (!std::filesystem::exists(embeddedDir, ec)) {
+        ec.clear();
+        std::filesystem::rename(worldPacksDir, embeddedDir, ec);
+    }
+}
+
 bool clientInstanceUpdateDetour(void* ci, bool a, bool b) {
     return AndroidGameRuntime::instance().onClientInstanceUpdate(ci, a, b);
 }
@@ -772,6 +1013,34 @@ int ssfUpdateThunkDetour(void* ssf) { return AndroidGameRuntime::instance().onSs
 uintptr_t ssfStreamPauseDetour(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     return AndroidGameRuntime::instance().onSsfStreamPause(ssf, a1, a2, a3);
 }
+
+void actorRenderDispatcherRender6Detour(
+    void*       self,
+    void*       ctx,
+    void*       actor,
+    void const* cameraTargetPos,
+    void const* pos,
+    void const* rot,
+    bool        ignoreLighting
+) {
+    AndroidGameRuntime::instance()
+        .onActorRenderDispatcherRender6(self, ctx, actor, cameraTargetPos, pos, rot, ignoreLighting);
+}
+
+void actorRenderDispatcherRender5Detour(
+    void*       self,
+    void*       ctx,
+    void*       actor,
+    void const* pos,
+    void const* rot,
+    bool        ignoreLighting
+) {
+    AndroidGameRuntime::instance().onActorRenderDispatcherRender5(self, ctx, actor, pos, rot, ignoreLighting);
+}
+
+void actorRenderDispatcherRender3Detour(void* self, void* ctx, void* actor, bool ignoreLighting) {
+    AndroidGameRuntime::instance().onActorRenderDispatcherRender3(self, ctx, actor, ignoreLighting);
+}
 #endif
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -873,6 +1142,9 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle ssfUpdateHook{};
     pl::memory::HookHandle ssfUpdateThunkHook{};
     pl::memory::HookHandle ssfStreamPauseHook{};
+    pl::memory::HookHandle actorRenderDispatcherRender6Hook{};
+    pl::memory::HookHandle actorRenderDispatcherRender5Hook{};
+    pl::memory::HookHandle actorRenderDispatcherRender3Hook{};
     std::array<pl::memory::HookHandle, AndroidGameRuntime::kMaxContainerKeepOpenHooks> containerIsStillValidHooks;
 #endif
 };
@@ -1267,6 +1539,9 @@ void AndroidGameRuntime::shutdown() {
     (void)setSolidSkyEnabled(false);
     (void)setRenderChunkHooksEnabled(false);
     (void)setFmodNrtHooksEnabled(false);
+    (void)setEntityRenderHooksEnabled(false);
+    clearEntityVisibility();
+    unmountReplayResourcePacks();
     {
         std::lock_guard lock(mHudVisibilityMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -1386,6 +1661,9 @@ void AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigSsfUpdate);
             clearOrigPtr(mOrigSsfUpdateThunk);
             clearOrigPtr(mOrigSsfStreamPause);
+            clearOrigPtr(mOrigActorRenderDispatcherRender6);
+            clearOrigPtr(mOrigActorRenderDispatcherRender5);
+            clearOrigPtr(mOrigActorRenderDispatcherRender3);
             mGameRenderer.store(nullptr, std::memory_order_release);
             mSoundSystemFmod.store(nullptr, std::memory_order_release);
             mFmodSystem.store(nullptr, std::memory_order_release);
@@ -1538,6 +1816,8 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     out.exportClockHooked           = mExportClockHooked.load(std::memory_order_acquire);
     out.renderChunkHooked           = mRenderChunkHooked.load(std::memory_order_acquire);
     out.fmodNrtHooked               = mFmodNrtHooked.load(std::memory_order_acquire);
+    out.entityRenderHooked          = mEntityRenderHooked.load(std::memory_order_acquire);
+    out.resourcePackRepoReady       = hasResourcePackRepoHooks();
     out.nativeUiHooked              = mNativeUiHooked.load(std::memory_order_acquire);
     out.hasClient               = isSanePtr(mClientInstance.load(std::memory_order_acquire));
     out.hasScreenModel          = isSanePtr(mScreenModel.load(std::memory_order_acquire));
@@ -4805,6 +5085,630 @@ uintptr_t AndroidGameRuntime::onSsfStreamPause(void* ssf, uintptr_t a1, uintptr_
 
     auto orig = reinterpret_cast<SsfStreamPauseFn>(loadOrigPtr(mOrigSsfStreamPause));
     return orig ? orig(ssf, a1, a2, a3) : 0;
+}
+
+bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
+    if (!enable) {
+        std::lock_guard lock(mEntityRenderMutex);
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        if (mHookOwner) {
+            mHookOwner->actorRenderDispatcherRender3Hook.reset();
+            mHookOwner->actorRenderDispatcherRender5Hook.reset();
+            mHookOwner->actorRenderDispatcherRender6Hook.reset();
+        }
+#endif
+        clearOrigPtr(mOrigActorRenderDispatcherRender3);
+        clearOrigPtr(mOrigActorRenderDispatcherRender5);
+        clearOrigPtr(mOrigActorRenderDispatcherRender6);
+        mEntityRender3Hooked.store(false, std::memory_order_release);
+        mEntityRender5Hooked.store(false, std::memory_order_release);
+        mEntityRender6Hooked.store(false, std::memory_order_release);
+        mEntityRenderHooked.store(false, std::memory_order_release);
+        return true;
+    }
+
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    std::lock_guard lock(mEntityRenderMutex);
+    if (mEntityRenderHooked.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    AndroidGameAnchors anchorsCopy;
+    bool               initialized = false;
+    {
+        std::lock_guard lifecycleLock(mLifecycleMutex);
+        initialized = mInitialized;
+        anchorsCopy = mDetourAnchors;
+    }
+    if (!initialized || mStopping.load(std::memory_order_acquire) || !mHookOwner) {
+        return false;
+    }
+
+    auto rollback = [&]() {
+        mHookOwner->actorRenderDispatcherRender3Hook.reset();
+        mHookOwner->actorRenderDispatcherRender5Hook.reset();
+        mHookOwner->actorRenderDispatcherRender6Hook.reset();
+        clearOrigPtr(mOrigActorRenderDispatcherRender3);
+        clearOrigPtr(mOrigActorRenderDispatcherRender5);
+        clearOrigPtr(mOrigActorRenderDispatcherRender6);
+        mEntityRender3Hooked.store(false, std::memory_order_release);
+        mEntityRender5Hooked.store(false, std::memory_order_release);
+        mEntityRender6Hooked.store(false, std::memory_order_release);
+        mEntityRenderHooked.store(false, std::memory_order_release);
+    };
+
+    bool const render6Ok = mEntityRender6Hooked.load(std::memory_order_acquire)
+                        || installDetour(
+                               anchorsCopy.actorRenderDispatcherRender6Va,
+                               anchorsCopy,
+                               reinterpret_cast<pl::memory::FuncPtr>(&actorRenderDispatcherRender6Detour),
+                               mOrigActorRenderDispatcherRender6,
+                               mHookOwner->actorRenderDispatcherRender6Hook,
+                               mEntityRender6Hooked,
+                               "ActorRenderDispatcher::render6"
+                        );
+    bool const render5Ok = mEntityRender5Hooked.load(std::memory_order_acquire)
+                        || installDetour(
+                               anchorsCopy.actorRenderDispatcherRender5Va,
+                               anchorsCopy,
+                               reinterpret_cast<pl::memory::FuncPtr>(&actorRenderDispatcherRender5Detour),
+                               mOrigActorRenderDispatcherRender5,
+                               mHookOwner->actorRenderDispatcherRender5Hook,
+                               mEntityRender5Hooked,
+                               "ActorRenderDispatcher::render5"
+                        );
+    bool const render3Ok = mEntityRender3Hooked.load(std::memory_order_acquire)
+                        || installDetour(
+                               anchorsCopy.actorRenderDispatcherRender3Va,
+                               anchorsCopy,
+                               reinterpret_cast<pl::memory::FuncPtr>(&actorRenderDispatcherRender3Detour),
+                               mOrigActorRenderDispatcherRender3,
+                               mHookOwner->actorRenderDispatcherRender3Hook,
+                               mEntityRender3Hooked,
+                               "ActorRenderDispatcher::render3"
+                        );
+
+    if (render6Ok && render5Ok && render3Ok) {
+        mEntityRenderHooked.store(true, std::memory_order_release);
+        ports::logInfo("AndroidGameRuntime: installed ActorRenderDispatcher entity visibility hooks");
+        return true;
+    }
+
+    ports::logWarn(
+        "AndroidGameRuntime: entity render hooks incomplete (render6={}, render5={}, render3={}); rolling back",
+        render6Ok,
+        render5Ok,
+        render3Ok
+    );
+    rollback();
+    return false;
+#else
+    ports::logWarn("AndroidGameRuntime: entity render hooks unavailable without preloader hook backend");
+    return false;
+#endif
+}
+
+bool AndroidGameRuntime::isEntityRenderHooksInstalled() const noexcept {
+    return mEntityRenderHooked.load(std::memory_order_acquire);
+}
+
+void AndroidGameRuntime::setEntityVisibility(core::replay::EntityVisibilityState state) {
+    bool const filtersActors = filtersAnyActor(state);
+    bool const hideParticles = state.hideParticles;
+    if (!filtersActors && !hideParticles) {
+        clearEntityVisibility();
+        return;
+    }
+    {
+        std::unique_lock lock(mEntityVisibilityMutex);
+        mEntityVisibility = std::move(state);
+    }
+    mEntityVisibilityFiltersActors.store(filtersActors, std::memory_order_release);
+    mEntityVisibilityHideParticles.store(hideParticles, std::memory_order_release);
+}
+
+void AndroidGameRuntime::clearEntityVisibility() {
+    mEntityVisibilityFiltersActors.store(false, std::memory_order_release);
+    mEntityVisibilityHideParticles.store(false, std::memory_order_release);
+    std::unique_lock lock(mEntityVisibilityMutex);
+    mEntityVisibility = {};
+}
+
+bool AndroidGameRuntime::areReplayParticlesHidden() const noexcept {
+    return mEntityVisibilityHideParticles.load(std::memory_order_acquire) && visuals::isReplayHudContextActive();
+}
+
+void* AndroidGameRuntime::getActorSpatialNetworkData(void const* actor) const noexcept {
+    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(actor)) {
+        return nullptr;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (!isCodePtrInImage(a.actorGetSpatialNetworkDataVa, a)) {
+        return nullptr;
+    }
+    void* const data = reinterpret_cast<ActorGetSpatialNetworkDataFn>(stripTag(a.actorGetSpatialNetworkDataVa))(actor);
+    return isSanePtr(data) ? data : nullptr;
+}
+
+bool AndroidGameRuntime::isSpectatorPlayer(uintptr_t actorAddr) const noexcept {
+    auto const gameType = probeEnttActorComponent<int32_t>(actorAddr, kActorGameTypeComponentId);
+    return gameType && *gameType == kGameTypeSpectator;
+}
+
+bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
+    if (!isSanePtr(actor) || !mEntityVisibilityFiltersActors.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!visuals::isReplayHudContextActive()) {
+        return false;
+    }
+
+    uintptr_t const actorAddr = stripTag(reinterpret_cast<uintptr_t>(actor));
+    uintptr_t       vptr      = 0;
+    if (!readProcessMemory(actorAddr, sizeof(vptr), &vptr)) {
+        return false;
+    }
+    vptr = stripTag(vptr);
+    if (mDetourAnchors.vtableLocalPlayer != 0 && vptr == stripTag(mDetourAnchors.vtableLocalPlayer)) {
+        return false;
+    }
+
+    bool const isPlayer =
+        (vptr != 0)
+        && ((mDetourAnchors.vtableRemotePlayer != 0 && vptr == stripTag(mDetourAnchors.vtableRemotePlayer))
+            || (mDetourAnchors.vtablePlayer != 0 && vptr == stripTag(mDetourAnchors.vtablePlayer)));
+
+    std::shared_lock lock(mEntityVisibilityMutex);
+    if (!mEntityVisibilityFiltersActors.load(std::memory_order_acquire)) {
+        return false;
+    }
+    auto const& s = mEntityVisibility;
+
+    if (!s.hiddenUniqueIds.empty()) {
+        if (auto const uniqueId = probeEnttActorComponent<int64_t>(actorAddr, kActorUniqueIdComponentId);
+            uniqueId && *uniqueId != -1 && s.hiddenUniqueIds.contains(*uniqueId)) {
+            return true;
+        }
+    }
+
+    if (isPlayer) {
+        return s.hidePlayers || (s.hideSpectators && isSpectatorPlayer(actorAddr));
+    }
+
+    if (!s.hideItemDrops && !s.hideXpOrbs && !s.hideProjectiles && !s.hideHostileMobs && !s.hidePassiveMobs
+        && !s.hideOtherEntities) {
+        return false;
+    }
+
+    auto const typeOpt = probeEnttActorComponent<uint32_t>(actorAddr, kActorTypeComponentId);
+    if (!typeOpt) {
+        return false;
+    }
+    uint32_t const type = *typeOpt;
+    if (type == kActorTypeItemEntity) {
+        return s.hideItemDrops;
+    }
+    if (type == kActorTypeExperience) {
+        return s.hideXpOrbs;
+    }
+    if (isProjectileActorType(type)) {
+        return s.hideProjectiles;
+    }
+    if (type == kActorTypeArmorStand) {
+        return s.hideOtherEntities;
+    }
+
+    uint32_t categories = 0;
+    if (readProcessMemory(actorAddr + kActorCategoriesOffset, sizeof(categories), &categories)) {
+        if ((categories & kActorCategoryMonster) == kActorCategoryMonster) {
+            return s.hideHostileMobs;
+        }
+        if ((categories & kActorCategoryMob) == kActorCategoryMob) {
+            return s.hidePassiveMobs;
+        }
+    }
+    return s.hideOtherEntities;
+}
+
+void AndroidGameRuntime::onActorRenderDispatcherRender6(
+    void*       self,
+    void*       ctx,
+    void*       actor,
+    void const* cameraTargetPos,
+    void const* pos,
+    void const* rot,
+    bool        ignoreLighting
+) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire) && isActorFilteredOut(actor)) {
+        return;
+    }
+
+    auto orig = reinterpret_cast<ActorRenderDispatcherRender6Fn>(loadOrigPtr(mOrigActorRenderDispatcherRender6));
+    if (orig) {
+        orig(self, ctx, actor, cameraTargetPos, pos, rot, ignoreLighting);
+    }
+}
+
+void AndroidGameRuntime::onActorRenderDispatcherRender5(
+    void*       self,
+    void*       ctx,
+    void*       actor,
+    void const* pos,
+    void const* rot,
+    bool        ignoreLighting
+) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire) && isActorFilteredOut(actor)) {
+        return;
+    }
+
+    auto orig = reinterpret_cast<ActorRenderDispatcherRender5Fn>(loadOrigPtr(mOrigActorRenderDispatcherRender5));
+    if (orig) {
+        orig(self, ctx, actor, pos, rot, ignoreLighting);
+    }
+}
+
+void AndroidGameRuntime::onActorRenderDispatcherRender3(void* self, void* ctx, void* actor, bool ignoreLighting) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire) && isActorFilteredOut(actor)) {
+        return;
+    }
+
+    auto orig = reinterpret_cast<ActorRenderDispatcherRender3Fn>(loadOrigPtr(mOrigActorRenderDispatcherRender3));
+    if (orig) {
+        orig(self, ctx, actor, ignoreLighting);
+    }
+}
+
+bool AndroidGameRuntime::hasSubChunkDirectHooks() const noexcept {
+    return !mStopping.load(std::memory_order_acquire) && mDetourAnchors.hasSubChunkDirectHooks();
+}
+
+int32_t AndroidGameRuntime::subChunkStride() const noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return -1;
+    }
+    return mDetourAnchors.subChunkStride;
+}
+
+bool AndroidGameRuntime::resetSubChunkLights(void* subChunk, bool resetBlockLight, bool resetSkyLight) const noexcept {
+    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(subChunk)) {
+        return false;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (!isCodePtrInImage(a.subChunkResetLightsVa, a)) {
+        return false;
+    }
+    reinterpret_cast<SubChunkResetLightsFn>(stripTag(a.subChunkResetLightsVa))(
+        subChunk,
+        resetBlockLight,
+        resetSkyLight
+    );
+    return true;
+}
+
+bool AndroidGameRuntime::resetSubChunk(
+    void*       subChunk,
+    void const* block,
+    bool        resetBlockLight,
+    bool        resetSkyLight
+) const noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    return subChunkBlockResetImpl(a.subChunkResetVa, a, subChunk, block, resetBlockLight, resetSkyLight);
+}
+
+bool AndroidGameRuntime::setSubChunkBlocksToUniform(
+    void*       subChunk,
+    void const* block,
+    bool        resetBlockLight,
+    bool        resetSkyLight
+) const noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    return subChunkBlockResetImpl(a.subChunkSetBlocksToUniformVa, a, subChunk, block, resetBlockLight, resetSkyLight);
+}
+
+void* AndroidGameRuntime::getLevelChunkSubChunk(void* levelChunk, int16_t absY) const noexcept {
+    if (mStopping.load(std::memory_order_acquire) || !isSanePtr(levelChunk)) {
+        return nullptr;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (!isCodePtrInImage(a.levelChunkGetSubChunkVa, a)) {
+        return nullptr;
+    }
+    void* const sc = reinterpret_cast<LevelChunkGetSubChunkFn>(stripTag(a.levelChunkGetSubChunkVa))(levelChunk, absY);
+    return isSanePtr(sc) ? sc : nullptr;
+}
+
+uintptr_t AndroidGameRuntime::levelChunkDeserializeSubChunkFn() const noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    return isCodePtrInImage(a.levelChunkDeserializeSubChunkVa, a) ? stripTag(a.levelChunkDeserializeSubChunkVa) : 0;
+}
+
+uintptr_t AndroidGameRuntime::levelChunkDeserializeBiomesFn() const noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    return isCodePtrInImage(a.levelChunkDeserializeBiomesVa, a) ? stripTag(a.levelChunkDeserializeBiomesVa) : 0;
+}
+
+uintptr_t AndroidGameRuntime::levelChunkDeserializeBorderBlocksFn() const noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    return isCodePtrInImage(a.levelChunkDeserializeBorderBlocksVa, a) ? stripTag(a.levelChunkDeserializeBorderBlocksVa)
+                                                                      : 0;
+}
+
+bool AndroidGameRuntime::hasResourcePackRepoHooks() const noexcept {
+    return !mStopping.load(std::memory_order_acquire) && mDetourAnchors.hasResourcePackRepoHooks();
+}
+
+void* AndroidGameRuntime::getResourcePackRepositoryOnGameThread() const noexcept {
+    if (mStopping.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    void* const ci = mClientInstance.load(std::memory_order_acquire);
+    if (!isSanePtr(ci)) {
+        return nullptr;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (isCodePtrInImage(a.ciGetResourcePackRepoVa, a)) {
+        void* const rpr = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetResourcePackRepoVa))(ci);
+        if (isSanePtr(rpr)) {
+            return rpr;
+        }
+    }
+    void* const mg = getMinecraftGamePtr(ci, a);
+    if (isSanePtr(mg)) {
+        if (a.mgResourcePackRepoOff >= 0) {
+            void* const rpr = readField<void*>(mg, a.mgResourcePackRepoOff);
+            if (isSanePtr(rpr)) {
+                return rpr;
+            }
+        }
+        if (isCodePtrInImage(a.mgGetResourcePackRepoVa, a)) {
+            void* const rpr = reinterpret_cast<MgPtrFn>(stripTag(a.mgGetResourcePackRepoVa))(mg);
+            if (isSanePtr(rpr)) {
+                return rpr;
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool AndroidGameRuntime::refreshResourcePacksOnGameThread() const noexcept {
+    void* const rpr = getResourcePackRepositoryOnGameThread();
+    if (!isSanePtr(rpr)) {
+        return false;
+    }
+    AndroidGameAnchors const& a  = mDetourAnchors;
+    uintptr_t const           fn = resolveRprVtableFn(rpr, a.rprRefreshPacksSlot, a.rprRefreshPacksVa, a);
+    if (fn == 0) {
+        return false;
+    }
+    reinterpret_cast<RprVoidFn>(fn)(rpr);
+    return true;
+}
+
+bool AndroidGameRuntime::applyWorldResourcePacksOnGameThread(
+    std::string_view worldPath,
+    bool             refreshPacks
+) const noexcept {
+    if (worldPath.empty()) {
+        return false;
+    }
+    void* const rpr = getResourcePackRepositoryOnGameThread();
+    if (!isSanePtr(rpr)) {
+        return false;
+    }
+    AndroidGameAnchors const& a  = mDetourAnchors;
+    uintptr_t const           fn = resolveRprVtableFn(
+        rpr,
+        refreshPacks ? a.rprAddWorldResourcePacksSlot : a.rprAddWorldPackSourceSlot,
+        refreshPacks ? a.rprAddWorldResourcePacksVa : a.rprAddWorldPackSourceVa,
+        a
+    );
+    if (fn == 0) {
+        return false;
+    }
+
+    McLibcxxString rawPath{};
+    if (worldPath.size() <= 22u) {
+        auto* bytes = reinterpret_cast<uint8_t*>(&rawPath);
+        bytes[0]    = static_cast<uint8_t>(worldPath.size() << 1u);
+        std::memcpy(bytes + 1, worldPath.data(), worldPath.size());
+        bytes[1u + worldPath.size()] = '\0';
+        reinterpret_cast<RprPathFn>(fn)(rpr, &rawPath);
+        return true;
+    }
+
+    // Read-only long-mode libc++ string view: addWorldPackSource copies via std::string::assign
+    // and never mutates or frees the argument.
+    std::string ownedPath(worldPath);
+    rawPath.words[0] = static_cast<uint64_t>((ownedPath.size() + 1u) | 1ULL);
+    rawPath.words[1] = static_cast<uint64_t>(ownedPath.size());
+    rawPath.words[2] = reinterpret_cast<uint64_t>(ownedPath.c_str());
+    reinterpret_cast<RprPathFn>(fn)(rpr, &rawPath);
+    return true;
+}
+
+bool AndroidGameRuntime::addWorldPackSourceOnGameThread(std::string_view worldPath) const noexcept {
+    return applyWorldResourcePacksOnGameThread(worldPath, false);
+}
+
+bool AndroidGameRuntime::addWorldResourcePacksOnGameThread(std::string_view worldPath) const noexcept {
+    return applyWorldResourcePacksOnGameThread(worldPath, true);
+}
+
+bool AndroidGameRuntime::removePacksLoadedFromWorldOnGameThread() const noexcept {
+    void* const rpr = getResourcePackRepositoryOnGameThread();
+    if (!isSanePtr(rpr)) {
+        return false;
+    }
+    AndroidGameAnchors const& a = mDetourAnchors;
+    uintptr_t const           fn =
+        resolveRprVtableFn(rpr, a.rprRemovePacksLoadedFromWorldSlot, a.rprRemovePacksLoadedFromWorldVa, a);
+    if (fn == 0) {
+        return false;
+    }
+    reinterpret_cast<RprVoidFn>(fn)(rpr);
+    return true;
+}
+
+bool AndroidGameRuntime::runOnGameThreadSync(std::function<bool()> fn) {
+    if (!fn) {
+        return false;
+    }
+    if (std::this_thread::get_id() == mGameThreadId.load(std::memory_order_acquire)) {
+        return fn();
+    }
+    if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    struct SyncGate {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        std::atomic<bool>       claimed{false};
+        bool                    done{false};
+        bool                    ok{false};
+    };
+
+    auto gate = std::make_shared<SyncGate>();
+    enqueueGameTask([fn = std::move(fn), gate](void*) mutable {
+        if (gate->claimed.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        bool const ok = fn();
+        {
+            std::lock_guard lk(gate->mutex);
+            gate->ok   = ok;
+            gate->done = true;
+        }
+        gate->cv.notify_all();
+    });
+
+    std::unique_lock lk(gate->mutex);
+    if (!gate->cv.wait_for(lk, std::chrono::seconds(2), [&] {
+            return gate->done || mStopping.load(std::memory_order_acquire);
+        })) {
+        if (!gate->claimed.exchange(true, std::memory_order_acq_rel)) {
+            return false;
+        }
+        gate->cv.wait(lk, [&] { return gate->done; });
+    } else if (!gate->done && !gate->claimed.exchange(true, std::memory_order_acq_rel)) {
+        return false;
+    } else if (!gate->done) {
+        gate->cv.wait(lk, [&] { return gate->done; });
+    }
+    return gate->done && gate->ok;
+}
+
+bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& replayFile) {
+    if (mStopping.load(std::memory_order_acquire) || !hasResourcePackRepoHooks()) {
+        return false;
+    }
+    auto* const host = ports::tryPlatformHost();
+    if (!host) {
+        return false;
+    }
+    std::filesystem::path const dataDir = host->dataDir();
+    if (dataDir.empty()) {
+        return false;
+    }
+    std::filesystem::path const sharedTempDir = dataDir / "temp";
+
+    unmountReplayResourcePacks();
+
+    std::optional<core::io::packs::PreparedPackMount> mounted;
+    try {
+        mounted = core::io::packs::prepareReplayPackMount(replayFile, sharedTempDir);
+    } catch (std::exception const& ex) {
+        ports::logWarn("AndroidGameRuntime: failed to prepare replay resource packs: {}", ex.what());
+        return false;
+    }
+    if (!mounted) {
+        return false;
+    }
+
+    if (!prepareWorldPackDir(mounted->mountDir, mounted->embeddedDir)) {
+        ports::logWarn("AndroidGameRuntime: failed to map replay resource_packs directory");
+        core::io::packs::releaseReplayPackMount(mounted->mountDir, sharedTempDir);
+        return false;
+    }
+
+    std::string const worldPath = core::util::pathToUtf8(mounted->mountDir);
+    bool const        added =
+        runOnGameThreadSync([this, worldPath]() { return addWorldResourcePacksOnGameThread(worldPath); });
+
+    if (!added) {
+        restoreWorldPackDir(mounted->mountDir);
+        core::io::packs::releaseReplayPackMount(mounted->mountDir, sharedTempDir);
+        return false;
+    }
+
+    {
+        std::lock_guard lock(mResourcePackMutex);
+        mActivePackMountDir      = mounted->mountDir;
+        mActivePackSharedTempDir = sharedTempDir;
+    }
+    ports::logInfo(
+        "AndroidGameRuntime: mounted {} replay resource packs ({} files{})",
+        mounted->mountedFolders,
+        mounted->files,
+        mounted->fromCache ? ", cached" : ""
+    );
+    return true;
+}
+
+void AndroidGameRuntime::unmountReplayResourcePacks() {
+    std::filesystem::path mountDir;
+    std::filesystem::path sharedTempDir;
+    {
+        std::lock_guard lock(mResourcePackMutex);
+        if (mActivePackMountDir.empty()) {
+            return;
+        }
+        mountDir      = std::move(mActivePackMountDir);
+        sharedTempDir = std::move(mActivePackSharedTempDir);
+        mActivePackMountDir.clear();
+        mActivePackSharedTempDir.clear();
+    }
+
+    if (!mStopping.load(std::memory_order_acquire)) {
+        (void)runOnGameThreadSync([this]() { return removePacksLoadedFromWorldOnGameThread(); });
+    }
+
+    restoreWorldPackDir(mountDir);
+    if (!sharedTempDir.empty()) {
+        try {
+            core::io::packs::releaseReplayPackMount(mountDir, sharedTempDir);
+        } catch (std::exception const& ex) {
+            ports::logWarn("AndroidGameRuntime: failed to release replay resource packs: {}", ex.what());
+        }
+    } else {
+        std::error_code ec;
+        std::filesystem::remove_all(mountDir, ec);
+    }
 }
 
 } // namespace playback::platform::android

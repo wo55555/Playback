@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/camera/CameraProjectionQueue.h"
+#include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/runtime/OfflineTickGate.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -20,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -57,6 +59,8 @@ struct AndroidRuntimeStatus {
     bool        exportClockHooked{false};
     bool        renderChunkHooked{false};
     bool        fmodNrtHooked{false};
+    bool        entityRenderHooked{false};
+    bool        resourcePackRepoReady{false};
     bool        nativeUiHooked{false};
     bool        hasClient{false};
     bool        hasScreenModel{false};
@@ -249,6 +253,37 @@ public:
     bool                driveSoundSystemFmodUpdate(float dt) noexcept;
     int                 driveFmodSystemUpdate() noexcept;
 
+    bool                setEntityRenderHooksEnabled(bool enable);
+    [[nodiscard]] bool  isEntityRenderHooksInstalled() const noexcept;
+    void                setEntityVisibility(core::replay::EntityVisibilityState state);
+    void                clearEntityVisibility();
+    [[nodiscard]] bool  areReplayParticlesHidden() const noexcept;
+    [[nodiscard]] void* getActorSpatialNetworkData(void const* actor) const noexcept;
+
+    [[nodiscard]] bool    hasSubChunkDirectHooks() const noexcept;
+    [[nodiscard]] int32_t subChunkStride() const noexcept;
+    bool                  resetSubChunkLights(void* subChunk, bool resetBlockLight, bool resetSkyLight) const noexcept;
+    bool resetSubChunk(void* subChunk, void const* block, bool resetBlockLight, bool resetSkyLight) const noexcept;
+    bool setSubChunkBlocksToUniform(
+        void*       subChunk,
+        void const* block,
+        bool        resetBlockLight,
+        bool        resetSkyLight
+    ) const noexcept;
+    [[nodiscard]] void*     getLevelChunkSubChunk(void* levelChunk, int16_t absY) const noexcept;
+    [[nodiscard]] uintptr_t levelChunkDeserializeSubChunkFn() const noexcept;
+    [[nodiscard]] uintptr_t levelChunkDeserializeBiomesFn() const noexcept;
+    [[nodiscard]] uintptr_t levelChunkDeserializeBorderBlocksFn() const noexcept;
+
+    [[nodiscard]] bool  hasResourcePackRepoHooks() const noexcept;
+    [[nodiscard]] void* getResourcePackRepositoryOnGameThread() const noexcept;
+    bool                refreshResourcePacksOnGameThread() const noexcept;
+    bool                addWorldPackSourceOnGameThread(std::string_view worldPath) const noexcept;
+    bool                addWorldResourcePacksOnGameThread(std::string_view worldPath) const noexcept;
+    bool                removePacksLoadedFromWorldOnGameThread() const noexcept;
+    [[nodiscard]] bool  mountReplayResourcePacks(std::filesystem::path const& replayFile);
+    void                unmountReplayResourcePacks();
+
     void                   setContainerKeepOpen(bool enable);
     void                   releaseContainerKeepOpen();
     [[nodiscard]] uint64_t containerKeepOpenOverrides() const noexcept;
@@ -330,6 +365,24 @@ public:
     void      onSsfUpdate(void* ssf, float dt);
     int       onSsfUpdateThunk(void* ssf);
     uintptr_t onSsfStreamPause(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3);
+    void      onActorRenderDispatcherRender6(
+             void*       self,
+             void*       ctx,
+             void*       actor,
+             void const* cameraTargetPos,
+             void const* pos,
+             void const* rot,
+             bool        ignoreLighting
+         );
+    void onActorRenderDispatcherRender5(
+        void*       self,
+        void*       ctx,
+        void*       actor,
+        void const* pos,
+        void const* rot,
+        bool        ignoreLighting
+    );
+    void onActorRenderDispatcherRender3(void* self, void* ctx, void* actor, bool ignoreLighting);
 
 private:
     AndroidGameRuntime();
@@ -364,6 +417,11 @@ private:
     void        captureScreenModelFromController(void* ctrl, char const* source) noexcept;
     void        leavePauseScreen(void* ctrl) noexcept;
     void        captureSoundSystemFmod(void* ssf) noexcept;
+    [[nodiscard]] bool isActorFilteredOut(void const* actor) const noexcept;
+    [[nodiscard]] bool isSpectatorPlayer(uintptr_t actorAddr) const noexcept;
+    [[nodiscard]] bool
+         applyWorldResourcePacksOnGameThread(std::string_view worldPath, bool refreshPacks) const noexcept;
+    bool runOnGameThreadSync(std::function<bool()> fn);
 
     std::unique_ptr<HookOwner>     mHookOwner;
     std::unique_ptr<ProxyRegistry> mProxyRegistry;
@@ -590,6 +648,23 @@ private:
     void*              mOrigSsfUpdate{nullptr};
     void*              mOrigSsfUpdateThunk{nullptr};
     void*              mOrigSsfStreamPause{nullptr};
+
+    std::mutex                          mEntityRenderMutex;
+    std::atomic<bool>                   mEntityRender6Hooked{false};
+    std::atomic<bool>                   mEntityRender5Hooked{false};
+    std::atomic<bool>                   mEntityRender3Hooked{false};
+    std::atomic<bool>                   mEntityRenderHooked{false};
+    void*                               mOrigActorRenderDispatcherRender6{nullptr};
+    void*                               mOrigActorRenderDispatcherRender5{nullptr};
+    void*                               mOrigActorRenderDispatcherRender3{nullptr};
+    mutable std::shared_mutex           mEntityVisibilityMutex;
+    core::replay::EntityVisibilityState mEntityVisibility{};
+    std::atomic<bool>                   mEntityVisibilityFiltersActors{false};
+    std::atomic<bool>                   mEntityVisibilityHideParticles{false};
+
+    mutable std::mutex    mResourcePackMutex;
+    std::filesystem::path mActivePackMountDir;
+    std::filesystem::path mActivePackSharedTempDir;
 };
 
 } // namespace playback::platform::android
