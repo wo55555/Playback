@@ -362,6 +362,7 @@ local playback_core_files = {
     "src/playback/platform/io/LibzipArchive.cpp",
     "src/playback/platform/io/StbImageCodec.cpp",
     "src/playback/ports/PlatformHost.cpp",
+    "src/playback/ports/ProcessRunner.cpp",
     "src/playback/ports/ZipArchive.cpp",
     "src/playback/profiles/ActiveProfile.cpp",
     "src/playback/utils/PathUtils.cpp",
