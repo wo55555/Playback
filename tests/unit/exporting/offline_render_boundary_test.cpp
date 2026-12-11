@@ -1,4 +1,5 @@
 #include "playback/exporting/OfflineRenderBoundary.h"
+#include "playback/exporting/OfflineRenderRetryPolicy.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/ExportFrameCapture.h"
 
@@ -388,6 +389,191 @@ TEST(OfflineRenderBoundaryTest, FreezeAndTimelapseKeyframesAreSkippedOrApplied) 
     EXPECT_EQ(harness.session.cutSeekCalls, 1);
     EXPECT_EQ(harness.session.lastCutSeekTick, 6);
     EXPECT_FALSE(harness.session.lastCutSeekForced);
+}
+
+TEST(OfflineRenderRetryPolicyTest, LostSceneDelayDefaultsAdaptsClampsAndWrapsRing) {
+    OfflineRenderRetryPolicy policy;
+    EXPECT_EQ(policy.lostSceneRetryDelay(), OfflineRenderRetryPolicy::kMaxLostSceneRetryDelay);
+
+    for (size_t i = 0; i + 1 < OfflineRenderRetryPolicy::kMinSceneLatencySamples; ++i) {
+        policy.recordSceneLatency(std::chrono::milliseconds(100));
+        EXPECT_EQ(policy.lostSceneRetryDelay(), OfflineRenderRetryPolicy::kMaxLostSceneRetryDelay);
+    }
+
+    // 8th sample activates adaptive delay: 100ms * 3 = 300ms.
+    policy.recordSceneLatency(std::chrono::milliseconds(100));
+    EXPECT_EQ(policy.lostSceneRetryDelay(), std::chrono::milliseconds(300));
+
+    // Negative and tiny samples clamp to min delay once large samples age out; high samples clamp to max delay.
+    policy.recordSceneLatency(std::chrono::milliseconds(900));
+    EXPECT_EQ(policy.lostSceneRetryDelay(), OfflineRenderRetryPolicy::kMaxLostSceneRetryDelay);
+
+    // Push 64 tiny/negative samples to wrap the entire ring buffer and evict the 900ms spike.
+    for (size_t i = 0; i < OfflineRenderRetryPolicy::kSceneLatencyWindow; ++i) {
+        policy.recordSceneLatency(i == 0 ? std::chrono::milliseconds(-50) : std::chrono::milliseconds(20));
+    }
+    EXPECT_EQ(policy.lostSceneRetryDelay(), OfflineRenderRetryPolicy::kMinLostSceneRetryDelay);
+
+    // One moderate sample (150ms * 3 = 450ms) becomes the new window maximum.
+    policy.recordSceneLatency(std::chrono::milliseconds(150));
+    EXPECT_EQ(policy.lostSceneRetryDelay(), std::chrono::milliseconds(450));
+}
+
+TEST(OfflineRenderRetryPolicyTest, EvaluateAndRecordRetryEnforcesDelaysOverlaysAndCaps) {
+    OfflineRenderRetryPolicy policy;
+    for (size_t i = 0; i < OfflineRenderRetryPolicy::kMinSceneLatencySamples; ++i) {
+        policy.recordSceneLatency(std::chrono::milliseconds(200));
+    }
+    // Adaptive lost delay is 200ms * 3 = 600ms.
+    EXPECT_EQ(policy.lostSceneRetryDelay(), std::chrono::milliseconds(600));
+
+    auto const                            t0             = std::chrono::steady_clock::time_point{};
+    std::chrono::steady_clock::time_point retryStartedAt = {};
+    uint32_t                              sceneRetries   = 0;
+
+    // Early-submit delay: 249ms is not due, 250ms is due.
+    auto const earlyTooSoon =
+        policy.evaluateAndRecordRetry(t0 + std::chrono::milliseconds(249), t0, retryStartedAt, sceneRetries, true, 0);
+    EXPECT_FALSE(earlyTooSoon.shouldRetry);
+    EXPECT_EQ(sceneRetries, 0u);
+
+    auto const earlyDue =
+        policy.evaluateAndRecordRetry(t0 + std::chrono::milliseconds(250), t0, retryStartedAt, sceneRetries, true, 0);
+    EXPECT_TRUE(earlyDue.shouldRetry);
+    EXPECT_TRUE(earlyDue.early);
+    EXPECT_EQ(earlyDue.attempt, 1u);
+    EXPECT_EQ(earlyDue.waitedMs, 250);
+    EXPECT_EQ(earlyDue.retryingMs, 0);
+    EXPECT_EQ(sceneRetries, 1u);
+    EXPECT_EQ(retryStartedAt, t0 + std::chrono::milliseconds(250));
+
+    // Adaptive lost-scene delay: 599ms with < 3 overlays is not due, 600ms is due.
+    auto const render2     = t0 + std::chrono::milliseconds(300);
+    auto const lostTooSoon = policy.evaluateAndRecordRetry(
+        render2 + std::chrono::milliseconds(599),
+        render2,
+        retryStartedAt,
+        sceneRetries,
+        false,
+        OfflineRenderRetryPolicy::kLostSceneOverlaySubmits - 1
+    );
+    EXPECT_FALSE(lostTooSoon.shouldRetry);
+    EXPECT_EQ(sceneRetries, 1u);
+
+    auto const lostDue = policy.evaluateAndRecordRetry(
+        render2 + std::chrono::milliseconds(600),
+        render2,
+        retryStartedAt,
+        sceneRetries,
+        false,
+        0
+    );
+    EXPECT_TRUE(lostDue.shouldRetry);
+    EXPECT_FALSE(lostDue.early);
+    EXPECT_EQ(lostDue.attempt, 2u);
+    EXPECT_EQ(lostDue.waitedMs, 600);
+    EXPECT_EQ(lostDue.retryingMs, 650);
+    EXPECT_EQ(sceneRetries, 2u);
+
+    // Overlay submit threshold (>= 3) triggers immediately even at 1ms elapsed.
+    auto const render3    = t0 + std::chrono::milliseconds(1000);
+    auto const overlayDue = policy.evaluateAndRecordRetry(
+        render3 + std::chrono::milliseconds(1),
+        render3,
+        retryStartedAt,
+        sceneRetries,
+        false,
+        OfflineRenderRetryPolicy::kLostSceneOverlaySubmits
+    );
+    EXPECT_TRUE(overlayDue.shouldRetry);
+    EXPECT_FALSE(overlayDue.early);
+    EXPECT_EQ(overlayDue.attempt, 3u);
+    EXPECT_EQ(overlayDue.waitedMs, 1);
+    EXPECT_EQ(sceneRetries, 3u);
+
+    // Duration cap (120s from retryStartedAt) blocks further retries.
+    auto const durationCapped = policy.evaluateAndRecordRetry(
+        retryStartedAt + OfflineRenderRetryPolicy::kMaxSceneRetryDuration,
+        retryStartedAt + OfflineRenderRetryPolicy::kMaxSceneRetryDuration - std::chrono::milliseconds(10),
+        retryStartedAt,
+        sceneRetries,
+        false,
+        OfflineRenderRetryPolicy::kLostSceneOverlaySubmits
+    );
+    EXPECT_FALSE(durationCapped.shouldRetry);
+    EXPECT_EQ(sceneRetries, 3u);
+
+    // Retry count cap blocks further retries even within the duration window.
+    uint32_t   maxRetries  = OfflineRenderRetryPolicy::kMaxMissedSceneRetries;
+    auto const countCapped = policy.evaluateAndRecordRetry(
+        retryStartedAt + std::chrono::milliseconds(1000),
+        retryStartedAt,
+        retryStartedAt,
+        maxRetries,
+        true,
+        OfflineRenderRetryPolicy::kLostSceneOverlaySubmits
+    );
+    EXPECT_FALSE(countCapped.shouldRetry);
+    EXPECT_EQ(maxRetries, OfflineRenderRetryPolicy::kMaxMissedSceneRetries);
+}
+
+TEST(OfflineRenderRetryPolicyTest, CompletedFrameStatsAndTakeSummaryAndReset) {
+    OfflineRenderRetryPolicy policy;
+    auto const               t0             = std::chrono::steady_clock::time_point{};
+    auto                     retryStartedAt = t0;
+    uint32_t                 sceneRetries   = 0;
+
+    // Trigger one early retry and one lost retry.
+    auto const d1 = policy.evaluateAndRecordRetry(
+        t0 + OfflineRenderRetryPolicy::kMissedSceneRetryDelay,
+        t0,
+        retryStartedAt,
+        sceneRetries,
+        true,
+        0
+    );
+    EXPECT_TRUE(d1.shouldRetry);
+    auto const d2 = policy.evaluateAndRecordRetry(
+        t0 + std::chrono::milliseconds(300),
+        t0 + std::chrono::milliseconds(290),
+        retryStartedAt,
+        sceneRetries,
+        false,
+        OfflineRenderRetryPolicy::kLostSceneOverlaySubmits
+    );
+    EXPECT_TRUE(d2.shouldRetry);
+
+    // Zero-retry completion is ignored.
+    policy.noteCompletedFrameRetries(10, 0, std::chrono::milliseconds(50));
+    policy.noteCompletedFrameRetries(11, 2, std::chrono::milliseconds(400));
+    policy.noteCompletedFrameRetries(12, 5, std::chrono::milliseconds(1200));
+    // Equal or lower retry count does not overwrite worst frame.
+    policy.noteCompletedFrameRetries(13, 5, std::chrono::milliseconds(9000));
+    policy.noteCompletedFrameRetries(14, 1, std::chrono::milliseconds(100));
+
+    // Also fill latency samples so we can verify takeSummaryAndReset resets latency history too.
+    for (size_t i = 0; i < OfflineRenderRetryPolicy::kMinSceneLatencySamples; ++i) {
+        policy.recordSceneLatency(std::chrono::milliseconds(100));
+    }
+    EXPECT_EQ(policy.lostSceneRetryDelay(), std::chrono::milliseconds(300));
+
+    auto const summary = policy.takeSummaryAndReset();
+    EXPECT_EQ(summary.earlyRetries, 1u);
+    EXPECT_EQ(summary.lostRetries, 1u);
+    EXPECT_EQ(summary.framesRetried, 4u);
+    EXPECT_EQ(summary.maxFrameRetries, 5u);
+    EXPECT_EQ(summary.maxFrameRetriesFrame, 12u);
+    EXPECT_EQ(summary.maxFrameRetrying, std::chrono::milliseconds(1200));
+
+    // After reset, summary is zeroed and lostSceneRetryDelay returns default max.
+    EXPECT_EQ(policy.lostSceneRetryDelay(), OfflineRenderRetryPolicy::kMaxLostSceneRetryDelay);
+    auto const afterReset = policy.takeSummaryAndReset();
+    EXPECT_EQ(afterReset.earlyRetries, 0u);
+    EXPECT_EQ(afterReset.lostRetries, 0u);
+    EXPECT_EQ(afterReset.framesRetried, 0u);
+    EXPECT_EQ(afterReset.maxFrameRetries, 0u);
+    EXPECT_EQ(afterReset.maxFrameRetriesFrame, 0u);
+    EXPECT_EQ(afterReset.maxFrameRetrying, std::chrono::steady_clock::duration::zero());
 }
 
 } // namespace

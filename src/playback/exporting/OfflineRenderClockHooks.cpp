@@ -1,6 +1,7 @@
 ﻿#include "OfflineRenderClockHooks.h"
 
 #include "ExportActivity.h"
+#include "OfflineRenderRetryPolicy.h"
 #include "OfflineRenderTimeHooks.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -38,19 +39,6 @@
 namespace playback::exporting {
 
 namespace {
-
-constexpr auto MissedSceneRetryDelay = std::chrono::milliseconds(250);
-// A render can return without its scene ever reaching the submit hook; the wait scales with observed latency.
-constexpr auto   MinLostSceneRetryDelay = std::chrono::milliseconds(250);
-constexpr auto   MaxLostSceneRetryDelay = std::chrono::milliseconds(2000);
-constexpr size_t SceneLatencyWindow     = 64;
-constexpr size_t MinSceneLatencySamples = 8;
-constexpr int    SceneLatencyMargin     = 3;
-// Accepted scenes have always arrived before the first overlay submit that entered after the permit.
-constexpr uint32_t LostSceneOverlaySubmits = 3;
-// Overlay-driven retries are fast, so the bound is wall time rather than attempts.
-constexpr auto     MaxSceneRetryDuration = std::chrono::seconds(120);
-constexpr uint32_t MaxMissedSceneRetries = 100'000;
 
 struct ActiveClockSample {
     OfflineRenderClockToken                     token;
@@ -105,57 +93,23 @@ std::atomic<Timer const*> gSimTimer{nullptr};
 thread_local bool tTickGrantPending{false};
 
 // Guarded by gClockMutex; reset per export.
-struct SceneLatencyStats {
-    std::array<std::chrono::steady_clock::duration, SceneLatencyWindow> recent{};
-    size_t                                                              recentCount{};
-    size_t                                                              recentNext{};
-    uint32_t                                                            earlyRetries{};
-    uint32_t                                                            lostRetries{};
-    uint32_t                                                            framesRetried{};
-    uint32_t                                                            maxFrameRetries{};
-    uint64_t                                                            maxFrameRetriesFrame{};
-    std::chrono::steady_clock::duration                                 maxFrameRetrying{};
-};
-SceneLatencyStats gSceneLatency;
-
-std::chrono::steady_clock::duration lostSceneRetryDelay() {
-    if (gSceneLatency.recentCount < MinSceneLatencySamples) return MaxLostSceneRetryDelay;
-    auto const worst = *std::max_element(
-        gSceneLatency.recent.begin(),
-        gSceneLatency.recent.begin() + static_cast<std::ptrdiff_t>(gSceneLatency.recentCount)
-    );
-    return std::clamp<std::chrono::steady_clock::duration>(
-        worst * SceneLatencyMargin,
-        MinLostSceneRetryDelay,
-        MaxLostSceneRetryDelay
-    );
-}
-
-void recordSceneLatency(ActiveClockSample const& active) {
-    if (active.captureGeneration == 0 || !active.renderReturned) return;
-    auto const acceptedAt = offlineRenderSceneAcceptedAt(active.captureGeneration);
-    if (!acceptedAt) return;
-    gSceneLatency.recent[gSceneLatency.recentNext] =
-        std::max(*acceptedAt - active.renderReturnedAt, std::chrono::steady_clock::duration{});
-    gSceneLatency.recentNext  = (gSceneLatency.recentNext + 1) % SceneLatencyWindow;
-    gSceneLatency.recentCount = std::min(gSceneLatency.recentCount + 1, SceneLatencyWindow);
-}
+OfflineRenderRetryPolicy gSceneRetryPolicy;
 
 void reportSceneRetries() {
-    SceneLatencyStats stats;
+    OfflineRenderRetrySummary summary;
     {
         std::scoped_lock lock(gClockMutex);
-        stats = std::exchange(gSceneLatency, SceneLatencyStats{});
+        summary = gSceneRetryPolicy.takeSummaryAndReset();
     }
-    if (stats.framesRetried == 0) return;
+    if (summary.framesRetried == 0) return;
     ports::logDebug(
         "Offline scene retries: frames={}, early={}, lost={}, worstFrame(frame={}, retries={}, ms={})",
-        stats.framesRetried,
-        stats.earlyRetries,
-        stats.lostRetries,
-        stats.maxFrameRetriesFrame,
-        stats.maxFrameRetries,
-        std::chrono::duration_cast<std::chrono::milliseconds>(stats.maxFrameRetrying).count()
+        summary.framesRetried,
+        summary.earlyRetries,
+        summary.lostRetries,
+        summary.maxFrameRetriesFrame,
+        summary.maxFrameRetries,
+        std::chrono::duration_cast<std::chrono::milliseconds>(summary.maxFrameRetrying).count()
     );
 }
 
@@ -654,33 +608,29 @@ void markOfflineRenderClockCaptureArmed(OfflineRenderClockToken token) {
 
 bool retryMissedOfflineRenderScene(OfflineRenderClockToken token) {
     if (!token) return false;
-    uint64_t frameIndex{};
-    uint32_t attempt{};
-    uint32_t overlays{};
-    int64_t  waitedMs{};
-    int64_t  retryingMs{};
-    bool     early{};
+    uint64_t                   frameIndex{};
+    uint32_t                   overlays{};
+    OfflineRenderRetryDecision decision{};
     {
         std::scoped_lock lock(gClockMutex);
         if (!gActiveSample || gActiveSample->token.id != token.id) return false;
         auto& active = *gActiveSample;
         if (active.captureGeneration == 0 || !active.captureArmed || !active.renderReturned
-            || active.sceneRetries >= MaxMissedSceneRetries || !isOfflineRenderScenePending(active.captureGeneration)) {
+            || !isOfflineRenderScenePending(active.captureGeneration)) {
             return false;
         }
-        auto const now = std::chrono::steady_clock::now();
-        if (active.sceneRetries != 0 && now - active.sceneRetryStartedAt >= MaxSceneRetryDuration) return false;
-        auto const sinceReturn = now - active.renderReturnedAt;
-        early                  = wasOfflineRenderSceneMissed(active.captureGeneration);
-        overlays               = offlineRenderOverlaySubmitsAfterPermit(active.captureGeneration);
-        bool const due         = overlays >= LostSceneOverlaySubmits
-                      || sinceReturn >= (early ? MissedSceneRetryDelay : lostSceneRetryDelay());
-        if (!due) return false;
-
-        if (active.sceneRetries == 0) active.sceneRetryStartedAt = now;
-        waitedMs   = std::chrono::duration_cast<std::chrono::milliseconds>(sinceReturn).count();
-        retryingMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - active.sceneRetryStartedAt).count();
-        ++(early ? gSceneLatency.earlyRetries : gSceneLatency.lostRetries);
+        auto const now   = std::chrono::steady_clock::now();
+        bool const early = wasOfflineRenderSceneMissed(active.captureGeneration);
+        overlays         = offlineRenderOverlaySubmitsAfterPermit(active.captureGeneration);
+        decision         = gSceneRetryPolicy.evaluateAndRecordRetry(
+            now,
+            active.renderReturnedAt,
+            active.sceneRetryStartedAt,
+            active.sceneRetries,
+            early,
+            overlays
+        );
+        if (!decision.shouldRetry) return false;
 
         active.captureGeneration = beginOfflineRenderSceneSample();
         active.claimed           = false;
@@ -690,20 +640,19 @@ bool retryMissedOfflineRenderScene(OfflineRenderClockToken token) {
         if (active.cameraContext && active.cameraContext->appliedFlag) {
             active.cameraContext->appliedFlag->store(false, std::memory_order_release);
         }
-        attempt    = ++active.sceneRetries;
         frameIndex = active.sample.frameIndex;
     }
     // Fast retries can run hundreds of times during a long stall.
-    if (attempt <= 3 || attempt % 100 == 0) {
+    if (decision.attempt <= 3 || decision.attempt % 100 == 0) {
         ports::logDebug(
             "Offline scene sample missed; re-rendering (frame={}, attempt={}, reason={}, waitedMs={}, overlays={}, "
             "retryingMs={})",
             frameIndex,
-            attempt,
-            early ? "early-submit" : "no-scene-after-render",
-            waitedMs,
+            decision.attempt,
+            decision.early ? "early-submit" : "no-scene-after-render",
+            decision.waitedMs,
             overlays,
-            retryingMs
+            decision.retryingMs
         );
     }
     return true;
@@ -736,14 +685,17 @@ void clearOfflineRenderClockSample(OfflineRenderClockToken token) {
     {
         std::scoped_lock lock(gClockMutex);
         if (!gActiveSample || gActiveSample->token.id != token.id) return;
-        recordSceneLatency(*gActiveSample);
-        if (auto const retries = gActiveSample->sceneRetries; retries != 0) {
-            ++gSceneLatency.framesRetried;
-            if (retries > gSceneLatency.maxFrameRetries) {
-                gSceneLatency.maxFrameRetries      = retries;
-                gSceneLatency.maxFrameRetriesFrame = gActiveSample->sample.frameIndex;
-                gSceneLatency.maxFrameRetrying = std::chrono::steady_clock::now() - gActiveSample->sceneRetryStartedAt;
+        if (gActiveSample->captureGeneration != 0 && gActiveSample->renderReturned) {
+            if (auto const acceptedAt = offlineRenderSceneAcceptedAt(gActiveSample->captureGeneration)) {
+                gSceneRetryPolicy.recordSceneLatency(*acceptedAt - gActiveSample->renderReturnedAt);
             }
+        }
+        if (auto const retries = gActiveSample->sceneRetries; retries != 0) {
+            gSceneRetryPolicy.noteCompletedFrameRetries(
+                gActiveSample->sample.frameIndex,
+                retries,
+                std::chrono::steady_clock::now() - gActiveSample->sceneRetryStartedAt
+            );
         }
         cameraContext = std::move(gActiveSample->cameraContext);
         if (gActiveSample->captureGeneration != 0) {
