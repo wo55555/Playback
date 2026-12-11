@@ -530,11 +530,11 @@ bool ReplaySession::ensureReplayDimension(
         mExport.setCameraViewpoint(std::nullopt);
     }
 
-    auto       playerUuid      = mReplayPlayer->getUuid();
-    auto       replayLevelId   = mReplayLevelId;
-    auto       sourceDimension = mReplayPlayer->getDimensionId();
-    auto       position        = Vec3{view.x, view.y, view.z};
-    auto       rotation        = Vec2{view.pitch, view.yaw};
+    auto       playerUuid        = mReplayPlayer->getUuid();
+    auto       replayLevelId     = mReplayLevelId;
+    auto       sourceDimension   = mReplayPlayer->getDimensionId();
+    auto       position          = Vec3{view.x, view.y, view.z};
+    auto       rotation          = Vec2{view.pitch, view.yaw};
     auto       request           = mDimensionTransition.prepareTransition();
     auto const generation        = request->generation;
     auto*      generationCounter = &mDimensionTransition.generationCounter();
@@ -820,12 +820,12 @@ void ReplaySession::resetDimensionScopedReplayState() {
     mAppliedSnapshotConfigReaderIndex.reset();
     mSnapshotConfigDirty = true;
     mConfigPacketFilter.setSkipCurrentSnapshotConfig(false);
-    mFlushingSnapshotGamePackets      = false;
-    mChunkInjectionPending            = false;
-    mChunkInjectionPlanPrepared       = false;
-    mApplyingChunkSnapshot            = false;
-    mCenterChunksReady                = false;
-    mSnapshotGamePacketPhase          = SnapshotGamePacketPhase::StreamingChunks;
+    mFlushingSnapshotGamePackets = false;
+    mChunkInjectionPending       = false;
+    mChunkInjectionPlanPrepared  = false;
+    mApplyingChunkSnapshot       = false;
+    mCenterChunksReady           = false;
+    mSnapshotGamePacketPhase     = SnapshotGamePacketPhase::StreamingChunks;
     mPendingLevelChunkIndices.clear();
     mPendingSubChunkIndices.clear();
     mPendingSubChunkPackets.clear();
@@ -911,12 +911,10 @@ bool ReplaySession::clearRecordedEntities() {
 }
 
 bool ReplaySession::clearReplayObjectives() {
-    if (mReplayObjectiveNames.empty()) return true;
+    if (mReplayScoreboard.empty()) return true;
     if (!mNetworkHandler) return false;
 
-    auto objectiveNames = std::move(mReplayObjectiveNames);
-    mReplayObjectiveNames.clear();
-    for (auto& objectiveName : objectiveNames) {
+    for (auto const& objectiveName : mReplayScoreboard.takeObjectives()) {
         auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::RemoveObjective);
         if (!packet || !packet->mHandler) return false;
         static_cast<RemoveObjectivePacket&>(*packet).mObjectiveName = objectiveName;

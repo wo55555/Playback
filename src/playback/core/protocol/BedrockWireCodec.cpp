@@ -1037,4 +1037,39 @@ std::string encodeRequestNetworkSettingsPayload(int32_t protocolVersion) {
     return out;
 }
 
+std::optional<SetDisplayObjectiveHeader> parseSetDisplayObjectiveHeader(std::string_view payload) noexcept {
+    constexpr uint64_t kMaxObjectiveStringLength = 4096;
+
+    format::ByteBuffer buf(payload);
+    auto               displaySlotRes = buf.getString(kMaxObjectiveStringLength);
+    if (!displaySlotRes) {
+        return std::nullopt;
+    }
+    auto objectiveNameRes = buf.getString(kMaxObjectiveStringLength);
+    if (!objectiveNameRes) {
+        return std::nullopt;
+    }
+    return SetDisplayObjectiveHeader{
+        .displaySlot   = std::move(displaySlotRes.value()),
+        .objectiveName = std::move(objectiveNameRes.value()),
+    };
+}
+
+std::optional<std::string> parseRemoveObjectiveName(std::string_view payload) noexcept {
+    constexpr uint64_t kMaxObjectiveStringLength = 4096;
+
+    format::ByteBuffer buf(payload);
+    auto               nameRes = buf.getString(kMaxObjectiveStringLength);
+    if (!nameRes || buf.mReadPointer != payload.size()) {
+        return std::nullopt;
+    }
+    return std::move(nameRes.value());
+}
+
+std::string encodeRemoveObjective(std::string_view objectiveName) {
+    format::ByteBuffer buf;
+    buf.writeString(objectiveName);
+    return std::move(buf.mBuffer);
+}
+
 } // namespace playback::core::protocol

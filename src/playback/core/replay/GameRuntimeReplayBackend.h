@@ -2,9 +2,10 @@
 
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayDimensionState.h"
-#include "playback/core/replay/WorldEnvironmentApplier.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
+#include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplayWorldLifecycle.h"
+#include "playback/core/replay/WorldEnvironmentApplier.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplayBackend.h"
 #include "playback/ports/IWorldEnvironment.h"
@@ -124,6 +125,7 @@ private:
     ReplayWorldLifecycle             mLifecycle;
     ReplayPacketStreamer             mStreamer;
     ReplayDimensionTransitionTracker mDimensionTracker;
+    ReplayScoreboardTracker          mScoreboardTracker;
     EntityVisibilityDiff             mEntityVisibility;
     std::atomic<bool>                mHasWorldPlatformId{false};
     std::atomic<int32_t>             mWorldPlatformId{2};

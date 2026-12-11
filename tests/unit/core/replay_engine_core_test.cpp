@@ -1229,6 +1229,86 @@ TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) 
     EXPECT_EQ(backend.streamer().pendingNormalCount(), 0u);
 }
 
+TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+
+    FakeGameRuntime runtime;
+    runtime.caps.worldLaunch  = true;
+    runtime.caps.packetReplay = true;
+    runtime.inWorld           = true;
+
+    GameRuntimeReplayBackend backend(runtime);
+
+    ReplayWorldSpec spec{};
+    spec.levelName        = "Scoreboard Tracker Test";
+    spec.useVoidGenerator = true;
+
+    std::string err;
+    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+
+    auto makeSetDisplayObjective = [](std::string_view displaySlot, std::string_view objectiveName) {
+        ByteBuffer buf;
+        buf.writeString(displaySlot);
+        buf.writeString(objectiveName);
+        return std::move(buf.mBuffer);
+    };
+
+    PlaybackSnapshotContext ctx{};
+    ctx.dimensionId = 0;
+
+    // Track two objectives across snapshot and live packets, then remove one before the next snapshot.
+    backend.beginSnapshot(0, ctx);
+    backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objAlpha"));
+    backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("list", "objBeta"));
+    backend.endSnapshot(0);
+    backend.applyGamePacket(PacketIds::RemoveObjective, playback::core::protocol::encodeRemoveObjective("objAlpha"));
+
+    backend.clearPendingDispatches();
+    runtime.injectedPackets.clear();
+
+    // Starting the next snapshot must emit RemoveObjective for the surviving objective before new snapshot packets.
+    backend.beginSnapshot(1, ctx);
+    backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objGamma"));
+    backend.endSnapshot(1);
+
+    backend.streamer().dispatchInjectBatch(runtime, true);
+
+    ASSERT_EQ(runtime.injectedPackets.size(), 2u);
+    EXPECT_EQ(runtime.injectedPackets[0].first, PacketIds::RemoveObjective);
+    EXPECT_EQ(
+        playback::core::protocol::parseRemoveObjectiveName(runtime.injectedPackets[0].second),
+        std::optional<std::string>{"objBeta"}
+    );
+    EXPECT_EQ(runtime.injectedPackets[1].first, PacketIds::SetDisplayObjective);
+    auto const secondHeader =
+        playback::core::protocol::parseSetDisplayObjectiveHeader(runtime.injectedPackets[1].second);
+    ASSERT_TRUE(secondHeader.has_value());
+    EXPECT_EQ(secondHeader->objectiveName, "objGamma");
+
+    // Leaving the replay world clears tracked objectives so a fresh session emits no stale removals.
+    backend.leaveReplayWorld();
+    runtime.injectedPackets.clear();
+
+    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+    backend.beginSnapshot(0, ctx);
+    backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objDelta"));
+    backend.endSnapshot(0);
+
+    backend.streamer().dispatchInjectBatch(runtime, true);
+
+    ASSERT_EQ(runtime.injectedPackets.size(), 1u);
+    EXPECT_EQ(runtime.injectedPackets[0].first, PacketIds::SetDisplayObjective);
+    auto const freshHeader =
+        playback::core::protocol::parseSetDisplayObjectiveHeader(runtime.injectedPackets[0].second);
+    ASSERT_TRUE(freshHeader.has_value());
+    EXPECT_EQ(freshHeader->objectiveName, "objDelta");
+
+    backend.leaveReplayWorld();
+}
+
 // --- Export dispatch contract ---
 
 class CountingReplayBackend final : public ports::IReplayBackend {

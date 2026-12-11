@@ -963,11 +963,11 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     }
     case MinecraftPacketIds::SetDisplayObjective: {
         auto const& objectiveName = *static_cast<SetDisplayObjectivePacket const&>(*packet).mObjectiveName;
-        if (!objectiveName.empty()) mReplayObjectiveNames.emplace(objectiveName);
+        mReplayScoreboard.trackObjective(objectiveName);
         break;
     }
     case MinecraftPacketIds::RemoveObjective:
-        mReplayObjectiveNames.erase(*static_cast<RemoveObjectivePacket const&>(*packet).mObjectiveName);
+        mReplayScoreboard.untrackObjective(*static_cast<RemoveObjectivePacket const&>(*packet).mObjectiveName);
         break;
     case MinecraftPacketIds::PlayerEquipment: {
         auto const& equipment = static_cast<MobEquipmentPacket const&>(*packet);

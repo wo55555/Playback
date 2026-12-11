@@ -7,13 +7,14 @@
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayDimensionState.h"
-#include "playback/core/replay/WorldEnvironmentApplier.h"
 #include "playback/core/replay/ReplayExportTimelineState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
 #include "playback/core/replay/ReplayPlaybackClock.h"
+#include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplaySeekDeferralState.h"
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/core/replay/WorldEnvironmentApplier.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IReplaySession.h"
@@ -149,8 +150,8 @@ private:
 
         std::string                                                                   levelId;
         std::unordered_map<int, playback::core::replay::RecordedDimensionHeightRange> heightRanges;
-        std::unordered_map<int, std::string>                  names;
-        std::unordered_map<int, RecordedCustomDimension>      customDimensions;
+        std::unordered_map<int, std::string>                                          names;
+        std::unordered_map<int, RecordedCustomDimension>                              customDimensions;
     };
 
     struct PendingReloadState {
@@ -203,8 +204,8 @@ private:
     // The first batch after a recorded dimension change still holds playback until it lands.
     playback::core::replay::ReplaySeekDeferralState mSeekDeferral;
 
-    core::replay::DeferredSeekMoveCoalescer                   mDeferredSeekMoves;
-    bool                                                      mSeekBulkCatchUpDirty{};
+    core::replay::DeferredSeekMoveCoalescer mDeferredSeekMoves;
+    bool                                    mSeekBulkCatchUpDirty{};
 
     std::atomic<bool> mStopRequested{false};
     std::atomic<int>  mRequestedSeekTick{-1};
@@ -215,10 +216,10 @@ private:
     // Phase, target tick, seek-requested flag, viewpoint and shot. The session still owns the platform side effects.
     playback::core::replay::ReplayExportTimelineState mExport;
     playback::core::replay::ReplayPlaybackClock       mPlaybackClock;
-    mutable std::mutex                   mPreviewFreezeMutex;
-    state::editing::model::FreezeTrack   mPreviewFreezeTrack;
-    int                                  mPreviewPlayheadTick{0};
-    bool                                 mResumeAfterFreezeSeek{false};
+    mutable std::mutex                                mPreviewFreezeMutex;
+    state::editing::model::FreezeTrack                mPreviewFreezeTrack;
+    int                                               mPreviewPlayheadTick{0};
+    bool                                              mResumeAfterFreezeSeek{false};
 
     bool                                       mObserverPreviewInRange{false};
     std::optional<keyframe::CameraRenderState> mPausedPreviewPose;
@@ -236,9 +237,9 @@ private:
     std::optional<keyframe::CameraRenderState> mFollowHeldPose;
     bool                                       mFollowExitParkPending{false};
     // Guards the export shot inside mExport together with the preview custom-third-person fields below.
-    mutable std::mutex                         mCompatShotMutex;
-    bool                                       mPreviewCustomThirdPerson{false};
-    std::string                                mPreviewCustomThirdPersonSubject;
+    mutable std::mutex mCompatShotMutex;
+    bool               mPreviewCustomThirdPerson{false};
+    std::string        mPreviewCustomThirdPersonSubject;
 
     struct ThirdPersonOrbitState {
         bool                        initialized{false};
@@ -259,8 +260,8 @@ private:
     std::atomic<uint64_t>   mObserverServerSyncSequence{0};
     // Declared out of line in WindowsWorldEnvironment.h so Level.h stays out of this header.
     // The controller holds a reference, so the sink must be constructed first and must outlive it.
-    std::unique_ptr<ports::IWorldEnvironment>           mWorldEnvironment;
-    core::replay::WorldEnvironmentApplier                mEnvironment;
+    std::unique_ptr<ports::IWorldEnvironment>                mWorldEnvironment;
+    core::replay::WorldEnvironmentApplier                    mEnvironment;
     bool                                                     mWeatherRendererNeedsPrime{false};
     std::optional<::Vec3>                                    mLastPrimedWeatherPos;
     playback::core::replay::ReplayDimensionTransitionTracker mDimensionTransition;
@@ -287,9 +288,9 @@ private:
 
     std::vector<std::unique_ptr<core::format::PlaybackChunkReader>> mReaders;
     std::vector<PlaybackSnapshotContext>                            mSnapshotContexts;
-    std::vector<int>                           mDimensionTransitionTicks;
-    std::vector<std::string>                   mChunkPackets;
-    std::vector<std::string>                   mSubChunkPackets;
+    std::vector<int>                                                mDimensionTransitionTicks;
+    std::vector<std::string>                                        mChunkPackets;
+    std::vector<std::string>                                        mSubChunkPackets;
     struct SubChunkEntryMeta {
         ChunkPos column;
         int      subChunk{};
@@ -372,7 +373,7 @@ private:
         int         duration{};
     };
     std::unordered_map<ActorUniqueID, HeldItemUse> mHeldItemUse;
-    std::unordered_set<std::string>                mReplayObjectiveNames;
+    core::replay::ReplayScoreboardTracker          mReplayScoreboard;
     std::unordered_set<ChunkPos>                   mCenterChunkPositions;
     // Last replay-chunk-center log signature, so identical plans do not log again.
     std::string                          mChunkCenterLogKey;
@@ -434,8 +435,8 @@ private:
     // Decoded when the local world's item packet arrives. Reading it at replay start asserts: the packet locks
     // the thread item registry, which is empty on the main menu.
     mutable std::mutex mReplayItemRegistryMutex;
-    std::string      mReplayItemRegistryPayload;
-    std::atomic_bool mRecordedItemRegistryApplied{};
+    std::string        mReplayItemRegistryPayload;
+    std::atomic_bool   mRecordedItemRegistryApplied{};
     // Observer hotbar saved while another player's HUD is shown, so the recorder's slots can be put back.
     std::unique_ptr<FollowedHudMirror> mFollowedHudMirror;
 

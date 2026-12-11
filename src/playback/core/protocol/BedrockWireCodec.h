@@ -123,6 +123,11 @@ struct DimensionDataPacketView {
     std::vector<DimensionDefinitionView> definitions;
 };
 
+struct SetDisplayObjectiveHeader {
+    std::string displaySlot;
+    std::string objectiveName;
+};
+
 [[nodiscard]] std::optional<StartGameIdentity> parseStartGameIdentity(std::string_view payload) noexcept;
 
 // Manual-mode DimensionData payload. Tries the 1.26.60+ layout first, then falls
@@ -234,5 +239,16 @@ struct IndexedSubChunkEntry {
 
 [[nodiscard]] std::optional<int32_t> parseRequestNetworkSettingsProtocolVersion(std::string_view payload) noexcept;
 [[nodiscard]] std::string            encodeRequestNetworkSettingsPayload(int32_t protocolVersion);
+
+// Manual-mode SetDisplayObjective payload header: displaySlot and objectiveName
+// (followed on the wire by displayName, criteriaName, and ZigZag varint32 sortOrder).
+[[nodiscard]] std::optional<SetDisplayObjectiveHeader>
+parseSetDisplayObjectiveHeader(std::string_view payload) noexcept;
+
+// Manual-mode RemoveObjective payload: single objectiveName string with exact consumption.
+[[nodiscard]] std::optional<std::string> parseRemoveObjectiveName(std::string_view payload) noexcept;
+
+// Inverse of parseRemoveObjectiveName.
+[[nodiscard]] std::string encodeRemoveObjective(std::string_view objectiveName);
 
 } // namespace playback::core::protocol

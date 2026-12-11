@@ -102,6 +102,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     mBulkSeekMode = false;
     mCurrentTick  = 0;
     resetDimensionTracking();
+    mScoreboardTracker.clear();
     mInSnapshot = false;
     mEnvironment.reset();
     mStartGameDaylightStopSent = false;
@@ -117,6 +118,7 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
     mBulkSeekMode = false;
     mCurrentTick  = 0;
     resetDimensionTracking();
+    mScoreboardTracker.clear();
     mInSnapshot = false;
     mEnvironment.reset();
     mStartGameDaylightStopSent = false;
@@ -131,6 +133,7 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
         mBulkSeekMode = false;
         mCurrentTick  = 0;
         resetDimensionTracking();
+        mScoreboardTracker.clear();
         mInSnapshot = false;
         mEnvironment.reset();
         mStartGameDaylightStopSent = false;
@@ -179,6 +182,16 @@ void GameRuntimeReplayBackend::beginSnapshot(int32_t chunkIndex, core::format::P
     mInSnapshot = true;
     mEnvironment.state().restoreInitialDaylightCycle();
     mStreamer.beginExternalSnapshot(mRuntime.subChunkRequestCount(), ctx);
+    auto const removalPayloads = mScoreboardTracker.takeRemovalPayloads();
+    for (auto const& payload : removalPayloads) {
+        mStreamer.pushExternalPacket(
+            protocol::PacketIds::RemoveObjective,
+            payload,
+            /*isConfiguration=*/false,
+            /*isLocalPlayer=*/false,
+            /*bulkSeek=*/false
+        );
+    }
 }
 
 void GameRuntimeReplayBackend::endSnapshot(int32_t chunkIndex) {
@@ -219,6 +232,7 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
         return;
     }
     std::string_view const forwarded = observed.rewritten ? std::string_view{*observed.rewritten} : payload;
+    mScoreboardTracker.observePacket(packetId, forwarded);
     if (packetId == protocol::PacketIds::ChangeDimension) {
         // The streamer already refuses to inject this packet. Mark the recorded target and wait;
         // the runtime follows the injected packet and must not be teleported from here.
@@ -436,7 +450,9 @@ EnvironmentSample GameRuntimeReplayBackend::androidEnvironmentSample(bool inWorl
     return sample;
 }
 
-void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::applyLevelTime(int ticks) { mRuntime.applyWorldTime(ticks); }
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::applyLevelTime(int ticks) {
+    mRuntime.applyWorldTime(ticks);
+}
 
 void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::writeWeather(
     float rain,

@@ -2,6 +2,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayDimensionState.h"
+#include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/packet/PacketLifecycle.h"
 
 #include <array>
@@ -1076,6 +1077,133 @@ TEST(BedrockWireCodecTest, RejectsInvalidDimensionDataPayloads) {
     ByteBuffer overCap;
     overCap.writeUnsignedVarInt(257u);
     EXPECT_FALSE(parseDimensionData(overCap.view()).has_value());
+}
+
+[[nodiscard]] std::string encodeSetDisplayObjectivePayload(
+    std::string_view displaySlot,
+    std::string_view objectiveName,
+    std::string_view displayName,
+    std::string_view criteriaName,
+    int32_t          sortOrder
+) {
+    ByteBuffer buf;
+    buf.writeString(displaySlot);
+    buf.writeString(objectiveName);
+    buf.writeString(displayName);
+    buf.writeString(criteriaName);
+    buf.writeVarInt(sortOrder);
+    return std::move(buf.mBuffer);
+}
+
+TEST(BedrockWireCodecTest, ParsesSetDisplayObjectiveHeader) {
+    auto const fullPayload = encodeSetDisplayObjectivePayload("sidebar", "kills", "Top Kills", "dummy", 1);
+    auto const parsed      = parseSetDisplayObjectiveHeader(fullPayload);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->displaySlot, "sidebar");
+    EXPECT_EQ(parsed->objectiveName, "kills");
+
+    auto const emptyObjPayload = encodeSetDisplayObjectivePayload("list", "", "", "dummy", 0);
+    auto const emptyObjParsed  = parseSetDisplayObjectiveHeader(emptyObjPayload);
+    ASSERT_TRUE(emptyObjParsed.has_value());
+    EXPECT_EQ(emptyObjParsed->displaySlot, "list");
+    EXPECT_EQ(emptyObjParsed->objectiveName, "");
+
+    // Empty payload and truncated payloads
+    EXPECT_FALSE(parseSetDisplayObjectiveHeader({}).has_value());
+
+    ByteBuffer onlySlot;
+    onlySlot.writeString("sidebar");
+    EXPECT_FALSE(parseSetDisplayObjectiveHeader(onlySlot.view()).has_value());
+
+    ByteBuffer truncatedObjective;
+    truncatedObjective.writeString("sidebar");
+    truncatedObjective.writeUnsignedVarInt(10u);
+    truncatedObjective.write("abc", 3u);
+    EXPECT_FALSE(parseSetDisplayObjectiveHeader(truncatedObjective.view()).has_value());
+}
+
+TEST(BedrockWireCodecTest, RoundTripsAndValidatesRemoveObjective) {
+    auto const encoded = encodeRemoveObjective("sidebar_stats");
+    auto const parsed  = parseRemoveObjectiveName(encoded);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(*parsed, "sidebar_stats");
+
+    auto const emptyEncoded = encodeRemoveObjective("");
+    auto const emptyParsed  = parseRemoveObjectiveName(emptyEncoded);
+    ASSERT_TRUE(emptyParsed.has_value());
+    EXPECT_EQ(*emptyParsed, "");
+
+    // Trailing byte rejected
+    std::string withTrailing = encoded;
+    withTrailing.push_back('\x00');
+    EXPECT_FALSE(parseRemoveObjectiveName(withTrailing).has_value());
+
+    // Empty and truncated payloads rejected
+    EXPECT_FALSE(parseRemoveObjectiveName({}).has_value());
+    EXPECT_FALSE(parseRemoveObjectiveName(std::string_view(encoded).substr(0, encoded.size() - 1u)).has_value());
+}
+
+TEST(BedrockWireCodecTest, TracksScoreboardObjectivesAndBuildsRemovalPayloads) {
+    playback::core::replay::ReplayScoreboardTracker tracker;
+    EXPECT_TRUE(tracker.empty());
+    EXPECT_EQ(tracker.size(), 0u);
+
+    auto const objZ = encodeSetDisplayObjectivePayload("sidebar", "z_board", "Z", "dummy", 0);
+    auto const objA = encodeSetDisplayObjectivePayload("list", "a_board", "A", "dummy", 1);
+    auto const objM = encodeSetDisplayObjectivePayload("belowname", "m_board", "M", "dummy", 0);
+    auto const objE = encodeSetDisplayObjectivePayload("sidebar", "", "Empty", "dummy", 0);
+
+    // Observe SetDisplayObjective (107), dedup, and ignore empty objective names
+    tracker.observePacket(PacketIds::SetDisplayObjective, objZ);
+    tracker.observePacket(PacketIds::SetDisplayObjective, objA);
+    tracker.observePacket(PacketIds::SetDisplayObjective, objZ);
+    tracker.observePacket(PacketIds::SetDisplayObjective, objM);
+    tracker.observePacket(PacketIds::SetDisplayObjective, objE);
+    tracker.trackObjective("");
+    tracker.observePacket(PacketIds::SetTime, objA); // unrelated packet ignored
+
+    EXPECT_FALSE(tracker.empty());
+    EXPECT_EQ(tracker.size(), 3u);
+    EXPECT_TRUE(tracker.contains("a_board"));
+    EXPECT_TRUE(tracker.contains("m_board"));
+    EXPECT_TRUE(tracker.contains("z_board"));
+    EXPECT_FALSE(tracker.contains(""));
+
+    // Observe RemoveObjective (106)
+    tracker.observePacket(PacketIds::RemoveObjective, encodeRemoveObjective("m_board"));
+    EXPECT_EQ(tracker.size(), 2u);
+    EXPECT_FALSE(tracker.contains("m_board"));
+
+    // Deterministic sorted takeObjectives() clears tracker
+    auto const taken = tracker.takeObjectives();
+    ASSERT_EQ(taken.size(), 2u);
+    EXPECT_EQ(taken[0], "a_board");
+    EXPECT_EQ(taken[1], "z_board");
+    EXPECT_TRUE(tracker.empty());
+    EXPECT_EQ(tracker.size(), 0u);
+
+    // Deterministic sorted takeRemovalPayloads() encodes RemoveObjective and clears tracker
+    tracker.trackObjective("delta");
+    tracker.trackObjective("alpha");
+    tracker.trackObjective("charlie");
+    tracker.untrackObjective("charlie");
+    auto const payloads = tracker.takeRemovalPayloads();
+    EXPECT_TRUE(tracker.empty());
+    ASSERT_EQ(payloads.size(), 2u);
+
+    auto const decoded0 = parseRemoveObjectiveName(payloads[0]);
+    auto const decoded1 = parseRemoveObjectiveName(payloads[1]);
+    ASSERT_TRUE(decoded0.has_value());
+    ASSERT_TRUE(decoded1.has_value());
+    EXPECT_EQ(*decoded0, "alpha");
+    EXPECT_EQ(*decoded1, "delta");
+
+    // clear() empties tracker
+    tracker.trackObjective("temp_obj");
+    EXPECT_EQ(tracker.size(), 1u);
+    tracker.clear();
+    EXPECT_TRUE(tracker.empty());
+    EXPECT_EQ(tracker.size(), 0u);
 }
 
 } // namespace

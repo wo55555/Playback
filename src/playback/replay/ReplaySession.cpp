@@ -453,7 +453,7 @@ void ReplaySession::clearReplayData() {
         mPreviewCustomThirdPersonSubject.clear();
     }
     mPlaybackClock.reset();
-    mObserverPreviewInRange  = false;
+    mObserverPreviewInRange = false;
     mPausedPreviewPose.reset();
     clearPreviewShot();
     setFollowRecordedPlayer(false);
@@ -532,7 +532,7 @@ void ReplaySession::clearReplayData() {
     mAppliedSnapshotConfigReaderIndex.reset();
     mSnapshotConfigDirty = true;
     mConfigPacketFilter.setSkipCurrentSnapshotConfig(false);
-    mFlushingSnapshotGamePackets      = false;
+    mFlushingSnapshotGamePackets = false;
     mRecordedEntityIds.clear();
     mRecordedPlayerIds.clear();
     mRecordedLocalPlayerId.reset();
@@ -543,7 +543,7 @@ void ReplaySession::clearReplayData() {
     visuals::setReplaySubject(std::nullopt);
     mEntityRenderKeys.clear();
     visuals::clearReplayEntityPoses();
-    mReplayObjectiveNames.clear();
+    mReplayScoreboard.clear();
     mCenterChunkPositions.clear();
     mRemainingSubChunkPacketsByColumn.clear();
     mApplyingChunkSnapshot      = false;
@@ -1461,14 +1461,14 @@ void ReplaySession::beginSeek(int targetTick) {
         ++chunkIndex;
     }
 
-    bool const exportSeek    = mExport.seekRequested();
-    mIsPaused                = true;
+    bool const exportSeek = mExport.seekRequested();
+    mIsPaused             = true;
     mPlaybackClock.resetAccumulator();
-    mSeekTargetTick          = targetTick;
+    mSeekTargetTick = targetTick;
     mSeekDeferral.resetSeekWindow();
-    mSnapMovementDuringSeek  = !exportSeek || mExport.phase() == ReplayExportTimelinePhase::Initializing;
-    mSeekParticlesCleared    = false;
-    mSeekParticlesStale      = false;
+    mSnapMovementDuringSeek = !exportSeek || mExport.phase() == ReplayExportTimelinePhase::Initializing;
+    mSeekParticlesCleared   = false;
+    mSeekParticlesStale     = false;
     if (selectedReader >= mSnapshotContexts.size()) {
         throw std::runtime_error("Replay seek snapshot context index is out of range");
     }
@@ -2101,12 +2101,12 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mReplayFilePath = std::move(filePath);
     mClientThreadId.store(std::thread::id{}, std::memory_order_release);
     clearBlockPickState();
-    mCurrentTick               = 0;
-    mPreviewPlayheadTick       = 0;
-    mResumeAfterFreezeSeek     = false;
-    mReaderIndex               = 0;
-    mSeekTargetTick            = -1;
-    mSnapMovementDuringSeek    = false;
+    mCurrentTick            = 0;
+    mPreviewPlayheadTick    = 0;
+    mResumeAfterFreezeSeek  = false;
+    mReaderIndex            = 0;
+    mSeekTargetTick         = -1;
+    mSnapMovementDuringSeek = false;
     mExport.end();
     mPlaybackClock.reset();
     mEnvironment.state().clearRecordedTime();
@@ -2162,7 +2162,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mAppliedSnapshotConfigReaderIndex.reset();
     mSnapshotConfigDirty = true;
     mConfigPacketFilter.setSkipCurrentSnapshotConfig(false);
-    mFlushingSnapshotGamePackets      = false;
+    mFlushingSnapshotGamePackets = false;
     mRecordedEntityIds.clear();
     mRecordedPlayerIds.clear();
     mRecordedLocalPlayerId.reset();
@@ -2173,7 +2173,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     visuals::setReplaySubject(std::nullopt);
     mEntityRenderKeys.clear();
     visuals::clearReplayEntityPoses();
-    mReplayObjectiveNames.clear();
+    mReplayScoreboard.clear();
     mCenterChunkPositions.clear();
     mRemainingSubChunkPacketsByColumn.clear();
     mApplyingChunkSnapshot      = false;
