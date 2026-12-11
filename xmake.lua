@@ -687,6 +687,7 @@ local playback_integration_test_files = {
     "tests/integration/contracts/platform_host_contract_test.cpp",
     "tests/integration/contracts/preferences_store_contract_test.cpp",
     "tests/integration/contracts/zip_archive_contract_test.cpp",
+    "tests/integration/legacy_replay_loader_test.cpp",
     "tests/integration/project_persistence_test.cpp",
     "tests/integration/png_sequence_writer_test.cpp",
     "tests/integration/recording_engine_test.cpp",

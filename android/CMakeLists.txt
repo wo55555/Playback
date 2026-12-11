@@ -635,6 +635,7 @@ set(PLAYBACK_INTEGRATION_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/integration/contracts/platform_host_contract_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/contracts/preferences_store_contract_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/contracts/zip_archive_contract_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/legacy_replay_loader_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/project_persistence_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/png_sequence_writer_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/recording_engine_test.cpp"
@@ -667,8 +668,6 @@ if(PLAYBACK_BUILD_TESTS)
         "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
         "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
         ${PLAYBACK_INTEGRATION_TEST_SOURCES}
-        "${PLAYBACK_ROOT}/tests/platform/android/android_replay_store_test.cpp"
-        "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidReplayStore.cpp"
     )
     target_include_directories(playback_android_integration_tests PRIVATE
         "${PLAYBACK_ROOT}/include"

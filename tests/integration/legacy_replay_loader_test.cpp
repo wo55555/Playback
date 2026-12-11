@@ -1,4 +1,4 @@
-#include "playback/platform/android/runtime/AndroidReplayStore.h"
+#include "playback/core/replay/LegacyReplayLoader.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -17,7 +17,7 @@
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
-namespace playback::platform::android {
+namespace playback::core::replay {
 namespace {
 
 class ScopedLibzipPort {
@@ -33,12 +33,12 @@ public:
     ScopedLibzipPort(ScopedLibzipPort const&)            = delete;
     ScopedLibzipPort& operator=(ScopedLibzipPort const&) = delete;
 
-    [[nodiscard]] io::LibzipArchive& get() noexcept { return mArchive; }
+    [[nodiscard]] platform::io::LibzipArchive& get() noexcept { return mArchive; }
 
 private:
-    io::LibzipArchive   mArchive;
-    bool                mHadPrevious{false};
-    ports::IZipArchive* mPrevious{nullptr};
+    platform::io::LibzipArchive mArchive;
+    bool                        mHadPrevious{false};
+    ports::IZipArchive*         mPrevious{nullptr};
 };
 
 [[nodiscard]] std::vector<uint8_t> toBytes(std::string_view text) {
@@ -53,8 +53,8 @@ void writeRawBytes(std::filesystem::path const& path, std::string_view bytes) {
     out.flush();
 }
 
-TEST(AndroidReplayStoreTest, LoadsValidLegacyMcprWithTrackAndEntities) {
-    testing::ScopedTempDir           temp("android_store_valid");
+TEST(LegacyReplayLoaderTest, LoadsValidLegacyMcprWithTrackAndEntities) {
+    testing::ScopedTempDir           temp("legacy_replay_valid");
     testing::fakes::FakePlatformHost host(temp.path());
     host.gameVersion     = "1.26.60";
     host.protocolVersion = 944;
@@ -89,9 +89,9 @@ TEST(AndroidReplayStoreTest, LoadsValidLegacyMcprWithTrackAndEntities) {
         zipErr
     ));
 
-    core::replay::LegacyReplayData data;
-    std::string                    err;
-    ASSERT_TRUE(AndroidReplayStore::loadLegacyReplay(mcprPath, data, err, "1.26.60", 944));
+    LegacyReplayData data;
+    std::string      err;
+    ASSERT_TRUE(loadLegacyReplay(mcprPath, data, err, "1.26.60", 944));
     EXPECT_TRUE(err.empty());
     EXPECT_EQ(data.displayName, "Bedrock Mobile World");
     EXPECT_EQ(data.gameVersion, "1.26.60");
@@ -112,8 +112,8 @@ TEST(AndroidReplayStoreTest, LoadsValidLegacyMcprWithTrackAndEntities) {
     EXPECT_TRUE(data.players[0].recorder);
 }
 
-TEST(AndroidReplayStoreTest, FallsBackToSynthesizedBaselineWhenTrackMissingOrMalformed) {
-    testing::ScopedTempDir           temp("android_store_fallback");
+TEST(LegacyReplayLoaderTest, FallsBackToSynthesizedBaselineWhenTrackMissingOrMalformed) {
+    testing::ScopedTempDir           temp("legacy_replay_fallback");
     testing::fakes::FakePlatformHost host(temp.path());
     host.gameVersion     = "1.26.60";
     host.protocolVersion = 944;
@@ -133,9 +133,9 @@ TEST(AndroidReplayStoreTest, FallsBackToSynthesizedBaselineWhenTrackMissingOrMal
         zipErr
     ));
 
-    core::replay::LegacyReplayData noTrackData;
-    std::string                    err;
-    ASSERT_TRUE(AndroidReplayStore::loadLegacyReplay(noTrackPath, noTrackData, err, "1.26.60", 944));
+    LegacyReplayData noTrackData;
+    std::string      err;
+    ASSERT_TRUE(loadLegacyReplay(noTrackPath, noTrackData, err, "1.26.60", 944));
     EXPECT_FALSE(noTrackData.samples.empty());
     EXPECT_FALSE(noTrackData.entities.empty());
     EXPECT_FALSE(noTrackData.players.empty());
@@ -151,32 +151,32 @@ TEST(AndroidReplayStoreTest, FallsBackToSynthesizedBaselineWhenTrackMissingOrMal
         zipErr
     ));
 
-    core::replay::LegacyReplayData badTrackData;
-    ASSERT_TRUE(AndroidReplayStore::loadLegacyReplay(badTrackPath, badTrackData, err, "1.26.60", 944));
+    LegacyReplayData badTrackData;
+    ASSERT_TRUE(loadLegacyReplay(badTrackPath, badTrackData, err, "1.26.60", 944));
     EXPECT_FALSE(badTrackData.samples.empty());
     EXPECT_FALSE(host.logs.empty());
 }
 
-TEST(AndroidReplayStoreTest, FailsCleanlyOnInvalidArchiveMetadataOrProtocol) {
-    testing::ScopedTempDir           temp("android_store_errors");
+TEST(LegacyReplayLoaderTest, FailsCleanlyOnInvalidArchiveMetadataOrProtocol) {
+    testing::ScopedTempDir           temp("legacy_replay_errors");
     testing::fakes::FakePlatformHost host(temp.path());
     host.gameVersion     = "1.26.60";
     host.protocolVersion = 944;
     testing::fakes::ScopedFakePlatformHost scopedHost(host);
     ScopedLibzipPort                       zipPort;
 
-    core::replay::LegacyReplayData data;
-    std::string                    err;
+    LegacyReplayData data;
+    std::string      err;
 
     // 1. Missing archive file.
-    EXPECT_FALSE(AndroidReplayStore::loadLegacyReplay(temp.child("missing.mcpr"), data, err, "1.26.60", 944));
+    EXPECT_FALSE(loadLegacyReplay(temp.child("missing.mcpr"), data, err, "1.26.60", 944));
     EXPECT_FALSE(err.empty());
 
     // 2. Corrupt non-ZIP archive.
     std::filesystem::path const corruptZip = temp.child("corrupt.mcpr");
     writeRawBytes(corruptZip, "not a zip archive");
     err.clear();
-    EXPECT_FALSE(AndroidReplayStore::loadLegacyReplay(corruptZip, data, err, "1.26.60", 944));
+    EXPECT_FALSE(loadLegacyReplay(corruptZip, data, err, "1.26.60", 944));
     EXPECT_FALSE(err.empty());
 
     // 3. Valid ZIP missing metadata.json / meta.json.
@@ -190,7 +190,7 @@ TEST(AndroidReplayStoreTest, FailsCleanlyOnInvalidArchiveMetadataOrProtocol) {
         zipErr
     ));
     err.clear();
-    EXPECT_FALSE(AndroidReplayStore::loadLegacyReplay(missingMeta, data, err, "1.26.60", 944));
+    EXPECT_FALSE(loadLegacyReplay(missingMeta, data, err, "1.26.60", 944));
     EXPECT_FALSE(err.empty());
 
     // 4. Malformed metadata.json.
@@ -203,7 +203,7 @@ TEST(AndroidReplayStoreTest, FailsCleanlyOnInvalidArchiveMetadataOrProtocol) {
         zipErr
     ));
     err.clear();
-    EXPECT_FALSE(AndroidReplayStore::loadLegacyReplay(badMeta, data, err, "1.26.60", 944));
+    EXPECT_FALSE(loadLegacyReplay(badMeta, data, err, "1.26.60", 944));
     EXPECT_FALSE(err.empty());
 
     // 5. Incompatible protocolVersion (0).
@@ -217,9 +217,9 @@ TEST(AndroidReplayStoreTest, FailsCleanlyOnInvalidArchiveMetadataOrProtocol) {
         zipErr
     ));
     err.clear();
-    EXPECT_FALSE(AndroidReplayStore::loadLegacyReplay(incompatPath, data, err, "1.26.60", 944));
+    EXPECT_FALSE(loadLegacyReplay(incompatPath, data, err, "1.26.60", 944));
     EXPECT_FALSE(err.empty());
 }
 
 } // namespace
-} // namespace playback::platform::android
+} // namespace playback::core::replay
