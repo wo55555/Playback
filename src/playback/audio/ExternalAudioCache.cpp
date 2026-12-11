@@ -2,22 +2,20 @@
 #include "ExternalAudioMixer.h"
 #include "WavDecode.h"
 
-#include "playback/utils/FfmpegLocator.h"
-
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "playback/core/util/PathUtf8.h"
+#include "playback/ports/ProcessRunner.h"
 
 #include <algorithm>
 #include <array>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <deque>
 #include <fstream>
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -27,48 +25,48 @@ namespace playback::audio::external {
 
 namespace {
 
-std::optional<std::filesystem::path> utf8ToPath(std::string const& utf8) {
-    if (utf8.empty()) return std::nullopt;
-    int const wideLen =
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (wideLen <= 0) return std::nullopt;
-    std::wstring wide(static_cast<size_t>(wideLen), L'\0');
-    if (MultiByteToWideChar(
-            CP_UTF8,
-            MB_ERR_INVALID_CHARS,
-            utf8.data(),
-            static_cast<int>(utf8.size()),
-            wide.data(),
-            wideLen
-        )
-        <= 0) {
-        return std::nullopt;
+bool isValidNonEmptyUtf8(std::string_view utf8) noexcept {
+    if (utf8.empty()) return false;
+    size_t i = 0;
+    while (i < utf8.size()) {
+        auto const b0 = static_cast<unsigned char>(utf8[i]);
+        if (b0 <= 0x7F) {
+            i += 1;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= utf8.size()) return false;
+            auto const b1 = static_cast<unsigned char>(utf8[i + 1]);
+            if ((b1 & 0xC0) != 0x80) return false;
+            i += 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= utf8.size()) return false;
+            auto const b1 = static_cast<unsigned char>(utf8[i + 1]);
+            auto const b2 = static_cast<unsigned char>(utf8[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 && b1 < 0xA0) return false;
+            if (b0 == 0xED && b1 >= 0xA0) return false;
+            i += 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= utf8.size()) return false;
+            auto const b1 = static_cast<unsigned char>(utf8[i + 1]);
+            auto const b2 = static_cast<unsigned char>(utf8[i + 2]);
+            auto const b3 = static_cast<unsigned char>(utf8[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 && b1 < 0x90) return false;
+            if (b0 == 0xF4 && b1 >= 0x90) return false;
+            i += 4;
+        } else {
+            return false;
+        }
     }
-    return std::filesystem::path(std::move(wide));
+    return true;
 }
 
-std::string pathToUtf8(std::filesystem::path const& path) {
-    std::wstring const& wide = path.native();
-    if (wide.empty()) return {};
-    int const utf8Len =
-        WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    if (utf8Len <= 0) return {};
-    std::string utf8(static_cast<size_t>(utf8Len), '\0');
-    if (WideCharToMultiByte(
-            CP_UTF8,
-            0,
-            wide.data(),
-            static_cast<int>(wide.size()),
-            utf8.data(),
-            utf8Len,
-            nullptr,
-            nullptr
-        )
-        <= 0) {
-        return {};
-    }
-    return utf8;
+std::optional<std::filesystem::path> utf8ToPath(std::string const& utf8) {
+    if (!isValidNonEmptyUtf8(utf8)) return std::nullopt;
+    return core::util::utf8ToPath(utf8);
 }
+
+std::string pathToUtf8(std::filesystem::path const& path) { return core::util::pathToUtf8(path); }
 
 std::shared_ptr<DecodedAudioAsset> makeFailedAsset(std::string const& utf8Path, std::string errorMessage) {
     auto asset          = std::make_shared<DecodedAudioAsset>();
@@ -111,71 +109,33 @@ std::optional<std::string> decodeViaFfmpeg(std::filesystem::path const& filePath
         std::lock_guard lock(gFfmpegDirMutex);
         searchDir = gFfmpegSearchDir;
     }
-    auto const ffmpegOpt = utils::locateFfmpeg(searchDir);
+    auto const ffmpegOpt = ports::processRunner().locateFfmpeg(searchDir);
     if (!ffmpegOpt) {
         return "ffmpeg.exe not found for non-WAV audio decoding";
     }
-    auto const& ffmpeg = *ffmpegOpt;
 
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength        = sizeof(sa);
-    sa.bInheritHandle = TRUE;
+    std::vector<std::string> const args = {
+        "-v",
+        "error",
+        "-nostdin",
+        "-i",
+        core::util::pathToUtf8(filePath),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-f",
+        "f32le",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "pipe:1",
+    };
 
-    HANDLE stdoutRead  = nullptr;
-    HANDLE stdoutWrite = nullptr;
-    if (!CreatePipe(&stdoutRead, &stdoutWrite, &sa, 0)) {
-        return "Failed to create stdout pipe for ffmpeg";
-    }
-    if (!SetHandleInformation(stdoutRead, HANDLE_FLAG_INHERIT, 0)) {
-        CloseHandle(stdoutRead);
-        CloseHandle(stdoutWrite);
-        return "Failed to configure stdout pipe inheritance";
-    }
-
-    HANDLE nulHandle = CreateFileW(
-        L"NUL",
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        &sa,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-    );
-
-    STARTUPINFOW startup{};
-    startup.cb         = sizeof(startup);
-    startup.dwFlags    = STARTF_USESTDHANDLES;
-    startup.hStdInput  = nulHandle != INVALID_HANDLE_VALUE ? nulHandle : GetStdHandle(STD_INPUT_HANDLE);
-    startup.hStdOutput = stdoutWrite;
-    startup.hStdError  = nulHandle != INVALID_HANDLE_VALUE ? nulHandle : GetStdHandle(STD_ERROR_HANDLE);
-
-    std::wstring command  = utils::quoteWindowsArg(ffmpeg.wstring());
-    command              += L" -v error -nostdin -i " + utils::quoteWindowsArg(filePath.wstring());
-    command              += L" -vn -sn -dn -f f32le -ac 2 -ar 48000 pipe:1";
-
-    std::vector<wchar_t> cmdBuf(command.begin(), command.end());
-    cmdBuf.push_back(L'\0');
-
-    PROCESS_INFORMATION processInfo{};
-    BOOL const          created = CreateProcessW(
-        ffmpeg.c_str(),
-        cmdBuf.data(),
-        nullptr,
-        nullptr,
-        TRUE,
-        CREATE_NO_WINDOW,
-        nullptr,
-        nullptr,
-        &startup,
-        &processInfo
-    );
-
-    CloseHandle(stdoutWrite);
-    if (nulHandle != INVALID_HANDLE_VALUE) CloseHandle(nulHandle);
-
-    if (!created) {
-        CloseHandle(stdoutRead);
-        return "Failed to launch ffmpeg process";
+    std::string spawnError;
+    auto        pipe = ports::processRunner().spawnWithStdout(*ffmpegOpt, args, spawnError);
+    if (!pipe) {
+        return spawnError.empty() ? "Failed to launch ffmpeg process" : spawnError;
     }
 
     std::array<uint8_t, 65536> readBuf{};
@@ -185,13 +145,8 @@ std::optional<std::string> decodeViaFfmpeg(std::filesystem::path const& filePath
     bool                       readFailed    = false;
 
     for (;;) {
-        DWORD      bytesRead = 0;
-        BOOL const ok = ReadFile(stdoutRead, readBuf.data(), static_cast<DWORD>(readBuf.size()), &bytesRead, nullptr);
-        if (!ok) {
-            DWORD const err = GetLastError();
-            if (err != ERROR_BROKEN_PIPE) {
-                readFailed = true;
-            }
+        size_t bytesRead = 0;
+        if (!pipe->read(reinterpret_cast<std::byte*>(readBuf.data()), readBuf.size(), bytesRead, readFailed)) {
             break;
         }
         if (bytesRead == 0) break;
@@ -226,22 +181,12 @@ std::optional<std::string> decodeViaFfmpeg(std::filesystem::path const& filePath
 
         if (asset.pcmInterleaved.size() / DecodedAudioAsset::Channels > MaxDecodedFrames) {
             limitExceeded = true;
-            TerminateProcess(processInfo.hProcess, 1);
+            pipe->terminate();
             break;
         }
     }
 
-    CloseHandle(stdoutRead);
-
-    DWORD const waitResult = WaitForSingleObject(processInfo.hProcess, 30'000);
-    DWORD       exitCode   = 1;
-    if (waitResult == WAIT_OBJECT_0) {
-        GetExitCodeProcess(processInfo.hProcess, &exitCode);
-    } else {
-        TerminateProcess(processInfo.hProcess, 1);
-    }
-    CloseHandle(processInfo.hProcess);
-    CloseHandle(processInfo.hThread);
+    auto const exitCode = pipe->waitForExit(30'000);
 
     if (limitExceeded) {
         asset.pcmInterleaved.clear();
@@ -251,13 +196,13 @@ std::optional<std::string> decodeViaFfmpeg(std::filesystem::path const& filePath
         asset.pcmInterleaved.clear();
         return "Error reading decoded PCM stream from ffmpeg";
     }
-    if (waitResult != WAIT_OBJECT_0) {
+    if (!exitCode.has_value()) {
         asset.pcmInterleaved.clear();
         return "ffmpeg decode timed out";
     }
-    if (exitCode != 0) {
+    if (*exitCode != 0) {
         asset.pcmInterleaved.clear();
-        return "ffmpeg failed to decode audio file (exit code " + std::to_string(exitCode) + ")";
+        return "ffmpeg failed to decode audio file (exit code " + std::to_string(*exitCode) + ")";
     }
 
     finalizeDecodedAsset(asset);

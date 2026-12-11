@@ -1,5 +1,3 @@
-#include "playback/audio/ExternalAudioCache.h"
-#include "playback/audio/ExternalAudioMixer.h"
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -76,41 +74,6 @@ void releaseOfflineRenderTimeHooks() {}
 } // namespace playback::exporting
 
 namespace playback::audio::external {
-
-// --- ExternalAudioCache.h ---
-
-void setFfmpegSearchDirectory(std::filesystem::path directory) { (void)directory; }
-
-std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& utf8Path) {
-    (void)utf8Path;
-    return nullptr;
-}
-
-std::shared_ptr<DecodedAudioAsset const> getOrRequestAudioAsset(std::string const& utf8Path) {
-    (void)utf8Path;
-    return nullptr;
-}
-
-void clearAudioCache() {}
-
-void shutdownAudioCache() {}
-
-// --- ExternalAudioMixer.h ---
-
-bool mixExternalAudioForExport(
-    exporting::CompiledExportPlan const&                  plan,
-    std::vector<state::editing::model::AudioTrack> const& tracks,
-    std::filesystem::path const&                          gameAudioSidecarWav,
-    std::filesystem::path const&                          outputWavPath
-) {
-    return mixExternalAudioForExportWithLoader(
-        plan,
-        tracks,
-        gameAudioSidecarWav,
-        outputWavPath,
-        [](std::string const& path) { return loadAudioFileSync(path); }
-    );
-}
 
 // --- ExternalAudioPreview.h ---
 
