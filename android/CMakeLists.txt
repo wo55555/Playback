@@ -612,6 +612,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/replay_playback_clock_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_seek_deferral_state_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/touch_and_input_core_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/ui_font_plan_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/exporting/editor_presentation_helpers_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/exporting/rotation_commit_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/exporting/subject_label_test.cpp"
