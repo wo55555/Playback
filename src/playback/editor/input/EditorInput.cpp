@@ -1,4 +1,5 @@
 ﻿#include "EditorInput.h"
+#include "playback/core/ui/KeyInputRouter.h"
 #include "playback/editor/input/EditorInputState.h"
 
 #include "imgui.h"
@@ -6,30 +7,14 @@
 
 #include <Windows.h>
 #include <cstdint>
-#include <deque>
 #include <mutex>
-#include <unordered_set>
 
 namespace playback::editor::input {
 
 namespace {
 
-struct KeyEvent {
-    uint32_t keyCode{};
-    bool     down{};
-    unsigned character{};
-};
-
-constexpr std::size_t MaxQueuedKeyEvents = 256;
-
-std::deque<KeyEvent> gKeyQueue;
-std::mutex           gKeyMutex;
-
-std::unordered_set<uint32_t> gImGuiPressedKeys;
-std::unordered_set<uint32_t> gPendingImGuiReleases;
-std::unordered_set<uint32_t> gGamePressedKeys;
-std::unordered_set<uint32_t> gRoutedPressedKeys;
-std::unordered_set<uint32_t> gPhysicalPressedKeys;
+std::mutex               gKeyMutex;
+core::ui::KeyInputRouter gKeyRouter;
 
 unsigned textCharacter(uint32_t keyCode, bool shift, bool capsLock) {
     if (keyCode >= Keyboard::Key0 && keyCode <= Keyboard::Key9) {
@@ -196,33 +181,18 @@ ImGuiKey vkToImGuiMod(uint32_t vk) {
     }
 }
 
-void releaseEditorKeysLocked() {
-    gKeyQueue.clear();
-    gPendingImGuiReleases.insert(gImGuiPressedKeys.begin(), gImGuiPressedKeys.end());
-    gImGuiPressedKeys.clear();
-    gRoutedPressedKeys.clear();
-}
-
 // Escape must never reach the game while the editor is up, or MCBE opens its own pause menu.
 bool isEditorOwnedEscape(uint32_t keyCode) { return keyCode == Keyboard::Escape; }
-
-void queueUiEventLocked(uint32_t keyCode, bool down) {
-    if (gKeyQueue.size() >= MaxQueuedKeyEvents) releaseEditorKeysLocked();
-    bool const     shift = gPhysicalPressedKeys.contains(Keyboard::Lshift);
-    bool const     ctrl  = gPhysicalPressedKeys.contains(Keyboard::Control);
-    bool const     alt   = gPhysicalPressedKeys.contains(Keyboard::Menu);
-    unsigned const character =
-        down && !ctrl && !alt ? textCharacter(keyCode, shift, (GetKeyState(VK_CAPITAL) & 1) != 0) : 0;
-    gKeyQueue.push_back({keyCode, down, character});
-    if (down) gRoutedPressedKeys.insert(keyCode);
-    else gRoutedPressedKeys.erase(keyCode);
-}
 
 } // namespace
 
 void syncFrame() {
-    ImGuiIO&         io = ImGui::GetIO();
-    std::scoped_lock lock(gKeyMutex);
+    auto const frame = []() {
+        std::scoped_lock lock(gKeyMutex);
+        return gKeyRouter.takeFrame([](uint32_t keyCode) { return vkToImGuiKey(keyCode) != ImGuiKey_None; });
+    }();
+
+    ImGuiIO& io = ImGui::GetIO();
 
     // io.KeyCtrl and friends are not derived from the left/right keys; the backend must submit them.
     auto submitKey = [&io](uint32_t keyCode, bool down) {
@@ -232,99 +202,57 @@ void syncFrame() {
         if (ImGuiKey const mod = vkToImGuiMod(keyCode); mod != ImGuiKey_None) io.AddKeyEvent(mod, down);
     };
 
-    for (uint32_t keyCode : gPendingImGuiReleases) submitKey(keyCode, false);
-    gPendingImGuiReleases.clear();
+    for (uint32_t keyCode : frame.pendingReleases) submitKey(keyCode, false);
 
-    while (!gKeyQueue.empty()) {
-        auto const& ev = gKeyQueue.front();
+    for (auto const& ev : frame.events) {
         if (vkToImGuiKey(ev.keyCode) != ImGuiKey_None) {
             submitKey(ev.keyCode, ev.down);
-            if (ev.down) {
-                gImGuiPressedKeys.insert(ev.keyCode);
-                if (ev.character != 0) io.AddInputCharacter(ev.character);
-            } else {
-                gImGuiPressedKeys.erase(ev.keyCode);
-            }
+            if (ev.down && ev.unicodeChar != 0) io.AddInputCharacter(ev.unicodeChar);
         }
-        gKeyQueue.pop_front();
     }
 }
 
 bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
     std::scoped_lock lock(gKeyMutex);
 
-    bool const gameOwned = gGamePressedKeys.contains(keyCode);
-    bool const uiOwned   = gRoutedPressedKeys.contains(keyCode);
-    if (down) gPhysicalPressedKeys.insert(keyCode);
-    else gPhysicalPressedKeys.erase(keyCode);
+    bool const     shift = gKeyRouter.isPhysicalKeyDown(Keyboard::Lshift);
+    bool const     ctrl  = gKeyRouter.isPhysicalKeyDown(Keyboard::Control);
+    bool const     alt   = gKeyRouter.isPhysicalKeyDown(Keyboard::Menu);
+    uint32_t const character =
+        down && !ctrl && !alt ? static_cast<uint32_t>(textCharacter(keyCode, shift, (GetKeyState(VK_CAPITAL) & 1) != 0))
+                              : 0u;
 
-    // Checked before any game-ownership branch, including while the mouse is captured.
-    if (isEditorOwnedEscape(keyCode) && isUiVisible()) {
-        gGamePressedKeys.erase(keyCode);
-        queueUiEventLocked(keyCode, down);
-        return false;
-    }
-
-    if (!down) {
-        if (uiOwned) queueUiEventLocked(keyCode, false);
-        if (gameOwned) {
-            gGamePressedKeys.erase(keyCode);
-            return true;
-        }
-        if (uiOwned) return false;
-    }
-
-    if (gameOwned) return true;
-    if (uiOwned) {
-        queueUiEventLocked(keyCode, true);
-        return false;
-    }
-
-    bool const uiExclusive = forceUi || isUiKeyboardCaptured();
-    if (uiExclusive) {
-        queueUiEventLocked(keyCode, down);
-        return false;
-    }
-
-    bool const gameOwnsInput = !isUiVisible() || isGameInputCaptured();
-    if (gameOwnsInput) {
-        if (down) gGamePressedKeys.insert(keyCode);
-        return true;
-    }
-
-    // Editor up but mouse not captured: UI owns the keyboard, so WASD cannot reach the game.
-    queueUiEventLocked(keyCode, down);
-    return false;
+    core::ui::KeyRouteContext const ctx{
+        .uiVisible           = isUiVisible(),
+        .gameInputCaptured   = isGameInputCaptured(),
+        .uiKeyboardCaptured  = isUiKeyboardCaptured(),
+        .forceUi             = forceUi,
+        .isEditorOwnedEscape = isEditorOwnedEscape(keyCode),
+    };
+    return gKeyRouter.routeKey(keyCode, down, character, ctx).deliverToGame;
 }
 
 void setUiVisible(bool visible) {
     std::scoped_lock lock(gKeyMutex);
     detail::storeUiVisible(visible);
-    if (!visible) releaseEditorKeysLocked();
+    if (!visible) gKeyRouter.releaseEditorKeys();
 }
 
 void setGameInputCaptured(bool captured) {
     std::scoped_lock lock(gKeyMutex);
     bool const       changed = detail::exchangeGameInputCaptured(captured);
-    if (captured && changed) releaseEditorKeysLocked();
+    if (captured && changed) gKeyRouter.releaseEditorKeys();
 }
 
 void releaseKeysForFocusLoss() {
     std::scoped_lock lock(gKeyMutex);
-    releaseEditorKeysLocked();
-    gGamePressedKeys.clear();
-    gPhysicalPressedKeys.clear();
+    gKeyRouter.onFocusLost();
 }
 
 void resetInputState() {
     std::scoped_lock lock(gKeyMutex);
     detail::resetVisibilityAtomics();
-    gKeyQueue.clear();
-    gImGuiPressedKeys.clear();
-    gPendingImGuiReleases.clear();
-    gGamePressedKeys.clear();
-    gRoutedPressedKeys.clear();
-    gPhysicalPressedKeys.clear();
+    gKeyRouter.reset();
 }
 
 } // namespace playback::editor::input

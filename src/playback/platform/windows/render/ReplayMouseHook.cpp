@@ -3,6 +3,7 @@
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/GestureRecognizer.h"
 #include "playback/core/ui/InputModeTracker.h"
+#include "playback/core/ui/PointerOwnership.h"
 #include "playback/core/ui/UiMetrics.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/input/EditorInput.h"
@@ -37,7 +38,9 @@ namespace playback::editor::graphics {
 
 namespace {
 
-enum class MouseOwner : uint8_t { Inactive, UiReleased, GameCaptured };
+using core::ui::MouseOwner;
+using core::ui::mouseOwnerName;
+
 enum class QueuedEventType : uint8_t { Button, Wheel };
 
 struct QueuedEvent {
@@ -46,13 +49,6 @@ struct QueuedEvent {
     float           y{};
     int             button{};
     bool            down{};
-};
-
-struct GameViewportBounds {
-    float left{};
-    float top{};
-    float right{};
-    float bottom{};
 };
 
 constexpr size_t MaxQueuedEvents      = 512;
@@ -71,9 +67,8 @@ std::atomic_bool        gCaptureRequested{};
 std::atomic_bool        gReleaseRequested{};
 std::atomic<MouseOwner> gMouseOwner{MouseOwner::Inactive};
 
-std::mutex         gGameViewportMutex;
-GameViewportBounds gGameViewport{};
-GameViewportBounds gGameViewportExclusion{};
+std::mutex               gGameViewportMutex;
+core::ui::ViewportRegion gGameViewportRegion{};
 std::atomic<float> gInputScaleX{1.0f};
 std::atomic<float> gInputScaleY{1.0f};
 std::atomic<float> gCaptureRequestX{};
@@ -127,18 +122,6 @@ float queryWindowDpiScale(HWND window) noexcept {
 void resetTouchAndKeyboardState() {
     std::scoped_lock lock(gGestureMutex);
     gGestureRecognizer.reset();
-}
-
-char const* mouseOwnerName(MouseOwner owner) {
-    switch (owner) {
-    case MouseOwner::Inactive:
-        return "inactive";
-    case MouseOwner::UiReleased:
-        return "uiReleased";
-    case MouseOwner::GameCaptured:
-        return "gameCaptured";
-    }
-    return "unknown";
 }
 
 class ActiveCallback {
@@ -530,10 +513,7 @@ bool isCurrentProcessForeground(HWND* window = nullptr) {
 
 bool isGameViewportPoint(float x, float y) {
     std::scoped_lock lock(gGameViewportMutex);
-    auto const       inside = [x, y](GameViewportBounds const& b) {
-        return x >= b.left && x < b.right && y >= b.top && y < b.bottom;
-    };
-    return inside(gGameViewport) && !inside(gGameViewportExclusion);
+    return gGameViewportRegion.contains(x, y);
 }
 
 int getImGuiMouseButton(char action) {
@@ -889,20 +869,12 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
 
 void setReplayGameViewport(float left, float top, float right, float bottom) {
     std::scoped_lock lock(gGameViewportMutex);
-    if (right <= left || bottom <= top) {
-        gGameViewport = {};
-    } else {
-        gGameViewport = {left, top, right, bottom};
-    }
+    gGameViewportRegion.setViewport(left, top, right, bottom);
 }
 
 void setReplayGameViewportExclusion(float left, float top, float right, float bottom) {
     std::scoped_lock lock(gGameViewportMutex);
-    if (right <= left || bottom <= top) {
-        gGameViewportExclusion = {};
-    } else {
-        gGameViewportExclusion = {left, top, right, bottom};
-    }
+    gGameViewportRegion.setExclusion(left, top, right, bottom);
 }
 
 void endReplayMouseFrame(void* window) {
@@ -928,86 +900,60 @@ void endReplayMouseFrame(void* window) {
 void updateReplayMouseOwnership(ClientInstance& client) {
     std::scoped_lock lock(gOwnershipMutex);
 
-    bool const inputActive = replayUiOwnsMouse();
-    auto       owner       = gMouseOwner.load(std::memory_order_acquire);
-    if (!inputActive) {
-        gCaptureRequested.store(false, std::memory_order_release);
-        gReleaseRequested.store(false, std::memory_order_release);
-        gLeftMouseDown.store(false, std::memory_order_release);
-        setMouseOwner(MouseOwner::Inactive);
-        return;
-    }
-
-    if (exporting::isExportActivityActive()) {
-        gCaptureRequested.store(false, std::memory_order_release);
-        gReleaseRequested.store(false, std::memory_order_release);
-        gLeftMouseDown.store(false, std::memory_order_release);
-        if (client.getMouseGrabbed()) client.releaseMouse();
-        setMouseOwner(MouseOwner::UiReleased);
-        return;
-    }
-
+    auto const owner   = gMouseOwner.load(std::memory_order_acquire);
     bool const focused = isCurrentProcessForeground();
-    if (owner == MouseOwner::Inactive) {
-        owner = MouseOwner::UiReleased;
-        setMouseOwner(owner);
-        gReleaseRequested.store(false, std::memory_order_release);
-        if (client.getMouseGrabbed()) {
-            client.releaseMouse();
-        }
-    } else if (owner == MouseOwner::UiReleased && client.getMouseGrabbed()) {
+    bool const touchMode =
+        core::ui::globalInputModeTracker().capabilities().primaryPointer == ports::PrimaryPointer::Touch;
+    bool const grabbedBefore = client.getMouseGrabbed();
+
+    core::ui::MouseOwnershipInputs const inputs{
+        .inputActive            = replayUiOwnsMouse(),
+        .exportActive           = exporting::isExportActivityActive(),
+        .focused                = focused,
+        .touchMode              = touchMode,
+        .mouseGrabbed           = grabbedBefore,
+        .leftMouseDown          = gLeftMouseDown.load(std::memory_order_acquire),
+        .captureRequested       = gCaptureRequested.load(std::memory_order_acquire),
+        .releaseRequested       = gReleaseRequested.load(std::memory_order_acquire),
+        .thirdPersonOrbitMode   = gThirdPersonOrbitMode.load(std::memory_order_acquire),
+        .blockGameMouseInput    = gBlockGameMouseInput.load(std::memory_order_acquire),
+        .popupOpen              = gPopupOpen.load(std::memory_order_acquire),
+        .capturePointInViewport = isGameViewportPoint(
+            gCaptureRequestX.load(std::memory_order_relaxed),
+            gCaptureRequestY.load(std::memory_order_relaxed)
+        ),
+    };
+
+    auto const decision = core::ui::evaluateMouseOwnership(owner, inputs);
+
+    if (decision.clearCaptureRequest) gCaptureRequested.store(false, std::memory_order_release);
+    if (decision.clearReleaseRequest) gReleaseRequested.store(false, std::memory_order_release);
+    if (decision.clearLeftMouseDown) gLeftMouseDown.store(false, std::memory_order_release);
+
+    if (decision.releaseMouse && client.getMouseGrabbed()) {
         client.releaseMouse();
     }
 
-    if (!focused) {
-        gCaptureRequested.store(false, std::memory_order_release);
-        gLeftMouseDown.store(false, std::memory_order_release);
-    }
-
-    bool const touchMode =
-        core::ui::globalInputModeTracker().capabilities().primaryPointer == ports::PrimaryPointer::Touch;
-    if (touchMode) {
-        gCaptureRequested.store(false, std::memory_order_release);
-    }
-
-    bool const shouldCapture =
-        !touchMode && owner == MouseOwner::UiReleased && focused && gLeftMouseDown.load(std::memory_order_acquire)
-        && gCaptureRequested.exchange(false, std::memory_order_acq_rel)
-        && !gThirdPersonOrbitMode.load(std::memory_order_acquire)
-        && !gBlockGameMouseInput.load(std::memory_order_acquire) && !gPopupOpen.load(std::memory_order_acquire)
-        && isGameViewportPoint(
-            gCaptureRequestX.load(std::memory_order_relaxed),
-            gCaptureRequestY.load(std::memory_order_relaxed)
-        );
-    if (shouldCapture) {
+    if (decision.requestCaptureAttempt) {
         ports::logDebug(
             "Replay mouse capture requested (owner={}, grabbedBefore={})",
             mouseOwnerName(owner),
             client.getMouseGrabbed()
         );
-        gReleaseRequested.store(false, std::memory_order_release);
         setMouseOwner(MouseOwner::GameCaptured);
-        if (!client.getMouseGrabbed()) client.grabMouse();
+        if (decision.grabMouse && !client.getMouseGrabbed()) client.grabMouse();
         if (!client.getMouseGrabbed()) setMouseOwner(MouseOwner::UiReleased);
-        return;
+    } else if (decision.requestReleaseTransition) {
+        ports::logDebug(
+            "Replay mouse release requested (owner={}, focused={}, grabbedBefore={})",
+            mouseOwnerName(owner),
+            focused,
+            grabbedBefore
+        );
+        setMouseOwner(MouseOwner::UiReleased);
+    } else {
+        setMouseOwner(decision.nextOwner);
     }
-
-    bool const shouldRelease = owner == MouseOwner::GameCaptured
-                            && (touchMode || gReleaseRequested.exchange(false, std::memory_order_acq_rel)
-                                || !gLeftMouseDown.load(std::memory_order_acquire) || !focused
-                                || gThirdPersonOrbitMode.load(std::memory_order_acquire)
-                                || gBlockGameMouseInput.load(std::memory_order_acquire)
-                                || gPopupOpen.load(std::memory_order_acquire) || !client.getMouseGrabbed());
-    if (!shouldRelease) return;
-
-    ports::logDebug(
-        "Replay mouse release requested (owner={}, focused={}, grabbedBefore={})",
-        mouseOwnerName(owner),
-        focused,
-        client.getMouseGrabbed()
-    );
-    if (client.getMouseGrabbed()) client.releaseMouse();
-    setMouseOwner(MouseOwner::UiReleased);
 }
 
 } // namespace playback::editor::graphics
