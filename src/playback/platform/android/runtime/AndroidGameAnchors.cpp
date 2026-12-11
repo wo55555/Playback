@@ -909,6 +909,74 @@ struct RuntimeImage {
         return targetVa & 0x00FFFFFFFFFFFFFFULL;
     }
 
+    // Locate the ARM64 .plt stub VA for a dynamically imported symbol via .rela.plt (DT_JMPREL).
+    [[nodiscard]] uintptr_t findPltStubBySymbol(std::string_view symbolName) const noexcept {
+        if (dynsymAddr == 0 || dynstrRange.start == 0 || jmprelRange.start == 0 || loadBias == 0) {
+            return 0;
+        }
+        uintptr_t targetGotVa = 0;
+        for (uintptr_t p = jmprelRange.start; p + sizeof(Elf64_Rela) <= jmprelRange.end; p += sizeof(Elf64_Rela)) {
+            Elf64_Rela r{};
+            std::memcpy(&r, reinterpret_cast<void const*>(p), sizeof(r));
+            uint32_t const symIdx = static_cast<uint32_t>(r.r_info >> 32);
+            Elf64_Sym      sym{};
+            std::memcpy(
+                &sym,
+                reinterpret_cast<void const*>(dynsymAddr + static_cast<size_t>(symIdx) * sizeof(Elf64_Sym)),
+                sizeof(sym)
+            );
+            uintptr_t const strOff = dynstrRange.start + sym.st_name;
+            if (strOff >= dynstrRange.end) continue;
+            auto const*  s     = reinterpret_cast<char const*>(strOff);
+            size_t const avail = static_cast<size_t>(dynstrRange.end - strOff);
+            if (avail > symbolName.size() && std::memcmp(s, symbolName.data(), symbolName.size()) == 0
+                && s[symbolName.size()] == '\0') {
+                targetGotVa = loadBias + static_cast<uintptr_t>(r.r_offset);
+                break;
+            }
+        }
+        if (targetGotVa == 0 || textRange.start >= textRange.end) return 0;
+
+        auto scanPltRange = [&](uintptr_t startVa, uintptr_t endVa) noexcept -> uintptr_t {
+            if (startVa < textRange.start) startVa = textRange.start;
+            if (endVa > textRange.end) endVa = textRange.end;
+            if (endVa < startVa + 12u) return 0;
+            for (uintptr_t va = startVa; va + 12u <= endVa; va += 4u) {
+                auto const [ins, cnt] = getInsns(va, 4u);
+                if (cnt < 3u) break;
+                auto const ad = decAdrp(ins[0], va);
+                if (!ad || ad->rd != 16u) continue;
+                auto const ld = decLdrXUimm(ins[1]);
+                if (!ld || ld->rn != 16u || ld->rt != 17u) continue;
+                if (ad->page + static_cast<uintptr_t>(ld->off) != targetGotVa) continue;
+                bool hasBrX17 = false;
+                for (size_t k = 2u; k < cnt; ++k) {
+                    auto const br = decBrBlr(ins[k]);
+                    if (br && !br->isBlr && br->rn == 17u) {
+                        hasBrX17 = true;
+                        break;
+                    }
+                }
+                if (!hasBrX17) continue;
+                if (va >= textRange.start + 4u) {
+                    auto const [prev, pCnt] = getInsns(va - 4u, 1u);
+                    if (pCnt == 1u && prev[0] == 0xD503245Fu) {
+                        return va - 4u;
+                    }
+                }
+                return va;
+            }
+            return 0;
+        };
+
+        if (!ehStarts.empty() && ehStarts.back() >= textRange.start && ehStarts.back() < textRange.end) {
+            if (uintptr_t const hit = scanPltRange(ehStarts.back(), textRange.end); hit != 0) {
+                return hit;
+            }
+        }
+        return scanPltRange(textRange.start, textRange.end);
+    }
+
     [[nodiscard]] std::pair<uintptr_t, uintptr_t> funcBounds(uintptr_t pc) const noexcept {
         if (ehStarts.empty()) {
             return {pc, pc + 0x400u};
@@ -2468,6 +2536,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveRequired("ContainerScreenController", {"25ContainerScreenController"}, false);
     resolveRequired("RemotePlayer", {"12RemotePlayer"}, false);
     resolveRequired("ActorRenderDispatcher", {"21ActorRenderDispatcher"}, false);
+    resolveRequired("UIScene", {"7UIScene"}, false);
     resolveRequired("MinecraftScreenModel", {"20MinecraftScreenModel"}, true);
     resolveRequired("LevelListCache", {"14LevelListCache"}, true);
 
@@ -2546,6 +2615,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     assignVt("RemotePlayer", out.vtableRemotePlayer);
     assignVt("ActorRenderDispatcher", out.vtableActorRenderDispatcher);
     assignVt("ContainerScreenController", out.vtableContainerScreenController);
+    assignVt("UIScene", out.vtableUIScene);
     assignVt("MinecraftScreenModel", out.vtableMinecraftScreenModel, &out.msmSlotCount);
     assignVt("LevelListCache", out.vtableLevelListCache, &out.llcSlotCount);
 
@@ -2573,8 +2643,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const& mscSlots  = getSlots("MinecraftScreenController");
     auto const& smscSlots = getSlots("StartMenuScreenController");
     auto const& pscSlots  = getSlots("PauseScreenController");
-    auto const& hscSlots  = getSlots("HudScreenController");
-    auto const& msmSlots  = getSlots("MinecraftScreenModel");
+    auto const& hscSlots     = getSlots("HudScreenController");
+    auto const& uiSceneSlots = getSlots("UIScene");
+    auto const& msmSlots     = getSlots("MinecraftScreenModel");
     auto const& llcSlots  = getSlots("LevelListCache");
     (void)pscSlots;
 
@@ -6626,6 +6697,99 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // F) ScreenView::render & ParticleSystemEngine time anchors (optional; misses are notes).
+    {
+        out.steadyClockNowPltVa = img.findPltStubBySymbol("_ZNSt6__ndk16chrono12steady_clock3nowEv");
+        if (out.steadyClockNowPltVa == 0) {
+            out.notes.push_back("steady_clock::now PLT stub not found");
+        }
+
+        auto callsSteadyClockNow = [&](uintptr_t target) noexcept -> bool {
+            if (out.steadyClockNowPltVa == 0 || !img.isText(target)) return false;
+            if (target == out.steadyClockNowPltVa) return true;
+            auto const [ins, cnt] = img.getInsns(target, 1u);
+            if (cnt != 1u) return false;
+            auto const hop = decBBl(ins[0], target);
+            return hop.has_value() && !hop->isBl && hop->target == out.steadyClockNowPltVa;
+        };
+
+        // F1) UIScene::render -> ScreenView::render + ScreenView current-time offset.
+        if (out.steadyClockNowPltVa != 0 && !uiSceneSlots.empty()) {
+            struct ScreenViewRenderCand {
+                int       slot = -1;
+                uintptr_t va   = 0;
+                int32_t   off  = -1;
+            };
+            std::vector<ScreenViewRenderCand> cands;
+            for (size_t idx = 0; idx < uiSceneSlots.size(); ++idx) {
+                uintptr_t const fn = uiSceneSlots[idx];
+                if (!img.isText(fn) || img.isPltStub(fn)) continue;
+                auto const [sz, insns, cnt] = img.getFuncInsns(fn, 512u);
+                (void)sz;
+                if (!insns || cnt < 3u) continue;
+                bool matchedSlot = false;
+                for (size_t i = 0; i < cnt && !matchedSlot; ++i) {
+                    auto const ld0 = arm64decode::ldrX(insns[i]);
+                    if (!ld0 || ld0->rt != 0u || ld0->rn == 31u || ld0->off <= 0) continue;
+                    size_t const addEnd = std::min(cnt, i + 4u);
+                    for (size_t j = i + 1u; j < addEnd && !matchedSlot; ++j) {
+                        if (!arm64decode::isAddX1SpImm(insns[j])) continue;
+                        size_t const blEnd = std::min(cnt, j + 4u);
+                        for (size_t k = j + 1u; k < blEnd && !matchedSlot; ++k) {
+                            auto const br = decBBl(insns[k], fn + k * 4u);
+                            if (!br || !br->isBl || !img.isText(br->target)) continue;
+                            uintptr_t const target = img.resolveVeneer(br->target);
+                            if (!img.isText(target) || img.isPltStub(target)) continue;
+                            auto const [tSz, tInsns, tCnt] = img.getFuncInsns(target, 4096u);
+                            (void)tSz;
+                            if (!tInsns || tCnt < 4u) continue;
+                            for (size_t m = 2u; m < tCnt; ++m) {
+                                auto const tBr = decBBl(tInsns[m], target + m * 4u);
+                                if (!tBr || !tBr->isBl || !callsSteadyClockNow(tBr->target)) continue;
+                                if (auto const off = arm64decode::screenViewCurrentTimeOffset(tInsns, tCnt, m)) {
+                                    cands.push_back({static_cast<int>(idx), target, *off});
+                                    matchedSlot = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (cands.size() == 1u) {
+                out.uiSceneRenderSlot        = cands[0].slot;
+                out.screenViewRenderVa       = cands[0].va;
+                out.screenViewCurrentTimeOff = cands[0].off;
+            } else {
+                out.notes.push_back(
+                    "UIScene::render / ScreenView::render: expected 1 candidate, got " + std::to_string(cands.size())
+                );
+            }
+        }
+
+        // F2) ParticleSystemEngine::tick mInitialized & mLastTickTime offsets.
+        if (out.steadyClockNowPltVa != 0 && out.particleEngineTickVa != 0) {
+            auto const [sz, insns, cnt] = img.getFuncInsns(out.particleEngineTickVa, 512u);
+            (void)sz;
+            bool resolved = false;
+            if (insns && cnt > 0u) {
+                for (size_t i = 0; i < cnt; ++i) {
+                    auto const br = decBBl(insns[i], out.particleEngineTickVa + i * 4u);
+                    if (!br || !br->isBl || !callsSteadyClockNow(br->target)) continue;
+                    if (auto const offs = arm64decode::particleEngineTimeOffsets(insns, cnt, i)) {
+                        out.particleEngineInitializedOff  = offs->initializedOff;
+                        out.particleEngineLastTickTimeOff = offs->lastTickTimeOff;
+                        resolved                          = true;
+                        break;
+                    }
+                }
+            }
+            if (!resolved) {
+                out.notes.push_back("ParticleSystemEngine::tick time offsets not found");
+            }
+        }
+    }
+
     out.majorLine = detectMajorLine(out);
 
     auto const t1 = std::chrono::steady_clock::now();
@@ -6804,7 +6968,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(vtableRemotePlayer)                                                                                              \
     X(vtableActorRenderDispatcher)                                                                                     \
     X(ardExtractRenderTextObjectsVa)                                                                                   \
-    X(vtableContainerScreenController)
+    X(vtableContainerScreenController)                                                                                 \
+    X(vtableUIScene)                                                                                                   \
+    X(steadyClockNowPltVa)                                                                                             \
+    X(screenViewRenderVa)
 
 #define PLAYBACK_ANCHOR_SIG_FIELDS(X)                                                                                  \
     X(ciUpdateSlot)                                                                                                    \
@@ -6920,7 +7087,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(worldClockStoppedFlagOff)                                                                                        \
     X(dimensionGetTimeOfDaySlot)                                                                                       \
     X(lrpTickRainSlot)                                                                                                 \
-    X(containerIsStillValidSlot)
+    X(containerIsStillValidSlot)                                                                                       \
+    X(uiSceneRenderSlot)                                                                                               \
+    X(screenViewCurrentTimeOff)                                                                                        \
+    X(particleEngineInitializedOff)                                                                                    \
+    X(particleEngineLastTickTimeOff)
 
 struct AnchorRow {
     std::string_view name;
@@ -7094,7 +7265,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"LevelListCache\": " << formatRvaHex(vtableLevelListCache, loadBias) << ",\n";
     os << "    \"RemotePlayer\": " << formatRvaHex(vtableRemotePlayer, loadBias) << ",\n";
     os << "    \"ActorRenderDispatcher\": " << formatRvaHex(vtableActorRenderDispatcher, loadBias) << ",\n";
-    os << "    \"ContainerScreenController\": " << formatRvaHex(vtableContainerScreenController, loadBias) << "\n";
+    os << "    \"ContainerScreenController\": " << formatRvaHex(vtableContainerScreenController, loadBias) << ",\n";
+    os << "    \"UIScene\": " << formatRvaHex(vtableUIScene, loadBias) << "\n";
     os << "  },\n";
     os << "  \"slots\": {\n";
     os << "    \"ciUpdate\": " << ciUpdateSlot << ",\n";
@@ -7164,7 +7336,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"llcRefreshLevel\": " << llcRefreshLevelSlot << ",\n";
     os << "    \"llcHasLevelWithId\": " << llcHasLevelWithIdSlot << ",\n";
     os << "    \"llcGetBasePath\": " << llcGetBasePathSlot << ",\n";
-    os << "    \"containerIsStillValid\": " << containerIsStillValidSlot << "\n";
+    os << "    \"containerIsStillValid\": " << containerIsStillValidSlot << ",\n";
+    os << "    \"uiSceneRender\": " << uiSceneRenderSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
     os << "    \"ciMinecraftOff\": " << formatSignedHex(ciMinecraftOff) << ",\n";
@@ -7197,7 +7370,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mgGameServerStartupOff\": " << formatSignedHex(mgGameServerStartupOff) << ",\n";
     os << "    \"mgLevelListCacheOff\": " << formatSignedHex(mgLevelListCacheOff) << ",\n";
     os << "    \"mgServerInstanceOff\": " << formatSignedHex(mgServerInstanceOff) << ",\n";
-    os << "    \"packetHandlerOff\": " << formatSignedHex(packetHandlerOff) << "\n";
+    os << "    \"packetHandlerOff\": " << formatSignedHex(packetHandlerOff) << ",\n";
+    os << "    \"screenViewCurrentTimeOff\": " << formatSignedHex(screenViewCurrentTimeOff) << ",\n";
+    os << "    \"particleEngineInitializedOff\": " << formatSignedHex(particleEngineInitializedOff) << ",\n";
+    os << "    \"particleEngineLastTickTimeOff\": " << formatSignedHex(particleEngineLastTickTimeOff) << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
     os << "    \"serverLevelSubTick\": " << formatRvaHex(serverLevelSubTickVa, loadBias) << ",\n";
@@ -7241,6 +7417,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"dimensionGetTimeOfDay\": " << formatRvaHex(dimensionGetTimeOfDayVa, loadBias) << ",\n";
     os << "    \"lrpTickRain\": " << formatRvaHex(lrpTickRainVa, loadBias) << ",\n";
     os << "    \"ardExtractRenderTextObjects\": " << formatRvaHex(ardExtractRenderTextObjectsVa, loadBias) << ",\n";
+    os << "    \"steadyClockNowPlt\": " << formatRvaHex(steadyClockNowPltVa, loadBias) << ",\n";
+    os << "    \"screenViewRender\": " << formatRvaHex(screenViewRenderVa, loadBias) << ",\n";
     os << "    \"containerIsStillValid\": [";
     for (size_t i = 0; i < containerIsStillValidVas.size(); ++i) {
         if (i > 0) os << ", ";

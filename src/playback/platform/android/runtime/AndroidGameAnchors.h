@@ -379,6 +379,15 @@ struct AndroidGameAnchors {
     int                    containerIsStillValidSlot       = -1;
     std::vector<uintptr_t> containerIsStillValidVas;
 
+    // ScreenView::render & ParticleSystemEngine time anchors (optional)
+    uintptr_t vtableUIScene                 = 0;
+    uintptr_t steadyClockNowPltVa           = 0;
+    int       uiSceneRenderSlot             = -1;
+    uintptr_t screenViewRenderVa            = 0;
+    int32_t   screenViewCurrentTimeOff      = -1;
+    int32_t   particleEngineInitializedOff  = -1;
+    int32_t   particleEngineLastTickTimeOff = -1;
+
     // Diagnostics
     std::vector<std::string> errors;
     std::vector<std::string> notes;
@@ -572,6 +581,100 @@ firstSelfVirtualCallSlot(uint32_t const* words, size_t count, size_t startIdx, s
                 break;
             }
             break;
+        }
+    }
+    return std::nullopt;
+}
+
+// `add x1, sp, #imm` (stack-allocated ScreenContext/View argument setup in UIScene::render).
+[[nodiscard]] inline bool isAddX1SpImm(uint32_t word) noexcept { return (word & 0xFFC003FFu) == 0x910003E1u; }
+
+// `ldrb Wt, [Xn, #imm]`.
+[[nodiscard]] inline std::optional<MemOp> ldrbUimm(uint32_t word) noexcept {
+    if ((word & 0xFFC00000u) != 0x39400000u) return std::nullopt;
+    return MemOp{
+        static_cast<uint8_t>(word & 0x1Fu),
+        static_cast<uint8_t>((word >> 5) & 0x1Fu),
+        static_cast<int32_t>((word >> 10) & 0xFFFu),
+    };
+}
+
+// `tbz Wt, #bit, label` (any bit 0..31). Returns Rt.
+[[nodiscard]] inline std::optional<uint8_t> tbzWReg(uint32_t word) noexcept {
+    if ((word & 0x7F000000u) != 0x36000000u) return std::nullopt;
+    return static_cast<uint8_t>(word & 0x1Fu);
+}
+
+// ScreenView::render current-time offset extractor:
+// Given a `bl` to steady_clock::now at `steadyClockBlIdx`, matches:
+//   `ldr xT, [objReg, #off]` immediately at `steadyClockBlIdx - 2`
+//   `str xT, [objReg, #(off - 8)]` immediately at `steadyClockBlIdx - 1`
+// (with `objReg != 31` and `off >= 8`), followed within 20 instructions by `str x0, [objReg, #off]`.
+[[nodiscard]] inline std::optional<int32_t>
+screenViewCurrentTimeOffset(uint32_t const* words, size_t count, size_t steadyClockBlIdx) noexcept {
+    if (words == nullptr || steadyClockBlIdx < 2u || steadyClockBlIdx >= count || !isBl(words[steadyClockBlIdx])) {
+        return std::nullopt;
+    }
+    auto const ld = ldrX(words[steadyClockBlIdx - 2u]);
+    auto const st = strX(words[steadyClockBlIdx - 1u]);
+    if (!ld || !st || ld->rn == 31u || ld->off < 8) return std::nullopt;
+    if (st->rt != ld->rt || st->rn != ld->rn || st->off != ld->off - 8) return std::nullopt;
+
+    size_t const winEnd = std::min(count, steadyClockBlIdx + 21u);
+    for (size_t k = steadyClockBlIdx + 1u; k < winEnd; ++k) {
+        auto const stNow = strX(words[k]);
+        if (stNow && stNow->rt == 0u && stNow->rn == ld->rn && stNow->off == ld->off) {
+            return ld->off;
+        }
+    }
+    return std::nullopt;
+}
+
+struct ParticleEngineTimeOffsets {
+    int32_t initializedOff  = -1;
+    int32_t lastTickTimeOff = -1;
+};
+
+// ParticleSystemEngine::tick offset extractor:
+// Scans prologue (first 24 insns) for `mov xN, x0` (`thisReg`, callee-saved x19..x28),
+// then within 8 instructions after `steadyClockBlIdx` matches:
+//   `ldrb wA, [thisReg, #mInit]`
+//   `tbz  wA, #bit, ...`
+//   `ldr  xB, [thisReg, #mLast]`
+//   `str  x0, [thisReg, #mLast]`
+[[nodiscard]] inline std::optional<ParticleEngineTimeOffsets>
+particleEngineTimeOffsets(uint32_t const* words, size_t count, size_t steadyClockBlIdx) noexcept {
+    constexpr uint32_t kRet = 0xD65F03C0u;
+    if (words == nullptr || steadyClockBlIdx >= count || !isBl(words[steadyClockBlIdx])) return std::nullopt;
+
+    uint8_t      thisReg     = 31u;
+    size_t const prologueEnd = std::min(count, std::min(steadyClockBlIdx, size_t{24u}));
+    for (size_t j = 0u; j < prologueEnd; ++j) {
+        if (isBl(words[j]) || blrReg(words[j]).has_value() || words[j] == kRet) break;
+        if (auto const mv = movXReg(words[j]); mv && mv->src == 0u && mv->dst >= 19u && mv->dst <= 28u) {
+            thisReg = mv->dst;
+            break;
+        }
+    }
+    if (thisReg == 31u) return std::nullopt;
+
+    size_t const winEnd = std::min(count, steadyClockBlIdx + 9u);
+    for (size_t i = steadyClockBlIdx + 1u; i < winEnd; ++i) {
+        auto const ldInit = ldrbUimm(words[i]);
+        if (!ldInit || ldInit->rn != thisReg) continue;
+        for (size_t j = i + 1u; j < winEnd; ++j) {
+            auto const tbz = tbzWReg(words[j]);
+            if (!tbz || *tbz != ldInit->rt) continue;
+            for (size_t k = j + 1u; k < winEnd; ++k) {
+                auto const ldLast = ldrX(words[k]);
+                if (!ldLast || ldLast->rn != thisReg) continue;
+                for (size_t m = k + 1u; m < winEnd; ++m) {
+                    auto const stLast = strX(words[m]);
+                    if (stLast && stLast->rt == 0u && stLast->rn == thisReg && stLast->off == ldLast->off) {
+                        return ParticleEngineTimeOffsets{ldInit->off, ldLast->off};
+                    }
+                }
+            }
         }
     }
     return std::nullopt;
