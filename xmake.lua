@@ -398,6 +398,7 @@ local playback_core_files = {
     "src/playback/state/editing/commands/TimelapseCommands.cpp",
     "src/playback/state/editing/commands/VisibilityCommands.cpp",
     "src/playback/state/editing/commands/WeatherCommands.cpp",
+    "src/playback/exporting/EcoModeJournal.cpp",
     "src/playback/exporting/EncoderCatalog.cpp",
     "src/playback/exporting/ExportCoordinator.cpp",
     "src/playback/exporting/ExportEstimate.cpp",
@@ -527,7 +528,6 @@ target("playback")
             "src/playback/audio/ExportAudioMuxer.cpp",
             "src/playback/audio/ExternalAudioCache.cpp",
             "src/playback/audio/ExternalAudioPreview.cpp",
-            "src/playback/exporting/EcoModeJournal.cpp",
             "src/playback/visuals/ReplayContainerKeepOpenHook.cpp",
             "src/playback/editor/input/EditorInput.cpp",
         }

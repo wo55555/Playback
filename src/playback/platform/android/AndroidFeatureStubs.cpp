@@ -4,7 +4,6 @@
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
-#include "playback/exporting/EcoModeJournal.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
@@ -105,16 +104,6 @@ void FfmpegVideoWriter::requestCancel() {}
 void FfmpegVideoWriter::wait() {}
 
 FrameWriterStatus FfmpegVideoWriter::status() const { return {}; }
-
-// --- EcoModeJournal.h ---
-
-bool writeEcoModeJournal() noexcept { return false; }
-
-void clearEcoModeJournal() noexcept {}
-
-std::vector<std::filesystem::path> findInterruptedEcoModeJournals() noexcept { return {}; }
-
-void discardEcoModeJournals(std::vector<std::filesystem::path> const& journals) noexcept { (void)journals; }
 
 // --- EncoderDetection.h ---
 

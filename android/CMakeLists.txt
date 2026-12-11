@@ -383,6 +383,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/state/editing/commands/TimelapseCommands.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/editing/commands/VisibilityCommands.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/editing/commands/WeatherCommands.cpp"
+    "${PLAYBACK_ROOT}/src/playback/exporting/EcoModeJournal.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/EncoderCatalog.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportCoordinator.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportEstimate.cpp"
