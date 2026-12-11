@@ -1,25 +1,19 @@
 #include "ExportAudioMuxer.h"
 
+#include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/utils/FfmpegLocator.h"
-#include "playback/utils/FfmpegProcess.h"
-
-#include <windows.h>
+#include "playback/ports/ProcessRunner.h"
 
 #include <algorithm>
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace playback::audio::exportmux {
 
 namespace {
-
-[[nodiscard]] std::string utf8Path(std::filesystem::path const& path) {
-    auto const u8 = path.u8string();
-    return std::string(reinterpret_cast<char const*>(u8.data()), u8.size());
-}
 
 [[nodiscard]] std::string readLogTail(std::filesystem::path const& path) {
     constexpr std::streamoff MaxBytes = 512;
@@ -55,46 +49,53 @@ bool muxAudioIntoVideo(
     uint32_t                     bitrateKbps
 ) {
     std::error_code ec;
+    auto const      videoPathUtf8  = core::util::pathToUtf8(videoPath);
+    auto const      sidecarWavUtf8 = core::util::pathToUtf8(sidecarWav);
     if (!std::filesystem::is_regular_file(videoPath, ec) || !std::filesystem::is_regular_file(sidecarWav, ec)) {
-        ports::logWarn(
-            "Export audio mux: video or sidecar missing (video={}, wav={})",
-            utf8Path(videoPath),
-            utf8Path(sidecarWav)
-        );
+        ports::logWarn("Export audio mux: video or sidecar missing (video={}, wav={})", videoPathUtf8, sidecarWavUtf8);
         return false;
     }
-    if (utils::cachedFfmpegExecutable().empty()) {
-        ports::logWarn(
-            "Export audio mux: ffmpeg.exe not found; keeping silent video and sidecar {}",
-            utf8Path(sidecarWav)
-        );
+    auto const ffmpeg = ports::processRunner().locateFfmpeg();
+    if (!ffmpeg || ffmpeg->empty()) {
+        ports::logWarn("Export audio mux: ffmpeg not found; keeping silent video and sidecar {}", sidecarWavUtf8);
         return false;
     }
 
-    auto const stem      = videoPath.stem().wstring();
-    auto const extension = videoPath.extension().wstring();
-    auto const muxed     = videoPath.parent_path() / (stem + L".mux" + extension);
-    auto const logPath   = videoPath.parent_path() / (stem + L".mux.log");
+    auto const stem      = core::util::pathToUtf8(videoPath.stem());
+    auto const extension = core::util::pathToUtf8(videoPath.extension());
+    auto const muxed     = videoPath.parent_path() / core::util::utf8ToPath(stem + ".mux" + extension);
+    auto const logPath   = videoPath.parent_path() / core::util::utf8ToPath(stem + ".mux.log");
+    auto const muxedUtf8 = core::util::pathToUtf8(muxed);
     std::filesystem::remove(muxed, ec);
 
-    std::wstring arguments  = L"-hide_banner -loglevel error -nostdin -y";
-    arguments               += L" -i " + utils::quoteWindowsArg(videoPath.wstring());
-    arguments               += L" -i " + utils::quoteWindowsArg(sidecarWav.wstring());
-    arguments              += L" -map 0:v:0 -map 1:a:0";
-    for (auto const& arg : exporting::buildAudioMuxArgs(container, codec, bitrateKbps)) {
-        arguments += L" " + utils::quoteWindowsArg(std::wstring(arg.begin(), arg.end()));
-    }
-    arguments += L" -shortest ";
-    arguments += utils::quoteWindowsArg(muxed.wstring());
+    std::vector<std::string> args{
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-i",
+        videoPathUtf8,
+        "-i",
+        sidecarWavUtf8,
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+    };
+    auto const audioArgs = exporting::buildAudioMuxArgs(container, codec, bitrateKbps);
+    args.insert(args.end(), audioArgs.begin(), audioArgs.end());
+    args.emplace_back("-shortest");
+    args.push_back(muxedUtf8);
 
-    auto const exitCode = utils::runFfmpeg(arguments, logPath, 120'000);
+    auto const exitCode = ports::processRunner().runSync(*ffmpeg, args, logPath, 120'000);
     if (exitCode != 0u || !std::filesystem::is_regular_file(muxed, ec)) {
         std::string const logTail = readLogTail(logPath);
         std::filesystem::remove(logPath, ec);
         ports::logWarn(
             "Export audio mux: ffmpeg exited {}; keeping silent video and sidecar {}{}",
             exitCode ? static_cast<int64_t>(*exitCode) : -1,
-            utf8Path(sidecarWav),
+            sidecarWavUtf8,
             logTail.empty() ? std::string{} : " (" + logTail + ")"
         );
         std::filesystem::remove(muxed, ec);
@@ -102,17 +103,15 @@ bool muxAudioIntoVideo(
     }
     std::filesystem::remove(logPath, ec);
 
-    // Atomically replace the silent video with the muxed one, then drop the sidecar.
-    if (!MoveFileExW(muxed.c_str(), videoPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        ports::logWarn(
-            "Export audio mux: unable to replace {} (error {}); keeping both files",
-            utf8Path(videoPath),
-            GetLastError()
-        );
+    // Replace the silent video with the muxed one, then drop the sidecar.
+    ec.clear();
+    std::filesystem::rename(muxed, videoPath, ec);
+    if (ec) {
+        ports::logWarn("Export audio mux: unable to replace {} ({}); keeping both files", videoPathUtf8, ec.message());
         return false;
     }
     std::filesystem::remove(sidecarWav, ec);
-    ports::logInfo("Export audio muxed into {}", utf8Path(videoPath));
+    ports::logInfo("Export audio muxed into {}", videoPathUtf8);
     return true;
 }
 

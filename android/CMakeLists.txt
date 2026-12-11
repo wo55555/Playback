@@ -284,6 +284,7 @@ target_compile_options(imgui PRIVATE
 # Core domain static library (matches xmake.lua playback_core_files)
 set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/audio/AudioWaveform.cpp"
+    "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioMuxer.cpp"
     "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioWav.cpp"
     "${PLAYBACK_ROOT}/src/playback/audio/ExternalAudioMixer.cpp"
     "${PLAYBACK_ROOT}/src/playback/audio/PreviewAudioState.cpp"

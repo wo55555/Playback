@@ -1,4 +1,3 @@
-#include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/audio/ExternalAudioPreview.h"
@@ -126,27 +125,6 @@ runFfmpeg(std::wstring const& arguments, std::filesystem::path const& logPath, u
 }
 
 } // namespace playback::utils
-
-namespace playback::audio::exportmux {
-
-// --- ExportAudioMuxer.h ---
-
-bool muxAudioIntoVideo(
-    std::filesystem::path const& videoPath,
-    std::filesystem::path const& sidecarWav,
-    exporting::ExportContainer   container,
-    exporting::AudioCodec        codec,
-    uint32_t                     bitrateKbps
-) {
-    (void)videoPath;
-    (void)sidecarWav;
-    (void)container;
-    (void)codec;
-    (void)bitrateKbps;
-    return false;
-}
-
-} // namespace playback::audio::exportmux
 
 namespace playback::audio::external {
 

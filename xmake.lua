@@ -299,6 +299,7 @@ end
 
 local playback_core_files = {
     "src/playback/audio/AudioWaveform.cpp",
+    "src/playback/audio/ExportAudioMuxer.cpp",
     "src/playback/audio/ExportAudioWav.cpp",
     "src/playback/audio/ExternalAudioMixer.cpp",
     "src/playback/audio/PreviewAudioState.cpp",
@@ -525,7 +526,6 @@ target("playback")
             "src/playback/exporting/OfflineRenderPlatformPort.cpp",
             "src/playback/exporting/ExportDriverPlatformPort.cpp",
             "src/playback/exporting/FfmpegVideoWriter.cpp",
-            "src/playback/audio/ExportAudioMuxer.cpp",
             "src/playback/audio/ExternalAudioCache.cpp",
             "src/playback/audio/ExternalAudioPreview.cpp",
             "src/playback/visuals/ReplayContainerKeepOpenHook.cpp",
