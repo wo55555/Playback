@@ -4,6 +4,7 @@
 #include "ExportAudioWav.h"
 #include "FmodMinimal.h"
 
+#include "playback/core/exporting/ExportAudioLedger.h"
 #include "playback/exporting/ExportNaming.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/ports/PlatformHost.h"
@@ -32,10 +33,7 @@ using namespace playback::audio::fmod;
 // and each System::update mixes exactly one DSP block (512 samples at 48 kHz) on the calling thread. The export calls
 // update until the frame ledger is satisfied, and a capture DSP at the master group's TAIL (before the fader, so user
 // volume does not change the grab) copies every block. The original output and driver are restored at the end.
-constexpr int64_t R = 48000;
-
-constexpr int     FirstFrameFlushUpdates = 2;   // blocks mixed and dropped after Stop(master) so the ramp is not captured
-constexpr int     ExtraUpdatesPerFrame   = 8;   // slack over need/512 before a frame is declared stalled
+constexpr int     FirstFrameFlushUpdates = 2; // blocks mixed and dropped after Stop(master) so the ramp is not captured
 constexpr int64_t SummaryEvery           = 120; // accepted frames per summary line
 
 enum class Phase : int {
@@ -58,30 +56,20 @@ void*      gSoundSystem = nullptr;
 void*      gMaster      = nullptr;
 void*      gDsp         = nullptr;
 bool       gCapturing   = false;
-bool       gFirstFrame  = true;
 bool       gWavOk       = false;
-bool       gStereo      = true; // false: the sidecar is a mono fold of the stereo capture
 int        gSavedOutput = -1;
 int        gSavedDriver = -1;
 
 // Game calls deferred while the export owns the output; replayed after the restore.
-std::mutex                            gPendingMutex;
-std::optional<bool>                   gPendingEnable;
+std::mutex                             gPendingMutex;
+std::optional<bool>                    gPendingEnable;
 std::optional<std::array<uint8_t, 16>> gPendingDevice;
 
-// Render-thread state (guarded by gMutex). Ledger units are samples per channel.
-uint64_t gLastFrameIndex = 0;
-int64_t  gAcceptedFrames = 0; // k
-int64_t  gWritten        = 0; // samples written to the WAV
-int64_t  gPadDebt        = 0; // samples padded with silence that a later block still owes; dropped when they arrive
-int64_t  gFrameNum       = 60;
-int64_t  gFrameDen       = 1;
+// Sample ledger and downmixed PCM queue (timeline state guarded by gMutex; PCM queue self-guarded).
+core::exporting::ExportAudioLedger gLedger;
 
 WavWriter             gWav;
 std::filesystem::path gSidecar;
-
-std::mutex         gPcmMutex;
-std::vector<float> gPcm; // stereo interleaved, captured but not yet written
 
 // Counters for the summary lines. Window counters reset after each summary line.
 std::atomic<int64_t> gInch1{0}, gInch2{0}, gInch6{0}, gInch8{0}, gInchOther{0};
@@ -119,50 +107,25 @@ void atomicMin(std::atomic<int64_t>& a, int64_t v) {
 
 void countLayout(int inchannels, unsigned int length) {
     switch (inchannels) {
-    case 1: gInch1.fetch_add(1, std::memory_order_relaxed); break;
-    case 2: gInch2.fetch_add(1, std::memory_order_relaxed); break;
-    case 6: gInch6.fetch_add(1, std::memory_order_relaxed); break;
-    case 8: gInch8.fetch_add(1, std::memory_order_relaxed); break;
-    default: gInchOther.fetch_add(1, std::memory_order_relaxed); break;
+    case 1:
+        gInch1.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case 2:
+        gInch2.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case 6:
+        gInch6.fetch_add(1, std::memory_order_relaxed);
+        break;
+    case 8:
+        gInch8.fetch_add(1, std::memory_order_relaxed);
+        break;
+    default:
+        gInchOther.fetch_add(1, std::memory_order_relaxed);
+        break;
     }
     atomicMin(gLenMin, int64_t(length));
     atomicMax(gLenMax, int64_t(length));
     gBlocks.fetch_add(1, std::memory_order_relaxed);
-}
-
-// Downmix any input layout to stereo. FMOD channel order: FL FR FC LFE SL SR [BL BR]; LFE is dropped.
-void pushPcm(float const* in, unsigned int length, int inchannels) {
-    std::lock_guard lock(gPcmMutex);
-    size_t const    base = gPcm.size();
-    gPcm.resize(base + size_t(length) * 2);
-    float* out = gPcm.data() + base;
-    if (!in || inchannels <= 0) {
-        std::memset(out, 0, size_t(length) * 2 * sizeof(float));
-        return;
-    }
-    constexpr float k = 0.7071f;
-    for (unsigned int i = 0; i < length; ++i) {
-        float const* f = in + size_t(i) * inchannels;
-        float        l = 0, r = 0;
-        switch (inchannels) {
-        case 1: l = r = f[0]; break;
-        case 2: l = f[0]; r = f[1]; break;
-        case 6:
-            l = f[0] + k * (f[2] + f[4]);
-            r = f[1] + k * (f[2] + f[5]);
-            break;
-        case 8:
-            l = f[0] + k * (f[2] + f[4] + f[6]);
-            r = f[1] + k * (f[2] + f[5] + f[7]);
-            break;
-        default:
-            l = f[0];
-            r = f[1];
-            break;
-        }
-        out[i * 2 + 0] = l;
-        out[i * 2 + 1] = r;
-    }
 }
 
 // Runs inside System::update on the driving thread (NRT has no mixer thread). Output is zeroed: nothing is audible
@@ -172,7 +135,7 @@ captureRead(FMOD_DSP_STATE*, float* in, float* out, unsigned int length, int inc
     *outchannels = inchannels;
     if (out && inchannels > 0) std::memset(out, 0, size_t(length) * inchannels * sizeof(float));
     countLayout(inchannels, length);
-    if (Phase(gPhase.load()) == Phase::Capturing) pushPcm(in, length, inchannels);
+    if (Phase(gPhase.load()) == Phase::Capturing) gLedger.pushCapturedBlock(in, length, inchannels);
     return FMOD_OK;
 }
 
@@ -185,23 +148,18 @@ captureShouldProcess(FMOD_DSP_STATE*, FMOD_BOOL, unsigned int, FMOD_CHANNELMASK,
 
 void resetCounters() {
     gInch1 = gInch2 = gInch6 = gInch8 = gInchOther = 0;
-    gLenMin                                       = INT64_MAX;
-    gLenMax                                       = 0;
-    gBlocks                                       = 0;
-    gWin                                          = {};
-    gTotalMixUpdates                              = 0;
-    gTotalStalledFrames                           = 0;
-    gTotalPadded                                  = 0;
-    gTotalChannelsPeak                            = 0;
-    gTotalPeak                                    = 0;
+    gLenMin                                        = INT64_MAX;
+    gLenMax                                        = 0;
+    gBlocks                                        = 0;
+    gWin                                           = {};
+    gTotalMixUpdates                               = 0;
+    gTotalStalledFrames                            = 0;
+    gTotalPadded                                   = 0;
+    gTotalChannelsPeak                             = 0;
+    gTotalPeak                                     = 0;
 }
 
 double toDb(double v) { return v > 1e-9 ? 20.0 * std::log10(v) : -180.0; }
-
-int64_t queuedFrames() {
-    std::lock_guard plock(gPcmMutex);
-    return int64_t(gPcm.size() / 2);
-}
 
 void logWindowLocked(char const* tag) {
     if (gWin.updates == 0) return;
@@ -212,7 +170,7 @@ void logWindowLocked(char const* tag) {
         "queued={}",
         tag,
         gWin.firstFrame,
-        gAcceptedFrames,
+        gLedger.acceptedFrames(),
         gWin.updates,
         gWin.mixUpdates,
         gWin.updMsSum / double(gWin.updates),
@@ -230,10 +188,10 @@ void logWindowLocked(char const* tag) {
         gInchOther.load(),
         gLenMin.load() == INT64_MAX ? 0 : gLenMin.load(),
         gLenMax.load(),
-        queuedFrames()
+        gLedger.queuedFrames()
     );
     gWin            = {};
-    gWin.firstFrame = gAcceptedFrames + 1;
+    gWin.firstFrame = gLedger.acceptedFrames() + 1;
 }
 
 // One bare System::update on this thread: under NRT it mixes one block through the capture DSP.
@@ -251,8 +209,7 @@ void releaseDspLocked() {
     gDsp       = nullptr;
     gCapturing = false;
     gPhase     = int(Phase::Discarding);
-    std::lock_guard plock(gPcmMutex);
-    gPcm.clear();
+    gLedger.clearQueuedPcm();
 }
 
 // Put the game's output and driver back (setOutput restarts on driver 0, so the driver is set after), then replay
@@ -332,59 +289,33 @@ bool attachDspLocked() {
     return true;
 }
 
-// C(k) = round(k*R*D/N): ideal sample index at the end of accepted frame k.
-int64_t idealSamples(int64_t k) { return (k * R * gFrameDen + gFrameNum / 2) / gFrameNum; }
-
 // Move exactly `need` samples into the WAV: drop owed samples first, then copy, pad any shortfall.
 void writeSamplesLocked(int64_t need) {
     thread_local std::vector<float> buffer;
-    int64_t                         got = 0;
-    {
-        std::lock_guard plock(gPcmMutex);
-        int64_t const avail = int64_t(gPcm.size() / 2);
-        int64_t const drop  = std::min(gPadDebt, avail);
-        gPadDebt           -= drop;
-        got                 = std::min(need, avail - drop);
-        buffer.assign(gPcm.begin() + drop * 2, gPcm.begin() + (drop + got) * 2);
-        gPcm.erase(gPcm.begin(), gPcm.begin() + (drop + got) * 2);
+    auto const                      slice = gLedger.consumeCapturedFrame(need, buffer);
+    if (slice.peak > gWin.peak) gWin.peak = slice.peak;
+    gWin.sumSq   += slice.sumSq;
+    gWin.sqCount += slice.sqCount;
+    if (gWavOk && !buffer.empty()) {
+        gWav.append(buffer.data(), buffer.size());
     }
-    for (float v : buffer) {
-        float const a = std::fabs(v);
-        if (a > gWin.peak) gWin.peak = a;
-        gWin.sumSq += double(v) * double(v);
+    if (slice.paddedSamples > 0) {
+        if (gWavOk && slice.padTargetTotalSamples > 0) gWav.padTo(slice.padTargetTotalSamples);
+        gWin.paddedSamples += slice.paddedSamples;
+        gTotalPadded       += slice.paddedSamples;
     }
-    gWin.sqCount += int64_t(buffer.size());
-    if (gWavOk && got > 0) {
-        if (gStereo) {
-            gWav.append(buffer.data(), buffer.size());
-        } else {
-            // Equal-weight fold, so a sound panned hard to one side keeps half its level instead of clipping the sum.
-            auto const frames = size_t(got);
-            for (size_t i = 0; i < frames; ++i) buffer[i] = 0.5f * (buffer[i * 2] + buffer[i * 2 + 1]);
-            gWav.append(buffer.data(), frames);
-        }
-    }
-    if (got < need) {
-        int64_t const missing = need - got;
-        if (gWavOk) gWav.padTo(uint64_t(gWritten + need));
-        gPadDebt           += missing;
-        gWin.paddedSamples += missing;
-        gTotalPadded       += missing;
-    }
-    gWritten += need;
 }
 
 bool openWavLocked() {
     if (gSidecar.empty()) return false;
-    gWavOk = gWav.open(gSidecar, gStereo ? uint16_t{2} : uint16_t{1});
+    gWavOk = gWav.open(gSidecar, gLedger.isStereo() ? uint16_t{2} : uint16_t{1});
     if (!gWavOk) ports::logWarn("Export audio capture: unable to open sidecar WAV {}", gSidecar.string());
     return gWavOk;
 }
 
 void padTailLocked() {
     if (gCapturing && gWavOk) {
-        int64_t const target = idealSamples(gAcceptedFrames);
-        if (target > gWritten) gWav.padTo(uint64_t(target));
+        if (uint64_t const target = gLedger.tailPadTarget(); target > 0) gWav.padTo(target);
     }
 }
 
@@ -442,18 +373,11 @@ void uninstall() {
 void exportBegin(exporting::ExportSettings const& settings) {
     if (!gApi) return;
     std::lock_guard lock(gMutex);
-    gFrameNum       = settings.frameRate.numerator > 0 ? settings.frameRate.numerator : 60;
-    gFrameDen       = settings.frameRate.denominator > 0 ? settings.frameRate.denominator : 1;
-    gSidecar        = settings.outputDirectory / exporting::utf8Path(exporting::audioCaptureFileName(settings));
-    gStereo         = settings.audioStereo;
-    gFirstFrame     = true;
-    gAcceptedFrames = 0;
-    gWritten        = 0;
-    gPadDebt        = 0;
-    gLastFrameIndex = 0;
-    gWavOk          = false;
-    gSavedOutput    = -1;
-    gSavedDriver    = -1;
+    gLedger.reset(settings.frameRate.numerator, settings.frameRate.denominator, settings.audioStereo);
+    gSidecar     = settings.outputDirectory / exporting::utf8Path(exporting::audioCaptureFileName(settings));
+    gWavOk       = false;
+    gSavedOutput = -1;
+    gSavedDriver = -1;
     {
         std::lock_guard plock(gPendingMutex);
         gPendingEnable.reset();
@@ -495,23 +419,23 @@ void exportBegin(exporting::ExportSettings const& settings) {
         gSavedOutput,
         gSavedDriver,
         gSidecar.string(),
-        gStereo ? 2 : 1,
-        gFrameNum,
-        gFrameDen
+        gLedger.isStereo() ? 2 : 1,
+        gLedger.frameNum(),
+        gLedger.frameDen()
     );
 }
 
 void exportEnd() {
-    bool const wasArmed = gArmed.exchange(false);
+    bool const      wasArmed = gArmed.exchange(false);
     std::lock_guard lock(gMutex);
     if (wasArmed) {
         logWindowLocked("frames");
         ports::logInfo(
             "Export audio summary: accepted={} written={} expected={} blocks={} mixUpdates={} stalledFrames={} "
             "padded={} chPeak={} peakDb={:.1f}",
-            gAcceptedFrames,
-            gWritten,
-            idealSamples(gAcceptedFrames),
+            gLedger.acceptedFrames(),
+            gLedger.writtenSamples(),
+            gLedger.idealSamples(gLedger.acceptedFrames()),
             gBlocks.load(),
             gTotalMixUpdates,
             gTotalStalledFrames,
@@ -538,38 +462,27 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
     std::lock_guard lock(gMutex);
     if (!gSoundSystem || !gCapturing) return;
 
-    if (gFirstFrame) {
+    auto const transition = gLedger.beginFrame(frameIndex, hardCut);
+    if (transition == core::exporting::AudioFrameTransition::DuplicateIgnored) return;
+    if (transition == core::exporting::AudioFrameTransition::FirstFrame) {
         // seek -> Running boundary: stop everything replayed during the seek, mix and drop the stop ramp, then start
         // the ledger at zero.
-        gFirstFrame = false;
         gApi->groupStop(gMaster);
         gPhase = int(Phase::Discarding);
         for (int i = 0; i < FirstFrameFlushUpdates; ++i) mixOneBlockLocked();
-        {
-            std::lock_guard plock(gPcmMutex);
-            gPcm.clear();
-        }
-        gWritten        = 0;
-        gPadDebt        = 0;
-        gAcceptedFrames = 0;
-        gPhase          = int(Phase::Capturing);
+        gLedger.resetTimelineAfterFirstFrameFlush();
+        gPhase = int(Phase::Capturing);
         ports::logInfo("Export audio capture: first frame accepted, seek sounds stopped");
-    } else if (frameIndex <= gLastFrameIndex) {
-        return; // retry dedup
-    } else if (hardCut) {
+    } else if (transition == core::exporting::AudioFrameTransition::HardCut) {
         // Cut boundary between non-contiguous clips: stop sounds spawned during the cut seek and flush the stop ramp.
         gApi->groupStop(gMaster);
         gPhase = int(Phase::Discarding);
         for (int i = 0; i < FirstFrameFlushUpdates; ++i) mixOneBlockLocked();
-        {
-            std::lock_guard plock(gPcmMutex);
-            gPcm.clear();
-        }
-        gPadDebt = 0;
-        gPhase   = int(Phase::Capturing);
+        gLedger.clearQueuedPcm();
+        gLedger.resetPadDebt();
+        gPhase = int(Phase::Capturing);
     }
-    gLastFrameIndex = frameIndex;
-    ++gAcceptedFrames;
+    gLedger.commitFrameAccepted(frameIndex);
 
     gPhase = muteAudio ? int(Phase::Discarding) : int(Phase::Capturing);
 
@@ -579,7 +492,7 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
     {
         hooks::UpdateFloatDriveScope drive;
         tDriving = true;
-        gOrigUpdateFloat(gSoundSystem, float(gFrameDen) / float(gFrameNum));
+        gOrigUpdateFloat(gSoundSystem, gLedger.frameDurationSeconds());
         tDriving = false;
     }
     double const ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -594,24 +507,20 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
         }
     }
 
-    int64_t const need = idealSamples(gAcceptedFrames) - gWritten;
+    int64_t const need = gLedger.samplesNeededForCurrentFrame();
     if (muteAudio) {
-        {
-            std::lock_guard plock(gPcmMutex);
-            gPcm.clear();
+        if (uint64_t const padTarget = gLedger.consumeMutedFrame(need); gWavOk && padTarget > 0) {
+            gWav.padTo(padTarget);
         }
-        gPadDebt = 0;
-        if (gWavOk && need > 0) gWav.padTo(uint64_t(gWritten + need));
-        gWritten += std::max<int64_t>(0, need);
-        gPhase    = int(Phase::Capturing);
-        if (gAcceptedFrames % SummaryEvery == 0) logWindowLocked("frames");
+        gPhase = int(Phase::Capturing);
+        if (gLedger.acceptedFrames() % SummaryEvery == 0) logWindowLocked("frames");
         return;
     }
 
     // Mix until the queue covers this frame (plus any samples owed for earlier padding), then take exactly that.
-    int const maxMixes = int(need / 512) + ExtraUpdatesPerFrame;
+    int const maxMixes = core::exporting::ExportAudioLedger::maxExtraMixesFor(need);
     int       mixes    = 0;
-    while (queuedFrames() - gPadDebt < need && mixes < maxMixes) {
+    while (gLedger.needsMoreSamples(need) && mixes < maxMixes) {
         int64_t const before = gBlocks.load();
         mixOneBlockLocked();
         ++mixes;
@@ -619,17 +528,17 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
     }
     gWin.mixUpdates  += mixes;
     gTotalMixUpdates += mixes;
-    if (queuedFrames() - gPadDebt < need) {
+    if (gLedger.needsMoreSamples(need)) {
         ++gWin.stalledFrames;
         if (gTotalStalledFrames++ == 0)
             ports::logWarn(
                 "Export audio capture: mixer produced no samples at frame {}; padding silence",
-                gAcceptedFrames
+                gLedger.acceptedFrames()
             );
     }
     writeSamplesLocked(need);
     gTotalPeak = std::max(gTotalPeak, gWin.peak);
-    if (gAcceptedFrames % SummaryEvery == 0) logWindowLocked("frames");
+    if (gLedger.acceptedFrames() % SummaryEvery == 0) logWindowLocked("frames");
 }
 
 void finalizeSidecar() {
