@@ -1,6 +1,7 @@
 #include "playback/audio/PreviewAudio.h"
 
 #include "playback/exporting/ExportActivity.h"
+#include "playback/ports/GameAudioGainStage.h"
 
 #include <algorithm>
 #include <atomic>
@@ -54,6 +55,20 @@ void resetState() {
     gVolume.store(1.0f, std::memory_order_relaxed);
     gSilentWhilePaused.store(true, std::memory_order_relaxed);
     gDropNewSounds.store(false, std::memory_order_relaxed);
+}
+
+void update(bool replayActive, bool replayPaused, bool replaySeeking, bool exporting) {
+    bool const previewing = replayActive && !exporting;
+    bool const dropping   = previewing && (replayPaused || replaySeeking) && isSilentWhilePaused();
+    setShouldDropNewSounds(dropping);
+    bool const  muted = isMuted() || isClipMuted();
+    float const gain  = !previewing ? 1.0f : muted ? 0.0f : volume();
+    ports::gameAudioGainStage().applyGain(gain, !exporting);
+}
+
+void reset() {
+    resetPlaybackState();
+    ports::gameAudioGainStage().reset();
 }
 
 } // namespace playback::audio::preview

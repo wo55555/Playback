@@ -1,4 +1,3 @@
-#include "playback/audio/PreviewAudio.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
@@ -34,21 +33,6 @@ namespace playback::screen {
 void hookRecordControls(bool enable) { (void)enable; }
 
 } // namespace playback::screen
-
-namespace playback::audio::preview {
-
-// --- PreviewAudio.h ---
-
-void update(bool replayActive, bool replayPaused, bool replaySeeking, bool exporting) {
-    (void)replayActive;
-    (void)replayPaused;
-    (void)replaySeeking;
-    (void)exporting;
-}
-
-void reset() { resetPlaybackState(); }
-
-} // namespace playback::audio::preview
 
 namespace playback::exporting {
 
