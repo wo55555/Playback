@@ -1,7 +1,9 @@
 #pragma once
 
+#include "playback/visuals/CaptureArbitrator.h"
 #include "playback/visuals/PixelSourceExportCapture.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -17,6 +19,9 @@ using AndroidFramebufferRead = std::function<bool(uint32_t& width, uint32_t& hei
 class AndroidExportFrameCapture final : public visuals::IExportFrameCapture {
 public:
     explicit AndroidExportFrameCapture(AndroidFramebufferRead readFramebuffer);
+    ~AndroidExportFrameCapture() override;
+
+    void setCaptureArbitrator(visuals::CaptureArbitrator* arbitrator) noexcept;
 
     [[nodiscard]] bool
     openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t> alphaKey = std::nullopt) override;
@@ -31,7 +36,8 @@ public:
     void onFrameReady();
 
 private:
-    visuals::PixelSourceExportCapture mCapture;
+    visuals::PixelSourceExportCapture        mCapture;
+    std::atomic<visuals::CaptureArbitrator*> mArbitrator{nullptr};
 };
 
 } // namespace playback::platform::android
