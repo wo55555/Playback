@@ -1,6 +1,7 @@
 #include "CameraRenderHooks.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/camera/CameraProjectionQueue.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/Services.h"
@@ -70,13 +71,8 @@ thread_local std::optional<keyframe::CameraRenderState> gFollowCamera;
 thread_local std::optional<float>          gPausedFov;
 std::mutex                                 gRendererCameraMutex;
 std::optional<keyframe::CameraRenderState> gRendererCameraState;
-std::optional<RenderCameraProjection>      gRenderCameraProjection;
-std::optional<RenderCameraProjection>      gSubmittedCameraProjection;
-
 // Frame* cannot be matched to a submission, so Context::frame queues projections and $submit consumes in order.
-std::array<std::optional<RenderCameraProjection>, 4> gFrameProjections;
-size_t                                               gNextProjectionSlot{};
-size_t                                               gNextConsumeSlot{};
+core::camera::CameraProjectionQueue<RenderCameraProjection> gProjectionQueue;
 
 size_t sourceIndex(keyframe::CameraTimelineSource source) noexcept {
     return source == keyframe::CameraTimelineSource::Export ? 1U : 0U;
@@ -99,16 +95,6 @@ float maxError(::glm::vec3 const& actual, ::glm::vec3 const& expected) noexcept 
 
 float maxError(Vec3 const& actual, ::glm::vec3 const& expected) noexcept {
     return maxError(::glm::vec3{actual.x, actual.y, actual.z}, expected);
-}
-
-template <typename T>
-bool finiteMat4(::glm::mat<4, 4, T> const& value) noexcept {
-    for (int column = 0; column < 4; ++column) {
-        for (int row = 0; row < 4; ++row) {
-            if (!std::isfinite(value[column][row])) return false;
-        }
-    }
-    return true;
 }
 
 ::glm::vec3 inverseViewPosition(mce::Camera const& camera) noexcept {
@@ -429,24 +415,8 @@ bool observerStillParked() noexcept {
     return replay::ReplaySession::getInstance().getReplayPlayer() != nullptr && !editor::input::isGameInputCaptured();
 }
 
-bool isPerspective(::glm::mat4x4 const& projection) noexcept {
-    return finiteMat4(projection) && std::abs(projection[2][3]) > 0.5f;
-}
-
 float nearPlaneOf(mce::Camera const& camera) noexcept {
     return std::isfinite(camera.mZNear) && camera.mZNear > 0.0f ? camera.mZNear : 0.05f;
-}
-
-// Recover the near plane from the matrix itself; mZNear is not a dependable member offset.
-float nearPlaneOfProjection(::glm::mat4x4 const& projection, float fallback) noexcept {
-    float const c = projection[2][2];
-    float const d = projection[3][2];
-    float const s = projection[2][3];
-    if (!std::isfinite(c) || !std::isfinite(d) || !std::isfinite(s) || std::abs(s) < 0.5f) return fallback;
-    // Reverse-Z and infinite-far projections leave c at 0 or -1, where d alone gives the near plane.
-    float const denom     = c + s;
-    float const nearPlane = std::abs(denom) > 1.0e-6f ? d / denom : (std::abs(c) > 1.0e-6f ? d / c : d);
-    return std::isfinite(nearPlane) && nearPlane > 1.0e-4f && nearPlane < 16.0f ? nearPlane : fallback;
 }
 
 // World camera owns the view; projection falls back to the client camera, then a synthesized perspective.
@@ -460,10 +430,12 @@ void publishRenderCameraProjection(
 
     std::optional<::glm::mat4x4> projection;
     float                        zNear = nearPlaneOf(worldCamera);
-    if (auto const world = game::compat::cameraProjectionMatrix(worldCamera); isPerspective(world)) {
+    if (auto const world = game::compat::cameraProjectionMatrix(worldCamera);
+        core::camera::isPerspectiveProjection(world)) {
         projection = world;
     } else if (clientCamera) {
-        if (auto const client = game::compat::cameraProjectionMatrix(*clientCamera); isPerspective(client)) {
+        if (auto const client = game::compat::cameraProjectionMatrix(*clientCamera);
+            core::camera::isPerspectiveProjection(client)) {
             projection = client;
             zNear      = nearPlaneOf(*clientCamera);
         }
@@ -478,14 +450,12 @@ void publishRenderCameraProjection(
         }
     }
 
-    if (!projection || !finiteMat4(view)) return;
-    auto const transform = ::glm::dmat4{*projection} * ::glm::dmat4{view};
-    // w equals view-space depth for a perspective projection, so the clip bound is the near plane itself.
-    float const nearW = std::max(0.001f, nearPlaneOfProjection(*projection, zNear));
-    if (!finiteMat4(transform)) return;
+    if (!projection) return;
+    auto const vp = core::camera::buildViewProjection(view, *projection, zNear);
+    if (!vp) return;
 
     std::scoped_lock lock(gRendererCameraMutex);
-    gRenderCameraProjection = RenderCameraProjection{transform, nearW, sampleTime, sampledState};
+    gProjectionQueue.publish(RenderCameraProjection{vp->viewProjection, vp->nearClipW, sampleTime, sampledState});
 }
 
 thread_local std::optional<keyframe::CameraRenderState> gPausedAppliedPose;
@@ -649,7 +619,7 @@ LL_TYPE_INSTANCE_HOOK(
     // Queue the projection this frame was submitted with; $submit consumes it in the same order.
     {
         std::scoped_lock lock(gRendererCameraMutex);
-        gFrameProjections[gNextProjectionSlot++ % gFrameProjections.size()] = gRenderCameraProjection;
+        gProjectionQueue.enqueueFrame();
     }
     return origin(flags);
 }
@@ -690,7 +660,7 @@ std::optional<float> resolveOverrideFovDegrees() {
 void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera& camera) noexcept {
     auto const position    = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
     auto const projection  = game::compat::cameraProjectionMatrix(camera);
-    bool const perspective = isPerspective(projection);
+    bool const perspective = core::camera::isPerspectiveProjection(projection);
     auto       direction =
         core::camera::normalizeVec3({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
     if (!core::camera::isFiniteVec3(direction) || core::camera::dotVec3(direction, direction) <= 0.5f) {
@@ -854,7 +824,7 @@ void afterCreateViewRenderObject(LevelRendererPlayer& level, ::ViewRenderObject*
             );
         } else if (!pending.context) {
             std::scoped_lock lock(gRendererCameraMutex);
-            if (gRenderCameraProjection) gRenderCameraProjection->sampledState.reset();
+            gProjectionQueue.updateLatest([](auto& proj) { proj.sampledState.reset(); });
         }
         return;
     }
@@ -1025,11 +995,7 @@ bool hookCameraRender(bool enable) {
         {
             std::scoped_lock lock(gRendererCameraMutex);
             gRendererCameraState.reset();
-            gRenderCameraProjection.reset();
-            gSubmittedCameraProjection.reset();
-            gFrameProjections   = {};
-            gNextProjectionSlot = 0;
-            gNextConsumeSlot    = 0;
+            gProjectionQueue.reset();
         }
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
         setPreviewSubjectHidden(false);
@@ -1104,19 +1070,12 @@ std::optional<RenderCameraProjection> currentRenderCameraProjection() {
     std::scoped_lock lock(gRendererCameraMutex);
     if (!gInstalled.load(std::memory_order_acquire)) return std::nullopt;
     // Prefer the projection tagged to the presented frame; otherwise the latest published one is at most a frame old.
-    return gSubmittedCameraProjection ? gSubmittedCameraProjection : gRenderCameraProjection;
+    return gProjectionQueue.current();
 }
 
 void useSubmittedCameraProjection(bgfx::Frame const*) {
     std::scoped_lock lock(gRendererCameraMutex);
-    if (gNextConsumeSlot == gNextProjectionSlot) return;
-    // Skip whatever the producer already overwrote so the oldest live entry is consumed next.
-    if (gNextProjectionSlot - gNextConsumeSlot > gFrameProjections.size()) {
-        gNextConsumeSlot = gNextProjectionSlot - gFrameProjections.size();
-    }
-    auto& slot = gFrameProjections[gNextConsumeSlot++ % gFrameProjections.size()];
-    if (slot) gSubmittedCameraProjection = slot;
-    slot.reset();
+    gProjectionQueue.consumeSubmitted();
 }
 
 } // namespace playback::editor::graphics
