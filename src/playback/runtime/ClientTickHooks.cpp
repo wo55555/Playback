@@ -24,7 +24,6 @@
 #include "mc/server/ServerLevel.h"
 #include "mc/world/level/storage/LevelData.h"
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <concepts>
@@ -39,25 +38,9 @@ using namespace playback::replay;
 
 namespace {
 
-struct OfflineTickGateState {
-    bool                                       active{};
-    uint64_t                                   nextTokenId{1};
-    std::optional<uint64_t>                    pendingToken;
-    std::optional<uint64_t>                    inFlightToken;
-    std::optional<uint64_t>                    completedToken;
-    std::optional<OfflineReplayTickCompletion> completion;
-    std::chrono::steady_clock::time_point      requestedAt;
-    OfflineReplayTickPacing                    pacing;
-};
-
-struct OfflineTickClaim {
-    bool                    controlled{};
-    std::optional<uint64_t> token;
-};
-
-std::atomic_bool     gClientTickHooksInstalled{false};
-std::mutex           gOfflineTickGateMutex;
-OfflineTickGateState gOfflineTickGate;
+std::atomic_bool               gClientTickHooksInstalled{false};
+std::mutex                     gOfflineTickGateMutex;
+core::runtime::OfflineTickGate gOfflineTickGate;
 // Replay ticks an export has run that still owe the tick the game pairs with each tick of its real-time timer.
 std::atomic<int>  gOfflineRealTicksOwed{0};
 bool              gOfflineRealTickHooked{false};
@@ -90,51 +73,21 @@ void tickPlayback() {
     }
 }
 
-OfflineTickClaim claimOfflineTick() {
+core::runtime::OfflineTickClaim claimOfflineTick() {
     std::scoped_lock lock(gOfflineTickGateMutex);
-    if (!gOfflineTickGate.active) return {};
-
-    OfflineTickClaim claim{true, std::nullopt};
-    if (!gOfflineTickGate.pendingToken || gOfflineTickGate.inFlightToken) return claim;
-
-    claim.token                    = gOfflineTickGate.pendingToken;
-    gOfflineTickGate.inFlightToken = gOfflineTickGate.pendingToken;
-    gOfflineTickGate.pendingToken.reset();
-
-    auto const waited = static_cast<uint64_t>(std::max<int64_t>(
-        0,
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - gOfflineTickGate.requestedAt
-        )
-            .count()
-    ));
-    auto&      pacing = gOfflineTickGate.pacing;
-    ++pacing.claims;
-    pacing.claimLatencyMicros    += waited;
-    pacing.maxClaimLatencyMicros  = std::max(pacing.maxClaimLatencyMicros, waited);
-    return claim;
+    return gOfflineTickGate.claim();
 }
 
 void completeOfflineTick(uint64_t token, int replayTickBefore, int replayTickAfter) {
     std::scoped_lock lock(gOfflineTickGateMutex);
-    if (!gOfflineTickGate.active || !gOfflineTickGate.inFlightToken || *gOfflineTickGate.inFlightToken != token) {
-        return;
+    if (gOfflineTickGate.complete(token, replayTickBefore, replayTickAfter) && gOfflineRealTickHooked) {
+        gOfflineRealTicksOwed.fetch_add(1, std::memory_order_acq_rel);
     }
-
-    gOfflineTickGate.inFlightToken.reset();
-    gOfflineTickGate.completedToken = token;
-    gOfflineTickGate.completion     = OfflineReplayTickCompletion{
-        token,
-        replayTickBefore,
-        replayTickAfter,
-        true,
-    };
-    if (gOfflineRealTickHooked) gOfflineRealTicksOwed.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool offlineTickGateActive() {
     std::scoped_lock lock(gOfflineTickGateMutex);
-    return gOfflineTickGate.active;
+    return gOfflineTickGate.isActive();
 }
 
 } // namespace
@@ -385,26 +338,17 @@ bool beginOfflineReplayTickGate() {
     }
 
     std::scoped_lock lock(gOfflineTickGateMutex);
-    if (!gClientTickHooksInstalled.load(std::memory_order_relaxed) || gOfflineTickGate.active) return false;
+    if (!gClientTickHooksInstalled.load(std::memory_order_relaxed) || !gOfflineTickGate.begin()) return false;
 
     gOfflineRealTicksOwed.store(0, std::memory_order_release);
     gOfflineRealTickTarget.store(nullptr, std::memory_order_release);
-    gOfflineTickGate.active = true;
-    gOfflineTickGate.pendingToken.reset();
-    gOfflineTickGate.inFlightToken.reset();
-    gOfflineTickGate.completedToken.reset();
-    gOfflineTickGate.completion.reset();
     return true;
 }
 
 void endOfflineReplayTickGate() {
     {
         std::scoped_lock lock(gOfflineTickGateMutex);
-        gOfflineTickGate.active = false;
-        gOfflineTickGate.pendingToken.reset();
-        gOfflineTickGate.inFlightToken.reset();
-        gOfflineTickGate.completedToken.reset();
-        gOfflineTickGate.completion.reset();
+        gOfflineTickGate.end();
     }
     gOfflineRealTicksOwed.store(0, std::memory_order_release);
     if (gOfflineRealTickHooked && PlaybackClientRealTickHook::unhook()) gOfflineRealTickHooked = false;
@@ -418,49 +362,34 @@ OfflineReplayTickRequestResult requestOfflineReplayTick(OfflineReplayTickToken& 
     }
 
     std::scoped_lock lock(gOfflineTickGateMutex);
-    if (!gOfflineTickGate.active || !gClientTickHooksInstalled.load(std::memory_order_relaxed)) {
+    if (!gClientTickHooksInstalled.load(std::memory_order_relaxed)) {
         return OfflineReplayTickRequestResult::Unavailable;
     }
-    if (gOfflineTickGate.pendingToken || gOfflineTickGate.inFlightToken) {
-        return OfflineReplayTickRequestResult::Busy;
-    }
-
-    token.id = gOfflineTickGate.nextTokenId++;
-    if (gOfflineTickGate.nextTokenId == 0) ++gOfflineTickGate.nextTokenId;
-    gOfflineTickGate.pendingToken = token.id;
-    gOfflineTickGate.requestedAt  = std::chrono::steady_clock::now();
-    ++gOfflineTickGate.pacing.requests;
-    gOfflineTickGate.completedToken.reset();
-    gOfflineTickGate.completion.reset();
-    return OfflineReplayTickRequestResult::Requested;
+    return gOfflineTickGate.request(token);
 }
 
 bool wasOfflineReplayTickCompleted(OfflineReplayTickToken token) {
     if (!token) return false;
 
     std::scoped_lock lock(gOfflineTickGateMutex);
-    return gOfflineTickGate.active && gOfflineTickGate.completedToken && *gOfflineTickGate.completedToken == token.id;
+    return gOfflineTickGate.wasCompleted(token);
 }
 
 std::optional<OfflineReplayTickCompletion> getOfflineReplayTickCompletion(OfflineReplayTickToken token) {
     if (!token) return std::nullopt;
 
     std::scoped_lock lock(gOfflineTickGateMutex);
-    if (!gOfflineTickGate.active || !gOfflineTickGate.completion || gOfflineTickGate.completion->token != token.id) {
-        return std::nullopt;
-    }
-    return gOfflineTickGate.completion;
+    return gOfflineTickGate.completion(token);
 }
 
 bool hasPendingOfflineReplayTick() {
     std::scoped_lock lock(gOfflineTickGateMutex);
-    return gOfflineTickGate.active && gOfflineTickGate.pendingToken.has_value()
-        && !gOfflineTickGate.inFlightToken.has_value();
+    return gOfflineTickGate.hasPending();
 }
 
 OfflineReplayTickPacing takeOfflineReplayTickPacing() {
     std::scoped_lock lock(gOfflineTickGateMutex);
-    return std::exchange(gOfflineTickGate.pacing, OfflineReplayTickPacing{});
+    return gOfflineTickGate.takePacing();
 }
 
 } // namespace playback::runtime

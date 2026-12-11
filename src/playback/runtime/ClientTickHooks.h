@@ -1,34 +1,15 @@
 ﻿#pragma once
 
-#include <cstdint>
+#include "playback/core/runtime/OfflineTickGate.h"
+
 #include <optional>
 
 namespace playback::runtime {
 
-struct OfflineReplayTickToken {
-    uint64_t id{};
-
-    [[nodiscard]] explicit operator bool() const noexcept { return id != 0; }
-};
-
-struct OfflineReplayTickCompletion {
-    uint64_t token{};
-    int      replayTickBefore{};
-    int      replayTickAfter{};
-    bool     clientTickExecuted{};
-
-    [[nodiscard]] int replayTicksAdvanced() const { return replayTickAfter - replayTickBefore; }
-};
-
-enum class OfflineReplayTickRequestResult : uint8_t { Requested, Unavailable, Busy };
-
-// How long requested ticks waited for the game's own 20 Hz timer to hand them to the gate.
-struct OfflineReplayTickPacing {
-    uint64_t requests{};
-    uint64_t claims{};
-    uint64_t claimLatencyMicros{};
-    uint64_t maxClaimLatencyMicros{};
-};
+using core::runtime::OfflineReplayTickCompletion;
+using core::runtime::OfflineReplayTickPacing;
+using core::runtime::OfflineReplayTickRequestResult;
+using core::runtime::OfflineReplayTickToken;
 
 [[nodiscard]] bool hookClientTick(bool enable);
 
