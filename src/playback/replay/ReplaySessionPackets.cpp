@@ -1,5 +1,6 @@
 #include "ReplaySessionInternal.h"
 
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/SdkCompat.h"
 #include "playback/integration/CompatClock.h"
@@ -327,14 +328,6 @@ void ReplaySession::warnSkippedCustomPacket(std::string_view reason) {
     }
 }
 
-static bool isTransientLevelEventId(int eventId) noexcept {
-    // Only skip known transient sound/particle/FX ranges; preserve weather (3001-3004),
-    // pause/sim-time (3005-3007), block cracking (3600-3602), music (1900-1903), sleeping (9800-9801), etc.
-    return (eventId >= 1000 && eventId <= 1067) || (eventId >= 2000 && eventId <= 2040)
-        || (eventId >= 3500 && eventId <= 3515) || (eventId >= 3603 && eventId <= 3616)
-        || (eventId >= 9810 && eventId <= 9816) || eventId >= 16384;
-}
-
 bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_view payload, bool recordedLocalPlayer) {
     if (isContainerScreenOpener(packetId) || packetId == MinecraftPacketIds::ContainerClose
         || packetId == MinecraftPacketIds::ShowModalForm || packetId == MinecraftPacketIds::ClientboundCloseScreen) {
@@ -358,36 +351,13 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         && mRecordedItemRegistryApplied.load(std::memory_order_acquire)) {
         return true;
     }
-    if (isInSeekBulkCatchUp()) {
-        switch (packetId) {
-        case MinecraftPacketIds::LevelSoundEvent:
-        case MinecraftPacketIds::LevelSoundEventV2Deprecated:
-        case MinecraftPacketIds::LevelSoundEventV1Deprecated:
-        case MinecraftPacketIds::PlaySound:
-        case MinecraftPacketIds::SpawnParticleEffect:
-        case MinecraftPacketIds::HurtArmor:
-        case MinecraftPacketIds::PlayerArmorDamage:
-        case MinecraftPacketIds::CameraShake:
-        case MinecraftPacketIds::OnScreenTextureAnimation:
-        case MinecraftPacketIds::ToastRequest:
-        case MinecraftPacketIds::MotionPredictionHints:
-        case MinecraftPacketIds::SetActorMotion:
-            return true;
-        case MinecraftPacketIds::LevelEvent:
-        case MinecraftPacketIds::LevelEventGeneric: {
-            ReadOnlyBinaryStream peek(payload, false);
-            if (auto const eventId = peek.getVarInt(); eventId && isTransientLevelEventId(*eventId)) {
-                return true;
-            }
-            break;
-        }
-        default:
-            break;
-        }
+    auto const rawPacketId = static_cast<uint16_t>(packetId);
+    if (isInSeekBulkCatchUp() && core::replay::shouldDropPacketDuringSeekCatchUp(rawPacketId, payload)) {
+        return true;
     }
-    if (isCrossVersionMode() && mMeta.storageVersion > 0
-        && (packetId == MinecraftPacketIds::UpdateBlock || packetId == MinecraftPacketIds::UpdateBlockSynced
-            || packetId == MinecraftPacketIds::UpdateSubChunkBlocks)) {
+    uint8_t const storageVersion =
+        mMeta.storageVersion > 0 ? static_cast<uint8_t>(std::min(mMeta.storageVersion, 255)) : uint8_t{0};
+    if (core::replay::shouldDropCrossVersionBlockEdit(rawPacketId, isCrossVersionMode(), storageVersion)) {
         return true;
     }
 

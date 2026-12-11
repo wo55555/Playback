@@ -1,10 +1,9 @@
 #include "playback/replay/ReplaySession.h"
 
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/replay/ReplaySessionInternal.h"
 
-#include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
-#include "mc/deps/shared_types/legacy/LevelEvent.h"
 #include "mc/network/MinecraftPacketIds.h"
 
 #include <cstdint>
@@ -92,20 +91,7 @@ void ReplaySession::onGamePacket(uint16_t packetId, std::string_view payload) {
     }
 
     if (mIsProcessingSnapshot) {
-        bool applyImmediately = mcPacketId == MinecraftPacketIds::DimensionDataPacket
-                             || mcPacketId == MinecraftPacketIds::SetTime
-                             || mcPacketId == MinecraftPacketIds::GameRulesChanged;
-        if (!applyImmediately && mcPacketId == MinecraftPacketIds::LevelEvent) {
-            ReadOnlyBinaryStream peek(payload, false);
-            if (auto const eventId = peek.getVarInt()) {
-                auto const event = static_cast<SharedTypes::Legacy::LevelEvent>(*eventId);
-                applyImmediately = event == SharedTypes::Legacy::LevelEvent::StartRaining
-                                || event == SharedTypes::Legacy::LevelEvent::StopRaining
-                                || event == SharedTypes::Legacy::LevelEvent::StartThunderstorm
-                                || event == SharedTypes::Legacy::LevelEvent::StopThunderstorm;
-            }
-        }
-        if (applyImmediately) {
+        if (core::replay::isSnapshotImmediateGamePacket(packetId, payload)) {
             if (!applyGamePacket(mcPacketId, payload)) {
                 if (isCrossVersionMode()) recordDroppedPacket();
                 else mReplayFailed = true;

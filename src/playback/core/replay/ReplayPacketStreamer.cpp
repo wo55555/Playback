@@ -4,6 +4,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
@@ -264,21 +265,8 @@ void ReplayPacketStreamer::pushExternalPacket(
         return;
     }
 
-    if (bulkSeek) {
-        constexpr uint16_t kPlaySound           = 86;
-        constexpr uint16_t kStopSound           = 87;
-        constexpr uint16_t kSpawnParticleEffect = 118;
-        constexpr uint16_t kCameraShake         = 159;
-        switch (packetId) {
-        case protocol::PacketIds::LevelSoundEvent:
-        case kPlaySound:
-        case kStopSound:
-        case kSpawnParticleEffect:
-        case kCameraShake:
-            return;
-        default:
-            break;
-        }
+    if (bulkSeek && shouldDropPacketDuringSeekCatchUp(packetId, payload)) {
+        return;
     }
 
     std::vector<format::ReplayPacketEvent> singleEvent;
