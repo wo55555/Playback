@@ -31,7 +31,9 @@ namespace playback::screen {
 
 // --- RecordControlsHooks.h ---
 
-void hookRecordControls(bool enable) { (void)enable; }
+void hookRecordControls(bool enable) {
+    platform::android::AndroidGameRuntime::instance().setRecordControlsEnabled(enable);
+}
 
 } // namespace playback::screen
 

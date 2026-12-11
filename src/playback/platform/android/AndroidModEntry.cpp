@@ -651,7 +651,8 @@ private:
         if (!transitioning && active == app::ActiveUiSurface::None) {
             bool const nativeUiActive = mNativeUiPackPresent.load(std::memory_order_acquire)
                                      && AndroidGameRuntime::instance().isNativeUiHooked();
-            if (!nativeUiActive && !preFrame.recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)) {
+            if (!nativeUiActive && !preFrame.recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)
+                && AndroidGameRuntime::instance().isRecordControlsEnabled()) {
                 drawFloatingGlassPill(
                     surfaceW,
                     surfaceH,

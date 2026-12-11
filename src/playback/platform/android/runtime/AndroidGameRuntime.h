@@ -195,6 +195,9 @@ public:
     void               setHudVisibilityEnabled(bool enable);
     [[nodiscard]] bool isHudVisibilityEnabled() const noexcept;
 
+    void               setRecordControlsEnabled(bool enable) noexcept;
+    [[nodiscard]] bool isRecordControlsEnabled() const noexcept;
+
     void               setNativeUiCallbacks(NativeUiCallbacks callbacks);
     [[nodiscard]] bool isNativeUiHooked() const noexcept;
     [[nodiscard]] bool isWorldEnvHooked() const noexcept;
@@ -431,6 +434,7 @@ private:
 
     std::mutex        mHudVisibilityMutex;
     std::atomic<bool> mHudVisibilityEnabled{true};
+    std::atomic<bool> mRecordControlsEnabled{true};
     std::atomic<bool> mNameTagHooked{false};
     void*             mOrigExtractRenderTextObjects{nullptr};
 

@@ -2786,47 +2786,49 @@ uint32_t AndroidGameRuntime::onScreenControllerHandleEvent(void* ctrl, void* scr
                 }
             } else if (a.vtablePauseScreenController != 0 && vt == stripTag(a.vtablePauseScreenController)) {
                 captureScreenModelFromController(ctrl, "pauseEvent");
-                if (btnHash == fnv1a32("button.playback_record_toggle")) {
-                    std::function<NativeUiSnapshot()> queryFn;
-                    std::function<void()>             toggleCb;
-                    {
-                        std::lock_guard lock(mNativeUiCallbacksMutex);
-                        queryFn  = mNativeUiCallbacks.querySnapshot;
-                        toggleCb = mNativeUiCallbacks.onRecordToggle;
+                if (mRecordControlsEnabled.load(std::memory_order_acquire)) {
+                    if (btnHash == fnv1a32("button.playback_record_toggle")) {
+                        std::function<NativeUiSnapshot()> queryFn;
+                        std::function<void()>             toggleCb;
+                        {
+                            std::lock_guard lock(mNativeUiCallbacksMutex);
+                            queryFn  = mNativeUiCallbacks.querySnapshot;
+                            toggleCb = mNativeUiCallbacks.onRecordToggle;
+                        }
+                        NativeUiSnapshot const snap = queryFn ? queryFn() : NativeUiSnapshot{};
+                        if (snap.recordState == NativeRecordUiState::Hidden) {
+                            return 0x20u;
+                        }
+                        if (toggleCb) {
+                            toggleCb();
+                        }
+                        leavePauseScreen(ctrl);
+                        return 0x10u;
                     }
-                    NativeUiSnapshot const snap = queryFn ? queryFn() : NativeUiSnapshot{};
-                    if (snap.recordState == NativeRecordUiState::Hidden) {
-                        return 0x20u;
+                    if (btnHash == fnv1a32("button.playback_record_finish")) {
+                        std::function<void()> cb;
+                        {
+                            std::lock_guard lock(mNativeUiCallbacksMutex);
+                            cb = mNativeUiCallbacks.onRecordFinish;
+                        }
+                        if (cb) {
+                            cb();
+                        }
+                        leavePauseScreen(ctrl);
+                        return 0x10u;
                     }
-                    if (toggleCb) {
-                        toggleCb();
+                    if (btnHash == fnv1a32("button.playback_record_cancel")) {
+                        std::function<void()> cb;
+                        {
+                            std::lock_guard lock(mNativeUiCallbacksMutex);
+                            cb = mNativeUiCallbacks.onRecordCancel;
+                        }
+                        if (cb) {
+                            cb();
+                        }
+                        leavePauseScreen(ctrl);
+                        return 0x10u;
                     }
-                    leavePauseScreen(ctrl);
-                    return 0x10u;
-                }
-                if (btnHash == fnv1a32("button.playback_record_finish")) {
-                    std::function<void()> cb;
-                    {
-                        std::lock_guard lock(mNativeUiCallbacksMutex);
-                        cb = mNativeUiCallbacks.onRecordFinish;
-                    }
-                    if (cb) {
-                        cb();
-                    }
-                    leavePauseScreen(ctrl);
-                    return 0x10u;
-                }
-                if (btnHash == fnv1a32("button.playback_record_cancel")) {
-                    std::function<void()> cb;
-                    {
-                        std::lock_guard lock(mNativeUiCallbacksMutex);
-                        cb = mNativeUiCallbacks.onRecordCancel;
-                    }
-                    if (cb) {
-                        cb();
-                    }
-                    leavePauseScreen(ctrl);
-                    return 0x10u;
                 }
             }
         }
@@ -2854,6 +2856,9 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     case fnv1a32("#playback_record_idle"):
     case fnv1a32("#playback_record_recording"):
     case fnv1a32("#playback_record_paused"):
+        if (!mRecordControlsEnabled.load(std::memory_order_acquire)) {
+            return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+        }
         targetKind = BindingTarget::PauseBool;
         break;
     case fnv1a32("#playback_record_indicator_visible"):
@@ -2861,6 +2866,9 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     case fnv1a32("#playback_record_indicator_top_left_visible"):
     case fnv1a32("#playback_record_is_recording"):
     case fnv1a32("#playback_record_is_paused"):
+        if (!mRecordControlsEnabled.load(std::memory_order_acquire)) {
+            return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+        }
         targetKind = BindingTarget::HudBool;
         break;
     case fnv1a32("#playback_hud_hidden"):
@@ -2876,6 +2884,9 @@ bool AndroidGameRuntime::onScreenControllerBind4(
         break;
     case fnv1a32("#playback_record_status_text"):
     case fnv1a32("#playback_record_time_text"):
+        if (!mRecordControlsEnabled.load(std::memory_order_acquire)) {
+            return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+        }
         targetKind = BindingTarget::HudString;
         break;
     default:
@@ -3007,19 +3018,25 @@ uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
             queryFn = mNativeUiCallbacks.querySnapshot;
         }
         if (queryFn) {
-            NativeUiSnapshot const snap          = queryFn();
-            bool const             hudVisEnabled = mHudVisibilityEnabled.load(std::memory_order_acquire);
-            uint64_t const         hudVisBits    = hudVisEnabled
-                                                     ? ((static_cast<uint64_t>(snap.wholeHudHidden ? 1u : 0u) << 16)
+            NativeUiSnapshot const snap           = queryFn();
+            bool const             hudVisEnabled  = mHudVisibilityEnabled.load(std::memory_order_acquire);
+            bool const             recCtrlEnabled = mRecordControlsEnabled.load(std::memory_order_acquire);
+            uint64_t const         hudVisBits     = hudVisEnabled
+                                                      ? ((static_cast<uint64_t>(snap.wholeHudHidden ? 1u : 0u) << 16)
                                              | (static_cast<uint64_t>(snap.chatHidden ? 1u : 0u) << 17)
                                              | (static_cast<uint64_t>(snap.bossBarHidden ? 1u : 0u) << 18)
                                              | (static_cast<uint64_t>(snap.titleHidden ? 1u : 0u) << 19)
                                              | (static_cast<uint64_t>(snap.scoreboardHidden ? 1u : 0u) << 20)
                                              | (static_cast<uint64_t>(snap.actionBarHidden ? 1u : 0u) << 21))
-                                                     : 0u;
-            uint64_t const         sig           = static_cast<uint64_t>(static_cast<uint8_t>(snap.recordState))
-                               | (static_cast<uint64_t>(static_cast<uint8_t>(snap.indicatorPos)) << 8) | hudVisBits
-                               | (static_cast<uint64_t>(static_cast<uint32_t>(snap.recordedTicks / 20)) << 32);
+                                                      : 0u;
+            uint64_t const         recCtrlBits =
+                recCtrlEnabled ? (static_cast<uint64_t>(static_cast<uint8_t>(snap.recordState))
+                                  | (static_cast<uint64_t>(static_cast<uint8_t>(snap.indicatorPos)) << 8)
+                                  | (static_cast<uint64_t>(snap.thumbnailPending ? 1u : 0u) << 22)
+                                  | (static_cast<uint64_t>(static_cast<uint32_t>(snap.recordedTicks / 20)) << 32))
+                                       : 0u;
+            uint64_t const sig = recCtrlBits | hudVisBits | (static_cast<uint64_t>(recCtrlEnabled ? 1u : 0u) << 23)
+                               | (static_cast<uint64_t>(hudVisEnabled ? 1u : 0u) << 24);
             std::lock_guard lock(mNativeUiCallbacksMutex);
             if (!mHasLastHudSig || sig != mLastHudSig) {
                 mLastHudSig     = sig;
@@ -3509,6 +3526,17 @@ void AndroidGameRuntime::setHudVisibilityEnabled(bool enable) {
 
 bool AndroidGameRuntime::isHudVisibilityEnabled() const noexcept {
     return mHudVisibilityEnabled.load(std::memory_order_acquire);
+}
+
+void AndroidGameRuntime::setRecordControlsEnabled(bool enable) noexcept {
+    mRecordControlsEnabled.store(enable, std::memory_order_release);
+    std::lock_guard nlock(mNativeUiCallbacksMutex);
+    mHasLastHudSig = false;
+    mLastHudSig    = 0;
+}
+
+bool AndroidGameRuntime::isRecordControlsEnabled() const noexcept {
+    return mRecordControlsEnabled.load(std::memory_order_acquire);
 }
 
 AndroidGameRuntime::RawOpaqueVector AndroidGameRuntime::onExtractRenderTextObjects(
