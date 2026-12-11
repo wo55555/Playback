@@ -15,6 +15,7 @@ ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept
     caps.packetReplay             = rt.isPacketReplayReady();
     caps.worldLaunch              = rt.canLaunchReplayWorld();
     caps.nativeUi                 = rt.isNativeUiHooked();
+    caps.resourcePacks            = rt.hasResourcePackRepoHooks();
     return caps;
 }
 
@@ -105,6 +106,30 @@ void AndroidGameRuntimePort::publishWorldTimeOverride(std::optional<double> tick
 
 void AndroidGameRuntimePort::publishWeatherOverride(core::replay::ReplayWeatherMode mode) {
     visuals::setReplayWeatherOverride(mode);
+}
+
+void AndroidGameRuntimePort::setSolidSky(bool enabled, uint32_t color) { visuals::setReplaySolidSky(enabled, color); }
+
+void AndroidGameRuntimePort::setEntityVisibility(core::replay::EntityVisibilityState const& state) {
+    AndroidGameRuntime::instance().setEntityVisibility(state);
+}
+
+void AndroidGameRuntimePort::clearEntityVisibility() { AndroidGameRuntime::instance().clearEntityVisibility(); }
+
+void AndroidGameRuntimePort::clearReplayParticles() { AndroidGameRuntime::instance().requestClearReplayParticles(); }
+
+void AndroidGameRuntimePort::setExportTimelineActive(bool active) {
+    auto& rt = AndroidGameRuntime::instance();
+    (void)rt.setExportClockHooksEnabled(active);
+    rt.setExportThrottlingDisabled(active);
+}
+
+bool AndroidGameRuntimePort::mountReplayResourcePacks(std::filesystem::path const& replayFile) {
+    return AndroidGameRuntime::instance().mountReplayResourcePacks(replayFile);
+}
+
+void AndroidGameRuntimePort::unmountReplayResourcePacks() {
+    AndroidGameRuntime::instance().unmountReplayResourcePacks();
 }
 
 bool AndroidGameRuntimePort::supportsDimensionReads() const noexcept {

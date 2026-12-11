@@ -493,6 +493,10 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         mRuntime->setPacketCaptureEnabled(false);
     }
 
+    if (archiveOpened && hasServerPacks && !ports::platformHost().config().replay.disableServerResourcePacks) {
+        spec.replayFile = filePath;
+    }
+
     std::string worldErr;
     if (!mBackend.enterReplayWorld(spec, &worldErr)) {
         ports::logWarn(

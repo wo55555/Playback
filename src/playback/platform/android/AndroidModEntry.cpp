@@ -38,7 +38,9 @@
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayHudVisibility.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include "imgui.h"
 
@@ -226,6 +228,10 @@ public:
         mAlive = std::make_shared<std::atomic<bool>>(true);
 
         bool const runtimeOk = AndroidGameRuntime::instance().initialize();
+        if (runtimeOk) {
+            visuals::hookReplayWorldEnv(true);
+            visuals::hookReplayEntityVisibility(true);
+        }
         {
             auto gameVersion = AndroidGameRuntime::instance().currentMajorLine();
             if (gameVersion.empty() || gameVersion == "unknown") {
@@ -475,6 +481,7 @@ public:
             "PLAYBACK_ANDROID_READY mod_dir={} anchors_resolved={} update_hooked={} level_tick_hooked={} "
             "packet_hooked={} msc_tick_hooked={} server_subtick_hooked={} create_packet_hooked={} "
             "world_launch_ready={} egl_hooked={} input_installed={} native_ui_hooked={} native_ui_pack={} "
+            "solid_sky_hooked={} entity_render_hooked={} resource_pack_ready={} "
             "major_line={} build_id={} anchor_ms={:.2f} replays={}",
             core::util::pathToUtf8(mModDir),
             st.anchorsResolved ? "true" : "false",
@@ -489,6 +496,9 @@ public:
             AndroidInputBridge::instance().isInstalled() ? "true" : "false",
             st.nativeUiHooked ? "true" : "false",
             packPresent ? "true" : "false",
+            st.solidSkyHooked ? "true" : "false",
+            st.entityRenderHooked ? "true" : "false",
+            st.resourcePackRepoReady ? "true" : "false",
             st.majorLine.empty() ? "unknown" : st.majorLine,
             st.buildIdHex.empty() ? "unknown" : st.buildIdHex,
             st.anchorResolveMs,
@@ -535,6 +545,8 @@ public:
         AndroidEglOverlay::instance().setExportFrameCapture(nullptr);
         AndroidEglOverlay::instance().uninstallHook();
         AndroidInputBridge::instance().uninstall();
+        visuals::hookReplayEntityVisibility(false);
+        visuals::hookReplayWorldEnv(false);
         AndroidGameRuntime::instance().shutdown();
         AndroidGameRuntime::instance().waitForActiveDetours(1000);
         (void)AndroidEglOverlay::instance().waitForActiveDetours(1000);

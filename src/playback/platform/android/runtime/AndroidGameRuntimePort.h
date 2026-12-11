@@ -37,6 +37,13 @@ public:
     void                  publishWorldTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
     void                  publishWorldTimeOverride(std::optional<double> ticks) override;
     void                  publishWeatherOverride(core::replay::ReplayWeatherMode mode) override;
+    void                  setSolidSky(bool enabled, uint32_t color) override;
+    void                  setEntityVisibility(core::replay::EntityVisibilityState const& state) override;
+    void                  clearEntityVisibility() override;
+    void                  clearReplayParticles() override;
+    void                  setExportTimelineActive(bool active) override;
+    [[nodiscard]] bool    mountReplayResourcePacks(std::filesystem::path const& replayFile) override;
+    void                  unmountReplayResourcePacks() override;
     [[nodiscard]] bool    supportsDimensionReads() const noexcept override;
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept override;
     [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept override;
