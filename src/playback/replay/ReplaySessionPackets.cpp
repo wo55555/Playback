@@ -751,9 +751,9 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         }
     }
 
-    if (packetId == MinecraftPacketIds::RemoveActor && mScreenPreview && mScreenPreview->entityRaw != -1) {
+    if (packetId == MinecraftPacketIds::RemoveActor && mScreenPreviewState.active().has_value()) {
         auto const id = *static_cast<RemoveActorPacket const&>(*packet).mEntityId;
-        if (mScreenPreview->entityRaw == id.rawID) {
+        if (mScreenPreviewState.shouldCloseForRemovedActor(id.rawID)) {
             closeScreenPreview("entityRemoved");
             popReplayScreen();
         }

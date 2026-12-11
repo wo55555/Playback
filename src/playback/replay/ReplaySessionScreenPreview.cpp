@@ -17,10 +17,9 @@
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
 
-#include <algorithm>
-#include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -30,19 +29,6 @@ namespace playback::replay {
 using namespace detail;
 
 namespace {
-
-bool isReplayPoppableScreen(std::string_view name) {
-    constexpr std::array<std::string_view, 28> kScreens{
-        "inventory_screen",     "crafting_screen",       "trade_screen",       "trade2.trade_screen",
-        "trade.trade_screen",   "horse_screen",          "small_chest_screen", "large_chest_screen",
-        "ender_chest_screen",   "shulker_box_screen",    "barrel_screen",      "furnace_screen",
-        "blast_furnace_screen", "smoker_screen",         "dispenser_screen",   "dropper_screen",
-        "hopper_screen",        "brewing_stand_screen",  "beacon_screen",      "anvil_screen",
-        "enchanting_screen",    "loom_screen",           "cartography_screen", "grindstone_screen",
-        "stonecutter_screen",   "smithing_table_screen", "crafter_screen",     "third_party_server_screen",
-    };
-    return std::find(kScreens.begin(), kScreens.end(), name) != kScreens.end();
-}
 
 // The replay observer cannot use every container the recorder opened, so some are not previewed.
 char const* containerPreviewSkip(Player& observer, ContainerOpenPacket& open, int& blockEntity) {
@@ -67,8 +53,7 @@ char const* containerPreviewSkip(Player& observer, ContainerOpenPacket& open, in
 namespace detail {
 
 bool isContainerScreenOpener(MinecraftPacketIds packetId) {
-    return packetId == MinecraftPacketIds::ContainerOpen || packetId == MinecraftPacketIds::UpdateTrade
-        || packetId == MinecraftPacketIds::UpdateEquip;
+    return core::replay::isContainerScreenOpener(static_cast<uint16_t>(packetId));
 }
 
 // ContainerClose does not always dismiss a replay screen (player inventory, or a screen whose backing entity/block
@@ -77,7 +62,7 @@ void popReplayScreen() {
     auto client = playback::game::clientInstance();
     if (!client) return;
     auto const name = client->getTopScreenName();
-    if (!isReplayPoppableScreen(name)) return;
+    if (!core::replay::isReplayPoppableScreen(name)) return;
     auto         sceneStackHolder = client->getCurrentSceneStack();
     ISceneStack* sceneStack       = sceneStackHolder.get();
     if (!sceneStack || sceneStack->getScheduledPopCount() > 0) return;
@@ -97,56 +82,49 @@ bool ReplaySession::dispatchUiPacket(std::shared_ptr<Packet> packet) {
 
 bool ReplaySession::hasPoppableReplayScreenOpen() const {
     auto client = playback::game::clientInstance();
-    return client && isReplayPoppableScreen(client->getTopScreenName());
+    return client && core::replay::isReplayPoppableScreen(client->getTopScreenName());
 }
 
 bool ReplaySession::ensureReplayScreenClosedForMutation(char const* reason) {
-    if (mScreenPreview) closeScreenPreview(reason);
+    if (mScreenPreviewState.active()) closeScreenPreview(reason);
     if (hasPoppableReplayScreenOpen()) {
         popReplayScreen();
-        if (mScreenCloseWaitTicks < 20) {
-            ++mScreenCloseWaitTicks;
+        if (mScreenPreviewState.tryBeginCloseWaitTick()) {
             mWaitingForScreenClose.store(true, std::memory_order_release);
             return false;
         }
         getLogger().warn(
             "Timed out waiting for replay screen to close before {}; proceeding after {} ticks",
             reason,
-            mScreenCloseWaitTicks
+            mScreenPreviewState.closeWaitTicks()
         );
     }
-    mScreenCloseWaitTicks = 0;
+    mScreenPreviewState.resetCloseWaitTicks();
     mWaitingForScreenClose.store(false, std::memory_order_release);
     return true;
 }
 
 // Container screens and server forms are only previewed for a followed, settled replay; every other case skips.
 bool ReplaySession::trackScreenPacket(MinecraftPacketIds packetId, std::string_view payload) {
-    bool const isOpener = isContainerScreenOpener(packetId) || packetId == MinecraftPacketIds::ShowModalForm;
+    auto const rawPacketId = static_cast<uint16_t>(packetId);
+    bool const isOpener    = core::replay::isScreenPreviewOpener(rawPacketId);
     if (!isOpener) {
-        int closeId = static_cast<int>(ContainerID::None);
+        std::optional<int> closeId;
         if (packetId == MinecraftPacketIds::ContainerClose) {
             if (auto packet = MinecraftPackets::createPacket(packetId)) {
                 ReadOnlyBinaryStream stream(payload, false);
                 if (packet->read(stream) && stream.ensureReadCompleted()) {
-                    closeId = static_cast<int>(static_cast<ContainerClosePacket const&>(*packet).mContainerId);
+                    auto const containerId = static_cast<ContainerClosePacket const&>(*packet).mContainerId;
+                    if (containerId != ContainerID::None) {
+                        closeId = static_cast<int>(containerId);
+                    }
                 }
             }
         }
         // ContainerClose leaves a form alone and matches its container ID (unless None); ClientboundCloseScreen closes
-        // whichever screen is open.
-        auto const closes = [&](MinecraftPacketIds opener, int openId) {
-            if (packetId != MinecraftPacketIds::ContainerClose) return true;
-            if (!isContainerScreenOpener(opener)) return false;
-            return closeId == static_cast<int>(ContainerID::None) || openId == closeId;
-        };
-        for (auto it = mRecordedScreens.rbegin(); it != mRecordedScreens.rend(); ++it) {
-            if (it->openTick > mCurrentTick || !closes(it->packetId, it->id)) continue;
-            if (it->closeTick < 0) it->closeTick = mCurrentTick;
-            break;
-        }
-        // A seek records every packet it crosses and decides the screen once, at the landing tick.
-        if (mSeekTargetTick < 0 && mScreenPreview && closes(mScreenPreview->packetId, mScreenPreview->id)) {
+        // whichever screen is open. A seek records every packet it crosses and decides the screen once, at the landing
+        // tick.
+        if (mScreenPreviewState.recordClose(rawPacketId, closeId, mCurrentTick, mSeekTargetTick >= 0)) {
             closeScreenPreview(packetId == MinecraftPacketIds::ContainerClose ? "recordedClose" : "closeScreen");
             popReplayScreen();
         }
@@ -172,60 +150,35 @@ bool ReplaySession::trackScreenPacket(MinecraftPacketIds packetId, std::string_v
         }
     }
 
-    if (packetId == MinecraftPacketIds::UpdateTrade) {
-        // Trade offer refreshes arrive as additional UpdateTrade packets on the same container ID; update in place
-        // instead of creating duplicate intervals or reopening the screen.
-        for (auto it = mRecordedScreens.rbegin(); it != mRecordedScreens.rend(); ++it) {
-            if (it->packetId == MinecraftPacketIds::UpdateTrade && it->id == id && it->openTick <= mCurrentTick
-                && (it->closeTick < 0 || it->closeTick > mCurrentTick)) {
-                it->payload = std::string(payload);
-                if (mSeekTargetTick < 0) {
-                    if (mScreenPreview && mScreenPreview->packetId == MinecraftPacketIds::UpdateTrade
-                        && mScreenPreview->id == id) {
-                        (void)dispatchUiPacket(std::move(decodedPacket));
-                    } else {
-                        if (mScreenPreview) {
-                            closeScreenPreview("replaced");
-                            popReplayScreen();
-                        }
-                        openScreenPreview(*it);
-                    }
-                }
-                return true;
-            }
-        }
+    auto const tracked = mScreenPreviewState.recordOpen(rawPacketId, id, mCurrentTick, payload, mSeekTargetTick >= 0);
+    if (tracked.shouldDispatchTradeRefresh) {
+        (void)dispatchUiPacket(std::move(decodedPacket));
+        return true;
     }
-
-    // Reads repeat after a backward seek, so an interval is only recorded once.
-    RecordedScreen const* screen = nullptr;
-    for (auto& record : mRecordedScreens) {
-        if (record.closeTick < 0 && record.openTick < mCurrentTick) record.closeTick = mCurrentTick;
-        if (record.packetId == packetId && record.id == id && record.openTick == mCurrentTick) screen = &record;
-    }
-    if (!screen) screen = &mRecordedScreens.emplace_back(packetId, id, mCurrentTick, -1, std::string(payload));
-
-    if (mSeekTargetTick >= 0) return true;
-    if (mScreenPreview && !mScreenPreview->shows(*screen)) {
+    if (tracked.shouldReplaceActive) {
         closeScreenPreview("replaced");
         popReplayScreen();
     }
-    openScreenPreview(*screen);
+    if (tracked.shouldOpenNow && tracked.screen) {
+        openScreenPreview(*tracked.screen);
+    }
     return true;
 }
 
-void ReplaySession::openScreenPreview(RecordedScreen const& screen) {
-    auto packet = MinecraftPackets::createPacket(screen.packetId);
+void ReplaySession::openScreenPreview(core::replay::RecordedScreen const& screen) {
+    auto const packetId = static_cast<MinecraftPacketIds>(screen.packetId);
+    auto       packet   = MinecraftPackets::createPacket(packetId);
     if (!packet) return;
     ReadOnlyBinaryStream stream(screen.payload, false);
     if (!packet->read(stream) || !stream.ensureReadCompleted()) return;
 
     auto* const open =
-        screen.packetId == MinecraftPacketIds::ContainerOpen ? &static_cast<ContainerOpenPacket&>(*packet) : nullptr;
+        packetId == MinecraftPacketIds::ContainerOpen ? &static_cast<ContainerOpenPacket&>(*packet) : nullptr;
     auto* const trade =
-        screen.packetId == MinecraftPacketIds::UpdateTrade ? &static_cast<UpdateTradePacket&>(*packet) : nullptr;
+        packetId == MinecraftPacketIds::UpdateTrade ? &static_cast<UpdateTradePacket&>(*packet) : nullptr;
     auto* const equip =
-        screen.packetId == MinecraftPacketIds::UpdateEquip ? &static_cast<UpdateEquipPacket&>(*packet) : nullptr;
-    bool const container = isContainerScreenOpener(screen.packetId);
+        packetId == MinecraftPacketIds::UpdateEquip ? &static_cast<UpdateEquipPacket&>(*packet) : nullptr;
+    bool const container = isContainerScreenOpener(packetId);
     int const  type      = open  ? static_cast<int>(open->mType)
                          : trade ? static_cast<int>(trade->mType)
                          : equip ? static_cast<int>(equip->mType)
@@ -246,7 +199,7 @@ void ReplaySession::openScreenPreview(RecordedScreen const& screen) {
         action = "skip:seeking";
     // The export waits for a menu-free scene while it initializes; finishExportTimelineInitialization reopens it.
     else if (mExport.phase() == ReplayExportTimelinePhase::Initializing) action = "skip:exportInit";
-    else if (mScreenPreview) action = "skip:alreadyOpen";
+    else if (mScreenPreviewState.active()) action = "skip:alreadyOpen";
     else if (open) {
         if (auto const skip = containerPreviewSkip(*mReplayPlayer, *open, blockEntity)) action = skip;
     } else if (trade || equip) {
@@ -255,9 +208,9 @@ void ReplaySession::openScreenPreview(RecordedScreen const& screen) {
         }
     }
 
-    char const* const screenKind = open ? "container" : trade ? "trade" : equip ? "equip" : "form";
+    char const* const screenKind = core::replay::screenPreviewKindName(screen.packetId);
     bool const        injecting  = std::string_view(action) == "inject";
-    if (injecting || screen.openTick != mLastScreenSkipTick || action != mLastScreenSkipAction) {
+    if (injecting || mScreenPreviewState.shouldLogSkip(screen.openTick, action)) {
         getLogger().info(
             "screenPreview open action={} screen={} id={} type={} entity={} blockEntity={} following={} tick={} "
             "openTick={}",
@@ -273,34 +226,32 @@ void ReplaySession::openScreenPreview(RecordedScreen const& screen) {
         );
     }
     if (!injecting) {
-        if (std::string_view(action) == "skip:inventory") mTriedScreenOpenTick = screen.openTick;
-        mLastScreenSkipTick   = screen.openTick;
-        mLastScreenSkipAction = action;
+        mScreenPreviewState.noteSkipped(screen.openTick, action, std::string_view(action) == "skip:inventory");
         return;
     }
 
-    mTriedScreenOpenTick = screen.openTick;
-    mLastScreenSkipTick  = -1;
-    mLastScreenSkipAction.clear();
-    mScreenPreview      = ScreenPreview{screen.packetId, screen.id, type, screen.openTick, entityRaw};
-    mScreenPreviewTicks = 0;
+    mScreenPreviewState.setActive(
+        core::replay::ActiveScreenPreview{
+            .packetId  = screen.packetId,
+            .id        = screen.id,
+            .type      = type,
+            .openTick  = screen.openTick,
+            .entityRaw = entityRaw,
+        }
+    );
     if (container) visuals::setReplayContainerKeepOpen(true);
     (void)dispatchUiPacket(std::move(packet));
 }
 
 void ReplaySession::closeScreenPreview(char const* reason) {
-    if (!mScreenPreview) return;
-    auto const preview   = *mScreenPreview;
-    bool const container = isContainerScreenOpener(preview.packetId);
+    if (!mScreenPreviewState.active()) return;
+    auto const preview   = *mScreenPreviewState.active();
+    bool const container = core::replay::isContainerScreenOpener(preview.packetId);
     if (container) visuals::setReplayContainerKeepOpen(false);
-    char const* const screenKind = preview.packetId == MinecraftPacketIds::ContainerOpen ? "container"
-                                 : preview.packetId == MinecraftPacketIds::UpdateTrade   ? "trade"
-                                 : preview.packetId == MinecraftPacketIds::UpdateEquip   ? "equip"
-                                                                                         : "form";
     getLogger().info(
         "screenPreview close reason={} screen={} id={} type={} openTick={} tick={} keepOpenOverrides={}",
         reason,
-        screenKind,
+        core::replay::screenPreviewKindName(preview.packetId),
         preview.id,
         preview.type,
         preview.openTick,
@@ -320,32 +271,31 @@ void ReplaySession::closeScreenPreview(char const* reason) {
             (void)dispatchUiPacket(std::move(packet));
         }
     }
-    mScreenPreview.reset();
-    mScreenPreviewTicks = 0;
+    mScreenPreviewState.clearActive();
 }
 
 void ReplaySession::updateScreenPreview() {
     bool const following = visuals::isReplaySubjectViewDriven() && visuals::isReplaySubjectRecorder();
-    if (!mScreenPreview) {
+    if (!mScreenPreviewState.active()) {
         // Following the recorder again shows the screen it still has open, tried once per interval.
-        if (!following) mTriedScreenOpenTick = -1;
+        if (!following) mScreenPreviewState.resetTriedOpenTick();
         else if (auto const* wanted = recordedScreenOpenAt(mCurrentTick);
-                 wanted && wanted->openTick != mTriedScreenOpenTick && mSeekTargetTick < 0
-                 && mRequestedSeekTick.load(std::memory_order_acquire) < 0 && mScreenCloseWaitTicks == 0) {
+                 wanted && wanted->openTick != mScreenPreviewState.triedOpenTick() && mSeekTargetTick < 0
+                 && mRequestedSeekTick.load(std::memory_order_acquire) < 0
+                 && mScreenPreviewState.closeWaitTicks() == 0) {
             openScreenPreview(*wanted);
         }
         return;
     }
-    ++mScreenPreviewTicks;
+    int const previewTicks = mScreenPreviewState.incrementPreviewTicks();
     // A native screen would keep the dimension loading screen from clearing, so it closes before the transition.
     if (!following) closeScreenPreview("followEnded");
     else if (pendingReplayDimension()) closeScreenPreview("dimension");
-    else if (mSeekTargetTick < 0 && mScreenPreviewTicks >= 4) {
+    else if (mSeekTargetTick < 0 && previewTicks >= core::replay::ReplayScreenPreviewState::kNativeCloseCheckMinTicks) {
         if (auto client = playback::game::clientInstance(); client && client->getTopScreenName() == "hud_screen") {
-            auto const preview = *mScreenPreview;
+            auto const preview = *mScreenPreviewState.active();
             visuals::setReplayContainerKeepOpen(false);
-            mScreenPreview.reset();
-            mScreenPreviewTicks = 0;
+            mScreenPreviewState.clearActive();
             getLogger().info(
                 "screenPreview closed natively id={} type={} openTick={} tick={}",
                 preview.id,
@@ -356,22 +306,18 @@ void ReplaySession::updateScreenPreview() {
             return;
         }
     }
-    if (!mScreenPreview) popReplayScreen();
+    if (!mScreenPreviewState.active()) popReplayScreen();
 }
 
 // The landing tick has applied every action before it, so a screen opened earlier and not yet closed is the one to
 // show.
-ReplaySession::RecordedScreen const* ReplaySession::recordedScreenOpenAt(int tick) const {
-    RecordedScreen const* wanted = nullptr;
-    for (auto const& record : mRecordedScreens) {
-        if (record.openTick < tick && (record.closeTick < 0 || record.closeTick >= tick)) wanted = &record;
-    }
-    return wanted;
+core::replay::RecordedScreen const* ReplaySession::recordedScreenOpenAt(int tick) const {
+    return mScreenPreviewState.recordedScreenOpenAt(tick);
 }
 
 void ReplaySession::syncScreenPreviewAfterSeek() {
     auto const* wanted = recordedScreenOpenAt(mCurrentTick);
-    if (mScreenPreview && wanted && mScreenPreview->shows(*wanted)) return;
+    if (mScreenPreviewState.active() && wanted && mScreenPreviewState.active()->shows(*wanted)) return;
     closeScreenPreview("seek");
     if (wanted) openScreenPreview(*wanted);
     else popReplayScreen();

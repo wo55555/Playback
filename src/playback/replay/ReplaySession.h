@@ -12,6 +12,7 @@
 #include "playback/core/replay/ReplayModDataRouter.h"
 #include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/ReplaySeekDeferralState.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/WorldEnvironmentApplier.h"
@@ -385,37 +386,8 @@ private:
     Player*                             mReplayPlayer   = nullptr;
     LegacyClientNetworkHandler*         mNetworkHandler = nullptr;
 
-    // Open/close intervals of the recorder's container screens and server forms, seen while reading actions, so a seek
-    // can show the screen that is open at its landing. packetId is the packet that opened it.
-    struct RecordedScreen {
-        MinecraftPacketIds packetId{};
-        int                id{};
-        int                openTick{};
-        int                closeTick{-1};
-        std::string        payload;
-    };
-    std::vector<RecordedScreen> mRecordedScreens;
-
-    // The screen the replay world opened for the followed player.
-    struct ScreenPreview {
-        MinecraftPacketIds packetId{};
-        int                id{};
-        int                type{};
-        int                openTick{};
-        int64_t            entityRaw{-1};
-
-        [[nodiscard]] bool shows(RecordedScreen const& screen) const {
-            return packetId == screen.packetId && id == screen.id && openTick == screen.openTick;
-        }
-    };
-    std::optional<ScreenPreview> mScreenPreview;
-    // Open tick of the last interval a preview was tried for, so a skipped one is not retried every tick.
-    int               mTriedScreenOpenTick{-1};
-    int               mScreenCloseWaitTicks{0};
-    std::atomic<bool> mWaitingForScreenClose{false};
-    int               mScreenPreviewTicks{0};
-    int               mLastScreenSkipTick{-1};
-    std::string       mLastScreenSkipAction;
+    core::replay::ReplayScreenPreviewState mScreenPreviewState;
+    std::atomic<bool>                      mWaitingForScreenClose{false};
 
     std::atomic<std::shared_ptr<ResourcePacksInfoPacket const>> mReplayResourcePacksInfo;
     std::atomic<std::shared_ptr<ResourcePackStackPacket const>> mReplayResourcePackStack;
@@ -550,7 +522,7 @@ private:
 
     bool dispatchUiPacket(std::shared_ptr<Packet> packet);
 
-    void openScreenPreview(RecordedScreen const& screen);
+    void openScreenPreview(core::replay::RecordedScreen const& screen);
 
     void closeScreenPreview(char const* reason);
 
@@ -566,7 +538,7 @@ private:
     [[nodiscard]] bool nextReaderForcesSnapshot() const;
 
     // Last record whose half-open interval [openTick, closeTick) contains tick. Unread closes stay open.
-    [[nodiscard]] RecordedScreen const* recordedScreenOpenAt(int tick) const;
+    [[nodiscard]] core::replay::RecordedScreen const* recordedScreenOpenAt(int tick) const;
 
     // Brings the preview in line with the recorded screen after a seek landed.
     void syncScreenPreviewAfterSeek();

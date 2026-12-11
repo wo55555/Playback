@@ -244,11 +244,8 @@ bool ReplaySession::start(std::filesystem::path filePath) {
     }
 
     forceFirstPersonCamera();
-    mScreenCloseWaitTicks = 0;
+    mScreenPreviewState.reset();
     mWaitingForScreenClose.store(false, std::memory_order_release);
-    mScreenPreviewTicks = 0;
-    mLastScreenSkipTick = -1;
-    mLastScreenSkipAction.clear();
     // Installed once per replay (inert until the subject is hidden) so toggling follow never hooks anything.
     visuals::hookReplaySubjectHide(true, visuals::SubjectHideReason::Session);
     visuals::hookReplayAttachables(true, visuals::SubjectHideReason::Session);
@@ -412,14 +409,8 @@ void ReplaySession::clearReplayData() {
     mReplayFailed                = false;
     mSkippedCustomPacketWarnings = 0;
     mInjectingPacket.store(nullptr, std::memory_order_release);
-    mScreenPreview.reset();
-    mRecordedScreens.clear();
-    mTriedScreenOpenTick  = -1;
-    mScreenCloseWaitTicks = 0;
+    mScreenPreviewState.reset();
     mWaitingForScreenClose.store(false, std::memory_order_release);
-    mScreenPreviewTicks = 0;
-    mLastScreenSkipTick = -1;
-    mLastScreenSkipAction.clear();
     visuals::setReplayContainerKeepOpen(false);
     visuals::setReplayHudGameType(-1);
     mLevelSimFrozen       = false;
@@ -1370,11 +1361,10 @@ bool ReplaySession::tryRedirectSeekInPlace(bool duringChunkInjection) {
         }
     }
 
-    if (mScreenPreview || hasPoppableReplayScreenOpen() || mScreenCloseWaitTicks > 0) {
-        auto const* landing    = recordedScreenOpenAt(newTargetTick);
-        bool const  sameScreen = mScreenPreview && landing && mScreenPreview->shows(*landing);
-        if (!sameScreen) return false;
-        mScreenCloseWaitTicks = 0;
+    if (mScreenPreviewState.active().has_value() || hasPoppableReplayScreenOpen()
+        || mScreenPreviewState.closeWaitTicks() > 0) {
+        if (!mScreenPreviewState.activeMatchesLanding(newTargetTick)) return false;
+        mScreenPreviewState.resetCloseWaitTicks();
         mWaitingForScreenClose.store(false, std::memory_order_release);
     }
 
@@ -1493,11 +1483,9 @@ void ReplaySession::beginSeek(int targetTick) {
     bool const forceExportSnapshot  = exportSeek && mExport.phase() == ReplayExportTimelinePhase::Initializing
                                   && (mExport.forceSnapshot() || selectedReader != mReaderIndex);
     if (targetTick >= mCurrentTick && !followRecordedPlayer && !forceExportSnapshot) {
-        auto const* landing    = recordedScreenOpenAt(targetTick);
-        bool const  sameScreen = mScreenPreview && landing && mScreenPreview->shows(*landing);
-        if (!sameScreen) {
+        if (!mScreenPreviewState.activeMatchesLanding(targetTick)) {
             closeScreenPreview("seek");
-            if (!mScreenPreview) popReplayScreen();
+            if (!mScreenPreviewState.active()) popReplayScreen();
         }
         if (exportSeek) mSnapMovementDuringSeek = mExport.phase() == ReplayExportTimelinePhase::Initializing;
         getLogger().debug(
@@ -1520,11 +1508,9 @@ void ReplaySession::beginSeek(int targetTick) {
 
     // A reloaded world keeps the particles of the place it left, so they are dropped even when the landing ticks
     // nothing. The same interval does not close: the screen stays until the landing tick leaves it.
-    auto const* landing    = recordedScreenOpenAt(targetTick);
-    bool const  sameScreen = mScreenPreview && landing && mScreenPreview->shows(*landing);
-    if (changesDimension || forceExportSnapshot || !sameScreen) {
+    if (changesDimension || forceExportSnapshot || !mScreenPreviewState.activeMatchesLanding(targetTick)) {
         closeScreenPreview("seek");
-        if (!mScreenPreview) popReplayScreen();
+        if (!mScreenPreviewState.active()) popReplayScreen();
     }
     mSeekParticlesStale = true;
     mReaderIndex        = selectedReader;
@@ -1557,7 +1543,8 @@ void ReplaySession::tick() {
 
         if (mDimensionTransition.pendingSnapshotApply()) {
             if (pendingReplayDimension()) return;
-            if ((mScreenPreview || hasPoppableReplayScreenOpen() || mScreenCloseWaitTicks > 0)
+            if ((mScreenPreviewState.active().has_value() || hasPoppableReplayScreenOpen()
+                 || mScreenPreviewState.closeWaitTicks() > 0)
                 && !ensureReplayScreenClosedForMutation("snapshot")) {
                 return;
             }
@@ -1618,7 +1605,8 @@ void ReplaySession::tick() {
         auto const pendingRequestedSeek = mRequestedSeekTick.load(std::memory_order_acquire);
         if (hasPendingReplayReaderBoundary() && pendingRequestedSeek < 0) {
             if (nextReaderForcesSnapshot()
-                && (mScreenPreview || hasPoppableReplayScreenOpen() || mScreenCloseWaitTicks > 0)
+                && (mScreenPreviewState.active().has_value() || hasPoppableReplayScreenOpen()
+                    || mScreenPreviewState.closeWaitTicks() > 0)
                 && !ensureReplayScreenClosedForMutation("snapshot")) {
                 return;
             }
@@ -1629,7 +1617,8 @@ void ReplaySession::tick() {
         }
 
         if (pendingRequestedSeek >= 0
-            && (mScreenPreview || hasPoppableReplayScreenOpen() || mScreenCloseWaitTicks > 0)) {
+            && (mScreenPreviewState.active().has_value() || hasPoppableReplayScreenOpen()
+                || mScreenPreviewState.closeWaitTicks() > 0)) {
             bool keepOpenForSameScreenFastForward = false;
             if (!mReaders.empty()) {
                 int const clampedSeek = mExport.seekRequested() ? std::clamp(pendingRequestedSeek, 0, getTotalTicks())
@@ -1668,15 +1657,14 @@ void ReplaySession::tick() {
                                                   && (mExport.forceSnapshot() || selectedReader != mReaderIndex);
                     bool const fastForward =
                         clampedSeek >= mCurrentTick && !followRecordedPlayer && !forceExportSnapshot;
-                    auto const* landing              = recordedScreenOpenAt(clampedSeek);
-                    bool const  sameScreen           = mScreenPreview && landing && mScreenPreview->shows(*landing);
-                    keepOpenForSameScreenFastForward = fastForward && sameScreen;
+                    keepOpenForSameScreenFastForward =
+                        fastForward && mScreenPreviewState.activeMatchesLanding(clampedSeek);
                 }
             }
             if (!keepOpenForSameScreenFastForward) {
                 if (!ensureReplayScreenClosedForMutation("seek")) return;
             } else {
-                mScreenCloseWaitTicks = 0;
+                mScreenPreviewState.resetCloseWaitTicks();
                 mWaitingForScreenClose.store(false, std::memory_order_release);
             }
         }
@@ -2261,7 +2249,8 @@ bool ReplaySession::advanceReplayTick(bool stopAtEnd) {
         }
         if (reachedEnd) {
             if (nextReaderForcesSnapshot()
-                && (mScreenPreview || hasPoppableReplayScreenOpen() || mScreenCloseWaitTicks > 0)
+                && (mScreenPreviewState.active().has_value() || hasPoppableReplayScreenOpen()
+                    || mScreenPreviewState.closeWaitTicks() > 0)
                 && !ensureReplayScreenClosedForMutation("snapshot")) {
                 drainReaderDroppedFrames();
                 return true;

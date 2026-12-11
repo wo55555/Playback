@@ -3,6 +3,7 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/packet/PacketLifecycle.h"
 
 #include <array>
@@ -1204,6 +1205,295 @@ TEST(BedrockWireCodecTest, TracksScoreboardObjectivesAndBuildsRemovalPayloads) {
     tracker.clear();
     EXPECT_TRUE(tracker.empty());
     EXPECT_EQ(tracker.size(), 0u);
+}
+
+TEST(BedrockWireCodecTest, ParsesContainerOpenAndCloseHeaders) {
+    // Valid ContainerOpen with negative block coordinates and negative entity unique ID
+    ByteBuffer openBuf;
+    openBuf.writeByte(static_cast<uint8_t>(int8_t{2}));
+    openBuf.writeByte(static_cast<uint8_t>(int8_t{0}));
+    openBuf.writeVarInt(-128);
+    openBuf.writeVarInt(-64);
+    openBuf.writeVarInt(-512);
+    openBuf.writeVarInt64(-9876543210LL);
+
+    auto const parsedOpen = parseContainerOpenHeader(openBuf.view());
+    ASSERT_TRUE(parsedOpen.has_value());
+    EXPECT_EQ(parsedOpen->containerId, 2);
+    EXPECT_EQ(parsedOpen->containerType, 0);
+    EXPECT_EQ(parsedOpen->blockX, -128);
+    EXPECT_EQ(parsedOpen->blockY, -64);
+    EXPECT_EQ(parsedOpen->blockZ, -512);
+    EXPECT_EQ(parsedOpen->entityUniqueId, -9876543210LL);
+
+    // Trailing-byte rejection on ContainerOpen
+    std::string openWithTrailing(openBuf.view());
+    openWithTrailing.push_back('\x00');
+    EXPECT_FALSE(parseContainerOpenHeader(openWithTrailing).has_value());
+
+    // Truncated ContainerOpen payloads rejected
+    EXPECT_FALSE(parseContainerOpenHeader({}).has_value());
+    EXPECT_FALSE(parseContainerOpenHeader(openBuf.view().substr(0, 1u)).has_value());
+    EXPECT_FALSE(parseContainerOpenHeader(openBuf.view().substr(0, 2u)).has_value());
+    EXPECT_FALSE(parseContainerOpenHeader(openBuf.view().substr(0, openBuf.view().size() - 1u)).has_value());
+
+    // ContainerClose encode / parse round-trip
+    auto const closeServer       = encodeContainerClose(5, 0, true);
+    auto const parsedCloseServer = parseContainerCloseHeader(closeServer);
+    ASSERT_TRUE(parsedCloseServer.has_value());
+    EXPECT_EQ(parsedCloseServer->containerId, 5);
+    EXPECT_EQ(parsedCloseServer->containerType, 0);
+    EXPECT_TRUE(parsedCloseServer->serverInitiatedClose);
+
+    auto const closeClient       = encodeContainerClose(-1, -9, false);
+    auto const parsedCloseClient = parseContainerCloseHeader(closeClient);
+    ASSERT_TRUE(parsedCloseClient.has_value());
+    EXPECT_EQ(parsedCloseClient->containerId, -1);
+    EXPECT_EQ(parsedCloseClient->containerType, -9);
+    EXPECT_FALSE(parsedCloseClient->serverInitiatedClose);
+
+    // Invalid bool byte (> 1) rejected
+    std::string const invalidBool2{static_cast<char>(5), static_cast<char>(0), static_cast<char>(2)};
+    std::string const invalidBoolFF{static_cast<char>(5), static_cast<char>(0), static_cast<char>(0xff)};
+    EXPECT_FALSE(parseContainerCloseHeader(invalidBool2).has_value());
+    EXPECT_FALSE(parseContainerCloseHeader(invalidBoolFF).has_value());
+
+    // Trailing-byte and truncated ContainerClose payloads rejected
+    std::string closeWithTrailing = closeServer;
+    closeWithTrailing.push_back('\x00');
+    EXPECT_FALSE(parseContainerCloseHeader(closeWithTrailing).has_value());
+    EXPECT_FALSE(parseContainerCloseHeader({}).has_value());
+    EXPECT_FALSE(parseContainerCloseHeader(std::string_view(closeServer).substr(0, 2u)).has_value());
+}
+
+TEST(BedrockWireCodecTest, ParsesUpdateTradeAndUpdateEquipHeaders) {
+    // UpdateTrade header prefix with negative ZigZag32/64 values and trailing NBT bytes preserved
+    ByteBuffer tradeBuf;
+    tradeBuf.writeByte(static_cast<uint8_t>(int8_t{3}));
+    tradeBuf.writeByte(static_cast<uint8_t>(int8_t{15}));
+    tradeBuf.writeVarInt(-1);
+    tradeBuf.writeVarInt(-3);
+    tradeBuf.writeVarInt64(-4200000001LL);
+    tradeBuf.writeVarInt64(-1000000007LL);
+    std::size_t const tradeHeaderSize = static_cast<std::size_t>(tradeBuf.getWritePointer());
+    tradeBuf.write("\x0a\x00\x00\xde\xad\xbe\xef", 7u);
+
+    auto const parsedTrade = parseUpdateTradeHeader(tradeBuf.view());
+    ASSERT_TRUE(parsedTrade.has_value());
+    EXPECT_EQ(parsedTrade->containerId, 3);
+    EXPECT_EQ(parsedTrade->containerType, 15);
+    EXPECT_EQ(parsedTrade->size, -1);
+    EXPECT_EQ(parsedTrade->traderTier, -3);
+    EXPECT_EQ(parsedTrade->entityUniqueId, -4200000001LL);
+    EXPECT_EQ(parsedTrade->lastTradingPlayer, -1000000007LL);
+
+    // Truncated UpdateTrade headers rejected
+    EXPECT_FALSE(parseUpdateTradeHeader({}).has_value());
+    EXPECT_FALSE(parseUpdateTradeHeader(tradeBuf.view().substr(0, 1u)).has_value());
+    EXPECT_FALSE(parseUpdateTradeHeader(tradeBuf.view().substr(0, 2u)).has_value());
+    EXPECT_FALSE(parseUpdateTradeHeader(tradeBuf.view().substr(0, tradeHeaderSize - 1u)).has_value());
+
+    // UpdateEquip header prefix with negative ZigZag32/64 values and trailing NBT bytes preserved
+    ByteBuffer equipBuf;
+    equipBuf.writeByte(static_cast<uint8_t>(int8_t{4}));
+    equipBuf.writeByte(static_cast<uint8_t>(int8_t{12}));
+    equipBuf.writeVarInt(-2);
+    equipBuf.writeVarInt64(-7777777777LL);
+    std::size_t const equipHeaderSize = static_cast<std::size_t>(equipBuf.getWritePointer());
+    equipBuf.write("\x0a\x01\x02\x03\x00", 5u);
+
+    auto const parsedEquip = parseUpdateEquipHeader(equipBuf.view());
+    ASSERT_TRUE(parsedEquip.has_value());
+    EXPECT_EQ(parsedEquip->containerId, 4);
+    EXPECT_EQ(parsedEquip->containerType, 12);
+    EXPECT_EQ(parsedEquip->size, -2);
+    EXPECT_EQ(parsedEquip->entityUniqueId, -7777777777LL);
+
+    // Truncated UpdateEquip headers rejected
+    EXPECT_FALSE(parseUpdateEquipHeader({}).has_value());
+    EXPECT_FALSE(parseUpdateEquipHeader(equipBuf.view().substr(0, 1u)).has_value());
+    EXPECT_FALSE(parseUpdateEquipHeader(equipBuf.view().substr(0, 2u)).has_value());
+    EXPECT_FALSE(parseUpdateEquipHeader(equipBuf.view().substr(0, equipHeaderSize - 1u)).has_value());
+}
+
+TEST(BedrockWireCodecTest, TracksScreenPreviewIntervalsAndPoppableScreens) {
+    // Poppable screen classification
+    EXPECT_TRUE(playback::core::replay::isReplayPoppableScreen("inventory_screen"));
+    EXPECT_TRUE(playback::core::replay::isReplayPoppableScreen("small_chest_screen"));
+    EXPECT_TRUE(playback::core::replay::isReplayPoppableScreen("trade_screen"));
+    EXPECT_TRUE(playback::core::replay::isReplayPoppableScreen("trade2.trade_screen"));
+    EXPECT_TRUE(playback::core::replay::isReplayPoppableScreen("horse_screen"));
+    EXPECT_TRUE(playback::core::replay::isReplayPoppableScreen("third_party_server_screen"));
+    EXPECT_FALSE(playback::core::replay::isReplayPoppableScreen("hud_screen"));
+    EXPECT_FALSE(playback::core::replay::isReplayPoppableScreen("pause_screen"));
+    EXPECT_FALSE(playback::core::replay::isReplayPoppableScreen(""));
+
+    playback::core::replay::ReplayScreenPreviewState state;
+
+    // Open and close container interval
+    auto const openContainer = state.recordOpen(PacketIds::ContainerOpen, 1, 10, "chest", /*seeking=*/false);
+    ASSERT_NE(openContainer.screen, nullptr);
+    EXPECT_FALSE(openContainer.updatedTradeInPlace);
+    EXPECT_FALSE(openContainer.shouldDispatchTradeRefresh);
+    EXPECT_FALSE(openContainer.shouldReplaceActive);
+    EXPECT_TRUE(openContainer.shouldOpenNow);
+    EXPECT_EQ(state.recordedScreens().size(), 1u);
+
+    state.setActive(
+        playback::core::replay::ActiveScreenPreview{
+            .packetId  = PacketIds::ContainerOpen,
+            .id        = 1,
+            .type      = 0,
+            .openTick  = 10,
+            .entityRaw = 42,
+        }
+    );
+    EXPECT_TRUE(state.shouldCloseForRemovedActor(42));
+    EXPECT_FALSE(state.shouldCloseForRemovedActor(99));
+    EXPECT_FALSE(state.shouldCloseForRemovedActor(-1));
+
+    // Mismatched ContainerClose ID does not close the interval or active screen
+    EXPECT_FALSE(state.recordClose(PacketIds::ContainerClose, 99, 15, /*seeking=*/false));
+    EXPECT_EQ(state.recordedScreens()[0].closeTick, -1);
+
+    // Matching ContainerClose ID closes the interval and requests closing active preview
+    EXPECT_TRUE(state.recordClose(PacketIds::ContainerClose, 1, 20, /*seeking=*/false));
+    EXPECT_EQ(state.recordedScreens()[0].closeTick, 20);
+    state.clearActive();
+    EXPECT_FALSE(state.shouldCloseForRemovedActor(42));
+
+    // UpdateTrade open and in-place refresh paths
+    auto const openTrade = state.recordOpen(PacketIds::UpdateTrade, 3, 30, "trade_v1", /*seeking=*/false);
+    ASSERT_NE(openTrade.screen, nullptr);
+    EXPECT_FALSE(openTrade.updatedTradeInPlace);
+    EXPECT_TRUE(openTrade.shouldOpenNow);
+    EXPECT_EQ(state.recordedScreens().size(), 2u);
+
+    state.setActive(
+        playback::core::replay::ActiveScreenPreview{
+            .packetId  = PacketIds::UpdateTrade,
+            .id        = 3,
+            .type      = 15,
+            .openTick  = 30,
+            .entityRaw = 77,
+        }
+    );
+
+    // In-place refresh while matching trade screen is active dispatches refresh
+    auto const tradeRefreshActive = state.recordOpen(PacketIds::UpdateTrade, 3, 35, "trade_v2", /*seeking=*/false);
+    ASSERT_NE(tradeRefreshActive.screen, nullptr);
+    EXPECT_TRUE(tradeRefreshActive.updatedTradeInPlace);
+    EXPECT_TRUE(tradeRefreshActive.shouldDispatchTradeRefresh);
+    EXPECT_FALSE(tradeRefreshActive.shouldReplaceActive);
+    EXPECT_FALSE(tradeRefreshActive.shouldOpenNow);
+    EXPECT_EQ(tradeRefreshActive.screen->payload, "trade_v2");
+    EXPECT_EQ(state.recordedScreens().size(), 2u);
+
+    // In-place refresh while a different screen is active replaces active and opens now
+    state.setActive(
+        playback::core::replay::ActiveScreenPreview{
+            .packetId  = PacketIds::ContainerOpen,
+            .id        = 9,
+            .type      = 0,
+            .openTick  = 32,
+            .entityRaw = -1,
+        }
+    );
+    EXPECT_FALSE(state.shouldCloseForRemovedActor(-1));
+    auto const tradeRefreshReplace = state.recordOpen(PacketIds::UpdateTrade, 3, 38, "trade_v3", /*seeking=*/false);
+    ASSERT_NE(tradeRefreshReplace.screen, nullptr);
+    EXPECT_TRUE(tradeRefreshReplace.updatedTradeInPlace);
+    EXPECT_FALSE(tradeRefreshReplace.shouldDispatchTradeRefresh);
+    EXPECT_TRUE(tradeRefreshReplace.shouldReplaceActive);
+    EXPECT_TRUE(tradeRefreshReplace.shouldOpenNow);
+    EXPECT_EQ(tradeRefreshReplace.screen->payload, "trade_v3");
+    EXPECT_EQ(state.recordedScreens().size(), 2u);
+
+    // In-place refresh during seek updates payload without dispatching or opening
+    auto const tradeRefreshSeek = state.recordOpen(PacketIds::UpdateTrade, 3, 40, "trade_v4", /*seeking=*/true);
+    ASSERT_NE(tradeRefreshSeek.screen, nullptr);
+    EXPECT_TRUE(tradeRefreshSeek.updatedTradeInPlace);
+    EXPECT_FALSE(tradeRefreshSeek.shouldDispatchTradeRefresh);
+    EXPECT_FALSE(tradeRefreshSeek.shouldReplaceActive);
+    EXPECT_FALSE(tradeRefreshSeek.shouldOpenNow);
+    EXPECT_EQ(tradeRefreshSeek.screen->payload, "trade_v4");
+
+    // Duplicate open at the same tick is deduplicated and implicitly closes prior open interval
+    auto const openForm = state.recordOpen(PacketIds::ShowModalForm, 7, 50, "form_a", /*seeking=*/false);
+    ASSERT_NE(openForm.screen, nullptr);
+    EXPECT_TRUE(openForm.shouldReplaceActive);
+    EXPECT_TRUE(openForm.shouldOpenNow);
+    EXPECT_EQ(state.recordedScreens().size(), 3u);
+    EXPECT_EQ(state.recordedScreens()[1].closeTick, 50);
+
+    state.setActive(
+        playback::core::replay::ActiveScreenPreview{
+            .packetId  = PacketIds::ShowModalForm,
+            .id        = 7,
+            .type      = 0,
+            .openTick  = 50,
+            .entityRaw = -1,
+        }
+    );
+    auto const dupForm = state.recordOpen(PacketIds::ShowModalForm, 7, 50, "form_a", /*seeking=*/false);
+    ASSERT_NE(dupForm.screen, nullptr);
+    EXPECT_EQ(state.recordedScreens().size(), 3u);
+    EXPECT_FALSE(dupForm.shouldReplaceActive);
+    EXPECT_TRUE(dupForm.shouldOpenNow);
+
+    // recordedScreenOpenAt landing lookup and activeMatchesLanding
+    EXPECT_EQ(state.recordedScreenOpenAt(10), nullptr);
+    auto const* at15 = state.recordedScreenOpenAt(15);
+    ASSERT_NE(at15, nullptr);
+    EXPECT_EQ(at15->packetId, PacketIds::ContainerOpen);
+    EXPECT_EQ(at15->id, 1);
+    auto const* at20 = state.recordedScreenOpenAt(20);
+    ASSERT_NE(at20, nullptr);
+    EXPECT_EQ(at20->packetId, PacketIds::ContainerOpen);
+    EXPECT_EQ(state.recordedScreenOpenAt(21), nullptr);
+
+    auto const* at40 = state.recordedScreenOpenAt(40);
+    ASSERT_NE(at40, nullptr);
+    EXPECT_EQ(at40->packetId, PacketIds::UpdateTrade);
+    EXPECT_EQ(at40->id, 3);
+    EXPECT_FALSE(state.activeMatchesLanding(40));
+
+    auto const* at55 = state.recordedScreenOpenAt(55);
+    ASSERT_NE(at55, nullptr);
+    EXPECT_EQ(at55->packetId, PacketIds::ShowModalForm);
+    EXPECT_EQ(at55->id, 7);
+    EXPECT_TRUE(state.activeMatchesLanding(55));
+
+    // tryBeginCloseWaitTick cap at kMaxCloseWaitTicks (20)
+    EXPECT_EQ(playback::core::replay::ReplayScreenPreviewState::kMaxCloseWaitTicks, 20);
+    for (int i = 0; i < playback::core::replay::ReplayScreenPreviewState::kMaxCloseWaitTicks; ++i) {
+        EXPECT_TRUE(state.tryBeginCloseWaitTick());
+    }
+    EXPECT_EQ(state.closeWaitTicks(), 20);
+    EXPECT_FALSE(state.tryBeginCloseWaitTick());
+    EXPECT_EQ(state.closeWaitTicks(), 20);
+    state.resetCloseWaitTicks();
+    EXPECT_EQ(state.closeWaitTicks(), 0);
+    EXPECT_TRUE(state.tryBeginCloseWaitTick());
+
+    // Skip-log dedupe (shouldLogSkip / noteSkipped)
+    EXPECT_TRUE(state.shouldLogSkip(50, "blocked"));
+    state.noteSkipped(50, "blocked", /*markTried=*/false);
+    EXPECT_FALSE(state.shouldLogSkip(50, "blocked"));
+    EXPECT_TRUE(state.shouldLogSkip(50, "other"));
+    EXPECT_TRUE(state.shouldLogSkip(51, "blocked"));
+    state.noteSkipped(51, "blocked", /*markTried=*/true);
+    EXPECT_EQ(state.triedOpenTick(), 51);
+    EXPECT_FALSE(state.shouldLogSkip(51, "blocked"));
+
+    // reset() clears all state
+    state.reset();
+    EXPECT_TRUE(state.recordedScreens().empty());
+    EXPECT_FALSE(state.active().has_value());
+    EXPECT_EQ(state.triedOpenTick(), -1);
+    EXPECT_EQ(state.closeWaitTicks(), 0);
+    EXPECT_EQ(state.previewTicks(), 0);
+    EXPECT_TRUE(state.shouldLogSkip(51, "blocked"));
 }
 
 } // namespace

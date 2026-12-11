@@ -1072,4 +1072,96 @@ std::string encodeRemoveObjective(std::string_view objectiveName) {
     return std::move(buf.mBuffer);
 }
 
+std::optional<ContainerOpenHeader> parseContainerOpenHeader(std::string_view payload) noexcept {
+    format::ByteBuffer buf(payload);
+    auto const         containerIdRes   = buf.getByte();
+    auto const         containerTypeRes = buf.getByte();
+    if (!containerIdRes || !containerTypeRes) {
+        return std::nullopt;
+    }
+    auto const blockXRes = buf.getVarInt();
+    auto const blockYRes = buf.getVarInt();
+    auto const blockZRes = buf.getVarInt();
+    auto const entityRes = buf.getVarInt64();
+    if (!blockXRes || !blockYRes || !blockZRes || !entityRes || buf.mReadPointer != payload.size()) {
+        return std::nullopt;
+    }
+    return ContainerOpenHeader{
+        .containerId    = static_cast<int8_t>(containerIdRes.value()),
+        .containerType  = static_cast<int8_t>(containerTypeRes.value()),
+        .blockX         = blockXRes.value(),
+        .blockY         = blockYRes.value(),
+        .blockZ         = blockZRes.value(),
+        .entityUniqueId = entityRes.value(),
+    };
+}
+
+std::optional<ContainerCloseHeader> parseContainerCloseHeader(std::string_view payload) noexcept {
+    format::ByteBuffer buf(payload);
+    auto const         containerIdRes     = buf.getByte();
+    auto const         containerTypeRes   = buf.getByte();
+    auto const         serverInitiatedRes = buf.getByte();
+    if (!containerIdRes || !containerTypeRes || !serverInitiatedRes || serverInitiatedRes.value() > 1u
+        || buf.mReadPointer != payload.size()) {
+        return std::nullopt;
+    }
+    return ContainerCloseHeader{
+        .containerId          = static_cast<int8_t>(containerIdRes.value()),
+        .containerType        = static_cast<int8_t>(containerTypeRes.value()),
+        .serverInitiatedClose = serverInitiatedRes.value() != 0u,
+    };
+}
+
+std::string encodeContainerClose(int8_t containerId, int8_t containerType, bool serverInitiatedClose) {
+    format::ByteBuffer buf;
+    buf.writeByte(static_cast<uint8_t>(containerId));
+    buf.writeByte(static_cast<uint8_t>(containerType));
+    buf.writeBool(serverInitiatedClose);
+    return std::move(buf.mBuffer);
+}
+
+std::optional<UpdateTradeHeader> parseUpdateTradeHeader(std::string_view payload) noexcept {
+    format::ByteBuffer buf(payload);
+    auto const         containerIdRes   = buf.getByte();
+    auto const         containerTypeRes = buf.getByte();
+    if (!containerIdRes || !containerTypeRes) {
+        return std::nullopt;
+    }
+    auto const sizeRes              = buf.getVarInt();
+    auto const traderTierRes        = buf.getVarInt();
+    auto const entityRes            = buf.getVarInt64();
+    auto const lastTradingPlayerRes = buf.getVarInt64();
+    if (!sizeRes || !traderTierRes || !entityRes || !lastTradingPlayerRes) {
+        return std::nullopt;
+    }
+    return UpdateTradeHeader{
+        .containerId       = static_cast<int8_t>(containerIdRes.value()),
+        .containerType     = static_cast<int8_t>(containerTypeRes.value()),
+        .size              = sizeRes.value(),
+        .traderTier        = traderTierRes.value(),
+        .entityUniqueId    = entityRes.value(),
+        .lastTradingPlayer = lastTradingPlayerRes.value(),
+    };
+}
+
+std::optional<UpdateEquipHeader> parseUpdateEquipHeader(std::string_view payload) noexcept {
+    format::ByteBuffer buf(payload);
+    auto const         containerIdRes   = buf.getByte();
+    auto const         containerTypeRes = buf.getByte();
+    if (!containerIdRes || !containerTypeRes) {
+        return std::nullopt;
+    }
+    auto const sizeRes   = buf.getVarInt();
+    auto const entityRes = buf.getVarInt64();
+    if (!sizeRes || !entityRes) {
+        return std::nullopt;
+    }
+    return UpdateEquipHeader{
+        .containerId    = static_cast<int8_t>(containerIdRes.value()),
+        .containerType  = static_cast<int8_t>(containerTypeRes.value()),
+        .size           = sizeRes.value(),
+        .entityUniqueId = entityRes.value(),
+    };
+}
+
 } // namespace playback::core::protocol

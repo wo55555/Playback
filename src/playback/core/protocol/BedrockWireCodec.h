@@ -251,4 +251,50 @@ parseSetDisplayObjectiveHeader(std::string_view payload) noexcept;
 // Inverse of parseRemoveObjectiveName.
 [[nodiscard]] std::string encodeRemoveObjective(std::string_view objectiveName);
 
+struct ContainerOpenHeader {
+    int8_t  containerId{0};
+    int8_t  containerType{0};
+    int32_t blockX{0};
+    int32_t blockY{0};
+    int32_t blockZ{0};
+    int64_t entityUniqueId{-1};
+};
+
+struct ContainerCloseHeader {
+    int8_t containerId{0};
+    int8_t containerType{0};
+    bool   serverInitiatedClose{false};
+};
+
+struct UpdateTradeHeader {
+    int8_t  containerId{0};
+    int8_t  containerType{0};
+    int32_t size{0};
+    int32_t traderTier{0};
+    int64_t entityUniqueId{-1};
+    int64_t lastTradingPlayer{-1};
+};
+
+struct UpdateEquipHeader {
+    int8_t  containerId{0};
+    int8_t  containerType{0};
+    int32_t size{0};
+    int64_t entityUniqueId{-1};
+};
+
+// Manual-mode ContainerOpen payload (1.26.66.1). Requires exact full consumption.
+[[nodiscard]] std::optional<ContainerOpenHeader> parseContainerOpenHeader(std::string_view payload) noexcept;
+
+// Manual-mode ContainerClose payload (1.26.66.1). Requires exact full consumption and bool <= 1.
+[[nodiscard]] std::optional<ContainerCloseHeader> parseContainerCloseHeader(std::string_view payload) noexcept;
+
+// Inverse of parseContainerCloseHeader.
+[[nodiscard]] std::string encodeContainerClose(int8_t containerId, int8_t containerType, bool serverInitiatedClose);
+
+// Manual-mode UpdateTrade payload header prefix (1.26.66.1).
+[[nodiscard]] std::optional<UpdateTradeHeader> parseUpdateTradeHeader(std::string_view payload) noexcept;
+
+// Manual-mode UpdateEquip payload header prefix (1.26.66.1).
+[[nodiscard]] std::optional<UpdateEquipHeader> parseUpdateEquipHeader(std::string_view payload) noexcept;
+
 } // namespace playback::core::protocol

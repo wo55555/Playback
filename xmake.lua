@@ -351,6 +351,7 @@ local playback_core_files = {
     "src/playback/core/replay/ReplayPacketPolicy.cpp",
     "src/playback/core/replay/ReplayPacketStreamer.cpp",
     "src/playback/core/replay/ReplayPlaybackClock.cpp",
+    "src/playback/core/replay/ReplayScreenPreviewState.cpp",
     "src/playback/core/replay/ReplaySeekDeferralState.cpp",
     "src/playback/core/replay/ReplayWorldLifecycle.cpp",
     "src/playback/core/replay/ReplayWorldSpec.cpp",

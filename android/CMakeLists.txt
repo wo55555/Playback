@@ -336,6 +336,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayPacketPolicy.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayPacketStreamer.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayPlaybackClock.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayScreenPreviewState.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplaySeekDeferralState.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayWorldLifecycle.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayWorldSpec.cpp"
