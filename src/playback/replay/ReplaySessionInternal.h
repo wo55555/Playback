@@ -2,6 +2,7 @@
 
 #include "ReplaySession.h"
 
+#include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/ports/PortLogger.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
@@ -112,10 +113,8 @@ inline constexpr auto             OuterChunkInjectionBudget = std::chrono::milli
 // Server teleport lands one eye height above the request; compensate so the feet agree.
 inline constexpr float kServerEyeHeight = 1.62f;
 
-[[nodiscard]] inline bool isValidRecordedHeightRange(int32_t minimum, int32_t maximum) noexcept {
-    auto const height = static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum);
-    return minimum >= std::numeric_limits<short>::min() && maximum <= std::numeric_limits<short>::max()
-        && minimum % 16 == 0 && maximum > minimum && height % 16 == 0;
+[[nodiscard]] constexpr bool isValidRecordedHeightRange(int32_t minimum, int32_t maximum) noexcept {
+    return playback::core::replay::isValidRecordedHeightRange(minimum, maximum);
 }
 
 template <typename Def>

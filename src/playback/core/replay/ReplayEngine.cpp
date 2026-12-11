@@ -3,6 +3,7 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/ReplayExportService.h"
@@ -122,13 +123,6 @@ struct SpawnAndCameraSeed {
     return static_cast<int32_t>(std::floor(value));
 }
 
-// ReplaySessionInternal.h:115 accepts a recorded range only when both ends are 16-aligned and ordered.
-// A zero pair is the unset snapshot default, not a dimension, so the caller keeps its own clamp.
-[[nodiscard]] bool snapshotHasOwnHeightRange(int32_t minimum, int32_t maximum) noexcept {
-    auto const height = static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum);
-    return minimum != 0 && maximum != 0 && minimum % 16 == 0 && maximum % 16 == 0 && height > 0 && height % 16 == 0;
-}
-
 [[nodiscard]] SpawnAndCameraSeed computeSafeSpawnAndInitialCamera(
     std::optional<keyframe::CameraRenderState> const& pose,
     int32_t                                           dimensionMinHeight = 0,
@@ -142,15 +136,12 @@ struct SpawnAndCameraSeed {
     bool const  finiteCoords = std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
     bool const  nonZero = finiteCoords && (std::abs(p.x) > 1e-3f || std::abs(p.y) > 1e-3f || std::abs(p.z) > 1e-3f);
     float const baseX        = nonZero ? p.x : 0.0f;
-    float const baseZ   = nonZero ? p.z : 0.0f;
-    // The snapshot's own range wins. Without one, keep the historical 300 ceiling.
-    float const minY  = snapshotHasOwnHeightRange(dimensionMinHeight, dimensionMaxHeight)
-                          ? static_cast<float>(dimensionMinHeight)
-                          : -58.0f;
-    float const maxY  = snapshotHasOwnHeightRange(dimensionMinHeight, dimensionMaxHeight)
-                          ? static_cast<float>(dimensionMaxHeight)
-                          : 300.0f;
-    float const baseY = nonZero ? std::clamp(p.y, minY, maxY) : 80.0f;
+    float const baseZ        = nonZero ? p.z : 0.0f;
+    // The snapshot's own range wins. Without one, keep the historical [-58, 300] fallback.
+    bool const  hasHeightRange = isValidRecordedHeightRange(dimensionMinHeight, dimensionMaxHeight);
+    float const minY           = hasHeightRange ? static_cast<float>(dimensionMinHeight) : -58.0f;
+    float const maxY           = hasHeightRange ? static_cast<float>(dimensionMaxHeight) : 300.0f;
+    float const baseY          = nonZero ? std::clamp(p.y, minY, maxY) : 80.0f;
 
     SpawnAndCameraSeed seed{};
     seed.spawnX   = recordedPositionToSpawnBlock(baseX);

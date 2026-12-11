@@ -226,8 +226,60 @@ TEST(ReplaySnapshotPoseTest, StreamerClampDropsImplausibleSeed) {
     // A recorded view is kept even when its height is outside the dimension range.
     auto const viewed =
         ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(poseContext(0.5f, 32769.621f, 0.5f, true));
-    EXPECT_EQ(viewed.spawnY, 300);
-    EXPECT_NEAR(viewed.camY, 300.0f, 1e-3f);
+    EXPECT_EQ(viewed.spawnY, 320);
+    EXPECT_NEAR(viewed.camY, 320.0f, 1e-3f);
+}
+
+TEST(ReplaySnapshotPoseTest, StreamerClampUsesRecordedDimensionHeightRange) {
+    auto makeRangeContext = [](int32_t minHeight, int32_t maxHeight, float y, bool hasView) {
+        auto ctx               = poseContext(0.5f, y, 0.5f, hasView);
+        ctx.dimensionMinHeight = minHeight;
+        ctx.dimensionMaxHeight = maxHeight;
+        return ctx;
+    };
+
+    // Nether (0..128) clamps high and low Y into [0, 128].
+    auto const netherHigh =
+        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 128, 250.0f, true));
+    EXPECT_EQ(netherHigh.spawnY, 128);
+    EXPECT_NEAR(netherHigh.camY, 128.0f, 1e-3f);
+
+    auto const netherLow =
+        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 128, -24.0f, true));
+    EXPECT_EQ(netherLow.spawnY, 0);
+    EXPECT_NEAR(netherLow.camY, 0.0f, 1e-3f);
+
+    // The End (0..256) clamps high Y into 256.
+    auto const endHigh = ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 256, 400.0f, true));
+    EXPECT_EQ(endHigh.spawnY, 256);
+    EXPECT_NEAR(endHigh.camY, 256.0f, 1e-3f);
+
+    // Custom dimension (-128..512) clamps into [-128, 512] and preserves in-range Y above 300.
+    auto const customHigh =
+        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(-128, 512, 700.0f, true));
+    EXPECT_EQ(customHigh.spawnY, 512);
+    EXPECT_NEAR(customHigh.camY, 512.0f, 1e-3f);
+
+    auto const customLow =
+        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(-128, 512, -256.0f, true));
+    EXPECT_EQ(customLow.spawnY, -128);
+    EXPECT_NEAR(customLow.camY, -128.0f, 1e-3f);
+
+    auto const customInRange =
+        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(-128, 512, 400.5f, false));
+    EXPECT_EQ(customInRange.spawnY, 400);
+    EXPECT_NEAR(customInRange.camY, 400.5f, 1e-3f);
+
+    // Unset range (0..0) falls back to [-58, 300].
+    auto const fallbackHigh =
+        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 0, 400.0f, true));
+    EXPECT_EQ(fallbackHigh.spawnY, 300);
+    EXPECT_NEAR(fallbackHigh.camY, 300.0f, 1e-3f);
+
+    auto const fallbackLow =
+        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 0, -100.0f, true));
+    EXPECT_EQ(fallbackLow.spawnY, -58);
+    EXPECT_NEAR(fallbackLow.camY, -58.0f, 1e-3f);
 }
 
 } // namespace

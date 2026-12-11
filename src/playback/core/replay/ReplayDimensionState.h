@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,6 +31,12 @@ struct RecordedDimensionHeightRange {
 
     bool operator==(RecordedDimensionHeightRange const&) const = default;
 };
+
+[[nodiscard]] constexpr bool isValidRecordedHeightRange(int32_t minimum, int32_t maximum) noexcept {
+    return minimum >= std::numeric_limits<int16_t>::min() && maximum <= std::numeric_limits<int16_t>::max()
+        && minimum % 16 == 0 && maximum > minimum
+        && (static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum)) % 16 == 0;
+}
 
 struct RecordedDimensionDataPayload {
     std::string payload;

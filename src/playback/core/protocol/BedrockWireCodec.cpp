@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace playback::core::protocol {
@@ -121,6 +122,134 @@ parsePlayerListAddEntryFields(format::ByteBuffer& buf, uint32_t count) noexcept 
 }
 
 } // namespace
+
+namespace {
+
+constexpr uint32_t kMaxDimensionDefinitionCount = 256;
+
+[[nodiscard]] std::optional<DimensionDataPacketView> parseDimensionDataV2660(std::string_view payload) noexcept {
+    format::ByteBuffer      buf(payload);
+    DimensionDataPacketView out;
+
+    auto const countRes = buf.getUnsignedVarInt();
+    if (!countRes || countRes.value() > kMaxDimensionDefinitionCount) {
+        return std::nullopt;
+    }
+
+    out.definitions.reserve(countRes.value());
+    for (uint32_t index = 0; index < countRes.value(); ++index) {
+        DimensionDefinitionView entry;
+
+        auto nameRes = buf.getString(kMaxWireStringLength);
+        if (!nameRes) {
+            return std::nullopt;
+        }
+        entry.name = std::move(nameRes.value());
+
+        auto const minHeightRes   = buf.getVarInt();
+        auto const heightRangeRes = buf.getVarInt();
+        if (!minHeightRes || !heightRangeRes || heightRangeRes.value() <= 0) {
+            return std::nullopt;
+        }
+        int64_t const maxHeight64 =
+            static_cast<int64_t>(minHeightRes.value()) + static_cast<int64_t>(heightRangeRes.value());
+        if (maxHeight64 < std::numeric_limits<int32_t>::min() || maxHeight64 > std::numeric_limits<int32_t>::max()) {
+            return std::nullopt;
+        }
+        entry.minHeight = minHeightRes.value();
+        entry.maxHeight = static_cast<int32_t>(maxHeight64);
+
+        auto const generatorTypeRes = buf.getVarInt();
+        if (!generatorTypeRes) {
+            return std::nullopt;
+        }
+        entry.generatorType = generatorTypeRes.value();
+
+        auto const dimensionTypeRes = buf.getVarInt();
+        if (!dimensionTypeRes) {
+            return std::nullopt;
+        }
+        entry.dimensionType = dimensionTypeRes.value();
+
+        std::array<uint8_t, 16> packId{};
+        if (!readUuidBytes(buf, packId)) {
+            return std::nullopt;
+        }
+        entry.packId = packId;
+
+        auto defaultBiomeRes = buf.getString(kMaxWireStringLength);
+        if (!defaultBiomeRes) {
+            return std::nullopt;
+        }
+        entry.defaultBiome = std::move(defaultBiomeRes.value());
+
+        auto const cloudHeightRes = buf.getVarInt();
+        if (!cloudHeightRes) {
+            return std::nullopt;
+        }
+        entry.cloudHeight = cloudHeightRes.value();
+
+        auto const renderCloudsRes = buf.getByte();
+        if (!renderCloudsRes || renderCloudsRes.value() > 1u) {
+            return std::nullopt;
+        }
+        entry.renderClouds = renderCloudsRes.value() != 0u;
+
+        out.definitions.push_back(std::move(entry));
+    }
+
+    if (buf.mReadPointer != payload.size()) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+[[nodiscard]] std::optional<DimensionDataPacketView> parseDimensionDataLegacy(std::string_view payload) noexcept {
+    format::ByteBuffer      buf(payload);
+    DimensionDataPacketView out;
+
+    auto const countRes = buf.getUnsignedVarInt();
+    if (!countRes || countRes.value() > kMaxDimensionDefinitionCount) {
+        return std::nullopt;
+    }
+
+    out.definitions.reserve(countRes.value());
+    for (uint32_t index = 0; index < countRes.value(); ++index) {
+        DimensionDefinitionView entry;
+
+        auto nameRes = buf.getString(kMaxWireStringLength);
+        if (!nameRes) {
+            return std::nullopt;
+        }
+        entry.name = std::move(nameRes.value());
+
+        auto const maxHeightRes     = buf.getVarInt();
+        auto const minHeightRes     = buf.getVarInt();
+        auto const generatorTypeRes = buf.getVarInt();
+        if (!maxHeightRes || !minHeightRes || !generatorTypeRes || maxHeightRes.value() <= minHeightRes.value()) {
+            return std::nullopt;
+        }
+        entry.minHeight     = minHeightRes.value();
+        entry.maxHeight     = maxHeightRes.value();
+        entry.generatorType = generatorTypeRes.value();
+
+        out.definitions.push_back(std::move(entry));
+    }
+
+    if (buf.mReadPointer != payload.size()) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+} // namespace
+
+std::optional<DimensionDataPacketView> parseDimensionData(std::string_view payload) noexcept {
+    if (auto modern = parseDimensionDataV2660(payload)) {
+        return modern;
+    }
+    return parseDimensionDataLegacy(payload);
+}
 
 std::optional<SetTimePacketView> parseSetTime(std::string_view payload) noexcept {
     format::ByteBuffer buf(payload);

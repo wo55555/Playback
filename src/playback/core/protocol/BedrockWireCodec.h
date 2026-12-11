@@ -107,7 +107,27 @@ struct GameRulesChangedPacketView {
     std::vector<GameRuleEntry> rules;
 };
 
+struct DimensionDefinitionView {
+    std::string                            name;
+    int32_t                                minHeight{0};
+    int32_t                                maxHeight{0};
+    int32_t                                generatorType{0};
+    std::optional<int32_t>                 dimensionType;
+    std::optional<std::array<uint8_t, 16>> packId;
+    std::optional<std::string>             defaultBiome;
+    std::optional<int32_t>                 cloudHeight;
+    std::optional<bool>                    renderClouds;
+};
+
+struct DimensionDataPacketView {
+    std::vector<DimensionDefinitionView> definitions;
+};
+
 [[nodiscard]] std::optional<StartGameIdentity> parseStartGameIdentity(std::string_view payload) noexcept;
+
+// Manual-mode DimensionData payload. Tries the 1.26.60+ layout first, then falls
+// back to the legacy pre-26.60 4-field layout. Requires exact full consumption.
+[[nodiscard]] std::optional<DimensionDataPacketView> parseDimensionData(std::string_view payload) noexcept;
 
 // Manual-mode wire only. 26.60 SetTimePacket::_read stores one zigzag varint.
 [[nodiscard]] std::optional<SetTimePacketView> parseSetTime(std::string_view payload) noexcept;
@@ -123,10 +143,10 @@ struct GameRulesChangedPacketView {
 [[nodiscard]] std::optional<GameRulesChangedPacketView> parseGameRulesChanged(std::string_view payload) noexcept;
 
 // Inverse of parseGameRulesChanged. Unknown types are omitted rather than guessed.
-[[nodiscard]] std::string                      encodeGameRulesChanged(std::span<GameRuleEntry const> rules);
-[[nodiscard]] std::optional<AddPlayerHeader>   parseAddPlayerHeader(std::string_view payload) noexcept;
-[[nodiscard]] std::optional<AddActorHeader>    parseAddActorHeader(std::string_view payload) noexcept;
-[[nodiscard]] std::optional<int64_t>           parseRemoveActorUniqueId(std::string_view payload) noexcept;
+[[nodiscard]] std::string                    encodeGameRulesChanged(std::span<GameRuleEntry const> rules);
+[[nodiscard]] std::optional<AddPlayerHeader> parseAddPlayerHeader(std::string_view payload) noexcept;
+[[nodiscard]] std::optional<AddActorHeader>  parseAddActorHeader(std::string_view payload) noexcept;
+[[nodiscard]] std::optional<int64_t>         parseRemoveActorUniqueId(std::string_view payload) noexcept;
 
 [[nodiscard]] std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& spec);
 

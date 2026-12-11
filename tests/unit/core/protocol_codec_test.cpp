@@ -1,6 +1,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/packet/PacketLifecycle.h"
 
 #include <array>
@@ -820,6 +821,261 @@ TEST(SubChunkCodecTest, RejectsOversizedSubChunkRequestCount) {
         static_cast<std::size_t>(kOverCap) * 3u + 12u
     );
     EXPECT_FALSE(decodeSubChunkRequestPacket(buf.view()).has_value());
+}
+
+[[nodiscard]] std::string encodeDimensionDataModernEntry(
+    std::string_view               name,
+    int32_t                        minHeight,
+    int32_t                        heightRange,
+    int32_t                        generatorType,
+    int32_t                        dimensionType,
+    std::array<uint8_t, 16> const& packId,
+    std::string_view               defaultBiome,
+    int32_t                        cloudHeight,
+    uint8_t                        renderClouds
+) {
+    ByteBuffer buf;
+    buf.writeString(name);
+    buf.writeVarInt(minHeight);
+    buf.writeVarInt(heightRange);
+    buf.writeVarInt(generatorType);
+    buf.writeVarInt(dimensionType);
+    buf.write(packId.data(), packId.size());
+    buf.writeString(defaultBiome);
+    buf.writeVarInt(cloudHeight);
+    buf.writeByte(renderClouds);
+    return std::string(buf.view());
+}
+
+[[nodiscard]] std::string
+encodeDimensionDataLegacyEntry(std::string_view name, int32_t maxHeight, int32_t minHeight, int32_t generatorType) {
+    ByteBuffer buf;
+    buf.writeString(name);
+    buf.writeVarInt(maxHeight);
+    buf.writeVarInt(minHeight);
+    buf.writeVarInt(generatorType);
+    return std::string(buf.view());
+}
+
+TEST(BedrockWireCodecTest, ValidatesRecordedHeightRanges) {
+    EXPECT_TRUE(playback::core::replay::isValidRecordedHeightRange(-64, 320));
+    EXPECT_TRUE(playback::core::replay::isValidRecordedHeightRange(0, 128));
+    EXPECT_TRUE(playback::core::replay::isValidRecordedHeightRange(0, 256));
+    EXPECT_TRUE(playback::core::replay::isValidRecordedHeightRange(-32768, 32752));
+
+    EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(0, 0));
+    EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(-64, 321));
+    EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(-60, 320));
+    EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(0, 130));
+    EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(320, -64));
+    EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(128, 0));
+    EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(-32784, 0));
+    EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(0, 32768));
+    EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(-32768, 32768));
+}
+
+TEST(BedrockWireCodecTest, ParsesDimensionDataModernMultiEntry) {
+    constexpr std::array<uint8_t, 16> kZeroPackId{};
+    constexpr std::array<uint8_t, 16> kCustomPackId{
+        0x01,
+        0x23,
+        0x45,
+        0x67,
+        0x89,
+        0xab,
+        0xcd,
+        0xef,
+        0xfe,
+        0xdc,
+        0xba,
+        0x98,
+        0x76,
+        0x54,
+        0x32,
+        0x10,
+    };
+
+    ByteBuffer payload;
+    payload.writeUnsignedVarInt(3u);
+    auto const nether = encodeDimensionDataModernEntry("minecraft:nether", 0, 128, 1, 1, kZeroPackId, "hell", 192, 0u);
+    auto const theEnd =
+        encodeDimensionDataModernEntry("minecraft:the_end", 0, 256, 2, 2, kZeroPackId, "the_end", 128, 0u);
+    auto const custom =
+        encodeDimensionDataModernEntry("custom:sky_realm", -64, 384, 4, 1000, kCustomPackId, "plains", 256, 1u);
+    payload.write(nether.data(), nether.size());
+    payload.write(theEnd.data(), theEnd.size());
+    payload.write(custom.data(), custom.size());
+
+    auto const parsed = parseDimensionData(payload.view());
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->definitions.size(), 3u);
+
+    auto const& d0 = parsed->definitions[0];
+    EXPECT_EQ(d0.name, "minecraft:nether");
+    EXPECT_EQ(d0.minHeight, 0);
+    EXPECT_EQ(d0.maxHeight, 128);
+    EXPECT_EQ(d0.generatorType, 1);
+    ASSERT_TRUE(d0.dimensionType.has_value());
+    EXPECT_EQ(*d0.dimensionType, 1);
+    ASSERT_TRUE(d0.packId.has_value());
+    EXPECT_EQ(*d0.packId, kZeroPackId);
+    ASSERT_TRUE(d0.defaultBiome.has_value());
+    EXPECT_EQ(*d0.defaultBiome, "hell");
+    ASSERT_TRUE(d0.cloudHeight.has_value());
+    EXPECT_EQ(*d0.cloudHeight, 192);
+    ASSERT_TRUE(d0.renderClouds.has_value());
+    EXPECT_FALSE(*d0.renderClouds);
+
+    auto const& d1 = parsed->definitions[1];
+    EXPECT_EQ(d1.name, "minecraft:the_end");
+    EXPECT_EQ(d1.minHeight, 0);
+    EXPECT_EQ(d1.maxHeight, 256);
+    EXPECT_EQ(d1.generatorType, 2);
+    ASSERT_TRUE(d1.dimensionType.has_value());
+    EXPECT_EQ(*d1.dimensionType, 2);
+    ASSERT_TRUE(d1.packId.has_value());
+    EXPECT_EQ(*d1.packId, kZeroPackId);
+    ASSERT_TRUE(d1.defaultBiome.has_value());
+    EXPECT_EQ(*d1.defaultBiome, "the_end");
+    ASSERT_TRUE(d1.cloudHeight.has_value());
+    EXPECT_EQ(*d1.cloudHeight, 128);
+    ASSERT_TRUE(d1.renderClouds.has_value());
+    EXPECT_FALSE(*d1.renderClouds);
+
+    auto const& d2 = parsed->definitions[2];
+    EXPECT_EQ(d2.name, "custom:sky_realm");
+    EXPECT_EQ(d2.minHeight, -64);
+    EXPECT_EQ(d2.maxHeight, 320);
+    EXPECT_EQ(d2.generatorType, 4);
+    ASSERT_TRUE(d2.dimensionType.has_value());
+    EXPECT_EQ(*d2.dimensionType, 1000);
+    ASSERT_TRUE(d2.packId.has_value());
+    EXPECT_EQ(*d2.packId, kCustomPackId);
+    ASSERT_TRUE(d2.defaultBiome.has_value());
+    EXPECT_EQ(*d2.defaultBiome, "plains");
+    ASSERT_TRUE(d2.cloudHeight.has_value());
+    EXPECT_EQ(*d2.cloudHeight, 256);
+    ASSERT_TRUE(d2.renderClouds.has_value());
+    EXPECT_TRUE(*d2.renderClouds);
+}
+
+TEST(BedrockWireCodecTest, ParsesDimensionDataEmptyAndLegacy) {
+    ByteBuffer emptyList;
+    emptyList.writeUnsignedVarInt(0u);
+    auto const emptyParsed = parseDimensionData(emptyList.view());
+    ASSERT_TRUE(emptyParsed.has_value());
+    EXPECT_TRUE(emptyParsed->definitions.empty());
+
+    ByteBuffer legacyPayload;
+    legacyPayload.writeUnsignedVarInt(2u);
+    auto const nether    = encodeDimensionDataLegacyEntry("minecraft:nether", 128, 0, 1);
+    auto const overworld = encodeDimensionDataLegacyEntry("minecraft:overworld", 320, -64, 1);
+    legacyPayload.write(nether.data(), nether.size());
+    legacyPayload.write(overworld.data(), overworld.size());
+
+    auto const parsed = parseDimensionData(legacyPayload.view());
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->definitions.size(), 2u);
+
+    auto const& d0 = parsed->definitions[0];
+    EXPECT_EQ(d0.name, "minecraft:nether");
+    EXPECT_EQ(d0.minHeight, 0);
+    EXPECT_EQ(d0.maxHeight, 128);
+    EXPECT_EQ(d0.generatorType, 1);
+    EXPECT_FALSE(d0.dimensionType.has_value());
+    EXPECT_FALSE(d0.packId.has_value());
+    EXPECT_FALSE(d0.defaultBiome.has_value());
+    EXPECT_FALSE(d0.cloudHeight.has_value());
+    EXPECT_FALSE(d0.renderClouds.has_value());
+
+    auto const& d1 = parsed->definitions[1];
+    EXPECT_EQ(d1.name, "minecraft:overworld");
+    EXPECT_EQ(d1.minHeight, -64);
+    EXPECT_EQ(d1.maxHeight, 320);
+    EXPECT_EQ(d1.generatorType, 1);
+    EXPECT_FALSE(d1.dimensionType.has_value());
+    EXPECT_FALSE(d1.packId.has_value());
+    EXPECT_FALSE(d1.defaultBiome.has_value());
+    EXPECT_FALSE(d1.cloudHeight.has_value());
+    EXPECT_FALSE(d1.renderClouds.has_value());
+}
+
+TEST(BedrockWireCodecTest, RejectsInvalidDimensionDataPayloads) {
+    EXPECT_FALSE(parseDimensionData({}).has_value());
+
+    constexpr std::array<uint8_t, 16> kPackId{};
+    ByteBuffer                        modernBuf;
+    modernBuf.writeUnsignedVarInt(1u);
+    auto const modernEntry = encodeDimensionDataModernEntry("minecraft:nether", 0, 128, 1, 1, kPackId, "hell", 192, 0u);
+    modernBuf.write(modernEntry.data(), modernEntry.size());
+
+    // Truncated modern payload
+    EXPECT_FALSE(parseDimensionData(modernBuf.view().substr(0, modernBuf.view().size() - 1u)).has_value());
+
+    // Trailing byte on modern payload
+    std::string modernWithTrailing(modernBuf.view());
+    modernWithTrailing.push_back('\x00');
+    EXPECT_FALSE(parseDimensionData(modernWithTrailing).has_value());
+
+    // Trailing byte on empty list
+    EXPECT_FALSE(parseDimensionData(std::string_view("\x00\x00", 2)).has_value());
+
+    // Invalid renderClouds (> 1)
+    ByteBuffer badRenderClouds;
+    badRenderClouds.writeUnsignedVarInt(1u);
+    auto const badRenderEntry =
+        encodeDimensionDataModernEntry("minecraft:nether", 0, 128, 1, 1, kPackId, "hell", 192, 2u);
+    badRenderClouds.write(badRenderEntry.data(), badRenderEntry.size());
+    EXPECT_FALSE(parseDimensionData(badRenderClouds.view()).has_value());
+
+    // Non-positive heightRange (0 and negative)
+    for (int32_t const badRange : {int32_t{0}, int32_t{-16}}) {
+        ByteBuffer badHeight;
+        badHeight.writeUnsignedVarInt(1u);
+        auto const badEntry =
+            encodeDimensionDataModernEntry("minecraft:nether", 0, badRange, 1, 1, kPackId, "hell", 192, 0u);
+        badHeight.write(badEntry.data(), badEntry.size());
+        EXPECT_FALSE(parseDimensionData(badHeight.view()).has_value());
+    }
+
+    // Overflowing minimumY + heightRange
+    ByteBuffer overflowHeight;
+    overflowHeight.writeUnsignedVarInt(1u);
+    auto const overflowEntry = encodeDimensionDataModernEntry(
+        "custom:overflow",
+        std::numeric_limits<int32_t>::max(),
+        16,
+        1,
+        1001,
+        kPackId,
+        "plains",
+        192,
+        1u
+    );
+    overflowHeight.write(overflowEntry.data(), overflowEntry.size());
+    EXPECT_FALSE(parseDimensionData(overflowHeight.view()).has_value());
+
+    // Legacy truncated, trailing byte, and inverted height
+    ByteBuffer legacyBuf;
+    legacyBuf.writeUnsignedVarInt(1u);
+    auto const legacyEntry = encodeDimensionDataLegacyEntry("minecraft:nether", 128, 0, 1);
+    legacyBuf.write(legacyEntry.data(), legacyEntry.size());
+    EXPECT_FALSE(parseDimensionData(legacyBuf.view().substr(0, legacyBuf.view().size() - 1u)).has_value());
+
+    std::string legacyWithTrailing(legacyBuf.view());
+    legacyWithTrailing.push_back('\x01');
+    EXPECT_FALSE(parseDimensionData(legacyWithTrailing).has_value());
+
+    ByteBuffer invertedLegacy;
+    invertedLegacy.writeUnsignedVarInt(1u);
+    auto const invertedEntry = encodeDimensionDataLegacyEntry("minecraft:nether", 0, 128, 1);
+    invertedLegacy.write(invertedEntry.data(), invertedEntry.size());
+    EXPECT_FALSE(parseDimensionData(invertedLegacy.view()).has_value());
+
+    // Count > 256 rejected
+    ByteBuffer overCap;
+    overCap.writeUnsignedVarInt(257u);
+    EXPECT_FALSE(parseDimensionData(overCap.view()).has_value());
 }
 
 } // namespace

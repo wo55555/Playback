@@ -4,6 +4,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/ports/PlatformHost.h"
@@ -125,9 +126,12 @@ ReplayPacketStreamer::SpawnAndCameraSeed ReplayPacketStreamer::computeSafeSpawnA
     bool const finiteCoords = std::isfinite(ctx.x) && std::isfinite(ctx.y) && std::isfinite(ctx.z);
     bool const nonZero =
         finiteCoords && (std::abs(ctx.x) > 1e-3f || std::abs(ctx.y) > 1e-3f || std::abs(ctx.z) > 1e-3f);
-    float const baseX = nonZero ? ctx.x : 0.0f;
-    float const baseY = nonZero ? std::clamp(ctx.y, -58.0f, 300.0f) : 80.0f;
-    float const baseZ = nonZero ? ctx.z : 0.0f;
+    float const baseX          = nonZero ? ctx.x : 0.0f;
+    bool const  hasHeightRange = isValidRecordedHeightRange(ctx.dimensionMinHeight, ctx.dimensionMaxHeight);
+    float const minY           = hasHeightRange ? static_cast<float>(ctx.dimensionMinHeight) : -58.0f;
+    float const maxY           = hasHeightRange ? static_cast<float>(ctx.dimensionMaxHeight) : 300.0f;
+    float const baseY          = nonZero ? std::clamp(ctx.y, minY, maxY) : 80.0f;
+    float const baseZ          = nonZero ? ctx.z : 0.0f;
 
     SpawnAndCameraSeed seed{};
     // ReplaySession.cpp:305 builds BlockPos from the recorded position, and BlockPos floors toward -inf.
