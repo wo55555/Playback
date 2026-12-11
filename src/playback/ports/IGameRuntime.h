@@ -1,8 +1,11 @@
 #pragma once
 
+#include "playback/core/replay/ReplayWeatherMode.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -89,6 +92,14 @@ public:
     virtual void pinWeather(float /*rain*/, float /*lightning*/, float /*fog*/) {}
     // Freeze or release the daylight cycle (time-object stopped flag). Default: no-op.
     virtual void setDaylightCycleStopped(bool /*stopped*/) {}
+    // Enable or disable visual world-environment hooks for the active replay session. Default: no-op.
+    virtual void setWorldEnvActive(bool /*active*/) {}
+    // Publish recorded world time state for visual hooks. Default: no-op.
+    virtual void publishWorldTimeState(int /*recordedTicks*/, bool /*daylightRunning*/, float /*partialTick*/) {}
+    // Publish optional time-of-day override for visual hooks. Default: no-op.
+    virtual void publishWorldTimeOverride(std::optional<double> /*ticks*/) {}
+    // Publish weather override mode for visual hooks. Default: no-op.
+    virtual void publishWeatherOverride(core::replay::ReplayWeatherMode /*mode*/) {}
     // True when readLocalDimensionId reports real ids. Default false: the id is always unknown (-1),
     // so a replay backend must not wait on a dimension it can never observe. A runtime that can read
     // ids only after the local player exists reports false until the first id >= 0 of the session.

@@ -103,7 +103,7 @@ private:
     // and never mid-seek here. Partial tick stays at the default (no override, no entity sample).
     [[nodiscard]] static EnvironmentSample androidEnvironmentSample(bool inWorld) noexcept;
 
-    // Forwards the three Android world writes. Publish hooks stay the sink default (no-op) and
+    // Forwards world writes and visual environment state/overrides to the runtime.
     // readLevelTime stays absent, so the applier dedups against its own last-applied cache.
     // Holds the runtime, not this, and is declared before the applier: the class is non-movable,
     // so the reference the applier stores stays valid for the backend's lifetime.
@@ -114,6 +114,9 @@ private:
         void applyLevelTime(int ticks) override;
         void writeWeather(float rain, float lightning, bool writeFog, float fog) override;
         void setDaylightCycleStopped(bool stopped) override;
+        void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
+        void publishTimeOverride(std::optional<double> ticks) override;
+        void publishWeatherOverride(ReplayWeatherMode mode) override;
 
     private:
         ports::IGameRuntime& mRuntime;

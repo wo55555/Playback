@@ -31,7 +31,7 @@ GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime)
     mStreamer.setTargetGameVersion(ports::platformHost().currentGameVersion());
 }
 
-GameRuntimeReplayBackend::~GameRuntimeReplayBackend() = default;
+GameRuntimeReplayBackend::~GameRuntimeReplayBackend() { mRuntime.setWorldEnvActive(false); }
 
 void GameRuntimeReplayBackend::setWorldPlatformId(int32_t platformId) noexcept {
     mWorldPlatformId.store(platformId, std::memory_order_release);
@@ -106,6 +106,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     mInSnapshot = false;
     mEnvironment.reset();
     mStartGameDaylightStopSent = false;
+    mRuntime.setWorldEnvActive(true);
 
     if (error != nullptr) {
         error->clear();
@@ -122,6 +123,7 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
     mInSnapshot = false;
     mEnvironment.reset();
     mStartGameDaylightStopSent = false;
+    mRuntime.setWorldEnvActive(false);
     mRuntime.clearCameraOverride();
     mLifecycle.beginStop(mRuntime);
 }
@@ -137,6 +139,7 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
         mInSnapshot = false;
         mEnvironment.reset();
         mStartGameDaylightStopSent = false;
+        mRuntime.setWorldEnvActive(false);
         mRuntime.clearCameraOverride();
     }
 
@@ -467,6 +470,22 @@ void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::writeWeather(
 
 void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::setDaylightCycleStopped(bool stopped) {
     mRuntime.setDaylightCycleStopped(stopped);
+}
+
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::publishTimeState(
+    int   recordedTicks,
+    bool  daylightRunning,
+    float partialTick
+) {
+    mRuntime.publishWorldTimeState(recordedTicks, daylightRunning, partialTick);
+}
+
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::publishTimeOverride(std::optional<double> ticks) {
+    mRuntime.publishWorldTimeOverride(ticks);
+}
+
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::publishWeatherOverride(ReplayWeatherMode mode) {
+    mRuntime.publishWeatherOverride(mode);
 }
 
 void GameRuntimeReplayBackend::resetDimensionTracking() noexcept {
