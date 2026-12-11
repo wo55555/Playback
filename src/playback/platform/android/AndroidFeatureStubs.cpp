@@ -7,7 +7,6 @@
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/screen/RecordControlsHooks.h"
-#include "playback/utils/FfmpegProcess.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -104,20 +103,6 @@ void FfmpegVideoWriter::wait() {}
 FrameWriterStatus FfmpegVideoWriter::status() const { return {}; }
 
 } // namespace playback::exporting
-
-namespace playback::utils {
-
-// --- FfmpegProcess.h ---
-
-std::optional<uint32_t>
-runFfmpeg(std::wstring const& arguments, std::filesystem::path const& logPath, uint32_t timeoutMs) {
-    (void)arguments;
-    (void)logPath;
-    (void)timeoutMs;
-    return std::nullopt;
-}
-
-} // namespace playback::utils
 
 namespace playback::audio::external {
 

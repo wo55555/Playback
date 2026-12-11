@@ -1,4 +1,3 @@
-#include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
@@ -10,12 +9,10 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/input/EditorInputState.h"
 #include "playback/exporting/EncoderCatalog.h"
-#include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/screen/RecordControlsHooks.h"
-#include "playback/utils/FfmpegProcess.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
@@ -635,45 +632,10 @@ bool hasPlayableExternalAudio(std::vector<state::editing::model::AudioTrack> con
 
 } // namespace playback::audio::external
 
-namespace playback::audio::exportmux {
-
-bool muxAudioIntoVideo(
-    std::filesystem::path const& videoPath,
-    std::filesystem::path const& sidecarWav,
-    exporting::ExportContainer   container,
-    exporting::AudioCodec        codec,
-    uint32_t                     bitrateKbps
-) {
-    (void)videoPath;
-    (void)sidecarWav;
-    (void)container;
-    (void)codec;
-    (void)bitrateKbps;
-    return false;
-}
-
-} // namespace playback::audio::exportmux
-
 namespace playback::exporting {
-
-void startEncoderDetection() {}
-
-void stopEncoderDetection() {}
 
 void applyExportEcoMode(bool active) noexcept { (void)active; }
 
 void recoverEcoModeAfterInterruptedExport() noexcept {}
 
 } // namespace playback::exporting
-
-namespace playback::utils {
-
-std::optional<uint32_t>
-runFfmpeg(std::wstring const& arguments, std::filesystem::path const& logPath, uint32_t timeoutMs) {
-    (void)arguments;
-    (void)logPath;
-    (void)timeoutMs;
-    return std::nullopt;
-}
-
-} // namespace playback::utils
