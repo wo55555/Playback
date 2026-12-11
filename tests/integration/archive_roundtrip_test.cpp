@@ -110,15 +110,16 @@ private:
 }
 
 [[nodiscard]] std::string buildSubChunkRequestPacket(int32_t dimension, int32_t cx, int32_t cy, int32_t cz) {
+    // [dimension i32 LE][count u32 LE][count x (dx,dy,dz) i8][center x,y,z i32 LE]
     ByteBuffer buf;
-    buf.writeVarInt(dimension);
+    buf.writeUnsignedInt(static_cast<uint32_t>(dimension));
+    buf.writeUnsignedInt(1u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
+    buf.writeByte(0u);
     buf.writeUnsignedInt(static_cast<uint32_t>(cx));
     buf.writeUnsignedInt(static_cast<uint32_t>(cy));
     buf.writeUnsignedInt(static_cast<uint32_t>(cz));
-    buf.writeUnsignedVarInt(1u);
-    buf.writeByte(0u);
-    buf.writeByte(0u);
-    buf.writeByte(0u);
     return std::string(buf.view());
 }
 

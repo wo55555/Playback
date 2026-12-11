@@ -115,17 +115,18 @@ makeSingleEntrySubChunkPacket(int32_t x, int32_t y, int32_t z, std::string_view 
     int32_t                                   centerZ,
     std::vector<SubChunkRequestOffset> const& offsets
 ) {
+    // [dimension i32 LE][count u32 LE][count x (dx,dy,dz) i8][center x,y,z i32 LE]
     ByteBuffer req;
-    req.writeVarInt(dimension);
-    req.writeUnsignedInt(static_cast<uint32_t>(centerX));
-    req.writeUnsignedInt(static_cast<uint32_t>(centerY));
-    req.writeUnsignedInt(static_cast<uint32_t>(centerZ));
-    req.writeUnsignedVarInt(static_cast<uint32_t>(offsets.size()));
+    req.writeUnsignedInt(static_cast<uint32_t>(dimension));
+    req.writeUnsignedInt(static_cast<uint32_t>(offsets.size()));
     for (auto const& off : offsets) {
         req.writeByte(static_cast<uint8_t>(off.dx));
         req.writeByte(static_cast<uint8_t>(off.dy));
         req.writeByte(static_cast<uint8_t>(off.dz));
     }
+    req.writeUnsignedInt(static_cast<uint32_t>(centerX));
+    req.writeUnsignedInt(static_cast<uint32_t>(centerY));
+    req.writeUnsignedInt(static_cast<uint32_t>(centerZ));
     return std::move(req.mBuffer);
 }
 
