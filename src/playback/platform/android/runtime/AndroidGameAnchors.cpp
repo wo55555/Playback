@@ -2404,8 +2404,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     static constexpr std::string_view kStrHideHud                    = "options.hidehud";
     static constexpr std::string_view kStrIgpsRender =
         "virtual void InGamePlayScreen::_renderLevel(ScreenContext &, const FrameRenderObject &)";
-    static constexpr std::string_view kStrMcFrameUpdate = "Minecraft Game - Frame update";
-    static constexpr std::string_view kStrMcOuterUpdate = "Main app outer update";
+    static constexpr std::string_view kStrMcFrameUpdate        = "Minecraft Game - Frame update";
+    static constexpr std::string_view kStrMcOuterUpdate        = "Main app outer update";
+    static constexpr std::string_view kStrUpdateGraphics       = "Update Graphics";
+    static constexpr std::string_view kStrClearColorDepthScene = "[ClearColorDepth][Scene]";
 
     auto const exactCache = img.findRodataCstrExactBatch({
         "14ClientInstance",
@@ -2478,6 +2480,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         kStrIgpsRender,
         kStrMcFrameUpdate,
         kStrMcOuterUpdate,
+        kStrUpdateGraphics,
+        kStrClearColorDepthScene,
         "DragonFight",
         "ambient.weather.rain",
     });
@@ -2747,9 +2751,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const hitsLvTick                     = lookupExact(kStrLvTick);
     auto const hitsHideHud                    = lookupExact(kStrHideHud);
 
-    auto const             hitsMcFrameUpdate = lookupExact(kStrMcFrameUpdate);
-    auto const             hitsMcOuterUpdate = lookupExact(kStrMcOuterUpdate);
-    std::vector<uintptr_t> hitsIgpsRender    = lookupExact(kStrIgpsRender);
+    auto const             hitsMcFrameUpdate        = lookupExact(kStrMcFrameUpdate);
+    auto const             hitsMcOuterUpdate        = lookupExact(kStrMcOuterUpdate);
+    auto const             hitsUpdateGraphics       = lookupExact(kStrUpdateGraphics);
+    auto const             hitsClearColorDepthScene = lookupExact(kStrClearColorDepthScene);
+    std::vector<uintptr_t> hitsIgpsRender           = lookupExact(kStrIgpsRender);
     if (hitsIgpsRender.empty()) {
         for (auto const& [va, txt] : img.findRodataCstrSubstr("InGamePlayScreen::_renderLevel(", 5u)) {
             (void)txt;
@@ -2810,6 +2816,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendVec(hitsHideHud);
     appendVec(hitsMcFrameUpdate);
     appendVec(hitsMcOuterUpdate);
+    appendVec(hitsUpdateGraphics);
+    appendVec(hitsClearColorDepthScene);
     appendVec(extraLvTickScope);
     appendVec(hitsIgpsRender);
     appendVec(extraIgpsScope);
@@ -2945,8 +2953,89 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // Export frame: MinecraftGame::updateGraphics ("Update Graphics" profiler scope) ->
+    // MG+mGameRenderer & GameRenderer::renderCurrentFrame. Resolved before findBranchCallersBatch
+    // so renderCurrentFrame rides on the existing single-pass branch caller scan.
+    uintptr_t mgUpdateGraphicsBodyVa = 0;
+    {
+        auto soleFnFromStr = [&](std::vector<uintptr_t> const& strVas) -> uintptr_t {
+            std::set<uintptr_t> fns;
+            for (uintptr_t pc : collectXrefs(strVas)) {
+                uintptr_t const fst = img.funcBounds(pc).first;
+                if (img.isText(fst)) fns.insert(fst);
+            }
+            return fns.size() == 1u ? *fns.begin() : 0;
+        };
+        auto findRenderCurrentFrameIn = [&](uintptr_t fnVa) {
+            std::set<std::pair<int32_t, uintptr_t>> hits;
+            if (!img.isText(fnVa) || img.isPltStub(fnVa)) return hits;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fnVa, 2048u);
+            (void)sz;
+            if (!insns || cnt < 4u) return hits;
+
+            uint8_t      thisReg     = 31u;
+            size_t const prologueEnd = std::min(cnt, size_t{24u});
+            for (size_t j = 0u; j < prologueEnd; ++j) {
+                if (decBBl(insns[j], fnVa + j * 4u) || decBrBlr(insns[j]) || insns[j] == 0xD65F03C0u) break;
+                if (auto const mv = decMovXReg(insns[j]); mv && mv->src == 0u && mv->dst >= 19u && mv->dst <= 28u) {
+                    thisReg = mv->dst;
+                    break;
+                }
+            }
+            if (thisReg == 31u) return hits;
+
+            for (size_t i = 0u; i + 1u < cnt; ++i) {
+                auto const ld = decLdrXUimm(insns[i]);
+                if (!ld || ld->rt != 0u || ld->rn != thisReg || ld->off <= 0) continue;
+                size_t const winEnd = std::min(cnt, i + 5u);
+                for (size_t k = i + 1u; k < winEnd; ++k) {
+                    if (auto const br = decBBl(insns[k], fnVa + k * 4u)) {
+                        if (br->isBl) {
+                            uintptr_t const tgt = img.resolveVeneer(br->target);
+                            if (img.isText(tgt) && !img.isPltStub(tgt)) {
+                                auto const [tSz, tIns, tCnt] = img.getFuncInsns(tgt, 24u);
+                                (void)tSz;
+                                for (size_t m = 0u; tIns && m < tCnt; ++m) {
+                                    // `fmov sD, s0`
+                                    if ((tIns[m] & 0xFFFFFFE0u) == 0x1E204000u) {
+                                        hits.emplace(ld->off, tgt);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if (decBrBlr(insns[k]) || insns[k] == 0xD65F03C0u) break;
+                }
+            }
+            return hits;
+        };
+
+        mgUpdateGraphicsBodyVa = soleFnFromStr(hitsUpdateGraphics);
+        std::set<std::pair<int32_t, uintptr_t>> rcfHits;
+        if (mgUpdateGraphicsBodyVa != 0) {
+            rcfHits = findRenderCurrentFrameIn(mgUpdateGraphicsBodyVa);
+        }
+        if (rcfHits.empty()) {
+            uintptr_t const frameUpdateFn = soleFnFromStr(hitsMcFrameUpdate);
+            if (frameUpdateFn != 0) {
+                rcfHits = findRenderCurrentFrameIn(frameUpdateFn);
+            }
+        }
+        if (rcfHits.size() == 1u) {
+            out.mgGameRendererOff                = rcfHits.begin()->first;
+            out.gameRendererRenderCurrentFrameVa = rcfHits.begin()->second;
+        } else {
+            out.notes.push_back(
+                "GameRenderer::renderCurrentFrame: expected 1 candidate, got " + std::to_string(rcfHits.size())
+            );
+        }
+    }
+
     std::vector<uintptr_t> branchTargets;
     if (lrpFovVa != 0) branchTargets.push_back(lrpFovVa);
+    if (out.gameRendererRenderCurrentFrameVa != 0) branchTargets.push_back(out.gameRendererRenderCurrentFrameVa);
     for (uintptr_t f : guiDataCtorFns) branchTargets.push_back(f);
     for (auto const& s : emplaceHelperSets) {
         for (uintptr_t f : s) branchTargets.push_back(f);
@@ -6790,6 +6879,306 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // G) Export frame / throttling (A5.1) & Solid Sky SceneClearPass (A5.5) anchors (optional;
+    // misses append to out.notes, never out.errors).
+    {
+        // G1) GameRenderer::setLowFrequencyUIRender & offset from non-updateGraphics BL callers of
+        // GameRenderer::renderCurrentFrame.
+        if (out.gameRendererRenderCurrentFrameVa != 0) {
+            std::set<uintptr_t>    callerFns;
+            std::vector<uintptr_t> veneerTargets;
+            if (auto it = branchCallerMap.find(out.gameRendererRenderCurrentFrameVa); it != branchCallerMap.end()) {
+                for (BranchCallerHit const& hit : it->second) {
+                    if (hit.isBl) {
+                        uintptr_t const cf = img.funcBounds(hit.pc).first;
+                        if (img.isText(cf) && cf != mgUpdateGraphicsBodyVa && cf != out.mcUpdateGraphicsVa) {
+                            callerFns.insert(cf);
+                        }
+                    } else if (img.resolveVeneer(hit.pc) == out.gameRendererRenderCurrentFrameVa) {
+                        veneerTargets.push_back(hit.pc);
+                    }
+                }
+            }
+            if (!veneerTargets.empty()) {
+                auto const veneerCallers = img.findBranchCallersBatch(veneerTargets);
+                for (auto const& [vPc, vHits] : veneerCallers) {
+                    (void)vPc;
+                    for (BranchCallerHit const& hit : vHits) {
+                        if (!hit.isBl) continue;
+                        uintptr_t const cf = img.funcBounds(hit.pc).first;
+                        if (img.isText(cf) && cf != mgUpdateGraphicsBodyVa && cf != out.mcUpdateGraphicsVa) {
+                            callerFns.insert(cf);
+                        }
+                    }
+                }
+            }
+
+            std::set<std::pair<uintptr_t, int32_t>> lowFreqHits;
+            for (uintptr_t callerFn : callerFns) {
+                auto const [sz, insns, cnt] = img.getFuncInsns(callerFn, 4096u);
+                (void)sz;
+                if (!insns) continue;
+                for (size_t i = 0u; i < cnt; ++i) {
+                    auto const br = decBBl(insns[i], callerFn + i * 4u);
+                    if (!br || !br->isBl) continue;
+                    uintptr_t const tgt = img.resolveVeneer(br->target);
+                    if (!img.isText(tgt) || img.isPltStub(tgt) || img.funcSize(tgt) != 8u) continue;
+                    auto const [lIns, lCnt] = img.getInsns(tgt, 2u);
+                    if (lCnt != 2u || lIns[1] != 0xD65F03C0u) continue;
+                    auto const st = decStrbUimm(lIns[0]);
+                    if (st && st->rt == 1u && st->rn == 0u && st->off > 0) {
+                        lowFreqHits.emplace(tgt, st->off);
+                    }
+                }
+            }
+            if (lowFreqHits.size() == 1u) {
+                out.gameRendererSetLowFreqUIRenderVa = lowFreqHits.begin()->first;
+                out.gameRendererLowFreqUIRenderOff   = lowFreqHits.begin()->second;
+            } else {
+                out.notes.push_back(
+                    "GameRenderer::setLowFrequencyUIRender: expected 1 candidate, got "
+                    + std::to_string(lowFreqHits.size())
+                );
+            }
+        }
+
+        // G2) ClientInstance::setClientUpdateAndRenderThrottling & 3 field offsets.
+        if (ciSlots.size() >= 4u) {
+            struct ThrottlingCand {
+                int       slot      = -1;
+                uintptr_t va        = 0;
+                int32_t   enabled   = -1;
+                int32_t   tickFreq  = -1;
+                int32_t   renderFrq = -1;
+            };
+            std::vector<ThrottlingCand> cands;
+            for (size_t idx = 0u; idx + 3u < ciSlots.size(); ++idx) {
+                uintptr_t const fn = img.resolveVeneer(ciSlots[idx]);
+                if (!img.isText(fn) || img.isPltStub(fn) || img.funcSize(fn) != 16u) continue;
+                auto const [ins, cnt] = img.getInsns(fn, 4u);
+                if (cnt != 4u || ins[3] != 0xD65F03C0u) continue;
+
+                int32_t offB = -1;
+                int32_t offW = -1;
+                int32_t offS = -1;
+                for (size_t k = 0u; k < 3u; ++k) {
+                    if (auto const sb = decStrbUimm(ins[k]); sb && sb->rt == 1u && sb->rn == 0u) {
+                        offB = sb->off;
+                    } else if (auto const sw = decStrWUimm(ins[k]); sw && sw->rt == 2u && sw->rn == 0u) {
+                        offW = sw->off;
+                    } else if (auto const ss = decStrSUimm(ins[k]); ss && ss->rt == 0u && ss->rn == 0u) {
+                        offS = ss->off;
+                    }
+                }
+                if (offB <= 0 || offW != offB + 4 || offS != offB + 8) continue;
+
+                uintptr_t const g1 = img.resolveVeneer(ciSlots[idx + 1u]);
+                uintptr_t const g2 = img.resolveVeneer(ciSlots[idx + 2u]);
+                uintptr_t const g3 = img.resolveVeneer(ciSlots[idx + 3u]);
+                if (!img.isText(g1) || !img.isText(g2) || !img.isText(g3)) continue;
+
+                auto const [g1Ins, g1Cnt] = img.getInsns(g1, 2u);
+                auto const [g2Ins, g2Cnt] = img.getInsns(g2, 2u);
+                auto const [g3Ins, g3Cnt] = img.getInsns(g3, 2u);
+                if (g1Cnt < 1u || g2Cnt != 2u || g3Cnt != 2u) continue;
+
+                auto const ld1 = decLdrbUimm(g1Ins[0]);
+                auto const ld2 = decLdrWUimm(g2Ins[0]);
+                auto const ld3 = decLdrSUimm(g3Ins[0]);
+                if (!ld1 || ld1->rn != 0u || ld1->off != offB) continue;
+                if (!ld2 || ld2->rt != 0u || ld2->rn != 0u || ld2->off != offW || g2Ins[1] != 0xD65F03C0u) continue;
+                if (!ld3 || ld3->rt != 0u || ld3->rn != 0u || ld3->off != offS || g3Ins[1] != 0xD65F03C0u) continue;
+                if (img.funcSize(g2) != 8u || img.funcSize(g3) != 8u) continue;
+
+                cands.push_back({static_cast<int>(idx), fn, offB, offW, offS});
+            }
+            if (cands.size() == 1u) {
+                out.ciSetThrottlingSlot       = cands[0].slot;
+                out.ciSetThrottlingVa         = cands[0].va;
+                out.ciThrottlingEnabledOff    = cands[0].enabled;
+                out.ciThrottlingTickFreqOff   = cands[0].tickFreq;
+                out.ciThrottlingRenderFreqOff = cands[0].renderFrq;
+            } else {
+                out.notes.push_back(
+                    "ClientInstance::setClientUpdateAndRenderThrottling: expected 1 candidate, got "
+                    + std::to_string(cands.size())
+                );
+            }
+        }
+
+        // G3) Solid Sky SceneClearPass (`"[ClearColorDepth][Scene]"` -> create -> vtable[+0x30]
+        // execute -> bgfx::setViewClear).
+        auto decAddXSpImm = [](uint32_t w) noexcept -> std::optional<AddImmOp> {
+            if ((w & 0xFF800000u) != 0x91000000u) return std::nullopt;
+            uint8_t const rn = static_cast<uint8_t>((w >> 5) & 0x1Fu);
+            if (rn != 31u) return std::nullopt;
+            int32_t imm = static_cast<int32_t>((w >> 10) & 0xFFFu);
+            if ((w & 0x00400000u) != 0u) imm <<= 12;
+            return AddImmOp{static_cast<uint8_t>(w & 0x1Fu), rn, imm};
+        };
+
+        auto const clearXrefs = collectXrefs(hitsClearColorDepthScene);
+        if (clearXrefs.size() != 1u) {
+            out.notes.push_back(
+                "SceneClearPass: expected 1 xref for [ClearColorDepth][Scene], got " + std::to_string(clearXrefs.size())
+            );
+        } else {
+            uintptr_t const xrefPc      = clearXrefs[0];
+            auto const [fnStart, fnEnd] = img.funcBounds(xrefPc);
+            size_t const availCnt       = (fnEnd > xrefPc) ? static_cast<size_t>((fnEnd - xrefPc) / 4u) : 0u;
+            auto const [xIns, xCnt]     = img.getInsns(xrefPc, std::min<size_t>(availCnt, 64u));
+            uint8_t strReg              = 31u;
+            size_t  strAddIdx           = 0u;
+            if (xIns && xCnt >= 2u) {
+                if (auto const ad = decAdrp(xIns[0], xrefPc)) {
+                    for (size_t j = 1u; j < std::min<size_t>(xCnt, 16u); ++j) {
+                        if (auto const add = decAddXUimm(xIns[j]); add && add->rn == ad->rd) {
+                            strReg    = add->rd;
+                            strAddIdx = j;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Locate the std::string construction on the stack (`add x0, sp, #spOff; mov x1, strReg; bl`),
+            // then follow forward to the first non-PLT BL passing `add x1, sp, #spOff` as x1.
+            std::optional<int32_t> strSpOff;
+            size_t                 ctorBlIdx = 0u;
+            if (strReg != 31u) {
+                for (size_t i = strAddIdx + 1u; i < xCnt; ++i) {
+                    auto const br = decBBl(xIns[i], xrefPc + i * 4u);
+                    if (!br || !br->isBl) continue;
+                    size_t const           winStart = (i > 4u) ? (i - 4u) : (strAddIdx + 1u);
+                    bool                   passStr  = (strReg == 1u);
+                    std::optional<int32_t> spOff;
+                    for (size_t k = winStart; k < i; ++k) {
+                        if (decBBl(xIns[k], xrefPc + k * 4u)) {
+                            passStr = (strReg == 1u);
+                            spOff.reset();
+                            continue;
+                        }
+                        if (auto const mv = decMovXReg(xIns[k]); mv && mv->dst == 1u && mv->src == strReg) {
+                            passStr = true;
+                        }
+                        if (auto const add = decAddXSpImm(xIns[k]); add && add->rd == 0u) {
+                            spOff = add->imm;
+                        }
+                    }
+                    if (passStr && spOff) {
+                        strSpOff  = *spOff;
+                        ctorBlIdx = i;
+                        break;
+                    }
+                }
+            }
+
+            if (strSpOff) {
+                for (size_t i = ctorBlIdx + 1u; i < xCnt; ++i) {
+                    auto const br = decBBl(xIns[i], xrefPc + i * 4u);
+                    if (!br || !br->isBl) continue;
+                    uintptr_t const tgt = img.resolveVeneer(br->target);
+                    if (!img.isText(tgt) || img.isPltStub(tgt)) continue;
+                    size_t const winStart = (i > 6u) ? (i - 6u) : (ctorBlIdx + 1u);
+                    bool         passX1   = false;
+                    for (size_t k = i; k-- > winStart;) {
+                        if (decBBl(xIns[k], xrefPc + k * 4u)) break;
+                        if (auto const add = decAddXSpImm(xIns[k]); add && add->rd == 1u && add->imm == *strSpOff) {
+                            passX1 = true;
+                            break;
+                        }
+                    }
+                    if (passX1) {
+                        out.sceneClearPassCreateVa = tgt;
+                        break;
+                    }
+                }
+            }
+
+            if (out.sceneClearPassCreateVa == 0) {
+                out.notes.push_back("SceneClearPass: create function BL not found after [ClearColorDepth][Scene]");
+            } else {
+                auto const [cSz, cIns, cCnt] = img.getFuncInsns(out.sceneClearPassCreateVa, 1024u);
+                (void)cSz;
+                std::set<std::pair<uintptr_t, uintptr_t>> execAndClear;
+                for (size_t i = 0u; cIns && i + 2u < cCnt; ++i) {
+                    uintptr_t const pc = out.sceneClearPassCreateVa + i * 4u;
+                    auto const      ad = decAdrp(cIns[i], pc);
+                    if (!ad) continue;
+                    size_t const addEnd = std::min(cCnt, i + 8u);
+                    for (size_t j = i + 1u; j < addEnd; ++j) {
+                        auto const add = decAddXUimm(cIns[j]);
+                        if (!add || add->rn != ad->rd) continue;
+                        uintptr_t vtAddr = ad->page + static_cast<uintptr_t>(add->imm);
+                        uint8_t   vtReg  = add->rd;
+
+                        size_t const strEnd = std::min(cCnt, j + 8u);
+                        bool         stored = false;
+                        for (size_t k = j + 1u; k < strEnd; ++k) {
+                            if (auto const adj = decAddXUimm(cIns[k]);
+                                adj && adj->rn == vtReg && adj->rd == vtReg && (adj->imm == 8 || adj->imm == 16)) {
+                                vtAddr += static_cast<uintptr_t>(adj->imm);
+                                continue;
+                            }
+                            if (auto const st = decStrXUimm(cIns[k]); st && st->rt == vtReg && st->off == 0) {
+                                stored = true;
+                                break;
+                            }
+                            if (decBBl(cIns[k], out.sceneClearPassCreateVa + k * 4u)) break;
+                        }
+                        if (!stored) break;
+
+                        if (vtAddr < img.relroRange.start + 16u || vtAddr + 0x38u > img.relroRange.end) break;
+                        if (img.readRelroI64(vtAddr - 16u) != 0) break;
+                        uintptr_t const ti =
+                            static_cast<uintptr_t>(img.readRelroU64(vtAddr - 8u)) & 0x00FFFFFFFFFFFFFFULL;
+                        if (!img.isReadableAddr(ti, 16u)) break;
+                        uintptr_t const rawExec =
+                            static_cast<uintptr_t>(img.readRelroU64(vtAddr + 0x30u)) & 0x00FFFFFFFFFFFFFFULL;
+                        uintptr_t const execVa = img.resolveVeneer(rawExec);
+                        if (!img.isText(execVa) || img.isPltStub(execVa)) break;
+
+                        auto const [eSz, eIns, eCnt] = img.getFuncInsns(execVa, 256u);
+                        (void)eSz;
+                        std::set<uintptr_t> clearTargets;
+                        for (size_t m = 0u; eIns && m < eCnt; ++m) {
+                            auto const br = decBBl(eIns[m], execVa + m * 4u);
+                            if (!br) continue;
+                            uintptr_t const bt = img.resolveVeneer(br->target);
+                            if (!img.isText(bt) || img.isPltStub(bt)) continue;
+                            size_t const wStart = (m > 8u) ? (m - 8u) : 0u;
+                            bool         hasS0  = false;
+                            bool         hasW3  = false;
+                            bool         hasW2  = false;
+                            for (size_t p = m; p-- > wStart;) {
+                                if (decBBl(eIns[p], execVa + p * 4u)) break;
+                                if (auto const ls = decLdrSUimm(eIns[p]); ls && ls->rt == 0u) hasS0 = true;
+                                if (auto const lb = decLdrbUimm(eIns[p]); lb && lb->rt == 3u) hasW3 = true;
+                                if (auto const lw = decLdrWUimm(eIns[p]); lw && lw->rt == 2u) hasW2 = true;
+                            }
+                            if (hasS0 && hasW3 && hasW2) {
+                                clearTargets.insert(bt);
+                            }
+                        }
+                        if (clearTargets.size() == 1u) {
+                            execAndClear.emplace(execVa, *clearTargets.begin());
+                        }
+                        break;
+                    }
+                }
+                if (execAndClear.size() == 1u) {
+                    out.sceneClearPassExecuteVa = execAndClear.begin()->first;
+                    out.bgfxSetViewClearVa      = execAndClear.begin()->second;
+                } else {
+                    out.notes.push_back(
+                        "SceneClearPass: expected 1 (execute, bgfx::setViewClear) pair, got "
+                        + std::to_string(execAndClear.size())
+                    );
+                }
+            }
+        }
+    }
+
     out.majorLine = detectMajorLine(out);
 
     auto const t1 = std::chrono::steady_clock::now();
@@ -6971,7 +7360,13 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(vtableContainerScreenController)                                                                                 \
     X(vtableUIScene)                                                                                                   \
     X(steadyClockNowPltVa)                                                                                             \
-    X(screenViewRenderVa)
+    X(screenViewRenderVa)                                                                                              \
+    X(gameRendererRenderCurrentFrameVa)                                                                                \
+    X(gameRendererSetLowFreqUIRenderVa)                                                                                \
+    X(ciSetThrottlingVa)                                                                                               \
+    X(sceneClearPassCreateVa)                                                                                          \
+    X(sceneClearPassExecuteVa)                                                                                         \
+    X(bgfxSetViewClearVa)
 
 #define PLAYBACK_ANCHOR_SIG_FIELDS(X)                                                                                  \
     X(ciUpdateSlot)                                                                                                    \
@@ -7091,7 +7486,13 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(uiSceneRenderSlot)                                                                                               \
     X(screenViewCurrentTimeOff)                                                                                        \
     X(particleEngineInitializedOff)                                                                                    \
-    X(particleEngineLastTickTimeOff)
+    X(particleEngineLastTickTimeOff)                                                                                   \
+    X(mgGameRendererOff)                                                                                               \
+    X(gameRendererLowFreqUIRenderOff)                                                                                  \
+    X(ciSetThrottlingSlot)                                                                                             \
+    X(ciThrottlingEnabledOff)                                                                                          \
+    X(ciThrottlingTickFreqOff)                                                                                         \
+    X(ciThrottlingRenderFreqOff)
 
 struct AnchorRow {
     std::string_view name;
@@ -7214,6 +7615,17 @@ bool AndroidGameAnchors::hasDimensionTransitionScreenHooks() const noexcept {
     return mcpeFound && ciIsProgressScreenVa != 0 && ciIsWorldLoadingProgressScreenVa != 0;
 }
 
+bool AndroidGameAnchors::hasExportFrameHooks() const noexcept {
+    return mcpeFound && mgGameRendererOff >= 0 && gameRendererRenderCurrentFrameVa != 0
+        && gameRendererSetLowFreqUIRenderVa != 0 && gameRendererLowFreqUIRenderOff >= 0 && ciSetThrottlingSlot >= 0
+        && ciSetThrottlingVa != 0 && ciThrottlingEnabledOff >= 0 && ciThrottlingTickFreqOff >= 0
+        && ciThrottlingRenderFreqOff >= 0;
+}
+
+bool AndroidGameAnchors::hasSolidSkyHooks() const noexcept {
+    return mcpeFound && sceneClearPassCreateVa != 0 && sceneClearPassExecuteVa != 0 && bgfxSetViewClearVa != 0;
+}
+
 std::string AndroidGameAnchors::toJson() const {
     std::ostringstream os;
     os << "{\n";
@@ -7231,6 +7643,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasLocalDimensionHooks\": " << (hasLocalDimensionHooks() ? "true" : "false") << ",\n";
     os << "  \"hasDimensionTransitionScreenHooks\": " << (hasDimensionTransitionScreenHooks() ? "true" : "false")
        << ",\n";
+    os << "  \"hasExportFrameHooks\": " << (hasExportFrameHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasSolidSkyHooks\": " << (hasSolidSkyHooks() ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -7337,7 +7751,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"llcHasLevelWithId\": " << llcHasLevelWithIdSlot << ",\n";
     os << "    \"llcGetBasePath\": " << llcGetBasePathSlot << ",\n";
     os << "    \"containerIsStillValid\": " << containerIsStillValidSlot << ",\n";
-    os << "    \"uiSceneRender\": " << uiSceneRenderSlot << "\n";
+    os << "    \"uiSceneRender\": " << uiSceneRenderSlot << ",\n";
+    os << "    \"ciSetThrottling\": " << ciSetThrottlingSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
     os << "    \"ciMinecraftOff\": " << formatSignedHex(ciMinecraftOff) << ",\n";
@@ -7373,7 +7788,12 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"packetHandlerOff\": " << formatSignedHex(packetHandlerOff) << ",\n";
     os << "    \"screenViewCurrentTimeOff\": " << formatSignedHex(screenViewCurrentTimeOff) << ",\n";
     os << "    \"particleEngineInitializedOff\": " << formatSignedHex(particleEngineInitializedOff) << ",\n";
-    os << "    \"particleEngineLastTickTimeOff\": " << formatSignedHex(particleEngineLastTickTimeOff) << "\n";
+    os << "    \"particleEngineLastTickTimeOff\": " << formatSignedHex(particleEngineLastTickTimeOff) << ",\n";
+    os << "    \"mgGameRendererOff\": " << formatSignedHex(mgGameRendererOff) << ",\n";
+    os << "    \"gameRendererLowFreqUIRenderOff\": " << formatSignedHex(gameRendererLowFreqUIRenderOff) << ",\n";
+    os << "    \"ciThrottlingEnabledOff\": " << formatSignedHex(ciThrottlingEnabledOff) << ",\n";
+    os << "    \"ciThrottlingTickFreqOff\": " << formatSignedHex(ciThrottlingTickFreqOff) << ",\n";
+    os << "    \"ciThrottlingRenderFreqOff\": " << formatSignedHex(ciThrottlingRenderFreqOff) << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
     os << "    \"serverLevelSubTick\": " << formatRvaHex(serverLevelSubTickVa, loadBias) << ",\n";
@@ -7419,6 +7839,14 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ardExtractRenderTextObjects\": " << formatRvaHex(ardExtractRenderTextObjectsVa, loadBias) << ",\n";
     os << "    \"steadyClockNowPlt\": " << formatRvaHex(steadyClockNowPltVa, loadBias) << ",\n";
     os << "    \"screenViewRender\": " << formatRvaHex(screenViewRenderVa, loadBias) << ",\n";
+    os << "    \"gameRendererRenderCurrentFrame\": " << formatRvaHex(gameRendererRenderCurrentFrameVa, loadBias)
+       << ",\n";
+    os << "    \"gameRendererSetLowFreqUIRender\": " << formatRvaHex(gameRendererSetLowFreqUIRenderVa, loadBias)
+       << ",\n";
+    os << "    \"ciSetThrottling\": " << formatRvaHex(ciSetThrottlingVa, loadBias) << ",\n";
+    os << "    \"sceneClearPassCreate\": " << formatRvaHex(sceneClearPassCreateVa, loadBias) << ",\n";
+    os << "    \"sceneClearPassExecute\": " << formatRvaHex(sceneClearPassExecuteVa, loadBias) << ",\n";
+    os << "    \"bgfxSetViewClear\": " << formatRvaHex(bgfxSetViewClearVa, loadBias) << ",\n";
     os << "    \"containerIsStillValid\": [";
     for (size_t i = 0; i < containerIsStillValidVas.size(); ++i) {
         if (i > 0) os << ", ";

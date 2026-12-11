@@ -388,6 +388,22 @@ struct AndroidGameAnchors {
     int32_t   particleEngineInitializedOff  = -1;
     int32_t   particleEngineLastTickTimeOff = -1;
 
+    // Export frame & ClientInstance throttling anchors (optional)
+    int32_t   mgGameRendererOff                = -1;
+    uintptr_t gameRendererRenderCurrentFrameVa = 0;
+    uintptr_t gameRendererSetLowFreqUIRenderVa = 0;
+    int32_t   gameRendererLowFreqUIRenderOff   = -1;
+    int       ciSetThrottlingSlot              = -1;
+    uintptr_t ciSetThrottlingVa                = 0;
+    int32_t   ciThrottlingEnabledOff           = -1;
+    int32_t   ciThrottlingTickFreqOff          = -1;
+    int32_t   ciThrottlingRenderFreqOff        = -1;
+
+    // Solid sky SceneClearPass anchors (optional)
+    uintptr_t sceneClearPassCreateVa  = 0;
+    uintptr_t sceneClearPassExecuteVa = 0;
+    uintptr_t bgfxSetViewClearVa      = 0;
+
     // Diagnostics
     std::vector<std::string> errors;
     std::vector<std::string> notes;
@@ -399,6 +415,8 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasWorldTimeHooks() const noexcept;
     [[nodiscard]] bool        hasLocalDimensionHooks() const noexcept;
     [[nodiscard]] bool        hasDimensionTransitionScreenHooks() const noexcept;
+    [[nodiscard]] bool        hasExportFrameHooks() const noexcept;
+    [[nodiscard]] bool        hasSolidSkyHooks() const noexcept;
     [[nodiscard]] std::string toJson() const;
     [[nodiscard]] std::string summaryString() const;
 };
