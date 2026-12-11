@@ -106,6 +106,19 @@ std::optional<std::string> LibzipArchive::readEntry(
     return data;
 }
 
+bool LibzipArchive::hasEntry(std::filesystem::path const& archivePath, std::string_view entryName) const {
+    std::string openError;
+    auto        archive = openZip(archivePath, ZIP_RDONLY, openError);
+    if (!archive) {
+        return false;
+    }
+
+    std::string const nameStr(entryName);
+    zip_stat_t        stat{};
+    zip_stat_init(&stat);
+    return zip_stat(archive.get(), nameStr.c_str(), 0, &stat) == 0;
+}
+
 bool LibzipArchive::replaceEntry(
     std::filesystem::path const& archivePath,
     std::string_view             entryName,

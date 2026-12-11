@@ -309,8 +309,7 @@ bool PlaybackArchiveReader::open(ports::IZipArchive& zip, std::filesystem::path 
     } else {
         for (int idx = 0;; ++idx) {
             std::string probeName = "chunk_" + std::to_string(idx) + ".bin";
-            auto const  probe     = zip.readEntry(filePath, probeName, 16, nullptr);
-            if (!probe) {
+            if (!zip.hasEntry(filePath, probeName)) {
                 break;
             }
             chunks.push_back(

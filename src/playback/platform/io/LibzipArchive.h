@@ -13,6 +13,8 @@ public:
         std::string*                 error = nullptr
     ) const override;
 
+    [[nodiscard]] bool hasEntry(std::filesystem::path const& archivePath, std::string_view entryName) const override;
+
     [[nodiscard]] bool replaceEntry(
         std::filesystem::path const& archivePath,
         std::string_view             entryName,
