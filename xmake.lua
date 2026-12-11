@@ -316,6 +316,7 @@ local playback_core_files = {
     "src/playback/core/format/PlaybackChunkCodec.cpp",
     "src/playback/core/format/PlaybackMeta.cpp",
     "src/playback/core/i18n/I18n.cpp",
+    "src/playback/core/io/ReplayPackArchive.cpp",
     "src/playback/core/keyframe/RecordedPlayerView.cpp",
     "src/playback/core/protocol/BedrockWireCodec.cpp",
     "src/playback/core/recording/ConfigurationPacketStore.cpp",

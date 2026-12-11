@@ -301,6 +301,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackChunkCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackMeta.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/i18n/I18n.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/io/ReplayPackArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/keyframe/RecordedPlayerView.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/protocol/BedrockWireCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/ConfigurationPacketStore.cpp"
