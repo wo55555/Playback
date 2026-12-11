@@ -1,12 +1,12 @@
-#include "playback/core/replay/ReplayEnvironmentController.h"
+#include "playback/core/replay/WorldEnvironmentApplier.h"
 
 #include "testing/test_framework.h"
-#include "unit/fakes/recording_environment_sink.h"
+#include "unit/fakes/fake_world_environment.h"
 
 namespace playback::core::replay {
 namespace {
 
-using playback::testing::fakes::RecordingEnvironmentSink;
+using playback::testing::fakes::FakeWorldEnvironment;
 
 core::replay::EnvironmentSample liveSample() {
     EnvironmentSample sample;
@@ -16,10 +16,10 @@ core::replay::EnvironmentSample liveSample() {
     return sample;
 }
 
-TEST(ReplayEnvironmentControllerTest, PcWritesTimeOnlyWhenItDiffersFromTheRead) {
-    RecordingEnvironmentSink sink;
+TEST(WorldEnvironmentApplierTest, PcWritesTimeOnlyWhenItDiffersFromTheRead) {
+    FakeWorldEnvironment sink;
     sink.scriptedLevelTime = 0;
-    ReplayEnvironmentController controller{sink};
+    WorldEnvironmentApplier controller{sink};
     controller.state().setRecordedTime(1000);
 
     controller.enforce(liveSample());
@@ -31,10 +31,10 @@ TEST(ReplayEnvironmentControllerTest, PcWritesTimeOnlyWhenItDiffersFromTheRead) 
     EXPECT_EQ(sink.appliedLevelTimes.size(), 1u);
 }
 
-TEST(ReplayEnvironmentControllerTest, PcUnchangedRecordedRainWritesWeatherWithFogFlagFalse) {
-    RecordingEnvironmentSink sink;
+TEST(WorldEnvironmentApplierTest, PcUnchangedRecordedRainWritesWeatherWithFogFlagFalse) {
+    FakeWorldEnvironment sink;
     sink.scriptedLevelTime = 1000;
-    ReplayEnvironmentController controller{sink};
+    WorldEnvironmentApplier controller{sink};
     controller.state().setRecordedTime(1000);
     controller.state().noteStartRaining(65535);
 
@@ -50,10 +50,10 @@ TEST(ReplayEnvironmentControllerTest, PcUnchangedRecordedRainWritesWeatherWithFo
     EXPECT_FLOAT_EQ(sink.weatherWrites[1].fog, 1.0f);
 }
 
-TEST(ReplayEnvironmentControllerTest, PcPublishesTimeAndWeatherOnEveryEnforce) {
-    RecordingEnvironmentSink sink;
+TEST(WorldEnvironmentApplierTest, PcPublishesTimeAndWeatherOnEveryEnforce) {
+    FakeWorldEnvironment sink;
     sink.scriptedLevelTime = 1000;
-    ReplayEnvironmentController controller{sink};
+    WorldEnvironmentApplier controller{sink};
     controller.state().setRecordedTime(1000);
     controller.setTimeOfDayOverride(1500.0);
     controller.setWeatherOverride(ReplayWeatherMode::Clear);
@@ -70,10 +70,10 @@ TEST(ReplayEnvironmentControllerTest, PcPublishesTimeAndWeatherOnEveryEnforce) {
     EXPECT_EQ(sink.weatherOverrides[1], ReplayWeatherMode::Clear);
 }
 
-TEST(ReplayEnvironmentControllerTest, PcNotesPrimeOnRecordedRainAboveZeroOnly) {
-    RecordingEnvironmentSink sink;
+TEST(WorldEnvironmentApplierTest, PcNotesPrimeOnRecordedRainAboveZeroOnly) {
+    FakeWorldEnvironment sink;
     sink.scriptedLevelTime = 1000;
-    ReplayEnvironmentController controller{sink};
+    WorldEnvironmentApplier controller{sink};
     controller.state().setRecordedTime(1000);
     controller.state().noteStartRaining(32768);
 
@@ -105,10 +105,10 @@ TEST(ReplayEnvironmentControllerTest, PcNotesPrimeOnRecordedRainAboveZeroOnly) {
     EXPECT_EQ(sink.primeNotes, 2);
 }
 
-TEST(ReplayEnvironmentControllerTest, PcBulkSeekAppliesLevelTimeOnceAfterTheSeekEnds) {
-    RecordingEnvironmentSink sink;
+TEST(WorldEnvironmentApplierTest, PcBulkSeekAppliesLevelTimeOnceAfterTheSeekEnds) {
+    FakeWorldEnvironment sink;
     sink.scriptedLevelTime = 0;
-    ReplayEnvironmentController controller{sink};
+    WorldEnvironmentApplier controller{sink};
     controller.state().setRecordedTime(1000);
 
     controller.state().advanceRecordedTime();
@@ -120,9 +120,9 @@ TEST(ReplayEnvironmentControllerTest, PcBulkSeekAppliesLevelTimeOnceAfterTheSeek
     EXPECT_EQ(sink.appliedLevelTimes[0], 1003);
 }
 
-TEST(ReplayEnvironmentControllerTest, AndroidSecondIdenticalEnforceDoesNotReapply) {
-    RecordingEnvironmentSink    sink;
-    ReplayEnvironmentController controller{sink};
+TEST(WorldEnvironmentApplierTest, AndroidSecondIdenticalEnforceDoesNotReapply) {
+    FakeWorldEnvironment    sink;
+    WorldEnvironmentApplier controller{sink};
     controller.state().setRecordedTime(1000);
     controller.state().noteStartRaining(65535);
 
@@ -139,9 +139,9 @@ TEST(ReplayEnvironmentControllerTest, AndroidSecondIdenticalEnforceDoesNotReappl
     EXPECT_EQ(sink.daylightStopped.size(), 1u);
 }
 
-TEST(ReplayEnvironmentControllerTest, AndroidFogEqualsRainWhenWriteFogIsFalse) {
-    RecordingEnvironmentSink    sink;
-    ReplayEnvironmentController controller{sink};
+TEST(WorldEnvironmentApplierTest, AndroidFogEqualsRainWhenWriteFogIsFalse) {
+    FakeWorldEnvironment    sink;
+    WorldEnvironmentApplier controller{sink};
     controller.state().setRecordedTime(1000);
     controller.state().noteStartRaining(65535);
 
@@ -162,9 +162,9 @@ TEST(ReplayEnvironmentControllerTest, AndroidFogEqualsRainWhenWriteFogIsFalse) {
     EXPECT_FLOAT_EQ(sink.weatherWrites[1].rain, 1.0f);
 }
 
-TEST(ReplayEnvironmentControllerTest, InactiveSessionWritesNothingAndDoesNotCommit) {
-    RecordingEnvironmentSink    sink;
-    ReplayEnvironmentController controller{sink};
+TEST(WorldEnvironmentApplierTest, InactiveSessionWritesNothingAndDoesNotCommit) {
+    FakeWorldEnvironment    sink;
+    WorldEnvironmentApplier controller{sink};
     controller.state().setRecordedTime(1000);
     controller.state().noteStartRaining(65535);
 

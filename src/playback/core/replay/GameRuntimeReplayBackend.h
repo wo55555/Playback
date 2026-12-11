@@ -2,12 +2,12 @@
 
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayDimensionState.h"
-#include "playback/core/replay/ReplayEnvironmentController.h"
+#include "playback/core/replay/WorldEnvironmentApplier.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayWorldLifecycle.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplayBackend.h"
-#include "playback/ports/IReplayEnvironmentSink.h"
+#include "playback/ports/IWorldEnvironment.h"
 
 #include <atomic>
 #include <chrono>
@@ -103,12 +103,12 @@ private:
     [[nodiscard]] static EnvironmentSample androidEnvironmentSample(bool inWorld) noexcept;
 
     // Forwards the three Android world writes. Publish hooks stay the sink default (no-op) and
-    // readLevelTime stays absent, so the controller dedups against its own last-applied cache.
-    // Holds the runtime, not this, and is declared before the controller: the class is non-movable,
-    // so the reference the controller stores stays valid for the backend's lifetime.
-    class RuntimeEnvironmentSink final : public ports::IReplayEnvironmentSink {
+    // readLevelTime stays absent, so the applier dedups against its own last-applied cache.
+    // Holds the runtime, not this, and is declared before the applier: the class is non-movable,
+    // so the reference the applier stores stays valid for the backend's lifetime.
+    class GameRuntimeWorldEnvironment final : public ports::IWorldEnvironment {
     public:
-        explicit RuntimeEnvironmentSink(ports::IGameRuntime& runtime) noexcept : mRuntime(runtime) {}
+        explicit GameRuntimeWorldEnvironment(ports::IGameRuntime& runtime) noexcept : mRuntime(runtime) {}
 
         void applyLevelTime(int ticks) override;
         void writeWeather(float rain, float lightning, bool writeFog, float fog) override;
@@ -119,8 +119,8 @@ private:
     };
 
     ports::IGameRuntime&             mRuntime;
-    RuntimeEnvironmentSink           mEnvironmentSink{mRuntime};
-    ReplayEnvironmentController      mEnvironment{mEnvironmentSink};
+    GameRuntimeWorldEnvironment      mWorldEnvironment{mRuntime};
+    WorldEnvironmentApplier          mEnvironment{mWorldEnvironment};
     ReplayWorldLifecycle             mLifecycle;
     ReplayPacketStreamer             mStreamer;
     ReplayDimensionTransitionTracker mDimensionTracker;
@@ -136,7 +136,7 @@ private:
     // True between beginSnapshot and endSnapshot. GameRulesChanged daylight rules are swallowed then.
     bool mInSnapshot{false};
     // StartGame records no time, so evaluate cannot publish the locked-cycle stop. This one-shot
-    // mirrors that immediate setDaylightCycleStopped(true) and is cleared with the controller cache.
+    // mirrors that immediate setDaylightCycleStopped(true) and is cleared with the applier cache.
     bool mStartGameDaylightStopSent{false};
 };
 

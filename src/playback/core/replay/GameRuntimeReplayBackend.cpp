@@ -197,7 +197,7 @@ void GameRuntimeReplayBackend::applyConfigurationPacket(uint16_t packetId, std::
         // time exists, and its daylight cache is private, so the skip lives here.
         applyStartGameEnvironment(mEnvironment.state(), payload);
         if (mEnvironment.state().startGameDaylightLocked() && !mStartGameDaylightStopSent) {
-            mEnvironmentSink.setDaylightCycleStopped(true);
+            mWorldEnvironment.setDaylightCycleStopped(true);
             mStartGameDaylightStopSent = true;
         }
         mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld()));
@@ -436,20 +436,20 @@ EnvironmentSample GameRuntimeReplayBackend::androidEnvironmentSample(bool inWorl
     return sample;
 }
 
-void GameRuntimeReplayBackend::RuntimeEnvironmentSink::applyLevelTime(int ticks) { mRuntime.applyWorldTime(ticks); }
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::applyLevelTime(int ticks) { mRuntime.applyWorldTime(ticks); }
 
-void GameRuntimeReplayBackend::RuntimeEnvironmentSink::writeWeather(
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::writeWeather(
     float rain,
     float lightning,
     bool  writeFog,
     float fog
 ) {
-    // The controller already substitutes rain for fog when writeFog is false. Do not map it again.
+    // The applier already substitutes rain for fog when writeFog is false. Do not map it again.
     (void)writeFog;
     mRuntime.pinWeather(rain, lightning, fog);
 }
 
-void GameRuntimeReplayBackend::RuntimeEnvironmentSink::setDaylightCycleStopped(bool stopped) {
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::setDaylightCycleStopped(bool stopped) {
     mRuntime.setDaylightCycleStopped(stopped);
 }
 

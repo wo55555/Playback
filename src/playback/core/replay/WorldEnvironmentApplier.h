@@ -2,7 +2,7 @@
 
 #include "playback/core/replay/ReplayEnvironmentObserver.h"
 #include "playback/core/replay/ReplayEnvironmentState.h"
-#include "playback/ports/IReplayEnvironmentSink.h"
+#include "playback/ports/IWorldEnvironment.h"
 
 #include <cstdint>
 #include <optional>
@@ -24,9 +24,9 @@ struct EnvironmentSample {
 
 // Owns recorded environment state and turns an EnvironmentSample into sink writes.
 // Callers still note packets and advance the recorded clock on state(); enforce is the apply.
-class ReplayEnvironmentController {
+class WorldEnvironmentApplier {
 public:
-    explicit ReplayEnvironmentController(ports::IReplayEnvironmentSink& sink) noexcept;
+    explicit WorldEnvironmentApplier(ports::IWorldEnvironment& sink) noexcept;
 
     [[nodiscard]] ReplayEnvironmentState&       state() noexcept;
     [[nodiscard]] ReplayEnvironmentState const& state() const noexcept;
@@ -49,7 +49,7 @@ public:
 private:
     [[nodiscard]] EnvironmentApplyInputs assemble(EnvironmentSample const& sample) const noexcept;
 
-    ports::IReplayEnvironmentSink& mSink;
+    ports::IWorldEnvironment& mSink;
     ReplayEnvironmentState         mState;
     ReplayEnvironmentObserver      mObserver{mState};
     // Last level time written. Stands in for currentLevelTime when the sink cannot read the clock,

@@ -1,5 +1,5 @@
 #include "ReplaySessionInternal.h"
-#include "playback/replay/PcReplayEnvironmentSink.h"
+#include "playback/replay/WindowsWorldEnvironment.h"
 
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/game/Services.h"
@@ -219,8 +219,8 @@ void copyDimensionDefinition(Def& dst, Def const& src) {
 
 } // namespace
 
-std::unique_ptr<ports::IReplayEnvironmentSink> ReplaySession::makeEnvironmentSink(ReplaySession& session) {
-    return std::make_unique<PcReplayEnvironmentSink>(session);
+std::unique_ptr<ports::IWorldEnvironment> ReplaySession::makeWorldEnvironment(ReplaySession& session) {
+    return std::make_unique<WindowsWorldEnvironment>(session);
 }
 
 void ReplaySession::setTimeOfDayOverride(std::optional<double> ticks) noexcept {

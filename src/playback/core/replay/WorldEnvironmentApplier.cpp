@@ -1,16 +1,16 @@
-#include "playback/core/replay/ReplayEnvironmentController.h"
+#include "playback/core/replay/WorldEnvironmentApplier.h"
 
 #include <tuple>
 
 namespace playback::core::replay {
 
-ReplayEnvironmentController::ReplayEnvironmentController(ports::IReplayEnvironmentSink& sink) noexcept : mSink(sink) {}
+WorldEnvironmentApplier::WorldEnvironmentApplier(ports::IWorldEnvironment& sink) noexcept : mSink(sink) {}
 
-ReplayEnvironmentState& ReplayEnvironmentController::state() noexcept { return mState; }
+ReplayEnvironmentState& WorldEnvironmentApplier::state() noexcept { return mState; }
 
-ReplayEnvironmentState const& ReplayEnvironmentController::state() const noexcept { return mState; }
+ReplayEnvironmentState const& WorldEnvironmentApplier::state() const noexcept { return mState; }
 
-ObserveResult ReplayEnvironmentController::observe(
+ObserveResult WorldEnvironmentApplier::observe(
     uint16_t         packetId,
     std::string_view payload,
     bool             processingSnapshot,
@@ -20,7 +20,7 @@ ObserveResult ReplayEnvironmentController::observe(
     return mObserver.observe(packetId, payload, processingSnapshot, chunkInjectionPending, timelineChunksStreaming);
 }
 
-EnvironmentApplyInputs ReplayEnvironmentController::assemble(EnvironmentSample const& sample) const noexcept {
+EnvironmentApplyInputs WorldEnvironmentApplier::assemble(EnvironmentSample const& sample) const noexcept {
     EnvironmentApplyInputs inputs;
     inputs.sessionActive              = sample.sessionActive;
     inputs.hasPlayer                  = sample.hasPlayer;
@@ -39,7 +39,7 @@ EnvironmentApplyInputs ReplayEnvironmentController::assemble(EnvironmentSample c
     return inputs;
 }
 
-void ReplayEnvironmentController::enforce(EnvironmentSample const& sample) noexcept {
+void WorldEnvironmentApplier::enforce(EnvironmentSample const& sample) noexcept {
     EnvironmentApplyInputs const inputs = assemble(sample);
     EnvironmentCommand const     cmd    = mState.evaluate(inputs);
     // PC returns before any write when the session is inactive, and does not commit.
@@ -94,18 +94,18 @@ void ReplayEnvironmentController::enforce(EnvironmentSample const& sample) noexc
     }
 }
 
-void ReplayEnvironmentController::reset() noexcept {
+void WorldEnvironmentApplier::reset() noexcept {
     mState.reset();
     mLastAppliedLevelTime.reset();
     mLastWrittenWeather.reset();
     mLastDaylightStopped.reset();
 }
 
-void ReplayEnvironmentController::setTimeOfDayOverride(std::optional<double> ticks) noexcept {
+void WorldEnvironmentApplier::setTimeOfDayOverride(std::optional<double> ticks) noexcept {
     mState.setTimeOfDayOverride(ticks);
 }
 
-void ReplayEnvironmentController::setWeatherOverride(ReplayWeatherMode mode) noexcept {
+void WorldEnvironmentApplier::setWeatherOverride(ReplayWeatherMode mode) noexcept {
     mState.setWeatherOverride(mode);
 }
 

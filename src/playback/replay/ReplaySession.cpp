@@ -212,7 +212,7 @@ void ageReplayParticles() {
 
 } // namespace
 
-ReplaySession::ReplaySession() : mEnvironmentSink(makeEnvironmentSink(*this)), mEnvironment(*mEnvironmentSink) {}
+ReplaySession::ReplaySession() : mWorldEnvironment(makeWorldEnvironment(*this)), mEnvironment(*mWorldEnvironment) {}
 
 ReplaySession::~ReplaySession() = default;
 

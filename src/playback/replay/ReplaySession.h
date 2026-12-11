@@ -7,7 +7,7 @@
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayDimensionState.h"
-#include "playback/core/replay/ReplayEnvironmentController.h"
+#include "playback/core/replay/WorldEnvironmentApplier.h"
 #include "playback/core/replay/ReplayExportTimelineState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
@@ -66,7 +66,7 @@ class ResourcePackStackPacket;
 class StartGamePacket;
 struct DimensionArguments;
 namespace playback::ports {
-class IReplayEnvironmentSink;
+class IWorldEnvironment;
 }
 struct FollowedHudMirror;
 #if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")
@@ -104,8 +104,8 @@ struct ReplayCameraViewpoint {
 };
 
 class ReplaySession final : public core::format::IPlaybackActionSink {
-    // Reads the player and the prime flag. Defined in PcReplayEnvironmentSink.h.
-    friend class PcReplayEnvironmentSink;
+    // Reads the player and the prime flag. Defined in WindowsWorldEnvironment.h.
+    friend class WindowsWorldEnvironment;
 
 private:
     // Interactive seeks wait on their batch, so they inject every column without this limit.
@@ -257,10 +257,10 @@ private:
     bool                    mObserverServerPositionDirty{};
     std::atomic<uint64_t>   mObserverServerSyncEpoch{0};
     std::atomic<uint64_t>   mObserverServerSyncSequence{0};
-    // Declared out of line in PcReplayEnvironmentSink.h so Level.h stays out of this header.
+    // Declared out of line in WindowsWorldEnvironment.h so Level.h stays out of this header.
     // The controller holds a reference, so the sink must be constructed first and must outlive it.
-    std::unique_ptr<ports::IReplayEnvironmentSink>           mEnvironmentSink;
-    core::replay::ReplayEnvironmentController                mEnvironment;
+    std::unique_ptr<ports::IWorldEnvironment>           mWorldEnvironment;
+    core::replay::WorldEnvironmentApplier                mEnvironment;
     bool                                                     mWeatherRendererNeedsPrime{false};
     std::optional<::Vec3>                                    mLastPrimedWeatherPos;
     playback::core::replay::ReplayDimensionTransitionTracker mDimensionTransition;
@@ -1139,7 +1139,7 @@ private:
     ~ReplaySession() override;
 
     // Built in ReplaySessionWorld.cpp. ReplaySession.cpp's constructor runs before the sink type is visible.
-    [[nodiscard]] static std::unique_ptr<ports::IReplayEnvironmentSink> makeEnvironmentSink(ReplaySession& session);
+    [[nodiscard]] static std::unique_ptr<ports::IWorldEnvironment> makeWorldEnvironment(ReplaySession& session);
 
     struct EntityAnchorMeta {
         std::optional<visuals::EntityRenderKey> renderKey;

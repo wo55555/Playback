@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/ports/IReplayEnvironmentSink.h"
+#include "playback/ports/IWorldEnvironment.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include "mc/world/actor/player/Player.h"
@@ -17,9 +17,9 @@ class ReplaySession;
 // PC writes for recorded time and weather. Header-only so Level.h stays out of core and out of ReplaySession.h.
 // Only ReplaySessionWorld.cpp includes this. The controller calls readLevelTime before the recorded-time check, so
 // this returns nullopt unless a player exists and a recorded time or an override is set (the old read gate).
-class PcReplayEnvironmentSink final : public ports::IReplayEnvironmentSink {
+class WindowsWorldEnvironment final : public ports::IWorldEnvironment {
 public:
-    explicit PcReplayEnvironmentSink(ReplaySession& session) noexcept : mSession(session) {}
+    explicit WindowsWorldEnvironment(ReplaySession& session) noexcept : mSession(session) {}
 
     [[nodiscard]] std::optional<int> readLevelTime() const override;
 
@@ -48,7 +48,7 @@ private:
 
 namespace playback::replay {
 
-inline std::optional<int> PcReplayEnvironmentSink::readLevelTime() const {
+inline std::optional<int> WindowsWorldEnvironment::readLevelTime() const {
     if (!mSession.mReplayPlayer) {
         return std::nullopt;
     }
@@ -58,14 +58,14 @@ inline std::optional<int> PcReplayEnvironmentSink::readLevelTime() const {
     return mSession.mReplayPlayer->getLevel().getTime();
 }
 
-inline void PcReplayEnvironmentSink::applyLevelTime(int ticks) {
+inline void WindowsWorldEnvironment::applyLevelTime(int ticks) {
     if (!mSession.mReplayPlayer) {
         return;
     }
     mSession.mReplayPlayer->getLevel().setTime(ticks);
 }
 
-inline void PcReplayEnvironmentSink::writeWeather(float rain, float lightning, bool writeFog, float fog) {
+inline void WindowsWorldEnvironment::writeWeather(float rain, float lightning, bool writeFog, float fog) {
     if (!mSession.mReplayPlayer) {
         return;
     }
@@ -85,18 +85,18 @@ inline void PcReplayEnvironmentSink::writeWeather(float rain, float lightning, b
     }
 }
 
-inline void PcReplayEnvironmentSink::publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) {
+inline void WindowsWorldEnvironment::publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) {
     visuals::setReplayWorldTimeState(recordedTicks, daylightRunning, partialTick);
 }
 
-inline void PcReplayEnvironmentSink::publishTimeOverride(std::optional<double> ticks) {
+inline void WindowsWorldEnvironment::publishTimeOverride(std::optional<double> ticks) {
     visuals::setReplayWorldTimeOverride(ticks);
 }
 
-inline void PcReplayEnvironmentSink::publishWeatherOverride(core::replay::ReplayWeatherMode mode) {
+inline void WindowsWorldEnvironment::publishWeatherOverride(core::replay::ReplayWeatherMode mode) {
     visuals::setReplayWeatherOverride(mode);
 }
 
-inline void PcReplayEnvironmentSink::notePrimeWeatherRenderer() { mSession.mWeatherRendererNeedsPrime = true; }
+inline void WindowsWorldEnvironment::notePrimeWeatherRenderer() { mSession.mWeatherRendererNeedsPrime = true; }
 
 } // namespace playback::replay

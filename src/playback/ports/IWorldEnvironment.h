@@ -9,9 +9,9 @@ namespace playback::ports {
 // Narrow environment writes. Optional hooks default to no-op so Android implements the three
 // world writes and PC implements the rest. readLevelTime returns nullopt when the platform
 // cannot read the live level clock (Android); the controller then dedups against its own cache.
-class IReplayEnvironmentSink {
+class IWorldEnvironment {
 public:
-    virtual ~IReplayEnvironmentSink() = default;
+    virtual ~IWorldEnvironment() = default;
 
     [[nodiscard]] virtual std::optional<int> readLevelTime() const { return std::nullopt; }
 

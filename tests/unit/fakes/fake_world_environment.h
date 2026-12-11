@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/ports/IReplayEnvironmentSink.h"
+#include "playback/ports/IWorldEnvironment.h"
 
 #include <optional>
 #include <tuple>
@@ -23,7 +23,7 @@ struct RecordedTimeState {
 
 // Hand-written sink. scriptedLevelTime engaged means PC mode (a live clock read);
 // left disengaged means Android mode (readLevelTime stays the port default).
-class RecordingEnvironmentSink final : public ports::IReplayEnvironmentSink {
+class FakeWorldEnvironment final : public ports::IWorldEnvironment {
 public:
     std::optional<int> scriptedLevelTime;
 
