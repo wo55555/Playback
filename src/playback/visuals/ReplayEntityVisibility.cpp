@@ -286,6 +286,19 @@ struct EntityVisibilityEffectsHook : game::MemberHookBase<
     }
 };
 
+template <typename Tag = void>
+struct EntityVisibilityEffectsSigHook : game::StaticHookBase<
+                                            EntityVisibilityEffectsSigHook<Tag>,
+                                            ll::memory::HookPriority::Normal,
+                                            void(void*, ::BaseActorRenderContext&, ::Actor&)> {
+    static uintptr_t identifier() { return game::sig::resolveSignature(game::sig::keys::ActorRenderEffects); }
+
+    static void detour(void* self, ::BaseActorRenderContext& context, ::Actor& actor) {
+        if (isFilteredOut(actor)) return;
+        EntityVisibilityEffectsSigHook::origin(self, context, actor);
+    }
+};
+
 template <typename DispatcherT = ::ActorRenderDispatcher>
 struct EntityVisibilityNameTagHook : game::MemberHookBase<
                                          EntityVisibilityNameTagHook<DispatcherT>,
@@ -452,6 +465,10 @@ game::HookGroup buildEntityVisibilityHooks() {
     if constexpr (profiles::kActiveProfile.quirks.actorRenderEffectsExported && kHasRenderEffects<DispatcherT>) {
         slots.push_back(
             game::makeHookSlot<EntityVisibilityEffectsHook<DispatcherT>>("ActorRenderDispatcher::renderEffects")
+        );
+    } else if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::ActorRenderEffects)) {
+        slots.push_back(
+            game::makeHookSlot<EntityVisibilityEffectsSigHook<>>("ActorRenderDispatcher::renderEffects (sig)")
         );
     }
     if constexpr (kHasExtractRenderTextObjects<DispatcherT>) {

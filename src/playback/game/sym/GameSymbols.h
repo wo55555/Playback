@@ -77,6 +77,7 @@ inline constexpr std::string_view RenderChunkPromoteSortedGeometry = "mc.render_
 inline constexpr std::string_view RenderChunkGetInstancedAtShared  = "mc.render_chunk.get_instanced_at_shared";
 inline constexpr std::string_view SubChunkReset                    = "mc.sub_chunk.reset";
 inline constexpr std::string_view ActorBatchAdd                    = "mc.actor_render.batch_add";
+inline constexpr std::string_view ActorRenderEffects               = "mc.actor_render.effects";
 inline constexpr std::string_view SceneClearPass                   = "mc.renderer.scene_clear_pass";
 
 } // namespace keys
@@ -91,11 +92,13 @@ namespace playback::game::sym {
 // Symbols and byte signatures whose callsites have a sanctioned fallback or clean degradation
 // and need not be bound in every TargetProfile.
 using sig::keys::ActorBatchAdd;
+using sig::keys::ActorRenderEffects;
 using sig::keys::SceneClearPass;
 
-inline constexpr std::array<std::string_view, 3> kOptionalKeys{
+inline constexpr std::array<std::string_view, 4> kOptionalKeys{
     keys::HasFinishedLoading,
     ActorBatchAdd,
+    ActorRenderEffects,
     SceneClearPass,
 };
 
