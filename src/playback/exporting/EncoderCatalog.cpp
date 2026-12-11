@@ -743,10 +743,19 @@ void setEncoderDetectionProbes(
 
 EncoderCapabilities encoderCapabilitiesOrSoftware() {
     if (auto const probe = gOrSoftwareProbe.load(std::memory_order_acquire)) return probe();
+    // No probe has reported yet, so offer the software encoder the bundled build ships for every codec.
     EncoderCapabilities caps;
-    if (char const* name = encoderNameFor(ExportVideoCodec::Png, ExportEncoderBackend::Software);
-        name && *name != '\0') {
-        caps.encoders.insert(name);
+    for (auto const codec :
+         {ExportVideoCodec::H264,
+          ExportVideoCodec::H265,
+          ExportVideoCodec::Av1,
+          ExportVideoCodec::Vp9,
+          ExportVideoCodec::ProRes,
+          ExportVideoCodec::Gif,
+          ExportVideoCodec::Png}) {
+        if (char const* name = encoderNameFor(codec, ExportEncoderBackend::Software); name && *name != '\0') {
+            caps.encoders.insert(name);
+        }
     }
     return caps;
 }

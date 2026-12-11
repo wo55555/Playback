@@ -1,4 +1,5 @@
 #include "playback/exporting/EncoderCatalog.h"
+#include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportEstimate.h"
 #include "playback/exporting/ExportNaming.h"
 #include "playback/exporting/ExportNormalize.h"
@@ -584,6 +585,29 @@ TEST(EncoderCatalogTest, MapsEncoderIssuesToUniqueLanguageKeys) {
     EXPECT_TRUE(
         std::string(encoderIssueLangKey(ExportEncoderIssue::AudioIncompatible)).ends_with(".invalidAudioCodec")
     );
+}
+
+TEST(EncoderCatalogTest, OffersEverySoftwareEncoderWhenNoProbeResultExists) {
+    setEncoderDetectionProbes(nullptr, nullptr);
+
+    auto const detected = detectedEncoderCapabilities();
+    ASSERT_TRUE(detected.has_value());
+    auto const fallback = encoderCapabilitiesOrSoftware();
+
+    for (auto const codec :
+         {ExportVideoCodec::H264,
+          ExportVideoCodec::H265,
+          ExportVideoCodec::Av1,
+          ExportVideoCodec::Vp9,
+          ExportVideoCodec::ProRes,
+          ExportVideoCodec::Gif,
+          ExportVideoCodec::Png}) {
+        char const* const name = encoderNameFor(codec, ExportEncoderBackend::Software);
+        ASSERT_NE(name, nullptr);
+        EXPECT_TRUE(detected->has(name)) << name;
+        EXPECT_TRUE(fallback.has(name)) << name;
+    }
+    EXPECT_FALSE(fallback.has("h264_nvenc"));
 }
 
 TEST(EncoderCatalogTest, FormatsHumanReadableEncoderLogNames) {
