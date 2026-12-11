@@ -607,6 +607,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/game_runtime_replay_support_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/hud_and_overlay_policy_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/input_routing_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/offline_tick_gate_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/protocol_codec_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/recorded_player_view_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/recording_components_test.cpp"
