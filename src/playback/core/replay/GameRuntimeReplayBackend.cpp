@@ -31,7 +31,13 @@ GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime)
     mStreamer.setTargetGameVersion(ports::platformHost().currentGameVersion());
 }
 
-GameRuntimeReplayBackend::~GameRuntimeReplayBackend() { mRuntime.setWorldEnvActive(false); }
+GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
+    mEntityVisibility.invalidate();
+    mRuntime.clearEntityVisibility();
+    mRuntime.setExportTimelineActive(false);
+    mRuntime.unmountReplayResourcePacks();
+    mRuntime.setWorldEnvActive(false);
+}
 
 void GameRuntimeReplayBackend::setWorldPlatformId(int32_t platformId) noexcept {
     mWorldPlatformId.store(platformId, std::memory_order_release);
@@ -68,7 +74,7 @@ ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const 
         .supportsSeekFreeze       = false,
         .supportsDimensionChange  = true,
         .supportsPersistentChunks = false,
-        .supportsResourcePacks    = false,
+        .supportsResourcePacks    = mRuntime.capabilities().resourcePacks,
         .supportsMemoryAudio      = false,
         .supportsModData          = false,
         .supportsScreenPreview    = false,
@@ -106,7 +112,12 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     mInSnapshot = false;
     mEnvironment.reset();
     mStartGameDaylightStopSent = false;
+    mEntityVisibility.invalidate();
+    mRuntime.clearEntityVisibility();
     mRuntime.setWorldEnvActive(true);
+    if (!effectiveSpec.replayFile.empty()) {
+        (void)mRuntime.mountReplayResourcePacks(effectiveSpec.replayFile);
+    }
 
     if (error != nullptr) {
         error->clear();
@@ -123,6 +134,11 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
     mInSnapshot = false;
     mEnvironment.reset();
     mStartGameDaylightStopSent = false;
+    mEntityVisibility.invalidate();
+    mRuntime.clearEntityVisibility();
+    mRuntime.setExportTimelineActive(false);
+    mRuntime.unmountReplayResourcePacks();
+    mRuntime.setSolidSky(false, 0);
     mRuntime.setWorldEnvActive(false);
     mRuntime.clearCameraOverride();
     mLifecycle.beginStop(mRuntime);
@@ -139,6 +155,11 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
         mInSnapshot = false;
         mEnvironment.reset();
         mStartGameDaylightStopSent = false;
+        mEntityVisibility.invalidate();
+        mRuntime.clearEntityVisibility();
+        mRuntime.setExportTimelineActive(false);
+        mRuntime.unmountReplayResourcePacks();
+        mRuntime.setSolidSky(false, 0);
         mRuntime.setWorldEnvActive(false);
         mRuntime.clearCameraOverride();
     }
@@ -183,6 +204,7 @@ void GameRuntimeReplayBackend::beginSnapshot(int32_t chunkIndex, core::format::P
     // (ReplaySession::applySnapshot -> ensureReplayDimension). A matching id is not a change.
     noteRecordedDimension(ctx.dimensionId, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
     mInSnapshot = true;
+    mRuntime.clearReplayParticles();
     mEnvironment.state().restoreInitialDaylightCycle();
     mStreamer.beginExternalSnapshot(mRuntime.subChunkRequestCount(), ctx);
     auto const removalPayloads = mScoreboardTracker.takeRemovalPayloads();
@@ -293,6 +315,8 @@ void GameRuntimeReplayBackend::setWeatherOverride(ReplayWeatherMode mode) {
     mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld()));
 }
 
+void GameRuntimeReplayBackend::setSolidSky(bool enabled, uint32_t color) { mRuntime.setSolidSky(enabled, color); }
+
 void GameRuntimeReplayBackend::setBulkSeekMode(bool active) { mBulkSeekMode = active; }
 
 void GameRuntimeReplayBackend::clearPendingDispatches() { mStreamer.clearPendingQueues(); }
@@ -307,16 +331,25 @@ bool GameRuntimeReplayBackend::isReplaySettled() const {
 
 void GameRuntimeReplayBackend::moveExportObserver(keyframe::CameraRenderState const& pose) { setObserverPose(pose); }
 
-void GameRuntimeReplayBackend::onExportTimeline(bool active) { (void)active; }
+void GameRuntimeReplayBackend::onExportTimeline(bool active) { mRuntime.setExportTimelineActive(active); }
 
 void GameRuntimeReplayBackend::applyEntityVisibility(
     state::editing::model::SceneVisibility const& visibility,
     uint64_t                                      subjectGeneration
 ) {
-    (void)mEntityVisibility.computeUpdate(visibility, static_cast<std::size_t>(subjectGeneration), {});
+    if (auto const update = mEntityVisibility.computeUpdate(
+            visibility,
+            static_cast<std::size_t>(subjectGeneration),
+            [this](std::string_view key) { return mStreamer.resolveSubjectRawId(key); }
+        )) {
+        mRuntime.setEntityVisibility(*update);
+    }
 }
 
-void GameRuntimeReplayBackend::clearEntityVisibility() { mEntityVisibility.invalidate(); }
+void GameRuntimeReplayBackend::clearEntityVisibility() {
+    mEntityVisibility.invalidate();
+    mRuntime.clearEntityVisibility();
+}
 
 void GameRuntimeReplayBackend::invalidateEntityVisibility() noexcept { mEntityVisibility.invalidate(); }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 
 #include <cstdint>
@@ -41,6 +42,7 @@ struct RuntimeCapabilities {
     bool packetReplay{false};
     bool worldLaunch{false};
     bool nativeUi{false};
+    bool resourcePacks{false};
 };
 
 // Narrow runtime port decoupling shared recording and replay engines in playback_core
@@ -108,6 +110,15 @@ public:
     [[nodiscard]] virtual int32_t readLocalDimensionId() const noexcept { return -1; }
     // True while a loading or progress screen covers a dimension transition.
     [[nodiscard]] virtual bool isDimensionTransitionScreenVisible() const noexcept { return false; }
+
+    // Solid sky override, entity visibility, particles, export timeline, and replay resource packs. Default: no-op.
+    virtual void               setSolidSky(bool /*enabled*/, uint32_t /*color*/) {}
+    virtual void               setEntityVisibility(core::replay::EntityVisibilityState const& /*state*/) {}
+    virtual void               clearEntityVisibility() {}
+    virtual void               clearReplayParticles() {}
+    virtual void               setExportTimelineActive(bool /*active*/) {}
+    [[nodiscard]] virtual bool mountReplayResourcePacks(std::filesystem::path const& /*replayFile*/) { return false; }
+    virtual void               unmountReplayResourcePacks() {}
 };
 
 } // namespace playback::ports

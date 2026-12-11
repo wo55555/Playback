@@ -71,6 +71,7 @@ public:
     void onTickAdvanced(int32_t currentTick, bool bulkSeek) override;
     void setTimeOfDayOverride(std::optional<double> ticks) override;
     void setWeatherOverride(ReplayWeatherMode mode) override;
+    void setSolidSky(bool enabled, uint32_t color) override;
     void setBulkSeekMode(bool active) override;
     void clearPendingDispatches() override;
 
