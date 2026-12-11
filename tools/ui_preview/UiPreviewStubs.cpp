@@ -1,5 +1,3 @@
-#include "playback/audio/ExternalAudioCache.h"
-#include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/configuration/Config.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -230,6 +228,7 @@ void setPreviewThumbnailTextures(void* defaultSrv, std::unordered_map<std::strin
 }
 
 void resetPreviewRuntimeState() {
+    playback::audio::preview::resetState();
     playback::audio::preview::reset();
     playback::screen::setRecordingIndicatorPosition(playback::configuration::RecordingIndicatorPosition::TopRight);
     playback::visuals::setReplayWeatherOverride(playback::visuals::ReplayWeatherMode::Recorded);
@@ -507,130 +506,6 @@ bool isRecordingIndicatorEnabled() {
 }
 
 } // namespace playback::screen
-
-namespace playback::audio::preview {
-
-namespace {
-
-std::atomic<bool>  gMuted{false};
-std::atomic<bool>  gClipMuted{false};
-std::atomic<float> gVolume{1.0f};
-std::atomic<bool>  gSilentWhilePaused{true};
-
-} // namespace
-
-void setMuted(bool muted) { gMuted.store(muted, std::memory_order_release); }
-
-bool isMuted() { return gMuted.load(std::memory_order_acquire); }
-
-void setClipMuted(bool muted) { gClipMuted.store(muted, std::memory_order_release); }
-
-void setVolume(float volume) {
-    float const clamped = std::isfinite(volume) ? std::clamp(volume, 0.0f, 1.0f) : 1.0f;
-    gVolume.store(clamped, std::memory_order_release);
-}
-
-float volume() { return gVolume.load(std::memory_order_acquire); }
-
-void setSilentWhilePaused(bool silent) { gSilentWhilePaused.store(silent, std::memory_order_release); }
-
-bool isSilentWhilePaused() { return gSilentWhilePaused.load(std::memory_order_acquire); }
-
-void update(bool replayActive, bool replayPaused, bool replaySeeking, bool exporting) {
-    (void)replayActive;
-    (void)replayPaused;
-    (void)replaySeeking;
-    (void)exporting;
-}
-
-bool shouldDropNewSounds() { return false; }
-
-void reset() {
-    gMuted.store(false, std::memory_order_release);
-    gClipMuted.store(false, std::memory_order_release);
-    gVolume.store(1.0f, std::memory_order_release);
-    gSilentWhilePaused.store(true, std::memory_order_release);
-}
-
-} // namespace playback::audio::preview
-
-namespace playback::audio::external {
-
-uint8_t DecodedAudioAsset::samplePeakRange(double startSec, double endSec) const noexcept {
-    (void)startSec;
-    (void)endSec;
-    return 0;
-}
-
-void setFfmpegSearchDirectory(std::filesystem::path directory) { (void)directory; }
-
-std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& utf8Path) {
-    (void)utf8Path;
-    return nullptr;
-}
-
-std::shared_ptr<DecodedAudioAsset const> getOrRequestAudioAsset(std::string const& utf8Path) {
-    (void)utf8Path;
-    return nullptr;
-}
-
-void clearAudioCache() {}
-
-void shutdownAudioCache() {}
-
-void updatePreview(
-    state::editing::model::EditorStateExt const& project,
-    long double                                  replayTick,
-    bool                                         playing,
-    bool                                         seeking,
-    bool                                         exporting,
-    float                                        masterVolume,
-    bool                                         masterMuted
-) {
-    (void)project;
-    (void)replayTick;
-    (void)playing;
-    (void)seeking;
-    (void)exporting;
-    (void)masterVolume;
-    (void)masterMuted;
-}
-
-void stopPreview() {}
-
-void shutdownPreview() {}
-
-double effectiveAudioClipDurationSeconds(
-    state::editing::model::AudioClip const& clip,
-    DecodedAudioAsset const*                asset
-) noexcept {
-    double const requested = std::isfinite(clip.durationSeconds) ? std::max(0.0, clip.durationSeconds) : 0.0;
-    if (!asset || asset->state != AudioLoadState::Ready) {
-        return requested;
-    }
-    double const trimStart = std::isfinite(clip.trimStartSeconds) ? std::max(0.0, clip.trimStartSeconds) : 0.0;
-    double const remaining = std::max(0.0, asset->durationSeconds - trimStart);
-    if (requested > 0.0) {
-        return std::min(requested, remaining);
-    }
-    return remaining;
-}
-
-bool hasPlayableExternalAudio(std::vector<state::editing::model::AudioTrack> const& tracks) noexcept {
-    for (auto const& track : tracks) {
-        if (!track.enabled || track.muted || !std::isfinite(track.volume) || track.volume <= 0.0f) {
-            continue;
-        }
-        for (auto const& clip : track.clips) {
-            if (!clip.muted && std::isfinite(clip.volume) && clip.volume > 0.0f && !clip.filePath.empty()) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-} // namespace playback::audio::external
 
 namespace playback::exporting {
 
