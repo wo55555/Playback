@@ -108,10 +108,7 @@ void registerPauseControls(PauseScreenController& ctrl) {
     );
     ctrl.bindBool(
         StringHash("#playback_record_active"),
-        [] {
-            auto const state = recordUiState();
-            return state == RecordUiState::Recording || state == RecordUiState::Paused;
-        },
+        [] { return core::ui::isRecordingActiveState(recordUiState()); },
         [] { return true; }
     );
     ctrl.bindBool(
@@ -176,16 +173,24 @@ void registerHudIndicator(HudScreenController& ctrl) {
     ctrl.bindBool(
         StringHash("#playback_record_indicator_top_right_visible"),
         [] {
-            return indicatorVisible()
-                && recordingIndicatorPosition() == configuration::RecordingIndicatorPosition::TopRight;
+            return core::ui::isRecordingIndicatorVisibleAt(
+                recordUiState(),
+                toCoreIndicatorPosition(recordingIndicatorPosition()),
+                core::ui::RecordingIndicatorPosition::TopRight,
+                record::Recorder::getInstance().isThumbnailPending()
+            );
         },
         [] { return true; }
     );
     ctrl.bindBool(
         StringHash("#playback_record_indicator_top_left_visible"),
         [] {
-            return indicatorVisible()
-                && recordingIndicatorPosition() == configuration::RecordingIndicatorPosition::TopLeft;
+            return core::ui::isRecordingIndicatorVisibleAt(
+                recordUiState(),
+                toCoreIndicatorPosition(recordingIndicatorPosition()),
+                core::ui::RecordingIndicatorPosition::TopLeft,
+                record::Recorder::getInstance().isThumbnailPending()
+            );
         },
         [] { return true; }
     );
@@ -202,8 +207,11 @@ void registerHudIndicator(HudScreenController& ctrl) {
     ctrl.bindString(
         StringHash("#playback_record_status_text"),
         []() -> std::string {
-            return recordUiState() == RecordUiState::Paused ? "playback.recordControls.paused"_tr()
-                                                            : "playback.recordControls.recording"_tr();
+            return core::ui::recordingStatusLabel(
+                recordUiState(),
+                "playback.recordControls.paused"_tr(),
+                "playback.recordControls.recording"_tr()
+            );
         },
         [] { return true; }
     );

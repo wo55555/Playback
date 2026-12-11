@@ -8,6 +8,7 @@
 #include "playback/core/replay/LegacyReplayLoader.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/ui/FloatingPillModel.h"
+#include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/input/EditorInput.h"
@@ -412,41 +413,39 @@ public:
             }
         };
         uiCallbacks.querySnapshot = [this]() -> NativeUiSnapshot {
-            NativeUiSnapshot snap{};
-            bool const       exportingNow         = mExportingActive.load(std::memory_order_acquire);
-            bool const       replayOrExportActive = !mReplaySession || !mRecordingEngine || mReplaySession->isActive()
-                                           || mReplaySession->isReplayWorldTransitioning() || exportingNow;
-            snap.recordState = core::ui::computeRecordUiState(
-                replayOrExportActive,
-                mRecordingEngine ? mRecordingEngine->isRecording() : false,
-                mRecordingEngine ? mRecordingEngine->isPaused() : false
-            );
+            bool const        exportingNow   = mExportingActive.load(std::memory_order_acquire);
+            std::string const pausedLabel    = localizedHudLabel("playback.recordControls.paused", "Paused");
+            std::string const recordingLabel = localizedHudLabel("playback.recordControls.recording", "Recording");
+
+            core::ui::RecordingHudInputs inputs{};
+            inputs.replayOrExportActive = !mReplaySession || !mRecordingEngine || mReplaySession->isActive()
+                                       || mReplaySession->isReplayWorldTransitioning() || exportingNow;
+            inputs.recordingActive = mRecordingEngine ? mRecordingEngine->isRecording() : false;
+            inputs.recordingPaused = mRecordingEngine ? mRecordingEngine->isPaused() : false;
 
             switch (screen::recordingIndicatorPosition()) {
             case configuration::RecordingIndicatorPosition::Hidden:
-                snap.indicatorPos = NativeIndicatorPos::Hidden;
+                inputs.indicatorPos = NativeIndicatorPos::Hidden;
                 break;
             case configuration::RecordingIndicatorPosition::TopLeft:
-                snap.indicatorPos = NativeIndicatorPos::TopLeft;
+                inputs.indicatorPos = NativeIndicatorPos::TopLeft;
                 break;
             case configuration::RecordingIndicatorPosition::TopRight:
             default:
-                snap.indicatorPos = NativeIndicatorPos::TopRight;
+                inputs.indicatorPos = NativeIndicatorPos::TopRight;
                 break;
             }
 
-            snap.recordedTicks    = mRecordingEngine ? mRecordingEngine->recordedTicks() : 0;
-            snap.statusText       = (snap.recordState == NativeRecordUiState::Paused)
-                                      ? localizedHudLabel("playback.recordControls.paused", "Paused")
-                                      : localizedHudLabel("playback.recordControls.recording", "Recording");
-            snap.timeText         = core::ui::formatRecordedDuration(snap.recordedTicks);
-            snap.wholeHudHidden   = exportingNow || visuals::isWholeHudHiddenNow();
-            snap.chatHidden       = visuals::isHudElementHiddenNow(visuals::HudElement::Chat);
-            snap.bossBarHidden    = visuals::isHudElementHiddenNow(visuals::HudElement::BossBar);
-            snap.titleHidden      = visuals::isHudElementHiddenNow(visuals::HudElement::Title);
-            snap.scoreboardHidden = visuals::isHudElementHiddenNow(visuals::HudElement::Scoreboard);
-            snap.actionBarHidden  = visuals::isHudElementHiddenNow(visuals::HudElement::ActionBar);
-            return snap;
+            inputs.recordedTicks    = mRecordingEngine ? mRecordingEngine->recordedTicks() : 0;
+            inputs.pausedLabel      = pausedLabel;
+            inputs.recordingLabel   = recordingLabel;
+            inputs.wholeHudHidden   = exportingNow || visuals::isWholeHudHiddenNow();
+            inputs.chatHidden       = visuals::isHudElementHiddenNow(visuals::HudElement::Chat);
+            inputs.bossBarHidden    = visuals::isHudElementHiddenNow(visuals::HudElement::BossBar);
+            inputs.titleHidden      = visuals::isHudElementHiddenNow(visuals::HudElement::Title);
+            inputs.scoreboardHidden = visuals::isHudElementHiddenNow(visuals::HudElement::Scoreboard);
+            inputs.actionBarHidden  = visuals::isHudElementHiddenNow(visuals::HudElement::ActionBar);
+            return core::ui::buildRecordingHudSnapshot(inputs);
         };
         AndroidGameRuntime::instance().setNativeUiCallbacks(std::move(uiCallbacks));
 
@@ -615,21 +614,26 @@ private:
         bool const transitioning = mReplaySession->isReplayWorldTransitioning();
         bool const exportingNow  = exporting::isExportActive(state.exportStatus.state);
         mExportingActive.store(exportingNow, std::memory_order_release);
-        bool const cameraNow = (!transitioning && state.editorVisible) || exportingNow;
-        if (!cameraNow && mHadCameraActive.exchange(false, std::memory_order_acq_rel)) {
+
+        recordingVm->tick();
+
+        core::ui::OverlayFrameInputs frameInputs{};
+        frameInputs.allowUi             = true;
+        frameInputs.transitioning       = transitioning;
+        frameInputs.browserVisible      = state.browser.visible;
+        frameInputs.editorVisible       = state.editorVisible;
+        frameInputs.exportActive        = exportingNow;
+        frameInputs.recordDialogVisible = mUiHost.isRecordingDialogVisible();
+        frameInputs.autoPreviewEnabled  = mUiHost.autoPreviewEnabled();
+
+        auto const preFrame = core::ui::evaluateOverlayFramePolicy(frameInputs);
+        if (!preFrame.cameraOverrideActive && mHadCameraActive.exchange(false, std::memory_order_acq_rel)) {
             AndroidGameRuntime::instance().clearCameraOverride();
-        } else if (cameraNow) {
+        } else if (preFrame.cameraOverrideActive) {
             mHadCameraActive.store(true, std::memory_order_release);
         }
 
-        recordingVm->tick();
-        bool const browserOpen  = !transitioning && state.browser.visible;
-        bool const editorOpen   = !transitioning && state.editorVisible;
-        bool const recordDialog = !transitioning && mUiHost.isRecordingDialogVisible();
-
-        bool const nativeEditControl = editorOpen && !exportingNow && !browserOpen && !recordDialog;
-        bool const suppressPreview   = nativeEditControl && !mUiHost.autoPreviewEnabled();
-        mReplaySession->setFullscreenNativeControl(nativeEditControl, suppressPreview);
+        mReplaySession->setFullscreenNativeControl(preFrame.nativeEditControl, preFrame.suppressPreview);
 
         bool const hideNativeHud = exportingNow;
         AndroidGameRuntime::instance().setForceHideHud(hideNativeHud);
@@ -640,14 +644,14 @@ private:
         auto const active = mUiHost.drawFrame(
             state,
             ImGui::GetIO().DeltaTime,
-            /*allowBrowser=*/browserOpen,
-            /*allowEditor=*/editorOpen,
+            /*allowBrowser=*/preFrame.browserOpen,
+            /*allowEditor=*/preFrame.editorOpen,
             /*drawRecordingDialogs=*/true
         );
         if (!transitioning && active == app::ActiveUiSurface::None) {
             bool const nativeUiActive = mNativeUiPackPresent.load(std::memory_order_acquire)
                                      && AndroidGameRuntime::instance().isNativeUiHooked();
-            if (!nativeUiActive && !recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)) {
+            if (!nativeUiActive && !preFrame.recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)) {
                 drawFloatingGlassPill(
                     surfaceW,
                     surfaceH,
@@ -666,11 +670,11 @@ private:
 
         auto const hitRects = collectOverlayHitRects(active, mUiHost);
 
-        bool const popupOpen  = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || recordDialog;
-        bool const orbit3p    = editorOpen && !exportingNow && mReplaySession->isActive()
-                             && mReplaySession->isFollowingRecordedPlayer()
-                             && mReplaySession->isFollowThirdPerson();
-        bool const consumeAll = browserOpen || recordDialog || exportingNow || popupOpen || orbit3p;
+        frameInputs.popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || preFrame.recordDialog;
+        frameInputs.followThirdPersonOrbit = mReplaySession->isActive() && mReplaySession->isFollowingRecordedPlayer()
+                                          && mReplaySession->isFollowThirdPerson();
+        auto const postFrame  = core::ui::evaluateOverlayFramePolicy(frameInputs);
+        bool const consumeAll = postFrame.consumeAllInput;
         editor::input::setUiVisible(consumeAll);
         AndroidInputBridge::instance().setOverlayHitRects(hitRects, consumeAll);
     }

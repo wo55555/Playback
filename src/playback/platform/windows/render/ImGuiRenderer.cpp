@@ -7,6 +7,7 @@
 #include "playback/platform/windows/render/D3D12Hooks.h"
 
 #include "playback/app/PlaybackUiHost.h"
+#include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/editor/input/EditorInput.h"
@@ -1520,12 +1521,20 @@ bool ImGuiRenderer::renderInternal(
     // one is left to the next Present, which is handed a swap chain that is known to exist.
     if (!allowUi && (!p.initialized || swapChain != p.swapChain)) return false;
 
-    auto const state         = p.editorContext ? p.editorContext->snapshot() : EditorState{};
-    bool const browserOpen   = allowUi && state.browser.visible;
-    bool const exportOverlay = allowUi && exporting::isExportActive(state.exportStatus.state);
-    bool const editorOpen    = allowUi && state.editorVisible;
-    bool const recordDialog  = allowUi && p.uiHost.isRecordingDialogVisible();
-    bool const uiActive      = browserOpen || editorOpen || recordDialog || (forceExportOverlay && exportOverlay);
+    auto const                   state = p.editorContext ? p.editorContext->snapshot() : EditorState{};
+    core::ui::OverlayFrameInputs frameInputs{};
+    frameInputs.allowUi             = allowUi;
+    frameInputs.transitioning       = false;
+    frameInputs.browserVisible      = state.browser.visible;
+    frameInputs.editorVisible       = state.editorVisible;
+    frameInputs.exportActive        = exporting::isExportActive(state.exportStatus.state);
+    frameInputs.forceExportOverlay  = forceExportOverlay;
+    frameInputs.recordDialogVisible = p.uiHost.isRecordingDialogVisible();
+    auto const frameDecision        = core::ui::evaluateOverlayFramePolicy(frameInputs);
+    bool const browserOpen          = frameDecision.browserOpen;
+    bool const exportOverlay        = frameDecision.exportOverlay;
+    bool const recordDialog         = frameDecision.recordDialog;
+    bool const uiActive             = frameDecision.uiActive;
     // A pass without UI only captures, between two Presents, so it leaves what the UI owns as the last Present set it.
     if (allowUi) {
         p.recordDialogActive = recordDialog;
