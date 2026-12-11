@@ -2,6 +2,8 @@
 
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
+#include "playback/visuals/CaptureArbitrator.h"
+#include "playback/visuals/ThumbnailCacheIndex.h"
 
 #include "imgui.h"
 
@@ -78,6 +80,7 @@ private:
     struct GlThumbnailTexture {
         unsigned int texId{};
         uint64_t     lastUsedFrame{};
+        uint64_t     bytes{};
     };
 
     struct CaptureRequest {
@@ -96,7 +99,7 @@ private:
     void                refreshAndroidWindowMetrics(int width, int height) noexcept;
     void                serviceCaptureRequest(int width, int height, bool beforeUiStage);
     void                servicePendingThumbnail(int width, int height);
-    void                evictOldestThumbnailIfNeeded();
+    [[nodiscard]] bool  makeThumbnailCacheRoom(uint64_t bytesNeeded);
     void                clearThumbnailTextures(bool deleteGlObjects);
 
     std::atomic<bool>                       mHooked{false};
@@ -163,7 +166,8 @@ private:
     // Decoded replay browser thumbnails & GL texture cache.
     visuals::ReplayThumbnailLoader                      mThumbnailLoader;
     std::unordered_map<std::string, GlThumbnailTexture> mThumbnailTextures;
-    unsigned int                                        mThumbnailUploadsThisFrame{0};
+    visuals::ThumbnailFrameBudget                       mThumbnailBudget;
+    visuals::CaptureArbitrator                          mCaptureArbitrator;
 };
 
 } // namespace playback::platform::android

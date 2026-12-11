@@ -50,9 +50,6 @@ namespace playback::platform::android {
 
 namespace {
 
-constexpr size_t   kMaxThumbnailTextures  = 64;
-constexpr unsigned kMaxThumbnailsPerFrame = 2;
-
 using EglSwapBuffersFn = unsigned int (*)(void*, void*);
 
 inline void* loadOrigPtr(void* const& slot) noexcept {
@@ -793,7 +790,15 @@ bool AndroidEglOverlay::isHooked() const noexcept { return mHooked.load(std::mem
 uint64_t AndroidEglOverlay::frameCount() const noexcept { return mFrameCount.load(std::memory_order_relaxed); }
 
 void AndroidEglOverlay::setExportFrameCapture(AndroidExportFrameCapture* capture) noexcept {
-    mExportCapture.store(capture, std::memory_order_release);
+    auto* prev = mExportCapture.exchange(capture, std::memory_order_acq_rel);
+    if (prev && prev != capture) {
+        prev->setCaptureArbitrator(nullptr);
+    }
+    if (capture) {
+        capture->setCaptureArbitrator(&mCaptureArbitrator);
+    } else {
+        mCaptureArbitrator.setExportActive(false);
+    }
 }
 
 bool AndroidEglOverlay::readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
@@ -911,6 +916,9 @@ bool AndroidEglOverlay::consumeCapturedReplayThumbnailRgba(
 }
 
 void AndroidEglOverlay::requestReplayThumbnailCapture() {
+    if (!mCaptureArbitrator.canStartThumbnail()) {
+        return;
+    }
     std::lock_guard lock(mThumbnailCaptureMutex);
     mThumbnailCaptureReady = false;
     mThumbnailCaptureRgba.clear();
@@ -920,6 +928,10 @@ void AndroidEglOverlay::requestReplayThumbnailCapture() {
 }
 
 bool AndroidEglOverlay::saveReplayThumbnail(std::filesystem::path const& output) {
+    if (!mCaptureArbitrator.canSaveThumbnail()) {
+        return false;
+    }
+
     std::vector<uint8_t> rgba;
     int                  w = 0;
     int                  h = 0;
@@ -929,7 +941,7 @@ bool AndroidEglOverlay::saveReplayThumbnail(std::filesystem::path const& output)
         if (mThumbnailCapturePending && !mThumbnailCaptureReady) {
             (void)mThumbnailCaptureCv.wait_for(lock, std::chrono::milliseconds(1000), [&]() {
                 return mThumbnailCaptureReady || !mHooked.load(std::memory_order_acquire)
-                    || mPaused.load(std::memory_order_acquire);
+                    || mPaused.load(std::memory_order_acquire) || !mCaptureArbitrator.canSaveThumbnail();
             });
         }
         if (mThumbnailCaptureReady && mThumbnailCaptureW > 0 && mThumbnailCaptureH > 0
@@ -942,8 +954,13 @@ bool AndroidEglOverlay::saveReplayThumbnail(std::filesystem::path const& output)
         mThumbnailCapturePending = false;
     }
 
-    if (rgba.empty() && !captureNextFrameRgba(rgba, w, h, 1500, true)) {
-        return false;
+    if (rgba.empty()) {
+        if (!mCaptureArbitrator.canSaveThumbnail()) {
+            return false;
+        }
+        if (!captureNextFrameRgba(rgba, w, h, 1500, true)) {
+            return false;
+        }
     }
     if (w <= 0 || h <= 0 || rgba.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
         return false;
@@ -968,11 +985,11 @@ void* AndroidEglOverlay::acquireReplayThumbnailTexture(std::filesystem::path con
     std::string const keyStr = path.generic_string();
     auto const        found  = mThumbnailTextures.find(keyStr);
     if (found != mThumbnailTextures.end()) {
-        found->second.lastUsedFrame = mFrameCount.load(std::memory_order_relaxed);
+        found->second.lastUsedFrame = mThumbnailBudget.currentFrame;
         return reinterpret_cast<void*>(static_cast<uintptr_t>(found->second.texId));
     }
 
-    if (mThumbnailUploadsThisFrame >= kMaxThumbnailsPerFrame) {
+    if (!mThumbnailBudget.canUpload()) {
         return nullptr;
     }
 
@@ -981,7 +998,10 @@ void* AndroidEglOverlay::acquireReplayThumbnailTexture(std::filesystem::path con
         return nullptr;
     }
 
-    evictOldestThumbnailIfNeeded();
+    uint64_t const bytes = static_cast<uint64_t>(decoded->rgba.size());
+    if (!makeThumbnailCacheRoom(bytes)) {
+        return nullptr;
+    }
 
     GLuint texId = 0;
     glGenTextures(1, &texId);
@@ -1021,9 +1041,9 @@ void* AndroidEglOverlay::acquireReplayThumbnailTexture(std::filesystem::path con
 
     mThumbnailTextures.emplace(
         keyStr,
-        GlThumbnailTexture{static_cast<unsigned int>(texId), mFrameCount.load(std::memory_order_relaxed)}
+        GlThumbnailTexture{static_cast<unsigned int>(texId), mThumbnailBudget.currentFrame, bytes}
     );
-    ++mThumbnailUploadsThisFrame;
+    mThumbnailBudget.recordUpload();
     return reinterpret_cast<void*>(static_cast<uintptr_t>(texId));
 #else
     (void)path;
@@ -1031,21 +1051,25 @@ void* AndroidEglOverlay::acquireReplayThumbnailTexture(std::filesystem::path con
 #endif
 }
 
-void AndroidEglOverlay::evictOldestThumbnailIfNeeded() {
-    while (mThumbnailTextures.size() >= kMaxThumbnailTextures) {
-        auto oldest =
-            std::min_element(mThumbnailTextures.begin(), mThumbnailTextures.end(), [](auto const& a, auto const& b) {
-                return a.second.lastUsedFrame < b.second.lastUsedFrame;
-            });
-        if (oldest == mThumbnailTextures.end()) break;
+bool AndroidEglOverlay::makeThumbnailCacheRoom(uint64_t bytesNeeded) {
+    return visuals::makeThumbnailCacheRoom(
+        mThumbnailTextures,
+        bytesNeeded,
+        mThumbnailBudget.currentFrame,
+        visuals::ThumbnailCacheLimits{},
+        [](GlThumbnailTexture const& entry) { return entry.bytes; },
+        [](GlThumbnailTexture const& entry) { return entry.lastUsedFrame; },
+        [](GlThumbnailTexture const&) { return true; },
+        [this](auto it) {
 #if defined(__ANDROID__)
-        GLuint id = static_cast<GLuint>(oldest->second.texId);
-        if (id != 0) {
-            glDeleteTextures(1, &id);
-        }
+            GLuint id = static_cast<GLuint>(it->second.texId);
+            if (id != 0) {
+                glDeleteTextures(1, &id);
+            }
 #endif
-        mThumbnailTextures.erase(oldest);
-    }
+            mThumbnailTextures.erase(it);
+        }
+    );
 }
 
 void AndroidEglOverlay::clearThumbnailTextures(bool deleteGlObjects) {
@@ -1080,6 +1104,22 @@ void AndroidEglOverlay::serviceCaptureRequest(int width, int height, bool before
 }
 
 void AndroidEglOverlay::servicePendingThumbnail(int width, int height) {
+    if (!mCaptureArbitrator.canServiceThumbnail()) {
+        bool hadPending = false;
+        {
+            std::lock_guard lock(mThumbnailCaptureMutex);
+            if (mThumbnailCapturePending) {
+                mThumbnailCapturePending = false;
+                mThumbnailCaptureReady   = false;
+                hadPending               = true;
+            }
+        }
+        if (hadPending) {
+            mThumbnailCaptureCv.notify_all();
+        }
+        return;
+    }
+
     bool shouldCapture = false;
     {
         std::lock_guard lock(mThumbnailCaptureMutex);
@@ -1275,7 +1315,7 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     style.FontSizeBase  = editor::ui::kBaseFontSize;
     style.FontScaleMain = uiScale * dm.effectiveFontScale();
 
-    mThumbnailUploadsThisFrame = 0;
+    mThumbnailBudget.beginFrame();
     mThumbnailLoader.beginFrame();
     ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
