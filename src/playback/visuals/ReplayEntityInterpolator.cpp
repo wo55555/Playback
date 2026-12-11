@@ -27,8 +27,8 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
-#include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace playback::visuals {
 
@@ -41,76 +41,10 @@ struct EntityRenderKeyHash {
     }
 };
 
-struct EntityPoseHistory {
-    int64_t          previousTick{};
-    int64_t          currentTick{};
-    EntityRenderPose previous{};
-    EntityRenderPose current{};
-};
-
-struct PendingEntityPose {
-    EntityRenderPose previous{};
-    EntityRenderPose current{};
-};
-
-struct EntityWalkAnimationHistory {
-    int64_t previousTick{};
-    int64_t currentTick{};
-    float   previousSpeed{};
-    float   currentSpeed{};
-    float   previousPos{};
-    float   currentPos{};
-};
-
-struct PendingEntityWalkAnimation {
-    float previousSpeed{};
-    float currentSpeed{};
-    float previousPos{};
-    float currentPos{};
-};
-
-// Camera position minus entity position of the replay subject; it changes while the subject stands still.
-struct CameraOffsetSample {
-    EntityRenderPosition            offset{};
-    float                           fov{}; // degrees, 0 when the renderer had produced none yet
-    std::optional<EntityRenderPose> view{}; // absolute camera pose that replaces entity pose + offset
-    float                           viewWeight{}; // 0 = entity pose + offset, 1 = view
-    float                           sleepTicks{}; // consecutive ticks spent in the view, 0 outside it
-};
-
-struct CameraOffsetHistory {
-    int64_t            previousTick{};
-    int64_t            currentTick{};
-    CameraOffsetSample previous{};
-    CameraOffsetSample current{};
-};
-
-struct PendingCameraOffset {
-    CameraOffsetSample previous{};
-    CameraOffsetSample current{};
-};
-
-// Frame samples of one entity for the pose interval ending at tick.
-struct LocalViewHistory {
-    EntityRenderKey              key{};
-    int64_t                      tick{};
-    std::vector<LocalViewSample> samples; // sorted by fraction, all inside (0, 1)
-};
-
-using EntityPoseMap          = std::unordered_map<EntityRenderKey, EntityPoseHistory, EntityRenderKeyHash>;
-using EntityWalkAnimationMap = std::unordered_map<EntityRenderKey, EntityWalkAnimationHistory, EntityRenderKeyHash>;
-using RidingAttachmentMap    = std::unordered_map<EntityRenderKey, ReplayRidingAttachment, EntityRenderKeyHash>;
-
-std::atomic<std::shared_ptr<EntityPoseMap const>>                                    gEntityPoses;
-std::atomic<std::shared_ptr<EntityWalkAnimationMap const>>                           gEntityWalkAnimations;
-std::atomic<std::shared_ptr<RidingAttachmentMap const>>                              gRidingAttachments;
-std::atomic<std::shared_ptr<CameraOffsetHistory const>>                              gCameraOffset;
-std::mutex                                                                           gPendingMutex;
-std::unordered_map<EntityRenderKey, PendingEntityPose, EntityRenderKeyHash>          gPending;
-std::unordered_map<EntityRenderKey, PendingEntityWalkAnimation, EntityRenderKeyHash> gPendingWalkAnimations;
-std::optional<PendingCameraOffset>                                          gPendingCameraOffset;
-std::atomic<std::shared_ptr<LocalViewHistory const>>                        gLocalView;
-std::optional<LocalViewHistory>                                             gPendingLocalView;
+core::replay::EntityPoseHistory& history() {
+    static auto* const instance = new core::replay::EntityPoseHistory();
+    return *instance;
+}
 
 constexpr uint64_t   kNoSubject = std::numeric_limits<uint64_t>::max();
 std::atomic_uint64_t gSubject{kNoSubject};
@@ -159,76 +93,12 @@ bool finite(EntityRenderPosition const& value) noexcept {
     return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
 }
 
-bool finite(EntityRenderPose const& value) noexcept {
-    return finite(value.position) && std::isfinite(value.pitch) && std::isfinite(value.yaw)
-        && std::isfinite(value.headYaw) && std::isfinite(value.bodyYaw);
-}
-
 bool finite(Vec3 const& value) noexcept {
     return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
 }
 
 bool finite(ReplayRidingAttachment const& value) noexcept {
     return finite(value.seatOffset) && std::isfinite(value.vehicleTickYaw);
-}
-
-bool sameAttachment(ReplayRidingAttachment const& left, ReplayRidingAttachment const& right) noexcept {
-    return left.vehicleKey == right.vehicleKey && left.seatOffset.x == right.seatOffset.x
-        && left.seatOffset.y == right.seatOffset.y && left.seatOffset.z == right.seatOffset.z
-        && left.vehicleTickYaw == right.vehicleTickYaw;
-}
-
-// Minecraft yaw increases clockwise around +Y (forward is (-sin(yaw), cos(yaw))), so rotating (x, z) by deltaYaw
-// gives (x*cos - z*sin, x*sin + z*cos).
-EntityRenderPosition rotateHorizontalOffset(EntityRenderPosition const& offset, float deltaYawDegrees) noexcept {
-    if (!std::isfinite(deltaYawDegrees) || std::abs(deltaYawDegrees) < 1e-5f) return offset;
-    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
-    float const     rad       = deltaYawDegrees * kDegToRad;
-    float const     c         = std::cos(rad);
-    float const     s         = std::sin(rad);
-    return EntityRenderPosition{offset.x * c - offset.z * s, offset.y, offset.x * s + offset.z * c};
-}
-
-struct RidingAttachmentUpdate {
-    EntityRenderKey                       key{};
-    std::optional<ReplayRidingAttachment> attachment;
-};
-
-void syncRidingAttachments(std::vector<RidingAttachmentUpdate> const& updates) {
-    if (updates.empty()) return;
-    auto const current = gRidingAttachments.load(std::memory_order_acquire);
-    bool       changed = false;
-    for (auto const& update : updates) {
-        if (!update.attachment) {
-            if (current && current->contains(update.key)) {
-                changed = true;
-                break;
-            }
-        } else {
-            if (!current) {
-                changed = true;
-                break;
-            }
-            auto const it = current->find(update.key);
-            if (it == current->end() || !sameAttachment(it->second, *update.attachment)) {
-                changed = true;
-                break;
-            }
-        }
-    }
-    if (!changed) return;
-
-    std::scoped_lock lock(gPendingMutex);
-    auto const       latest = gRidingAttachments.load(std::memory_order_acquire);
-    auto next = latest ? std::make_shared<RidingAttachmentMap>(*latest) : std::make_shared<RidingAttachmentMap>();
-    for (auto const& update : updates) {
-        if (update.attachment && finite(*update.attachment)) {
-            next->insert_or_assign(update.key, *update.attachment);
-        } else {
-            next->erase(update.key);
-        }
-    }
-    gRidingAttachments.store(std::move(next), std::memory_order_release);
 }
 
 std::optional<ReplayRidingAttachment>
@@ -272,189 +142,6 @@ resolveActorRidingAttachment(Actor const& actor, std::unordered_map<Actor const*
     return attachment;
 }
 
-float interpolateAngle(float previous, float current, float amount) noexcept {
-    return previous + std::remainder(current - previous, 360.0f) * amount;
-}
-
-EntityRenderPose samplePose(EntityPoseHistory const& history, ReplaySampleTime const& sample) noexcept {
-    auto const time = sample.value();
-    if (time <= static_cast<long double>(history.previousTick)) return history.previous;
-    if (time >= static_cast<long double>(history.currentTick) || history.currentTick <= history.previousTick) {
-        return history.current;
-    }
-
-    float const amount = static_cast<float>(
-        (time - static_cast<long double>(history.previousTick))
-        / static_cast<long double>(history.currentTick - history.previousTick)
-    );
-    return EntityRenderPose{
-        {
-         std::lerp(history.previous.position.x, history.current.position.x, amount),
-         std::lerp(history.previous.position.y, history.current.position.y, amount),
-         std::lerp(history.previous.position.z, history.current.position.z, amount),
-         },
-        interpolateAngle(history.previous.pitch, history.current.pitch, amount),
-        interpolateAngle(history.previous.yaw, history.current.yaw, amount),
-        interpolateAngle(history.previous.headYaw, history.current.headYaw, amount),
-        interpolateAngle(history.previous.bodyYaw, history.current.bodyYaw, amount),
-    };
-}
-
-struct SampledWalkAnimation {
-    float speed{};
-    float pos{};
-};
-
-SampledWalkAnimation
-sampleWalkAnimation(EntityWalkAnimationHistory const& history, ReplaySampleTime const& sample) noexcept {
-    auto const time = sample.value();
-    if (time <= static_cast<long double>(history.previousTick)) {
-        return {history.previousSpeed, history.previousPos};
-    }
-    if (time >= static_cast<long double>(history.currentTick) || history.currentTick <= history.previousTick) {
-        return {history.currentSpeed, history.currentPos};
-    }
-
-    float const amount = static_cast<float>(
-        (time - static_cast<long double>(history.previousTick))
-        / static_cast<long double>(history.currentTick - history.previousTick)
-    );
-    return {
-        std::lerp(history.previousSpeed, history.currentSpeed, amount),
-        std::lerp(history.previousPos, history.currentPos, amount),
-    };
-}
-
-// Replaces the straight-line pitch and yaw with the recorded frames when the sample falls in their tick.
-void applyLocalView(
-    EntityRenderPose&        pose,
-    LocalViewHistory const*  view,
-    EntityRenderKey const&   key,
-    EntityPoseHistory const& history,
-    ReplaySampleTime const&  sample
-) noexcept {
-    if (!view || !(view->key == key) || view->samples.empty()) return;
-    int64_t const start  = std::max<int64_t>(0, view->tick - 1);
-    float const   amount = static_cast<float>(sample.value() - static_cast<long double>(start));
-    if (!(amount > 0.0f && amount < 1.0f)) return;
-
-    auto const from             = samplePose(history, ReplaySampleTime{start, 1});
-    auto const to               = samplePose(history, ReplaySampleTime{view->tick, 1});
-    float      previousFraction = 0.0f;
-    float      previousPitch    = from.pitch;
-    float      previousYaw      = from.yaw;
-    for (auto const& frame : view->samples) {
-        if (amount <= frame.fraction) {
-            float const local = (amount - previousFraction) / (frame.fraction - previousFraction);
-            pose.pitch        = interpolateAngle(previousPitch, frame.pitch, local);
-            pose.yaw          = interpolateAngle(previousYaw, frame.yaw, local);
-            return;
-        }
-        previousFraction = frame.fraction;
-        previousPitch    = frame.pitch;
-        previousYaw      = frame.yaw;
-    }
-    float const local = (amount - previousFraction) / (1.0f - previousFraction);
-    pose.pitch        = interpolateAngle(previousPitch, to.pitch, local);
-    pose.yaw          = interpolateAngle(previousYaw, to.yaw, local);
-}
-
-std::optional<EntityRenderPosition> resolveRidingPosition(
-    EntityRenderKey            key,
-    EntityPoseMap const&       poses,
-    RidingAttachmentMap const& attachments,
-    ReplaySampleTime const&    sample
-) noexcept {
-    ReplayRidingAttachment const* chain[16]{};
-    size_t                        depth  = 0;
-    EntityRenderKey               cursor = key;
-    while (depth < 16) {
-        auto const it = attachments.find(cursor);
-        if (it == attachments.end()) break;
-        chain[depth++] = &it->second;
-        cursor         = it->second.vehicleKey;
-        if (cursor == key) return std::nullopt;
-    }
-    if (depth == 0) return std::nullopt;
-
-    auto const rootHistory = poses.find(cursor);
-    if (rootHistory == poses.end()) return std::nullopt;
-    auto                 rootPose = samplePose(rootHistory->second, sample);
-    EntityRenderPosition pos      = rootPose.position;
-    float                yaw      = rootPose.yaw;
-
-    for (size_t i = depth; i > 0; --i) {
-        auto const*                att      = chain[i - 1];
-        float const                deltaYaw = std::remainder(yaw - att->vehicleTickYaw, 360.0f);
-        EntityRenderPosition const rotated  = rotateHorizontalOffset(att->seatOffset, deltaYaw);
-        pos                  = EntityRenderPosition{pos.x + rotated.x, pos.y + rotated.y, pos.z + rotated.z};
-        if (i > 1) {
-            auto const nextHistory = poses.find(chain[i - 2]->vehicleKey);
-            if (nextHistory == poses.end()) return std::nullopt;
-            yaw = samplePose(nextHistory->second, sample).yaw;
-        }
-    }
-    return pos;
-}
-
-CameraOffsetSample sampleCameraOffset(CameraOffsetHistory const& history, ReplaySampleTime const& sample) noexcept {
-    auto const time = sample.value();
-    if (time <= static_cast<long double>(history.previousTick)) return history.previous;
-    if (time >= static_cast<long double>(history.currentTick) || history.currentTick <= history.previousTick) {
-        return history.current;
-    }
-
-    float const amount = static_cast<float>(
-        (time - static_cast<long double>(history.previousTick))
-        / static_cast<long double>(history.currentTick - history.previousTick)
-    );
-    auto const& previous = history.previous;
-    auto const& current  = history.current;
-    // A zero FOV means the renderer had produced none yet and must not be blended in.
-    float const fov =
-        previous.fov > 0.0f && current.fov > 0.0f ? std::lerp(previous.fov, current.fov, amount) : current.fov;
-    std::optional<EntityRenderPose> view = current.view ? current.view : previous.view;
-    // Entering or leaving the view fades its weight instead of switching on a tick boundary.
-    float viewWeight = previous.view && current.view ? 1.0f
-                     : current.view                  ? amount
-                     : previous.view                 ? 1.0f - amount
-                                                     : 0.0f;
-    if (previous.view && current.view) {
-        auto const& a = *previous.view;
-        auto const& b = *current.view;
-        view          = EntityRenderPose{
-            {
-             std::lerp(a.position.x, b.position.x, amount),
-             std::lerp(a.position.y, b.position.y, amount),
-             std::lerp(a.position.z, b.position.z, amount),
-             },
-            interpolateAngle(a.pitch, b.pitch, amount),
-            interpolateAngle(a.yaw, b.yaw, amount),
-            interpolateAngle(a.headYaw, b.headYaw, amount),
-            interpolateAngle(a.bodyYaw, b.bodyYaw, amount),
-        };
-    }
-    return CameraOffsetSample{
-        {
-         std::lerp(previous.offset.x, current.offset.x, amount),
-         std::lerp(previous.offset.y, current.offset.y, amount),
-         std::lerp(previous.offset.z, current.offset.z, amount),
-         },
-        fov,
-        view,
-        viewWeight,
-        std::lerp(previous.sleepTicks, current.sleepTicks, amount),
-    };
-}
-
-std::optional<CameraOffsetSample> sampleSubjectCamera(ReplaySampleTime const& sample) {
-    if (auto const history = gCameraOffset.load(std::memory_order_acquire)) return sampleCameraOffset(*history, sample);
-    // The snapshot's sample stays pending until the first tick commits it.
-    std::scoped_lock lock(gPendingMutex);
-    if (gPendingCameraOffset) return gPendingCameraOffset->current;
-    return std::nullopt;
-}
-
 // Local-player camera offset measured 2026-10-25: standing 0, sneak 0.35 below, swim 1.22 below, ~8 ticks.
 constexpr float kSneakCameraOffsetY = -0.35f;
 constexpr float kSwimCameraOffsetY  = -1.22f;
@@ -472,13 +159,18 @@ void resetPosture() noexcept {
     gPostureTick = -1;
 }
 
-Vec3 computeSampledDelta(EntityPoseHistory const& history, Vec3 const& fallbackDelta) noexcept {
-    if (history.currentTick > history.previousTick) {
-        float const invTicks = 1.0f / static_cast<float>(history.currentTick - history.previousTick);
-        Vec3 const  sampledDelta{
-            (history.current.position.x - history.previous.position.x) * invTicks,
-            (history.current.position.y - history.previous.position.y) * invTicks,
-            (history.current.position.z - history.previous.position.z) * invTicks,
+Vec3 computeSampledDelta(
+    core::replay::EntityPoseHistory const& poseHistory,
+    EntityRenderKey                        key,
+    Vec3 const&                            fallbackDelta
+) {
+    auto const previous = poseHistory.sampleCommittedPose(key, ReplaySampleTime{0, 1});
+    auto const current = poseHistory.sampleCommittedPose(key, ReplaySampleTime{std::numeric_limits<int64_t>::max(), 1});
+    if (previous && current) {
+        Vec3 const sampledDelta{
+            current->position.x - previous->position.x,
+            current->position.y - previous->position.y,
+            current->position.z - previous->position.z,
         };
         if (std::isfinite(sampledDelta.x) && std::isfinite(sampledDelta.y) && std::isfinite(sampledDelta.z)) {
             return sampledDelta;
@@ -641,12 +333,11 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
     if (!sample.isValid() || ScopedReplayEntityPose::State::gActiveState) return {};
 
     try {
-        auto const poses          = gEntityPoses.load(std::memory_order_acquire);
-        auto const walkAnimations = gEntityWalkAnimations.load(std::memory_order_acquire);
-        auto const localView      = gLocalView.load(std::memory_order_acquire);
-        auto       state          = std::make_unique<ScopedReplayEntityPose::State>();
+        auto&      poseHistory = history();
+        bool const hasPoses    = poseHistory.hasCommittedPoses();
+        auto       state       = std::make_unique<ScopedReplayEntityPose::State>();
         state->actors.reserve(targets.size());
-        if (walkAnimations) state->walkAnimations.reserve(targets.size());
+        state->walkAnimations.reserve(targets.size());
 
         // Frames right after a dimension switch have no committed poses yet; the hidden subject must still be hidden.
         uint8_t hiddenMask = gSubjectHidden.load(std::memory_order_acquire);
@@ -685,22 +376,19 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                 target.actor->mUpdateBonesAndEffects = true;
                 target.actor->mUpdateEffects         = true;
             }
-            if (walkAnimations) {
-                if (auto const walkIt = walkAnimations->find(target.key); walkIt != walkAnimations->end()) {
-                    if (auto* walkAnim = game::compat::walkAnimationComponent(*target.actor)) {
-                        auto const sampledWalk = sampleWalkAnimation(walkIt->second, sample);
-                        state->walkAnimations.emplace_back(
-                            ScopedReplayEntityPose::State::WalkAnimationState{
-                                walkAnim,
-                                static_cast<float>(walkAnim->mWalkAnimSpeedO),
-                                static_cast<float>(walkAnim->mWalkAnimSpeed),
-                                static_cast<float>(walkAnim->mWalkAnimPos),
-                            }
-                        );
-                        walkAnim->mWalkAnimSpeedO = sampledWalk.speed;
-                        walkAnim->mWalkAnimSpeed  = sampledWalk.speed;
-                        walkAnim->mWalkAnimPos    = sampledWalk.pos;
-                    }
+            if (auto const sampledWalk = poseHistory.sampleWalkAnimation(target.key, sample)) {
+                if (auto* walkAnim = game::compat::walkAnimationComponent(*target.actor)) {
+                    state->walkAnimations.emplace_back(
+                        ScopedReplayEntityPose::State::WalkAnimationState{
+                            walkAnim,
+                            static_cast<float>(walkAnim->mWalkAnimSpeedO),
+                            static_cast<float>(walkAnim->mWalkAnimSpeed),
+                            static_cast<float>(walkAnim->mWalkAnimPos),
+                        }
+                    );
+                    walkAnim->mWalkAnimSpeedO = sampledWalk->speed;
+                    walkAnim->mWalkAnimSpeed  = sampledWalk->speed;
+                    walkAnim->mWalkAnimPos    = sampledWalk->pos;
                 }
             }
 
@@ -708,7 +396,7 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
             else nonRidingTargets.push_back(&target);
         }
 
-        if (poses) {
+        if (hasPoses) {
             struct VehicleDelta {
                 Vec3  origStatePos{};
                 Vec3  newExportPos{};
@@ -718,12 +406,13 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
 
             std::unordered_map<Actor const*, VehicleDelta> vehicleDeltas;
             vehicleDeltas.reserve(targets.size());
-            std::vector<RidingAttachmentUpdate> attachmentUpdates;
+            std::vector<std::pair<EntityRenderKey, std::optional<ReplayRidingAttachment>>> attachmentUpdates;
             attachmentUpdates.reserve(targets.size());
 
             auto const applyTarget = [&](EntityRenderTarget const& target, std::optional<Vec3> const& lockedPos) {
-                auto const history = poses->find(target.key);
-                if (history == poses->end()) return false;
+                auto const sampledOpt = poseHistory.sampleCommittedPose(target.key, sample);
+                if (!sampledOpt) return false;
+                auto const& sampled = *sampledOpt;
 
                 auto& context              = target.actor->getEntityContext();
                 auto* renderPosition       = context.tryGetComponent<RenderPositionComponent>().as_ptr();
@@ -735,9 +424,6 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                 auto* headRotation         = context.tryGetComponent<ActorHeadRotationComponent>().as_ptr();
                 auto* bodyRotation         = context.tryGetComponent<MobBodyRotationComponent>().as_ptr();
                 if (!stateVector || !renderPosition || !actorRotation) return false;
-
-                auto sampled = samplePose(history->second, sample);
-                applyLocalView(sampled, localView.get(), target.key, history->second, sample);
 
                 Vec3 const  origStatePos    = stateVector->mPos.get();
                 float const origYaw         = static_cast<float>(actorRotation->mRot.get().y);
@@ -786,7 +472,7 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                     // their per-tick velocity for gliding posture and Molang locomotion queries.
                     applied.stateVector->mPosDelta =
                         isHiddenSubject ? applied.statePositionDelta
-                                        : computeSampledDelta(history->second, applied.statePositionDelta);
+                                        : computeSampledDelta(poseHistory, target.key, applied.statePositionDelta);
                     applied.renderPosition->mValue = applied.exportPosition;
                     vehicleDeltas.emplace(
                         target.actor,
@@ -833,7 +519,7 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
 
             // Pass 1: position all non-riding actors (including vehicles) and record their tick->frame deltas.
             for (auto const* target : nonRidingTargets) {
-                attachmentUpdates.push_back({target->key, std::nullopt});
+                attachmentUpdates.emplace_back(target->key, std::nullopt);
                 (void)applyTarget(*target, std::nullopt);
             }
 
@@ -854,37 +540,38 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                     auto const attachment =
                         attachmentIt != resolvedAttachments.end() ? attachmentIt->second : std::nullopt;
                     if (!attachment) {
-                        attachmentUpdates.push_back({target->key, std::nullopt});
+                        attachmentUpdates.emplace_back(target->key, std::nullopt);
                         (void)applyTarget(*target, std::nullopt);
                         continue;
                     }
                     float const deltaYaw = std::remainder(it->second.newYaw - attachment->vehicleTickYaw, 360.0f);
-                    EntityRenderPosition const rotated = rotateHorizontalOffset(attachment->seatOffset, deltaYaw);
-                    Vec3 const  lockedPos{
+                    EntityRenderPosition const rotated =
+                        core::replay::rotateHorizontalOffset(attachment->seatOffset, deltaYaw);
+                    Vec3 const lockedPos{
                         it->second.newExportPos.x + rotated.x,
                         it->second.newExportPos.y + rotated.y,
                         it->second.newExportPos.z + rotated.z,
                     };
                     if (applyTarget(*target, lockedPos)) {
-                        attachmentUpdates.push_back({target->key, attachment});
+                        attachmentUpdates.emplace_back(target->key, attachment);
                     } else {
-                        attachmentUpdates.push_back({target->key, std::nullopt});
+                        attachmentUpdates.emplace_back(target->key, std::nullopt);
                     }
                 }
                 if (!progressed) {
                     for (auto const* target : remaining) {
-                        attachmentUpdates.push_back({target->key, std::nullopt});
+                        attachmentUpdates.emplace_back(target->key, std::nullopt);
                         (void)applyTarget(*target, std::nullopt);
                     }
                     break;
                 }
                 pendingRiding = std::move(remaining);
             }
-            syncRidingAttachments(attachmentUpdates);
+            poseHistory.publishRidingAttachments(attachmentUpdates);
         }
 
         if (!state->hidden) gNauseaStamp.store(0, std::memory_order_release);
-        if (!poses && !state->hidden && state->walkAnimations.empty()) return {};
+        if (!hasPoses && !state->hidden && state->walkAnimations.empty()) return {};
 
         state->previous                             = ScopedReplayEntityPose::State::gActiveState;
         ScopedReplayEntityPose::State::gActiveState = state.get();
@@ -916,10 +603,7 @@ void syncReplayEntityBoundingBox(Actor& actor, EntityRenderPosition const& posit
 }
 
 void queueReplayEntityPose(EntityRenderKey key, EntityRenderPose previous, EntityRenderPose current) {
-    if (!finite(previous) || !finite(current)) return;
-    std::scoped_lock lock(gPendingMutex);
-    auto [entry, inserted] = gPending.try_emplace(key, PendingEntityPose{previous, current});
-    if (!inserted) entry->second.current = current;
+    history().queuePose(key, previous, current);
 }
 
 void queueReplayEntityWalkAnimation(
@@ -929,36 +613,13 @@ void queueReplayEntityWalkAnimation(
     float           previousPos,
     float           currentPos
 ) {
-    if (!std::isfinite(previousSpeed) || !std::isfinite(currentSpeed) || !std::isfinite(previousPos)
-        || !std::isfinite(currentPos)) {
-        return;
-    }
-    std::scoped_lock lock(gPendingMutex);
-    auto [entry, inserted] = gPendingWalkAnimations.try_emplace(
-        key,
-        PendingEntityWalkAnimation{previousSpeed, currentSpeed, previousPos, currentPos}
-    );
-    if (!inserted) {
-        entry->second.currentSpeed = currentSpeed;
-        entry->second.currentPos   = currentPos;
-    }
+    history().queueWalkAnimation(key, previousSpeed, currentSpeed, previousPos, currentPos);
 }
 
-void removeReplayEntityWalkAnimation(EntityRenderKey key) {
-    std::scoped_lock lock(gPendingMutex);
-    gPendingWalkAnimations.erase(key);
-    auto const current = gEntityWalkAnimations.load(std::memory_order_acquire);
-    if (!current || !current->contains(key)) return;
-    auto next = std::make_shared<EntityWalkAnimationMap>(*current);
-    next->erase(key);
-    gEntityWalkAnimations.store(std::move(next), std::memory_order_release);
-}
+void removeReplayEntityWalkAnimation(EntityRenderKey key) { history().removeWalkAnimation(key); }
 
 void noteReplayEntityRidingAttachment(EntityRenderKey passengerKey, std::optional<ReplayRidingAttachment> attachment) {
-    if (attachment && !finite(*attachment)) attachment.reset();
-    syncRidingAttachments({
-        {passengerKey, attachment}
-    });
+    history().noteRidingAttachment(passengerKey, std::move(attachment));
 }
 
 void refreshReplayRidingAttachments(std::vector<EntityRenderTarget> const& targets) {
@@ -971,145 +632,28 @@ void refreshReplayRidingAttachments(std::vector<EntityRenderTarget> const& targe
     }
     if (actorKeys.empty()) return;
 
-    std::vector<RidingAttachmentUpdate> updates;
+    std::vector<std::pair<EntityRenderKey, std::optional<ReplayRidingAttachment>>> updates;
     updates.reserve(actorKeys.size());
     for (auto const& target : targets) {
         if (!target.actor) continue;
-        updates.push_back({target.key, resolveActorRidingAttachment(*target.actor, actorKeys)});
+        updates.emplace_back(target.key, resolveActorRidingAttachment(*target.actor, actorKeys));
     }
-    syncRidingAttachments(updates);
+    history().publishRidingAttachments(updates);
 }
 
 void queueReplaySubjectCameraOffset(EntityRenderPosition offset, float fov, std::optional<EntityRenderPose> view) {
-    if (!finite(offset)) return;
-    if (view && !finite(*view)) view.reset();
-    CameraOffsetSample const
-        sample{offset, std::isfinite(fov) && fov > 1.0f && fov < 179.0f ? fov : 0.0f, view, view ? 1.0f : 0.0f};
-    std::scoped_lock         lock(gPendingMutex);
-    if (gPendingCameraOffset) gPendingCameraOffset->current = sample;
-    else gPendingCameraOffset = PendingCameraOffset{sample, sample};
+    history().queueCameraOffset(offset, fov, std::move(view));
 }
 
 void queueReplayLocalViewSamples(EntityRenderKey key, std::vector<LocalViewSample> samples) {
-    std::erase_if(samples, [](LocalViewSample const& value) {
-        return !(value.fraction > 0.0f && value.fraction < 1.0f) || !std::isfinite(value.pitch)
-            || !std::isfinite(value.yaw);
-    });
-    std::ranges::stable_sort(samples, {}, &LocalViewSample::fraction);
-    auto const duplicates = std::ranges::unique(samples, {}, &LocalViewSample::fraction);
-    samples.erase(duplicates.begin(), duplicates.end());
-    std::scoped_lock lock(gPendingMutex);
-    if (samples.empty()) gPendingLocalView.reset();
-    else gPendingLocalView = LocalViewHistory{key, 0, std::move(samples)};
+    history().queueLocalViewSamples(key, std::move(samples));
 }
 
-void commitReplayEntityPoses(int64_t tick) {
-    if (tick < 0) return;
-    std::scoped_lock lock(gPendingMutex);
-    if (gPendingCameraOffset) {
-        auto const existing = gCameraOffset.load(std::memory_order_acquire);
-        auto const previous = existing ? existing->current : gPendingCameraOffset->previous;
-        gPendingCameraOffset->current.sleepTicks =
-            gPendingCameraOffset->current.view ? previous.sleepTicks + 1.0f : 0.0f;
-        gCameraOffset.store(
-            std::make_shared<CameraOffsetHistory const>(
-                CameraOffsetHistory{std::max<int64_t>(0, tick - 1), tick, previous, gPendingCameraOffset->current}
-            ),
-            std::memory_order_release
-        );
-        gPendingCameraOffset.reset();
-    }
-    // Each tick replaces the frames; a tick without them interpolates in a straight line.
-    if (gPendingLocalView) {
-        gPendingLocalView->tick = tick;
-        gLocalView.store(
-            std::make_shared<LocalViewHistory const>(std::move(*gPendingLocalView)),
-            std::memory_order_release
-        );
-        gPendingLocalView.reset();
-    } else if (gLocalView.load(std::memory_order_acquire)) {
-        gLocalView.store({}, std::memory_order_release);
-    }
-    if (!gPendingWalkAnimations.empty()) {
-        auto const currentWalk = gEntityWalkAnimations.load(std::memory_order_acquire);
-        auto       nextWalk    = currentWalk ? std::make_shared<EntityWalkAnimationMap>(*currentWalk)
-                                             : std::make_shared<EntityWalkAnimationMap>();
-        nextWalk->reserve(nextWalk->size() + gPendingWalkAnimations.size());
-        for (auto const& [key, pending] : gPendingWalkAnimations) {
-            nextWalk->insert_or_assign(
-                key,
-                EntityWalkAnimationHistory{
-                    std::max<int64_t>(0, tick - 1),
-                    tick,
-                    pending.previousSpeed,
-                    pending.currentSpeed,
-                    pending.previousPos,
-                    pending.currentPos,
-                }
-            );
-        }
-        gPendingWalkAnimations.clear();
-        gEntityWalkAnimations.store(std::move(nextWalk), std::memory_order_release);
-    }
-    if (gPending.empty()) return;
+void commitReplayEntityPoses(int64_t tick) { history().commit(tick); }
 
-    auto const current = gEntityPoses.load(std::memory_order_acquire);
-    auto       next    = current ? std::make_shared<EntityPoseMap>(*current) : std::make_shared<EntityPoseMap>();
-    next->reserve(next->size() + gPending.size());
-    for (auto const& [key, pending] : gPending) {
-        auto const existing = next->find(key);
-        auto const previous = existing == next->end() ? pending.previous : existing->second.current;
-        next->insert_or_assign(key, EntityPoseHistory{std::max<int64_t>(0, tick - 1), tick, previous, pending.current});
-    }
-    gPending.clear();
-    gEntityPoses.store(std::move(next), std::memory_order_release);
-}
+void removeReplayEntityPose(EntityRenderKey key) { history().remove(key); }
 
-void removeReplayEntityPose(EntityRenderKey key) {
-    std::scoped_lock lock(gPendingMutex);
-    gPending.erase(key);
-    gPendingWalkAnimations.erase(key);
-    if (auto const walkAnims = gEntityWalkAnimations.load(std::memory_order_acquire);
-        walkAnims && walkAnims->contains(key)) {
-        auto nextWalk = std::make_shared<EntityWalkAnimationMap>(*walkAnims);
-        nextWalk->erase(key);
-        gEntityWalkAnimations.store(std::move(nextWalk), std::memory_order_release);
-    }
-    if (gPendingLocalView && gPendingLocalView->key == key) gPendingLocalView.reset();
-    if (auto const view = gLocalView.load(std::memory_order_acquire); view && view->key == key) {
-        gLocalView.store({}, std::memory_order_release);
-    }
-    if (auto const attachments = gRidingAttachments.load(std::memory_order_acquire)) {
-        bool const hasKey = attachments->contains(key) || std::ranges::any_of(*attachments, [&](auto const& entry) {
-                                return entry.second.vehicleKey == key;
-                            });
-        if (hasKey) {
-            auto nextAttachments = std::make_shared<RidingAttachmentMap>(*attachments);
-            std::erase_if(*nextAttachments, [&](auto const& entry) {
-                return entry.first == key || entry.second.vehicleKey == key;
-            });
-            gRidingAttachments.store(std::move(nextAttachments), std::memory_order_release);
-        }
-    }
-    auto const current = gEntityPoses.load(std::memory_order_acquire);
-    if (!current || !current->contains(key)) return;
-    auto next = std::make_shared<EntityPoseMap>(*current);
-    next->erase(key);
-    gEntityPoses.store(std::move(next), std::memory_order_release);
-}
-
-void clearReplayEntityPoses() {
-    std::scoped_lock lock(gPendingMutex);
-    gPending.clear();
-    gPendingWalkAnimations.clear();
-    gPendingCameraOffset.reset();
-    gCameraOffset.store({}, std::memory_order_release);
-    gPendingLocalView.reset();
-    gLocalView.store({}, std::memory_order_release);
-    gRidingAttachments.store({}, std::memory_order_release);
-    gEntityWalkAnimations.store({}, std::memory_order_release);
-    gEntityPoses.store({}, std::memory_order_release);
-}
+void clearReplayEntityPoses() { history().clear(); }
 
 void setReplaySubject(std::optional<EntityRenderKey> key) {
     if (!key) {
@@ -1226,66 +770,7 @@ std::optional<EntityRenderPose> sampleReplayEntityPose(
     float                   eyeHeight,
     float                   postureOffsetY
 ) {
-    std::optional<EntityRenderPose> found;
-    auto const                      poses = gEntityPoses.load(std::memory_order_acquire);
-    if (poses) {
-        if (auto const entry = poses->find(key); entry != poses->end()) {
-            found = samplePose(entry->second, sample);
-            applyLocalView(*found, gLocalView.load(std::memory_order_acquire).get(), key, entry->second, sample);
-        }
-    }
-    if (!found) {
-        // The seeded pose stays pending until the first tick commits it.
-        std::scoped_lock lock(gPendingMutex);
-        if (auto const pending = gPending.find(key); pending != gPending.end()) found = pending->second.current;
-    }
-    if (!found) return std::nullopt;
-    auto pose = *found;
-
-    bool attachedToVehicle = false;
-    if (poses) {
-        if (auto const attachments = gRidingAttachments.load(std::memory_order_acquire)) {
-            if (auto const attachedPos = resolveRidingPosition(key, *poses, *attachments, sample)) {
-                pose.position     = *attachedPos;
-                attachedToVehicle = true;
-            }
-        }
-    }
-
-    // Any other entity records its feet and turns its head independently of its body.
-    if (!isPlayer) {
-        pose.position.y += std::isfinite(eyeHeight) ? std::max(0.0f, eyeHeight) : 0.0f;
-        pose.yaw = pose.headYaw;
-        return pose;
-    }
-    // Recorded player positions are already standing eye height. The recorder uses its recorded camera offset.
-    // Another player has no such track, so sneak and swim add the offset measured on the local player.
-    if (!isRecorder) {
-        if (!attachedToVehicle) {
-            pose.position.y += std::isfinite(postureOffsetY) ? postureOffsetY : 0.0f;
-        }
-        return pose;
-    }
-    if (auto const camera = sampleSubjectCamera(sample)) {
-        if (!attachedToVehicle) {
-            pose.position.x += camera->offset.x;
-            pose.position.y += camera->offset.y;
-            pose.position.z += camera->offset.z;
-        }
-        if (camera->view && camera->viewWeight > 0.0f) {
-            // The recorded game camera replaces the actor pose (sleeping), faded in and out at its edges.
-            float const w = std::clamp(camera->viewWeight, 0.0f, 1.0f);
-            auto const& v = *camera->view;
-            pose.position = {
-                std::lerp(pose.position.x, v.position.x, w),
-                std::lerp(pose.position.y, v.position.y, w),
-                std::lerp(pose.position.z, v.position.z, w),
-            };
-            pose.pitch = interpolateAngle(pose.pitch, v.pitch, w);
-            pose.yaw   = interpolateAngle(pose.yaw, v.yaw, w);
-        }
-    }
-    return pose;
+    return history().sample(key, sample, isRecorder, isPlayer, eyeHeight, postureOffsetY);
 }
 
 std::optional<EntityRenderPose> sampleReplaySubjectPose(ReplaySampleTime const& sample) {
@@ -1309,7 +794,7 @@ float sampleReplaySubjectViewWeight(ReplaySampleTime const& sample) {
         gSubjectSleepTicks.store(replaySubjectPostureSleepTicks(), std::memory_order_relaxed);
         return weight;
     }
-    auto const camera = sampleSubjectCamera(sample);
+    auto const  camera = history().sampleCameraOffset(sample);
     float const weight = camera && camera->view ? camera->viewWeight : 0.0f;
     gSubjectViewWeight.store(weight, std::memory_order_relaxed);
     gSubjectSleepTicks.store(camera && camera->view ? camera->sleepTicks : 0.0f, std::memory_order_relaxed);
@@ -1318,7 +803,7 @@ float sampleReplaySubjectViewWeight(ReplaySampleTime const& sample) {
 
 std::optional<float> sampleReplaySubjectFov(ReplaySampleTime const& sample) {
     if (!isReplaySubjectRecorder()) return 70.0f;
-    auto const camera = sampleSubjectCamera(sample);
+    auto const camera = history().sampleCameraOffset(sample);
     if (camera && camera->fov > 0.0f) return camera->fov;
     return std::nullopt;
 }

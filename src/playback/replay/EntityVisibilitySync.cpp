@@ -19,18 +19,7 @@ void EntityVisibilitySync::apply(
     });
     if (!update) return;
 
-    visuals::EntityVisibilitySnapshot snapshot;
-    snapshot.hiddenUniqueIds   = std::move(update->hiddenUniqueIds);
-    snapshot.hidePlayers       = update->hidePlayers;
-    snapshot.hideSpectators    = update->hideSpectators;
-    snapshot.hideHostileMobs   = update->hideHostileMobs;
-    snapshot.hidePassiveMobs   = update->hidePassiveMobs;
-    snapshot.hideItemDrops     = update->hideItemDrops;
-    snapshot.hideXpOrbs        = update->hideXpOrbs;
-    snapshot.hideProjectiles   = update->hideProjectiles;
-    snapshot.hideOtherEntities = update->hideOtherEntities;
-    snapshot.hideParticles     = update->hideParticles;
-    visuals::setEntityVisibility(std::move(snapshot));
+    visuals::setEntityVisibility(std::move(*update));
 }
 
 void EntityVisibilitySync::invalidate() noexcept { mDiff.invalidate(); }

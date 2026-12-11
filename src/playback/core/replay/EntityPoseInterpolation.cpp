@@ -259,6 +259,7 @@ struct EntityPoseHistory::State {
         }
         if (!changed) return;
 
+        std::scoped_lock lock(pendingMutex);
         publishCopy(attachments, [&](AttachmentMap& next) {
             for (auto const& [key, attachment] : updates) {
                 if (attachment && finite(*attachment)) next.insert_or_assign(key, *attachment);
@@ -333,6 +334,22 @@ void EntityPoseHistory::noteRidingAttachment(
     mState->publishAttachments({
         {passengerKey, std::move(attachment)}
     });
+}
+
+void EntityPoseHistory::publishRidingAttachments(
+    std::vector<std::pair<EntityRenderKey, std::optional<ReplayRidingAttachment>>> const& updates
+) {
+    if (updates.empty()) return;
+    std::vector<std::pair<EntityRenderKey, std::optional<ReplayRidingAttachment>>> validated;
+    validated.reserve(updates.size());
+    for (auto const& [key, attachment] : updates) {
+        if (attachment && !finite(*attachment)) {
+            validated.emplace_back(key, std::nullopt);
+        } else {
+            validated.emplace_back(key, attachment);
+        }
+    }
+    mState->publishAttachments(validated);
 }
 
 void EntityPoseHistory::refreshRidingAttachments(
@@ -477,6 +494,23 @@ void EntityPoseHistory::clear() {
     mState->attachments.store(std::shared_ptr<AttachmentMap const>{});
     mState->walks.store(std::shared_ptr<WalkMap const>{});
     mState->poses.store(std::shared_ptr<PoseMap const>{});
+}
+
+bool EntityPoseHistory::hasCommittedPoses() const noexcept {
+    if (!mState) return false;
+    auto const poses = mState->poses.load();
+    return poses && !poses->empty();
+}
+
+std::optional<EntityRenderPose>
+EntityPoseHistory::sampleCommittedPose(EntityRenderKey key, ReplaySampleTime const& time) const {
+    auto const poses = mState->poses.load();
+    if (!poses) return std::nullopt;
+    auto const entry = poses->find(key);
+    if (entry == poses->end()) return std::nullopt;
+    auto sampled = samplePose(entry->second, time);
+    applyLocalView(sampled, mState->localView.load().get(), key, entry->second, time);
+    return sampled;
 }
 
 std::optional<EntityRenderPose> EntityPoseHistory::sample(

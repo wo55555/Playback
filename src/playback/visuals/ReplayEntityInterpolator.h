@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "playback/core/replay/EntityPoseInterpolation.h"
 #include "playback/visuals/ReplaySampleTime.h"
 
 #include <cstdint>
@@ -13,26 +14,11 @@ struct RenderPositionComponent;
 
 namespace playback::visuals {
 
-struct EntityRenderKey {
-    uint32_t registryId{};
-    uint32_t entityId{};
-
-    bool operator==(EntityRenderKey const&) const = default;
-};
-
-struct EntityRenderPosition {
-    float x{};
-    float y{};
-    float z{};
-};
-
-struct EntityRenderPose {
-    EntityRenderPosition position;
-    float                pitch{};
-    float                yaw{};
-    float                headYaw{};
-    float                bodyYaw{};
-};
+using core::replay::EntityRenderKey;
+using core::replay::EntityRenderPose;
+using core::replay::EntityRenderPosition;
+using core::replay::LocalViewSample;
+using core::replay::ReplayRidingAttachment;
 
 struct EntityRenderTarget {
     EntityRenderKey key;
@@ -57,24 +43,9 @@ void queueReplayEntityWalkAnimation(
 );
 void removeReplayEntityWalkAnimation(EntityRenderKey key);
 
-// Vehicle seat relation published at tick/render time so a riding passenger stays locked to its vehicle's
-// interpolated position and yaw during both rendering and camera sampling.
-struct ReplayRidingAttachment {
-    EntityRenderKey      vehicleKey{};
-    EntityRenderPosition seatOffset{}; // passenger tick pos minus vehicle tick pos in world frame at vehicleTickYaw
-    float                vehicleTickYaw{0.0f};
-};
-
 void noteReplayEntityRidingAttachment(EntityRenderKey passengerKey, std::optional<ReplayRidingAttachment> attachment);
 
 void refreshReplayRidingAttachments(std::vector<EntityRenderTarget> const& targets);
-
-// The recorded local player's view at one rendered frame between two ticks; fraction is the partial tick.
-struct LocalViewSample {
-    float fraction{};
-    float pitch{};
-    float yaw{};
-};
 
 // Per-frame view of the recorded local player for the tick the next commitReplayEntityPoses commits. Its pitch and yaw
 // follow these samples instead of the straight line between the two ticks.

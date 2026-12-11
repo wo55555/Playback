@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace playback::core::replay {
@@ -85,6 +86,9 @@ public:
     );
     void removeWalkAnimation(EntityRenderKey key);
     void noteRidingAttachment(EntityRenderKey passengerKey, std::optional<ReplayRidingAttachment> attachment);
+    void publishRidingAttachments(
+        std::vector<std::pair<EntityRenderKey, std::optional<ReplayRidingAttachment>>> const& updates
+    );
     void refreshRidingAttachments(std::vector<EntityRenderKey> const& passengers, RidingAttachmentLookup const& lookup);
     void queueCameraOffset(EntityRenderPosition offset, float fov, std::optional<EntityRenderPose> view = std::nullopt);
     void queueLocalViewSamples(EntityRenderKey key, std::vector<LocalViewSample> samples);
@@ -92,6 +96,9 @@ public:
     void remove(EntityRenderKey key);
     void clear();
 
+    [[nodiscard]] bool hasCommittedPoses() const noexcept;
+    [[nodiscard]] std::optional<EntityRenderPose>
+    sampleCommittedPose(EntityRenderKey key, ReplaySampleTime const& time) const;
     [[nodiscard]] std::optional<EntityRenderPose> sample(
         EntityRenderKey         key,
         ReplaySampleTime const& time,

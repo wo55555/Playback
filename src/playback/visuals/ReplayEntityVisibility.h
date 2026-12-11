@@ -1,7 +1,8 @@
 #pragma once
 
+#include "playback/core/replay/EntityVisibilityDiff.h"
+
 #include <cstdint>
-#include <unordered_set>
 
 class Actor;
 
@@ -9,19 +10,7 @@ namespace playback::visuals {
 
 // Resolved form of a scene's visibility settings, pushed by the editor controller whenever the active scene's
 // settings or the replay's entity list change.
-struct EntityVisibilitySnapshot {
-    std::unordered_set<int64_t> hiddenUniqueIds; // ActorUniqueID::rawID
-
-    bool hidePlayers{false};
-    bool hideSpectators{false};
-    bool hideHostileMobs{false};
-    bool hidePassiveMobs{false};
-    bool hideItemDrops{false};
-    bool hideXpOrbs{false};
-    bool hideProjectiles{false};
-    bool hideOtherEntities{false};
-    bool hideParticles{false};
-};
+using EntityVisibilitySnapshot = core::replay::EntityVisibilityState;
 
 // Installs the render, effects, name tag and particle hooks. Installed with the mod; every hook is a no-op outside
 // a replay.

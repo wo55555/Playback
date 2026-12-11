@@ -321,5 +321,102 @@ TEST(EntityPoseInterpolationTest, RemovingVehicleBreaksTheChain) {
     EXPECT_FLOAT_EQ(freed->yaw, 15.0f);
 }
 
+TEST(EntityPoseInterpolationTest, HasCommittedPosesTracksCommittedStateOnly) {
+    EntityPoseHistory history;
+    EXPECT_FALSE(history.hasCommittedPoses());
+
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(2, 0, 0, 0, 0));
+    EXPECT_FALSE(history.hasCommittedPoses());
+
+    history.commit(1);
+    EXPECT_TRUE(history.hasCommittedPoses());
+
+    history.remove(keyOf(1));
+    EXPECT_FALSE(history.hasCommittedPoses());
+
+    history.queuePose(keyOf(2), poseAt(0, 0, 0, 0, 0), poseAt(3, 0, 0, 0, 0));
+    history.commit(2);
+    EXPECT_TRUE(history.hasCommittedPoses());
+
+    history.clear();
+    EXPECT_FALSE(history.hasCommittedPoses());
+}
+
+TEST(EntityPoseInterpolationTest, SampleCommittedPoseSkipsPendingAndModifiersButAppliesLocalView) {
+    EntityPoseHistory history;
+    // Pending-only entity must not be returned by sampleCommittedPose.
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(10, 0, 0, 0, 0));
+    EXPECT_FALSE(history.sampleCommittedPose(keyOf(1), at(1)).has_value());
+
+    // Commit vehicle + passenger + camera offset + local view.
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(10, 0, 0, 0, 0));
+    history.queuePose(keyOf(2), poseAt(0, 64, 0, 0, 10, 80, 10), poseAt(4, 64, 0, 20, 30, 80, 30));
+    history.queueCameraOffset({0, 1.62f, 0.5f}, 80);
+    history.queueLocalViewSamples(
+        keyOf(2),
+        {
+            LocalViewSample{0.5f, 45.0f, 120.0f}
+    }
+    );
+    history.commit(1);
+    history.noteRidingAttachment(
+        keyOf(2),
+        ReplayRidingAttachment{
+            keyOf(1),
+            {0, 2, 0},
+            0
+    }
+    );
+
+    // Pending-only entity after another entity is committed still returns empty.
+    history.queuePose(keyOf(3), poseAt(0, 0, 0, 0, 0), poseAt(5, 0, 0, 0, 0));
+    EXPECT_FALSE(history.sampleCommittedPose(keyOf(3), at(1)).has_value());
+
+    // sampleCommittedPose ignores riding attachment and camera offset, and applies local view at midpoint.
+    auto const sampled = history.sampleCommittedPose(keyOf(2), mid(0));
+    ASSERT_TRUE(sampled.has_value());
+    EXPECT_NEAR(sampled->position.x, 2.0f, 1e-4f);
+    EXPECT_NEAR(sampled->position.y, 64.0f, 1e-4f);
+    EXPECT_NEAR(sampled->position.z, 0.0f, 1e-4f);
+    expectAngleNear(sampled->pitch, 45.0f);
+    expectAngleNear(sampled->yaw, 120.0f);
+}
+
+TEST(EntityPoseInterpolationTest, PublishRidingAttachmentsUpdatesAndRemovesInBatch) {
+    EntityPoseHistory history;
+    history.queuePose(keyOf(1), poseAt(0, 0, 0, 0, 0), poseAt(10, 0, 0, 0, 0));
+    history.queuePose(keyOf(2), poseAt(1, 2, 3, 0, 0), poseAt(1, 2, 3, 0, 0));
+    history.queuePose(keyOf(3), poseAt(4, 5, 6, 0, 0), poseAt(4, 5, 6, 0, 0));
+    history.commit(1);
+
+    history.publishRidingAttachments({
+        {keyOf(2), ReplayRidingAttachment{keyOf(1), {0, 1, 0}, 0}},
+        {keyOf(3), ReplayRidingAttachment{keyOf(1), {0, 3, 0}, 0}},
+    });
+
+    auto const seated2 = history.sample(keyOf(2), at(1), true, true, 0, 0);
+    auto const seated3 = history.sample(keyOf(3), at(1), true, true, 0, 0);
+    ASSERT_TRUE(seated2 && seated3);
+    EXPECT_NEAR(seated2->position.x, 10.0f, 1e-4f);
+    EXPECT_NEAR(seated2->position.y, 1.0f, 1e-4f);
+    EXPECT_NEAR(seated3->position.x, 10.0f, 1e-4f);
+    EXPECT_NEAR(seated3->position.y, 3.0f, 1e-4f);
+
+    // Remove keyOf(2) via nullopt and keyOf(3) via non-finite seat offset in one batch.
+    float const nan = std::numeric_limits<float>::quiet_NaN();
+    history.publishRidingAttachments({
+        {keyOf(2), std::nullopt                                    },
+        {keyOf(3), ReplayRidingAttachment{keyOf(1), {nan, 0, 0}, 0}},
+    });
+
+    auto const freed2 = history.sample(keyOf(2), at(1), true, true, 0, 0);
+    auto const freed3 = history.sample(keyOf(3), at(1), true, true, 0, 0);
+    ASSERT_TRUE(freed2 && freed3);
+    EXPECT_FLOAT_EQ(freed2->position.x, 1.0f);
+    EXPECT_FLOAT_EQ(freed2->position.y, 2.0f);
+    EXPECT_FLOAT_EQ(freed3->position.x, 4.0f);
+    EXPECT_FLOAT_EQ(freed3->position.y, 5.0f);
+}
+
 } // namespace
 } // namespace playback::core::replay
