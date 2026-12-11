@@ -95,6 +95,8 @@ public:
 
     void pinWeather(float rain, float lightning, float fog) override { pinnedWeather = {rain, lightning, fog}; }
 
+    void setDaylightCycleStopped(bool stopped) override { daylightStoppedCalls.push_back(stopped); }
+
     [[nodiscard]] bool supportsDimensionReads() const noexcept override { return dimensionReadsSupported; }
 
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept override { return localDimensionId; }
@@ -159,10 +161,11 @@ public:
     uint64_t                                                   subChunkRequestsCount{0};
     std::vector<int32_t>                                       appliedWorldTimes;
     std::optional<std::tuple<float, float, float>>             pinnedWeather;
+    std::vector<bool>                                          daylightStoppedCalls;
     // Existing backend tests observe dimension ids, so the fake reports them unless a test opts out.
-    bool                                                       dimensionReadsSupported{true};
-    int32_t                                                    localDimensionId{-1};
-    bool                                                       dimensionTransitionScreenVisible{false};
+    bool    dimensionReadsSupported{true};
+    int32_t localDimensionId{-1};
+    bool    dimensionTransitionScreenVisible{false};
 };
 
 } // namespace playback::testing::fakes

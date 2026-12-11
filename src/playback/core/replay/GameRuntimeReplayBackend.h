@@ -2,6 +2,8 @@
 
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayDimensionState.h"
+#include "playback/core/replay/ReplayEnvironmentObserver.h"
+#include "playback/core/replay/ReplayEnvironmentState.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayWorldLifecycle.h"
 #include "playback/ports/IGameRuntime.h"
@@ -14,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 namespace playback::core::replay {
 
@@ -66,6 +69,8 @@ public:
     void applyLocalPlayerPayload(std::string_view payload) override;
     void applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
     void onTickAdvanced(int32_t currentTick, bool bulkSeek) override;
+    void setTimeOfDayOverride(std::optional<double> ticks) override;
+    void setWeatherOverride(ReplayWeatherMode mode) override;
     void setBulkSeekMode(bool active) override;
     void clearPendingDispatches() override;
 
@@ -94,7 +99,14 @@ private:
     void pollDimensionTransition(std::chrono::steady_clock::time_point now);
     void resetDimensionTracking() noexcept;
 
+    // Maps the current environment command onto the runtime. Time is written only when it differs
+    // from the last time this backend applied; weather is pinned only when the triple changes.
+    void enforceEnvironment() noexcept;
+    void resetEnvironmentApply() noexcept;
+
     ports::IGameRuntime&             mRuntime;
+    ReplayEnvironmentState           mEnvironment;
+    ReplayEnvironmentObserver        mEnvironmentObserver{mEnvironment};
     ReplayWorldLifecycle             mLifecycle;
     ReplayPacketStreamer             mStreamer;
     ReplayDimensionTransitionTracker mDimensionTracker;
@@ -107,6 +119,16 @@ private:
     int32_t                                              mAcceptedDimensionId{-1};
     bool                                                 mDimensionTransitionFailed{false};
     std::optional<std::chrono::steady_clock::time_point> mDimensionPollTime;
+    // True between beginSnapshot and endSnapshot. GameRulesChanged daylight rules are swallowed then.
+    bool mInSnapshot{false};
+    // Last level time written through applyWorldTime. Android has no level-time read, so this stands
+    // in for the PC currentLevelTime check and keeps Level::setTime from being called every tick.
+    std::optional<int32_t> mLastAppliedLevelTime;
+    // Last rain/lightning/fog triple passed to pinWeather. writeWeather stays true after commit, so
+    // the pin is repeated only when this triple changes.
+    std::optional<std::tuple<float, float, float>> mLastPinnedWeather;
+    // Last stopped flag passed to setDaylightCycleStopped. nullopt until a time is known.
+    std::optional<bool> mLastDaylightStopped;
 };
 
 } // namespace playback::core::replay

@@ -2,11 +2,13 @@
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ReplayStartGameEnvironment.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <cmath>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace playback::core::replay {
@@ -101,6 +103,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     mBulkSeekMode = false;
     mCurrentTick  = 0;
     resetDimensionTracking();
+    resetEnvironmentApply();
 
     if (error != nullptr) {
         error->clear();
@@ -113,6 +116,8 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
     mBulkSeekMode = false;
     mCurrentTick  = 0;
     resetDimensionTracking();
+    mEnvironment.reset();
+    resetEnvironmentApply();
     mRuntime.clearCameraOverride();
     mLifecycle.beginStop(mRuntime);
 }
@@ -124,6 +129,8 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
         mBulkSeekMode = false;
         mCurrentTick  = 0;
         resetDimensionTracking();
+        mEnvironment.reset();
+        resetEnvironmentApply();
         mRuntime.clearCameraOverride();
     }
 
@@ -166,27 +173,60 @@ void GameRuntimeReplayBackend::beginSnapshot(int32_t chunkIndex, core::format::P
     // PC chooses the dimension from snapshotContext.dimensionId before applying the snapshot
     // (ReplaySession::applySnapshot -> ensureReplayDimension). A matching id is not a change.
     noteRecordedDimension(ctx.dimensionId, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
+    mInSnapshot = true;
+    mEnvironment.restoreInitialDaylightCycle();
     mStreamer.beginExternalSnapshot(mRuntime.subChunkRequestCount(), ctx);
 }
 
 void GameRuntimeReplayBackend::endSnapshot(int32_t chunkIndex) {
     (void)chunkIndex;
+    mInSnapshot = false;
     mStreamer.endExternalSnapshot();
 }
 
 void GameRuntimeReplayBackend::applyConfigurationPacket(uint16_t packetId, std::string_view payload) {
+    if (packetId == protocol::PacketIds::StartGame) {
+        // StartGame is observed but stays out of the injected stream (the streamer refuses it).
+        // Enforce immediately so a locked cycle emits the stopped flag before the next tick.
+        // evaluate only publishes daylight once a time is known, and StartGame records none, so the
+        // lock itself is what stops the cycle here (PC bakes the same lock into its own world).
+        applyStartGameEnvironment(mEnvironment, payload);
+        if (mEnvironment.startGameDaylightLocked() && mLastDaylightStopped != true) {
+            mRuntime.setDaylightCycleStopped(true);
+            mLastDaylightStopped = true;
+        }
+        enforceEnvironment();
+    }
     mStreamer.pushExternalPacket(packetId, payload, /*isConfiguration=*/true, /*isLocalPlayer=*/false, mBulkSeekMode);
 }
 
 void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_view payload) {
+    // Android has no chunk-injection flag, so only the snapshot window swallows Always-Day rules.
+    ObserveResult const observed = mEnvironmentObserver.observe(
+        packetId,
+        payload,
+        /*processingSnapshot=*/mInSnapshot,
+        /*chunkInjectionPending=*/false,
+        /*timelineChunksStreaming=*/false
+    );
+    if (observed.consumed) {
+        return;
+    }
+    std::string_view const forwarded = observed.rewritten ? std::string_view{*observed.rewritten} : payload;
     if (packetId == protocol::PacketIds::ChangeDimension) {
         // The streamer already refuses to inject this packet. Mark the recorded target and wait;
         // the runtime follows the injected packet and must not be teleported from here.
-        if (auto const target = readChangeDimensionId(payload)) {
+        if (auto const target = readChangeDimensionId(forwarded)) {
             noteRecordedDimension(*target, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
         }
     }
-    mStreamer.pushExternalPacket(packetId, payload, /*isConfiguration=*/false, /*isLocalPlayer=*/false, mBulkSeekMode);
+    mStreamer.pushExternalPacket(
+        packetId,
+        forwarded,
+        /*isConfiguration=*/false,
+        /*isLocalPlayer=*/false,
+        mBulkSeekMode
+    );
 }
 
 void GameRuntimeReplayBackend::beginDimensionChange(int32_t dimensionId) {
@@ -211,9 +251,23 @@ void GameRuntimeReplayBackend::applyEntityMoves(std::span<core::format::EntityMo
 }
 
 void GameRuntimeReplayBackend::onTickAdvanced(int32_t currentTick, bool bulkSeek) {
-    (void)bulkSeek;
     mCurrentTick = currentTick;
     mStreamer.setExternalAppliedTick(currentTick);
+    // A bulk seek only advances the recorded clock; the apply happens once when the seek ends.
+    mEnvironment.advanceRecordedTime();
+    if (!bulkSeek) {
+        enforceEnvironment();
+    }
+}
+
+void GameRuntimeReplayBackend::setTimeOfDayOverride(std::optional<double> ticks) {
+    mEnvironment.setTimeOfDayOverride(ticks);
+    enforceEnvironment();
+}
+
+void GameRuntimeReplayBackend::setWeatherOverride(ReplayWeatherMode mode) {
+    mEnvironment.setWeatherOverride(mode);
+    enforceEnvironment();
 }
 
 void GameRuntimeReplayBackend::setBulkSeekMode(bool active) { mBulkSeekMode = active; }
@@ -364,6 +418,52 @@ void GameRuntimeReplayBackend::pollDimensionTransition(std::chrono::steady_clock
         mAcceptedDimensionId = *pending;
         mDimensionTracker.noteCompleted(completedGeneration);
     }
+}
+
+void GameRuntimeReplayBackend::enforceEnvironment() noexcept {
+    bool const             inWorld = mRuntime.isInWorld();
+    EnvironmentApplyInputs inputs;
+    inputs.sessionActive  = true;
+    inputs.hasPlayer      = inWorld;
+    inputs.hasWeather     = inWorld;
+    inputs.paused         = false;
+    inputs.seekTargetTick = -1;
+    if (mLastAppliedLevelTime) {
+        inputs.currentLevelTime = *mLastAppliedLevelTime;
+    }
+
+    EnvironmentCommand const cmd = mEnvironment.evaluate(inputs);
+
+    if (cmd.applyLevelTime) {
+        mRuntime.applyWorldTime(cmd.levelTime);
+        mLastAppliedLevelTime = cmd.levelTime;
+    }
+
+    if (cmd.writeWeather) {
+        float const                           fog = cmd.writeFog ? cmd.fog : cmd.rain;
+        std::tuple<float, float, float> const triple{cmd.rain, cmd.lightning, fog};
+        if (mLastPinnedWeather != triple) {
+            mRuntime.pinWeather(cmd.rain, cmd.lightning, fog);
+            mLastPinnedWeather = triple;
+        }
+    }
+
+    if (cmd.publishTimeState) {
+        bool const stopped = !cmd.daylightRunning;
+        if (mLastDaylightStopped != stopped) {
+            mRuntime.setDaylightCycleStopped(stopped);
+            mLastDaylightStopped = stopped;
+        }
+    }
+
+    mEnvironment.commitApply(cmd);
+}
+
+void GameRuntimeReplayBackend::resetEnvironmentApply() noexcept {
+    mInSnapshot = false;
+    mLastAppliedLevelTime.reset();
+    mLastPinnedWeather.reset();
+    mLastDaylightStopped.reset();
 }
 
 void GameRuntimeReplayBackend::resetDimensionTracking() noexcept {

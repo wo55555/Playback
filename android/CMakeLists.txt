@@ -591,6 +591,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/replay_export_timeline_state_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/game_runtime_replay_backend_dimension_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_environment_state_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/replay_environment_apply_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_environment_observer_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_start_game_environment_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/replay_playback_clock_test.cpp"
@@ -631,6 +632,7 @@ set(PLAYBACK_INTEGRATION_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/integration/png_sequence_writer_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/recording_engine_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/replay_engine_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/replay_environment_backend_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/replay_library_test.cpp"
 )
 

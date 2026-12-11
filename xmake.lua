@@ -643,6 +643,7 @@ local playback_unit_test_files = {
     "tests/unit/core/replay_export_timeline_state_test.cpp",
     "tests/unit/core/game_runtime_replay_backend_dimension_test.cpp",
     "tests/unit/core/replay_environment_state_test.cpp",
+    "tests/unit/core/replay_environment_apply_test.cpp",
     "tests/unit/core/replay_environment_observer_test.cpp",
     "tests/unit/core/replay_start_game_environment_test.cpp",
     "tests/unit/core/replay_playback_clock_test.cpp",
@@ -683,6 +684,7 @@ local playback_integration_test_files = {
     "tests/integration/png_sequence_writer_test.cpp",
     "tests/integration/recording_engine_test.cpp",
     "tests/integration/replay_engine_test.cpp",
+    "tests/integration/replay_environment_backend_test.cpp",
     "tests/integration/replay_library_test.cpp",
 }
 
