@@ -644,6 +644,7 @@ local playback_unit_test_files = {
     "tests/unit/core/adaptive_ui_core_test.cpp",
     "tests/unit/core/audio_and_visuals_state_test.cpp",
     "tests/unit/core/byte_buffer_test.cpp",
+    "tests/unit/core/camera_basis_math_test.cpp",
     "tests/unit/core/camera_projection_queue_test.cpp",
     "tests/unit/core/compat_api_test.cpp",
     "tests/unit/core/configuration_packet_store_test.cpp",

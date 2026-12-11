@@ -2,7 +2,10 @@
 
 #include "playback/keyframe/CameraRenderState.h"
 
+#include <glm/gtc/quaternion.hpp>
+#include <glm/mat3x3.hpp>
 #include <glm/mat4x4.hpp>
+#include <glm/matrix.hpp>
 #include <glm/vec3.hpp>
 
 #include <algorithm>
@@ -16,6 +19,7 @@ namespace playback::core::camera {
 inline constexpr float kPlayerEyeHeight       = 1.62f;
 inline constexpr float kDefaultMobEyeHeight   = 1.50f;
 inline constexpr float kRadiansPerDegree      = std::numbers::pi_v<float> / 180.0f;
+inline constexpr float kDegreesPerRadian      = 180.0f / std::numbers::pi_v<float>;
 inline constexpr float kMinCameraPitchDegrees = -89.9f;
 inline constexpr float kMaxCameraPitchDegrees = 89.9f;
 inline constexpr float kDefaultCameraFov      = 70.0f;
@@ -119,6 +123,88 @@ snapshotPoseIsPlausible(float x, float y, float z, float minHeight, float maxHei
     float const length = std::sqrt(dotVec3(v, v));
     if (!std::isfinite(length) || length <= 0.0001f) return {};
     return v / length;
+}
+
+[[nodiscard]] inline bool isValidCameraDirection(glm::vec3 const& value) noexcept {
+    return isFiniteVec3(value) && dotVec3(value, value) > 0.0001f;
+}
+
+[[nodiscard]] inline bool
+isValidCameraBasis(glm::vec3 const& right, glm::vec3 const& up, glm::vec3 const& forward) noexcept {
+    if (!isValidCameraDirection(right) || !isValidCameraDirection(up) || !isValidCameraDirection(forward)) {
+        return false;
+    }
+    auto const      normalizedRight   = normalizeVec3(right);
+    auto const      normalizedUp      = normalizeVec3(up);
+    auto const      normalizedForward = normalizeVec3(forward);
+    constexpr float kOrthogonalityTol = 0.08f;
+    return std::abs(dotVec3(normalizedRight, normalizedUp)) < kOrthogonalityTol
+        && std::abs(dotVec3(normalizedRight, normalizedForward)) < kOrthogonalityTol
+        && std::abs(dotVec3(normalizedUp, normalizedForward)) < kOrthogonalityTol;
+}
+
+[[nodiscard]] inline std::optional<CameraBasis>
+basisFromAxes(glm::vec3 const& right, glm::vec3 const& up, glm::vec3 const& forward) noexcept {
+    if (!isValidCameraBasis(right, up, forward)) {
+        return std::nullopt;
+    }
+    return CameraBasis{
+        normalizeVec3(right),
+        normalizeVec3(up),
+        normalizeVec3(forward),
+    };
+}
+
+[[nodiscard]] inline std::optional<CameraBasis> basisFromModelView(glm::mat4x4 const& modelView) noexcept {
+    auto const cameraToWorld = glm::transpose(glm::mat3{modelView});
+    return basisFromAxes(cameraToWorld[0], cameraToWorld[1], -cameraToWorld[2]);
+}
+
+[[nodiscard]] inline std::optional<CameraBasis> basisFromInverseView(glm::mat4x4 const& inverseView) noexcept {
+    auto const cameraToWorld = glm::mat3{inverseView};
+    return basisFromAxes(cameraToWorld[0], cameraToWorld[1], -cameraToWorld[2]);
+}
+
+[[nodiscard]] inline std::optional<CameraBasis> basisFromOrientation(glm::qua<float> orientation) noexcept {
+    float const length = std::sqrt(
+        orientation.w * orientation.w + orientation.x * orientation.x + orientation.y * orientation.y
+        + orientation.z * orientation.z
+    );
+    if (!std::isfinite(length) || length <= 0.0001f) {
+        return std::nullopt;
+    }
+    auto const cameraToWorld = glm::mat3_cast(orientation / length);
+    return basisFromAxes(cameraToWorld[0], cameraToWorld[1], -cameraToWorld[2]);
+}
+
+[[nodiscard]] inline float cameraFovDegrees(float fov) noexcept {
+    if (!std::isfinite(fov) || fov <= 0.0f) {
+        return kDefaultCameraFov;
+    }
+    return fov <= std::numbers::pi_v<float> ? fov * kDegreesPerRadian : fov;
+}
+
+struct CameraEulerAngles {
+    float yaw{0.0f};
+    float pitch{0.0f};
+    float roll{0.0f};
+};
+
+[[nodiscard]] inline CameraEulerAngles anglesFromBasis(CameraBasis const& basis) noexcept {
+    float const yaw   = std::atan2(-basis.forward.x, basis.forward.z) * kDegreesPerRadian;
+    float const pitch = std::atan2(-basis.forward.y, std::hypot(basis.forward.x, basis.forward.z)) * kDegreesPerRadian;
+
+    float const     yawRadians   = yaw * kRadiansPerDegree;
+    float const     pitchRadians = pitch * kRadiansPerDegree;
+    float const     sinYaw       = std::sin(yawRadians);
+    float const     cosYaw       = std::cos(yawRadians);
+    float const     sinPitch     = std::sin(pitchRadians);
+    float const     cosPitch     = std::cos(pitchRadians);
+    glm::vec3 const noRollRight{-cosYaw, 0.0f, -sinYaw};
+    glm::vec3 const noRollUp{-sinYaw * sinPitch, cosPitch, cosYaw * sinPitch};
+    float const     roll =
+        std::atan2(dotVec3(basis.right, noRollUp), dotVec3(basis.right, noRollRight)) * kDegreesPerRadian;
+    return CameraEulerAngles{yaw, pitch, roll};
 }
 
 // Left-handed Bedrock convention: yaw=0 faces +Z, right=-X; pitch rotates around X; roll around forward.
