@@ -19,10 +19,20 @@ bool parseConfigJson(std::string_view jsonText, Config& outConfig) {
     if (auto it = root.find("version"); it != root.end() && it->is_number_integer()) {
         outConfig.version = it->get<int>();
     }
+    bool hasLocale = false;
     if (auto it = root.find("locale"); it != root.end() && it->is_string()) {
         auto locale = it->get<std::string>();
         if (!locale.empty()) {
             outConfig.locale = std::move(locale);
+            hasLocale        = true;
+        }
+    }
+    if (!hasLocale) {
+        if (auto it = root.find("locateName"); it != root.end() && it->is_string()) {
+            auto locale = it->get<std::string>();
+            if (!locale.empty()) {
+                outConfig.locale = std::move(locale);
+            }
         }
     }
     if (auto cmdIt = root.find("command"); cmdIt != root.end() && cmdIt->is_object()) {

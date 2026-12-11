@@ -37,7 +37,8 @@ std::string lowerCopy(std::string_view value) {
 }
 
 bool hasReplayExtension(std::filesystem::path const& path) {
-    return lowerCopy(core::util::pathToUtf8(path.extension())) == ".playback";
+    auto const ext = lowerCopy(core::util::pathToUtf8(path.extension()));
+    return ext == ".playback" || ext == ".zip";
 }
 
 ReplaySummary readReplaySummary(std::filesystem::directory_entry const& entry) {
@@ -289,9 +290,11 @@ std::optional<ReplaySummary> ReplayLibrary::findReplay(std::string_view replayId
     }
 
     auto replayDir = utils::PathUtils::getReplaysDir();
-    auto candidate = replayDir / core::util::utf8ToPath(std::string(replayIdOrPath) + ".playback");
-    if (std::filesystem::exists(candidate, ec) && std::filesystem::is_regular_file(candidate, ec)) {
-        return readReplaySummary(std::filesystem::directory_entry(candidate));
+    for (auto const* ext : {".playback", ".zip"}) {
+        auto candidate = replayDir / core::util::utf8ToPath(std::string(replayIdOrPath) + ext);
+        if (std::filesystem::exists(candidate, ec) && std::filesystem::is_regular_file(candidate, ec)) {
+            return readReplaySummary(std::filesystem::directory_entry(candidate));
+        }
     }
 
     return std::nullopt;

@@ -366,7 +366,13 @@ std::optional<GameRulesChangedPacketView> parseGameRulesChanged(std::string_view
 
 std::string encodeGameRulesChanged(std::span<GameRuleEntry const> rules) {
     format::ByteBuffer buf;
-    buf.writeUnsignedVarInt(static_cast<uint32_t>(rules.size()));
+    uint32_t           validCount = 0;
+    for (auto const& rule : rules) {
+        if (isKnownGameRuleType(static_cast<uint32_t>(rule.type))) {
+            ++validCount;
+        }
+    }
+    buf.writeUnsignedVarInt(validCount);
     for (auto const& rule : rules) {
         if (!isKnownGameRuleType(static_cast<uint32_t>(rule.type))) {
             continue;

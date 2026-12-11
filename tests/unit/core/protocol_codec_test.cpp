@@ -649,6 +649,39 @@ TEST(BedrockWireCodecTest, RejectsUnknownGameRuleValueEncoding) {
     EXPECT_FALSE(parseGameRulesChanged(rules.view()).has_value());
 }
 
+TEST(BedrockWireCodecTest, SkipsUnknownGameRuleTypeAndWritesExactCount) {
+    GameRuleEntry validBool;
+    validBool.name      = "keepInventory";
+    validBool.editable  = true;
+    validBool.type      = GameRuleType::Bool;
+    validBool.boolValue = true;
+
+    GameRuleEntry unknownRule;
+    unknownRule.name     = "unknownRule";
+    unknownRule.editable = false;
+    unknownRule.type     = static_cast<GameRuleType>(99);
+
+    GameRuleEntry validInt;
+    validInt.name     = "randomtickspeed";
+    validInt.editable = false;
+    validInt.type     = GameRuleType::Int;
+    validInt.intBits  = 3u;
+
+    std::vector<GameRuleEntry> const rules{validBool, unknownRule, validInt};
+    std::string const                encoded = encodeGameRulesChanged(rules);
+    auto const                       parsed  = parseGameRulesChanged(encoded);
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->rules.size(), 2u);
+    EXPECT_EQ(parsed->rules[0].name, "keepInventory");
+    EXPECT_TRUE(parsed->rules[0].editable);
+    EXPECT_EQ(parsed->rules[0].type, GameRuleType::Bool);
+    EXPECT_TRUE(parsed->rules[0].boolValue);
+    EXPECT_EQ(parsed->rules[1].name, "randomtickspeed");
+    EXPECT_FALSE(parsed->rules[1].editable);
+    EXPECT_EQ(parsed->rules[1].type, GameRuleType::Int);
+    EXPECT_EQ(parsed->rules[1].intBits, 3u);
+}
+
 // --- SubChunk codec tests ---
 
 TEST(SubChunkCodecTest, ParsesSubChunkPacketEntriesAndRejectsTruncated) {
