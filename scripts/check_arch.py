@@ -19,7 +19,7 @@ from check_symbols import check_static_symbols, strip_cpp_comments, strip_lua_co
 ROOT = SCRIPT_DIR.parent
 
 FORBIDDEN_CORE_INCLUDES = re.compile(
-    r'^\s*#\s*include\s*[<"](mc/|ll/|Windows\.h|windows\.h|d3d|dxgi|wrl/|jni\.h|imgui\.h)',
+    r'^\s*#\s*include\s*[<"](mc/|ll/|Windows\.h|windows\.h|d3d|dxgi|wrl/|jni\.h|android/|imgui\.h|imgui_internal|playback/platform/(windows|android)/)',
     re.IGNORECASE,
 )
 
@@ -59,6 +59,10 @@ FORBIDDEN_STATE_UI_INCLUDES = re.compile(
     re.IGNORECASE,
 )
 FORBIDDEN_UI_SESSION_INCLUDES = re.compile(r'^\s*#\s*include\s*[<"]playback/(replay|record)/')
+FORBIDDEN_UI_ENGINE_PLATFORM_INCLUDES = re.compile(
+    r'^\s*#\s*include\s*[<"](mc/|ll/|Windows\.h|windows\.h|d3d|dxgi|wrl/|jni\.h|android/|playback/platform/(windows|android)/)',
+    re.IGNORECASE,
+)
 FORBIDDEN_EXPORTING_RENDER_INCLUDES = re.compile(
     r'^\s*#\s*include\s*[<"]playback/(platform/windows/|editor/graphics/ImGuiRenderer\.h)'
 )
@@ -123,7 +127,13 @@ def check_core_purity() -> list[str]:
     errors: list[str] = []
     checked_paths: set[str] = set()
 
-    for rel_dir in ("src/playback/core", "src/playback/ports", "src/playback/profiles", "src/playback/keyframe"):
+    for rel_dir in (
+        "src/playback/core",
+        "src/playback/ports",
+        "src/playback/profiles",
+        "src/playback/keyframe",
+        "src/playback/configuration",
+    ):
         base = ROOT / rel_dir
         if not base.exists():
             continue
@@ -347,16 +357,12 @@ def check_ui_shell_purity() -> list[str]:
     shells_dir = ROOT / "src" / "playback" / "editor" / "ui" / "shells"
     if not shells_dir.exists():
         return errors
-    forbidden = re.compile(
-        r'^\s*#\s*include\s*[<"](mc/|ll/|Windows\.h|windows\.h|d3d|dxgi|wrl/|jni\.h)',
-        re.IGNORECASE,
-    )
     for file_path in sorted(shells_dir.rglob("*")):
         if file_path.suffix not in (".h", ".hpp", ".cpp"):
             continue
         rel = file_path.relative_to(ROOT).as_posix()
         for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
-            if forbidden.search(line):
+            if FORBIDDEN_UI_ENGINE_PLATFORM_INCLUDES.search(line):
                 errors.append(f"[ui-shell-purity] {rel}:{lineno}: forbidden platform/engine include: {line.strip()}")
     return errors
 
@@ -485,6 +491,11 @@ def check_ui_layer_isolation() -> list[str]:
                 errors.append(
                     f"[ui-layer-isolation] {rel}:{lineno}: editor/ui must not include "
                     f"playback/replay/ or playback/record/: {line.strip()}"
+                )
+            if FORBIDDEN_UI_ENGINE_PLATFORM_INCLUDES.search(line):
+                errors.append(
+                    f"[ui-layer-isolation] {rel}:{lineno}: editor/ui must not include "
+                    f"engine or platform headers: {line.strip()}"
                 )
     return errors
 
@@ -718,6 +729,7 @@ def check_no_platform_macros_in_shared() -> list[str]:
         "src/playback/profiles",
         "src/playback/state",
         "src/playback/keyframe",
+        "src/playback/configuration",
         "src/playback/ui",
     )
     for rel_dir in shared_dirs:
