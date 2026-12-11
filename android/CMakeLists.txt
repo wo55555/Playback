@@ -598,6 +598,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/adaptive_ui_core_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/audio_and_visuals_state_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/byte_buffer_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/camera_projection_queue_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/compat_api_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/configuration_packet_store_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/entity_pose_interpolation_test.cpp"
