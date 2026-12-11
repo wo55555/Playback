@@ -644,6 +644,7 @@ set(PLAYBACK_INTEGRATION_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/integration/legacy_replay_loader_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/project_persistence_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/png_sequence_writer_test.cpp"
+    "${PLAYBACK_ROOT}/tests/integration/process_export_core_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/recording_engine_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/replay_engine_test.cpp"
     "${PLAYBACK_ROOT}/tests/integration/replay_environment_backend_test.cpp"

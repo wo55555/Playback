@@ -1,0 +1,667 @@
+#include "playback/audio/ExportAudioMuxer.h"
+#include "playback/audio/ExportAudioWav.h"
+#include "playback/audio/ExternalAudioCache.h"
+#include "playback/audio/ExternalAudioMixer.h"
+#include "playback/core/util/PathUtf8.h"
+#include "playback/exporting/EcoModeJournal.h"
+#include "playback/exporting/EncoderDetection.h"
+#include "playback/exporting/ExportTypes.h"
+#include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/ports/ProcessIdentity.h"
+#include "playback/ports/ProcessRunner.h"
+#include "playback/state/editing/models/Track.h"
+#include "playback/visuals/FrameCaptureTypes.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "testing/fakes/fake_platform_host.h"
+#include "testing/scoped_temp_dir.h"
+#include "testing/test_framework.h"
+
+namespace playback {
+namespace {
+
+using audio::exportcap::WavWriter;
+using audio::exportmux::muxAudioIntoVideo;
+using audio::external::AudioLoadState;
+using audio::external::DecodedAudioAsset;
+using audio::external::loadAudioFileSync;
+using audio::external::mixExternalAudioForExport;
+using audio::external::setFfmpegSearchDirectory;
+using audio::external::shutdownAudioCache;
+using exporting::AudioCodec;
+using exporting::clearEcoModeJournal;
+using exporting::CompiledExportPlan;
+using exporting::CompiledExportSegment;
+using exporting::detectedEncoderCapabilities;
+using exporting::discardEcoModeJournals;
+using exporting::EncoderCapabilities;
+using exporting::ExportContainer;
+using exporting::ExportEncoderBackend;
+using exporting::ExportError;
+using exporting::ExportVideoCodec;
+using exporting::FfmpegVideoWriter;
+using exporting::findInterruptedEcoModeJournals;
+using exporting::FrameWriterState;
+using exporting::FrameWriterSubmitResult;
+using exporting::startEncoderDetection;
+using exporting::stopEncoderDetection;
+using exporting::writeEcoModeJournal;
+using state::editing::model::AudioClip;
+using state::editing::model::AudioTrack;
+using testing::ScopedTempDir;
+using testing::fakes::FakePlatformHost;
+using testing::fakes::ScopedFakePlatformHost;
+
+class ScopedProcessRunnerGuard {
+public:
+    explicit ScopedProcessRunnerGuard(ports::IProcessRunner* runner) noexcept : mPrevious(ports::tryProcessRunner()) {
+        ports::setProcessRunner(runner);
+    }
+
+    ~ScopedProcessRunnerGuard() { ports::setProcessRunner(mPrevious); }
+
+    ScopedProcessRunnerGuard(ScopedProcessRunnerGuard const&)            = delete;
+    ScopedProcessRunnerGuard& operator=(ScopedProcessRunnerGuard const&) = delete;
+
+private:
+    ports::IProcessRunner* mPrevious{nullptr};
+};
+
+class ScopedProcessIdentityGuard {
+public:
+    explicit ScopedProcessIdentityGuard(ports::IProcessIdentity* identity) noexcept
+    : mPrevious(ports::tryProcessIdentity()) {
+        ports::setProcessIdentity(identity);
+    }
+
+    ~ScopedProcessIdentityGuard() { ports::setProcessIdentity(mPrevious); }
+
+    ScopedProcessIdentityGuard(ScopedProcessIdentityGuard const&)            = delete;
+    ScopedProcessIdentityGuard& operator=(ScopedProcessIdentityGuard const&) = delete;
+
+private:
+    ports::IProcessIdentity* mPrevious{nullptr};
+};
+
+class ScopedCoreTeardown {
+public:
+    ScopedCoreTeardown() { stopEncoderDetection(); }
+
+    ~ScopedCoreTeardown() {
+        stopEncoderDetection();
+        shutdownAudioCache();
+        setFfmpegSearchDirectory({});
+    }
+
+    ScopedCoreTeardown(ScopedCoreTeardown const&)            = delete;
+    ScopedCoreTeardown& operator=(ScopedCoreTeardown const&) = delete;
+};
+
+class FakeProcessIdentity final : public ports::IProcessIdentity {
+public:
+    [[nodiscard]] std::optional<ports::ProcessStamp> currentProcess() const override { return currentStamp; }
+
+    [[nodiscard]] bool isProcessRunning(uint64_t pid, uint64_t createdAt) const override {
+        return runningProcesses.contains({pid, createdAt});
+    }
+
+    std::optional<ports::ProcessStamp>      currentStamp;
+    std::set<std::pair<uint64_t, uint64_t>> runningProcesses;
+};
+
+class FakeProcessRunner final : public ports::IProcessRunner {
+public:
+    using RunSyncHandler     = std::function<std::optional<uint32_t>(
+        std::filesystem::path const&,
+        std::vector<std::string> const&,
+        std::filesystem::path const&,
+        uint32_t
+    )>;
+    using SpawnStdinHandler  = std::function<std::unique_ptr<ports::IProcessStdinPipe>(
+        std::filesystem::path const&,
+        std::vector<std::string> const&,
+        std::filesystem::path const&,
+        std::string&
+    )>;
+    using SpawnStdoutHandler = std::function<std::unique_ptr<
+        ports::IProcessStdoutPipe>(std::filesystem::path const&, std::vector<std::string> const&, std::string&)>;
+
+    [[nodiscard]] std::optional<std::filesystem::path>
+    locateFfmpeg(std::filesystem::path const& /*extraSearchDir*/) const override {
+        return ffmpegPath;
+    }
+
+    [[nodiscard]] std::optional<uint32_t> runSync(
+        std::filesystem::path const&    executable,
+        std::vector<std::string> const& args,
+        std::filesystem::path const&    logPath,
+        uint32_t                        timeoutMs
+    ) const override {
+        if (onRunSync) {
+            return onRunSync(executable, args, logPath, timeoutMs);
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::unique_ptr<ports::IProcessStdinPipe> spawnWithStdin(
+        std::filesystem::path const&    executable,
+        std::vector<std::string> const& args,
+        std::filesystem::path const&    logPath,
+        std::string&                    error
+    ) const override {
+        if (onSpawnStdin) {
+            return onSpawnStdin(executable, args, logPath, error);
+        }
+        error = "spawnWithStdin not configured";
+        return nullptr;
+    }
+
+    [[nodiscard]] std::unique_ptr<ports::IProcessStdoutPipe> spawnWithStdout(
+        std::filesystem::path const&    executable,
+        std::vector<std::string> const& args,
+        std::string&                    error
+    ) const override {
+        if (onSpawnStdout) {
+            return onSpawnStdout(executable, args, error);
+        }
+        error = "spawnWithStdout not configured";
+        return nullptr;
+    }
+
+    std::optional<std::filesystem::path> ffmpegPath;
+    RunSyncHandler                       onRunSync;
+    SpawnStdinHandler                    onSpawnStdin;
+    SpawnStdoutHandler                   onSpawnStdout;
+};
+
+struct RecordingStdinPipeState {
+    std::mutex            mutex;
+    std::size_t           pipedBytes{0};
+    bool                  inputClosed{false};
+    bool                  terminated{false};
+    std::filesystem::path tempOutputPath;
+    std::string           outputPayload{"fake-mp4-stream"};
+};
+
+class RecordingStdinPipe final : public ports::IProcessStdinPipe {
+public:
+    explicit RecordingStdinPipe(std::shared_ptr<RecordingStdinPipeState> state) : mState(std::move(state)) {}
+
+    [[nodiscard]] bool write(std::byte const* /*data*/, std::size_t size, std::string& /*error*/) override {
+        std::lock_guard lock(mState->mutex);
+        mState->pipedBytes += size;
+        return true;
+    }
+
+    void closeInput() override {
+        std::filesystem::path targetPath;
+        std::string           payload;
+        {
+            std::lock_guard lock(mState->mutex);
+            mState->inputClosed = true;
+            targetPath          = mState->tempOutputPath;
+            payload             = mState->outputPayload;
+        }
+        if (!targetPath.empty()) {
+            std::ofstream out(targetPath, std::ios::binary | std::ios::trunc);
+            out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        }
+    }
+
+    void terminate() override {
+        std::lock_guard lock(mState->mutex);
+        mState->terminated = true;
+    }
+
+    [[nodiscard]] uint32_t waitForExit(uint32_t /*timeoutMs*/, bool& timedOut) override {
+        timedOut = false;
+        return 0u;
+    }
+
+    [[nodiscard]] uint64_t processId() const noexcept override { return 7777u; }
+
+private:
+    std::shared_ptr<RecordingStdinPipeState> mState;
+};
+
+class ChunkedStdoutPipe final : public ports::IProcessStdoutPipe {
+public:
+    ChunkedStdoutPipe(std::vector<std::byte> payload, std::vector<std::size_t> chunkSizes, uint32_t exitCode = 0u)
+    : mPayload(std::move(payload)),
+      mChunkSizes(std::move(chunkSizes)),
+      mExitCode(exitCode) {}
+
+    [[nodiscard]] bool
+    read(std::byte* buffer, std::size_t maxBytes, std::size_t& bytesRead, bool& readFailed) override {
+        readFailed = false;
+        if (mTerminated || mOffset >= mPayload.size()) {
+            bytesRead = 0;
+            return false;
+        }
+        std::size_t const desired = mChunkSizes.empty() ? maxBytes : mChunkSizes[mChunkIndex % mChunkSizes.size()];
+        ++mChunkIndex;
+        std::size_t const remaining = mPayload.size() - mOffset;
+        std::size_t const toCopy    = std::min({desired, maxBytes, remaining});
+        std::memcpy(buffer, mPayload.data() + mOffset, toCopy);
+        mOffset   += toCopy;
+        bytesRead  = toCopy;
+        return true;
+    }
+
+    void terminate() override { mTerminated = true; }
+
+    [[nodiscard]] std::optional<uint32_t> waitForExit(uint32_t /*timeoutMs*/) override { return mExitCode; }
+
+private:
+    std::vector<std::byte>   mPayload;
+    std::vector<std::size_t> mChunkSizes;
+    std::size_t              mOffset{0};
+    std::size_t              mChunkIndex{0};
+    uint32_t                 mExitCode{0u};
+    bool                     mTerminated{false};
+};
+
+void writeTextFile(std::filesystem::path const& path, std::string_view content) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+[[nodiscard]] std::string readTextFile(std::filesystem::path const& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return {};
+    auto const size = in.tellg();
+    if (size <= 0) return {};
+    std::string content(static_cast<std::size_t>(size), '\0');
+    in.seekg(0, std::ios::beg);
+    in.read(content.data(), size);
+    return content;
+}
+
+[[nodiscard]] std::optional<EncoderCapabilities> waitForEncoderCapabilities(std::chrono::milliseconds timeout) {
+    auto const deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (auto caps = detectedEncoderCapabilities(); caps.has_value()) {
+            return caps;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return detectedEncoderCapabilities();
+}
+
+[[nodiscard]] visuals::CapturedFrame makeRgbaFrame(uint64_t frameIndex, uint32_t width, uint32_t height, uint8_t tag) {
+    visuals::CapturedFrame frame;
+    frame.ticket.frameIndex     = frameIndex;
+    frame.ticket.ptsNumerator   = static_cast<int64_t>(frameIndex);
+    frame.ticket.ptsDenominator = 60;
+    frame.width                 = width;
+    frame.height                = height;
+    frame.rowPitch              = width * 4u;
+    frame.pixelFormat           = visuals::FramePixelFormat::Rgba8;
+    frame.colorSpace            = visuals::FrameColorSpace::SdrSrgb;
+    frame.pixels.assign(static_cast<std::size_t>(width) * height * 4u, std::byte{tag});
+    return frame;
+}
+
+TEST(ProcessExportCoreTest, EcoModeJournalDetectsOnlyDeadSameHostMarkers) {
+    ScopedTempDir const    tempDir("eco_mode_journal");
+    FakePlatformHost       host(tempDir.path());
+    ScopedFakePlatformHost hostGuard(host);
+    FakeProcessIdentity    identity;
+    auto const             sameHost  = tempDir.child("host_a/game.exe");
+    auto const             otherHost = tempDir.child("host_b/game.exe");
+    identity.currentStamp            = ports::ProcessStamp{1000u, 5000u, sameHost};
+    identity.runningProcesses        = {
+        {1000u, 5000u},
+        {1002u, 5002u}
+    };
+    ScopedProcessIdentityGuard identityGuard(&identity);
+    ScopedCoreTeardown         teardown;
+
+    ASSERT_TRUE(writeEcoModeJournal());
+
+    auto const sharedTemp   = host.dataDir() / "temp";
+    auto const ownMarker    = sharedTemp / "eco-mode-restore-1000.marker";
+    auto const deadSame     = sharedTemp / "eco-mode-restore-1001.marker";
+    auto const liveSame     = sharedTemp / "eco-mode-restore-1002.marker";
+    auto const deadOther    = sharedTemp / "eco-mode-restore-1003.marker";
+    auto const malformed    = sharedTemp / "eco-mode-restore-malformed.marker";
+    auto const sameHostUtf8 = core::util::pathToUtf8(sameHost);
+
+    EXPECT_TRUE(std::filesystem::is_regular_file(ownMarker));
+    writeTextFile(deadSame, "1001 5001\n" + sameHostUtf8 + "\n");
+    writeTextFile(liveSame, "1002 5002\n" + sameHostUtf8 + "\n");
+    writeTextFile(deadOther, "1003 5003\n" + core::util::pathToUtf8(otherHost) + "\n");
+    writeTextFile(malformed, "corrupt-marker-without-pid\n");
+
+    auto const interrupted = findInterruptedEcoModeJournals();
+    ASSERT_EQ(interrupted.size(), std::size_t{1});
+    EXPECT_EQ(interrupted.front(), deadSame);
+    EXPECT_FALSE(std::filesystem::exists(malformed));
+    EXPECT_TRUE(std::filesystem::exists(liveSame));
+    EXPECT_TRUE(std::filesystem::exists(deadOther));
+    EXPECT_TRUE(std::filesystem::exists(ownMarker));
+
+    discardEcoModeJournals(interrupted);
+    EXPECT_FALSE(std::filesystem::exists(deadSame));
+    EXPECT_TRUE(std::filesystem::exists(liveSame));
+    EXPECT_TRUE(std::filesystem::exists(deadOther));
+
+    clearEcoModeJournal();
+    EXPECT_FALSE(std::filesystem::exists(ownMarker));
+}
+
+TEST(ProcessExportCoreTest, ExportAudioMuxerInvokesRunnerAndReplacesVideo) {
+    ScopedTempDir const    tempDir("export_audio_muxer");
+    FakePlatformHost       host(tempDir.path());
+    ScopedFakePlatformHost hostGuard(host);
+    FakeProcessRunner      runner;
+    runner.ffmpegPath = tempDir.child("fake-ffmpeg");
+    ScopedProcessRunnerGuard runnerGuard(&runner);
+    ScopedCoreTeardown       teardown;
+
+    auto const videoPath  = tempDir.child("clip.mp4");
+    auto const sidecarWav = tempDir.child("clip.wav");
+    writeTextFile(videoPath, "silent-video-content");
+    writeTextFile(sidecarWav, "sidecar-wav-content");
+
+    bool                     shouldSucceed = false;
+    std::vector<std::string> lastArgs;
+    runner.onRunSync = [&](std::filesystem::path const& /*executable*/,
+                           std::vector<std::string> const& args,
+                           std::filesystem::path const&    logPath,
+                           uint32_t /*timeoutMs*/) -> std::optional<uint32_t> {
+        lastArgs = args;
+        if (!shouldSucceed) {
+            writeTextFile(logPath, "simulated mux failure\n");
+            return 1u;
+        }
+        if (!args.empty()) {
+            writeTextFile(core::util::utf8ToPath(args.back()), "muxed-video-content");
+        }
+        return 0u;
+    };
+
+    EXPECT_FALSE(muxAudioIntoVideo(videoPath, sidecarWav, ExportContainer::Mp4, AudioCodec::Aac, 192u));
+    EXPECT_EQ(readTextFile(videoPath), "silent-video-content");
+    EXPECT_TRUE(std::filesystem::is_regular_file(sidecarWav));
+    EXPECT_EQ(readTextFile(sidecarWav), "sidecar-wav-content");
+
+    shouldSucceed = true;
+    ASSERT_TRUE(muxAudioIntoVideo(videoPath, sidecarWav, ExportContainer::Mp4, AudioCodec::Aac, 192u));
+    ASSERT_FALSE(lastArgs.empty());
+    EXPECT_TRUE(lastArgs.back().ends_with(".mux.mp4"));
+    EXPECT_EQ(readTextFile(videoPath), "muxed-video-content");
+    EXPECT_FALSE(std::filesystem::exists(sidecarWav));
+}
+
+TEST(ProcessExportCoreTest, EncoderDetectionParsesListingAndProbesHardware) {
+    ScopedTempDir const    tempDir("encoder_detection");
+    FakePlatformHost       host(tempDir.path());
+    ScopedFakePlatformHost hostGuard(host);
+    FakeProcessIdentity    identity;
+    identity.currentStamp = ports::ProcessStamp{4242u, 9001u, tempDir.child("game.exe")};
+    ScopedProcessIdentityGuard identityGuard(&identity);
+    FakeProcessRunner          runner;
+    runner.ffmpegPath = tempDir.child("fake-ffmpeg");
+    std::atomic<int> nvencProbes{0};
+
+    runner.onRunSync = [&](std::filesystem::path const& /*executable*/,
+                           std::vector<std::string> const& args,
+                           std::filesystem::path const&    logPath,
+                           uint32_t /*timeoutMs*/) -> std::optional<uint32_t> {
+        bool const isListing = std::find(args.begin(), args.end(), "-encoders") != args.end();
+        if (isListing) {
+            writeTextFile(
+                logPath,
+                "Encoders:\n"
+                " V..... = Video\n"
+                " ------\n"
+                " V....D libx264              libx264 H.264 / AVC\n"
+                " V....D h264_nvenc           NVIDIA NVENC H.264 encoder\n"
+                " V....D h264_amf             AMD AMF H.264 encoder\n"
+            );
+            return 0u;
+        }
+        auto const codecIt = std::find(args.begin(), args.end(), "-c:v");
+        if (codecIt != args.end() && std::next(codecIt) != args.end() && *std::next(codecIt) == "h264_nvenc") {
+            nvencProbes.fetch_add(1, std::memory_order_relaxed);
+            return 0u;
+        }
+        return 1u;
+    };
+
+    ScopedProcessRunnerGuard runnerGuard(&runner);
+    ScopedCoreTeardown       teardown;
+
+    startEncoderDetection();
+    auto const caps = waitForEncoderCapabilities(std::chrono::milliseconds(2000));
+    ASSERT_TRUE(caps.has_value());
+    EXPECT_TRUE(caps->has("libx264"));
+    EXPECT_TRUE(caps->has("h264_nvenc"));
+    EXPECT_FALSE(caps->has("h264_amf"));
+    EXPECT_EQ(nvencProbes.load(std::memory_order_relaxed), 1);
+
+    stopEncoderDetection();
+    ports::setProcessRunner(nullptr);
+    auto const resetCaps = detectedEncoderCapabilities();
+    ASSERT_TRUE(resetCaps.has_value());
+    EXPECT_TRUE(resetCaps->has("libx264"));
+    EXPECT_FALSE(resetCaps->has("h264_nvenc"));
+}
+
+TEST(ProcessExportCoreTest, FfmpegVideoWriterPipesRgbaAndCommitsOutput) {
+    ScopedTempDir const    tempDir("ffmpeg_video_writer");
+    FakePlatformHost       host(tempDir.path());
+    ScopedFakePlatformHost hostGuard(host);
+    FakeProcessIdentity    identity;
+    identity.currentStamp = ports::ProcessStamp{5252u, 9002u, tempDir.child("game.exe")};
+    ScopedProcessIdentityGuard identityGuard(&identity);
+    FakeProcessRunner          runner;
+    runner.ffmpegPath = tempDir.child("fake-ffmpeg");
+    auto pipeState    = std::make_shared<RecordingStdinPipeState>();
+
+    runner.onRunSync = [](std::filesystem::path const& /*executable*/,
+                          std::vector<std::string> const& args,
+                          std::filesystem::path const&    logPath,
+                          uint32_t /*timeoutMs*/) -> std::optional<uint32_t> {
+        if (std::find(args.begin(), args.end(), "-encoders") != args.end()) {
+            writeTextFile(
+                logPath,
+                "Encoders:\n"
+                " ------\n"
+                " V....D libx264              libx264 H.264 / AVC\n"
+            );
+            return 0u;
+        }
+        return 1u;
+    };
+
+    runner.onSpawnStdin = [&](std::filesystem::path const& /*executable*/,
+                              std::vector<std::string> const& args,
+                              std::filesystem::path const& /*logPath*/,
+                              std::string& error) -> std::unique_ptr<ports::IProcessStdinPipe> {
+        if (args.empty()) {
+            error = "missing output path";
+            return nullptr;
+        }
+        {
+            std::lock_guard lock(pipeState->mutex);
+            pipeState->tempOutputPath = core::util::utf8ToPath(args.back());
+        }
+        return std::make_unique<RecordingStdinPipe>(pipeState);
+    };
+
+    ScopedProcessRunnerGuard runnerGuard(&runner);
+    ScopedCoreTeardown       teardown;
+
+    ASSERT_TRUE(FfmpegVideoWriter::isAvailable());
+
+    constexpr uint32_t width      = 4u;
+    constexpr uint32_t height     = 2u;
+    auto const         outputPath = tempDir.child("export.mp4");
+    auto const         tempPath   = tempDir.child("export.part.mp4");
+
+    CompiledExportPlan plan;
+    plan.settings.outputDirectory       = tempDir.path();
+    plan.settings.outputName            = "export";
+    plan.settings.frameRate             = {60, 1};
+    plan.settings.resolutionX           = width;
+    plan.settings.resolutionY           = height;
+    plan.settings.container             = ExportContainer::Mp4;
+    plan.settings.videoCodec            = ExportVideoCodec::H264;
+    plan.settings.encoder               = ExportEncoderBackend::Software;
+    plan.settings.transparentBackground = false;
+    plan.outputPath                     = outputPath;
+    plan.frameCount                     = 2;
+
+    FfmpegVideoWriter writer(2u);
+    ASSERT_TRUE(writer.open(plan));
+
+    auto frame0 = makeRgbaFrame(0u, width, height, 0x11u);
+    auto frame1 = makeRgbaFrame(1u, width, height, 0x22u);
+    EXPECT_EQ(writer.trySubmit(frame0), FrameWriterSubmitResult::Accepted);
+    EXPECT_EQ(writer.trySubmit(frame1), FrameWriterSubmitResult::Accepted);
+    ASSERT_TRUE(writer.requestFinish());
+    writer.wait();
+
+    auto const done = writer.status();
+    EXPECT_EQ(done.state, FrameWriterState::Completed);
+    EXPECT_EQ(done.error, ExportError::None);
+    EXPECT_EQ(done.submittedFrames, 2u);
+    EXPECT_EQ(done.writtenFrames, 2u);
+    EXPECT_TRUE(std::filesystem::is_regular_file(outputPath));
+    EXPECT_EQ(readTextFile(outputPath), "fake-mp4-stream");
+    EXPECT_FALSE(std::filesystem::exists(tempPath));
+
+    {
+        std::lock_guard lock(pipeState->mutex);
+        EXPECT_TRUE(pipeState->inputClosed);
+        EXPECT_EQ(pipeState->pipedBytes, static_cast<std::size_t>(2u) * width * height * 4u);
+    }
+
+    // Wait for the background encoder detection triggered by open() to finish before destroying the fake runner.
+    (void)waitForEncoderCapabilities(std::chrono::milliseconds(2000));
+}
+
+TEST(ProcessExportCoreTest, ExternalAudioCacheDecodesWavAndFfmpegPipeAndMixes) {
+    ScopedTempDir const    tempDir("external_audio_cache");
+    FakePlatformHost       host(tempDir.path());
+    ScopedFakePlatformHost hostGuard(host);
+    FakeProcessRunner      runner;
+    runner.ffmpegPath = tempDir.child("fake-ffmpeg");
+    ScopedProcessRunnerGuard runnerGuard(&runner);
+    ScopedCoreTeardown       teardown;
+
+    constexpr std::size_t wavFrames = 4800u;
+    auto const            wavPath   = tempDir.child("game_sidecar.wav");
+    {
+        WavWriter writer;
+        ASSERT_TRUE(writer.open(wavPath, 2u));
+        std::vector<float> samples(wavFrames * 2u);
+        for (std::size_t i = 0; i < wavFrames; ++i) {
+            samples[i * 2u]      = 0.2f;
+            samples[i * 2u + 1u] = -0.2f;
+        }
+        writer.append(samples.data(), samples.size());
+        writer.finalize();
+    }
+
+    auto const wavAsset = loadAudioFileSync(core::util::pathToUtf8(wavPath));
+    ASSERT_NE(wavAsset, nullptr);
+    EXPECT_EQ(wavAsset->state, AudioLoadState::Ready);
+    EXPECT_EQ(wavAsset->frameCount(), static_cast<uint64_t>(wavFrames));
+    ASSERT_GE(wavAsset->pcmInterleaved.size(), std::size_t{2});
+    EXPECT_NEAR(wavAsset->pcmInterleaved[0], 0.2f, 1e-5f);
+    EXPECT_NEAR(wavAsset->pcmInterleaved[1], -0.2f, 1e-5f);
+    EXPECT_FALSE(wavAsset->peakEnvelope.empty());
+
+    constexpr std::size_t pipeFrames = 4800u;
+    std::vector<float>    pipeSamples(pipeFrames * 2u);
+    for (std::size_t i = 0; i < pipeFrames; ++i) {
+        pipeSamples[i * 2u]      = 0.5f;
+        pipeSamples[i * 2u + 1u] = -0.25f;
+    }
+    std::vector<std::byte> pipeBytes(pipeSamples.size() * sizeof(float));
+    std::memcpy(pipeBytes.data(), pipeSamples.data(), pipeBytes.size());
+
+    auto const nonWavPath = tempDir.child("bgm.ogg");
+    writeTextFile(nonWavPath, "OggS-dummy-non-wav-payload");
+
+    runner.onSpawnStdout = [&](std::filesystem::path const& /*executable*/,
+                               std::vector<std::string> const& /*args*/,
+                               std::string& /*error*/) -> std::unique_ptr<ports::IProcessStdoutPipe> {
+        return std::make_unique<ChunkedStdoutPipe>(
+            pipeBytes,
+            std::vector<std::size_t>{1u, 3u, 5u, 7u, 11u, 13u, 17u, 63u, 257u},
+            0u
+        );
+    };
+
+    auto const pipedAsset = loadAudioFileSync(core::util::pathToUtf8(nonWavPath));
+    ASSERT_NE(pipedAsset, nullptr);
+    EXPECT_EQ(pipedAsset->state, AudioLoadState::Ready);
+    EXPECT_EQ(pipedAsset->frameCount(), static_cast<uint64_t>(pipeFrames));
+    ASSERT_GE(pipedAsset->pcmInterleaved.size(), pipeFrames * 2u);
+    EXPECT_NEAR(pipedAsset->pcmInterleaved[0], 0.5f, 1e-5f);
+    EXPECT_NEAR(pipedAsset->pcmInterleaved[1], -0.25f, 1e-5f);
+    EXPECT_NEAR(pipedAsset->pcmInterleaved[(pipeFrames - 1u) * 2u], 0.5f, 1e-5f);
+    EXPECT_NEAR(pipedAsset->pcmInterleaved[(pipeFrames - 1u) * 2u + 1u], -0.25f, 1e-5f);
+    EXPECT_NEAR(pipedAsset->durationSeconds, 0.1, 1e-4);
+    EXPECT_FALSE(pipedAsset->peakEnvelope.empty());
+
+    CompiledExportPlan plan;
+    plan.settings.frameRate   = {60, 1};
+    plan.settings.audioStereo = true;
+    plan.frameCount           = 6;
+    CompiledExportSegment segment;
+    segment.inTick               = 0;
+    segment.outTick              = 2;
+    segment.firstFrame           = 0;
+    segment.frameCount           = 6;
+    segment.replayStartNumerator = 0;
+    segment.replayStepNumerator  = 1;
+    segment.replayDenominator    = 3;
+    plan.segments.push_back(segment);
+
+    AudioTrack track;
+    track.id      = "track-1";
+    track.enabled = true;
+    track.muted   = false;
+    track.volume  = 0.5f;
+    AudioClip clip;
+    clip.id              = "clip-1";
+    clip.filePath        = core::util::pathToUtf8(nonWavPath);
+    clip.startTick       = 0;
+    clip.durationSeconds = 0.1;
+    clip.volume          = 1.0f;
+    clip.muted           = false;
+    track.clips.push_back(clip);
+
+    auto const mixedPath = tempDir.child("mixed.wav");
+    ASSERT_TRUE(mixExternalAudioForExport(plan, {track}, wavPath, mixedPath));
+    ASSERT_TRUE(std::filesystem::is_regular_file(mixedPath));
+    EXPECT_GT(std::filesystem::file_size(mixedPath), std::uintmax_t{44});
+}
+
+} // namespace
+} // namespace playback
