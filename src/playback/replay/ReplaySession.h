@@ -7,7 +7,7 @@
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayDimensionState.h"
-#include "playback/core/replay/ReplayEnvironmentState.h"
+#include "playback/core/replay/ReplayEnvironmentController.h"
 #include "playback/core/replay/ReplayExportTimelineState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
@@ -65,6 +65,9 @@ class ResourcePacksInfoPacket;
 class ResourcePackStackPacket;
 class StartGamePacket;
 struct DimensionArguments;
+namespace playback::ports {
+class IReplayEnvironmentSink;
+}
 struct FollowedHudMirror;
 #if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")
 struct ServerBlockProperty;
@@ -101,6 +104,8 @@ struct ReplayCameraViewpoint {
 };
 
 class ReplaySession final : public core::format::IPlaybackActionSink {
+    // Reads the player and the prime flag. Defined in PcReplayEnvironmentSink.h.
+    friend class PcReplayEnvironmentSink;
 
 private:
     // Interactive seeks wait on their batch, so they inject every column without this limit.
@@ -242,19 +247,22 @@ private:
         float                       distance{4.0f}; // clamped [1.0f, 32.0f]
         state::editing::model::Vec3 offset{0.0f, 0.0f, 0.0f};
     };
-    mutable std::mutex                          mThirdPersonOrbitMutex;
-    ThirdPersonOrbitState                       mThirdPersonOrbit;
-    std::atomic<uint64_t>                       mSeekFinishCount{0};
-    uint64_t                                    mObserverPreviewGeneration{};
-    ::Vec3                                      mLastObserverPreviewFeet{};
-    ::Vec2                                      mLastObserverPreviewRotation{};
-    std::optional<ChunkPos>                     mLastObserverServerSyncChunk;
-    bool                                        mObserverServerPositionDirty{};
-    std::atomic<uint64_t>                       mObserverServerSyncEpoch{0};
-    std::atomic<uint64_t>                       mObserverServerSyncSequence{0};
-    core::replay::ReplayEnvironmentState        mEnvironment;
-    bool                                        mWeatherRendererNeedsPrime{false};
-    std::optional<::Vec3>                       mLastPrimedWeatherPos;
+    mutable std::mutex      mThirdPersonOrbitMutex;
+    ThirdPersonOrbitState   mThirdPersonOrbit;
+    std::atomic<uint64_t>   mSeekFinishCount{0};
+    uint64_t                mObserverPreviewGeneration{};
+    ::Vec3                  mLastObserverPreviewFeet{};
+    ::Vec2                  mLastObserverPreviewRotation{};
+    std::optional<ChunkPos> mLastObserverServerSyncChunk;
+    bool                    mObserverServerPositionDirty{};
+    std::atomic<uint64_t>   mObserverServerSyncEpoch{0};
+    std::atomic<uint64_t>   mObserverServerSyncSequence{0};
+    // Declared out of line in PcReplayEnvironmentSink.h so Level.h stays out of this header.
+    // The controller holds a reference, so the sink must be constructed first and must outlive it.
+    std::unique_ptr<ports::IReplayEnvironmentSink>           mEnvironmentSink;
+    core::replay::ReplayEnvironmentController                mEnvironment;
+    bool                                                     mWeatherRendererNeedsPrime{false};
+    std::optional<::Vec3>                                    mLastPrimedWeatherPos;
     playback::core::replay::ReplayDimensionTransitionTracker mDimensionTransition;
 
     std::chrono::steady_clock::time_point mChunkInjectionStartedAt{};
@@ -781,8 +789,12 @@ public:
 
     void                                     setTimeOfDayOverride(std::optional<double> ticks) noexcept;
     void                                     setWeatherOverride(visuals::ReplayWeatherMode mode) noexcept;
-    [[nodiscard]] visuals::ReplayWeatherMode weatherOverride() const noexcept { return mEnvironment.weatherOverride(); }
-    [[nodiscard]] bool isRecordedDaylightCycleEnabled() const noexcept { return mEnvironment.doDaylightCycle(); }
+    [[nodiscard]] visuals::ReplayWeatherMode weatherOverride() const noexcept {
+        return mEnvironment.state().weatherOverride();
+    }
+    [[nodiscard]] bool isRecordedDaylightCycleEnabled() const noexcept {
+        return mEnvironment.state().doDaylightCycle();
+    }
 
     [[nodiscard]] bool replayHasServerResourcePacks() const noexcept { return mReplayHasServerResourcePacks; }
     [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept {
@@ -1125,6 +1137,9 @@ private:
 
     ReplaySession();
     ~ReplaySession() override;
+
+    // Built in ReplaySessionWorld.cpp. ReplaySession.cpp's constructor runs before the sink type is visible.
+    [[nodiscard]] static std::unique_ptr<ports::IReplayEnvironmentSink> makeEnvironmentSink(ReplaySession& session);
 
     struct EntityAnchorMeta {
         std::optional<visuals::EntityRenderKey> renderKey;

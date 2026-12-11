@@ -212,7 +212,7 @@ void ageReplayParticles() {
 
 } // namespace
 
-ReplaySession::ReplaySession() = default;
+ReplaySession::ReplaySession() : mEnvironmentSink(makeEnvironmentSink(*this)), mEnvironment(*mEnvironmentSink) {}
 
 ReplaySession::~ReplaySession() = default;
 
@@ -291,7 +291,7 @@ bool ReplaySession::start(std::filesystem::path filePath) {
             rainLevel      = recordedSettings.mRainLevel;
             lightningLevel = recordedSettings.mLightningLevel;
         }
-        mEnvironment
+        mEnvironment.state()
             .applyStartGame(daylightLocked, gameRuleDoDaylightCycle, gameRuleDoWeatherCycle, rainLevel, lightningLevel);
 
         LevelSettings settings;
@@ -463,7 +463,7 @@ void ReplaySession::clearReplayData() {
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
-    mEnvironment.reset();
+    mEnvironment.state().reset();
     mWeatherRendererNeedsPrime = false;
     mLastPrimedWeatherPos.reset();
     mReplayHasServerResourcePacks          = false;
@@ -2109,7 +2109,7 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     mSnapMovementDuringSeek    = false;
     mExport.end();
     mPlaybackClock.reset();
-    mEnvironment.clearRecordedTime();
+    mEnvironment.state().clearRecordedTime();
     mDimensionTransition.reset();
     mRequestedSeekTick.store(-1, std::memory_order_relaxed);
     mReplayWorldJoined.store(false, std::memory_order_release);

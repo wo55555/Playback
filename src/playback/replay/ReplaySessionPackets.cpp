@@ -482,7 +482,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
     }
 
     if (packetId == MinecraftPacketIds::SetTime) {
-        mEnvironment.setRecordedTime(static_cast<SetTimePacket const&>(*packet).mTime);
+        mEnvironment.state().setRecordedTime(static_cast<SetTimePacket const&>(*packet).mTime);
     }
 
     if (packetId == MinecraftPacketIds::GameRulesChanged) {
@@ -496,7 +496,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
                 if (ruleType == GameRule::Type::Bool) {
                     if (auto const* value = std::get_if<bool>(&(*rule.mValue))) {
                         // Earlier recordings emitted raw dodaylightcycle=true in snapshots for Always Day worlds.
-                        mEnvironment.noteDaylightCycleRule(
+                        mEnvironment.state().noteDaylightCycleRule(
                             *value,
                             mIsProcessingSnapshot,
                             mChunkInjectionPending,
@@ -508,7 +508,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
             } else if (equalsIgnoreCase(ruleName, "doweathercycle")) {
                 if (ruleType == GameRule::Type::Bool) {
                     if (auto const* value = std::get_if<bool>(&(*rule.mValue))) {
-                        mEnvironment.noteWeatherCycleRule(*value);
+                        mEnvironment.state().noteWeatherCycleRule(*value);
                     }
                 }
                 hasTimeOrWeatherRule = true;
@@ -536,19 +536,19 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         auto const  eventId    = static_cast<SharedTypes::Legacy::LevelEvent>(static_cast<int>(levelEvent.mEventId));
         switch (eventId) {
         case SharedTypes::Legacy::LevelEvent::StartRaining:
-            mEnvironment.noteStartRaining(levelEvent.mData);
+            mEnvironment.state().noteStartRaining(levelEvent.mData);
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StopRaining:
-            mEnvironment.noteStopRaining();
+            mEnvironment.state().noteStopRaining();
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StartThunderstorm:
-            mEnvironment.noteStartThunderstorm(levelEvent.mData);
+            mEnvironment.state().noteStartThunderstorm(levelEvent.mData);
             weatherEventChanged = true;
             break;
         case SharedTypes::Legacy::LevelEvent::StopThunderstorm:
-            mEnvironment.noteStopThunderstorm();
+            mEnvironment.state().noteStopThunderstorm();
             weatherEventChanged = true;
             break;
         default:

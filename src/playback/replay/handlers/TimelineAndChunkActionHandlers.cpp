@@ -18,7 +18,7 @@ void ReplaySession::onNextTick() {
     if (isInSeekBulkCatchUp()) {
         mCurrentTick += 1;
         integration::setCompatReplayClock(mCurrentTick, false);
-        mEnvironment.advanceRecordedTime();
+        mEnvironment.state().advanceRecordedTime();
         mSeekBulkCatchUpDirty = true;
         return;
     }
@@ -50,7 +50,7 @@ void ReplaySession::onNextTick() {
     }
     mCurrentTick += 1;
     integration::setCompatReplayClock(mCurrentTick, false);
-    mEnvironment.advanceRecordedTime();
+    mEnvironment.state().advanceRecordedTime();
     enforceReplayWorldTime();
     updateReplaySubjectPosture(false);
 }
