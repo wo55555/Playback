@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -158,7 +160,12 @@ struct AndroidGameAnchors {
     // Level::setTime(int), self-discovered from LegacyClientNetworkHandler::handle(SetTimePacket).
     int       levelSetTimeSlot       = -1;
     uintptr_t levelSetTimeVa         = 0;
-    int       serverLevelSubTickSlot = -1;
+    // ClientLevel time-manager pointer. Level::setTime's `blr` loads a ClientLevel vtable slot
+    // (`ldr xN,[xM,#slot*8]; blr xN`); that slot's function is `ldr x0,[x0,#imm]; ret`, and the
+    // immediate is this offset. setTime is not null safe, so the runtime checks the field before
+    // the call. Optional: a miss is a note, and an unresolved offset stays -1.
+    int32_t levelTimeManagerOff = -1;
+    int     serverLevelSubTickSlot = -1;
     uintptr_t serverLevelSubTickVa   = 0;
     uintptr_t clientLevelTickVa      = 0;
 
@@ -187,6 +194,18 @@ struct AndroidGameAnchors {
     int       dimensionGetIdSlot               = -1;
     uintptr_t dimensionGetIdVa                 = 0;
     int32_t   dimensionIdOff                   = -1;
+    // ClientLevel::getDimension(DimensionType) -> WeakRef<Dimension>. ClientLevel vtable slot 6, whose
+    // body is `ldr x9,[x0,#imm]; and x1,x1,#imm; ldr x0,[x9,#imm]; b <shared>`. Resolve only. Optional.
+    int       clientLevelGetDimensionSlot = -1;
+    uintptr_t clientLevelGetDimensionVa   = 0;
+    // Dimension::mWeather and the Weather rain/lightning targets. The pointer is the `str` written
+    // immediately after the `bl` to the Weather constructor in the Dimension constructor (the
+    // constructor VA comes from that `bl`, never from a store inside the constructor); the targets
+    // are the two `str s0` immediates in the Weather vtable slot that stores both. Resolve only.
+    // Optional.
+    int32_t dimensionWeatherOff          = -1;
+    int32_t weatherRainTargetOff         = -1;
+    int32_t weatherLightningTargetOff    = -1;
     // int(Actor*) that reads DimensionTypeComponent. Self-discovered; 0 if unresolved.
     // x0 is the Actor pointer: registry at actor+0x10, entity id at actor+0x18. The body ends in
     // `ldr w0, [x8, x9, lsl #2]` (0xB8697900). Missing the component aborts, so the caller probes
@@ -348,6 +367,76 @@ struct AnchorSummary {
 };
 
 [[nodiscard]] AnchorSummary summarizeAnchors(AndroidGameAnchors const& anchors);
+
+// The three immediates the weather and time resolvers read. Defined here, not in the anchor
+// translation unit, so the Android unit-test binary (which does not link that unit) can feed them
+// the instruction words copied out of libminecraftpe.so.
+namespace arm64decode {
+
+struct MemOp {
+    uint8_t rt  = 0;
+    uint8_t rn  = 0;
+    int32_t off = 0;
+};
+
+// `bl` (not `b`). The target is the constructor VA the caller must use; a store inside the
+// constructor is never a candidate.
+[[nodiscard]] inline bool isBl(uint32_t word) noexcept { return (word & 0xFC000000u) == 0x94000000u; }
+
+[[nodiscard]] inline std::optional<MemOp> strX(uint32_t word) noexcept {
+    if ((word & 0xFFC00000u) != 0xF9000000u) return std::nullopt;
+    return MemOp{
+        static_cast<uint8_t>(word & 0x1Fu),
+        static_cast<uint8_t>((word >> 5) & 0x1Fu),
+        static_cast<int32_t>(((word >> 10) & 0xFFFu) * 8u),
+    };
+}
+
+[[nodiscard]] inline std::optional<MemOp> ldrX(uint32_t word) noexcept {
+    if ((word & 0xFFC00000u) != 0xF9400000u) return std::nullopt;
+    return MemOp{
+        static_cast<uint8_t>(word & 0x1Fu),
+        static_cast<uint8_t>((word >> 5) & 0x1Fu),
+        static_cast<int32_t>(((word >> 10) & 0xFFFu) * 8u),
+    };
+}
+
+[[nodiscard]] inline std::optional<MemOp> strS(uint32_t word) noexcept {
+    if ((word & 0xFFC00000u) != 0xBD000000u) return std::nullopt;
+    return MemOp{
+        static_cast<uint8_t>(word & 0x1Fu),
+        static_cast<uint8_t>((word >> 5) & 0x1Fu),
+        static_cast<int32_t>(((word >> 10) & 0xFFFu) * 4u),
+    };
+}
+
+// The Dimension::mWeather immediate: the `str` that follows the `bl` to the Weather constructor.
+// One instruction may sit between them (the 1.26.66.1 constructor reloads the field before writing
+// it); anything further away belongs to a different call. nullopt when the window has no such pair.
+[[nodiscard]] inline std::optional<int32_t>
+dimensionWeatherStore(uint32_t const* words, size_t count) noexcept {
+    if (words == nullptr) return std::nullopt;
+    for (size_t j = 0; j + 1u < count; ++j) {
+        if (!isBl(words[j])) continue;
+        size_t const end = std::min(count, j + 3u);
+        for (size_t k = j + 1u; k < end; ++k) {
+            if (isBl(words[k])) break;
+            auto const store = strX(words[k]);
+            if (store && store->off >= 0x40) return store->off;
+        }
+    }
+    return std::nullopt;
+}
+
+// The time-manager immediate: `ldr x0,[x0,#imm]; ret`. nullopt for anything else.
+[[nodiscard]] inline std::optional<int32_t> timeManagerLoad(uint32_t const* words, size_t count) noexcept {
+    if (words == nullptr || count != 2u || words[1] != 0xD65F03C0u) return std::nullopt;
+    auto const load = ldrX(words[0]);
+    if (!load || load->rt != 0 || load->rn != 0) return std::nullopt;
+    return load->off;
+}
+
+} // namespace arm64decode
 
 [[nodiscard]] AndroidGameAnchors        resolveAndroidGameAnchors();
 [[nodiscard]] AndroidGameAnchors const& cachedAndroidGameAnchors();

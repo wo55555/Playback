@@ -4109,6 +4109,143 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // B0w) Dimension::mWeather and the Weather rain/lightning targets. Optional: a miss is a note.
+    // The pointer is the `str` written right after the one call to the Weather constructor, whose VA
+    // comes from that call; a store inside the constructor is not a candidate. The targets are the
+    // two `str s0,[x0,#imm]` immediates in the one Weather vtable slot that stores both; the slot
+    // also zeroes each field.
+    {
+        auto const note = [&](std::string why) { out.notes.push_back("Dimension weather: " + std::move(why)); };
+
+        // The Weather constructor is the one short function that zeroes two of its own fields and
+        // reloads [this,#0x58] (its Level*) before returning. The Dimension constructor is its only
+        // caller, and the weather pointer is the `str` written right after that call. The Level*
+        // store inside the constructor is the object being built, so it is not a candidate.
+        auto const isWeatherCtor = [&](uintptr_t fn) -> bool {
+            auto const [sz, ins, cnt] = img.getFuncInsns(fn, 64u);
+            if (ins == nullptr || cnt < 48u || cnt > 64u || sz > 64u * 4u) return false;
+            bool     reloadsLevel = false;
+            unsigned zeroed       = 0;
+            bool     returned     = false;
+            for (size_t j = 0; j < cnt; ++j) {
+                if (ins[j] == kInsnRet) {
+                    returned = j >= 40u;
+                    break;
+                }
+                if (auto const ld = decLdrXUimm(ins[j]); ld && ld->off == 0x58) reloadsLevel = true;
+                if (auto const st = decStrWUimm(ins[j]); st && st->rt == 31) ++zeroed;
+            }
+            return returned && reloadsLevel && zeroed >= 2u;
+        };
+
+        std::vector<uintptr_t> ctorVas;
+        if (img.textRange.start < img.textRange.end) {
+            auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
+            size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
+            for (size_t i = 0; i < n; ++i) {
+                auto const call = decBBl(words[i], img.textRange.start + i * 4u);
+                if (!call || !call->isBl || !img.isText(call->target)) continue;
+                // The constructor is 58 instructions; reject every other target before decoding it.
+                if (img.funcSize(call->target) != 58u * 4u) continue;
+                if (isWeatherCtor(call->target)) ctorVas.push_back(call->target);
+            }
+        }
+        std::sort(ctorVas.begin(), ctorVas.end());
+        ctorVas.erase(std::unique(ctorVas.begin(), ctorVas.end()), ctorVas.end());
+
+        std::vector<int32_t> weatherOffs;
+        if (ctorVas.size() == 1u) {
+            auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
+            size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
+            for (size_t i = 0; i + 2u < n; ++i) {
+                auto const call = decBBl(words[i], img.textRange.start + i * 4u);
+                if (!call || !call->isBl || call->target != ctorVas[0]) continue;
+                auto const off = arm64decode::dimensionWeatherStore(words + i, 3u);
+                if (off) weatherOffs.push_back(*off);
+            }
+        }
+        std::sort(weatherOffs.begin(), weatherOffs.end());
+        weatherOffs.erase(std::unique(weatherOffs.begin(), weatherOffs.end()), weatherOffs.end());
+
+        if (weatherOffs.size() != 1u) {
+            note(
+                "expected 1 Weather constructor store, got " + std::to_string(weatherOffs.size()) + " from "
+                + std::to_string(ctorVas.size()) + " constructors"
+            );
+        } else {
+            out.dimensionWeatherOff = weatherOffs[0];
+
+            // The apply function compares the level event against 3001 (0xbb9) and then both stores
+            // and zeroes the same two float fields. The compare is what makes it the weather apply.
+            std::vector<int32_t> foundOffs;
+            uintptr_t            applyFn = 0;
+            int                  applyN  = 0;
+            if (img.textRange.start < img.textRange.end) {
+                auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
+                size_t const n = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
+                for (size_t i = 0; i + 48u < n; ++i) {
+                    // cmp w8, #0xbb9
+                    if (words[i] != 0x712EE91Fu) continue;
+                    std::vector<int32_t> floatOffs;
+                    std::vector<int32_t> zeroOffs;
+                    for (size_t j = i; j < i + 96u && j < n; ++j) {
+                        if (auto const st = decStrSUimm(words[j]); st && st->rt == 0 && st->rn == 0 && st->off >= 0x20) {
+                            floatOffs.push_back(st->off);
+                        }
+                        if (auto const st = decStrWUimm(words[j]); st && st->rt == 31 && st->rn == 0 && st->off >= 0x20) {
+                            zeroOffs.push_back(st->off);
+                        }
+                        if (words[j] == kInsnRet && j > i + 40u) break;
+                    }
+                    std::sort(floatOffs.begin(), floatOffs.end());
+                    floatOffs.erase(std::unique(floatOffs.begin(), floatOffs.end()), floatOffs.end());
+                    std::sort(zeroOffs.begin(), zeroOffs.end());
+                    zeroOffs.erase(std::unique(zeroOffs.begin(), zeroOffs.end()), zeroOffs.end());
+                    if (floatOffs.size() == 2u && zeroOffs == floatOffs) {
+                        uintptr_t const site = img.textRange.start + i * 4u;
+                        if (applyFn == 0 || site - applyFn > 0x80u) ++applyN;
+                        applyFn   = site;
+                        foundOffs = floatOffs;
+                    }
+                }
+            }
+            if (applyN == 1) {
+                out.weatherRainTargetOff      = foundOffs[0];
+                out.weatherLightningTargetOff = foundOffs[1];
+            } else {
+                note("expected 1 Weather slot storing two targets, got " + std::to_string(applyN));
+            }
+        }
+    }
+
+    // B0c) ClientLevel::getDimension(DimensionType) -> WeakRef<Dimension>. Optional.
+    // Slot 6 of the ClientLevel primary vtable. The body is four instructions:
+    // `ldr x9,[x0,#imm]; and x1,x1,#imm; ldr x0,[x9,#imm]; b <shared>`.
+    {
+        constexpr int kSlot = 6;
+        if (static_cast<size_t>(kSlot) < clvSlots.size() && img.isText(clvSlots[static_cast<size_t>(kSlot)])) {
+            uintptr_t const fn          = clvSlots[static_cast<size_t>(kSlot)];
+            auto const [ins, cnt]       = img.getInsns(fn, 4u);
+            auto const first            = (cnt == 4u) ? decLdrXUimm(ins[0]) : std::nullopt;
+            auto const second           = (cnt == 4u) ? decLdrXUimm(ins[2]) : std::nullopt;
+            auto const tail             = (cnt == 4u) ? decBBl(ins[3], fn + 12u) : std::nullopt;
+            // `and x1, x1, #imm` (N=1): the logical immediate covers the whole word, so only the
+            // opcode and the two registers are checked.
+            bool const masksType = cnt == 4u && (ins[1] & 0xFFE0FC00u) == 0x92407C00u && (ins[1] & 0x1Fu) == 1u
+                                && ((ins[1] >> 5) & 0x1Fu) == 1u;
+            bool const prefix           = first && first->rt == 9 && first->rn == 0 && second && second->rt == 0
+                               && second->rn == 9 && masksType && tail && !tail->isBl && img.isText(tail->target);
+            if (prefix) {
+                out.clientLevelGetDimensionSlot = kSlot;
+                out.clientLevelGetDimensionVa   = fn;
+            } else {
+                out.notes.push_back("ClientLevel::getDimension: slot 6 body prefix does not match");
+            }
+        } else if (!clvSlots.empty()) {
+            out.notes.push_back("ClientLevel::getDimension: vtable has no slot 6");
+        }
+    }
+
     // B0b) DimensionTypeComponent getter, int(Actor*). Optional: a miss disables
     // dimension reads rather than failing anchor resolution. The 12-byte body
     // `ldr x9,[x0,#0x10]; mov w10,#0x3816; movk w10,#0xaf99,lsl #16` sits at function+8 on
@@ -5110,6 +5247,51 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
                 );
             }
         }
+
+        // Level time-manager offset. setTime calls the getter through a ClientLevel vtable slot:
+        // `ldr xN,[xM,#slot*8]; blr xN`, and that slot's function is `ldr x0,[x0,#imm]; ret`. The
+        // slot index is the load immediate divided by 8. The getter is shared, so the vtable that
+        // owns the slot is the one whose function has that shape. setTime calls through the pointer
+        // without a null check, so the runtime probes this offset first. Optional, and a miss stays
+        // -1 rather than being reported as resolved.
+        if (out.levelSetTimeVa != 0 && out.clientLevelSlotCount > 0) {
+            auto const [sz, fins, cnt] = img.getFuncInsns(out.levelSetTimeVa, 256u);
+            (void)sz;
+            std::vector<int> slots;
+            for (size_t j = 1u; j < cnt; ++j) {
+                auto const br = decBrBlr(fins[j]);
+                if (!br || !br->isBlr) continue;
+                size_t const jMin = (j > 4u) ? (j - 4u) : 0u;
+                for (size_t m = j; m-- > jMin;) {
+                    auto const ld = decLdrXUimm(fins[m]);
+                    if (!ld || ld->rt != br->rn) continue;
+                    if (ld->off > 0 && (ld->off % 8) == 0) slots.push_back(ld->off / 8);
+                    break;
+                }
+            }
+            std::vector<int32_t> offs;
+            for (int const slot : slots) {
+                if (slot < 0 || slot >= out.clientLevelSlotCount
+                    || static_cast<size_t>(slot) >= clvSlots.size()) {
+                    continue;
+                }
+                uintptr_t const fn = clvSlots[static_cast<size_t>(slot)];
+                if (!img.isText(fn)) continue;
+                auto const [gins, gcnt] = img.getInsns(fn, 2u);
+                auto const off          = arm64decode::timeManagerLoad(gins, gcnt);
+                if (off && *off >= 0x100) offs.push_back(*off);
+            }
+            std::sort(offs.begin(), offs.end());
+            offs.erase(std::unique(offs.begin(), offs.end()), offs.end());
+            if (offs.size() == 1u) {
+                out.levelTimeManagerOff = offs[0];
+            } else {
+                out.notes.push_back(
+                    "Level time manager: expected 1 getter among setTime's ClientLevel blr slots, got "
+                    + std::to_string(offs.size())
+                );
+            }
+        }
         resolveDispatcherNecSlot("Dispatcher_AddActorPacket", out.necAddActorSlot, &out.cnhHandleAddActorVa, true);
         resolveDispatcherNecSlot("Dispatcher_AddPlayerPacket", out.necAddPlayerSlot, &out.cnhHandleAddPlayerVa, true);
         resolveDispatcherNecSlot("Dispatcher_PlayerAuthInputPacket", out.necPlayerAuthInputSlot, nullptr, false);
@@ -5912,6 +6094,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(subChunkStateSetVa)                                                                                              \
     X(levelTickVa)                                                                                                     \
     X(levelSetTimeVa)                                                                                                  \
+    X(clientLevelGetDimensionVa)                                                                                       \
     X(serverLevelSubTickVa)                                                                                            \
     X(clientLevelTickVa)                                                                                               \
     X(sceneStackGetTopScreenNameVa)                                                                                    \
@@ -6023,6 +6206,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(timerTicksPerSecondOff)                                                                                          \
     X(levelTickSlot)                                                                                                   \
     X(levelSetTimeSlot)                                                                                                \
+    X(levelTimeManagerOff)                                                                                             \
+    X(clientLevelGetDimensionSlot)                                                                                     \
+    X(dimensionWeatherOff)                                                                                             \
+    X(weatherRainTargetOff)                                                                                            \
+    X(weatherLightningTargetOff)                                                                                       \
     X(serverLevelSubTickSlot)                                                                                          \
     X(sceneStackGetTopScreenNameSlot)                                                                                  \
     X(actorGetPositionSlot)                                                                                            \
@@ -6270,6 +6458,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mcGetSimPaused\": " << mcGetSimPausedSlot << ",\n";
     os << "    \"levelTick\": " << levelTickSlot << ",\n";
     os << "    \"levelSetTime\": " << levelSetTimeSlot << ",\n";
+    os << "    \"clientLevelGetDimension\": " << clientLevelGetDimensionSlot << ",\n";
     os << "    \"serverLevelSubTick\": " << serverLevelSubTickSlot << ",\n";
     os << "    \"sceneStackGetTopScreenName\": " << sceneStackGetTopScreenNameSlot << ",\n";
     os << "    \"dimensionGetId\": " << dimensionGetIdSlot << ",\n";
@@ -6329,6 +6518,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorStateVectorOff\": " << formatSignedHex(actorStateVectorOff) << ",\n";
     os << "    \"actorDimensionOff\": " << formatSignedHex(actorDimensionOff) << ",\n";
     os << "    \"dimensionIdOff\": " << formatSignedHex(dimensionIdOff) << ",\n";
+    os << "    \"levelTimeManagerOff\": " << formatSignedHex(levelTimeManagerOff) << ",\n";
+    os << "    \"dimensionWeatherOff\": " << formatSignedHex(dimensionWeatherOff) << ",\n";
+    os << "    \"weatherRainTargetOff\": " << formatSignedHex(weatherRainTargetOff) << ",\n";
+    os << "    \"weatherLightningTargetOff\": " << formatSignedHex(weatherLightningTargetOff) << ",\n";
     os << "    \"actorRotationOff\": " << formatSignedHex(actorRotationOff) << ",\n";
     os << "    \"lrLevelRendererPlayerOff\": " << formatSignedHex(lrLevelRendererPlayerOff) << ",\n";
     os << "    \"lrcCameraPosOff\": " << formatSignedHex(lrcCameraPosOff) << ",\n";
@@ -6361,6 +6554,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"lpLocalPlayerTurn\": " << formatRvaHex(lpLocalPlayerTurnVa, loadBias) << ",\n";
     os << "    \"lpApplyTurnDelta\": " << formatRvaHex(lpApplyTurnDeltaVa, loadBias) << ",\n";
     os << "    \"dimensionTypeGetter\": " << formatRvaHex(dimensionTypeGetterVa, loadBias) << ",\n";
+    os << "    \"clientLevelGetDimension\": " << formatRvaHex(clientLevelGetDimensionVa, loadBias) << ",\n";
     os << "    \"mcUpdateGraphics\": " << formatRvaHex(mcUpdateGraphicsVa, loadBias) << ",\n";
     os << "    \"mcOuterUpdate\": " << formatRvaHex(mcOuterUpdateVa, loadBias) << ",\n";
     os << "    \"timerAdvanceTime\": " << formatRvaHex(timerAdvanceTimeVa, loadBias) << ",\n";
