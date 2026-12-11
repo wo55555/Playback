@@ -7,6 +7,7 @@
 #include "playback/core/util/PathUtf8.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
 
 #if defined(__ANDROID__)
@@ -63,6 +64,16 @@ using DimensionGetTimeOfDayFn  = float (*)(void* dim, int32_t time, float alpha)
 using LrpTickRainFn            = void (*)(void* lrp);
 using TheEndDimensionTickFn    = void (*)(void* dim);
 using ContainerIsStillValidFn  = bool (*)(void* ctrl);
+using ExtractRenderTextObjectsFn = AndroidGameRuntime::RawOpaqueVector (*)(
+    void*                        self,
+    void*                        font,
+    void*                        tessellator,
+    void*                        actor,
+    void const*                  str,
+    AndroidGameRuntime::RawVec3  camTargetPos,
+    float                        a,
+    AndroidGameRuntime::RawColor color
+);
 using McBoolFn                 = bool (*)(void* mc);
 using McSetSimTimePauseFn      = void (*)(void* mc, bool paused);
 using McSetSimTimeScaleFn      = void (*)(void* mc, float scale);
@@ -623,6 +634,22 @@ void lrpTickRainDetour(void* lrp) { AndroidGameRuntime::instance().onLrpTickRain
 void theEndDimensionTickDetour(void* dim) { AndroidGameRuntime::instance().onTheEndDimensionTick(dim); }
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+AndroidGameRuntime::RawOpaqueVector extractRenderTextObjectsDetour(
+    void*                        self,
+    void*                        font,
+    void*                        tessellator,
+    void*                        actor,
+    void const*                  str,
+    AndroidGameRuntime::RawVec3  camTargetPos,
+    float                        a,
+    AndroidGameRuntime::RawColor color
+) {
+    return AndroidGameRuntime::instance()
+        .onExtractRenderTextObjects(self, font, tessellator, actor, str, camTargetPos, a, color);
+}
+#endif
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 template <size_t Index>
 bool containerIsStillValidDetour(void* ctrl) {
     return AndroidGameRuntime::instance().onContainerIsStillValid(Index, ctrl);
@@ -709,6 +736,7 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle dimensionGetTimeOfDayHook;
     pl::memory::HookHandle lrpTickRainHook;
     pl::memory::HookHandle theEndDimensionTickHook;
+    pl::memory::HookHandle                                                             extractRenderTextObjectsHook{};
     std::array<pl::memory::HookHandle, AndroidGameRuntime::kMaxContainerKeepOpenHooks> containerIsStillValidHooks;
 #endif
 };
@@ -734,7 +762,7 @@ AndroidGameRuntime::AndroidGameRuntime()
 AndroidGameRuntime::~AndroidGameRuntime() { shutdown(); }
 
 bool AndroidGameRuntime::initialize() {
-    std::lock_guard lock(mLifecycleMutex);
+    std::unique_lock lock(mLifecycleMutex);
     if (mInitialized) {
         return mAnchors.mcpeFound && mUpdateHooked.load(std::memory_order_acquire);
     }
@@ -1076,7 +1104,12 @@ bool AndroidGameRuntime::initialize() {
     ports::logWarn("AndroidGameRuntime: preloader hook backend unavailable in this build");
 #endif
 
-    return mUpdateHooked.load(std::memory_order_acquire);
+    bool const updateHookedResult = mUpdateHooked.load(std::memory_order_acquire);
+    lock.unlock();
+    if (mHudVisibilityEnabled.load(std::memory_order_acquire)) {
+        setHudVisibilityEnabled(true);
+    }
+    return updateHookedResult;
 }
 
 void AndroidGameRuntime::shutdown() {
@@ -1093,6 +1126,15 @@ void AndroidGameRuntime::shutdown() {
     }
     clearCameraOverride();
     releaseContainerKeepOpen();
+    {
+        std::lock_guard lock(mHudVisibilityMutex);
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        if (mHookOwner) {
+            mHookOwner->extractRenderTextObjectsHook.reset();
+        }
+#endif
+        mNameTagHooked.store(false, std::memory_order_release);
+    }
 
     {
         std::lock_guard lock(mLifecycleMutex);
@@ -1169,6 +1211,8 @@ void AndroidGameRuntime::shutdown() {
     {
         std::lock_guard nlock(mNativeUiCallbacksMutex);
         mNativeUiCallbacks = {};
+        mHasLastHudSig     = false;
+        mLastHudSig        = 0;
     }
 
     clearCapturedNetworkState();
@@ -1191,6 +1235,7 @@ void AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigDimensionGetTimeOfDay);
             clearOrigPtr(mOrigLrpTickRain);
             clearOrigPtr(mOrigTheEndDimensionTick);
+            clearOrigPtr(mOrigExtractRenderTextObjects);
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
             mGameThreadId.store(std::thread::id{}, std::memory_order_release);
@@ -1209,8 +1254,6 @@ void AndroidGameRuntime::shutdown() {
             mScreenModel.store(nullptr, std::memory_order_release);
             mPacketsSinceTick.store(0u, std::memory_order_release);
             mInjectReadFailCount.store(0u, std::memory_order_release);
-            mHasLastHudSig   = false;
-            mLastHudSig      = 0;
             mCiSceneStackOff = -1;
             mAnchors         = AndroidGameAnchors{};
             mDetourAnchors   = AndroidGameAnchors{};
@@ -2818,12 +2861,17 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     case fnv1a32("#playback_record_indicator_top_left_visible"):
     case fnv1a32("#playback_record_is_recording"):
     case fnv1a32("#playback_record_is_paused"):
+        targetKind = BindingTarget::HudBool;
+        break;
     case fnv1a32("#playback_hud_hidden"):
     case fnv1a32("#playback_hud_chat_hidden"):
     case fnv1a32("#playback_hud_boss_bar_hidden"):
     case fnv1a32("#playback_hud_title_hidden"):
     case fnv1a32("#playback_hud_scoreboard_hidden"):
     case fnv1a32("#playback_hud_action_bar_hidden"):
+        if (!mHudVisibilityEnabled.load(std::memory_order_acquire)) {
+            return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+        }
         targetKind = BindingTarget::HudBool;
         break;
     case fnv1a32("#playback_record_status_text"):
@@ -2959,16 +3007,20 @@ uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
             queryFn = mNativeUiCallbacks.querySnapshot;
         }
         if (queryFn) {
-            NativeUiSnapshot const snap = queryFn();
-            uint64_t const         sig  = static_cast<uint64_t>(static_cast<uint8_t>(snap.recordState))
-                               | (static_cast<uint64_t>(static_cast<uint8_t>(snap.indicatorPos)) << 8)
-                               | (static_cast<uint64_t>(snap.wholeHudHidden ? 1u : 0u) << 16)
-                               | (static_cast<uint64_t>(snap.chatHidden ? 1u : 0u) << 17)
-                               | (static_cast<uint64_t>(snap.bossBarHidden ? 1u : 0u) << 18)
-                               | (static_cast<uint64_t>(snap.titleHidden ? 1u : 0u) << 19)
-                               | (static_cast<uint64_t>(snap.scoreboardHidden ? 1u : 0u) << 20)
-                               | (static_cast<uint64_t>(snap.actionBarHidden ? 1u : 0u) << 21)
+            NativeUiSnapshot const snap          = queryFn();
+            bool const             hudVisEnabled = mHudVisibilityEnabled.load(std::memory_order_acquire);
+            uint64_t const         hudVisBits    = hudVisEnabled
+                                                     ? ((static_cast<uint64_t>(snap.wholeHudHidden ? 1u : 0u) << 16)
+                                             | (static_cast<uint64_t>(snap.chatHidden ? 1u : 0u) << 17)
+                                             | (static_cast<uint64_t>(snap.bossBarHidden ? 1u : 0u) << 18)
+                                             | (static_cast<uint64_t>(snap.titleHidden ? 1u : 0u) << 19)
+                                             | (static_cast<uint64_t>(snap.scoreboardHidden ? 1u : 0u) << 20)
+                                             | (static_cast<uint64_t>(snap.actionBarHidden ? 1u : 0u) << 21))
+                                                     : 0u;
+            uint64_t const         sig           = static_cast<uint64_t>(static_cast<uint8_t>(snap.recordState))
+                               | (static_cast<uint64_t>(static_cast<uint8_t>(snap.indicatorPos)) << 8) | hudVisBits
                                | (static_cast<uint64_t>(static_cast<uint32_t>(snap.recordedTicks / 20)) << 32);
+            std::lock_guard lock(mNativeUiCallbacksMutex);
             if (!mHasLastHudSig || sig != mLastHudSig) {
                 mLastHudSig     = sig;
                 mHasLastHudSig  = true;
@@ -3399,6 +3451,96 @@ bool AndroidGameRuntime::onContainerIsStillValid(size_t index, void* ctrl) {
         return true;
     }
     return valid;
+}
+
+void AndroidGameRuntime::setHudVisibilityEnabled(bool enable) {
+    mHudVisibilityEnabled.store(enable, std::memory_order_release);
+
+    std::lock_guard lock(mHudVisibilityMutex);
+    if (enable) {
+        if (!mStopping.load(std::memory_order_acquire) && !mNameTagHooked.load(std::memory_order_acquire)) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+            AndroidGameAnchors anchorsCopy;
+            bool               initialized = false;
+            {
+                std::lock_guard lifecycleLock(mLifecycleMutex);
+                initialized = mInitialized;
+                anchorsCopy = mDetourAnchors;
+            }
+            if (initialized && anchorsCopy.ardExtractRenderTextObjectsVa != 0 && mHookOwner) {
+                if (installDetour(
+                        anchorsCopy.ardExtractRenderTextObjectsVa,
+                        anchorsCopy,
+                        reinterpret_cast<pl::memory::FuncPtr>(&extractRenderTextObjectsDetour),
+                        mOrigExtractRenderTextObjects,
+                        mHookOwner->extractRenderTextObjectsHook,
+                        mNameTagHooked,
+                        "ActorRenderDispatcher::extractRenderTextObjects"
+                    )) {
+                    ports::logInfo("AndroidGameRuntime: hooked ActorRenderDispatcher::extractRenderTextObjects");
+                }
+            }
+#endif
+        }
+        {
+            std::lock_guard nlock(mNativeUiCallbacksMutex);
+            mHasLastHudSig = false;
+            mLastHudSig    = 0;
+        }
+        return;
+    }
+
+    visuals::setHudHiddenForExport(false);
+    {
+        std::lock_guard nlock(mNativeUiCallbacksMutex);
+        mHasLastHudSig = false;
+        mLastHudSig    = 0;
+    }
+    if (mNameTagHooked.load(std::memory_order_acquire)) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        if (mHookOwner) {
+            mHookOwner->extractRenderTextObjectsHook.reset();
+        }
+#endif
+        clearOrigPtr(mOrigExtractRenderTextObjects);
+        mNameTagHooked.store(false, std::memory_order_release);
+    }
+}
+
+bool AndroidGameRuntime::isHudVisibilityEnabled() const noexcept {
+    return mHudVisibilityEnabled.load(std::memory_order_acquire);
+}
+
+AndroidGameRuntime::RawOpaqueVector AndroidGameRuntime::onExtractRenderTextObjects(
+    void*       self,
+    void*       font,
+    void*       tessellator,
+    void*       actor,
+    void const* str,
+    RawVec3     camTargetPos,
+    float       a,
+    RawColor    color
+) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire) && mHudVisibilityEnabled.load(std::memory_order_acquire)
+        && actor != nullptr) {
+        uintptr_t const vptr = stripTag(*reinterpret_cast<uintptr_t const*>(actor));
+        bool const      isPlayer =
+            (vptr != 0)
+            && ((mDetourAnchors.vtableLocalPlayer != 0 && vptr == stripTag(mDetourAnchors.vtableLocalPlayer))
+                || (mDetourAnchors.vtableRemotePlayer != 0 && vptr == stripTag(mDetourAnchors.vtableRemotePlayer))
+                || (mDetourAnchors.vtablePlayer != 0 && vptr == stripTag(mDetourAnchors.vtablePlayer)));
+        if (visuals::isNameTagHiddenNow(isPlayer)) {
+            return {};
+        }
+    }
+
+    auto orig = reinterpret_cast<ExtractRenderTextObjectsFn>(loadOrigPtr(mOrigExtractRenderTextObjects));
+    if (orig) {
+        return orig(self, font, tessellator, actor, str, camTargetPos, a, color);
+    }
+    return {};
 }
 
 } // namespace playback::platform::android

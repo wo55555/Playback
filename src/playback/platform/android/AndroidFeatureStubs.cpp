@@ -91,7 +91,9 @@ std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept {
 
 // --- ReplayHudVisibility.h ---
 
-void hookReplayHudVisibility(bool enable) { (void)enable; }
+void hookReplayHudVisibility(bool enable) {
+    platform::android::AndroidGameRuntime::instance().setHudVisibilityEnabled(enable);
+}
 
 // --- ReplayWorldEnvHooks.h ---
 

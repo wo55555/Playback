@@ -102,6 +102,39 @@ public:
         "RawSharedPtr must be non-trivially destructible for AAPCS64 x8 sret"
     );
 
+    // AAPCS64-exact bridge types for ActorRenderDispatcher::extractRenderTextObjects:
+    // RawVec3 (HFA -> s0..s2), RawColor (HFA -> s4..s7), and RawOpaqueVector (non-trivial dtor -> x8 sret).
+    struct RawVec3 {
+        float x;
+        float y;
+        float z;
+    };
+    static_assert(sizeof(RawVec3) == 12, "RawVec3 must be 12 bytes");
+
+    struct RawColor {
+        float r;
+        float g;
+        float b;
+        float a;
+    };
+    static_assert(sizeof(RawColor) == 16, "RawColor must be 16 bytes");
+
+    struct RawOpaqueVector {
+        void* begin = nullptr;
+        void* end   = nullptr;
+        void* cap   = nullptr;
+
+        RawOpaqueVector() noexcept              = default;
+        RawOpaqueVector(RawOpaqueVector const&) = delete;
+        RawOpaqueVector(RawOpaqueVector&&)      = delete;
+        ~RawOpaqueVector() noexcept {}
+    };
+    static_assert(sizeof(RawOpaqueVector) == 24, "RawOpaqueVector must be 24 bytes");
+    static_assert(
+        !std::is_trivially_destructible_v<RawOpaqueVector>,
+        "RawOpaqueVector must be non-trivially destructible for AAPCS64 x8 sret"
+    );
+
     static constexpr size_t kMaxContainerKeepOpenHooks = 32;
 
     static AndroidGameRuntime& instance();
@@ -159,6 +192,9 @@ public:
     void               setForceHideHud(bool hide) noexcept;
     [[nodiscard]] bool isForceHideHud() const noexcept;
 
+    void               setHudVisibilityEnabled(bool enable);
+    [[nodiscard]] bool isHudVisibilityEnabled() const noexcept;
+
     void               setNativeUiCallbacks(NativeUiCallbacks callbacks);
     [[nodiscard]] bool isNativeUiHooked() const noexcept;
     [[nodiscard]] bool isWorldEnvHooked() const noexcept;
@@ -205,7 +241,17 @@ public:
     float    onDimensionGetTimeOfDay(void* dim, int32_t time, float alpha);
     void     onLrpTickRain(void* lrp);
     void     onTheEndDimensionTick(void* dim);
-    bool     onContainerIsStillValid(size_t index, void* ctrl);
+    bool            onContainerIsStillValid(size_t index, void* ctrl);
+    RawOpaqueVector onExtractRenderTextObjects(
+        void*       self,
+        void*       font,
+        void*       tessellator,
+        void*       actor,
+        void const* str,
+        RawVec3     camTargetPos,
+        float       a,
+        RawColor    color
+    );
 
 private:
     AndroidGameRuntime();
@@ -382,6 +428,11 @@ private:
     NativeUiCallbacks  mNativeUiCallbacks{};
     bool               mHasLastHudSig{false};
     uint64_t           mLastHudSig{0};
+
+    std::mutex        mHudVisibilityMutex;
+    std::atomic<bool> mHudVisibilityEnabled{true};
+    std::atomic<bool> mNameTagHooked{false};
+    void*             mOrigExtractRenderTextObjects{nullptr};
 
     std::mutex                                        mContainerKeepOpenMutex;
     std::array<void*, kMaxContainerKeepOpenHooks>     mOrigContainerIsStillValid{};
