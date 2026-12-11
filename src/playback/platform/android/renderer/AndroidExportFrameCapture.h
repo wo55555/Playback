@@ -13,7 +13,7 @@ namespace playback::platform::android {
 using AndroidFramebufferRead = std::function<bool(uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba)>;
 
 // Thin GL binding over PixelSourceExportCapture. The swap hook calls onFrameReady before drawing UI;
-// the export thread uses the IExportFrameCapture surface. Not installed as exportFrameCapture() yet.
+// it is injected into the export coordinator as IExportFrameCapture for the export thread.
 class AndroidExportFrameCapture final : public visuals::IExportFrameCapture {
 public:
     explicit AndroidExportFrameCapture(AndroidFramebufferRead readFramebuffer);

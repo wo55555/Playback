@@ -17,7 +17,6 @@
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/utils/FfmpegProcess.h"
 #include "playback/visuals/ClientCameraCapture.h"
-#include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -379,29 +378,6 @@ std::atomic<uint32_t>          gSolidSkyColor{0x00FF00};
 
 [[nodiscard]] constexpr size_t hudElementIndex(HudElement element) noexcept { return static_cast<size_t>(element); }
 
-class NullExportFrameCapture final : public IExportFrameCapture {
-public:
-    [[nodiscard]] bool
-    openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t> alphaKey) override {
-        (void)capacity;
-        (void)downsample;
-        (void)alphaKey;
-        return false;
-    }
-    void               closeExportCapture() override {}
-    [[nodiscard]] bool armExportCapture(FrameTicket const& ticket) override {
-        (void)ticket;
-        return false;
-    }
-    [[nodiscard]] std::optional<CapturedFrame> collectExportFrame(std::chrono::milliseconds wait) override {
-        (void)wait;
-        return std::nullopt;
-    }
-    [[nodiscard]] FrameTapStatus exportCaptureStatus() const override { return {}; }
-    [[nodiscard]] bool           canCaptureSubmittedScene() const override { return false; }
-    void                         pollFrameCapture() override {}
-};
-
 } // namespace
 
 void hookReplayHudVisibility(bool enable) { (void)enable; }
@@ -478,11 +454,6 @@ ReplaySkyStatus getReplaySkyStatus() noexcept {
 }
 
 ReplaySkyInactiveReason getReplaySolidSkyBlocker() noexcept { return ReplaySkyInactiveReason::None; }
-
-IExportFrameCapture& exportFrameCapture() {
-    static NullExportFrameCapture instance;
-    return instance;
-}
 
 void setReplayContainerKeepOpen(bool enable) { (void)enable; }
 
