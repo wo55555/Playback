@@ -150,11 +150,6 @@ decideReplayPacketIsolation(ReplayPacketIsolationContext const& context, uint16_
     return ReplayPacketIsolation::Forward;
 }
 
-[[nodiscard]] constexpr bool shouldDropNativeServerPacketDuringReplay(uint16_t id) noexcept {
-    return id == PacketIds::MovePlayer || id == PacketIds::CorrectPlayerMovePredictionPacket
-        || isNativeServerPacketReplacedByReplay(id);
-}
-
 [[nodiscard]] constexpr bool shouldDropClientToServerPacketDuringReplay(uint16_t id) noexcept {
     return id == PacketIds::SubChunkRequestPacket;
 }

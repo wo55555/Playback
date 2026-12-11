@@ -2996,11 +2996,15 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
             auto const packetId = static_cast<uint16_t>(rawPacketId);
 
             if (isolating) {
-                if (packetId == core::protocol::PacketIds::MovePlayer) {
-                    if (mReplayWorldJoined.load(std::memory_order_acquire)) {
-                        return;
-                    }
-                } else if (core::protocol::shouldDropNativeServerPacketDuringReplay(packetId)) {
+                core::protocol::ReplayPacketIsolationContext context;
+                context.replayActive                = isolating;
+                context.worldJoined                 = mReplayWorldJoined.load(std::memory_order_acquire);
+                context.dimensionTransitionPending  = mDimensionTransitionScreen.load(std::memory_order_acquire);
+                context.injected                    = isInjected;
+                context.filterMovementPackets       = true;
+                context.dropLocalServerWorldPackets = true;
+                if (core::protocol::decideReplayPacketIsolation(context, packetId)
+                    == core::protocol::ReplayPacketIsolation::Drop) {
                     if (packetId == core::protocol::PacketIds::FullChunkData) {
                         uint64_t const n = mDroppedLocalFullChunkCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
                         if (n <= 3u) {

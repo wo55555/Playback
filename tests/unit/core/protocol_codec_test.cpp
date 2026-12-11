@@ -159,13 +159,22 @@ TEST(PacketLifecycleTest, ClassifiesPacketLifecyclesAndEnumBounds) {
 }
 
 TEST(PacketLifecycleTest, EvaluatesReplayDropPolicies) {
-    EXPECT_TRUE(shouldDropNativeServerPacketDuringReplay(PacketIds::FullChunkData));
-    EXPECT_TRUE(shouldDropNativeServerPacketDuringReplay(PacketIds::SubChunkPacket));
-    EXPECT_TRUE(shouldDropNativeServerPacketDuringReplay(PacketIds::MovePlayer));
-    EXPECT_TRUE(shouldDropNativeServerPacketDuringReplay(PacketIds::GameRulesChanged));
-    EXPECT_FALSE(shouldDropNativeServerPacketDuringReplay(PacketIds::StartGame));
-    EXPECT_FALSE(shouldDropNativeServerPacketDuringReplay(PacketIds::UpdateBlock));
-    EXPECT_FALSE(shouldDropNativeServerPacketDuringReplay(PacketIds::ItemRegistryPacket));
+    ReplayPacketIsolationContext context;
+    context.replayActive                = true;
+    context.worldJoined                 = true;
+    context.filterMovementPackets       = true;
+    context.dropLocalServerWorldPackets = true;
+
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::SubChunkPacket), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::GameRulesChanged), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::StartGame), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::UpdateBlock), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::ItemRegistryPacket), ReplayPacketIsolation::Forward);
+
+    context.dimensionTransitionPending = true;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Forward);
 
     EXPECT_TRUE(shouldDropClientToServerPacketDuringReplay(PacketIds::SubChunkRequestPacket));
     EXPECT_FALSE(shouldDropClientToServerPacketDuringReplay(PacketIds::FullChunkData));

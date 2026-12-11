@@ -189,13 +189,31 @@ TEST(ReplayPacketIsolationTest, SwapsTheLocalItemRegistryForTheRecordedOne) {
     EXPECT_EQ(decideReplayPacketIsolation(inactive, PacketIds::ItemRegistryPacket), ReplayPacketIsolation::Forward);
 }
 
-TEST(ReplayPacketIsolationTest, KeepsTheLegacyDropPredicateAligned) {
-    EXPECT_TRUE(shouldDropNativeServerPacketDuringReplay(PacketIds::FullChunkData));
-    EXPECT_TRUE(shouldDropNativeServerPacketDuringReplay(PacketIds::MovePlayer));
-    EXPECT_TRUE(shouldDropNativeServerPacketDuringReplay(PacketIds::CorrectPlayerMovePredictionPacket));
-    EXPECT_FALSE(shouldDropNativeServerPacketDuringReplay(PacketIds::StartGame));
-    EXPECT_FALSE(shouldDropNativeServerPacketDuringReplay(PacketIds::ItemRegistryPacket));
-    EXPECT_FALSE(shouldDropNativeServerPacketDuringReplay(PacketIds::CustomRuntimePacket));
+TEST(ReplayPacketIsolationTest, AndroidWorldDropForwardsMovePlayerDuringDimensionTransition) {
+    ReplayPacketIsolationContext context;
+    context.replayActive                = true;
+    context.worldJoined                 = true;
+    context.dimensionTransitionPending  = false;
+    context.injected                    = false;
+    context.filterMovementPackets       = true;
+    context.dropLocalServerWorldPackets = true;
+
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(
+        decideReplayPacketIsolation(context, PacketIds::CorrectPlayerMovePredictionPacket),
+        ReplayPacketIsolation::Drop
+    );
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::StartGame), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::ItemRegistryPacket), ReplayPacketIsolation::Forward);
+
+    context.dimensionTransitionPending = true;
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::MovePlayer), ReplayPacketIsolation::Forward);
+    EXPECT_EQ(decideReplayPacketIsolation(context, PacketIds::FullChunkData), ReplayPacketIsolation::Drop);
+    EXPECT_EQ(
+        decideReplayPacketIsolation(context, PacketIds::CorrectPlayerMovePredictionPacket),
+        ReplayPacketIsolation::Drop
+    );
 }
 
 } // namespace
