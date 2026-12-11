@@ -371,6 +371,14 @@ struct AndroidGameAnchors {
     int       msmLeaveScreenSlot       = -1;
     uintptr_t msmLeaveScreenVa         = 0;
 
+    // HUD name-tag & container keep-open anchors (optional)
+    uintptr_t              vtableRemotePlayer              = 0;
+    uintptr_t              vtableActorRenderDispatcher     = 0;
+    uintptr_t              ardExtractRenderTextObjectsVa   = 0;
+    uintptr_t              vtableContainerScreenController = 0;
+    int                    containerIsStillValidSlot       = -1;
+    std::vector<uintptr_t> containerIsStillValidVas;
+
     // Diagnostics
     std::vector<std::string> errors;
     std::vector<std::string> notes;
@@ -462,6 +470,111 @@ struct MemOp {
     auto const load = ldrX(words[0]);
     if (!load || load->rt != 0 || load->rn != 0) return std::nullopt;
     return load->off;
+}
+
+struct RegPair {
+    uint8_t dst = 0;
+    uint8_t src = 0;
+};
+
+// `fmov sD, sN` (single-precision register-to-register move).
+[[nodiscard]] inline bool isFmovSReg(uint32_t word) noexcept { return (word & 0xFFFFFC00u) == 0x1E204000u; }
+
+// `add x8, sp, #imm` (indirect sret buffer address setup).
+[[nodiscard]] inline bool isAddX8SpImm(uint32_t word) noexcept { return (word & 0xFF8003FFu) == 0x910003E8u; }
+
+// `blr Xn`.
+[[nodiscard]] inline std::optional<uint8_t> blrReg(uint32_t word) noexcept {
+    if ((word & 0xFFFFFC1Fu) != 0xD63F0000u) return std::nullopt;
+    return static_cast<uint8_t>((word >> 5) & 0x1Fu);
+}
+
+// `mov Xd, Xm` (`orr Xd, xzr, Xm`).
+[[nodiscard]] inline std::optional<RegPair> movXReg(uint32_t word) noexcept {
+    if ((word & 0xFFE0FFE0u) != 0xAA0003E0u) return std::nullopt;
+    return RegPair{static_cast<uint8_t>(word & 0x1Fu), static_cast<uint8_t>((word >> 16) & 0x1Fu)};
+}
+
+// ActorRenderDispatcher::extractRenderTextObjects callsite in a LevelRendererPlayer slot:
+// a `bl` preceded within 16 instructions by `add x8, sp, #imm` (sret) and at least 6 single-precision
+// `fmov sD, sN` register moves (8 float args). Returns the instruction index of the matching `bl`.
+[[nodiscard]] inline std::optional<size_t>
+extractRenderTextObjectsCallIndex(uint32_t const* words, size_t count, size_t startIdx = 0u) noexcept {
+    if (words == nullptr || startIdx >= count) return std::nullopt;
+    for (size_t i = startIdx; i < count; ++i) {
+        if (!isBl(words[i])) continue;
+        size_t const winStart  = (i > 16u) ? (i - 16u) : 0u;
+        bool         hasSret   = false;
+        size_t       fmovCount = 0u;
+        for (size_t j = winStart; j < i; ++j) {
+            if (isAddX8SpImm(words[j])) hasSret = true;
+            if (isFmovSReg(words[j])) ++fmovCount;
+        }
+        if (hasSret && fmovCount >= 6u) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+// First virtual call on saved `this` starting at `startIdx`:
+// `ldr xV, [thisReg]; ... ldr xFn, [xV, #imm]; ... blr xFn` where `imm > 0`, `(imm % 8) == 0`,
+// and `slot = imm / 8 < maxSlotExclusive`. Returns the vtable slot index.
+[[nodiscard]] inline std::optional<int>
+firstSelfVirtualCallSlot(uint32_t const* words, size_t count, size_t startIdx, size_t maxSlotExclusive) noexcept {
+    constexpr uint32_t kRet = 0xD65F03C0u;
+    if (words == nullptr || startIdx >= count || maxSlotExclusive == 0u) return std::nullopt;
+
+    uint8_t      thisReg     = 0u;
+    size_t const prologueEnd = std::min(count, size_t{24u});
+    for (size_t j = 0u; j < prologueEnd; ++j) {
+        if (isBl(words[j]) || blrReg(words[j]).has_value() || words[j] == kRet) break;
+        if (auto const mv = movXReg(words[j]); mv && mv->src == 0u && mv->dst >= 19u && mv->dst <= 28u) {
+            thisReg = mv->dst;
+            break;
+        }
+    }
+
+    for (size_t i = startIdx; i < count; ++i) {
+        auto const blr = blrReg(words[i]);
+        if (!blr) continue;
+        uint8_t const fnReg     = *blr;
+        size_t const  slotStart = (i > 6u) ? (i - 6u) : 0u;
+        for (size_t k = i; k-- > slotStart;) {
+            if (isBl(words[k]) || blrReg(words[k]).has_value() || words[k] == kRet) break;
+            auto const slotLd = ldrX(words[k]);
+            if (!slotLd || slotLd->rt != fnReg) continue;
+            if (slotLd->off <= 0 || (slotLd->off % 8) != 0) break;
+            size_t const slot = static_cast<size_t>(slotLd->off / 8);
+            if (slot >= maxSlotExclusive) break;
+
+            uint8_t const vtReg   = slotLd->rn;
+            size_t const  vtStart = (k > 6u) ? (k - 6u) : 0u;
+            for (size_t m = k; m-- > vtStart;) {
+                if (isBl(words[m]) || blrReg(words[m]).has_value() || words[m] == kRet) break;
+                auto const vtLd = ldrX(words[m]);
+                if (!vtLd || vtLd->rt != vtReg) continue;
+                if (vtLd->off != 0) break;
+
+                bool isThisBase = (vtLd->rn == thisReg);
+                if (!isThisBase && vtLd->rn == 0u && thisReg != 0u) {
+                    size_t const mvStart = (m > 3u) ? (m - 3u) : 0u;
+                    for (size_t p = m; p-- > mvStart;) {
+                        if (auto const mv = movXReg(words[p]); mv && mv->dst == 0u && mv->src == thisReg) {
+                            isThisBase = true;
+                            break;
+                        }
+                    }
+                }
+                if (isThisBase) {
+                    return static_cast<int>(slot);
+                }
+                break;
+            }
+            break;
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace arm64decode

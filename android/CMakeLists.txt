@@ -680,6 +680,7 @@ if(PLAYBACK_BUILD_TESTS)
         "${PLAYBACK_ROOT}/tests/platform/android/entity_component_probe_test.cpp"
         "${PLAYBACK_ROOT}/tests/platform/android/local_dimension_read_latch_test.cpp"
         "${PLAYBACK_ROOT}/tests/platform/android/android_game_anchors_weather_test.cpp"
+        "${PLAYBACK_ROOT}/tests/platform/android/android_game_anchors_hud_container_test.cpp"
         "${PLAYBACK_ROOT}/tests/platform/android/android_weather_pin_test.cpp"
     )
     target_include_directories(playback_android_unit_tests PRIVATE

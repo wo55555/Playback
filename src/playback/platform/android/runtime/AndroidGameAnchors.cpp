@@ -2375,6 +2375,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         "16ScreenController",
         "21PauseScreenController",
         "19HudScreenController",
+        "25ContainerScreenController",
+        "12RemotePlayer",
+        "21ActorRenderDispatcher",
         "20MinecraftScreenModel",
         "14LevelListCache",
         "16MovePlayerPacket",
@@ -2462,6 +2465,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveRequired("ScreenController", {"16ScreenController"}, false);
     resolveRequired("PauseScreenController", {"21PauseScreenController"}, false);
     resolveRequired("HudScreenController", {"19HudScreenController"}, false);
+    resolveRequired("ContainerScreenController", {"25ContainerScreenController"}, false);
+    resolveRequired("RemotePlayer", {"12RemotePlayer"}, false);
+    resolveRequired("ActorRenderDispatcher", {"21ActorRenderDispatcher"}, false);
     resolveRequired("MinecraftScreenModel", {"20MinecraftScreenModel"}, true);
     resolveRequired("LevelListCache", {"14LevelListCache"}, true);
 
@@ -2537,6 +2543,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         out.vtableHudScreenController = it->second.vtable;
         out.hscSlotCount              = it->second.slots.size();
     }
+    assignVt("RemotePlayer", out.vtableRemotePlayer);
+    assignVt("ActorRenderDispatcher", out.vtableActorRenderDispatcher);
+    assignVt("ContainerScreenController", out.vtableContainerScreenController);
     assignVt("MinecraftScreenModel", out.vtableMinecraftScreenModel, &out.msmSlotCount);
     assignVt("LevelListCache", out.vtableLevelListCache, &out.llcSlotCount);
 
@@ -6445,6 +6454,178 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // HUD name-tag: ActorRenderDispatcher::extractRenderTextObjects (optional).
+    // Scan LevelRendererPlayer primary vtable slots for a `bl` preceded within 16 instructions by
+    // `add x8, sp, #imm` (sret) and at least 6 single-precision `fmov sD, sN` register moves.
+    if (!lrpSlots.empty()) {
+        std::set<uintptr_t> hits;
+        for (uintptr_t fn : lrpSlots) {
+            if (!img.isText(fn) || img.isPltStub(fn)) continue;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fn, 4096u);
+            (void)sz;
+            if (!insns) continue;
+            size_t pos = 0u;
+            while (pos < cnt) {
+                auto const idx = arm64decode::extractRenderTextObjectsCallIndex(insns, cnt, pos);
+                if (!idx) break;
+                if (auto const br = decBBl(insns[*idx], fn + (*idx) * 4u); br && br->isBl) {
+                    uintptr_t const tgt = img.resolveVeneer(br->target);
+                    if (img.isText(tgt) && !img.isPltStub(tgt)) {
+                        hits.insert(tgt);
+                    }
+                }
+                pos = *idx + 1u;
+            }
+        }
+        if (hits.size() == 1u) {
+            out.ardExtractRenderTextObjectsVa = *hits.begin();
+        } else if (hits.empty()) {
+            out.notes.push_back("ActorRenderDispatcher::extractRenderTextObjects not found");
+        } else {
+            out.notes.push_back("ActorRenderDispatcher::extractRenderTextObjects ambiguous");
+        }
+    }
+
+    // Container keep-open: ContainerScreenController::_isStillValid slot + RTTI subclass VAs (optional).
+    {
+        auto const& cscSlots = getSlots("ContainerScreenController");
+        if (out.scTickSlot >= 0 && !cscSlots.empty()) {
+            size_t const tickIdx = static_cast<size_t>(out.scTickSlot);
+            if (tickIdx < mscSlots.size()) {
+                uintptr_t const mscTickFn = mscSlots[tickIdx];
+                if (img.isText(mscTickFn) && !img.isPltStub(mscTickFn)) {
+                    auto const [sz, insns, cnt] = img.getFuncInsns(mscTickFn, 1024u);
+                    (void)sz;
+                    if (auto const slot = arm64decode::firstSelfVirtualCallSlot(insns, cnt, 0u, cscSlots.size())) {
+                        out.containerIsStillValidSlot = *slot;
+                    }
+                }
+            }
+            if (out.containerIsStillValidSlot < 0 && tickIdx < cscSlots.size()) {
+                uintptr_t const cscTickFn = cscSlots[tickIdx];
+                if (img.isText(cscTickFn) && !img.isPltStub(cscTickFn)) {
+                    uintptr_t const mscTickResolved =
+                        (tickIdx < mscSlots.size()) ? img.resolveVeneer(mscSlots[tickIdx]) : 0u;
+                    uintptr_t const scTickResolved =
+                        (tickIdx < scSlots.size()) ? img.resolveVeneer(scSlots[tickIdx]) : 0u;
+                    auto const [sz, insns, cnt] = img.getFuncInsns(cscTickFn, 1024u);
+                    (void)sz;
+                    for (size_t j = 0u; insns && j < cnt; ++j) {
+                        auto const br = decBBl(insns[j], cscTickFn + j * 4u);
+                        if (!br || !br->isBl) continue;
+                        uintptr_t const tgt = img.resolveVeneer(br->target);
+                        if ((mscTickResolved != 0u && tgt == mscTickResolved)
+                            || (scTickResolved != 0u && tgt == scTickResolved)) {
+                            if (auto const slot =
+                                    arm64decode::firstSelfVirtualCallSlot(insns, cnt, j + 1u, cscSlots.size())) {
+                                out.containerIsStillValidSlot = *slot;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if (out.containerIsStillValidSlot < 0) {
+                out.notes.push_back("ContainerScreenController::_isStillValid slot not found");
+            }
+        }
+
+        if (out.containerIsStillValidSlot >= 0) {
+            auto const cscIt = vtables.find("ContainerScreenController");
+            if (cscIt != vtables.end() && cscIt->second.zti != 0u) {
+                auto isPlausibleTiVptr = [&](uintptr_t vptr) noexcept {
+                    return vptr != 0u && !img.isText(vptr) && !img.isRodata(vptr);
+                };
+                auto isValidZtsPtr = [&](uintptr_t ptr) noexcept {
+                    if (!img.isRodata(ptr) || !img.isReadableAddr(ptr, 2u)) return false;
+                    char const c = *reinterpret_cast<char const*>(ptr);
+                    return (c >= '1' && c <= '9') || c == 'N';
+                };
+
+                size_t const           targetSlot = static_cast<size_t>(out.containerIsStillValidSlot);
+                std::vector<uintptr_t> queue{cscIt->second.zti};
+                std::set<uintptr_t>    visitedTi{cscIt->second.zti};
+                std::set<uintptr_t>    uniqueVas;
+
+                for (size_t qIdx = 0u; qIdx < queue.size(); ++qIdx) {
+                    uintptr_t const curTi = queue[qIdx];
+                    for (uintptr_t ref : img.findRelroRefs(curTi)) {
+                        // Primary vtable for curTi: [offset_to_top == 0, curTi, slot0, ...]
+                        if (ref >= img.relroRange.start + 8u && ref + 16u <= img.relroRange.end) {
+                            int64_t const   offToTop = img.readRelroI64(ref - 8u);
+                            uintptr_t const firstFn  = static_cast<uintptr_t>(img.readRelroU64(ref + 8u));
+                            if (offToTop == 0 && img.isVtableSlotStrict(firstFn)) {
+                                uintptr_t const vtVa = ref + 8u;
+                                if (vtVa + (targetSlot + 1u) * 8u <= img.relroRange.end) {
+                                    bool validVt = true;
+                                    for (size_t s = 0u; s <= targetSlot; ++s) {
+                                        uintptr_t const slotFn =
+                                            static_cast<uintptr_t>(img.readRelroU64(vtVa + s * 8u));
+                                        if (!img.isVtableSlotStrict(slotFn)) {
+                                            validVt = false;
+                                            break;
+                                        }
+                                    }
+                                    if (validVt) {
+                                        uintptr_t const fn =
+                                            static_cast<uintptr_t>(img.readRelroU64(vtVa + targetSlot * 8u));
+                                        if (img.isText(fn) && !img.isPltStub(fn)) {
+                                            uniqueVas.insert(fn);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Derived __si_class_type_info: [vptr, name, base_type == curTi]
+                        if (ref >= img.relroRange.start + 0x10u && ref + 8u <= img.relroRange.end) {
+                            uintptr_t const ti      = ref - 0x10u;
+                            uintptr_t const vptr    = static_cast<uintptr_t>(img.readRelroU64(ti));
+                            uintptr_t const namePtr = static_cast<uintptr_t>(img.readRelroU64(ti + 8u));
+                            if (isPlausibleTiVptr(vptr) && isValidZtsPtr(namePtr) && visitedTi.insert(ti).second) {
+                                queue.push_back(ti);
+                            }
+                        }
+
+                        // Derived __vmi_class_type_info: [vptr, name, flags, base_count, base_info[k].base_type ==
+                        // curTi]
+                        for (uint32_t k = 0u; k < 16u; ++k) {
+                            size_t const off = 0x18u + static_cast<size_t>(k) * 0x10u;
+                            if (ref < img.relroRange.start + off) break;
+                            uintptr_t const ti = ref - off;
+                            if (ti + 0x18u > img.relroRange.end) continue;
+                            uint32_t const flags     = img.readRelroU32(ti + 0x10u);
+                            uint32_t const baseCount = img.readRelroU32(ti + 0x14u);
+                            if (flags > 0x3u || baseCount <= k || baseCount > 16u) continue;
+                            if (ti + 0x18u + static_cast<size_t>(baseCount) * 0x10u > img.relroRange.end) continue;
+                            uintptr_t const vptr    = static_cast<uintptr_t>(img.readRelroU64(ti));
+                            uintptr_t const namePtr = static_cast<uintptr_t>(img.readRelroU64(ti + 8u));
+                            if (!isPlausibleTiVptr(vptr) || !isValidZtsPtr(namePtr)) continue;
+                            bool basesValid = true;
+                            for (uint32_t b = 0u; b < baseCount; ++b) {
+                                uintptr_t const bTi = static_cast<uintptr_t>(
+                                    img.readRelroU64(ti + 0x18u + static_cast<size_t>(b) * 0x10u)
+                                );
+                                if (bTi < img.relroRange.start || bTi + 0x10u > img.relroRange.end) {
+                                    basesValid = false;
+                                    break;
+                                }
+                            }
+                            if (basesValid && visitedTi.insert(ti).second) {
+                                queue.push_back(ti);
+                            }
+                        }
+                    }
+                }
+
+                out.containerIsStillValidVas.assign(uniqueVas.begin(), uniqueVas.end());
+                if (out.containerIsStillValidVas.empty()) {
+                    out.notes.push_back("ContainerScreenController::_isStillValid VAs not found");
+                }
+            }
+        }
+    }
+
     out.majorLine = detectMajorLine(out);
 
     auto const t1 = std::chrono::steady_clock::now();
@@ -6619,7 +6800,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(theEndDimensionTickVa)                                                                                           \
     X(worldClockSetStoppedVa)                                                                                          \
     X(dimensionGetTimeOfDayVa)                                                                                         \
-    X(lrpTickRainVa)
+    X(lrpTickRainVa)                                                                                                   \
+    X(vtableRemotePlayer)                                                                                              \
+    X(vtableActorRenderDispatcher)                                                                                     \
+    X(ardExtractRenderTextObjectsVa)                                                                                   \
+    X(vtableContainerScreenController)
 
 #define PLAYBACK_ANCHOR_SIG_FIELDS(X)                                                                                  \
     X(ciUpdateSlot)                                                                                                    \
@@ -6734,7 +6919,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(worldClockRegistryValuesOff)                                                                                     \
     X(worldClockStoppedFlagOff)                                                                                        \
     X(dimensionGetTimeOfDaySlot)                                                                                       \
-    X(lrpTickRainSlot)
+    X(lrpTickRainSlot)                                                                                                 \
+    X(containerIsStillValidSlot)
 
 struct AnchorRow {
     std::string_view name;
@@ -6744,8 +6930,12 @@ struct AnchorRow {
 #define PLAYBACK_PTR_ROW(field) {#field, [](AndroidGameAnchors const& a) noexcept { return a.field != 0; }},
 #define PLAYBACK_SIG_ROW(field) {#field, [](AndroidGameAnchors const& a) noexcept { return a.field != -1; }},
 
-constexpr AnchorRow kAnchorRows[] = {PLAYBACK_ANCHOR_PTR_FIELDS(PLAYBACK_PTR_ROW)
-                                         PLAYBACK_ANCHOR_SIG_FIELDS(PLAYBACK_SIG_ROW)};
+constexpr AnchorRow kAnchorRows[] = {
+    PLAYBACK_ANCHOR_PTR_FIELDS(PLAYBACK_PTR_ROW) PLAYBACK_ANCHOR_SIG_FIELDS(PLAYBACK_SIG_ROW){
+                                                                                              "containerIsStillValidVas",
+                                                                                              [](AndroidGameAnchors const& a) noexcept { return !a.containerIsStillValidVas.empty(); }
+    },
+};
 
 #undef PLAYBACK_PTR_ROW
 #undef PLAYBACK_SIG_ROW
@@ -6901,7 +7091,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"HudScreenController\": " << formatRvaHex(vtableHudScreenController, loadBias) << ",\n";
     os << "    \"MinecraftScreenModel\": " << formatRvaHex(vtableMinecraftScreenModel, loadBias) << ",\n";
     os << "    \"MinecraftGameServerStartup\": " << formatRvaHex(vtableMinecraftGameServerStartup, loadBias) << ",\n";
-    os << "    \"LevelListCache\": " << formatRvaHex(vtableLevelListCache, loadBias) << "\n";
+    os << "    \"LevelListCache\": " << formatRvaHex(vtableLevelListCache, loadBias) << ",\n";
+    os << "    \"RemotePlayer\": " << formatRvaHex(vtableRemotePlayer, loadBias) << ",\n";
+    os << "    \"ActorRenderDispatcher\": " << formatRvaHex(vtableActorRenderDispatcher, loadBias) << ",\n";
+    os << "    \"ContainerScreenController\": " << formatRvaHex(vtableContainerScreenController, loadBias) << "\n";
     os << "  },\n";
     os << "  \"slots\": {\n";
     os << "    \"ciUpdate\": " << ciUpdateSlot << ",\n";
@@ -6970,7 +7163,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"llcDeleteLevel\": " << llcDeleteLevelSlot << ",\n";
     os << "    \"llcRefreshLevel\": " << llcRefreshLevelSlot << ",\n";
     os << "    \"llcHasLevelWithId\": " << llcHasLevelWithIdSlot << ",\n";
-    os << "    \"llcGetBasePath\": " << llcGetBasePathSlot << "\n";
+    os << "    \"llcGetBasePath\": " << llcGetBasePathSlot << ",\n";
+    os << "    \"containerIsStillValid\": " << containerIsStillValidSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
     os << "    \"ciMinecraftOff\": " << formatSignedHex(ciMinecraftOff) << ",\n";
@@ -7045,7 +7239,14 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"theEndDimensionTick\": " << formatRvaHex(theEndDimensionTickVa, loadBias) << ",\n";
     os << "    \"worldClockSetStopped\": " << formatRvaHex(worldClockSetStoppedVa, loadBias) << ",\n";
     os << "    \"dimensionGetTimeOfDay\": " << formatRvaHex(dimensionGetTimeOfDayVa, loadBias) << ",\n";
-    os << "    \"lrpTickRain\": " << formatRvaHex(lrpTickRainVa, loadBias) << "\n";
+    os << "    \"lrpTickRain\": " << formatRvaHex(lrpTickRainVa, loadBias) << ",\n";
+    os << "    \"ardExtractRenderTextObjects\": " << formatRvaHex(ardExtractRenderTextObjectsVa, loadBias) << ",\n";
+    os << "    \"containerIsStillValid\": [";
+    for (size_t i = 0; i < containerIsStillValidVas.size(); ++i) {
+        if (i > 0) os << ", ";
+        os << formatRvaHex(containerIsStillValidVas[i], loadBias);
+    }
+    os << "]\n";
     os << "  },\n";
     os << "  \"errors\": [";
     for (size_t i = 0; i < errors.size(); ++i) {
