@@ -1,4 +1,5 @@
 #include "OfflineRenderTimeHooks.h"
+#include "OfflineRenderTimeState.h"
 
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/ports/PlatformHost.h"
@@ -36,9 +37,6 @@ constexpr size_t VibrantClock = 0;
 constexpr size_t RayClock     = 1;
 constexpr size_t MaxRaySites  = 16;
 
-// Exposure adaptation snaps on a large dt; timelapse frames would otherwise jump it every frame.
-constexpr double VibrantMaxStepSeconds = 0.1;
-
 using QueryCounterFn = long long(__cdecl*)();
 
 struct VibrantSite {
@@ -57,20 +55,9 @@ struct RendererClock {
 
 enum class InstallState : uint8_t { NotTried, Installed, Rejected, Released };
 
-struct TimeStats {
-    std::array<uint64_t, 4>          tokens{};
-    std::array<uint64_t, 4>          renders{};
-    uint64_t                         advances{};
-    double                           expectedSeconds{};
+struct QpcClockStats {
     std::array<int64_t, ClockCount>  advancedTicks{};
     std::array<uint64_t, ClockCount> skipped{};
-    uint64_t                         nativeFrames{};
-    uint64_t                         screenRenders{};
-    bool                             captureSeen{};
-    uint64_t                         sinceCapture{};
-    uint64_t                         captureGaps{};
-    uint64_t                         extraPerCaptureMin{std::numeric_limits<uint64_t>::max()};
-    uint64_t                         extraPerCaptureMax{};
 };
 
 std::atomic_bool                               gActive{false};
@@ -86,21 +73,14 @@ std::atomic<uint64_t>                          gOtherHits{};
 std::atomic<uint32_t>                          gInFlightQpcDetours{0};
 
 // Main thread state.
-std::mutex   gStateMutex;
-InstallState gInstall{InstallState::NotTried};
-std::string  gVerify{"untried"};
-bool         gSessionOpen{};
-int64_t      gFrequency{};
-bool         gScreenHookInstalled{};
-bool         gParticleHookInstalled{};
-// The replay time the screens have been given in this export, and where on it each screen last rendered.
-std::chrono::nanoseconds                                        gInterfaceTime{};
-std::unordered_map<ScreenView const*, std::chrono::nanoseconds> gScreenTimes;
-// The replay time the render in progress adds to the scene; empty outside the renders of an export.
-std::optional<std::chrono::nanoseconds> gRenderSceneStep;
-// When the last frame was drawn, which is where a frame the game draws for itself measures its time from.
-std::chrono::steady_clock::time_point gLastFrameAt{};
-TimeStats                             gStats;
+std::mutex             gStateMutex;
+InstallState           gInstall{InstallState::NotTried};
+std::string            gVerify{"untried"};
+int64_t                gFrequency{};
+bool                   gScreenHookInstalled{};
+bool                   gParticleHookInstalled{};
+OfflineRenderTimeState gTimeState;
+QpcClockStats          gQpcStats;
 
 struct ScopedDetourInFlight {
     ScopedDetourInFlight() { gInFlightQpcDetours.fetch_add(1, std::memory_order_acq_rel); }
@@ -770,9 +750,9 @@ void stepClock(size_t index, double seconds) {
         }
     }
     // A step nobody read means the render thread fell a whole sample behind the main thread.
-    if (clock.readsSinceStep.exchange(0, std::memory_order_relaxed) == 0 && everRead) ++gStats.skipped[index];
+    if (clock.readsSinceStep.exchange(0, std::memory_order_relaxed) == 0 && everRead) ++gQpcStats.skipped[index];
     clock.value.fetch_add(ticks, std::memory_order_acq_rel);
-    gStats.advancedTicks[index] += ticks;
+    gQpcStats.advancedTicks[index] += ticks;
 }
 
 double ticksToMilliseconds(int64_t ticks) {
@@ -782,12 +762,7 @@ double ticksToMilliseconds(int64_t ticks) {
 // The time a screen's animations move by on this render: what its frames have added since it last rendered.
 std::optional<std::chrono::nanoseconds> takeScreenStep(ScreenView const* screen) {
     std::scoped_lock lock(gStateMutex);
-    if (!gSessionOpen) return std::nullopt;
-    ++gStats.screenRenders;
-    auto const entry = gScreenTimes.try_emplace(screen, gInterfaceTime).first;
-    auto const step  = gInterfaceTime - entry->second;
-    entry->second    = gInterfaceTime;
-    return step;
+    return gTimeState.takeScreenStep(screen);
 }
 
 // A screen steps its animations by the wall-clock time since its previous render, which it keeps in mCurrentTime.
@@ -805,9 +780,7 @@ LL_TYPE_INSTANCE_HOOK(
 
 std::optional<std::chrono::nanoseconds> takeRenderSceneStep() {
     std::scoped_lock lock(gStateMutex);
-    if (!gSessionOpen) return std::nullopt;
-    // Only the first tick of a render gets the step; a second one in the same render adds nothing.
-    return std::exchange(gRenderSceneStep, gRenderSceneStep ? std::optional{std::chrono::nanoseconds{}} : std::nullopt);
+    return gTimeState.takeRenderSceneStep();
 }
 
 // The particle systems tick once per render and age by the wall-clock time since their previous tick, which they keep
@@ -842,7 +815,7 @@ char const* installName(InstallState state) {
 }
 
 void reportSession() {
-    auto const& stats   = gStats;
+    auto const& stats   = gTimeState.stats();
     auto const  capture = static_cast<size_t>(OfflineRenderClockKind::Capture);
     auto const  warmup  = static_cast<size_t>(OfflineRenderClockKind::Warmup);
     auto const  extra   = static_cast<size_t>(OfflineRenderClockKind::ExtraRender);
@@ -865,9 +838,9 @@ void reportSession() {
         stats.screenRenders,
         gOtherHits.load(std::memory_order_relaxed),
         stats.advances,
-        ticksToMilliseconds(stats.advancedTicks[VibrantClock]),
-        ticksToMilliseconds(stats.advancedTicks[RayClock]),
-        std::chrono::duration<double, std::milli>(gInterfaceTime).count(),
+        ticksToMilliseconds(gQpcStats.advancedTicks[VibrantClock]),
+        ticksToMilliseconds(gQpcStats.advancedTicks[RayClock]),
+        std::chrono::duration<double, std::milli>(gTimeState.interfaceTime()).count(),
         stats.expectedSeconds * 1000.0,
         stats.nativeFrames,
         stats.tokens[capture],
@@ -881,8 +854,8 @@ void reportSession() {
         stats.captureGaps,
         stats.captureGaps == 0 ? 0 : stats.extraPerCaptureMin,
         stats.extraPerCaptureMax,
-        stats.skipped[VibrantClock],
-        stats.skipped[RayClock],
+        gQpcStats.skipped[VibrantClock],
+        gQpcStats.skipped[RayClock],
         ticksToMilliseconds(gClocks[VibrantClock].offset.load(std::memory_order_relaxed)),
         ticksToMilliseconds(gClocks[RayClock].offset.load(std::memory_order_relaxed))
     );
@@ -892,17 +865,12 @@ void reportSession() {
 
 void beginOfflineRenderTime() {
     std::scoped_lock lock(gStateMutex);
-    if (gSessionOpen) return;
-    gSessionOpen = true;
-    gStats       = {};
+    if (!gTimeState.begin(std::chrono::steady_clock::now())) return;
+    gQpcStats = {};
     gVibrantHits.store(0, std::memory_order_relaxed);
     for (auto& hits : gRaySiteHits) hits.store(0, std::memory_order_relaxed);
     gOtherHits.store(0, std::memory_order_relaxed);
 
-    gInterfaceTime = {};
-    gScreenTimes.clear();
-    gLastFrameAt = std::chrono::steady_clock::now();
-    gRenderSceneStep.reset();
     if (!gParticleHookInstalled) {
         gParticleHookInstalled = OfflineRenderParticleSystemHook::hook() == 0;
         if (!gParticleHookInstalled) {
@@ -944,8 +912,7 @@ void beginOfflineRenderTime() {
 
 void endOfflineRenderTime() {
     std::scoped_lock lock(gStateMutex);
-    if (!gSessionOpen) return;
-    gSessionOpen = false;
+    if (!gTimeState.end()) return;
     if (gActive.load(std::memory_order_relaxed)) {
         // Offsets land before the switch flips, so a read in between still returns at least the virtual value.
         auto const real = gOriginal.load(std::memory_order_acquire)();
@@ -958,56 +925,25 @@ void endOfflineRenderTime() {
     // The screens kept the real time of their last render, so their next step is measured from there again.
     if (gScreenHookInstalled && OfflineRenderScreenAnimationHook::unhook()) gScreenHookInstalled = false;
     if (gParticleHookInstalled && OfflineRenderParticleSystemHook::unhook()) gParticleHookInstalled = false;
-    gRenderSceneStep.reset();
-    gScreenTimes.clear();
 }
 
 void advanceOfflineRenderTime(OfflineRenderClockKind kind, float deltaTicks, bool firstRender) {
     std::scoped_lock lock(gStateMutex);
-    if (!gSessionOpen) return;
-    auto const index = static_cast<size_t>(kind);
-    ++gStats.renders[index];
-    if (kind == OfflineRenderClockKind::Capture && firstRender) {
-        if (gStats.captureSeen) {
-            ++gStats.captureGaps;
-            gStats.extraPerCaptureMin = std::min(gStats.extraPerCaptureMin, gStats.sinceCapture);
-            gStats.extraPerCaptureMax = std::max(gStats.extraPerCaptureMax, gStats.sinceCapture);
-        }
-        gStats.captureSeen  = true;
-        gStats.sinceCapture = 0;
-    } else if (gStats.captureSeen) {
-        ++gStats.sinceCapture;
-    }
-    if (firstRender) ++gStats.tokens[index];
-    gLastFrameAt = std::chrono::steady_clock::now();
-
-    double const seconds = static_cast<double>(deltaTicks) / 20.0;
-    // The scene holds still through warm-up, so only the renderers' time runs there.
-    gRenderSceneStep = kind != OfflineRenderClockKind::Warmup && seconds > 0.0
-                         ? std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(seconds))
-                         : std::chrono::nanoseconds{};
-    if (!(seconds > 0.0)) return;
-
-    ++gStats.advances;
-    gStats.expectedSeconds += seconds;
-    gInterfaceTime += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(seconds));
+    auto const       step = gTimeState.advance(kind, deltaTicks, firstRender, std::chrono::steady_clock::now());
+    if (!step.stepped) return;
     if (!gActive.load(std::memory_order_relaxed)) return;
-    stepClock(VibrantClock, std::min(seconds, VibrantMaxStepSeconds));
-    stepClock(RayClock, seconds);
+    stepClock(VibrantClock, step.vibrantSeconds);
+    stepClock(RayClock, step.seconds);
 }
 
 void finishOfflineRenderTime() {
     std::scoped_lock lock(gStateMutex);
-    gRenderSceneStep.reset();
+    gTimeState.finishRender();
 }
 
 void advanceOfflineRenderTimeForNativeFrame() {
     std::scoped_lock lock(gStateMutex);
-    if (!gSessionOpen) return;
-    auto const now = std::chrono::steady_clock::now();
-    ++gStats.nativeFrames;
-    gInterfaceTime += now - gLastFrameAt;
-    gLastFrameAt    = now;
+    gTimeState.advanceForNativeFrame(std::chrono::steady_clock::now());
 }
 
 void releaseOfflineRenderTimeHooks() {

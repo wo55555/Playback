@@ -1,5 +1,6 @@
 #include "playback/exporting/OfflineRenderBoundary.h"
 #include "playback/exporting/OfflineRenderRetryPolicy.h"
+#include "playback/exporting/OfflineRenderTimeState.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/ExportFrameCapture.h"
 
@@ -574,6 +575,194 @@ TEST(OfflineRenderRetryPolicyTest, CompletedFrameStatsAndTakeSummaryAndReset) {
     EXPECT_EQ(afterReset.maxFrameRetries, 0u);
     EXPECT_EQ(afterReset.maxFrameRetriesFrame, 0u);
     EXPECT_EQ(afterReset.maxFrameRetrying, std::chrono::steady_clock::duration::zero());
+}
+
+TEST(OfflineRenderTimeStateTest, BeginEndLifecycleAndIdleNoOps) {
+    OfflineRenderTimeState state;
+    auto const             t0     = std::chrono::steady_clock::time_point{};
+    int const              screen = 0;
+
+    // Closed state is a no-op for all mutators and step queries.
+    EXPECT_FALSE(state.isOpen());
+    EXPECT_FALSE(state.end());
+    EXPECT_FALSE(state.advance(OfflineRenderClockKind::Capture, 1.0f, true, t0).stepped);
+    EXPECT_FALSE(state.advanceForNativeFrame(t0 + std::chrono::milliseconds(16)));
+    EXPECT_FALSE(state.takeScreenStep(&screen).has_value());
+    EXPECT_FALSE(state.takeRenderSceneStep().has_value());
+    EXPECT_EQ(state.interfaceTime(), std::chrono::nanoseconds::zero());
+    EXPECT_EQ(state.stats().advances, 0u);
+
+    // begin opens once; repeated begin while open returns false.
+    EXPECT_TRUE(state.begin(t0));
+    EXPECT_TRUE(state.isOpen());
+    EXPECT_FALSE(state.begin(t0 + std::chrono::milliseconds(5)));
+
+    auto const step = state.advance(OfflineRenderClockKind::Capture, 1.0f, true, t0 + std::chrono::milliseconds(10));
+    EXPECT_TRUE(step.stepped);
+    EXPECT_EQ(state.interfaceTime(), std::chrono::milliseconds(50));
+    EXPECT_EQ(state.stats().advances, 1u);
+
+    // end closes session while preserving stats and interfaceTime for logging.
+    EXPECT_TRUE(state.end());
+    EXPECT_FALSE(state.isOpen());
+    EXPECT_FALSE(state.end());
+    EXPECT_EQ(state.interfaceTime(), std::chrono::milliseconds(50));
+    EXPECT_EQ(state.stats().advances, 1u);
+    EXPECT_FALSE(state.takeRenderSceneStep().has_value());
+    EXPECT_FALSE(state.takeScreenStep(&screen).has_value());
+
+    // Next begin resets stats and interfaceTime.
+    EXPECT_TRUE(state.begin(t0 + std::chrono::milliseconds(20)));
+    EXPECT_EQ(state.interfaceTime(), std::chrono::nanoseconds::zero());
+    EXPECT_EQ(state.stats().advances, 0u);
+    EXPECT_FALSE(state.stats().captureSeen);
+}
+
+TEST(OfflineRenderTimeStateTest, AdvanceWarmupCaptureAndSceneStepConsumption) {
+    OfflineRenderTimeState state;
+    auto const             t0 = std::chrono::steady_clock::time_point{};
+    EXPECT_TRUE(state.begin(t0));
+
+    // Before any render advance, takeRenderSceneStep returns nullopt.
+    EXPECT_FALSE(state.takeRenderSceneStep().has_value());
+
+    // Warmup with large delta (4 ticks = 0.2s): scene step is 0ns, interfaceTime advances 200ms, vibrant capped at
+    // 0.1s.
+    auto const warmupStep =
+        state.advance(OfflineRenderClockKind::Warmup, 4.0f, true, t0 + std::chrono::milliseconds(10));
+    EXPECT_TRUE(warmupStep.stepped);
+    EXPECT_NEAR(warmupStep.seconds, 0.2, 1e-9);
+    EXPECT_NEAR(warmupStep.vibrantSeconds, kVibrantMaxStepSeconds, 1e-9);
+    EXPECT_EQ(state.interfaceTime(), std::chrono::milliseconds(200));
+
+    auto const warmupScene = state.takeRenderSceneStep();
+    ASSERT_TRUE(warmupScene.has_value());
+    EXPECT_EQ(*warmupScene, std::chrono::nanoseconds::zero());
+    state.finishRender();
+    EXPECT_FALSE(state.takeRenderSceneStep().has_value());
+
+    // Capture with 1 tick (0.05s): first takeRenderSceneStep consumes 50ms, second in same render gets 0ns.
+    auto const captureStep =
+        state.advance(OfflineRenderClockKind::Capture, 1.0f, true, t0 + std::chrono::milliseconds(20));
+    EXPECT_TRUE(captureStep.stepped);
+    EXPECT_NEAR(captureStep.seconds, 0.05, 1e-9);
+    EXPECT_NEAR(captureStep.vibrantSeconds, 0.05, 1e-9);
+    EXPECT_EQ(state.interfaceTime(), std::chrono::milliseconds(250));
+
+    auto const firstTick = state.takeRenderSceneStep();
+    ASSERT_TRUE(firstTick.has_value());
+    EXPECT_EQ(*firstTick, std::chrono::milliseconds(50));
+
+    auto const secondTick = state.takeRenderSceneStep();
+    ASSERT_TRUE(secondTick.has_value());
+    EXPECT_EQ(*secondTick, std::chrono::nanoseconds::zero());
+
+    // finishRender clears the active render scene step.
+    state.finishRender();
+    EXPECT_FALSE(state.takeRenderSceneStep().has_value());
+
+    // ExtraRender with zero delta does not step clocks or interfaceTime, yields 0ns scene step.
+    auto const zeroStep =
+        state.advance(OfflineRenderClockKind::ExtraRender, 0.0f, false, t0 + std::chrono::milliseconds(30));
+    EXPECT_FALSE(zeroStep.stepped);
+    EXPECT_EQ(state.interfaceTime(), std::chrono::milliseconds(250));
+    auto const zeroScene = state.takeRenderSceneStep();
+    ASSERT_TRUE(zeroScene.has_value());
+    EXPECT_EQ(*zeroScene, std::chrono::nanoseconds::zero());
+    state.finishRender();
+
+    EXPECT_EQ(state.stats().advances, 2u);
+    EXPECT_NEAR(state.stats().expectedSeconds, 0.25, 1e-9);
+}
+
+TEST(OfflineRenderTimeStateTest, ScreenStepDeltaTrackingAndNativeFrames) {
+    OfflineRenderTimeState state;
+    auto const             t0      = std::chrono::steady_clock::time_point{};
+    int const              screenA = 1;
+    int const              screenB = 2;
+    EXPECT_TRUE(state.begin(t0));
+
+    // Advance 50ms, first render of screenA sees 0ns (emplaced at current interfaceTime).
+    EXPECT_TRUE(state.advance(OfflineRenderClockKind::Capture, 1.0f, true, t0 + std::chrono::milliseconds(10)).stepped);
+    auto const a0 = state.takeScreenStep(&screenA);
+    ASSERT_TRUE(a0.has_value());
+    EXPECT_EQ(*a0, std::chrono::nanoseconds::zero());
+
+    // Advance another 100ms (2 ticks); screenA sees 100ms delta, screenB first render sees 0ns.
+    EXPECT_TRUE(state.advance(OfflineRenderClockKind::Capture, 2.0f, true, t0 + std::chrono::milliseconds(20)).stepped);
+    auto const a1 = state.takeScreenStep(&screenA);
+    auto const b0 = state.takeScreenStep(&screenB);
+    ASSERT_TRUE(a1.has_value());
+    ASSERT_TRUE(b0.has_value());
+    EXPECT_EQ(*a1, std::chrono::milliseconds(100));
+    EXPECT_EQ(*b0, std::chrono::nanoseconds::zero());
+
+    // Native frame adds real elapsed time since lastFrameAt (t0 + 20ms -> t0 + 55ms = 35ms).
+    EXPECT_TRUE(state.advanceForNativeFrame(t0 + std::chrono::milliseconds(55)));
+    EXPECT_EQ(state.stats().nativeFrames, 1u);
+    EXPECT_EQ(state.interfaceTime(), std::chrono::milliseconds(185));
+
+    // Non-monotonic timestamp clamps elapsed to 0ns.
+    EXPECT_TRUE(state.advanceForNativeFrame(t0 + std::chrono::milliseconds(40)));
+    EXPECT_EQ(state.stats().nativeFrames, 2u);
+    EXPECT_EQ(state.interfaceTime(), std::chrono::milliseconds(185));
+
+    // Both screens now observe the 35ms native frame delta independently.
+    auto const a2 = state.takeScreenStep(&screenA);
+    auto const b1 = state.takeScreenStep(&screenB);
+    ASSERT_TRUE(a2.has_value());
+    ASSERT_TRUE(b1.has_value());
+    EXPECT_EQ(*a2, std::chrono::milliseconds(35));
+    EXPECT_EQ(*b1, std::chrono::milliseconds(35));
+    EXPECT_EQ(state.stats().screenRenders, 5u);
+}
+
+TEST(OfflineRenderTimeStateTest, CaptureGapAndExtraPerCaptureStats) {
+    OfflineRenderTimeState state;
+    auto const             t0 = std::chrono::steady_clock::time_point{};
+    EXPECT_TRUE(state.begin(t0));
+
+    // Warmup before first capture does not count toward capture gaps.
+    (void)state.advance(OfflineRenderClockKind::Warmup, 1.0f, true, t0 + std::chrono::milliseconds(1));
+    EXPECT_FALSE(state.stats().captureSeen);
+    EXPECT_EQ(state.stats().captureGaps, 0u);
+
+    // First capture starts tracking.
+    (void)state.advance(OfflineRenderClockKind::Capture, 1.0f, true, t0 + std::chrono::milliseconds(2));
+    EXPECT_TRUE(state.stats().captureSeen);
+    EXPECT_EQ(state.stats().captureGaps, 0u);
+    EXPECT_EQ(state.stats().sinceCapture, 0u);
+
+    // 3 non-first-capture renders (1 retry capture + 1 extra + 1 keepalive) before second capture.
+    (void)state.advance(OfflineRenderClockKind::Capture, 0.0f, false, t0 + std::chrono::milliseconds(3));
+    (void)state.advance(OfflineRenderClockKind::ExtraRender, 0.0f, true, t0 + std::chrono::milliseconds(4));
+    (void)state.advance(OfflineRenderClockKind::KeepAlive, 0.0f, false, t0 + std::chrono::milliseconds(5));
+    EXPECT_EQ(state.stats().sinceCapture, 3u);
+
+    // Second capture records gap of 3.
+    (void)state.advance(OfflineRenderClockKind::Capture, 1.0f, true, t0 + std::chrono::milliseconds(6));
+    EXPECT_EQ(state.stats().captureGaps, 1u);
+    EXPECT_EQ(state.stats().extraPerCaptureMin, 3u);
+    EXPECT_EQ(state.stats().extraPerCaptureMax, 3u);
+
+    // 1 extra render before third capture -> min becomes 1, max stays 3.
+    (void)state.advance(OfflineRenderClockKind::ExtraRender, 0.0f, true, t0 + std::chrono::milliseconds(7));
+    (void)state.advance(OfflineRenderClockKind::Capture, 1.0f, true, t0 + std::chrono::milliseconds(8));
+    EXPECT_EQ(state.stats().captureGaps, 2u);
+    EXPECT_EQ(state.stats().extraPerCaptureMin, 1u);
+    EXPECT_EQ(state.stats().extraPerCaptureMax, 3u);
+
+    auto const captureIdx = static_cast<size_t>(OfflineRenderClockKind::Capture);
+    auto const extraIdx   = static_cast<size_t>(OfflineRenderClockKind::ExtraRender);
+    auto const keepIdx    = static_cast<size_t>(OfflineRenderClockKind::KeepAlive);
+    auto const warmupIdx  = static_cast<size_t>(OfflineRenderClockKind::Warmup);
+    EXPECT_EQ(state.stats().tokens[captureIdx], 3u);
+    EXPECT_EQ(state.stats().renders[captureIdx], 4u);
+    EXPECT_EQ(state.stats().tokens[extraIdx], 2u);
+    EXPECT_EQ(state.stats().renders[extraIdx], 2u);
+    EXPECT_EQ(state.stats().renders[keepIdx], 1u);
+    EXPECT_EQ(state.stats().tokens[warmupIdx], 1u);
+    EXPECT_EQ(state.stats().renders[warmupIdx], 1u);
 }
 
 } // namespace
